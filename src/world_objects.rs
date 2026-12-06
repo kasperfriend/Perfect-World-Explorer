@@ -368,6 +368,7 @@ fn occluded(aabb_min: vec3<f32>, aabb_max: vec3<f32>) -> bool {
         }
         let ndc = clip.xyz / clip.w;
         if !finite_f32(ndc.x) || !finite_f32(ndc.y) || !finite_f32(ndc.z)
+            || ndc.x < -2.0 || ndc.x > 2.0 || ndc.y < -2.0 || ndc.y > 2.0
             || ndc.z < 0.0 || ndc.z >= 1.0 {
             return false;
         }
@@ -375,6 +376,9 @@ fn occluded(aabb_min: vec3<f32>, aabb_max: vec3<f32>) -> bool {
             (ndc.x * 0.5 + 0.5) * f32(params.hiz_info.x),
             (0.5 - ndc.y * 0.5) * f32(params.hiz_info.y)
         );
+        if !finite_f32(pixel.x) || !finite_f32(pixel.y) {
+            return false;
+        }
         pixel_min = min(pixel_min, pixel);
         pixel_max = max(pixel_max, pixel);
         nearest_depth = max(nearest_depth, ndc.z);
