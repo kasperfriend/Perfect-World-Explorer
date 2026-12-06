@@ -542,7 +542,9 @@ impl Draw {
                 continue;
             };
             if let Some((_, members)) = groups.iter_mut().find(|(candidate, _)| *candidate == key) {
-                members.push(index);
+                if !members.iter().any(|&member| std::sync::Arc::ptr_eq(&textures[member], texture)) {
+                    members.push(index);
+                }
             } else {
                 groups.push((key, vec![index]));
             }
@@ -585,10 +587,18 @@ impl Draw {
         if copied_any {
             queue.submit(Some(array_encoder.finish()));
         }
-        // A compatible group may be populated by this draw or a previous one.
-        // Anything still ungrouped uses its original texture as a one-layer view.
+        // Resolve every alias through the cache after grouping: base,
+        // highlight and gloss paths can intentionally refer to the same Arc.
+        // Anything still ungrouped uses its original one-layer array view.
         for (index, texture) in textures.iter().enumerate() {
-            if texture_views[index].is_none() {
+            if texture_views[index].is_some() {
+                continue;
+            }
+            let identity = std::sync::Arc::as_ptr(texture) as usize;
+            if let Some(shared) = receivers.shared_texture_layers.get(&identity) {
+                texture_views[index] = Some(std::sync::Arc::clone(&shared.view));
+                texture_layers[index] = shared.layer;
+            } else {
                 texture_views[index] = Some(std::sync::Arc::new(texture.single_layer_array_view()));
             }
         }
