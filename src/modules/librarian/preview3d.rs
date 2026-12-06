@@ -493,7 +493,9 @@ impl BmdPreview {
         for mesh in &model.meshes {
             let base = vertices.len();
             let material = mesh.material.as_ref().map(|material| material.diffuse);
-            let texture_key = mesh.texture.trim().replace('\\', "/");
+            // PCK keys are case-insensitive; normalize the cache key too so
+            // differently-cased mesh references share one decoded preview image.
+            let texture_key = super::archive::normalize_archive_path(&mesh.texture);
             let texture_index = if texture_key.is_empty() || texture_key.len() <= 4 {
                 None
             } else if let Some(index) = texture_indices.get(&texture_key) {
