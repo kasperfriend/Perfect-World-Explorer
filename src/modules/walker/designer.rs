@@ -350,15 +350,16 @@ impl Designer {
             }
         }
 
+        let face_available = assets.has_face_rig(
+            self.design.class,
+            self.design.gender,
+            self.design.customize.body_id,
+        );
         if controls::show(
             ui,
             &mut self.design,
             assets,
-            assets.has_face_rig(
-                self.design.class,
-                self.design.gender,
-                self.design.customize.body_id,
-            ),
+            face_available,
             &assets.bounds,
             &mut self.control_state,
         ) {
