@@ -108,6 +108,7 @@ impl Modules {
             populator,
             packages: Registry::discover(package::default_root()),
             selected: 0,
+            walker_subtab: WalkerSubtab::Overview,
             effect_catalog: None,
             raywatcher: Raywatcher::new(&exe_dir),
         }
