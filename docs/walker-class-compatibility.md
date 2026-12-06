@@ -48,24 +48,35 @@ numeric IDs and reported without inventing a name or race.
   IDs are retained when valid; otherwise Walker selects a compatible level-1
   weapon and armor per slot from this client's catalogue, after checking that
   the referenced model and skin files actually exist.
-- **IDs 12-17:** the catalogue reader now retains their class-speed records
-  and class masks, and Walker lists the classes detected in the selected
-  client. They are not yet selectable as spawned characters: the player-model
-  paths, skin/skeleton relationships and class-specific equipment paths have
-  not been mapped and verified for these rigs.
-- **HD customization:** Technician and Edgerunner-era clients introduced a
+- **IDs 12-17:** the catalogue reader retains their class-speed records
+  and Walker lists classes detected in the selected client. They are not yet
+  selectable as spawned characters: their classic/HD player-model paths,
+  skin/skeleton relationships and class-specific equipment paths have not
+  been mapped and verified.
+- **Technician and Edgerunner HD mode:** these two classes introduced a
   separate high-poly customization system under
-  `element/userdata/character/highpolycustomize`. It coexists with the
-  legacy INI workflow and has a different data format. Legacy equipment
-  models are not generally compatible with the HD rigs, so old rig/item paths
-  must not be reused as a fallback.
+  `element/userdata/character/highpolycustomize`. The official patch notes
+  explicitly say HD and classic customization coexist: users can turn HD Mode
+  off and continue using the old model/customization workflow for these
+  classes. Supporting them does not necessarily require implementing the HD
+  renderer first; their classic rig paths should be recovered and validated
+  independently. HD customization itself remains a separate unsupported
+  format. Legacy equipment is not generally compatible with HD rigs and must
+  not be attached to them.
+- **Classes 16 and 17 item masks:** the 1.8.9 client uses a 16-bit item class
+  field and folds classes 16+ into low bits, rather than extending the legacy
+  one-bit-per-class mapping. Public reverse-engineering notes establish this
+  behavior but do not provide a sufficiently validated per-class remapping.
+  Walker must not infer that mapping from modulo arithmetic or item names;
+  the exact encoding still needs to be recovered from real 1.8.9 item records
+  and verified against the client.
 
 For the currently assembled legacy classes (IDs 0-11), the loaded catalogue's
 class-compatibility masks are applied when listing weapons, armor, flights,
 mounts, face options and presets. The shift helper is bounds-checked. This
 does **not** establish the encoding used by newer clients: reverse-engineering
-notes for the 1.8.9 client report a remapped 16-bit item-class field for IDs
-16 and above. Walker does not yet decode or claim compatibility for those
+notes for the 1.8.9 client report a 16-bit item-class field where IDs
+16 and above are folded into low bits. Walker does not yet decode or claim compatibility for those
 new-class item masks, and it does not offer those classes as spawned characters.
 
 ## Client-data limits
@@ -80,7 +91,8 @@ record lengths disagreed with the layouts already validated in this branch.
 
 ## References
 
-- [Wings of Rebirth HD customization notes](https://pwi.fandom.com/wiki/PWI_Wings_of_Rebirth/Content_Update_Patch_Notes) — separate high-poly customization storage and legacy-equipment compatibility warning.
+- [Wings of Rebirth HD customization notes](https://pwi.fandom.com/wiki/PWI_Wings_of_Rebirth/Content_Update_Patch_Notes) — HD mode is optional for Technician and Edgerunner, and classic customization remains available.
+- [1.8.9 client reverse-engineering notes](https://forum.ragezone.com/threads/release-wip-pw-1-7-6-source-1-8-0-now-running-the-1-8-9-client-pw-oriental-build-10469-%E2%80%94-reaper-azure-dragon-log-in.1275720/) — new classes and folded 16-bit item class masks.
 - [Wings of Rebirth 1.6.2 class update](https://evolvedpw.com/database/article/evolved-pwi-wings-of-rebirth-162) — Technician and Edgerunner race/gender restrictions.
 - [Wildwalker class entry](https://pwi.fandom.com/wiki/Wildwalker) — Untamed race and male-only restriction.
 - [Bard class entry](https://pwi.fandom.com/wiki/Bard) — Tideborn race.
