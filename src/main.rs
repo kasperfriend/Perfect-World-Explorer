@@ -121,6 +121,7 @@ mod model_draw;
 #[path = "../tools/fixtures/model_draw.rs"]
 mod model_draw_fixture;
 mod model_draw_gpu;
+mod model_frame_gpu;
 mod model_light;
 mod model_material;
 mod model_playback;
