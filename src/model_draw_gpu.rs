@@ -249,6 +249,14 @@ pub struct Draw {
     /// Dynamic instance count; the shared storage buffer is retained by every
     /// mesh binding in this draw and starts with one identity transform.
     instance_count: std::cell::Cell<u32>,
+    /// Input/output and culling streams shared by every mesh in an opaque batch.
+    instance_buffer: std::sync::Arc<crate::mem_stats::TrackedGpuBuffer>,
+    culled_instance_buffer: std::sync::Arc<crate::mem_stats::TrackedGpuBuffer>,
+    instance_cull_bounds: crate::mem_stats::TrackedGpuBuffer,
+    instance_cull_count: crate::mem_stats::TrackedGpuBuffer,
+    instance_cull_args: crate::mem_stats::TrackedGpuBuffer,
+    instance_cull_mesh_count: u32,
+    instance_culling_enabled: std::cell::Cell<bool>,
     /// Last submitted transforms; static instance groups upload only on change.
     instance_cache: std::cell::RefCell<Vec<raster::InstanceData>>,
     /// Reused uniform payloads avoid per-frame allocations on camera turns.
@@ -542,6 +550,39 @@ impl Draw {
             }),
             crate::mem_stats::Category::Other,
         ));
+        let culled_instance_buffer =
+            std::sync::Arc::new(crate::mem_stats::TrackedGpuBuffer::new(
+                device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("compacted visible model instance transforms"),
+                    size: (std::mem::size_of::<raster::InstanceData>()
+                        * raster::InstanceData::CAPACITY) as u64,
+                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                }),
+                crate::mem_stats::Category::Other,
+            ));
+        let initial_instance_bounds = vec![
+            raster::InstanceCullBounds {
+                sphere: [0.0, 0.0, 0.0, 0.0],
+            };
+            raster::InstanceData::CAPACITY
+        ];
+        let instance_cull_bounds = crate::mem_stats::TrackedGpuBuffer::new(
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("static model instance world-space bounds"),
+                contents: bytemuck::cast_slice(&initial_instance_bounds),
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            }),
+            crate::mem_stats::Category::Other,
+        );
+        let instance_cull_count = crate::mem_stats::TrackedGpuBuffer::new(
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("static model instance visible counter"),
+                contents: bytemuck::bytes_of(&0u32),
+                usage: wgpu::BufferUsages::STORAGE,
+            }),
+            crate::mem_stats::Category::Other,
+        );
         let skin_params_stride = raster::aligned_uniform_stride(
             std::mem::size_of::<raster::SkinParams>() as u64,
             u64::from(device.limits().min_uniform_buffer_offset_alignment),
@@ -618,6 +659,7 @@ impl Draw {
                     sampler,
                     &params[index],
                     &instance_buffer,
+                    &culled_instance_buffer,
                     &uniform,
                     uniform_base_offset,
                     uniform_slot_stride as u32,
@@ -662,6 +704,42 @@ impl Draw {
                 }
             })
             .collect();
+        let mut instance_draw_args: Vec<raster::DrawIndexedArgs> = meshes
+            .iter()
+            .enumerate()
+            .filter_map(|(index, mesh)| {
+                if alpha_meshes.binary_search(&index).is_ok() {
+                    return None;
+                }
+                mesh.as_ref().map(|mesh| raster::DrawIndexedArgs {
+                    index_count: mesh.indices.len() as u32,
+                    instance_count: 0,
+                    first_index: 0,
+                    base_vertex: 0,
+                    first_instance: 0,
+                })
+            })
+            .collect();
+        let instance_cull_mesh_count = instance_draw_args.len() as u32;
+        if instance_draw_args.is_empty() {
+            instance_draw_args.push(raster::DrawIndexedArgs {
+                index_count: 0,
+                instance_count: 0,
+                first_index: 0,
+                base_vertex: 0,
+                first_instance: 0,
+            });
+        }
+        let instance_cull_args = crate::mem_stats::TrackedGpuBuffer::new(
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("static model per-mesh indirect draw arguments"),
+                contents: bytemuck::cast_slice(&instance_draw_args),
+                usage: wgpu::BufferUsages::STORAGE
+                    | wgpu::BufferUsages::INDIRECT
+                    | wgpu::BufferUsages::COPY_DST,
+            }),
+            crate::mem_stats::Category::Other,
+        );
         let opaque_bundles = if opaque_meshes.is_empty() {
             Vec::new()
         } else {
@@ -683,6 +761,13 @@ impl Draw {
             uniform_slot_stride,
             uniform_upload_scratch: std::cell::RefCell::new(vec![0; uniform_slot_stride as usize]),
             instance_count: std::cell::Cell::new(1),
+            instance_buffer,
+            culled_instance_buffer,
+            instance_cull_bounds,
+            instance_cull_count,
+            instance_cull_args,
+            instance_cull_mesh_count,
+            instance_culling_enabled: std::cell::Cell::new(false),
             instance_cache: std::cell::RefCell::new(Vec::with_capacity(
                 raster::InstanceData::CAPACITY,
             )),
@@ -1382,6 +1467,7 @@ impl Draw {
         queue: &wgpu::Queue,
         instances: &[raster::InstanceData],
     ) -> Result<(), String> {
+        self.instance_culling_enabled.set(false);
         if !self.supports_instancing() {
             return Err("model draw is not eligible for opaque instancing".into());
         }
@@ -1427,6 +1513,7 @@ impl Draw {
         upload: &mut raster::UploadContext<'_>,
         instances: &[raster::InstanceData],
     ) -> Result<(), String> {
+        self.instance_culling_enabled.set(false);
         if !self.supports_instancing() {
             return Err("model draw is not eligible for opaque instancing".into());
         }
@@ -1450,6 +1537,52 @@ impl Draw {
     }
     pub fn reset_instance_count(&self) {
         self.instance_count.set(1);
+        self.instance_culling_enabled.set(false);
+    }
+
+    /// Prepare compute visibility and indirect arguments for a batch whose
+    /// members all have conservative world-space sphere bounds.
+    pub fn prepare_instance_culling(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        frustum: &[[f32; 4]; 6],
+        bounds: &[raster::InstanceCullBounds],
+    ) -> Result<(), String> {
+        let instance_count = self.instance_count.get() as usize;
+        if instance_count < 2
+            || instance_count > raster::InstanceData::CAPACITY
+            || bounds.len() != instance_count
+            || self.instance_cull_mesh_count == 0
+            || bounds.iter().any(|bound| {
+                bound.sphere.iter().any(|value| !value.is_finite())
+                    || bound.sphere[3] < 0.0
+            })
+        {
+            return Err("static model instance culling bounds are incomplete or invalid".into());
+        }
+        queue.write_buffer(
+            &self.instance_cull_bounds,
+            0,
+            bytemuck::cast_slice(bounds),
+        );
+        let params = raster::InstanceCullParams {
+            planes: *frustum,
+            counts: [instance_count as u32, self.instance_cull_mesh_count, 0, 0],
+        };
+        self.receiver.dispatch_instance_culling(
+            device,
+            encoder,
+            &self.instance_buffer,
+            &self.instance_cull_bounds,
+            &self.culled_instance_buffer,
+            &self.instance_cull_count,
+            &self.instance_cull_args,
+            &params,
+        );
+        self.instance_culling_enabled.set(true);
+        Ok(())
     }
     pub fn instance_count(&self) -> u32 {
         self.instance_count.get()
@@ -1467,6 +1600,26 @@ impl Draw {
             return;
         }
         let slot = self.active_uniform_slot.load(Ordering::Relaxed) as usize;
+        if self.instance_culling_enabled.get() {
+            self.receiver.set_pipeline(pass);
+            let mut args_index = 0u64;
+            for (index, mesh) in self.meshes.iter().enumerate() {
+                let Some(mesh) = mesh else { continue };
+                if self.alpha_meshes.binary_search(&index).is_ok() {
+                    continue;
+                }
+                self.receiver.draw_bound_indirect_slot(
+                    pass,
+                    &mesh.mesh,
+                    &mesh.binding,
+                    &self.instance_cull_args,
+                    args_index,
+                    slot,
+                );
+                args_index += std::mem::size_of::<raster::DrawIndexedArgs>() as u64;
+            }
+            return;
+        }
         if self.opaque_instanced_count == count {
             if let Some(bundle) = self
                 .opaque_instanced_bundles
