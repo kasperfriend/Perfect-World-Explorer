@@ -17,6 +17,8 @@ mod model_dds;
 mod model_texture_gpu;
 #[path = "../render_scale.rs"]
 mod render_scale;
+#[path = "../fsr1_gpu.rs"]
+mod fsr1_gpu;
 #[path = "../model_light.rs"]
 mod model_light;
 #[path = "../model_material.rs"]
