@@ -98,6 +98,9 @@ pub struct GpuAnimationTrack {
 pub struct GpuAnimationClip {
     pub keys: Arc<Vec<GpuAnimationKey>>,
     pub tracks: Arc<Vec<GpuAnimationTrack>>,
+    /// Content identity independent of the Pose that packed this action. Actors
+    /// using one asset/action can therefore share the same GPU upload.
+    pub content_key: u64,
     pub action_key: u64,
 }
 
@@ -179,9 +182,15 @@ impl GpuAnimationClip {
         if keys.is_empty() || packed_tracks.is_empty() {
             return Ok(None);
         }
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        bytemuck::cast_slice::<GpuAnimationKey, u8>(&keys).hash(&mut hasher);
+        bytemuck::cast_slice::<GpuAnimationTrack, u8>(&packed_tracks).hash(&mut hasher);
+        let content_key = hasher.finish();
         Ok(Some(Arc::new(Self {
             keys: Arc::new(keys),
             tracks: Arc::new(packed_tracks),
+            content_key,
             action_key,
         })))
     }
