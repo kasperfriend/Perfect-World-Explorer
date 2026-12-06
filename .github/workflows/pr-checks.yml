@@ -813,6 +813,8 @@ jobs:
           if errorlevel 1 exit /b %errorlevel%
           set CARGO_TERM_COLOR=never
           cargo build --locked --release --target x86_64-pc-windows-msvc --bin perfect-world-explorer
+          if errorlevel 1 exit /b %errorlevel%
+          cargo test --locked --target x86_64-pc-windows-msvc --bin perfect-world-explorer windows_setup::tests::loading_
           exit /b %errorlevel%
           "@ | Set-Content -LiteralPath $buildScript -Encoding ascii
           $log = Join-Path $env:RUNNER_TEMP 'win-build.log'
