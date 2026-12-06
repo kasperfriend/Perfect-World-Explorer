@@ -4505,7 +4505,8 @@ mod tests {
         ];
         assert!(!resident_frustum_candidate(
             1,
-            &resident,
+            &markers,
+            resident_generation,
             &bounds,
             &rejecting_planes
         ));
@@ -4514,7 +4515,8 @@ mod tests {
         // no bound to test.
         assert!(resident_frustum_candidate(
             0,
-            &resident,
+            &markers,
+            resident_generation,
             &bounds,
             &rejecting_planes
         ));
