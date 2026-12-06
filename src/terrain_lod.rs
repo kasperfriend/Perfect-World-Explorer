@@ -89,32 +89,26 @@ impl LodConfig {
     /// client re-evaluates the two comparisons every frame (`0x77e467..0x77e4a3`)
     /// and switches exactly at the threshold.
     pub fn level(&self, distance: f32) -> u8 {
-        if distance < self.near * self.block_scale {
-            3
-        } else if distance < self.far * self.block_scale {
-            2
-        } else {
-            1
+        crate::model_frame_gpu::UnifiedLodPolicy {
+            near_distance: self.near * self.block_scale,
+            far_distance: self.far * self.block_scale,
+            hysteresis: 0.0,
         }
+        .level_exclusive(distance)
     }
     /// Level for a block centred at `centre` in world XZ. Block availability
     /// (`block+0x74`) is the caller's business; see `window_lod`.
     pub fn level_at(&self, cam: [f32; 2], centre: [f32; 2]) -> u8 {
         let dx = centre[0] - cam[0];
         let dz = centre[1] - cam[1];
-        let dist_sq = dx * dx + dz * dz;
+        let distance = (dx * dx + dz * dz).sqrt();
         let offset = self.block_size * HALF_DIAGONAL;
-        let near_lim = self.near * self.block_scale + offset;
-        if near_lim > 0.0 && dist_sq < near_lim * near_lim {
-            3
-        } else {
-            let far_lim = self.far * self.block_scale + offset;
-            if far_lim > 0.0 && dist_sq < far_lim * far_lim {
-                2
-            } else {
-                1
-            }
+        crate::model_frame_gpu::UnifiedLodPolicy {
+            near_distance: self.near * self.block_scale,
+            far_distance: self.far * self.block_scale,
+            hysteresis: 0.0,
         }
+        .level_exclusive(distance - offset)
     }
 }
 
