@@ -766,5 +766,41 @@ mod tests {
         let bottom_right = &border_result[((height - 1) * width * 4 + (width - 1) * 4) as usize..];
         assert!(top_left[0] > 100, "SMAA lost the bright border corner: {}", top_left[0]);
         assert!(bottom_right[0] < 24, "SMAA leaked the bright border across the image");
+
+        // A uniform frame must remain uniform, including its four borders:
+        // clamp-to-edge sampling must not manufacture a false edge or tint.
+        let solid_pixel = [64u8, 128, 192, 255];
+        let solid = solid_pixel.repeat((width * height) as usize);
+        queue.write_texture(
+            wgpu::ImageCopyTexture {
+                texture: &source,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            &solid,
+            wgpu::ImageDataLayout {
+                offset: 0,
+                bytes_per_row: Some(width * 4),
+                rows_per_image: Some(height),
+            },
+            wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+        );
+        smaa.present(
+            &device,
+            &queue,
+            &source.create_view(&Default::default()),
+            &target.create_view(&Default::default()),
+        );
+        device.poll(wgpu::Maintain::Wait);
+        let solid_result = read_rgba8(&device, &queue, &target, width, height);
+        for pixel in solid_result.chunks_exact(4) {
+            for channel in 0..4 {
+                assert!(
+                    pixel[channel].abs_diff(solid_pixel[channel]) <= 1,
+                    "SMAA changed a flat frame at a border/interior pixel: {pixel:?}"
+                );
+            }
+        }
     }
 }
