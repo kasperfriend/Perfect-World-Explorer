@@ -1122,7 +1122,11 @@ mod gpu {
                 settings.canopy_moon_shafts,
             ) && moon_dir.y
                 > super::super::frame::CELESTIAL_SHAFT_MIN_DIRECTION_Y;
-            let celestial_sources = (sun_active, moon_active);
+            // Directional fog scattering is suppressed while the independent
+            // god-ray pass is enabled. Ambient fog in-scattering remains intact.
+            let fog_sun_active = sun_active && !settings.godrays_enabled;
+            let fog_moon_active = moon_active && !settings.godrays_enabled;
+            let celestial_sources = (fog_sun_active, fog_moon_active);
             let celestial_changed =
                 celestial_sources_changed(self.previous_celestial_sources, celestial_sources);
 
@@ -1181,7 +1185,7 @@ mod gpu {
                 // becomes the Moon at night. Never let moon radiance leak into
                 // the independent solar term, even if a future shader edit
                 // accidentally weakens the source flag.
-                sun_colour: (if sun_active {
+                sun_colour: (if fog_sun_active {
                     frame.sun.colour * frame.sun.intensity
                 } else {
                     Vec3::ZERO
@@ -1217,10 +1221,10 @@ mod gpu {
                 quality: [
                     frame.frame,
                     quality.fog_steps(),
-                    u32::from(settings.canopy_moon_shafts),
+                    u32::from(settings.canopy_moon_shafts && !settings.godrays_enabled),
                     scale,
                 ],
-                celestial: [u32::from(sun_active), u32::from(moon_active), 0, 0],
+                celestial: [u32::from(fog_sun_active), u32::from(fog_moon_active), 0, 0],
             };
             queue.write_buffer(&self.fog_params, 0, bytemuck::bytes_of(&fog_params));
 
