@@ -4879,7 +4879,7 @@ impl Renderer {
         }
     }
     fn draw_opaque(
-        &self,
+        &mut self,
         e: &mut wgpu::CommandEncoder,
         label: &str,
         view: &wgpu::TextureView,
@@ -4896,6 +4896,17 @@ impl Renderer {
         // `water_view_scissor`'s rectangle. `None` draws the whole attachment.
         scissor: Option<[u32; 4]>,
     ) {
+        let slot = crate::world_objects::GpuPage::world_view_slot(pass_kind);
+        if self.world_done {
+            let list = &mut self.world_draw_cmds[slot];
+            crate::world_objects::GpuPage::prepare_world_culled(&self.device, list, frustum, false);
+            crate::world_objects::GpuPage::prepare_world_culled(&self.device, list, frustum, true);
+        } else {
+            for page in &mut self.local_pages {
+                page.prepare_selected_culled(&self.device, pass_kind, frustum, false);
+                page.prepare_selected_culled(&self.device, pass_kind, frustum, true);
+            }
+        }
         let mut p = e.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some(label),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -4995,7 +5006,7 @@ impl Renderer {
         p.draw_indexed(self.terrain_end..local_end, 0, 0..1);
         if !self.world_done {
             for page in &self.local_pages {
-                page.draw_selected_culled(&self.device, &mut p, reflected, pass_kind, frustum, false);
+                page.draw_selected_culled(&mut p, reflected, pass_kind, frustum, false);
             }
         }
         // Do not submit world pages on top of the same locally streamed
@@ -5007,7 +5018,6 @@ impl Renderer {
             // work beyond the page binds and the draws themselves.
             let slot = crate::world_objects::GpuPage::world_view_slot(pass_kind);
             crate::world_objects::GpuPage::draw_world_culled(
-                &self.device,
                 &self.world_pages,
                 &self.world_draw_cmds[slot],
                 &mut p,
@@ -5030,13 +5040,12 @@ impl Renderer {
         p.draw_indexed(self.terrain_end..local_end, 0, 0..1);
         if !self.world_done {
             for page in &self.local_pages {
-                page.draw_selected_culled(&self.device, &mut p, reflected, pass_kind, frustum, true);
+                page.draw_selected_culled(&mut p, reflected, pass_kind, frustum, true);
             }
         }
         if self.world_done {
             let slot = crate::world_objects::GpuPage::world_view_slot(pass_kind);
             crate::world_objects::GpuPage::draw_world_culled(
-                &self.device,
                 &self.world_pages,
                 &self.world_draw_cmds[slot],
                 &mut p,
