@@ -1472,6 +1472,11 @@ struct WaterBatch {
     height: f32,
     bounds: [f32; 4], // min x, max x, min z, max z
 }
+/// Beyond this camera-to-water distance, a full clipped refraction scene pass
+/// costs more than the detail it contributes. The main scene is copied into
+/// the refraction target instead, preserving a valid sample for the water shader.
+const WATER_REFRACTION_NEAR_DISTANCE: f32 = 96.0;
+
 /// Keep the planes used by Raywatcher's 16-entry water classifier representative
 /// of what the camera can actually see. A large lake can contain the camera even
 /// when its rectangle centre is hundreds of units away; centre-distance sorting
@@ -7547,8 +7552,20 @@ impl Renderer {
         // — but the count is what decides how much world the frame rasterises, so
         // it goes into the `TimingFrame` line rather than staying invisible.
         self.scene_passes = 1
-            + (if rt_water_reflections { 1 } else { 2 })
-                * visible.iter().filter(|b| !b.simple).count() as u32;
+            + visible
+                .iter()
+                .filter(|b| !b.simple)
+                .map(|batch| {
+                    if rt_water_reflections {
+                        1
+                    } else {
+                        1 + u32::from(
+                            batch.distance_squared(camera.pos)
+                                <= WATER_REFRACTION_NEAR_DISTANCE.powi(2),
+                        )
+                    }
+                })
+                .sum::<u32>();
         let mut simple_encoder: Option<wgpu::CommandEncoder> = None;
         for (batch_idx, batch) in visible.iter().enumerate() {
             if batch.simple {
@@ -7582,10 +7599,19 @@ impl Renderer {
                 self.water_scissored += 1;
                 self.water_scissor_cover += (sw as f32 * sh as f32) / (w as f32 * h as f32);
             }
-            // Queue only the terrain blocks sampled by this water plane. The
-            // water edge pass and both refraction branches consume these runs.
-            self.queue_water_main_runs(matrix, (w, h), refraction_scissor, batch_idx);
-            if camera.pos.y > plane {
+            // A nearby surface needs the clipped refraction scene and edge
+            // reconstruction. Far surfaces use the already-rendered main scene
+            // as their refraction sample, avoiding a second world render.
+            let refraction_near = batch.distance_squared(camera.pos)
+                <= WATER_REFRACTION_NEAR_DISTANCE.powi(2);
+            if refraction_near {
+                self.queue_water_main_runs(matrix, (w, h), refraction_scissor, batch_idx);
+            }
+            if !refraction_near {
+                let mut fallback = self.device.create_command_encoder(&Default::default());
+                self.water.copy_scene_to_refraction(&mut fallback);
+                self.queue.submit(Some(fallback.finish()));
+            } else if camera.pos.y > plane {
                 // Client 0x7cc6ac-0x7cc8b5: render below this plane into
                 // refraction, cleared to the region's water fog color. Fog
                 // distances start just beyond the eye-to-plane height and
