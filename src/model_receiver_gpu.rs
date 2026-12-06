@@ -2882,10 +2882,11 @@ struct Output {@builtin(position) position:vec4<f32>,@location(0) uv:vec2<f32>,@
   default: {}
  }
  if !alpha_pass {discard;}
- var encoded=clamp(rgb*v.diffuse.rgb+v.specular
-  +rgb*clustered_point_lighting(0u,v.world,v.normal),vec3<f32>(0.),vec3<f32>(1.));
+ let clustered_diffuse = clustered_point_lighting(0u,v.world,v.normal);
+ let lit_base = rgb*(v.diffuse.rgb+clustered_diffuse);
+ var encoded=clamp(lit_base+v.specular,vec3<f32>(0.),vec3<f32>(1.));
  if (p.alpha.y>3.5 && p.alpha.y<4.5) || p.alpha.y>5.5 {
-  encoded=clamp(mix(rgb*v.diffuse.rgb,g.rgb,g.a),vec3<f32>(0.),vec3<f32>(1.));
+  encoded=clamp(mix(lit_base,g.rgb,g.a),vec3<f32>(0.),vec3<f32>(1.));
  }
  var fog=v.fog;
  if p.fog_range.z>0.5 {
