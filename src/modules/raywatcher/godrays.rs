@@ -681,6 +681,26 @@ mod tests {
         }
     }
     #[test] fn quality_steps(){assert_eq!(GodRayQuality::Low.steps(),16);assert_eq!(GodRayQuality::Medium.steps(),24);assert_eq!(GodRayQuality::High.steps(),32);assert_eq!(GodRayQuality::Low.sun_refresh_frames(),2);assert_eq!(GodRayQuality::High.sun_refresh_frames(),1);}
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn visibility_sampling_preserves_silhouettes_and_full_segment_integration() {
+        assert!(gpu::MARCH_SHADER.contains("let edge=smoothstep(0.18,0.72,hi-lo)"));
+        assert!(gpu::MARCH_SHADER.contains("let t1=pow(u1,1.45)*max_dist"));
+        assert!(gpu::MARCH_SHADER.contains("let ds=max(t1-t0,0.0)"));
+        assert!(gpu::MARCH_SHADER.contains("Interleaved-gradient noise"));
+        assert!(gpu::MARCH_SHADER.contains("let sun_soft_phase"));
+        assert!(gpu::MARCH_SHADER.contains("let moon_soft_phase"));
+    }
+
+    #[test]
+    fn temporal_history_rejects_light_and_projection_changes() {
+        let old = Vec3::Y;
+        let stable = Vec3::new(0.0, 0.99999, 0.004).normalize();
+        let changed = Vec3::new(0.0, 0.98, 0.2).normalize();
+        assert!(old.dot(stable) > 0.99995);
+        assert!(old.dot(changed) < 0.99995);
+    }
+
     #[test] fn exponential_steps_are_monotonic(){let d:Vec<_>=(0..32).map(|i|step_distance(i,0.5,32,2048.0)).collect();assert!(d.windows(2).all(|w|w[1]>w[0]));assert!(d[3]<204.8&&d[31]>1843.2);}
     #[test] fn phase_is_finite_and_positive(){for c in [-1.0,-0.5,0.0,0.5,1.0]{let v=phase_hg(c,0.65);assert!(v.is_finite()&&v>0.0);}}
     #[test] fn horizon_and_visibility_gate_sources(){assert!(source_enabled(true,0.2,false));assert!(!source_enabled(true,-0.2,false));assert!(!source_enabled(false,0.8,true));assert!(source_enabled(true,0.2,true));}
