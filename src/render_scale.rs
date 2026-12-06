@@ -494,7 +494,13 @@ fn catmull_rom_weights(t: f32) -> vec4<f32> {
             let stored_depth = textureLoad(history_depth, previous_pixel, 0).r;
             let depth_tolerance = max(0.001, abs(expected_previous_depth) * 0.025);
             if abs(stored_depth - expected_previous_depth) <= depth_tolerance {
-                history_weight = params.history_weight;
+                // Static geometry still moves in screen space when the camera turns.
+                // Reduce stale feedback as the reprojection distance grows so fast
+                // pans do not drag softened edges across several pixels.
+                let camera_motion_pixels = length((previous_uv - uv) * history_extent);
+                let camera_motion_confidence =
+                    clamp(1.0 - camera_motion_pixels * 0.10, 0.20, 1.0);
+                history_weight = params.history_weight * camera_motion_confidence;
             }
         }
     }
