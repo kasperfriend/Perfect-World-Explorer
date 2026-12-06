@@ -11924,6 +11924,13 @@ pub fn run(
                                                             "Catmull-Rom uses nine bilinear taps to reconstruct reprojected history more sharply than a single bilinear sample. It costs more GPU work and can ring around very sharp contrast edges."
                                                         ).small().weak());
                                                     }
+                                                    // Leaving a vendor-native AA mode must also turn off the
+                                                    // provider it selected; otherwise the combo would say Off
+                                                    // while DLAA/FSR Native AA/XeSS still runs underneath.
+                                                    if vendor_native_aa && settings.antialiasing == Aa::Off {
+                                                        settings.upscaling = crate::UpscaleMethod::Off;
+                                                        settings.upscale_quality = crate::UpscaleQuality::Quality;
+                                                    }
                                                     match settings.antialiasing {
                                                         Aa::Dlaa=>{settings.upscaling=crate::UpscaleMethod::Dlss;settings.upscale_quality=crate::UpscaleQuality::NativeAa;}
                                                         Aa::Fsr3NativeAa=>{settings.upscaling=crate::UpscaleMethod::Fsr3;settings.upscale_quality=crate::UpscaleQuality::NativeAa;}
