@@ -39,7 +39,9 @@
 
 use std::collections::{HashMap, HashSet};
 
-use crate::lod_policy::UnifiedLodPolicy;
+#[path = "lod_policy.rs"]
+mod lod_policy;
+use self::lod_policy::UnifiedLodPolicy;
 
 /// Native write sites and constants, kept for traceability.
 #[allow(dead_code)]
