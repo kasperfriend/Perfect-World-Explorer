@@ -390,6 +390,7 @@ impl Target {
     }
 }
 const BMD_PREVIEW_SIDE: u32 = 512;
+const BMD_PREVIEW_TEXTURE_BUDGET_BYTES: usize = 64 * 1024 * 1024;
 
 #[derive(Clone, Copy)]
 struct BmdPreviewVertex {
@@ -486,6 +487,7 @@ impl BmdPreview {
         let mut textures = Vec::<BmdPreviewTexture>::new();
         let mut texture_indices = HashMap::<String, Option<usize>>::new();
         let mut texture_warnings = Vec::new();
+        let mut texture_bytes = 0usize;
         let mut min = Vec3::splat(f32::INFINITY);
         let mut max = Vec3::splat(f32::NEG_INFINITY);
         for mesh in &model.meshes {
@@ -508,13 +510,25 @@ impl BmdPreview {
                                 .push(format!("{texture_key}: image has zero dimensions"));
                             None
                         } else {
-                            let index = textures.len();
-                            textures.push(BmdPreviewTexture {
-                                width: width as usize,
-                                height: height as usize,
-                                rgba: image.into_raw(),
-                            });
-                            Some(index)
+                            let byte_len = image.as_raw().len();
+                            if texture_bytes.saturating_add(byte_len)
+                                > BMD_PREVIEW_TEXTURE_BUDGET_BYTES
+                            {
+                                texture_warnings.push(format!(
+                                    "{texture_key}: skipped because the preview texture budget ({} MiB) is full",
+                                    BMD_PREVIEW_TEXTURE_BUDGET_BYTES / (1024 * 1024)
+                                ));
+                                None
+                            } else {
+                                texture_bytes += byte_len;
+                                let index = textures.len();
+                                textures.push(BmdPreviewTexture {
+                                    width: width as usize,
+                                    height: height as usize,
+                                    rgba: image.into_raw(),
+                                });
+                                Some(index)
+                            }
                         }
                     }
                     Err(error) => {
