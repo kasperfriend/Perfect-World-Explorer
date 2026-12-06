@@ -2190,6 +2190,14 @@ mod instance_data_tests {
     use super::*;
 
     #[test]
+    fn static_instance_culling_packs_counter_with_indirect_arguments() {
+        assert!(INSTANCE_CULL_WGSL.contains("struct CullOutput"));
+        assert!(INSTANCE_CULL_WGSL.contains("cull_output.visible_count"));
+        assert!(INSTANCE_CULL_WGSL.contains("cull_output.draw_args"));
+        assert!(!INSTANCE_CULL_WGSL.contains("@binding(5)"));
+    }
+
+    #[test]
     fn static_instance_compute_culling_shader_parses_and_validates() {
         let module = naga::front::wgsl::parse_str(INSTANCE_CULL_WGSL)
             .unwrap_or_else(|error| panic!("{}", error.emit_to_string(INSTANCE_CULL_WGSL)));
