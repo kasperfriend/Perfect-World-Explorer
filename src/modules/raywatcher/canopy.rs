@@ -1113,6 +1113,13 @@ mod gpu {
             let moon_dir = frame.celestial_shafts.moon_direction.normalize_or_zero();
             let sun_candidate = light_map_transform(eye, sun_dir);
             let moon_candidate = light_map_transform(eye, moon_dir);
+            let sun_active = sun_term_enabled(frame.celestial_shafts.sun_visible)
+                && sun_dir.y > super::super::frame::SUN_SHAFT_MIN_DIRECTION_Y;
+            let moon_active = moon_term_enabled(
+                frame.celestial_shafts.moon_visible,
+                settings.canopy_moon_shafts || (settings.godrays_enabled && settings.godrays_moon_enabled),
+            ) && moon_dir.y
+                > super::super::frame::CELESTIAL_SHAFT_MIN_DIRECTION_Y;
             let force_map_refresh = self.visibility.camera_requires_refresh(
                 eye,
                 sun_active,
@@ -1123,13 +1130,6 @@ mod gpu {
             // source there is no visibility-map anchor to refresh, and ambient
             // fog must still be allowed to accumulate history.
             let moved_far = force_map_refresh;
-            let sun_active = sun_term_enabled(frame.celestial_shafts.sun_visible)
-                && sun_dir.y > super::super::frame::SUN_SHAFT_MIN_DIRECTION_Y;
-            let moon_active = moon_term_enabled(
-                frame.celestial_shafts.moon_visible,
-                settings.canopy_moon_shafts || (settings.godrays_enabled && settings.godrays_moon_enabled),
-            ) && moon_dir.y
-                > super::super::frame::CELESTIAL_SHAFT_MIN_DIRECTION_Y;
             // Canopy fog/shafts and volumetric god rays are independent layers.
             // Keep the canopy's own directional contribution when both are on;
             // the two layers are composited separately in the HDR destination.
@@ -2024,8 +2024,19 @@ fn temporal_fog(@builtin(global_invocation_id) id: vec3<u32>) {
                     }
                 }
                 let old_value = textureLoad(history_fog, old_pixel, 0);
+                // React to changing volumetric lighting/occluders independently
+                // of camera motion. Moving Populator characters can alter the
+                // light-space shadow while the receiver remains stationary.
+                let radiance_delta = length(current.rgb - old_value.rgb)
+                    / max(max(length(current.rgb), length(old_value.rgb)), 0.02);
+                let transmittance_delta = abs(current.a - old_value.a);
+                let reactive = max(
+                    smoothstep(0.06, 0.30, radiance_delta),
+                    smoothstep(0.025, 0.12, transmittance_delta)
+                );
                 let clamped_old = clamp(old_value, lo - vec4<f32>(0.025), hi + vec4<f32>(0.025));
-                result = mix(current, clamped_old, 0.80);
+                let history_weight = 0.80 * (1.0 - 0.85 * reactive);
+                result = mix(current, clamped_old, history_weight);
             }
         }
     }
@@ -2155,6 +2166,8 @@ mod tests {
     fn shared_celestial_visibility_maps_use_the_higher_768_square_resolution() {
         assert_eq!(super::SHAFT_MAP_SIZE, 768);
         assert!(gpu::CANOPY_SHADER.contains("id.x >= 768u || id.y >= 768u"));
+        assert!(gpu::CANOPY_SHADER.contains("let history_weight = 0.80 * (1.0 - 0.85 * reactive)"));
+        assert!(gpu::CANOPY_SHADER.contains("let transmittance_delta = abs(current.a - old_value.a)"));
         assert!(gpu::CANOPY_SHADER.contains("/ 768.0"));
     }
 
