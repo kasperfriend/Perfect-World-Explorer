@@ -765,6 +765,22 @@ pub fn resize_host_for_loading(handle: usize, width: u32, height: u32) {
         save_host_loading_placement(hwnd, handle);
         ShowWindow(hwnd, 9); // SW_RESTORE
 
+        // The loading phase is fixed-size: remove the resize border and
+        // maximize button. The original style is in the saved placement and is
+        // restored before the renderer becomes visible.
+        let loading_style =
+            (GetWindowLongW(hwnd, -16) as u32) & !(0x0004_0000 | 0x0001_0000);
+        SetWindowLongW(hwnd, -16, loading_style as i32);
+        SetWindowPos(
+            hwnd,
+            std::ptr::null_mut(),
+            0,
+            0,
+            0,
+            0,
+            0x0001 | 0x0002 | 0x0004 | 0x0010 | 0x0020, // NOSIZE | NOMOVE | NOZORDER | NOACTIVATE | FRAMECHANGED
+        );
+
         let target_width = width.max(1).min(i32::MAX as u32) as i32;
         let target_height = height.max(1).min(i32::MAX as u32) as i32;
         let style = GetWindowLongW(hwnd, -16) as u32;
