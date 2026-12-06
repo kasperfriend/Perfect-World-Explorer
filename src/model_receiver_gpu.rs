@@ -1474,45 +1474,73 @@ impl Receiver {
         {
             return Err("model uniform arena range/alignment is invalid".into());
         }
-        let entries = |instance_buffer: &crate::mem_stats::TrackedGpuBuffer| [
-            wgpu::BindGroupEntry {
-                binding: 0,
-                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                    buffer: uniform,
-                    offset: uniform_base_offset,
-                    size: std::num::NonZeroU64::new(params_size),
-                }),
-            },
-            wgpu::BindGroupEntry {
-                binding: 1,
-                resource: wgpu::BindingResource::TextureView(texture),
-            },
-            wgpu::BindGroupEntry {
-                binding: 2,
-                resource: wgpu::BindingResource::Sampler(sampler),
-            },
-            wgpu::BindGroupEntry {
-                binding: 3,
-                resource: wgpu::BindingResource::TextureView(highlight),
-            },
-            wgpu::BindGroupEntry {
-                binding: 4,
-                resource: wgpu::BindingResource::TextureView(gloss),
-            },
-            wgpu::BindGroupEntry {
-                binding: 5,
-                resource: instance_buffer.as_entire_binding(),
-            },
-        ];
         let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("model mesh binding in shared uniform arena"),
             layout: &self.layout,
-            entries: &entries(instances),
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                        buffer: uniform,
+                        offset: uniform_base_offset,
+                        size: std::num::NonZeroU64::new(params_size),
+                    }),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(texture),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::Sampler(sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::TextureView(highlight),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: wgpu::BindingResource::TextureView(gloss),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: instances.as_entire_binding(),
+                },
+            ],
         });
         let culled_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("model mesh binding with compacted visible instances"),
             layout: &self.layout,
-            entries: &entries(culled_instances),
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                        buffer: uniform,
+                        offset: uniform_base_offset,
+                        size: std::num::NonZeroU64::new(params_size),
+                    }),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(texture),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::Sampler(sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::TextureView(highlight),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: wgpu::BindingResource::TextureView(gloss),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: culled_instances.as_entire_binding(),
+                },
+            ],
         });
         Ok(Binding {
             uniform: uniform.clone(),
