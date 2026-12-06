@@ -13882,7 +13882,7 @@ mod gpu_timestamp_tests {
     #[test]
     fn stage_timestamps_decode_in_queue_order() {
         let timestamps = [
-            10, 30, 50, 60, 90, 100, 130, 140, 180, 210, 250, 260, 280, 300, 330,
+            10, 30, 50, 60, 90, 100, 130, 140, 180, 210, 250, 260, 280, 300, 330, 340, 360,
         ];
         let sample = gpu_frame_durations(&timestamps, 1.0).expect("valid timestamp set");
         assert_eq!(sample.queue_span_ms, 0.00024);
