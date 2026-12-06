@@ -1057,6 +1057,7 @@ pub struct Binding {
     _culled_instances: std::sync::Arc<crate::mem_stats::TrackedGpuBuffer>,
     bind: wgpu::BindGroup,
     culled_bind: wgpu::BindGroup,
+    cluster_lighting: std::sync::Arc<ClusterLightingBuffers>,
     uniform_base_offset: u64,
     uniform_slot_stride: u32,
     last_params: Mutex<[Option<Params>; VIEW_UNIFORM_SLOTS]>,
@@ -1932,8 +1933,19 @@ impl Receiver {
         )
     }
 
-    /// Bind one submesh's aligned record in a draw-level arena. All meshes in
-    /// one Draw share a GPU allocation and one dynamic offset per view.
+    pub fn create_cluster_lighting(
+        &self,
+        device: &wgpu::Device,
+    ) -> Result<std::sync::Arc<ClusterLightingBuffers>, String> {
+        ClusterLightingBuffers::create(
+            device,
+            &self.cluster_layout,
+            crate::model_frame_gpu::MAX_CLUSTER_LIGHTS,
+        )
+    }
+
+    /// Bind one submesh's aligned record in a draw-level arena using the
+    /// receiver's empty cluster. Kept for single-mesh tools and old callers.
     pub fn binding_in_arena(
         &self,
         device: &wgpu::Device,
@@ -1947,6 +1959,38 @@ impl Receiver {
         uniform: &std::sync::Arc<crate::mem_stats::TrackedGpuBuffer>,
         uniform_base_offset: u64,
         uniform_slot_stride: u32,
+    ) -> Result<Binding, String> {
+        self.binding_in_arena_with_clusters(
+            device,
+            texture,
+            highlight,
+            gloss,
+            sampler,
+            params,
+            instances,
+            culled_instances,
+            uniform,
+            uniform_base_offset,
+            uniform_slot_stride,
+            std::sync::Arc::clone(&self.empty_cluster_lighting),
+        )
+    }
+
+    /// Bind one submesh's aligned record and its retained per-draw light cluster.
+    pub fn binding_in_arena_with_clusters(
+        &self,
+        device: &wgpu::Device,
+        texture: &wgpu::TextureView,
+        highlight: &wgpu::TextureView,
+        gloss: &wgpu::TextureView,
+        sampler: &wgpu::Sampler,
+        params: &Params,
+        instances: &std::sync::Arc<crate::mem_stats::TrackedGpuBuffer>,
+        culled_instances: &std::sync::Arc<crate::mem_stats::TrackedGpuBuffer>,
+        uniform: &std::sync::Arc<crate::mem_stats::TrackedGpuBuffer>,
+        uniform_base_offset: u64,
+        uniform_slot_stride: u32,
+        cluster_lighting: std::sync::Arc<ClusterLightingBuffers>,
     ) -> Result<Binding, String> {
         validate_params(params)?;
         let params_size = std::mem::size_of::<Params>() as u64;
@@ -2038,6 +2082,7 @@ impl Receiver {
             _culled_instances: culled_instances.clone(),
             bind,
             culled_bind,
+            cluster_lighting,
             uniform_base_offset,
             uniform_slot_stride,
             last_params: Mutex::new([Some(*params); VIEW_UNIFORM_SLOTS]),
