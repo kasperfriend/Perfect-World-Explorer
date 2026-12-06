@@ -308,7 +308,7 @@ struct TaaParams {
     render_size: vec2<f32>,
     output_size: vec2<f32>,
     history_valid: u32,
-    _pad: u32,
+    clipping_mode: u32,
     jitter_delta: vec2<f32>,
     history_weight: f32,
     _pad2: f32,
@@ -466,13 +466,28 @@ fn catmull_rom_weights(t: f32) -> vec4<f32> {
     // outside the current frame's local color envelope.
     var neighborhood_min = rgb_to_ycocg(current.rgb);
     var neighborhood_max = neighborhood_min;
+    var neighborhood_sum = vec3<f32>(0.0);
+    var neighborhood_sum_sq = vec3<f32>(0.0);
     for (var oy = -1; oy <= 1; oy = oy + 1) {
         for (var ox = -1; ox <= 1; ox = ox + 1) {
             let q = clamp_pixel(p + vec2<i32>(ox, oy), size);
             let sample_color = rgb_to_ycocg(textureLoad(frame, q, 0).rgb);
             neighborhood_min = min(neighborhood_min, sample_color);
             neighborhood_max = max(neighborhood_max, sample_color);
+            neighborhood_sum += sample_color;
+            neighborhood_sum_sq += sample_color * sample_color;
         }
+    }
+    var clip_min = neighborhood_min - vec3<f32>(0.02, 0.04, 0.04);
+    var clip_max = neighborhood_max + vec3<f32>(0.02, 0.04, 0.04);
+    if params.clipping_mode == 1u {
+        // Variance clipping uses first and second moments of the current 3x3.
+        // A small floor prevents near-uniform regions becoming a zero-width box.
+        let mean = neighborhood_sum / 9.0;
+        let variance = max(neighborhood_sum_sq / 9.0 - mean * mean, vec3<f32>(0.0));
+        let sigma = sqrt(variance) * 1.25 + vec3<f32>(0.002, 0.004, 0.004);
+        clip_min = mean - sigma;
+        clip_max = mean + sigma;
     }
     let previous_color = textureSampleLevel(
         history_color,
@@ -481,11 +496,7 @@ fn catmull_rom_weights(t: f32) -> vec4<f32> {
         0.0
     ).rgb;
     let previous_ycocg = rgb_to_ycocg(previous_color);
-    let clipped_history = clamp(
-        previous_ycocg,
-        neighborhood_min - vec3<f32>(0.02, 0.04, 0.04),
-        neighborhood_max + vec3<f32>(0.02, 0.04, 0.04)
-    );
+    let clipped_history = clamp(previous_ycocg, clip_min, clip_max);
     let resolved = mix(current.rgb, ycocg_to_rgb(clipped_history), history_weight);
 
     var out: TaaOut;
@@ -613,7 +624,7 @@ struct TaaParams {
     render_size: [f32; 2],
     output_size: [f32; 2],
     history_valid: u32,
-    pad: u32,
+    clipping_mode: u32,
     jitter_delta: [f32; 2],
     history_weight: f32,
     pad2: f32,
@@ -1165,6 +1176,7 @@ impl RenderScale {
         camera_cut: bool,
         apply_smaa: bool,
         history_scale: u8,
+        history_clip: crate::view_settings::TaaHistoryClip,
     ) {
         self.ensure_taa_targets(device, history_scale);
         if camera_cut {
@@ -1180,7 +1192,7 @@ impl RenderScale {
             render_size: [self.input_extent.0 as f32, self.input_extent.1 as f32],
             output_size: [self.output_extent.0 as f32, self.output_extent.1 as f32],
             history_valid: u32::from(self.taa_history_valid),
-            pad: 0,
+            clipping_mode: history_clip.shader_mode(),
             jitter_delta: [
                 self.taa_previous_jitter.0 - self.taa_current_jitter.0,
                 self.taa_previous_jitter.1 - self.taa_current_jitter.1,
@@ -2087,6 +2099,7 @@ mod tests {
         assert_eq!(std::mem::offset_of!(TaaParams, render_size), 128);
         assert_eq!(std::mem::offset_of!(TaaParams, output_size), 136);
         assert_eq!(std::mem::offset_of!(TaaParams, history_valid), 144);
+        assert_eq!(std::mem::offset_of!(TaaParams, clipping_mode), 148);
         assert_eq!(std::mem::offset_of!(TaaParams, jitter_delta), 152);
         assert_eq!(std::mem::offset_of!(TaaParams, history_weight), 160);
         assert_eq!(std::mem::offset_of!(TaaParams, tail_pad), 168);

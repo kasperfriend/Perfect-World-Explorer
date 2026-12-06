@@ -11292,6 +11292,7 @@ pub fn run(
                                     camera_jumped,
                                     settings.antialiasing == crate::view_settings::Antialiasing::SmaaTaa,
                                     settings.taa_history_scale,
+                                    settings.taa_history_clip,
                                 );
                             } else {
                                 render_scale.blit(&renderer.device, &renderer.queue, scene_view, settings.upscaling, settings.fsr1_sharpness, settings.antialiasing);
@@ -11785,7 +11786,7 @@ pub fn run(
                                                 let defaults=ViewSettings::default();
                                                 ui.label(egui::RichText::new("Gold tick and label show the default value").small().weak());
                                                 match settings_tab {
-                                                    0=>{ui.heading("Graphics");use crate::view_settings::Antialiasing as Aa;
+                                                    0=>{ui.heading("Graphics");use crate::view_settings::Antialiasing as Aa;use crate::view_settings::TaaHistoryClip as Clip;
                                                     egui::ComboBox::from_label("Antialiasing").selected_text(settings.antialiasing.label()).show_ui(ui,|ui|{
                                                         ui.selectable_value(&mut settings.antialiasing,Aa::Off,"Off");
                                                         ui.selectable_value(&mut settings.antialiasing,Aa::Fxaa,"FXAA");
@@ -11852,6 +11853,23 @@ pub fn run(
                                                             "200% history exceeds this device's texture-dimension limit at the current window size; native 100% history is used."
                                                         };
                                                         ui.label(egui::RichText::new(history_note).small().weak());
+                                                        egui::ComboBox::from_label("TAA history clipping")
+                                                            .selected_text(settings.taa_history_clip.label())
+                                                            .show_ui(ui, |ui| {
+                                                                ui.selectable_value(
+                                                                    &mut settings.taa_history_clip,
+                                                                    Clip::Aabb,
+                                                                    Clip::Aabb.label(),
+                                                                );
+                                                                ui.selectable_value(
+                                                                    &mut settings.taa_history_clip,
+                                                                    Clip::Variance,
+                                                                    Clip::Variance.label(),
+                                                                );
+                                                            });
+                                                        ui.label(egui::RichText::new(
+                                                            "Variance clipping computes the 3x3 YCoCg mean and standard deviation (1.25 sigma) to reject outlying history more tightly. It can reduce ghosting but may react more to local lighting or detail changes."
+                                                        ).small().weak());
                                                     }
                                                     match settings.antialiasing {
                                                         Aa::Dlaa=>{settings.upscaling=crate::UpscaleMethod::Dlss;settings.upscale_quality=crate::UpscaleQuality::NativeAa;}
