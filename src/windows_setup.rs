@@ -762,7 +762,9 @@ pub fn resize_host_for_loading(handle: usize, width: u32, height: u32) {
     }
     unsafe {
         let hwnd = handle as Hwnd;
-        restore_last_render_placement(hwnd);
+        // The loading window replaces the client picker in place. Capture its
+        // current placement before changing size; restoring the previous
+        // renderer placement here would move the picker before the transition.
         save_host_loading_placement(hwnd, handle);
         ShowWindow(hwnd, 9); // SW_RESTORE
 
@@ -1018,9 +1020,11 @@ pub fn prepare_host_window(handle: usize, fullscreen: bool) {
     if !host_window_exists(handle) {
         return;
     }
-    // Restore the exact last renderer placement (normal/maximized show state,
-    // size, position, and style) captured before the native-size loading phase.
+    // First restore the client picker's original frame and position, then
+    // switch to the last real renderer placement. The loading image therefore
+    // appears in-place, while the world still opens in its remembered mode.
     restore_host_loading_placement(handle);
+    restore_last_render_placement(handle as Hwnd);
     if fullscreen {
         set_host_fullscreen(handle, true);
     }
