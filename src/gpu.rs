@@ -254,6 +254,33 @@ fn water_scissor_ndc_rect(extent: (u32, u32), scissor: Option<[u32; 4]>) -> Opti
     ])
 }
 
+fn scale_water_scissor(
+    scissor: Option<[u32; 4]>,
+    source: (u32, u32),
+    target: (u32, u32),
+) -> Option<[u32; 4]> {
+    let [x, y, width, height] = scissor?;
+    let (source_width, source_height) = (source.0.max(1) as u64, source.1.max(1) as u64);
+    let (target_width, target_height) = (target.0.max(1) as u64, target.1.max(1) as u64);
+    let x0 = u64::from(x) * target_width / source_width;
+    let y0 = u64::from(y) * target_height / source_height;
+    let x1 = (u64::from(x.saturating_add(width)) * target_width).div_ceil(source_width);
+    let y1 = (u64::from(y.saturating_add(height)) * target_height).div_ceil(source_height);
+    let x0 = x0.min(target_width);
+    let y0 = y0.min(target_height);
+    let x1 = x1.min(target_width);
+    let y1 = y1.min(target_height);
+    if x1 <= x0 || y1 <= y0 {
+        return None;
+    }
+    Some([
+        x0 as u32,
+        y0 as u32,
+        (x1 - x0) as u32,
+        (y1 - y0) as u32,
+    ])
+}
+
 fn water_view_scissor(
     matrix: Mat4,
     w: u32,
@@ -7907,6 +7934,7 @@ impl Renderer {
             };
             self.queue
                 .write_buffer(&self.reflected_uniform, 0, bytemuck::bytes_of(&reflected));
+            let reflection_extent = self.water.reflection_extent();
             let mut e = self.device.create_command_encoder(&Default::default());
             self.queue_reflected_runs(matrix * flip, &mut e);
             self.far_trees.update_resident_frustum(&self.queue, &mut e, reflected_frustum);
@@ -7928,7 +7956,11 @@ impl Renderer {
                 &reflected_frustum,
                 // The mirror is read at `screen ± 0.25` by the same surface, so
                 // the same rectangle applies through the mirrored matrix.
-                water_view_scissor(matrix * flip, w, h, batch.bounds, plane, water_margin),
+                scale_water_scissor(
+                    water_view_scissor(matrix * flip, w, h, batch.bounds, plane, water_margin),
+                    (w, h),
+                    reflection_extent,
+                ),
             );
             if let Some(cloud) = &self.cloud {
                 cloud.draw(
@@ -7954,7 +7986,7 @@ impl Renderer {
                 &reflect_depth,
                 &self.object_mv_view,
                 &self.object_coverage_view,
-                (w, h),
+                reflection_extent,
                 unjittered_vp,
                 matrix * flip,
                 camera.pos,
