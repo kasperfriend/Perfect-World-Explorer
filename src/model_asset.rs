@@ -279,6 +279,7 @@ impl ModelAsset {
             &mut TrackCache::default(),
             true,
             Some(&mut warnings),
+            None,
         )?;
         Ok((asset, warnings))
     }
@@ -290,7 +291,28 @@ impl ModelAsset {
         descriptor_path: &str,
         read: impl FnMut(&str) -> Result<Vec<u8>, String>,
     ) -> Result<Self, String> {
-        Self::load_impl(descriptor_path, read, false)
+        Self::load_without_skins_with_report(descriptor_path, read).map(|(asset, _)| asset)
+    }
+
+    /// Native LSF_NOSKIN loading does not require every SMD action clip to be
+    /// present. The retail player can still draw its rig when BindTrackSet
+    /// fails; that particular action simply does not play. Preserve that
+    /// behavior and report unavailable external clips to the owning module.
+    pub fn load_without_skins_with_report(
+        descriptor_path: &str,
+        read: impl FnMut(&str) -> Result<Vec<u8>, String>,
+    ) -> Result<(Self, Vec<String>), String> {
+        let mut warnings = Vec::new();
+        let mut read = read;
+        let asset = Self::load_cached_impl(
+            descriptor_path,
+            &mut read,
+            &mut TrackCache::default(),
+            false,
+            None,
+            Some(&mut warnings),
+        )?;
+        Ok((asset, warnings))
     }
 
     fn load_impl(
@@ -304,6 +326,7 @@ impl ModelAsset {
             &mut TrackCache::default(),
             load_skins,
             None,
+            None,
         )
     }
     pub fn load_cached(
@@ -311,7 +334,7 @@ impl ModelAsset {
         mut read: impl FnMut(&str) -> Result<Vec<u8>, String>,
         cache: &mut TrackCache,
     ) -> Result<Self, String> {
-        Self::load_cached_impl(descriptor_path, &mut read, cache, true, None)
+        Self::load_cached_impl(descriptor_path, &mut read, cache, true, None, None)
     }
     fn load_cached_impl(
         descriptor_path: &str,
@@ -319,6 +342,7 @@ impl ModelAsset {
         cache: &mut TrackCache,
         load_skins: bool,
         mut missing_skins: Option<&mut Vec<String>>,
+        mut missing_tracks: Option<&mut Vec<String>>,
     ) -> Result<Self, String> {
         let descriptor_path = ecmodel::normalize(descriptor_path);
         let mut bytes = |p: &str| read(p).map_err(|e| format!("{p}: {e}"));
@@ -445,17 +469,33 @@ impl ModelAsset {
                 model.action_track_path(&descriptor.skin_model_path, action)
             {
                 let path = ecmodel::normalize(&path);
-                let t = match cache.0.get(&path) {
-                    Some(t) => t.clone(),
-                    None => {
-                        let t = std::sync::Arc::new(animation::TrackSet::parse(&bytes(&path)?)?);
-                        cache.0.insert(path, t.clone());
-                        t
-                    }
+                let loaded = match cache.0.get(&path).cloned() {
+                    Some(tracks) => Ok(tracks),
+                    None => bytes(&path)
+                        .and_then(|raw| {
+                            animation::TrackSet::parse(&raw)
+                                .map(std::sync::Arc::new)
+                                .map_err(|error| format!("{path}: {error}"))
+                        }),
                 };
-                // Each skeleton still validates its own binding, even on a hit.
-                t.validate_joint_count(skeleton.joints.len())?;
-                Some(t)
+                let validated = loaded.and_then(|tracks| {
+                    tracks
+                        .validate_joint_count(skeleton.joints.len())
+                        .map_err(|error| format!("{path}: {error}"))?;
+                    cache.0.entry(path.clone()).or_insert_with(|| tracks.clone());
+                    Ok(tracks)
+                });
+                match validated {
+                    Ok(tracks) => Some(tracks),
+                    Err(error) => {
+                        if let Some(warnings) = missing_tracks.as_deref_mut() {
+                            warnings.push(error);
+                            None
+                        } else {
+                            return Err(error);
+                        }
+                    }
+                }
             } else {
                 None
             };
@@ -662,7 +702,9 @@ impl ModelAsset {
         let tracks = match set {
             Some(t) => &t.tracks,
             None if !self.skeleton.embedded_tracks.is_empty() => &self.skeleton.embedded_tracks,
-            None => return Err("action has neither external nor embedded bone tracks".into()),
+            // The native player can draw the authored bind pose when a
+            // particular external action clip cannot be bound.
+            None => &[],
         };
         skeleton_pose::evaluate(&self.skeleton, tracks, seconds, world)
     }
