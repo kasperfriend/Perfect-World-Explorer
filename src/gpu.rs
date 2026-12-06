@@ -1494,11 +1494,6 @@ struct WaterBatch {
     height: f32,
     bounds: [f32; 4], // min x, max x, min z, max z
 }
-/// Beyond this camera-to-water distance, a full clipped refraction scene pass
-/// costs more than the detail it contributes. The main scene is copied into
-/// the refraction target instead, preserving a valid sample for the water shader.
-const WATER_REFRACTION_NEAR_DISTANCE: f32 = 96.0;
-
 /// Keep the planes used by Raywatcher's 16-entry water classifier representative
 /// of what the camera can actually see. A large lake can contain the camera even
 /// when its rectangle centre is hundreds of units away; centre-distance sorting
@@ -7731,28 +7726,16 @@ impl Renderer {
             self.reflection_cached_view = None;
             self.reflection_cached_plane = None;
         }
-        self.scene_passes = 1 + visible
-            .iter()
-            .filter(|b| !b.simple)
-            .map(|batch| {
-                if rt_water_reflections {
-                    1
-                } else {
-                    1 + u32::from(
-                        batch.distance_squared(camera.pos)
-                            <= WATER_REFRACTION_NEAR_DISTANCE.powi(2),
-                    )
-                }
-            })
-            .sum::<u32>();
+        self.scene_passes = 1
+            + visible
+                .iter()
+                .filter(|batch| !batch.simple)
+                .map(|_| if rt_water_reflections { 1 } else { 2 })
+                .sum::<u32>();
         if skip_reflection_update {
             self.scene_passes = self.scene_passes.saturating_sub(1);
         }
         let mut simple_encoder: Option<wgpu::CommandEncoder> = None;
-        // The main-scene fallback is identical for consecutive distant water
-        // batches. Reuse the refraction target until a nearby clipped pass
-        // overwrites it, rather than copying the full scene once per plane.
-        let mut main_scene_refraction_ready = false;
         for (batch_idx, batch) in visible.iter().enumerate() {
             if batch.simple {
                 if simple_encoder.is_none() {
@@ -7785,26 +7768,12 @@ impl Renderer {
                 self.water_scissored += 1;
                 self.water_scissor_cover += (sw as f32 * sh as f32) / (w as f32 * h as f32);
             }
-            // A nearby surface needs the clipped refraction scene and edge
-            // reconstruction. Far surfaces use the already-rendered main scene
-            // as their refraction sample, avoiding a second world render.
-            let refraction_near =
-                batch.distance_squared(camera.pos) <= WATER_REFRACTION_NEAR_DISTANCE.powi(2);
-            if refraction_near {
-                self.queue_water_main_runs(matrix, (w, h), refraction_scissor, batch_idx);
-            }
-            if !refraction_near {
-                if !main_scene_refraction_ready {
-                    let mut fallback = self.device.create_command_encoder(&Default::default());
-                    self.water.copy_scene_to_refraction(&mut fallback);
-                    self.queue.submit(Some(fallback.finish()));
-                    main_scene_refraction_ready = true;
-                }
-            } else {
-                // The clipped render below replaces the main-scene fallback.
-                main_scene_refraction_ready = false;
-            }
-            if refraction_near && camera.pos.y > plane {
+            // Render the same plane-specific view at every camera distance.
+            // A screen-space copy of the main scene is not an equivalent
+            // refraction source: its sky/fog and above/below-water clipping
+            // differ from the native water view. The scissor bounds the work.
+            self.queue_water_main_runs(matrix, (w, h), refraction_scissor, batch_idx);
+            if camera.pos.y > plane {
                 // Client 0x7cc6ac-0x7cc8b5: render below this plane into
                 // refraction, cleared to the region's water fog color. Fog
                 // distances start just beyond the eye-to-plane height and
@@ -7915,7 +7884,7 @@ impl Renderer {
                     &self.water_terrain_runs,
                 );
                 self.queue.submit(Some(re.finish()));
-            } else if refraction_near {
+            } else {
                 // Client 0x7cca50 renders the sky and the scene above this
                 // water height into its refraction target, using air fog.
                 let mut above = normal;
