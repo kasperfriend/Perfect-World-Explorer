@@ -109,6 +109,16 @@ pub struct SceneLights {
     pub lights: SceneLightRecords,
 }
 
+/// CPU-side candidate emitted by the scene-light grid. The GPU renderer
+/// converts it to its storage-buffer record at the rendering boundary.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ClusterLightCandidate {
+    pub position_radius: [f32; 4],
+    pub color: [f32; 4],
+    pub attenuation: [f32; 4],
+    pub ambient: [f32; 4],
+}
+
 impl SceneLights {
     pub fn new(lights: Vec<SceneLight>) -> Self {
         Self {
@@ -409,13 +419,16 @@ impl StaticGrid {
     /// cell into the GPU cluster, preserving the same eligibility and colour
     /// transforms as query(). The nearest candidate is omitted because it is
     /// already supplied through the legacy single-point constants.
-    pub fn cluster_candidates_into(
+    pub fn cluster_candidates_into<T>(
         &self,
         point: [f32; 3],
         night: f32,
         primary: Option<([f32; 3], f32, [f32; 4], [f32; 4], [f32; 3])>,
-        out: &mut Vec<crate::model_frame_gpu::ClusterLight>,
-    ) {
+        out: &mut Vec<T>,
+    )
+    where
+        T: From<ClusterLightCandidate>,
+    {
         out.clear();
         if !self.initialized || point.iter().any(|value| !value.is_finite()) {
             return;
@@ -483,7 +496,7 @@ impl StaticGrid {
             if primary_matches(light.position, light.range, diffuse, ambient, attenuation) {
                 continue;
             }
-            out.push(crate::model_frame_gpu::ClusterLight {
+            out.push(T::from(ClusterLightCandidate {
                 position_radius: [
                     light.position[0],
                     light.position[1],
@@ -493,7 +506,7 @@ impl StaticGrid {
                 color: diffuse,
                 attenuation: [0.0, 0.4, 0.0, 0.0],
                 ambient,
-            });
+            }));
         }
         for &id in &self.dynamic_cells[cell] {
             let light = &self.dynamic[id];
