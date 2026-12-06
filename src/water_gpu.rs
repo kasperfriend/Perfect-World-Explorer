@@ -232,16 +232,12 @@ fn normal_extent(frames: &[Vec<image::RgbaImage>]) -> f32 {
     extent.clamp(0., 1.)
 }
 
-/// Reflections are rendered at half linear resolution. The water shader samples
-/// them by normalized screen UV, so aspect and alignment are unchanged while
-/// reflection color/depth bandwidth and fill rate fall to one quarter.
-const WATER_REFLECTION_DIVISOR: u32 = 2;
-
+/// Keep reflection targets at the same resolution as the main view until the
+/// reflected-scene submission also uses a matching half-resolution viewport.
+/// Sampling a half-size attachment with a full-size projection clips the
+/// reflected sky and scene to part of the target, leaving water nearly black.
 fn reflection_extent(width: u32, height: u32) -> (u32, u32) {
-    (
-        width.max(1).div_ceil(WATER_REFLECTION_DIVISOR).max(1),
-        height.max(1).div_ceil(WATER_REFLECTION_DIVISOR).max(1),
-    )
+    (width.max(1), height.max(1))
 }
 
 const WATER_NORMAL_POOL_BUDGET: u64 = 128 * 1024 * 1024;
@@ -1036,9 +1032,9 @@ impl WaterGpu {
         )
     }
 
-    /// Toggle half-resolution water reflection color + depth targets.
+    /// Toggle full-resolution water reflection color + depth targets.
     /// When disabled on a water map, allocates `reflection` and `reflect_depth`
-    /// at `1x1` instead of their half-resolution extent, reallocating lazily if re-enabled.
+    /// at `1x1` instead of the view extent, reallocating lazily if re-enabled.
     pub fn set_reflections(&mut self, device: &wgpu::Device, w: u32, h: u32, enabled: bool) {
         if self.reflections_enabled == enabled {
             return;
@@ -1409,9 +1405,9 @@ mod animation_tests {
     /// can actually sample: `texel * 2 - 1` of the red and blue channels, over
     /// every frame and every mip.
     #[test]
-    fn reflection_targets_use_half_resolution_without_changing_aspect() {
-        assert_eq!(super::reflection_extent(3440, 1440), (1720, 720));
-        assert_eq!(super::reflection_extent(1921, 1081), (961, 541));
+    fn reflection_targets_match_the_view_extent_and_keep_odd_edges() {
+        assert_eq!(super::reflection_extent(3440, 1440), (3440, 1440));
+        assert_eq!(super::reflection_extent(1921, 1081), (1921, 1081));
         assert_eq!(super::reflection_extent(1, 1), (1, 1));
     }
 
