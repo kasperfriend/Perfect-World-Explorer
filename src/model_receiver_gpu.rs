@@ -308,6 +308,164 @@ fn pose_params(pose: &crate::model_asset::GpuSkinPose) -> Result<PoseParams, Str
     })
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct AnimationSampleParams {
+    seconds: f32,
+    track_count: u32,
+    bone_count: u32,
+    padding: u32,
+}
+
+struct GpuAnimationResources {
+    clip: std::sync::Arc<crate::skeleton_pose::GpuAnimationClip>,
+    _keys: crate::mem_stats::TrackedGpuBuffer,
+    _tracks: crate::mem_stats::TrackedGpuBuffer,
+    params: crate::mem_stats::TrackedGpuBuffer,
+    bind: wgpu::BindGroup,
+    track_count: u32,
+}
+
+pub const ANIMATION_POSE_WGSL: &str = r#"
+struct AnimationKey { frame: f32, value: vec4<f32> };
+struct AnimationTrack {
+    bone: u32,
+    position_offset: u32,
+    position_count: u32,
+    rotation_offset: u32,
+    rotation_count: u32,
+    position_fps: f32,
+    rotation_fps: f32,
+    padding: u32,
+};
+struct AnimationParams {
+    seconds: f32,
+    track_count: u32,
+    bone_count: u32,
+    padding: u32,
+};
+@group(0) @binding(0) var<storage, read> keys: array<AnimationKey>;
+@group(0) @binding(1) var<storage, read> tracks: array<AnimationTrack>;
+@group(0) @binding(2) var<storage, read_write> local: array<mat4x4<f32>>;
+@group(0) @binding(3) var<uniform> params: AnimationParams;
+
+fn sample_position(track: AnimationTrack) -> vec3<f32> {
+    let frame = max(params.seconds, 0.0) * track.position_fps;
+    var lo = 0u;
+    var hi = track.position_count;
+    for (var step = 0u; step < 32u && lo < hi; step = step + 1u) {
+        let mid = lo + (hi - lo) / 2u;
+        if keys[track.position_offset + mid].frame <= frame {
+            lo = mid + 1u;
+        } else {
+            hi = mid;
+        }
+    }
+    if lo == 0u {
+        return keys[track.position_offset].value.xyz;
+    }
+    let a = lo - 1u;
+    if lo >= track.position_count {
+        return keys[track.position_offset + a].value.xyz;
+    }
+    let b = lo;
+    let ka = keys[track.position_offset + a];
+    let kb = keys[track.position_offset + b];
+    let t = clamp((frame - ka.frame) / max(kb.frame - ka.frame, 1.0e-6), 0.0, 1.0);
+    return mix(ka.value.xyz, kb.value.xyz, t);
+}
+
+fn sample_rotation(track: AnimationTrack) -> vec4<f32> {
+    let frame = max(params.seconds, 0.0) * track.rotation_fps;
+    var lo = 0u;
+    var hi = track.rotation_count;
+    for (var step = 0u; step < 32u && lo < hi; step = step + 1u) {
+        let mid = lo + (hi - lo) / 2u;
+        if keys[track.rotation_offset + mid].frame <= frame {
+            lo = mid + 1u;
+        } else {
+            hi = mid;
+        }
+    }
+    if lo == 0u {
+        return normalize(keys[track.rotation_offset].value);
+    }
+    let a = lo - 1u;
+    if lo >= track.rotation_count {
+        return normalize(keys[track.rotation_offset + a].value);
+    }
+    let b = lo;
+    var q0 = normalize(keys[track.rotation_offset + a].value);
+    var q1 = normalize(keys[track.rotation_offset + b].value);
+    let ka = keys[track.rotation_offset + a];
+    let kb = keys[track.rotation_offset + b];
+    let t = clamp((frame - ka.frame) / max(kb.frame - ka.frame, 1.0e-6), 0.0, 1.0);
+    if dot(q0, q1) < 0.0 {
+        q1 = -q1;
+    }
+    let cosine = clamp(dot(q0, q1), -1.0, 1.0);
+    if cosine > 0.9995 {
+        return normalize(mix(q0, q1, t));
+    }
+    let angle = acos(cosine);
+    let sine = sin(angle);
+    if abs(sine) < 1.0e-6 {
+        return normalize(mix(q0, q1, t));
+    }
+    return normalize(
+        (sin((1.0 - t) * angle) * q0 + sin(t * angle) * q1) / sine
+    );
+}
+
+fn quaternion_matrix(value: vec4<f32>, translation: vec3<f32>) -> mat4x4<f32> {
+    let q = normalize(value);
+    let x = q.x;
+    let y = q.y;
+    let z = q.z;
+    let w = q.w;
+    let x2 = x + x;
+    let y2 = y + y;
+    let z2 = z + z;
+    let column0 = vec4<f32>(
+        1.0 - y * y2 - z * z2,
+        x * y2 + w * z2,
+        x * z2 - w * y2,
+        0.0
+    );
+    let column1 = vec4<f32>(
+        x * y2 - w * z2,
+        1.0 - x * x2 - z * z2,
+        y * z2 + w * x2,
+        0.0
+    );
+    let column2 = vec4<f32>(
+        x * z2 + w * y2,
+        y * z2 - w * x2,
+        1.0 - x * x2 - y * y2,
+        0.0
+    );
+    let column3 = vec4<f32>(translation, 1.0);
+    return mat4x4<f32>(column0, column1, column2, column3);
+}
+
+@compute @workgroup_size(64)
+fn sample_pose(@builtin(global_invocation_id) id: vec3<u32>) {
+    let index = id.x;
+    if index >= params.track_count {
+        return;
+    }
+    let track = tracks[index];
+    if track.bone >= params.bone_count
+        || track.position_count == 0u
+        || track.rotation_count == 0u {
+        return;
+    }
+    let position = sample_position(track);
+    let rotation = sample_rotation(track);
+    local[track.bone] = quaternion_matrix(rotation, position);
+}
+"#;
+
 /// One GPU palette shared by every mesh in one SKI.
 pub struct SkinPaletteBuffer {
     buffer: crate::mem_stats::TrackedGpuBuffer,
@@ -320,6 +478,7 @@ pub struct SkinPaletteBuffer {
     palette_count: usize,
     bone_count: usize,
     local_scratch: Mutex<Vec<[[f32; 4]; 4]>>,
+    animation: Option<GpuAnimationResources>,
 }
 
 pub(crate) fn skin_dispatch_params(
@@ -373,6 +532,7 @@ fn gpu_vertices(vertices: &[Vertex]) -> Vec<GpuVertex> {
 fn create_skin_palette_buffer(
     device: &wgpu::Device,
     pose_layout: &wgpu::BindGroupLayout,
+    animation_layout: &wgpu::BindGroupLayout,
     pose: &crate::model_asset::GpuSkinPose,
 ) -> Result<std::sync::Arc<SkinPaletteBuffer>, String> {
     let params = pose_params(pose)?;
@@ -450,6 +610,105 @@ fn create_skin_palette_buffer(
         }),
         crate::mem_stats::Category::Other,
     );
+    let animation = if let Some(clip) = pose.hierarchy.animation.as_ref() {
+        if clip.keys.is_empty()
+            || clip.tracks.is_empty()
+            || !pose.hierarchy.animation_seconds.is_finite()
+            || clip.tracks.iter().any(|track| {
+                track.bone as usize >= bone_count
+                    || track.position_count == 0
+                    || track.rotation_count == 0
+                    || (track.position_offset as usize)
+                        .checked_add(track.position_count as usize)
+                        .is_none_or(|end| end > clip.keys.len())
+                    || (track.rotation_offset as usize)
+                        .checked_add(track.rotation_count as usize)
+                        .is_none_or(|end| end > clip.keys.len())
+                    || !track.position_fps.is_finite()
+                    || !track.rotation_fps.is_finite()
+                    || track.position_fps <= 0.0
+                    || track.rotation_fps <= 0.0
+            })
+        {
+            return Err("GPU animation clip does not match the retained skeleton".into());
+        }
+        let key_bytes = bytemuck::cast_slice(clip.keys.as_slice());
+        let track_bytes = bytemuck::cast_slice(clip.tracks.as_slice());
+        if key_bytes.len() as u64 > device.limits().max_buffer_size
+            || key_bytes.len() as u64
+                > u64::from(device.limits().max_storage_buffer_binding_size)
+            || track_bytes.len() as u64 > device.limits().max_buffer_size
+            || track_bytes.len() as u64
+                > u64::from(device.limits().max_storage_buffer_binding_size)
+        {
+            return Err("GPU animation clip exceeds device storage-buffer limits".into());
+        }
+        let keys = crate::mem_stats::TrackedGpuBuffer::new(
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("packed GPU animation keyframes"),
+                contents: key_bytes,
+                usage: wgpu::BufferUsages::STORAGE,
+            }),
+            crate::mem_stats::Category::Other,
+        );
+        let tracks = crate::mem_stats::TrackedGpuBuffer::new(
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("packed GPU animation bone tracks"),
+                contents: track_bytes,
+                usage: wgpu::BufferUsages::STORAGE,
+            }),
+            crate::mem_stats::Category::Other,
+        );
+        let track_count = u32::try_from(clip.tracks.len())
+            .map_err(|_| "GPU animation track count exceeds u32")?;
+        let sample_params = AnimationSampleParams {
+            seconds: pose.hierarchy.animation_seconds,
+            track_count,
+            bone_count: u32::try_from(bone_count)
+                .map_err(|_| "GPU animation bone count exceeds u32")?,
+            padding: 0,
+        };
+        let params = crate::mem_stats::TrackedGpuBuffer::new(
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("GPU animation sample time and dimensions"),
+                contents: bytemuck::bytes_of(&sample_params),
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            }),
+            crate::mem_stats::Category::Other,
+        );
+        let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("GPU animation sampling resources"),
+            layout: animation_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: keys.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: tracks.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: local.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: params.as_entire_binding(),
+                },
+            ],
+        });
+        Some(GpuAnimationResources {
+            clip: std::sync::Arc::clone(clip),
+            _keys: keys,
+            _tracks: tracks,
+            params,
+            bind,
+            track_count,
+        })
+    } else {
+        None
+    };
     let pose_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("GPU model skeleton hierarchy resources"),
         layout: pose_layout,
@@ -487,6 +746,7 @@ fn create_skin_palette_buffer(
         palette_count,
         bone_count,
         local_scratch: Mutex::new(local_data),
+        animation,
     }))
 }
 
@@ -887,6 +1147,8 @@ pub struct Receiver {
     skin_pipeline: wgpu::ComputePipeline,
     pose_layout: wgpu::BindGroupLayout,
     pose_pipeline: wgpu::ComputePipeline,
+    animation_layout: wgpu::BindGroupLayout,
+    animation_pipeline: wgpu::ComputePipeline,
     instance_cull_layout: wgpu::BindGroupLayout,
     instance_cull_pipeline: wgpu::ComputePipeline,
     format: wgpu::TextureFormat,
@@ -1247,6 +1509,69 @@ impl Receiver {
             module: &pose_shader,
             entry_point: "pose",
         });
+        let animation_layout =
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("GPU animation clip sampling layout"),
+                entries: &[
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 0,
+                        visibility: wgpu::ShaderStages::COMPUTE,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Storage { read_only: true },
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 1,
+                        visibility: wgpu::ShaderStages::COMPUTE,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Storage { read_only: true },
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 2,
+                        visibility: wgpu::ShaderStages::COMPUTE,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Storage { read_only: false },
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 3,
+                        visibility: wgpu::ShaderStages::COMPUTE,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Uniform,
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
+                        count: None,
+                    },
+                ],
+            });
+        let animation_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("GPU animation keyframe sampler for model skeletons"),
+            source: wgpu::ShaderSource::Wgsl(ANIMATION_POSE_WGSL.into()),
+        });
+        let animation_pipeline_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("GPU animation sampler pipeline layout"),
+                bind_group_layouts: &[&animation_layout],
+                push_constant_ranges: &[],
+            });
+        let animation_pipeline =
+            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some("GPU animation pose sampling pipeline"),
+                layout: Some(&animation_pipeline_layout),
+                module: &animation_shader,
+                entry_point: "sample_pose",
+            });
         let instance_cull_layout =
             device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
                 label: Some("static model instance compute-culling layout"),
@@ -1327,6 +1652,8 @@ impl Receiver {
             skin_pipeline,
             pose_layout,
             pose_pipeline,
+            animation_layout,
+            animation_pipeline,
             instance_cull_layout,
             instance_cull_pipeline,
             format,
