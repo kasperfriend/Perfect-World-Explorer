@@ -4760,7 +4760,11 @@ mod tests {
         assert!(grid.is_clear(Vec3::new(20.0, 0.0, 20.0), 1.0, None));
 
         grid.update(0, Vec3::new(24.0, 0.0, 24.0));
-        assert_eq!(grid.cells.len(), 2, "empty old cells are removed on movement");
+        assert_eq!(
+            grid.cells.len(),
+            2,
+            "empty old cells are removed on movement"
+        );
         assert!(grid.is_clear(Vec3::new(0.5, 0.0, 0.0), 1.0, None));
         assert!(!grid.is_clear(Vec3::new(24.5, 0.0, 24.0), 1.0, None));
 
