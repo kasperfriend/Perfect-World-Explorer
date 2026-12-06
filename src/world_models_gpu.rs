@@ -3327,7 +3327,7 @@ impl World {
                     }
                     continue;
                 }
-                preupdated_slots[representative] = true;
+                preupdated_slots[representative] = marker_generation;
                 if !slots[representative]
                     .draw
                     .as_ref()
