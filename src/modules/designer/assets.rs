@@ -149,16 +149,14 @@ impl Assets {
         // userdata INIs. The native defaults are neutral values, so retain the
         // actual client rig and use those values instead of rejecting it.
         let path = class.default_ini(gender);
-        let (mut design, missing_ini) = if self.contains(&path) {
-            let bytes = self.read(&path)?;
-            (
-                CharacterDesign::from_default_ini(class, gender, &bytes)
-                    .map_err(|error| format!("{path}: {error}"))?,
-                false,
-            )
+        let default_bytes = if self.contains(&path) {
+            Some(self.read(&path)?)
         } else {
-            (CharacterDesign::new(class, gender), true)
+            None
         };
+        let (mut design, missing_ini) =
+            default_design_from_optional_ini(class, gender, default_bytes.as_deref())
+                .map_err(|error| format!("{path}: {error}"))?;
         design.clamp(&self.bounds);
 
         let variants = self.body_variants(class, gender);
@@ -306,6 +304,18 @@ impl Assets {
     }
 }
 
+fn default_design_from_optional_ini(
+    class: Class,
+    gender: Gender,
+    bytes: Option<&[u8]>,
+) -> Result<(CharacterDesign, bool), String> {
+    match bytes {
+        Some(bytes) => CharacterDesign::from_default_ini(class, gender, bytes)
+            .map(|design| (design, false)),
+        None => Ok((CharacterDesign::new(class, gender), true)),
+    }
+}
+
 fn body_variants_with(
     class: Class,
     gender: Gender,
@@ -378,6 +388,17 @@ fn valid_preset_name(name: &str) -> Result<&str, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn absent_default_ini_uses_neutral_character_design_instead_of_rejecting_body() {
+        let (design, missing_ini) =
+            default_design_from_optional_ini(Class::Seeker, Gender::Male, None).unwrap();
+        assert!(missing_ini);
+        assert_eq!(design.class, Class::Seeker);
+        assert_eq!(design.gender, Gender::Male);
+        assert_eq!(design.customize.body_id, 0);
+        assert_eq!(design.equipment, Default::default());
+    }
+
     #[test]
     fn body_only_clients_remain_spawnable_without_separate_head_or_face_files() {
         let class = Class::Seeker;
