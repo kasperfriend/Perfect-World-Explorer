@@ -768,8 +768,7 @@ pub fn resize_host_for_loading(handle: usize, width: u32, height: u32) {
         // The loading phase is fixed-size: remove the resize border and
         // maximize button. The original style is in the saved placement and is
         // restored before the renderer becomes visible.
-        let loading_style =
-            (GetWindowLongW(hwnd, -16) as u32) & !(0x0004_0000 | 0x0001_0000);
+        let loading_style = (GetWindowLongW(hwnd, -16) as u32) & !(0x0004_0000 | 0x0001_0000);
         SetWindowLongW(hwnd, -16, loading_style as i32);
         SetWindowPos(
             hwnd,
@@ -1138,12 +1137,7 @@ fn resize_child_windows(parent: Hwnd) {
             {
                 eprintln!("[Window] could not reposition native-size loading child");
             }
-            loading = FindWindowExW(
-                parent,
-                loading,
-                loading_class.as_ptr(),
-                std::ptr::null(),
-            );
+            loading = FindWindowExW(parent, loading, loading_class.as_ptr(), std::ptr::null());
         }
 
         // The renderer alone fills the restored host client area.
@@ -1167,12 +1161,7 @@ fn resize_child_windows(parent: Hwnd) {
             {
                 eprintln!("[Window] could not resize renderer child");
             }
-            renderer = FindWindowExW(
-                parent,
-                renderer,
-                renderer_class.as_ptr(),
-                std::ptr::null(),
-            );
+            renderer = FindWindowExW(parent, renderer, renderer_class.as_ptr(), std::ptr::null());
         }
     }
 }
@@ -2769,7 +2758,10 @@ mod tests {
         let image = image::RgbaImage::from_pixel(13, 7, image::Rgba([10, 20, 30, 255]));
         let art = LoadingArt::new(image).unwrap();
         assert_eq!((art.width, art.height), (13, 7));
-        assert_eq!(art.bits.len(), std::mem::size_of::<BitmapInfo>() + 13 * 7 * 4);
+        assert_eq!(
+            art.bits.len(),
+            std::mem::size_of::<BitmapInfo>() + 13 * 7 * 4
+        );
     }
 
     #[test]
