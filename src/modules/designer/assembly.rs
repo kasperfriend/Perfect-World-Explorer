@@ -295,9 +295,12 @@ impl Character {
         body.model.skins = body_skin_paths;
         body.texture_overrides = HashMap::new();
         body.mesh_tints = HashMap::new();
-        body.hidden_meshes = head_skin_index
-            .map(|skin| (0..head_mesh_count).map(|mesh| (skin, mesh)).collect())
-            .unwrap_or_default();
+        body.hidden_meshes = match head_skin_index {
+            Some(skin) => (0..head_mesh_count).map(|mesh| (skin, mesh)).collect(),
+            // Without a separate head SKI there are no head-layer meshes to
+            // suppress; keep the body skin's own geometry visible.
+            None => std::collections::HashSet::new(),
+        };
         body.diffuse_alpha_meshes = diffuse_alpha_meshes;
         if let Some(base) = body.skins.first_mut() {
             // CECPlayer::LoadBodySkin's default body material override.
