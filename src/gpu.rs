@@ -273,12 +273,7 @@ fn scale_water_scissor(
     if x1 <= x0 || y1 <= y0 {
         return None;
     }
-    Some([
-        x0 as u32,
-        y0 as u32,
-        (x1 - x0) as u32,
-        (y1 - y0) as u32,
-    ])
+    Some([x0 as u32, y0 as u32, (x1 - x0) as u32, (y1 - y0) as u32])
 }
 
 fn water_view_scissor(
@@ -4938,7 +4933,8 @@ impl Renderer {
     fn prepare_opaque_culling(
         device: &wgpu::Device,
         world_done: bool,
-        world_draw_cmds: &mut [crate::world_objects::WorldDrawList; crate::world_objects::WORLD_VIEWS],
+        world_draw_cmds: &mut [crate::world_objects::WorldDrawList;
+                 crate::world_objects::WORLD_VIEWS],
         local_pages: &mut [crate::world_objects::GpuPage],
         encoder: &mut wgpu::CommandEncoder,
         pass_kind: Pass,
@@ -5379,14 +5375,19 @@ impl Renderer {
         self.queue
             .write_buffer(&self.uniform, 0, bytemuck::bytes_of(&uniform));
         let frustum = crate::world_objects::frustum_planes_from_matrix(matrix.to_cols_array());
-        self.far_trees.update_resident_frustum(&self.queue, &mut e, frustum);
+        self.far_trees
+            .update_resident_frustum(&self.queue, &mut e, frustum);
         Self::prepare_opaque_culling(
             &self.device,
             self.world_done,
             &mut self.world_draw_cmds,
             &mut self.local_pages,
             &mut e,
-            if full_world { Pass::FullMap } else { Pass::Minimap },
+            if full_world {
+                Pass::FullMap
+            } else {
+                Pass::Minimap
+            },
             &frustum,
             None,
         );
@@ -7153,13 +7154,7 @@ impl Renderer {
             // Keep the two large culls parallel when diagnostics request the
             // CPU reference path or the adapter lacks multi-draw indirect.
             crate::world_models_gpu::run_persistent_pair(
-                || {
-                    crate::terrain_residency::visible_block_runs_into(
-                        spans,
-                        matrix,
-                        terrain_runs,
-                    )
-                },
+                || crate::terrain_residency::visible_block_runs_into(spans, matrix, terrain_runs),
                 || terrain_gpu.visible_far_runs_into(matrix, far_terrain_runs),
             );
         } else {
@@ -7427,7 +7422,10 @@ impl Renderer {
         let hiz_safe_for_static_view = !reset_history
             && self.world_done
             && self.hiz_view_projection == Some(hiz_matrix)
-            && !self.models.as_ref().is_some_and(|world| world.has_dynamic_occluders())
+            && !self
+                .models
+                .as_ref()
+                .is_some_and(|world| world.has_dynamic_occluders())
             && self.far_trees.batch_count() == 0
             && self.cloud.is_none()
             && visible.is_empty()
@@ -7706,7 +7704,10 @@ impl Renderer {
             && camera.underwater_depth <= 0.0
             && visible.len() == 1
             && !visible[0].simple
-            && !self.models.as_ref().is_some_and(|world| world.has_dynamic_occluders())
+            && !self
+                .models
+                .as_ref()
+                .is_some_and(|world| world.has_dynamic_occluders())
             && self.far_trees.batch_count() == 0
             && self.cloud.is_none()
             && !camera.world_effects
@@ -7721,21 +7722,20 @@ impl Renderer {
             self.reflection_cached_view = None;
             self.reflection_cached_plane = None;
         }
-        self.scene_passes = 1
-            + visible
-                .iter()
-                .filter(|b| !b.simple)
-                .map(|batch| {
-                    if rt_water_reflections {
-                        1
-                    } else {
-                        1 + u32::from(
-                            batch.distance_squared(camera.pos)
-                                <= WATER_REFRACTION_NEAR_DISTANCE.powi(2),
-                        )
-                    }
-                })
-                .sum::<u32>();
+        self.scene_passes = 1 + visible
+            .iter()
+            .filter(|b| !b.simple)
+            .map(|batch| {
+                if rt_water_reflections {
+                    1
+                } else {
+                    1 + u32::from(
+                        batch.distance_squared(camera.pos)
+                            <= WATER_REFRACTION_NEAR_DISTANCE.powi(2),
+                    )
+                }
+            })
+            .sum::<u32>();
         if skip_reflection_update {
             self.scene_passes = self.scene_passes.saturating_sub(1);
         }
@@ -7779,8 +7779,8 @@ impl Renderer {
             // A nearby surface needs the clipped refraction scene and edge
             // reconstruction. Far surfaces use the already-rendered main scene
             // as their refraction sample, avoiding a second world render.
-            let refraction_near = batch.distance_squared(camera.pos)
-                <= WATER_REFRACTION_NEAR_DISTANCE.powi(2);
+            let refraction_near =
+                batch.distance_squared(camera.pos) <= WATER_REFRACTION_NEAR_DISTANCE.powi(2);
             if refraction_near {
                 self.queue_water_main_runs(matrix, (w, h), refraction_scissor, batch_idx);
             }
@@ -7841,7 +7841,8 @@ impl Renderer {
                     &self.queue,
                     &mut re,
                     camera.pos.to_array(),
-                    self.detail.tree_lod_scale * lod_scale(self.detail.scenery_quality, Class::Trees),
+                    self.detail.tree_lod_scale
+                        * lod_scale(self.detail.scenery_quality, Class::Trees),
                     resident_bounds,
                     frustum,
                 );
@@ -7918,7 +7919,8 @@ impl Renderer {
                 self.queue
                     .write_buffer(&self.reflected_uniform, 0, bytemuck::bytes_of(&above));
                 let mut re = self.device.create_command_encoder(&Default::default());
-                self.far_trees.update_resident_frustum(&self.queue, &mut re, frustum);
+                self.far_trees
+                    .update_resident_frustum(&self.queue, &mut re, frustum);
                 Self::prepare_opaque_culling(
                     &self.device,
                     self.world_done,
@@ -8040,8 +8042,7 @@ impl Renderer {
                 // Only one static plane is visible and the reflected camera is
                 // unchanged. Keep the last half-resolution reflection while
                 // still drawing this frame's freshly rendered water surface.
-                let mut water_encoder =
-                    self.device.create_command_encoder(&Default::default());
+                let mut water_encoder = self.device.create_command_encoder(&Default::default());
                 self.water.draw_water(
                     &mut water_encoder,
                     scene_target,
@@ -8105,7 +8106,9 @@ impl Renderer {
                 &self.queue,
                 &mut e,
                 reflection_camera,
-                self.detail.tree_lod_scale * lod_scale(self.detail.scenery_quality, Class::Trees) * 0.7,
+                self.detail.tree_lod_scale
+                    * lod_scale(self.detail.scenery_quality, Class::Trees)
+                    * 0.7,
                 resident_bounds,
                 reflected_frustum,
             );
