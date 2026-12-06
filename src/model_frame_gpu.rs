@@ -594,6 +594,9 @@ impl ClusteredLightData {
 pub const CLUSTER_LIGHTING_WGSL: &str = r#"
 struct ClusterHeader { offset: u32, count: u32 };
 struct ClusterLight { position_radius: vec4<f32>, color: vec4<f32>, attenuation: vec4<f32> };
+@group(1) @binding(0) var<storage, read> cluster_headers: array<ClusterHeader>;
+@group(1) @binding(1) var<storage, read> cluster_indices: array<u32>;
+@group(1) @binding(2) var<storage, read> cluster_lights: array<ClusterLight>;
 fn cluster_point_light(light: ClusterLight, world_position: vec3<f32>) -> vec3<f32> {
     let delta = light.position_radius.xyz - world_position;
     let distance = length(delta);
@@ -604,22 +607,22 @@ fn cluster_point_light(light: ClusterLight, world_position: vec3<f32>) -> vec3<f
     return light.color.rgb * light.color.a * falloff * falloff / denominator;
 }
 fn clustered_point_lighting(
-    headers: ptr<storage, array<ClusterHeader>, read>,
-    indices: ptr<storage, array<u32>, read>,
-    lights: ptr<storage, array<ClusterLight>, read>,
     cluster_id: u32,
     world_position: vec3<f32>,
     world_normal: vec3<f32>
 ) -> vec3<f32> {
-    let header = (*headers)[cluster_id];
+    let header = cluster_headers[cluster_id];
     var total = vec3<f32>(0.0);
+    let normal_length = length(world_normal);
+    if normal_length <= 1.0e-5 { return total; }
+    let normal = world_normal / normal_length;
     let count = min(header.count, 64u);
     for (var item = 0u; item < count; item = item + 1u) {
-        let light = (*lights)[(*indices)[header.offset + item]];
+        let light = cluster_lights[cluster_indices[header.offset + item]];
         let delta = light.position_radius.xyz - world_position;
         let distance = length(delta);
         if distance > 1.0e-5 && distance < light.position_radius.w {
-            let diffuse = max(dot(normalize(world_normal), delta / distance), 0.0);
+            let diffuse = max(dot(normal, delta / distance), 0.0);
             total += cluster_point_light(light, world_position) * diffuse;
         }
     }
