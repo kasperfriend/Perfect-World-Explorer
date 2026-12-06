@@ -1,0 +1,65 @@
+//! Shared celestial-light visibility map geometry and refresh policy.
+//!
+//! Canopy shafts and independent god rays must consume the same light-space
+//! visibility maps. Keeping the transform and refresh decisions here prevents
+//! either effect from silently building a differently oriented or stale map.
+
+use glam::Vec3;
+
+/// Stable light-space basis and world-space origin used by both sun and moon
+/// visibility maps. The values are pure frame data; GPU resources remain owned
+/// by the Raywatcher visibility pass.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct LightMapTransform {
+    pub(crate) center: Vec3,
+    pub(crate) direction: Vec3,
+    pub(crate) right: Vec3,
+    pub(crate) up: Vec3,
+}
+
+pub(crate) fn light_map_transform(center: Vec3, direction: Vec3) -> LightMapTransform {
+    let direction = if direction.length_squared() > 0.5 {
+        direction.normalize()
+    } else {
+        Vec3::Y
+    };
+    let axis = if direction.y.abs() > 0.95 { Vec3::X } else { Vec3::Y };
+    let right = direction.cross(axis).normalize_or_zero();
+    let up = right.cross(direction).normalize_or_zero();
+    LightMapTransform { center, direction, right, up }
+}
+
+/// CPU reference for the shared visibility-map refresh cadence. The first
+/// frame, a forced refresh (camera relocation), or a wrapped frame delta at
+/// the interval refreshes.
+pub fn should_refresh_map(frame: u32, last_refresh: Option<u32>, force_refresh: bool, interval: u32) -> bool {
+    force_refresh || match last_refresh {
+        None => true,
+        Some(last) => frame.wrapping_sub(last) >= interval.max(1),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn light_basis_is_orthogonal_and_finite() {
+        for direction in [Vec3::Y, Vec3::NEG_Y, Vec3::X, Vec3::new(0.3, 0.4, 0.5)] {
+            let t = light_map_transform(Vec3::new(3.0, 4.0, 5.0), direction);
+            assert!(t.direction.is_finite() && t.right.is_finite() && t.up.is_finite());
+            assert!((t.direction.length() - 1.0).abs() < 1.0e-5);
+            assert!(t.direction.dot(t.right).abs() < 1.0e-5);
+            assert!(t.direction.dot(t.up).abs() < 1.0e-5);
+        }
+    }
+
+    #[test]
+    fn refresh_policy_handles_first_frame_forced_and_wrapped_frames() {
+        assert!(should_refresh_map(0, None, false, 2));
+        assert!(should_refresh_map(7, Some(6), true, 100));
+        assert!(!should_refresh_map(7, Some(6), false, 2));
+        assert!(should_refresh_map(8, Some(6), false, 2));
+        assert!(should_refresh_map(1, Some(u32::MAX), false, 2));
+    }
+}
