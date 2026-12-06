@@ -3,7 +3,10 @@
 //! The structures in this module deliberately separate frame lifetime from
 //! model lifetime: model draws retain ranges/handles, while the frame owner
 //! uploads the changing data once and all views consume the same allocations.
-use std::sync::{atomic::{AtomicU32, Ordering}, Arc};
+use std::sync::{
+    atomic::{AtomicU32, Ordering},
+    Arc,
+};
 use wgpu::util::DeviceExt;
 
 pub const MAX_CLUSTER_LIGHTS: usize = 64;
@@ -39,16 +42,26 @@ impl Default for FrameModelRecord {
     fn default() -> Self {
         Self {
             matrix: glam::Mat4::IDENTITY.to_cols_array_2d(),
-            ambient: [0.0; 4], diffuse: [0.0; 4],
-            point_ambient: [0.0; 4], point_diffuse: [0.0; 4],
-            direction: [0.0; 4], point_position: [0.0; 4],
-            attenuation: [0.0; 4], eye_direction: [0.0; 4],
-            specular: [0.0; 4], lighting: [0.0; 4],
-            fog_color: [0.0; 4], fog_range: [0.0; 4],
-            clip_plane: [0.0; 4], raster: [0.0; 4],
-            alpha: [0.0; 4], face_color: [0.0; 4],
-            face_skin: [0.0; 4], lod: [0.0; 4],
-            eye_position: [0.0; 4], water_fog: [0.0; 4],
+            ambient: [0.0; 4],
+            diffuse: [0.0; 4],
+            point_ambient: [0.0; 4],
+            point_diffuse: [0.0; 4],
+            direction: [0.0; 4],
+            point_position: [0.0; 4],
+            attenuation: [0.0; 4],
+            eye_direction: [0.0; 4],
+            specular: [0.0; 4],
+            lighting: [0.0; 4],
+            fog_color: [0.0; 4],
+            fog_range: [0.0; 4],
+            clip_plane: [0.0; 4],
+            raster: [0.0; 4],
+            alpha: [0.0; 4],
+            face_color: [0.0; 4],
+            face_skin: [0.0; 4],
+            lod: [0.0; 4],
+            eye_position: [0.0; 4],
+            water_fog: [0.0; 4],
         }
     }
 }
@@ -65,13 +78,16 @@ pub struct FrameGlobalModelData {
 impl FrameGlobalModelData {
     pub fn new(device: &wgpu::Device, initial_models: u32, views: u32) -> Result<Self, String> {
         let views = views.max(1);
-        let capacity = initial_models.max(1).checked_next_power_of_two()
+        let capacity = initial_models
+            .max(1)
+            .checked_next_power_of_two()
             .ok_or("frame model arena capacity overflow")?;
         let stride = crate::model_receiver_gpu::aligned_uniform_stride(
             std::mem::size_of::<FrameModelRecord>() as u64,
             u64::from(device.limits().min_uniform_buffer_offset_alignment),
         );
-        let bytes = stride.checked_mul(capacity as u64)
+        let bytes = stride
+            .checked_mul(capacity as u64)
             .and_then(|v| v.checked_mul(views as u64))
             .ok_or("frame model arena size overflow")?;
         if bytes > device.limits().max_buffer_size {
@@ -86,18 +102,36 @@ impl FrameGlobalModelData {
             }),
             crate::mem_stats::Category::Other,
         );
-        Ok(Self { buffer: Arc::new(buffer), capacity, views, stride, next_record: AtomicU32::new(0) })
+        Ok(Self {
+            buffer: Arc::new(buffer),
+            capacity,
+            views,
+            stride,
+            next_record: AtomicU32::new(0),
+        })
     }
-    pub fn buffer(&self) -> &Arc<crate::mem_stats::TrackedGpuBuffer> { &self.buffer }
-    pub fn capacity(&self) -> u32 { self.capacity }
-    pub fn views(&self) -> u32 { self.views }
-    pub fn record_stride(&self) -> u64 { self.stride }
-    pub fn view_stride(&self) -> u64 { self.stride * self.capacity as u64 }
+    pub fn buffer(&self) -> &Arc<crate::mem_stats::TrackedGpuBuffer> {
+        &self.buffer
+    }
+    pub fn capacity(&self) -> u32 {
+        self.capacity
+    }
+    pub fn views(&self) -> u32 {
+        self.views
+    }
+    pub fn record_stride(&self) -> u64 {
+        self.stride
+    }
+    pub fn view_stride(&self) -> u64 {
+        self.stride * self.capacity as u64
+    }
     pub fn allocate_records(&self, count: u32) -> Result<u32, String> {
         let count = count.max(1);
-        self.next_record.fetch_update(Ordering::AcqRel, Ordering::Acquire, |start| {
-            start.checked_add(count).filter(|end| *end <= self.capacity)
-        }).map_err(|_| "frame-global model record arena is full".to_string())
+        self.next_record
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |start| {
+                start.checked_add(count).filter(|end| *end <= self.capacity)
+            })
+            .map_err(|_| "frame-global model record arena is full".to_string())
     }
     pub fn byte_offset(&self, view: u32, model: u32) -> Result<u64, String> {
         if view >= self.views || model >= self.capacity {
@@ -105,13 +139,23 @@ impl FrameGlobalModelData {
         }
         Ok(view as u64 * self.view_stride() + model as u64 * self.stride)
     }
-    pub fn upload(&self, queue: &wgpu::Queue, view: u32, first_model: u32,
-                  records: &[FrameModelRecord]) -> Result<(), String> {
-        if view >= self.views || first_model.checked_add(records.len() as u32)
-            .is_none_or(|end| end > self.capacity) {
+    pub fn upload(
+        &self,
+        queue: &wgpu::Queue,
+        view: u32,
+        first_model: u32,
+        records: &[FrameModelRecord],
+    ) -> Result<(), String> {
+        if view >= self.views
+            || first_model
+                .checked_add(records.len() as u32)
+                .is_none_or(|end| end > self.capacity)
+        {
             return Err("frame model upload range is out of bounds".into());
         }
-        if records.is_empty() { return Ok(()); }
+        if records.is_empty() {
+            return Ok(());
+        }
         let offset = self.byte_offset(view, first_model)?;
         let mut bytes = vec![0u8; self.stride as usize * records.len()];
         let record_size = std::mem::size_of::<FrameModelRecord>();
@@ -139,12 +183,22 @@ pub struct ModelTextureArray {
     _allocation: crate::mem_stats::Allocation,
 }
 impl ModelTextureArray {
-    pub fn new(device: &wgpu::Device, width: u32, height: u32, mip_count: u32,
-               layers: u32, format: wgpu::TextureFormat) -> Result<Self, String> {
-        if width == 0 || height == 0 || mip_count == 0 || layers == 0
+    pub fn new(
+        device: &wgpu::Device,
+        width: u32,
+        height: u32,
+        mip_count: u32,
+        layers: u32,
+        format: wgpu::TextureFormat,
+    ) -> Result<Self, String> {
+        if width == 0
+            || height == 0
+            || mip_count == 0
+            || layers == 0
             || width > device.limits().max_texture_dimension_2d
             || height > device.limits().max_texture_dimension_2d
-            || layers > device.limits().max_texture_array_layers {
+            || layers > device.limits().max_texture_array_layers
+        {
             return Err("invalid model texture-array dimensions".into());
         }
         let max_mips = 32 - width.max(height).leading_zeros();
@@ -153,8 +207,10 @@ impl ModelTextureArray {
         }
         let bytes_per_block = match format {
             wgpu::TextureFormat::Bc1RgbaUnorm | wgpu::TextureFormat::Bc1RgbaUnormSrgb => 8u64,
-            wgpu::TextureFormat::Bc2RgbaUnorm | wgpu::TextureFormat::Bc2RgbaUnormSrgb
-            | wgpu::TextureFormat::Bc3RgbaUnorm | wgpu::TextureFormat::Bc3RgbaUnormSrgb => 16u64,
+            wgpu::TextureFormat::Bc2RgbaUnorm
+            | wgpu::TextureFormat::Bc2RgbaUnormSrgb
+            | wgpu::TextureFormat::Bc3RgbaUnorm
+            | wgpu::TextureFormat::Bc3RgbaUnormSrgb => 16u64,
             wgpu::TextureFormat::Rgba8Unorm | wgpu::TextureFormat::Rgba8UnormSrgb => 4u64,
             _ => return Err("unsupported model texture-array format".into()),
         };
@@ -164,25 +220,40 @@ impl ModelTextureArray {
             let w = u64::from((width >> level).max(1));
             let h = u64::from((height >> level).max(1));
             allocation_bytes = allocation_bytes
-                .checked_add(w.div_ceil(block) * h.div_ceil(block) * bytes_per_block * u64::from(layers))
+                .checked_add(
+                    w.div_ceil(block) * h.div_ceil(block) * bytes_per_block * u64::from(layers),
+                )
                 .ok_or("model texture array allocation size overflow")?;
         }
         let texture = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("shared model texture array"),
-            size: wgpu::Extent3d { width, height, depth_or_array_layers: layers },
-            mip_level_count: mip_count, sample_count: 1,
-            dimension: wgpu::TextureDimension::D2, format,
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: layers,
+            },
+            mip_level_count: mip_count,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
         });
         let view = texture.create_view(&wgpu::TextureViewDescriptor {
             label: Some("shared model texture array view"),
             dimension: Some(wgpu::TextureViewDimension::D2Array),
-            base_array_layer: 0, array_layer_count: Some(layers),
+            base_array_layer: 0,
+            array_layer_count: Some(layers),
             ..Default::default()
         });
         Ok(Self {
-            texture, view: std::sync::Arc::new(view), format, width, height, mip_count, layers,
+            texture,
+            view: std::sync::Arc::new(view),
+            format,
+            width,
+            height,
+            mip_count,
+            layers,
             next_layer: 0,
             _allocation: crate::mem_stats::Allocation::new(
                 crate::mem_stats::Category::ModelTexture,
@@ -190,15 +261,21 @@ impl ModelTextureArray {
             ),
         })
     }
-    pub fn view(&self) -> &wgpu::TextureView { &self.view }
-    pub fn view_arc(&self) -> std::sync::Arc<wgpu::TextureView> { self.view.clone() }
+    pub fn view(&self) -> &wgpu::TextureView {
+        &self.view
+    }
+    pub fn view_arc(&self) -> std::sync::Arc<wgpu::TextureView> {
+        self.view.clone()
+    }
     /// Copy a compatible uploaded D2 texture into the next array layer.
     pub fn push_texture(
         &mut self,
         encoder: &mut wgpu::CommandEncoder,
         source: &crate::model_texture_gpu::TrackedTexture,
     ) -> Result<u32, String> {
-        if source.array_compatibility() != Some((self.width, self.height, self.mip_count, self.format)) {
+        if source.array_compatibility()
+            != Some((self.width, self.height, self.mip_count, self.format))
+        {
             return Err("model texture is incompatible with this array".into());
         }
         if self.next_layer >= self.layers {
@@ -216,7 +293,11 @@ impl ModelTextureArray {
                 wgpu::ImageCopyTexture {
                     texture: &self.texture,
                     mip_level: mip,
-                    origin: wgpu::Origin3d { x: 0, y: 0, z: layer },
+                    origin: wgpu::Origin3d {
+                        x: 0,
+                        y: 0,
+                        z: layer,
+                    },
                     aspect: wgpu::TextureAspect::All,
                 },
                 wgpu::Extent3d {
@@ -229,40 +310,81 @@ impl ModelTextureArray {
         self.next_layer += 1;
         Ok(layer)
     }
-    pub fn format(&self) -> wgpu::TextureFormat { self.format }
-    pub fn dimensions(&self) -> (u32, u32, u32) { (self.width, self.height, self.mip_count) }
-    pub fn capacity(&self) -> u32 { self.layers }
-    pub fn len(&self) -> u32 { self.next_layer }
-    pub fn is_empty(&self) -> bool { self.next_layer == 0 }
-    pub fn push_layer(&mut self, queue: &wgpu::Queue,
-                      mips: &[crate::model_texture_gpu::DecodedMip]) -> Result<u32, String> {
-        if self.next_layer >= self.layers { return Err("model texture array is full".into()); }
-        if mips.len() != self.mip_count as usize { return Err("texture mip count does not match array".into()); }
+    pub fn format(&self) -> wgpu::TextureFormat {
+        self.format
+    }
+    pub fn dimensions(&self) -> (u32, u32, u32) {
+        (self.width, self.height, self.mip_count)
+    }
+    pub fn capacity(&self) -> u32 {
+        self.layers
+    }
+    pub fn len(&self) -> u32 {
+        self.next_layer
+    }
+    pub fn is_empty(&self) -> bool {
+        self.next_layer == 0
+    }
+    pub fn push_layer(
+        &mut self,
+        queue: &wgpu::Queue,
+        mips: &[crate::model_texture_gpu::DecodedMip],
+    ) -> Result<u32, String> {
+        if self.next_layer >= self.layers {
+            return Err("model texture array is full".into());
+        }
+        if mips.len() != self.mip_count as usize {
+            return Err("texture mip count does not match array".into());
+        }
         for (level, mip) in mips.iter().enumerate() {
             let expected = ((self.width >> level).max(1), (self.height >> level).max(1));
             if (mip.width, mip.height) != expected {
                 return Err("texture dimensions do not match array layer".into());
             }
             let (block_width, block_height, block_bytes) = match self.format {
-                wgpu::TextureFormat::Bc1RgbaUnorm | wgpu::TextureFormat::Bc1RgbaUnormSrgb => (4, 4, 8),
-                wgpu::TextureFormat::Bc2RgbaUnorm | wgpu::TextureFormat::Bc2RgbaUnormSrgb
-                | wgpu::TextureFormat::Bc3RgbaUnorm | wgpu::TextureFormat::Bc3RgbaUnormSrgb => (4, 4, 16),
+                wgpu::TextureFormat::Bc1RgbaUnorm | wgpu::TextureFormat::Bc1RgbaUnormSrgb => {
+                    (4, 4, 8)
+                }
+                wgpu::TextureFormat::Bc2RgbaUnorm
+                | wgpu::TextureFormat::Bc2RgbaUnormSrgb
+                | wgpu::TextureFormat::Bc3RgbaUnorm
+                | wgpu::TextureFormat::Bc3RgbaUnormSrgb => (4, 4, 16),
                 wgpu::TextureFormat::Rgba8Unorm | wgpu::TextureFormat::Rgba8UnormSrgb => (1, 1, 4),
                 _ => return Err("unsupported model texture-array format".into()),
             };
             let blocks_x = (mip.width + block_width - 1) / block_width;
             let blocks_y = (mip.height + block_height - 1) / block_height;
-            let row_bytes = blocks_x.checked_mul(block_bytes).ok_or("texture row size overflow")?;
-            let expected_bytes = row_bytes.checked_mul(blocks_y).ok_or("texture layer size overflow")? as usize;
-            if mip.bytes.len() != expected_bytes { return Err("decoded mip byte count does not match texture format".into()); }
+            let row_bytes = blocks_x
+                .checked_mul(block_bytes)
+                .ok_or("texture row size overflow")?;
+            let expected_bytes = row_bytes
+                .checked_mul(blocks_y)
+                .ok_or("texture layer size overflow")? as usize;
+            if mip.bytes.len() != expected_bytes {
+                return Err("decoded mip byte count does not match texture format".into());
+            }
             queue.write_texture(
-                wgpu::ImageCopyTexture { texture: &self.texture, mip_level: level as u32,
-                    origin: wgpu::Origin3d { x: 0, y: 0, z: self.next_layer },
-                    aspect: wgpu::TextureAspect::All },
+                wgpu::ImageCopyTexture {
+                    texture: &self.texture,
+                    mip_level: level as u32,
+                    origin: wgpu::Origin3d {
+                        x: 0,
+                        y: 0,
+                        z: self.next_layer,
+                    },
+                    aspect: wgpu::TextureAspect::All,
+                },
                 &mip.bytes,
-                wgpu::ImageDataLayout { offset: 0, bytes_per_row: Some(row_bytes),
-                    rows_per_image: Some(blocks_y) },
-                wgpu::Extent3d { width: mip.width, height: mip.height, depth_or_array_layers: 1 },
+                wgpu::ImageDataLayout {
+                    offset: 0,
+                    bytes_per_row: Some(row_bytes),
+                    rows_per_image: Some(blocks_y),
+                },
+                wgpu::Extent3d {
+                    width: mip.width,
+                    height: mip.height,
+                    depth_or_array_layers: 1,
+                },
             );
         }
         let layer = self.next_layer;
@@ -282,7 +404,10 @@ pub struct GpuAnimationKey {
     pub value: [f32; 4],
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum GpuAnimationInterpolation { Linear, Quaternion }
+pub enum GpuAnimationInterpolation {
+    Linear,
+    Quaternion,
+}
 pub struct GpuAnimationTrack {
     pub keys: wgpu::Buffer,
     pub key_count: u32,
@@ -297,16 +422,30 @@ impl GpuAnimationTrack {
         fps: i32,
         interpolation: GpuAnimationInterpolation,
     ) -> Result<Self, String> {
-        if frames.len() != values.len() || (!frames.is_empty() && fps <= 0)
+        if frames.len() != values.len()
+            || (!frames.is_empty() && fps <= 0)
             || frames.iter().any(|v| !v.is_finite())
             || values.iter().flatten().any(|v| !v.is_finite())
-            || frames.windows(2).any(|pair| pair[0] > pair[1]) {
+            || frames.windows(2).any(|pair| pair[0] > pair[1])
+        {
             return Err("invalid animation track for GPU upload".into());
         }
-        let mut keys: Vec<_> = frames.iter().copied().zip(values.iter().copied())
-            .map(|(frame, value)| GpuAnimationKey { frame, padding: [0.0; 3], value }).collect();
+        let mut keys: Vec<_> = frames
+            .iter()
+            .copied()
+            .zip(values.iter().copied())
+            .map(|(frame, value)| GpuAnimationKey {
+                frame,
+                padding: [0.0; 3],
+                value,
+            })
+            .collect();
         if keys.is_empty() {
-            keys.push(GpuAnimationKey { frame: 0.0, padding: [0.0; 3], value: [0.0, 0.0, 0.0, 1.0] });
+            keys.push(GpuAnimationKey {
+                frame: 0.0,
+                padding: [0.0; 3],
+                value: [0.0, 0.0, 0.0, 1.0],
+            });
         }
         let buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("GPU animation keyframe track"),
@@ -324,18 +463,32 @@ impl GpuAnimationTrack {
         device: &wgpu::Device,
         track: &crate::animation::KeyTrack<3>,
     ) -> Result<Self, String> {
-        let values: Vec<[f32; 4]> = track.keys.iter()
-            .map(|v| [v[0], v[1], v[2], 0.0]).collect();
-        Self::upload_values(device, &track.frames, &values, track.fps, GpuAnimationInterpolation::Linear)
+        let values: Vec<[f32; 4]> = track.keys.iter().map(|v| [v[0], v[1], v[2], 0.0]).collect();
+        Self::upload_values(
+            device,
+            &track.frames,
+            &values,
+            track.fps,
+            GpuAnimationInterpolation::Linear,
+        )
     }
     pub fn upload_rotation(
         device: &wgpu::Device,
         track: &crate::animation::KeyTrack<4>,
     ) -> Result<Self, String> {
-        Self::upload_values(device, &track.frames, &track.keys, track.fps, GpuAnimationInterpolation::Quaternion)
+        Self::upload_values(
+            device,
+            &track.frames,
+            &track.keys,
+            track.fps,
+            GpuAnimationInterpolation::Quaternion,
+        )
     }
     /// Backwards-compatible quaternion upload for existing callers.
-    pub fn upload(device: &wgpu::Device, track: &crate::animation::KeyTrack<4>) -> Result<Self, String> {
+    pub fn upload(
+        device: &wgpu::Device,
+        track: &crate::animation::KeyTrack<4>,
+    ) -> Result<Self, String> {
         Self::upload_rotation(device, track)
     }
 }
@@ -361,15 +514,8 @@ impl GpuAnimationSampler {
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("GPU animation keyframe sampler layout"),
             entries: &[
-                wgpu::BindGroupLayoutEntry { binding: 0, visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Storage { read_only: true },
-                        has_dynamic_offset: false, min_binding_size: None }, count: None },
-                wgpu::BindGroupLayoutEntry { binding: 1, visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Storage { read_only: false },
-                        has_dynamic_offset: false, min_binding_size: None }, count: None },
-                wgpu::BindGroupLayoutEntry { binding: 2, visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false, min_binding_size: None }, count: None },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
             ],
         });
         let params = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {

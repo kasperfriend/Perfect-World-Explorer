@@ -289,14 +289,22 @@ impl ReceiverCache {
         &mut self,
         device: &wgpu::Device,
         count: u32,
-    ) -> Result<(std::sync::Arc<crate::model_frame_gpu::FrameGlobalModelData>, u32), String> {
+    ) -> Result<
+        (
+            std::sync::Arc<crate::model_frame_gpu::FrameGlobalModelData>,
+            u32,
+        ),
+        String,
+    > {
         for arena in &self.frame_model_data {
             if let Ok(first) = arena.allocate_records(count) {
                 return Ok((std::sync::Arc::clone(arena), first));
             }
         }
         let arena = std::sync::Arc::new(crate::model_frame_gpu::FrameGlobalModelData::new(
-            device, count.max(8192), raster::VIEW_UNIFORM_SLOTS as u32,
+            device,
+            count.max(8192),
+            raster::VIEW_UNIFORM_SLOTS as u32,
         )?);
         let first = arena.allocate_records(count)?;
         self.frame_model_data.push(std::sync::Arc::clone(&arena));
@@ -484,7 +492,9 @@ impl Draw {
         let texture_count = textures.len();
         let mut groups: Vec<((u32, u32, u32, wgpu::TextureFormat), Vec<usize>)> = Vec::new();
         for (index, texture) in textures.iter().enumerate() {
-            let Some(key) = texture.array_compatibility() else { continue };
+            let Some(key) = texture.array_compatibility() else {
+                continue;
+            };
             if let Some((_, members)) = groups.iter_mut().find(|(candidate, _)| *candidate == key) {
                 members.push(index);
             } else {
@@ -508,7 +518,12 @@ impl Draw {
                     continue;
                 }
                 let mut array = crate::model_frame_gpu::ModelTextureArray::new(
-                    device, width, height, mip_count, chunk.len() as u32, format,
+                    device,
+                    width,
+                    height,
+                    mip_count,
+                    chunk.len() as u32,
+                    format,
                 )?;
                 for (layer, &index) in chunk.iter().enumerate() {
                     let copied = array.push_texture(&mut array_encoder, &textures[index])?;

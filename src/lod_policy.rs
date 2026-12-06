@@ -9,13 +9,19 @@ pub struct UnifiedLodPolicy {
 }
 impl Default for UnifiedLodPolicy {
     fn default() -> Self {
-        Self { near_distance: 120.0, far_distance: 600.0, hysteresis: 0.0 }
+        Self {
+            near_distance: 120.0,
+            far_distance: 600.0,
+            hysteresis: 0.0,
+        }
     }
 }
 impl UnifiedLodPolicy {
     /// Inclusive load boundary and previous-level hysteresis used by scenery.
     pub fn level(self, distance: f32, previous: u8) -> u8 {
-        if !distance.is_finite() { return 0; }
+        if !distance.is_finite() {
+            return 0;
+        }
         let distance = distance.max(0.0);
         let near = self.near_distance.max(0.0);
         let far = self.far_distance.max(near);
@@ -31,16 +37,26 @@ impl UnifiedLodPolicy {
     }
     /// Strict threshold boundary recovered for terrain block selection.
     pub fn level_exclusive(self, distance: f32) -> u8 {
-        if !distance.is_finite() { return 0; }
+        if !distance.is_finite() {
+            return 0;
+        }
         let distance = distance.max(0.0);
         let near = self.near_distance.max(0.0);
         let far = self.far_distance.max(near);
-        if near > 0.0 && distance < near { 3 }
-        else if far > 0.0 && distance < far { 2 }
-        else { 1 }
+        if near > 0.0 && distance < near {
+            3
+        } else if far > 0.0 && distance < far {
+            2
+        } else {
+            1
+        }
     }
     pub fn scenery_scale(self, distance: f32, previous: u8) -> f32 {
-        match self.level(distance, previous) { 3 => 1.0, 2 => 0.5, _ => 0.25 }
+        match self.level(distance, previous) {
+            3 => 1.0,
+            2 => 0.5,
+            _ => 0.25,
+        }
     }
 }
 #[cfg(test)]
@@ -48,7 +64,11 @@ mod tests {
     use super::*;
     #[test]
     fn boundaries_and_hysteresis_are_explicit() {
-        let p = UnifiedLodPolicy { near_distance: 100.0, far_distance: 500.0, hysteresis: 10.0 };
+        let p = UnifiedLodPolicy {
+            near_distance: 100.0,
+            far_distance: 500.0,
+            hysteresis: 10.0,
+        };
         assert_eq!(p.level(100.0, 0), 3);
         assert_eq!(p.level(110.0, 3), 3);
         assert_eq!(p.level(111.0, 3), 2);
