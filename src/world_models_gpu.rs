@@ -509,7 +509,6 @@ impl StaticBvh {
                 output.push(index);
             }
         }
-        output.sort_unstable();
     }
 
     fn query(&self, planes: &[[f32; 4]; 6], output: &mut Vec<usize>) {
@@ -548,13 +547,33 @@ impl StaticBvh {
     }
 }
 
+fn mark_resident_indices(
+    indices: &[usize],
+    markers: &mut [u32],
+    generation: &mut u32,
+) -> u32 {
+    let mut next = (*generation).wrapping_add(1);
+    if next == 0 {
+        markers.fill(0);
+        next = 1;
+    }
+    for &index in indices {
+        if let Some(marker) = markers.get_mut(index) {
+            *marker = next;
+        }
+    }
+    *generation = next;
+    next
+}
+
 fn resident_frustum_candidate(
     index: usize,
-    resident: &[usize],
+    resident_markers: &[u32],
+    resident_generation: u32,
     bounds: &[Option<([f32; 3], f32)>],
     planes: &[[f32; 4]; 6],
 ) -> bool {
-    if resident.binary_search(&index).is_err() {
+    if resident_markers.get(index) != Some(&resident_generation) {
         return false;
     }
     // Missing static bounds are intentional for animated models and failed
@@ -822,17 +841,18 @@ mod draw_visibility_cache_tests {
     #[test]
     fn alpha_order_cache_requires_matching_eye_and_slot_revision() {
         let eye = [1.0, 2.0, 3.0];
-        let cached_eye = Some(eye.map(f32::to_bits));
+        let cached_eye = Some(alpha_eye_cell(eye));
         assert!(alpha_cache_is_current(cached_eye, 7, 3, eye, 7, 3));
-        assert!(!alpha_cache_is_current(cached_eye, 6, 3, eye, 7, 3));
-        assert!(!alpha_cache_is_current(
+        assert!(alpha_cache_is_current(
             cached_eye,
             7,
             3,
-            [1.0, 2.0, 4.0],
+            [1.8, 2.2, 3.9],
             7,
             3
         ));
+        assert!(!alpha_cache_is_current(cached_eye, 6, 3, eye, 7, 3));
+        assert!(!alpha_cache_is_current(cached_eye, 7, 3, [2.0, 2.0, 3.0], 7, 3));
         assert!(!alpha_cache_is_current(cached_eye, 7, 2, eye, 7, 3));
         assert!(!alpha_cache_is_current(None, 7, 3, eye, 7, 3));
     }
@@ -1474,6 +1494,8 @@ pub struct World {
     static_bvh: StaticBvh,
     /// Placements resident in the last queried XZ window, independent of frustum.
     resident_indices: Vec<usize>,
+    resident_membership_markers: Vec<u32>,
+    resident_membership_generation: u32,
     keep_unbounded: bool,
     slots: Vec<Slot>,
     read: Box<dyn FnMut(&str) -> Result<Vec<u8>, String> + Send>,
@@ -1781,11 +1803,14 @@ impl World {
             mipmap_filter: wgpu::FilterMode::Linear,
             ..Default::default()
         });
+        let resident_membership_markers = vec![0; slots.len()];
         Ok(Self {
             assets,
             static_world_bounds,
             static_bvh,
             resident_indices: Vec::new(),
+            resident_membership_markers,
+            resident_membership_generation: 0,
             keep_unbounded: false,
             slots,
             read: Box::new(read),
@@ -3113,6 +3138,8 @@ impl World {
             static_world_bounds,
             static_bvh,
             resident_indices,
+            resident_membership_markers,
+            resident_membership_generation,
             slots,
             read,
             textures,
@@ -3153,11 +3180,16 @@ impl World {
             let mut candidates = Vec::with_capacity(assets.instances.len().min(4096));
             let mut resident = Vec::with_capacity(assets.instances.len().min(4096));
             static_bvh.query_resident(visibility_key.bounds, &mut resident);
+            let resident_generation = mark_resident_indices(
+                &resident,
+                resident_membership_markers,
+                resident_membership_generation,
+            );
             let outside_bounds = assets.instances.len().saturating_sub(resident.len());
             if let Some(planes) = visibility_key.frustum {
                 static_bvh.query(&planes, &mut candidates);
                 for &index in &static_bvh.fallback {
-                    if !resident.binary_search(&index).is_ok() {
+                    if resident_membership_markers.get(index) != Some(&resident_generation) {
                         continue;
                     }
                     let slot = &slots[index];
@@ -3169,7 +3201,13 @@ impl World {
                 }
                 candidates.sort_unstable();
                 candidates.retain(|index| {
-                    resident_frustum_candidate(*index, &resident, static_world_bounds, &planes)
+                    resident_frustum_candidate(
+                        *index,
+                        resident_membership_markers,
+                        resident_generation,
+                        static_world_bounds,
+                        &planes,
+                    )
                 });
             } else {
                 candidates.extend_from_slice(&resident);
@@ -4385,9 +4423,13 @@ mod tests {
         let planes = [[0.0; 4]; 6];
         let resident = [0, 1];
         let bounds = [None, Some(([1000.0, 0.0, 0.0], 1.0))];
-        assert!(resident_frustum_candidate(0, &resident, &bounds, &planes));
-        assert!(resident_frustum_candidate(1, &resident, &bounds, &planes));
-        assert!(!resident_frustum_candidate(2, &resident, &bounds, &planes));
+        let mut markers = [0; 3];
+        let mut generation = 0;
+        let resident_generation =
+            mark_resident_indices(&resident, &mut markers, &mut generation);
+        assert!(resident_frustum_candidate(0, &markers, resident_generation, &bounds, &planes));
+        assert!(resident_frustum_candidate(1, &markers, resident_generation, &bounds, &planes));
+        assert!(!resident_frustum_candidate(2, &markers, resident_generation, &bounds, &planes));
         let rejecting_planes = [
             [1.0, 0.0, 0.0, -100.0],
             [-1.0, 0.0, 0.0, 100.0],
@@ -4411,6 +4453,40 @@ mod tests {
             &bounds,
             &rejecting_planes
         ));
+    }
+
+    #[test]
+    fn cached_visibility_frustum_is_stable_within_a_small_camera_motion() {
+        let base = [
+            [1.0, 0.0, 0.0, -10.0],
+            [-1.0, 0.0, 0.0, 10.0],
+            [0.0, 1.0, 0.0, -10.0],
+            [0.0, -1.0, 0.0, 10.0],
+            [0.0, 0.0, 1.0, -10.0],
+            [0.0, 0.0, -1.0, 10.0],
+        ];
+        let mut slightly_moved = base;
+        slightly_moved[0][3] -= 0.6;
+        slightly_moved[1][3] += 0.6;
+        slightly_moved[2][3] -= 0.6;
+        slightly_moved[3][3] += 0.6;
+        assert_eq!(
+            cached_visibility_frustum(base),
+            cached_visibility_frustum(slightly_moved)
+        );
+        let broad = cached_visibility_frustum(base);
+        assert!(sphere_in_frustum(&broad, [4.5, 0.0, 0.0], 0.0));
+        assert!(!sphere_in_frustum(&normalize_frustum_planes(base), [4.5, 0.0, 0.0], 0.0));
+    }
+
+    #[test]
+    fn resident_generation_marks_wrap_without_leaving_stale_indices() {
+        let mut markers = [0; 4];
+        let mut generation = u32::MAX;
+        assert_eq!(mark_resident_indices(&[1, 3], &mut markers, &mut generation), 1);
+        assert_eq!(markers, [0, 1, 0, 1]);
+        assert_eq!(mark_resident_indices(&[2], &mut markers, &mut generation), 2);
+        assert_eq!(markers, [0, 1, 2, 1]);
     }
 
     #[test]
