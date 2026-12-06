@@ -1007,7 +1007,7 @@ mod distant_animation_tests {
         let near = distance_sample(Some((2, 0.047)), [40.0, 0.0, 0.0], [0.0; 3], false);
         assert_eq!(near, Some((2, 0.047)));
 
-        let mid = distance_sample(Some((2, 47.0)), [50.0, 0.0, 0.0], [0.0; 3], false)
+        let mid = distance_sample(Some((2, 0.047)), [50.0, 0.0, 0.0], [0.0; 3], false)
             .unwrap();
         assert!((mid.1 - 0.033_333_332).abs() < 0.000_001);
 
@@ -1020,7 +1020,7 @@ mod distant_animation_tests {
     fn hooked_parents_keep_full_rate_and_empty_actions_stay_empty() {
         assert_eq!(
             distance_sample(Some((1, 0.047)), [500.0, 0.0, 0.0], [0.0; 3], true),
-            Some((1, 47.0))
+            Some((1, 0.047))
         );
         assert_eq!(distance_sample(None, [500.0, 0.0, 0.0], [0.0; 3], false), None);
     }
