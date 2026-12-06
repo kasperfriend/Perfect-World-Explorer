@@ -14106,6 +14106,10 @@ mod handoff_exit_tests {
             resize.contains("centered_child_position(width, height, child_width, child_height)"),
             "host resizing should reposition the loading child without changing its size"
         );
+        assert!(
+            resize.contains("0x0001 | 0x0004 | 0x0010 | 0x4000"),
+            "loading-child repositioning must use SWP_NOSIZE"
+        );
 
         let start = runtime
             .find("pub fn start_for(")
