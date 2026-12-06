@@ -393,19 +393,20 @@ fn map_uv(world:vec3<f32>,center:vec3<f32>,right:vec3<f32>,up:vec3<f32>)->vec2<f
  let rel=world-center;return vec2<f32>(dot(rel,right),dot(rel,up))/p.config.x+vec2<f32>(0.5);
 }
 fn static_visibility(map_tex:texture_2d<f32>,uv:vec2<f32>,depth:f32)->f32{
- if(any(uv<vec2<f32>(0.0))||any(uv>vec2<f32>(1.0))){return 1.0;}
+ if(any(uv<vec2<f32>(0.0))||any(uv>vec2<f32>(1.0))){return vec2<f32>(1.0,0.0);}
  let dim=vec2<i32>(textureDimensions(map_tex));let pos=uv*vec2<f32>(dim)-vec2<f32>(0.5);
- let base=vec2<i32>(floor(pos));let f=fract(pos);let last=dim-vec2<i32>(1);
- var v=0.0;var wsum=0.0;
+ let base=vec2<i32>(floor(pos));let f=fract(pos);
+ var v=0.0;var wsum=0.0;var lo=1.0;var hi=0.0;
  for(var y=0;y<2;y=y+1){for(var x=0;x<2;x=x+1){
   let coord=base+vec2<i32>(x,y);if(any(coord<vec2<i32>(0))||any(coord>=dim)){continue;}
   let d=textureLoad(map_tex,coord,0);let vis=select(clamp(d.x,0.0,1.0),0.0,depth<d.y&&d.y<p.config.y);
-  let w=select(1.0-f.x,f.x,x==1)*select(1.0-f.y,f.y,y==1);v+=vis*w;wsum+=w;
+  let w=select(1.0-f.x,f.x,x==1)*select(1.0-f.y,f.y,y==1);
+  v+=vis*w;wsum+=w;lo=min(lo,vis);hi=max(hi,vis);
  }}
- return select(1.0,v/max(wsum,1e-5),wsum>0.0);
+ return vec2<f32>(select(1.0,v/max(wsum,1e-5),wsum>0.0),hi-lo);
 }
 fn dynamic_visibility(tex:texture_depth_2d,uv:vec2<f32>,depth:f32)->f32{
- if(any(uv<vec2<f32>(0.0))||any(uv>vec2<f32>(1.0))){return 1.0;}
+ if(any(uv<vec2<f32>(0.0))||any(uv>vec2<f32>(1.0))){return vec2<f32>(1.0,0.0);}
  let dim=vec2<i32>(textureDimensions(tex));let pos=uv*vec2<f32>(dim)-vec2<f32>(0.5);
  let base=vec2<i32>(floor(pos));let f=fract(pos);let last=dim-vec2<i32>(1);
  let a=textureLoad(tex,clamp(base,vec2<i32>(0),last),0);
@@ -416,7 +417,8 @@ fn dynamic_visibility(tex:texture_depth_2d,uv:vec2<f32>,depth:f32)->f32{
  let vb=select(0.0,1.0,b>=1.0||depth>=b*p.config.y);
  let vc=select(0.0,1.0,c>=1.0||depth>=c*p.config.y);
  let vd=select(0.0,1.0,d>=1.0||depth>=d*p.config.y);
- return mix(mix(va,vb,f.x),mix(vc,vd,f.x),f.y);
+ let lo=min(min(va,vb),min(vc,vd));let hi=max(max(va,vb),max(vc,vd));
+ return vec2<f32>(mix(mix(va,vb,f.x),mix(vc,vd,f.x),f.y),hi-lo);
 }
 fn hg(c:f32,g:f32)->f32{let gg=clamp(g,-0.95,0.95);let den=pow(max(1.0+gg*gg-2.0*gg*clamp(c,-1.0,1.0),1e-5),1.5);return (1.0-gg*gg)/(12.5663706*den);}
 fn hash_noise(pixel:vec2<u32>,frame:u32)->f32{
@@ -451,14 +453,20 @@ fn godray_march(@builtin(global_invocation_id) id:vec3<u32>){
   if(p.quality.z!=0u){
    let suv=map_uv(world,p.sun_center.xyz,p.sun_right.xyz,p.sun_up.xyz);
    let rel=world-p.sun_center.xyz;let d=dot(rel,p.sun_dir.xyz);
-   let vis=static_visibility(sun_map,suv,d)*dynamic_visibility(dynamic_sun,suv,d);
-   source+=p.sun_colour.rgb*(sun_phase*vis);
+   let static_data=static_visibility(sun_map,suv,d);
+   let dynamic_data=dynamic_visibility(dynamic_sun,suv,d);
+   let vis=static_data.x*dynamic_data.x;
+   let contrast=max(static_data.y,dynamic_data.y);
+   source+=p.sun_colour.rgb*(sun_phase*vis*smoothstep(0.02,0.35,contrast));
   }
   if(p.quality.w!=0u){
    let muv=map_uv(world,p.moon_center.xyz,p.moon_right.xyz,p.moon_up.xyz);
    let rel=world-p.moon_center.xyz;let d=dot(rel,p.moon_dir.xyz);
-   let vis=static_visibility(moon_map,muv,d)*dynamic_visibility(dynamic_moon,muv,d);
-   source+=p.moon_colour.rgb*(0.12*moon_phase*vis);
+   let static_data=static_visibility(moon_map,muv,d);
+   let dynamic_data=dynamic_visibility(dynamic_moon,muv,d);
+   let vis=static_data.x*dynamic_data.x;
+   let contrast=max(static_data.y,dynamic_data.y);
+   source+=p.moon_colour.rgb*(0.12*moon_phase*vis*smoothstep(0.02,0.35,contrast));
   }
   radiance+=trans*(1.0-attenuation)*source;
   trans*=attenuation;if(trans<0.01){break;}
