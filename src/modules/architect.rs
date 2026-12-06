@@ -4706,9 +4706,9 @@ impl Architect {
                 }
             }
             // A click on an existing source-scene model should be a usable
-            // move operation, not merely a selection. Promote it to the
-            // reversible project layer on pointer-down, just as a gizmo drag
-            // does, while leaving the client map data untouched.
+            // move operation, not merely a selection. Keep it pending until
+            // the pointer crosses the drag threshold, then promote it to the
+            // reversible project layer without changing the client map.
             if source_is_frontmost && self.cursor == CursorMode::Select {
                 if let (Some(asset), Some(position), Some(pointer)) = (
                     self.selected_asset.clone(),
@@ -4834,7 +4834,7 @@ impl Architect {
                     self.source_drag_pending = None;
                 }
             }
-        } else if released || !down {
+        } else {
             self.source_drag_pending = None;
         }
         if self.marquee_start.is_some() && down && self.cursor == CursorMode::MultiSelect {
