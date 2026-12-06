@@ -82,16 +82,14 @@ pub fn source_enabled(visible: bool, direction_y: f32, moon: bool) -> bool {
 
 /// Approximate the illuminated lunar fraction from the apparent directions
 /// to the sun and moon. Opposite directions produce a full moon; aligned
-/// directions produce a new moon. The exponent keeps thin crescents restrained.
+/// directions produce a new moon, with a quarter phase at one-half illumination.
 pub fn moon_illumination(sun_direction: Vec3, moon_direction: Vec3) -> f32 {
     let sun = sun_direction.normalize_or_zero();
     let moon = moon_direction.normalize_or_zero();
     if sun == Vec3::ZERO || moon == Vec3::ZERO {
         return 0.0;
     }
-    ((1.0 - sun.dot(moon).clamp(-1.0, 1.0)) * 0.5)
-        .clamp(0.0, 1.0)
-        .powf(1.25)
+    ((1.0 - sun.dot(moon).clamp(-1.0, 1.0)) * 0.5).clamp(0.0, 1.0)
 }
 
 /// Relative radiance delta with a shared floor, stable near black and
@@ -867,7 +865,7 @@ mod tests {
         assert!(moon_illumination(sun, sun).abs() < 1.0e-6);
         let quarter = moon_illumination(sun, Vec3::Y);
         let full = moon_illumination(sun, -sun);
-        assert!(quarter > 0.35 && quarter < 0.5);
+        assert!((quarter - 0.5).abs() < 1.0e-6);
         assert!((full - 1.0).abs() < 1.0e-6);
         assert_eq!(moon_illumination(Vec3::ZERO, -sun), 0.0);
         assert!(relative_radiance_change(Vec3::ZERO, Vec3::ZERO).abs() < 1.0e-6);
