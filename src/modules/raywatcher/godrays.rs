@@ -578,11 +578,17 @@ fn world_noise(p:vec3<f32>)->f32{
  let d=mix(hash_cell(cell+vec3<f32>(0.0,1.0,1.0)),hash_cell(cell+vec3<f32>(1.0,1.0,1.0)),u.x);
  return mix(mix(a,b,u.y),mix(c,d,u.y),u.z);
 }
+fn world_noise_2d(p:vec2<f32>)->f32{
+ let cell=floor(p);let f=fract(p);let u=f*f*(vec2<f32>(3.0)-2.0*f);
+ let a=mix(hash_cell(vec3<f32>(cell.x,0.0,cell.y)),hash_cell(vec3<f32>(cell.x+1.0,0.0,cell.y)),u.x);
+ let b=mix(hash_cell(vec3<f32>(cell.x,0.0,cell.y+1.0)),hash_cell(vec3<f32>(cell.x+1.0,0.0,cell.y+1.0)),u.x);
+ return mix(a,b,u.y);
+}
 fn atmospheric_variation(world:vec3<f32>)->f32{
- // World-anchored frequencies prevent camera-relative swimming; the weaker
- // fine octave breaks up broad uniform bands without becoming visible grain.
+ // A broad 3D octave shapes billows; a cheaper horizontal fine octave breaks
+ // up uniform bands without spending another full 3D lattice per march step.
  let broad=world_noise(world*0.012);
- let fine=world_noise(world*0.035);
+ let fine=world_noise_2d(world.xz*0.035);
  return clamp(0.78+0.30*broad+0.10*fine,0.65,1.18);
 }
 fn hg(c:f32,g:f32)->f32{let gg=clamp(g,-0.95,0.95);let den=pow(max(1.0+gg*gg-2.0*gg*clamp(c,-1.0,1.0),1e-5),1.5);return (1.0-gg*gg)/(12.5663706*den);}
@@ -819,6 +825,7 @@ mod tests {
         assert!(gpu::MARCH_SHADER.contains("let edge=smoothstep(0.18,0.72,hi-lo)"));
         assert!(gpu::MARCH_SHADER.contains("fn world_noise("));
         assert!(gpu::MARCH_SHADER.contains("fn atmospheric_variation("));
+        assert!(gpu::MARCH_SHADER.contains("fn world_noise_2d("));
         assert!(gpu::MARCH_SHADER.contains("atmospheric_variation(world-wind_offset)"));
         assert!(gpu::MARCH_SHADER.contains("let wind_offset=vec3<f32>(f32(p.quality.x)*0.003,0.0,f32(p.quality.x)*0.0012)"));
         assert!(gpu::MARCH_SHADER.contains("let penumbra_texels=blocker_gap*angular_radius*f32(dim.x)/p.config.x"));
