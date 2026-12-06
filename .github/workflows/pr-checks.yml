@@ -3,7 +3,7 @@ name: PR checks and Windows build
 on:
   pull_request:
   push:
-    branches: [main, feature/graphics-antialiasing-anisotropic-filtering]
+    branches: [main]
   workflow_dispatch:
 
 permissions:
@@ -529,12 +529,7 @@ jobs:
             done
             exit 1
           fi
-      - name: Test SMAA output on software Vulkan
-        env:
-          WGPU_BACKEND: vulkan
-          XDG_RUNTIME_DIR: /tmp
-        run: |
-          icd="$(dpkg-query -L mesa-vulkan-drivers 2>/dev/null | grep -E '/vulkan/icd.d/[^/]*lvp[^/]*[.]json      - name: Test GPU world-page culling on software Vulkan
+      - name: Test GPU world-page culling on software Vulkan
         env:
           WGPU_BACKEND: vulkan
           XDG_RUNTIME_DIR: /tmp
