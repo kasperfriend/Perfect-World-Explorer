@@ -2312,6 +2312,19 @@ mod uniform_ring_tests {
     }
 
     #[test]
+    fn production_model_receiver_shader_validates_array_texture_sampling() {
+        let source = format!("{}\\n{}", crate::model_light::WGSL, WGSL);
+        let module = naga::front::wgsl::parse_str(&source)
+            .unwrap_or_else(|error| panic!("{}", error.emit_to_string(&source)));
+        naga::valid::Validator::new(
+            naga::valid::ValidationFlags::all(),
+            naga::valid::Capabilities::all(),
+        )
+        .validate(&module)
+        .expect("production model receiver WGSL must validate with D2Array textures");
+    }
+
+    #[test]
     fn production_skin_compute_shader_validates() {
         let validator = || {
             naga::valid::Validator::new(
