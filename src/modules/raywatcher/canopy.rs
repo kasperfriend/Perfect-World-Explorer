@@ -860,6 +860,20 @@ mod gpu {
             self.active = false;
         }
 
+        /// Read-only view of the shared static and dynamic celestial visibility
+        /// maps. Independent volumetric consumers bind these same maps rather
+        /// than generating duplicate scene visibility passes.
+        pub(crate) fn visibility_views(&self) -> super::super::light_visibility::LightVisibilityViews<'_> {
+            super::super::light_visibility::LightVisibilityViews {
+                sun: &self.targets.sun_view,
+                moon: &self.targets.moon_view,
+                dynamic_sun_depth: &self.targets.dynamic_sun_depth_view,
+                dynamic_moon_depth: &self.targets.dynamic_moon_depth_view,
+                sun_transform: self.visibility.sun_transform,
+                moon_transform: self.visibility.moon_transform,
+            }
+        }
+
         pub(crate) fn invalidate_history(&mut self) {
             // This is also called when the feature is switched OFF. Clear the
             // active flag so the retained CanopyFogGpu cannot composite its
