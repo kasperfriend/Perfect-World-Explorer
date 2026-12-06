@@ -5706,7 +5706,7 @@ impl RaywatcherGpu {
                 unjittered_vp,
                 has_object_mv,
             );
-        } else if settings.canopy_fog_enabled && has_object_mv {
+        } else if (settings.canopy_fog_enabled || settings.godrays_enabled) && has_object_mv {
             // DLSS RR bypasses the in-house denoiser (and its motion-copy step).
             // Canopy fog still needs the same current-frame object vectors.
             let (rw, rh) = self.render_extent;
