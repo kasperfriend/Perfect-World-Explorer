@@ -5496,6 +5496,9 @@ impl RaywatcherGpu {
                 if let Some(canopy) = self.canopy.as_mut() { canopy.invalidate_history(); }
                 if let Some(godrays) = self.godrays.as_mut() { godrays.invalidate_history(); }
             }
+            self.frames = 0;
+            self.prev_view_projection = None;
+            self.last_traced_hardware = None;
             self.volumetrics_only_last_frame = true;
             return;
         }
