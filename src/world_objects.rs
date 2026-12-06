@@ -3247,6 +3247,18 @@ mod page_tests {
     use super::*;
 
     #[test]
+    fn world_scenery_compute_cull_shader_parses_and_validates() {
+        let module = naga::front::wgsl::parse_str(WORLD_CULL_SHADER)
+            .unwrap_or_else(|error| panic!("{}", error.emit_to_string(WORLD_CULL_SHADER)));
+        naga::valid::Validator::new(
+            naga::valid::ValidationFlags::all(),
+            naga::valid::Capabilities::all(),
+        )
+        .validate(&module)
+        .expect("world scenery culling WGSL must validate");
+    }
+
+    #[test]
     fn cached_culling_frustum_is_stable_for_sub_cell_motion_and_conservative() {
         let base = broad_test_frustum();
         let mut moved = base;
