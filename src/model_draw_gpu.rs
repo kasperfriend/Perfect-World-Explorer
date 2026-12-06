@@ -557,7 +557,10 @@ impl Draw {
                 }
                 texture_views[index] = Some(std::sync::Arc::clone(&shared.view));
                 texture_layers[index] = shared.layer;
-                if !texture_arrays.iter().any(|array| std::sync::Arc::ptr_eq(array, &shared.array)) {
+                if !texture_arrays
+                    .iter()
+                    .any(|array| std::sync::Arc::ptr_eq(array, &shared.array))
+                {
                     texture_arrays.push(std::sync::Arc::clone(&shared.array));
                 }
                 continue;
@@ -566,7 +569,10 @@ impl Draw {
                 continue;
             };
             if let Some((_, members)) = groups.iter_mut().find(|(candidate, _)| *candidate == key) {
-                if !members.iter().any(|&member| std::sync::Arc::ptr_eq(&textures[member], texture)) {
+                if !members
+                    .iter()
+                    .any(|&member| std::sync::Arc::ptr_eq(&textures[member], texture))
+                {
                     members.push(index);
                 }
             } else {
@@ -584,7 +590,12 @@ impl Draw {
                     continue;
                 }
                 let mut array = crate::model_frame_gpu::ModelTextureArray::new(
-                    device, width, height, mip_count, chunk.len() as u32, format,
+                    device,
+                    width,
+                    height,
+                    mip_count,
+                    chunk.len() as u32,
+                    format,
                 )?;
                 let mut inserted = Vec::with_capacity(chunk.len());
                 for &index in chunk {
@@ -595,12 +606,15 @@ impl Draw {
                 let view = array.view_arc();
                 for (index, layer) in inserted {
                     let identity = std::sync::Arc::as_ptr(&textures[index]) as usize;
-                    receivers.shared_texture_layers.insert(identity, SharedTextureLayer {
-                        source: std::sync::Arc::clone(&textures[index]),
-                        array: std::sync::Arc::clone(&array),
-                        view: std::sync::Arc::clone(&view),
-                        layer,
-                    });
+                    receivers.shared_texture_layers.insert(
+                        identity,
+                        SharedTextureLayer {
+                            source: std::sync::Arc::clone(&textures[index]),
+                            array: std::sync::Arc::clone(&array),
+                            view: std::sync::Arc::clone(&view),
+                            layer,
+                        },
+                    );
                     texture_views[index] = Some(std::sync::Arc::clone(&view));
                     texture_layers[index] = layer;
                 }
