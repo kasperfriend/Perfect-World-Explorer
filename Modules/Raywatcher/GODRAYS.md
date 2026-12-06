@@ -14,7 +14,7 @@ All keys live in the existing `[raywatcher]` settings section:
 - `godrays_quality`: `low` (16), `medium` (24), or `high` (32) samples
 - `godrays_moon_enabled`: enables the moon source (default `true`)
 
-The march target is always half resolution. Medium density and vertical falloff are independent of the canopy-fog medium. Quality selects 16/24/32 stratified integration steps. The shared static and dynamic visibility maps are 768×768; edge-aware visibility reconstruction preserves narrow silhouettes without hard nearest-neighbour filtering.
+The march target is always half resolution. Medium density and vertical falloff are independent of the canopy-fog medium. Quality selects 16/24/32 stratified integration steps. The shared static and dynamic visibility maps are 768×768; edge-aware visibility reconstruction preserves narrow silhouettes without hard nearest-neighbour filtering. Visibility fades smoothly across the final two texels inside the finite map footprint, preventing a hard shaft cutoff at its border; samples outside the traced footprint remain fully unlit.
 
 ## Rendering path
 
