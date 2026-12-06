@@ -14196,7 +14196,7 @@ mod handoff_exit_tests {
     }
 
     #[test]
-    fn initial_loading_restores_the_remembered_render_placement_before_fullscreen() {
+    fn loading_stays_at_picker_position_then_restores_render_placement() {
         let windows = include_str!("windows_setup.rs");
         let code = windows
             .split("#[cfg(test)]")
@@ -14216,13 +14216,15 @@ mod handoff_exit_tests {
             .expect("end of loading-size transition");
         let resize_block = &code[resize..resize_end];
         assert!(
+            !resize_block.contains("restore_last_render_placement(hwnd);"),
+            "the client picker must not jump to the remembered renderer position before loading"
+        );
+        assert!(
             resize_block
-                .find("restore_last_render_placement(hwnd);")
+                .find("save_host_loading_placement(hwnd, handle);")
                 .unwrap()
-                < resize_block
-                    .find("save_host_loading_placement(hwnd, handle);")
-                    .unwrap(),
-            "capture the remembered render placement before shrinking the host"
+                < resize_block.find("ShowWindow(hwnd, 9);").unwrap(),
+            "capture the picker position before changing the host size"
         );
         let wm_size = code
             .find("resize_child_windows(hwnd);")
@@ -14241,7 +14243,14 @@ mod handoff_exit_tests {
             block
                 .find("restore_host_loading_placement(handle);")
                 .unwrap()
-                < block.find("set_host_fullscreen(handle, true);").unwrap()
+                < block
+                    .find("restore_last_render_placement(handle as Hwnd);")
+                    .unwrap()
+                && block
+                    .find("restore_last_render_placement(handle as Hwnd);")
+                    .unwrap()
+                    < block.find("set_host_fullscreen(handle, true);").unwrap(),
+            "restore the picker snapshot first, then the saved renderer placement and fullscreen mode"
         );
         assert!(
             block.contains("resize_child_windows(handle as Hwnd);"),
