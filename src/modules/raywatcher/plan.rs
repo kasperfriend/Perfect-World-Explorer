@@ -300,6 +300,18 @@ impl Default for Effects {
 }
 
 impl Effects {
+    /// Empty core-ray set used when only independent volumetric effects are enabled.
+    pub const NONE: Self = Self {
+        shadows: false,
+        lighting: false,
+        reflections: false,
+        ambient_occlusion: false,
+        global_illumination: false,
+        contact_shadows: false,
+        moonlit_night: false,
+        twilight_sky: false,
+    };
+
     /// Number of enabled effects, for the plan's summary.
     pub fn count(&self) -> usize {
         [
@@ -389,6 +401,20 @@ pub struct Settings {
     pub canopy_shaft_strength: f32,
     /// Full-resolution pixels per fog texel (1 = full, 2 = half, 4 = quarter, 8 = eighth).
     pub canopy_resolution_scale: u32,
+    /// Independent volumetric god rays, separate from canopy fog.
+    pub godrays_enabled: bool,
+    /// Additive HDR radiance multiplier (0..=4).
+    pub godrays_intensity: f32,
+    /// Independent volumetric medium extinction coefficient.
+    pub godrays_medium_density: f32,
+    /// Vertical scale over which the god-ray medium density rises.
+    pub godrays_medium_height: f32,
+    /// World-space maximum integration distance (256..=4096).
+    pub godrays_max_distance: f32,
+    /// Independent half-resolution march quality.
+    pub godrays_quality: super::godrays::GodRayQuality,
+    /// Permit moonlight scattering when the moon is above the horizon.
+    pub godrays_moon_enabled: bool,
 }
 
 /// Convert a camera-light warmness slider value (`-1.0` hot red .. `0.0` white .. `+1.0` cold blue)
@@ -443,6 +469,13 @@ impl Default for Settings {
             canopy_fog_start_distance: 0.0,
             canopy_shaft_strength: 1.0,
             canopy_resolution_scale: 4,
+            godrays_enabled: false,
+            godrays_intensity: 1.0,
+            godrays_medium_density: 0.00042,
+            godrays_medium_height: 768.0,
+            godrays_max_distance: 2048.0,
+            godrays_quality: super::godrays::GodRayQuality::Medium,
+            godrays_moon_enabled: true,
         }
     }
 }
@@ -497,13 +530,18 @@ impl Settings {
         if !matches!(self.canopy_resolution_scale, 1 | 2 | 4 | 8) {
             self.canopy_resolution_scale = 4;
         }
+        self.godrays_intensity = finite_or(self.godrays_intensity, 1.0).clamp(0.0, 4.0);
+        self.godrays_medium_density = finite_or(self.godrays_medium_density, 0.00042).clamp(0.0, 0.002);
+        self.godrays_medium_height = finite_or(self.godrays_medium_height, 768.0).clamp(128.0, 2048.0);
+        self.godrays_max_distance =
+            finite_or(self.godrays_max_distance, 2048.0).clamp(256.0, 4096.0);
     }
 
-    /// True when this configuration replaces at least one original effect, i.e.
-    /// when the renderer must draw the ray-traced world instead of the raster
-    /// one.
+    /// True when this configuration enables core ray effects or either
+    /// independent volumetric effect (canopy fog or god rays).
     pub fn replaces_effects(&self) -> bool {
-        self.mode.enabled() && self.effects.count() > 0
+        self.mode.enabled()
+            && (self.effects.count() > 0 || self.canopy_fog_enabled || self.godrays_enabled)
     }
 }
 
@@ -597,21 +635,36 @@ impl Plan {
         hardware_rays: bool,
         reconstruction_available: impl Fn(RayReconstruction) -> bool,
     ) -> Plan {
-        if !settings.replaces_effects() {
+        // All Raywatcher effects, including canopy fog and god rays, are
+        // ray-tracing features. Never schedule their visibility passes while
+        // the module's ray-tracing mode is Off.
+        if !settings.mode.enabled() {
+            return Plan::OFF;
+        }
+        let core_effects = settings.effects;
+        let has_core_effects = core_effects.count() > 0;
+        let has_volumetrics = settings.canopy_fog_enabled || settings.godrays_enabled;
+        if !has_core_effects && !has_volumetrics {
             return Plan::OFF;
         }
         if settings.mode == RayTracingMode::Hardware && !hardware_rays {
-            // The caller falls back to Software before it gets here, but a plan
-            // must never promise a path the adapter cannot run.
             return Plan::OFF;
         }
         let render = (render.0.max(1), render.1.max(1));
-        let budget = match settings.mode {
-            RayTracingMode::Hardware => Self::HARDWARE_GRID_BUDGET,
-            _ => Self::SOFTWARE_GRID_BUDGET,
+        let budget = if !has_core_effects {
+            Self::SOFTWARE_GRID_BUDGET
+        } else {
+            match settings.mode {
+                RayTracingMode::Hardware => Self::HARDWARE_GRID_BUDGET,
+                _ => Self::SOFTWARE_GRID_BUDGET,
+            }
         };
         let ray_scale = grid_scale(render, budget, settings.samples);
-        let mut reconstruction = settings.reconstruction;
+        let mut reconstruction = if !has_core_effects {
+            RayReconstruction::Off
+        } else {
+            settings.reconstruction
+        };
         if reconstruction != RayReconstruction::Off && !reconstruction_available(reconstruction) {
             reconstruction = RayReconstruction::Off;
         }
@@ -621,11 +674,11 @@ impl Plan {
             samples: settings.samples,
             bounces: settings.bounces,
             denoise_iterations: settings.denoise_iterations,
-            effects: settings.effects,
+            effects: core_effects,
             reconstruction,
             grid: ((render.0 / ray_scale).max(1), (render.1 / ray_scale).max(1)),
             render,
-            replace_raster: settings.replace_raster,
+            replace_raster: has_core_effects && settings.replace_raster,
             point_light_shadows: settings.point_light_shadows,
             debug_view: settings.debug_view,
         }
@@ -784,6 +837,44 @@ mod tests {
             assert!(plan.trace);
             assert_eq!(plan.effects.count(), 1);
         }
+    }
+
+    #[test]
+    fn volumetrics_do_not_run_when_raywatcher_mode_is_off() {
+        let mut s = settings();
+        s.mode = RayTracingMode::Off;
+        s.effects = Effects::NONE;
+        s.canopy_fog_enabled = true;
+        s.godrays_enabled = true;
+        assert!(!s.replaces_effects());
+        assert_eq!(Plan::decide(&s, (1920, 1080), false, |_| true), Plan::OFF);
+    }
+
+    #[test]
+    fn volumetrics_run_inside_software_raywatcher_without_core_effects() {
+        let mut s = settings();
+        s.mode = RayTracingMode::Software;
+        s.effects = Effects::NONE;
+        s.canopy_fog_enabled = true;
+        s.godrays_enabled = true;
+        assert!(s.replaces_effects());
+        let plan = Plan::decide(&s, (1920, 1080), false, |_| true);
+        assert!(plan.trace);
+        assert_eq!(plan.effects.count(), 0);
+        assert_eq!(plan.ray_scale, 2);
+        assert!(!plan.replace_raster);
+        assert_eq!(plan.reconstruction, RayReconstruction::Off);
+    }
+
+    #[test]
+    fn hardware_volumetrics_require_hardware_ray_queries() {
+        let mut s = settings();
+        s.mode = RayTracingMode::Hardware;
+        s.effects = Effects::NONE;
+        s.canopy_fog_enabled = true;
+        s.godrays_enabled = true;
+        assert_eq!(Plan::decide(&s, (1920, 1080), false, |_| true), Plan::OFF);
+        assert!(Plan::decide(&s, (1920, 1080), true, |_| true).trace);
     }
 
     #[test]

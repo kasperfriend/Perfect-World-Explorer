@@ -37,7 +37,9 @@ pub mod canopy;
 pub mod denoise;
 pub mod dxr;
 pub mod frame;
+pub mod godrays;
 pub mod harvest;
+pub mod light_visibility;
 pub mod plan;
 pub mod shade;
 
@@ -180,6 +182,13 @@ impl Raywatcher {
             || settings.canopy_fog_distance != self.settings.canopy_fog_distance
             || settings.canopy_fog_start_distance != self.settings.canopy_fog_start_distance
             || settings.canopy_shaft_strength != self.settings.canopy_shaft_strength
+            || settings.godrays_enabled != self.settings.godrays_enabled
+            || settings.godrays_intensity != self.settings.godrays_intensity
+            || settings.godrays_medium_density != self.settings.godrays_medium_density
+            || settings.godrays_medium_height != self.settings.godrays_medium_height
+            || settings.godrays_max_distance != self.settings.godrays_max_distance
+            || settings.godrays_quality != self.settings.godrays_quality
+            || settings.godrays_moon_enabled != self.settings.godrays_moon_enabled
         {
             self.pending_reset = true;
         }
@@ -362,15 +371,43 @@ impl Raywatcher {
         } else {
             None
         };
-        let summary = if plan.trace {
+        let summary = if plan.trace && plan.effects.count() == 0 {
+            let mut layers = Vec::new();
+            if self.settings.canopy_fog_enabled {
+                layers.push("canopy fog");
+            }
+            if self.settings.godrays_enabled {
+                layers.push("god rays");
+            }
             format!(
-                "{} | {}x{} rays | {} bounce{} | {}",
+                "{} | {} | {}x{} volume",
+                self.effective_mode().label(),
+                layers.join(" + "),
+                plan.render.0.div_ceil(2),
+                plan.render.1.div_ceil(2),
+            )
+        } else if plan.trace {
+            let mut volumetric = Vec::new();
+            if self.settings.canopy_fog_enabled {
+                volumetric.push("canopy fog");
+            }
+            if self.settings.godrays_enabled {
+                volumetric.push("god rays");
+            }
+            let suffix = if volumetric.is_empty() {
+                String::new()
+            } else {
+                format!(" | {}", volumetric.join(" + "))
+            };
+            format!(
+                "{} | {}x{} rays | {} bounce{} | {}{}",
                 self.effective_mode().label(),
                 plan.grid.0,
                 plan.grid.1,
                 plan.bounces,
                 if plan.bounces == 1 { "" } else { "s" },
                 plan.reconstruction.label(),
+                suffix,
             )
         } else if self.settings.mode.enabled() {
             "on, nothing replaced".to_string()
@@ -499,6 +536,25 @@ impl Raywatcher {
             ui.small(format!("Writes to: {}", log_path.display()));
         }
         ui.separator();
+        ui.heading("Volumetric god rays");
+        ui.checkbox(&mut settings.godrays_enabled, "Enable independent volumetric god rays")
+            .on_hover_text("Separate celestial scattering from canopy fog. Uses shared light visibility; its distance and intensity do not affect fog.");
+        ui.add(egui::Slider::new(&mut settings.godrays_intensity, 0.0..=4.0).text("God-ray intensity"));
+        ui.add(egui::Slider::new(&mut settings.godrays_medium_density, 0.0..=0.002).text("God-ray medium density").step_by(0.00002));
+        ui.add(egui::Slider::new(&mut settings.godrays_medium_height, 128.0..=2048.0).text("God-ray medium height").step_by(32.0));
+        ui.add(egui::Slider::new(&mut settings.godrays_max_distance, godrays::MIN_DISTANCE..=godrays::MAX_DISTANCE)
+            .text("God-ray max distance (world units)").step_by(64.0));
+        ui.horizontal(|ui| {
+            ui.label("God-ray quality");
+            egui::ComboBox::from_id_source("raywatcher_godrays_quality")
+                .selected_text(settings.godrays_quality.label())
+                .show_ui(ui, |ui| {
+                    for quality in godrays::GodRayQuality::ALL {
+                        ui.selectable_value(&mut settings.godrays_quality, quality, quality.label());
+                    }
+                });
+        });
+        ui.checkbox(&mut settings.godrays_moon_enabled, "Moon god rays at night");
         ui.heading("Canopy-transmittance volumetric fog");
         ui.checkbox(
             &mut settings.canopy_fog_enabled,
@@ -786,6 +842,20 @@ impl Raywatcher {
         .expect("writing Raywatcher settings into String is infallible");
         writeln!(out, "debug_view={}", self.settings.debug_view.token())
             .expect("writing Raywatcher settings into String is infallible");
+        writeln!(out, "godrays_enabled={}", u8::from(self.settings.godrays_enabled))
+            .expect("writing Raywatcher settings into String is infallible");
+        writeln!(out, "godrays_intensity={}", self.settings.godrays_intensity)
+            .expect("writing Raywatcher settings into String is infallible");
+        writeln!(out, "godrays_medium_density={}", self.settings.godrays_medium_density)
+            .expect("writing Raywatcher settings into String is infallible");
+        writeln!(out, "godrays_medium_height={}", self.settings.godrays_medium_height)
+            .expect("writing Raywatcher settings into String is infallible");
+        writeln!(out, "godrays_max_distance={}", self.settings.godrays_max_distance)
+            .expect("writing Raywatcher settings into String is infallible");
+        writeln!(out, "godrays_quality={}", self.settings.godrays_quality.token())
+            .expect("writing Raywatcher settings into String is infallible");
+        writeln!(out, "godrays_moon_enabled={}", u8::from(self.settings.godrays_moon_enabled))
+            .expect("writing Raywatcher settings into String is infallible");
         writeln!(
             out,
             "canopy_fog_enabled={}",
@@ -928,6 +998,13 @@ impl Raywatcher {
         if let Some(v) = get("debug_view").and_then(|v| DebugView::parse(&v)) {
             s.debug_view = v;
         }
+        if let Some(v) = get("godrays_enabled").and_then(parse_flag) { s.godrays_enabled = v; }
+        if let Some(v) = get("godrays_intensity").and_then(|v| v.parse::<f32>().ok()) { s.godrays_intensity = v; }
+        if let Some(v) = get("godrays_medium_density").and_then(|v| v.parse::<f32>().ok()) { s.godrays_medium_density = v; }
+        if let Some(v) = get("godrays_medium_height").and_then(|v| v.parse::<f32>().ok()) { s.godrays_medium_height = v; }
+        if let Some(v) = get("godrays_max_distance").and_then(|v| v.parse::<f32>().ok()) { s.godrays_max_distance = v; }
+        if let Some(v) = get("godrays_quality").and_then(|v| godrays::GodRayQuality::parse(&v)) { s.godrays_quality = v; }
+        if let Some(v) = get("godrays_moon_enabled").and_then(parse_flag) { s.godrays_moon_enabled = v; }
         if let Some(v) = get("canopy_fog_enabled").and_then(parse_flag) {
             s.canopy_fog_enabled = v;
         }
@@ -1017,7 +1094,14 @@ impl Raywatcher {
             || s.canopy_fog_top_height != self.settings.canopy_fog_top_height
             || s.canopy_fog_distance != self.settings.canopy_fog_distance
             || s.canopy_fog_start_distance != self.settings.canopy_fog_start_distance
-            || s.canopy_shaft_strength != self.settings.canopy_shaft_strength;
+            || s.canopy_shaft_strength != self.settings.canopy_shaft_strength
+            || s.godrays_enabled != self.settings.godrays_enabled
+            || s.godrays_intensity != self.settings.godrays_intensity
+            || s.godrays_medium_density != self.settings.godrays_medium_density
+            || s.godrays_medium_height != self.settings.godrays_medium_height
+            || s.godrays_max_distance != self.settings.godrays_max_distance
+            || s.godrays_quality != self.settings.godrays_quality
+            || s.godrays_moon_enabled != self.settings.godrays_moon_enabled;
         self.settings = s;
         if reset {
             self.pending_reset = true;
@@ -1331,6 +1415,13 @@ mod tests {
         s.effects.contact_shadows = false;
         s.effects.moonlit_night = false;
         s.canopy_fog_enabled = true;
+        s.godrays_enabled = true;
+        s.godrays_intensity = 2.25;
+        s.godrays_medium_density = 0.00073;
+        s.godrays_medium_height = 1152.0;
+        s.godrays_max_distance = 3072.0;
+        s.godrays_quality = godrays::GodRayQuality::High;
+        s.godrays_moon_enabled = false;
         s.canopy_sun_quality = canopy::ShaftQuality::High;
         s.canopy_moon_shafts = false;
         s.canopy_fog_density = 0.082;
