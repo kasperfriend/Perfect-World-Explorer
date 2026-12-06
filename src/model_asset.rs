@@ -1042,6 +1042,24 @@ mod tests {
         (ecm, smd, bon)
     }
 
+    fn rig_files_with_missing_track() -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+        let mut files = rig_files(0);
+        let mut smd = b"MOXBDMSA".to_vec();
+        for value in [8, 0, 1, 0, 0] {
+            put_u32(&mut smd, value);
+        }
+        smd.resize(88, 0);
+        put_string(&mut smd, "rig.bon");
+        put_string(&mut smd, "");
+        put_string(&mut smd, "tcks_羽芒男");
+        put_string(&mut smd, "时装动作_天使弓箭_通用");
+        put_u32(&mut smd, 0.0_f32.to_bits());
+        put_u32(&mut smd, 1.0_f32.to_bits());
+        put_string(&mut smd, "时装动作_天使弓箭_通用.stck");
+        files.1 = smd;
+        files
+    }
+
     fn read_rig(path: &str, files: &(Vec<u8>, Vec<u8>, Vec<u8>)) -> Result<Vec<u8>, String> {
         match path {
             "models/a.ecm" => Ok(files.0.clone()),
@@ -1063,6 +1081,34 @@ mod tests {
         assert!(asset.skins.is_empty());
         assert_eq!(asset.model.skins, ["unselected.ski"]);
         assert_eq!(reads, ["models/a.ecm", "models/a.smd", "models/rig.bon"]);
+    }
+
+    #[test]
+    fn skinless_player_rig_treats_missing_external_stck_as_a_per_action_warning() {
+        let files = rig_files_with_missing_track();
+        let (asset, warnings) =
+            ModelAsset::load_without_skins_with_report("Models\\a.ecm", |path| {
+                read_rig(path, &files)
+            })
+            .unwrap();
+
+        assert_eq!(asset.tracks.len(), 1);
+        assert!(asset.tracks[0].is_none());
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(
+            warnings[0].contains("models/tcks_羽芒男/时装动作_天使弓箭_通用.stck"),
+            "{:?}",
+            warnings[0]
+        );
+        // The missing action clip must not prevent the otherwise valid rig
+        // from producing its authored bind pose.
+        asset.action_pose(0, 0.0, Mat4::IDENTITY).unwrap();
+
+        // Ordinary model loading remains strict; optionality is limited to
+        // native skinless player/pet rigs.
+        let error = ModelAsset::load_with("Models\\a.ecm", |path| read_rig(path, &files))
+            .unwrap_err();
+        assert!(error.contains("时装动作_天使弓箭_通用.stck"), "{error}");
     }
 
     #[test]
