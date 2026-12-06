@@ -604,7 +604,6 @@ fn godray_march(@builtin(global_invocation_id) id:vec3<u32>){
  // Three phase lobes provide a defined hierarchy: crisp forward shafts,
  // medium penumbrae, and a restrained broad halo. Their mix broadens with
  // camera-to-sample distance while view transmittance attenuates distant light.
- let distance_softening=smoothstep(max_dist*0.15,max_dist*0.90,t)*clamp(p.scattering.y,0.0,1.0);
  let sun_phase_primary=hg(sun_cos,p.medium.w)*12.5663706;
  let sun_phase_mid=hg(sun_cos,0.48)*12.5663706;
  let sun_phase_broad=hg(sun_cos,0.18)*12.5663706;
@@ -623,6 +622,7 @@ fn godray_march(@builtin(global_invocation_id) id:vec3<u32>){
   let sample_u=mix(u0,u1,0.2+jitter*0.6);
   let t=pow(sample_u,1.45)*max_dist;let ds=max(t1-t0,0.0);
   if(ds<=0.0){continue;}
+  let distance_softening=smoothstep(max_dist*0.15,max_dist*0.90,t)*clamp(p.scattering.y,0.0,1.0);
   let world=p.eye.xyz+ray*t;
   let height=clamp((world.y-p.medium.z)/max(p.medium.y,1.0),0.0,1.0);
   // Atmospheric density decreases with altitude rather than increasing above
