@@ -389,6 +389,16 @@ pub struct Settings {
     pub canopy_shaft_strength: f32,
     /// Full-resolution pixels per fog texel (1 = full, 2 = half, 4 = quarter, 8 = eighth).
     pub canopy_resolution_scale: u32,
+    /// Independent volumetric god rays, separate from canopy fog.
+    pub godrays_enabled: bool,
+    /// Additive HDR radiance multiplier (0..=4).
+    pub godrays_intensity: f32,
+    /// World-space maximum integration distance (256..=4096).
+    pub godrays_max_distance: f32,
+    /// Independent half-resolution march quality.
+    pub godrays_quality: super::godrays::GodRayQuality,
+    /// Permit moonlight scattering when the moon is above the horizon.
+    pub godrays_moon_enabled: bool,
 }
 
 /// Convert a camera-light warmness slider value (`-1.0` hot red .. `0.0` white .. `+1.0` cold blue)
@@ -443,6 +453,11 @@ impl Default for Settings {
             canopy_fog_start_distance: 0.0,
             canopy_shaft_strength: 1.0,
             canopy_resolution_scale: 4,
+            godrays_enabled: false,
+            godrays_intensity: 1.0,
+            godrays_max_distance: 2048.0,
+            godrays_quality: super::godrays::GodRayQuality::Medium,
+            godrays_moon_enabled: true,
         }
     }
 }
@@ -497,6 +512,9 @@ impl Settings {
         if !matches!(self.canopy_resolution_scale, 1 | 2 | 4 | 8) {
             self.canopy_resolution_scale = 4;
         }
+        self.godrays_intensity = finite_or(self.godrays_intensity, 1.0).clamp(0.0, 4.0);
+        self.godrays_max_distance =
+            finite_or(self.godrays_max_distance, 2048.0).clamp(256.0, 4096.0);
     }
 
     /// True when this configuration replaces at least one original effect, i.e.
