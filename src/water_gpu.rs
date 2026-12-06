@@ -1248,6 +1248,7 @@ impl WaterGpu {
         depth: &wgpu::TextureView,
         far: Option<(&wgpu::Buffer, &wgpu::Buffer, u32)>,
         near: (&wgpu::Buffer, &wgpu::Buffer, u32),
+        near_base_vertex: fn(u32) -> i32,
         scissor: Option<[u32; 4]>,
         far_runs: &[(u32, u32)],
         near_runs: &[(u32, u32)],
@@ -1301,7 +1302,7 @@ impl WaterGpu {
                 pass.set_pipeline(&self.edge_near);
                 pass.set_vertex_buffer(0, near.0.slice(..));
                 pass.set_index_buffer(near.1.slice(..), wgpu::IndexFormat::Uint32);
-                for (indices, base_vertex) in near_edge_draws(near_runs) {
+                for (indices, base_vertex) in near_edge_draws(near_runs, near_base_vertex) {
                     pass.draw_indexed(indices, base_vertex, 0..1);
                 }
             }
@@ -1442,35 +1443,35 @@ mod animation_tests {
 /// TerrainGpu::draw without allocating a temporary command list.
 fn near_edge_draws(
     runs: &[(u32, u32)],
+    base_vertex: fn(u32) -> i32,
 ) -> impl Iterator<Item = (std::ops::Range<u32>, i32)> + '_ {
-    runs.iter().map(|&(start, count)| {
-        (
-            start..start + count,
-            crate::terrain_gpu::near_terrain_base_vertex(start),
-        )
-    })
+    runs.iter()
+        .map(move |&(start, count)| (start..start + count, base_vertex(start)))
 }
 
 #[cfg(test)]
 mod near_edge_slot_tests {
     use super::near_edge_draws;
 
+    const TEST_INDEX_CAPACITY: u32 = 10;
+    const TEST_VERTEX_CAPACITY: i32 = 7;
+
+    fn test_base_vertex(index_start: u32) -> i32 {
+        (index_start / TEST_INDEX_CAPACITY) as i32 * TEST_VERTEX_CAPACITY
+    }
+
     #[test]
-    fn every_near_edge_run_uses_its_own_persistent_vertex_slot() {
-        const INDEX_CAPACITY: u32 =
-            (crate::terrain_lod::CELLS * crate::terrain_lod::CELLS * 6) as u32;
-        const VERTEX_CAPACITY: i32 =
-            ((crate::terrain_lod::CELLS + 1) * (crate::terrain_lod::CELLS + 1)) as i32;
-        let runs = [(0, 6), (INDEX_CAPACITY, 6), (3 * INDEX_CAPACITY, 12)];
+    fn every_near_edge_run_uses_the_base_vertex_for_its_own_slot() {
+        let runs = [(0, 6), (TEST_INDEX_CAPACITY, 6), (3 * TEST_INDEX_CAPACITY, 12)];
 
         assert_eq!(
-            near_edge_draws(&runs).collect::<Vec<_>>(),
+            near_edge_draws(&runs, test_base_vertex).collect::<Vec<_>>(),
             vec![
                 (0..6, 0),
-                (INDEX_CAPACITY..INDEX_CAPACITY + 6, VERTEX_CAPACITY),
+                (TEST_INDEX_CAPACITY..TEST_INDEX_CAPACITY + 6, TEST_VERTEX_CAPACITY),
                 (
-                    3 * INDEX_CAPACITY..3 * INDEX_CAPACITY + 12,
-                    3 * VERTEX_CAPACITY,
+                    3 * TEST_INDEX_CAPACITY..3 * TEST_INDEX_CAPACITY + 12,
+                    3 * TEST_VERTEX_CAPACITY,
                 ),
             ]
         );
