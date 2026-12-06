@@ -84,13 +84,23 @@ enum Data {
     Resident(Resident),
     Disk(Mutex<Disk>),
 }
+type EditLayer = HashMap<usize, (f32, [i8; 3])>;
+type EditSnapshot = Arc<Vec<Arc<EditLayer>>>;
+
+/// Look up the newest override first. Readers keep an immutable layer snapshot,
+/// so publishing another brush dab never invalidates an in-flight terrain build.
+fn edited_cell(layers: &[Arc<EditLayer>], index: usize) -> Option<(f32, [i8; 3])> {
+    layers.iter().rev().find_map(|layer| layer.get(&index).copied())
+}
+
 struct Store {
     len: usize,
     width: usize,
     side: usize,
     data: Data,
-    /// Sparse, non-destructive editor overlay shared by all readers.
-    edits: RwLock<Arc<HashMap<usize, (f32, [i8; 3])>>>,
+    /// Sparse, append-only editor deltas. Appending is proportional to the
+    /// current brush dab, not to the entire history of edited terrain cells.
+    edits: RwLock<EditSnapshot>,
     revision: AtomicU64,
 }
 #[derive(Clone)]
@@ -98,7 +108,7 @@ pub struct Heights(Arc<Store>);
 pub struct Normals(Arc<Store>);
 pub struct Reader {
     store: Arc<Store>,
-    edits: Arc<HashMap<usize, (f32, [i8; 3])>>,
+    edits: EditSnapshot,
     revision: u64,
     current: Option<(usize, Arc<Page>)>,
 }
@@ -109,7 +119,7 @@ impl From<Vec<f32>> for Heights {
             width: values.len(),
             side: 1,
             data: Data::Memory(values),
-            edits: RwLock::new(Arc::new(HashMap::new())),
+            edits: RwLock::new(Arc::new(Vec::new())),
             revision: AtomicU64::new(0),
         }))
     }
@@ -141,7 +151,7 @@ impl Heights {
             .write()
             .map_err(|_| "terrain edit lock poisoned")?;
         if !edits.is_empty() {
-            *edits = Arc::new(HashMap::new());
+            *edits = Arc::new(Vec::new());
             self.0.revision.fetch_add(1, Ordering::Release);
         }
         Ok(())
@@ -165,18 +175,34 @@ impl Heights {
             .edits
             .write()
             .map_err(|_| "terrain edit lock poisoned")?;
-        let mut next = (**edits).clone();
+        let mut delta = HashMap::with_capacity(cells.len());
         for (index, height, normal) in cells {
-            next.insert(*index, (*height, *normal));
+            delta.insert(*index, (*height, *normal));
+        }
+        let mut next = (**edits).clone();
+        next.push(Arc::new(delta));
+
+        // Bound lookup depth. Compaction is infrequent and preserves the same
+        // newest-write-wins semantics while keeping each ordinary commit cheap.
+        const MAX_EDIT_LAYERS: usize = 64;
+        if next.len() >= MAX_EDIT_LAYERS {
+            let mut merged = HashMap::new();
+            for layer in &next {
+                merged.extend(layer.iter().map(|(&index, &cell)| (index, cell)));
+            }
+            next.clear();
+            next.push(Arc::new(merged));
         }
         *edits = Arc::new(next);
         self.0.revision.fetch_add(1, Ordering::Release);
         Ok(())
     }
     pub fn at(&self, index: usize) -> f32 {
-        if let Some((height, _)) = self.0.edits.read().unwrap().get(&index) {
-            return *height;
+        let edits = self.0.edits.read().unwrap();
+        if let Some((height, _)) = edited_cell(edits.as_slice(), index) {
+            return height;
         }
+        drop(edits);
         match &self.0.data {
             Data::Memory(v) => v[index],
             Data::Resident(grid) => grid.heights[index],
@@ -219,13 +245,13 @@ impl Heights {
 }
 impl Normals {
     pub fn at(&self, index: usize) -> [i8; 3] {
-        if let Some((_, normal)) = self.0.edits.read().unwrap().get(&index) {
-            return *normal;
+        let edits = self.0.edits.read().unwrap();
+        if let Some((_, normal)) = edited_cell(edits.as_slice(), index) {
+            return normal;
         }
         if let Data::Resident(grid) = &self.0.data {
             return grid.normals[index];
         }
-        let edits = self.0.edits.read().unwrap();
         let revision = self.0.revision.load(Ordering::Acquire);
         Reader {
             store: Arc::clone(&self.0),
@@ -316,7 +342,7 @@ impl Reader {
         if index >= self.store.len {
             return Err(format!("terrain cell {index} out of bounds"));
         }
-        if let Some(cell) = self.edits.get(&index).copied() {
+        if let Some(cell) = edited_cell(self.edits.as_slice(), index) {
             return Ok(cell);
         }
         match &self.store.data {
@@ -342,8 +368,8 @@ impl Reader {
         Ok((page.heights[local], page.normals[local]))
     }
     pub fn height(&mut self, index: usize) -> f32 {
-        if let Some((height, _)) = self.edits.get(&index) {
-            return *height;
+        if let Some((height, _)) = edited_cell(self.edits.as_slice(), index) {
+            return height;
         }
         match &self.store.data {
             Data::Memory(values) => return values[index],
@@ -356,8 +382,8 @@ impl Reader {
         self.current.as_ref().unwrap().1.heights[local]
     }
     pub fn normal(&mut self, index: usize) -> [i8; 3] {
-        if let Some((_, normal)) = self.edits.get(&index) {
-            return *normal;
+        if let Some((_, normal)) = edited_cell(self.edits.as_slice(), index) {
+            return normal;
         }
         match &self.store.data {
             Data::Memory(_) => {
@@ -1359,6 +1385,25 @@ mod tests {
             one
         );
         assert!(source_identity(header, &sub, &["missing".to_string()]).is_err());
+    }
+
+    #[test]
+    fn editor_overlay_layers_compact_without_changing_latest_values() {
+        let dir = Temp::new();
+        let (heights, normals) = fixture(&dir.0, 224, false);
+        let index = 5 * 32 + 7;
+        let mut old_reader = heights.reader();
+        for revision in 1..=130 {
+            heights
+                .apply_cells(&[(index, revision as f32, [revision as i8, 0, 0])])
+                .unwrap();
+        }
+        assert_eq!(heights.revision(), 130);
+        assert_eq!(heights.at(index), 130.0);
+        assert_eq!(normals.at(index), [130, 0, 0]);
+        assert_eq!(old_reader.cell(index).unwrap(), (height(7, 5), normal(7, 5)));
+        assert_eq!(heights.reader().cell(index).unwrap(), (130.0, [130, 0, 0]));
+        assert!(heights.0.edits.read().unwrap().len() < 64);
     }
 
     #[test]
