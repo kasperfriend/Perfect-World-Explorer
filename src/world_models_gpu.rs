@@ -43,9 +43,8 @@ struct Producer {
     /// Current distance fade, 0..1, ramped toward the target at 1/3000 per ms.
     fade: f32,
 }
-/// Keep thread startup out of small pose batches. A scoped worker should
-/// receive enough models to amortize the OS thread/join cost; available
-/// parallelism is process-static, so query it only once.
+/// Keep small pose batches on the render thread. Larger batches are split
+/// across workers that remain alive for the lifetime of the process.
 const POSE_MODELS_PER_WORKER: usize = 256;
 const MAX_POSE_WORKERS: usize = 16;
 
@@ -99,7 +98,7 @@ impl PersistentWorkerPool {
 
 /// Run disjoint work on persistent process-lifetime workers. The caller-owned
 /// context remains alive until every worker acknowledges completion.
-pub(crate) fn run_persistent_tasks(
+fn run_persistent_tasks(
     context: usize,
     task: PersistentTask,
     workers: usize,
@@ -111,6 +110,8 @@ pub(crate) fn run_persistent_tasks(
         return;
     }
     let (completed_tx, completed_rx) = std::sync::mpsc::sync_channel(workers);
+    let mut submitted = 0usize;
+    let mut panic_payload = None;
     for worker_index in 0..workers {
         let job = PersistentJob {
             context,
@@ -118,13 +119,23 @@ pub(crate) fn run_persistent_tasks(
             task,
             completed: completed_tx.clone(),
         };
-        if pool.senders[worker_index].send(job).is_err() {
-            panic!("persistent render worker {worker_index} stopped unexpectedly");
+        if pool.senders[worker_index].send(job).is_ok() {
+            submitted += 1;
+        } else {
+            // A worker that failed to start (or was externally stopped) must
+            // not leave the stack-backed task context in use after this call.
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+                task(context, worker_index)
+            }));
+            if let Err(payload) = result {
+                if panic_payload.is_none() {
+                    panic_payload = Some(payload);
+                }
+            }
         }
     }
     drop(completed_tx);
-    let mut panic_payload = None;
-    for _ in 0..workers {
+    for _ in 0..submitted {
         match completed_rx.recv() {
             Ok(Ok(())) => {}
             Ok(Err(payload)) if panic_payload.is_none() => panic_payload = Some(payload),

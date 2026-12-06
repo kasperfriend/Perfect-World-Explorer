@@ -343,7 +343,7 @@ impl SceneRandom {
 mod tests {
     use super::*;
     #[test]
-    fn fixed_step_clock_is_rate_independent_and_bounds_long_stalls() {
+    fn fixed_step_clock_catches_up_every_millisecond_after_long_stalls() {
         let mut clock = FixedStepClock::default();
         assert_eq!(clock.advance(7), 0);
         assert!((clock.alpha() - 0.875).abs() < f32::EPSILON);
@@ -351,8 +351,8 @@ mod tests {
         assert_eq!(clock.alpha(), 0.0);
         assert_eq!(clock.advance(249), 31);
         assert!((clock.alpha() - 0.125).abs() < f32::EPSILON);
-        assert_eq!(clock.advance(1000), 31);
-        assert!(clock.alpha() < 1.0);
+        assert_eq!(clock.advance(1000), 125);
+        assert!((clock.alpha() - 0.125).abs() < f32::EPSILON);
     }
 
     #[test]
