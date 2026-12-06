@@ -44,7 +44,10 @@ fn candidate_buffer_bytes(candidate_capacity: u64, max_binding: u64) -> u64 {
 fn candidate_work_budget(candidate_capacity: u64, max_workgroups: u32) -> u32 {
     let workgroups = u64::from(max_workgroups.max(1));
     let dispatch_capacity = workgroups.saturating_mul(workgroups).saturating_mul(128);
-    candidate_capacity.min(dispatch_capacity).min(8192).max(1) as u32
+    candidate_capacity
+        .min(dispatch_capacity)
+        .min(u64::from(MAX_CANDIDATES))
+        .max(1) as u32
 }
 
 fn storage_buffer(
@@ -439,7 +442,7 @@ mod tests {
 
     #[test]
     fn candidate_buffer_is_bounded_by_the_sampled_work_budget() {
-        assert_eq!(candidate_buffer_bytes(8192, 128 * 1024 * 1024), 8192 * 4);
+        assert_eq!(candidate_buffer_bytes(2048, 128 * 1024 * 1024), 2048 * 4);
         assert_eq!(candidate_buffer_bytes(8192, 1024), 1024);
         assert_eq!(candidate_buffer_bytes(0, 16), 4);
     }
