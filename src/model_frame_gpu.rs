@@ -310,7 +310,8 @@ impl Default for UnifiedLodPolicy {
 }
 impl UnifiedLodPolicy {
     pub fn level(self, distance: f32, previous: u8) -> u8 {
-        if !distance.is_finite() || distance < 0.0 { return 0; }
+        if !distance.is_finite() { return 0; }
+        let distance = distance.max(0.0);
         let near = self.near_distance.max(0.0);
         let far = self.far_distance.max(near);
         let h = self.hysteresis.max(0.0);
@@ -322,6 +323,16 @@ impl UnifiedLodPolicy {
             _ if distance <= far => 2,
             _ => 1,
         }
+    }
+    /// Strict-boundary variant used by the native terrain block selector.
+    pub fn level_exclusive(self, distance: f32) -> u8 {
+        if !distance.is_finite() { return 0; }
+        let distance = distance.max(0.0);
+        let near = self.near_distance.max(0.0);
+        let far = self.far_distance.max(near);
+        if near > 0.0 && distance < near { 3 }
+        else if far > 0.0 && distance < far { 2 }
+        else { 1 }
     }
     pub fn scenery_scale(self, distance: f32, previous: u8) -> f32 {
         match self.level(distance, previous) { 3 => 1.0, 2 => 0.5, _ => 0.25 }
