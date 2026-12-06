@@ -144,45 +144,87 @@ impl Assets {
                 gender.name()
             ));
         }
+
+        // Many inspected clients ship body rigs but omit the per-character
+        // userdata INIs. The native defaults are neutral values, so retain the
+        // actual client rig and use those values instead of rejecting it.
         let path = class.default_ini(gender);
-        let bytes = self.read(&path)?;
-        let mut design = CharacterDesign::from_default_ini(class, gender, &bytes)
-            .map_err(|error| format!("{path}: {error}"))?;
+        let (mut design, missing_ini) = if self.contains(&path) {
+            let bytes = self.read(&path)?;
+            (
+                CharacterDesign::from_default_ini(class, gender, &bytes)
+                    .map_err(|error| format!("{path}: {error}"))?,
+                false,
+            )
+        } else {
+            (CharacterDesign::new(class, gender), true)
+        };
         design.clamp(&self.bounds);
-        if self.body_variants(class, gender).is_empty() {
+
+        let variants = self.body_variants(class, gender);
+        if variants.is_empty() {
             return Err(format!(
-                "no complete body/head/face variant for {} {}",
+                "no loadable body ECM/SKI variant for {} {}",
                 class.name(),
                 gender.name()
             ));
         }
-        if !self
-            .body_variants(class, gender)
-            .contains(&design.customize.body_id)
-        {
-            return Err(format!(
-                "{} {} default body ID {} has incomplete authentic assets",
+        if !variants.contains(&design.customize.body_id) {
+            let requested = design.customize.body_id;
+            design.customize.body_id = variants[0];
+            self.push_compatibility_warning(format!(
+                "{} {} body variant {requested} is absent; using the first body variant actually present ({})",
                 class.name(),
                 gender.name(),
-                design.customize.body_id
+                variants[0]
+            ));
+        }
+        if missing_ini {
+            self.push_compatibility_warning(format!(
+                "{} {} has no {}; using neutral appearance settings",
+                class.name(),
+                gender.name(),
+                path
+            ));
+        }
+        if !self.has_face_rig(class, gender, design.customize.body_id) {
+            self.push_compatibility_warning(format!(
+                "{} {} has a body rig but no complete native head/face asset set; Walker will render the body's own head geometry and disable separate face assembly",
+                class.name(),
+                gender.name()
             ));
         }
         Ok(design)
     }
 
-    /// Only variants with the complete native body, head, BON and SKI set are
-    /// offered. In particular, numbered assets use bodyID + 1 and are never
-    /// substituted with a different race's model.
+    fn push_compatibility_warning(&mut self, warning: String) {
+        self.catalog_warning = Some(match self.catalog_warning.take() {
+            Some(existing) if !existing.is_empty() => format!("{existing}; {warning}"),
+            _ => warning,
+        });
+    }
+
+    /// Body variants are discovered independently from the optional head and
+    /// face assets. Several later clients ship a valid body ECM/SKI and BON but
+    /// no separate head SKI or face BON/SKI; those rigs remain renderable using
+    /// their own body geometry and must not borrow another class's face.
+    /// Numbered body assets use bodyID + 1.
     pub fn body_variants(&self, class: Class, gender: Gender) -> Vec<u16> {
+        if !self.contains(&class.body_model(gender)) {
+            return Vec::new();
+        }
         let count = if class.numbered_body() { 16 } else { 1 };
         (0..count)
-            .filter(|&body_id| {
-                self.contains(&class.body_skin(gender, body_id))
-                    && self.contains(&class.head_skin(gender, body_id))
-                    && self.contains(&class.face_asset(gender, body_id, "bon"))
-                    && self.contains(&class.face_asset(gender, body_id, "ski"))
-            })
+            .filter(|&body_id| self.contains(&class.body_skin(gender, body_id)))
             .collect()
+    }
+
+    /// Whether the selected body variant can also assemble the separate native
+    /// head/face rig. This is optional for a body-only character.
+    pub fn has_face_rig(&self, class: Class, gender: Gender, body_id: u16) -> bool {
+        self.contains(&class.head_skin(gender, body_id))
+            && self.contains(&class.face_asset(gender, body_id, "bon"))
+            && self.contains(&class.face_asset(gender, body_id, "ski"))
     }
 
     pub fn apply_preset(&mut self, design: &mut CharacterDesign, path: &str) -> Result<(), String> {
