@@ -2119,8 +2119,8 @@ unsafe extern "system" fn launch_proc(hwnd: Hwnd, msg: u32, wparam: usize, lpara
             0
         }
         0x0005 => {
-            // WM_SIZE: keep the loading and render child HWNDs fitted to the
-            // persistent top-level client area through every mode transition.
+            // WM_SIZE: re-centre the native-size loading child and resize
+            // the renderer child to the host client area through every mode transition.
             resize_child_windows(hwnd);
             0
         }
