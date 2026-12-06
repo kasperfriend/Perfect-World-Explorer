@@ -2108,6 +2108,10 @@ impl Architect {
     }
 
     fn add_selected_asset_at_position(&mut self, position: [f32; 3]) {
+        if !position.iter().all(|value| value.is_finite()) {
+            self.status = "Cannot place an asset at a non-finite world position.".into();
+            return;
+        }
         if !self.project.source_map.is_empty()
             && !self.current_map_id.is_empty()
             && !self
@@ -2199,7 +2203,9 @@ impl Architect {
         let before = self.project.objects.clone();
         let mut created = Vec::new();
         for (_, asset, position) in items {
-            if !self.renderer_placeable_asset(&asset) {
+            if !position.iter().all(|value| value.is_finite())
+                || !self.renderer_placeable_asset(&asset)
+            {
                 continue;
             }
             let portable_asset = self.portable_asset_path(&asset);
