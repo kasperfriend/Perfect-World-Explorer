@@ -789,7 +789,7 @@ pub(super) fn starter_design(
             item.slot == slot
                 && item.required_level == 1
                 && item.item_level == 0
-                && item.class_mask & class.bit() != 0
+                && class_mask_allows_id(item.class_mask, class.index() as u32)
         })
     })
     .collect();

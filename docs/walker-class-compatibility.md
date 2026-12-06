@@ -57,10 +57,13 @@ numeric IDs and reported without inventing a name or race.
   models are not generally compatible with the HD rigs, so old rig/item paths
   must not be reused as a fallback.
 
-Class compatibility masks remain 32-bit class-ID bitsets. The shared mask
-helper safely handles IDs 0-31 and refuses out-of-range shifts; this makes
-catalogue filtering explicit without claiming that an unsupported player rig
-can be rendered.
+For the currently assembled legacy classes (IDs 0-11), the loaded catalogue's
+class-compatibility masks are applied when listing weapons, armor, flights,
+mounts, face options and presets. The shift helper is bounds-checked. This
+does **not** establish the encoding used by newer clients: reverse-engineering
+notes for the 1.8.9 client report a remapped 16-bit item-class field for IDs
+16 and above. Walker does not yet decode or claim compatibility for those
+new-class item masks, and it does not offer those classes as spawned characters.
 
 ## Client-data limits
 

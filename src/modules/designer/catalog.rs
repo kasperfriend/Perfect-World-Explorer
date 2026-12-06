@@ -2125,9 +2125,11 @@ mod tests {
         assert!(!class_allows_gender_id(12, Gender::Male));
         assert!(class_allows_gender_id(13, Gender::Male));
         assert!(!class_allows_gender_id(13, Gender::Female));
-        assert!(class_mask_allows_id(1 << 16, 16));
-        assert!(class_mask_allows_id(1 << 17, 17));
+        // IDs 0-11 are the compatibility-mask range validated against the
+        // bundled item catalogues. Newer 1.8.9 item masks need their own
+        // client-specific remapping and are not assumed to be direct shifts.
+        assert!(class_mask_allows_id(1 << 11, 11));
+        assert!(!class_mask_allows_id(1 << 11, 10));
         assert!(!class_mask_allows_id(u32::MAX, 32));
-        assert!(!class_mask_allows_id(1 << 11, 17));
     }
 }
