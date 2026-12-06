@@ -6,6 +6,8 @@
 //! composite; it does not depend on canopy fog's density or integration range.
 
 use glam::{Mat4, Vec3};
+#[cfg(not(target_arch = "wasm32"))]
+use std::time::Instant;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum GodRayQuality { Low, #[default] Medium, High }
@@ -257,6 +259,7 @@ mod gpu {
             depth:&TextureView,motion:&TextureView,motion_coverage:&TextureView,has_object_motion:bool,
             unjittered_view_projection:Mat4,visibility:&super::super::light_visibility::LightVisibilityViews<'_>,
         ) {
+            let encode_started = Instant::now();
             self.resize(device,frame.extent);self.active=false;
             if settings.godrays_intensity<=0.0 { self.invalidate_history();return; }
             let sun_transform=visibility.sun_transform.unwrap_or_else(||super::super::light_visibility::light_map_transform(frame.eye,frame.celestial_shafts.sun_direction));
@@ -334,8 +337,8 @@ mod gpu {
             self.history_index=write;self.previous_view_projection=Some(unjittered_view_projection);
             self.previous_sources=Some(sources);self.active=true;
             if frame.frame % 60 == 0 {
-                crate::diag!(TimingFrame, "[Raywatcher][GodRays] frame={} march={} steps half_extent={}x{} distance={:.0} intensity={:.2}",
-                    frame.frame, "exponential", settings.godrays_quality.steps(), hw, hh,
+                crate::diag!(TimingFrame, "[Raywatcher][GodRays] frame={} encode_cpu_ms={:.3} march=exponential steps={} half_extent={}x{} distance={:.0} intensity={:.2}",
+                    frame.frame, encode_started.elapsed().as_secs_f64() * 1000.0, settings.godrays_quality.steps(), hw, hh,
                     effective_distance(settings.godrays_max_distance, frame.far), settings.godrays_intensity);
             }
         }
