@@ -2655,8 +2655,10 @@ pub fn is_fsr4_supported_gpu(name: &str) -> bool {
         .any(|family| name.contains(family));
     let apu_name = [
         "ryzen ai max 300",
+        "ryzen ai max 395",
         "ryzen ai max 400",
         "ryzen ai 9 300",
+        "ryzen ai 9 365",
         "ryzen ai 9 400",
         "ryzen ai z2 extreme",
         "ryzen z2 extreme",
