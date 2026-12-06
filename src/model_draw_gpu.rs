@@ -672,6 +672,7 @@ impl Draw {
                     sampler,
                     &params[index],
                     &instance_buffer,
+                    &culled_instance_buffer,
                     &uniform,
                     uniform_base_offset,
                     uniform_slot_stride as u32,
