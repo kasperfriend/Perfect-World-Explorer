@@ -932,8 +932,7 @@ impl Draw {
             });
         }
         let mut instance_cull_output = Vec::with_capacity(
-            std::mem::size_of::<u32>()
-                + std::mem::size_of_val(instance_draw_args.as_slice()),
+            std::mem::size_of::<u32>() + std::mem::size_of_val(instance_draw_args.as_slice()),
         );
         instance_cull_output.extend_from_slice(bytemuck::bytes_of(&0u32));
         instance_cull_output.extend_from_slice(bytemuck::cast_slice(&instance_draw_args));
