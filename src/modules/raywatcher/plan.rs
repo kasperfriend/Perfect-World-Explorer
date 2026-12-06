@@ -654,7 +654,7 @@ impl Plan {
             reconstruction,
             grid: ((render.0 / ray_scale).max(1), (render.1 / ray_scale).max(1)),
             render,
-            replace_raster: settings.replace_raster,
+            replace_raster: settings.effects.count() > 0 && settings.replace_raster,
             point_light_shadows: settings.point_light_shadows,
             debug_view: settings.debug_view,
         }
