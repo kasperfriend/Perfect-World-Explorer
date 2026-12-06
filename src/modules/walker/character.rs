@@ -735,7 +735,7 @@ fn starter_loadout(class: Class) -> (u32, [u32; 4]) {
         Assassin => 26331,                               // Bonerazor (Assassin-only record)
         Psychic => 26332,                                // Lesser Soulsphere (Psychic-only record)
         Wizard | Venomancer | Cleric => 2251,            // Wand
-        Seeker | Mystic | Duskblade | Stormbringer => 0, // No decoded item catalogue for these client revisions.
+        Seeker | Mystic | Duskblade | Stormbringer => 0, // Select from the loaded catalogue below.
     };
     // Heavy, light, and arcane armor respectively: upper, wrist, lower, foot.
     let armor = match class {
