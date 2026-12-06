@@ -656,8 +656,20 @@ fn target_texture(
     )
 }
 
-/// Native or 2x-per-axis temporal history, bounded by the device texture limit.
-/// 200% uses four times as many history texels as the output.
+/// Keep ping-pong color and depth history below a conservative allocation budget.
+/// The estimate reserves 24 bytes per texel (8-byte color plus 4-byte depth in
+/// each of two history slots), deliberately overestimating common 8-bit targets.
+const TAA_HISTORY_BUDGET_BYTES: u64 = 512 * 1024 * 1024;
+
+fn taa_history_estimated_bytes(extent: (u32, u32)) -> u64 {
+    u64::from(extent.0.max(1))
+        .saturating_mul(u64::from(extent.1.max(1)))
+        .saturating_mul(24)
+}
+
+/// Native or 2x-per-axis temporal history, bounded by texture and memory limits.
+/// 200% uses four times as many history texels as the output; on large displays
+/// it falls back to native history rather than reserving hundreds of extra MiB.
 fn taa_history_extent(
     output_extent: (u32, u32),
     history_scale: u8,
@@ -665,11 +677,35 @@ fn taa_history_extent(
 ) -> (u32, u32) {
     let (width, height) = (output_extent.0.max(1), output_extent.1.max(1));
     let limit = max_dimension.max(1);
-    if history_scale >= 200 && width <= limit / 2 && height <= limit / 2 {
-        (width * 2, height * 2)
+    let doubled = (width.saturating_mul(2), height.saturating_mul(2));
+    if history_scale >= 200
+        && width <= limit / 2
+        && height <= limit / 2
+        && taa_history_estimated_bytes(doubled) <= TAA_HISTORY_BUDGET_BYTES
+    {
+        doubled
     } else {
         (width, height)
     }
+}
+
+/// Detect a discontinuous view-projection change even when the caller did not
+/// explicitly flag a camera cut. A normal frame-to-frame pan is far below these
+/// thresholds; a teleport or a large one-frame rotation discards stale history.
+fn taa_camera_discontinuity(previous: glam::Mat4, current: glam::Mat4) -> bool {
+    let previous = previous.to_cols_array();
+    let current = current.to_cols_array();
+    let mut max_delta = 0.0f32;
+    let mut delta_squared = 0.0f32;
+    for (before, after) in previous.into_iter().zip(current) {
+        if !before.is_finite() || !after.is_finite() {
+            return true;
+        }
+        let delta = (after - before).abs();
+        max_delta = max_delta.max(delta);
+        delta_squared += delta * delta;
+    }
+    max_delta > 2.0 || delta_squared > 3.0
 }
 
 #[repr(C)]
@@ -1239,9 +1275,14 @@ impl RenderScale {
         history_filter: crate::view_settings::TaaHistoryFilter,
     ) {
         self.ensure_taa_targets(device, history_scale);
-        if camera_cut {
+        let automatic_camera_cut = self
+            .taa_previous_vp
+            .map(|previous| taa_camera_discontinuity(previous, current_vp))
+            .unwrap_or(false);
+        if camera_cut || automatic_camera_cut {
             self.taa_history_valid = false;
             self.taa_previous_vp = None;
+            self.taa_previous_jitter = (0.0, 0.0);
         }
 
         let next_index = 1 - self.taa_history_index;
@@ -2192,6 +2233,26 @@ mod tests {
         assert_eq!(samples.len(), 8);
         assert!(samples.iter().all(|(x, y)| x.abs() < 0.5 && y.abs() < 0.5));
         assert_ne!(samples[0], samples[1]);
+    }
+
+    #[test]
+    fn temporal_history_extent_respects_a_memory_budget_as_well_as_texture_limits() {
+        assert_eq!(taa_history_extent((1920, 1080), 200, 8192), (3840, 2160));
+        assert_eq!(taa_history_extent((3440, 1440), 200, 8192), (6880, 2880));
+        assert_eq!(taa_history_extent((3840, 2160), 200, 8192), (3840, 2160));
+        assert!(taa_history_estimated_bytes((3840, 2160)) <= TAA_HISTORY_BUDGET_BYTES);
+        assert!(taa_history_estimated_bytes((7680, 4320)) > TAA_HISTORY_BUDGET_BYTES);
+    }
+
+    #[test]
+    fn temporal_camera_cut_detection_ignores_small_motion_and_rejects_jumps() {
+        let identity = glam::Mat4::IDENTITY;
+        let small_pan = glam::Mat4::from_translation(glam::Vec3::new(0.1, 0.0, 0.0));
+        let teleport = glam::Mat4::from_translation(glam::Vec3::new(3.0, 0.0, 0.0));
+        let hard_turn = glam::Mat4::from_rotation_y(std::f32::consts::FRAC_PI_2);
+        assert!(!taa_camera_discontinuity(identity, small_pan));
+        assert!(taa_camera_discontinuity(identity, teleport));
+        assert!(taa_camera_discontinuity(identity, hard_turn));
     }
 
     #[test]
