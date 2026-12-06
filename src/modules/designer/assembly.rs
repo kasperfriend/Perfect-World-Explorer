@@ -335,121 +335,121 @@ impl Character {
                     (ModelAsset, FaceSkinSlots, Vec<FaceTextureStage>, Vec<BoneControl>, usize, Mat4),
                     String,
                 > {
-        let face_bon = design
-            .class
-            .face_asset(design.gender, design.customize.body_id, "bon");
-        let face_ski = design
-            .class
-            .face_asset(design.gender, design.customize.body_id, "ski");
-        let mut face_model = ModelAsset::load_static_skins_with(
-            &face_bon,
-            std::slice::from_ref(&face_ski),
-            |path| assets.read(path),
-        )?;
-        let mut face_skins = FaceSkinSlots::default();
-        let customized = &effective_design.customize.face;
+                    let face_bon = design
+                        .class
+                        .face_asset(design.gender, design.customize.body_id, "bon");
+                    let face_ski = design
+                        .class
+                        .face_asset(design.gender, design.customize.body_id, "ski");
+                    let mut face_model = ModelAsset::load_static_skins_with(
+                        &face_bon,
+                        std::slice::from_ref(&face_ski),
+                        |path| assets.read(path),
+                    )?;
+                    let mut face_skins = FaceSkinSlots::default();
+                    let customized = &effective_design.customize.face;
 
-        if customized.id_hair_model != 0 {
-            match assets
-                .catalog
-                .hair_item(customized.id_hair_model as u32)
-                .cloned()
-            {
-                Some(item) => {
-                    if let Some(skin) = load_optional_face_skin(
-                        assets,
-                        &item.skin,
-                        &format!("hair model {}", item.id),
-                        &mut warnings,
-                    ) {
-                        let index = face_model.skins.len();
-                        face_model.model.skins.push(item.skin.clone());
-                        face_model.skins.push(skin);
-                        face_skins.hair = Some(index);
+                    if customized.id_hair_model != 0 {
+                        match assets
+                            .catalog
+                            .hair_item(customized.id_hair_model as u32)
+                            .cloned()
+                        {
+                            Some(item) => {
+                                if let Some(skin) = load_optional_face_skin(
+                                    assets,
+                                    &item.skin,
+                                    &format!("hair model {}", item.id),
+                                    &mut warnings,
+                                ) {
+                                    let index = face_model.skins.len();
+                                    face_model.model.skins.push(item.skin.clone());
+                                    face_model.skins.push(skin);
+                                    face_skins.hair = Some(index);
+                                }
+                            }
+                            None => warnings.push(format!(
+                                "hair model ID {} is absent from elements.data; no hair skin was added",
+                                customized.id_hair_model
+                            )),
+                        }
                     }
-                }
-                None => warnings.push(format!(
-                    "hair model ID {} is absent from elements.data; no hair skin was added",
-                    customized.id_hair_model
-                )),
-            }
-        }
-        if design.gender == Gender::Male && customized.id_moustache_skin != 0 {
-            match assets
-                .catalog
-                .moustache_item(customized.id_moustache_skin as u32)
-                .cloned()
-            {
-                Some(item) => {
-                    if let Some(skin) = load_optional_face_skin(
-                        assets,
-                        &item.path,
-                        &format!("goatee skin {}", item.id),
-                        &mut warnings,
-                    ) {
-                        let index = face_model.skins.len();
-                        face_model.model.skins.push(item.path.clone());
-                        face_model.skins.push(skin);
-                        face_skins.goatee = Some(index);
+                    if design.gender == Gender::Male && customized.id_moustache_skin != 0 {
+                        match assets
+                            .catalog
+                            .moustache_item(customized.id_moustache_skin as u32)
+                            .cloned()
+                        {
+                            Some(item) => {
+                                if let Some(skin) = load_optional_face_skin(
+                                    assets,
+                                    &item.path,
+                                    &format!("goatee skin {}", item.id),
+                                    &mut warnings,
+                                ) {
+                                    let index = face_model.skins.len();
+                                    face_model.model.skins.push(item.path.clone());
+                                    face_model.skins.push(skin);
+                                    face_skins.goatee = Some(index);
+                                }
+                            }
+                            None => warnings.push(format!(
+                                "goatee skin ID {} is absent from elements.data; no goatee skin was added",
+                                customized.id_moustache_skin
+                            )),
+                        }
                     }
-                }
-                None => warnings.push(format!(
-                    "goatee skin ID {} is absent from elements.data; no goatee skin was added",
-                    customized.id_moustache_skin
-                )),
-            }
-        }
-        if design.gender == Gender::Male
-            && design.class != Class::Barbarian
-            && customized.id_faling_skin != 0
-        {
-            match assets
-                .catalog
-                .faling_item(customized.id_faling_skin as u32)
-                .cloned()
-            {
-                Some(item) => {
-                    if let Some(skin) = load_optional_face_skin(
-                        assets,
-                        &item.path,
-                        &format!("faling skin {}", item.id),
-                        &mut warnings,
-                    ) {
-                        let index = face_model.skins.len();
-                        face_model.model.skins.push(item.path.clone());
-                        face_model.skins.push(skin);
-                        face_skins.faling = Some(index);
+                    if design.gender == Gender::Male
+                        && design.class != Class::Barbarian
+                        && customized.id_faling_skin != 0
+                    {
+                        match assets
+                            .catalog
+                            .faling_item(customized.id_faling_skin as u32)
+                            .cloned()
+                        {
+                            Some(item) => {
+                                if let Some(skin) = load_optional_face_skin(
+                                    assets,
+                                    &item.path,
+                                    &format!("faling skin {}", item.id),
+                                    &mut warnings,
+                                ) {
+                                    let index = face_model.skins.len();
+                                    face_model.model.skins.push(item.path.clone());
+                                    face_model.skins.push(skin);
+                                    face_skins.faling = Some(index);
+                                }
+                            }
+                            None => warnings.push(format!(
+                                "faling skin ID {} is absent from elements.data; no faling skin was added",
+                                customized.id_faling_skin
+                            )),
+                        }
                     }
-                }
-                None => warnings.push(format!(
-                    "faling skin ID {} is absent from elements.data; no faling skin was added",
-                    customized.id_faling_skin
-                )),
-            }
-        }
 
-        let mut texture_stages = Vec::new();
-        apply_face_textures_and_colors(
-            &effective_design,
-            &face_skins,
-            &mut face_model,
-            assets,
-            &mut texture_stages,
-            &mut warnings,
-        )?;
+                    let mut texture_stages = Vec::new();
+                    apply_face_textures_and_colors(
+                        &effective_design,
+                        &face_skins,
+                        &mut face_model,
+                        assets,
+                        &mut texture_stages,
+                        &mut warnings,
+                    )?;
 
-        let face_config = FaceConfig::load(assets)?;
-        let face_resources = FaceResources::load(&effective_design, assets, &mut warnings);
-        let rig = face::evaluate_face(
-            &face_model.skeleton,
-            face_config,
-            &effective_design,
-            &face_resources,
-        )?;
-        let face_controls = rig
-            .controlled_bones()
-            .map(|(bone, matrix)| BoneControl { bone, matrix })
-            .collect::<Vec<_>>();
+                    let face_config = FaceConfig::load(assets)?;
+                    let face_resources = FaceResources::load(&effective_design, assets, &mut warnings);
+                    let rig = face::evaluate_face(
+                        &face_model.skeleton,
+                        face_config,
+                        &effective_design,
+                        &face_resources,
+                    )?;
+                    let face_controls = rig
+                        .controlled_bones()
+                        .map(|(bone, matrix)| BoneControl { bone, matrix })
+                        .collect::<Vec<_>>();
 
 
                     let face_neck = bone_index(&face_model.skeleton, "脖子对齐")
