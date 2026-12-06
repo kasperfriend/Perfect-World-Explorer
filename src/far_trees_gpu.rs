@@ -2168,7 +2168,7 @@ impl FarTrees {
 }
 
 #[cfg(test)]
-mod tests {
+mod tree_frustum_tests {
     use super::tree_in_frustum;
 
     #[test]
@@ -2182,8 +2182,7 @@ mod tests {
             [0., 0., -1., 10.],
         ];
         assert!(tree_in_frustum(&planes, [0., 0., 0.], 12.));
-        // Radius is 1.5 * height, so a tree at x=-28 is entirely beyond
-        // the left plane while one at x=-27 still intersects its guard sphere.
+        // Radius is 1.5 * height: x=-29 is fully outside; x=-28 is tangent.
         assert!(!tree_in_frustum(&planes, [-29., 0., 0.], 12.));
         assert!(tree_in_frustum(&planes, [-28., 0., 0.], 12.));
     }
@@ -2201,6 +2200,7 @@ mod tests {
         assert!(!tree_in_frustum(&planes, [-30., 0., 0.], 4.));
         assert!(tree_in_frustum(&planes, [-12., 0., 0.], 4.));
     }
+}
 
 #[cfg(test)]
 mod tests {
