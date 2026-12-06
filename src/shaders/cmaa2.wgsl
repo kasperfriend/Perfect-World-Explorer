@@ -68,6 +68,7 @@ const EXTRA_SHARPNESS: bool = false;
 const NO_ITEM: u32 = 0xFFFFFFFFu;
 const COUNT_CANDIDATES: u32 = 0u;
 const COUNT_ITEMS: u32 = 1u;
+const COUNT_CANDIDATE_STRIDE: u32 = 2u;
 const MAX_LINE_LENGTH: f32 = 86.0;
 const SYMMETRY_CORRECTION: f32 = 0.22;
 const EDGE_KERNEL: u32 = 16u;
@@ -75,27 +76,6 @@ const CANDIDATE_THREADS: u32 = 128u;
 const MAX_ITEMS_PER_QUAD: u32 = 32u;
 const BLEND_ITEM_SLOTS: u32 = 768u;
 const MAX_CANDIDATE_COUNT: u32 = 65536u;
-
-// Keep a spatially distributed subset once the frame exceeds the work budget.
-// Rounding the stride to a power of two makes the hash mask cheap in the shader;
-// the odd multipliers spread adjacent pixels over different buckets.
-fn candidate_is_selected(pixel: vec2<i32>) -> bool {
-    let dimensions = vec2<u32>(image_size());
-    let total_pixels = dimensions.x * dimensions.y;
-    let requested_stride = max(
-        1u,
-        (total_pixels + MAX_CANDIDATE_COUNT - 1u) / MAX_CANDIDATE_COUNT,
-    );
-    var stride = 1u;
-    loop {
-        if stride >= requested_stride { break; }
-        stride = stride << 1u;
-    }
-    let x = u32(pixel.x);
-    let y = u32(pixel.y);
-    let hash = (x * 0x8da6b343u) ^ (y * 0xd8163841u) ^ (x * y * 0xcb1ab31fu);
-    return (hash & (stride - 1u)) == 0u;
-}
 // Workgroups per row of an indirect dispatch; longer lists wrap to further rows, which keeps
 // every dimension within the device limit at any extent.
 const DISPATCH_ROW: u32 = 4096u;
@@ -267,9 +247,9 @@ fn collect_candidates(pixel: vec2<i32>) -> u32 {
         let e = confirmed[i];
         let corner = e.x * e.y + e.y * e.z + e.z * e.w + e.w * e.x;
         let at = pixel + vec2<i32>(i32(i & 1u), i32(i >> 1u));
-        if corner != 0.0 && in_image(at) && candidate_is_selected(at) {
+        if corner != 0.0 && in_image(at) {
             let slot = atomicAdd(&control[COUNT_CANDIDATES], 1u);
-            if slot < min(arrayLength(&candidates), MAX_CANDIDATE_COUNT) {
+            if slot < arrayLength(&candidates) {
                 candidates[slot] = pixel_index(at);
             }
         }
@@ -327,7 +307,13 @@ fn cmaa2_edges(
 @compute @workgroup_size(1, 1, 1)
 fn cmaa2_candidate_args() {
     let count = min(atomicLoad(&control[COUNT_CANDIDATES]), arrayLength(&candidates));
-    let groups = (count + CANDIDATE_THREADS - 1u) / CANDIDATE_THREADS;
+    // Preserve every candidate in ordinary scenes. Only oversubscribed frames
+    // stride through the candidate list, with the indirect dispatch bounded to
+    // MAX_CANDIDATE_COUNT invocations.
+    let candidate_stride = max(1u, (count + MAX_CANDIDATE_COUNT - 1u) / MAX_CANDIDATE_COUNT);
+    atomicStore(&control[COUNT_CANDIDATE_STRIDE], candidate_stride);
+    let dispatch_count = (count + candidate_stride - 1u) / candidate_stride;
+    let groups = (dispatch_count + CANDIDATE_THREADS - 1u) / CANDIDATE_THREADS;
     let x = min(groups, DISPATCH_ROW);
     dispatch_args[0] = x;
     dispatch_args[1] = select(1u, (groups + x - 1u) / max(x, 1u), groups > 0u);
@@ -562,7 +548,9 @@ fn cmaa2_candidates(
         atomicStore(&blend_item_count, 0u);
     }
     workgroupBarrier();
-    let candidate = (group.y * groups.x + group.x) * CANDIDATE_THREADS + local;
+    let dispatch_index = (group.y * groups.x + group.x) * CANDIDATE_THREADS + local;
+    let candidate_stride = atomicLoad(&control[COUNT_CANDIDATE_STRIDE]);
+    let candidate = dispatch_index * candidate_stride;
     let count = min(atomicLoad(&control[COUNT_CANDIDATES]), arrayLength(&candidates));
     if candidate < count {
         process_candidate(pixel_at(candidates[candidate]));

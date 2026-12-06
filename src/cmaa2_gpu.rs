@@ -9,7 +9,7 @@ use crate::mem_stats::{Category, TrackedGpuBuffer};
 
 const SHADER: &str = include_str!("shaders/cmaa2.wgsl");
 const EDGE_GROUP_PIXELS: u32 = 28;
-const CONTROL_BYTES: u64 = 8;
+const CONTROL_BYTES: u64 = 12;
 const ARGUMENT_BYTES: u64 = 12;
 const MAX_CANDIDATES: u64 = 65_536;
 const MAX_BLEND_ITEMS: u64 = 262_144;
@@ -54,12 +54,9 @@ impl Buffers {
                  above this device's {max_binding}-byte storage-binding limit"
             ));
         }
-        // Candidate work is the expensive part of CMAA2: each selected pixel can
-        // walk several edge runs and append multiple deferred blends. Keep the
-        // storage and dispatch bounded even on 4K/ultrawide windows.
-        let candidate_bytes = (pixels.div_ceil(4).max(16) * 4)
-            .min(MAX_CANDIDATES * 4)
-            .min(max_binding);
+        // Keep all detected candidates; the args pass limits processing only when
+        // their actual count exceeds MAX_CANDIDATES. This preserves sparse edges.
+        let candidate_bytes = (pixels.div_ceil(4).max(16) * 4).min(max_binding);
         let item_bytes = (pixels.div_ceil(2).max(32) * 8)
             .min(MAX_BLEND_ITEMS * 8)
             .min(max_binding);
@@ -357,7 +354,8 @@ mod tests {
         assert_eq!(MAX_CANDIDATES, 65_536);
         assert_eq!(MAX_BLEND_ITEMS, 262_144);
         assert!(SHADER.contains("MAX_CANDIDATE_COUNT"));
-        assert!(SHADER.contains("candidate_is_selected"));
+        assert!(SHADER.contains("COUNT_CANDIDATE_STRIDE"));
+        assert!(SHADER.contains("let candidate_stride = atomicLoad"));
     }
 
     #[test]
