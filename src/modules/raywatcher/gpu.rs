@@ -6600,42 +6600,21 @@ impl RaywatcherGpu {
     /// Copy the preserved native raster image into the destination for a
     /// volumetrics-only frame. This is deliberately separate from blit_to(),
     /// which copies the core ray-traced output.
+    /// Copy the preserved native raster image into the destination for a
+    /// volumetrics-only frame. This is deliberately separate from blit_to(),
+    /// which copies the core ray-traced output.
     fn blit_raster_copy_to(
         &mut self,
         device: &wgpu::Device,
         encoder: &mut wgpu::CommandEncoder,
         destination: &wgpu::Texture,
     ) {
-        let Some((source_format, extent, source_texture, source_view, _)) =
-            self.raster_copy.as_ref()
-        else {
+        let Some((_, extent, _, source_view, _)) = self.raster_copy.as_ref() else {
             return;
         };
         let width = destination.width().min(extent.0);
         let height = destination.height().min(extent.1);
         if width == 0 || height == 0 {
-            return;
-        }
-        if destination.format() == *source_format {
-            encoder.copy_texture_to_texture(
-                wgpu::ImageCopyTexture {
-                    texture: source_texture,
-                    mip_level: 0,
-                    origin: wgpu::Origin3d::ZERO,
-                    aspect: wgpu::TextureAspect::All,
-                },
-                wgpu::ImageCopyTexture {
-                    texture: destination,
-                    mip_level: 0,
-                    origin: wgpu::Origin3d::ZERO,
-                    aspect: wgpu::TextureAspect::All,
-                },
-                wgpu::Extent3d {
-                    width,
-                    height,
-                    depth_or_array_layers: 1,
-                },
-            );
             return;
         }
 
