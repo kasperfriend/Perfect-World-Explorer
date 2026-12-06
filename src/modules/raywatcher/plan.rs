@@ -618,15 +618,19 @@ impl Plan {
         if !settings.replaces_effects() {
             return Plan::OFF;
         }
-        if settings.mode == RayTracingMode::Hardware && !hardware_rays {
+        if settings.effects.count() > 0 && settings.mode == RayTracingMode::Hardware && !hardware_rays {
             // The caller falls back to Software before it gets here, but a plan
             // must never promise a path the adapter cannot run.
             return Plan::OFF;
         }
         let render = (render.0.max(1), render.1.max(1));
-        let budget = match settings.mode {
-            RayTracingMode::Hardware => Self::HARDWARE_GRID_BUDGET,
-            _ => Self::SOFTWARE_GRID_BUDGET,
+        let budget = if settings.effects.count() == 0 {
+            Self::SOFTWARE_GRID_BUDGET
+        } else {
+            match settings.mode {
+                RayTracingMode::Hardware => Self::HARDWARE_GRID_BUDGET,
+                _ => Self::SOFTWARE_GRID_BUDGET,
+            }
         };
         let ray_scale = grid_scale(render, budget, settings.samples);
         let mut reconstruction = settings.reconstruction;
