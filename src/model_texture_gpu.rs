@@ -426,7 +426,9 @@ impl TrackedTexture {
     /// Exact compatibility key for a D2 texture-array group. Only textures
     /// created by our uploader carry COPY_SRC and can be compacted into arrays.
     pub fn array_compatibility(&self) -> Option<(u32, u32, u32, wgpu::TextureFormat)> {
-        if !self.copy_source { return None; }
+        if !self.copy_source {
+            return None;
+        }
         let size = self.texture.size();
         (size.depth_or_array_layers == 1).then_some((
             size.width,
