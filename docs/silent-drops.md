@@ -4,9 +4,9 @@ Every place a loader can lose a value without saying so, classified. Generated b
 
 | category | sites |
 |---|---|
-| named | 10 |
+| named | 12 |
 | unreachable | 0 |
-| probe | 48 |
+| probe | 49 |
 | fix | 0 |
 | ? | 0 |
 
@@ -32,11 +32,11 @@ Every place a loader can lose a value without saying so, classified. Generated b
 | `src/dlss/loader.rs` | 1105 | `ok-question` | **probe** | `bytes.get(offset..offset + 4)?.try_into().ok()?,` |
 | `src/gfx_effect_gpu.rs` | 839 | `else-continue` | **named** | `else {` |
 | `src/gfx_effect_gpu.rs` | 919 | `else-continue` | **named** | `else {` |
-| `src/gpu.rs` | 2099 | `else-continue` | **named** | `} else {` |
-| `src/gpu.rs` | 2145 | `else-continue` | **named** | `} else {` |
-| `src/gpu.rs` | 4039 | `let-underscore` | **named** | `let _ = sender.send(world);` |
-| `src/gpu.rs` | 6598 | `else-continue` | **probe** | `} else {` |
-| `src/gpu.rs` | 7573 | `else-continue` | **probe** | `} else {` |
+| `src/gpu.rs` | 2104 | `else-continue` | **named** | `} else {` |
+| `src/gpu.rs` | 2150 | `else-continue` | **named** | `} else {` |
+| `src/gpu.rs` | 4044 | `let-underscore` | **named** | `let _ = sender.send(world);` |
+| `src/gpu.rs` | 6603 | `else-continue` | **probe** | `} else {` |
+| `src/gpu.rs` | 7578 | `else-continue` | **probe** | `} else {` |
 | `src/grass_random.rs` | 144 | `else-continue` | **probe** | `else {` |
 | `src/loading_screen.rs` | 292 | `ok-question` | **probe** | `let number = number.parse::<u32>().ok()?;` |
 | `src/modules/librarian/elements.rs` | 31 | `ok-question` | **probe** | `let raw: [u8; 4] = bytes.get(..4)?.try_into().ok()?;` |
@@ -68,6 +68,9 @@ Every place a loader can lose a value without saying so, classified. Generated b
 | `src/texture_resolution.rs` | 340 | `else-continue` | **probe** | `} else {` |
 | `src/water.rs` | 496 | `ok-question` | **probe** | `let word = u32::from_le_bytes(b[p..p + 4].try_into().ok()?);` |
 | `src/water.rs` | 837 | `else-continue` | **named** | `else {` |
+| `src/windows_setup.rs` | 970 | `ok-question` | **probe** | `.ok()?;` |
+| `src/windows_setup.rs` | 1865 | `let-underscore` | **named** | `let _ = ready_tx.send(());` |
+| `src/windows_setup.rs` | 1900 | `let-underscore` | **named** | `let _ = ready_tx.send(());` |
 | `src/world_audio.rs` | 342 | `else-continue` | **named** | `} else {` |
 | `src/world_catalog.rs` | 286 | `else-continue` | **named** | `else {` |
 | `src/world_catalog.rs` | 562 | `ok-question` | **probe** | `let number = digits.parse::<u32>().ok()?;` |
