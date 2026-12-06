@@ -252,8 +252,8 @@ mod gpu {
 
         pub(crate) fn record(
             &mut self,device:&wgpu::Device,queue:&wgpu::Queue,encoder:&mut wgpu::CommandEncoder,
-            timestamp_queries: Option<&wgpu::QuerySet>,
             frame:&super::super::frame::FrameParams,settings:&super::super::plan::Settings,
+            timestamp_queries: Option<&wgpu::QuerySet>,
             depth:&TextureView,motion:&TextureView,motion_coverage:&TextureView,has_object_motion:bool,
             unjittered_view_projection:Mat4,visibility:&super::super::light_visibility::LightVisibilityViews<'_>,
         ) {
