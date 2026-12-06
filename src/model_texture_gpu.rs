@@ -983,6 +983,7 @@ fn upload_image(
         TrackedTexture {
             texture,
             _allocation: allocation,
+            copy_source: false,
         },
         alpha_texture,
     ))
