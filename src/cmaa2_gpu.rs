@@ -622,7 +622,11 @@ mod tests {
         );
         let target = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("CMAA2 synthetic diagonal target"),
-            size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
