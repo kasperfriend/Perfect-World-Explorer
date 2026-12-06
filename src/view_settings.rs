@@ -68,8 +68,8 @@ impl Antialiasing {
             "xess_native_aa" => Some(Self::XessNativeAa),
             "taa" => Some(Self::Taa),
             "taau" => Some(Self::TaaU),
-            "ssaa" | "ssaa1_1x" | "ssaa1_2x" | "ssaa1_25x" | "ssaa1_5x"
-            | "ssaa2x" | "ssaa3x" | "ssaa4x" => Some(Self::Ssaa),
+            "ssaa" | "ssaa1_1x" | "ssaa1_2x" | "ssaa1_25x" | "ssaa1_5x" | "ssaa2x" | "ssaa3x"
+            | "ssaa4x" => Some(Self::Ssaa),
             _ => None,
         }
     }
@@ -1902,7 +1902,8 @@ effect_shaft=up\neffect_distance=125.5\nlogging_mask=7\nlogging_dir=C:\\pwe-logs
             ("ssaa3x", 173.2),
             ("ssaa4x", 200.0),
         ] {
-            let decoded = ViewSettings::decode(&format!("resolution_scale=100\nantialiasing={token}"));
+            let decoded =
+                ViewSettings::decode(&format!("resolution_scale=100\nantialiasing={token}"));
             assert_eq!(decoded.antialiasing, Antialiasing::Ssaa);
             assert_eq!(decoded.resolution_scale, scale);
             assert_eq!(ViewSettings::decode(&decoded.encode()), decoded);
