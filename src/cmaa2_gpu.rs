@@ -426,7 +426,8 @@ mod tests {
     fn work_lists_have_hard_per_frame_caps() {
         assert_eq!(MAX_BLEND_ITEMS, 262_144);
         assert!(SHADER.contains("const MAX_CANDIDATE_COUNT: u32 = 8192u;"));
-        assert!(SHADER.contains("min(atomicLoad(&control[COUNT_CANDIDATE_LIMIT]), MAX_CANDIDATE_COUNT)"));
+        assert!(SHADER
+            .contains("min(atomicLoad(&control[COUNT_CANDIDATE_LIMIT]), MAX_CANDIDATE_COUNT)"));
         assert!(SHADER.contains("COUNT_CANDIDATE_ROW"));
         assert!(SHADER.contains("fn candidate_sample_hash"));
         assert!(SHADER.contains("let sample_stride"));

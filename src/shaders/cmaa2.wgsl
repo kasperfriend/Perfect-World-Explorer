@@ -540,8 +540,12 @@ fn process_candidate(pixel: vec2<i32>) {
 // Applies the Z blends queued in workgroup memory, spread over every thread of the group.
 fn expand_blend_items(local: u32) {
     let total = min(BLEND_ITEM_SLOTS, atomicLoad(&blend_item_count));
-    let loops = (total + (CANDIDATE_THREADS - 1u) - local) / CANDIDATE_THREADS;
-    for (var turn = 0u; turn < loops; turn++) {
+    // Threads whose lane is beyond the queued item count must not consume
+    // uninitialized workgroup memory. Compute the remaining iterations only
+    // after proving that this lane owns at least one queued item.
+    if local < total {
+        let loops = 1u + (total - 1u - local) / CANDIDATE_THREADS;
+        for (var turn = 0u; turn < loops; turn++) {
         let item = blend_items[turn * CANDIDATE_THREADS + local];
         let horizontal = ((item.y >> 31u) & 1u) != 0u;
         let inverted = ((item.y >> 30u) & 1u) != 0u;
@@ -552,6 +556,7 @@ fn expand_blend_items(local: u32) {
         let z = ZShape(start, horizontal, inverted, 0.0, vec2<f32>(0.0));
         let color = z_blend_color(start, z, step_index, src_offset, lerp_k);
         store_color_sample(start + z_step_right(z) * i32(step_index), color, true);
+        }
     }
 }
 
