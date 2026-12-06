@@ -1184,10 +1184,10 @@ fn paint_loading_art(dc: *mut c_void, art: &LoadingArt) {
     }
 }
 
-/// Blit only `top..bottom` of the artwork.
+/// Blit only `top..bottom` of the artwork, preserving native pixels.
 ///
-/// During an active resize the previous completed bitmap is stretched to the
-/// current client size. The final cover crop is rebuilt once the size settles.
+/// Source and destination rows and columns are identical. A mismatched client
+/// area is filled around the unscaled image rather than cropping or resampling it.
 fn paint_loading_art_band(
     dc: *mut c_void,
     art: &LoadingArt,
@@ -1688,14 +1688,12 @@ fn monitor_work_area(hwnd: Hwnd) -> Option<WindowRect> {
 /// Runs on the loading thread before the window is shown, so a corrupt archive
 /// can only cost this one step: every failure is reported and the window falls
 /// back to its plain background instead of failing the world load.
-/// The loading picture for a destination, decoded and fitted.
+/// The loading picture for a destination, decoded at its original pixel size.
 ///
 /// `location` is the destination's identity when the load is switching worlds:
 /// its map id and the client's own names for it. The picture is matched against
 /// the archive by those names, then by the session pin, then falls back to a
-/// random picture from the family that suits the window's aspect ratio. A
-/// destination that names no art in the archive takes the random fallback and
-/// says so in the log; nothing is invented to fill the gap.
+/// random picture. The selected image is never fitted to the display or host window.
 fn loading_background(
     element: &Path,
     width: u32,
