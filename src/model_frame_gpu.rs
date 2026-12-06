@@ -260,7 +260,7 @@ pub struct ClusteredLightData {
     pub cluster_count: u32,
 }
 impl ClusteredLightData {
-    pub fn upload(device: &wgpu::Device, queue: &wgpu::Queue,
+    pub fn upload(device: &wgpu::Device,
                   headers: &[ClusterHeader], indices: &[u32], lights: &[ClusterLight]) -> Result<Self, String> {
         if headers.is_empty() || lights.len() > u32::MAX as usize || indices.iter().any(|i| *i as usize >= lights.len()) {
             return Err("invalid clustered light data".into());
@@ -277,7 +277,6 @@ impl ClusteredLightData {
             label: Some("clustered scene lights"), contents: bytemuck::cast_slice(lights),
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
         });
-        let _ = queue;
         Ok(Self { headers: headers_buffer, indices: indices_buffer, lights: light_buffer,
                   cluster_count: headers.len() as u32 })
     }
