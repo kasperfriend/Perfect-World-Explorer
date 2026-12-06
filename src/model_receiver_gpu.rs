@@ -569,8 +569,7 @@ fn animation_params_for_pose(
 ) -> Result<Option<AnimationSampleParams>, String> {
     match (&pose.hierarchy.animation, &palette.animation) {
         (Some(clip), Some(resources))
-            if std::sync::Arc::ptr_eq(clip, &resources.stream.clip)
-                && same_animation_clip_content(&resources.stream.clip, clip) =>
+            if same_animation_clip_content(&resources.stream.clip, clip) =>
         {
             if !pose.hierarchy.animation_seconds.is_finite() {
                 return Err("GPU animation sample time is nonfinite".into());
