@@ -527,7 +527,7 @@ impl StaticGrid {
             if primary_matches(light.position, 10.0, diffuse, ambient, attenuation) {
                 continue;
             }
-            out.push(crate::model_frame_gpu::ClusterLight {
+            out.push(T::from(ClusterLightCandidate {
                 position_radius: [
                     light.position[0],
                     light.position[1],
@@ -537,7 +537,7 @@ impl StaticGrid {
                 color: diffuse,
                 attenuation: [0.0, 0.4, 0.0, 0.0],
                 ambient,
-            });
+            }));
         }
     }
     /// Rebuild the dynamic list each frame. The client takes at most three
