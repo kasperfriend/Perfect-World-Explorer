@@ -299,7 +299,16 @@ struct WorldCullInput {
 #[repr(C)]
 struct WorldCullParams {
     planes: [[f32; 4]; 6],
+    view_projection: [[f32; 4]; 4],
+    hiz_info: [u32; 4],
     counts: [u32; 4],
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct WorldCullKey {
+    frustum: [[f32; 4]; 6],
+    view_projection: [[f32; 4]; 4],
+    hiz_info: [u32; 4],
 }
 
 /// Fixed-slot GPU culling for static world scenery. One output argument record
@@ -312,7 +321,9 @@ struct WorldGpuCull {
     _input: wgpu::Buffer,
     layout: wgpu::BindGroupLayout,
     outputs: [wgpu::Buffer; 2],
-    prepared_frusta: [Option<[[f32; 4]; 6]>; 2],
+    _dummy_hiz_texture: wgpu::Texture,
+    dummy_hiz_view: wgpu::TextureView,
+    prepared_keys: [Option<WorldCullKey>; 2],
 }
 
 const WORLD_CULL_SHADER: &str = r#"
@@ -323,6 +334,8 @@ struct CullInput {
 };
 struct CullParams {
     planes: array<vec4<f32>, 6>,
+    view_projection: mat4x4<f32>,
+    hiz_info: vec4<u32>,
     counts: vec4<u32>,
 };
 struct DrawIndexedArgs {
@@ -335,6 +348,90 @@ struct DrawIndexedArgs {
 @group(0) @binding(0) var<storage, read> commands: array<CullInput>;
 @group(0) @binding(1) var<uniform> params: CullParams;
 @group(0) @binding(2) var<storage, read_write> output: array<DrawIndexedArgs>;
+@group(0) @binding(3) var depth_pyramid: texture_2d<f32>;
+
+fn finite_f32(value: f32) -> bool {
+    return value >= -3.0e38 && value <= 3.0e38;
+}
+
+// Reversed-Z conservative occlusion. Any near-plane crossing, invalid clip,
+// empty/off-screen rectangle or clear-depth hole retains the draw.
+fn occluded(aabb_min: vec3<f32>, aabb_max: vec3<f32>) -> bool {
+    if params.hiz_info.w == 0u || params.hiz_info.z == 0u {
+        return false;
+    }
+    var pixel_min = vec2<f32>(1.0e20, 1.0e20);
+    var pixel_max = vec2<f32>(-1.0e20, -1.0e20);
+    var nearest_depth = 0.0;
+    for (var corner = 0u; corner < 8u; corner += 1u) {
+        let use_max = vec3<bool>(
+            (corner & 1u) != 0u,
+            (corner & 2u) != 0u,
+            (corner & 4u) != 0u
+        );
+        let point = select(aabb_min, aabb_max, use_max);
+        let clip = params.view_projection * vec4<f32>(point, 1.0);
+        if !finite_f32(clip.w) || clip.w <= 0.001 {
+            return false;
+        }
+        let ndc = clip.xyz / clip.w;
+        if !finite_f32(ndc.x) || !finite_f32(ndc.y) || !finite_f32(ndc.z)
+            || ndc.z < 0.0 || ndc.z >= 1.0 {
+            return false;
+        }
+        let pixel = vec2<f32>(
+            (ndc.x * 0.5 + 0.5) * f32(params.hiz_info.x),
+            (0.5 - ndc.y * 0.5) * f32(params.hiz_info.y)
+        );
+        pixel_min = min(pixel_min, pixel);
+        pixel_max = max(pixel_max, pixel);
+        nearest_depth = max(nearest_depth, ndc.z);
+    }
+    if pixel_max.x < 0.0 || pixel_max.y < 0.0
+        || pixel_min.x >= f32(params.hiz_info.x)
+        || pixel_min.y >= f32(params.hiz_info.y) {
+        return false;
+    }
+    let min_pixel = vec2<i32>(
+        max(0.0, floor(pixel_min.x) - 2.0),
+        max(0.0, floor(pixel_min.y) - 2.0)
+    );
+    let max_pixel = vec2<i32>(
+        min(f32(params.hiz_info.x - 1u), ceil(pixel_max.x) + 2.0),
+        min(f32(params.hiz_info.y - 1u), ceil(pixel_max.y) + 2.0)
+    );
+    var selected_mip = params.hiz_info.z - 1u;
+    for (var mip = 0u; mip < params.hiz_info.z; mip += 1u) {
+        let shift = mip;
+        let x0 = u32(min_pixel.x) >> shift;
+        let y0 = u32(min_pixel.y) >> shift;
+        let x1 = u32(max_pixel.x) >> shift;
+        let y1 = u32(max_pixel.y) >> shift;
+        if x1 - x0 < 2u && y1 - y0 < 2u {
+            selected_mip = mip;
+            break;
+        }
+    }
+    let mip_size = textureDimensions(depth_pyramid, i32(selected_mip));
+    let shift = selected_mip;
+    let x0 = min(u32(min_pixel.x) >> shift, mip_size.x - 1u);
+    let y0 = min(u32(min_pixel.y) >> shift, mip_size.y - 1u);
+    let x1 = min(u32(max_pixel.x) >> shift, mip_size.x - 1u);
+    let y1 = min(u32(max_pixel.y) >> shift, mip_size.y - 1u);
+    let threshold = nearest_depth + 0.002;
+    if !finite_f32(threshold) || threshold >= 1.0 {
+        return false;
+    }
+    for (var y = y0; y <= y1; y += 1u) {
+        for (var x = x0; x <= x1; x += 1u) {
+            let depth = textureLoad(depth_pyramid, vec2<i32>(i32(x), i32(y)), i32(selected_mip)).r;
+            if !finite_f32(depth) || depth <= 0.0 || depth <= threshold {
+                return false;
+            }
+        }
+    }
+    return true;
+}
 
 @compute @workgroup_size(64)
 fn cull(@builtin(global_invocation_id) id: vec3<u32>) {
@@ -350,6 +447,9 @@ fn cull(@builtin(global_invocation_id) id: vec3<u32>) {
         if (dot(plane.xyz, support) + plane.w < 0.0) {
             visible = false;
         }
+    }
+    if visible && occluded(command.min.xyz, command.max.xyz) {
+        visible = false;
     }
     let index_count = select(0u, command.draw.y - command.draw.x, visible);
     let instance_count = select(0u, 1u, visible);
@@ -442,6 +542,16 @@ impl WorldGpuCull {
                     },
                     count: None,
                 },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
             ],
         });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -455,12 +565,38 @@ impl WorldGpuCull {
             module: &shader,
             entry_point: "cull",
         });
+        let dummy_hiz_texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("world scenery disabled Hi-Z fallback"),
+            size: wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::R32Float,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        let dummy_hiz_view = dummy_hiz_texture.create_view(&wgpu::TextureViewDescriptor {
+            label: Some("world scenery disabled Hi-Z view"),
+            format: Some(wgpu::TextureFormat::R32Float),
+            dimension: Some(wgpu::TextureViewDimension::D2),
+            aspect: wgpu::TextureAspect::All,
+            base_mip_level: 0,
+            mip_level_count: Some(1),
+            base_array_layer: 0,
+            array_layer_count: Some(1),
+        });
         Some(Self {
             pipeline,
             _input: input,
             layout,
             outputs,
-            prepared_frusta: [None, None],
+            _dummy_hiz_texture: dummy_hiz_texture,
+            dummy_hiz_view,
+            prepared_keys: [None, None],
         })
     }
 
@@ -471,14 +607,36 @@ impl WorldGpuCull {
         frustum: [[f32; 4]; 6],
         sdr_only: bool,
         count: usize,
+        hiz: Option<(&crate::hiz::Pyramid, [[f32; 4]; 4])>,
     ) {
         use wgpu::util::DeviceExt;
         let variant = usize::from(sdr_only);
-        if self.prepared_frusta[variant] == Some(frustum) {
+        let (view_projection, hiz_info, hiz_view) = if let Some((pyramid, matrix)) = hiz {
+            let (width, height) = pyramid.extent();
+            (
+                matrix,
+                [width, height, pyramid.levels().len() as u32, 1],
+                pyramid.view(),
+            )
+        } else {
+            (
+                glam::Mat4::IDENTITY.to_cols_array_2d(),
+                [1, 1, 1, 0],
+                &self.dummy_hiz_view,
+            )
+        };
+        let key = WorldCullKey {
+            frustum,
+            view_projection,
+            hiz_info,
+        };
+        if self.prepared_keys[variant] == Some(key) {
             return;
         }
         let params = WorldCullParams {
             planes: frustum,
+            view_projection,
+            hiz_info,
             counts: [count as u32, u32::from(sdr_only), 0, 0],
         };
         // Every view recorded in a frame encoder gets its own immutable
@@ -506,6 +664,10 @@ impl WorldGpuCull {
                     binding: 2,
                     resource: self.outputs[variant].as_entire_binding(),
                 },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::TextureView(hiz_view),
+                },
             ],
         });
         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
@@ -515,7 +677,7 @@ impl WorldGpuCull {
         pass.set_pipeline(&self.pipeline);
         pass.set_bind_group(0, &bind, &[]);
         pass.dispatch_workgroups((count as u32).div_ceil(64), 1, 1);
-        self.prepared_frusta[variant] = Some(frustum);
+        self.prepared_keys[variant] = Some(key);
     }
 }
 
@@ -2862,6 +3024,7 @@ impl GpuPage {
         list: &mut WorldDrawList,
         frustum: &[[f32; 4]; 6],
         sdr_only: bool,
+        hiz: Option<(&crate::hiz::Pyramid, [[f32; 4]; 4])>,
     ) {
         let frustum = cached_culling_frustum(*frustum);
         if crate::indirect_args::multi_draw(device) {
@@ -2869,7 +3032,7 @@ impl GpuPage {
                 list.gpu_cull = WorldGpuCull::new(device, &list.cmds);
             }
             if let Some(cull) = list.gpu_cull.as_mut() {
-                cull.prepare(device, encoder, frustum, sdr_only, list.cmds.len());
+                cull.prepare(device, encoder, frustum, sdr_only, list.cmds.len(), hiz);
                 return;
             }
         }
