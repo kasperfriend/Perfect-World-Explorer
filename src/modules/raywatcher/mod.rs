@@ -369,7 +369,14 @@ impl Raywatcher {
         } else {
             None
         };
-        let summary = if plan.trace {
+        let summary = if plan.trace && plan.effects.count() == 0 && self.settings.godrays_enabled {
+            format!(
+                "{} | god rays | {}x{} half-resolution volume",
+                self.effective_mode().label(),
+                plan.render.0.div_ceil(2),
+                plan.render.1.div_ceil(2),
+            )
+        } else if plan.trace {
             let volumetric = if self.settings.godrays_enabled { " | god rays" } else { "" };
             format!(
                 "{} | {}x{} rays | {} bounce{} | {}{}",
