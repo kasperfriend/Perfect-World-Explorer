@@ -308,10 +308,10 @@ struct WorldCullParams {
 /// one page are submitted as one multi-draw call, preserving authored order.
 struct WorldGpuCull {
     pipeline: wgpu::ComputePipeline,
-    input: wgpu::Buffer,
-    uniforms: [wgpu::Buffer; 2],
+    // Retained because the bind groups reference the immutable input data.
+    _input: wgpu::Buffer,
+    layout: wgpu::BindGroupLayout,
     outputs: [wgpu::Buffer; 2],
-    binds: [wgpu::BindGroup; 2],
     prepared_frusta: [Option<[[f32; 4]; 6]>; 2],
 }
 
@@ -393,17 +393,6 @@ impl WorldGpuCull {
             contents: input_bytes,
             usage: wgpu::BufferUsages::STORAGE,
         });
-        let uniforms = std::array::from_fn(|variant| {
-            let params = WorldCullParams {
-                planes: [[0.0; 4]; 6],
-                counts: [commands.len() as u32, variant as u32, 0, 0],
-            };
-            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("world scenery culling view parameters"),
-                contents: bytemuck::bytes_of(&params),
-                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            })
-        });
         let outputs = std::array::from_fn(|variant| {
             device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some(if variant == 0 {
@@ -466,44 +455,24 @@ impl WorldGpuCull {
             module: &shader,
             entry_point: "cull",
         });
-        let binds = std::array::from_fn(|variant| {
-            device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("world scenery culling view resources"),
-                layout: &layout,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: input.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: uniforms[variant].as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: outputs[variant].as_entire_binding(),
-                    },
-                ],
-            })
-        });
         Some(Self {
             pipeline,
-            input,
-            uniforms,
+            _input: input,
+            layout,
             outputs,
-            binds,
             prepared_frusta: [None, None],
         })
     }
 
     fn prepare(
         &mut self,
-        queue: &wgpu::Queue,
+        device: &wgpu::Device,
         encoder: &mut wgpu::CommandEncoder,
         frustum: [[f32; 4]; 6],
         sdr_only: bool,
         count: usize,
     ) {
+        use wgpu::util::DeviceExt;
         let variant = usize::from(sdr_only);
         if self.prepared_frusta[variant] == Some(frustum) {
             return;
@@ -512,13 +481,39 @@ impl WorldGpuCull {
             planes: frustum,
             counts: [count as u32, u32::from(sdr_only), 0, 0],
         };
-        queue.write_buffer(&self.uniforms[variant], 0, bytemuck::bytes_of(&params));
+        // Every view recorded in a frame encoder gets its own immutable
+        // parameter allocation. Queue::write_buffer batches writes ahead of
+        // the next submit, so reusing one uniform here would make earlier
+        // reflection dispatches observe the last water plane's frustum.
+        let params_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("world scenery culling view parameters"),
+            contents: bytemuck::bytes_of(&params),
+            usage: wgpu::BufferUsages::UNIFORM,
+        });
+        let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("world scenery culling view resources"),
+            layout: &self.layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: self._input.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: params_buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: self.outputs[variant].as_entire_binding(),
+                },
+            ],
+        });
         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: Some("compute-cull static world scenery placements"),
             timestamp_writes: None,
         });
         pass.set_pipeline(&self.pipeline);
-        pass.set_bind_group(0, &self.binds[variant], &[]);
+        pass.set_bind_group(0, &bind, &[]);
         pass.dispatch_workgroups((count as u32).div_ceil(64), 1, 1);
         self.prepared_frusta[variant] = Some(frustum);
     }
@@ -2863,7 +2858,6 @@ impl GpuPage {
 
     pub fn prepare_world_culled(
         device: &wgpu::Device,
-        queue: &wgpu::Queue,
         encoder: &mut wgpu::CommandEncoder,
         list: &mut WorldDrawList,
         frustum: &[[f32; 4]; 6],
@@ -2875,7 +2869,7 @@ impl GpuPage {
                 list.gpu_cull = WorldGpuCull::new(device, &list.cmds);
             }
             if let Some(cull) = list.gpu_cull.as_mut() {
-                cull.prepare(queue, encoder, frustum, sdr_only, list.cmds.len());
+                cull.prepare(device, encoder, frustum, sdr_only, list.cmds.len());
                 return;
             }
         }
