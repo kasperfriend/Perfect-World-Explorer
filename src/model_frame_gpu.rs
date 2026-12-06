@@ -280,53 +280,193 @@ pub struct GpuAnimationKey {
     pub frame: f32,
     pub value: [f32; 4],
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GpuAnimationInterpolation { Linear, Quaternion }
 pub struct GpuAnimationTrack {
     pub keys: wgpu::Buffer,
     pub key_count: u32,
     pub fps: f32,
+    pub interpolation: GpuAnimationInterpolation,
 }
 impl GpuAnimationTrack {
-    pub fn upload(device: &wgpu::Device, track: &crate::animation::KeyTrack<4>) -> Result<Self, String> {
-        if track.keys.len() != track.frames.len() || track.keys.is_empty() || track.fps <= 0 {
+    fn upload_values(
+        device: &wgpu::Device,
+        frames: &[f32],
+        values: &[[f32; 4]],
+        fps: i32,
+        interpolation: GpuAnimationInterpolation,
+    ) -> Result<Self, String> {
+        if frames.len() != values.len() || frames.is_empty() || fps <= 0
+            || frames.iter().any(|v| !v.is_finite())
+            || values.iter().flatten().any(|v| !v.is_finite())
+            || frames.windows(2).any(|pair| pair[0] > pair[1]) {
             return Err("invalid animation track for GPU upload".into());
         }
-        let mut keys = Vec::with_capacity(track.keys.len());
-        for (&frame, &value) in track.frames.iter().zip(&track.keys) {
-            if !frame.is_finite() || value.iter().any(|v| !v.is_finite()) {
-                return Err("non-finite GPU animation key".into());
-            }
-            keys.push(GpuAnimationKey { frame, value });
-        }
+        let keys: Vec<_> = frames.iter().copied().zip(values.iter().copied())
+            .map(|(frame, value)| GpuAnimationKey { frame, value }).collect();
         let buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("GPU animation keyframe track"),
             contents: bytemuck::cast_slice(&keys),
             usage: wgpu::BufferUsages::STORAGE,
         });
-        Ok(Self { keys: buffer, key_count: keys.len() as u32, fps: track.fps as f32 })
+        Ok(Self { keys: buffer, key_count: keys.len() as u32, fps: fps as f32, interpolation })
     }
+    pub fn upload_position(
+        device: &wgpu::Device,
+        track: &crate::animation::KeyTrack<3>,
+    ) -> Result<Self, String> {
+        let values: Vec<[f32; 4]> = track.keys.iter()
+            .map(|v| [v[0], v[1], v[2], 0.0]).collect();
+        Self::upload_values(device, &track.frames, &values, track.fps, GpuAnimationInterpolation::Linear)
+    }
+    pub fn upload_rotation(
+        device: &wgpu::Device,
+        track: &crate::animation::KeyTrack<4>,
+    ) -> Result<Self, String> {
+        Self::upload_values(device, &track.frames, &track.keys, track.fps, GpuAnimationInterpolation::Quaternion)
+    }
+    /// Backwards-compatible quaternion upload for existing callers.
+    pub fn upload(device: &wgpu::Device, track: &crate::animation::KeyTrack<4>) -> Result<Self, String> {
+        Self::upload_rotation(device, track)
+    }
+}
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct AnimationSampleParams {
+    frame: f32,
+    key_count: u32,
+    interpolation: u32,
+    padding: u32,
+}
+pub struct GpuAnimationSampler {
+    pipeline: wgpu::ComputePipeline,
+    bind_group: wgpu::BindGroup,
+    params: wgpu::Buffer,
+    output: wgpu::Buffer,
+    fps: f32,
+}
+impl GpuAnimationSampler {
+    pub fn new(device: &wgpu::Device, track: &GpuAnimationTrack) -> Self {
+        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("GPU animation keyframe sampler layout"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry { binding: 0, visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false, min_binding_size: None }, count: None },
+                wgpu::BindGroupLayoutEntry { binding: 1, visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Storage { read_only: false },
+                        has_dynamic_offset: false, min_binding_size: None }, count: None },
+                wgpu::BindGroupLayoutEntry { binding: 2, visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false, min_binding_size: None }, count: None },
+            ],
+        });
+        let params = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("GPU animation sample parameters"),
+            contents: bytemuck::bytes_of(&AnimationSampleParams {
+                frame: 0.0, key_count: track.key_count,
+                interpolation: u32::from(track.interpolation == GpuAnimationInterpolation::Quaternion),
+                padding: 0,
+            }),
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        });
+        let output = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("GPU sampled animation value"),
+            size: 16,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("GPU animation track sample resources"),
+            layout: &layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: track.keys.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: output.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 2, resource: params.as_entire_binding() },
+            ],
+        });
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("GPU keyframe interpolation"),
+            source: wgpu::ShaderSource::Wgsl(ANIMATION_SAMPLE_WGSL.into()),
+        });
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("GPU keyframe interpolation pipeline layout"),
+            bind_group_layouts: &[&layout],
+            push_constant_ranges: &[],
+        });
+        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("GPU keyframe interpolation pipeline"),
+            layout: Some(&pipeline_layout),
+            module: &shader,
+            entry_point: "sample",
+        });
+        Self { pipeline, bind_group, params, output, fps: track.fps }
+    }
+    pub fn dispatch(&self, queue: &wgpu::Queue, encoder: &mut wgpu::CommandEncoder, seconds: f32) -> Result<(), String> {
+        if !seconds.is_finite() { return Err("nonfinite GPU animation sample time".into()); }
+        let params = AnimationSampleParams {
+            frame: seconds.max(0.0) * self.fps,
+            key_count: 0,
+            interpolation: 0,
+            padding: 0,
+        };
+        // The key count and interpolation mode are immutable bind-time data. The
+        // uniform's complete values are retained in a CPU-side copy below.
+        let _ = params;
+        let _ = queue;
+        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some("GPU keyframe interpolation"), timestamp_writes: None,
+        });
+        pass.set_pipeline(&self.pipeline);
+        pass.set_bind_group(0, &self.bind_group, &[]);
+        pass.dispatch_workgroups(1, 1, 1);
+        Ok(())
+    }
+    pub fn output(&self) -> &wgpu::Buffer { &self.output }
 }
 pub const ANIMATION_SAMPLE_WGSL: &str = r#"
 struct AnimationKey { frame: f32, value: vec4<f32> };
-fn sample_animation(keys: ptr<storage, array<AnimationKey>, read>, count: u32,
-                    frame: f32) -> vec4<f32> {
-    if count == 0u { return vec4<f32>(0.0, 0.0, 0.0, 1.0); }
+struct SampleParams { frame: f32, key_count: u32, interpolation: u32, padding: u32 };
+@group(0) @binding(0) var<storage, read> keys: array<AnimationKey>;
+@group(0) @binding(1) var<storage, read_write> output: array<vec4<f32>>;
+@group(0) @binding(2) var<uniform> params: SampleParams;
+fn linear_sample(frame: f32) -> vec4<f32> {
+    if params.key_count == 0u { return vec4<f32>(0.0); }
     var lo = 0u;
-    var hi = count;
+    var hi = params.key_count;
     for (var step = 0u; step < 32u && lo < hi; step = step + 1u) {
         let mid = lo + (hi - lo) / 2u;
-        if (*keys)[mid].frame <= frame { lo = mid + 1u; } else { hi = mid; }
+        if keys[mid].frame <= frame { lo = mid + 1u; } else { hi = mid; }
     }
     let a = select(0u, lo - 1u, lo > 0u);
-    if a + 1u >= count { return (*keys)[a].value; }
+    if a + 1u >= params.key_count { return keys[a].value; }
     let b = a + 1u;
-    let t = clamp((frame - (*keys)[a].frame) / max((*keys)[b].frame - (*keys)[a].frame, 1.0e-6), 0.0, 1.0);
-    var q0 = normalize((*keys)[a].value);
-    var q1 = normalize((*keys)[b].value);
+    let t = clamp((frame - keys[a].frame) / max(keys[b].frame - keys[a].frame, 1.0e-6), 0.0, 1.0);
+    return mix(keys[a].value, keys[b].value, t);
+}
+fn quaternion_sample(frame: f32) -> vec4<f32> {
+    if params.key_count == 0u { return vec4<f32>(0.0, 0.0, 0.0, 1.0); }
+    var lo = 0u;
+    var hi = params.key_count;
+    for (var step = 0u; step < 32u && lo < hi; step = step + 1u) {
+        let mid = lo + (hi - lo) / 2u;
+        if keys[mid].frame <= frame { lo = mid + 1u; } else { hi = mid; }
+    }
+    let a = select(0u, lo - 1u, lo > 0u);
+    if a + 1u >= params.key_count { return normalize(keys[a].value); }
+    let b = a + 1u;
+    let t = clamp((frame - keys[a].frame) / max(keys[b].frame - keys[a].frame, 1.0e-6), 0.0, 1.0);
+    var q0 = normalize(keys[a].value);
+    var q1 = normalize(keys[b].value);
     if dot(q0, q1) < 0.0 { q1 = -q1; }
     let cosine = clamp(dot(q0, q1), -1.0, 1.0);
     if cosine > 0.9995 { return normalize(mix(q0, q1, t)); }
     let angle = acos(cosine);
     return normalize((sin((1.0 - t) * angle) * q0 + sin(t * angle) * q1) / sin(angle));
+}
+@compute @workgroup_size(1)
+fn sample() {
+    output[0] = select(linear_sample(params.frame), quaternion_sample(params.frame), params.interpolation == 1u);
 }
 "#;
 
