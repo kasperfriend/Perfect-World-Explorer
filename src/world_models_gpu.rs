@@ -998,6 +998,34 @@ fn distance_sample(
     Some((action, (time.max(0.0) / quantum_ms).floor() * quantum_ms))
 }
 
+#[cfg(test)]
+mod distant_animation_tests {
+    use super::distance_sample;
+
+    #[test]
+    fn distant_pose_samples_are_limited_to_thirty_and_fifteen_hz() {
+        let near = distance_sample(Some((2, 47.0)), [40.0, 0.0, 0.0], [0.0; 3], false);
+        assert_eq!(near, Some((2, 47.0)));
+
+        let mid = distance_sample(Some((2, 47.0)), [50.0, 0.0, 0.0], [0.0; 3], false)
+            .unwrap();
+        assert!((mid.1 - 33.333_332).abs() < 0.001);
+
+        let far = distance_sample(Some((2, 100.0)), [120.0, 0.0, 0.0], [0.0; 3], false)
+            .unwrap();
+        assert!((far.1 - 66.666_664).abs() < 0.001);
+    }
+
+    #[test]
+    fn hooked_parents_keep_full_rate_and_empty_actions_stay_empty() {
+        assert_eq!(
+            distance_sample(Some((1, 47.0)), [500.0, 0.0, 0.0], [0.0; 3], true),
+            Some((1, 47.0))
+        );
+        assert_eq!(distance_sample(None, [500.0, 0.0, 0.0], [0.0; 3], false), None);
+    }
+}
+
 fn advance_pose_index(
     instance: &mut crate::world_models::Instance,
     slot: &mut Slot,
