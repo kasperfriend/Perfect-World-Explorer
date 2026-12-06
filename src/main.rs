@@ -2694,6 +2694,11 @@ pub fn support(method: UpscaleMethod, gpu: &GpuFacts, sdk: &SdkReport) -> Suppor
         UpscaleMethod::Dlss => {
             if gpu.cpu_fallback {
                 Support::Disabled("Requires an NVIDIA RTX GPU (software adapter detected)".into())
+            } else if !gpu.backend.eq_ignore_ascii_case("dx12") {
+                Support::Disabled(format!(
+                    "This viewer's DLSS integration requires the Direct3D 12 backend (detected: {})",
+                    gpu.backend
+                ))
             } else if !gpu.is_nvidia() {
                 Support::Disabled(format!(
                     "Requires an NVIDIA RTX GPU (detected: {})",
@@ -2720,6 +2725,11 @@ pub fn support(method: UpscaleMethod, gpu: &GpuFacts, sdk: &SdkReport) -> Suppor
         UpscaleMethod::Fsr2 | UpscaleMethod::Fsr3 | UpscaleMethod::Fsr4 => {
             let sdk_missing = if gpu.cpu_fallback {
                 Some("Requires a real GPU (software adapter detected)".to_string())
+            } else if !gpu.backend.eq_ignore_ascii_case("dx12") {
+                Some(format!(
+                    "This viewer's FSR 2/3/4 integration requires the Direct3D 12 backend (detected: {})",
+                    gpu.backend
+                ))
             } else if !sdk.fsr_upscale {
                 Some(sdk_reason(
                     sdk,
@@ -2766,6 +2776,11 @@ pub fn support(method: UpscaleMethod, gpu: &GpuFacts, sdk: &SdkReport) -> Suppor
                 Support::Disabled(
                     "Requires an Intel Arc or DP4a-capable GPU (software adapter detected)".into(),
                 )
+            } else if !gpu.backend.eq_ignore_ascii_case("dx12") {
+                Support::Disabled(format!(
+                    "This viewer's XeSS integration requires the Direct3D 12 backend (detected: {})",
+                    gpu.backend
+                ))
             } else if !sdk.xess {
                 Support::Disabled(sdk_reason(sdk, "XeSS SDK (libxess.dll)"))
             } else if gpu.is_intel() {
@@ -2792,6 +2807,11 @@ pub fn support_framegen(
                 Support::Disabled(
                     "Requires an NVIDIA RTX 40 series GPU (software adapter detected)".into(),
                 )
+            } else if !gpu.backend.eq_ignore_ascii_case("dx12") {
+                Support::Disabled(format!(
+                    "This viewer's DLSS Frame Generation integration requires the Direct3D 12 backend (detected: {})",
+                    gpu.backend
+                ))
             } else if !gpu.is_nvidia() {
                 Support::Disabled(format!(
                     "Requires an NVIDIA RTX 40 series or later GPU (detected: {})",
@@ -2814,6 +2834,11 @@ pub fn support_framegen(
         FrameGenMethod::Fsr => {
             if gpu.cpu_fallback {
                 Support::Disabled("Requires a real GPU (software adapter detected)".into())
+            } else if !gpu.backend.eq_ignore_ascii_case("dx12") {
+                Support::Disabled(format!(
+                    "This viewer's FSR Frame Generation integration requires the Direct3D 12 backend (detected: {})",
+                    gpu.backend
+                ))
             } else if !sdk.fsr_frame_generation {
                 Support::Disabled(sdk_reason(
                     sdk,
@@ -3170,10 +3195,51 @@ mod tests {
         for gpu in [nvidia_rtx4070(), amd_rx9070(), intel_arc_a770()] {
             assert!(support(UpscaleMethod::Fsr1, &gpu, &no_sdk()).is_available());
         }
+        let mut vulkan = nvidia_rtx4070();
+        vulkan.backend = "vulkan".into();
+        assert!(support(UpscaleMethod::Fsr1, &vulkan, &no_sdk()).is_available());
         assert!(support(UpscaleMethod::Fsr1, &software(), &no_sdk())
             .reason()
             .unwrap()
             .contains("software adapter"));
+    }
+
+    #[test]
+    fn native_vendor_integrations_report_dx12_backend_requirements() {
+        let mut nvidia_vk = nvidia_rtx4070();
+        nvidia_vk.backend = "vulkan".into();
+        for method in [UpscaleMethod::Dlss, UpscaleMethod::Fsr2, UpscaleMethod::Fsr3] {
+            assert!(support(method, &nvidia_vk, &full_sdk())
+                .reason()
+                .unwrap()
+                .contains("Direct3D 12"));
+        }
+
+        let mut amd_vk = amd_rx9070();
+        amd_vk.backend = "vulkan".into();
+        assert!(support(UpscaleMethod::Fsr4, &amd_vk, &full_sdk())
+            .reason()
+            .unwrap()
+            .contains("Direct3D 12"));
+
+        let mut intel_vk = intel_arc_a770();
+        intel_vk.backend = "vulkan".into();
+        assert!(support(UpscaleMethod::Xess, &intel_vk, &full_sdk())
+            .reason()
+            .unwrap()
+            .contains("Direct3D 12"));
+
+        for method in [FrameGenMethod::Dlss, FrameGenMethod::Fsr] {
+            let gpu = if method == FrameGenMethod::Dlss {
+                &nvidia_vk
+            } else {
+                &amd_vk
+            };
+            assert!(support_framegen(method, UpscaleMethod::Off, gpu, &full_sdk())
+                .reason()
+                .unwrap()
+                .contains("Direct3D 12"));
+        }
     }
 
     #[test]
