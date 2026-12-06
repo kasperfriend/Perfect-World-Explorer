@@ -391,14 +391,14 @@ mod gpu {
                 let moon_angle = if moon_on { old.1.dot(light_directions.1).clamp(-1.0, 1.0).acos() } else { 0.0 };
                 sun_angle.max(moon_angle)
             });
-            let relative_radiance_change = self.previous_source_radiance.map_or(0.0, |old| {
+            let source_radiance_change = self.previous_source_radiance.map_or(0.0, |old| {
                 relative_radiance_change(old.0, sun_radiance)
                     .max(relative_radiance_change(old.1, moon_radiance))
             });
-            let radiance_changed=relative_radiance_change>0.75;
+            let radiance_changed=source_radiance_change>0.75;
             let history_valid=self.previous_view_projection.is_some()&&!camera_cut&&!source_changed&&!light_changed&&!map_recentered&&!radiance_changed;
             let history_weight=if history_valid {
-                temporal_history_weight(light_angle,relative_radiance_change)
+                temporal_history_weight(light_angle,source_radiance_change)
             } else { 0.0 };
             let previous_vp=self.previous_view_projection.unwrap_or(unjittered_view_projection);
             let temporal=TemporalParams {
