@@ -30,10 +30,9 @@
 //   buffers addressed by linear pixel or quad index, and the quad list heads are an atomic
 //   buffer, because storage textures have no InterlockedExchange. Positions are not packed
 //   into 14 bits, so extents are not limited to 16384.
-// * ComputeDispatchArgsCS is a one-thread entry point that writes the indirect dispatch
-//   arguments of the candidate pass from its counter. Long lists wrap to further rows of 4096
-//   workgroups. The control counters are cleared by a buffer clear before the edge pass instead
-//   of by ComputeDispatchArgsCS.
+// * Candidate collection samples by a stable pixel-index hash before appending to a small,
+//   bounded list, avoiding a frame-wide atomic hotspot on high-detail scenes. The one-thread
+//   dispatch-argument pass respects the device's per-dimension workgroup limit.
 // * The reference writes blended colors into the input image with a UAV, in a compute pass
 //   (DeferredColorApply2x2CS) that visits each touched quad. Here the final fullscreen pass
 //   does that work for its own pixel: it reads the pixel, and when its quad received blend
@@ -68,8 +67,7 @@ const EXTRA_SHARPNESS: bool = false;
 const NO_ITEM: u32 = 0xFFFFFFFFu;
 const COUNT_CANDIDATES: u32 = 0u;
 const COUNT_ITEMS: u32 = 1u;
-const COUNT_CANDIDATE_STRIDE: u32 = 2u;
-const COUNT_CANDIDATE_START: u32 = 3u;
+const COUNT_CANDIDATE_ROW: u32 = 3u;
 const COUNT_CANDIDATE_LIMIT: u32 = 4u;
 const MAX_LINE_LENGTH: f32 = 86.0;
 const SYMMETRY_CORRECTION: f32 = 0.22;
@@ -78,10 +76,6 @@ const CANDIDATE_THREADS: u32 = 128u;
 const MAX_ITEMS_PER_QUAD: u32 = 32u;
 const BLEND_ITEM_SLOTS: u32 = 768u;
 const MAX_CANDIDATE_COUNT: u32 = 8192u;
-// Workgroups per row of an indirect dispatch; longer lists wrap to further rows, which keeps
-// every dimension within the device limit at any extent.
-const DISPATCH_ROW: u32 = 4096u;
-
 fn local_contrast_amount() -> f32 { return select(0.10, 0.15, EXTRA_SHARPNESS); }
 fn simple_shape_blur() -> f32 { return select(0.10, 0.07, EXTRA_SHARPNESS); }
 fn dampening_effect() -> f32 { return select(0.15, 0.11, EXTRA_SHARPNESS); }
@@ -242,22 +236,37 @@ fn confirm_edges(top_row: vec2<f32>, left_column: vec2<f32>) {
     confirmed[3] = vec4<f32>(own[3], own[2].x, own[1].y);
 }
 
-// Appends shape candidates and returns the packed edges of the quad.
+// A bijective integer mixer makes the spatially sampled candidates independent of
+// scanline/quad order. Only the small retained set touches the global append counter.
+fn candidate_sample_hash(value: u32) -> u32 {
+    var x = value;
+    x = x ^ (x >> 16u);
+    x = x * 0x7feb352du;
+    x = x ^ (x >> 15u);
+    x = x * 0x846ca68bu;
+    x = x ^ (x >> 16u);
+    return x;
+}
+
+// Appends a bounded, spatially distributed subset of shape candidates and returns
+// the packed edges of the quad.
 fn collect_candidates(pixel: vec2<i32>) -> u32 {
     var packed = 0u;
+    let width = u32(image_size().x);
+    let pixel_count = width * u32(image_size().y);
+    let candidate_limit = max(atomicLoad(&control[COUNT_CANDIDATE_LIMIT]), 1u);
+    let sample_stride = max(1u, (pixel_count + candidate_limit - 1u) / candidate_limit);
     for (var i = 0u; i < 4u; i++) {
         let e = confirmed[i];
         let corner = e.x * e.y + e.y * e.z + e.z * e.w + e.w * e.x;
         let at = pixel + vec2<i32>(i32(i & 1u), i32(i >> 1u));
         if corner != 0.0 && in_image(at) {
-            let slot = atomicAdd(&control[COUNT_CANDIDATES], 1u);
-            let capacity = arrayLength(&candidates);
-            if capacity > 0u {
-                // A bounded ring keeps a representative spread of the whole
-                // frame even when the edge map produces more candidates than
-                // the storage-binding limit can hold. Atomic stores make wrap
-                // collisions well-defined on every backend.
-                atomicStore(&candidates[slot % capacity], pixel_index(at));
+            let candidate_pixel = pixel_index(at);
+            if candidate_sample_hash(candidate_pixel) % sample_stride == 0u {
+                let slot = atomicAdd(&control[COUNT_CANDIDATES], 1u);
+                if slot < arrayLength(&candidates) {
+                    atomicStore(&candidates[slot], candidate_pixel);
+                }
             }
         }
         packed |= pack_edges(e) << (4u * i);
@@ -313,19 +322,13 @@ fn cmaa2_edges(
 
 @compute @workgroup_size(1, 1, 1)
 fn cmaa2_candidate_args() {
-    let total = atomicLoad(&control[COUNT_CANDIDATES]);
-    let capacity = arrayLength(&candidates);
-    let retained = min(total, capacity);
-    let start = total - retained;
-    let budget = min(atomicLoad(&control[COUNT_CANDIDATE_LIMIT]), MAX_CANDIDATE_COUNT);
-    let candidate_stride = max(1u, (retained + max(budget, 1u) - 1u) / max(budget, 1u));
-    atomicStore(&control[COUNT_CANDIDATE_START], start);
-    atomicStore(&control[COUNT_CANDIDATE_STRIDE], candidate_stride);
-    let dispatch_count = (retained + candidate_stride - 1u) / candidate_stride;
-    let groups = (dispatch_count + CANDIDATE_THREADS - 1u) / CANDIDATE_THREADS;
-    let x = min(groups, DISPATCH_ROW);
+    let retained = min(atomicLoad(&control[COUNT_CANDIDATES]), arrayLength(&candidates));
+    let groups = (retained + CANDIDATE_THREADS - 1u) / CANDIDATE_THREADS;
+    let row = max(atomicLoad(&control[COUNT_CANDIDATE_ROW]), 1u);
+    let x = min(groups, row);
+    let y = max(1u, (groups + max(x, 1u) - 1u) / max(x, 1u));
     dispatch_args[0] = x;
-    dispatch_args[1] = select(1u, (groups + x - 1u) / max(x, 1u), groups > 0u);
+    dispatch_args[1] = y;
     dispatch_args[2] = 1u;
 }
 
@@ -389,7 +392,9 @@ fn find_z_line_lengths(
     var length_right = 1.0;
     let growth = select(1.25, 1.20, EXTRA_SHARPNESS);
     let offset = select(0.25, 0.20, EXTRA_SHARPNESS);
-    loop {
+    // A static upper bound is important on GPU drivers that cannot prove that
+    // the adaptive edge-stop condition will eventually fire.
+    for (var iteration = 0u; iteration < 86u; iteration++) {
         let edge_left = load_edge(pixel - step_right * i32(length_left));
         let edge_right = load_edge(pixel + step_right * (i32(length_right) + 1));
         continue_left = continue_left && (edge_left & mask_left) == mask_left;
@@ -558,13 +563,10 @@ fn cmaa2_candidates(
     }
     workgroupBarrier();
     let dispatch_index = (group.y * groups.x + group.x) * CANDIDATE_THREADS + local;
-    let candidate_stride = atomicLoad(&control[COUNT_CANDIDATE_STRIDE]);
-    let candidate = dispatch_index * candidate_stride;
-    let capacity = arrayLength(&candidates);
-    let retained = min(atomicLoad(&control[COUNT_CANDIDATES]), capacity);
-    if candidate < retained && capacity > 0u {
-        let ring_index = (atomicLoad(&control[COUNT_CANDIDATE_START]) + candidate) % capacity;
-        process_candidate(pixel_at(atomicLoad(&candidates[ring_index])));
+    let candidate = dispatch_index;
+    let retained = min(atomicLoad(&control[COUNT_CANDIDATES]), arrayLength(&candidates));
+    if candidate < retained {
+        process_candidate(pixel_at(atomicLoad(&candidates[candidate])));
     }
     workgroupBarrier();
     expand_blend_items(local);

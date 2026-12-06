@@ -12,6 +12,7 @@ const EDGE_GROUP_PIXELS: u32 = 28;
 const CONTROL_BYTES: u64 = 20;
 const ARGUMENT_BYTES: u64 = 12;
 const MAX_BLEND_ITEMS: u64 = 262_144;
+const MAX_CANDIDATES: u32 = 8192;
 const REQUIRED_STORAGE_BUFFERS: u32 = 5;
 
 struct Buffers {
@@ -24,10 +25,13 @@ struct Buffers {
     candidate_limit: u32,
 }
 
-fn candidate_buffer_bytes(pixels: u64, max_binding: u64) -> u64 {
-    // Each 2x2 quad can emit up to four candidates (one per pixel).
-    // Reserve four u32 slots per quad, bounded by the device's binding limit.
-    pixels.saturating_mul(4).max(16).min(max_binding)
+fn candidate_buffer_bytes(candidate_capacity: u64, max_binding: u64) -> u64 {
+    // Candidate collection samples before appending, so this buffer only needs
+    // to hold the bounded per-frame work budget rather than one entry per pixel.
+    candidate_capacity
+        .saturating_mul(4)
+        .max(4)
+        .min(max_binding.max(4))
 }
 
 fn candidate_work_budget(candidate_capacity: u64, max_workgroups: u32) -> u32 {
@@ -67,17 +71,17 @@ impl Buffers {
                  above this device's {max_binding}-byte storage-binding limit"
             ));
         }
-        // Keep the full candidate list so the adaptive dispatch samples across the
-        // entire image instead of biasing toward candidates appended earliest.
-        let candidate_bytes = candidate_buffer_bytes(pixels, max_binding);
+        // Cap expensive shape work before candidates contend on the global
+        // append counter. The shader samples pixel indices across the whole image.
+        let candidate_limit = candidate_work_budget(
+            u64::from(MAX_CANDIDATES),
+            device.limits().max_compute_workgroups_per_dimension,
+        );
+        let candidate_bytes = candidate_buffer_bytes(u64::from(candidate_limit), max_binding);
+        let candidate_limit = candidate_limit.min((candidate_bytes / 4) as u32);
         let item_bytes = (pixels.div_ceil(2).max(32) * 8)
             .min(MAX_BLEND_ITEMS * 8)
             .min(max_binding);
-        let candidate_capacity = candidate_bytes / 4;
-        let candidate_limit = candidate_work_budget(
-            candidate_capacity,
-            device.limits().max_compute_workgroups_per_dimension,
-        );
         Ok(Self {
             edges: storage_buffer(
                 device,
@@ -258,7 +262,13 @@ impl Cmaa2Gpu {
     ) {
         // The edge pass resets every quad head and writes every edge word; only
         // the two append counters need an explicit clear before this frame.
-        let control = [0u32, 0, 0, 0, self.buffers.candidate_limit];
+        let control = [
+            0u32,
+            0,
+            0,
+            device.limits().max_compute_workgroups_per_dimension.max(1),
+            self.buffers.candidate_limit,
+        ];
         queue.write_buffer(&self.buffers.control, 0, bytemuck::cast_slice(&control));
 
         let edge_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -406,24 +416,22 @@ mod tests {
     }
 
     #[test]
-    fn candidate_buffer_holds_all_four_pixels_per_quad_when_limits_allow() {
-        assert_eq!(
-            candidate_buffer_bytes(1920 * 1080, 128 * 1024 * 1024),
-            1920 * 1080 * 4
-        );
-        assert_eq!(candidate_buffer_bytes(1920 * 1080, 1024), 1024);
-        assert_eq!(candidate_buffer_bytes(1, 16), 16);
+    fn candidate_buffer_is_bounded_by_the_sampled_work_budget() {
+        assert_eq!(candidate_buffer_bytes(8192, 128 * 1024 * 1024), 8192 * 4);
+        assert_eq!(candidate_buffer_bytes(8192, 1024), 1024);
+        assert_eq!(candidate_buffer_bytes(0, 16), 4);
     }
 
     #[test]
     fn work_lists_have_hard_per_frame_caps() {
         assert_eq!(MAX_BLEND_ITEMS, 262_144);
         assert!(SHADER.contains("const MAX_CANDIDATE_COUNT: u32 = 8192u;"));
-        assert!(SHADER.contains("COUNT_CANDIDATE_STRIDE"));
-        assert!(SHADER.contains("COUNT_CANDIDATE_START"));
-        assert!(SHADER.contains("atomicStore(&candidates[slot % capacity]"));
-        assert!(SHADER.contains("atomicLoad(&candidates[ring_index])"));
-        assert!(SHADER.contains("let candidate_stride = atomicLoad"));
+        assert!(SHADER.contains("COUNT_CANDIDATE_ROW"));
+        assert!(SHADER.contains("fn candidate_sample_hash"));
+        assert!(SHADER.contains("let sample_stride"));
+        assert!(SHADER.contains("slot < arrayLength(&candidates)"));
+        assert!(SHADER.contains("atomicLoad(&candidates[candidate])"));
+        assert!(SHADER.contains("iteration < 86u"));
         assert!(SHADER.contains("var<private> lumas: array<f32, 9>;"));
     }
 
