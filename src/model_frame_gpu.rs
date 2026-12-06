@@ -136,6 +136,7 @@ pub struct ModelTextureArray {
     mip_count: u32,
     layers: u32,
     next_layer: u32,
+    _allocation: crate::mem_stats::Allocation,
 }
 impl ModelTextureArray {
     pub fn new(device: &wgpu::Device, width: u32, height: u32, mip_count: u32,
@@ -145,6 +146,26 @@ impl ModelTextureArray {
             || height > device.limits().max_texture_dimension_2d
             || layers > device.limits().max_texture_array_layers {
             return Err("invalid model texture-array dimensions".into());
+        }
+        let max_mips = 32 - width.max(height).leading_zeros();
+        if mip_count > max_mips {
+            return Err("model texture array mip count exceeds its dimensions".into());
+        }
+        let bytes_per_block = match format {
+            wgpu::TextureFormat::Bc1RgbaUnorm | wgpu::TextureFormat::Bc1RgbaUnormSrgb => 8u64,
+            wgpu::TextureFormat::Bc2RgbaUnorm | wgpu::TextureFormat::Bc2RgbaUnormSrgb
+            | wgpu::TextureFormat::Bc3RgbaUnorm | wgpu::TextureFormat::Bc3RgbaUnormSrgb => 16u64,
+            wgpu::TextureFormat::Rgba8Unorm | wgpu::TextureFormat::Rgba8UnormSrgb => 4u64,
+            _ => return Err("unsupported model texture-array format".into()),
+        };
+        let block = if bytes_per_block == 4 { 1u64 } else { 4u64 };
+        let mut allocation_bytes = 0u64;
+        for level in 0..mip_count {
+            let w = u64::from((width >> level).max(1));
+            let h = u64::from((height >> level).max(1));
+            allocation_bytes = allocation_bytes
+                .checked_add(w.div_ceil(block) * h.div_ceil(block) * bytes_per_block * u64::from(layers))
+                .ok_or("model texture array allocation size overflow")?;
         }
         let texture = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("shared model texture array"),
@@ -160,9 +181,54 @@ impl ModelTextureArray {
             base_array_layer: 0, array_layer_count: Some(layers),
             ..Default::default()
         });
-        Ok(Self { texture, view, format, width, height, mip_count, layers, next_layer: 0 })
+        Ok(Self {
+            texture, view: std::sync::Arc::new(view), format, width, height, mip_count, layers,
+            next_layer: 0,
+            _allocation: crate::mem_stats::Allocation::new(
+                crate::mem_stats::Category::ModelTexture,
+                allocation_bytes,
+            ),
+        })
     }
     pub fn view(&self) -> &wgpu::TextureView { &self.view }
+    pub fn view_arc(&self) -> std::sync::Arc<wgpu::TextureView> { self.view.clone() }
+    /// Copy a compatible uploaded D2 texture into the next array layer.
+    pub fn push_texture(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        source: &crate::model_texture_gpu::TrackedTexture,
+    ) -> Result<u32, String> {
+        if source.array_compatibility() != Some((self.width, self.height, self.mip_count, self.format)) {
+            return Err("model texture is incompatible with this array".into());
+        }
+        if self.next_layer >= self.layers {
+            return Err("model texture array is full".into());
+        }
+        let layer = self.next_layer;
+        for mip in 0..self.mip_count {
+            encoder.copy_texture_to_texture(
+                wgpu::ImageCopyTexture {
+                    texture: &**source,
+                    mip_level: mip,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                wgpu::ImageCopyTexture {
+                    texture: &self.texture,
+                    mip_level: mip,
+                    origin: wgpu::Origin3d { x: 0, y: 0, z: layer },
+                    aspect: wgpu::TextureAspect::All,
+                },
+                wgpu::Extent3d {
+                    width: (self.width >> mip).max(1),
+                    height: (self.height >> mip).max(1),
+                    depth_or_array_layers: 1,
+                },
+            );
+        }
+        self.next_layer += 1;
+        Ok(layer)
+    }
     pub fn format(&self) -> wgpu::TextureFormat { self.format }
     pub fn dimensions(&self) -> (u32, u32, u32) { (self.width, self.height, self.mip_count) }
     pub fn capacity(&self) -> u32 { self.layers }
