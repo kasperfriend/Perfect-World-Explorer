@@ -5460,7 +5460,7 @@ impl RaywatcherGpu {
         // A god-ray-only plan leaves the native raster scene intact and
         // skips the core path tracer entirely. It still prepares the shared
         // light-space visibility maps and records the independent volume pass.
-        if plan.effects.count() == 0 && settings.godrays_enabled {
+        if plan.effects.count() == 0 && (settings.canopy_fog_enabled || settings.godrays_enabled) {
             if has_object_mv {
                 encoder.copy_texture_to_texture(
                     wgpu::ImageCopyTexture { texture: motion, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
@@ -5484,15 +5484,19 @@ impl RaywatcherGpu {
                     &self.depth, &self.motion, &self.motion_coverage,
                     unjittered_vp, timestamp_queries,
                 );
-                let visibility = canopy.visibility_views();
-                let godrays = self.godrays.get_or_insert_with(|| {
-                    super::godrays::GodRaysGpu::new(device, render_extent)
-                });
-                godrays.record(
-                    device, queue, encoder, params, settings, timestamp_queries,
-                    &self.depth, &self.motion, &self.motion_coverage,
-                    has_object_mv, unjittered_vp, &visibility,
-                );
+                if settings.godrays_enabled {
+                    let visibility = canopy.visibility_views();
+                    let godrays = self.godrays.get_or_insert_with(|| {
+                        super::godrays::GodRaysGpu::new(device, render_extent)
+                    });
+                    godrays.record(
+                        device, queue, encoder, params, settings, timestamp_queries,
+                        &self.depth, &self.motion, &self.motion_coverage,
+                        has_object_mv, unjittered_vp, &visibility,
+                    );
+                } else if let Some(godrays) = self.godrays.as_mut() {
+                    godrays.invalidate_history();
+                }
             } else {
                 if let Some(canopy) = self.canopy.as_mut() { canopy.invalidate_history(); }
                 if let Some(godrays) = self.godrays.as_mut() { godrays.invalidate_history(); }
