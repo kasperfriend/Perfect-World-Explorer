@@ -317,10 +317,62 @@ struct AnimationSampleParams {
     padding: u32,
 }
 
-struct GpuAnimationResources {
+/// Immutable GPU copy of one packed action clip. It is shared by all
+/// SKI palettes and retained model draws using that exact clip.
+struct GpuAnimationStream {
     clip: std::sync::Arc<crate::skeleton_pose::GpuAnimationClip>,
-    _keys: crate::mem_stats::TrackedGpuBuffer,
-    _tracks: crate::mem_stats::TrackedGpuBuffer,
+    keys: crate::mem_stats::TrackedGpuBuffer,
+    tracks: crate::mem_stats::TrackedGpuBuffer,
+    track_count: u32,
+}
+
+impl GpuAnimationStream {
+    fn create(
+        device: &wgpu::Device,
+        clip: std::sync::Arc<crate::skeleton_pose::GpuAnimationClip>,
+    ) -> Result<std::sync::Arc<Self>, String> {
+        if clip.keys.is_empty() || clip.tracks.is_empty() {
+            return Err("GPU animation clip has no keyframes or tracks".into());
+        }
+        let key_bytes = bytemuck::cast_slice(clip.keys.as_slice());
+        let track_bytes = bytemuck::cast_slice(clip.tracks.as_slice());
+        let storage_limit = u64::from(device.limits().max_storage_buffer_binding_size);
+        if key_bytes.len() as u64 > device.limits().max_buffer_size
+            || key_bytes.len() as u64 > storage_limit
+            || track_bytes.len() as u64 > device.limits().max_buffer_size
+            || track_bytes.len() as u64 > storage_limit
+        {
+            return Err("GPU animation clip exceeds device storage-buffer limits".into());
+        }
+        let track_count = u32::try_from(clip.tracks.len())
+            .map_err(|_| "GPU animation track count exceeds u32")?;
+        let keys = crate::mem_stats::TrackedGpuBuffer::new(
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("shared packed GPU animation keyframes"),
+                contents: key_bytes,
+                usage: wgpu::BufferUsages::STORAGE,
+            }),
+            crate::mem_stats::Category::Other,
+        );
+        let tracks = crate::mem_stats::TrackedGpuBuffer::new(
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("shared packed GPU animation bone tracks"),
+                contents: track_bytes,
+                usage: wgpu::BufferUsages::STORAGE,
+            }),
+            crate::mem_stats::Category::Other,
+        );
+        Ok(std::sync::Arc::new(Self {
+            clip,
+            keys,
+            tracks,
+            track_count,
+        }))
+    }
+}
+
+struct GpuAnimationResources {
+    stream: std::sync::Arc<GpuAnimationStream>,
     params: crate::mem_stats::TrackedGpuBuffer,
     bind: wgpu::BindGroup,
     track_count: u32,
@@ -498,8 +550,8 @@ fn animation_params_for_pose(
 ) -> Result<Option<AnimationSampleParams>, String> {
     match (&pose.hierarchy.animation, &palette.animation) {
         (Some(clip), Some(resources))
-            if std::sync::Arc::ptr_eq(clip, &resources.clip)
-                && clip.action_key == resources.clip.action_key =>
+            if std::sync::Arc::ptr_eq(clip, &resources.stream.clip)
+                && clip.action_key == resources.stream.clip.action_key =>
         {
             if !pose.hierarchy.animation_seconds.is_finite() {
                 return Err("GPU animation sample time is nonfinite".into());
@@ -570,6 +622,7 @@ fn create_skin_palette_buffer(
     pose_layout: &wgpu::BindGroupLayout,
     animation_layout: &wgpu::BindGroupLayout,
     pose: &crate::model_asset::GpuSkinPose,
+    shared_animation_stream: Option<std::sync::Arc<GpuAnimationStream>>,
 ) -> Result<std::sync::Arc<SkinPaletteBuffer>, String> {
     let params = pose_params(pose)?;
     let bone_count = pose.hierarchy.local.len();
@@ -647,9 +700,9 @@ fn create_skin_palette_buffer(
         crate::mem_stats::Category::Other,
     );
     let animation = if let Some(clip) = pose.hierarchy.animation.as_ref() {
-        if clip.keys.is_empty()
+        if !pose.hierarchy.animation_seconds.is_finite()
+            || clip.keys.is_empty()
             || clip.tracks.is_empty()
-            || !pose.hierarchy.animation_seconds.is_finite()
             || clip.tracks.iter().any(|track| {
                 track.bone as usize >= bone_count
                     || track.position_count == 0
@@ -668,38 +721,21 @@ fn create_skin_palette_buffer(
         {
             return Err("GPU animation clip does not match the retained skeleton".into());
         }
-        let key_bytes = bytemuck::cast_slice(clip.keys.as_slice());
-        let track_bytes = bytemuck::cast_slice(clip.tracks.as_slice());
-        if key_bytes.len() as u64 > device.limits().max_buffer_size
-            || key_bytes.len() as u64
-                > u64::from(device.limits().max_storage_buffer_binding_size)
-            || track_bytes.len() as u64 > device.limits().max_buffer_size
-            || track_bytes.len() as u64
-                > u64::from(device.limits().max_storage_buffer_binding_size)
-        {
-            return Err("GPU animation clip exceeds device storage-buffer limits".into());
-        }
-        let keys = crate::mem_stats::TrackedGpuBuffer::new(
-            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("packed GPU animation keyframes"),
-                contents: key_bytes,
-                usage: wgpu::BufferUsages::STORAGE,
-            }),
-            crate::mem_stats::Category::Other,
-        );
-        let tracks = crate::mem_stats::TrackedGpuBuffer::new(
-            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("packed GPU animation bone tracks"),
-                contents: track_bytes,
-                usage: wgpu::BufferUsages::STORAGE,
-            }),
-            crate::mem_stats::Category::Other,
-        );
-        let track_count = u32::try_from(clip.tracks.len())
-            .map_err(|_| "GPU animation track count exceeds u32")?;
+        let stream = match shared_animation_stream {
+            Some(stream)
+                if std::sync::Arc::ptr_eq(&stream.clip, clip)
+                    && stream.clip.action_key == clip.action_key =>
+            {
+                stream
+            }
+            Some(_) => {
+                return Err("shared GPU animation stream belongs to a different action".into())
+            }
+            None => GpuAnimationStream::create(device, std::sync::Arc::clone(clip))?,
+        };
         let sample_params = AnimationSampleParams {
             seconds: pose.hierarchy.animation_seconds,
-            track_count,
+            track_count: stream.track_count,
             bone_count: u32::try_from(bone_count)
                 .map_err(|_| "GPU animation bone count exceeds u32")?,
             padding: 0,
@@ -718,11 +754,11 @@ fn create_skin_palette_buffer(
             entries: &[
                 wgpu::BindGroupEntry {
                     binding: 0,
-                    resource: keys.as_entire_binding(),
+                    resource: stream.keys.as_entire_binding(),
                 },
                 wgpu::BindGroupEntry {
                     binding: 1,
-                    resource: tracks.as_entire_binding(),
+                    resource: stream.tracks.as_entire_binding(),
                 },
                 wgpu::BindGroupEntry {
                     binding: 2,
@@ -735,14 +771,15 @@ fn create_skin_palette_buffer(
             ],
         });
         Some(GpuAnimationResources {
-            clip: std::sync::Arc::clone(clip),
-            _keys: keys,
-            _tracks: tracks,
+            track_count: stream.track_count,
+            stream,
             params,
             bind,
-            track_count,
         })
     } else {
+        if shared_animation_stream.is_some() {
+            return Err("GPU animation stream supplied for a bind pose".into());
+        }
         None
     };
     let pose_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -832,7 +869,8 @@ impl Mesh {
         indices: &[u16],
         pose: &crate::model_asset::GpuSkinPose,
     ) -> Result<Self, String> {
-        let palette = create_skin_palette_buffer(device, pose_layout, animation_layout, pose)?;
+        let palette =
+            create_skin_palette_buffer(device, pose_layout, animation_layout, pose, None)?;
         Self::new_skinned_with_palette(device, layout, source, indices, pose, palette)
     }
 
@@ -1292,6 +1330,10 @@ pub struct Receiver {
     pose_pipeline: wgpu::ComputePipeline,
     animation_layout: wgpu::BindGroupLayout,
     animation_pipeline: wgpu::ComputePipeline,
+    animation_streams: Mutex<std::collections::HashMap<
+        usize,
+        std::sync::Weak<GpuAnimationStream>,
+    >>,
     cluster_layout: wgpu::BindGroupLayout,
     empty_cluster_lighting: std::sync::Arc<ClusterLightingBuffers>,
     instance_cull_layout: wgpu::BindGroupLayout,
@@ -1841,6 +1883,7 @@ impl Receiver {
             pose_pipeline,
             animation_layout,
             animation_pipeline,
+            animation_streams: Mutex::new(std::collections::HashMap::new()),
             cluster_layout,
             empty_cluster_lighting,
             instance_cull_layout,
@@ -1945,6 +1988,32 @@ impl Receiver {
         )
     }
 
+    fn shared_animation_stream(
+        &self,
+        device: &wgpu::Device,
+        clip: Option<&std::sync::Arc<crate::skeleton_pose::GpuAnimationClip>>,
+    ) -> Result<Option<std::sync::Arc<GpuAnimationStream>>, String> {
+        let Some(clip) = clip else {
+            return Ok(None);
+        };
+        let key = std::sync::Arc::as_ptr(clip) as usize;
+        let mut cache = self
+            .animation_streams
+            .lock()
+            .map_err(|_| "GPU animation stream cache lock poisoned".to_string())?;
+        if let Some(stream) = cache.get(&key).and_then(std::sync::Weak::upgrade) {
+            if std::sync::Arc::ptr_eq(&stream.clip, clip)
+                && stream.clip.action_key == clip.action_key
+            {
+                return Ok(Some(stream));
+            }
+        }
+        cache.retain(|_, stream| stream.strong_count() != 0);
+        let stream = GpuAnimationStream::create(device, std::sync::Arc::clone(clip))?;
+        cache.insert(key, std::sync::Arc::downgrade(&stream));
+        Ok(Some(stream))
+    }
+
     /// Whether a retained SKI palette already owns the exact action clip
     /// needed by this pose. A changed clip requires the caller to rebuild the
     /// draw-level animation resources rather than failing its live update.
@@ -1958,7 +2027,7 @@ impl Receiver {
             .as_ref()
             .ok_or("GPU animation clip check used with a CPU mesh")?;
         Ok(animation_clip_matches(
-            skin.palette.animation.as_ref().map(|resources| &resources.clip),
+            skin.palette.animation.as_ref().map(|resources| &resources.stream.clip),
             pose.hierarchy.animation.as_ref(),
         ))
     }
@@ -2141,7 +2210,14 @@ impl Receiver {
         device: &wgpu::Device,
         pose: &crate::model_asset::GpuSkinPose,
     ) -> Result<std::sync::Arc<SkinPaletteBuffer>, String> {
-        create_skin_palette_buffer(device, &self.pose_layout, &self.animation_layout, pose)
+        let stream = self.shared_animation_stream(device, pose.hierarchy.animation.as_ref())?;
+        create_skin_palette_buffer(
+            device,
+            &self.pose_layout,
+            &self.animation_layout,
+            pose,
+            stream,
+        )
     }
 
     pub fn new_skinned_mesh_with_palette(
