@@ -449,6 +449,28 @@ fn cluster_point_light(light: ClusterLight, world_position: vec3<f32>) -> vec3<f
                           + light.attenuation.z * distance * distance);
     return light.color.rgb * light.color.a * falloff * falloff / denominator;
 }
+fn clustered_point_lighting(
+    headers: ptr<storage, array<ClusterHeader>, read>,
+    indices: ptr<storage, array<u32>, read>,
+    lights: ptr<storage, array<ClusterLight>, read>,
+    cluster_id: u32,
+    world_position: vec3<f32>,
+    world_normal: vec3<f32>
+) -> vec3<f32> {
+    let header = (*headers)[cluster_id];
+    var total = vec3<f32>(0.0);
+    let count = min(header.count, 64u);
+    for (var item = 0u; item < count; item = item + 1u) {
+        let light = (*lights)[(*indices)[header.offset + item]];
+        let delta = light.position_radius.xyz - world_position;
+        let distance = length(delta);
+        if distance > 1.0e-5 && distance < light.position_radius.w {
+            let diffuse = max(dot(normalize(world_normal), delta / distance), 0.0);
+            total += cluster_point_light(light, world_position) * diffuse;
+        }
+    }
+    return total;
+}
 "#;
 
 pub use crate::lod_policy::UnifiedLodPolicy;
@@ -472,6 +494,17 @@ mod tests {
     fn animation_shader_handles_empty_and_binary_searches() {
         assert!(ANIMATION_SAMPLE_WGSL.contains("count == 0u"));
         assert!(ANIMATION_SAMPLE_WGSL.contains("lo + (hi - lo) / 2u"));
+    }
+    #[test]
+    fn clustered_lighting_wgsl_parses_and_validates() {
+        let module = naga::front::wgsl::parse_str(CLUSTER_LIGHTING_WGSL)
+            .unwrap_or_else(|error| panic!("{}", error.emit_to_string(CLUSTER_LIGHTING_WGSL)));
+        naga::valid::Validator::new(
+            naga::valid::ValidationFlags::all(),
+            naga::valid::Capabilities::all(),
+        )
+        .validate(&module)
+        .expect("clustered model lighting WGSL must validate");
     }
     #[test]
     fn clustered_builder_culls_sorts_and_bounds_overflow() {
