@@ -482,22 +482,33 @@ struct TemporalParams{previous_vp_times_current_inverse:mat4x4<f32>,extents:vec4
 fn godray_temporal(@builtin(global_invocation_id) id:vec3<u32>){
  let hw=p.extents.z;let hh=p.extents.w;if(id.x>=hw||id.y>=hh){return;}
  let pixel=min(id.xy*2u+vec2<u32>(1u),p.extents.xy-vec2<u32>(1u));
- let center=vec2<f32>(pixel)+vec2<f32>(0.5);let z=textureLoad(scene_depth,vec2<i32>(pixel),0);
+ let center=vec2<f32>(pixel)+vec2<f32>(0.5);
+ let z=textureLoad(scene_depth,vec2<i32>(pixel),0);
  let current=textureLoad(raw,vec2<i32>(id.xy),0);var result=current;
- if(p.flags.x!=0u&&z>0.0){
+ if(p.flags.x!=0u){
   var old_pixel=center;var expected=z;var valid=true;
-  if(p.flags.w!=0u&&textureLoad(motion_coverage,vec2<i32>(pixel),0).x>=0.5){
+  let has_object_motion=z>0.0&&p.flags.w!=0u&&textureLoad(motion_coverage,vec2<i32>(pixel),0).x>=0.5;
+  if(has_object_motion){
    old_pixel=center-textureLoad(motion,vec2<i32>(pixel),0).xy;
   }else{
    let uv=center/vec2<f32>(p.extents.xy);let ndc=vec2<f32>(uv.x*2.0-1.0,1.0-uv.y*2.0);
-   let clip=p.previous_vp_times_current_inverse*vec4<f32>(ndc,z,1.0);
-   if(abs(clip.w)>1e-5){let n=clip.xyz/clip.w;old_pixel=vec2<f32>((n.x*0.5+0.5)*f32(p.extents.x),(0.5-n.y*0.5)*f32(p.extents.y));expected=n.z;}else{valid=false;}
+   // Reproject sky directions with a finite far depth; sky history is then
+   // accepted only when the previous half-resolution depth is also sky.
+   let reproject_depth=select(0.0001,z,z>0.0);
+   let clip=p.previous_vp_times_current_inverse*vec4<f32>(ndc,reproject_depth,1.0);
+   if(abs(clip.w)>1e-5){
+    let n=clip.xyz/clip.w;
+    old_pixel=vec2<f32>((n.x*0.5+0.5)*f32(p.extents.x),(0.5-n.y*0.5)*f32(p.extents.y));
+    expected=n.z;
+   }else{valid=false;}
   }
-  let delta=old_pixel-center;let in_bounds=all(old_pixel>=vec2<f32>(0.0))&&old_pixel.x<f32(p.extents.x)&&old_pixel.y<f32(p.extents.y);
+  let delta=old_pixel-center;
+  let in_bounds=all(old_pixel>=vec2<f32>(0.0))&&old_pixel.x<f32(p.extents.x)&&old_pixel.y<f32(p.extents.y);
   if(valid&&in_bounds&&dot(delta,delta)<=2304.0){
    let old_coord=clamp(vec2<i32>(old_pixel/vec2<f32>(p.extents.xy)*vec2<f32>(p.extents.zw)),vec2<i32>(0),vec2<i32>(i32(hw)-1,i32(hh)-1));
    let old_z=textureLoad(history_depth,old_coord,0).x;
-   if(old_z>0.0&&expected>0.0&&abs(old_z-expected)/max(expected,1e-3)<=0.02){
+   let depth_match=select(old_z<=0.0,old_z>0.0&&expected>0.0&&abs(old_z-expected)/max(expected,1e-3)<=0.02,z>0.0);
+   if(depth_match){
     var lo=vec4<f32>(1e20);var hi=vec4<f32>(-1e20);
     for(var y=-1;y<=1;y=y+1){for(var x=-1;x<=1;x=x+1){
      let tap=clamp(vec2<i32>(id.xy)+vec2<i32>(x,y),vec2<i32>(0),vec2<i32>(i32(hw)-1,i32(hh)-1));
@@ -510,6 +521,7 @@ fn godray_temporal(@builtin(global_invocation_id) id:vec3<u32>){
  }
  textureStore(out_history,vec2<i32>(id.xy),result);
  textureStore(out_depth,vec2<i32>(id.xy),vec4<f32>(z,0.0,0.0,0.0));
+}
 }
 "#;
 
