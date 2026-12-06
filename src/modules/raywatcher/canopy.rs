@@ -2152,6 +2152,13 @@ mod tests {
     }
 
     #[test]
+    fn shared_celestial_visibility_maps_use_the_higher_768_square_resolution() {
+        assert_eq!(super::SHAFT_MAP_SIZE, 768);
+        assert!(gpu::CANOPY_SHADER.contains("id.x >= 768u || id.y >= 768u"));
+        assert!(gpu::CANOPY_SHADER.contains("/ 768.0"));
+    }
+
+    #[test]
     fn quality_selects_a_small_bounded_step_and_refresh_budget() {
         assert_eq!(ShaftQuality::Low.fog_steps(), 8);
         assert_eq!(ShaftQuality::Medium.fog_steps(), 12);
