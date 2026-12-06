@@ -75,6 +75,40 @@ fn safe_join(root: &Path, path: &str) -> Option<PathBuf> {
     Some(root.join(path))
 }
 
+/// Resolve extracted client files without assuming their on-disk casing.
+/// PCK paths are normalized to lowercase, but archives extracted on Linux may
+/// retain mixed-case directory and file names. Canonical containment also keeps
+/// a symlink inside the client tree from redirecting a lookup outside it.
+fn find_loose_file_case_insensitive(root: &Path, relative: &str) -> Option<PathBuf> {
+    let relative = Path::new(relative);
+    if relative
+        .components()
+        .any(|component| !matches!(component, Component::Normal(_)))
+    {
+        return None;
+    }
+    let canonical_root = root.canonicalize().ok()?;
+    let mut current = root.to_path_buf();
+    for component in relative.components() {
+        let Component::Normal(name) = component else {
+            return None;
+        };
+        let requested = name.to_string_lossy();
+        let exact = current.join(name);
+        current = if exact.exists() {
+            exact
+        } else {
+            fs::read_dir(&current)
+                .ok()?
+                .flatten()
+                .find(|entry| entry.file_name().to_string_lossy().eq_ignore_ascii_case(&requested))?
+                .path()
+        };
+    }
+    let canonical = current.canonicalize().ok()?;
+    (canonical.starts_with(canonical_root) && canonical.is_file()).then_some(canonical)
+}
+
 pub struct LibrarianAssets {
     element_root: PathBuf,
     configs: Option<PckArchive>,
@@ -343,10 +377,7 @@ impl LibrarianAssets {
         }
 
         for candidate in &candidates {
-            let Some(disk) = safe_join(&self.element_root, candidate) else {
-                continue;
-            };
-            if disk.is_file() {
+            if let Some(disk) = find_loose_file_case_insensitive(&self.element_root, candidate) {
                 return fs::read(&disk)
                     .map_err(|error| format!("cannot read {}: {error}", disk.display()));
             }
@@ -438,6 +469,22 @@ mod tests {
             b"texture"
         );
         assert!(assets.read_bmd_texture("../../outside.dds").is_err());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn bmd_texture_reader_finds_mixed_case_loose_paths() {
+        let root =
+            std::env::temp_dir().join(format!("librarian-bmd-case-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("Building/Textures/Stone")).unwrap();
+        std::fs::write(root.join("Building/Textures/Stone/Wall.DDS"), b"texture").unwrap();
+        let mut assets = LibrarianAssets::open(&root);
+        assert_eq!(
+            assets
+                .read_bmd_texture("building/textures/stone/wall.dds")
+                .unwrap(),
+            b"texture"
+        );
         std::fs::remove_dir_all(root).unwrap();
     }
 
