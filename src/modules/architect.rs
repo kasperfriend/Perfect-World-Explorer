@@ -2417,20 +2417,38 @@ impl Architect {
         scene: &crate::scene::Scene,
         ornaments: &[crate::scene::Ornament],
     ) -> Option<(usize, f32, f32, String, [f32; 3])> {
+        let ray = Self::viewport_ray(pointer, screen, view_projection);
         let mut scene_index = 0usize;
         let mut nearest_scene: Option<(usize, f32, f32, String, [f32; 3])> = None;
         let mut consider = |asset: &str, position: [f32; 3]| {
             let clip = view_projection.project_point3(Vec3::from_array(position));
-            if clip.is_finite() && (0.0..=1.0).contains(&clip.z) {
+            if clip.is_finite() {
+                let bounds = self
+                    .renderer_bounds_key(asset)
+                    .and_then(|key| self.preview_bounds.get(&key).copied())
+                    .unwrap_or_else(|| Self::fallback_selection_bounds(asset));
+                let ray_depth = ray
+                    .and_then(|(origin, direction)| {
+                        Self::ray_aabb_distance(
+                            origin,
+                            direction,
+                            Vec3::from_array(position) + Vec3::from_array(bounds.0),
+                            Vec3::from_array(position) + Vec3::from_array(bounds.1),
+                        )
+                    })
+                    .map(|distance| {
+                        view_projection.project_point3(
+                            ray.expect("ray depth requires a viewport ray").0
+                                + ray.expect("ray depth requires a viewport ray").1 * distance,
+                        )
+                    })
+                    .filter(|hit| hit.is_finite() && (0.0..=1.0).contains(&hit.z));
+                if ray_depth.is_some() || (0.0..=1.0).contains(&clip.z) {
                 let point = egui::pos2(
                     screen.left() + (clip.x + 1.) * 0.5 * screen.width(),
                     screen.top() + (1. - clip.y) * 0.5 * screen.height(),
                 );
-                let bounds_score = self
-                    .renderer_bounds_key(asset)
-                    .and_then(|key| self.preview_bounds.get(&key).copied())
-                    .or_else(|| Some(Self::fallback_selection_bounds(asset)))
-                    .and_then(|(min, max)| {
+                let bounds_score = Some(bounds).and_then(|(min, max)| {
                         let mut rect = egui::Rect::NOTHING;
                         let mut projected_count = 0usize;
                         for bits in 0..8 {
@@ -2451,7 +2469,9 @@ impl Architect {
                         }
                         (projected_count > 0).then_some(rect.expand(10.0))
                     });
-                let score = if let Some(rect) = bounds_score {
+                let score = if ray_depth.is_some() {
+                    -1.0
+                } else if let Some(rect) = bounds_score {
                     let dx = (rect.left() - pointer.x)
                         .max(0.0)
                         .max(pointer.x - rect.right());
@@ -2462,15 +2482,17 @@ impl Architect {
                 } else {
                     point.distance(pointer) / Self::source_pick_radius(asset)
                 };
+                let depth = ray_depth.map_or(clip.z, |hit| hit.z);
                 if score <= 1.0
                     && nearest_scene
                         .as_ref()
                         .is_none_or(|(_, best_score, best_depth, _, _)| {
                             score < *best_score - 0.025
-                                || ((score - *best_score).abs() <= 0.025 && clip.z > *best_depth)
+                                || ((score - *best_score).abs() <= 0.025 && depth > *best_depth)
                         })
                 {
-                    nearest_scene = Some((scene_index, score, clip.z, asset.to_string(), position));
+                    nearest_scene = Some((scene_index, score, depth, asset.to_string(), position));
+                }
                 }
             }
             scene_index += 1;
@@ -2715,6 +2737,107 @@ impl Architect {
             self.brush_dragging = false;
             self.last_brush_position = None;
         }
+    }
+
+    /// Build a normalized world-space ray from the reverse-Z viewport.
+    fn viewport_ray(
+        pointer: egui::Pos2,
+        viewport: egui::Rect,
+        view_projection: glam::Mat4,
+    ) -> Option<(Vec3, Vec3)> {
+        let uv = egui::vec2(
+            (pointer.x - viewport.left()) / viewport.width().max(1.0) * 2.0 - 1.0,
+            1.0 - (pointer.y - viewport.top()) / viewport.height().max(1.0) * 2.0,
+        );
+        let inverse = view_projection.inverse();
+        if !inverse.is_finite() {
+            return None;
+        }
+        let near = inverse.project_point3(Vec3::new(uv.x, uv.y, 1.0));
+        let far = inverse.project_point3(Vec3::new(uv.x, uv.y, 0.0));
+        let direction = (far - near).normalize_or_zero();
+        (near.is_finite()
+            && direction.is_finite()
+            && direction.length_squared() > 0.5)
+            .then_some((near, direction))
+    }
+
+    /// Slab intersection against a local-space AABB. Direction need not be
+    /// normalized; its parameter remains the world-ray parameter after an
+    /// inverse object transform, including non-uniform scale.
+    fn ray_aabb_distance(
+        origin: Vec3,
+        direction: Vec3,
+        min: Vec3,
+        max: Vec3,
+    ) -> Option<f32> {
+        if !origin.is_finite()
+            || !direction.is_finite()
+            || !min.is_finite()
+            || !max.is_finite()
+            || (min.cmplt(max).any() == false)
+        {
+            return None;
+        }
+        let mut near = 0.0f32;
+        let mut far = f32::INFINITY;
+        for axis in 0..3 {
+            let o = origin[axis];
+            let d = direction[axis];
+            if d.abs() < 1.0e-7 {
+                if o < min[axis] || o > max[axis] {
+                    return None;
+                }
+                continue;
+            }
+            let inverse = 1.0 / d;
+            let first = (min[axis] - o) * inverse;
+            let second = (max[axis] - o) * inverse;
+            near = near.max(first.min(second));
+            far = far.min(first.max(second));
+            if far < near {
+                return None;
+            }
+        }
+        (far >= 0.0 && direction.length_squared() > 1.0e-12)
+            .then_some(if near >= 0.0 { near } else { far })
+    }
+
+    fn ray_transformed_bounds_distance(
+        ray_origin: Vec3,
+        ray_direction: Vec3,
+        position: [f32; 3],
+        rotation: [f32; 3],
+        scale: f32,
+        scale_axes: [f32; 3],
+        min: [f32; 3],
+        max: [f32; 3],
+    ) -> Option<f32> {
+        let scale = Vec3::splat(scale) * Vec3::from_array(scale_axes);
+        if !scale.is_finite() || scale.min_element() <= 0.0 {
+            return None;
+        }
+        let orientation = glam::Quat::from_euler(
+            glam::EulerRot::XYZ,
+            rotation[0],
+            rotation[1],
+            rotation[2],
+        );
+        let transform = glam::Mat4::from_scale_rotation_translation(
+            scale,
+            orientation,
+            Vec3::from_array(position),
+        );
+        let inverse = transform.inverse();
+        if !inverse.is_finite() {
+            return None;
+        }
+        Self::ray_aabb_distance(
+            inverse.transform_point3(ray_origin),
+            inverse.transform_vector3(ray_direction),
+            Vec3::from_array(min),
+            Vec3::from_array(max),
+        )
     }
 
     fn ray_plane_hit(
@@ -4382,6 +4505,7 @@ impl Architect {
             let mut nearest: Option<(usize, f32, f32)> = None;
             if axis_pick.is_none() {
                 if let Some(pointer) = pointer {
+                    let ray = Self::viewport_ray(pointer, screen, view_projection);
                     for (index, object) in self.project.objects.iter().enumerate() {
                         let clip =
                             view_projection.project_point3(Vec3::from_array(object.position));
@@ -4404,7 +4528,32 @@ impl Architect {
                             screen,
                             view_projection,
                         );
-                        let score = if let Some(rect) = projected_bounds {
+                        let bounds = self
+                            .renderer_bounds_key(&object.asset)
+                            .and_then(|key| self.preview_bounds.get(&key).copied())
+                            .unwrap_or_else(|| Self::fallback_selection_bounds(&object.asset));
+                        let ray_depth = ray
+                            .and_then(|(origin, direction)| {
+                                Self::ray_transformed_bounds_distance(
+                                    origin,
+                                    direction,
+                                    object.position,
+                                    object.rotation,
+                                    object.scale,
+                                    object.scale_axes,
+                                    bounds.0,
+                                    bounds.1,
+                                )
+                            })
+                            .map(|distance| {
+                                let (origin, direction) =
+                                    ray.expect("ray depth requires a viewport ray");
+                                view_projection.project_point3(origin + direction * distance)
+                            })
+                            .filter(|hit| hit.is_finite() && (0.0..=1.0).contains(&hit.z));
+                        let score = if ray_depth.is_some() {
+                            -1.0
+                        } else if let Some(rect) = projected_bounds {
                             let dx = if pointer.x < rect.left() {
                                 rect.left() - pointer.x
                             } else if pointer.x > rect.right() {
@@ -4423,13 +4572,14 @@ impl Architect {
                         } else {
                             point.distance(pointer) / Self::source_pick_radius(&object.asset)
                         };
-                        if score <= 1.0
+                        let depth = ray_depth.map_or(clip.z, |hit| hit.z);
+                        if (ray_depth.is_some() || score <= 1.0)
                             && nearest.is_none_or(|(_, best_score, best_depth)| {
                                 score < best_score - 0.025
-                                    || ((score - best_score).abs() <= 0.025 && clip.z > best_depth)
+                                    || ((score - best_score).abs() <= 0.025 && depth > best_depth)
                             })
                         {
-                            nearest = Some((index, score, clip.z));
+                            nearest = Some((index, score, depth));
                         }
                     }
                 }
@@ -5419,6 +5569,39 @@ mod tests {
             end,
             egui::pos2(101.0, 120.0)
         ));
+    }
+
+    #[test]
+    fn ray_aabb_picking_uses_nearest_surface_and_rejects_misses() {
+        let origin = Vec3::new(0.0, 0.0, 5.0);
+        let direction = -Vec3::Z;
+        assert_eq!(
+            Architect::ray_aabb_distance(
+                origin,
+                direction,
+                Vec3::splat(-1.0),
+                Vec3::splat(1.0)
+            ),
+            Some(4.0)
+        );
+        assert_eq!(
+            Architect::ray_aabb_distance(
+                Vec3::new(3.0, 0.0, 5.0),
+                direction,
+                Vec3::splat(-1.0),
+                Vec3::splat(1.0)
+            ),
+            None
+        );
+        assert_eq!(
+            Architect::ray_aabb_distance(
+                Vec3::new(0.0, 0.0, 0.0),
+                direction,
+                Vec3::splat(-1.0),
+                Vec3::splat(1.0)
+            ),
+            Some(1.0)
+        );
     }
 
     #[test]
