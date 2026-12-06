@@ -5394,6 +5394,14 @@ impl RaywatcherGpu {
         self.traced_last_frame = false;
         self.volumetrics_only_last_frame = false;
         if !plan.trace {
+            // A disabled Raywatcher plan must not leave last frame's retained
+            // volumetric layers marked active for composite_to().
+            if let Some(canopy) = self.canopy.as_mut() {
+                canopy.invalidate_history();
+            }
+            if let Some(godrays) = self.godrays.as_mut() {
+                godrays.invalidate_history();
+            }
             return;
         }
         // Copy hardware depth FIRST so both the 1:1 G-buffer prep pass and the
