@@ -756,7 +756,7 @@ mod tests {
             format,
             (overflow_width, overflow_height),
         )
-            .expect("CMAA2 initializes with a constrained storage binding");
+        .expect("CMAA2 initializes with a constrained storage binding");
         overflow_cmaa2.present(
             &overflow_device,
             &overflow_queue,
