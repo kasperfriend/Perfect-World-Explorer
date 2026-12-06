@@ -1092,6 +1092,107 @@ mod tests {
     }
 
     #[test]
+    fn returning_to_a_recent_lod_level_reuses_the_exact_cached_mesh() {
+        let mut residency = Residency::default();
+        let win = window(0, 0, 1, 1);
+        residency
+            .update_stitched(&win, |_, _| (3, [0; 4]), |_, _, _| Ok(block(1.0)))
+            .unwrap();
+        let original = residency.snapshot(&win).remove(0);
+
+        let coarser = residency
+            .update_stitched(&win, |_, _| (2, [0; 4]), |_, _, _| Ok(block(2.0)))
+            .unwrap();
+        assert_eq!(coarser.remeshed, 1);
+        assert_eq!(coarser.reused, 0);
+
+        let restored = residency
+            .update_stitched(
+                &win,
+                |_, _| (3, [0; 4]),
+                |_, _, _| -> Result<(Vec<Vertex>, Vec<u32>, [f32; 6]), String> {
+                    panic!("recently used detailed terrain must be restored from the variant cache")
+                },
+            )
+            .unwrap();
+        assert_eq!(restored.reused, 1);
+        assert_eq!(restored.loaded, 0);
+        assert_eq!(restored.remeshed, 0);
+        assert_eq!(restored.triangles, 1);
+
+        let now = residency.snapshot(&win).remove(0);
+        assert_eq!(now.fingerprint, original.fingerprint);
+        assert!(std::sync::Arc::ptr_eq(&now.vertices, &original.vertices));
+        assert!(std::sync::Arc::ptr_eq(&now.indices, &original.indices));
+
+        let restored_coarser = residency
+            .update_stitched(
+                &win,
+                |_, _| (2, [0; 4]),
+                |_, _, _| -> Result<(Vec<Vertex>, Vec<u32>, [f32; 6]), String> {
+                    panic!("the previous coarser variant must also remain cached")
+                },
+            )
+            .unwrap();
+        assert_eq!(restored_coarser.reused, 1);
+    }
+
+    #[test]
+    fn stitch_edge_cases_are_part_of_the_cached_variant_key() {
+        let mut residency = Residency::default();
+        let win = window(0, 0, 1, 1);
+        residency
+            .update_stitched(&win, |_, _| (3, [0; 4]), |_, _, _| Ok(block(1.0)))
+            .unwrap();
+        residency
+            .update_stitched(
+                &win,
+                |_, _| (3, [0, 0, 0, 1]),
+                |_, _, _| Ok(block(2.0)),
+            )
+            .unwrap();
+
+        let calls = std::cell::Cell::new(0);
+        let restored = residency
+            .update_stitched(
+                &win,
+                |_, _| (3, [0; 4]),
+                |_, _, _| {
+                    calls.set(calls.get() + 1);
+                    Err("unexpected rebuild".into())
+                },
+            )
+            .unwrap();
+        assert_eq!(calls.get(), 0);
+        assert_eq!(restored.reused, 1);
+        assert_eq!(residency.blocks[&(0, 0)].cases, [0; 4]);
+    }
+
+    #[test]
+    fn cached_lod_variants_stay_within_entry_and_byte_budgets() {
+        let mut residency = Residency::default();
+        let count = MAX_VARIANT_CACHE_ENTRIES + 1;
+        let win = window(0, 0, count, 1);
+        residency
+            .update_stitched(&win, |_, _| (3, [0; 4]), |x, _, _| Ok(block(x as f32)))
+            .unwrap();
+        let disabled = residency
+            .update_stitched(
+                &win,
+                |_, _| (0, [0; 4]),
+                |_, _, _| -> Result<(Vec<Vertex>, Vec<u32>, [f32; 6]), String> {
+                    panic!("level-zero terrain must not be rebuilt")
+                },
+            )
+            .unwrap();
+        assert_eq!(disabled.evicted, count);
+        assert!(residency.variants.len() <= MAX_VARIANT_CACHE_ENTRIES);
+        assert!(residency.variant_bytes <= MAX_VARIANT_CACHE_BYTES);
+        assert!(!residency.variants.contains_key(&((0, 0), 3, [0; 4])));
+        assert!(residency.variants.contains_key(&((count - 1, 0), 3, [0; 4])));
+    }
+
+    #[test]
     fn a_level_change_re_meshes_only_that_block() {
         let mut residency = Residency::default();
         let win = window(0, 0, 2, 1);
