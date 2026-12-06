@@ -990,6 +990,43 @@ impl Catalog {
     pub fn armor_item(&self, id: u32) -> Option<&ArmorItem> {
         self.armor.iter().find(|item| item.id == id)
     }
+
+    /// A deterministic first-level weapon from this client's own catalogue.
+    /// Walker verifies the referenced model exists before equipping it.
+    pub fn starter_weapon_for_class(&self, class: Class) -> Option<&WeaponItem> {
+        self.weapons
+            .iter()
+            .filter(|item| {
+                item.id != 0
+                    && item.required_level == 1
+                    && item.item_level == 0
+                    && class_mask_allows_id(item.class_mask, class.index() as u32)
+                    && !item.right_model.is_empty()
+                    && item.right_model != "0"
+            })
+            .min_by_key(|item| item.id)
+    }
+
+    /// A deterministic first-level armor piece for a specific body slot.
+    /// Walker verifies the generated skin path before equipping the record.
+    pub fn starter_armor_for_class(
+        &self,
+        class: Class,
+        slot: ArmorSlot,
+    ) -> Option<&ArmorItem> {
+        self.armor
+            .iter()
+            .filter(|item| {
+                item.id != 0
+                    && item.slot == slot
+                    && item.required_level == 1
+                    && item.item_level == 0
+                    && class_mask_allows_id(item.class_mask, class.index() as u32)
+                    && !item.realname.is_empty()
+                    && item.realname != "0"
+            })
+            .min_by_key(|item| item.id)
+    }
     pub fn fashion_item(&self, id: u32) -> Option<&FashionItem> {
         self.fashion.iter().find(|item| item.id == id)
     }
@@ -2110,6 +2147,84 @@ mod tests {
         assert_eq!(catalog.speeds_for_id(17).unwrap().run, 6.25);
         assert!(catalog.class_ids().contains(&17));
         assert_eq!(catalog.class_speeds.len(), 0);
+    }
+
+    #[test]
+    fn starter_item_selection_uses_the_loaded_classes_masks_and_levels() {
+        let mut catalog = Catalog::default();
+        catalog.weapons = vec![
+            WeaponItem {
+                id: 900,
+                subtype: 1,
+                name: "Seeker starter".into(),
+                right_model: "models/weapon_seeker.ecm".into(),
+                left_model: "0".into(),
+                class_mask: Class::Seeker.bit(),
+                required_level: 1,
+                item_level: 0,
+                action_type: 1,
+            },
+            WeaponItem {
+                id: 100,
+                subtype: 1,
+                name: "Too high level".into(),
+                right_model: "models/weapon_bad.ecm".into(),
+                left_model: "0".into(),
+                class_mask: Class::Seeker.bit(),
+                required_level: 10,
+                item_level: 0,
+                action_type: 1,
+            },
+            WeaponItem {
+                id: 101,
+                subtype: 1,
+                name: "Wrong class".into(),
+                right_model: "models/weapon_wrong.ecm".into(),
+                left_model: "0".into(),
+                class_mask: Class::Wizard.bit(),
+                required_level: 1,
+                item_level: 0,
+                action_type: 1,
+            },
+        ];
+        catalog.armor.push(ArmorItem {
+            id: 901,
+            subtype: 1,
+            name: "Seeker starter coat".into(),
+            realname: "SeekerStarter".into(),
+            slot: ArmorSlot::Upper,
+            equip_location: 1,
+            class_mask: Class::Seeker.bit(),
+            required_level: 1,
+            item_level: 0,
+            id_hair: 0,
+            id_hair_texture: 0,
+        });
+        catalog.armor.push(ArmorItem {
+            id: 902,
+            subtype: 1,
+            name: "Wrong-level coat".into(),
+            realname: "WrongLevel".into(),
+            slot: ArmorSlot::Upper,
+            equip_location: 1,
+            class_mask: Class::Seeker.bit(),
+            required_level: 10,
+            item_level: 0,
+            id_hair: 0,
+            id_hair_texture: 0,
+        });
+
+        assert_eq!(catalog.starter_weapon_for_class(Class::Seeker).unwrap().id, 900);
+        assert_eq!(
+            catalog
+                .starter_armor_for_class(Class::Seeker, ArmorSlot::Upper)
+                .unwrap()
+                .id,
+            901
+        );
+        assert!(catalog
+            .starter_armor_for_class(Class::Seeker, ArmorSlot::Foot)
+            .is_none());
     }
 
     #[test]

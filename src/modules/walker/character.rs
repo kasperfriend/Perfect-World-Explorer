@@ -750,75 +750,79 @@ fn starter_loadout(class: Class) -> (u32, [u32; 4]) {
 /// Deterministic Walker preview equipment selected from authentic item-level-0
 /// weapons and level-1 armor in `elements.data`. This is an Explorer loadout,
 /// not a claim to have recovered the server's new-character grant table.
+/// Deterministic Walker preview equipment selected from authentic first-level
+/// weapons and armor in the loaded client's own `elements.data` catalogue.
+/// Preferred IDs preserve the inspected PW142 loadout; other supported classes
+/// and client revisions fall back to the lowest-ID compatible native records.
+/// This is an Explorer loadout, not the server's new-character grant table.
 pub(super) fn starter_design(
     assets: &mut Assets,
     class: Class,
     gender: Gender,
 ) -> Result<CharacterDesign, String> {
     let mut design = assets.default_design(class, gender)?;
-    let (weapon, armor) = starter_loadout(class);
-    let Some(weapon_record) = assets.catalog.weapon(weapon) else {
-        // No item table for this client revision: preserve its own default INI
-        // and use the class's native default armor skins without fake item IDs.
-        for slot in [
-            ArmorSlot::Upper,
-            ArmorSlot::Wrist,
-            ArmorSlot::Lower,
-            ArmorSlot::Foot,
-        ] {
-            design.equipment.set_native_default_armor(slot, true);
-        }
-        return Ok(design);
+    let (preferred_weapon, preferred_armor) = starter_loadout(class);
+
+    let is_usable_weapon = |item: &crate::modules::designer::catalog::WeaponItem| {
+        item.id != 0
+            && item.required_level == 1
+            && item.item_level == 0
+            && class_mask_allows_id(item.class_mask, class.index() as u32)
+            && !item.right_model.is_empty()
+            && item.right_model != "0"
+            && assets.contains(&item.right_model)
     };
-    if weapon_record.item_level != 0
-        || weapon_record.required_level != 1
-        || !class_mask_allows_id(weapon_record.class_mask, class.index() as u32)
-    {
-        return Ok(design);
-    }
-    let armor_items: Option<Vec<_>> = [
+    let weapon = assets
+        .catalog
+        .weapon(preferred_weapon)
+        .filter(|item| is_usable_weapon(item))
+        .or_else(|| {
+            assets
+                .catalog
+                .starter_weapon_for_class(class)
+                .filter(|item| is_usable_weapon(item))
+        });
+    design.equipment.weapon = weapon.map_or(0, |item| item.id);
+    design.equipment.fashion_mode = false;
+
+    for (index, slot) in [
         ArmorSlot::Upper,
         ArmorSlot::Wrist,
         ArmorSlot::Lower,
         ArmorSlot::Foot,
     ]
     .into_iter()
-    .zip(armor)
-    .map(|(slot, id)| {
-        assets.catalog.armor_item(id).filter(|item| {
+    .enumerate()
+    {
+        let has_skin = |item: &crate::modules::designer::catalog::ArmorItem| {
             item.slot == slot
                 && item.required_level == 1
                 && item.item_level == 0
                 && class_mask_allows_id(item.class_mask, class.index() as u32)
-        })
-    })
-    .collect();
-    let Some(armor_items) = armor_items else {
-        for slot in [
-            ArmorSlot::Upper,
-            ArmorSlot::Wrist,
-            ArmorSlot::Lower,
-            ArmorSlot::Foot,
-        ] {
+                && !item.realname.is_empty()
+                && item.realname != "0"
+                && assets.contains(&class.equipment_skin(gender, &item.realname, 0))
+        };
+        let preferred_id = preferred_armor[index];
+        let item = (preferred_id != 0)
+            .then(|| assets.catalog.armor_item(preferred_id))
+            .flatten()
+            .filter(|item| has_skin(item))
+            .or_else(|| {
+                assets
+                    .catalog
+                    .starter_armor_for_class(class, slot)
+                    .filter(|item| has_skin(item))
+            });
+        if let Some(item) = item {
+            design.equipment.set_armor(slot, item.id);
+            design.equipment.set_native_default_armor(slot, false);
+        } else {
+            design.equipment.set_armor(slot, 0);
             design.equipment.set_native_default_armor(slot, true);
         }
-        return Ok(design);
-    };
-
-    design.equipment.weapon = weapon;
-    design.equipment.fashion_mode = false;
-    for (slot, item) in [
-        ArmorSlot::Upper,
-        ArmorSlot::Wrist,
-        ArmorSlot::Lower,
-        ArmorSlot::Foot,
-    ]
-    .into_iter()
-    .zip(armor_items)
-    {
-        design.equipment.set_armor(slot, item.id);
-        design.equipment.set_native_default_armor(slot, false);
     }
+
     Ok(design)
 }
 

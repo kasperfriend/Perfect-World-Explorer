@@ -44,7 +44,10 @@ numeric IDs and reported without inventing a name or race.
 - **IDs 0-11:** these are the legacy rigs represented in the current assembly
   code. A class/gender pair is offered only when the selected client declares
   the class (when a readable class table exists) and all required model,
-  skin, face and customization assets are present.
+  skin, face and customization assets are present. Preferred starter equipment
+  IDs are retained when valid; otherwise Walker selects a compatible level-1
+  weapon and armor per slot from this client's catalogue, after checking that
+  the referenced model and skin files actually exist.
 - **IDs 12-17:** the catalogue reader now retains their class-speed records
   and class masks, and Walker lists the classes detected in the selected
   client. They are not yet selectable as spawned characters: the player-model
