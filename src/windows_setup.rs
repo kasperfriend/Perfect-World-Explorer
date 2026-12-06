@@ -2637,6 +2637,10 @@ fn restore_last_render_placement(hwnd: Hwnd, keep_origin: Option<Point>) {
     }
 }
 
+fn loading_restore_origin(live: Option<Point>, saved: Point) -> Point {
+    live.unwrap_or(saved)
+}
+
 fn preserve_window_placement_origin(
     mut placement: HostWindowPlacement,
     origin: Option<Point>,
@@ -2719,10 +2723,22 @@ fn restore_host_loading_placement(handle: usize) -> Option<Point> {
         .ok()
         .and_then(|value| parse_host_window_snapshot(&value));
     if let Some((placement, saved_style, saved_ex_style)) = snapshot {
-        let origin = Point {
+        // The loading window is intentionally draggable. Its current position
+        // is authoritative: the saved placement is only for restoring the
+        // original frame/style, not for undoing any movement made while loading.
+        let saved_origin = Point {
             x: placement.normal_position.left,
             y: placement.normal_position.top,
         };
+        let mut live_rect = WindowRect::default();
+        let live_origin = unsafe {
+            (GetWindowRect(hwnd, &mut live_rect) != 0).then_some(Point {
+                x: live_rect.left,
+                y: live_rect.top,
+            })
+        };
+        let origin = loading_restore_origin(live_origin, saved_origin);
+        let placement = preserve_window_placement_origin(placement, Some(origin));
         unsafe {
             SetWindowLongW(hwnd, -16, saved_style);
             SetWindowLongW(hwnd, -20, saved_ex_style);
@@ -2778,6 +2794,14 @@ mod tests {
     #[test]
     fn loading_child_stays_at_the_host_origin_without_changing_native_dimensions() {
         assert_eq!(LOADING_CHILD_ORIGIN, (0, 0));
+    }
+
+    #[test]
+    fn live_loading_position_wins_over_the_initial_picker_position() {
+        let saved = Point { x: 40, y: 60 };
+        let moved = Point { x: 510, y: 275 };
+        assert_eq!(loading_restore_origin(Some(moved), saved), moved);
+        assert_eq!(loading_restore_origin(None, saved), saved);
     }
 
     #[test]
