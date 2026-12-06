@@ -3000,6 +3000,7 @@ impl World {
                     owners.remove(producer.identity, publications);
                     producer.hook = None;
                     producer.active = false;
+                    *producer_activation_key = None;
                     false
                 }
             }
