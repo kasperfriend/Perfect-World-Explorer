@@ -62,6 +62,12 @@ fn mark_hooked_pose_slot(slots: &mut [bool], slot_index: usize) {
     }
 }
 
+fn insert_pose_update_index(indices: &mut Vec<usize>, index: usize) {
+    if let Err(position) = indices.binary_search(&index) {
+        indices.insert(position, index);
+    }
+}
+
 #[cfg(test)]
 mod hook_pose_culling_tests {
     use super::mark_hooked_pose_slot;
@@ -536,6 +542,15 @@ mod draw_visibility_cache_tests {
             center,
             128.0
         ));
+    }
+
+    #[test]
+    fn pose_update_indices_remain_sorted_and_unique() {
+        let mut indices = vec![1, 4, 9];
+        insert_pose_update_index(&mut indices, 4);
+        insert_pose_update_index(&mut indices, 7);
+        insert_pose_update_index(&mut indices, 0);
+        assert_eq!(indices, vec![0, 1, 4, 7, 9]);
     }
 
     #[test]
@@ -1120,6 +1135,8 @@ pub struct World {
     has_hooked_producers: bool,
     /// Only these parent models need off-screen poses for hook-attached effects.
     hooked_pose_slots: Vec<bool>,
+    /// Sorted sparse set of models whose playback clock or effect hook needs per-frame work.
+    pose_update_indices: Vec<usize>,
     producer_activation_key: Option<ProducerActivationKey>,
     /// Only scene effects currently carry attenuation; model-event producers
     /// keep authored alpha. Indices avoid scanning every non-attenuating event.
@@ -1333,6 +1350,19 @@ impl World {
             }
         }
         let hooked_pose_slots = vec![false; slots.len()];
+        let pose_update_indices = assets
+            .instances
+            .iter()
+            .enumerate()
+            .filter_map(|(index, instance)| {
+                instance
+                    .playback
+                    .as_ref()
+                    .ok()
+                    .and_then(crate::model_playback::Playback::sample)
+                    .map(|_| index)
+            })
+            .collect();
         let asset_bounds: Vec<_> = assets
             .assets
             .iter()
@@ -1386,6 +1416,7 @@ impl World {
             producers: Vec::new(),
             has_hooked_producers: false,
             hooked_pose_slots,
+            pose_update_indices,
             producer_activation_key: None,
             attenuating_producers: Vec::new(),
             attenuation_key: None,
@@ -1806,6 +1837,7 @@ impl World {
                 if hook_index.is_some() {
                     self.has_hooked_producers = true;
                     mark_hooked_pose_slot(&mut self.hooked_pose_slots, index);
+                    insert_pose_update_index(&mut self.pose_update_indices, index);
                 }
                 self.producers.push(Producer {
                     identity,
@@ -2481,6 +2513,112 @@ impl World {
         // attachments consume their bone matrices earlier in the frame. Other
         // poses stay lazy so an instanced crowd can evaluate one representative.
         let len = self.slots.len();
+        // Most map placements are static. Keep them out of the frame loop
+        // entirely instead of scanning every resident slot merely to discover
+        // that its playback has no action. Hook parents are added when their
+        // producer is registered, including parents with a bind-pose-only rig.
+        if self.pose_update_indices.len().saturating_mul(2) < len {
+            let mut outside_bounds_skips = 0usize;
+            let mut failed_skips = 0usize;
+            let mut playback_errors = 0usize;
+            let mut unchanged_skips = 0usize;
+            for &index in &self.pose_update_indices {
+                let instance = &mut self.assets.instances[index];
+                let slot = &mut self.slots[index];
+                let hooked_parent = self.hooked_pose_slots[index];
+                if !cutoff_residency::contains(bounds, instance.placement.position) {
+                    outside_bounds_skips += 1;
+                    continue;
+                }
+                if slot.failed {
+                    failed_skips += 1;
+                    continue;
+                }
+                let asset = &self.assets.assets[instance.asset];
+                let sample = match instance.playback.as_mut() {
+                    Ok(clock) => match clock.advance_fixed_interpolated(
+                        &mut slot.previous_playback_sample,
+                        fixed_steps,
+                        interpolation,
+                    ) {
+                        Ok(sample) => sample,
+                        Err(error) => {
+                            playback_errors += 1;
+                            slot.interpolated_sample = None;
+                            slot.interpolated_sample_valid = true;
+                            slot.pose_stale = false;
+                            slot.posed = Some(Err(error));
+                            continue;
+                        }
+                    },
+                    Err(error) => {
+                        playback_errors += 1;
+                        slot.interpolated_sample = None;
+                        slot.interpolated_sample_valid = true;
+                        slot.pose_stale = false;
+                        slot.posed = Some(Err(error.clone()));
+                        continue;
+                    }
+                };
+                slot.interpolated_sample = sample.map(|(action, time)| (action, time.to_bits()));
+                slot.interpolated_sample_valid = true;
+                if !slot.pose_stale
+                    && matches!(
+                        &slot.posed,
+                        Some(Ok(previous))
+                            if previous.sample == sample
+                                && (!hooked_parent || previous.pose.has_cpu_composed_matrices())
+                    )
+                {
+                    unchanged_skips += 1;
+                    continue;
+                }
+                if self.pose_culling && !hooked_parent {
+                    slot.pose_stale = true;
+                    continue;
+                }
+                let (mut pose, mut meshes) = match slot.posed.take() {
+                    Some(Ok(previous)) => (previous.pose, previous.meshes),
+                    _ => (crate::skeleton_pose::Pose::default(), Vec::new()),
+                };
+                meshes.clear();
+                let result = (|| -> Result<SlotPose, String> {
+                    let transform = *slot.transform.as_ref().map_err(Clone::clone)?;
+                    match (sample, hooked_parent) {
+                        (Some((action, time)), true) => {
+                            asset.action_pose_into(action, time, transform, &mut pose)?
+                        }
+                        (Some((action, time)), false) => {
+                            asset.gpu_action_pose_into(action, time, transform, &mut pose)?
+                        }
+                        (None, true) => asset.bind_pose_into(transform, &mut pose)?,
+                        (None, false) => asset.gpu_bind_pose_into(transform, &mut pose)?,
+                    }
+                    Ok(SlotPose {
+                        sample,
+                        pose,
+                        meshes,
+                        meshes_ready: false,
+                    })
+                })();
+                slot.geometry_dirty = true;
+                slot.pose_stale = false;
+                slot.posed = Some(result);
+            }
+            self.counters
+                .pose_outside_bounds_skips
+                .fetch_add(outside_bounds_skips, Ordering::Relaxed);
+            self.counters
+                .pose_failed_skips
+                .fetch_add(failed_skips, Ordering::Relaxed);
+            self.counters
+                .pose_playback_errors
+                .fetch_add(playback_errors, Ordering::Relaxed);
+            self.counters
+                .pose_unchanged_skips
+                .fetch_add(unchanged_skips, Ordering::Relaxed);
+            return;
+        }
         let hooked_pose_slots = self.hooked_pose_slots.as_slice();
         let defer_non_hook_poses = self.pose_culling;
         let threads = pose_worker_count(len);
