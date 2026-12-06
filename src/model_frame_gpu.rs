@@ -755,8 +755,12 @@ pub struct ClusterHeader {
 #[derive(Clone, Copy, Debug, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct ClusterLight {
     pub position_radius: [f32; 4],
+    /// Diffuse RGB and intensity multiplier in alpha.
     pub color: [f32; 4],
+    /// Polynomial attenuation coefficients.
     pub attenuation: [f32; 4],
+    /// Independent ambient RGB contribution.
+    pub ambient: [f32; 4],
 }
 #[derive(Clone, Copy, Debug)]
 pub struct ClusterBounds {
@@ -817,6 +821,7 @@ impl ClusteredLightData {
                     .iter()
                     .chain(l.color.iter())
                     .chain(l.attenuation.iter())
+                    .chain(l.ambient.iter())
                     .any(|v| !v.is_finite())
                     || l.position_radius[3] < 0.0
             })
@@ -880,6 +885,7 @@ impl ClusteredLightData {
             position_radius: [0.0; 4],
             color: [0.0; 4],
             attenuation: [1.0, 0.0, 0.0, 0.0],
+            ambient: [0.0; 4],
         }];
         let index_bytes = if indices.is_empty() {
             bytemuck::cast_slice(&empty_index)
@@ -916,7 +922,12 @@ impl ClusteredLightData {
 }
 pub const CLUSTER_LIGHTING_WGSL: &str = r#"
 struct ClusterHeader { offset: u32, count: u32 };
-struct ClusterLight { position_radius: vec4<f32>, color: vec4<f32>, attenuation: vec4<f32> };
+struct ClusterLight {
+    position_radius: vec4<f32>,
+    color: vec4<f32>,
+    attenuation: vec4<f32>,
+    ambient: vec4<f32>
+};
 @group(1) @binding(0) var<storage, read> cluster_headers: array<ClusterHeader>;
 @group(1) @binding(1) var<storage, read> cluster_indices: array<u32>;
 @group(1) @binding(2) var<storage, read> cluster_lights: array<ClusterLight>;
@@ -946,7 +957,12 @@ fn clustered_point_lighting(
         let distance = length(delta);
         if distance > 1.0e-5 && distance < light.position_radius.w {
             let diffuse = max(dot(normal, delta / distance), 0.0);
-            total += cluster_point_light(light, world_position) * diffuse;
+            let falloff = max(0.0, 1.0 - distance / light.position_radius.w);
+            let denominator = max(1.0e-4, light.attenuation.x
+                + light.attenuation.y * distance
+                + light.attenuation.z * distance * distance);
+            let factor = light.color.a * falloff * falloff / denominator;
+            total += (light.ambient.rgb + light.color.rgb * diffuse) * factor;
         }
     }
     return total;
@@ -1056,7 +1072,7 @@ mod tests {
     #[test]
     fn clustered_light_layout_is_gpu_aligned() {
         assert_eq!(std::mem::size_of::<ClusterHeader>(), 8);
-        assert_eq!(std::mem::size_of::<ClusterLight>(), 48);
+        assert_eq!(std::mem::size_of::<ClusterLight>(), 64);
     }
     #[test]
     fn lod_policy_has_monotonic_bands_and_hysteresis() {
