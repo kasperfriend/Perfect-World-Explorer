@@ -1365,7 +1365,7 @@ mod tests {
                     skin: vec![Mat4::IDENTITY],
                     model: Mat4::IDENTITY,
                 },
-                face: identity(),
+                face: Some(identity()),
                 weapons: Vec::new(),
                 flight: None,
                 mount: None,
