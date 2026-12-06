@@ -11156,13 +11156,7 @@ pub fn run(
                                 .map(|fsr| fsr.jitter())
                                 .or_else(|| xess_upscaler.as_ref().map(|xess| xess.jitter()))
                                 .or_else(|| dlss_upscaler.as_ref().map(|dlss| dlss.jitter()))
-                                .unwrap_or_else(|| {
-                                    if taa_active {
-                                        render_scale.taa_jitter()
-                                    } else {
-                                        (0.0, 0.0)
-                                    }
-                                });
+                                .unwrap_or((0.0, 0.0));
                             // Raywatcher decides before the world pass which
                             // original effects to leave off, so a replaced
                             // effect never draws twice (or at all).
