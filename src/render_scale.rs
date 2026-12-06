@@ -39,29 +39,6 @@ pub fn scaled_extent(w: u32, h: u32, percent: f32, max_dimension: u32) -> (u32, 
     (scale(w), scale(h))
 }
 
-fn halton(mut index: u64, base: u64) -> f32 {
-    let mut fraction = 1.0f32 / base as f32;
-    let mut value = 0.0f32;
-    while index > 0 {
-        value += (index % base) as f32 * fraction;
-        index /= base;
-        fraction /= base as f32;
-    }
-    value
-}
-
-fn taa_jitter_for_frame(frame_index: u64, enabled: bool) -> (f32, f32) {
-    if !enabled {
-        return (0.0, 0.0);
-    }
-    let sample = frame_index % 8 + 1;
-    (halton(sample, 2) - 0.5, halton(sample, 3) - 0.5)
-}
-
-fn taa_jitter_mode_changed(previous_jitter: (f32, f32), enabled: bool) -> bool {
-    (previous_jitter != (0.0, 0.0)) != enabled
-}
-
 /// LOD (mip) bias for the world pass, stored as `f32` bits (`0` = no bias).
 ///
 /// The world atlases are mipmapped, so an upscaled frame would otherwise pick
@@ -770,9 +747,6 @@ pub struct RenderScale {
     taa_history_index: usize,
     taa_history_valid: bool,
     taa_previous_vp: Option<glam::Mat4>,
-    taa_previous_jitter: (f32, f32),
-    taa_current_jitter: (f32, f32),
-    taa_frame_index: u64,
     layout: wgpu::BindGroupLayout,
     /// Lazily built FSR 1 spatial upscaler; only used while
     /// `upscaling == Fsr1` and both axes are inside EASU's supported range.
@@ -780,9 +754,6 @@ pub struct RenderScale {
     /// Lazily allocated reference SMAA pass chain and lookup textures.
     smaa: Option<crate::smaa_gpu::SmaaGpu>,
     smaa_failed: bool,
-    /// Lazily built Intel CMAA2 compute passes and their bounded work lists.
-    cmaa2: Option<crate::cmaa2_gpu::Cmaa2Gpu>,
-    cmaa2_failed: bool,
     input_extent: (u32, u32),
     output_extent: (u32, u32),
 }
@@ -1168,15 +1139,10 @@ impl RenderScale {
             taa_history_index: 0,
             taa_history_valid: false,
             taa_previous_vp: None,
-            taa_previous_jitter: (0.0, 0.0),
-            taa_current_jitter: (0.0, 0.0),
-            taa_frame_index: 0,
             layout,
             fsr1: None,
             smaa: None,
             smaa_failed: false,
-            cmaa2: None,
-            cmaa2_failed: false,
             input_extent: (w, h),
             output_extent: (output_w, output_h),
         }
@@ -1197,8 +1163,6 @@ impl RenderScale {
         self.fsr1 = None;
         self.smaa = None;
         self.smaa_failed = false;
-        self.cmaa2 = None;
-        self.cmaa2_failed = false;
         self.aa_frame = None;
         self.mlaa_edges = None;
         self.aa_extent = (0, 0);
@@ -1209,8 +1173,6 @@ impl RenderScale {
     pub fn reset_taa_history(&mut self) {
         self.taa_history_valid = false;
         self.taa_previous_vp = None;
-        self.taa_previous_jitter = (0.0, 0.0);
-        self.taa_frame_index = 0;
     }
 
     /// Release the ping-pong images when neither TAA nor TAAU is selected. This avoids
@@ -1242,46 +1204,24 @@ impl RenderScale {
             self.taa_history_index = 0;
             self.taa_history_valid = false;
             self.taa_previous_vp = None;
-            self.taa_frame_index = 0;
         }
     }
 
-    /// Apply an 8-phase Halton jitter measured in display pixels. The history
-    /// storage resolution does not change the projection's jitter amplitude.
-    /// SMAA+TAA disables camera jitter because its final spatial edge resolve otherwise
-    /// swims between samples; temporal history and motion reprojection remain enabled.
-    /// The sequence advances only after the matching history resolve is submitted.
-    pub fn taa_jittered_matrix(
+    /// Keep the scene projection stable while retaining temporal history
+    /// reprojection. Projection jitter is disabled because it visibly shakes
+    /// the world in TAA and TAAU in this renderer's current attachment path.
+    pub fn taa_matrix(
         &mut self,
         matrix: glam::Mat4,
         reset: bool,
         history_scale: u8,
         max_dimension: u32,
-        temporal_jitter: bool,
     ) -> glam::Mat4 {
         let history_extent = taa_history_extent(self.output_extent, history_scale, max_dimension);
-        // A change between jittered TAA and stable TAAU/SMAA+TAA must not
-        // reuse history sampled with the other projection offset.
-        if reset
-            || self.taa_extent != history_extent
-            || taa_jitter_mode_changed(self.taa_previous_jitter, temporal_jitter)
-        {
+        if reset || self.taa_extent != history_extent {
             self.reset_taa_history();
         }
-        let jitter = taa_jitter_for_frame(self.taa_frame_index, temporal_jitter);
-        self.taa_current_jitter = jitter;
-        let mut shear = glam::Mat4::IDENTITY;
-        shear.w_axis = glam::Vec4::new(
-            2.0 * jitter.0 / self.output_extent.0.max(1) as f32,
-            -2.0 * jitter.1 / self.output_extent.1.max(1) as f32,
-            0.0,
-            1.0,
-        );
-        shear * matrix
-    }
-
-    pub fn taa_jitter(&self) -> (f32, f32) {
-        self.taa_current_jitter
+        matrix
     }
 
     /// Reproject and accumulate at the selected history resolution. When input
@@ -1310,7 +1250,6 @@ impl RenderScale {
         if camera_cut || automatic_camera_cut {
             self.taa_history_valid = false;
             self.taa_previous_vp = None;
-            self.taa_previous_jitter = (0.0, 0.0);
         }
 
         let next_index = 1 - self.taa_history_index;
@@ -1322,10 +1261,7 @@ impl RenderScale {
             output_size: [self.output_extent.0 as f32, self.output_extent.1 as f32],
             history_valid: u32::from(self.taa_history_valid),
             clipping_mode: history_clip.shader_mode(),
-            jitter_delta: [
-                self.taa_previous_jitter.0 - self.taa_current_jitter.0,
-                self.taa_previous_jitter.1 - self.taa_current_jitter.1,
-            ],
+            jitter_delta: [0.0, 0.0],
             // The SMAA hybrid applies its spatial resolve after temporal accumulation;
             // a lower history weight helps it track camera motion without dragging edges.
             history_weight: if apply_smaa { 0.76 } else { 0.90 },
@@ -1501,8 +1437,6 @@ impl RenderScale {
         self.taa_history_index = next_index;
         self.taa_history_valid = true;
         self.taa_previous_vp = Some(current_vp);
-        self.taa_previous_jitter = self.taa_current_jitter;
-        self.taa_frame_index = self.taa_frame_index.wrapping_add(1);
         self.fsr1 = None;
     }
 
@@ -1665,23 +1599,11 @@ impl RenderScale {
         }
         if self.output_extent != (output_w, output_h) {
             self.output_extent = (output_w, output_h);
-            if self.cmaa2.is_none() {
-                self.cmaa2_failed = false;
-            }
             if let Some(fsr1) = &mut self.fsr1 {
                 fsr1.resize(device, self.output_extent);
             }
             if let Some(smaa) = &mut self.smaa {
                 smaa.resize(device, self.output_extent);
-            }
-            let cmaa2_resize_error = self
-                .cmaa2
-                .as_mut()
-                .and_then(|cmaa2| cmaa2.resize(device, self.output_extent).err());
-            if let Some(error) = cmaa2_resize_error {
-                eprintln!("CMAA2 could not resize; using the normal presentation filter: {error}");
-                self.cmaa2 = None;
-                self.cmaa2_failed = true;
             }
         }
     }
@@ -1769,142 +1691,6 @@ impl RenderScale {
                 pass.draw(0..3, 0..1);
             }
             queue.submit(Some(encoder.finish()));
-            return;
-        }
-        if antialiasing == crate::view_settings::Antialiasing::Cmaa2 {
-            let use_fsr1 = upscaling == crate::UpscaleMethod::Fsr1
-                && crate::fsr1_eligible(self.input_extent, self.output_extent);
-            let needs_scaled_input = use_fsr1 || self.input_extent != self.output_extent;
-            let scaled_view = if needs_scaled_input {
-                self.ensure_aa_frame(device);
-                let view = self
-                    .aa_frame
-                    .as_ref()
-                    .unwrap()
-                    .create_view(&Default::default());
-                if use_fsr1 {
-                    let size = self.output_extent;
-                    let format = self.format;
-                    let fsr1 = self
-                        .fsr1
-                        .get_or_insert_with(|| crate::fsr1_gpu::Fsr1Gpu::new(device, format, size));
-                    fsr1.present(
-                        device,
-                        queue,
-                        &source,
-                        &view,
-                        self.input_extent,
-                        sharpness_stops,
-                    );
-                } else {
-                    self.fsr1 = None;
-                    let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                        label: Some("CMAA2 scaled source"),
-                        layout: &self.layout,
-                        entries: &[
-                            wgpu::BindGroupEntry {
-                                binding: 0,
-                                resource: wgpu::BindingResource::TextureView(&source),
-                            },
-                            wgpu::BindGroupEntry {
-                                binding: 1,
-                                resource: wgpu::BindingResource::Sampler(&self.sampler),
-                            },
-                        ],
-                    });
-                    let mut encoder =
-                        device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                            label: Some("CMAA2 input scaling"),
-                        });
-                    {
-                        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                            label: Some("CMAA2 input scaling"),
-                            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                                view: &view,
-                                resolve_target: None,
-                                ops: wgpu::Operations {
-                                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                                    store: wgpu::StoreOp::Store,
-                                },
-                            })],
-                            depth_stencil_attachment: None,
-                            timestamp_writes: None,
-                            occlusion_query_set: None,
-                        });
-                        let scaling_pipeline = if self.input_extent.0 > self.output_extent.0
-                            || self.input_extent.1 > self.output_extent.1
-                        {
-                            &self.lanczos_pipeline
-                        } else {
-                            &self.pipeline
-                        };
-                        pass.set_pipeline(scaling_pipeline);
-                        pass.set_bind_group(0, &group, &[]);
-                        pass.draw(0..3, 0..1);
-                    }
-                    queue.submit(Some(encoder.finish()));
-                }
-                Some(view)
-            } else {
-                self.fsr1 = None;
-                None
-            };
-            let cmaa_source = scaled_view.as_ref().unwrap_or(&source);
-            if self.cmaa2.is_none() && !self.cmaa2_failed {
-                match crate::cmaa2_gpu::Cmaa2Gpu::new(device, self.format, self.output_extent) {
-                    Ok(cmaa2) => self.cmaa2 = Some(cmaa2),
-                    Err(error) => {
-                        eprintln!(
-                            "CMAA2 could not initialize; using the normal presentation filter: \
-                             {error}"
-                        );
-                        self.cmaa2_failed = true;
-                    }
-                }
-            }
-            if let Some(cmaa2) = &self.cmaa2 {
-                cmaa2.present(device, queue, cmaa_source, target);
-            } else {
-                let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some("CMAA2 initialization fallback"),
-                    layout: &self.layout,
-                    entries: &[
-                        wgpu::BindGroupEntry {
-                            binding: 0,
-                            resource: wgpu::BindingResource::TextureView(cmaa_source),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 1,
-                            resource: wgpu::BindingResource::Sampler(&self.sampler),
-                        },
-                    ],
-                });
-                let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                    label: Some("CMAA2 fallback presentation"),
-                });
-                {
-                    let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                        label: Some("CMAA2 fallback presentation"),
-                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                            view: target,
-                            resolve_target: None,
-                            ops: wgpu::Operations {
-                                load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                                store: wgpu::StoreOp::Store,
-                            },
-                        })],
-                        depth_stencil_attachment: None,
-                        timestamp_writes: None,
-                        occlusion_query_set: None,
-                    });
-                    // CMAA2 could not safely run on this target/device. Keep a
-                    // spatial antialiasing pass active instead of silently dropping to bilinear.
-                    pass.set_pipeline(&self.fxaa_pipeline);
-                    pass.set_bind_group(0, &group, &[]);
-                    pass.draw(0..3, 0..1);
-                }
-                queue.submit(Some(encoder.finish()));
-            }
             return;
         }
         if antialiasing == crate::view_settings::Antialiasing::Smaa {
@@ -2176,9 +1962,9 @@ impl RenderScale {
 #[cfg(test)]
 mod tests {
     use super::{
-        halton, mip_bias, mip_gradient_scale, scaled_extent, set_mip_bias,
+        mip_bias, mip_gradient_scale, scaled_extent, set_mip_bias,
         taa_camera_discontinuity, taa_history_estimated_bytes, taa_history_extent,
-        taa_jitter_for_frame, taa_jitter_mode_changed, TaaParams, LANCZOS_SHADER,
+        TaaParams, LANCZOS_SHADER,
         MITCHELL_SHADER, MLAA_BLEND_SHADER,
         MLAA_EDGE_SHADER, TAA_HISTORY_BUDGET_BYTES, TAA_SHADER,
     };
@@ -2238,7 +2024,7 @@ mod tests {
     }
 
     #[test]
-    fn taa_uniform_layout_and_halton_jitter_are_stable() {
+    fn taa_uniform_layout_keeps_zero_jitter_correction_slot() {
         assert_eq!(std::mem::size_of::<TaaParams>(), 176);
         assert_eq!(std::mem::offset_of!(TaaParams, render_size), 128);
         assert_eq!(std::mem::offset_of!(TaaParams, output_size), 136);
@@ -2248,29 +2034,6 @@ mod tests {
         assert_eq!(std::mem::offset_of!(TaaParams, history_weight), 160);
         assert_eq!(std::mem::offset_of!(TaaParams, history_filter), 164);
         assert_eq!(std::mem::offset_of!(TaaParams, tail_pad), 168);
-        for sample in 1..=8 {
-            let x = halton(sample, 2);
-            let y = halton(sample, 3);
-            assert!((0.0..1.0).contains(&x));
-            assert!((0.0..1.0).contains(&y));
-        }
-        assert_ne!(halton(1, 2), halton(2, 2));
-    }
-
-    #[test]
-    fn smaa_taa_keeps_camera_samples_stable_while_taa_keeps_its_sequence() {
-        assert_eq!(taa_jitter_for_frame(0, false), (0.0, 0.0));
-        assert_eq!(taa_jitter_for_frame(7, false), (0.0, 0.0));
-        assert!(taa_jitter_mode_changed((0.0, 0.0), true));
-        assert!(taa_jitter_mode_changed((0.25, -0.125), false));
-        assert!(!taa_jitter_mode_changed((0.25, -0.125), true));
-        assert!(!taa_jitter_mode_changed((0.0, 0.0), false));
-        let samples: Vec<_> = (0..8)
-            .map(|frame| taa_jitter_for_frame(frame, true))
-            .collect();
-        assert_eq!(samples.len(), 8);
-        assert!(samples.iter().all(|(x, y)| x.abs() < 0.5 && y.abs() < 0.5));
-        assert_ne!(samples[0], samples[1]);
     }
 
     #[test]
