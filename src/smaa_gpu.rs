@@ -219,15 +219,17 @@ fn pipeline(
 /// neighborhood blending. The lookup textures are uploaded once per instance.
 pub struct SmaaGpu {
     extent: (u32, u32),
-    edge_target: crate::mem_stats::TrackedGpuTexture,
-    weight_target: crate::mem_stats::TrackedGpuTexture,
+    // Drop bind groups and views before their tracked texture handles so GPU
+    // memory accounting follows the actual lifetime of the referenced resources.
+    weight_group: wgpu::BindGroup,
     edge_view: wgpu::TextureView,
     weight_view: wgpu::TextureView,
-    _area_texture: crate::mem_stats::TrackedGpuTexture,
-    _search_texture: crate::mem_stats::TrackedGpuTexture,
     area_view: wgpu::TextureView,
     search_view: wgpu::TextureView,
-    weight_group: wgpu::BindGroup,
+    edge_target: crate::mem_stats::TrackedGpuTexture,
+    weight_target: crate::mem_stats::TrackedGpuTexture,
+    _area_texture: crate::mem_stats::TrackedGpuTexture,
+    _search_texture: crate::mem_stats::TrackedGpuTexture,
     edge_layout: wgpu::BindGroupLayout,
     weight_layout: wgpu::BindGroupLayout,
     blend_layout: wgpu::BindGroupLayout,
