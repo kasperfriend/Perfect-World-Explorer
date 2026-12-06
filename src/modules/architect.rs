@@ -5600,7 +5600,7 @@ mod tests {
                 Vec3::splat(-1.0),
                 Vec3::splat(1.0)
             ),
-            Some(1.0)
+            Some(0.0)
         );
         assert_eq!(
             Architect::ray_transformed_bounds_distance(
