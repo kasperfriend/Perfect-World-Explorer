@@ -629,24 +629,24 @@ mod tests {
 
     #[test]
     fn reloaded_skeleton_at_same_address_invalidates_the_pose_plan() {
-        let mut skeleton = Box::new(skeleton());
-        let address = (&*skeleton as *const Skeleton) as usize;
-        let first_generation = skeleton.asset_generation;
+        let mut loaded = Box::new(skeleton());
+        let address = (&*loaded as *const Skeleton) as usize;
+        let first_generation = loaded.asset_generation;
         let mut pose = Pose::default();
-        evaluate_action_into(&skeleton, 0, &[], 0.0, Mat4::IDENTITY, &mut pose).unwrap();
+        evaluate_action_into(&loaded, 0, &[], 0.0, Mat4::IDENTITY, &mut pose).unwrap();
         let previous = pose.skin[0];
 
         // Simulate cache eviction/reload while the allocator reuses this exact slot.
         unsafe {
-            std::ptr::drop_in_place(&mut *skeleton);
-            std::ptr::write(&mut *skeleton, skeleton());
+            std::ptr::drop_in_place(&mut *loaded);
+            std::ptr::write(&mut *loaded, skeleton());
         }
-        skeleton.bones[0].initial =
+        loaded.bones[0].initial =
             Mat4::from_translation(Vec3::X * -9.0).to_cols_array();
-        assert_eq!((&*skeleton as *const Skeleton) as usize, address);
-        assert_ne!(skeleton.asset_generation, first_generation);
+        assert_eq!((&*loaded as *const Skeleton) as usize, address);
+        assert_ne!(loaded.asset_generation, first_generation);
 
-        evaluate_action_into(&skeleton, 0, &[], 0.0, Mat4::IDENTITY, &mut pose).unwrap();
+        evaluate_action_into(&loaded, 0, &[], 0.0, Mat4::IDENTITY, &mut pose).unwrap();
         assert_ne!(pose.skin[0], previous);
     }
 

@@ -99,6 +99,24 @@ impl<const N: usize> KeyTrack<N> {
             }
             keys.push(a)
         }
+        if quaternion {
+            if N != 4 {
+                return Err("invalid quaternion track width".into());
+            }
+            for key in &mut keys {
+                let values: &mut [f32] = key;
+                let q = Quat::from_xyzw(values[0], values[1], values[2], values[3]);
+                let length_squared = q.length_squared();
+                if !length_squared.is_finite() || length_squared <= 1.0e-12 {
+                    return Err("invalid quaternion key".into());
+                }
+                let q = q.normalize();
+                values[0] = q.x;
+                values[1] = q.y;
+                values[2] = q.z;
+                values[3] = q.w;
+            }
+        }
         let mut frames = Vec::with_capacity(n);
         let mut length = 0;
         let mut compression = 0;
@@ -249,24 +267,18 @@ impl KeyTrack<3> {
 impl KeyTrack<4> {
     pub fn sample(&self, seconds: f32) -> Option<[f32; 4]> {
         let (a, b, t) = self.interval(seconds)?;
-        let q = |i| Quat::from_array(self.keys[i]).normalize();
-        let x = q(a);
-        let y = q(b);
-        if !x.is_finite() || !y.is_finite() {
-            return None;
-        }
-        Some(x.slerp(y, t).normalize().to_array())
+        let x = Quat::from_array(self.keys[a]);
+        let y = Quat::from_array(self.keys[b]);
+        debug_assert!(x.is_finite() && y.is_finite());
+        Some(x.slerp(y, t).to_array())
     }
 
     pub(crate) fn sample_from_cursor(&self, seconds: f32, cursor: &mut usize) -> Option<[f32; 4]> {
         let (a, b, t) = self.interval_from_cursor(seconds, cursor)?;
-        let q = |i| Quat::from_array(self.keys[i]).normalize();
-        let x = q(a);
-        let y = q(b);
-        if !x.is_finite() || !y.is_finite() {
-            return None;
-        }
-        Some(x.slerp(y, t).normalize().to_array())
+        let x = Quat::from_array(self.keys[a]);
+        let y = Quat::from_array(self.keys[b]);
+        debug_assert!(x.is_finite() && y.is_finite());
+        Some(x.slerp(y, t).to_array())
     }
 }
 #[derive(Clone, Debug)]
