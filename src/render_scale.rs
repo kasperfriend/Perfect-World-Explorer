@@ -298,10 +298,9 @@ struct TaaParams {
     output_size: vec2<f32>,
     history_valid: u32,
     clipping_mode: u32,
-    jitter_delta: vec2<f32>,
     history_weight: f32,
     history_filter: u32,
-    _pad3: vec2<u32>,
+    _pad3: vec4<u32>,
 };
 @group(0) @binding(0) var frame: texture_2d<f32>;
 @group(0) @binding(1) var samp: sampler;
@@ -461,9 +460,7 @@ fn catmull_rom_weights(t: f32) -> vec4<f32> {
     // Convert it to the actual jittered history coordinates.
     if covered > 0.5 {
         let object_motion = textureLoad(object_mv, p, 0).xy;
-        previous_uv = uv
-            + object_motion / render_size
-            + params.jitter_delta / output_extent;
+        previous_uv = uv + object_motion / render_size;
         reprojection_valid = true;
     }
 
@@ -717,10 +714,9 @@ struct TaaParams {
     output_size: [f32; 2],
     history_valid: u32,
     clipping_mode: u32,
-    jitter_delta: [f32; 2],
     history_weight: f32,
     history_filter: u32,
-    tail_pad: [u32; 2],
+    tail_pad: [u32; 4],
 }
 
 /// Offscreen world target plus the fullscreen bilinear upscale pipeline.
@@ -1224,12 +1220,6 @@ impl RenderScale {
         matrix
     }
 
-    /// The temporal camera projection is deliberately unjittered; callers that
-    /// forward jitter metadata to frame-generation APIs must receive zero too.
-    pub fn taa_jitter(&self) -> (f32, f32) {
-        (0.0, 0.0)
-    }
-
     /// Reproject and accumulate at the selected history resolution. When input
     /// and output extents differ this becomes temporal upscaling: current
     /// colour/depth and motion are sampled at render resolution.
@@ -1267,12 +1257,11 @@ impl RenderScale {
             output_size: [self.output_extent.0 as f32, self.output_extent.1 as f32],
             history_valid: u32::from(self.taa_history_valid),
             clipping_mode: history_clip.shader_mode(),
-            jitter_delta: [0.0, 0.0],
             // The SMAA hybrid applies its spatial resolve after temporal accumulation;
             // a lower history weight helps it track camera motion without dragging edges.
             history_weight: if apply_smaa { 0.76 } else { 0.90 },
             history_filter: history_filter.shader_mode(),
-            tail_pad: [0; 2],
+            tail_pad: [0; 4],
         };
         queue.write_buffer(&self.taa_params, 0, bytemuck::bytes_of(&params));
 
@@ -2030,16 +2019,17 @@ mod tests {
     }
 
     #[test]
-    fn taa_uniform_layout_keeps_zero_jitter_correction_slot() {
+    fn taa_uniform_layout_has_no_projection_jitter_path() {
         assert_eq!(std::mem::size_of::<TaaParams>(), 176);
         assert_eq!(std::mem::offset_of!(TaaParams, render_size), 128);
         assert_eq!(std::mem::offset_of!(TaaParams, output_size), 136);
         assert_eq!(std::mem::offset_of!(TaaParams, history_valid), 144);
         assert_eq!(std::mem::offset_of!(TaaParams, clipping_mode), 148);
-        assert_eq!(std::mem::offset_of!(TaaParams, jitter_delta), 152);
-        assert_eq!(std::mem::offset_of!(TaaParams, history_weight), 160);
-        assert_eq!(std::mem::offset_of!(TaaParams, history_filter), 164);
-        assert_eq!(std::mem::offset_of!(TaaParams, tail_pad), 168);
+        assert_eq!(std::mem::offset_of!(TaaParams, history_weight), 152);
+        assert_eq!(std::mem::offset_of!(TaaParams, history_filter), 156);
+        assert_eq!(std::mem::offset_of!(TaaParams, tail_pad), 160);
+        assert!(!TAA_SHADER.contains("jitter_delta"));
+        assert!(!TAA_SHADER.contains("taa_jitter"));
     }
 
     #[test]
