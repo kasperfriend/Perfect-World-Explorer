@@ -22,6 +22,12 @@ struct Buffers {
     items: TrackedGpuBuffer,
 }
 
+fn candidate_buffer_bytes(pixels: u64, max_binding: u64) -> u64 {
+    // Each 2x2 quad can emit up to four candidates (one per pixel).
+    // Reserve four u32 slots per quad, bounded by the device's binding limit.
+    pixels.saturating_mul(4).max(16).min(max_binding)
+}
+
 fn storage_buffer(
     device: &wgpu::Device,
     label: &'static str,
@@ -55,7 +61,7 @@ impl Buffers {
         }
         // Keep the full candidate list so the adaptive dispatch samples across the
         // entire image instead of biasing toward candidates appended earliest.
-        let candidate_bytes = (pixels.div_ceil(4).max(16) * 4).min(max_binding);
+        let candidate_bytes = candidate_buffer_bytes(pixels, max_binding);
         let item_bytes = (pixels.div_ceil(2).max(32) * 8)
             .min(MAX_BLEND_ITEMS * 8)
             .min(max_binding);
@@ -346,7 +352,13 @@ impl Cmaa2Gpu {
 
 #[cfg(test)]
 mod tests {
-    use super::{MAX_BLEND_ITEMS, SHADER};
+    use super::{candidate_buffer_bytes, MAX_BLEND_ITEMS, SHADER};
+
+    #[test]
+    fn candidate_buffer_holds_all_four_pixels_per_quad_when_limits_allow() {
+        assert_eq!(candidate_buffer_bytes(1920 * 1080, 128 * 1024 * 1024), 1920 * 1080 * 4);
+        assert_eq!(candidate_buffer_bytes(1920 * 1080, 1024), 1024);
+    }
 
     #[test]
     fn work_lists_have_hard_per_frame_caps() {
