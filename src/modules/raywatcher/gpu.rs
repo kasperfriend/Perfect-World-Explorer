@@ -51,7 +51,7 @@ pub struct RayParams {
     pub tuning: [f32; 4],
     /// `x` roughness cutoff, `y` effect bits, `z` bias, `w` unused.
     pub effects: [f32; 4],
-    /// `x` fog start, `y` fog end, `z` AO radius, `w` unused.
+    /// `x` fog start, `y` fog end, `z` AO radius, `w` regional underwater fog end.
     pub fog: [f32; 4],
     /// `x` triangle count, `y` node count, `z` material count, `w` debug view mode.
     pub counts: [f32; 4],
@@ -307,7 +307,7 @@ impl RayParams {
                 config.bias,
                 if plan.replace_raster { 0. } else { 1. },
             ],
-            fog: [fog.0, fog.1, 5.0, 0.],
+            fog: [fog.0, fog.1, 5.0, params.water_fog_end.max(1e-6)],
             counts: [
                 counts[0] as f32,
                 counts[1] as f32,
@@ -6971,6 +6971,7 @@ mod phase_r1_tests {
             sun: super::super::frame::Sun::from_lighting(&lighting),
             celestial_shafts: super::super::frame::CelestialShafts::default(),
             fog_ambient: lighting.environment(),
+            water_fog_end: 500.0,
             lighting,
             bounces: 2,
             samples: 1,
@@ -7196,6 +7197,7 @@ mod phase_r1_tests {
             sun: super::super::frame::Sun::from_lighting(&lighting),
             celestial_shafts: super::super::frame::CelestialShafts::default(),
             fog_ambient: lighting.environment(),
+            water_fog_end: 500.0,
             lighting,
             bounces: 1,
             samples: 1,
