@@ -5002,11 +5002,15 @@ impl Renderer {
             timestamp_writes: None,
             occlusion_query_set: None,
         });
+        if clear_color.is_none() {
+            // The water shader samples the reflected background at displaced
+            // screen UVs. Draw the sky over the whole target so no sampled sky
+            // texel can fall into the clear colour; keep expensive world geometry
+            // restricted to the conservative water scissor below.
+            self.sky.draw(&mut p, sky_reflected);
+        }
         if let Some([x, y, w, h]) = scissor {
             p.set_scissor_rect(x, y, w, h);
-        }
-        if clear_color.is_none() {
-            self.sky.draw(&mut p, sky_reflected);
         }
         // Each pass submits only the blocks its own matrix keeps (`block+0x74`);
         // the caller has queued the matching records for this submit.
@@ -7690,9 +7694,10 @@ impl Renderer {
             return;
         }
         // How far the water surface samples away from itself, in UV: the shader
-        // displaces by `n.xz * edge * edge * 0.25`, and `|n.xz|` is bounded by
-        // the loaded normal map. One pixel of slack covers the filter footprint.
-        let water_margin = (0.25 * self.water.normal_extent() + 0.01).clamp(0.02, 0.26);
+        // displaces by the full decoded X/Z normal vector times `edge² * 0.25`.
+        // normal_extent measures that vector length (up to sqrt(2)); the extra
+        // 0.01 covers the linear-filter footprint at the scissor boundary.
+        let water_margin = (0.25 * self.water.normal_extent() + 0.01).clamp(0.02, 0.37);
         // One main pass, then a mirror and a refraction pass per non-simple plane
         // below. Nothing here is duplicated work to remove — a mirror is a mirror
         // — but the count is what decides how much world the frame rasterises, so
