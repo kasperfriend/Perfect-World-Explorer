@@ -336,6 +336,7 @@ impl Default for Walker {
             sound_table_error: None,
             audio: audio::CharacterAudio::default(),
             gallery: gallery::Gallery::default(),
+            diagnostics: diagnostics::Diagnostics::default(),
             collision: collision::Collision::default(),
         }
     }
