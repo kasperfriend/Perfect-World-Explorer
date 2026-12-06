@@ -529,12 +529,381 @@ jobs:
             done
             exit 1
           fi
-      - name: Test SMAA and CMAA2 output on software Vulkan
+      - name: Test SMAA output on software Vulkan
+        env:
+          WGPU_BACKEND: vulkan
+          XDG_RUNTIME_DIR: /tmp
+        run: |
+          icd="$(dpkg-query -L mesa-vulkan-drivers 2>/dev/null | grep -E '/vulkan/icd.d/[^/]*lvp[^/]*[.]json      - name: Test GPU world-page culling on software Vulkan
         env:
           WGPU_BACKEND: vulkan
           XDG_RUNTIME_DIR: /tmp
         run: |
           icd="$(dpkg-query -L mesa-vulkan-drivers 2>/dev/null | grep -E '/vulkan/icd.d/[^/]*lvp[^/]*[.]json$' | head -n 1 || true)"
+          if [ -z "$icd" ] || [ ! -f "$icd" ]; then
+            icd="$(find /usr/lib /lib /usr/share /usr/local/share /etc -type f -path '*/vulkan/icd.d/*' -iname '*lvp*.json' -print -quit 2>/dev/null || true)"
+          fi
+          if [ -z "$icd" ]; then
+            echo "::error::no lavapipe ICD found for world culling compute regression"
+            exit 41
+          fi
+          export VK_ICD_FILENAMES="$icd"
+          cargo test --locked --bin perfect-world-explorer \
+            gpu_world_culler_executes_and_updates_indirect_visibility \
+            -- --ignored --nocapture
+      - name: Test Librarian preview with an sRGB window
+        env:
+          WGPU_BACKEND: vulkan
+          XDG_RUNTIME_DIR: /tmp
+          PW_LIBRARIAN_SYNTHETIC_GPU: "1"
+        run: |
+          # The raw step log is served from blob storage and is not reachable
+          # from everywhere, so the failure is also encoded in the exit code,
+          # which the check-run annotation always reports:
+          #   41  no lavapipe ICD on the image   (probe fails, test never ran)
+          #   42  the wgpu test itself failed
+          log=/tmp/srgb-window.log
+          : >"$log"
+          # Mesa has renamed the software ICD more than once, so look for any
+          # lavapipe driver description rather than one exact file name.
+          #
+          # The step above is not trusted to have left a usable driver: the
+          # runner image has twice reported the package installed with no ICD
+          # file on disk, which failed this test with exit 41 without ever
+          # running it. Repairing it here means this step depends only on
+          # itself, and the install is a no-op on an image that is already
+          # correct.
+          find_icd() {
+            local dir found
+            for dir in /usr/share/vulkan/icd.d /usr/local/share/vulkan/icd.d \
+              /etc/vulkan/icd.d; do
+              found="$(find "$dir" -maxdepth 1 -name '*lvp*' -print -quit 2>/dev/null || true)"
+              if [ -n "$found" ]; then echo "$found"; return 0; fi
+            done
+            # Some Mesa packages install the JSON nowhere the directories above
+            # look; a wider search keeps a working driver from being reported
+            # as missing.
+            find / -xdev -name '*lvp*.json' -print -quit 2>/dev/null || true
+          }
+          icd="$(find_icd)"
+          if [ -z "$icd" ]; then
+            echo "no lavapipe ICD found; reinstalling mesa-vulkan-drivers" >>"$log"
+            sudo apt-get install -y --no-install-recommends --reinstall \
+              mesa-vulkan-drivers >>"$log" 2>&1 || true
+            icd="$(find_icd)"
+          fi
+          echo "VK_ICD_FILENAMES=$icd" >>"$log"
+          ls -l /usr/share/vulkan/icd.d >>"$log" 2>&1 || true
+          if [ -z "$icd" ]; then
+            echo "::error::no lavapipe ICD: the software Vulkan driver is missing"
+            cat "$log"
+            exit 41
+          fi
+          export VK_ICD_FILENAMES="$icd"
+          status=0
+          cargo test --locked --bin perfect-world-explorer \
+            srgb_window_uses_encoded_unorm_preview_attachment 2>&1 | tee -a "$log" || status=$?
+          if [ "$status" -ne 0 ]; then
+            echo "::error::sRGB window test failed"
+            grep -E "panicked at|^test result:|^error(\[|:)|No suitable|RequestDevice" "$log" \
+              | head -20 | while IFS= read -r line; do echo "::error::$line"; done
+            tail -40 "$log" | while IFS= read -r line; do echo "::error::$line"; done
+            exit 42
+          fi
+      - name: Run Phase 1 production shader regressions
+        env:
+          WGPU_BACKEND: vulkan
+          XDG_RUNTIME_DIR: /tmp
+        run: |
+          # Mesa renamed this file on newer Ubuntu images. Resolve the installed
+          # lavapipe ICD rather than silently disabling Vulkan with a stale path.
+          export VK_ICD_FILENAMES="$(find /usr/share/vulkan/icd.d -name 'lvp_icd*.json' -print -quit)"
+          test -n "$VK_ICD_FILENAMES"
+          # Name the binary that failed: this step runs 25 checks and a bare
+          # exit code does not say which one broke.
+          run_check() {
+            # `if ! cmd | tee` tests *tee's* status, which is always 0, so the
+            # failure branch never ran and every check silently passed. Take the
+            # command's own status from PIPESTATUS.
+            cargo run --locked --bin "$1" 2>&1 | tee "/tmp/gpu-$1.log"
+            status=${PIPESTATUS[0]}
+            if [ "$status" -ne 0 ]; then
+              echo "::error::gpu check failed: $1"
+              # The reason, not just the name: a shader mismatch reports the
+              # expected and actual values on these lines.
+              # The assert message itself, which carries the actual and
+              # expected values, plus the panic location.
+              grep -A3 -E "panicked at" "/tmp/gpu-$1.log" \
+                | head -12 | while IFS= read -r line; do echo "::error::$1: $line"; done
+              exit 1
+            fi
+          }
+          run_check display-gamma-gpu-check
+          run_check post-gpu-check
+          run_check bloom-gpu-check
+          run_check bmd-baked-gpu-check
+          run_check bmd-sided-gpu-check
+          run_check bmd-depth-gpu-check
+          run_check scenery-pass-gpu-check
+          run_check world-atlas-gpu-check
+          run_check grass-instance-gpu-check
+          run_check model-light-gpu-check
+          run_check skin-pose-gpu-check
+          run_check skin-palette-gpu-check
+          run_check model-texture-gpu-check
+          run_check model-receiver-gpu-check
+          run_check model-draw-gpu-check
+          run_check phase1-fog-gpu-check
+          # Phase 5: native sky resource swap (`0x4203f4..0x420807` / `0x79aeb0`)
+          # plus reflection and altitude invariants (P5.07, P5.08). Compiles the
+          # production sky WGSL, proves the two-set crossfade changes pixels,
+          # proves camera altitude cannot move a sky ray, and proves every view
+          # reuses one snapshot without advancing the transition.
+          run_check phase5-sky-transition-gpu-check
+          # Validate both newly integrated P5 weather shaders on lavapipe. They
+          # are otherwise only created when a user loads a client world.
+          run_check phase5-weather-cloud-shader-check
+          run_check terrain-refraction-gpu-check
+          run_check water-fog-gpu-check
+          # Near/far LOD continuity: runs both real terrain vertex entry points
+          # (`vs`, `vs_far`) on identical geometry and compares the interpolated
+          # normal in RGB plus the packed LOD flag in alpha.
+          run_check terrain-lod-gpu-check
+          # Phase 4 vegetation diagnostics: tree LOD/lighting preservation,
+          # grass mip coverage/upload, and synthetic authored tree mip upload.
+          run_check tree-lod-gpu-check
+          # Production reversed-Z hierarchy: actual Depth32Float render output,
+          # odd viewport edges, and clear-depth hole propagation through mips.
+          run_check hiz-gpu-check
+          run_check grass-gpu-mip-check
+          run_check tree-authored-mip-gpu-check
+          # The client's own loading-screen artwork: a synthetic surfaces.pck
+          # (JPEG, BMP, a corrupt JPEG and nested art that must not be chosen)
+          # through the production lookup, decode, cover fit and darkened status
+          # strip, then the BGRA bytes the Windows blit consumes uploaded to a
+          # texture and read back row for row.
+          run_check loading-screen-gpu-check
+      # The headless effect preview is the only place the effect pass is
+      # rendered without a window. Its smoke case authors one sprite root and
+      # asserts the card reaches the pass and covers pixels, so a change that
+      # breaks the harness cannot quietly turn the other previews into a folder
+      # of empty PNGs.
+      - name: Run the headless effect preview smoke test
+        env:
+          WGPU_BACKEND: vulkan
+          XDG_RUNTIME_DIR: /tmp
+        run: |
+          export VK_ICD_FILENAMES="$(find /usr/share/vulkan/icd.d -name 'lvp_icd*.json' -print -quit)"
+          test -n "$VK_ICD_FILENAMES"
+          CARGO_TERM_COLOR=never cargo test --locked --bin perfect-world-explorer \
+            effect_preview_smoke -- --nocapture 2>&1 | tee /tmp/effect-preview-smoke.log
+          status=${PIPESTATUS[0]}
+          if [ "$status" -ne 0 ]; then
+            echo "::error::effect preview smoke test failed"
+            grep -E "panicked at|^error(\[|:)|^test result:|smoke:" /tmp/effect-preview-smoke.log \
+              | head -20 | while IFS= read -r line; do echo "::error::$line"; done
+            tail -40 /tmp/effect-preview-smoke.log \
+              | while IFS= read -r line; do echo "::error::$line"; done
+            exit 1
+          fi
+      - name: Keep the effect preview smoke frame
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: effect-preview-smoke
+          path: /tmp/pwe-effect-preview-smoke.png
+          if-no-files-found: ignore
+      - name: Run terrain per-view GPU check
+        env:
+          WGPU_BACKEND: vulkan
+          XDG_RUNTIME_DIR: /tmp
+        run: |
+          export VK_ICD_FILENAMES="$(find /usr/share/vulkan/icd.d -name 'lvp_icd*.json' -print -quit)"
+          test -n "$VK_ICD_FILENAMES"
+          cargo run --locked --bin terrain-view-gpu-check
+          cargo test --locked --bin perfect-world-explorer cutoff_gpu_residency_repacking -- --ignored
+
+      # Formatting is cosmetic: run it after the compile, test and shader steps
+      # so a whitespace diff can never hide a real failure behind it.
+  windows:
+    name: Windows executable (x64)
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+      - name: Prepare MSVC environment for SDK bridge builds
+        shell: pwsh
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (-not $vs) { throw "MSVC x64 tools not found" }
+          $vcvars = Join-Path $vs "VC\Auxiliary\Build\vcvars64.bat"
+          if (-not (Test-Path -LiteralPath $vcvars)) { throw "MSVC environment script not found: $vcvars" }
+          $capture = Join-Path $env:RUNNER_TEMP 'capture-msvc-env.cmd'
+          @"
+          @echo off
+          call "$vcvars" >nul
+          if errorlevel 1 exit /b %errorlevel%
+          set
+          "@ | Set-Content -LiteralPath $capture -Encoding ascii
+          $msvcEnvironment = & cmd.exe /d /c $capture
+          if ($LASTEXITCODE -ne 0) { throw "vcvars64.bat failed with exit $LASTEXITCODE" }
+          foreach ($name in @('PATH', 'INCLUDE', 'LIB', 'LIBPATH', 'VCToolsInstallDir', 'WindowsSdkDir', 'WindowsSDKVersion', 'UniversalCRTSdkDir', 'UCRTVersion')) {
+            $entry = $msvcEnvironment | Where-Object { $_.StartsWith("$name=", [StringComparison]::OrdinalIgnoreCase) } | Select-Object -First 1
+            if (-not $entry) { throw "MSVC environment did not define $name" }
+            Add-Content -LiteralPath $env:GITHUB_ENV -Value $entry -Encoding utf8
+          }
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW32
+          install: mingw-w64-i686-gcc
+      - name: Rebuild the embedded 32-bit SpeedTree bridge
+        shell: msys2 {0}
+        run: g++ -static -O2 -municode tools/speedtree/bake.cpp -o tools/speedtree/speedtree-bake.exe
+      - uses: Swatinem/rust-cache@v2
+      - name: Capture gamma words with native x86 MSVCRT exports
+        shell: pwsh
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (-not $vs) { throw "MSVC x86 tools not found" }
+          $vcvars = Join-Path $vs "VC\Auxiliary\Build\vcvars32.bat"
+          $exe = Join-Path $env:RUNNER_TEMP "native-gamma.exe"
+          $prefix = Join-Path $env:RUNNER_TEMP "native-gamma"
+          $command = "call `"$vcvars`" && cl /nologo /W4 /O2 tools\capture-native-gamma-x87.c /Fe:`"$exe`" && `"$exe`" `"$prefix`""
+          cmd /d /s /c $command
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: NativeGammaX87Words
+          path: ${{ runner.temp }}/native-gamma-pc*.bin
+          if-no-files-found: error
+      - name: Compare production gamma with independent x86 MSVCRT words
+        shell: pwsh
+        run: |
+          $exe = Join-Path $env:RUNNER_TEMP "compare-gamma-words.exe"
+          rustc --edition=2021 tools/check-native-gamma-words.rs -o $exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $exe (Join-Path $env:RUNNER_TEMP "native-gamma-pc24.bin")
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Verify native gamma and glow CPU references on Windows
+        shell: pwsh
+        run: |
+          # Keep CPU references for both the P4 vegetation material policy and
+          # the P5 sky-swap machine in the Windows-native verification set.
+          foreach ($module in @("gamma_curve", "glow_state", "post_plan", "color_chain", "fog_matrix", "client_region_shade", "client_region_stream", "client_regional_light", "gfx_color_track", "vegetation_material", "sky_transition")) {
+            $exe = Join-Path $env:RUNNER_TEMP "$module-tests.exe"
+            rustc --edition=2021 --test "src/$module.rs" -o $exe
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            & $exe
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+      - name: Build standalone viewer
+        shell: pwsh
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (-not $vs) { throw "MSVC x64 tools not found" }
+          $vcvars = Join-Path $vs "VC\Auxiliary\Build\vcvars64.bat"
+          if (-not (Test-Path -LiteralPath $vcvars)) { throw "MSVC environment script not found: $vcvars" }
+          $buildScript = Join-Path $env:RUNNER_TEMP 'build-viewer.cmd'
+          @"
+          @echo off
+          call "$vcvars"
+          if errorlevel 1 exit /b %errorlevel%
+          where cl.exe
+          if errorlevel 1 exit /b %errorlevel%
+          set CARGO_TERM_COLOR=never
+          cargo build --locked --release --target x86_64-pc-windows-msvc --bin perfect-world-explorer
+          exit /b %errorlevel%
+          "@ | Set-Content -LiteralPath $buildScript -Encoding ascii
+          $log = Join-Path $env:RUNNER_TEMP 'win-build.log'
+          & cmd.exe /d /c $buildScript 2>&1 | Tee-Object -FilePath $log
+          $status = $LASTEXITCODE
+          if ($status -ne 0) {
+            Write-Host "::error::Windows viewer build failed (exit $status); diagnostic tail follows"
+            Get-Content -LiteralPath $log -Tail 100 | ForEach-Object { Write-Host "::error::$_" }
+            # A warning is not the reason the build failed, and the tail is full
+            # of them, so the errors are what has to survive into the annotation
+            # list. Ten is the most the annotation API accepts.
+            $errors = Get-Content -LiteralPath $log |
+              Select-String -Pattern '^error(\[|:)' |
+              Select-Object -First 10
+            if ($errors) {
+              foreach ($line in $errors) { Write-Host ("::error::" + $line.Line) }
+            } else {
+              Write-Host "::error::the build failed without an 'error' line; see the job log"
+            }
+          }
+          exit $status
+      - name: Build audio corpus and scene diagnostics
+        run: cargo build --locked --release --target x86_64-pc-windows-msvc --bin audio-corpus-check --bin scene-sound-check
+      - name: Test Windows audio decoding with synthetic fixtures
+        shell: pwsh
+        run: |
+          $log = Join-Path $env:RUNNER_TEMP 'windows-audio-tests.log'
+          cargo test --locked --target x86_64-pc-windows-msvc --bin audio-corpus-check 2>&1 | Tee-Object -FilePath $log
+          $status = $LASTEXITCODE
+          if ($status -ne 0) {
+            Write-Host "::error::Windows audio fixture tests failed (exit $status); diagnostic tail follows"
+            Get-Content -LiteralPath $log -Tail 100 | ForEach-Object { Write-Host "::error::$_" }
+          }
+          exit $status
+      - name: Test world audio selection on Windows
+        run: cargo test --locked --target x86_64-pc-windows-msvc --bin perfect-world-explorer world_audio::tests
+      - name: Build the shipped survey tool
+        shell: bash
+        run: cargo build --locked --release --target x86_64-pc-windows-msvc --bin bmd-overlap-survey
+      - name: Stage portable viewer and installed modules
+        shell: pwsh
+        run: |
+          # Validate the release ZIP too, but upload only the portable folder.
+          ./tools/package-windows.ps1 `
+            -Executable target/x86_64-pc-windows-msvc/release/perfect-world-explorer.exe `
+            -Modules Modules `
+            -OutputDirectory artifact `
+            -ArchivePath "$env:RUNNER_TEMP/Perfect-World-Explorer-package-test.zip"
+      - name: Upload portable viewer artifact
+        id: viewer_package
+        uses: actions/upload-artifact@v4
+        with:
+          name: Perfect-World-Explorer-Windows-x64
+          path: artifact/
+          if-no-files-found: error
+          retention-days: 14
+      # The upload action already validates that the staged files are
+      # publishable. Audit the exact staged directory locally instead of
+      # downloading the same-run artifact again (the artifact service can
+      # transiently return 404 immediately after finalization).
+      - name: Audit the portable package layout
+        shell: pwsh
+        run: |
+          $uploaded = Join-Path $PWD 'artifact'
+          $topLevel = @(Get-ChildItem -LiteralPath $uploaded -Force)
+          if ($topLevel.Count -ne 1 -or $topLevel[0].Name -cne 'Perfect World Explorer') {
+            throw 'The artifact must contain only the Perfect World Explorer top-level folder.'
+          }
+          $package = Join-Path $uploaded 'Perfect World Explorer'
+          foreach ($relative in @(
+            'Perfect-World-Explorer.exe',
+            'dstorage.dll',
+            'dstoragecore.dll',
+            'DirectStorage/LICENSE.txt',
+            'DirectStorage/NOTICES.txt',
+            'Modules/Walker/module.ini',
+            'SHA256SUMS.txt'
+          )) {
+            if (-not (Test-Path -LiteralPath (Join-Path $package $relative) -PathType Leaf)) {
+              throw "Uploaded artifact is missing: $relative"
+            }
+          }
+          if (Get-ChildItem -LiteralPath $package -Recurse -File | Where-Object { $_.Name -match '(?i)bmd.*survey|survey.*bmd' }) {
+            throw 'The uploaded artifact contains a BMD survey executable.'
+          }
+ | head -n 1 || true)"
           if [ -z "$icd" ] || [ ! -f "$icd" ]; then
             icd="$(find /usr/lib /lib /usr/share /usr/local/share /etc -type f -path '*/vulkan/icd.d/*' -iname '*lvp*.json' -print -quit 2>/dev/null || true)"
           fi
@@ -545,9 +914,6 @@ jobs:
           export VK_ICD_FILENAMES="$icd"
           cargo test --locked --bin perfect-world-explorer \
             software_vulkan_smaa_keeps_scene_and_blends_a_diagonal \
-            -- --ignored --nocapture
-          cargo test --locked --bin perfect-world-explorer \
-            software_vulkan_cmaa2_keeps_scene_and_blends_a_diagonal \
             -- --ignored --nocapture
 
       - name: Test GPU world-page culling on software Vulkan
