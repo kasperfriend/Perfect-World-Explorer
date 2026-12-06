@@ -38,12 +38,20 @@ fn extend_fonts(ctx: &egui::Context, extend: impl FnOnce(&mut egui::FontDefiniti
     ctx.set_fonts(definitions);
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum WalkerSubtab {
+    #[default]
+    Overview,
+    Diagnostics,
+}
+
 pub struct Modules {
     walker: Walker,
     librarian: librarian::Librarian,
     populator: Populator,
     packages: Registry,
     selected: usize,
+    walker_subtab: WalkerSubtab,
     /// The world's effect catalogue, handed over by the host when the GFX
     /// archive attaches. Modules read it to find an effect by group, name or
     /// search; playing one in the world goes through the host's
@@ -64,6 +72,7 @@ impl Default for Modules {
             populator: Populator::default(),
             packages: Registry::discover(package::default_root()),
             selected: 0,
+            walker_subtab: WalkerSubtab::Overview,
             effect_catalog: None,
             raywatcher: Raywatcher::default(),
         }
@@ -455,6 +464,20 @@ impl Modules {
     }
 
     fn walker_module_ui(&mut self, ui: &mut egui::Ui, spawn: Vec3, yaw: f32) {
+        ui.horizontal(|ui| {
+            ui.selectable_value(&mut self.walker_subtab, WalkerSubtab::Overview, "Overview");
+            ui.selectable_value(
+                &mut self.walker_subtab,
+                WalkerSubtab::Diagnostics,
+                "Diagnostics",
+            );
+        });
+        ui.separator();
+        if self.walker_subtab == WalkerSubtab::Diagnostics {
+            self.walker.diagnostics_ui(ui);
+            return;
+        }
+
         let active = self.walker.is_active();
         let label = if active {
             "Disable Walker"
