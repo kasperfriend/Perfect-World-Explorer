@@ -253,9 +253,11 @@ impl Normals {
             return grid.normals[index];
         }
         let revision = self.0.revision.load(Ordering::Acquire);
+        let snapshot = Arc::clone(&edits);
+        drop(edits);
         Reader {
             store: Arc::clone(&self.0),
-            edits: Arc::clone(&edits),
+            edits: snapshot,
             revision,
             current: None,
         }
@@ -1393,16 +1395,16 @@ mod tests {
         let (heights, normals) = fixture(&dir.0, 224, false);
         let index = 5 * 32 + 7;
         let mut old_reader = heights.reader();
-        for revision in 1..=130 {
+        for revision in 1..=100 {
             heights
                 .apply_cells(&[(index, revision as f32, [revision as i8, 0, 0])])
                 .unwrap();
         }
-        assert_eq!(heights.revision(), 130);
-        assert_eq!(heights.at(index), 130.0);
-        assert_eq!(normals.at(index), [130, 0, 0]);
+        assert_eq!(heights.revision(), 100);
+        assert_eq!(heights.at(index), 100.0);
+        assert_eq!(normals.at(index), [100, 0, 0]);
         assert_eq!(old_reader.cell(index).unwrap(), (height(7, 5), normal(7, 5)));
-        assert_eq!(heights.reader().cell(index).unwrap(), (130.0, [130, 0, 0]));
+        assert_eq!(heights.reader().cell(index).unwrap(), (100.0, [100, 0, 0]));
         assert!(heights.0.edits.read().unwrap().len() < 64);
     }
 
