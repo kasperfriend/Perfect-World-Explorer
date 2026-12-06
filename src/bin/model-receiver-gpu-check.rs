@@ -25,30 +25,30 @@ fn fsr1_eligible(input: (u32, u32), output: (u32, u32)) -> bool {
 mod animation;
 #[path = "../ecmodel.rs"]
 mod ecmodel;
+#[path = "../fsr1_gpu.rs"]
+mod fsr1_gpu;
+#[path = "../lod_policy.rs"]
+mod lod_policy;
 #[path = "../mem_stats.rs"]
 mod mem_stats;
 #[path = "../model_asset.rs"]
 mod model_asset;
-#[path = "../lod_policy.rs"]
-mod lod_policy;
 #[path = "../model_dds.rs"]
 mod model_dds;
-#[path = "../model_texture_gpu.rs"]
-mod model_texture_gpu;
-#[path = "../render_scale.rs"]
-mod render_scale;
-#[path = "../fsr1_gpu.rs"]
-mod fsr1_gpu;
+#[path = "../model_frame_gpu.rs"]
+mod model_frame_gpu;
 #[path = "../model_light.rs"]
 mod model_light;
 #[path = "../model_material.rs"]
 mod model_material;
 #[path = "../model_receiver_gpu.rs"]
 mod model_receiver_gpu;
+#[path = "../model_texture_gpu.rs"]
+mod model_texture_gpu;
+#[path = "../render_scale.rs"]
+mod render_scale;
 #[path = "../scene_lights.rs"]
 mod scene_lights;
-#[path = "../model_frame_gpu.rs"]
-mod model_frame_gpu;
 #[path = "../skeleton.rs"]
 mod skeleton;
 #[path = "../skeleton_pose.rs"]
