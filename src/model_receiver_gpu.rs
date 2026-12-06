@@ -216,9 +216,12 @@ struct DrawIndexedArgs {
 @group(0) @binding(0) var<storage, read> input_instances: array<InstanceData>;
 @group(0) @binding(1) var<storage, read> bounds: array<InstanceBounds>;
 @group(0) @binding(2) var<storage, read_write> output_instances: array<InstanceData>;
-@group(0) @binding(3) var<storage, read_write> visible_count: atomic<u32>;
-@group(0) @binding(4) var<storage, read_write> draw_args: array<DrawIndexedArgs>;
-@group(0) @binding(5) var<uniform> params: CullParams;
+struct CullOutput {
+    visible_count: atomic<u32>,
+    draw_args: array<DrawIndexedArgs>,
+};
+@group(0) @binding(3) var<storage, read_write> cull_output: CullOutput;
+@group(0) @binding(4) var<uniform> params: CullParams;
 
 fn sphere_visible(sphere: vec4<f32>) -> bool {
     if any(sphere != sphere) || any(abs(sphere) > vec4<f32>(3.0e38)) || sphere.w < 0.0 {
@@ -241,14 +244,14 @@ fn sphere_visible(sphere: vec4<f32>) -> bool {
 @compute @workgroup_size(64)
 fn cull(@builtin(local_invocation_id) local: vec3<u32>) {
     if (local.x == 0u) {
-        atomicStore(&visible_count, 0u);
+        atomicStore(&cull_output.visible_count, 0u);
     }
     storageBarrier();
     workgroupBarrier();
 
     for (var index = local.x; index < params.counts.x; index += 64u) {
         if sphere_visible(bounds[index].sphere) {
-            let destination = atomicAdd(&visible_count, 1u);
+            let destination = atomicAdd(&cull_output.visible_count, 1u);
             output_instances[destination] = input_instances[index];
         }
     }
@@ -256,9 +259,9 @@ fn cull(@builtin(local_invocation_id) local: vec3<u32>) {
     storageBarrier();
     workgroupBarrier();
     if (local.x == 0u) {
-        let count = atomicLoad(&visible_count);
+        let count = atomicLoad(&cull_output.visible_count);
         for (var mesh = 0u; mesh < params.counts.y; mesh += 1u) {
-            draw_args[mesh].instance_count = count;
+            cull_output.draw_args[mesh].instance_count = count;
         }
     }
 }
@@ -1292,16 +1295,6 @@ impl Receiver {
                         binding: 4,
                         visibility: wgpu::ShaderStages::COMPUTE,
                         ty: wgpu::BindingType::Buffer {
-                            ty: wgpu::BufferBindingType::Storage { read_only: false },
-                            has_dynamic_offset: false,
-                            min_binding_size: None,
-                        },
-                        count: None,
-                    },
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 5,
-                        visibility: wgpu::ShaderStages::COMPUTE,
-                        ty: wgpu::BindingType::Buffer {
                             ty: wgpu::BufferBindingType::Uniform,
                             has_dynamic_offset: false,
                             min_binding_size: None,
@@ -1349,7 +1342,6 @@ impl Receiver {
         input_instances: &crate::mem_stats::TrackedGpuBuffer,
         bounds: &crate::mem_stats::TrackedGpuBuffer,
         output_instances: &crate::mem_stats::TrackedGpuBuffer,
-        visible_count: &crate::mem_stats::TrackedGpuBuffer,
         draw_args: &crate::mem_stats::TrackedGpuBuffer,
         params: &InstanceCullParams,
     ) {
@@ -1377,14 +1369,10 @@ impl Receiver {
                 },
                 wgpu::BindGroupEntry {
                     binding: 3,
-                    resource: visible_count.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 4,
                     resource: draw_args.as_entire_binding(),
                 },
                 wgpu::BindGroupEntry {
-                    binding: 5,
+                    binding: 4,
                     resource: params_buffer.as_entire_binding(),
                 },
             ],
