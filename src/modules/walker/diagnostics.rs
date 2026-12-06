@@ -293,30 +293,30 @@ fn pick_client_folder() -> Option<PathBuf> {
 
 fn build_report(folders: &[PathBuf]) -> String {
     let mut out = String::new();
-    let _ = writeln!(out, "PERFECT WORLD EXPLORER — WALKER CLIENT DIAGNOSTICS");
-    let _ = writeln!(out, "Generated: {:?}", std::time::SystemTime::now());
-    let _ = writeln!(out, "Clients selected: {}", folders.len());
-    let _ = writeln!(
+    writeln!(out, "PERFECT WORLD EXPLORER — WALKER CLIENT DIAGNOSTICS").unwrap();
+    writeln!(out, "Generated: {:?}", std::time::SystemTime::now()).unwrap();
+    writeln!(out, "Clients selected: {}", folders.len()).unwrap();
+    writeln!(
         out,
         "Scope: client metadata, archive inventory, Walker legacy body rigs and their referenced animation dependencies"
-    );
-    let _ = writeln!(
+    ).unwrap();
+    writeln!(
         out,
         "No client assets are copied into this report. Per-client output is intentionally bounded."
-    );
+    ).unwrap();
 
     for (index, selected) in folders.iter().take(MAX_CLIENTS).enumerate() {
-        let _ = writeln!(out, "\n{}", "=".repeat(76));
-        let _ = writeln!(out, "CLIENT {} — {}", index + 1, selected.display());
-        let _ = writeln!(out, "{}", "=".repeat(76));
+        writeln!(out, "\n{}", "=".repeat(76)).unwrap();
+        writeln!(out, "CLIENT {} — {}", index + 1, selected.display()).unwrap();
+        writeln!(out, "{}", "=".repeat(76)).unwrap();
         append_client_report(&mut out, selected);
     }
     if folders.len() > MAX_CLIENTS {
-        let _ = writeln!(
+        writeln!(
             out,
             "\n{} additional selected folder(s) were skipped; the report limit is {MAX_CLIENTS}.",
             folders.len() - MAX_CLIENTS
-        );
+        ).unwrap();
     }
     out
 }
@@ -356,22 +356,22 @@ fn append_client_report(out: &mut String, selected: &Path) {
         client_detect::scan(&element)
     };
 
-    let _ = writeln!(out, "Element folder: {}", element.display());
-    let _ = writeln!(out, "\n[Client identity and data]");
+    writeln!(out, "Element folder: {}", element.display()).unwrap();
+    writeln!(out, "\n[Client identity and data]").unwrap();
     out.push_str(&scan.report());
 
-    let _ = writeln!(out, "\n[Walker catalogue]");
+    writeln!(out, "\n[Walker catalogue]").unwrap();
     match Assets::open(&element) {
         Ok(mut assets) => {
             let catalogue = &assets.catalog;
             let class_ids = catalogue.class_ids();
             let (elements_version, _) = scan.data_versions();
-            let _ = writeln!(
+            writeln!(
                 out,
                 "elements.data: {}",
                 elements_version.as_deref().unwrap_or("not detected")
-            );
-            let _ = writeln!(
+            ).unwrap();
+            writeln!(
                 out,
                 "Catalogue records: weapons={}, armor={}, fashion={}, face textures={}, face shapes={}, hair={}, flights={}, mounts={}",
                 catalogue.weapons.len(),
@@ -382,12 +382,12 @@ fn append_client_report(out: &mut String, selected: &Path) {
                 catalogue.hair.len(),
                 catalogue.flights.len(),
                 catalogue.mounts.len()
-            );
+            ).unwrap();
             if class_ids.is_empty() {
-                let _ = writeln!(
+                writeln!(
                     out,
                     "Class table: no readable class IDs were extracted from this elements.data layout."
-                );
+                ).unwrap();
             } else {
                 let labels = class_ids
                     .iter()
@@ -398,7 +398,7 @@ fn append_client_report(out: &mut String, selected: &Path) {
                     })
                     .collect::<Vec<_>>()
                     .join(", ");
-                let _ = writeln!(out, "Class IDs present in client: {labels}");
+                writeln!(out, "Class IDs present in client: {labels}").unwrap();
                 let newer = catalogue
                     .additional_class_ids()
                     .iter()
@@ -409,18 +409,18 @@ fn append_client_report(out: &mut String, selected: &Path) {
                     })
                     .collect::<Vec<_>>();
                 if !newer.is_empty() {
-                    let _ = writeln!(
+                    writeln!(
                         out,
                         "Class IDs beyond Walker's mapped legacy rigs: {}",
                         newer.join(", ")
-                    );
+                    ).unwrap();
                 }
             }
             if let Some(warning) = &assets.catalog_warning {
-                let _ = writeln!(out, "Catalogue/archive warning: {}", compact(warning, 700));
+                writeln!(out, "Catalogue/archive warning: {}", compact(warning, 700)).unwrap();
             }
 
-            let _ = writeln!(out, "\n[Walker character rig compatibility]");
+            writeln!(out, "\n[Walker character rig compatibility]").unwrap();
             for class in Class::ALL {
                 for gender in Gender::ALL {
                     if !class.allows(gender) {
@@ -431,15 +431,15 @@ fn append_client_report(out: &mut String, selected: &Path) {
             }
         }
         Err(error) => {
-            let _ = writeln!(
+            writeln!(
                 out,
                 "Could not initialize the Walker asset readers: {}",
                 compact(&error, 1200)
-            );
-            let _ = writeln!(
+            ).unwrap();
+            writeln!(
                 out,
                 "Rig-level results are unavailable because the model archive could not be opened."
-            );
+            ).unwrap();
         }
     }
 }
@@ -460,22 +460,22 @@ fn append_character_rig(
         .map(|design| design.customize.body_id)
         .unwrap_or(0);
 
-    let _ = writeln!(
+    writeln!(
         out,
         "\n{} — default INI: {}; complete body/head/face variants: {}",
         label,
         if default_design.is_ok() { "valid" } else { "unavailable" },
         body_variants.len()
-    );
-    let _ = writeln!(out, "  body ECM: {}", body_path);
+    ).unwrap();
+    writeln!(out, "  body ECM: {}", body_path).unwrap();
     if !assets.contains(&default_path) {
-        let _ = writeln!(out, "  default INI missing: {default_path}");
+        writeln!(out, "  default INI missing: {default_path}").unwrap();
     }
     if let Err(error) = &default_design {
-        let _ = writeln!(out, "  default design: {}", compact(error, 420));
+        writeln!(out, "  default design: {}", compact(error, 420)).unwrap();
     }
     if !body_variants.is_empty() {
-        let _ = writeln!(
+        writeln!(
             out,
             "  complete body IDs: {}",
             body_variants
@@ -484,7 +484,7 @@ fn append_character_rig(
                 .map(u16::to_string)
                 .collect::<Vec<_>>()
                 .join(", ")
-        );
+        ).unwrap();
     }
 
     let body_skin = class.body_skin(gender, default_body_id);
@@ -495,26 +495,26 @@ fn append_character_rig(
     let head_status = skin_status(assets, &head_skin);
     let face_bon_status = skeleton_status(assets, &face_bon);
     let face_ski_status = skin_status(assets, &face_ski);
-    let _ = writeln!(
+    writeln!(
         out,
         "  selected skins: body [{body_status}], head [{head_status}], face BON [{face_bon_status}], face SKI [{face_ski_status}]"
-    );
+    ).unwrap();
 
     if !assets.contains(&body_path) {
-        let _ = writeln!(out, "  BODY MODEL MISSING");
+        writeln!(out, "  BODY MODEL MISSING").unwrap();
         return;
     }
 
     match ModelAsset::load_without_skins_with_report(&body_path, |path| assets.read(path)) {
         Ok((body, warnings)) => {
-            let _ = writeln!(
+            writeln!(
                 out,
                 "  parsed rig: BON bones={}, joints={}, hooks={}, embedded tracks={}",
                 body.skeleton.bones.len(),
                 body.skeleton.joints.len(),
                 body.skeleton.hooks.len(),
                 body.skeleton.embedded_tracks.len()
-            );
+            ).unwrap();
             let external = body
                 .model
                 .actions
@@ -532,7 +532,7 @@ fn append_character_rig(
                 })
                 .count();
             let missing = external.saturating_sub(loaded);
-            let _ = writeln!(
+            writeln!(
                 out,
                 "  SMD: v{}, actions={}, external STCK refs={}, loaded={}, missing/invalid={}",
                 body.model.version,
@@ -540,9 +540,9 @@ fn append_character_rig(
                 external,
                 loaded,
                 missing
-            );
+            ).unwrap();
             if missing > 0 {
-                let _ = writeln!(out, "  missing/invalid external action tracks (up to {MAX_TRACK_EXAMPLES}):");
+                writeln!(out, "  missing/invalid external action tracks (up to {MAX_TRACK_EXAMPLES}):").unwrap();
                 let mut shown = 0;
                 for (index, action) in body.model.actions.iter().enumerate() {
                     if action.track_file.is_empty()
@@ -554,7 +554,7 @@ fn append_character_rig(
                         .model
                         .action_track_path(&body.descriptor.skin_model_path, action)
                         .unwrap_or_else(|| action.track_file.clone());
-                    let _ = writeln!(out, "    {} -> {}", action.name, path);
+                    writeln!(out, "    {} -> {}", action.name, path).unwrap();
                     shown += 1;
                     if shown >= MAX_TRACK_EXAMPLES {
                         break;
@@ -562,21 +562,21 @@ fn append_character_rig(
                 }
             }
             if !warnings.is_empty() {
-                let _ = writeln!(out, "  track reader details:");
+                writeln!(out, "  track reader details:").unwrap();
                 for warning in warnings.iter().take(MAX_TRACK_EXAMPLES) {
-                    let _ = writeln!(out, "    {}", compact(warning, 360));
+                    writeln!(out, "    {}", compact(warning, 360)).unwrap();
                 }
                 if warnings.len() > MAX_TRACK_EXAMPLES {
-                    let _ = writeln!(
+                    writeln!(
                         out,
                         "    … {} additional track warning(s) omitted",
                         warnings.len() - MAX_TRACK_EXAMPLES
-                    );
+                    ).unwrap();
                 }
             }
         }
         Err(error) => {
-            let _ = writeln!(out, "  rig parse failed: {}", compact(&error, 900));
+            writeln!(out, "  rig parse failed: {}", compact(&error, 900)).unwrap();
         }
     }
 }
