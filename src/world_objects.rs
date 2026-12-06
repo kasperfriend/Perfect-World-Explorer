@@ -304,13 +304,6 @@ struct WorldCullParams {
     counts: [u32; 4],
 }
 
-#[derive(Clone, Copy, PartialEq)]
-struct WorldCullKey {
-    frustum: [[f32; 4]; 6],
-    view_projection: [[f32; 4]; 4],
-    hiz_info: [u32; 4],
-}
-
 /// Fixed-slot GPU culling for static world scenery. One output argument record
 /// is retained for every authored command, so the GPU can reject commands
 /// without a CPU readback or an atomic compaction pass. Consecutive records for
@@ -323,7 +316,6 @@ struct WorldGpuCull {
     outputs: [wgpu::Buffer; 2],
     _dummy_hiz_texture: wgpu::Texture,
     dummy_hiz_view: wgpu::TextureView,
-    prepared_keys: [Option<WorldCullKey>; 2],
 }
 
 const WORLD_CULL_SHADER: &str = r#"
@@ -596,7 +588,6 @@ impl WorldGpuCull {
             outputs,
             _dummy_hiz_texture: dummy_hiz_texture,
             dummy_hiz_view,
-            prepared_keys: [None, None],
         })
     }
 
@@ -625,14 +616,6 @@ impl WorldGpuCull {
                 &self.dummy_hiz_view,
             )
         };
-        let key = WorldCullKey {
-            frustum,
-            view_projection,
-            hiz_info,
-        };
-        if self.prepared_keys[variant] == Some(key) {
-            return;
-        }
         let params = WorldCullParams {
             planes: frustum,
             view_projection,
@@ -677,7 +660,6 @@ impl WorldGpuCull {
         pass.set_pipeline(&self.pipeline);
         pass.set_bind_group(0, &bind, &[]);
         pass.dispatch_workgroups((count as u32).div_ceil(64), 1, 1);
-        self.prepared_keys[variant] = Some(key);
     }
 }
 
