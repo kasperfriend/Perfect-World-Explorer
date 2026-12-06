@@ -21,6 +21,221 @@ pub fn post_required(bloom: bool, sharpen: bool, underwater: bool, gamma: bool) 
     })
 }
 
+/// Antialiasing selection; vendor-native modes delegate to their temporal upscaler.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Antialiasing {
+    #[default]
+    Off,
+    Fxaa,
+    Mlaa,
+    Smaa,
+    SmaaTaa,
+    Cmaa2,
+    Dlaa,
+    Fsr3NativeAa,
+    Fsr4NativeAa,
+    XessNativeAa,
+    Taa,
+    TaaU,
+    Ssaa1_1x,
+    Ssaa1_2x,
+    Ssaa1_25x,
+    Ssaa1_5x,
+    Ssaa2x,
+    Ssaa3x,
+    Ssaa4x,
+}
+impl Antialiasing {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Off => "Off",
+            Self::Fxaa => "FXAA",
+            Self::Mlaa => "MLAA",
+            Self::Smaa => "SMAA 1x",
+            Self::SmaaTaa => "SMAA + TAA (temporal hybrid)",
+            Self::Cmaa2 => "CMAA2 (conservative)",
+            Self::Dlaa => "DLAA (NVIDIA)",
+            Self::Fsr3NativeAa => "FSR 3.1 Native AA",
+            Self::Fsr4NativeAa => "FSR 4.1 Native AA",
+            Self::XessNativeAa => "XeSS Native AA",
+            Self::Taa => "TAA",
+            Self::TaaU => "TAAU (Temporal Upscaling)",
+            Self::Ssaa1_1x => "SSAA 1.1x",
+            Self::Ssaa1_2x => "SSAA 1.2x",
+            Self::Ssaa1_25x => "SSAA 1.25x",
+            Self::Ssaa1_5x => "SSAA 1.5x",
+            Self::Ssaa2x => "SSAA 2x",
+            Self::Ssaa3x => "SSAA 3x",
+            Self::Ssaa4x => "SSAA 4x",
+        }
+    }
+    fn parse(v: &str) -> Option<Self> {
+        match v {
+            "off" => Some(Self::Off),
+            "fxaa" => Some(Self::Fxaa),
+            "mlaa" => Some(Self::Mlaa),
+            "smaa" => Some(Self::Smaa),
+            "smaa_taa" => Some(Self::SmaaTaa),
+            "cmaa2" => Some(Self::Cmaa2),
+            "dlaa" => Some(Self::Dlaa),
+            "fsr3_native_aa" => Some(Self::Fsr3NativeAa),
+            "fsr4_native_aa" => Some(Self::Fsr4NativeAa),
+            "xess_native_aa" => Some(Self::XessNativeAa),
+            "taa" => Some(Self::Taa),
+            "taau" => Some(Self::TaaU),
+            "ssaa1_1x" => Some(Self::Ssaa1_1x),
+            "ssaa1_2x" => Some(Self::Ssaa1_2x),
+            "ssaa1_25x" => Some(Self::Ssaa1_25x),
+            "ssaa1_5x" => Some(Self::Ssaa1_5x),
+            "ssaa2x" => Some(Self::Ssaa2x),
+            "ssaa3x" => Some(Self::Ssaa3x),
+            "ssaa4x" => Some(Self::Ssaa4x),
+            _ => None,
+        }
+    }
+    fn token(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Fxaa => "fxaa",
+            Self::Mlaa => "mlaa",
+            Self::Smaa => "smaa",
+            Self::SmaaTaa => "smaa_taa",
+            Self::Cmaa2 => "cmaa2",
+            Self::Dlaa => "dlaa",
+            Self::Fsr3NativeAa => "fsr3_native_aa",
+            Self::Fsr4NativeAa => "fsr4_native_aa",
+            Self::XessNativeAa => "xess_native_aa",
+            Self::Taa => "taa",
+            Self::TaaU => "taau",
+            Self::Ssaa1_1x => "ssaa1_1x",
+            Self::Ssaa1_2x => "ssaa1_2x",
+            Self::Ssaa1_25x => "ssaa1_25x",
+            Self::Ssaa1_5x => "ssaa1_5x",
+            Self::Ssaa2x => "ssaa2x",
+            Self::Ssaa3x => "ssaa3x",
+            Self::Ssaa4x => "ssaa4x",
+        }
+    }
+
+    /// Native render scale selected by this mode. Supersampling presets are
+    /// fixed pixel-count ratios; all other modes retain the user slider.
+    pub fn render_scale(self, slider: f32) -> f32 {
+        match self {
+            Self::Taa | Self::SmaaTaa => 100.0,
+            Self::Ssaa1_1x => 104.9,
+            Self::Ssaa1_2x => 109.5,
+            Self::Ssaa1_25x => 111.8,
+            Self::Ssaa1_5x => 122.5,
+            Self::Ssaa2x => 141.4,
+            Self::Ssaa3x => 173.2,
+            Self::Ssaa4x => 200.0,
+            _ => slider,
+        }
+    }
+
+    pub fn is_supersampling(self) -> bool {
+        matches!(
+            self,
+            Self::Ssaa1_1x
+                | Self::Ssaa1_2x
+                | Self::Ssaa1_25x
+                | Self::Ssaa1_5x
+                | Self::Ssaa2x
+                | Self::Ssaa3x
+                | Self::Ssaa4x
+        )
+    }
+
+    pub fn is_fixed_scale(self) -> bool {
+        matches!(
+            self,
+            Self::Taa
+                | Self::SmaaTaa
+                | Self::Ssaa1_1x
+                | Self::Ssaa1_2x
+                | Self::Ssaa1_25x
+                | Self::Ssaa1_5x
+                | Self::Ssaa2x
+                | Self::Ssaa3x
+                | Self::Ssaa4x
+        )
+    }
+}
+
+/// Sampling filter used when reprojecting the previous TAA color history.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum TaaHistoryFilter {
+    /// Existing hardware bilinear filter.
+    #[default]
+    Bilinear,
+    /// Sharper nine-bilinear-fetch Catmull–Rom bicubic reconstruction.
+    CatmullRom,
+}
+impl TaaHistoryFilter {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Bilinear => "Bilinear (fast)",
+            Self::CatmullRom => "Catmull-Rom (9 taps)",
+        }
+    }
+    fn parse(value: &str) -> Option<Self> {
+        match value {
+            "bilinear" => Some(Self::Bilinear),
+            "catmull_rom" => Some(Self::CatmullRom),
+            _ => None,
+        }
+    }
+    fn token(self) -> &'static str {
+        match self {
+            Self::Bilinear => "bilinear",
+            Self::CatmullRom => "catmull_rom",
+        }
+    }
+    pub fn shader_mode(self) -> u32 {
+        match self {
+            Self::Bilinear => 0,
+            Self::CatmullRom => 1,
+        }
+    }
+}
+
+/// History validation used by the viewer's temporal antialiasing pass.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum TaaHistoryClip {
+    /// Existing YCoCg neighborhood AABB, with a small safety margin.
+    #[default]
+    Aabb,
+    /// Mean +/- 1.25 standard deviations in the current 3x3 YCoCg neighborhood.
+    Variance,
+}
+impl TaaHistoryClip {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Aabb => "Neighborhood AABB",
+            Self::Variance => "Variance clipping",
+        }
+    }
+    fn parse(value: &str) -> Option<Self> {
+        match value {
+            "aabb" => Some(Self::Aabb),
+            "variance" => Some(Self::Variance),
+            _ => None,
+        }
+    }
+    fn token(self) -> &'static str {
+        match self {
+            Self::Aabb => "aabb",
+            Self::Variance => "variance",
+        }
+    }
+    pub fn shader_mode(self) -> u32 {
+        match self {
+            Self::Aabb => 0,
+            Self::Variance => 1,
+        }
+    }
+}
+
 /// Which artwork a map surface shows.
 ///
 /// `Realistic` renders the world from above with the live scene. `Original`
@@ -211,6 +426,14 @@ pub struct ViewSettings {
     /// (supersampled). UI and presentation always stay at native resolution.
     /// Applies only while `upscaling` is `off`.
     pub resolution_scale: f32,
+    pub antialiasing: Antialiasing,
+    pub anisotropy: u8,
+    /// TAA/TAAU/SMAA+TAA history resolution per axis: 100% or 200%.
+    pub taa_history_scale: u8,
+    /// Neighborhood AABB (default) or tighter statistical clipping for TAA history.
+    pub taa_history_clip: TaaHistoryClip,
+    /// Bilinear (default) or sharper Catmull-Rom history resampling.
+    pub taa_history_filter: TaaHistoryFilter,
     /// Graphics: temporal upscaler. `off` keeps the resolution-scale slider;
     /// any provider renders the world at its recommended internal resolution.
     pub upscaling: UpscaleMethod,
@@ -340,6 +563,11 @@ impl Default for ViewSettings {
             minimap_style: MapStyle::Realistic,
             minimap_shape: MinimapShape::Square,
             resolution_scale: 100.,
+            antialiasing: Antialiasing::Off,
+            anisotropy: 16,
+            taa_history_scale: 100,
+            taa_history_clip: TaaHistoryClip::Aabb,
+            taa_history_filter: TaaHistoryFilter::Bilinear,
             upscaling: UpscaleMethod::Off,
             upscale_quality: UpscaleQuality::Quality,
             frame_generation: FrameGenMethod::Off,
@@ -470,6 +698,35 @@ impl ViewSettings {
                 "ambience_enabled" => flag!(s.ambience_enabled),
                 "minimap_range" => number!(s.minimap_range, 100., 600.),
                 "resolution_scale" => number!(s.resolution_scale, 10., 200.),
+                "antialiasing" => {
+                    if let Some(x) = Antialiasing::parse(v) {
+                        s.antialiasing = x;
+                    }
+                }
+                "anisotropy" => {
+                    if let Ok(x) = v.parse::<u8>() {
+                        if [1, 2, 4, 8, 16].contains(&x) {
+                            s.anisotropy = x;
+                        }
+                    }
+                }
+                "taa_history_scale" => {
+                    if let Ok(x) = v.parse::<u8>() {
+                        if [100, 200].contains(&x) {
+                            s.taa_history_scale = x;
+                        }
+                    }
+                }
+                "taa_history_clip" => {
+                    if let Some(mode) = TaaHistoryClip::parse(v) {
+                        s.taa_history_clip = mode;
+                    }
+                }
+                "taa_history_filter" => {
+                    if let Some(mode) = TaaHistoryFilter::parse(v) {
+                        s.taa_history_filter = mode;
+                    }
+                }
                 "upscaling" => {
                     if let Some(method) = UpscaleMethod::parse(v) {
                         s.upscaling = method;
@@ -625,11 +882,11 @@ impl ViewSettings {
             "radius={}\nterrain_cutoff={}\ntree_lod_scale={}\nscenery_quality={}\ncamera_speed={}\nboost={}\nsensitivity={}\nfar={}\ntime_of_day={}\ntime_pass_enabled={}\ntime_pass_speed={}\nall_to_vram={}\n",
             "whole_world={}\nwater_reflections={}\nworld_effects={}\natmospheric_fog={}\natmospheric_fog_explicit={}\nbloom={}\nbloom_strength={}\nbloom_mode={}\nbloom_tint={}\nbloom_brightness_fade={}\nbloom_opacity_fade={}\nclient_gamma={}\ngamma_setting={}\n",
             "terrain_lightmaps={}\nmodel_backface_culling={}\nmusic_enabled={}\nmusic_volume={}\nambience_enabled={}\nsound_volume={}\neffects_enabled={}\neffects_volume={}\nfullscreen={}\nshow_zone_entry={}\n",
-            "show_minimap={}\nminimap_range={}\ntree_wind_strength={}\nclient_tree_wind_preview={}\nregional_tree_lighting={}\ngrass_distance_fade={}\ngrass_wind_enabled={}\ngrass_wind_amplitude={}\nstreamed_regions={}\narea_grass_lightmaps={}\nvegetation_authored_mips={}\ncelestial_discs={}\ncelestial_brightness={}\nignore_celestial_flags={}\ncloud_detail={}\nsharpen={}\nresolution_scale={}\nupscaling={}\nupscale_quality={}\nframe_generation={}\nframe_multiplier={}\nfsr1_sharpness={}\nfsr3_sharpness={}\ndlss_sharpness={}\nxess_sharpness={}\nupscale_sdk_dir={}\nraywatcher={}\nlatency={}\nworld_map_style={}\nminimap_style={}\nminimap_shape={}\nweather_override={}\nsky_override={}\neffect_shaft={}\neffect_distance={}\nlogging_mask={}\nlogging_dir={}\nselected_world={}\n"),
+            "show_minimap={}\nminimap_range={}\ntree_wind_strength={}\nclient_tree_wind_preview={}\nregional_tree_lighting={}\ngrass_distance_fade={}\ngrass_wind_enabled={}\ngrass_wind_amplitude={}\nstreamed_regions={}\narea_grass_lightmaps={}\nvegetation_authored_mips={}\ncelestial_discs={}\ncelestial_brightness={}\nignore_celestial_flags={}\ncloud_detail={}\nsharpen={}\nresolution_scale={}\nantialiasing={}\nanisotropy={}\ntaa_history_scale={}\ntaa_history_clip={}\ntaa_history_filter={}\nupscaling={}\nupscale_quality={}\nframe_generation={}\nframe_multiplier={}\nfsr1_sharpness={}\nfsr3_sharpness={}\ndlss_sharpness={}\nxess_sharpness={}\nupscale_sdk_dir={}\nraywatcher={}\nlatency={}\nworld_map_style={}\nminimap_style={}\nminimap_shape={}\nweather_override={}\nsky_override={}\neffect_shaft={}\neffect_distance={}\nlogging_mask={}\nlogging_dir={}\nselected_world={}\n"),
             self.detail.radius,self.detail.terrain_cutoff,self.detail.tree_lod_scale,self.detail.scenery_quality,self.camera_speed,self.boost,self.sensitivity,self.far,self.time_of_day,self.time_pass_enabled,self.time_pass_speed,self.all_to_vram,
             self.whole_world,self.water_reflections,self.world_effects,self.atmospheric_fog,self.atmospheric_fog_explicit,self.bloom,self.bloom_strength,self.bloom_mode,self.bloom_tint,self.bloom_brightness_fade,self.bloom_opacity_fade,self.client_gamma,self.gamma_setting,
             self.terrain_lightmaps,self.model_backface_culling,self.music_enabled,self.music_volume,self.ambience_enabled,self.sound_volume,self.effects_enabled,self.effects_volume,self.fullscreen,self.show_zone_entry,
-            self.show_minimap,self.minimap_range,self.tree_wind_strength,self.client_tree_wind_preview,self.regional_tree_lighting,self.grass_distance_fade,self.grass_wind_enabled,self.grass_wind_amplitude,self.streamed_regions,self.area_grass_lightmaps,self.vegetation_authored_mips,self.celestial_discs,self.celestial_brightness,self.ignore_celestial_flags,self.cloud_detail,self.sharpen,self.resolution_scale,
+            self.show_minimap,self.minimap_range,self.tree_wind_strength,self.client_tree_wind_preview,self.regional_tree_lighting,self.grass_distance_fade,self.grass_wind_enabled,self.grass_wind_amplitude,self.streamed_regions,self.area_grass_lightmaps,self.vegetation_authored_mips,self.celestial_discs,self.celestial_brightness,self.ignore_celestial_flags,self.cloud_detail,self.sharpen,self.resolution_scale,self.antialiasing.token(),self.anisotropy,self.taa_history_scale,self.taa_history_clip.token(),self.taa_history_filter.token(),
             self.upscaling.token(),self.upscale_quality.token(),self.frame_generation.token(),self.frame_multiplier.token(),self.fsr1_sharpness,self.fsr3_sharpness,self.dlss_sharpness,self.xess_sharpness,self.upscale_sdk_dir,self.raywatcher.replace('\n', "\\n"),self.latency.token(),
             self.world_map_style.label(),self.minimap_style.label(),
             self.minimap_shape.label(),
@@ -647,12 +904,13 @@ impl ViewSettings {
     pub fn load_with_default_fog(fog_enabled: bool) -> Self {
         let mut defaults = Self::default();
         defaults.atmospheric_fog = fog_enabled;
-        Self::file()
+        let settings = Self::file()
             .and_then(|p| std::fs::read(p).ok())
             .filter(|b| b.len() <= 16384)
             .and_then(|b| String::from_utf8(b).ok())
             .map(|text| Self::decode_with_fog_default(&text, fog_enabled))
-            .unwrap_or(defaults)
+            .unwrap_or(defaults);
+        settings
     }
     pub fn save(&self) -> Result<(), String> {
         let Some(path) = Self::file() else {
@@ -1587,6 +1845,97 @@ effect_shaft=up\neffect_distance=125.5\nlogging_mask=7\nlogging_dir=C:\\pwe-logs
         assert!(s.encode().contains("upscaling=fsr3"));
         assert!(!s.encode().contains("fsr_version"));
     }
+    #[test]
+    fn antialiasing_and_anisotropy_settings_round_trip_and_validate() {
+        let s = ViewSettings::decode("antialiasing=mlaa\nanisotropy=8\ntaa_history_scale=200\ntaa_history_clip=variance\ntaa_history_filter=catmull_rom");
+        assert_eq!(s.antialiasing, Antialiasing::Mlaa);
+        assert_eq!(s.anisotropy, 8);
+        assert_eq!(s.taa_history_scale, 200);
+        assert_eq!(s.taa_history_clip, TaaHistoryClip::Variance);
+        assert_eq!(s.taa_history_filter, TaaHistoryFilter::CatmullRom);
+        assert!(s.encode().contains("taa_history_scale=200"));
+        assert!(s.encode().contains("taa_history_clip=variance"));
+        assert!(s.encode().contains("taa_history_filter=catmull_rom"));
+        assert_eq!(ViewSettings::decode(&s.encode()), s);
+        assert_eq!(
+            ViewSettings::decode("taa_history_scale=150").taa_history_scale,
+            100
+        );
+        assert_eq!(
+            ViewSettings::decode("taa_history_clip=unknown").taa_history_clip,
+            TaaHistoryClip::Aabb
+        );
+        assert_eq!(
+            ViewSettings::decode("taa_history_filter=unknown").taa_history_filter,
+            TaaHistoryFilter::Bilinear
+        );
+        assert_eq!(
+            ViewSettings::decode("antialiasing=fxaa").antialiasing,
+            Antialiasing::Fxaa
+        );
+        assert_eq!(
+            ViewSettings::decode("antialiasing=taa").antialiasing,
+            Antialiasing::Taa
+        );
+        assert_eq!(
+            ViewSettings::decode("antialiasing=taau").antialiasing,
+            Antialiasing::TaaU
+        );
+        assert_eq!(
+            ViewSettings::decode(&ViewSettings::decode("antialiasing=taau").encode()).antialiasing,
+            Antialiasing::TaaU
+        );
+        assert_eq!(Antialiasing::TaaU.render_scale(65.0), 65.0);
+        assert!(!Antialiasing::TaaU.is_fixed_scale());
+        assert!(!Antialiasing::TaaU.is_supersampling());
+        for (token, mode) in [
+            ("smaa", Antialiasing::Smaa),
+            ("smaa_taa", Antialiasing::SmaaTaa),
+            ("cmaa2", Antialiasing::Cmaa2),
+            ("dlaa", Antialiasing::Dlaa),
+            ("fsr3_native_aa", Antialiasing::Fsr3NativeAa),
+            ("fsr4_native_aa", Antialiasing::Fsr4NativeAa),
+            ("xess_native_aa", Antialiasing::XessNativeAa),
+        ] {
+            let decoded = ViewSettings::decode(&format!("antialiasing={token}"));
+            assert_eq!(decoded.antialiasing, mode);
+            assert_eq!(ViewSettings::decode(&decoded.encode()).antialiasing, mode);
+        }
+        assert_eq!(Antialiasing::Taa.render_scale(175.0), 100.0);
+        assert!(Antialiasing::Taa.is_fixed_scale());
+        assert_eq!(Antialiasing::SmaaTaa.render_scale(175.0), 100.0);
+        assert!(Antialiasing::SmaaTaa.is_fixed_scale());
+        assert!(!Antialiasing::SmaaTaa.is_supersampling());
+        for (token, mode, scale) in [
+            ("ssaa1_1x", Antialiasing::Ssaa1_1x, 104.9),
+            ("ssaa1_2x", Antialiasing::Ssaa1_2x, 109.5),
+            ("ssaa1_25x", Antialiasing::Ssaa1_25x, 111.8),
+            ("ssaa1_5x", Antialiasing::Ssaa1_5x, 122.5),
+            ("ssaa2x", Antialiasing::Ssaa2x, 141.4),
+            ("ssaa3x", Antialiasing::Ssaa3x, 173.2),
+            ("ssaa4x", Antialiasing::Ssaa4x, 200.0),
+        ] {
+            let decoded = ViewSettings::decode(&format!("antialiasing={token}"));
+            assert_eq!(decoded.antialiasing, mode);
+            assert_eq!(ViewSettings::decode(&decoded.encode()).antialiasing, mode);
+            assert!((mode.render_scale(100.0) - scale).abs() < 0.01);
+            assert!(mode.is_supersampling());
+            assert!(mode.is_fixed_scale());
+        }
+        assert_eq!(
+            ViewSettings::decode("antialiasing=ssaa4x").antialiasing,
+            Antialiasing::Ssaa4x
+        );
+        assert!((Antialiasing::Ssaa2x.render_scale(100.0) - 141.4).abs() < 0.01);
+        assert_eq!(Antialiasing::Ssaa4x.render_scale(100.0), 200.0);
+        assert!(Antialiasing::Ssaa4x.is_supersampling());
+        assert_eq!(
+            ViewSettings::decode("antialiasing=unknown").antialiasing,
+            Antialiasing::Off
+        );
+        assert_eq!(ViewSettings::decode("anisotropy=3").anisotropy, 16);
+    }
+
     #[test]
     fn every_independent_post_effect_activates_the_renderer_chain() {
         // bloom, sharpen, underwater and the scene-chain ramp each allocate the

@@ -1256,7 +1256,7 @@ impl FarTrees {
         let view = image.create_view(&Default::default());
         // The authored-mip experiment changes mip sources only. Keep the
         // already-approved renderer sampler (including 16x anisotropy) intact.
-        let anisotropy_clamp = crate::vegetation_material::LEGACY_ANISOTROPY;
+        let anisotropy_clamp = crate::vegetation_material::anisotropy();
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             mag_filter: wgpu::FilterMode::Linear,
             min_filter: wgpu::FilterMode::Linear,

@@ -529,6 +529,27 @@ jobs:
             done
             exit 1
           fi
+      - name: Test SMAA and CMAA2 output on software Vulkan
+        env:
+          WGPU_BACKEND: vulkan
+          XDG_RUNTIME_DIR: /tmp
+        run: |
+          icd="$(dpkg-query -L mesa-vulkan-drivers 2>/dev/null | grep -E '/vulkan/icd.d/[^/]*lvp[^/]*[.]json$' | head -n 1 || true)"
+          if [ -z "$icd" ] || [ ! -f "$icd" ]; then
+            icd="$(find /usr/lib /lib /usr/share /usr/local/share /etc -type f -path '*/vulkan/icd.d/*' -iname '*lvp*.json' -print -quit 2>/dev/null || true)"
+          fi
+          if [ -z "$icd" ]; then
+            echo "::error::no lavapipe ICD found for AA pixel regressions"
+            exit 41
+          fi
+          export VK_ICD_FILENAMES="$icd"
+          cargo test --locked --bin perfect-world-explorer \
+            software_vulkan_smaa_keeps_scene_and_blends_a_diagonal \
+            -- --ignored --nocapture
+          cargo test --locked --bin perfect-world-explorer \
+            software_vulkan_cmaa2_keeps_scene_and_blends_a_diagonal \
+            -- --ignored --nocapture
+
       - name: Test GPU world-page culling on software Vulkan
         env:
           WGPU_BACKEND: vulkan
