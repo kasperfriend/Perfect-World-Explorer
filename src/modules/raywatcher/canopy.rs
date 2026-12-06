@@ -1098,7 +1098,6 @@ mod gpu {
             let moon_dir = frame.celestial_shafts.moon_direction.normalize_or_zero();
             let sun_candidate = light_map_transform(eye, sun_dir);
             let moon_candidate = light_map_transform(eye, moon_dir);
-            let moved_far = self.visibility.camera_requires_refresh(eye) && self.visibility.previous_eye.is_some();
             let force_map_refresh = self.visibility.camera_requires_refresh(eye);
             let sun_active = sun_term_enabled(frame.celestial_shafts.sun_visible)
                 && sun_dir.y > super::super::frame::SUN_SHAFT_MIN_DIRECTION_Y;
