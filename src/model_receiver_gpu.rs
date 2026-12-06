@@ -2123,9 +2123,9 @@ struct Output {@builtin(position) position:vec4<f32>,@location(0) uv:vec2<f32>,@
 @fragment fn fs(v:Output,@builtin(front_facing) front:bool)->@location(0) vec4<f32> {
  if p.raster.x<0.5 && front==(p.raster.y>0.5) {discard;}
  if dot(vec4<f32>(v.world,1.),p.clip_plane)<0. {discard;}
- let t=textureSampleBias(image,image_sampler,vec3<f32>(v.uv,p.lod.y),p.lod.x);
- let h=textureSampleBias(highlight_image,image_sampler,vec3<f32>(v.uv,p.lod.z),p.lod.x);
- let g=textureSampleBias(gloss_image,image_sampler,vec3<f32>(v.uv,p.lod.w),p.lod.x);
+ let t=textureSampleBias(image,image_sampler,v.uv,i32(p.lod.y),p.lod.x);
+ let h=textureSampleBias(highlight_image,image_sampler,v.uv,i32(p.lod.z),p.lod.x);
+ let g=textureSampleBias(gloss_image,image_sampler,v.uv,i32(p.lod.w),p.lod.x);
  var rgb=t.rgb;
  // Native armor/fashion write v0.a. Other ordinary model shaders use base
  // alpha as opacity too; dedicated shaders below override that calculation.
