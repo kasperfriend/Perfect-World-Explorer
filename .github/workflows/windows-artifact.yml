@@ -1,0 +1,89 @@
+name: Windows portable artifact
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [feature/graphics-antialiasing-anisotropic-filtering]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-artifact-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  windows:
+    name: Build and publish portable Windows x64 package
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Prepare MSVC environment
+        shell: pwsh
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\\Microsoft Visual Studio\\Installer\\vswhere.exe"
+          $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (-not $vs) { throw "MSVC x64 tools not found" }
+          $vcvars = Join-Path $vs "VC\\Auxiliary\\Build\\vcvars64.bat"
+          if (-not (Test-Path -LiteralPath $vcvars)) { throw "MSVC environment script not found: $vcvars" }
+          $capture = Join-Path $env:RUNNER_TEMP 'capture-msvc-env.cmd'
+          @"
+          @echo off
+          call "$vcvars" >nul
+          if errorlevel 1 exit /b %errorlevel%
+          set
+          "@ | Set-Content -LiteralPath $capture -Encoding ascii
+          $msvcEnvironment = & cmd.exe /d /c $capture
+          if ($LASTEXITCODE -ne 0) { throw "vcvars64.bat failed with exit $LASTEXITCODE" }
+          foreach ($name in @('PATH', 'INCLUDE', 'LIB', 'LIBPATH', 'VCToolsInstallDir', 'WindowsSdkDir', 'WindowsSDKVersion', 'UniversalCRTSdkDir', 'UCRTVersion')) {
+            $entry = $msvcEnvironment | Where-Object { $_.StartsWith("$name=", [StringComparison]::OrdinalIgnoreCase) } | Select-Object -First 1
+            if (-not $entry) { throw "MSVC environment did not define $name" }
+            Add-Content -LiteralPath $env:GITHUB_ENV -Value $entry -Encoding utf8
+          }
+
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW32
+          install: mingw-w64-i686-gcc
+
+      - name: Build embedded SpeedTree bridge
+        shell: msys2 {0}
+        run: g++ -static -O2 -municode tools/speedtree/bake.cpp -o tools/speedtree/speedtree-bake.exe
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build standalone viewer
+        shell: pwsh
+        run: |
+          $log = Join-Path $env:RUNNER_TEMP 'win-build.log'
+          cargo build --locked --release --target x86_64-pc-windows-msvc --bin perfect-world-explorer 2>&1 | Tee-Object -FilePath $log
+          $status = $LASTEXITCODE
+          if ($status -ne 0) {
+            Get-Content -LiteralPath $log -Tail 100 | ForEach-Object { Write-Host "::error::$_" }
+          }
+          exit $status
+
+      - name: Stage and validate portable package
+        shell: pwsh
+        run: |
+          ./tools/package-windows.ps1 `
+            -Executable target/x86_64-pc-windows-msvc/release/perfect-world-explorer.exe `
+            -Modules Modules `
+            -OutputDirectory artifact `
+            -ArchivePath "$env:RUNNER_TEMP/Perfect-World-Explorer-package-test.zip"
+
+      - name: Upload portable Windows package
+        uses: actions/upload-artifact@v4
+        with:
+          name: Perfect-World-Explorer-Windows-x64
+          path: artifact/
+          if-no-files-found: error
+          retention-days: 14
