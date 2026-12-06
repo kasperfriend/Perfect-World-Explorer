@@ -3,7 +3,25 @@
 //! belong to this module; disabling it restores the host's free-flight path.
 
 pub(crate) mod archive;
+#[cfg(windows)]
 mod diagnostics;
+#[cfg(not(windows))]
+mod diagnostics {
+    #[derive(Default)]
+    pub(super) struct Diagnostics;
+
+    impl Diagnostics {
+        pub fn ui(&mut self, ui: &mut egui::Ui) {
+            ui.label(
+                egui::RichText::new(
+                    "Walker client diagnostics currently require the Windows build because the client archive detector uses the Windows-only PCK readers.",
+                )
+                .small()
+                .weak(),
+            );
+        }
+    }
+}
 mod audio;
 mod character;
 mod collision;
