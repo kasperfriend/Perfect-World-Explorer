@@ -3530,7 +3530,9 @@ impl World {
             .iter()
             .enumerate()
             .filter(|(index, slot)| {
-                slot.draw.is_some() || self.instanced_members.get(*index).copied().unwrap_or(0) == self.draw_marker_generation
+                slot.draw.is_some()
+                    || self.instanced_members.get(*index).copied().unwrap_or(0)
+                        == self.draw_marker_generation
             })
             .count();
         let failed = self.slots.iter().filter(|s| s.failed).count() + self.assets.unloaded.len();
@@ -3546,7 +3548,8 @@ impl World {
             .filter(|(index, slot)| {
                 slot.visible
                     && (slot.draw.is_some()
-                        || self.instanced_members.get(*index).copied().unwrap_or(false))
+                        || self.instanced_members.get(*index).copied().unwrap_or(0)
+                            == self.draw_marker_generation)
             })
             .count();
         WorldModelStatus {
