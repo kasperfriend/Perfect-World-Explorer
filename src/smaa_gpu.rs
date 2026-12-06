@@ -724,7 +724,7 @@ mod tests {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
         });
-        let smaa = super::SmaaGpu::new(&device, &queue, format, (width, height))
+        let mut smaa = super::SmaaGpu::new(&device, &queue, format, (width, height))
             .expect("SMAA pipelines initialize on software Vulkan");
         smaa.present(
             &device,
