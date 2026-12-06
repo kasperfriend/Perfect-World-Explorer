@@ -1811,7 +1811,18 @@ fn trace_pass(@builtin(global_invocation_id) id: vec3<u32>) {
             let f0 = select(0.04, 0.0204, is_water);
             let m = 1.0 - clamp(dot(-view_dir, h), 0.0, 1.0);
             let m2 = m * m;
-            let fresnel = f0 + (1.0 - f0) * (m2 * m2 * m);
+            let native_min_reflect = clamp(
+                0.23 * max(params.eye.y - point.y, 0.0) / max(params.fog.w, 1e-6),
+                0.11,
+                0.23,
+            );
+            // Native water enforces an 11..23% camera-height-dependent mirror
+            // floor. A physical 2.04% dielectric F0 alone makes the replaced
+            // raster mirror disappear and leaves water looking transparent.
+            let fresnel = max(
+                f0 + (1.0 - f0) * (m2 * m2 * m),
+                select(0.0, native_min_reflect, is_water),
+            );
             let trim_scale = 1.0;
             let refl_max_t = select(min(params.lens.y, 180.0), min(params.lens.y, 900.0), is_water);
             let rhit = closest_hit(ray_origin, reflect_dir, bias, refl_max_t);
@@ -1845,7 +1856,8 @@ fn trace_pass(@builtin(global_invocation_id) id: vec3<u32>) {
                 refl_dist = rhit.t;
             } else {
                 let sky_col = sample_sky_reflection(reflect_dir);
-                refl_col = sky_col * (fresnel * trim_scale * 0.65 * (1.0 - fog_t));
+                let sky_reflection_scale = select(0.65, 1.0, is_water);
+                refl_col = sky_col * (fresnel * trim_scale * sky_reflection_scale * (1.0 - fog_t));
             }
             if (bits_lighting && pl_count > 0u && fog_t < 0.92) {
                 let fx_refl = trace_effect_light_reflections(ray_origin, reflect_dir, eff_max_t, pl_count);
