@@ -112,7 +112,14 @@ fn main() {
         },
         image.size(),
     );
-    let view = image.create_view(&Default::default());
+    // The production model bind-group layout uses D2Array for all three
+    // material texture bindings, even for a texture backed by one layer.
+    let view = image.create_view(&wgpu::TextureViewDescriptor {
+        dimension: Some(wgpu::TextureViewDimension::D2Array),
+        base_array_layer: 0,
+        array_layer_count: Some(1),
+        ..Default::default()
+    });
     let sampler = device.create_sampler(&Default::default());
     let target = device.create_texture(&wgpu::TextureDescriptor {
         label: None,
