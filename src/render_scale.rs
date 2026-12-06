@@ -58,6 +58,10 @@ fn taa_jitter_for_frame(frame_index: u64, enabled: bool) -> (f32, f32) {
     (halton(sample, 2) - 0.5, halton(sample, 3) - 0.5)
 }
 
+fn taa_jitter_mode_changed(previous_jitter: (f32, f32), enabled: bool) -> bool {
+    (previous_jitter != (0.0, 0.0)) != enabled
+}
+
 /// LOD (mip) bias for the world pass, stored as `f32` bits (`0` = no bias).
 ///
 /// The world atlases are mipmapped, so an upscaled frame would otherwise pick
@@ -1256,7 +1260,12 @@ impl RenderScale {
         temporal_jitter: bool,
     ) -> glam::Mat4 {
         let history_extent = taa_history_extent(self.output_extent, history_scale, max_dimension);
-        if reset || self.taa_extent != history_extent {
+        // A change between jittered TAA and stable TAAU/SMAA+TAA must not
+        // reuse history sampled with the other projection offset.
+        if reset
+            || self.taa_extent != history_extent
+            || taa_jitter_mode_changed(self.taa_previous_jitter, temporal_jitter)
+        {
             self.reset_taa_history();
         }
         let jitter = taa_jitter_for_frame(self.taa_frame_index, temporal_jitter);
@@ -2169,7 +2178,8 @@ mod tests {
     use super::{
         halton, mip_bias, mip_gradient_scale, scaled_extent, set_mip_bias,
         taa_camera_discontinuity, taa_history_estimated_bytes, taa_history_extent,
-        taa_jitter_for_frame, TaaParams, LANCZOS_SHADER, MITCHELL_SHADER, MLAA_BLEND_SHADER,
+        taa_jitter_for_frame, taa_jitter_mode_changed, TaaParams, LANCZOS_SHADER,
+        MITCHELL_SHADER, MLAA_BLEND_SHADER,
         MLAA_EDGE_SHADER, TAA_HISTORY_BUDGET_BYTES, TAA_SHADER,
     };
 
@@ -2251,6 +2261,10 @@ mod tests {
     fn smaa_taa_keeps_camera_samples_stable_while_taa_keeps_its_sequence() {
         assert_eq!(taa_jitter_for_frame(0, false), (0.0, 0.0));
         assert_eq!(taa_jitter_for_frame(7, false), (0.0, 0.0));
+        assert!(taa_jitter_mode_changed((0.0, 0.0), true));
+        assert!(taa_jitter_mode_changed((0.25, -0.125), false));
+        assert!(!taa_jitter_mode_changed((0.25, -0.125), true));
+        assert!(!taa_jitter_mode_changed((0.0, 0.0), false));
         let samples: Vec<_> = (0..8)
             .map(|frame| taa_jitter_for_frame(frame, true))
             .collect();
