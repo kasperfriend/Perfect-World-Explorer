@@ -1,6 +1,7 @@
 //! Egui controls for every stored native customization and equipment field.
 
 use super::{
+    assets::Assets,
     catalog::{ArmorSlot, Catalog},
     customize::{CharacterDesign, SliderBounds},
 };
@@ -15,10 +16,11 @@ pub(crate) struct ControlState {
 pub(crate) fn show(
     ui: &mut egui::Ui,
     design: &mut CharacterDesign,
-    catalog: &Catalog,
+    assets: &Assets,
     bounds: &SliderBounds,
     state: &mut ControlState,
 ) -> bool {
+    let catalog = &assets.catalog;
     let mut changed = false;
     macro_rules! slider {
         ($ui:ident, $section:literal, $key:literal, $field:ident, $label:literal) => {{
@@ -474,8 +476,8 @@ pub(crate) fn show(
     egui::CollapsingHeader::new("Mounts and flight")
         .default_open(true)
         .show(ui, |ui| {
-            changed |= flight_combo(ui, state, catalog, design);
-            changed |= mount_combo(ui, state, catalog, design);
+            changed |= flight_combo(ui, state, assets, design);
+            changed |= mount_combo(ui, state, assets, design);
             ui.label(
                 egui::RichText::new(
                     "Equip a travel item here, then use the Walker travel controls to activate it.",
@@ -780,7 +782,12 @@ fn weapon_combo(
             catalog
                 .weapons
                 .iter()
-                .filter(|item| item.class_mask & class.bit() != 0)
+                .filter(|item| {
+                    crate::modules::designer::catalog::class_mask_allows_id(
+                        item.class_mask,
+                        class.index() as u32,
+                    )
+                })
                 .filter(|item| item_matches(item.id, &item.name, query))
                 .map(|item| (item.id, format!("{} — {}", item.id, item.name)))
                 .collect()
@@ -792,9 +799,10 @@ fn weapon_combo(
 fn flight_combo(
     ui: &mut egui::Ui,
     state: &mut ControlState,
-    catalog: &Catalog,
+    assets: &Assets,
     design: &mut CharacterDesign,
 ) -> bool {
+    let catalog = &assets.catalog;
     let class = design.class;
     let id = &mut design.equipment.flight;
     let current = *id;
@@ -813,6 +821,7 @@ fn flight_combo(
             catalog
                 .flight_options(class)
                 .into_iter()
+                .filter(|item| assets.contains(&item.model))
                 .filter(|item| item_matches(item.id, &item.name, query))
                 .map(|item| {
                     (
@@ -835,9 +844,10 @@ fn flight_combo(
 fn mount_combo(
     ui: &mut egui::Ui,
     state: &mut ControlState,
-    catalog: &Catalog,
+    assets: &Assets,
     design: &mut CharacterDesign,
 ) -> bool {
+    let catalog = &assets.catalog;
     let class = design.class;
     let id = &mut design.equipment.mount;
     let current = *id;
@@ -856,6 +866,7 @@ fn mount_combo(
             catalog
                 .mount_options(class)
                 .into_iter()
+                .filter(|item| item.has_loadable_model() && assets.contains(&item.model))
                 .filter(|item| item_matches(item.id, &item.name, query))
                 .map(|item| {
                     (
@@ -907,7 +918,13 @@ fn armor_combo(
             catalog
                 .armor
                 .iter()
-                .filter(|item| item.slot == slot && item.class_mask & class.bit() != 0)
+                .filter(|item| {
+                    item.slot == slot
+                        && crate::modules::designer::catalog::class_mask_allows_id(
+                            item.class_mask,
+                            class.index() as u32,
+                        )
+                })
                 .filter(|item| item_matches(item.id, &item.name, query))
                 .map(|item| (item.id, format!("{} — {}", item.id, item.name)))
                 .collect()

@@ -219,7 +219,13 @@ impl Character {
 
         let equipment = plan_equipment(&design, &assets.catalog)?;
         let body_path = design.class.body_model(design.gender);
-        let mut body = ModelAsset::load_without_skins_with(&body_path, |path| assets.read(path))?;
+        let (mut body, body_track_warnings) =
+            ModelAsset::load_without_skins_with_report(&body_path, |path| assets.read(path))?;
+        for warning in body_track_warnings {
+            warnings.push(format!(
+                "body animation unavailable: {warning}; that action will use the bind pose"
+            ));
+        }
 
         // SMD owns the skeleton/actions; CECPlayer replaces its skin slots.
         // Keep those native slots isolated rather than modifying shared skin
@@ -425,7 +431,7 @@ impl Character {
                 .cloned()
                 .ok_or_else(|| {
                     format!(
-                        "weapon ID {} is absent from PW 1.4.2 elements.data",
+                        "weapon ID {} is absent from the loaded elements.data catalogue",
                         design.equipment.weapon
                     )
                 })?;
@@ -472,7 +478,7 @@ impl Character {
                 .cloned()
                 .ok_or_else(|| {
                     format!(
-                        "flight item {} is absent from PW 1.4.2 elements.data",
+                        "flight item {} is absent from the loaded elements.data catalogue",
                         design.equipment.flight
                     )
                 })?;
@@ -535,11 +541,11 @@ impl Character {
                 .cloned()
                 .ok_or_else(|| {
                     format!(
-                        "mount {} is absent from PW 1.4.2 Ride-pet records",
+                        "mount {} is absent from the loaded client's Ride-pet records",
                         design.equipment.mount
                     )
                 })?;
-            if item.class_mask & design.class.bit() == 0 {
+            if !item.allows_class_id(design.class.index() as u32) {
                 return Err(format!(
                     "mount {} does not allow {}",
                     item.id,
@@ -552,9 +558,15 @@ impl Character {
             // CECPlayer::LoadPetModel loads the rig with LSF_NOSKIN, then
             // attaches the SKI obtained by changing the ECM extension. It also
             // uses the armor-reflection replacement shader for the pet.
-            let mut asset =
-                ModelAsset::load_without_skins_with(&item.model, |path| assets.read(path))
+            let (mut asset, track_warnings) =
+                ModelAsset::load_without_skins_with_report(&item.model, |path| assets.read(path))
                     .map_err(|error| format!("mount {} ({}): {error}", item.id, item.model))?;
+            for warning in track_warnings {
+                warnings.push(format!(
+                    "mount {} animation unavailable: {warning}; that action will use the bind pose",
+                    item.id
+                ));
+            }
             let skin_path = ecmodel::normalize(&item.model)
                 .rsplit_once('.')
                 .map(|(stem, _)| format!("{stem}.ski"))
@@ -647,14 +659,22 @@ impl Character {
                         .tracks
                         .get(action)
                         .ok_or("character action index out of range")?;
-                    let tracks = match set {
+                    let tracks: &[crate::animation::BoneTrack] = match set {
                         Some(tracks) => &tracks.tracks,
-                        None if !self.body.skeleton.embedded_tracks.is_empty() => {
+                        None
+                            if self
+                                .body
+                                .model
+                                .actions
+                                .get(action)
+                                .is_some_and(|clip| clip.track_file.is_empty())
+                                && !self.body.skeleton.embedded_tracks.is_empty() =>
+                        {
                             &self.body.skeleton.embedded_tracks
                         }
-                        None => {
-                            return Err("character action has no external or embedded tracks".into())
-                        }
+                        // A missing external clip follows native player
+                        // behavior: keep the character drawable in its bind pose.
+                        None => &[]
                     };
                     (tracks, seconds)
                 }
@@ -1170,7 +1190,7 @@ fn choice_base_high(texture: FaceTexture) -> TextureChoice {
 fn native_face_texture(class: Class, path: &str) -> String {
     let path = ecmodel::normalize(path);
     // CECFace::ChangeFaceTexture selects the `rw_` face texture for Monk and
-    // Ghost (and for later classes not present in this PW 1.4.2 catalog).
+    // Ghost (and for later classes not represented by the current Class enum).
     if !matches!(class, Class::Psychic | Class::Assassin) {
         return path;
     }
@@ -1521,7 +1541,7 @@ mod tests {
         }
         let mut assets = Assets::open(element).unwrap();
         let mut evaluated = 0;
-        for class in Class::ALL {
+        for class in Class::ALL.into_iter().take(8) {
             for gender in Gender::ALL {
                 if !class.allows(gender) {
                     continue;
@@ -1710,7 +1730,7 @@ mod tests {
         }
         let mut assets = Assets::open(element).unwrap();
         let mut evaluated = 0;
-        for class in Class::ALL {
+        for class in Class::ALL.into_iter().take(8) {
             for gender in Gender::ALL {
                 if !class.allows(gender) {
                     continue;

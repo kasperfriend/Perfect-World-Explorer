@@ -3,6 +3,7 @@
 //! belong to this module; disabling it restores the host's free-flight path.
 
 pub(crate) mod archive;
+mod diagnostics;
 mod audio;
 mod character;
 mod collision;
@@ -296,6 +297,7 @@ pub struct Walker {
     /// Free-standing roots from the effect catalogue, placed in the world and
     /// submitted through the same pass as the character's own effects.
     gallery: gallery::Gallery,
+    diagnostics: diagnostics::Diagnostics,
 }
 
 impl Default for Walker {
@@ -334,6 +336,7 @@ impl Default for Walker {
             sound_table_error: None,
             audio: audio::CharacterAudio::default(),
             gallery: gallery::Gallery::default(),
+            diagnostics: diagnostics::Diagnostics::default(),
             collision: collision::Collision::default(),
         }
     }
@@ -403,6 +406,10 @@ impl Walker {
 
     pub fn is_active(&self) -> bool {
         self.body.is_some() && self.character.is_some()
+    }
+
+    pub fn diagnostics_ui(&mut self, ui: &mut egui::Ui) {
+        self.diagnostics.ui(ui);
     }
 
     /// World-space foot position of the active Walker character plus whether it is flying.
