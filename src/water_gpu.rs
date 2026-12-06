@@ -1462,13 +1462,20 @@ mod near_edge_slot_tests {
 
     #[test]
     fn every_near_edge_run_uses_the_base_vertex_for_its_own_slot() {
-        let runs = [(0, 6), (TEST_INDEX_CAPACITY, 6), (3 * TEST_INDEX_CAPACITY, 12)];
+        let runs = [
+            (0, 6),
+            (TEST_INDEX_CAPACITY, 6),
+            (3 * TEST_INDEX_CAPACITY, 12),
+        ];
 
         assert_eq!(
             near_edge_draws(&runs, test_base_vertex).collect::<Vec<_>>(),
             vec![
                 (0..6, 0),
-                (TEST_INDEX_CAPACITY..TEST_INDEX_CAPACITY + 6, TEST_VERTEX_CAPACITY),
+                (
+                    TEST_INDEX_CAPACITY..TEST_INDEX_CAPACITY + 6,
+                    TEST_VERTEX_CAPACITY
+                ),
                 (
                     3 * TEST_INDEX_CAPACITY..3 * TEST_INDEX_CAPACITY + 12,
                     3 * TEST_VERTEX_CAPACITY,
