@@ -681,9 +681,9 @@ mod tests {
     fn clustered_builder_culls_sorts_and_bounds_overflow() {
         let clusters = [ClusterBounds { min: [0.0; 3], max: [10.0; 3] }];
         let lights = [
-            ClusterLight { position_radius: [9.0, 5.0, 5.0, 8.0], color: [1.0; 4], attenuation: [1.0, 0.0, 0.0] },
-            ClusterLight { position_radius: [5.0, 5.0, 5.0, 8.0], color: [1.0; 4], attenuation: [1.0, 0.0, 0.0] },
-            ClusterLight { position_radius: [100.0, 5.0, 5.0, 1.0], color: [1.0; 4], attenuation: [1.0, 0.0, 0.0] },
+            ClusterLight { position_radius: [9.0, 5.0, 5.0, 8.0], color: [1.0; 4], attenuation: [1.0, 0.0, 0.0, 0.0] },
+            ClusterLight { position_radius: [5.0, 5.0, 5.0, 8.0], color: [1.0; 4], attenuation: [1.0, 0.0, 0.0, 0.0] },
+            ClusterLight { position_radius: [100.0, 5.0, 5.0, 1.0], color: [1.0; 4], attenuation: [1.0, 0.0, 0.0, 0.0] },
         ];
         let (headers, indices) = ClusteredLightData::build(&clusters, &lights, 1).unwrap();
         assert_eq!(headers, [ClusterHeader { offset: 0, count: 1 }]);
