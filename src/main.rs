@@ -39,10 +39,10 @@ mod client_detect;
 mod client_sun;
 #[allow(dead_code)]
 mod client_weather;
-mod cmaa2_gpu;
 mod cloud_gpu;
 #[allow(dead_code)]
 mod cloud_surface;
+mod cmaa2_gpu;
 mod color_chain;
 mod diagnostics;
 mod sound_key;

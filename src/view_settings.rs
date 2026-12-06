@@ -1857,7 +1857,10 @@ effect_shaft=up\neffect_distance=125.5\nlogging_mask=7\nlogging_dir=C:\\pwe-logs
         assert!(s.encode().contains("taa_history_clip=variance"));
         assert!(s.encode().contains("taa_history_filter=catmull_rom"));
         assert_eq!(ViewSettings::decode(&s.encode()), s);
-        assert_eq!(ViewSettings::decode("taa_history_scale=150").taa_history_scale, 100);
+        assert_eq!(
+            ViewSettings::decode("taa_history_scale=150").taa_history_scale,
+            100
+        );
         assert_eq!(
             ViewSettings::decode("taa_history_clip=unknown").taa_history_clip,
             TaaHistoryClip::Aabb

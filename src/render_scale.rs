@@ -1255,16 +1255,23 @@ impl RenderScale {
         let smaa_resolved = if apply_smaa {
             self.ensure_aa_frame(device);
             if self.smaa.is_none() && !self.smaa_failed {
-                match crate::smaa_gpu::SmaaGpu::new(device, queue, self.format, self.output_extent) {
+                match crate::smaa_gpu::SmaaGpu::new(device, queue, self.format, self.output_extent)
+                {
                     Ok(smaa) => self.smaa = Some(smaa),
                     Err(error) => {
-                        eprintln!("SMAA+TAA could not initialize SMAA; using temporal AA alone: {error}");
+                        eprintln!(
+                            "SMAA+TAA could not initialize SMAA; using temporal AA alone: {error}"
+                        );
                         self.smaa_failed = true;
                     }
                 }
             }
             self.smaa.as_ref().map(|smaa| {
-                let view = self.aa_frame.as_ref().unwrap().create_view(&Default::default());
+                let view = self
+                    .aa_frame
+                    .as_ref()
+                    .unwrap()
+                    .create_view(&Default::default());
                 smaa.present(device, queue, &source_view, &view);
                 view
             })
@@ -2079,8 +2086,9 @@ impl RenderScale {
 #[cfg(test)]
 mod tests {
     use super::{
-        halton, mip_bias, mip_gradient_scale, scaled_extent, set_mip_bias, taa_history_extent, TaaParams,
-        LANCZOS_SHADER, MITCHELL_SHADER, MLAA_BLEND_SHADER, MLAA_EDGE_SHADER, TAA_SHADER,
+        halton, mip_bias, mip_gradient_scale, scaled_extent, set_mip_bias, taa_history_extent,
+        TaaParams, LANCZOS_SHADER, MITCHELL_SHADER, MLAA_BLEND_SHADER, MLAA_EDGE_SHADER,
+        TAA_SHADER,
     };
 
     #[test]

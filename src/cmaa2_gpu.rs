@@ -345,9 +345,8 @@ mod tests {
 
     #[test]
     fn cmaa2_shader_parses_and_validates() {
-        let module = naga::front::wgsl::parse_str(SHADER).unwrap_or_else(|error| {
-            panic!("invalid CMAA2 WGSL: {}", error.emit_to_string(SHADER))
-        });
+        let module = naga::front::wgsl::parse_str(SHADER)
+            .unwrap_or_else(|error| panic!("invalid CMAA2 WGSL: {}", error.emit_to_string(SHADER)));
         naga::valid::Validator::new(
             naga::valid::ValidationFlags::all(),
             naga::valid::Capabilities::all(),
