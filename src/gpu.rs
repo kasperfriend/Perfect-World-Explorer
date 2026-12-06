@@ -14074,27 +14074,46 @@ mod handoff_exit_tests {
     }
 
     #[test]
-    fn loading_art_refits_never_block_the_loading_window_thread() {
+    fn loading_art_stays_native_size_through_host_resize() {
         let windows = include_str!("windows_setup.rs");
-        let start = windows
+        let runtime = windows
+            .split("#[cfg(test)]")
+            .next()
+            .expect("the Windows loading runtime");
+        assert!(runtime.contains("fn new(image: image::RgbaImage)"));
+        assert!(
+            !runtime.contains("loading_screen::fill"),
+            "the loading artwork must never be scaled or cropped to a window"
+        );
+        assert!(!runtime.contains("loading-art-resize"));
+        assert!(!runtime.contains("pending_resize"));
+        assert!(!runtime.contains("resize_in_flight"));
+
+        let start = runtime
+            .find("fn resize_child_windows(parent: Hwnd)")
+            .expect("the persistent host resize handler");
+        let end = runtime[start..]
+            .find("fn paint_loading_art(")
+            .map(|offset| start + offset)
+            .expect("the end of the host resize handler");
+        let resize = &runtime[start..end];
+        assert!(
+            resize.contains("centered_child_position(width, height, child_width, child_height)"),
+            "host resizing should reposition the loading child without changing its size"
+        );
+
+        let start = runtime
             .find("pub fn start_for(")
             .expect("the embedded loading window entry point");
-        let end = windows[start..]
+        let end = runtime[start..]
             .find("impl Drop for LoadingWindow")
             .map(|offset| start + offset)
             .expect("the end of the loading window runtime");
-        let loading = &windows[start..end];
-        assert!(
-            !loading.contains("art.refit("),
-            "neither initial sizing nor a later WM_SIZE may refit on the host/UI thread"
-        );
-        assert!(loading.contains("name(\"loading-art-resize\""));
-        assert!(loading.contains("resize_result_rx.try_recv()"));
-        assert!(loading.contains("resize_request_tx.try_send(request)"));
-        assert!(
-            loading.contains("std::sync::Arc::clone(&art.source)"),
-            "the worker must share the decoded source instead of copying it on the UI thread"
-        );
+        let loading = &runtime[start..end];
+        assert!(loading.contains("let (width, height) = source_size;"));
+        assert!(loading.contains(
+            "centered_child_position(host_width, host_height, width, height)"
+        ));
     }
 
     #[test]
