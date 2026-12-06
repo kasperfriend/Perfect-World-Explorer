@@ -747,8 +747,18 @@ fn godray_temporal(@builtin(global_invocation_id) id:vec3<u32>){
      let tap=clamp(vec2<i32>(id.xy)+vec2<i32>(x,y),vec2<i32>(0),vec2<i32>(i32(hw)-1,i32(hh)-1));
      let v=textureLoad(raw,tap,0);lo=min(lo,v);hi=max(hi,v);
     }}
-    let old=clamp(textureLoad(history,old_coord,0),lo-vec4<f32>(0.02),hi+vec4<f32>(0.02));
-    result=mix(current,old,clamp(bitcast<f32>(p.flags.y),0.0,0.95));
+    let old_unclamped=textureLoad(history,old_coord,0);
+    // Dynamic character/Populator blockers can move independently of camera
+    // motion vectors. Detect a changed volumetric result at the reprojected
+    // pixel and shorten history immediately, rather than leaving a shadow
+    // trail that survives the ordinary 3x3 neighbourhood clamp.
+    let relative_change=length(current.rgb-old_unclamped.rgb)
+        / max(max(length(current.rgb),length(old_unclamped.rgb)),0.02);
+    let reactive=smoothstep(0.06,0.30,relative_change);
+    let old=clamp(old_unclamped,lo-vec4<f32>(0.02),hi+vec4<f32>(0.02));
+    let base_weight=clamp(bitcast<f32>(p.flags.y),0.0,0.95);
+    let reactive_weight=base_weight*(1.0-0.85*reactive);
+    result=mix(current,old,reactive_weight);
    }
   }
  }
@@ -847,6 +857,8 @@ mod tests {
         assert!(gpu::MARCH_SHADER.contains("lunar_illumination*("));
         assert!(gpu::MARCH_SHADER.contains("bitcast<u32>(i32(p.x))"));
         assert!(gpu::TEMPORAL_SHADER.contains("bitcast<f32>(p.flags.y)"));
+        assert!(gpu::TEMPORAL_SHADER.contains("let relative_change=length(current.rgb-old_unclamped.rgb)"));
+        assert!(gpu::TEMPORAL_SHADER.contains("let reactive_weight=base_weight*(1.0-0.85*reactive)"));
     }
 
     #[test]
