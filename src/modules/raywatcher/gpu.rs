@@ -7321,7 +7321,9 @@ mod shader_optimization_regression_tests {
             .contains("if (bits_reflections && is_water && roughness <= params.effects.x"));
         assert!(RAY_SHADER.contains("is_water && dot(base_normal, view_dir) > 0.0"));
         assert!(RAY_SHADER.contains("select(0.04, 0.0204, is_water)"));
-        assert!(RAY_SHADER.contains("params.point_light_bvh_meta.w"));
+        // The WGSL layout stores the regional water-fog end in fog.w;
+        // the DXR parameter layout keeps it in point_light_bvh_meta.w.
+        assert!(RAY_SHADER.contains("max(params.fog.w, 1e-6)"));
         assert!(RAY_SHADER.contains("select(0.0, native_min_reflect, is_water)"));
         assert!(RAY_SHADER.contains("select(0.65, 1.0, is_water)"));
         assert!(!RAY_SHADER.contains("complexity = max(complexity, 0.42)"));
