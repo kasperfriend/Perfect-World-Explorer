@@ -303,22 +303,19 @@ impl Playback {
 /// Ordinary scene-model simulation advances at 125 Hz. Display frames sample
 /// between fixed states at fractional time, without lowering keyframe quality.
 pub const FIXED_STEP_MS: u32 = 8;
-const MAX_SIMULATION_DELTA_MS: u32 = 250;
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct FixedStepClock {
-    accumulated_ms: u32,
+    accumulated_ms: u64,
 }
 
 impl FixedStepClock {
-    /// Add a frame delta and return the number of complete fixed updates.
-    /// Long stalls are bounded to the viewer's 250-ms simulation horizon.
+    /// Add the complete frame delta and return every elapsed fixed update.
+    /// Long stalls are caught up rather than silently losing animation time.
     pub fn advance(&mut self, delta_ms: u32) -> u32 {
-        self.accumulated_ms = self
-            .accumulated_ms
-            .saturating_add(delta_ms.min(MAX_SIMULATION_DELTA_MS));
-        let steps = self.accumulated_ms / FIXED_STEP_MS;
-        self.accumulated_ms %= FIXED_STEP_MS;
+        self.accumulated_ms = self.accumulated_ms.saturating_add(u64::from(delta_ms));
+        let steps = (self.accumulated_ms / u64::from(FIXED_STEP_MS)) as u32;
+        self.accumulated_ms %= u64::from(FIXED_STEP_MS);
         steps
     }
 

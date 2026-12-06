@@ -80,9 +80,9 @@ impl MinimapShape {
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum BackgroundActivity {
     /// Keep the normal refresh-driven render cadence.
+    #[default]
     Full,
     /// Limit background rendering and maintenance to 15 Hz.
-    #[default]
     Reduced,
     /// Limit background rendering and maintenance to 1 Hz.
     Minimal,
@@ -406,7 +406,7 @@ impl Default for ViewSettings {
             upscale_sdk_dir: String::new(),
             raywatcher: String::new(),
             latency: LatencyMode::Vsync,
-            background_activity: BackgroundActivity::Reduced,
+            background_activity: BackgroundActivity::Full,
             // Both overrides default to the client's own behaviour; the World
             // tab offers them only so the recovered sets and particle
             // constants can be inspected anywhere.
@@ -1657,10 +1657,10 @@ effect_shaft=up\neffect_distance=125.5\nlogging_mask=7\nlogging_dir=C:\\pwe-logs
         assert!(!super::post_required(false, false, false, false));
     }
     #[test]
-    fn background_activity_defaults_to_reduced_and_round_trips() {
+    fn background_activity_defaults_to_full_and_round_trips() {
         assert_eq!(
             ViewSettings::default().background_activity,
-            BackgroundActivity::Reduced
+            BackgroundActivity::Full
         );
         assert_eq!(BackgroundActivity::Full.interval(), None);
         assert_eq!(
@@ -1683,7 +1683,7 @@ effect_shaft=up\neffect_distance=125.5\nlogging_mask=7\nlogging_dir=C:\\pwe-logs
 
         assert_eq!(
             ViewSettings::decode("background_activity=unknown").background_activity,
-            BackgroundActivity::Reduced
+            BackgroundActivity::Full
         );
     }
 

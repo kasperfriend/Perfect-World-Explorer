@@ -68,10 +68,6 @@ const LIVE_WORLD_MIN_SEPARATION: f32 = 4.5;
 const LIVE_WORLD_SAMPLE_SPACING: f32 = 0.35;
 const LIVE_WORLD_MAX_ROUTE_RADIUS: f32 = 14.0;
 const LIVE_WORLD_RUN_SPEED: f32 = 1.9;
-/// Fixed simulation cadence for crowd movement and playback. Rendering remains
-/// frame-rate independent through interpolation between simulation states.
-const POPULATOR_SIM_STEP: f32 = 1.0 / 20.0;
-const POPULATOR_MAX_FRAME_DELTA: f32 = 0.25;
 /// Refresh the cached nearest set only after a useful batch has accumulated;
 /// rescanning and sorting the whole world for every generated citizen would
 /// defeat the existing stream-cache optimization.
@@ -1728,7 +1724,7 @@ fn live_world_ground_point(
 #[derive(Default)]
 struct OccupancyGrid {
     positions: Vec<Vec3>,
-    cells: HashMap<(i32, i32), Vec<usize>>,
+    cells: ahash::AHashMap<(i32, i32), Vec<usize>>,
 }
 
 impl OccupancyGrid {
@@ -1758,6 +1754,9 @@ impl OccupancyGrid {
             let position = self.positions[index];
             self.insert_index(index, position);
         }
+        // A rebuilt grid must not retain empty cells visited by actors in the
+        // past. Keep only buckets occupied by the current snapshot.
+        self.cells.retain(|_, bucket| !bucket.is_empty());
     }
 
     fn push(&mut self, position: Vec3) -> usize {
@@ -1774,10 +1773,16 @@ impl OccupancyGrid {
         let previous_cell = Self::cell(previous);
         let next_cell = Self::cell(position);
         if previous_cell != next_cell {
-            if let Some(bucket) = self.cells.get_mut(&previous_cell) {
+            let remove_previous = if let Some(bucket) = self.cells.get_mut(&previous_cell) {
                 if let Some(offset) = bucket.iter().position(|&entry| entry == index) {
                     bucket.swap_remove(offset);
                 }
+                bucket.is_empty()
+            } else {
+                false
+            };
+            if remove_previous {
+                self.cells.remove(&previous_cell);
             }
             self.cells.entry(next_cell).or_default().push(index);
         }
@@ -2233,8 +2238,6 @@ pub struct Populator {
     /// Whether the last update advanced the world clock. A paused viewer shows
     /// the pose already on the GPU instead of skinning the same frame again.
     time_advanced: bool,
-    /// Fractional time retained between fixed simulation ticks.
-    simulation_accumulator: f32,
     /// Fractional milliseconds carried between playback ticks so the integer
     /// playback API does not drift at a 30 Hz simulation cadence.
     playback_millis_remainder: f32,
@@ -2300,7 +2303,6 @@ impl Default for Populator {
             posed_scratch: Vec::new(),
             name_clock: NAME_VISIBILITY_INTERVAL,
             time_advanced: true,
-            simulation_accumulator: 0.,
             playback_millis_remainder: 0.,
             stream_cache: None,
             name_font: None,
@@ -2623,7 +2625,6 @@ impl Populator {
             self.idle_report = IdleReport::default();
             self.reported_idle = false;
             self.motion_seconds = 0.;
-            self.simulation_accumulator = 0.;
             self.playback_millis_remainder = 0.;
             self.reported_motion = false;
             self.reported_pose_errors = 0;
@@ -3135,14 +3136,10 @@ impl Populator {
                 }
             }
         }
-        // Bound catch-up after a stall, but simulate all of the accepted time
-        // at a stable 20 Hz. The fractional remainder drives render interpolation.
-        self.simulation_accumulator += delta.min(POPULATOR_MAX_FRAME_DELTA);
-        while self.simulation_accumulator >= POPULATOR_SIM_STEP {
-            self.advance_step(POPULATOR_SIM_STEP, floors);
-            self.simulation_accumulator -= POPULATOR_SIM_STEP;
-            self.time_advanced = true;
-        }
+        // Movement, routing and animation retain the same per-frame delta as
+        // the caller. Do not quantize the simulation to a lower fixed cadence
+        // or discard elapsed time after a long frame.
+        self.advance_step(delta, floors);
     }
 
     fn sync_occupancy_grid(&mut self) {
@@ -3389,7 +3386,7 @@ impl Populator {
         let frame_index = self.frame_index;
         let eye = self.eye;
         let time_advanced = self.time_advanced;
-        let interpolation = (self.simulation_accumulator / POPULATOR_SIM_STEP).clamp(0., 1.);
+        let interpolation = 1.0;
         // Evaluate every pose before touching GPU state, so one broken rig
         // cannot stop the rest of the population from appearing.
         self.posed_scratch.resize_with(self.live.len(), || None);

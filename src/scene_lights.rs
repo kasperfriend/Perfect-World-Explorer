@@ -1,9 +1,9 @@
+use ahash::AHashMap;
 //! Retail CECSceneLights version 0x80000001 file records.
 //! Client scene-light grid and candidate selection in 0x425470 / 0x4250c0.
 //! Published runtime lights feed ordinary world-model queries. GFX controller
 //! playback/production is a separate, still unfinished integration path.
 use std::{
-    collections::HashMap,
     fs,
     ops::{Deref, DerefMut},
     path::Path,
@@ -205,14 +205,24 @@ struct PublishedLight {
     position: usize,
 }
 
+#[derive(Clone, Copy, Debug)]
+struct LightPublication {
+    identity: u64,
+    light: DynamicLight,
+    order: u64,
+}
+
 /// Per-consumption GFX publication queue, not the set of live FX objects.
-/// The frame-local vector preserves retail order; identity maps make repeated
-/// updates and comparisons with the previous frame constant-time per emitter.
+/// Unregister uses swap-remove; the sequence key restores authored publication
+/// order only when a removal has actually disturbed the vector.
 #[derive(Default, Debug)]
 pub struct LightPublications {
-    entries: Vec<(u64, DynamicLight)>,
-    entry_indices: HashMap<u64, usize>,
-    previous: HashMap<u64, PublishedLight>,
+    entries: Vec<LightPublication>,
+    entry_indices: AHashMap<u64, usize>,
+    previous: AHashMap<u64, PublishedLight>,
+    next_order: u64,
+    order_dirty: bool,
+    ordered_entries: Vec<(u64, DynamicLight)>,
     changed: bool,
     last_grid_identity: Option<u64>,
     last_grid_revision: Option<u64>,
@@ -229,11 +239,17 @@ impl LightPublications {
     }
     pub fn publish(&mut self, identity: u64, light: DynamicLight) {
         let position = if let Some(position) = self.entry_indices.get(&identity).copied() {
-            self.entries[position].1 = light;
+            self.entries[position].light = light;
             position
         } else {
             let position = self.entries.len();
-            self.entries.push((identity, light));
+            let order = self.next_order;
+            self.next_order = self.next_order.wrapping_add(1);
+            self.entries.push(LightPublication {
+                identity,
+                light,
+                order,
+            });
             self.entry_indices.insert(identity, position);
             position
         };
@@ -250,10 +266,11 @@ impl LightPublications {
         let Some(position) = self.entry_indices.remove(&identity) else {
             return;
         };
-        self.entries.remove(position);
-        for (index, (remaining, _)) in self.entries.iter().enumerate().skip(position) {
-            self.entry_indices.insert(*remaining, index);
+        self.entries.swap_remove(position);
+        if let Some(moved) = self.entries.get(position) {
+            self.entry_indices.insert(moved.identity, position);
         }
+        self.order_dirty = true;
         self.changed = true;
     }
     pub fn consume_into(&mut self, grid: &mut StaticGrid) {
@@ -264,9 +281,18 @@ impl LightPublications {
             && self.last_grid_revision == Some(grid.revision);
         let changed = self.changed || self.entries.len() != self.previous.len() || !grid_is_synced;
         if changed {
-            grid.update_dynamic_entries(&self.entries);
+            if self.order_dirty {
+                self.entries.sort_unstable_by_key(|entry| entry.order);
+            }
+            self.ordered_entries.clear();
+            self.ordered_entries.extend(
+                self.entries
+                    .iter()
+                    .map(|entry| (entry.identity, entry.light)),
+            );
+            grid.update_dynamic_entries(&self.ordered_entries);
             self.previous.clear();
-            self.previous.extend(self.entries.iter().enumerate().map(
+            self.previous.extend(self.ordered_entries.iter().enumerate().map(
                 |(position, (identity, light))| {
                     (
                         *identity,
@@ -282,6 +308,8 @@ impl LightPublications {
         }
         self.entries.clear();
         self.entry_indices.clear();
+        self.ordered_entries.clear();
+        self.order_dirty = false;
         self.changed = false;
     }
 }
