@@ -711,9 +711,13 @@ impl ModelAsset {
             None => return Err("action has neither external nor embedded bone tracks".into()),
         };
         if gpu {
-            skeleton_pose::evaluate_gpu_into(&self.skeleton, tracks, seconds, world, pose)
+            skeleton_pose::evaluate_gpu_action_into(
+                &self.skeleton, action, tracks, seconds, world, pose,
+            )
         } else {
-            skeleton_pose::evaluate_into(&self.skeleton, tracks, seconds, world, pose)
+            skeleton_pose::evaluate_action_into(
+                &self.skeleton, action, tracks, seconds, world, pose,
+            )
         }
     }
 

@@ -4,6 +4,13 @@
 //! use embedded version-1 bone tracks; palette conventions and integration
 //! remain unfinished.
 use crate::animation::Reader;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static NEXT_SKELETON_ASSET_GENERATION: AtomicU64 = AtomicU64::new(1);
+
+pub(crate) fn next_asset_generation() -> u64 {
+    NEXT_SKELETON_ASSET_GENERATION.fetch_add(1, Ordering::Relaxed)
+}
 #[derive(Debug, Clone)]
 pub struct Bone {
     pub name: String,
@@ -31,6 +38,8 @@ pub struct Hook {
 }
 #[derive(Debug, Clone)]
 pub struct Skeleton {
+    /// Unique identity for this parsed asset generation; never derived from its address.
+    pub(crate) asset_generation: u64,
     pub version: u32,
     pub start: i32,
     pub end: i32,
@@ -135,6 +144,7 @@ impl Skeleton {
             });
         }
         Ok(Self {
+            asset_generation: next_asset_generation(),
             version,
             start,
             end,

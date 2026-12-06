@@ -241,6 +241,8 @@ struct StaticBvh {
     nodes: Vec<StaticBvhNode>,
     indices: Vec<usize>,
     fallback: Vec<usize>,
+    failed: Vec<bool>,
+    in_fallback: Vec<bool>,
     placement_positions: Vec<[f32; 3]>,
 }
 
@@ -248,11 +250,13 @@ impl StaticBvh {
     fn build(bounds: &[Option<([f32; 3], f32)>], placement_positions: &[[f32; 3]]) -> Self {
         let mut indices = Vec::new();
         let mut fallback = Vec::new();
+        let mut in_fallback = vec![false; placement_positions.len()];
         for (index, bound) in bounds.iter().enumerate() {
             if bound.is_some() {
                 indices.push(index);
             } else {
                 fallback.push(index);
+                in_fallback[index] = true;
             }
         }
         let mut result = Self {
@@ -261,6 +265,8 @@ impl StaticBvh {
             ),
             indices,
             fallback,
+            failed: vec![false; placement_positions.len()],
+            in_fallback,
             placement_positions: placement_positions.to_vec(),
         };
         if !result.indices.is_empty() {
@@ -351,7 +357,9 @@ impl StaticBvh {
                 }
                 if node.count != 0 {
                     for &index in &self.indices[node.start..node.start + node.count] {
-                        if cutoff_residency::contains(bounds, self.placement_positions[index]) {
+                        if !self.failed[index]
+                            && cutoff_residency::contains(bounds, self.placement_positions[index])
+                        {
                             output.push(index);
                         }
                     }
@@ -391,7 +399,12 @@ impl StaticBvh {
                 continue;
             }
             if node.count != 0 {
-                output.extend_from_slice(&self.indices[node.start..node.start + node.count]);
+                output.extend(
+                    self.indices[node.start..node.start + node.count]
+                        .iter()
+                        .copied()
+                        .filter(|&index| !self.failed[index]),
+                );
             } else {
                 if let Some(left) = node.left {
                     stack[stack_len] = left;
@@ -432,16 +445,21 @@ fn promote_failed_model_to_visibility_fallback(
     bounds: &mut [Option<([f32; 3], f32)>],
     bvh: &mut StaticBvh,
 ) {
-    let changed = match bounds.get_mut(index) {
-        Some(bound) => bound.take().is_some(),
-        None => false,
+    if let Some(bound) = bounds.get_mut(index) {
+        *bound = None;
+    }
+    let Some(failed) = bvh.failed.get_mut(index) else {
+        return;
     };
-    if changed {
-        // Failures are rare and permanent for this slot. Rebuild once so
-        // later camera changes keep the old "failed models are candidates"
-        // behavior without scanning the complete static placement set.
-        let positions = bvh.placement_positions.clone();
-        *bvh = StaticBvh::build(bounds, &positions);
+    if *failed {
+        return;
+    }
+    *failed = true;
+    if let Some(in_fallback) = bvh.in_fallback.get_mut(index) {
+        if !*in_fallback {
+            bvh.fallback.push(index);
+            *in_fallback = true;
+        }
     }
 }
 
@@ -4032,6 +4050,21 @@ mod static_bvh_tests {
         assert!(bounds[0].is_none());
         assert_eq!(bvh.fallback, vec![0]);
         assert_eq!(bvh.indices, vec![1]);
+    }
+
+    #[test]
+    fn failing_a_static_model_adds_fallback_without_rebuilding_the_tree() {
+        let mut bounds = vec![Some(([100.0, 0.0, 0.0], 2.0)), Some(([0.0, 0.0, 0.0], 2.0))];
+        let positions = vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]];
+        let mut bvh = StaticBvh::build(&bounds, &positions);
+        let nodes_ptr = bvh.nodes.as_ptr();
+        let node_count = bvh.nodes.len();
+        promote_failed_model_to_visibility_fallback(0, &mut bounds, &mut bvh);
+        assert_eq!(bvh.nodes.as_ptr(), nodes_ptr);
+        assert_eq!(bvh.nodes.len(), node_count);
+        assert_eq!(bvh.fallback, vec![0]);
+        assert!(bvh.failed[0]);
+        assert!(bvh.in_fallback[0]);
     }
 
     #[test]

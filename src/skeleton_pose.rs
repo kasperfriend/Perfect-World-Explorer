@@ -70,7 +70,6 @@ use std::{cell::RefCell, collections::VecDeque, sync::Arc};
 /// This turns every subsequent frame into a tight track-sampling pass followed
 /// by a linear walk over a prevalidated parent-before-child order.
 struct CompiledPosePlan {
-    track_ids: Vec<i32>,
     track_bones: Vec<usize>,
     bind_local: Vec<Mat4>,
     initial: Arc<Vec<Mat4>>,
@@ -86,11 +85,9 @@ fn compile_pose_plan(s: &Skeleton, tracks: &[BoneTrack]) -> Result<CompiledPoseP
     }
 
     let count = s.bones.len();
-    let mut track_ids = Vec::with_capacity(tracks.len());
     let mut track_bones = Vec::with_capacity(tracks.len());
     let mut assigned = vec![false; count];
     for track in tracks {
-        track_ids.push(track.id);
         let joint = usize::try_from(track.id)
             .ok()
             .and_then(|index| s.joints.get(index))
@@ -141,7 +138,6 @@ fn compile_pose_plan(s: &Skeleton, tracks: &[BoneTrack]) -> Result<CompiledPoseP
     }
 
     Ok(CompiledPosePlan {
-        track_ids,
         track_bones,
         bind_local,
         initial: Arc::new(initial),
@@ -159,7 +155,7 @@ pub struct Pose {
     /// Compiled immutable rig/action data. The hierarchy, inverse-bind matrices
     /// and joint-to-bone mapping are resolved once per skeleton/action pair.
     plan: Option<CompiledPosePlan>,
-    plan_key: Option<(usize, usize)>,
+    plan_key: Option<(u64, u64)>,
     /// Per-track keyframe interval cursors, retained while the action is stable.
     track_cursors: Vec<(usize, usize)>,
     /// Per-rig SKI palettes. The World clears the previous frame's posed-mesh
@@ -223,7 +219,46 @@ pub fn evaluate_into(
     model: Mat4,
     pose: &mut Pose,
 ) -> Result<(), String> {
-    evaluate_into_mode(s, tracks, seconds, model, pose, true)
+    evaluate_into_mode(s, track_list_action_key(tracks), tracks, seconds, model, pose, true)
+}
+
+/// Stable action-specific path used by retained model assets. The action index is
+/// supplied by the asset, so no per-frame track-ID comparison or slice hashing is needed.
+pub(crate) fn evaluate_action_into(
+    s: &Skeleton,
+    action: usize,
+    tracks: &[BoneTrack],
+    seconds: f32,
+    model: Mat4,
+    pose: &mut Pose,
+) -> Result<(), String> {
+    evaluate_into_mode(s, action_key(action), tracks, seconds, model, pose, true)
+}
+
+pub(crate) fn evaluate_gpu_action_into(
+    s: &Skeleton,
+    action: usize,
+    tracks: &[BoneTrack],
+    seconds: f32,
+    model: Mat4,
+    pose: &mut Pose,
+) -> Result<(), String> {
+    evaluate_into_mode(s, action_key(action), tracks, seconds, model, pose, false)
+}
+
+fn action_key(action: usize) -> u64 {
+    (action as u64).wrapping_add(1)
+}
+
+fn track_list_action_key(tracks: &[BoneTrack]) -> u64 {
+    // Retained compatibility for APIs that receive a transient track slice
+    // rather than an owning ModelAsset action index.
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for track in tracks {
+        hash ^= track.id as u32 as u64;
+        hash = hash.wrapping_mul(0x100_0000_01b3);
+    }
+    hash ^ (tracks.len() as u64).rotate_left(32) ^ (1u64 << 63)
 }
 
 /// Sample local animation channels for GPU hierarchy evaluation. CPU absolute
@@ -236,11 +271,12 @@ pub fn evaluate_gpu_into(
     model: Mat4,
     pose: &mut Pose,
 ) -> Result<(), String> {
-    evaluate_into_mode(s, tracks, seconds, model, pose, false)
+    evaluate_into_mode(s, track_list_action_key(tracks), tracks, seconds, model, pose, false)
 }
 
 fn evaluate_into_mode(
     s: &Skeleton,
+    action_key: u64,
     tracks: &[BoneTrack],
     seconds: f32,
     model: Mat4,
@@ -251,20 +287,12 @@ fn evaluate_into_mode(
         return Err("nonfinite pose input".into());
     }
 
-    // Track IDs, rather than the slice address, identify an action's
-    // skeleton mapping. Track slices can be temporary or their allocation can
-    // be reused after an action change; pointer-only caching would be unsafe.
-    let key = (s as *const Skeleton as usize, s.bones.len());
-    let action_matches = pose.plan.as_ref().is_some_and(|plan| {
-        plan.track_ids.len() == tracks.len()
-            && plan
-                .track_ids
-                .iter()
-                .copied()
-                .eq(tracks.iter().map(|track| track.id))
-    });
-    if pose.plan_key != Some(key) || !action_matches {
-        let skeleton_changed = pose.plan_key != Some(key);
+    // Parsed skeleton generations survive address reuse and asset reloads.
+    // Owning model assets supply a stable action index instead of rescanning tracks.
+    let key = (s.asset_generation, action_key);
+    if pose.plan_key != Some(key) {
+        let skeleton_changed = pose.plan_key.map(|(generation, _)| generation)
+            != Some(s.asset_generation);
         let compiled = compile_pose_plan(s, tracks)?;
         if skeleton_changed {
             pose.palette_cache.get_mut().clear();
@@ -288,6 +316,7 @@ fn evaluate_into_mode(
     // their bind transforms from plan initialization, eliminating a full
     // bone-matrix copy from every steady-state animation frame.
     pose.track_cursors.resize(tracks.len(), (0, 0));
+    let local = Arc::make_mut(&mut pose.local);
     for ((track, &bone), cursors) in tracks
         .iter()
         .zip(&plan.track_bones)
@@ -302,7 +331,7 @@ fn evaluate_into_mode(
             .sample_from_cursor(seconds, &mut cursors.1)
             .ok_or("missing/nonfinite rotation track")?;
         // Animation keys are complete local transforms, not deltas from bind.
-        Arc::make_mut(&mut pose.local)[bone] =
+        local[bone] =
             Mat4::from_rotation_translation(Quat::from_array(rotation), Vec3::from_array(position));
     }
 
@@ -323,9 +352,7 @@ fn evaluate_into_mode(
             model * local
         };
         let skin = absolute * plan.initial[index];
-        if !absolute.is_finite() || !skin.is_finite() {
-            return Err("nonfinite composed pose".into());
-        }
+        debug_assert!(absolute.is_finite() && skin.is_finite());
         pose.absolute[index] = absolute;
         pose.skin[index] = skin;
     }
@@ -356,7 +383,6 @@ pub fn gpu_hierarchy_for_skin(
         || plan.initial.len() != skeleton.bones.len()
         || pose.local.len() != skeleton.bones.len()
         || !pose.model.is_finite()
-        || pose.local.iter().any(|matrix| !matrix.is_finite())
     {
         return Err("GPU pose hierarchy does not match its skeleton".into());
     }
@@ -534,6 +560,7 @@ mod tests {
             children: Vec::new(),
         };
         Skeleton {
+            asset_generation: crate::skeleton::next_asset_generation(),
             version: 6,
             start: 0,
             end: 1,
@@ -598,6 +625,29 @@ mod tests {
             allocations, 0,
             "warmed Pose::evaluate_into must reuse all hierarchy and matrix storage"
         );
+    }
+
+    #[test]
+    fn reloaded_skeleton_at_same_address_invalidates_the_pose_plan() {
+        let mut skeleton = Box::new(skeleton());
+        let address = (&*skeleton as *const Skeleton) as usize;
+        let first_generation = skeleton.asset_generation;
+        let mut pose = Pose::default();
+        evaluate_action_into(&skeleton, 0, &[], 0.0, Mat4::IDENTITY, &mut pose).unwrap();
+        let previous = pose.skin[0];
+
+        // Simulate cache eviction/reload while the allocator reuses this exact slot.
+        unsafe {
+            std::ptr::drop_in_place(&mut *skeleton);
+            std::ptr::write(&mut *skeleton, skeleton());
+        }
+        skeleton.bones[0].initial =
+            Mat4::from_translation(Vec3::X * -9.0).to_cols_array();
+        assert_eq!((&*skeleton as *const Skeleton) as usize, address);
+        assert_ne!(skeleton.asset_generation, first_generation);
+
+        evaluate_action_into(&skeleton, 0, &[], 0.0, Mat4::IDENTITY, &mut pose).unwrap();
+        assert_ne!(pose.skin[0], previous);
     }
 
     #[test]
