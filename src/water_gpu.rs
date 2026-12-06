@@ -1301,12 +1301,8 @@ impl WaterGpu {
                 pass.set_pipeline(&self.edge_near);
                 pass.set_vertex_buffer(0, near.0.slice(..));
                 pass.set_index_buffer(near.1.slice(..), wgpu::IndexFormat::Uint32);
-                for &(start, count) in near_runs {
-                    pass.draw_indexed(
-                        start..start + count,
-                        crate::terrain_gpu::near_terrain_base_vertex(start),
-                        0..1,
-                    );
+                for (indices, base_vertex) in near_edge_draws(near_runs) {
+                    pass.draw_indexed(indices, base_vertex, 0..1);
                 }
             }
         }
@@ -1441,26 +1437,42 @@ mod animation_tests {
     }
 }
 
+/// Translate persistent near-terrain index slots into render-pass draw arguments.
+/// This keeps the edge-alpha terrain pass on the same vertex-slot convention as
+/// TerrainGpu::draw without allocating a temporary command list.
+fn near_edge_draws(
+    runs: &[(u32, u32)],
+) -> impl Iterator<Item = (std::ops::Range<u32>, i32)> + '_ {
+    runs.iter().map(|&(start, count)| {
+        (
+            start..start + count,
+            crate::terrain_gpu::near_terrain_base_vertex(start),
+        )
+    })
+}
+
 #[cfg(test)]
 mod near_edge_slot_tests {
-    use super::*;
+    use super::near_edge_draws;
 
     #[test]
-    fn near_edge_draws_use_the_same_slot_base_vertex_as_near_terrain() {
-        const BLOCK_INDEX_CAPACITY: u32 =
+    fn every_near_edge_run_uses_its_own_persistent_vertex_slot() {
+        const INDEX_CAPACITY: u32 =
             (crate::terrain_lod::CELLS * crate::terrain_lod::CELLS * 6) as u32;
-        const BLOCK_VERTEX_CAPACITY: i32 =
+        const VERTEX_CAPACITY: i32 =
             ((crate::terrain_lod::CELLS + 1) * (crate::terrain_lod::CELLS + 1)) as i32;
+        let runs = [(0, 6), (INDEX_CAPACITY, 6), (3 * INDEX_CAPACITY, 12)];
 
-        assert_eq!(crate::terrain_gpu::near_terrain_base_vertex(0), 0);
         assert_eq!(
-            crate::terrain_gpu::near_terrain_base_vertex(BLOCK_INDEX_CAPACITY),
-            BLOCK_VERTEX_CAPACITY
-        );
-        assert_eq!(
-            crate::terrain_gpu::near_terrain_base_vertex(3 * BLOCK_INDEX_CAPACITY),
-            3 * BLOCK_VERTEX_CAPACITY
+            near_edge_draws(&runs).collect::<Vec<_>>(),
+            vec![
+                (0..6, 0),
+                (INDEX_CAPACITY..INDEX_CAPACITY + 6, VERTEX_CAPACITY),
+                (
+                    3 * INDEX_CAPACITY..3 * INDEX_CAPACITY + 12,
+                    3 * VERTEX_CAPACITY,
+                ),
+            ]
         );
     }
 }
-
