@@ -499,7 +499,7 @@ mod tests {
         }))
         .expect("software Vulkan adapter (lavapipe)");
         let mut limits = wgpu::Limits::downlevel_defaults();
-        limits.max_storage_buffers_per_shader_stage = 5;
+        limits.max_storage_buffers_per_shader_stage = super::REQUIRED_STORAGE_BUFFERS;
         limits.max_storage_buffer_binding_size = max_storage_buffer_binding_size;
         pollster::block_on(adapter.request_device(
             &wgpu::DeviceDescriptor {
