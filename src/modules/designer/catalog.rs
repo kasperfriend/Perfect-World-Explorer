@@ -936,8 +936,8 @@ impl Catalog {
                 fly: record_f32(record, "fly_speed")?,
             };
             catalog.class_speeds_by_id.insert(class_id, speeds);
-            if let Some(class) = usize::try_from(class_id).ok().and_then(|index| Class::ALL.get(index)).copied() {
-                catalog.class_speeds.insert(class, speeds);
+            if class_id < Class::ALL.len() as u32 {
+                catalog.class_speeds.insert(Class::ALL[class_id as usize], speeds);
             }
         }
         for record in tables.get("FASHION_SUB_TYPE") {
@@ -1400,8 +1400,8 @@ fn parse_record(section: usize, record: &[u8], catalog: &mut Catalog) -> Result<
                 fly: f32_at(record, 108)?,
             };
             catalog.class_speeds_by_id.insert(class_id, speeds);
-            if let Some(class) = usize::try_from(class_id).ok().and_then(|index| Class::ALL.get(index)).copied() {
-                catalog.class_speeds.insert(class, speeds);
+            if class_id < Class::ALL.len() as u32 {
+                catalog.class_speeds.insert(Class::ALL[class_id as usize], speeds);
             }
         }
         77 => catalog.faling.push(ExtraSkin {
