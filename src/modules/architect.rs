@@ -2464,8 +2464,7 @@ impl Architect {
                             projected_count += 1;
                         }
                     }
-                    let bounds_score =
-                        (projected_count > 0).then_some(rect.expand(10.0));
+                    let bounds_score = (projected_count > 0).then_some(rect.expand(10.0));
                     let score = if ray_depth.is_some() {
                         -1.0
                     } else if let Some(rect) = bounds_score {
@@ -5605,7 +5604,7 @@ mod tests {
             [0.0; 3],
             [0.0, std::f32::consts::FRAC_PI_2, 0.0],
             2.0,
-            [1.0; 3],
+            [1.0, 1.0, 0.25],
             [-1.0; 3],
             [1.0; 3],
         )
