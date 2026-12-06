@@ -777,21 +777,32 @@ impl Character {
             world
         };
         let body = evaluate_body(body_world)?;
-        // CECFace::Tick: InverseTM(originalNeck) * headAbsolute.
-        // All matrices here are transposed native matrices, so reverse the
-        // product. There is no body-bind/head-inverse term in the native code.
-        let face_world = body.absolute[self.body_head] * self.original_neck.inverse();
-        if !face_world.is_finite() {
-            return Err("non-finite face attachment transform".into());
-        }
-        let face = pose::evaluate_controlled(
-            &self.face.skeleton,
-            &[],
-            0.0,
-            face_world,
-            &self.face_controls,
-            &[],
-        )?;
+        // CECFace is a separate optional rig. Newer clients can provide a
+        // complete body ECM/SKI without the head/face BON/SKI package.
+        let face = match (&self.face, self.body_head, self.original_neck) {
+            (Some(face_model), Some(body_head), Some(original_neck)) => {
+                let head = body
+                    .absolute
+                    .get(body_head)
+                    .ok_or("character head bone is outside the body pose")?;
+                // CECFace::Tick: InverseTM(originalNeck) * headAbsolute.
+                // Matrices are transposed native matrices, so reverse product.
+                let face_world = *head * original_neck.inverse();
+                if !face_world.is_finite() {
+                    return Err("non-finite face attachment transform".into());
+                }
+                Some(pose::evaluate_controlled(
+                    &face_model.skeleton,
+                    &[],
+                    0.0,
+                    face_world,
+                    &self.face_controls,
+                    &[],
+                )?)
+            }
+            (None, _, _) => None,
+            _ => return Err("separate face rig has incomplete body attachment data".into()),
+        };
         let mut weapon_poses = Vec::with_capacity(self.weapons.len());
         for weapon in &self.weapons {
             let parent = model_asset::hook_matrix(&self.body.skeleton, &body, weapon.hook)?;
@@ -844,7 +855,12 @@ impl Character {
             return Err("weapon pose count does not match the assembled character".into());
         }
         let body = self.body.meshes_from_pose(&pose.body)?;
-        let face = self.face.meshes_from_pose(&pose.face)?;
+        let face = match (&self.face, &pose.face) {
+            (Some(model), Some(pose)) => model.meshes_from_pose(pose)?,
+            (None, None) => Vec::new(),
+            (Some(_), None) => return Err("separate face asset has no evaluated face pose".into()),
+            (None, Some(_)) => return Err("face pose exists without a separate face asset".into()),
+        };
         let weapons = if pose.travel == TravelState::Mounted {
             // CECPlayer hides hand weapons while riding.
             Vec::new()
@@ -874,7 +890,7 @@ impl Character {
         })
     }
 
-    pub fn face_neck_bone(&self) -> usize {
+    pub fn face_neck_bone(&self) -> Option<usize> {
         self.face_neck
     }
 }
