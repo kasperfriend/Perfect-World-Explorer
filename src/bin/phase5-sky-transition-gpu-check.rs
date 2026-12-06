@@ -21,6 +21,8 @@ mod angelica_pck;
 mod mem_stats;
 #[path = "../pck.rs"]
 mod pck;
+#[path = "../lod_policy.rs"]
+mod lod_policy;
 #[path = "../scenery_visibility.rs"]
 mod scenery_visibility;
 #[path = "../sky_celestial.rs"]

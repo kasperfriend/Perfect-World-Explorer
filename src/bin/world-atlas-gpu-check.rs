@@ -22,6 +22,8 @@ mod pck;
 mod scene;
 #[path = "../scenery_bc.rs"]
 mod scenery_bc;
+#[path = "../lod_policy.rs"]
+mod lod_policy;
 #[path = "../scenery_visibility.rs"]
 mod scenery_visibility;
 #[path = "../texture_atlas.rs"]
