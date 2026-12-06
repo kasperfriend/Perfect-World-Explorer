@@ -11131,7 +11131,10 @@ pub fn run(
                                             camera_jumped,
                                             settings.taa_history_scale,
                                             max_texture_dimension,
-                                            settings.antialiasing != crate::view_settings::Antialiasing::SmaaTaa,
+                                            !matches!(
+                                                settings.antialiasing,
+                                                crate::view_settings::Antialiasing::SmaaTaa
+                                            ),
                                         ),
                                         None => unjittered_vp,
                                     },
