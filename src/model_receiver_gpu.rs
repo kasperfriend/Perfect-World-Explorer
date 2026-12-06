@@ -2943,6 +2943,51 @@ mod instance_data_tests {
     }
 
     #[test]
+    fn identical_clip_content_matches_even_when_each_actor_packed_its_own_arc() {
+        use crate::skeleton_pose::{GpuAnimationClip, GpuAnimationKey, GpuAnimationTrack};
+        let keys = vec![GpuAnimationKey {
+            frame: 0.0,
+            padding: [0.0; 3],
+            value: [1.0, 2.0, 3.0, 0.0],
+        }];
+        let tracks = vec![GpuAnimationTrack {
+            bone: 2,
+            position_offset: 0,
+            position_count: 1,
+            rotation_offset: 0,
+            rotation_count: 1,
+            position_fps: 30.0,
+            rotation_fps: 30.0,
+            padding: 0,
+        }];
+        let first = std::sync::Arc::new(GpuAnimationClip {
+            keys: std::sync::Arc::new(keys.clone()),
+            tracks: std::sync::Arc::new(tracks.clone()),
+            content_key: 55,
+            action_key: 1,
+        });
+        let same = std::sync::Arc::new(GpuAnimationClip {
+            keys: std::sync::Arc::new(keys),
+            tracks: std::sync::Arc::new(tracks),
+            content_key: 55,
+            action_key: 8,
+        });
+        let collision = std::sync::Arc::new(GpuAnimationClip {
+            keys: std::sync::Arc::new(vec![GpuAnimationKey {
+                frame: 0.0,
+                padding: [0.0; 3],
+                value: [4.0, 2.0, 3.0, 0.0],
+            }]),
+            tracks: same.tracks.clone(),
+            content_key: 55,
+            action_key: 8,
+        });
+        assert!(!std::sync::Arc::ptr_eq(&first, &same));
+        assert!(animation_clip_matches(Some(&first), Some(&same)));
+        assert!(!animation_clip_matches(Some(&first), Some(&collision)));
+    }
+
+    #[test]
     fn gpu_animation_pose_shader_parses_and_validates() {
         let module = naga::front::wgsl::parse_str(ANIMATION_POSE_WGSL)
             .unwrap_or_else(|error| panic!("{}", error.emit_to_string(ANIMATION_POSE_WGSL)));
