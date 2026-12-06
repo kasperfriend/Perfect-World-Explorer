@@ -11785,6 +11785,8 @@ pub fn run(
                                                     0=>{ui.heading("Graphics");use crate::view_settings::Antialiasing as Aa;
                                                      use crate::view_settings::TaaHistoryClip as Clip;
                                                      use crate::view_settings::TaaHistoryFilter as HistoryFilter;
+                                                    // Snapshot the active mode before the user changes it. If they
+                                                    // choose Off, the provider-backed native AA must be released too.
                                                     let vendor_native_aa = settings.antialiasing.is_vendor_native();
                                                     egui::ComboBox::from_label("Antialiasing")
                                                         .selected_text(settings.antialiasing.label())
@@ -11795,21 +11797,13 @@ pub fn run(
                                                                 (Aa::Mlaa, "MLAA"),
                                                                 (Aa::Smaa, "SMAA 1x (reference)"),
                                                             ] {
-                                                                let response = ui.add_enabled(
-                                                                    true,
-                                                                    egui::SelectableLabel::new(settings.antialiasing == mode, label),
-                                                                );
-                                                                if response.clicked() {
-                                                                    settings.antialiasing = mode;
-                                                                }
+                                                                ui.selectable_value(&mut settings.antialiasing, mode, label);
                                                             }
-                                                            let smaa_taa = ui.add_enabled(
-                                                                true,
-                                                                egui::SelectableLabel::new(settings.antialiasing == Aa::SmaaTaa, "SMAA + TAA (temporal hybrid)"),
+                                                            ui.selectable_value(
+                                                                &mut settings.antialiasing,
+                                                                Aa::SmaaTaa,
+                                                                "SMAA + TAA (temporal hybrid)",
                                                             );
-                                                            if smaa_taa.clicked() {
-                                                                settings.antialiasing = Aa::SmaaTaa;
-                                                            }
                                                             for (mode, provider, label) in [
                                                                 (Aa::Dlaa, crate::UpscaleMethod::Dlss, "DLAA (NVIDIA RTX)"),
                                                                 (Aa::Fsr3NativeAa, crate::UpscaleMethod::Fsr3, "FSR 3.1 Native AA"),
@@ -11818,10 +11812,9 @@ pub fn run(
                                                             ] {
                                                                 let available = crate::support(provider, &gpu_facts, &sdk_report).is_available()
                                                                     && crate::quality_available(provider, crate::UpscaleQuality::NativeAa);
-                                                                let selected = settings.antialiasing == mode;
                                                                 let response = ui.add_enabled(
                                                                     available,
-                                                                    egui::SelectableLabel::new(selected, label),
+                                                                    egui::SelectableLabel::new(settings.antialiasing == mode, label),
                                                                 );
                                                                 if response.clicked() {
                                                                     settings.antialiasing = mode;
@@ -11831,21 +11824,16 @@ pub fn run(
                                                                 (Aa::Taa, "TAA (stable temporal AA)"),
                                                                 (Aa::TaaU, "TAAU (stable temporal upscaling)"),
                                                             ] {
-                                                                let response = ui.add_enabled(
-                                                                    true,
-                                                                    egui::SelectableLabel::new(settings.antialiasing == mode, label),
-                                                                );
-                                                                if response.clicked() {
-                                                                    settings.antialiasing = mode;
-                                                                }
+                                                                ui.selectable_value(&mut settings.antialiasing, mode, label);
                                                             }
-                                                            let ssaa = ui.add_enabled(
-                                                                true,
-                                                                egui::SelectableLabel::new(settings.antialiasing == Aa::Ssaa, "SSAA (Lanczos 2)"),
+                                                            let ssaa = ui.selectable_value(
+                                                                &mut settings.antialiasing,
+                                                                Aa::Ssaa,
+                                                                "SSAA (Lanczos 2)",
                                                             );
-                                                            if ssaa.clicked() {
-                                                                settings.antialiasing = Aa::Ssaa;
-                                                                settings.resolution_scale = settings.resolution_scale.clamp(100.0, 200.0);
+                                                            if ssaa.changed() {
+                                                                settings.resolution_scale =
+                                                                    settings.resolution_scale.clamp(100.0, 200.0);
                                                             }
                                                         });
                                                     if matches!(settings.antialiasing, Aa::Taa | Aa::TaaU | Aa::SmaaTaa) {
