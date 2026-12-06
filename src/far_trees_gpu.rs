@@ -221,22 +221,14 @@ pub fn lod_admits(bounds: Option<[f32; 4]>, p: [f32; 3]) -> bool {
 /// Conservative sphere test shared with the tree LOD compute shader. The
 /// vertical centre and radius deliberately enclose branch/frond overhangs;
 /// plane normals need not be normalized.
-pub fn tree_in_frustum(
-    planes: &[[f32; 4]; 6],
-    position: [f32; 3],
-    height: f32,
-) -> bool {
+pub fn tree_in_frustum(planes: &[[f32; 4]; 6], position: [f32; 3], height: f32) -> bool {
     let center = [position[0], position[1] + height * 0.5, position[2]];
     let radius = (height * 1.5).max(2.0);
     planes.iter().all(|plane| {
-        let distance = plane[0] * center[0]
-            + plane[1] * center[1]
-            + plane[2] * center[2]
-            + plane[3];
-        let normal_length = (plane[0] * plane[0]
-            + plane[1] * plane[1]
-            + plane[2] * plane[2])
-            .sqrt();
+        let distance =
+            plane[0] * center[0] + plane[1] * center[1] + plane[2] * center[2] + plane[3];
+        let normal_length =
+            (plane[0] * plane[0] + plane[1] * plane[1] + plane[2] * plane[2]).sqrt();
         distance >= -radius * normal_length
     })
 }
