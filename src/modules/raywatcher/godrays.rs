@@ -822,7 +822,7 @@ mod tests {
         assert!(gpu::MARCH_SHADER.contains("atmospheric_variation(world-wind_offset)"));
         assert!(gpu::MARCH_SHADER.contains("let wind_offset=vec3<f32>(f32(p.quality.x)*0.003,0.0,f32(p.quality.x)*0.0012)"));
         assert!(gpu::MARCH_SHADER.contains("let penumbra_texels=blocker_gap*angular_radius*f32(dim.x)/p.config.x"));
-        assert!(gpu::MARCH_SHADER.contains("frame.sun.angular_radius.clamp(0.001,0.02)") == false);
+        assert!(gpu::MARCH_SHADER.contains("angular_radius:f32"));
         assert!(gpu::MARCH_SHADER.contains("p.scattering.z"));
         assert!(gpu::MARCH_SHADER.contains("p.scattering.w"));
         assert!(gpu::MARCH_SHADER.contains("let nearest_mix=mix(0.55,0.12,penumbra_factor)"));
