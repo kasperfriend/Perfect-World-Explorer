@@ -5602,8 +5602,7 @@ fn emit_grid(
                     .iter()
                     .map(|vertex| {
                         centre
-                            + (-vertex.y * direction + vertex.x * up + vertex.z * view_axis)
-                                * scale
+                            + (-vertex.y * direction + vertex.x * up + vertex.z * view_axis) * scale
                     })
                     .collect::<Vec<_>>(),
             )
