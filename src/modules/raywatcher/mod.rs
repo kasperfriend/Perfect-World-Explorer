@@ -517,7 +517,6 @@ impl Raywatcher {
             ui.small(format!("Writes to: {}", log_path.display()));
         }
         ui.separator();
-        ui.separator();
         ui.heading("Volumetric god rays");
         ui.checkbox(&mut settings.godrays_enabled, "Enable independent volumetric god rays")
             .on_hover_text("Separate celestial scattering from canopy fog. Uses shared light visibility; its distance and intensity do not affect fog.");
