@@ -481,6 +481,17 @@ pub struct SkinPaletteBuffer {
     animation: Option<GpuAnimationResources>,
 }
 
+fn animation_clip_matches(
+    current: Option<&std::sync::Arc<crate::skeleton_pose::GpuAnimationClip>>,
+    next: Option<&std::sync::Arc<crate::skeleton_pose::GpuAnimationClip>>,
+) -> bool {
+    match (current, next) {
+        (None, None) => true,
+        (Some(current), Some(next)) => std::sync::Arc::ptr_eq(current, next),
+        _ => false,
+    }
+}
+
 fn animation_params_for_pose(
     palette: &SkinPaletteBuffer,
     pose: &crate::model_asset::GpuSkinPose,
@@ -1934,6 +1945,24 @@ impl Receiver {
         )
     }
 
+    /// Whether a retained SKI palette already owns the exact action clip
+    /// needed by this pose. A changed clip requires the caller to rebuild the
+    /// draw-level animation resources rather than failing its live update.
+    pub fn animation_clip_matches(
+        &self,
+        mesh: &Mesh,
+        pose: &crate::model_asset::GpuSkinPose,
+    ) -> Result<bool, String> {
+        let skin = mesh
+            .skin
+            .as_ref()
+            .ok_or("GPU animation clip check used with a CPU mesh")?;
+        Ok(animation_clip_matches(
+            skin.palette.animation.as_ref().map(|resources| &resources.clip),
+            pose.hierarchy.animation.as_ref(),
+        ))
+    }
+
     pub fn create_cluster_lighting(
         &self,
         device: &wgpu::Device,
@@ -2792,6 +2821,27 @@ mod instance_data_tests {
         assert!(INSTANCE_CULL_WGSL.contains("cull_output.visible_count"));
         assert!(INSTANCE_CULL_WGSL.contains("cull_output.draw_args"));
         assert!(!INSTANCE_CULL_WGSL.contains("@binding(5)"));
+    }
+
+    #[test]
+    fn changed_action_clip_requires_new_gpu_palette_resources() {
+        use crate::skeleton_pose::GpuAnimationClip;
+        let clip = std::sync::Arc::new(GpuAnimationClip {
+            keys: std::sync::Arc::new(Vec::new()),
+            tracks: std::sync::Arc::new(Vec::new()),
+            action_key: 1,
+        });
+        let same = std::sync::Arc::clone(&clip);
+        let changed = std::sync::Arc::new(GpuAnimationClip {
+            keys: std::sync::Arc::new(Vec::new()),
+            tracks: std::sync::Arc::new(Vec::new()),
+            action_key: 2,
+        });
+        assert!(animation_clip_matches(Some(&clip), Some(&same)));
+        assert!(!animation_clip_matches(Some(&clip), Some(&changed)));
+        assert!(!animation_clip_matches(Some(&clip), None));
+        assert!(!animation_clip_matches(None, Some(&clip)));
+        assert!(animation_clip_matches(None, None));
     }
 
     #[test]
