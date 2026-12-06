@@ -43,10 +43,11 @@ impl Designer {
         let mut available = Vec::new();
         for class in Class::ALL {
             for gender in Gender::ALL {
+                // Availability follows the selected client's actual body
+                // files, not elements.data class tables or optional userdata
+                // presets. Old schemas often have no readable catalogue, and
+                // later clients may omit characterXX.ini/head/face packages.
                 if class_allows_gender_id(class.index() as u32, gender)
-                    && assets.catalog.supports_class_id(class.index() as u32)
-                    && assets.contains(&class.body_model(gender))
-                    && assets.contains(&class.default_ini(gender))
                     && !assets.body_variants(class, gender).is_empty()
                 {
                     available.push((class, gender));
@@ -157,7 +158,7 @@ impl Designer {
         if available.is_empty() {
             ui.colored_label(
                 egui::Color32::LIGHT_RED,
-                "This client has no complete Walker rig that the current assembly code can safely build. Any newer classes listed above are detected but not yet renderable.",
+                "No supported Walker body rig was found in this client. Walker needs a matching body ECM and body SKI; it will not substitute another race's model.",
             );
             return None;
         }
@@ -250,6 +251,17 @@ impl Designer {
         } else {
             None
         };
+
+        if !assets.has_face_rig(
+            self.design.class,
+            self.design.gender,
+            self.design.customize.body_id,
+        ) {
+            ui.colored_label(
+                egui::Color32::YELLOW,
+                "This client provides the selected character's body rig but not its separate head/face assets. Walker renders the head geometry contained in that body's own skin; face sliders and separate facial accessories are unavailable for this character.",
+            );
+        }
 
         let mut selected_preset = None;
         egui::ComboBox::from_label("Native preset")
