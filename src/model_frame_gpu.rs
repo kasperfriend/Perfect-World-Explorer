@@ -296,20 +296,28 @@ impl GpuAnimationTrack {
         fps: i32,
         interpolation: GpuAnimationInterpolation,
     ) -> Result<Self, String> {
-        if frames.len() != values.len() || frames.is_empty() || fps <= 0
+        if frames.len() != values.len() || (!frames.is_empty() && fps <= 0)
             || frames.iter().any(|v| !v.is_finite())
             || values.iter().flatten().any(|v| !v.is_finite())
             || frames.windows(2).any(|pair| pair[0] > pair[1]) {
             return Err("invalid animation track for GPU upload".into());
         }
-        let keys: Vec<_> = frames.iter().copied().zip(values.iter().copied())
+        let mut keys: Vec<_> = frames.iter().copied().zip(values.iter().copied())
             .map(|(frame, value)| GpuAnimationKey { frame, value }).collect();
+        if keys.is_empty() {
+            keys.push(GpuAnimationKey { frame: 0.0, value: [0.0, 0.0, 0.0, 1.0] });
+        }
         let buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("GPU animation keyframe track"),
             contents: bytemuck::cast_slice(&keys),
             usage: wgpu::BufferUsages::STORAGE,
         });
-        Ok(Self { keys: buffer, key_count: keys.len() as u32, fps: fps as f32, interpolation })
+        Ok(Self {
+            keys: buffer,
+            key_count: frames.len() as u32,
+            fps: fps.max(0) as f32,
+            interpolation,
+        })
     }
     pub fn upload_position(
         device: &wgpu::Device,
@@ -525,6 +533,8 @@ impl ClusteredLightData {
         if clusters.is_empty() || max_per_cluster == 0
             || max_per_cluster > MAX_CLUSTER_LIGHTS
             || lights.len() > u32::MAX as usize
+            || clusters.iter().any(|b| b.min.iter().chain(b.max.iter()).any(|v| !v.is_finite())
+                || (0..3).any(|axis| b.min[axis] > b.max[axis]))
             || lights.iter().any(|l| l.position_radius.iter().chain(l.color.iter())
                 .chain(l.attenuation.iter()).any(|v| !v.is_finite())
                 || l.position_radius[3] < 0.0) {
