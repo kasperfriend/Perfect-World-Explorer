@@ -1138,6 +1138,47 @@ mod tests {
     }
 
     #[test]
+    fn parallel_residency_restores_cached_lod_variants_without_worker_jobs() {
+        let win = window(0, 0, 4, 1);
+        let mut residency = Residency::default();
+        residency
+            .update_stitched_parallel(
+                &win,
+                |_, _| (3, [0; 4]),
+                |x, _, _, _| Ok(block(x as f32)),
+            )
+            .unwrap();
+        let original = residency.snapshot(&win);
+
+        residency
+            .update_stitched_parallel(
+                &win,
+                |_, _| (2, [0; 4]),
+                |x, _, _, _| Ok(block(x as f32 + 10.0)),
+            )
+            .unwrap();
+
+        let restored = residency
+            .update_stitched_parallel(
+                &win,
+                |_, _| (3, [0; 4]),
+                |_, _, _, _| -> Result<(Vec<Vertex>, Vec<u32>, [f32; 6]), String> {
+                    panic!("all requested variants are cached; no worker should be scheduled")
+                },
+            )
+            .unwrap();
+        assert_eq!(restored.reused, 4);
+        assert_eq!(restored.loaded, 0);
+        assert_eq!(restored.remeshed, 0);
+        let current = residency.snapshot(&win);
+        for (before, after) in original.iter().zip(&current) {
+            assert_eq!(before.fingerprint, after.fingerprint);
+            assert!(std::sync::Arc::ptr_eq(&before.vertices, &after.vertices));
+            assert!(std::sync::Arc::ptr_eq(&before.indices, &after.indices));
+        }
+    }
+
+    #[test]
     fn stitch_edge_cases_are_part_of_the_cached_variant_key() {
         let mut residency = Residency::default();
         let win = window(0, 0, 1, 1);
