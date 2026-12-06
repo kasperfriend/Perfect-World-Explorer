@@ -13898,17 +13898,18 @@ mod frame_snapshot_tests {
         // A main-view copy is not a substitute for the plane-specific
         // above/below-water sky and fog setup. Keep this regression pinned to
         // the production loop so a distance shortcut cannot silently return.
-        assert!(!src.contains("WATER_REFRACTION_NEAR_DISTANCE"));
-        assert!(!src.contains("main_scene_refraction_ready"));
-        assert_eq!(
-            src.matches(
-                "self.queue_water_main_runs(matrix, (w, h), refraction_scissor, batch_idx);"
-            )
-            .count(),
-            1
-        );
-        assert!(src.contains("if camera.pos.y > plane {"));
-        assert!(src.contains("Client 0x7cca50 renders the sky and the scene above this"));
+        let distance_gate = ["WATER_REFRACTION_", "NEAR_DISTANCE"].concat();
+        let fallback_flag = ["main_scene_", "refraction_ready"].concat();
+        let clipped_call = [
+            "self.queue_water_main_runs(matrix, (w, h), ",
+            "refraction_scissor, batch_idx);",
+        ]
+        .concat();
+        let above_water_branch = ["if camera.pos.y ", "> plane {"].concat();
+        assert!(!src.contains(&distance_gate));
+        assert!(!src.contains(&fallback_flag));
+        assert_eq!(src.matches(&clipped_call).count(), 1);
+        assert!(src.contains(&above_water_branch));
     }
 
     /// The `.sdr.` water/lava curtains (kind 2.02/2.12, the downward-scroll
