@@ -2775,7 +2775,7 @@ impl Architect {
             || !direction.is_finite()
             || !min.is_finite()
             || !max.is_finite()
-            || (min.cmplt(max).any() == false)
+            || min.cmpgt(max).any()
         {
             return None;
         }
@@ -5601,6 +5601,28 @@ mod tests {
                 Vec3::splat(1.0)
             ),
             Some(1.0)
+        );
+        assert_eq!(
+            Architect::ray_transformed_bounds_distance(
+                origin,
+                direction,
+                [0.0; 3],
+                [0.0, std::f32::consts::FRAC_PI_2, 0.0],
+                2.0,
+                [1.0; 3],
+                [-1.0; 3],
+                [1.0; 3],
+            ),
+            Some(3.0)
+        );
+        assert_eq!(
+            Architect::ray_aabb_distance(
+                origin,
+                direction,
+                Vec3::new(2.0, -1.0, -1.0),
+                Vec3::new(1.0, 1.0, 1.0),
+            ),
+            None
         );
     }
 
