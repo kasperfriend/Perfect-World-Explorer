@@ -175,6 +175,95 @@ pub(crate) struct SkinParams {
     padding: [u32; 2],
 }
 
+/// Conservative world-space sphere used to cull one static model instance.
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct InstanceCullBounds {
+    pub sphere: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+pub(crate) struct InstanceCullParams {
+    pub planes: [[f32; 4]; 6],
+    pub counts: [u32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+pub(crate) struct DrawIndexedArgs {
+    pub index_count: u32,
+    pub instance_count: u32,
+    pub first_index: u32,
+    pub base_vertex: i32,
+    pub first_instance: u32,
+}
+
+pub const INSTANCE_CULL_WGSL: &str = r#"
+struct InstanceData { model: mat4x4<f32>, normal: mat4x4<f32> };
+struct InstanceBounds { sphere: vec4<f32> };
+struct CullParams {
+    planes: array<vec4<f32>, 6>,
+    counts: vec4<u32>,
+};
+struct DrawIndexedArgs {
+    index_count: u32,
+    instance_count: u32,
+    first_index: u32,
+    base_vertex: i32,
+    first_instance: u32,
+};
+@group(0) @binding(0) var<storage, read> input_instances: array<InstanceData>;
+@group(0) @binding(1) var<storage, read> bounds: array<InstanceBounds>;
+@group(0) @binding(2) var<storage, read_write> output_instances: array<InstanceData>;
+@group(0) @binding(3) var<storage, read_write> visible_count: atomic<u32>;
+@group(0) @binding(4) var<storage, read_write> draw_args: array<DrawIndexedArgs>;
+@group(0) @binding(5) var<uniform> params: CullParams;
+
+fn sphere_visible(sphere: vec4<f32>) -> bool {
+    if any(sphere != sphere) || any(abs(sphere) > vec4<f32>(3.0e38)) || sphere.w < 0.0 {
+        return true;
+    }
+    for (var plane_index = 0u; plane_index < 6u; plane_index += 1u) {
+        let plane = params.planes[plane_index];
+        let normal_length = length(plane.xyz);
+        if normal_length > 0.0
+            && dot(plane.xyz, sphere.xyz) + plane.w < -sphere.w * normal_length {
+            return false;
+        }
+    }
+    return true;
+}
+
+// The batch is capped at 256 instances. One workgroup handles the whole batch,
+// which makes the reset/compact/finalize barriers global for this workgroup and
+// avoids a second dispatch or CPU readback.
+@compute @workgroup_size(64)
+fn cull(@builtin(local_invocation_id) local: vec3<u32>) {
+    if (local.x == 0u) {
+        atomicStore(&visible_count, 0u);
+    }
+    storageBarrier();
+    workgroupBarrier();
+
+    for (var index = local.x; index < params.counts.x; index += 64u) {
+        if sphere_visible(bounds[index].sphere) {
+            let destination = atomicAdd(&visible_count, 1u);
+            output_instances[destination] = input_instances[index];
+        }
+    }
+
+    storageBarrier();
+    workgroupBarrier();
+    if (local.x == 0u) {
+        let count = atomicLoad(&visible_count);
+        for (var mesh = 0u; mesh < params.counts.y; mesh += 1u) {
+            draw_args[mesh].instance_count = count;
+        }
+    }
+}
+"#;
+
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 struct PoseParams {
@@ -676,7 +765,9 @@ fn validate_vertices(vertices: &[Vertex]) -> Result<(), String> {
 pub struct Binding {
     uniform: std::sync::Arc<crate::mem_stats::TrackedGpuBuffer>,
     instances: std::sync::Arc<crate::mem_stats::TrackedGpuBuffer>,
+    _culled_instances: std::sync::Arc<crate::mem_stats::TrackedGpuBuffer>,
     bind: wgpu::BindGroup,
+    culled_bind: wgpu::BindGroup,
     uniform_base_offset: u64,
     uniform_slot_stride: u32,
     last_params: Mutex<[Option<Params>; VIEW_UNIFORM_SLOTS]>,
@@ -793,6 +884,8 @@ pub struct Receiver {
     skin_pipeline: wgpu::ComputePipeline,
     pose_layout: wgpu::BindGroupLayout,
     pose_pipeline: wgpu::ComputePipeline,
+    instance_cull_layout: wgpu::BindGroupLayout,
+    instance_cull_pipeline: wgpu::ComputePipeline,
     format: wgpu::TextureFormat,
     depth_format: Option<wgpu::TextureFormat>,
 }
@@ -1151,6 +1244,90 @@ impl Receiver {
             module: &pose_shader,
             entry_point: "pose",
         });
+        let instance_cull_layout =
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("static model instance compute-culling layout"),
+                entries: &[
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 0,
+                        visibility: wgpu::ShaderStages::COMPUTE,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Storage { read_only: true },
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 1,
+                        visibility: wgpu::ShaderStages::COMPUTE,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Storage { read_only: true },
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 2,
+                        visibility: wgpu::ShaderStages::COMPUTE,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Storage { read_only: false },
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 3,
+                        visibility: wgpu::ShaderStages::COMPUTE,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Storage { read_only: false },
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 4,
+                        visibility: wgpu::ShaderStages::COMPUTE,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Storage { read_only: false },
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 5,
+                        visibility: wgpu::ShaderStages::COMPUTE,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Uniform,
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
+                        count: None,
+                    },
+                ],
+            });
+        let instance_cull_shader =
+            device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("static model instance culling and compaction"),
+                source: wgpu::ShaderSource::Wgsl(INSTANCE_CULL_WGSL.into()),
+            });
+        let instance_cull_pipeline_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("static model instance culling pipeline layout"),
+                bind_group_layouts: &[&instance_cull_layout],
+                push_constant_ranges: &[],
+            });
+        let instance_cull_pipeline =
+            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some("static model instance frustum culling"),
+                layout: Some(&instance_cull_pipeline_layout),
+                module: &instance_cull_shader,
+                entry_point: "cull",
+            });
         Ok(Self {
             pipeline,
             layout,
@@ -1158,10 +1335,70 @@ impl Receiver {
             skin_pipeline,
             pose_layout,
             pose_pipeline,
+            instance_cull_layout,
+            instance_cull_pipeline,
             format,
             depth_format: depth.map(|(format, _)| format),
         })
     }
+    /// Encode compaction of a repeated static-model batch into a contiguous
+    /// instance stream and write one indirect instance count for every mesh.
+    pub fn dispatch_instance_culling(
+        &self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        input_instances: &crate::mem_stats::TrackedGpuBuffer,
+        bounds: &crate::mem_stats::TrackedGpuBuffer,
+        output_instances: &crate::mem_stats::TrackedGpuBuffer,
+        visible_count: &crate::mem_stats::TrackedGpuBuffer,
+        draw_args: &crate::mem_stats::TrackedGpuBuffer,
+        params: &InstanceCullParams,
+    ) {
+        use wgpu::util::DeviceExt;
+        let params_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("static model instance culling view parameters"),
+            contents: bytemuck::bytes_of(params),
+            usage: wgpu::BufferUsages::UNIFORM,
+        });
+        let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("static model instance culling view resources"),
+            layout: &self.instance_cull_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: input_instances.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: bounds.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: output_instances.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: visible_count.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: draw_args.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: params_buffer.as_entire_binding(),
+                },
+            ],
+        });
+        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some("compact static model instances by GPU frustum visibility"),
+            timestamp_writes: None,
+        });
+        pass.set_pipeline(&self.instance_cull_pipeline);
+        pass.set_bind_group(0, &bind, &[]);
+        pass.dispatch_workgroups(1, 1, 1);
+    }
+
     pub fn binding(
         &self,
         device: &wgpu::Device,
@@ -1198,6 +1435,7 @@ impl Receiver {
             sampler,
             params,
             instances,
+            instances,
             &uniform,
             0,
             stride as u32,
@@ -1215,6 +1453,7 @@ impl Receiver {
         sampler: &wgpu::Sampler,
         params: &Params,
         instances: &std::sync::Arc<crate::mem_stats::TrackedGpuBuffer>,
+        culled_instances: &std::sync::Arc<crate::mem_stats::TrackedGpuBuffer>,
         uniform: &std::sync::Arc<crate::mem_stats::TrackedGpuBuffer>,
         uniform_base_offset: u64,
         uniform_slot_stride: u32,
@@ -1235,44 +1474,52 @@ impl Receiver {
         {
             return Err("model uniform arena range/alignment is invalid".into());
         }
+        let entries = |instance_buffer: &crate::mem_stats::TrackedGpuBuffer| [
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                    buffer: uniform,
+                    offset: uniform_base_offset,
+                    size: std::num::NonZeroU64::new(params_size),
+                }),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::TextureView(texture),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: wgpu::BindingResource::Sampler(sampler),
+            },
+            wgpu::BindGroupEntry {
+                binding: 3,
+                resource: wgpu::BindingResource::TextureView(highlight),
+            },
+            wgpu::BindGroupEntry {
+                binding: 4,
+                resource: wgpu::BindingResource::TextureView(gloss),
+            },
+            wgpu::BindGroupEntry {
+                binding: 5,
+                resource: instance_buffer.as_entire_binding(),
+            },
+        ];
         let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("model mesh binding in shared uniform arena"),
             layout: &self.layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                        buffer: uniform,
-                        offset: uniform_base_offset,
-                        size: std::num::NonZeroU64::new(params_size),
-                    }),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(texture),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::Sampler(sampler),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: wgpu::BindingResource::TextureView(highlight),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: wgpu::BindingResource::TextureView(gloss),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 5,
-                    resource: instances.as_entire_binding(),
-                },
-            ],
+            entries: &entries(instances),
+        });
+        let culled_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("model mesh binding with compacted visible instances"),
+            layout: &self.layout,
+            entries: &entries(culled_instances),
         });
         Ok(Binding {
             uniform: uniform.clone(),
             instances: instances.clone(),
+            _culled_instances: culled_instances.clone(),
             bind,
+            culled_bind,
             uniform_base_offset,
             uniform_slot_stride,
             last_params: Mutex::new([Some(*params); VIEW_UNIFORM_SLOTS]),
@@ -1569,6 +1816,20 @@ impl Receiver {
         pass.set_vertex_buffer(0, mesh.vertex.slice(..));
         pass.set_index_buffer(mesh.index.slice(..), wgpu::IndexFormat::Uint16);
         pass.draw_indexed(0..mesh.count, 0, 0..1);
+    }
+    pub fn draw_bound_indirect_slot<'a>(
+        &'a self,
+        pass: &mut wgpu::RenderPass<'a>,
+        mesh: &'a Mesh,
+        binding: &'a Binding,
+        draw_args: &'a crate::mem_stats::TrackedGpuBuffer,
+        args_offset: u64,
+        slot: usize,
+    ) {
+        pass.set_bind_group(0, &binding.culled_bind, &[binding.dynamic_offset(slot)]);
+        pass.set_vertex_buffer(0, mesh.vertex.slice(..));
+        pass.set_index_buffer(mesh.index.slice(..), wgpu::IndexFormat::Uint16);
+        pass.draw_indexed_indirect(draw_args, args_offset);
     }
     pub fn draw_bound_instanced_slot<'a>(
         &'a self,
