@@ -1113,8 +1113,11 @@ mod gpu {
             let moon_dir = frame.celestial_shafts.moon_direction.normalize_or_zero();
             let sun_candidate = light_map_transform(eye, sun_dir);
             let moon_candidate = light_map_transform(eye, moon_dir);
-            let force_map_refresh = (sun_active || moon_active)
-                && self.visibility.camera_requires_refresh(eye);
+            let force_map_refresh = self.visibility.camera_requires_refresh(
+                eye,
+                sun_active,
+                moon_active,
+            );
             // A map recenter changes the projection used by every volume sample;
             // discard temporal history on that same frame. With no celestial
             // source there is no visibility-map anchor to refresh, and ambient
