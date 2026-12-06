@@ -476,6 +476,16 @@ impl StaticGrid {
                     0.0,
                     0.0,
                 ],
+                ambient: {
+                    let mut value = light.ambient;
+                    if light.flags & 1 != 0 {
+                        for component in &mut value {
+                            *component *= night;
+                        }
+                    }
+                    value[3] = 1.0;
+                    value
+                },
             });
         }
         for &id in &self.dynamic_cells[cell] {
@@ -499,6 +509,12 @@ impl StaticGrid {
                 ],
                 color: diffuse,
                 attenuation: [0.0, 0.4, 0.0, 0.0],
+                ambient: [
+                    0.2 * light.color[0] * intensity,
+                    0.2 * light.color[1] * intensity,
+                    0.2 * light.color[2] * intensity,
+                    1.0,
+                ],
             });
         }
     }
