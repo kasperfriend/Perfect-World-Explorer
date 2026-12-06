@@ -970,12 +970,41 @@ impl PoseUpdateStats {
     }
 }
 
+/// Reduce distant non-hook animation sampling without slowing playback
+/// clocks. The 40-100 m band samples at 30 Hz; beyond 100 m it samples at
+/// 15 Hz. Hook parents stay at display rate because attached effects consume
+/// their transforms.
+fn distance_sample(
+    sample: Option<(usize, f32)>,
+    position: [f32; 3],
+    eye: [f32; 3],
+    hooked_parent: bool,
+) -> Option<(usize, f32)> {
+    let (action, time) = sample?;
+    if hooked_parent {
+        return Some((action, time));
+    }
+    let dx = position[0] - eye[0];
+    let dy = position[1] - eye[1];
+    let dz = position[2] - eye[2];
+    let distance_squared = dx * dx + dy * dy + dz * dz;
+    let quantum_ms = if distance_squared > 100.0 * 100.0 {
+        1000.0 / 15.0
+    } else if distance_squared > 40.0 * 40.0 {
+        1000.0 / 30.0
+    } else {
+        return Some((action, time));
+    };
+    Some((action, (time.max(0.0) / quantum_ms).floor() * quantum_ms))
+}
+
 fn advance_pose_index(
     instance: &mut crate::world_models::Instance,
     slot: &mut Slot,
     asset: &crate::model_asset::ModelAsset,
     hooked_parent: bool,
     bounds: Option<[f32; 4]>,
+    eye: [f32; 3],
     fixed_steps: u32,
     interpolation: f32,
     defer_non_hook_poses: bool,
@@ -1014,6 +1043,7 @@ fn advance_pose_index(
             return stats;
         }
     };
+    let sample = distance_sample(sample, instance.placement.position, eye, hooked_parent);
     slot.interpolated_sample = sample.map(|(action, time)| (action, time.to_bits()));
     slot.interpolated_sample_valid = true;
     if !slot.pose_stale
@@ -1071,6 +1101,7 @@ struct PoseBatchContext {
     index_count: usize,
     worker_count: usize,
     bounds: Option<[f32; 4]>,
+    eye: [f32; 3],
     fixed_steps: u32,
     interpolation: f32,
     defer_non_hook_poses: bool,
@@ -1098,6 +1129,7 @@ unsafe fn run_pose_batch_worker(context: usize, worker_index: usize) {
             asset.as_ref(),
             hooked_parent,
             batch.bounds,
+            batch.eye,
             batch.fixed_steps,
             batch.interpolation,
             batch.defer_non_hook_poses,
@@ -2630,7 +2662,7 @@ impl World {
             // the extra pose-culling scan and the attachment-resolution walk.
             let has_hooked_producers = self.has_hooked_producers;
             // 1. Playback advances once per frame and each model is posed once.
-            self.advance_poses(delta_ms);
+            self.advance_poses(delta_ms, center);
             // 2. Hook-attached producers resolve their parent from those poses
             //    (0x7b2520), then publish before the grid consumes, so a light
             //    created or moved on this tick already lights this frame.
@@ -2950,7 +2982,7 @@ impl World {
 
     /// Advance fixed-rate clocks. Hook parents are posed immediately for effect
     /// attachments; other poses are deferred until a view actually submits them.
-    fn advance_poses(&mut self, delta_ms: u32) {
+    fn advance_poses(&mut self, delta_ms: u32, eye: [f32; 3]) {
         let Self {
             assets,
             slots,
@@ -2991,6 +3023,7 @@ impl World {
                 index_count: animated,
                 worker_count: workers,
                 bounds,
+                eye,
                 fixed_steps,
                 interpolation,
                 defer_non_hook_poses,
@@ -3013,6 +3046,7 @@ impl World {
                     assets.assets[asset_index].as_ref(),
                     hooked_pose_slots[index],
                     bounds,
+                    eye,
                     fixed_steps,
                     interpolation,
                     defer_non_hook_poses,
