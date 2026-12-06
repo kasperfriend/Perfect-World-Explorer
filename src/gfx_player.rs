@@ -14837,15 +14837,7 @@ mod tests {
             timer: 0.,
             rng: Rng::new(7),
         };
-        grow_bolt(
-            &mut state,
-            &bolt,
-            Vec3::ZERO,
-            Vec3::Y,
-            1,
-            1,
-            1.,
-        );
+        grow_bolt(&mut state, &bolt, Vec3::ZERO, Vec3::Y, 1, 1, 1.);
         assert_eq!(state.segments.len(), 16);
         let first = &state.segments[0];
         let middle = &state.segments[7];
