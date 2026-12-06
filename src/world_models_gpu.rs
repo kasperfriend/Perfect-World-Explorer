@@ -1355,12 +1355,14 @@ impl World {
             .iter()
             .enumerate()
             .filter_map(|(index, instance)| {
-                instance
-                    .playback
-                    .as_ref()
-                    .ok()
-                    .and_then(crate::model_playback::Playback::sample)
-                    .map(|_| index)
+                (instance.playback.is_err()
+                    || instance
+                        .playback
+                        .as_ref()
+                        .ok()
+                        .and_then(crate::model_playback::Playback::sample)
+                        .is_some())
+                .then_some(index)
             })
             .collect();
         let asset_bounds: Vec<_> = assets
