@@ -4424,7 +4424,15 @@ fn refresh_cached_point_light(
         grid.cluster_candidates_into(
             position,
             night,
-            point.map(|light| (light.position, light.diffuse)),
+            point.map(|light| {
+                (
+                    light.position,
+                    light.range,
+                    light.diffuse,
+                    light.ambient,
+                    light.attenuation,
+                )
+            }),
             &mut slot.cluster_lights,
         );
         slot.light_cache_batch_hash =
