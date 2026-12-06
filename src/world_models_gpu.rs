@@ -2920,6 +2920,8 @@ impl World {
             publications,
             counters,
             reported,
+            has_hooked_producers,
+            producer_activation_key,
             ..
         } = self;
         counters
@@ -2967,8 +2969,8 @@ impl World {
             }
         });
         if hooked_producer_indices.is_empty() {
-            self.has_hooked_producers = false;
-            self.producer_activation_key = None;
+            *has_hooked_producers = false;
+            *producer_activation_key = None;
         }
     }
     /// Upload this frame's already-evaluated poses. Runs for every pass without
