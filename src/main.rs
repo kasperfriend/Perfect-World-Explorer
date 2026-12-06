@@ -2766,7 +2766,9 @@ pub fn support(method: UpscaleMethod, gpu: &GpuFacts, sdk: &SdkReport) -> Suppor
                                 gpu.name
                             ))
                         } else {
-                            Support::Available("FSR 4.1.2 ML via FFX on supported Radeon GPUs and Ryzen APUs")
+                            Support::Available(
+                                "FSR 4.1.2 ML via FFX on supported Radeon GPUs and Ryzen APUs",
+                            )
                         }
                     }
                     _ => unreachable!("matched above"),
@@ -3210,7 +3212,11 @@ mod tests {
     fn native_vendor_integrations_report_dx12_backend_requirements() {
         let mut nvidia_vk = nvidia_rtx4070();
         nvidia_vk.backend = "vulkan".into();
-        for method in [UpscaleMethod::Dlss, UpscaleMethod::Fsr2, UpscaleMethod::Fsr3] {
+        for method in [
+            UpscaleMethod::Dlss,
+            UpscaleMethod::Fsr2,
+            UpscaleMethod::Fsr3,
+        ] {
             assert!(support(method, &nvidia_vk, &full_sdk())
                 .reason()
                 .unwrap()
@@ -3237,10 +3243,12 @@ mod tests {
             } else {
                 &amd_vk
             };
-            assert!(support_framegen(method, UpscaleMethod::Off, gpu, &full_sdk())
-                .reason()
-                .unwrap()
-                .contains("Direct3D 12"));
+            assert!(
+                support_framegen(method, UpscaleMethod::Off, gpu, &full_sdk())
+                    .reason()
+                    .unwrap()
+                    .contains("Direct3D 12")
+            );
         }
     }
 
@@ -3269,8 +3277,13 @@ mod tests {
             GpuFacts::from_parts(VENDOR_AMD, 0x744c, "AMD Radeon RX 9070 XT", "dx12", false);
         let rx6800 =
             GpuFacts::from_parts(VENDOR_AMD, 0x73bf, "AMD Radeon RX 6800 XT", "dx12", false);
-        let apu =
-            GpuFacts::from_parts(VENDOR_AMD, 0x1900, "AMD Radeon 8060S Graphics", "dx12", false);
+        let apu = GpuFacts::from_parts(
+            VENDOR_AMD,
+            0x1900,
+            "AMD Radeon 8060S Graphics",
+            "dx12",
+            false,
+        );
 
         assert!(support(UpscaleMethod::Fsr4, &rx9070, &full_sdk()).is_available());
         assert!(support(UpscaleMethod::Fsr4, &amd_rx7900xtx(), &full_sdk()).is_available());
