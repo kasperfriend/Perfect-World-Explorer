@@ -53,13 +53,20 @@ pub(crate) struct LightVisibilityState {
 }
 
 impl LightVisibilityState {
-    pub(crate) fn camera_requires_refresh(&self, eye: Vec3) -> bool {
-        // Compare against the origin that actually generated the cached maps,
-        // not the previous rendered frame. Comparing frame-to-frame movement
-        // misses a long walk made of many small steps and lets the light-space
-        // projection drift arbitrarily far from the camera.
-        let anchor = self.sun_transform.or(self.moon_transform);
-        anchor.map_or(true, |transform| transform.center.distance(eye) > 192.0)
+    pub(crate) fn camera_requires_refresh(
+        &self,
+        eye: Vec3,
+        sun_active: bool,
+        moon_active: bool,
+    ) -> bool {
+        // Compare each active map against the origin that generated it, not
+        // against the previous rendered frame. Ignore stale inactive-source
+        // maps so (for example) an old daytime sun map cannot force a refresh
+        // every frame during a moon-only night.
+        (sun_active
+            && self.sun_transform.map_or(true, |map| map.center.distance(eye) > 192.0))
+            || (moon_active
+                && self.moon_transform.map_or(true, |map| map.center.distance(eye) > 192.0))
     }
 
     pub(crate) fn sun_requires_refresh(&self, frame: u32, interval: u32, force: bool) -> bool {
@@ -108,13 +115,16 @@ mod tests {
     }
 
     #[test]
-    fn camera_refresh_uses_cached_map_origin_not_previous_frame() {
+    fn camera_refresh_uses_active_cached_map_origins_not_previous_frame() {
         let mut state = LightVisibilityState::default();
-        let origin = Vec3::ZERO;
-        state.sun_transform = Some(light_map_transform(origin, Vec3::Y));
+        state.sun_transform = Some(light_map_transform(Vec3::ZERO, Vec3::Y));
+        state.moon_transform = Some(light_map_transform(Vec3::new(-500.0, 0.0, 0.0), Vec3::Y));
         state.previous_eye = Some(Vec3::new(190.0, 0.0, 0.0));
-        assert!(state.camera_requires_refresh(Vec3::new(200.0, 0.0, 0.0)));
-        assert!(!state.camera_requires_refresh(Vec3::new(150.0, 0.0, 0.0)));
+        assert!(state.camera_requires_refresh(Vec3::new(200.0, 0.0, 0.0), true, false));
+        assert!(!state.camera_requires_refresh(Vec3::new(150.0, 0.0, 0.0), true, false));
+        assert!(!state.camera_requires_refresh(Vec3::ZERO, true, false));
+        assert!(state.camera_requires_refresh(Vec3::ZERO, false, true));
+        assert!(!state.camera_requires_refresh(Vec3::ZERO, false, false));
     }
 
     #[test]
