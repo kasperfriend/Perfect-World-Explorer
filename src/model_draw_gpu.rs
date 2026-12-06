@@ -246,6 +246,8 @@ pub struct Draw {
     uniform_slot_stride: u64,
     uniform_base_offset: u64,
     uniform_upload_size: u64,
+    /// Releases the arena range when this retained draw is dropped.
+    _frame_model_allocation: FrameModelRecordLease,
     /// Reused CPU bytes for one whole per-view upload.
     uniform_upload_scratch: std::cell::RefCell<Vec<u8>>,
     /// Dynamic instance count; the shared storage buffer is retained by every
@@ -292,6 +294,16 @@ struct SharedTextureLayer {
     view: std::sync::Arc<wgpu::TextureView>,
     layer: u32,
 }
+struct FrameModelRecordLease {
+    arena: std::sync::Arc<crate::model_frame_gpu::FrameGlobalModelData>,
+    first: u32,
+    count: u32,
+}
+impl Drop for FrameModelRecordLease {
+    fn drop(&mut self) {
+        self.arena.release_records(self.first, self.count);
+    }
+}
 impl ReceiverCache {
     fn allocate_frame_model_records(
         &mut self,
@@ -301,12 +313,19 @@ impl ReceiverCache {
         (
             std::sync::Arc<crate::model_frame_gpu::FrameGlobalModelData>,
             u32,
+            FrameModelRecordLease,
         ),
         String,
     > {
         for arena in &self.frame_model_data {
             if let Ok(first) = arena.allocate_records(count) {
-                return Ok((std::sync::Arc::clone(arena), first));
+                let arena = std::sync::Arc::clone(arena);
+                let lease = FrameModelRecordLease {
+                    arena: std::sync::Arc::clone(&arena),
+                    first,
+                    count: count.max(1),
+                };
+                return Ok((arena, first, lease));
             }
         }
         let arena = std::sync::Arc::new(crate::model_frame_gpu::FrameGlobalModelData::new(
@@ -316,7 +335,12 @@ impl ReceiverCache {
         )?);
         let first = arena.allocate_records(count)?;
         self.frame_model_data.push(std::sync::Arc::clone(&arena));
-        Ok((arena, first))
+        let lease = FrameModelRecordLease {
+            arena: std::sync::Arc::clone(&arena),
+            first,
+            count: count.max(1),
+        };
+        Ok((arena, first, lease))
     }
     /// Drop pipelines which no live receiving draw owns. Kept draws pin their
     /// shared receivers; re-entering a cold region can recreate its variants.
@@ -662,7 +686,7 @@ impl Draw {
         let mut meshes = Vec::with_capacity(prepared.len());
         let record_count = u32::try_from(prepared.len().max(1))
             .map_err(|_| "too many model meshes for frame-global storage")?;
-        let (frame_model_data, first_record) =
+        let (frame_model_data, first_record, frame_model_allocation) =
             receivers.allocate_frame_model_records(device, record_count)?;
         let uniform_mesh_stride = frame_model_data.record_stride();
         let uniform_slot_stride = frame_model_data.view_stride();
@@ -919,6 +943,7 @@ impl Draw {
             uniform_slot_stride,
             uniform_base_offset,
             uniform_upload_size,
+            _frame_model_allocation: frame_model_allocation,
             uniform_upload_scratch: std::cell::RefCell::new(vec![0; uniform_upload_size as usize]),
             instance_count: std::cell::Cell::new(1),
             instance_buffer,
