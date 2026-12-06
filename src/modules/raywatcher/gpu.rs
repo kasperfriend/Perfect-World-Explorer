@@ -6597,6 +6597,116 @@ impl RaywatcherGpu {
     /// raster world render (`layered && !dlss_rr_ran`), or blit `self.output`
     /// directly when DLSS RR already produced the composited image or when the
     /// user explicitly opted into `replace_raster`.
+    /// Copy the preserved native raster image into the destination for a
+    /// volumetrics-only frame. This is deliberately separate from blit_to(),
+    /// which copies the core ray-traced output.
+    fn blit_raster_copy_to(
+        &mut self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        destination: &wgpu::Texture,
+    ) {
+        let Some((source_format, extent, source_texture, source_view, _)) =
+            self.raster_copy.as_ref()
+        else {
+            return;
+        };
+        let width = destination.width().min(extent.0);
+        let height = destination.height().min(extent.1);
+        if width == 0 || height == 0 {
+            return;
+        }
+        if destination.format() == *source_format {
+            encoder.copy_texture_to_texture(
+                wgpu::ImageCopyTexture {
+                    texture: source_texture,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                wgpu::ImageCopyTexture {
+                    texture: destination,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                wgpu::Extent3d {
+                    width,
+                    height,
+                    depth_or_array_layers: 1,
+                },
+            );
+            return;
+        }
+
+        let target_format = destination.format();
+        if !self.blit_pipeline.iter().any(|(format, _)| *format == target_format) {
+            let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("raywatcher raster-copy blit"),
+                bind_group_layouts: &[&self.pipelines.blit_layout],
+                push_constant_ranges: &[],
+            });
+            let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("raywatcher raster-copy blit"),
+                layout: Some(&layout),
+                vertex: wgpu::VertexState {
+                    module: &self.pipelines.blit_module,
+                    entry_point: "vs",
+                    buffers: &[],
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &self.pipelines.blit_module,
+                    entry_point: "fs",
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: target_format,
+                        blend: None,
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                }),
+                primitive: wgpu::PrimitiveState::default(),
+                depth_stencil: None,
+                multisample: wgpu::MultisampleState::default(),
+                multiview: None,
+            });
+            self.blit_pipeline.push((target_format, pipeline));
+        }
+        let Some((_, pipeline)) = self.blit_pipeline.iter().find(|(format, _)| *format == target_format) else {
+            return;
+        };
+        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("raywatcher raster-copy blit bindings"),
+            layout: &self.pipelines.blit_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(source_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(&self.pipelines.blit_sampler),
+                },
+            ],
+        });
+        let destination_view = destination.create_view(&Default::default());
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("raywatcher raster-copy blit"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &destination_view,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+        });
+        pass.set_pipeline(pipeline);
+        pass.set_bind_group(0, &bind_group, &[]);
+        pass.draw(0..3, 0..1);
+    }
+
     pub fn composite_to(
         &mut self,
         device: &wgpu::Device,
@@ -6609,6 +6719,7 @@ impl RaywatcherGpu {
     ) {
         if self.volumetrics_only_last_frame {
             self.volumetrics_only_last_frame = false;
+            self.blit_raster_copy_to(device, encoder, destination);
             if let Some(canopy) = self.canopy.as_mut() {
                 canopy.composite(device, encoder, destination, &self.depth);
             }
