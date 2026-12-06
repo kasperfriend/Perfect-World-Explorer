@@ -1166,6 +1166,110 @@ fn validate_params(params: &Params) -> Result<(), String> {
     }
     Ok(())
 }
+/// Per-draw clustered point-light storage. Every model owns a distinct
+/// binding so preparation of another model cannot overwrite its light list
+/// before this draw is submitted.
+pub struct ClusterLightingBuffers {
+    headers: crate::mem_stats::TrackedGpuBuffer,
+    indices: crate::mem_stats::TrackedGpuBuffer,
+    lights: crate::mem_stats::TrackedGpuBuffer,
+    bind: std::sync::Arc<wgpu::BindGroup>,
+    capacity: usize,
+}
+impl ClusterLightingBuffers {
+    fn create(
+        device: &wgpu::Device,
+        layout: &wgpu::BindGroupLayout,
+        capacity: usize,
+    ) -> Result<std::sync::Arc<Self>, String> {
+        let capacity = capacity.clamp(1, crate::model_frame_gpu::MAX_CLUSTER_LIGHTS);
+        let header = crate::model_frame_gpu::ClusterHeader { offset: 0, count: 0 };
+        let dummy_light = crate::model_frame_gpu::ClusterLight {
+            position_radius: [0.0; 4],
+            color: [0.0; 4],
+            attenuation: [1.0, 0.0, 0.0, 0.0],
+        };
+        let headers = crate::mem_stats::TrackedGpuBuffer::new(
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("per-draw clustered light header"),
+                contents: bytemuck::bytes_of(&header),
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            }),
+            crate::mem_stats::Category::Other,
+        );
+        let indices = crate::mem_stats::TrackedGpuBuffer::new(
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("per-draw clustered light indices"),
+                contents: bytemuck::cast_slice(&vec![0u32; capacity]),
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            }),
+            crate::mem_stats::Category::Other,
+        );
+        let initial_lights = vec![dummy_light; capacity];
+        let lights = crate::mem_stats::TrackedGpuBuffer::new(
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("per-draw clustered point lights"),
+                contents: bytemuck::cast_slice(&initial_lights),
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            }),
+            crate::mem_stats::Category::Other,
+        );
+        let bind = std::sync::Arc::new(device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("per-draw clustered lighting binding"),
+            layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: headers.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: indices.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: lights.as_entire_binding(),
+                },
+            ],
+        }));
+        Ok(std::sync::Arc::new(Self {
+            headers,
+            indices,
+            lights,
+            bind,
+            capacity,
+        }))
+    }
+
+    pub fn update(
+        &self,
+        queue: &wgpu::Queue,
+        lights: &[crate::model_frame_gpu::ClusterLight],
+    ) -> Result<(), String> {
+        if lights.len() > self.capacity {
+            return Err("per-draw clustered light list exceeds its GPU capacity".into());
+        }
+        let header = crate::model_frame_gpu::ClusterHeader {
+            offset: 0,
+            count: u32::try_from(lights.len())
+                .map_err(|_| "clustered light count exceeds u32")?,
+        };
+        queue.write_buffer(&self.headers, 0, bytemuck::bytes_of(&header));
+        if !lights.is_empty() {
+            let indices: Vec<u32> = (0..lights.len())
+                .map(|index| index as u32)
+                .collect();
+            queue.write_buffer(&self.indices, 0, bytemuck::cast_slice(&indices));
+            queue.write_buffer(&self.lights, 0, bytemuck::cast_slice(lights));
+        }
+        Ok(())
+    }
+
+    fn bind_group(&self) -> &wgpu::BindGroup {
+        &self.bind
+    }
+}
+
 pub struct Receiver {
     pipeline: wgpu::RenderPipeline,
     layout: wgpu::BindGroupLayout,
@@ -1175,6 +1279,8 @@ pub struct Receiver {
     pose_pipeline: wgpu::ComputePipeline,
     animation_layout: wgpu::BindGroupLayout,
     animation_pipeline: wgpu::ComputePipeline,
+    cluster_layout: wgpu::BindGroupLayout,
+    empty_cluster_lighting: std::sync::Arc<ClusterLightingBuffers>,
     instance_cull_layout: wgpu::BindGroupLayout,
     instance_cull_pipeline: wgpu::ComputePipeline,
     format: wgpu::TextureFormat,
@@ -1317,12 +1423,54 @@ impl Receiver {
                 },
             ],
         });
+        let cluster_layout =
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("per-draw clustered model lighting layout"),
+                entries: &[
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 0,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Storage { read_only: true },
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 1,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Storage { read_only: true },
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 2,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Storage { read_only: true },
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
+                        count: None,
+                    },
+                ],
+            });
+        let empty_cluster_lighting = ClusterLightingBuffers::create(device, &cluster_layout, 1)?;
         let render_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("retained model material/view pipeline layout"),
-            bind_group_layouts: &[&layout],
+            bind_group_layouts: &[&layout, &cluster_layout],
             push_constant_ranges: &[],
         });
-        let source = format!("{}\n{}", crate::model_light::WGSL, WGSL);
+        let source = format!(
+            "{}\n{}\n{}",
+            crate::model_light::WGSL,
+            crate::model_frame_gpu::CLUSTER_LIGHTING_WGSL,
+            WGSL
+        );
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("ordinary model receiving shader"),
             source: wgpu::ShaderSource::Wgsl(source.into()),
@@ -1680,6 +1828,8 @@ impl Receiver {
             pose_pipeline,
             animation_layout,
             animation_pipeline,
+            cluster_layout,
+            empty_cluster_lighting,
             instance_cull_layout,
             instance_cull_pipeline,
             format,
@@ -2490,12 +2640,12 @@ struct Params {
 struct InstanceData { model:mat4x4<f32>, normal:mat4x4<f32> };
 @group(0) @binding(5) var<storage,read> instances:array<InstanceData>;
 struct Input {@location(0) position:vec3<f32>,@location(1) normal:vec3<f32>,@location(2) uv:vec2<f32>,@location(3) fog:f32,@builtin(instance_index) instance:u32};
-struct Output {@builtin(position) position:vec4<f32>,@location(0) uv:vec2<f32>,@location(1) diffuse:vec4<f32>,@location(2) specular:vec3<f32>,@location(3) fog:f32,@location(4) world:vec3<f32>};
+struct Output {@builtin(position) position:vec4<f32>,@location(0) uv:vec2<f32>,@location(1) diffuse:vec4<f32>,@location(2) specular:vec3<f32>,@location(3) fog:f32,@location(4) world:vec3<f32>,@location(5) normal:vec3<f32>};
 @vertex fn vs(v:Input)->Output {
  let instance=instances[v.instance];
  let world=(instance.model*vec4<f32>(v.position,1.)).xyz;
  let normal=normalize((instance.normal*vec4<f32>(v.normal,0.)).xyz);
- var o:Output;o.position=p.matrix*vec4<f32>(world,1.);o.world=world;o.uv=v.uv;o.fog=clamp(v.fog,0.,1.);o.specular=vec3<f32>(0.);
+ var o:Output;o.position=p.matrix*vec4<f32>(world,1.);o.world=world;o.normal=normal;o.uv=v.uv;o.fog=clamp(v.fog,0.,1.);o.specular=vec3<f32>(0.);
  if p.lighting.z>0.5 {
   o.diffuse=model_specular_variant_diffuse(world,normal,p.direction.xyz,p.point_position.xyz,p.attenuation.xyz,p.ambient,p.diffuse,p.point_diffuse,p.point_ambient,p.lighting.y);
   o.specular=model_directional_specular(normal,p.direction.xyz,p.eye_direction.xyz,p.lighting.x,p.specular.rgb);
@@ -2562,7 +2712,8 @@ struct Output {@builtin(position) position:vec4<f32>,@location(0) uv:vec2<f32>,@
   default: {}
  }
  if !alpha_pass {discard;}
- var encoded=clamp(rgb*v.diffuse.rgb+v.specular,vec3<f32>(0.),vec3<f32>(1.));
+ var encoded=clamp(rgb*v.diffuse.rgb+v.specular
+  +rgb*clustered_point_lighting(0u,v.world,v.normal),vec3<f32>(0.),vec3<f32>(1.));
  if (p.alpha.y>3.5 && p.alpha.y<4.5) || p.alpha.y>5.5 {
   encoded=clamp(mix(rgb*v.diffuse.rgb,g.rgb,g.a),vec3<f32>(0.),vec3<f32>(1.));
  }
