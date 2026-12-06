@@ -14126,7 +14126,7 @@ mod handoff_exit_tests {
     }
 
     #[test]
-    fn initial_loading_restores_the_windowed_placement_before_applying_fullscreen() {
+    fn initial_loading_restores_the_exact_saved_placement_before_fullscreen() {
         let windows = include_str!("windows_setup.rs");
         let code = windows
             .split("#[cfg(test)]")
@@ -14134,6 +14134,10 @@ mod handoff_exit_tests {
             .expect("the Windows runtime source");
         assert!(code.contains("save_host_loading_placement(hwnd, handle);"));
         assert!(code.contains("restore_host_loading_placement(handle);"));
+        assert!(
+            code.contains("SetWindowPlacement(hwnd, &placement)"),
+            "the saved WINDOWPLACEMENT restores the previous position, size, and show state"
+        );
         let prepare = code
             .find("pub fn prepare_host_window(")
             .expect("host display-mode restoration");
@@ -14149,8 +14153,9 @@ mod handoff_exit_tests {
                 < block.find("set_host_fullscreen(handle, true);").unwrap()
         );
         assert!(
-            block.contains("ShowWindow(handle as Hwnd, 3)") && block.contains("SW_MAXIMIZE"),
-            "windowed startup must preserve the viewer's original maximized mode"
+            !block.contains("ShowWindow(handle as Hwnd, 3)")
+                && !block.contains("SW_MAXIMIZE"),
+            "windowed startup must honor the saved show state instead of forcing maximized mode"
         );
     }
 
