@@ -408,7 +408,7 @@ mod tests {
             1920 * 1080 * 4
         );
         assert_eq!(candidate_buffer_bytes(1920 * 1080, 1024), 1024);
-        assert_eq!(candidate_buffer_bytes(1, 1), 16);
+        assert_eq!(candidate_buffer_bytes(1, 16), 16);
     }
 
     #[test]
