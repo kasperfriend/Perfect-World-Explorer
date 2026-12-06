@@ -300,6 +300,18 @@ impl Default for Effects {
 }
 
 impl Effects {
+    /// Empty core-ray set used when only independent volumetric effects are enabled.
+    pub const NONE: Self = Self {
+        shadows: false,
+        lighting: false,
+        reflections: false,
+        ambient_occlusion: false,
+        global_illumination: false,
+        contact_shadows: false,
+        moonlit_night: false,
+        twilight_sky: false,
+    };
+
     /// Number of enabled effects, for the plan's summary.
     pub fn count(&self) -> usize {
         [
@@ -528,7 +540,8 @@ impl Settings {
     /// True when this configuration enables a ray-traced replacement or the
     /// independent volumetric god-ray pass.
     pub fn replaces_effects(&self) -> bool {
-        self.godrays_enabled || (self.mode.enabled() && self.effects.count() > 0)
+        self.canopy_fog_enabled || self.godrays_enabled
+            || (self.mode.enabled() && self.effects.count() > 0)
     }
 }
 
@@ -622,16 +635,23 @@ impl Plan {
         hardware_rays: bool,
         reconstruction_available: impl Fn(RayReconstruction) -> bool,
     ) -> Plan {
-        if !settings.replaces_effects() {
+        let core_effects = if settings.mode.enabled() {
+            settings.effects
+        } else {
+            Effects::NONE
+        };
+        let has_core_effects = core_effects.count() > 0;
+        let has_volumetrics = settings.canopy_fog_enabled || settings.godrays_enabled;
+        if !has_core_effects && !has_volumetrics {
             return Plan::OFF;
         }
-        if settings.effects.count() > 0 && settings.mode == RayTracingMode::Hardware && !hardware_rays {
-            // Core ray-traced effects require ray queries. The independent
-            // god-ray-only path uses the CPU BVH visibility maps instead.
+        if has_core_effects && settings.mode == RayTracingMode::Hardware && !hardware_rays {
+            // Core ray-traced effects require ray queries. Independent
+            // volumetrics use the CPU BVH visibility maps instead.
             return Plan::OFF;
         }
         let render = (render.0.max(1), render.1.max(1));
-        let budget = if settings.effects.count() == 0 {
+        let budget = if !has_core_effects {
             Self::SOFTWARE_GRID_BUDGET
         } else {
             match settings.mode {
@@ -640,7 +660,7 @@ impl Plan {
             }
         };
         let ray_scale = grid_scale(render, budget, settings.samples);
-        let mut reconstruction = if settings.effects.count() == 0 {
+        let mut reconstruction = if !has_core_effects {
             RayReconstruction::Off
         } else {
             settings.reconstruction
@@ -654,11 +674,11 @@ impl Plan {
             samples: settings.samples,
             bounces: settings.bounces,
             denoise_iterations: settings.denoise_iterations,
-            effects: settings.effects,
+            effects: core_effects,
             reconstruction,
             grid: ((render.0 / ray_scale).max(1), (render.1 / ray_scale).max(1)),
             render,
-            replace_raster: settings.effects.count() > 0 && settings.replace_raster,
+            replace_raster: has_core_effects && settings.replace_raster,
             point_light_shadows: settings.point_light_shadows,
             debug_view: settings.debug_view,
         }
