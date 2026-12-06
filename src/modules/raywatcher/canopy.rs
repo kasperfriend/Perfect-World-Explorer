@@ -213,20 +213,7 @@ pub const fn moon_term_enabled(moon_visible: bool, moon_shafts: bool) -> bool {
     moon_visible && moon_shafts
 }
 
-/// CPU reference for the shader dispatch cadence. The first frame, a forced
-/// refresh (camera relocation), or a wrapped frame delta at the interval refreshes.
-pub fn should_refresh_map(
-    frame: u32,
-    last_refresh: Option<u32>,
-    force_refresh: bool,
-    interval: u32,
-) -> bool {
-    force_refresh
-        || match last_refresh {
-            None => true,
-            Some(last) => frame.wrapping_sub(last) >= interval.max(1),
-        }
-}
+pub use super::light_visibility::should_refresh_map;
 
 /// Reject stale fog history at cuts, invalid history, sky/depth discontinuities,
 /// or a relative depth mismatch above the renderer's two-percent threshold.
@@ -300,34 +287,7 @@ mod gpu {
         flags: [u32; 4],   // valid, scale, frame, has_object_motion
     }
 
-    #[derive(Clone, Copy)]
-    struct LightMapTransform {
-        center: Vec3,
-        direction: Vec3,
-        right: Vec3,
-        up: Vec3,
-    }
-
-    fn light_map_transform(center: Vec3, direction: Vec3) -> LightMapTransform {
-        let direction = if direction.length_squared() > 0.5 {
-            direction.normalize()
-        } else {
-            Vec3::Y
-        };
-        let axis = if direction.y.abs() > 0.95 {
-            Vec3::X
-        } else {
-            Vec3::Y
-        };
-        let right = direction.cross(axis).normalize_or_zero();
-        let up = right.cross(direction).normalize_or_zero();
-        LightMapTransform {
-            center,
-            direction,
-            right,
-            up,
-        }
-    }
+    use super::super::light_visibility::{light_map_transform, LightMapTransform};
 
     struct Targets {
         sun: crate::mem_stats::TrackedGpuTexture,
