@@ -72,4 +72,3 @@ Every place a loader can lose a value without saying so, classified. Generated b
 | `src/world_catalog.rs` | 286 | `else-continue` | **named** | `else {` |
 | `src/world_catalog.rs` | 562 | `ok-question` | **probe** | `let number = digits.parse::<u32>().ok()?;` |
 | `src/world_objects.rs` | 131 | `else-continue` | **named** | `} else {` |
-
