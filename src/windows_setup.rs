@@ -500,6 +500,7 @@ extern "system" {
     fn IsWindowVisible(window: Hwnd) -> i32;
     fn PostMessageW(window: Hwnd, message: u32, wparam: usize, lparam: isize) -> i32;
     fn GetWindowLongW(window: Hwnd, index: i32) -> i32;
+    fn GetWindowRect(window: Hwnd, rect: *mut WindowRect) -> i32;
     fn SetWindowLongW(window: Hwnd, index: i32, value: i32) -> i32;
     fn AdjustWindowRectEx(rect: *mut WindowRect, style: u32, menu: i32, ex_style: u32) -> i32;
     fn GetSystemMetrics(index: i32) -> i32;
@@ -796,6 +797,11 @@ pub fn resize_host_for_loading(handle: usize, width: u32, height: u32) {
         }
         let mut outer_width = (frame.right - frame.left).max(target_width);
         let mut outer_height = (frame.bottom - frame.top).max(target_height);
+        let mut window_position = WindowRect::default();
+        if GetWindowRect(hwnd, &mut window_position) == 0 {
+            eprintln!("[Window] could not read the host position before the loading resize");
+            return;
+        }
         let work = monitor_work_area(hwnd).unwrap_or(WindowRect {
             left: 0,
             top: 0,
@@ -806,9 +812,17 @@ pub fn resize_host_for_loading(handle: usize, width: u32, height: u32) {
         // AdjustWindowRectEx can differ from the live client area under DPI
         // virtualization. Correct the outer size against GetClientRect until
         // the host's real client area is exactly the source image dimensions.
+        // Keep the restored window's origin rather than centering the loading
+        // screen on the monitor. Clamp only when needed to keep it reachable.
         for _ in 0..4 {
-            let x = work.left + ((work.right - work.left - outer_width) / 2).max(0);
-            let y = work.top + ((work.bottom - work.top - outer_height) / 2).max(0);
+            let x = window_position.left.clamp(
+                work.left,
+                (work.right - outer_width).max(work.left),
+            );
+            let y = window_position.top.clamp(
+                work.top,
+                (work.bottom - outer_height).max(work.top),
+            );
             if SetWindowPos(
                 hwnd,
                 std::ptr::null_mut(),
@@ -1011,7 +1025,8 @@ pub fn prepare_host_window(handle: usize, fullscreen: bool) {
         set_host_fullscreen(handle, true);
     }
     // Resize the renderer child against the restored host synchronously before
-    // winit shows it. The loading child is only re-centred with SWP_NOSIZE.
+    // winit shows it. The native-size loading child stays anchored at the host's
+    // upper-left corner until the renderer takes over.
     resize_child_windows(handle as Hwnd);
 }
 
@@ -1097,50 +1112,15 @@ pub fn close_host_window(handle: usize) {
     }
 }
 
-fn centered_child_position(
-    parent_width: u32,
-    parent_height: u32,
-    child_width: u32,
-    child_height: u32,
-) -> (i32, i32) {
-    (
-        ((parent_width as i64 - child_width as i64) / 2).max(0) as i32,
-        ((parent_height as i64 - child_height as i64) / 2).max(0) as i32,
-    )
-}
+const LOADING_CHILD_ORIGIN: (i32, i32) = (0, 0);
 
 fn resize_child_windows(parent: Hwnd) {
     unsafe {
         let (width, height) = client_size(parent);
 
-        // Keep the loading artwork at native size. Re-centre it when the host
-        // returns to the saved renderer dimensions, without stretching it.
-        let loading_class = wide("PerfectWorldExplorerLoading");
-        let mut loading = FindWindowExW(
-            parent,
-            std::ptr::null_mut(),
-            loading_class.as_ptr(),
-            std::ptr::null(),
-        );
-        while !loading.is_null() {
-            let (child_width, child_height) = client_size(loading);
-            let (x, y) = centered_child_position(width, height, child_width, child_height);
-            if SetWindowPos(
-                loading,
-                std::ptr::null_mut(),
-                x,
-                y,
-                0,
-                0,
-                0x0001 | 0x0004 | 0x0010 | 0x4000, // NOSIZE | NOZORDER | NOACTIVATE | ASYNCWINDOWPOS
-            ) == 0
-            {
-                eprintln!("[Window] could not reposition native-size loading child");
-            }
-            loading = FindWindowExW(parent, loading, loading_class.as_ptr(), std::ptr::null());
-        }
-
-        // The renderer alone fills the restored host client area.
+        // The loading child is deliberately not moved or resized here: it
+        // remains native-sized at the host origin while the renderer fills the
+        // restored client area.
         let renderer_class = wide("Window Class");
         let mut renderer = FindWindowExW(
             parent,
@@ -1865,9 +1845,8 @@ impl LoadingWindow {
                 let _ = ready_tx.send(());
                 return;
             }
-            let (host_width, host_height) = host_client_size(host);
             let (width, height) = source_size;
-            let (x, y) = centered_child_position(host_width, host_height, width, height);
+            let (x, y) = LOADING_CHILD_ORIGIN;
             if let Some(mut guard) = lock_loading_state() {
                 *guard = Some(LoadingWindowState {
                     art,
@@ -2166,8 +2145,8 @@ unsafe extern "system" fn launch_proc(hwnd: Hwnd, msg: u32, wparam: usize, lpara
             0
         }
         0x0005 => {
-            // WM_SIZE: re-centre the native-size loading child and resize
-            // the renderer child to the host client area through every mode transition.
+            // WM_SIZE: keep the native-size loading child pinned at the host
+            // origin and resize only the renderer child to the host client area.
             resize_child_windows(hwnd);
             save_last_render_placement(hwnd);
             0
@@ -2765,9 +2744,8 @@ mod tests {
     }
 
     #[test]
-    fn loading_child_is_centered_without_changing_its_native_dimensions() {
-        assert_eq!(centered_child_position(1920, 1080, 1400, 900), (260, 90));
-        assert_eq!(centered_child_position(800, 600, 1200, 900), (0, 0));
+    fn loading_child_stays_at_the_host_origin_without_changing_native_dimensions() {
+        assert_eq!(LOADING_CHILD_ORIGIN, (0, 0));
     }
 
     /// The legacy bridge's fixed table size, and the measure that justifies it.
