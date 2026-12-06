@@ -696,16 +696,18 @@ mod tests {
             resized_height,
         ));
 
-        // Force candidate-list wraparound: at 64x64, edge/head storage needs
-        // 4096 bytes, while this device permits only 4096 bytes per binding.
-        // A checkerboard emits more candidates than the resulting 1024 slots.
+        // Force candidate-list wraparound: at 128x128, edge/head storage needs
+        // 16 KiB and the candidate buffer holds 4096 entries, while a checkerboard
+        // can emit 16384. This exercises the bounded ring rather than only its
+        // no-overflow path.
         let (overflow_device, overflow_queue) =
-            software_vulkan_device_with_binding_limit(4096);
+            software_vulkan_device_with_binding_limit(16 * 1024);
+        let (overflow_width, overflow_height) = (128u32, 128u32);
         let overflow_source = overflow_device.create_texture(&wgpu::TextureDescriptor {
             label: Some("CMAA2 overflowing checkerboard source"),
             size: wgpu::Extent3d {
-                width,
-                height,
+                width: overflow_width,
+                height: overflow_height,
                 depth_or_array_layers: 1,
             },
             mip_level_count: 1,
@@ -715,7 +717,7 @@ mod tests {
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
         });
-        let checkerboard = checkerboard_rgba8(width, height);
+        let checkerboard = checkerboard_rgba8(overflow_width, overflow_height);
         overflow_queue.write_texture(
             wgpu::ImageCopyTexture {
                 texture: &overflow_source,
@@ -726,20 +728,20 @@ mod tests {
             &checkerboard,
             wgpu::ImageDataLayout {
                 offset: 0,
-                bytes_per_row: Some(width * 4),
-                rows_per_image: Some(height),
+                bytes_per_row: Some(overflow_width * 4),
+                rows_per_image: Some(overflow_height),
             },
             wgpu::Extent3d {
-                width,
-                height,
+                width: overflow_width,
+                height: overflow_height,
                 depth_or_array_layers: 1,
             },
         );
         let overflow_target = overflow_device.create_texture(&wgpu::TextureDescriptor {
             label: Some("CMAA2 overflowing checkerboard target"),
             size: wgpu::Extent3d {
-                width,
-                height,
+                width: overflow_width,
+                height: overflow_height,
                 depth_or_array_layers: 1,
             },
             mip_level_count: 1,
@@ -749,7 +751,11 @@ mod tests {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
         });
-        let overflow_cmaa2 = super::Cmaa2Gpu::new(&overflow_device, format, (width, height))
+        let overflow_cmaa2 = super::Cmaa2Gpu::new(
+            &overflow_device,
+            format,
+            (overflow_width, overflow_height),
+        )
             .expect("CMAA2 initializes with a constrained storage binding");
         overflow_cmaa2.present(
             &overflow_device,
@@ -762,8 +768,8 @@ mod tests {
             &overflow_device,
             &overflow_queue,
             &overflow_target,
-            width,
-            height,
+            overflow_width,
+            overflow_height,
         ));
     }
 }
