@@ -13,6 +13,8 @@ mod angelica_pck;
 mod bmd_baked;
 #[path = "support/diag_stub.rs"]
 mod diag_stub;
+#[path = "../lod_policy.rs"]
+mod lod_policy;
 #[path = "../objects.rs"]
 mod objects;
 #[path = "../pck.rs"]
@@ -21,8 +23,6 @@ mod pck;
 mod scene;
 #[path = "../scenery_bc.rs"]
 mod scenery_bc;
-#[path = "../lod_policy.rs"]
-mod lod_policy;
 #[path = "../scenery_visibility.rs"]
 mod scenery_visibility;
 #[path = "../texture_atlas.rs"]
@@ -30,10 +30,10 @@ mod texture_atlas;
 #[path = "../texture_resolution.rs"]
 mod texture_resolution;
 pub use diag_stub::diagnostics;
-#[path = "../indirect_args.rs"]
-mod indirect_args;
 #[path = "../hiz.rs"]
 mod hiz;
+#[path = "../indirect_args.rs"]
+mod indirect_args;
 #[path = "../world_objects.rs"]
 mod world_objects;
 #[path = "../world_page_cache.rs"]
