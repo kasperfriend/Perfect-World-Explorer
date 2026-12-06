@@ -640,7 +640,11 @@ impl Plan {
             }
         };
         let ray_scale = grid_scale(render, budget, settings.samples);
-        let mut reconstruction = settings.reconstruction;
+        let mut reconstruction = if settings.effects.count() == 0 {
+            RayReconstruction::Off
+        } else {
+            settings.reconstruction
+        };
         if reconstruction != RayReconstruction::Off && !reconstruction_available(reconstruction) {
             reconstruction = RayReconstruction::Off;
         }
