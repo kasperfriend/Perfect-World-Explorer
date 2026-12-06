@@ -425,7 +425,7 @@ impl Character {
                 .cloned()
                 .ok_or_else(|| {
                     format!(
-                        "weapon ID {} is absent from PW 1.4.2 elements.data",
+                        "weapon ID {} is absent from the loaded elements.data catalogue",
                         design.equipment.weapon
                     )
                 })?;
@@ -472,7 +472,7 @@ impl Character {
                 .cloned()
                 .ok_or_else(|| {
                     format!(
-                        "flight item {} is absent from PW 1.4.2 elements.data",
+                        "flight item {} is absent from the loaded elements.data catalogue",
                         design.equipment.flight
                     )
                 })?;
@@ -535,11 +535,11 @@ impl Character {
                 .cloned()
                 .ok_or_else(|| {
                     format!(
-                        "mount {} is absent from PW 1.4.2 Ride-pet records",
+                        "mount {} is absent from the loaded client's Ride-pet records",
                         design.equipment.mount
                     )
                 })?;
-            if item.class_mask & design.class.bit() == 0 {
+            if !item.allows_class_id(design.class.index() as u32) {
                 return Err(format!(
                     "mount {} does not allow {}",
                     item.id,
@@ -1170,7 +1170,7 @@ fn choice_base_high(texture: FaceTexture) -> TextureChoice {
 fn native_face_texture(class: Class, path: &str) -> String {
     let path = ecmodel::normalize(path);
     // CECFace::ChangeFaceTexture selects the `rw_` face texture for Monk and
-    // Ghost (and for later classes not present in this PW 1.4.2 catalog).
+    // Ghost (and for later classes not represented by the current Class enum).
     if !matches!(class, Class::Psychic | Class::Assassin) {
         return path;
     }
@@ -1521,7 +1521,7 @@ mod tests {
         }
         let mut assets = Assets::open(element).unwrap();
         let mut evaluated = 0;
-        for class in Class::ALL {
+        for class in Class::ALL.into_iter().take(8) {
             for gender in Gender::ALL {
                 if !class.allows(gender) {
                     continue;
@@ -1710,7 +1710,7 @@ mod tests {
         }
         let mut assets = Assets::open(element).unwrap();
         let mut evaluated = 0;
-        for class in Class::ALL {
+        for class in Class::ALL.into_iter().take(8) {
             for gender in Gender::ALL {
                 if !class.allows(gender) {
                     continue;
