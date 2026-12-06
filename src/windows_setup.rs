@@ -763,41 +763,66 @@ pub fn resize_host_for_loading(handle: usize, width: u32, height: u32) {
         let hwnd = handle as Hwnd;
         save_host_loading_placement(hwnd, handle);
         ShowWindow(hwnd, 9); // SW_RESTORE
+
+        let target_width = width.max(1).min(i32::MAX as u32) as i32;
+        let target_height = height.max(1).min(i32::MAX as u32) as i32;
         let style = GetWindowLongW(hwnd, -16) as u32;
         let ex_style = GetWindowLongW(hwnd, -20) as u32;
         let mut frame = WindowRect {
             left: 0,
             top: 0,
-            right: width.max(1).min(i32::MAX as u32) as i32,
-            bottom: height.max(1).min(i32::MAX as u32) as i32,
+            right: target_width,
+            bottom: target_height,
         };
         if AdjustWindowRectEx(&mut frame, style, 0, ex_style) == 0 {
             eprintln!("[Window] could not calculate loading-window frame size");
             return;
         }
-        let outer_width = frame.right - frame.left;
-        let outer_height = frame.bottom - frame.top;
-        // Center relative to the host's monitor, not the primary display. A
-        // launcher opened on a secondary monitor must keep its loading phase
-        // on that same display.
+        let mut outer_width = (frame.right - frame.left).max(target_width);
+        let mut outer_height = (frame.bottom - frame.top).max(target_height);
         let work = monitor_work_area(hwnd).unwrap_or(WindowRect {
             left: 0,
             top: 0,
             right: GetSystemMetrics(0),
             bottom: GetSystemMetrics(1),
         });
-        let x = work.left + ((work.right - work.left - outer_width) / 2).max(0);
-        let y = work.top + ((work.bottom - work.top - outer_height) / 2).max(0);
-        // SWP_NOZORDER | SWP_NOACTIVATE. The host stays the same HWND.
-        SetWindowPos(
-            hwnd,
-            std::ptr::null_mut(),
-            x,
-            y,
-            outer_width,
-            outer_height,
-            0x0004 | 0x0010,
-        );
+
+        // AdjustWindowRectEx can differ from the live client area under DPI
+        // virtualization. Correct the outer size against GetClientRect until
+        // the host's real client area is exactly the source image dimensions.
+        for _ in 0..4 {
+            let x = work.left + ((work.right - work.left - outer_width) / 2).max(0);
+            let y = work.top + ((work.bottom - work.top - outer_height) / 2).max(0);
+            if SetWindowPos(
+                hwnd,
+                std::ptr::null_mut(),
+                x,
+                y,
+                outer_width,
+                outer_height,
+                0x0004 | 0x0010, // NOZORDER | NOACTIVATE
+            ) == 0
+            {
+                eprintln!("[Window] could not size the host for the loading artwork");
+                return;
+            }
+            let (actual_width, actual_height) = client_size(hwnd);
+            let delta_width = target_width - actual_width.min(i32::MAX as u32) as i32;
+            let delta_height = target_height - actual_height.min(i32::MAX as u32) as i32;
+            if delta_width == 0 && delta_height == 0 {
+                break;
+            }
+            outer_width = (outer_width + delta_width).max(target_width);
+            outer_height = (outer_height + delta_height).max(target_height);
+        }
+
+        let actual = client_size(hwnd);
+        if actual != (target_width as u32, target_height as u32) {
+            eprintln!(
+                "[Window] loading host client area is {}x{}, but the image is {}x{}; artwork will remain unscaled",
+                actual.0, actual.1, target_width, target_height
+            );
+        }
     }
 }
 
@@ -963,12 +988,13 @@ pub fn prepare_host_window(handle: usize, fullscreen: bool) {
     if !host_window_exists(handle) {
         return;
     }
-    // RestoreWindowPlacement carries the exact previous show command and normal
-    // rectangle. Do not force SW_MAXIMIZE here: windowed mode must return to the
-    // size, position, and state that were active before the loading screen.
+    // The saved placement supplies the correct monitor and normal rectangle.
+    // Windowed mode in this viewer is maximized; borderless fullscreen is then
+    // applied from that restored windowed state so exiting fullscreen returns
+    // to the normal render mode rather than the temporary loading dimensions.
     restore_host_loading_placement(handle);
+    unsafe { ShowWindow(handle as Hwnd, 3) }; // SW_MAXIMIZE
     if fullscreen {
-        // Save the restored windowed placement before switching to borderless.
         set_host_fullscreen(handle, true);
     }
 }
@@ -1170,30 +1196,27 @@ fn paint_loading_art_band(
     width: u32,
     height: u32,
 ) {
-    let top = top.max(0);
-    let bottom = bottom.min(height as i32);
-    if bottom <= top || width == 0 || height == 0 {
+    let draw_width = width.min(art.width);
+    let draw_top = top.max(0).min(art.height as i32);
+    let draw_bottom = bottom.min(height as i32).min(art.height as i32);
+    if draw_width == 0 || draw_bottom <= draw_top {
         return;
     }
-    let rows = bottom - top;
-    // During a live resize keep the last completed artwork fitted to the
-    // changing client area. The expensive image crop is rebuilt only after the
-    // user stops dragging; this GDI stretch keeps every intermediate frame filled.
-    let source_top = (top as u64 * art.height as u64 / height as u64) as i32;
-    let source_bottom = ((bottom as u64 * art.height as u64 + height as u64 - 1) / height as u64)
-        .min(art.height as u64) as i32;
-    let source_rows = (source_bottom - source_top).max(1);
+    let rows = draw_bottom - draw_top;
     unsafe {
+        // Source and destination coordinates are identical. This is a 1:1
+        // bitmap copy, not a fit-to-client operation; any size mismatch remains
+        // visible as an uncovered background area instead of cropping artwork.
         launcher_ui::StretchDIBits(
             dc,
             0,
-            top,
-            width as i32,
+            draw_top,
+            draw_width as i32,
             rows,
             0,
-            source_top,
-            art.width as i32,
-            source_rows,
+            draw_top,
+            draw_width as i32,
+            rows,
             art.pixels(),
             art.info(),
             0,
@@ -1523,7 +1546,21 @@ unsafe fn paint_loading_window(hwnd: Hwnd) {
         Some(state) => {
             match state.art.as_ref() {
                 Some(art) => {
-                    paint_loading_art_band(target, art, band_top, band_bottom, width, height)
+                    launcher_ui::fill_rect(
+                        target,
+                        0,
+                        band_top,
+                        width as i32,
+                        band_bottom - band_top,
+                        background,
+                    );
+                    if (art.width, art.height) != (width, height) {
+                        eprintln!(
+                            "[LoadingWindow] client is {}x{} but native artwork is {}x{}; drawing 1:1 without cropping",
+                            width, height, art.width, art.height
+                        );
+                    }
+                    paint_loading_art_band(target, art, band_top, band_bottom, width, height);
                 }
                 None => launcher_ui::fill_rect(
                     target,
@@ -1719,11 +1756,16 @@ fn loading_background(
 pub struct LoadingWindow {
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
     thread: Option<std::thread::JoinHandle<()>>,
+    restore_host_after_load: bool,
 }
 impl LoadingWindow {
     /// Stop painting without waiting for the loading thread. The handle stays
     /// owned until the renderer event loop exits, so first-frame presentation
     /// never blocks on cross-thread window teardown.
+    pub(crate) fn restores_host_after_load(&self) -> bool {
+        self.restore_host_after_load
+    }
+
     pub(crate) fn request_stop(&self) {
         if let Some(lock) = LOADING_SENDER.get() {
             match lock.lock() {
@@ -1738,8 +1780,8 @@ impl LoadingWindow {
     /// `client` is the client root or element folder that supplies the loading
     /// artwork. The picture is a child of the persistent host window, not another
     /// top-level window. Initial startup sizes the host to the image; the saved
-    /// app mode is applied after terrain loads. Recovery loads keep the existing
-    /// host size and display mode.
+    /// render mode is applied only after terrain and GPU preparation complete.
+    /// Recovery loads keep the existing host size and display mode.
     pub fn start(client: Option<&Path>) -> Self {
         let host = create_shell_window().unwrap_or(0);
         Self::start_for(client, None, host, true)
@@ -2003,6 +2045,7 @@ impl LoadingWindow {
         Self {
             stop,
             thread: Some(thread),
+            restore_host_after_load: resize_host,
         }
     }
 }
