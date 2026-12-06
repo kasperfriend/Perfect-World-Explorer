@@ -1,3 +1,5 @@
+See [GODRAYS.md](GODRAYS.md) for the separate volumetric god-ray pass and its controls.
+
 # Raywatcher canopy-transmittance shafts
 
 ## Overview
