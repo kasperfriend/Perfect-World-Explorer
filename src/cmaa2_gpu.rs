@@ -426,6 +426,7 @@ mod tests {
     fn work_lists_have_hard_per_frame_caps() {
         assert_eq!(MAX_BLEND_ITEMS, 262_144);
         assert!(SHADER.contains("const MAX_CANDIDATE_COUNT: u32 = 8192u;"));
+        assert!(SHADER.contains("min(atomicLoad(&control[COUNT_CANDIDATE_LIMIT]), MAX_CANDIDATE_COUNT)"));
         assert!(SHADER.contains("COUNT_CANDIDATE_ROW"));
         assert!(SHADER.contains("fn candidate_sample_hash"));
         assert!(SHADER.contains("let sample_stride"));
@@ -732,10 +733,10 @@ mod tests {
             resized_height,
         ));
 
-        // Force candidate-list wraparound: at 128x128, edge/head storage needs
-        // 16 KiB and the candidate buffer holds 4096 entries, while a checkerboard
-        // can emit 16384. This exercises the bounded ring rather than only its
-        // no-overflow path.
+        // Constrain storage bindings so the candidate buffer retains at most
+        // 4096 entries while the checkerboard supplies candidate opportunities
+        // across all 16384 pixels. This exercises spatial pre-sampling and the
+        // bounded append path on a device with a small binding limit.
         let (overflow_device, overflow_queue) =
             software_vulkan_device_with_binding_limit(16 * 1024);
         let (overflow_width, overflow_height) = (128u32, 128u32);

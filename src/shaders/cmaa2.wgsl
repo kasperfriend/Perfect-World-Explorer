@@ -254,7 +254,10 @@ fn collect_candidates(pixel: vec2<i32>) -> u32 {
     var packed = 0u;
     let width = u32(image_size().x);
     let pixel_count = width * u32(image_size().y);
-    let candidate_limit = max(atomicLoad(&control[COUNT_CANDIDATE_LIMIT]), 1u);
+    let candidate_limit = max(
+        min(atomicLoad(&control[COUNT_CANDIDATE_LIMIT]), MAX_CANDIDATE_COUNT),
+        1u,
+    );
     let sample_stride = max(1u, (pixel_count + candidate_limit - 1u) / candidate_limit);
     for (var i = 0u; i < 4u; i++) {
         let e = confirmed[i];
