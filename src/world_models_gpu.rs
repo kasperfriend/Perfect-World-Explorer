@@ -596,7 +596,9 @@ fn promote_failed_model_to_visibility_fallback(
     let Some(bound) = bounds.get_mut(index) else {
         return;
     };
-    if bvh.failed.get(index).copied().unwrap_or(false) {
+    if bvh.failed.get(index).copied().unwrap_or(false)
+        || bvh.in_fallback.get(index).copied().unwrap_or(false)
+    {
         return;
     }
     *bound = None;
@@ -4297,18 +4299,24 @@ mod static_bvh_tests {
     }
 
     #[test]
-    fn failing_a_static_model_adds_fallback_without_rebuilding_the_tree() {
+    fn failing_a_static_model_is_removed_from_the_tree_and_kept_in_fallback() {
         let mut bounds = vec![Some(([100.0, 0.0, 0.0], 2.0)), Some(([0.0, 0.0, 0.0], 2.0))];
         let positions = vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]];
         let mut bvh = StaticBvh::build(&bounds, &positions);
-        let nodes_ptr = bvh.nodes.as_ptr();
-        let node_count = bvh.nodes.len();
         promote_failed_model_to_visibility_fallback(0, &mut bounds, &mut bvh);
-        assert_eq!(bvh.nodes.as_ptr(), nodes_ptr);
-        assert_eq!(bvh.nodes.len(), node_count);
+        assert_eq!(bvh.indices, vec![1]);
         assert_eq!(bvh.fallback, vec![0]);
         assert!(bvh.failed[0]);
         assert!(bvh.in_fallback[0]);
+
+        let mut visible = Vec::new();
+        bvh.query_resident(Some([-1.0, 3.0, -1.0, 1.0]), &mut visible);
+        visible.sort_unstable();
+        assert_eq!(visible, vec![0, 1]);
+        // Repeated promotion is idempotent and does not rebuild or duplicate
+        // the fallback entry.
+        promote_failed_model_to_visibility_fallback(0, &mut bounds, &mut bvh);
+        assert_eq!(bvh.fallback, vec![0]);
     }
 
     #[test]
