@@ -14122,8 +14122,9 @@ mod handoff_exit_tests {
             .expect("the end of the loading-size transition");
         let host_resize = &runtime[start..end];
         assert!(host_resize.contains("GetWindowRect(hwnd, &mut window_position)"));
-        assert!(host_resize.contains("window_position.left"));
-        assert!(host_resize.contains("window_position.top"));
+        let host_resize_compact = host_resize.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(host_resize_compact.contains("window_position .left"));
+        assert!(host_resize_compact.contains("window_position .top"));
         assert!(
             !host_resize.contains("((work.right - work.left - outer_width) / 2)"),
             "the image-sized host must preserve its position instead of centering on the monitor"
