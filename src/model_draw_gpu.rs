@@ -273,8 +273,9 @@ pub struct Draw {
     skin_params_buffer: std::sync::Arc<crate::mem_stats::TrackedGpuBuffer>,
     skin_params_stride: u64,
     skin_params_upload_scratch: std::cell::RefCell<Vec<u8>>,
-    // Keep authored textures alive and share repeated per-skin texture slots.
-    textures: Vec<std::sync::Arc<model_texture_gpu::TrackedTexture>>,
+    /// Shared compatible texture arrays backing the material D2Array views.
+    texture_arrays: Vec<crate::model_frame_gpu::ModelTextureArray>,
+    texture_count: usize,
 }
 /// Pipeline objects are immutable; thousands of placements must not each
 /// compile and retain the same opaque/alpha pipelines.
@@ -402,7 +403,7 @@ impl Draw {
         };
         let settings = asset.descriptor.render_settings();
         // Validate every frame/material before allocating or uploading anything.
-        let params: Vec<_> = prepared
+        let mut params: Vec<_> = prepared
             .iter()
             .map(|m| frame.params(m.material, m.color, m.diffuse_alpha_only, m.face_shader))
             .collect::<Result<_, _>>()?;
@@ -477,6 +478,63 @@ impl Draw {
                 None => None,
             };
             glosses.push(index);
+        }
+        // Group only exact-compatible uploaded textures. Incompatible or
+        // externally tracked textures remain valid one-layer array views.
+        let texture_count = textures.len();
+        let mut groups: Vec<((u32, u32, u32, wgpu::TextureFormat), Vec<usize>)> = Vec::new();
+        for (index, texture) in textures.iter().enumerate() {
+            let Some(key) = texture.array_compatibility() else { continue };
+            if let Some((_, members)) = groups.iter_mut().find(|(candidate, _)| *candidate == key) {
+                members.push(index);
+            } else {
+                groups.push((key, vec![index]));
+            }
+        }
+        let mut texture_arrays = Vec::new();
+        let mut texture_views: Vec<Option<std::sync::Arc<wgpu::TextureView>>> =
+            (0..texture_count).map(|_| None).collect();
+        let mut texture_layers = vec![0u32; texture_count];
+        let mut array_encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("compact compatible model textures into shared arrays"),
+        });
+        let mut copied_any = false;
+        for ((width, height, mip_count, format), members) in groups {
+            if members.len() < 2 {
+                continue;
+            }
+            let mut array = crate::model_frame_gpu::ModelTextureArray::new(
+                device, width, height, mip_count, members.len() as u32, format,
+            )?;
+            for (layer, &index) in members.iter().enumerate() {
+                let copied = array.push_texture(&mut array_encoder, &textures[index])?;
+                debug_assert_eq!(copied, layer as u32);
+                texture_layers[index] = copied;
+            }
+            let view = array.view_arc();
+            for &index in &members {
+                texture_views[index] = Some(std::sync::Arc::clone(&view));
+            }
+            texture_arrays.push(array);
+            copied_any = true;
+        }
+        if copied_any {
+            queue.submit(Some(array_encoder.finish()));
+        }
+        // Every ungrouped texture is exposed as a one-layer D2Array. This keeps
+        // one shader/layout path without resampling incompatible source assets.
+        for (index, texture) in textures.iter().enumerate() {
+            if texture_views[index].is_none() {
+                texture_views[index] = Some(std::sync::Arc::new(texture.single_layer_array_view()));
+            }
+        }
+        for index in 0..prepared.len() {
+            let base = loaded[index].0;
+            let highlight = highlights[index].unwrap_or(base);
+            let gloss = glosses[index].unwrap_or(base);
+            params[index].lod[1] = texture_layers[base] as f32;
+            params[index].lod[2] = texture_layers[highlight] as f32;
+            params[index].lod[3] = texture_layers[gloss] as f32;
         }
         // Queue classification uses the recovered 1.4.2 rule. `0x7a5830`
         // reads `invisible`, `transparency` and the authored blend pair from
@@ -637,11 +695,15 @@ impl Draw {
             }
             let (texture, alpha_texture) = loaded[index];
             let bounds = initial_bounds(asset, m.skin, m.mesh)?;
-            let view = textures[texture].create_view(&Default::default());
-            let highlight =
-                textures[highlights[index].unwrap_or(texture)].create_view(&Default::default());
-            let gloss =
-                textures[glosses[index].unwrap_or(texture)].create_view(&Default::default());
+            let view = texture_views[texture]
+                .as_ref()
+                .ok_or("base model texture view was not prepared")?;
+            let highlight = texture_views[highlights[index].unwrap_or(texture)]
+                .as_ref()
+                .ok_or("highlight model texture view was not prepared")?;
+            let gloss = texture_views[glosses[index].unwrap_or(texture)]
+                .as_ref()
+                .ok_or("gloss model texture view was not prepared")?;
             let alpha = state.queue == model_queue::Queue::Alpha;
             let retained_mesh = if let Some(gpu_skin) = m.gpu_skin.as_ref() {
                 let source = asset
@@ -812,7 +874,8 @@ impl Draw {
                 skin_params_stride as usize
                     * prepared.len().max(1)
             ]),
-            textures,
+            texture_arrays,
+            texture_count,
         })
     }
     fn write_skin_params_batch_staged(
@@ -1729,7 +1792,7 @@ impl Draw {
         self.meshes.len()
     }
     pub fn texture_count(&self) -> usize {
-        self.textures.len()
+        self.texture_count
     }
 }
 fn initial_bounds(
