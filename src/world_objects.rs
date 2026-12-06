@@ -2631,6 +2631,7 @@ impl GpuPage {
         frustum: &[[f32; 4]; 6],
         sdr_only: bool,
     ) {
+        use wgpu::util::DeviceExt;
         let frustum = cached_culling_frustum(*frustum);
         {
             let mut cache = list.visible_cache.borrow_mut();
