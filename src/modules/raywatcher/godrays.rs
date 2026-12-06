@@ -585,6 +585,26 @@ pub(crate) use gpu::GodRaysGpu;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn all_godray_wgsl_shaders_parse_and_validate() {
+        for (label, source) in [
+            ("god-ray march", gpu::MARCH_SHADER),
+            ("god-ray temporal", gpu::TEMPORAL_SHADER),
+            ("god-ray bilateral composite", gpu::COMPOSITE_SHADER),
+        ] {
+            let module = naga::front::wgsl::parse_str(source).unwrap_or_else(|error| {
+                panic!("{label} WGSL parse failed: {}", error.emit_to_string(source))
+            });
+            naga::valid::Validator::new(
+                naga::valid::ValidationFlags::all(),
+                naga::valid::Capabilities::all(),
+            )
+            .validate(&module)
+            .unwrap_or_else(|error| panic!("{label} WGSL validation failed: {error:?}"));
+        }
+    }
     #[test] fn quality_steps(){assert_eq!(GodRayQuality::Low.steps(),16);assert_eq!(GodRayQuality::Medium.steps(),20);assert_eq!(GodRayQuality::High.steps(),24);}
     #[test] fn exponential_steps_are_monotonic(){let d:Vec<_>=(0..24).map(|i|step_distance(i,0.5,24,2048.0)).collect();assert!(d.windows(2).all(|w|w[1]>w[0]));assert!(d[3]<204.8&&d[23]>1843.2);}
     #[test] fn phase_is_finite_and_positive(){for c in [-1.0,-0.5,0.0,0.5,1.0]{let v=phase_hg(c,0.65);assert!(v.is_finite()&&v>0.0);}}
