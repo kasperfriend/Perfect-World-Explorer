@@ -17,6 +17,7 @@ pub(crate) fn show(
     ui: &mut egui::Ui,
     design: &mut CharacterDesign,
     assets: &Assets,
+    face_available: bool,
     bounds: &SliderBounds,
     state: &mut ControlState,
 ) -> bool {
@@ -79,24 +80,27 @@ pub(crate) fn show(
             body_slider!(ui, "armWidth", arm_width, "Arm width");
             body_slider!(ui, "legWidth", leg_width, "Leg width");
             body_slider!(ui, "breastScale", breast_scale, "Breast scale");
-            slider!(ui, "3Parts", "scaleUp", scale_up, "Face upper third");
-            slider!(
-                ui,
-                "3Parts",
-                "scaleMiddle",
-                scale_middle,
-                "Face middle third"
-            );
-            slider!(ui, "3Parts", "scaleDown", scale_down, "Face lower third");
-            slider!(ui, "Face", "scaleFaceH", scale_face_h, "Face width");
-            slider!(ui, "Face", "scaleFaceV", scale_face_v, "Face height");
-            let mut face_color = design.customize.face.color_face;
-            if color(ui, "Face color", &mut face_color) {
-                design.set_face_color(face_color);
-                changed = true;
+            if face_available {
+                slider!(ui, "3Parts", "scaleUp", scale_up, "Face upper third");
+                slider!(
+                    ui,
+                    "3Parts",
+                    "scaleMiddle",
+                    scale_middle,
+                    "Face middle third"
+                );
+                slider!(ui, "3Parts", "scaleDown", scale_down, "Face lower third");
+                slider!(ui, "Face", "scaleFaceH", scale_face_h, "Face width");
+                slider!(ui, "Face", "scaleFaceV", scale_face_v, "Face height");
+                let mut face_color = design.customize.face.color_face;
+                if color(ui, "Face color", &mut face_color) {
+                    design.set_face_color(face_color);
+                    changed = true;
+                }
             }
         });
 
+    if face_available {
     egui::CollapsingHeader::new("Face shape and complexion").show(ui, |ui| {
         changed |= shape_combo(ui, state, catalog, design, 0, "Face shape 1", 0);
         changed |= shape_combo(ui, state, catalog, design, 0, "Face shape 2", 1);
@@ -452,6 +456,8 @@ pub(crate) fn show(
             &mut design.customize.face.color_moustache,
         );
     });
+
+    }
 
     egui::CollapsingHeader::new("Armor, fashion and weapons").show(ui, |ui| {
         if ui
