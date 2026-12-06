@@ -1085,6 +1085,7 @@ mod tests {
             sun: Sun::from_lighting(&lighting()),
             celestial_shafts: CelestialShafts::default(),
             fog_ambient: lighting().environment(),
+            water_fog_end: 500.0,
             lighting: lighting(),
             bounces: 0,
             samples: 1,
