@@ -4915,10 +4915,10 @@ impl Renderer {
         if self.world_done {
             let list = &mut self.world_draw_cmds[slot];
             crate::world_objects::GpuPage::prepare_world_culled(
-                &self.device, &self.queue, encoder, list, frustum, false,
+                &self.device, encoder, list, frustum, false,
             );
             crate::world_objects::GpuPage::prepare_world_culled(
-                &self.device, &self.queue, encoder, list, frustum, true,
+                &self.device, encoder, list, frustum, true,
             );
         } else {
             for page in &mut self.local_pages {
