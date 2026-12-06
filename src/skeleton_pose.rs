@@ -69,6 +69,122 @@ use std::{cell::RefCell, collections::VecDeque, sync::Arc};
 /// Immutable execution plan for one skeleton and one animation action.
 /// This turns every subsequent frame into a tight track-sampling pass followed
 /// by a linear walk over a prevalidated parent-before-child order.
+/// Packed immutable keyframe source for the GPU animation sampling pass.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct GpuAnimationKey {
+    pub frame: f32,
+    pub padding: [f32; 3],
+    pub value: [f32; 4],
+}
+
+/// One animated bone's position and rotation ranges inside a packed clip.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct GpuAnimationTrack {
+    pub bone: u32,
+    pub position_offset: u32,
+    pub position_count: u32,
+    pub rotation_offset: u32,
+    pub rotation_count: u32,
+    pub position_fps: f32,
+    pub rotation_fps: f32,
+    pub padding: u32,
+}
+
+/// Action keyframes are packed once when a Pose changes action, then reused by
+/// every retained SKI palette and every frame. Only sample_seconds changes.
+#[derive(Clone, Debug)]
+pub struct GpuAnimationClip {
+    pub keys: Arc<Vec<GpuAnimationKey>>,
+    pub tracks: Arc<Vec<GpuAnimationTrack>>,
+    pub action_key: u64,
+}
+
+impl GpuAnimationClip {
+    fn pack(
+        tracks: &[BoneTrack],
+        track_bones: &[usize],
+        action_key: u64,
+    ) -> Result<Option<Arc<Self>>, String> {
+        if tracks.is_empty() {
+            return Ok(None);
+        }
+        if tracks.len() != track_bones.len() {
+            return Err("GPU animation track-to-bone map changed size".into());
+        }
+        let total_keys = tracks.iter().try_fold(0usize, |total, track| {
+            total
+                .checked_add(track.position.keys.len())
+                .and_then(|value| value.checked_add(track.rotation.keys.len()))
+                .ok_or("GPU animation key count overflow")
+        })?;
+        let mut keys = Vec::with_capacity(total_keys);
+        let mut packed_tracks = Vec::with_capacity(tracks.len());
+        for (track, &bone) in tracks.iter().zip(track_bones) {
+            if track.position.keys.is_empty()
+                || track.position.frames.len() != track.position.keys.len()
+                || track.position.fps <= 0
+                || track.rotation.keys.is_empty()
+                || track.rotation.frames.len() != track.rotation.keys.len()
+                || track.rotation.fps <= 0
+            {
+                return Err("GPU animation contains an empty or invalid channel".into());
+            }
+            let position_offset = u32::try_from(keys.len())
+                .map_err(|_| "GPU animation position key offset exceeds u32")?;
+            for (&frame, &value) in track.position.frames.iter().zip(&track.position.keys) {
+                if !frame.is_finite() || value.iter().any(|value| !value.is_finite()) {
+                    return Err("GPU animation position key is nonfinite".into());
+                }
+                keys.push(GpuAnimationKey {
+                    frame,
+                    padding: [0.0; 3],
+                    value: [value[0], value[1], value[2], 0.0],
+                });
+            }
+            let rotation_offset = u32::try_from(keys.len())
+                .map_err(|_| "GPU animation rotation key offset exceeds u32")?;
+            for (&frame, &value) in track.rotation.frames.iter().zip(&track.rotation.keys) {
+                let length_squared = value.iter().map(|component| component * component).sum::<f32>();
+                if !frame.is_finite()
+                    || value.iter().any(|component| !component.is_finite())
+                    || !length_squared.is_finite()
+                    || length_squared <= 1.0e-12
+                {
+                    return Err("GPU animation rotation key is invalid".into());
+                }
+                keys.push(GpuAnimationKey {
+                    frame,
+                    padding: [0.0; 3],
+                    value,
+                });
+            }
+            packed_tracks.push(GpuAnimationTrack {
+                bone: u32::try_from(bone)
+                    .map_err(|_| "GPU animation bone index exceeds u32")?,
+                position_offset,
+                position_count: u32::try_from(track.position.keys.len())
+                    .map_err(|_| "GPU animation position track exceeds u32")?,
+                rotation_offset,
+                rotation_count: u32::try_from(track.rotation.keys.len())
+                    .map_err(|_| "GPU animation rotation track exceeds u32")?,
+                position_fps: track.position.fps as f32,
+                rotation_fps: track.rotation.fps as f32,
+                padding: 0,
+            });
+        }
+        if keys.is_empty() || packed_tracks.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(Arc::new(Self {
+            keys: Arc::new(keys),
+            tracks: Arc::new(packed_tracks),
+            action_key,
+        })))
+    }
+}
+
 struct CompiledPosePlan {
     track_bones: Vec<usize>,
     bind_local: Vec<Mat4>,
@@ -166,6 +282,9 @@ pub struct Pose {
     palette_indices_cache: RefCell<Vec<Option<Vec<usize>>>>,
     /// GPU remaps are cached as u32 so the storage buffer can be reused per SKI.
     gpu_palette_indices_cache: RefCell<Vec<Option<Arc<Vec<u32>>>>>,
+    /// Immutable GPU keyframe stream for the active action; reused between frames.
+    gpu_animation: Option<Arc<GpuAnimationClip>>,
+    gpu_animation_seconds: f32,
 }
 
 impl Default for Pose {
@@ -181,6 +300,8 @@ impl Default for Pose {
             palette_cache: RefCell::new(Vec::new()),
             palette_indices_cache: RefCell::new(Vec::new()),
             gpu_palette_indices_cache: RefCell::new(Vec::new()),
+            gpu_animation: None,
+            gpu_animation_seconds: 0.0,
         }
     }
 }
@@ -322,15 +443,29 @@ fn evaluate_into_mode(
         pose.plan = Some(compiled);
         pose.plan_key = Some(key);
         pose.track_cursors.clear();
+        pose.gpu_animation = None;
     }
     let plan = pose.plan.as_ref().ok_or("compiled pose plan is missing")?;
     if plan.track_bones.len() != tracks.len() || plan.bind_local.len() != s.bones.len() {
         return Err("compiled pose plan no longer matches its source".into());
     }
 
-    // Animated joints are overwritten below. Unanimated joints retain
-    // their bind transforms from plan initialization, eliminating a full
-    // bone-matrix copy from every steady-state animation frame.
+    pose.model = model;
+    if !compose_cpu {
+        // The render path does not interpolate channels on the CPU. It retains
+        // this packed action stream and only updates the scalar sample time.
+        if pose.gpu_animation.is_none() && !tracks.is_empty() {
+            pose.gpu_animation = GpuAnimationClip::pack(tracks, &plan.track_bones, action_key)?;
+        }
+        pose.gpu_animation_seconds = seconds;
+        pose.absolute.clear();
+        pose.skin.clear();
+        return Ok(());
+    }
+
+    pose.gpu_animation = None;
+    // CPU consumers (hooks, effects and previews) retain the exact reference
+    // sampling path. The ordinary retained renderer uses the GPU clip above.
     pose.track_cursors.resize(tracks.len(), (0, 0));
     let local = Arc::make_mut(&mut pose.local);
     for ((track, &bone), cursors) in tracks
@@ -346,16 +481,8 @@ fn evaluate_into_mode(
             .rotation
             .sample_from_cursor(seconds, &mut cursors.1)
             .ok_or("missing/nonfinite rotation track")?;
-        // Animation keys are complete local transforms, not deltas from bind.
         local[bone] =
             Mat4::from_rotation_translation(Quat::from_array(rotation), Vec3::from_array(position));
-    }
-
-    pose.model = model;
-    if !compose_cpu {
-        pose.absolute.clear();
-        pose.skin.clear();
-        return Ok(());
     }
     pose.absolute.resize(plan.order.len(), Mat4::IDENTITY);
     pose.skin.resize(plan.order.len(), Mat4::IDENTITY);
@@ -381,6 +508,8 @@ pub struct GpuPoseHierarchy {
     pub parents: Arc<Vec<i32>>,
     pub inverse_bind: Arc<Vec<Mat4>>,
     pub model: Mat4,
+    pub animation: Option<Arc<GpuAnimationClip>>,
+    pub animation_seconds: f32,
 }
 
 /// Build a per-SKI joint map once, including the virtual model matrix slot.
@@ -426,6 +555,8 @@ pub fn gpu_hierarchy_for_skin(
             parents: plan.parents.clone(),
             inverse_bind: plan.initial.clone(),
             model: pose.model,
+            animation: pose.gpu_animation.clone(),
+            animation_seconds: pose.gpu_animation_seconds,
         },
         cache[skin_index]
             .as_ref()
