@@ -206,8 +206,8 @@ struct Targets {
     reflection_height: u32,
     bind: wgpu::BindGroup,
 }
-/// The largest `|x|` or `|z|` a decoded texel of the water normal map holds,
-/// where a decoded component is `texel * 2 - 1`.
+/// The maximum length of the decoded X/Z vector held by a water-normal texel,
+/// where each decoded component is `texel * 2 - 1`.
 ///
 /// The surface displaces its screen-space samples by `n.xz * edge * edge * 0.25`.
 /// `edge` is in `0..1`, so `|n.xz|` is the only unknown, and it is a property of
