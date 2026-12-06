@@ -7567,6 +7567,10 @@ impl Renderer {
                 })
                 .sum::<u32>();
         let mut simple_encoder: Option<wgpu::CommandEncoder> = None;
+        // The main-scene fallback is identical for consecutive distant water
+        // batches. Reuse the refraction target until a nearby clipped pass
+        // overwrites it, rather than copying the full scene once per plane.
+        let mut main_scene_refraction_ready = false;
         for (batch_idx, batch) in visible.iter().enumerate() {
             if batch.simple {
                 if simple_encoder.is_none() {
@@ -7608,10 +7612,17 @@ impl Renderer {
                 self.queue_water_main_runs(matrix, (w, h), refraction_scissor, batch_idx);
             }
             if !refraction_near {
-                let mut fallback = self.device.create_command_encoder(&Default::default());
-                self.water.copy_scene_to_refraction(&mut fallback);
-                self.queue.submit(Some(fallback.finish()));
-            } else if camera.pos.y > plane {
+                if !main_scene_refraction_ready {
+                    let mut fallback = self.device.create_command_encoder(&Default::default());
+                    self.water.copy_scene_to_refraction(&mut fallback);
+                    self.queue.submit(Some(fallback.finish()));
+                    main_scene_refraction_ready = true;
+                }
+            } else {
+                // The clipped render below replaces the main-scene fallback.
+                main_scene_refraction_ready = false;
+            }
+            if refraction_near && camera.pos.y > plane {
                 // Client 0x7cc6ac-0x7cc8b5: render below this plane into
                 // refraction, cleared to the region's water fog color. Fog
                 // distances start just beyond the eye-to-plane height and
@@ -7703,7 +7714,7 @@ impl Renderer {
                     &self.water_terrain_runs,
                 );
                 self.queue.submit(Some(re.finish()));
-            } else {
+            } else if refraction_near {
                 // Client 0x7cca50 renders the sky and the scene above this
                 // water height into its refraction target, using air fog.
                 let mut above = normal;
