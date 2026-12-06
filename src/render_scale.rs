@@ -1161,9 +1161,9 @@ impl RenderScale {
         self.taa_current_jitter
     }
 
-    /// Reproject and accumulate at display resolution. When input and output
-    /// extents differ this becomes temporal upscaling: current colour/depth and
-    /// motion are sampled at render resolution while history remains native.
+    /// Reproject and accumulate at the selected history resolution. When input
+    /// and output extents differ this becomes temporal upscaling: current
+    /// colour/depth and motion are sampled at render resolution.
     pub fn taa_present(
         &mut self,
         device: &wgpu::Device,
@@ -2117,7 +2117,8 @@ mod tests {
         assert_eq!(taa_history_extent((1920, 1080), 100, 8192), (1920, 1080));
         assert_eq!(taa_history_extent((1920, 1080), 200, 8192), (3840, 2160));
         assert_eq!(taa_history_extent((1920, 1080), 200, 3000), (1920, 1080));
-        assert_eq!(taa_history_extent((4096, 2160), 200, 8192), (4096, 2160));
+        assert_eq!(taa_history_extent((4096, 2160), 200, 8192), (8192, 4320));
+        assert_eq!(taa_history_extent((4097, 2160), 200, 8192), (4097, 2160));
     }
 
     #[test]

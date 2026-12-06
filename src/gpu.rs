@@ -11786,7 +11786,8 @@ pub fn run(
                                                 let defaults=ViewSettings::default();
                                                 ui.label(egui::RichText::new("Gold tick and label show the default value").small().weak());
                                                 match settings_tab {
-                                                    0=>{ui.heading("Graphics");use crate::view_settings::Antialiasing as Aa;use crate::view_settings::TaaHistoryClip as Clip;
+                                                    0=>{ui.heading("Graphics");use crate::view_settings::Antialiasing as Aa;
+                                                     use crate::view_settings::TaaHistoryClip as Clip;
                                                     egui::ComboBox::from_label("Antialiasing").selected_text(settings.antialiasing.label()).show_ui(ui,|ui|{
                                                         ui.selectable_value(&mut settings.antialiasing,Aa::Off,"Off");
                                                         ui.selectable_value(&mut settings.antialiasing,Aa::Fxaa,"FXAA");
