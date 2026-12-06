@@ -2164,8 +2164,9 @@ impl RenderScale {
 #[cfg(test)]
 mod tests {
     use super::{
-        halton, mip_bias, mip_gradient_scale, scaled_extent, set_mip_bias, taa_history_extent,
-        taa_jitter_for_frame,
+        halton, mip_bias, mip_gradient_scale, scaled_extent, set_mip_bias,
+        taa_camera_discontinuity, taa_history_estimated_bytes, taa_history_extent,
+        taa_jitter_for_frame, TAA_HISTORY_BUDGET_BYTES,
         TaaParams, LANCZOS_SHADER, MITCHELL_SHADER, MLAA_BLEND_SHADER, MLAA_EDGE_SHADER,
         TAA_SHADER,
     };
