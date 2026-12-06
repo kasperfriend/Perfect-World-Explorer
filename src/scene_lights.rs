@@ -413,7 +413,7 @@ impl StaticGrid {
         &self,
         point: [f32; 3],
         night: f32,
-        primary: Option<([f32; 3], [f32; 4])>,
+        primary: Option<([f32; 3], f32, [f32; 4], [f32; 4], [f32; 3])>,
         out: &mut Vec<crate::model_frame_gpu::ClusterLight>,
     ) {
         out.clear();
@@ -437,10 +437,23 @@ impl StaticGrid {
         let x = (((point[0] - min_x) * INV_CELL) as usize).min(9);
         let z = (((max_z - point[2]) * INV_CELL) as usize).min(9);
         let cell = z * 10 + x;
-        let primary_matches = |position: [f32; 3], diffuse: [f32; 4]| {
-            primary.is_some_and(|(primary_position, primary_diffuse)| {
-                position == primary_position && diffuse == primary_diffuse
-            })
+        let primary_matches = |
+            position: [f32; 3],
+            range: f32,
+            diffuse: [f32; 4],
+            ambient: [f32; 4],
+            attenuation: [f32; 3],
+        | {
+            primary.is_some_and(
+                |(primary_position, primary_range, primary_diffuse, primary_ambient, primary_attenuation)| {
+                    position.map(f32::to_bits) == primary_position.map(f32::to_bits)
+                        && range.to_bits() == primary_range.to_bits()
+                        && diffuse.map(f32::to_bits) == primary_diffuse.map(f32::to_bits)
+                        && ambient.map(f32::to_bits) == primary_ambient.map(f32::to_bits)
+                        && attenuation.map(f32::to_bits)
+                            == primary_attenuation.map(f32::to_bits)
+                },
+            )
         };
         let night = if night.is_finite() {
             night.clamp(0.0, 1.0)
@@ -459,7 +472,15 @@ impl StaticGrid {
                 }
             }
             diffuse[3] = 1.0;
-            if primary_matches(light.position, diffuse) {
+            let mut ambient = light.ambient;
+            if light.flags & 1 != 0 {
+                for component in &mut ambient {
+                    *component *= night;
+                }
+            }
+            ambient[3] = 1.0;
+            let attenuation = [0.0, 0.4, 0.0];
+            if primary_matches(light.position, light.range, diffuse, ambient, attenuation) {
                 continue;
             }
             out.push(crate::model_frame_gpu::ClusterLight {
@@ -470,22 +491,8 @@ impl StaticGrid {
                     light.range,
                 ],
                 color: diffuse,
-                attenuation: [
-                    0.0,
-                    0.4,
-                    0.0,
-                    0.0,
-                ],
-                ambient: {
-                    let mut value = light.ambient;
-                    if light.flags & 1 != 0 {
-                        for component in &mut value {
-                            *component *= night;
-                        }
-                    }
-                    value[3] = 1.0;
-                    value
-                },
+                attenuation: [0.0, 0.4, 0.0, 0.0],
+                ambient,
             });
         }
         for &id in &self.dynamic_cells[cell] {
@@ -497,7 +504,14 @@ impl StaticGrid {
                 2.0 * light.color[2] * intensity,
                 1.0,
             ];
-            if primary_matches(light.position, diffuse) {
+            let ambient = [
+                0.2 * light.color[0] * intensity,
+                0.2 * light.color[1] * intensity,
+                0.2 * light.color[2] * intensity,
+                1.0,
+            ];
+            let attenuation = [0.0, 0.4, 0.0];
+            if primary_matches(light.position, 10.0, diffuse, ambient, attenuation) {
                 continue;
             }
             out.push(crate::model_frame_gpu::ClusterLight {
@@ -509,12 +523,7 @@ impl StaticGrid {
                 ],
                 color: diffuse,
                 attenuation: [0.0, 0.4, 0.0, 0.0],
-                ambient: [
-                    0.2 * light.color[0] * intensity,
-                    0.2 * light.color[1] * intensity,
-                    0.2 * light.color[2] * intensity,
-                    1.0,
-                ],
+                ambient,
             });
         }
     }
