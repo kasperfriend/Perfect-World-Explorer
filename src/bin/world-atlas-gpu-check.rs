@@ -31,6 +31,8 @@ mod texture_resolution;
 pub use diag_stub::diagnostics;
 #[path = "../indirect_args.rs"]
 mod indirect_args;
+#[path = "../hiz.rs"]
+mod hiz;
 #[path = "../world_objects.rs"]
 mod world_objects;
 #[path = "../world_page_cache.rs"]
