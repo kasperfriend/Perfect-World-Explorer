@@ -223,8 +223,8 @@ pub struct SmaaGpu {
     weight_target: crate::mem_stats::TrackedGpuTexture,
     edge_view: wgpu::TextureView,
     weight_view: wgpu::TextureView,
-    area_texture: crate::mem_stats::TrackedGpuTexture,
-    search_texture: crate::mem_stats::TrackedGpuTexture,
+    _area_texture: crate::mem_stats::TrackedGpuTexture,
+    _search_texture: crate::mem_stats::TrackedGpuTexture,
     area_view: wgpu::TextureView,
     search_view: wgpu::TextureView,
     weight_group: wgpu::BindGroup,
@@ -383,8 +383,8 @@ impl SmaaGpu {
             weight_target,
             edge_view,
             weight_view,
-            area_texture,
-            search_texture,
+            _area_texture: area_texture,
+            _search_texture: search_texture,
             area_view,
             search_view,
             weight_group,
@@ -559,7 +559,10 @@ mod tests {
             "while (texCoord.y > end",
             "while (texCoord.y < end",
         ] {
-            assert!(WEIGHT_SHADER.contains(direction), "missing bounded search: {direction}");
+            assert!(
+                WEIGHT_SHADER.contains(direction),
+                "missing bounded search: {direction}"
+            );
         }
         assert!(EDGE_SHADER.contains("textureSampleLevel"));
         assert!(WEIGHT_SHADER.contains("textureSampleLevel"));
@@ -764,8 +767,15 @@ mod tests {
         assert_nonblack_edge_result(&border_result);
         let top_left = &border_result[..4];
         let bottom_right = &border_result[((height - 1) * width * 4 + (width - 1) * 4) as usize..];
-        assert!(top_left[0] > 100, "SMAA lost the bright border corner: {}", top_left[0]);
-        assert!(bottom_right[0] < 24, "SMAA leaked the bright border across the image");
+        assert!(
+            top_left[0] > 100,
+            "SMAA lost the bright border corner: {}",
+            top_left[0]
+        );
+        assert!(
+            bottom_right[0] < 24,
+            "SMAA leaked the bright border across the image"
+        );
 
         // A uniform frame must remain uniform, including its four borders:
         // clamp-to-edge sampling must not manufacture a false edge or tint.
