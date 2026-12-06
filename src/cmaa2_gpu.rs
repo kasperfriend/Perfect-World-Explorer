@@ -12,6 +12,7 @@ const EDGE_GROUP_PIXELS: u32 = 28;
 const CONTROL_BYTES: u64 = 12;
 const ARGUMENT_BYTES: u64 = 12;
 const MAX_CANDIDATES: u64 = 65_536;
+const MAX_CANDIDATE_DISPATCH: u32 = 4_096;
 const MAX_BLEND_ITEMS: u64 = 262_144;
 
 struct Buffers {
@@ -54,9 +55,9 @@ impl Buffers {
                  above this device's {max_binding}-byte storage-binding limit"
             ));
         }
-        // Keep all detected candidates; the args pass limits processing only when
-        // their actual count exceeds MAX_CANDIDATES. This preserves sparse edges.
-        let candidate_bytes = (pixels.div_ceil(4).max(16) * 4).min(max_binding);
+        // Retain a bounded sample list. The indirect args pass samples this list
+        // down to MAX_CANDIDATE_DISPATCH, bounding the expensive Z-line searches.
+        let candidate_bytes = (MAX_CANDIDATES * 4).min(max_binding);
         let item_bytes = (pixels.div_ceil(2).max(32) * 8)
             .min(MAX_BLEND_ITEMS * 8)
             .min(max_binding);
@@ -347,13 +348,14 @@ impl Cmaa2Gpu {
 
 #[cfg(test)]
 mod tests {
-    use super::{MAX_BLEND_ITEMS, MAX_CANDIDATES, SHADER};
+    use super::{MAX_BLEND_ITEMS, MAX_CANDIDATE_DISPATCH, MAX_CANDIDATES, SHADER};
 
     #[test]
     fn work_lists_have_hard_per_frame_caps() {
         assert_eq!(MAX_CANDIDATES, 65_536);
+        assert_eq!(MAX_CANDIDATE_DISPATCH, 4_096);
         assert_eq!(MAX_BLEND_ITEMS, 262_144);
-        assert!(SHADER.contains("MAX_CANDIDATE_COUNT"));
+        assert!(SHADER.contains("const MAX_CANDIDATE_COUNT: u32 = 4096u;"));
         assert!(SHADER.contains("COUNT_CANDIDATE_STRIDE"));
         assert!(SHADER.contains("let candidate_stride = atomicLoad"));
     }

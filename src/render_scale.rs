@@ -50,6 +50,14 @@ fn halton(mut index: u64, base: u64) -> f32 {
     value
 }
 
+fn taa_jitter_for_frame(frame_index: u64, enabled: bool) -> (f32, f32) {
+    if !enabled {
+        return (0.0, 0.0);
+    }
+    let sample = frame_index % 8 + 1;
+    (halton(sample, 2) - 0.5, halton(sample, 3) - 0.5)
+}
+
 /// LOD (mip) bias for the world pass, stored as `f32` bits (`0` = no bias).
 ///
 /// The world atlases are mipmapped, so an upscaled frame would otherwise pick
@@ -1181,6 +1189,8 @@ impl RenderScale {
 
     /// Apply an 8-phase Halton jitter measured in display pixels. The history
     /// storage resolution does not change the projection's jitter amplitude.
+    /// SMAA+TAA disables camera jitter because its final spatial edge resolve otherwise
+    /// swims between samples; temporal history and motion reprojection remain enabled.
     /// The sequence advances only after the matching history resolve is submitted.
     pub fn taa_jittered_matrix(
         &mut self,
@@ -1188,13 +1198,13 @@ impl RenderScale {
         reset: bool,
         history_scale: u8,
         max_dimension: u32,
+        temporal_jitter: bool,
     ) -> glam::Mat4 {
         let history_extent = taa_history_extent(self.output_extent, history_scale, max_dimension);
         if reset || self.taa_extent != history_extent {
             self.reset_taa_history();
         }
-        let sample = self.taa_frame_index % 8 + 1;
-        let jitter = (halton(sample, 2) - 0.5, halton(sample, 3) - 0.5);
+        let jitter = taa_jitter_for_frame(self.taa_frame_index, temporal_jitter);
         self.taa_current_jitter = jitter;
         let mut shear = glam::Mat4::IDENTITY;
         shear.w_axis = glam::Vec4::new(
@@ -2095,6 +2105,7 @@ impl RenderScale {
 mod tests {
     use super::{
         halton, mip_bias, mip_gradient_scale, scaled_extent, set_mip_bias, taa_history_extent,
+        taa_jitter_for_frame,
         TaaParams, LANCZOS_SHADER, MITCHELL_SHADER, MLAA_BLEND_SHADER, MLAA_EDGE_SHADER,
         TAA_SHADER,
     };
@@ -2171,6 +2182,16 @@ mod tests {
             assert!((0.0..1.0).contains(&y));
         }
         assert_ne!(halton(1, 2), halton(2, 2));
+    }
+
+    #[test]
+    fn smaa_taa_keeps_camera_samples_stable_while_taa_keeps_its_sequence() {
+        assert_eq!(taa_jitter_for_frame(0, false), (0.0, 0.0));
+        assert_eq!(taa_jitter_for_frame(7, false), (0.0, 0.0));
+        let samples: Vec<_> = (0..8).map(|frame| taa_jitter_for_frame(frame, true)).collect();
+        assert_eq!(samples.len(), 8);
+        assert!(samples.iter().all(|(x, y)| x.abs() < 0.5 && y.abs() < 0.5));
+        assert_ne!(samples[0], samples[1]);
     }
 
     #[test]
