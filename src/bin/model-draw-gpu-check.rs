@@ -50,11 +50,11 @@ mod model_dds;
 mod model_draw;
 #[path = "../../tools/fixtures/model_draw.rs"]
 mod model_draw_fixture;
-#[path = "../model_draw_gpu.rs"]
 #[path = "../model_frame_gpu.rs"]
 mod model_frame_gpu;
 #[path = "../lod_policy.rs"]
 mod lod_policy;
+#[path = "../model_draw_gpu.rs"]
 mod model_draw_gpu;
 #[path = "../model_light.rs"]
 mod model_light;

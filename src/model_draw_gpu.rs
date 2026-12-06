@@ -279,7 +279,6 @@ pub struct Draw {
 /// Pipeline objects are immutable; thousands of placements must not each
 /// compile and retain the same opaque/alpha pipelines.
 #[derive(Default)]
-#[derive(Default)]
 pub struct ReceiverCache {
     pipelines: std::collections::HashMap<String, std::sync::Arc<raster::Receiver>>,
     frame_model_data: Option<std::sync::Arc<crate::model_frame_gpu::FrameGlobalModelData>>,
@@ -693,7 +692,7 @@ impl Draw {
                     &instance_buffer,
                     &culled_instance_buffer,
                     &uniform,
-                    uniform_base_offset,
+                    mesh_uniform_base_offset,
                     uniform_slot_stride as u32,
                 ),
             }?;
