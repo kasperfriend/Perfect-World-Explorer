@@ -1119,7 +1119,7 @@ mod gpu {
                 && sun_dir.y > super::super::frame::SUN_SHAFT_MIN_DIRECTION_Y;
             let moon_active = moon_term_enabled(
                 frame.celestial_shafts.moon_visible,
-                settings.canopy_moon_shafts,
+                settings.canopy_moon_shafts || (settings.godrays_enabled && settings.godrays_moon_enabled),
             ) && moon_dir.y
                 > super::super::frame::CELESTIAL_SHAFT_MIN_DIRECTION_Y;
             // Directional fog scattering is suppressed while the independent
@@ -1356,7 +1356,9 @@ mod gpu {
             shaft_cpu_ms += dynamic_started.elapsed().as_secs_f64() * 1000.0;
             if let Some(queries) = timestamp_queries {
                 encoder.write_timestamp(queries, crate::gpu::GPU_QUERY_CANOPY_SHAFT_END);
-                encoder.write_timestamp(queries, crate::gpu::GPU_QUERY_CANOPY_FOG_START);
+                if run_fog {
+                    encoder.write_timestamp(queries, crate::gpu::GPU_QUERY_CANOPY_FOG_START);
+                }
             }
 
             let fog_started = Instant::now();
