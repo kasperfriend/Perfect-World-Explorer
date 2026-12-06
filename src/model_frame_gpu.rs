@@ -344,6 +344,8 @@ pub struct GpuAnimationSampler {
     params: wgpu::Buffer,
     output: wgpu::Buffer,
     fps: f32,
+    key_count: u32,
+    interpolation: u32,
 }
 impl GpuAnimationSampler {
     pub fn new(device: &wgpu::Device, track: &GpuAnimationTrack) -> Self {
@@ -400,20 +402,21 @@ impl GpuAnimationSampler {
             module: &shader,
             entry_point: "sample",
         });
-        Self { pipeline, bind_group, params, output, fps: track.fps }
+        Self {
+            pipeline, bind_group, params, output, fps: track.fps,
+            key_count: track.key_count,
+            interpolation: u32::from(track.interpolation == GpuAnimationInterpolation::Quaternion),
+        }
     }
     pub fn dispatch(&self, queue: &wgpu::Queue, encoder: &mut wgpu::CommandEncoder, seconds: f32) -> Result<(), String> {
         if !seconds.is_finite() { return Err("nonfinite GPU animation sample time".into()); }
         let params = AnimationSampleParams {
             frame: seconds.max(0.0) * self.fps,
-            key_count: 0,
-            interpolation: 0,
+            key_count: self.key_count,
+            interpolation: self.interpolation,
             padding: 0,
         };
-        // The key count and interpolation mode are immutable bind-time data. The
-        // uniform's complete values are retained in a CPU-side copy below.
-        let _ = params;
-        let _ = queue;
+        queue.write_buffer(&self.params, 0, bytemuck::bytes_of(&params));
         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: Some("GPU keyframe interpolation"), timestamp_writes: None,
         });
@@ -629,6 +632,17 @@ mod tests {
     fn texture_array_compatible_dimensions_are_exact() {
         assert_eq!((64u32 >> 2).max(1), 16);
         assert_eq!((1u32 >> 4).max(1), 1);
+    }
+    #[test]
+    fn animation_sampling_shader_parses_and_validates() {
+        let module = naga::front::wgsl::parse_str(ANIMATION_SAMPLE_WGSL)
+            .unwrap_or_else(|error| panic!("{}", error.emit_to_string(ANIMATION_SAMPLE_WGSL)));
+        naga::valid::Validator::new(
+            naga::valid::ValidationFlags::all(),
+            naga::valid::Capabilities::all(),
+        )
+        .validate(&module)
+        .expect("GPU animation sampling WGSL must validate");
     }
     #[test]
     fn animation_shader_handles_empty_and_binary_searches() {
