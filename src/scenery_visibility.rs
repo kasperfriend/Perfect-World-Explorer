@@ -39,6 +39,10 @@
 
 use std::collections::{HashMap, HashSet};
 
+#[path = "lod_policy.rs"]
+mod lod_policy;
+use self::lod_policy::UnifiedLodPolicy;
+
 /// Native write sites and constants, kept for traceability.
 #[allow(dead_code)]
 pub mod native {
@@ -504,7 +508,7 @@ impl RegionResidency {
                 let dz = eye[1] - center[1];
                 let d_sq = dx * dx + dz * dz;
                 let was = self.resident.contains(&index);
-                let policy = crate::lod_policy::UnifiedLodPolicy {
+                let policy = UnifiedLodPolicy {
                     near_distance: threshold,
                     far_distance: threshold,
                     hysteresis: margin,

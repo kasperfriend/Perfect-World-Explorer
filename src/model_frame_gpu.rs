@@ -53,7 +53,7 @@ impl Default for FrameModelRecord {
     }
 }
 
-/// A growable, frame-owned storage arena. Each model receives a stable record
+/// A bounded frame-owned uniform arena. Each model receives a stable record
 /// index; main/reflection/refraction records occupy separate view planes.
 pub struct FrameGlobalModelData {
     buffer: Arc<crate::mem_stats::TrackedGpuBuffer>,

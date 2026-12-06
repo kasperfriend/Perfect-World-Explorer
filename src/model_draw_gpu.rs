@@ -281,21 +281,25 @@ pub struct Draw {
 #[derive(Default)]
 pub struct ReceiverCache {
     pipelines: std::collections::HashMap<String, std::sync::Arc<raster::Receiver>>,
-    frame_model_data: Option<std::sync::Arc<crate::model_frame_gpu::FrameGlobalModelData>>,
+    frame_model_data: Vec<std::sync::Arc<crate::model_frame_gpu::FrameGlobalModelData>>,
 }
 impl ReceiverCache {
-    fn frame_model_data(
+    fn allocate_frame_model_records(
         &mut self,
         device: &wgpu::Device,
-    ) -> Result<std::sync::Arc<crate::model_frame_gpu::FrameGlobalModelData>, String> {
-        if self.frame_model_data.is_none() {
-            self.frame_model_data = Some(std::sync::Arc::new(
-                crate::model_frame_gpu::FrameGlobalModelData::new(
-                    device, 8192, raster::VIEW_UNIFORM_SLOTS as u32,
-                )?,
-            ));
+        count: u32,
+    ) -> Result<(std::sync::Arc<crate::model_frame_gpu::FrameGlobalModelData>, u32), String> {
+        for arena in &self.frame_model_data {
+            if let Ok(first) = arena.allocate_records(count) {
+                return Ok((std::sync::Arc::clone(arena), first));
+            }
         }
-        Ok(std::sync::Arc::clone(self.frame_model_data.as_ref().unwrap()))
+        let arena = std::sync::Arc::new(crate::model_frame_gpu::FrameGlobalModelData::new(
+            device, count.max(8192), raster::VIEW_UNIFORM_SLOTS as u32,
+        )?);
+        let first = arena.allocate_records(count)?;
+        self.frame_model_data.push(std::sync::Arc::clone(&arena));
+        Ok((arena, first))
     }
     /// Drop pipelines which no live receiving draw owns. Kept draws pin their
     /// shared receivers; re-entering a cold region can recreate its variants.
@@ -524,10 +528,10 @@ impl Draw {
             None => None,
         };
         let mut meshes = Vec::with_capacity(prepared.len());
-        let frame_model_data = receivers.frame_model_data(device)?;
         let record_count = u32::try_from(prepared.len().max(1))
             .map_err(|_| "too many model meshes for frame-global storage")?;
-        let first_record = frame_model_data.allocate_records(record_count)?;
+        let (frame_model_data, first_record) =
+            receivers.allocate_frame_model_records(device, record_count)?;
         let uniform_mesh_stride = frame_model_data.record_stride();
         let uniform_slot_stride = frame_model_data.view_stride();
         let uniform_base_offset = first_record as u64 * uniform_mesh_stride;
