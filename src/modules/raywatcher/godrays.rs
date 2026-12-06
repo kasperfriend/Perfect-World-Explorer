@@ -27,7 +27,7 @@ impl GodRayQuality {
         }
     }
     pub const fn steps(self) -> u32 {
-        match self { Self::Low => 16, Self::Medium => 20, Self::High => 24 }
+        match self { Self::Low => 16, Self::Medium => 24, Self::High => 32 }
     }
     /// Shared light maps refresh at the cadence required by the active volume
     /// consumer; lower quality may reuse them for one additional frame.
@@ -65,7 +65,7 @@ pub fn stop_before_surface(max_distance: f32, surface_distance: f32) -> f32 {
 pub fn step_distance(step: u32, jitter: f32, steps: u32, max_distance: f32) -> f32 {
     let count = steps.max(1) as f32;
     let u = ((step as f32 + jitter.clamp(0.0, 0.999_999)) / count).clamp(0.0, 1.0);
-    u.powf(1.65) * max_distance.max(0.0)
+    u.powf(1.45) * max_distance.max(0.0)
 }
 
 pub fn phase_hg(cos_theta: f32, anisotropy: f32) -> f32 {
@@ -194,6 +194,8 @@ mod gpu {
         history_index: usize,
         previous_view_projection: Option<Mat4>,
         previous_sources: Option<(bool,bool)>,
+        previous_light_directions: Option<(Vec3, Vec3)>,
+        previous_map_centers: Option<(Vec3, Vec3)>,
         active: bool,
         composite_module: wgpu::ShaderModule,
         composite_layout: wgpu::BindGroupLayout,
@@ -253,7 +255,7 @@ mod gpu {
                 march_layout,temporal_layout,march_pipeline,temporal_pipeline,
                 march_params:uniform_buffer::<MarchParams>(device,"raywatcher god-ray march params"),
                 temporal_params:uniform_buffer::<TemporalParams>(device,"raywatcher god-ray temporal params"),
-                targets,extent,half_extent,history_index:0,previous_view_projection:None,previous_sources:None,active:false,
+                targets,extent,half_extent,history_index:0,previous_view_projection:None,previous_sources:None,previous_light_directions:None,previous_map_centers:None,active:false,
                 composite_module,composite_layout,composite_pipelines:Vec::new(),
             }
         }
@@ -262,11 +264,11 @@ mod gpu {
             if self.extent==extent { return; }
             let (targets,half)=make_targets(device,extent);
             self.targets=targets;self.extent=extent;self.half_extent=half;self.history_index=0;
-            self.previous_view_projection=None;self.previous_sources=None;self.active=false;
+            self.previous_view_projection=None;self.previous_sources=None;self.previous_light_directions=None;self.previous_map_centers=None;self.active=false;
         }
 
         pub(crate) fn invalidate_history(&mut self) {
-            self.active=false;self.history_index=0;self.previous_view_projection=None;self.previous_sources=None;
+            self.active=false;self.history_index=0;self.previous_view_projection=None;self.previous_sources=None;self.previous_light_directions=None;self.previous_map_centers=None;
         }
 
         pub(crate) fn record(
@@ -329,8 +331,16 @@ mod gpu {
                     wgpu::BindGroupEntry{binding:6,resource:wgpu::BindingResource::TextureView(&self.targets.raw_view)},
                 ]});
             let camera_cut=frame.history_valid==0;
+            let light_directions=(sun_transform.direction,moon_transform.direction);
+            let map_centers=(sun_transform.center,moon_transform.center);
             let source_changed=self.previous_sources.is_some_and(|old|old!=sources);
-            let history_valid=self.previous_view_projection.is_some()&&!camera_cut&&!source_changed;
+            let light_changed=self.previous_light_directions.is_some_and(|old|
+                (sun_on && old.0.dot(light_directions.0)<0.99995)
+                || (moon_on && old.1.dot(light_directions.1)<0.99995));
+            let map_recentered=self.previous_map_centers.is_some_and(|old|
+                (sun_on && old.0.distance(map_centers.0)>64.0)
+                || (moon_on && old.1.distance(map_centers.1)>64.0));
+            let history_valid=self.previous_view_projection.is_some()&&!camera_cut&&!source_changed&&!light_changed&&!map_recentered;
             let previous_vp=self.previous_view_projection.unwrap_or(unjittered_view_projection);
             let temporal=TemporalParams {
                 previous_vp_times_current_inverse:(previous_vp*frame.inv_view_projection).to_cols_array_2d(),
@@ -368,7 +378,8 @@ mod gpu {
                 encoder.write_timestamp(queries, crate::gpu::GPU_QUERY_GODRAYS_END);
             }
             self.history_index=write;self.previous_view_projection=Some(unjittered_view_projection);
-            self.previous_sources=Some(sources);self.active=true;
+            self.previous_sources=Some(sources);self.previous_light_directions=Some(light_directions);
+            self.previous_map_centers=Some(map_centers);self.active=true;
             if frame.frame % 60 == 0 {
                 crate::diag!(TimingFrame, "[Raywatcher][GodRays] frame={} encode_cpu_ms={:.3} march=exponential steps={} half_extent={}x{} distance={:.0} intensity={:.2}",
                     frame.frame, encode_started.elapsed().as_secs_f64() * 1000.0, settings.godrays_quality.steps(), hw, hh,
@@ -431,13 +442,19 @@ fn static_visibility(map_tex:texture_2d<f32>,uv:vec2<f32>,depth:f32)->vec2<f32>{
  let dim=vec2<i32>(textureDimensions(map_tex));let pos=uv*vec2<f32>(dim)-vec2<f32>(0.5);
  let base=vec2<i32>(floor(pos));let f=fract(pos);
  var v=0.0;var wsum=0.0;var lo=1.0;var hi=0.0;
+ var nearest=0.0;var nearest_weight=-1.0;
  for(var y=0;y<2;y=y+1){for(var x=0;x<2;x=x+1){
   let coord=base+vec2<i32>(x,y);if(any(coord<vec2<i32>(0))||any(coord>=dim)){continue;}
   let d=textureLoad(map_tex,coord,0);let vis=select(clamp(d.x,0.0,1.0),0.0,depth<d.y&&d.y<p.config.y);
   let w=select(1.0-f.x,f.x,x==1)*select(1.0-f.y,f.y,y==1);
   v+=vis*w;wsum+=w;lo=min(lo,vis);hi=max(hi,vis);
+  if(w>nearest_weight){nearest=vis;nearest_weight=w;}
  }}
- return vec2<f32>(select(1.0,v/max(wsum,1e-5),wsum>0.0),hi-lo);
+ let average=select(1.0,v/max(wsum,1e-5),wsum>0.0);
+ let edge=smoothstep(0.18,0.72,hi-lo);
+ // Preserve thin opaque silhouettes where bilinear filtering washes blockers
+ // into weak penumbrae; smooth regions retain the original bilinear result.
+ return vec2<f32>(mix(average,nearest,edge*0.55),hi-lo);
 }
 fn dynamic_visibility(tex:texture_depth_2d,uv:vec2<f32>,depth:f32)->vec2<f32>{
  // Outside the finite light-map footprint there is no visibility proof.
@@ -455,12 +472,19 @@ fn dynamic_visibility(tex:texture_depth_2d,uv:vec2<f32>,depth:f32)->vec2<f32>{
  let vc=select(0.0,1.0,c>=1.0||depth>=c*p.config.y);
  let vd=select(0.0,1.0,d>=1.0||depth>=d*p.config.y);
  let lo=min(min(va,vb),min(vc,vd));let hi=max(max(va,vb),max(vc,vd));
- return vec2<f32>(mix(mix(va,vb,f.x),mix(vc,vd,f.x),f.y),hi-lo);
+ let average=mix(mix(va,vb,f.x),mix(vc,vd,f.x),f.y);
+ let nearest=select(select(va,vb,f.x>=0.5),select(vc,vd,f.x>=0.5),f.y>=0.5);
+ let edge=smoothstep(0.18,0.72,hi-lo);
+ // Preserve moving thin occluders without making every shadow nearest-neighbour.
+ return vec2<f32>(mix(average,nearest,edge*0.45),hi-lo);
 }
 fn hg(c:f32,g:f32)->f32{let gg=clamp(g,-0.95,0.95);let den=pow(max(1.0+gg*gg-2.0*gg*clamp(c,-1.0,1.0),1e-5),1.5);return (1.0-gg*gg)/(12.5663706*den);}
 fn hash_noise(pixel:vec2<u32>,frame:u32)->f32{
- let v=vec2<f32>(pixel)+f32(frame&63u)*vec2<f32>(0.754877666,0.569840296);
- return fract(52.9829189*fract(dot(v,vec2<f32>(0.06711056,0.00583715))));
+ // Interleaved-gradient noise has a flatter local spectrum than a basic hash.
+ // Golden-ratio frame rotation prevents static bands and visible repetition.
+ let p=vec2<f32>(pixel);
+ let spatial=fract(52.9829189*fract(dot(p,vec2<f32>(0.06711056,0.00583715))));
+ return fract(spatial+f32(frame&255u)*0.618033989);
 }
 @compute @workgroup_size(8,8,1)
 fn godray_march(@builtin(global_invocation_id) id:vec3<u32>){
@@ -484,15 +508,27 @@ fn godray_march(@builtin(global_invocation_id) id:vec3<u32>){
  }
  if(max_dist<=1.0){textureStore(out_rays,vec2<i32>(id.xy),vec4<f32>(0.0));return;}
  let steps=max(p.quality.y,16u);let jitter=hash_noise(id.xy,p.quality.x);
- let sun_phase=hg(dot(ray,p.sun_dir.xyz),p.medium.w)*12.5663706;
- let moon_phase=hg(dot(ray,p.moon_dir.xyz),0.42)*12.5663706;
- var trans=1.0;var radiance=vec3<f32>(0.0);var prev=0.0;
+ let sun_cos=dot(ray,p.sun_dir.xyz);let moon_cos=dot(ray,p.moon_dir.xyz);
+ let sun_phase=hg(sun_cos,p.medium.w)*12.5663706;
+ let moon_phase=hg(moon_cos,0.32)*12.5663706;
+ let sun_soft_phase=hg(sun_cos,0.22)*12.5663706;
+ let moon_soft_phase=hg(moon_cos,0.16)*12.5663706;
+ let sun_horizon=smoothstep(0.015,0.12,p.sun_dir.y);
+ let moon_horizon=smoothstep(0.01,0.09,p.moon_dir.y);
+ var trans=1.0;var radiance=vec3<f32>(0.0);
  for(var i=0u;i<steps;i=i+1u){
-  let u=(f32(i)+jitter)/f32(steps);let t=pow(clamp(u,0.0,1.0),1.65)*max_dist;
-  let ds=max(t-prev,0.0);prev=t;if(ds<=0.0){continue;}
+  let u0=f32(i)/f32(steps);let u1=f32(i+1u)/f32(steps);
+  let t0=pow(u0,1.45)*max_dist;let t1=pow(u1,1.45)*max_dist;
+  // Jitter only the evaluation point, not the interval boundaries: every
+  // segment is integrated and the final tail is no longer dropped.
+  let sample_u=mix(u0,u1,0.2+jitter*0.6);
+  let t=pow(sample_u,1.45)*max_dist;let ds=max(t1-t0,0.0);
+  if(ds<=0.0){continue;}
   let world=p.eye.xyz+ray*t;
   let height=clamp((world.y-p.medium.z)/max(p.medium.y,1.0),0.0,1.0);
-  let density=p.medium.x*mix(0.25,1.0,height);
+  // Atmospheric density decreases with altitude rather than increasing above
+  // the horizon, avoiding an artificial bright high-altitude fog wash.
+  let density=p.medium.x*mix(1.0,0.32,height);
   let attenuation=exp(-density*ds);
   var source=vec3<f32>(0.0);
   if(p.quality.z!=0u){
@@ -502,7 +538,9 @@ fn godray_march(@builtin(global_invocation_id) id:vec3<u32>){
    let dynamic_data=dynamic_visibility(dynamic_sun,suv,d);
    let vis=static_data.x*dynamic_data.x;
    let contrast=max(static_data.y,dynamic_data.y);
-   source+=p.sun_colour.rgb*(sun_phase*vis*smoothstep(0.02,0.35,contrast));
+   let sharp=vis*smoothstep(0.02,0.35,contrast);
+   let soft=vis*smoothstep(0.01,0.62,contrast);
+   source+=p.sun_colour.rgb*sun_horizon*(sun_phase*sharp+sun_soft_phase*soft*0.10);
   }
   if(p.quality.w!=0u){
    let muv=map_uv(world,p.moon_center.xyz,p.moon_right.xyz,p.moon_up.xyz);
@@ -511,7 +549,9 @@ fn godray_march(@builtin(global_invocation_id) id:vec3<u32>){
    let dynamic_data=dynamic_visibility(dynamic_moon,muv,d);
    let vis=static_data.x*dynamic_data.x;
    let contrast=max(static_data.y,dynamic_data.y);
-   source+=p.moon_colour.rgb*(0.12*moon_phase*vis*smoothstep(0.02,0.35,contrast));
+   let sharp=vis*smoothstep(0.02,0.35,contrast);
+   let soft=vis*smoothstep(0.01,0.62,contrast);
+   source+=p.moon_colour.rgb*moon_horizon*(0.12*moon_phase*sharp+0.012*moon_soft_phase*soft);
   }
   radiance+=trans*(1.0-attenuation)*source;
   trans*=attenuation;if(trans<0.01){break;}
@@ -636,8 +676,8 @@ mod tests {
             .unwrap_or_else(|error| panic!("{label} WGSL validation failed: {error:?}"));
         }
     }
-    #[test] fn quality_steps(){assert_eq!(GodRayQuality::Low.steps(),16);assert_eq!(GodRayQuality::Medium.steps(),20);assert_eq!(GodRayQuality::High.steps(),24);assert_eq!(GodRayQuality::Low.sun_refresh_frames(),2);assert_eq!(GodRayQuality::High.sun_refresh_frames(),1);}
-    #[test] fn exponential_steps_are_monotonic(){let d:Vec<_>=(0..24).map(|i|step_distance(i,0.5,24,2048.0)).collect();assert!(d.windows(2).all(|w|w[1]>w[0]));assert!(d[3]<204.8&&d[23]>1843.2);}
+    #[test] fn quality_steps(){assert_eq!(GodRayQuality::Low.steps(),16);assert_eq!(GodRayQuality::Medium.steps(),24);assert_eq!(GodRayQuality::High.steps(),32);assert_eq!(GodRayQuality::Low.sun_refresh_frames(),2);assert_eq!(GodRayQuality::High.sun_refresh_frames(),1);}
+    #[test] fn exponential_steps_are_monotonic(){let d:Vec<_>=(0..32).map(|i|step_distance(i,0.5,32,2048.0)).collect();assert!(d.windows(2).all(|w|w[1]>w[0]));assert!(d[3]<204.8&&d[31]>1843.2);}
     #[test] fn phase_is_finite_and_positive(){for c in [-1.0,-0.5,0.0,0.5,1.0]{let v=phase_hg(c,0.65);assert!(v.is_finite()&&v>0.0);}}
     #[test] fn horizon_and_visibility_gate_sources(){assert!(source_enabled(true,0.2,false));assert!(!source_enabled(true,-0.2,false));assert!(!source_enabled(false,0.8,true));assert!(source_enabled(true,0.2,true));}
     #[test] fn temporal_rejection_is_bounded(){assert!(reject_history(0.0,0.0,true,false));assert!(reject_history(0.0,0.0,false,true));assert!(reject_history(49.0,0.0,false,false));assert!(!reject_history(2.0,3.0,false,false));}
