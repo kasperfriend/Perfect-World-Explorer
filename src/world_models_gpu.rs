@@ -4435,8 +4435,7 @@ fn refresh_cached_point_light(
             }),
             &mut slot.cluster_lights,
         );
-        slot.light_cache_batch_hash =
-            cached_cluster_light_batch_hash(point, &slot.cluster_lights);
+        slot.light_cache_batch_hash = cached_cluster_light_batch_hash(point, &slot.cluster_lights);
         point
     };
     point
