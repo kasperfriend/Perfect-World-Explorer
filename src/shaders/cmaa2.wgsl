@@ -55,7 +55,7 @@ const EXTRA_SHARPNESS: bool = false;
 @group(0) @binding(3) var<storage, read_write> edge_store: array<u32>;
 // Counters: 0 shape candidates, 1 deferred blend items.
 @group(0) @binding(4) var<storage, read_write> control: array<atomic<u32>>;
-@group(0) @binding(5) var<storage, read_write> candidates: array<u32>;
+@group(0) @binding(5) var<storage, read_write> candidates: array<atomic<u32>>;
 @group(0) @binding(6) var<storage, read_write> heads: array<atomic<u32>>;
 @group(0) @binding(7) var<storage, read_write> items: array<vec2<u32>>;
 // Indirect dispatch arguments: x, y, z of the candidate pass.
@@ -69,6 +69,8 @@ const NO_ITEM: u32 = 0xFFFFFFFFu;
 const COUNT_CANDIDATES: u32 = 0u;
 const COUNT_ITEMS: u32 = 1u;
 const COUNT_CANDIDATE_STRIDE: u32 = 2u;
+const COUNT_CANDIDATE_START: u32 = 3u;
+const COUNT_CANDIDATE_LIMIT: u32 = 4u;
 const MAX_LINE_LENGTH: f32 = 86.0;
 const SYMMETRY_CORRECTION: f32 = 0.22;
 const EDGE_KERNEL: u32 = 16u;
@@ -249,8 +251,13 @@ fn collect_candidates(pixel: vec2<i32>) -> u32 {
         let at = pixel + vec2<i32>(i32(i & 1u), i32(i >> 1u));
         if corner != 0.0 && in_image(at) {
             let slot = atomicAdd(&control[COUNT_CANDIDATES], 1u);
-            if slot < arrayLength(&candidates) {
-                candidates[slot] = pixel_index(at);
+            let capacity = arrayLength(&candidates);
+            if capacity > 0u {
+                // A bounded ring keeps a representative spread of the whole
+                // frame even when the edge map produces more candidates than
+                // the storage-binding limit can hold. Atomic stores make wrap
+                // collisions well-defined on every backend.
+                atomicStore(&candidates[slot % capacity], pixel_index(at));
             }
         }
         packed |= pack_edges(e) << (4u * i);
@@ -306,13 +313,15 @@ fn cmaa2_edges(
 
 @compute @workgroup_size(1, 1, 1)
 fn cmaa2_candidate_args() {
-    let count = min(atomicLoad(&control[COUNT_CANDIDATES]), arrayLength(&candidates));
-    // Preserve every candidate in ordinary scenes. Only oversubscribed frames
-    // stride through the candidate list, with the indirect dispatch bounded to
-    // MAX_CANDIDATE_COUNT invocations.
-    let candidate_stride = max(1u, (count + MAX_CANDIDATE_COUNT - 1u) / MAX_CANDIDATE_COUNT);
+    let total = atomicLoad(&control[COUNT_CANDIDATES]);
+    let capacity = arrayLength(&candidates);
+    let retained = min(total, capacity);
+    let start = total - retained;
+    let budget = min(atomicLoad(&control[COUNT_CANDIDATE_LIMIT]), MAX_CANDIDATE_COUNT);
+    let candidate_stride = max(1u, (retained + max(budget, 1u) - 1u) / max(budget, 1u));
+    atomicStore(&control[COUNT_CANDIDATE_START], start);
     atomicStore(&control[COUNT_CANDIDATE_STRIDE], candidate_stride);
-    let dispatch_count = (count + candidate_stride - 1u) / candidate_stride;
+    let dispatch_count = (retained + candidate_stride - 1u) / candidate_stride;
     let groups = (dispatch_count + CANDIDATE_THREADS - 1u) / CANDIDATE_THREADS;
     let x = min(groups, DISPATCH_ROW);
     dispatch_args[0] = x;
@@ -551,9 +560,11 @@ fn cmaa2_candidates(
     let dispatch_index = (group.y * groups.x + group.x) * CANDIDATE_THREADS + local;
     let candidate_stride = atomicLoad(&control[COUNT_CANDIDATE_STRIDE]);
     let candidate = dispatch_index * candidate_stride;
-    let count = min(atomicLoad(&control[COUNT_CANDIDATES]), arrayLength(&candidates));
-    if candidate < count {
-        process_candidate(pixel_at(candidates[candidate]));
+    let capacity = arrayLength(&candidates);
+    let retained = min(atomicLoad(&control[COUNT_CANDIDATES]), capacity);
+    if candidate < retained && capacity > 0u {
+        let ring_index = (atomicLoad(&control[COUNT_CANDIDATE_START]) + candidate) % capacity;
+        process_candidate(pixel_at(atomicLoad(&candidates[ring_index])));
     }
     workgroupBarrier();
     expand_blend_items(local);
