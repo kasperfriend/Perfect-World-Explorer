@@ -231,11 +231,13 @@ fn render_models<'a>(
         asset: &assembly.body,
         poses: &meshes.body,
     });
-    models.push(RenderModel {
-        part: ModelPart::Face,
-        asset: &assembly.face,
-        poses: &meshes.face,
-    });
+    if let Some(face) = &assembly.face {
+        models.push(RenderModel {
+            part: ModelPart::Face,
+            asset: face,
+            poses: &meshes.face,
+        });
+    }
     models.extend(
         assembly
             .weapons
