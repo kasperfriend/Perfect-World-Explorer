@@ -274,7 +274,7 @@ pub struct Draw {
     skin_params_stride: u64,
     skin_params_upload_scratch: std::cell::RefCell<Vec<u8>>,
     /// Shared compatible texture arrays backing the material D2Array views.
-    texture_arrays: Vec<crate::model_frame_gpu::ModelTextureArray>,
+    texture_arrays: Vec<std::sync::Arc<crate::model_frame_gpu::ModelTextureArray>>,
     texture_count: usize,
 }
 /// Pipeline objects are immutable; thousands of placements must not each
@@ -283,6 +283,14 @@ pub struct Draw {
 pub struct ReceiverCache {
     pipelines: std::collections::HashMap<String, std::sync::Arc<raster::Receiver>>,
     frame_model_data: Vec<std::sync::Arc<crate::model_frame_gpu::FrameGlobalModelData>>,
+    /// Texture arrays shared by retained draws; source Arcs prevent pointer-key reuse.
+    shared_texture_layers: std::collections::HashMap<usize, SharedTextureLayer>,
+}
+struct SharedTextureLayer {
+    source: std::sync::Arc<model_texture_gpu::TrackedTexture>,
+    array: std::sync::Arc<crate::model_frame_gpu::ModelTextureArray>,
+    view: std::sync::Arc<wgpu::TextureView>,
+    layer: u32,
 }
 impl ReceiverCache {
     fn allocate_frame_model_records(
@@ -487,11 +495,26 @@ impl Draw {
             };
             glosses.push(index);
         }
-        // Group only exact-compatible uploaded textures. Incompatible or
-        // externally tracked textures remain valid one-layer array views.
+        // Reuse array layers retained by ReceiverCache before grouping new
+        // textures. Pointer identity is stable because each cache entry keeps
+        // the source Arc alive for as long as its array layer is addressable.
         let texture_count = textures.len();
+        let mut texture_views: Vec<Option<std::sync::Arc<wgpu::TextureView>>> =
+            (0..texture_count).map(|_| None).collect();
+        let mut texture_layers = vec![0u32; texture_count];
+        let mut texture_arrays: Vec<std::sync::Arc<crate::model_frame_gpu::ModelTextureArray>> =
+            Vec::new();
         let mut groups: Vec<((u32, u32, u32, wgpu::TextureFormat), Vec<usize>)> = Vec::new();
         for (index, texture) in textures.iter().enumerate() {
+            let identity = std::sync::Arc::as_ptr(texture) as usize;
+            if let Some(shared) = receivers.shared_texture_layers.get(&identity) {
+                texture_views[index] = Some(std::sync::Arc::clone(&shared.view));
+                texture_layers[index] = shared.layer;
+                if !texture_arrays.iter().any(|array| std::sync::Arc::ptr_eq(array, &shared.array)) {
+                    texture_arrays.push(std::sync::Arc::clone(&shared.array));
+                }
+                continue;
+            }
             let Some(key) = texture.array_compatibility() else {
                 continue;
             };
@@ -501,38 +524,36 @@ impl Draw {
                 groups.push((key, vec![index]));
             }
         }
-        let mut texture_arrays = Vec::new();
-        let mut texture_views: Vec<Option<std::sync::Arc<wgpu::TextureView>>> =
-            (0..texture_count).map(|_| None).collect();
-        let mut texture_layers = vec![0u32; texture_count];
         let mut array_encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("compact compatible model textures into shared arrays"),
+            label: Some("share compatible model textures across retained draws"),
         });
         let mut copied_any = false;
         let max_layers = device.limits().max_texture_array_layers.max(1) as usize;
         for ((width, height, mip_count, format), members) in groups {
-            // Split very large compatible sets rather than failing a whole draw
-            // when a device's array-layer limit is lower than the asset count.
             for chunk in members.chunks(max_layers) {
                 if chunk.len() < 2 {
                     continue;
                 }
                 let mut array = crate::model_frame_gpu::ModelTextureArray::new(
-                    device,
-                    width,
-                    height,
-                    mip_count,
-                    chunk.len() as u32,
-                    format,
+                    device, width, height, mip_count, chunk.len() as u32, format,
                 )?;
-                for (layer, &index) in chunk.iter().enumerate() {
-                    let copied = array.push_texture(&mut array_encoder, &textures[index])?;
-                    debug_assert_eq!(copied, layer as u32);
-                    texture_layers[index] = copied;
-                }
-                let view = array.view_arc();
+                let mut inserted = Vec::with_capacity(chunk.len());
                 for &index in chunk {
+                    let layer = array.push_texture(&mut array_encoder, &textures[index])?;
+                    inserted.push((index, layer));
+                }
+                let array = std::sync::Arc::new(array);
+                let view = array.view_arc();
+                for (index, layer) in inserted {
+                    let identity = std::sync::Arc::as_ptr(&textures[index]) as usize;
+                    receivers.shared_texture_layers.insert(identity, SharedTextureLayer {
+                        source: std::sync::Arc::clone(&textures[index]),
+                        array: std::sync::Arc::clone(&array),
+                        view: std::sync::Arc::clone(&view),
+                        layer,
+                    });
                     texture_views[index] = Some(std::sync::Arc::clone(&view));
+                    texture_layers[index] = layer;
                 }
                 texture_arrays.push(array);
                 copied_any = true;
@@ -541,8 +562,8 @@ impl Draw {
         if copied_any {
             queue.submit(Some(array_encoder.finish()));
         }
-        // Every ungrouped texture is exposed as a one-layer D2Array. This keeps
-        // one shader/layout path without resampling incompatible source assets.
+        // A compatible group may be populated by this draw or a previous one.
+        // Anything still ungrouped uses its original texture as a one-layer view.
         for (index, texture) in textures.iter().enumerate() {
             if texture_views[index].is_none() {
                 texture_views[index] = Some(std::sync::Arc::new(texture.single_layer_array_view()));
