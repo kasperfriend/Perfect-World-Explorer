@@ -540,11 +540,10 @@ fn same_animation_clip_content(
     left.content_key == right.content_key
         && left.keys.len() == right.keys.len()
         && left.tracks.len() == right.tracks.len()
-        && bytemuck::cast_slice::<crate::skeleton_pose::GpuAnimationKey, u8>(
-            left.keys.as_slice(),
-        ) == bytemuck::cast_slice::<crate::skeleton_pose::GpuAnimationKey, u8>(
-            right.keys.as_slice(),
-        )
+        && bytemuck::cast_slice::<crate::skeleton_pose::GpuAnimationKey, u8>(left.keys.as_slice())
+            == bytemuck::cast_slice::<crate::skeleton_pose::GpuAnimationKey, u8>(
+                right.keys.as_slice(),
+            )
         && bytemuck::cast_slice::<crate::skeleton_pose::GpuAnimationTrack, u8>(
             left.tracks.as_slice(),
         ) == bytemuck::cast_slice::<crate::skeleton_pose::GpuAnimationTrack, u8>(
@@ -740,11 +739,7 @@ fn create_skin_palette_buffer(
             return Err("GPU animation clip does not match the retained skeleton".into());
         }
         let stream = match shared_animation_stream {
-            Some(stream)
-                if same_animation_clip_content(&stream.clip, clip) =>
-            {
-                stream
-            }
+            Some(stream) if same_animation_clip_content(&stream.clip, clip) => stream,
             Some(_) => {
                 return Err("shared GPU animation stream belongs to a different action".into())
             }
@@ -1250,7 +1245,10 @@ impl ClusterLightingBuffers {
         capacity: usize,
     ) -> Result<std::sync::Arc<Self>, String> {
         let capacity = capacity.clamp(1, crate::model_frame_gpu::MAX_CLUSTER_LIGHTS);
-        let header = crate::model_frame_gpu::ClusterHeader { offset: 0, count: 0 };
+        let header = crate::model_frame_gpu::ClusterHeader {
+            offset: 0,
+            count: 0,
+        };
         let dummy_light = crate::model_frame_gpu::ClusterLight {
             position_radius: [0.0; 4],
             color: [0.0; 4],
@@ -1319,14 +1317,11 @@ impl ClusterLightingBuffers {
         }
         let header = crate::model_frame_gpu::ClusterHeader {
             offset: 0,
-            count: u32::try_from(lights.len())
-                .map_err(|_| "clustered light count exceeds u32")?,
+            count: u32::try_from(lights.len()).map_err(|_| "clustered light count exceeds u32")?,
         };
         queue.write_buffer(&self.headers, 0, bytemuck::bytes_of(&header));
         if !lights.is_empty() {
-            let indices: Vec<u32> = (0..lights.len())
-                .map(|index| index as u32)
-                .collect();
+            let indices: Vec<u32> = (0..lights.len()).map(|index| index as u32).collect();
             queue.write_buffer(&self.indices, 0, bytemuck::cast_slice(&indices));
             queue.write_buffer(&self.lights, 0, bytemuck::cast_slice(lights));
         }
