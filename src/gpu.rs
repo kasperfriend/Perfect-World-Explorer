@@ -11931,6 +11931,12 @@ pub fn run(
                                                         settings.upscaling = crate::UpscaleMethod::Off;
                                                         settings.upscale_quality = crate::UpscaleQuality::Quality;
                                                     }
+                                                    // Leaving a vendor-native AA mode must also disable the provider
+                                                    // that supplied it; otherwise "Off" would leave Native AA running.
+                                                    if vendor_native_aa && settings.antialiasing == Aa::Off {
+                                                        settings.upscaling = crate::UpscaleMethod::Off;
+                                                        settings.upscale_quality = crate::UpscaleQuality::Quality;
+                                                    }
                                                     match settings.antialiasing {
                                                         Aa::Dlaa=>{settings.upscaling=crate::UpscaleMethod::Dlss;settings.upscale_quality=crate::UpscaleQuality::NativeAa;}
                                                         Aa::Fsr3NativeAa=>{settings.upscaling=crate::UpscaleMethod::Fsr3;settings.upscale_quality=crate::UpscaleQuality::NativeAa;}
