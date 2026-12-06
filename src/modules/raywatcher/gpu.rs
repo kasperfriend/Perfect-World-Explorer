@@ -5771,7 +5771,7 @@ impl RaywatcherGpu {
                     super::godrays::GodRaysGpu::new(device, self.render_extent)
                 });
                 godrays.record(
-                    device, queue, encoder, params, settings,
+                    device, queue, encoder, params, settings, timestamp_queries,
                     &self.depth, &self.motion, &self.motion_coverage,
                     has_object_mv, unjittered_vp, &visibility,
                 );
