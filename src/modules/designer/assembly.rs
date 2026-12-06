@@ -219,7 +219,13 @@ impl Character {
 
         let equipment = plan_equipment(&design, &assets.catalog)?;
         let body_path = design.class.body_model(design.gender);
-        let mut body = ModelAsset::load_without_skins_with(&body_path, |path| assets.read(path))?;
+        let (mut body, body_track_warnings) =
+            ModelAsset::load_without_skins_with_report(&body_path, |path| assets.read(path))?;
+        for warning in body_track_warnings {
+            warnings.push(format!(
+                "body animation unavailable: {warning}; that action will use the bind pose"
+            ));
+        }
 
         // SMD owns the skeleton/actions; CECPlayer replaces its skin slots.
         // Keep those native slots isolated rather than modifying shared skin
@@ -552,9 +558,15 @@ impl Character {
             // CECPlayer::LoadPetModel loads the rig with LSF_NOSKIN, then
             // attaches the SKI obtained by changing the ECM extension. It also
             // uses the armor-reflection replacement shader for the pet.
-            let mut asset =
-                ModelAsset::load_without_skins_with(&item.model, |path| assets.read(path))
+            let (mut asset, track_warnings) =
+                ModelAsset::load_without_skins_with_report(&item.model, |path| assets.read(path))
                     .map_err(|error| format!("mount {} ({}): {error}", item.id, item.model))?;
+            for warning in track_warnings {
+                warnings.push(format!(
+                    "mount {} animation unavailable: {warning}; that action will use the bind pose",
+                    item.id
+                ));
+            }
             let skin_path = ecmodel::normalize(&item.model)
                 .rsplit_once('.')
                 .map(|(stem, _)| format!("{stem}.ski"))
