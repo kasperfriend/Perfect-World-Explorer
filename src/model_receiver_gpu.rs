@@ -481,6 +481,31 @@ pub struct SkinPaletteBuffer {
     animation: Option<GpuAnimationResources>,
 }
 
+fn animation_params_for_pose(
+    palette: &SkinPaletteBuffer,
+    pose: &crate::model_asset::GpuSkinPose,
+) -> Result<Option<AnimationSampleParams>, String> {
+    match (&pose.hierarchy.animation, &palette.animation) {
+        (Some(clip), Some(resources))
+            if std::sync::Arc::ptr_eq(clip, &resources.clip)
+                && clip.action_key == resources.clip.action_key =>
+        {
+            if !pose.hierarchy.animation_seconds.is_finite() {
+                return Err("GPU animation sample time is nonfinite".into());
+            }
+            Ok(Some(AnimationSampleParams {
+                seconds: pose.hierarchy.animation_seconds.max(0.0),
+                track_count: resources.track_count,
+                bone_count: u32::try_from(palette.bone_count)
+                    .map_err(|_| "GPU animation skeleton exceeds u32 bone range")?,
+                padding: 0,
+            }))
+        }
+        (None, None) => Ok(None),
+        _ => Err("GPU animation action changed; rebuild the retained model draw".into()),
+    }
+}
+
 pub(crate) fn skin_dispatch_params(
     mesh: &Mesh,
     pose: &crate::model_asset::GpuSkinPose,
@@ -791,11 +816,12 @@ impl Mesh {
         device: &wgpu::Device,
         layout: &wgpu::BindGroupLayout,
         pose_layout: &wgpu::BindGroupLayout,
+        animation_layout: &wgpu::BindGroupLayout,
         source: &crate::skin::Mesh,
         indices: &[u16],
         pose: &crate::model_asset::GpuSkinPose,
     ) -> Result<Self, String> {
-        let palette = create_skin_palette_buffer(device, pose_layout, pose)?;
+        let palette = create_skin_palette_buffer(device, pose_layout, animation_layout, pose)?;
         Self::new_skinned_with_palette(device, layout, source, indices, pose, palette)
     }
 
@@ -1878,6 +1904,7 @@ impl Receiver {
             device,
             &self.skin_layout,
             &self.pose_layout,
+            &self.animation_layout,
             source,
             indices,
             pose,
@@ -1889,7 +1916,7 @@ impl Receiver {
         device: &wgpu::Device,
         pose: &crate::model_asset::GpuSkinPose,
     ) -> Result<std::sync::Arc<SkinPaletteBuffer>, String> {
-        create_skin_palette_buffer(device, &self.pose_layout, pose)
+        create_skin_palette_buffer(device, &self.pose_layout, &self.animation_layout, pose)
     }
 
     pub fn new_skinned_mesh_with_palette(
@@ -1941,12 +1968,15 @@ impl Receiver {
         {
             return Err("GPU model skin pose changed hierarchy or remap".into());
         }
-        let mut scratch = skin
-            .palette
-            .local_scratch
-            .lock()
-            .map_err(|_| "GPU skin local-transform scratch lock poisoned".to_string())?;
-        if !pose.hierarchy.local.is_empty() {
+        if let Some(sample) = animation_params_for_pose(&skin.palette, pose)? {
+            let animation = skin.palette.animation.as_ref().ok_or("GPU animation resources are missing")?;
+            upload.write(&animation.params, bytemuck::bytes_of(&sample))?;
+        } else if !pose.hierarchy.local.is_empty() {
+            let mut scratch = skin
+                .palette
+                .local_scratch
+                .lock()
+                .map_err(|_| "GPU skin local-transform scratch lock poisoned".to_string())?;
             scratch.clear();
             scratch.extend(
                 pose.hierarchy
@@ -1976,12 +2006,15 @@ impl Receiver {
         {
             return Err("GPU model skin pose changed hierarchy or remap".into());
         }
-        let mut scratch = skin
-            .palette
-            .local_scratch
-            .lock()
-            .map_err(|_| "GPU skin local-transform scratch lock poisoned".to_string())?;
-        if !pose.hierarchy.local.is_empty() {
+        if let Some(sample) = animation_params_for_pose(&skin.palette, pose)? {
+            let animation = skin.palette.animation.as_ref().ok_or("GPU animation resources are missing")?;
+            queue.write_buffer(&animation.params, 0, bytemuck::bytes_of(&sample));
+        } else if !pose.hierarchy.local.is_empty() {
+            let mut scratch = skin
+                .palette
+                .local_scratch
+                .lock()
+                .map_err(|_| "GPU skin local-transform scratch lock poisoned".to_string())?;
             scratch.clear();
             scratch.extend(
                 pose.hierarchy
@@ -2032,6 +2065,34 @@ impl Receiver {
             skin.params_offset,
             bytemuck::bytes_of(&params),
         );
+        Ok(())
+    }
+
+    pub fn begin_animation_compute_pass<'a>(
+        &'a self,
+        encoder: &'a mut wgpu::CommandEncoder,
+    ) -> wgpu::ComputePass<'a> {
+        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some("GPU animation keyframe interpolation for model skeletons"),
+            timestamp_writes: None,
+        });
+        pass.set_pipeline(&self.animation_pipeline);
+        pass
+    }
+
+    pub fn dispatch_animation<'a>(
+        &'a self,
+        pass: &mut wgpu::ComputePass<'a>,
+        mesh: &'a Mesh,
+    ) -> Result<(), String> {
+        let skin = mesh
+            .skin
+            .as_ref()
+            .ok_or("GPU animation dispatch used with a CPU mesh")?;
+        if let Some(animation) = skin.palette.animation.as_ref() {
+            pass.set_bind_group(0, &animation.bind, &[]);
+            pass.dispatch_workgroups(animation.track_count.div_ceil(64), 1, 1);
+        }
         Ok(())
     }
 
@@ -2097,6 +2158,10 @@ impl Receiver {
     ) -> Result<(), String> {
         self.write_skin_params_staged(upload, mesh, pose, fog)?;
         {
+            let mut animation_pass = self.begin_animation_compute_pass(upload.encoder_mut());
+            self.dispatch_animation(&mut animation_pass, mesh)?;
+        }
+        {
             let mut pose_pass = self.begin_pose_compute_pass(upload.encoder_mut());
             self.dispatch_pose_hierarchy(&mut pose_pass, mesh)?;
         }
@@ -2124,6 +2189,10 @@ impl Receiver {
         fog: f32,
     ) -> Result<(), String> {
         self.write_skin_params(queue, mesh, pose, fog)?;
+        {
+            let mut animation_pass = self.begin_animation_compute_pass(encoder);
+            self.dispatch_animation(&mut animation_pass, mesh)?;
+        }
         {
             let mut pose_pass = self.begin_pose_compute_pass(encoder);
             self.dispatch_pose_hierarchy(&mut pose_pass, mesh)?;
