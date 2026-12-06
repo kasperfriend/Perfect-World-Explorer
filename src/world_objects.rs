@@ -390,12 +390,12 @@ fn occluded(aabb_min: vec3<f32>, aabb_max: vec3<f32>) -> bool {
         return false;
     }
     let min_pixel = vec2<i32>(
-        max(0.0, floor(pixel_min.x) - 2.0),
-        max(0.0, floor(pixel_min.y) - 2.0)
+        i32(max(0.0, floor(pixel_min.x) - 2.0)),
+        i32(max(0.0, floor(pixel_min.y) - 2.0))
     );
     let max_pixel = vec2<i32>(
-        min(f32(params.hiz_info.x - 1u), ceil(pixel_max.x) + 2.0),
-        min(f32(params.hiz_info.y - 1u), ceil(pixel_max.y) + 2.0)
+        i32(min(f32(params.hiz_info.x - 1u), ceil(pixel_max.x) + 2.0)),
+        i32(min(f32(params.hiz_info.y - 1u), ceil(pixel_max.y) + 2.0))
     );
     var selected_mip = params.hiz_info.z - 1u;
     for (var mip = 0u; mip < params.hiz_info.z; mip += 1u) {
