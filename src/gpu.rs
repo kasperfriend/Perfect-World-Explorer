@@ -6546,6 +6546,7 @@ impl Renderer {
             sun,
             celestial_shafts,
             fog_ambient,
+            water_fog_end: camera.underwater_fog.end,
             lighting,
             bounces: plan.bounces,
             samples: plan.samples,
