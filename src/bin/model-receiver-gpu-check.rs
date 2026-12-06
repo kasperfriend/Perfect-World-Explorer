@@ -387,7 +387,12 @@ fn main() {
         },
         highlight.size(),
     );
-    let highlight_view = highlight.create_view(&Default::default());
+    let highlight_view = highlight.create_view(&wgpu::TextureViewDescriptor {
+        dimension: Some(wgpu::TextureViewDimension::D2Array),
+        base_array_layer: 0,
+        array_layer_count: Some(1),
+        ..Default::default()
+    });
     let gloss = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("native eyeball gloss"),
         size: image.size(),
@@ -409,7 +414,12 @@ fn main() {
         },
         gloss.size(),
     );
-    let gloss_view = gloss.create_view(&Default::default());
+    let gloss_view = gloss.create_view(&wgpu::TextureViewDescriptor {
+        dimension: Some(wgpu::TextureViewDimension::D2Array),
+        base_array_layer: 0,
+        array_layer_count: Some(1),
+        ..Default::default()
+    });
     let brow = [0.5, 0.25, 0.125, 1.];
     let skin = [0.25, 0.75, 0.5, 1.];
     let ambient = [0.5, 0.6, 0.7, 0.8];
