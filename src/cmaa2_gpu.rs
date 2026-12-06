@@ -616,7 +616,7 @@ mod tests {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
         });
-        let cmaa2 = super::Cmaa2Gpu::new(&device, format, (width, height))
+        let mut cmaa2 = super::Cmaa2Gpu::new(&device, format, (width, height))
             .expect("CMAA2 pipelines initialize on software Vulkan");
         cmaa2.present(
             &device,
