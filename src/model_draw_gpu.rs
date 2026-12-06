@@ -323,6 +323,26 @@ impl ReceiverCache {
     pub fn trim_unreferenced(&mut self) {
         self.pipelines
             .retain(|_, receiver| std::sync::Arc::strong_count(receiver) > 1);
+
+        // Every cache entry owns one array Arc; a live Draw owns one additional
+        // Arc per distinct array. Drop all layer/source references once no Draw
+        // retains that array, keeping region streaming from growing this cache
+        // without bound.
+        let mut array_entries = std::collections::HashMap::<usize, (usize, usize)>::new();
+        for shared in self.shared_texture_layers.values() {
+            let identity = std::sync::Arc::as_ptr(&shared.array) as usize;
+            let entry = array_entries
+                .entry(identity)
+                .or_insert_with(|| (std::sync::Arc::strong_count(&shared.array), 0));
+            entry.1 += 1;
+        }
+        self.shared_texture_layers.retain(|_, shared| {
+            let identity = std::sync::Arc::as_ptr(&shared.array) as usize;
+            let Some((strong_count, entries)) = array_entries.get(&identity) else {
+                return false;
+            };
+            strong_count > entries
+        });
     }
 
     #[allow(dead_code)]
