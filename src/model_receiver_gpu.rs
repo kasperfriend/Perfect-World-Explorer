@@ -2203,6 +2203,18 @@ mod instance_data_tests {
     use super::*;
 
     #[test]
+    fn static_instance_compute_culling_shader_parses_and_validates() {
+        let module = naga::front::wgsl::parse_str(INSTANCE_CULL_WGSL)
+            .unwrap_or_else(|error| panic!("{}", error.emit_to_string(INSTANCE_CULL_WGSL)));
+        naga::valid::Validator::new(
+            naga::valid::ValidationFlags::all(),
+            naga::valid::Capabilities::all(),
+        )
+        .validate(&module)
+        .expect("static model instance culling WGSL must validate");
+    }
+
+    #[test]
     fn gpu_pose_params_validate_the_full_hierarchy_and_model_slot() {
         let pose = crate::model_asset::GpuSkinPose {
             hierarchy: crate::skeleton_pose::GpuPoseHierarchy {
