@@ -297,6 +297,7 @@ pub struct Walker {
     /// Free-standing roots from the effect catalogue, placed in the world and
     /// submitted through the same pass as the character's own effects.
     gallery: gallery::Gallery,
+    diagnostics: diagnostics::Diagnostics,
 }
 
 impl Default for Walker {
