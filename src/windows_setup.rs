@@ -1023,8 +1023,8 @@ pub fn prepare_host_window(handle: usize, fullscreen: bool) {
     // First restore the client picker's original frame and position, then
     // switch to the last real renderer placement. The loading image therefore
     // appears in-place, while the world still opens in its remembered mode.
-    restore_host_loading_placement(handle);
-    restore_last_render_placement(handle as Hwnd);
+    let picker_origin = restore_host_loading_placement(handle);
+    restore_last_render_placement(handle as Hwnd, picker_origin);
     if fullscreen {
         set_host_fullscreen(handle, true);
     }
@@ -2604,7 +2604,7 @@ fn save_last_render_placement(hwnd: Hwnd) {
     }
 }
 
-fn restore_last_render_placement(hwnd: Hwnd) {
+fn restore_last_render_placement(hwnd: Hwnd, keep_origin: Option<Point>) {
     if hwnd.is_null() {
         return;
     }
@@ -2613,6 +2613,7 @@ fn restore_last_render_placement(hwnd: Hwnd) {
         .ok()
         .and_then(|value| parse_host_window_snapshot(&value));
     if let Some((placement, saved_style, saved_ex_style)) = snapshot {
+        let placement = preserve_window_placement_origin(placement, keep_origin);
         unsafe {
             SetWindowLongW(hwnd, -16, saved_style);
             SetWindowLongW(hwnd, -20, saved_ex_style);
@@ -2634,6 +2635,21 @@ fn restore_last_render_placement(hwnd: Hwnd) {
         // First run: the established default windowed render mode is maximized.
         unsafe { ShowWindow(hwnd, 3) }; // SW_MAXIMIZE
     }
+}
+
+fn preserve_window_placement_origin(
+    mut placement: HostWindowPlacement,
+    origin: Option<Point>,
+) -> HostWindowPlacement {
+    if let Some(origin) = origin {
+        let width = placement.normal_position.right - placement.normal_position.left;
+        let height = placement.normal_position.bottom - placement.normal_position.top;
+        placement.normal_position.left = origin.x;
+        placement.normal_position.top = origin.y;
+        placement.normal_position.right = origin.x.saturating_add(width);
+        placement.normal_position.bottom = origin.y.saturating_add(height);
+    }
+    placement
 }
 
 fn save_host_loading_placement(hwnd: Hwnd, handle: usize) {
@@ -2690,13 +2706,17 @@ fn cleanup_host_placement_files(handle: usize) {
     remove_host_placement_file(&host_loading_placement_path(handle));
 }
 
-fn restore_host_loading_placement(handle: usize) {
+fn restore_host_loading_placement(handle: usize) -> Option<Point> {
     let hwnd = handle as Hwnd;
     let path = host_loading_placement_path(handle);
     let snapshot = fs::read_to_string(&path)
         .ok()
         .and_then(|value| parse_host_window_snapshot(&value));
     if let Some((placement, saved_style, saved_ex_style)) = snapshot {
+        let origin = Point {
+            x: placement.normal_position.left,
+            y: placement.normal_position.top,
+        };
         unsafe {
             SetWindowLongW(hwnd, -16, saved_style);
             SetWindowLongW(hwnd, -20, saved_ex_style);
@@ -2714,6 +2734,7 @@ fn restore_host_loading_placement(handle: usize) {
             }
         }
         remove_host_placement_file(&path);
+        Some(origin)
     } else {
         // An externally supplied host has no launcher placement to restore.
         unsafe {
@@ -2729,6 +2750,7 @@ fn restore_host_loading_placement(handle: usize) {
             );
             ShowWindow(hwnd, 9);
         }
+        Some(Point { x: 80, y: 80 })
     }
 }
 
@@ -2750,6 +2772,37 @@ mod tests {
     #[test]
     fn loading_child_stays_at_the_host_origin_without_changing_native_dimensions() {
         assert_eq!(LOADING_CHILD_ORIGIN, (0, 0));
+    }
+
+    #[test]
+    fn render_size_restore_keeps_the_picker_origin() {
+        let placement = HostWindowPlacement {
+            length: std::mem::size_of::<HostWindowPlacement>() as u32,
+            flags: 0,
+            show_cmd: 1,
+            min_position: Point::default(),
+            max_position: Point::default(),
+            normal_position: WindowRect {
+                left: 420,
+                top: 260,
+                right: 1620,
+                bottom: 1060,
+            },
+        };
+        let kept = preserve_window_placement_origin(
+            placement,
+            Some(Point { x: 70, y: 90 }),
+        );
+        assert_eq!(
+            (
+                kept.normal_position.left,
+                kept.normal_position.top,
+                kept.normal_position.right,
+                kept.normal_position.bottom,
+            ),
+            (70, 90, 1270, 890),
+            "retain the render dimensions but use the client picker's original position"
+        );
     }
 
     /// The legacy bridge's fixed table size, and the measure that justifies it.
