@@ -24,7 +24,7 @@ The march target is always half resolution. Medium density and vertical falloff 
 4. A separate temporal pass reprojects with object motion when available and camera matrices otherwise. It rejects camera cuts, out-of-bounds/large motion, and depth disagreement, and clamps history to the current 3×3 neighborhood.
 5. A depth-aware bilateral upsample adds the result to the HDR destination. The composite uses additive blending and emits no alpha coverage, so it does not replace or tint the underlying image.
 
-When god rays are enabled, canopy fog keeps its ambient/environment in-scattering but suppresses its directional sun/moon contribution. This prevents the same celestial source from being counted in both effects. Canopy fog's own density, distance, and start-distance controls remain unchanged.
+Canopy fog and god rays are independent layers. Enabling god rays does not disable canopy fog's ambient or directional sun/moon scattering, and the canopy moon-shaft toggle remains effective. If both are enabled, canopy fog is composited first with its transmittance blend, then god rays are added with a separate additive HDR composite. Their density, distance, start-distance, quality, intensity, and history remain independent. This intentionally allows both layers to contribute; tune their strengths separately if their combined radiance is too strong.
 
 ## Limitations and validation
 
