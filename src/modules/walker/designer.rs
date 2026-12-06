@@ -252,6 +252,16 @@ impl Designer {
             None
         };
 
+        if !assets.has_head_skin(
+            self.design.class,
+            self.design.gender,
+            self.design.customize.body_id,
+        ) {
+            ui.colored_label(
+                egui::Color32::YELLOW,
+                "This client has no separate head SKI for this body variant. Walker uses the head geometry, if present, in the character's own body skin.",
+            );
+        }
         if !assets.has_face_rig(
             self.design.class,
             self.design.gender,
@@ -259,7 +269,7 @@ impl Designer {
         ) {
             ui.colored_label(
                 egui::Color32::YELLOW,
-                "This client provides the selected character's body rig but not its separate head/face assets. Walker renders the head geometry contained in that body's own skin; face sliders and separate facial accessories are unavailable for this character.",
+                "This client has no separate face BON/SKI for this body variant. The body remains usable, but separate facial customization and accessories are unavailable.",
             );
         }
 
