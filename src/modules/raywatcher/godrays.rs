@@ -6,7 +6,6 @@
 //! composite; it does not depend on canopy fog's density or integration range.
 
 use glam::{Mat4, Vec3};
-use std::time::Instant;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum GodRayQuality { Low, #[default] Medium, High }
@@ -327,6 +326,11 @@ mod gpu {
             }
             self.history_index=write;self.previous_view_projection=Some(unjittered_view_projection);
             self.previous_sources=Some(sources);self.active=true;
+            if frame.frame % 60 == 0 {
+                crate::diag!(TimingFrame, "[Raywatcher][GodRays] frame={} march={} steps half_extent={}x{} distance={:.0} intensity={:.2}",
+                    frame.frame, "exponential", settings.godrays_quality.steps(), hw, hh,
+                    effective_distance(settings.godrays_max_distance, frame.far), settings.godrays_intensity);
+            }
         }
 
         pub(crate) fn composite(&mut self,device:&wgpu::Device,encoder:&mut wgpu::CommandEncoder,destination:&wgpu::Texture,depth:&TextureView) {
