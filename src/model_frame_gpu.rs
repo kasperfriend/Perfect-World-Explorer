@@ -152,7 +152,11 @@ impl FrameGlobalModelData {
     }
     /// Return a draw's record range when its retained GPU resources are dropped.
     pub fn release_records(&self, first: u32, count: u32) {
-        if count == 0 || first.checked_add(count).is_none_or(|end| end > self.capacity) {
+        if count == 0
+            || first
+                .checked_add(count)
+                .is_none_or(|end| end > self.capacity)
+        {
             return;
         }
         let Ok(mut free) = self.free_records.lock() else {
@@ -489,8 +493,8 @@ impl GpuAnimationTrack {
         let key_count = u32::try_from(frames.len())
             .map_err(|_| "GPU animation track exceeds the u32 key index range")?;
         let key_bytes = bytemuck::cast_slice(&keys);
-        let key_bytes_len = u64::try_from(key_bytes.len())
-            .map_err(|_| "GPU animation key buffer size overflow")?;
+        let key_bytes_len =
+            u64::try_from(key_bytes.len()).map_err(|_| "GPU animation key buffer size overflow")?;
         if key_bytes_len > device.limits().max_buffer_size
             || key_bytes_len > u64::from(device.limits().max_storage_buffer_binding_size)
         {
@@ -610,8 +614,11 @@ impl GpuAnimationSampler {
         let params = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("GPU animation sample parameters"),
             contents: bytemuck::bytes_of(&AnimationSampleParams {
-                frame: 0.0, key_count: track.key_count,
-                interpolation: u32::from(track.interpolation == GpuAnimationInterpolation::Quaternion),
+                frame: 0.0,
+                key_count: track.key_count,
+                interpolation: u32::from(
+                    track.interpolation == GpuAnimationInterpolation::Quaternion,
+                ),
                 padding: 0,
             }),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
@@ -626,9 +633,18 @@ impl GpuAnimationSampler {
             label: Some("GPU animation track sample resources"),
             layout: &layout,
             entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: track.keys.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 1, resource: output.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 2, resource: params.as_entire_binding() },
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: track.keys.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: output.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: params.as_entire_binding(),
+                },
             ],
         });
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -647,12 +663,21 @@ impl GpuAnimationSampler {
             entry_point: "sample",
         });
         Self {
-            pipeline, bind_group, params, output, fps: track.fps,
+            pipeline,
+            bind_group,
+            params,
+            output,
+            fps: track.fps,
             key_count: track.key_count,
             interpolation: u32::from(track.interpolation == GpuAnimationInterpolation::Quaternion),
         }
     }
-    pub fn dispatch(&self, queue: &wgpu::Queue, encoder: &mut wgpu::CommandEncoder, seconds: f32) -> Result<(), String> {
+    pub fn dispatch(
+        &self,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        seconds: f32,
+    ) -> Result<(), String> {
         let params = AnimationSampleParams {
             frame: animation_frame(seconds, self.fps)?,
             key_count: self.key_count,
@@ -661,14 +686,17 @@ impl GpuAnimationSampler {
         };
         queue.write_buffer(&self.params, 0, bytemuck::bytes_of(&params));
         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-            label: Some("GPU keyframe interpolation"), timestamp_writes: None,
+            label: Some("GPU keyframe interpolation"),
+            timestamp_writes: None,
         });
         pass.set_pipeline(&self.pipeline);
         pass.set_bind_group(0, &self.bind_group, &[]);
         pass.dispatch_workgroups(1, 1, 1);
         Ok(())
     }
-    pub fn output(&self) -> &wgpu::Buffer { &self.output }
+    pub fn output(&self) -> &wgpu::Buffer {
+        &self.output
+    }
 }
 pub const ANIMATION_SAMPLE_WGSL: &str = r#"
 struct AnimationKey { frame: f32, value: vec4<f32> };
@@ -719,7 +747,10 @@ fn sample() {
 /// Cluster header and packed light data consumed directly by the fragment shader.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
-pub struct ClusterHeader { pub offset: u32, pub count: u32 }
+pub struct ClusterHeader {
+    pub offset: u32,
+    pub count: u32,
+}
 #[repr(C)]
 #[derive(Clone, Copy, Debug, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct ClusterLight {
@@ -735,15 +766,23 @@ pub struct ClusterBounds {
 impl ClusterBounds {
     fn intersects_sphere(&self, light: &ClusterLight) -> bool {
         let p = light.position_radius;
-        if p.iter().any(|v| !v.is_finite()) || p[3] <= 0.0
-            || self.min.iter().chain(self.max.iter()).any(|v| !v.is_finite())
-            || (0..3).any(|axis| self.min[axis] > self.max[axis]) {
+        if p.iter().any(|v| !v.is_finite())
+            || p[3] <= 0.0
+            || self
+                .min
+                .iter()
+                .chain(self.max.iter())
+                .any(|v| !v.is_finite())
+            || (0..3).any(|axis| self.min[axis] > self.max[axis])
+        {
             return false;
         }
-        let distance_squared: f32 = (0..3).map(|axis| {
-            let nearest = p[axis].clamp(self.min[axis], self.max[axis]);
-            (p[axis] - nearest) * (p[axis] - nearest)
-        }).sum();
+        let distance_squared: f32 = (0..3)
+            .map(|axis| {
+                let nearest = p[axis].clamp(self.min[axis], self.max[axis]);
+                (p[axis] - nearest) * (p[axis] - nearest)
+            })
+            .sum();
         distance_squared <= p[3] * p[3]
     }
     fn center(&self) -> [f32; 3] {
@@ -765,14 +804,23 @@ impl ClusteredLightData {
         lights: &[ClusterLight],
         max_per_cluster: usize,
     ) -> Result<(Vec<ClusterHeader>, Vec<u32>), String> {
-        if clusters.is_empty() || max_per_cluster == 0
+        if clusters.is_empty()
+            || max_per_cluster == 0
             || max_per_cluster > MAX_CLUSTER_LIGHTS
             || lights.len() > u32::MAX as usize
-            || clusters.iter().any(|b| b.min.iter().chain(b.max.iter()).any(|v| !v.is_finite())
-                || (0..3).any(|axis| b.min[axis] > b.max[axis]))
-            || lights.iter().any(|l| l.position_radius.iter().chain(l.color.iter())
-                .chain(l.attenuation.iter()).any(|v| !v.is_finite())
-                || l.position_radius[3] < 0.0) {
+            || clusters.iter().any(|b| {
+                b.min.iter().chain(b.max.iter()).any(|v| !v.is_finite())
+                    || (0..3).any(|axis| b.min[axis] > b.max[axis])
+            })
+            || lights.iter().any(|l| {
+                l.position_radius
+                    .iter()
+                    .chain(l.color.iter())
+                    .chain(l.attenuation.iter())
+                    .any(|v| !v.is_finite())
+                    || l.position_radius[3] < 0.0
+            })
+        {
             return Err("invalid clustered light build input".into());
         }
         let mut headers = Vec::with_capacity(clusters.len());
@@ -788,47 +836,82 @@ impl ClusteredLightData {
                 if !bounds.intersects_sphere(light) {
                     return None;
                 }
-                let d2 = (0..3).map(|axis| {
-                    let d = light.position_radius[axis] - center[axis];
-                    d * d
-                }).sum();
+                let d2 = (0..3)
+                    .map(|axis| {
+                        let d = light.position_radius[axis] - center[axis];
+                        d * d
+                    })
+                    .sum();
                 Some((d2, index as u32))
             }));
             candidates.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
             let count = candidates.len().min(max_per_cluster);
-            let offset = u32::try_from(indices.len()).map_err(|_| "cluster index buffer exceeds u32")?;
+            let offset =
+                u32::try_from(indices.len()).map_err(|_| "cluster index buffer exceeds u32")?;
             indices.extend(candidates.iter().take(count).map(|(_, index)| *index));
-            headers.push(ClusterHeader { offset, count: count as u32 });
+            headers.push(ClusterHeader {
+                offset,
+                count: count as u32,
+            });
         }
         Ok((headers, indices))
     }
 
-    pub fn upload(device: &wgpu::Device,
-                  headers: &[ClusterHeader], indices: &[u32], lights: &[ClusterLight]) -> Result<Self, String> {
-        if headers.is_empty() || lights.len() > u32::MAX as usize
-            || headers.iter().any(|h| h.count as usize > MAX_CLUSTER_LIGHTS
-                || (h.offset as usize).checked_add(h.count as usize).is_none_or(|end| end > indices.len()))
-            || indices.iter().any(|i| *i as usize >= lights.len()) {
+    pub fn upload(
+        device: &wgpu::Device,
+        headers: &[ClusterHeader],
+        indices: &[u32],
+        lights: &[ClusterLight],
+    ) -> Result<Self, String> {
+        if headers.is_empty()
+            || lights.len() > u32::MAX as usize
+            || headers.iter().any(|h| {
+                h.count as usize > MAX_CLUSTER_LIGHTS
+                    || (h.offset as usize)
+                        .checked_add(h.count as usize)
+                        .is_none_or(|end| end > indices.len())
+            })
+            || indices.iter().any(|i| *i as usize >= lights.len())
+        {
             return Err("invalid clustered light data".into());
         }
         let empty_index = [0u32];
-        let empty_light = [ClusterLight { position_radius: [0.0; 4], color: [0.0; 4], attenuation: [1.0, 0.0, 0.0, 0.0] }];
-        let index_bytes = if indices.is_empty() { bytemuck::cast_slice(&empty_index) } else { bytemuck::cast_slice(indices) };
-        let light_bytes = if lights.is_empty() { bytemuck::cast_slice(&empty_light) } else { bytemuck::cast_slice(lights) };
+        let empty_light = [ClusterLight {
+            position_radius: [0.0; 4],
+            color: [0.0; 4],
+            attenuation: [1.0, 0.0, 0.0, 0.0],
+        }];
+        let index_bytes = if indices.is_empty() {
+            bytemuck::cast_slice(&empty_index)
+        } else {
+            bytemuck::cast_slice(indices)
+        };
+        let light_bytes = if lights.is_empty() {
+            bytemuck::cast_slice(&empty_light)
+        } else {
+            bytemuck::cast_slice(lights)
+        };
         let headers_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("clustered light headers"), contents: bytemuck::cast_slice(headers),
+            label: Some("clustered light headers"),
+            contents: bytemuck::cast_slice(headers),
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
         });
         let indices_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("clustered light indices"), contents: index_bytes,
+            label: Some("clustered light indices"),
+            contents: index_bytes,
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
         });
         let light_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("clustered scene lights"), contents: light_bytes,
+            label: Some("clustered scene lights"),
+            contents: light_bytes,
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
         });
-        Ok(Self { headers: headers_buffer, indices: indices_buffer, lights: light_buffer,
-                  cluster_count: headers.len() as u32 })
+        Ok(Self {
+            headers: headers_buffer,
+            indices: indices_buffer,
+            lights: light_buffer,
+            cluster_count: headers.len() as u32,
+        })
     }
 }
 pub const CLUSTER_LIGHTING_WGSL: &str = r#"
@@ -930,19 +1013,43 @@ mod tests {
     }
     #[test]
     fn clustered_builder_culls_sorts_and_bounds_overflow() {
-        let clusters = [ClusterBounds { min: [0.0; 3], max: [10.0; 3] }];
+        let clusters = [ClusterBounds {
+            min: [0.0; 3],
+            max: [10.0; 3],
+        }];
         let lights = [
-            ClusterLight { position_radius: [9.0, 5.0, 5.0, 8.0], color: [1.0; 4], attenuation: [1.0, 0.0, 0.0, 0.0] },
-            ClusterLight { position_radius: [5.0, 5.0, 5.0, 8.0], color: [1.0; 4], attenuation: [1.0, 0.0, 0.0, 0.0] },
-            ClusterLight { position_radius: [100.0, 5.0, 5.0, 1.0], color: [1.0; 4], attenuation: [1.0, 0.0, 0.0, 0.0] },
+            ClusterLight {
+                position_radius: [9.0, 5.0, 5.0, 8.0],
+                color: [1.0; 4],
+                attenuation: [1.0, 0.0, 0.0, 0.0],
+            },
+            ClusterLight {
+                position_radius: [5.0, 5.0, 5.0, 8.0],
+                color: [1.0; 4],
+                attenuation: [1.0, 0.0, 0.0, 0.0],
+            },
+            ClusterLight {
+                position_radius: [100.0, 5.0, 5.0, 1.0],
+                color: [1.0; 4],
+                attenuation: [1.0, 0.0, 0.0, 0.0],
+            },
         ];
         let (headers, indices) = ClusteredLightData::build(&clusters, &lights, 1).unwrap();
-        assert_eq!(headers, [ClusterHeader { offset: 0, count: 1 }]);
+        assert_eq!(
+            headers,
+            [ClusterHeader {
+                offset: 0,
+                count: 1
+            }]
+        );
         assert_eq!(indices, [1]);
     }
     #[test]
     fn clustered_builder_rejects_invalid_cluster_limits() {
-        let bounds = [ClusterBounds { min: [0.0; 3], max: [1.0; 3] }];
+        let bounds = [ClusterBounds {
+            min: [0.0; 3],
+            max: [1.0; 3],
+        }];
         assert!(ClusteredLightData::build(&bounds, &[], 0).is_err());
         assert!(ClusteredLightData::build(&bounds, &[], MAX_CLUSTER_LIGHTS + 1).is_err());
     }
@@ -953,7 +1060,11 @@ mod tests {
     }
     #[test]
     fn lod_policy_has_monotonic_bands_and_hysteresis() {
-        let p = UnifiedLodPolicy { near_distance: 100.0, far_distance: 500.0, hysteresis: 10.0 };
+        let p = UnifiedLodPolicy {
+            near_distance: 100.0,
+            far_distance: 500.0,
+            hysteresis: 10.0,
+        };
         assert_eq!(p.level(90.0, 0), 3);
         assert_eq!(p.level(105.0, 3), 3);
         assert_eq!(p.level(120.0, 3), 2);
