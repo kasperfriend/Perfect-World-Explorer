@@ -4926,24 +4926,28 @@ impl Renderer {
         }
     }
     fn prepare_opaque_culling(
-        &mut self,
+        device: &wgpu::Device,
+        world_done: bool,
+        world_draw_cmds: &mut [crate::world_objects::WorldDrawList; crate::world_objects::WORLD_VIEWS],
+        local_pages: &mut [crate::world_objects::GpuPage],
         encoder: &mut wgpu::CommandEncoder,
         pass_kind: Pass,
         frustum: &[[f32; 4]; 6],
+        hiz: Option<(&crate::hiz::Pyramid, [[f32; 4]; 4])>,
     ) {
         let slot = crate::world_objects::GpuPage::world_view_slot(pass_kind);
-        if self.world_done {
-            let list = &mut self.world_draw_cmds[slot];
+        if world_done {
+            let list = &mut world_draw_cmds[slot];
             crate::world_objects::GpuPage::prepare_world_culled(
-                &self.device, encoder, list, frustum, false,
+                device, encoder, list, frustum, false, hiz,
             );
             crate::world_objects::GpuPage::prepare_world_culled(
-                &self.device, encoder, list, frustum, true,
+                device, encoder, list, frustum, true, hiz,
             );
         } else {
-            for page in &mut self.local_pages {
-                page.prepare_selected_culled(&self.device, pass_kind, frustum, false);
-                page.prepare_selected_culled(&self.device, pass_kind, frustum, true);
+            for page in local_pages {
+                page.prepare_selected_culled(device, pass_kind, frustum, false);
+                page.prepare_selected_culled(device, pass_kind, frustum, true);
             }
         }
     }
@@ -5366,10 +5370,15 @@ impl Renderer {
             .write_buffer(&self.uniform, 0, bytemuck::bytes_of(&uniform));
         let frustum = crate::world_objects::frustum_planes_from_matrix(matrix.to_cols_array());
         self.far_trees.update_resident_frustum(&self.queue, &mut e, frustum);
-        self.prepare_opaque_culling(
+        Self::prepare_opaque_culling(
+            &self.device,
+            self.world_done,
+            &mut self.world_draw_cmds,
+            &mut self.local_pages,
             &mut e,
             if full_world { Pass::FullMap } else { Pass::Minimap },
             &frustum,
+            None,
         );
         self.draw_opaque(
             &mut e,
@@ -7400,7 +7409,36 @@ impl Renderer {
         // above the plane). No water plane on screen, no reader.
         let water_edge_reads_terrain_depth = has_visible_complex_water;
         lap(STAGE_SETUP, &mut stage_ms, &mut lap_at);
-        self.prepare_opaque_culling(&mut e, main_pass, &frustum);
+        let hiz_matrix = matrix.to_cols_array_2d();
+        // Hi-Z reuse is deliberately restricted to an exactly unchanged main
+        // view with no animated model/tree/effect/weather or water contributors.
+        // If anything can move independently of the camera, we fall back to
+        // frustum-only culling rather than trusting stale occluders.
+        let hiz_safe_for_static_view = !reset_history
+            && self.world_done
+            && self.hiz_view_projection == Some(hiz_matrix)
+            && self.models.is_none()
+            && self.far_trees.batch_count() == 0
+            && self.cloud.is_none()
+            && visible.is_empty()
+            && !camera.world_effects
+            && !self.modules.walker_active()
+            && !self.modules.populator_active();
+        let main_hiz = if hiz_safe_for_static_view {
+            self.hiz.as_ref().map(|pyramid| (pyramid, hiz_matrix))
+        } else {
+            None
+        };
+        Self::prepare_opaque_culling(
+            &self.device,
+            self.world_done,
+            &mut self.world_draw_cmds,
+            &mut self.local_pages,
+            &mut e,
+            main_pass,
+            &frustum,
+            main_hiz,
+        );
         self.draw_opaque(
             &mut e,
             "main scene",
@@ -7483,6 +7521,24 @@ impl Renderer {
             true,
             reset_history,
         );
+        let hiz_frame_is_static = self.world_done
+            && self.models.is_none()
+            && self.far_trees.batch_count() == 0
+            && self.cloud.is_none()
+            && visible.is_empty()
+            && !camera.world_effects
+            && !self.modules.walker_active()
+            && !self.modules.populator_active();
+        if hiz_frame_is_static {
+            if let Some(pyramid) = self.hiz.as_ref() {
+                pyramid.encode(&self.device, &mut e, &scene_depth);
+                self.hiz_view_projection = Some(hiz_matrix);
+            } else {
+                self.hiz_view_projection = None;
+            }
+        } else {
+            self.hiz_view_projection = None;
+        }
         // Two full-resolution copies that only the water and the post chain can
         // read, so neither runs when nothing reads it: the refraction copy feeds
         // the per-plane refraction renders and the water surface's own sampling,
@@ -7748,7 +7804,16 @@ impl Renderer {
                     resident_bounds,
                     frustum,
                 );
-                self.prepare_opaque_culling(&mut re, Pass::Refraction, &frustum);
+                Self::prepare_opaque_culling(
+                    &self.device,
+                    self.world_done,
+                    &mut self.world_draw_cmds,
+                    &mut self.local_pages,
+                    &mut re,
+                    Pass::Refraction,
+                    &frustum,
+                    None,
+                );
                 self.draw_opaque(
                     &mut re,
                     "underwater refraction",
@@ -7976,7 +8041,16 @@ impl Renderer {
                 resident_bounds,
                 reflected_frustum,
             );
-            self.prepare_opaque_culling(&mut e, Pass::Reflection, &reflected_frustum);
+            Self::prepare_opaque_culling(
+                &self.device,
+                self.world_done,
+                &mut self.world_draw_cmds,
+                &mut self.local_pages,
+                &mut e,
+                Pass::Reflection,
+                &reflected_frustum,
+                None,
+            );
             self.draw_opaque(
                 &mut e,
                 "reflection",
