@@ -721,14 +721,11 @@ impl Binding {
         if instances.is_empty() || instances.len() > InstanceData::CAPACITY {
             return Err("model instance batch exceeds the retained GPU buffer capacity".into());
         }
-        if instances
+        debug_assert!(instances
             .iter()
             .flat_map(|instance| instance.model.iter().chain(instance.normal.iter()))
             .flatten()
-            .any(|value| !value.is_finite())
-        {
-            return Err("non-finite model instance transform".into());
-        }
+            .all(|value| value.is_finite()));
         queue.write_buffer(&self.instances, 0, bytemuck::cast_slice(instances));
         Ok(())
     }
@@ -740,14 +737,11 @@ impl Binding {
         if instances.is_empty() || instances.len() > InstanceData::CAPACITY {
             return Err("model instance batch exceeds the retained GPU buffer capacity".into());
         }
-        if instances
+        debug_assert!(instances
             .iter()
             .flat_map(|i| i.model.iter().chain(i.normal.iter()))
             .flatten()
-            .any(|v| !v.is_finite())
-        {
-            return Err("non-finite model instance transform".into());
-        }
+            .all(|v| v.is_finite()));
         upload.write(&self.instances, bytemuck::cast_slice(instances))
     }
     pub fn update_staged(

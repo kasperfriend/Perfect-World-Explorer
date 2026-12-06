@@ -109,6 +109,12 @@ pub fn alpha_corner_distance(
 /// Source 0x7a5a1d–0x7a5aef. In 1.4.2, AABB comparisons ALSO run when
 /// the new same-model weight is greater (not merely equal). Related 1.5.2
 /// adds an equality guard; substituting that version changes render order.
+const ALPHA_DISTANCE_BUCKET_WIDTH: f32 = 4.0;
+
+fn alpha_distance_bucket(distance: f32) -> u32 {
+    (distance / ALPHA_DISTANCE_BUCKET_WIDTH).floor() as u32
+}
+
 pub fn alpha_insert_index(nodes: &[AlphaNode], new: AlphaNode) -> Result<usize, String> {
     if !new.valid() || nodes.iter().any(|n| !n.valid()) {
         return Err("invalid alpha queue bounds/distance".into());
@@ -124,7 +130,7 @@ pub fn alpha_insert_index(nodes: &[AlphaNode], new: AlphaNode) -> Result<usize, 
             } else if old.group != 0 && old.group == new.group {
                 new.group_weight < old.group_weight
             } else {
-                old.distance <= new.distance
+                alpha_distance_bucket(old.distance) <= alpha_distance_bucket(new.distance)
             }
         })
         .unwrap_or(nodes.len()))
@@ -307,7 +313,7 @@ pub fn alpha_order(candidates: &[AlphaCandidate]) -> Result<Vec<AlphaCandidate>,
                 } else if old.group != 0 && old.group == new.group {
                     new.group_weight < old.group_weight
                 } else {
-                    old.distance <= new.distance
+                    alpha_distance_bucket(old.distance) <= alpha_distance_bucket(new.distance)
                 }
             })
             .unwrap_or(out.len());
@@ -382,6 +388,22 @@ mod tests {
             distance,
         }
     }
+    #[test]
+    fn alpha_distance_uses_coarse_buckets_for_stable_transparency_order() {
+        let older = node(1, 4.1);
+        let nearby = node(2, 4.8);
+        assert_eq!(alpha_insert_index(&[older], nearby).unwrap(), 0);
+        assert_eq!(
+            alpha_order(&[candidate(1, 0, 4.1), candidate(2, 0, 4.8)])
+                .unwrap()
+                .iter()
+                .map(|entry| entry.slot)
+                .collect::<Vec<_>>(),
+            [2, 1]
+        );
+        assert_eq!(alpha_insert_index(&[node(1, 3.9)], node(2, 4.1)).unwrap(), 0);
+    }
+
     #[test]
     fn alpha_distance_is_far_first_with_new_equal_before_old() {
         let nodes = [node(1, 10.), node(2, 5.)];

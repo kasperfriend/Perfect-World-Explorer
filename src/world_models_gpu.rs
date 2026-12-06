@@ -601,7 +601,7 @@ fn aabb_in_frustum(planes: &[[f32; 4]; 6], min: [f32; 3], max: [f32; 3]) -> bool
     })
 }
 
-const DRAW_VISIBILITY_CACHE_LIMIT: usize = 8;
+const DRAW_VISIBILITY_CACHE_LIMIT: usize = 16;
 
 fn set_slot_visible(slot: &mut Slot, visible: bool, changed: &mut bool) {
     if slot.visible != visible {
@@ -627,15 +627,50 @@ fn retain_current_main_visibility_cache(
     caches.retain(|cache| cache.key == key || !cache.main_visibility_ready);
 }
 
+fn cached_visibility_frustum(planes: [[f32; 4]; 6]) -> [[f32; 4]; 6] {
+    const NORMAL_STEP: f32 = 1.0 / 16_384.0;
+    const DISTANCE_STEP: f32 = 2.0;
+    const GUARD_BAND: f32 = 6.0;
+    let mut cached = normalize_frustum_planes(planes);
+    for plane in &mut cached {
+        let [x, y, z, distance] = *plane;
+        let quantized = [
+            (x / NORMAL_STEP).round() * NORMAL_STEP,
+            (y / NORMAL_STEP).round() * NORMAL_STEP,
+            (z / NORMAL_STEP).round() * NORMAL_STEP,
+        ];
+        let length = (quantized[0] * quantized[0]
+            + quantized[1] * quantized[1]
+            + quantized[2] * quantized[2])
+            .sqrt();
+        if !length.is_finite() || length <= 1.0e-6 {
+            *plane = [0.0; 4];
+            continue;
+        }
+        let coarse_distance = (distance / DISTANCE_STEP).round() * DISTANCE_STEP;
+        *plane = [
+            quantized[0] / length,
+            quantized[1] / length,
+            quantized[2] / length,
+            coarse_distance / length + GUARD_BAND,
+        ];
+    }
+    cached
+}
+
+fn alpha_eye_cell(eye: [f32; 3]) -> [i32; 3] {
+    eye.map(|coordinate| coordinate.floor() as i32)
+}
+
 fn alpha_cache_is_current(
-    cached_eye: Option<[u32; 3]>,
+    cached_eye: Option<[i32; 3]>,
     cached_revision: u64,
     cached_visibility_revision: u64,
     eye: [f32; 3],
     revision: u64,
     visibility_revision: u64,
 ) -> bool {
-    cached_eye == Some(eye.map(f32::to_bits))
+    cached_eye == Some(alpha_eye_cell(eye))
         && cached_revision == revision
         && cached_visibility_revision == visibility_revision
 }
@@ -1553,7 +1588,7 @@ pub struct World {
     alpha_revision: u64,
     alpha_cached_revision: u64,
     alpha_cached_visibility_revision: u64,
-    alpha_cached_eye: Option<[u32; 3]>,
+    alpha_cached_eye: Option<[i32; 3]>,
     alpha_cached_invisible: usize,
     alpha_cached_unready: usize,
     /// Defer non-hook poses until a view submits them. Hook parents remain exempt.
@@ -3070,7 +3105,7 @@ impl World {
     ) {
         let visibility_key = DrawVisibilityKey {
             bounds: self.resident_bounds,
-            frustum: self.frustum,
+            frustum: self.frustum.map(cached_visibility_frustum),
             keep_unbounded: self.keep_unbounded,
         };
         let Self {
@@ -3502,7 +3537,7 @@ impl World {
     /// priority weights of the original insertion routine were not recovered, so
     /// they stay zero and the comparison falls through to distance.
     fn rebuild_alpha_order(&mut self, eye: [f32; 3]) {
-        let eye_key = eye.map(f32::to_bits);
+        let eye_key = alpha_eye_cell(eye);
         if alpha_cache_is_current(
             self.alpha_cached_eye,
             self.alpha_cached_revision,

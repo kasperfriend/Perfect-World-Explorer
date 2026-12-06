@@ -223,9 +223,52 @@ pub struct WorldDrawChunk {
     pub end: usize,
 }
 
+const WORLD_VISIBLE_CACHE_LIMIT: usize = 8;
+const PAGE_VISIBLE_CACHE_LIMIT: usize = 12;
+
+/// Quantize view planes and grow them slightly so a cache entry remains
+/// conservative while the camera moves within its world-space cell.
+fn cached_culling_frustum(planes: [[f32; 4]; 6]) -> [[f32; 4]; 6] {
+    const NORMAL_STEP: f32 = 1.0 / 16_384.0;
+    const DISTANCE_STEP: f32 = 2.0;
+    const GUARD_BAND: f32 = 6.0;
+    let mut cached = planes;
+    for plane in &mut cached {
+        let [x, y, z, distance] = *plane;
+        let length = (x * x + y * y + z * z).sqrt();
+        if !length.is_finite() || length <= 1.0e-6 {
+            *plane = [0.0; 4];
+            continue;
+        }
+        let normal = [x / length, y / length, z / length];
+        let quantized = [
+            (normal[0] / NORMAL_STEP).round() * NORMAL_STEP,
+            (normal[1] / NORMAL_STEP).round() * NORMAL_STEP,
+            (normal[2] / NORMAL_STEP).round() * NORMAL_STEP,
+        ];
+        let quantized_length = (quantized[0] * quantized[0]
+            + quantized[1] * quantized[1]
+            + quantized[2] * quantized[2])
+            .sqrt();
+        if !quantized_length.is_finite() || quantized_length <= 1.0e-6 {
+            *plane = [0.0; 4];
+            continue;
+        }
+        let coarse_distance = (distance / length / DISTANCE_STEP).round() * DISTANCE_STEP;
+        *plane = [
+            quantized[0] / quantized_length,
+            quantized[1] / quantized_length,
+            quantized[2] / quantized_length,
+            coarse_distance + GUARD_BAND,
+        ];
+    }
+    cached
+}
+
 #[derive(Clone, Debug)]
 struct WorldVisibleRuns {
     frustum: [[f32; 4]; 6],
+    sdr_only: bool,
     runs: Vec<(usize, u32, u32)>,
 }
 
@@ -233,6 +276,7 @@ struct WorldVisibleRuns {
 struct PageVisibleRuns {
     frustum: [[f32; 4]; 6],
     view: Pass,
+    sdr_only: bool,
     runs: Vec<(u32, u32)>,
 }
 
@@ -361,7 +405,7 @@ pub struct WorldDrawList {
     pub chunks: Vec<WorldDrawChunk>,
     /// Immutable commands are visibility-tested once per distinct view matrix.
     /// Separate cached visibility for ordinary and SDR-only replays.
-    visible_cache: RefCell<[Option<WorldVisibleRuns>; 2]>,
+    visible_cache: RefCell<Vec<WorldVisibleRuns>>,
 }
 
 pub fn frustum_planes_from_matrix(m: [f32; 16]) -> [[f32; 4]; 6] {
@@ -1946,7 +1990,7 @@ pub struct GpuPage {
     rt_diag: RtPageDiag,
     /// Static placement bounds are re-tested only when this page's view changes.
     /// Separate cached visibility for ordinary and SDR-only replays.
-    visible_cache: RefCell<[Option<PageVisibleRuns>; 2]>,
+    visible_cache: RefCell<Vec<PageVisibleRuns>>,
 }
 #[derive(Clone)]
 struct WorldPageMeta {
@@ -2450,7 +2494,7 @@ impl GpuPage {
             page_has_sdr: page.page_has_sdr,
             rt_triangles,
             rt_diag,
-            visible_cache: RefCell::new([None, None]),
+            visible_cache: RefCell::new(Vec::new()),
         }
     }
     pub fn index_bytes_saved(&self) -> u64 {
@@ -2579,29 +2623,30 @@ impl GpuPage {
         frustum: &[[f32; 4]; 6],
         sdr_only: bool,
     ) {
-        let cache_index = usize::from(sdr_only);
+        let frustum = cached_culling_frustum(*frustum);
         {
             let mut cache = list.visible_cache.borrow_mut();
-            let entry = &mut cache[cache_index];
-            let refresh = entry
-                .as_ref()
-                .is_none_or(|cached| cached.frustum != *frustum);
-            if refresh {
-                if let Some(cached) = entry.as_mut() {
-                    cached.frustum = *frustum;
-                    world_visible_runs_into(list, frustum, sdr_only, &mut cached.runs);
-                } else {
-                    let mut runs = Vec::new();
-                    world_visible_runs_into(list, frustum, sdr_only, &mut runs);
-                    *entry = Some(WorldVisibleRuns {
-                        frustum: *frustum,
-                        runs,
-                    });
+            if let Some(index) = cache
+                .iter()
+                .position(|entry| entry.frustum == frustum && entry.sdr_only == sdr_only)
+            {
+                let entry = cache.remove(index);
+                cache.push(entry);
+            } else {
+                let mut runs = Vec::new();
+                world_visible_runs_into(list, &frustum, sdr_only, &mut runs);
+                if cache.len() == WORLD_VISIBLE_CACHE_LIMIT {
+                    cache.remove(0);
                 }
+                cache.push(WorldVisibleRuns {
+                    frustum,
+                    sdr_only,
+                    runs,
+                });
             }
         }
         let cache = list.visible_cache.borrow();
-        let Some(visible) = cache[cache_index].as_ref() else {
+        let Some(visible) = cache.last() else {
             return;
         };
         let mut bound = None;
@@ -2633,53 +2678,41 @@ impl GpuPage {
         frustum: &[[f32; 4]; 6],
         sdr_only: bool,
     ) {
-        let cache_index = usize::from(sdr_only);
+        let frustum = cached_culling_frustum(*frustum);
         {
             let mut cache = self.visible_cache.borrow_mut();
-            let entry = &mut cache[cache_index];
-            let refresh = entry
-                .as_ref()
-                .is_none_or(|cached| cached.frustum != *frustum || cached.view != view);
-            if refresh {
-                if let Some(cached) = entry.as_mut() {
-                    cached.frustum = *frustum;
-                    cached.view = view;
-                    selected_visible_runs_into(
-                        self.count,
-                        &self.placements,
-                        &self.bounds,
-                        self.page_min,
-                        self.page_max,
-                        self.page_has_sdr,
-                        view,
-                        frustum,
-                        sdr_only,
-                        &mut cached.runs,
-                    );
-                } else {
-                    let mut runs = Vec::new();
-                    selected_visible_runs_into(
-                        self.count,
-                        &self.placements,
-                        &self.bounds,
-                        self.page_min,
-                        self.page_max,
-                        self.page_has_sdr,
-                        view,
-                        frustum,
-                        sdr_only,
-                        &mut runs,
-                    );
-                    *entry = Some(PageVisibleRuns {
-                        frustum: *frustum,
-                        view,
-                        runs,
-                    });
+            if let Some(index) = cache.iter().position(|entry| {
+                entry.frustum == frustum && entry.view == view && entry.sdr_only == sdr_only
+            }) {
+                let entry = cache.remove(index);
+                cache.push(entry);
+            } else {
+                let mut runs = Vec::new();
+                selected_visible_runs_into(
+                    self.count,
+                    &self.placements,
+                    &self.bounds,
+                    self.page_min,
+                    self.page_max,
+                    self.page_has_sdr,
+                    view,
+                    &frustum,
+                    sdr_only,
+                    &mut runs,
+                );
+                if cache.len() == PAGE_VISIBLE_CACHE_LIMIT {
+                    cache.remove(0);
                 }
+                cache.push(PageVisibleRuns {
+                    frustum,
+                    view,
+                    sdr_only,
+                    runs,
+                });
             }
         }
         let cache = self.visible_cache.borrow();
-        let Some(visible) = cache[cache_index].as_ref() else {
+        let Some(visible) = cache.last() else {
             return;
         };
         if visible.runs.is_empty() {
@@ -2825,7 +2858,7 @@ fn world_culled_commands_from_meta(pages: &[WorldPageMeta]) -> [WorldDrawList; W
         WorldDrawList {
             cmds: out,
             chunks,
-            visible_cache: RefCell::new([None, None]),
+            visible_cache: RefCell::new(Vec::new()),
         }
     };
     [
@@ -3057,7 +3090,7 @@ mod page_tests {
                 start: 0,
                 end: 4,
             }],
-            visible_cache: RefCell::new([None, None]),
+            visible_cache: RefCell::new(Vec::new()),
         };
         assert_eq!(
             world_visible_runs(&list, &frustum, false),
@@ -3136,7 +3169,7 @@ mod page_tests {
                 start: 0,
                 end: 1,
             }],
-            visible_cache: RefCell::new([None, None]),
+            visible_cache: RefCell::new(Vec::new()),
         };
         let mut runs = Vec::with_capacity(2);
         let allocation = runs.as_ptr();
