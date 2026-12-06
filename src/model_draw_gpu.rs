@@ -1496,13 +1496,15 @@ impl Draw {
             self.write_skin_params_batch_staged(upload, poses, frame.vertex_fog)?;
         }
         if has_gpu_skin {
-            let mut animation_pass =
-                self.receiver.begin_animation_compute_pass(upload.encoder_mut());
+            let mut animation_pass = self
+                .receiver
+                .begin_animation_compute_pass(upload.encoder_mut());
             for &(_, index) in self.palette_upload_scratch.iter() {
                 let gpu = self.meshes[index]
                     .as_ref()
                     .ok_or("GPU animation batch lost its retained mesh")?;
-                self.receiver.dispatch_animation(&mut animation_pass, &gpu.mesh)?;
+                self.receiver
+                    .dispatch_animation(&mut animation_pass, &gpu.mesh)?;
             }
         }
         if has_gpu_skin {
@@ -1632,7 +1634,8 @@ impl Draw {
                 let gpu = self.meshes[index]
                     .as_ref()
                     .ok_or("GPU animation batch lost its retained mesh")?;
-                self.receiver.dispatch_animation(&mut animation_pass, &gpu.mesh)?;
+                self.receiver
+                    .dispatch_animation(&mut animation_pass, &gpu.mesh)?;
             }
         }
         if has_gpu_skin {
