@@ -593,21 +593,22 @@ fn promote_failed_model_to_visibility_fallback(
     bounds: &mut [Option<([f32; 3], f32)>],
     bvh: &mut StaticBvh,
 ) {
-    if let Some(bound) = bounds.get_mut(index) {
-        *bound = None;
-    }
-    let Some(failed) = bvh.failed.get_mut(index) else {
+    let Some(bound) = bounds.get_mut(index) else {
         return;
     };
-    if *failed {
+    if bvh.failed.get(index).copied().unwrap_or(false) {
         return;
     }
-    *failed = true;
-    if let Some(in_fallback) = bvh.in_fallback.get_mut(index) {
-        if !*in_fallback {
-            bvh.fallback.push(index);
-            *in_fallback = true;
-        }
+    *bound = None;
+
+    // Removing an item from the index permutation without rebuilding its
+    // parent node ranges can leave the failed placement reachable through the
+    // tree. Failures are rare, so rebuild once and keep every unbounded item in
+    // the explicit conservative fallback list.
+    let placement_positions = bvh.placement_positions.clone();
+    *bvh = StaticBvh::build(bounds, &placement_positions);
+    if let Some(failed) = bvh.failed.get_mut(index) {
+        *failed = true;
     }
 }
 
@@ -1551,6 +1552,9 @@ pub struct World {
     /// Animated rigs retain the conservative legacy sphere because bind bounds
     /// do not cover motion.
     static_world_bounds: Vec<Option<([f32; 3], f32)>>,
+    /// Model-local spheres are retained for static-pose instances that still
+    /// carry playback metadata; they can be transformed into world bounds on demand.
+    asset_local_bounds: Vec<Option<([f32; 3], f32)>>,
     static_bvh: StaticBvh,
     /// Placements resident in the last queried XZ window, independent of frustum.
     resident_indices: Vec<usize>,
@@ -1868,6 +1872,7 @@ impl World {
         Ok(Self {
             assets,
             static_world_bounds,
+            asset_local_bounds: asset_bounds,
             static_bvh,
             resident_indices: Vec::new(),
             resident_membership_markers,
@@ -3210,6 +3215,7 @@ impl World {
         let Self {
             assets,
             static_world_bounds,
+            asset_local_bounds,
             static_bvh,
             resident_indices,
             resident_membership_markers,
@@ -3584,7 +3590,21 @@ impl World {
                             instance_cull_bounds_scratch.clear();
                             let mut complete_bounds = true;
                             for &(_, _, _, index) in batch {
-                                match static_world_bounds.get(index).copied().flatten() {
+                                let bound = static_world_bounds
+                                    .get(index)
+                                    .copied()
+                                    .flatten()
+                                    .or_else(|| {
+                                        let instance = assets.instances.get(index)?;
+                                        let (center, radius) = asset_local_bounds
+                                            .get(instance.asset)
+                                            .copied()
+                                            .flatten()?;
+                                        let transform =
+                                            *slots.get(index)?.transform.as_ref().ok()?;
+                                        transform_sphere(transform, center, radius)
+                                    });
+                                match bound {
                                     Some((center, radius))
                                         if radius.is_finite()
                                             && radius >= 0.0
@@ -4587,10 +4607,10 @@ mod tests {
         let base = [
             [1.0, 0.0, 0.0, -10.0],
             [-1.0, 0.0, 0.0, 10.0],
-            [0.0, 1.0, 0.0, -10.0],
-            [0.0, -1.0, 0.0, 10.0],
-            [0.0, 0.0, 1.0, -10.0],
-            [0.0, 0.0, -1.0, 10.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, -1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [0.0, 0.0, -1.0, 0.0],
         ];
         let mut slightly_moved = base;
         slightly_moved[0][3] -= 0.6;
