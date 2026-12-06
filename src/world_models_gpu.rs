@@ -54,9 +54,7 @@ struct PersistentJob {
     context: usize,
     worker_index: usize,
     task: PersistentTask,
-    completed: std::sync::mpsc::SyncSender<
-        Result<(), Box<dyn std::any::Any + Send + 'static>>,
-    >,
+    completed: std::sync::mpsc::SyncSender<Result<(), Box<dyn std::any::Any + Send + 'static>>>,
 }
 
 struct PersistentWorkerPool {
@@ -78,11 +76,10 @@ impl PersistentWorkerPool {
                     .name(format!("pwe-render-worker-{worker_index}"))
                     .spawn(move || {
                         while let Ok(job) = receiver.recv() {
-                            let result = std::panic::catch_unwind(
-                                std::panic::AssertUnwindSafe(|| unsafe {
+                            let result =
+                                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
                                     (job.task)(job.context, job.worker_index)
-                                }),
-                            );
+                                }));
                             if job.completed.send(result).is_err() {
                                 break;
                             }
@@ -100,11 +97,7 @@ impl PersistentWorkerPool {
 
 /// Run disjoint work on persistent process-lifetime workers. The caller-owned
 /// context remains alive until every worker acknowledges completion.
-fn run_persistent_tasks(
-    context: usize,
-    task: PersistentTask,
-    workers: usize,
-) {
+fn run_persistent_tasks(context: usize, task: PersistentTask, workers: usize) {
     let pool = PersistentWorkerPool::shared();
     let workers = workers.min(pool.senders.len());
     if workers == 0 {
@@ -547,11 +540,7 @@ impl StaticBvh {
     }
 }
 
-fn mark_resident_indices(
-    indices: &[usize],
-    markers: &mut [u32],
-    generation: &mut u32,
-) -> u32 {
+fn mark_resident_indices(indices: &[usize], markers: &mut [u32], generation: &mut u32) -> u32 {
     let mut next = (*generation).wrapping_add(1);
     if next == 0 {
         markers.fill(0);
@@ -855,7 +844,14 @@ mod draw_visibility_cache_tests {
             3
         ));
         assert!(!alpha_cache_is_current(cached_eye, 6, 3, eye, 7, 3));
-        assert!(!alpha_cache_is_current(cached_eye, 7, 3, [2.0, 2.0, 3.0], 7, 3));
+        assert!(!alpha_cache_is_current(
+            cached_eye,
+            7,
+            3,
+            [2.0, 2.0, 3.0],
+            7,
+            3
+        ));
         assert!(!alpha_cache_is_current(cached_eye, 7, 2, eye, 7, 3));
         assert!(!alpha_cache_is_current(None, 7, 3, eye, 7, 3));
     }
@@ -998,7 +994,10 @@ fn distance_sample(
     } else {
         return Some((action, time));
     };
-    Some((action, (time.max(0.0) / quantum_seconds).floor() * quantum_seconds))
+    Some((
+        action,
+        (time.max(0.0) / quantum_seconds).floor() * quantum_seconds,
+    ))
 }
 
 #[cfg(test)]
@@ -1010,12 +1009,10 @@ mod distant_animation_tests {
         let near = distance_sample(Some((2, 0.047)), [40.0, 0.0, 0.0], [0.0; 3], false);
         assert_eq!(near, Some((2, 0.047)));
 
-        let mid = distance_sample(Some((2, 0.047)), [50.0, 0.0, 0.0], [0.0; 3], false)
-            .unwrap();
+        let mid = distance_sample(Some((2, 0.047)), [50.0, 0.0, 0.0], [0.0; 3], false).unwrap();
         assert!((mid.1 - 0.033_333_332).abs() < 0.000_001);
 
-        let far = distance_sample(Some((2, 0.100)), [120.0, 0.0, 0.0], [0.0; 3], false)
-            .unwrap();
+        let far = distance_sample(Some((2, 0.100)), [120.0, 0.0, 0.0], [0.0; 3], false).unwrap();
         assert!((far.1 - 0.066_666_664).abs() < 0.000_001);
     }
 
@@ -1025,7 +1022,10 @@ mod distant_animation_tests {
             distance_sample(Some((1, 0.047)), [500.0, 0.0, 0.0], [0.0; 3], true),
             Some((1, 0.047))
         );
-        assert_eq!(distance_sample(None, [500.0, 0.0, 0.0], [0.0; 3], false), None);
+        assert_eq!(
+            distance_sample(None, [500.0, 0.0, 0.0], [0.0; 3], false),
+            None
+        );
     }
 }
 
@@ -1141,10 +1141,7 @@ struct PoseBatchContext {
 
 unsafe fn run_pose_batch_worker(context: usize, worker_index: usize) {
     let batch = *(context as *const PoseBatchContext);
-    let chunk_size = batch
-        .index_count
-        .saturating_add(batch.worker_count - 1)
-        / batch.worker_count;
+    let chunk_size = batch.index_count.saturating_add(batch.worker_count - 1) / batch.worker_count;
     let start = worker_index * chunk_size;
     let end = (start + chunk_size).min(batch.index_count);
     let mut stats = PoseUpdateStats::default();
@@ -3592,20 +3589,19 @@ impl World {
                             instance_cull_bounds_scratch.clear();
                             let mut complete_bounds = true;
                             for &(_, _, _, index) in batch {
-                                let bound = static_world_bounds
-                                    .get(index)
-                                    .copied()
-                                    .flatten()
-                                    .or_else(|| {
-                                        let instance = assets.instances.get(index)?;
-                                        let (center, radius) = asset_local_bounds
-                                            .get(instance.asset)
-                                            .copied()
-                                            .flatten()?;
-                                        let transform =
-                                            *slots.get(index)?.transform.as_ref().ok()?;
-                                        transform_sphere(transform, center, radius)
-                                    });
+                                let bound =
+                                    static_world_bounds.get(index).copied().flatten().or_else(
+                                        || {
+                                            let instance = assets.instances.get(index)?;
+                                            let (center, radius) = asset_local_bounds
+                                                .get(instance.asset)
+                                                .copied()
+                                                .flatten()?;
+                                            let transform =
+                                                *slots.get(index)?.transform.as_ref().ok()?;
+                                            transform_sphere(transform, center, radius)
+                                        },
+                                    );
                                 match bound {
                                     Some((center, radius))
                                         if radius.is_finite()
@@ -3624,8 +3620,7 @@ impl World {
                                     }
                                 }
                             }
-                            if complete_bounds
-                                && instance_cull_bounds_scratch.len() == batch.len()
+                            if complete_bounds && instance_cull_bounds_scratch.len() == batch.len()
                             {
                                 if let Some(draw) = slots[representative].draw.as_ref() {
                                     // Failure only disables this optimization; the
@@ -4578,11 +4573,28 @@ mod tests {
         let bounds = [None, Some(([1000.0, 0.0, 0.0], 1.0))];
         let mut markers = [0; 3];
         let mut generation = 0;
-        let resident_generation =
-            mark_resident_indices(&resident, &mut markers, &mut generation);
-        assert!(resident_frustum_candidate(0, &markers, resident_generation, &bounds, &planes));
-        assert!(resident_frustum_candidate(1, &markers, resident_generation, &bounds, &planes));
-        assert!(!resident_frustum_candidate(2, &markers, resident_generation, &bounds, &planes));
+        let resident_generation = mark_resident_indices(&resident, &mut markers, &mut generation);
+        assert!(resident_frustum_candidate(
+            0,
+            &markers,
+            resident_generation,
+            &bounds,
+            &planes
+        ));
+        assert!(resident_frustum_candidate(
+            1,
+            &markers,
+            resident_generation,
+            &bounds,
+            &planes
+        ));
+        assert!(!resident_frustum_candidate(
+            2,
+            &markers,
+            resident_generation,
+            &bounds,
+            &planes
+        ));
         let rejecting_planes = [
             [1.0, 0.0, 0.0, -100.0],
             [-1.0, 0.0, 0.0, 100.0],
@@ -4631,16 +4643,26 @@ mod tests {
         );
         let broad = cached_visibility_frustum(base);
         assert!(sphere_in_frustum(&broad, [4.5, 0.0, 0.0], 0.0));
-        assert!(!sphere_in_frustum(&normalize_frustum_planes(base), [4.5, 0.0, 0.0], 0.0));
+        assert!(!sphere_in_frustum(
+            &normalize_frustum_planes(base),
+            [4.5, 0.0, 0.0],
+            0.0
+        ));
     }
 
     #[test]
     fn resident_generation_marks_wrap_without_leaving_stale_indices() {
         let mut markers = [0; 4];
         let mut generation = u32::MAX;
-        assert_eq!(mark_resident_indices(&[1, 3], &mut markers, &mut generation), 1);
+        assert_eq!(
+            mark_resident_indices(&[1, 3], &mut markers, &mut generation),
+            1
+        );
         assert_eq!(markers, [0, 1, 0, 1]);
-        assert_eq!(mark_resident_indices(&[2], &mut markers, &mut generation), 2);
+        assert_eq!(
+            mark_resident_indices(&[2], &mut markers, &mut generation),
+            2
+        );
         assert_eq!(markers, [0, 1, 2, 1]);
     }
 

@@ -219,7 +219,15 @@ pub fn evaluate_into(
     model: Mat4,
     pose: &mut Pose,
 ) -> Result<(), String> {
-    evaluate_into_mode(s, track_list_action_key(tracks), tracks, seconds, model, pose, true)
+    evaluate_into_mode(
+        s,
+        track_list_action_key(tracks),
+        tracks,
+        seconds,
+        model,
+        pose,
+        true,
+    )
 }
 
 /// Stable action-specific path used by retained model assets. The action index is
@@ -271,7 +279,15 @@ pub fn evaluate_gpu_into(
     model: Mat4,
     pose: &mut Pose,
 ) -> Result<(), String> {
-    evaluate_into_mode(s, track_list_action_key(tracks), tracks, seconds, model, pose, false)
+    evaluate_into_mode(
+        s,
+        track_list_action_key(tracks),
+        tracks,
+        seconds,
+        model,
+        pose,
+        false,
+    )
 }
 
 fn evaluate_into_mode(
@@ -291,8 +307,8 @@ fn evaluate_into_mode(
     // Owning model assets supply a stable action index instead of rescanning tracks.
     let key = (s.asset_generation, action_key);
     if pose.plan_key != Some(key) {
-        let skeleton_changed = pose.plan_key.map(|(generation, _)| generation)
-            != Some(s.asset_generation);
+        let skeleton_changed =
+            pose.plan_key.map(|(generation, _)| generation) != Some(s.asset_generation);
         let compiled = compile_pose_plan(s, tracks)?;
         if skeleton_changed {
             pose.palette_cache.get_mut().clear();
@@ -641,8 +657,7 @@ mod tests {
             std::ptr::drop_in_place(&mut *loaded);
             std::ptr::write(&mut *loaded, skeleton());
         }
-        loaded.bones[0].initial =
-            Mat4::from_translation(Vec3::X * -9.0).to_cols_array();
+        loaded.bones[0].initial = Mat4::from_translation(Vec3::X * -9.0).to_cols_array();
         assert_eq!((&*loaded as *const Skeleton) as usize, address);
         assert_ne!(loaded.asset_generation, first_generation);
 

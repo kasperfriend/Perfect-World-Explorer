@@ -401,7 +401,10 @@ mod tests {
                 .collect::<Vec<_>>(),
             [2, 1]
         );
-        assert_eq!(alpha_insert_index(&[node(1, 3.9)], node(2, 4.1)).unwrap(), 0);
+        assert_eq!(
+            alpha_insert_index(&[node(1, 3.9)], node(2, 4.1)).unwrap(),
+            0
+        );
     }
 
     #[test]

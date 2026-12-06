@@ -293,17 +293,18 @@ impl LightPublications {
             );
             grid.update_dynamic_entries(&self.ordered_entries);
             self.previous.clear();
-            self.previous.extend(self.ordered_entries.iter().enumerate().map(
-                |(position, (identity, light))| {
-                    (
-                        *identity,
-                        PublishedLight {
-                            light: *light,
-                            position,
-                        },
-                    )
-                },
-            ));
+            self.previous
+                .extend(self.ordered_entries.iter().enumerate().map(
+                    |(position, (identity, light))| {
+                        (
+                            *identity,
+                            PublishedLight {
+                                light: *light,
+                                position,
+                            },
+                        )
+                    },
+                ));
             self.last_grid_identity = Some(grid.identity);
             self.last_grid_revision = Some(grid.revision);
         }

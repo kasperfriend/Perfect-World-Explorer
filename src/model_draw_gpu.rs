@@ -572,17 +572,16 @@ impl Draw {
             }),
             crate::mem_stats::Category::Other,
         ));
-        let culled_instance_buffer =
-            std::sync::Arc::new(crate::mem_stats::TrackedGpuBuffer::new(
-                device.create_buffer(&wgpu::BufferDescriptor {
-                    label: Some("compacted visible model instance transforms"),
-                    size: (std::mem::size_of::<raster::InstanceData>()
-                        * raster::InstanceData::CAPACITY) as u64,
-                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-                    mapped_at_creation: false,
-                }),
-                crate::mem_stats::Category::Other,
-            ));
+        let culled_instance_buffer = std::sync::Arc::new(crate::mem_stats::TrackedGpuBuffer::new(
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("compacted visible model instance transforms"),
+                size: (std::mem::size_of::<raster::InstanceData>() * raster::InstanceData::CAPACITY)
+                    as u64,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }),
+            crate::mem_stats::Category::Other,
+        ));
         let initial_instance_bounds = vec![
             raster::InstanceCullBounds {
                 sphere: [0.0, 0.0, 0.0, 0.0],
@@ -1581,17 +1580,12 @@ impl Draw {
             || bounds.len() != instance_count
             || self.instance_cull_mesh_count == 0
             || bounds.iter().any(|bound| {
-                bound.sphere.iter().any(|value| !value.is_finite())
-                    || bound.sphere[3] < 0.0
+                bound.sphere.iter().any(|value| !value.is_finite()) || bound.sphere[3] < 0.0
             })
         {
             return Err("static model instance culling bounds are incomplete or invalid".into());
         }
-        queue.write_buffer(
-            &self.instance_cull_bounds,
-            0,
-            bytemuck::cast_slice(bounds),
-        );
+        queue.write_buffer(&self.instance_cull_bounds, 0, bytemuck::cast_slice(bounds));
         let params = raster::InstanceCullParams {
             planes: *frustum,
             counts: [instance_count as u32, self.instance_cull_mesh_count, 0, 0],

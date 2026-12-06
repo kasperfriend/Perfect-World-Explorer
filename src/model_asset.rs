@@ -712,11 +712,21 @@ impl ModelAsset {
         };
         if gpu {
             skeleton_pose::evaluate_gpu_action_into(
-                &self.skeleton, action, tracks, seconds, world, pose,
+                &self.skeleton,
+                action,
+                tracks,
+                seconds,
+                world,
+                pose,
             )
         } else {
             skeleton_pose::evaluate_action_into(
-                &self.skeleton, action, tracks, seconds, world, pose,
+                &self.skeleton,
+                action,
+                tracks,
+                seconds,
+                world,
+                pose,
             )
         }
     }

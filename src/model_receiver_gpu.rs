@@ -1310,11 +1310,10 @@ impl Receiver {
                     },
                 ],
             });
-        let instance_cull_shader =
-            device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some("static model instance culling and compaction"),
-                source: wgpu::ShaderSource::Wgsl(INSTANCE_CULL_WGSL.into()),
-            });
+        let instance_cull_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("static model instance culling and compaction"),
+            source: wgpu::ShaderSource::Wgsl(INSTANCE_CULL_WGSL.into()),
+        });
         let instance_cull_pipeline_layout =
             device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some("static model instance culling pipeline layout"),
