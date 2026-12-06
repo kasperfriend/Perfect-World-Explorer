@@ -1079,6 +1079,8 @@ impl Raywatcher {
             || s.canopy_shaft_strength != self.settings.canopy_shaft_strength
             || s.godrays_enabled != self.settings.godrays_enabled
             || s.godrays_intensity != self.settings.godrays_intensity
+            || s.godrays_medium_density != self.settings.godrays_medium_density
+            || s.godrays_medium_height != self.settings.godrays_medium_height
             || s.godrays_max_distance != self.settings.godrays_max_distance
             || s.godrays_quality != self.settings.godrays_quality
             || s.godrays_moon_enabled != self.settings.godrays_moon_enabled;
