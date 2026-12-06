@@ -447,14 +447,24 @@ impl GpuAnimationTrack {
                 value: [0.0, 0.0, 0.0, 1.0],
             });
         }
+        let key_count = u32::try_from(frames.len())
+            .map_err(|_| "GPU animation track exceeds the u32 key index range")?;
+        let key_bytes = bytemuck::cast_slice(&keys);
+        let key_bytes_len = u64::try_from(key_bytes.len())
+            .map_err(|_| "GPU animation key buffer size overflow")?;
+        if key_bytes_len > device.limits().max_buffer_size
+            || key_bytes_len > u64::from(device.limits().max_storage_buffer_binding_size)
+        {
+            return Err("GPU animation track exceeds device storage-buffer limits".into());
+        }
         let buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("GPU animation keyframe track"),
-            contents: bytemuck::cast_slice(&keys),
+            contents: key_bytes,
             usage: wgpu::BufferUsages::STORAGE,
         });
         Ok(Self {
             keys: buffer,
-            key_count: frames.len() as u32,
+            key_count,
             fps: fps.max(0) as f32,
             interpolation,
         })
@@ -564,9 +574,15 @@ impl GpuAnimationSampler {
         }
     }
     pub fn dispatch(&self, queue: &wgpu::Queue, encoder: &mut wgpu::CommandEncoder, seconds: f32) -> Result<(), String> {
-        if !seconds.is_finite() { return Err("nonfinite GPU animation sample time".into()); }
+        if !seconds.is_finite() {
+            return Err("nonfinite GPU animation sample time".into());
+        }
+        let frame = seconds.max(0.0) * self.fps;
+        if !frame.is_finite() {
+            return Err("GPU animation frame time overflow".into());
+        }
         let params = AnimationSampleParams {
-            frame: seconds.max(0.0) * self.fps,
+            frame,
             key_count: self.key_count,
             interpolation: self.interpolation,
             padding: 0,
