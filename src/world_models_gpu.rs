@@ -1209,6 +1209,8 @@ pub struct World {
     /// day/night window]`. The three refusal buckets are disjoint and checked in
     /// that order, so the four numbers add up to the producer count.
     census: [usize; 4],
+    /// Cached census for hook-free producers; only their gates can change on a key edge.
+    producer_static_census: [usize; 4],
     resident_bounds: Option<[f32; 4]>,
     /// Retail alpha insertion order as (slot, mesh) pairs.
     alpha: Vec<model_queue::AlphaCandidate>,
@@ -1475,6 +1477,7 @@ impl World {
             view: None,
             effect_distance: 0.,
             census: [0; 4],
+            producer_static_census: [0; 4],
             resident_bounds: None,
             alpha: Vec::new(),
             reported: Vec::new(),
@@ -2063,15 +2066,24 @@ impl World {
             night,
             self.producers.len(),
         );
-        // Only hook-free producers have fixed world positions. A cache hit
-        // proves every activation gate and the census are unchanged; owners do
-        // not need another O(producer-count) distance/bounds walk this frame.
-        if self.has_hooked_producers || self.producer_activation_key != Some(key) {
-            let (x, z, radius) = self.view.unwrap_or((0., 0., -1.));
-            let bounds = self.resident_bounds;
-            let mut census = [0usize; 4];
-            let owners = &mut self.owners;
-            for producer in &mut self.producers {
+        let (x, z, radius) = self.view.unwrap_or((0., 0., -1.));
+        let bounds = self.resident_bounds;
+        let Self {
+            producers,
+            hooked_producer_indices,
+            owners,
+            producer_activation_key,
+            producer_static_census,
+            census: current_census,
+            ..
+        } = self;
+
+        // Hook-free roots have fixed world positions. Cache their complete
+        // activation pass until the view, resident window, day/night state or
+        // producer set changes, even when unrelated hooked roots are present.
+        if *producer_activation_key != Some(key) {
+            let mut static_census = [0usize; 4];
+            for producer in producers.iter_mut().filter(|producer| producer.hook.is_none()) {
                 let dx = producer.position[0] - x;
                 let dz = producer.position[2] - z;
                 let near = dx * dx + dz * dz <= radius * radius;
@@ -2080,20 +2092,38 @@ impl World {
                     Some(mode) => crate::scene::effect_visible(mode, night),
                     None => true,
                 };
-                crate::effect_census::record(&mut census, near, resident, visible);
+                crate::effect_census::record(&mut static_census, near, resident, visible);
                 let active = near && resident && visible;
                 if producer.active != active {
                     producer.active = active;
                     owners.set_active(producer.identity, active);
                 }
             }
-            self.census = census;
-            self.producer_activation_key = if self.has_hooked_producers {
-                None
-            } else {
-                Some(key)
-            };
+            *producer_static_census = static_census;
+            *producer_activation_key = Some(key);
         }
+
+        // Hook-attached roots are the only producers whose activation must be
+        // reconsidered every frame. Do not rescan the much larger static set.
+        let mut census = *producer_static_census;
+        for &index in hooked_producer_indices.iter() {
+            let producer = &mut producers[index];
+            let dx = producer.position[0] - x;
+            let dz = producer.position[2] - z;
+            let near = dx * dx + dz * dz <= radius * radius;
+            let resident = cutoff_residency::contains(bounds, producer.position);
+            let visible = match producer.valid_time {
+                Some(mode) => crate::scene::effect_visible(mode, night),
+                None => true,
+            };
+            crate::effect_census::record(&mut census, near, resident, visible);
+            let active = near && resident && visible;
+            if producer.active != active {
+                producer.active = active;
+                owners.set_active(producer.identity, active);
+            }
+        }
+        *current_census = census;
         self.apply_attenuation(delta_ms, eye);
     }
     /// Ramp every attenuating root's alpha toward "visible inside the retail
