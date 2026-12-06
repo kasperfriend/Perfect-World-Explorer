@@ -404,6 +404,104 @@ impl StaticGrid {
     pub fn dynamic_lights(&self) -> &[DynamicLight] {
         &self.dynamic
     }
+
+    /// Copy every static/runtime candidate in the model's native 12-unit grid
+    /// cell into the GPU cluster, preserving the same eligibility and colour
+    /// transforms as query(). The nearest candidate is omitted because it is
+    /// already supplied through the legacy single-point constants.
+    pub fn cluster_candidates_into(
+        &self,
+        point: [f32; 3],
+        night: f32,
+        primary: Option<([f32; 3], [f32; 4])>,
+        out: &mut Vec<crate::model_frame_gpu::ClusterLight>,
+    ) {
+        out.clear();
+        if !self.initialized || point.iter().any(|value| !value.is_finite()) {
+            return;
+        }
+        let min_x = self.center[0] - 60.0;
+        let max_x = self.center[0] + 60.0;
+        let min_z = self.center[2] - 60.0;
+        let max_z = self.center[2] + 60.0;
+        if point[0] < min_x
+            || point[0] > max_x
+            || point[2] < min_z
+            || point[2] > max_z
+            || point[1] < 0.0
+            || point[1] > 800.0
+        {
+            return;
+        }
+        const INV_CELL: f32 = 1.0 / 12.0;
+        let x = (((point[0] - min_x) * INV_CELL) as usize).min(9);
+        let z = (((max_z - point[2]) * INV_CELL) as usize).min(9);
+        let cell = z * 10 + x;
+        let primary_matches = |position: [f32; 3], diffuse: [f32; 4]| {
+            primary.is_some_and(|(primary_position, primary_diffuse)| {
+                position == primary_position && diffuse == primary_diffuse
+            })
+        };
+        let night = if night.is_finite() {
+            night.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        for &id in &self.cells[cell] {
+            let light = &self.static_records[id];
+            if light.range <= 0.0 {
+                continue;
+            }
+            let mut diffuse = light.diffuse;
+            if light.flags & 1 != 0 {
+                for value in &mut diffuse {
+                    *value *= night;
+                }
+            }
+            diffuse[3] = 1.0;
+            if primary_matches(light.position, diffuse) {
+                continue;
+            }
+            out.push(crate::model_frame_gpu::ClusterLight {
+                position_radius: [
+                    light.position[0],
+                    light.position[1],
+                    light.position[2],
+                    light.range,
+                ],
+                color: diffuse,
+                attenuation: [
+                    0.0,
+                    0.4,
+                    0.0,
+                    0.0,
+                ],
+            });
+        }
+        for &id in &self.dynamic_cells[cell] {
+            let light = &self.dynamic[id];
+            let intensity = light.color[3];
+            let diffuse = [
+                2.0 * light.color[0] * intensity,
+                2.0 * light.color[1] * intensity,
+                2.0 * light.color[2] * intensity,
+                1.0,
+            ];
+            if primary_matches(light.position, diffuse) {
+                continue;
+            }
+            out.push(crate::model_frame_gpu::ClusterLight {
+                position_radius: [
+                    light.position[0],
+                    light.position[1],
+                    light.position[2],
+                    10.0,
+                ],
+                color: diffuse,
+                attenuation: [0.0, 0.4, 0.0, 0.0],
+            });
+        }
+    }
     /// Rebuild the dynamic list each frame. The client takes at most three
     /// runtime candidates per cell in source order (0x425b09).
     pub fn update_dynamic(&mut self, lights: &[DynamicLight]) {
