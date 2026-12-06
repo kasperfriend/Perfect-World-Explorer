@@ -101,7 +101,12 @@ fn find_loose_file_case_insensitive(root: &Path, relative: &str) -> Option<PathB
             fs::read_dir(&current)
                 .ok()?
                 .flatten()
-                .find(|entry| entry.file_name().to_string_lossy().eq_ignore_ascii_case(&requested))?
+                .find(|entry| {
+                    entry
+                        .file_name()
+                        .to_string_lossy()
+                        .eq_ignore_ascii_case(&requested)
+                })?
                 .path()
         };
     }
