@@ -5474,8 +5474,9 @@ impl RaywatcherGpu {
                 );
             }
             if self.scene.counts.nodes > 0 && self.scene.counts.triangles > 0 {
+                let render_extent = self.render_extent;
                 let canopy = self.canopy.get_or_insert_with(|| {
-                    super::canopy::CanopyFogGpu::new(device, self.render_extent, settings.canopy_resolution_scale)
+                    super::canopy::CanopyFogGpu::new(device, render_extent, settings.canopy_resolution_scale)
                 });
                 canopy.record(
                     device, queue, encoder, &self.scene, params, settings,
@@ -5485,7 +5486,7 @@ impl RaywatcherGpu {
                 );
                 let visibility = canopy.visibility_views();
                 let godrays = self.godrays.get_or_insert_with(|| {
-                    super::godrays::GodRaysGpu::new(device, self.render_extent)
+                    super::godrays::GodRaysGpu::new(device, render_extent)
                 });
                 godrays.record(
                     device, queue, encoder, params, settings, timestamp_queries,
