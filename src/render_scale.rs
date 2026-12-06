@@ -668,14 +668,15 @@ fn taa_history_estimated_bytes(extent: (u32, u32)) -> u64 {
 }
 
 /// Native or 2x-per-axis temporal history, bounded by texture and memory limits.
-/// 200% uses four times as many history texels as the output; on large displays
-/// it falls back to native history rather than reserving hundreds of extra MiB.
+/// 200% uses four times as many history texels as the output; if even native
+/// history exceeds the budget, reduce it proportionally rather than risking OOM.
 fn taa_history_extent(
     output_extent: (u32, u32),
     history_scale: u8,
     max_dimension: u32,
 ) -> (u32, u32) {
     let (width, height) = (output_extent.0.max(1), output_extent.1.max(1));
+    let native = (width, height);
     let limit = max_dimension.max(1);
     let doubled = (width.saturating_mul(2), height.saturating_mul(2));
     if history_scale >= 200
@@ -683,10 +684,28 @@ fn taa_history_extent(
         && height <= limit / 2
         && taa_history_estimated_bytes(doubled) <= TAA_HISTORY_BUDGET_BYTES
     {
-        doubled
-    } else {
-        (width, height)
+        return doubled;
     }
+    if taa_history_estimated_bytes(native) <= TAA_HISTORY_BUDGET_BYTES {
+        return native;
+    }
+
+    let max_pixels = TAA_HISTORY_BUDGET_BYTES / 24;
+    let scale = (max_pixels as f64 / (u64::from(width) * u64::from(height)) as f64).sqrt();
+    let mut bounded = (
+        (width as f64 * scale).floor().max(1.0) as u32,
+        (height as f64 * scale).floor().max(1.0) as u32,
+    );
+    while u64::from(bounded.0) * u64::from(bounded.1) > max_pixels {
+        if bounded.0 >= bounded.1 && bounded.0 > 1 {
+            bounded.0 -= 1;
+        } else if bounded.1 > 1 {
+            bounded.1 -= 1;
+        } else {
+            break;
+        }
+    }
+    bounded
 }
 
 /// Detect a discontinuous view-projection change even when the caller did not
@@ -2240,8 +2259,14 @@ mod tests {
         assert_eq!(taa_history_extent((1920, 1080), 200, 8192), (3840, 2160));
         assert_eq!(taa_history_extent((3440, 1440), 200, 8192), (6880, 2880));
         assert_eq!(taa_history_extent((3840, 2160), 200, 8192), (3840, 2160));
+        assert_eq!(taa_history_extent((4096, 2160), 200, 8192), (4096, 2160));
         assert!(taa_history_estimated_bytes((3840, 2160)) <= TAA_HISTORY_BUDGET_BYTES);
         assert!(taa_history_estimated_bytes((7680, 4320)) > TAA_HISTORY_BUDGET_BYTES);
+
+        let eight_k = taa_history_extent((7680, 4320), 100, 8192);
+        assert!(eight_k.0 < 7680 && eight_k.1 < 4320);
+        assert!(taa_history_estimated_bytes(eight_k) <= TAA_HISTORY_BUDGET_BYTES);
+        assert_eq!(taa_history_extent((7680, 4320), 200, 8192), eight_k);
     }
 
     #[test]
@@ -2260,7 +2285,7 @@ mod tests {
         assert_eq!(taa_history_extent((1920, 1080), 100, 8192), (1920, 1080));
         assert_eq!(taa_history_extent((1920, 1080), 200, 8192), (3840, 2160));
         assert_eq!(taa_history_extent((1920, 1080), 200, 3000), (1920, 1080));
-        assert_eq!(taa_history_extent((4096, 2160), 200, 8192), (8192, 4320));
+        assert_eq!(taa_history_extent((4096, 2160), 200, 8192), (4096, 2160));
         assert_eq!(taa_history_extent((4097, 2160), 200, 8192), (4097, 2160));
     }
 
