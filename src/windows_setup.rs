@@ -1088,9 +1088,9 @@ fn resize_child_windows(parent: Hwnd) {
                 std::ptr::null_mut(),
                 x,
                 y,
-                child_width as i32,
-                child_height as i32,
-                0x0004 | 0x0010 | 0x4000, // NOZORDER | NOACTIVATE | ASYNCWINDOWPOS
+                0,
+                0,
+                0x0001 | 0x0004 | 0x0010 | 0x4000, // NOSIZE | NOZORDER | NOACTIVATE | ASYNCWINDOWPOS
             ) == 0
             {
                 eprintln!("[Window] could not reposition native-size loading child");
