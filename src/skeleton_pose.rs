@@ -125,9 +125,11 @@ impl GpuAnimationClip {
             if track.position.keys.is_empty()
                 || track.position.frames.len() != track.position.keys.len()
                 || track.position.fps <= 0
+                || track.position.frames.windows(2).any(|pair| pair[0] >= pair[1])
                 || track.rotation.keys.is_empty()
                 || track.rotation.frames.len() != track.rotation.keys.len()
                 || track.rotation.fps <= 0
+                || track.rotation.frames.windows(2).any(|pair| pair[0] >= pair[1])
             {
                 return Err("GPU animation contains an empty or invalid channel".into());
             }
@@ -806,9 +808,13 @@ mod tests {
         evaluate_into(&skeleton, &tracks, 0.0, model, &mut cpu).unwrap();
         evaluate_gpu_into(&skeleton, &tracks, 0.0, model, &mut gpu).unwrap();
 
-        assert_eq!(gpu.local_matrices(), cpu.local_matrices());
         assert!(cpu.has_cpu_composed_matrices());
         assert!(!gpu.has_cpu_composed_matrices());
+        assert_ne!(
+            gpu.local_matrices(),
+            cpu.local_matrices(),
+            "GPU action evaluation must retain bind locals rather than sample keys on the CPU"
+        );
 
         let skin = Skin {
             version: 9,
@@ -821,13 +827,37 @@ mod tests {
         assert_eq!(hierarchy.parents.as_slice(), &[1, -1]);
         assert_eq!(remap.as_slice(), &[1, 0, 2]);
         assert_eq!(hierarchy.model, model);
+        let clip = hierarchy
+            .animation
+            .as_ref()
+            .expect("GPU pose retains the source action keyframes");
+        assert_eq!(hierarchy.animation_seconds, 0.0);
+        assert_eq!(clip.tracks.len(), 2);
+        assert_eq!(
+            clip.tracks.iter().map(|track| track.bone).collect::<Vec<_>>(),
+            [0, 1]
+        );
+
+        // Verify the packed source records reproduce the CPU reference at a
+        // one-key endpoint. The real renderer performs this interpolation in
+        // ANIMATION_POSE_WGSL before dispatching the hierarchy pass.
+        let mut sampled_local = hierarchy.local.as_ref().clone();
+        for track in clip.tracks.iter() {
+            let position = clip.keys[track.position_offset as usize].value;
+            let rotation = clip.keys[track.rotation_offset as usize].value;
+            sampled_local[track.bone as usize] = Mat4::from_rotation_translation(
+                Quat::from_array(rotation),
+                Vec3::new(position[0], position[1], position[2]),
+            );
+        }
+        assert_eq!(sampled_local, cpu.local_matrices());
 
         // This is the same parent-chain multiplication performed by POSE_WGSL.
         for bone in 0..skeleton.bones.len() {
-            let mut accumulated = hierarchy.local[bone];
+            let mut accumulated = sampled_local[bone];
             let mut parent = hierarchy.parents[bone];
             while parent >= 0 {
-                accumulated = hierarchy.local[parent as usize] * accumulated;
+                accumulated = sampled_local[parent as usize] * accumulated;
                 parent = hierarchy.parents[parent as usize];
             }
             let evaluated = (hierarchy.model * accumulated) * hierarchy.inverse_bind[bone];
