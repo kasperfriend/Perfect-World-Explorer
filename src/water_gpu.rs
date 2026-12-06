@@ -1036,9 +1036,9 @@ impl WaterGpu {
         )
     }
 
-    /// Toggle full-resolution water reflection color + depth targets.
+    /// Toggle half-resolution water reflection color + depth targets.
     /// When disabled on a water map, allocates `reflection` and `reflect_depth`
-    /// at `1x1` instead of `(w, h)`, reallocating lazily if re-enabled.
+    /// at `1x1` instead of their half-resolution extent, reallocating lazily if re-enabled.
     pub fn set_reflections(&mut self, device: &wgpu::Device, w: u32, h: u32, enabled: bool) {
         if self.reflections_enabled == enabled {
             return;
