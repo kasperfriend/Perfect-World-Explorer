@@ -14220,6 +14220,10 @@ mod handoff_exit_tests {
                 < block.find("set_host_fullscreen(handle, true);").unwrap()
         );
         assert!(
+            block.contains("resize_child_windows(handle as Hwnd);"),
+            "resize the renderer child immediately after restoring the host and before showing it"
+        );
+        assert!(
             !block.contains("ShowWindow(handle as Hwnd, 3)"),
             "restoration must not override a remembered non-maximized render size"
         );
