@@ -508,6 +508,9 @@ impl Draw {
         for (index, texture) in textures.iter().enumerate() {
             let identity = std::sync::Arc::as_ptr(texture) as usize;
             if let Some(shared) = receivers.shared_texture_layers.get(&identity) {
+                if !std::sync::Arc::ptr_eq(&shared.source, texture) {
+                    return Err("shared model texture identity was unexpectedly reused".into());
+                }
                 texture_views[index] = Some(std::sync::Arc::clone(&shared.view));
                 texture_layers[index] = shared.layer;
                 if !texture_arrays.iter().any(|array| std::sync::Arc::ptr_eq(array, &shared.array)) {
