@@ -213,10 +213,15 @@ impl Assets {
         body_variants_with(class, gender, |path| self.contains(path))
     }
 
-    /// Whether the selected body variant can also assemble the separate native
-    /// head/face rig. This is optional for a body-only character.
+    /// Whether the selected body variant has a separate native face BON/SKI.
+    /// The separate head SKI is independently optional: some clients still
+    /// ship the face skeleton while folding head geometry into the body skin.
     pub fn has_face_rig(&self, class: Class, gender: Gender, body_id: u16) -> bool {
         has_face_rig_with(class, gender, body_id, |path| self.contains(path))
+    }
+
+    pub fn has_head_skin(&self, class: Class, gender: Gender, body_id: u16) -> bool {
+        has_head_skin_with(class, gender, body_id, |path| self.contains(path))
     }
 
     pub fn apply_preset(&mut self, design: &mut CharacterDesign, path: &str) -> Result<(), String> {
@@ -314,9 +319,17 @@ fn has_face_rig_with(
     body_id: u16,
     mut contains: impl FnMut(&str) -> bool,
 ) -> bool {
-    contains(&class.head_skin(gender, body_id))
-        && contains(&class.face_asset(gender, body_id, "bon"))
+    contains(&class.face_asset(gender, body_id, "bon"))
         && contains(&class.face_asset(gender, body_id, "ski"))
+}
+
+fn has_head_skin_with(
+    class: Class,
+    gender: Gender,
+    body_id: u16,
+    mut contains: impl FnMut(&str) -> bool,
+) -> bool {
+    contains(&class.head_skin(gender, body_id))
 }
 
 #[derive(Clone, Debug)]
@@ -369,6 +382,17 @@ mod tests {
         let variants = body_variants_with(class, gender, |path| files.contains(path));
         assert_eq!(variants, vec![0]);
         assert!(!has_face_rig_with(class, gender, 0, |path| files.contains(path)));
+    }
+
+    #[test]
+    fn separate_face_skeleton_does_not_require_a_separate_head_skin() {
+        let class = Class::Seeker;
+        let gender = Gender::Female;
+        let mut files = std::collections::HashSet::new();
+        files.insert(class.face_asset(gender, 0, "bon"));
+        files.insert(class.face_asset(gender, 0, "ski"));
+        assert!(has_face_rig_with(class, gender, 0, |path| files.contains(path)));
+        assert!(!has_head_skin_with(class, gender, 0, |path| files.contains(path)));
     }
 
     #[test]
