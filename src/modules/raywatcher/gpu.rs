@@ -5320,7 +5320,7 @@ impl RaywatcherGpu {
     /// During a scene rebuild the old DXR tracer remains available; first-use
     /// initialization and missing software BVHs correctly report not-ready.
     pub fn can_trace_this_frame(&self, hardware_mode: bool) -> bool {
-        if hardware_mode && !self.dxr_failed {
+        if hardware_mode && !self.dxr_failed && plan.effects.count() > 0 {
             self.dxr.is_some()
         } else {
             software_fallback_ready(self.scene.counts.triangles, self.scene.counts.nodes)
