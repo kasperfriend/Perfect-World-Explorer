@@ -1971,12 +1971,12 @@ fn temporal_fog(@builtin(global_invocation_id) id: vec3<u32>) {
     let current = textureLoad(raw_fog, fog_pixel, 0);
     var result = current;
 
-    if temporal.flags.x != 0u && current_depth > 0.0 {
+    if temporal.flags.x != 0u {
         let center = vec2<f32>(full_pixel) + vec2<f32>(0.5);
         var source_pixel = center;
         var expected_depth = current_depth;
         var used_object_motion = false;
-        if temporal.flags.w != 0u {
+        if current_depth > 0.0 && temporal.flags.w != 0u {
             let coverage = textureLoad(src_motion_coverage, vec2<i32>(full_pixel), 0).x;
             if coverage >= 0.5 {
                 // The shared object-motion target stores a render-pixel displacement.
@@ -1989,14 +1989,14 @@ fn temporal_fog(@builtin(global_invocation_id) id: vec3<u32>) {
             let uv = center / vec2<f32>(f32(rw), f32(rh));
             let ndc = vec2<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
             let previous_clip = temporal.previous_vp_times_current_inverse
-                * vec4<f32>(ndc, current_depth, 1.0);
+                * vec4<f32>(ndc, select(0.0001, current_depth, current_depth > 0.0), 1.0);
             if abs(previous_clip.w) > 1e-5 {
                 let previous_ndc = previous_clip.xyz / previous_clip.w;
                 source_pixel = vec2<f32>(
                     (previous_ndc.x * 0.5 + 0.5) * f32(rw),
                     (0.5 - previous_ndc.y * 0.5) * f32(rh)
                 );
-                expected_depth = previous_ndc.z;
+                expected_depth = select(0.0, previous_ndc.z, current_depth > 0.0);
             } else {
                 source_pixel = vec2<f32>(-1.0);
             }
@@ -2012,7 +2012,12 @@ fn temporal_fog(@builtin(global_invocation_id) id: vec3<u32>) {
             );
             let old_depth = textureLoad(history_depth, old_pixel, 0).x;
             let relative_depth_error = abs(old_depth - expected_depth) / max(expected_depth, 1e-3);
-            if old_depth > 0.0 && expected_depth > 0.0 && relative_depth_error <= 0.02 {
+            let depth_matches = select(
+                old_depth <= 0.0,
+                old_depth > 0.0 && expected_depth > 0.0 && relative_depth_error <= 0.02,
+                current_depth > 0.0,
+            );
+            if depth_matches {
                 var lo = vec4<f32>(1e20);
                 var hi = vec4<f32>(-1e20);
                 for (var dy = -1; dy <= 1; dy = dy + 1) {
@@ -2168,6 +2173,8 @@ mod tests {
         assert!(gpu::CANOPY_SHADER.contains("id.x >= 768u || id.y >= 768u"));
         assert!(gpu::CANOPY_SHADER.contains("let history_weight = 0.80 * (1.0 - 0.85 * reactive)"));
         assert!(gpu::CANOPY_SHADER.contains("let transmittance_delta = abs(current.a - old_value.a)"));
+        assert!(gpu::CANOPY_SHADER.contains("select(0.0001, current_depth, current_depth > 0.0)"));
+        assert!(gpu::CANOPY_SHADER.contains("old_depth <= 0.0"));
         assert!(gpu::CANOPY_SHADER.contains("/ 768.0"));
     }
 
