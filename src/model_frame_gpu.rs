@@ -710,21 +710,27 @@ impl ClusteredLightData {
         }
         let mut headers = Vec::with_capacity(clusters.len());
         let mut indices = Vec::new();
+        // Reuse one candidate allocation for every cluster. The previous
+        // per-cluster collect allocated and freed a temporary Vec in the
+        // innermost scene-light build loop.
+        let mut candidates = Vec::<(f32, u32)>::with_capacity(lights.len());
         for bounds in clusters {
             let center = bounds.center();
-            let mut candidates: Vec<(f32, u32)> = lights.iter().enumerate()
-                .filter(|(_, light)| bounds.intersects_sphere(light))
-                .map(|(index, light)| {
-                    let d2 = (0..3).map(|axis| {
-                        let d = light.position_radius[axis] - center[axis];
-                        d * d
-                    }).sum();
-                    (d2, index as u32)
-                }).collect();
+            candidates.clear();
+            candidates.extend(lights.iter().enumerate().filter_map(|(index, light)| {
+                if !bounds.intersects_sphere(light) {
+                    return None;
+                }
+                let d2 = (0..3).map(|axis| {
+                    let d = light.position_radius[axis] - center[axis];
+                    d * d
+                }).sum();
+                Some((d2, index as u32))
+            }));
             candidates.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
             let count = candidates.len().min(max_per_cluster);
             let offset = u32::try_from(indices.len()).map_err(|_| "cluster index buffer exceeds u32")?;
-            indices.extend(candidates.into_iter().take(count).map(|(_, index)| index));
+            indices.extend(candidates.iter().take(count).map(|(_, index)| *index));
             headers.push(ClusterHeader { offset, count: count as u32 });
         }
         Ok((headers, indices))
