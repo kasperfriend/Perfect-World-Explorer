@@ -603,8 +603,6 @@ extern "system" {
     fn InvalidateRect(window: Hwnd, rect: *const c_void, erase: i32) -> i32;
 }
 
-/// One decoded loading-screen picture and the GDI surface sized to the window.
-///
 /// A decoded loading-screen image and its native-size top-down GDI surface.
 struct LoadingArt {
     bits: Vec<u8>,
