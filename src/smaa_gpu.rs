@@ -764,7 +764,12 @@ mod tests {
         );
         device.poll(wgpu::Maintain::Wait);
         let border_result = read_rgba8(&device, &queue, &target, width, height);
-        assert_nonblack_edge_result(&border_result);
+        assert!(
+            border_result
+                .chunks_exact(4)
+                .any(|pixel| (24..=231).contains(&pixel[0])),
+            "SMAA did not blend the border-touching edge"
+        );
         let top_left = &border_result[..4];
         let bottom_right = &border_result[((height - 1) * width * 4 + (width - 1) * 4) as usize..];
         assert!(
