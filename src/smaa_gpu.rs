@@ -143,6 +143,43 @@ fn sampler_entry(binding: u32, filtering: bool) -> wgpu::BindGroupLayoutEntry {
     }
 }
 
+fn create_weight_group(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    sampler: &wgpu::Sampler,
+    edge_view: &wgpu::TextureView,
+    area_view: &wgpu::TextureView,
+    search_view: &wgpu::TextureView,
+    subsample_indices: &wgpu::Buffer,
+) -> wgpu::BindGroup {
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("SMAA blending-weight sources"),
+        layout,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::Sampler(sampler),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::TextureView(edge_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: wgpu::BindingResource::TextureView(area_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 3,
+                resource: wgpu::BindingResource::TextureView(search_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 4,
+                resource: subsample_indices.as_entire_binding(),
+            },
+        ],
+    })
+}
+
 fn pipeline(
     device: &wgpu::Device,
     label: &'static str,
@@ -184,8 +221,13 @@ pub struct SmaaGpu {
     extent: (u32, u32),
     edge_target: crate::mem_stats::TrackedGpuTexture,
     weight_target: crate::mem_stats::TrackedGpuTexture,
+    edge_view: wgpu::TextureView,
+    weight_view: wgpu::TextureView,
     area_texture: crate::mem_stats::TrackedGpuTexture,
     search_texture: crate::mem_stats::TrackedGpuTexture,
+    area_view: wgpu::TextureView,
+    search_view: wgpu::TextureView,
+    weight_group: wgpu::BindGroup,
     edge_layout: wgpu::BindGroupLayout,
     weight_layout: wgpu::BindGroupLayout,
     blend_layout: wgpu::BindGroupLayout,
@@ -305,27 +347,47 @@ impl SmaaGpu {
             }),
             crate::mem_stats::Category::Other,
         );
+        let edge_target = tracked_target(
+            device,
+            wgpu::TextureFormat::Rg8Unorm,
+            extent.0,
+            extent.1,
+            "SMAA edge target",
+        );
+        let weight_target = tracked_target(
+            device,
+            wgpu::TextureFormat::Rgba8Unorm,
+            extent.0,
+            extent.1,
+            "SMAA weight target",
+        );
+        let edge_view = edge_target.create_view(&Default::default());
+        let weight_view = weight_target.create_view(&Default::default());
+        let area_view = area_texture.create_view(&Default::default());
+        let search_view = search_texture.create_view(&Default::default());
+        let weight_group = create_weight_group(
+            device,
+            &weight_layout,
+            &linear_sampler,
+            &edge_view,
+            &area_view,
+            &search_view,
+            &subsample_indices,
+        );
         if let Some(error) = pollster::block_on(device.pop_error_scope()) {
             return Err(format!("SMAA pipeline validation failed: {error}"));
         }
         Ok(Self {
             extent,
-            edge_target: tracked_target(
-                device,
-                wgpu::TextureFormat::Rg8Unorm,
-                extent.0,
-                extent.1,
-                "SMAA edge target",
-            ),
-            weight_target: tracked_target(
-                device,
-                wgpu::TextureFormat::Rgba8Unorm,
-                extent.0,
-                extent.1,
-                "SMAA weight target",
-            ),
+            edge_target,
+            weight_target,
+            edge_view,
+            weight_view,
             area_texture,
             search_texture,
+            area_view,
+            search_view,
+            weight_group,
             edge_layout,
             weight_layout,
             blend_layout,
@@ -342,21 +404,37 @@ impl SmaaGpu {
         if self.extent == extent {
             return;
         }
-        self.extent = extent;
-        self.edge_target = tracked_target(
+        let edge_target = tracked_target(
             device,
             wgpu::TextureFormat::Rg8Unorm,
             extent.0,
             extent.1,
             "SMAA edge target",
         );
-        self.weight_target = tracked_target(
+        let weight_target = tracked_target(
             device,
             wgpu::TextureFormat::Rgba8Unorm,
             extent.0,
             extent.1,
             "SMAA weight target",
         );
+        let edge_view = edge_target.create_view(&Default::default());
+        let weight_view = weight_target.create_view(&Default::default());
+        let weight_group = create_weight_group(
+            device,
+            &self.weight_layout,
+            &self.linear_sampler,
+            &edge_view,
+            &self.area_view,
+            &self.search_view,
+            &self.subsample_indices,
+        );
+        self.extent = extent;
+        self.edge_target = edge_target;
+        self.weight_target = weight_target;
+        self.edge_view = edge_view;
+        self.weight_view = weight_view;
+        self.weight_group = weight_group;
     }
 
     pub fn present(
@@ -366,10 +444,6 @@ impl SmaaGpu {
         source: &wgpu::TextureView,
         target: &wgpu::TextureView,
     ) {
-        let edge_view = self.edge_target.create_view(&Default::default());
-        let weight_view = self.weight_target.create_view(&Default::default());
-        let area_view = self.area_texture.create_view(&Default::default());
-        let search_view = self.search_texture.create_view(&Default::default());
         let edge_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("SMAA edge-detection source"),
             layout: &self.edge_layout,
@@ -381,32 +455,6 @@ impl SmaaGpu {
                 wgpu::BindGroupEntry {
                     binding: 1,
                     resource: wgpu::BindingResource::TextureView(source),
-                },
-            ],
-        });
-        let weight_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("SMAA blending-weight sources"),
-            layout: &self.weight_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::Sampler(&self.linear_sampler),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(&edge_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::TextureView(&area_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: wgpu::BindingResource::TextureView(&search_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: self.subsample_indices.as_entire_binding(),
                 },
             ],
         });
@@ -424,7 +472,7 @@ impl SmaaGpu {
                 },
                 wgpu::BindGroupEntry {
                     binding: 2,
-                    resource: wgpu::BindingResource::TextureView(&weight_view),
+                    resource: wgpu::BindingResource::TextureView(&self.weight_view),
                 },
             ],
         });
@@ -434,15 +482,15 @@ impl SmaaGpu {
         for (label, view, pipeline, group) in [
             (
                 "SMAA edge detection",
-                &edge_view,
+                &self.edge_view,
                 &self.edge_pipeline,
                 &edge_group,
             ),
             (
                 "SMAA blending weights",
-                &weight_view,
+                &self.weight_view,
                 &self.weight_pipeline,
-                &weight_group,
+                &self.weight_group,
             ),
             (
                 "SMAA neighborhood blending",
