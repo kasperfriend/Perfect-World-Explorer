@@ -1115,8 +1115,10 @@ mod tests {
 
         // Ordinary model loading remains strict; optionality is limited to
         // native skinless player/pet rigs.
-        let error = ModelAsset::load_with("Models\\a.ecm", |path| read_rig(path, &files))
-            .unwrap_err();
+        let error = match ModelAsset::load_with("Models\\a.ecm", |path| read_rig(path, &files)) {
+            Ok(_) => panic!("ordinary model loading accepted a missing external STCK"),
+            Err(error) => error,
+        };
         assert!(error.contains("时装动作_天使弓箭_通用.stck"), "{error}");
     }
 
