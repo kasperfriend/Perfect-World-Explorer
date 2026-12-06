@@ -4113,6 +4113,7 @@ mod static_bvh_tests {
         let bvh = StaticBvh::build(&bounds, &positions);
         let mut resident = Vec::new();
         bvh.query_resident(Some([-10.0, 10.0, -10.0, 10.0]), &mut resident);
+        resident.sort_unstable();
         assert_eq!(resident, vec![0, 2]);
     }
 
@@ -4128,13 +4129,15 @@ mod static_bvh_tests {
         let window = Some([-12.0, 18.0, -2.0, 3.0]);
         let mut actual = Vec::new();
         bvh.query_resident(window, &mut actual);
-        let expected: Vec<_> = positions
+        let mut expected: Vec<_> = positions
             .iter()
             .enumerate()
             .filter_map(|(index, position)| {
                 cutoff_residency::contains(window, *position).then_some(index)
             })
             .collect();
+        actual.sort_unstable();
+        expected.sort_unstable();
         assert_eq!(actual, expected);
     }
 

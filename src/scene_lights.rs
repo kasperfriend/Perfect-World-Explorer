@@ -1,8 +1,9 @@
-use ahash::AHashMap;
 //! Retail CECSceneLights version 0x80000001 file records.
 //! Client scene-light grid and candidate selection in 0x425470 / 0x4250c0.
 //! Published runtime lights feed ordinary world-model queries. GFX controller
 //! playback/production is a separate, still unfinished integration path.
+
+use ahash::AHashMap;
 use std::{
     fs,
     ops::{Deref, DerefMut},
