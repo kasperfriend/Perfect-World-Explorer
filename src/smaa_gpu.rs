@@ -817,5 +817,72 @@ mod tests {
                 );
             }
         }
+
+        // Resizing must rebuild the cached edge/weight views and their bind
+        // group before the next frame uses the new intermediate targets.
+        let (resized_width, resized_height) = (128u32, 64u32);
+        smaa.resize(&device, (resized_width, resized_height));
+        let resized_source = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("SMAA resized diagonal source"),
+            size: wgpu::Extent3d {
+                width: resized_width,
+                height: resized_height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        let resized_pixels = diagonal_rgba8(resized_width, resized_height);
+        queue.write_texture(
+            wgpu::ImageCopyTexture {
+                texture: &resized_source,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            &resized_pixels,
+            wgpu::ImageDataLayout {
+                offset: 0,
+                bytes_per_row: Some(resized_width * 4),
+                rows_per_image: Some(resized_height),
+            },
+            wgpu::Extent3d {
+                width: resized_width,
+                height: resized_height,
+                depth_or_array_layers: 1,
+            },
+        );
+        let resized_target = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("SMAA resized diagonal target"),
+            size: wgpu::Extent3d {
+                width: resized_width,
+                height: resized_height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        smaa.present(
+            &device,
+            &queue,
+            &resized_source.create_view(&Default::default()),
+            &resized_target.create_view(&Default::default()),
+        );
+        device.poll(wgpu::Maintain::Wait);
+        assert_nonblack_edge_result(&read_rgba8(
+            &device,
+            &queue,
+            &resized_target,
+            resized_width,
+            resized_height,
+        ));
     }
 }
