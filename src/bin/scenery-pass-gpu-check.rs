@@ -7,10 +7,10 @@
 #![allow(dead_code)]
 #[path = "../bmd_baked.rs"]
 mod bmd_baked;
-#[path = "../scenery_visibility.rs"]
-mod scenery_visibility;
 #[path = "../lod_policy.rs"]
 mod lod_policy;
+#[path = "../scenery_visibility.rs"]
+mod scenery_visibility;
 use scenery_visibility::{
     allows, allows_class_with_context, allows_with_context, Class, ModelClass, Pass,
     RegionResidency, RenderContext, Visibility, NATIVE_DEFAULT_WATER_EFFECT,
