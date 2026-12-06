@@ -24,7 +24,7 @@ struct Params {
     float4 point_light_meta;            // x: active light count (<= 128), y: pl_shadows, z: write_albedo, w: write_guide
     float4 point_lights_pos_rad[128];   // xyz: world pos, w: radius
     float4 point_lights_col_int[128];   // rgb: colour, w: intensity
-    float4 point_light_bvh_meta;        // x: active node count
+    float4 point_light_bvh_meta;        // x: active node count, w: underwater fog end for native water Fresnel
     float4 point_light_bvh_min[63];
     float4 point_light_bvh_max[63];
     uint4 point_light_order[32];        // four original light indices per vector
@@ -1297,7 +1297,7 @@ void trace_pass(uint3 id : SV_DispatchThreadID) {
             float m = 1.0 - saturate(dot(-view_dir, h));
             float m2 = m * m;
             float native_min_reflect = clamp(
-                0.23 * max(params.eye.y - world_pos.y, 0.0) / max(params.fog.w, 1e-6),
+                0.23 * max(params.eye.y - world_pos.y, 0.0) / max(params.point_light_bvh_meta.w, 1e-6),
                 0.11,
                 0.23);
             // Match the native water shader's 11..23% camera-height-dependent
