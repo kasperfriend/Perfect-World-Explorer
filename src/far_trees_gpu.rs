@@ -1918,6 +1918,22 @@ impl FarTrees {
         out
     }
 
+    /// Re-evaluate the resident tree instances for a secondary view. Water
+    /// reflections and map views have their own frusta; reusing the main
+    /// camera's visible set would incorrectly omit trees that only those views
+    /// can see. The immutable placement/group buffers are reused.
+    pub fn update_resident_frustum(
+        &mut self,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        frustum: [[f32; 4]; 6],
+    ) {
+        let Some((camera, scale, bounds, _)) = self.last_resident_update else {
+            return;
+        };
+        self.update_resident_lods(queue, encoder, camera, scale, bounds, frustum);
+    }
+
     pub fn update_resident_lods(
         &mut self,
         queue: &wgpu::Queue,
