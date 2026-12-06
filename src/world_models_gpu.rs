@@ -46,14 +46,138 @@ struct Producer {
 /// Keep thread startup out of small pose batches. A scoped worker should
 /// receive enough models to amortize the OS thread/join cost; available
 /// parallelism is process-static, so query it only once.
-const POSE_MODELS_PER_WORKER: usize = 128;
+const POSE_MODELS_PER_WORKER: usize = 256;
 const MAX_POSE_WORKERS: usize = 16;
+
+type PersistentTask = unsafe fn(usize, usize);
+
+struct PersistentJob {
+    context: usize,
+    worker_index: usize,
+    task: PersistentTask,
+    completed: std::sync::mpsc::SyncSender<
+        Result<(), Box<dyn std::any::Any + Send + 'static>>,
+    >,
+}
+
+struct PersistentWorkerPool {
+    senders: Vec<std::sync::mpsc::Sender<PersistentJob>>,
+}
+
+impl PersistentWorkerPool {
+    fn shared() -> &'static Self {
+        static POOL: std::sync::OnceLock<PersistentWorkerPool> = std::sync::OnceLock::new();
+        POOL.get_or_init(|| {
+            let available = std::thread::available_parallelism()
+                .map(std::num::NonZeroUsize::get)
+                .unwrap_or(1)
+                .min(MAX_POSE_WORKERS);
+            let mut senders = Vec::with_capacity(available);
+            for worker_index in 0..available {
+                let (sender, receiver) = std::sync::mpsc::channel::<PersistentJob>();
+                if std::thread::Builder::new()
+                    .name(format!("pwe-render-worker-{worker_index}"))
+                    .spawn(move || {
+                        while let Ok(job) = receiver.recv() {
+                            let result = std::panic::catch_unwind(
+                                std::panic::AssertUnwindSafe(|| unsafe {
+                                    (job.task)(job.context, job.worker_index)
+                                }),
+                            );
+                            let _ = job.completed.send(result);
+                        }
+                    })
+                    .is_ok()
+                {
+                    senders.push(sender);
+                }
+            }
+            PersistentWorkerPool { senders }
+        })
+    }
+}
+
+/// Run disjoint work on persistent process-lifetime workers. The caller-owned
+/// context remains alive until every worker acknowledges completion.
+pub(crate) fn run_persistent_tasks(
+    context: usize,
+    task: PersistentTask,
+    workers: usize,
+) {
+    let pool = PersistentWorkerPool::shared();
+    let workers = workers.min(pool.senders.len());
+    if workers == 0 {
+        unsafe { task(context, 0) };
+        return;
+    }
+    let (completed_tx, completed_rx) = std::sync::mpsc::sync_channel(workers);
+    for worker_index in 0..workers {
+        let job = PersistentJob {
+            context,
+            worker_index,
+            task,
+            completed: completed_tx.clone(),
+        };
+        if pool.senders[worker_index].send(job).is_err() {
+            panic!("persistent render worker {worker_index} stopped unexpectedly");
+        }
+    }
+    drop(completed_tx);
+    let mut panic_payload = None;
+    for _ in 0..workers {
+        match completed_rx.recv() {
+            Ok(Ok(())) => {}
+            Ok(Err(payload)) if panic_payload.is_none() => panic_payload = Some(payload),
+            Ok(Err(_)) => {}
+            Err(_) => panic!("persistent render worker did not acknowledge its task"),
+        }
+    }
+    if let Some(payload) = panic_payload {
+        std::panic::resume_unwind(payload);
+    }
+}
+
+struct PairTaskContext<'a> {
+    first: std::sync::Mutex<Option<Box<dyn FnOnce() + Send + 'a>>>,
+    second: std::sync::Mutex<Option<Box<dyn FnOnce() + Send + 'a>>>,
+}
+
+unsafe fn run_pair_task(context: usize, worker_index: usize) {
+    let pair = &*(context as *const PairTaskContext<'_>);
+    let task = match worker_index {
+        0 => pair.first.lock().unwrap().take(),
+        1 => pair.second.lock().unwrap().take(),
+        _ => None,
+    };
+    if let Some(task) = task {
+        task();
+    }
+}
+
+/// Execute two independent fallback passes without creating OS threads per view.
+pub(crate) fn run_persistent_pair<F, G>(first: F, second: G)
+where
+    F: FnOnce() + Send,
+    G: FnOnce() + Send,
+{
+    if PersistentWorkerPool::shared().senders.len() < 2 {
+        first();
+        second();
+        return;
+    }
+    let context = PairTaskContext {
+        first: std::sync::Mutex::new(Some(Box::new(first))),
+        second: std::sync::Mutex::new(Some(Box::new(second))),
+    };
+    run_persistent_tasks(&context as *const _ as usize, run_pair_task, 2);
+}
 
 fn pose_worker_count_for(models: usize, available: usize) -> usize {
     available
         .max(1)
         .min(MAX_POSE_WORKERS)
-        .min((models / POSE_MODELS_PER_WORKER).max(1))
+        .min(models.saturating_add(POSE_MODELS_PER_WORKER - 1) / POSE_MODELS_PER_WORKER)
+        .max(1)
 }
 
 fn mark_hooked_pose_slot(slots: &mut [bool], slot_index: usize) {
@@ -62,10 +186,8 @@ fn mark_hooked_pose_slot(slots: &mut [bool], slot_index: usize) {
     }
 }
 
-fn insert_pose_update_index(indices: &mut Vec<usize>, index: usize) {
-    if let Err(position) = indices.binary_search(&index) {
-        indices.insert(position, index);
-    }
+fn insert_pose_update_index(indices: &mut BTreeSet<usize>, index: usize) {
+    indices.insert(index);
 }
 
 /// Advance per-pass slot markers without clearing arrays proportional to the
@@ -101,13 +223,7 @@ mod hook_pose_culling_tests {
 }
 
 fn pose_worker_count(models: usize) -> usize {
-    static AVAILABLE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    let available = *AVAILABLE.get_or_init(|| {
-        std::thread::available_parallelism()
-            .map(std::num::NonZeroUsize::get)
-            .unwrap_or(1)
-    });
-    pose_worker_count_for(models, available)
+    pose_worker_count_for(models, PersistentWorkerPool::shared().senders.len())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -603,11 +719,11 @@ mod draw_visibility_cache_tests {
 
     #[test]
     fn pose_update_indices_remain_sorted_and_unique() {
-        let mut indices = vec![1, 4, 9];
+        let mut indices = BTreeSet::from([1, 4, 9]);
         insert_pose_update_index(&mut indices, 4);
         insert_pose_update_index(&mut indices, 7);
         insert_pose_update_index(&mut indices, 0);
-        assert_eq!(indices, vec![0, 1, 4, 7, 9]);
+        assert_eq!(indices.into_iter().collect::<Vec<_>>(), vec![0, 1, 4, 7, 9]);
     }
 
     #[test]
@@ -615,8 +731,9 @@ mod draw_visibility_cache_tests {
         assert_eq!(pose_worker_count_for(0, 16), 1);
         assert_eq!(pose_worker_count_for(127, 16), 1);
         assert_eq!(pose_worker_count_for(255, 16), 1);
-        assert_eq!(pose_worker_count_for(256, 16), 2);
-        assert_eq!(pose_worker_count_for(1024, 16), 8);
+        assert_eq!(pose_worker_count_for(256, 16), 1);
+        assert_eq!(pose_worker_count_for(257, 16), 2);
+        assert_eq!(pose_worker_count_for(1024, 16), 4);
         assert_eq!(pose_worker_count_for(4096, 64), MAX_POSE_WORKERS);
         assert_eq!(pose_worker_count_for(4096, 0), 1);
     }
@@ -766,6 +883,159 @@ mod cached_point_light_batch_tests {
         assert!(!same_cached_point_light(None, a));
         assert!(same_cached_point_light(None, None));
     }
+}
+
+#[derive(Clone, Copy, Default)]
+struct PoseUpdateStats {
+    outside_bounds: usize,
+    failed: usize,
+    playback_errors: usize,
+    unchanged: usize,
+}
+
+impl PoseUpdateStats {
+    fn accumulate(&mut self, other: Self) {
+        self.outside_bounds += other.outside_bounds;
+        self.failed += other.failed;
+        self.playback_errors += other.playback_errors;
+        self.unchanged += other.unchanged;
+    }
+}
+
+fn advance_pose_index(
+    instance: &mut crate::world_models::Instance,
+    slot: &mut Slot,
+    asset: &crate::model_asset::ModelAsset,
+    hooked_parent: bool,
+    bounds: Option<[f32; 4]>,
+    fixed_steps: u32,
+    interpolation: f32,
+    defer_non_hook_poses: bool,
+) -> PoseUpdateStats {
+    let mut stats = PoseUpdateStats::default();
+    if !cutoff_residency::contains(bounds, instance.placement.position) {
+        stats.outside_bounds += 1;
+        return stats;
+    }
+    if slot.failed {
+        stats.failed += 1;
+        return stats;
+    }
+    let sample = match instance.playback.as_mut() {
+        Ok(clock) => match clock.advance_fixed_interpolated(
+            &mut slot.previous_playback_sample,
+            fixed_steps,
+            interpolation,
+        ) {
+            Ok(sample) => sample,
+            Err(error) => {
+                stats.playback_errors += 1;
+                slot.interpolated_sample = None;
+                slot.interpolated_sample_valid = true;
+                slot.pose_stale = false;
+                slot.posed = Some(Err(error));
+                return stats;
+            }
+        },
+        Err(error) => {
+            stats.playback_errors += 1;
+            slot.interpolated_sample = None;
+            slot.interpolated_sample_valid = true;
+            slot.pose_stale = false;
+            slot.posed = Some(Err(error.clone()));
+            return stats;
+        }
+    };
+    slot.interpolated_sample = sample.map(|(action, time)| (action, time.to_bits()));
+    slot.interpolated_sample_valid = true;
+    if !slot.pose_stale
+        && matches!(
+            &slot.posed,
+            Some(Ok(previous))
+                if previous.sample == sample
+                    && (!hooked_parent || previous.pose.has_cpu_composed_matrices())
+        )
+    {
+        stats.unchanged += 1;
+        return stats;
+    }
+    if defer_non_hook_poses && !hooked_parent {
+        slot.pose_stale = true;
+        return stats;
+    }
+    let (mut pose, mut meshes) = match slot.posed.take() {
+        Some(Ok(previous)) => (previous.pose, previous.meshes),
+        _ => (crate::skeleton_pose::Pose::default(), Vec::new()),
+    };
+    meshes.clear();
+    let result = (|| -> Result<SlotPose, String> {
+        let transform = *slot.transform.as_ref().map_err(Clone::clone)?;
+        match (sample, hooked_parent) {
+            (Some((action, time)), true) => {
+                asset.action_pose_into(action, time, transform, &mut pose)?
+            }
+            (Some((action, time)), false) => {
+                asset.gpu_action_pose_into(action, time, transform, &mut pose)?
+            }
+            (None, true) => asset.bind_pose_into(transform, &mut pose)?,
+            (None, false) => asset.gpu_bind_pose_into(transform, &mut pose)?,
+        }
+        Ok(SlotPose {
+            sample,
+            pose,
+            meshes,
+            meshes_ready: false,
+        })
+    })();
+    slot.geometry_dirty = true;
+    slot.pose_stale = false;
+    slot.posed = Some(result);
+    stats
+}
+
+#[derive(Clone, Copy)]
+struct PoseBatchContext {
+    instances: *mut crate::world_models::Instance,
+    slots: *mut Slot,
+    assets: *const std::sync::Arc<crate::model_asset::ModelAsset>,
+    hooked_pose_slots: *const bool,
+    indices: *const usize,
+    index_count: usize,
+    worker_count: usize,
+    bounds: Option<[f32; 4]>,
+    fixed_steps: u32,
+    interpolation: f32,
+    defer_non_hook_poses: bool,
+    stats: *mut PoseUpdateStats,
+}
+
+unsafe fn run_pose_batch_worker(context: usize, worker_index: usize) {
+    let batch = *(context as *const PoseBatchContext);
+    let chunk_size = batch
+        .index_count
+        .saturating_add(batch.worker_count - 1)
+        / batch.worker_count;
+    let start = worker_index * chunk_size;
+    let end = (start + chunk_size).min(batch.index_count);
+    let mut stats = PoseUpdateStats::default();
+    for position in start..end {
+        let index = *batch.indices.add(position);
+        let instance = &mut *batch.instances.add(index);
+        let slot = &mut *batch.slots.add(index);
+        let hooked_parent = *batch.hooked_pose_slots.add(index);
+        let asset = &*batch.assets.add(instance.asset);
+        stats.accumulate(advance_pose_index(
+            instance,
+            slot,
+            asset.as_ref(),
+            hooked_parent,
+            batch.bounds,
+            batch.fixed_steps,
+            batch.interpolation,
+            batch.defer_non_hook_poses,
+        ));
+    }
+    *batch.stats.add(worker_index) = stats;
 }
 
 struct Slot {
@@ -1194,8 +1464,10 @@ pub struct World {
     hooked_producer_indices: Vec<usize>,
     /// Only these parent models need off-screen poses for hook-attached effects.
     hooked_pose_slots: Vec<bool>,
-    /// Sorted sparse set of models whose playback clock or effect hook needs per-frame work.
-    pose_update_indices: Vec<usize>,
+    /// Ordered set of models whose playback clock or effect hook needs per-frame work.
+    pose_update_indices: BTreeSet<usize>,
+    /// Reusable sorted index snapshot shared with persistent pose workers.
+    pose_update_scratch: Vec<usize>,
     producer_activation_key: Option<ProducerActivationKey>,
     /// Only scene effects currently carry attenuation; model-event producers
     /// keep authored alpha. Indices avoid scanning every non-attenuating event.
@@ -1483,6 +1755,7 @@ impl World {
             hooked_producer_indices: Vec::new(),
             hooked_pose_slots,
             pose_update_indices,
+            pose_update_scratch: Vec::new(),
             producer_activation_key: None,
             attenuating_producers: Vec::new(),
             attenuation_key: None,
@@ -2605,347 +2878,87 @@ impl World {
     /// Advance fixed-rate clocks. Hook parents are posed immediately for effect
     /// attachments; other poses are deferred until a view actually submits them.
     fn advance_poses(&mut self, delta_ms: u32) {
-        let fixed_steps = self.simulation_clock.advance(delta_ms);
-        let interpolation = self.simulation_clock.alpha();
-        let bounds = self.resident_bounds;
-        // Only hook parents need poses before draw submission because effect
-        // attachments consume their bone matrices earlier in the frame. Other
-        // poses stay lazy so an instanced crowd can evaluate one representative.
-        let len = self.slots.len();
-        // Most map placements are static. Keep them out of the frame loop
-        // entirely instead of scanning every resident slot merely to discover
-        // that its playback has no action. Hook parents are added when their
-        // producer is registered, including parents with a bind-pose-only rig.
-        if self.pose_update_indices.len().saturating_mul(2) < len {
-            let mut outside_bounds_skips = 0usize;
-            let mut failed_skips = 0usize;
-            let mut playback_errors = 0usize;
-            let mut unchanged_skips = 0usize;
-            for &index in &self.pose_update_indices {
-                let instance = &mut self.assets.instances[index];
-                let slot = &mut self.slots[index];
-                let hooked_parent = self.hooked_pose_slots[index];
-                if !cutoff_residency::contains(bounds, instance.placement.position) {
-                    outside_bounds_skips += 1;
-                    continue;
-                }
-                if slot.failed {
-                    failed_skips += 1;
-                    continue;
-                }
-                let asset = &self.assets.assets[instance.asset];
-                let sample = match instance.playback.as_mut() {
-                    Ok(clock) => match clock.advance_fixed_interpolated(
-                        &mut slot.previous_playback_sample,
-                        fixed_steps,
-                        interpolation,
-                    ) {
-                        Ok(sample) => sample,
-                        Err(error) => {
-                            playback_errors += 1;
-                            slot.interpolated_sample = None;
-                            slot.interpolated_sample_valid = true;
-                            slot.pose_stale = false;
-                            slot.posed = Some(Err(error));
-                            continue;
-                        }
-                    },
-                    Err(error) => {
-                        playback_errors += 1;
-                        slot.interpolated_sample = None;
-                        slot.interpolated_sample_valid = true;
-                        slot.pose_stale = false;
-                        slot.posed = Some(Err(error.clone()));
-                        continue;
-                    }
-                };
-                slot.interpolated_sample = sample.map(|(action, time)| (action, time.to_bits()));
-                slot.interpolated_sample_valid = true;
-                if !slot.pose_stale
-                    && matches!(
-                        &slot.posed,
-                        Some(Ok(previous))
-                            if previous.sample == sample
-                                && (!hooked_parent || previous.pose.has_cpu_composed_matrices())
-                    )
-                {
-                    unchanged_skips += 1;
-                    continue;
-                }
-                if self.pose_culling && !hooked_parent {
-                    slot.pose_stale = true;
-                    continue;
-                }
-                let (mut pose, mut meshes) = match slot.posed.take() {
-                    Some(Ok(previous)) => (previous.pose, previous.meshes),
-                    _ => (crate::skeleton_pose::Pose::default(), Vec::new()),
-                };
-                meshes.clear();
-                let result = (|| -> Result<SlotPose, String> {
-                    let transform = *slot.transform.as_ref().map_err(Clone::clone)?;
-                    match (sample, hooked_parent) {
-                        (Some((action, time)), true) => {
-                            asset.action_pose_into(action, time, transform, &mut pose)?
-                        }
-                        (Some((action, time)), false) => {
-                            asset.gpu_action_pose_into(action, time, transform, &mut pose)?
-                        }
-                        (None, true) => asset.bind_pose_into(transform, &mut pose)?,
-                        (None, false) => asset.gpu_bind_pose_into(transform, &mut pose)?,
-                    }
-                    Ok(SlotPose {
-                        sample,
-                        pose,
-                        meshes,
-                        meshes_ready: false,
-                    })
-                })();
-                slot.geometry_dirty = true;
-                slot.pose_stale = false;
-                slot.posed = Some(result);
-            }
-            self.counters
-                .pose_outside_bounds_skips
-                .fetch_add(outside_bounds_skips, Ordering::Relaxed);
-            self.counters
-                .pose_failed_skips
-                .fetch_add(failed_skips, Ordering::Relaxed);
-            self.counters
-                .pose_playback_errors
-                .fetch_add(playback_errors, Ordering::Relaxed);
-            self.counters
-                .pose_unchanged_skips
-                .fetch_add(unchanged_skips, Ordering::Relaxed);
-            return;
-        }
-        let hooked_pose_slots = self.hooked_pose_slots.as_slice();
-        let defer_non_hook_poses = self.pose_culling;
-        let threads = pose_worker_count(len);
-        if threads > 1 {
-            let assets = &self.assets.assets;
-            let counters = &self.counters;
-            let chunk_size = (len + threads - 1) / threads;
-            std::thread::scope(|s| {
-                for ((inst_chunk, slot_chunk), hooked_chunk) in self
-                    .assets
-                    .instances
-                    .chunks_mut(chunk_size)
-                    .zip(self.slots.chunks_mut(chunk_size))
-                    .zip(hooked_pose_slots.chunks(chunk_size))
-                {
-                    s.spawn(move || {
-                        // Counters are observational only. Accumulate them locally
-                        // and publish once per worker rather than issuing several
-                        // contended atomics for every model on every frame.
-                        let mut outside_bounds_skips = 0usize;
-                        let mut failed_skips = 0usize;
-                        let mut playback_errors = 0usize;
-                        let mut unchanged_skips = 0usize;
-                        for ((instance, slot), &hooked_parent) in inst_chunk
-                            .iter_mut()
-                            .zip(slot_chunk.iter_mut())
-                            .zip(hooked_chunk.iter())
-                        {
-                            if !cutoff_residency::contains(bounds, instance.placement.position) {
-                                outside_bounds_skips += 1;
-                                continue;
-                            }
-                            if slot.failed {
-                                failed_skips += 1;
-                                continue;
-                            }
-                            let asset = &assets[instance.asset];
-                            let sample = match instance.playback.as_mut() {
-                                Ok(clock) => match clock.advance_fixed_interpolated(
-                                    &mut slot.previous_playback_sample,
-                                    fixed_steps,
-                                    interpolation,
-                                ) {
-                                    Ok(sample) => sample,
-                                    Err(e) => {
-                                        playback_errors += 1;
-                                        slot.interpolated_sample = None;
-                                        slot.interpolated_sample_valid = true;
-                                        slot.pose_stale = false;
-                                        slot.posed = Some(Err(e));
-                                        continue;
-                                    }
-                                },
-                                Err(e) => {
-                                    playback_errors += 1;
-                                    slot.interpolated_sample = None;
-                                    slot.interpolated_sample_valid = true;
-                                    slot.pose_stale = false;
-                                    slot.posed = Some(Err(e.clone()));
-                                    continue;
-                                }
-                            };
-                            slot.interpolated_sample =
-                                sample.map(|(action, time)| (action, time.to_bits()));
-                            slot.interpolated_sample_valid = true;
-                            if !slot.pose_stale {
-                                if let Some(Ok(previous)) = &slot.posed {
-                                    if previous.sample == sample
-                                        && (!hooked_parent
-                                            || previous.pose.has_cpu_composed_matrices())
-                                    {
-                                        unchanged_skips += 1;
-                                        continue;
-                                    }
-                                }
-                            }
-                            if defer_non_hook_poses && !hooked_parent {
-                                slot.pose_stale = true;
-                                continue;
-                            }
-                            let (mut pose, mut meshes) = match slot.posed.take() {
-                                Some(Ok(previous)) => (previous.pose, previous.meshes),
-                                _ => (crate::skeleton_pose::Pose::default(), Vec::new()),
-                            };
-                            meshes.clear();
-                            let result = (|| -> Result<SlotPose, String> {
-                                let transform = *slot.transform.as_ref().map_err(Clone::clone)?;
-                                match (sample, hooked_parent) {
-                                    (Some((action, time)), true) => asset
-                                        .action_pose_into(action, time, transform, &mut pose)?,
-                                    (Some((action, time)), false) => asset
-                                        .gpu_action_pose_into(action, time, transform, &mut pose)?,
-                                    (None, true) => asset.bind_pose_into(transform, &mut pose)?,
-                                    (None, false) => {
-                                        asset.gpu_bind_pose_into(transform, &mut pose)?
-                                    }
-                                }
-                                Ok(SlotPose {
-                                    sample,
-                                    pose,
-                                    meshes,
-                                    meshes_ready: false,
-                                })
-                            })();
-                            slot.geometry_dirty = true;
-                            slot.pose_stale = false;
-                            slot.posed = Some(result);
-                        }
-                        counters
-                            .pose_outside_bounds_skips
-                            .fetch_add(outside_bounds_skips, Ordering::Relaxed);
-                        counters
-                            .pose_failed_skips
-                            .fetch_add(failed_skips, Ordering::Relaxed);
-                        counters
-                            .pose_playback_errors
-                            .fetch_add(playback_errors, Ordering::Relaxed);
-                        counters
-                            .pose_unchanged_skips
-                            .fetch_add(unchanged_skips, Ordering::Relaxed);
-                    });
-                }
-            });
-            return;
-        }
+        let Self {
+            assets,
+            slots,
+            hooked_pose_slots,
+            pose_update_indices,
+            pose_update_scratch,
+            simulation_clock,
+            resident_bounds,
+            pose_culling,
+            counters,
+            ..
+        } = self;
+        let fixed_steps = simulation_clock.advance(delta_ms);
+        let interpolation = simulation_clock.alpha();
+        let bounds = *resident_bounds;
+        let defer_non_hook_poses = *pose_culling;
 
-        let mut outside_bounds_skips = 0usize;
-        let mut failed_skips = 0usize;
-        let mut playback_errors = 0usize;
-        let mut unchanged_skips = 0usize;
-        for ((instance, slot), &hooked_parent) in self
-            .assets
-            .instances
-            .iter_mut()
-            .zip(&mut self.slots)
-            .zip(hooked_pose_slots.iter())
-        {
-            if !cutoff_residency::contains(bounds, instance.placement.position) {
-                outside_bounds_skips += 1;
-                continue;
+        // Static slots never enter this list. The ordered-set snapshot is reused
+        // between frames so the persistent workers touch animated instances only.
+        pose_update_scratch.clear();
+        pose_update_scratch.extend(pose_update_indices.iter().copied());
+        let animated = pose_update_scratch.len();
+        let mut total = PoseUpdateStats::default();
+        let workers = if animated > POSE_MODELS_PER_WORKER {
+            pose_worker_count(animated)
+        } else {
+            1
+        };
+
+        if workers > 1 {
+            let mut worker_stats = [PoseUpdateStats::default(); MAX_POSE_WORKERS];
+            let batch = PoseBatchContext {
+                instances: assets.instances.as_mut_ptr(),
+                slots: slots.as_mut_ptr(),
+                assets: assets.assets.as_ptr(),
+                hooked_pose_slots: hooked_pose_slots.as_ptr(),
+                indices: pose_update_scratch.as_ptr(),
+                index_count: animated,
+                worker_count: workers,
+                bounds,
+                fixed_steps,
+                interpolation,
+                defer_non_hook_poses,
+                stats: worker_stats.as_mut_ptr(),
+            };
+            run_persistent_tasks(
+                &batch as *const PoseBatchContext as usize,
+                run_pose_batch_worker,
+                workers,
+            );
+            for stats in worker_stats.iter().take(workers) {
+                total.accumulate(*stats);
             }
-            if slot.failed {
-                failed_skips += 1;
-                continue;
-            }
-            let asset = &self.assets.assets[instance.asset];
-            let sample = match instance.playback.as_mut() {
-                Ok(clock) => match clock.advance_fixed_interpolated(
-                    &mut slot.previous_playback_sample,
+        } else {
+            for &index in pose_update_scratch.iter() {
+                let asset_index = assets.instances[index].asset;
+                total.accumulate(advance_pose_index(
+                    &mut assets.instances[index],
+                    &mut slots[index],
+                    assets.assets[asset_index].as_ref(),
+                    hooked_pose_slots[index],
+                    bounds,
                     fixed_steps,
                     interpolation,
-                ) {
-                    Ok(sample) => sample,
-                    Err(e) => {
-                        playback_errors += 1;
-                        slot.interpolated_sample = None;
-                        slot.interpolated_sample_valid = true;
-                        slot.pose_stale = false;
-                        slot.posed = Some(Err(e));
-                        continue;
-                    }
-                },
-                Err(e) => {
-                    playback_errors += 1;
-                    slot.interpolated_sample = None;
-                    slot.interpolated_sample_valid = true;
-                    slot.pose_stale = false;
-                    slot.posed = Some(Err(e.clone()));
-                    continue;
-                }
-            };
-            slot.interpolated_sample = sample.map(|(action, time)| (action, time.to_bits()));
-            slot.interpolated_sample_valid = true;
-            if !slot.pose_stale
-                && matches!(
-                    &slot.posed,
-                    Some(Ok(previous))
-                        if previous.sample == sample
-                            && (!hooked_parent || previous.pose.has_cpu_composed_matrices())
-                )
-            {
-                unchanged_skips += 1;
-                continue;
+                    defer_non_hook_poses,
+                ));
             }
-            if defer_non_hook_poses && !hooked_parent {
-                slot.pose_stale = true;
-                continue;
-            }
-            let (mut pose, mut meshes) = match slot.posed.take() {
-                Some(Ok(previous)) => (previous.pose, previous.meshes),
-                _ => (crate::skeleton_pose::Pose::default(), Vec::new()),
-            };
-            meshes.clear();
-            let result = (|| -> Result<SlotPose, String> {
-                let transform = *slot.transform.as_ref().map_err(Clone::clone)?;
-                match (sample, hooked_parent) {
-                    (Some((action, time)), true) => {
-                        asset.action_pose_into(action, time, transform, &mut pose)?
-                    }
-                    (Some((action, time)), false) => {
-                        asset.gpu_action_pose_into(action, time, transform, &mut pose)?
-                    }
-                    (None, true) => asset.bind_pose_into(transform, &mut pose)?,
-                    (None, false) => asset.gpu_bind_pose_into(transform, &mut pose)?,
-                }
-                Ok(SlotPose {
-                    sample,
-                    pose,
-                    meshes,
-                    meshes_ready: false,
-                })
-            })();
-            slot.geometry_dirty = true;
-            slot.pose_stale = false;
-            slot.posed = Some(result);
         }
-        self.counters
+
+        counters
             .pose_outside_bounds_skips
-            .fetch_add(outside_bounds_skips, Ordering::Relaxed);
-        self.counters
+            .fetch_add(total.outside_bounds, Ordering::Relaxed);
+        counters
             .pose_failed_skips
-            .fetch_add(failed_skips, Ordering::Relaxed);
-        self.counters
+            .fetch_add(total.failed, Ordering::Relaxed);
+        counters
             .pose_playback_errors
-            .fetch_add(playback_errors, Ordering::Relaxed);
-        self.counters
+            .fetch_add(total.playback_errors, Ordering::Relaxed);
+        counters
             .pose_unchanged_skips
-            .fetch_add(unchanged_skips, Ordering::Relaxed);
+            .fetch_add(total.unchanged, Ordering::Relaxed);
     }
     /// Resolve every hook-attached producer against its parent's posed hook.
     /// A model that failed to pose, a model that does not own the named hook and

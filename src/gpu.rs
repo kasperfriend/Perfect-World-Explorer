@@ -7052,12 +7052,16 @@ impl Renderer {
         } else if parallelize_terrain_culling(spans.len(), far_span_count) {
             // Keep the two large culls parallel when diagnostics request the
             // CPU reference path or the adapter lacks multi-draw indirect.
-            std::thread::scope(|s| {
-                s.spawn(|| {
-                    crate::terrain_residency::visible_block_runs_into(spans, matrix, terrain_runs)
-                });
-                s.spawn(|| terrain_gpu.visible_far_runs_into(matrix, far_terrain_runs));
-            });
+            crate::world_models_gpu::run_persistent_pair(
+                || {
+                    crate::terrain_residency::visible_block_runs_into(
+                        spans,
+                        matrix,
+                        terrain_runs,
+                    )
+                },
+                || terrain_gpu.visible_far_runs_into(matrix, far_terrain_runs),
+            );
         } else {
             crate::terrain_residency::visible_block_runs_into(spans, matrix, terrain_runs);
             terrain_gpu.visible_far_runs_into(matrix, far_terrain_runs);
