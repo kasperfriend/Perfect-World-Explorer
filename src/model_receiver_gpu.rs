@@ -533,13 +533,32 @@ pub struct SkinPaletteBuffer {
     animation: Option<GpuAnimationResources>,
 }
 
+fn same_animation_clip_content(
+    left: &crate::skeleton_pose::GpuAnimationClip,
+    right: &crate::skeleton_pose::GpuAnimationClip,
+) -> bool {
+    left.content_key == right.content_key
+        && left.keys.len() == right.keys.len()
+        && left.tracks.len() == right.tracks.len()
+        && bytemuck::cast_slice::<crate::skeleton_pose::GpuAnimationKey, u8>(
+            left.keys.as_slice(),
+        ) == bytemuck::cast_slice::<crate::skeleton_pose::GpuAnimationKey, u8>(
+            right.keys.as_slice(),
+        )
+        && bytemuck::cast_slice::<crate::skeleton_pose::GpuAnimationTrack, u8>(
+            left.tracks.as_slice(),
+        ) == bytemuck::cast_slice::<crate::skeleton_pose::GpuAnimationTrack, u8>(
+            right.tracks.as_slice(),
+        )
+}
+
 fn animation_clip_matches(
     current: Option<&std::sync::Arc<crate::skeleton_pose::GpuAnimationClip>>,
     next: Option<&std::sync::Arc<crate::skeleton_pose::GpuAnimationClip>>,
 ) -> bool {
     match (current, next) {
         (None, None) => true,
-        (Some(current), Some(next)) => std::sync::Arc::ptr_eq(current, next),
+        (Some(current), Some(next)) => same_animation_clip_content(current, next),
         _ => false,
     }
 }
@@ -551,7 +570,7 @@ fn animation_params_for_pose(
     match (&pose.hierarchy.animation, &palette.animation) {
         (Some(clip), Some(resources))
             if std::sync::Arc::ptr_eq(clip, &resources.stream.clip)
-                && clip.action_key == resources.stream.clip.action_key =>
+                && same_animation_clip_content(&resources.stream.clip, clip) =>
         {
             if !pose.hierarchy.animation_seconds.is_finite() {
                 return Err("GPU animation sample time is nonfinite".into());
@@ -723,8 +742,7 @@ fn create_skin_palette_buffer(
         }
         let stream = match shared_animation_stream {
             Some(stream)
-                if std::sync::Arc::ptr_eq(&stream.clip, clip)
-                    && stream.clip.action_key == clip.action_key =>
+                if same_animation_clip_content(&stream.clip, clip) =>
             {
                 stream
             }
@@ -1331,7 +1349,7 @@ pub struct Receiver {
     animation_layout: wgpu::BindGroupLayout,
     animation_pipeline: wgpu::ComputePipeline,
     animation_streams: Mutex<std::collections::HashMap<
-        usize,
+        u64,
         std::sync::Weak<GpuAnimationStream>,
     >>,
     cluster_layout: wgpu::BindGroupLayout,
@@ -1996,15 +2014,13 @@ impl Receiver {
         let Some(clip) = clip else {
             return Ok(None);
         };
-        let key = std::sync::Arc::as_ptr(clip) as usize;
+        let key = clip.content_key;
         let mut cache = self
             .animation_streams
             .lock()
             .map_err(|_| "GPU animation stream cache lock poisoned".to_string())?;
         if let Some(stream) = cache.get(&key).and_then(std::sync::Weak::upgrade) {
-            if std::sync::Arc::ptr_eq(&stream.clip, clip)
-                && stream.clip.action_key == clip.action_key
-            {
+            if same_animation_clip_content(&stream.clip, clip) {
                 return Ok(Some(stream));
             }
         }
@@ -2905,12 +2921,19 @@ mod instance_data_tests {
         let clip = std::sync::Arc::new(GpuAnimationClip {
             keys: std::sync::Arc::new(Vec::new()),
             tracks: std::sync::Arc::new(Vec::new()),
+            content_key: 0,
             action_key: 1,
         });
-        let same = std::sync::Arc::clone(&clip);
+        let same = std::sync::Arc::new(GpuAnimationClip {
+            keys: std::sync::Arc::new(Vec::new()),
+            tracks: std::sync::Arc::new(Vec::new()),
+            content_key: 0,
+            action_key: 7,
+        });
         let changed = std::sync::Arc::new(GpuAnimationClip {
             keys: std::sync::Arc::new(Vec::new()),
             tracks: std::sync::Arc::new(Vec::new()),
+            content_key: 1,
             action_key: 2,
         });
         assert!(animation_clip_matches(Some(&clip), Some(&same)));
