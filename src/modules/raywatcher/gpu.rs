@@ -4061,6 +4061,8 @@ pub struct RaywatcherGpu {
     canopy: Option<super::canopy::CanopyFogGpu>,
     /// Independent volumetric god rays; consumes the shared canopy visibility maps.
     godrays: Option<super::godrays::GodRaysGpu>,
+    /// True when this frame only recorded volumetrics over the native raster scene.
+    volumetrics_only_last_frame: bool,
 }
 
 // SAFETY: the initialized value is sent once from its construction worker to
@@ -4562,6 +4564,7 @@ impl RaywatcherGpu {
             last_traced_hardware: None,
             canopy: None,
             godrays: None,
+            volumetrics_only_last_frame: false,
         }
     }
 
@@ -5389,6 +5392,7 @@ impl RaywatcherGpu {
         walker_rt_verts: &[[f32; 3]],
     ) {
         self.traced_last_frame = false;
+        self.volumetrics_only_last_frame = false;
         if !plan.trace {
             return;
         }
@@ -5452,6 +5456,49 @@ impl RaywatcherGpu {
                 depth_or_array_layers: 1,
             },
         );
+
+        // A god-ray-only plan leaves the native raster scene intact and
+        // skips the core path tracer entirely. It still prepares the shared
+        // light-space visibility maps and records the independent volume pass.
+        if plan.effects.count() == 0 && settings.godrays_enabled {
+            if has_object_mv {
+                encoder.copy_texture_to_texture(
+                    wgpu::ImageCopyTexture { texture: motion, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+                    wgpu::ImageCopyTexture { texture: &self._motion_tex, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+                    wgpu::Extent3d { width: rw.min(motion.width()), height: rh.min(motion.height()), depth_or_array_layers: 1 },
+                );
+                encoder.copy_texture_to_texture(
+                    wgpu::ImageCopyTexture { texture: motion_coverage, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+                    wgpu::ImageCopyTexture { texture: &self._motion_coverage_tex, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+                    wgpu::Extent3d { width: rw.min(motion_coverage.width()), height: rh.min(motion_coverage.height()), depth_or_array_layers: 1 },
+                );
+            }
+            if self.scene.counts.nodes > 0 && self.scene.counts.triangles > 0 {
+                let canopy = self.canopy.get_or_insert_with(|| {
+                    super::canopy::CanopyFogGpu::new(device, self.render_extent, settings.canopy_resolution_scale)
+                });
+                canopy.record(
+                    device, queue, encoder, &self.scene, params, settings,
+                    settings.canopy_fog_enabled, has_object_mv, walker_rt_verts,
+                    &self.depth, &self.motion, &self.motion_coverage,
+                    unjittered_vp, timestamp_queries,
+                );
+                let visibility = canopy.visibility_views();
+                let godrays = self.godrays.get_or_insert_with(|| {
+                    super::godrays::GodRaysGpu::new(device, self.render_extent)
+                });
+                godrays.record(
+                    device, queue, encoder, params, settings, timestamp_queries,
+                    &self.depth, &self.motion, &self.motion_coverage,
+                    has_object_mv, unjittered_vp, &visibility,
+                );
+            } else {
+                if let Some(canopy) = self.canopy.as_mut() { canopy.invalidate_history(); }
+                if let Some(godrays) = self.godrays.as_mut() { godrays.invalidate_history(); }
+            }
+            self.volumetrics_only_last_frame = true;
+            return;
+        }
 
         // Build the 1:1 depth-anchored G-buffer (world pos, normal, water
         // roughness, and untouched raster colour) at ray-grid resolution.
@@ -6557,6 +6604,16 @@ impl RaywatcherGpu {
         dlss_rr_ran: bool,
         rt_water_reflections: bool,
     ) {
+        if self.volumetrics_only_last_frame {
+            self.volumetrics_only_last_frame = false;
+            if let Some(canopy) = self.canopy.as_mut() {
+                canopy.composite(device, encoder, destination, &self.depth);
+            }
+            if let Some(godrays) = self.godrays.as_mut() {
+                godrays.composite(device, encoder, destination, &self.depth);
+            }
+            return;
+        }
         if self.raster_copy.is_none() {
             self.blit_to(device, encoder, destination);
             if let Some(canopy) = self.canopy.as_mut() {
