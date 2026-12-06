@@ -29,10 +29,10 @@ jobs:
       - name: Prepare MSVC environment
         shell: pwsh
         run: |
-          $vswhere = "${env:ProgramFiles(x86)}\\Microsoft Visual Studio\\Installer\\vswhere.exe"
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
           $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
           if (-not $vs) { throw "MSVC x64 tools not found" }
-          $vcvars = Join-Path $vs "VC\\Auxiliary\\Build\\vcvars64.bat"
+          $vcvars = Join-Path $vs "VC\Auxiliary\Build\vcvars64.bat"
           if (-not (Test-Path -LiteralPath $vcvars)) { throw "MSVC environment script not found: $vcvars" }
           $capture = Join-Path $env:RUNNER_TEMP 'capture-msvc-env.cmd'
           @"
