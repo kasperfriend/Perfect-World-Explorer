@@ -9317,6 +9317,7 @@ pub fn run(
     let loading = loading;
     #[cfg(windows)]
     let mut loading_stop_requested = false;
+    #[cfg(windows)]
     if loading
         .as_ref()
         .is_some_and(|loading| loading.restores_host_after_load())
