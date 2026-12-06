@@ -54,7 +54,7 @@ pub(crate) struct LightVisibilityState {
 
 impl LightVisibilityState {
     pub(crate) fn camera_requires_refresh(&self, eye: Vec3) -> bool {
-        self.previous_eye.is_none_or(|old| old.distance(eye) > 192.0)
+        self.previous_eye.map_or(true, |old| old.distance(eye) > 192.0)
     }
 
     pub(crate) fn sun_requires_refresh(&self, frame: u32, interval: u32, force: bool) -> bool {
@@ -74,6 +74,17 @@ impl LightVisibilityState {
     pub(crate) fn finish_frame(&mut self, eye: Vec3) {
         self.previous_eye = Some(eye);
     }
+}
+
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) struct LightVisibilityViews<'a> {
+    pub(crate) sun: &'a wgpu::TextureView,
+    pub(crate) moon: &'a wgpu::TextureView,
+    pub(crate) dynamic_sun_depth: &'a wgpu::TextureView,
+    pub(crate) dynamic_moon_depth: &'a wgpu::TextureView,
+    pub(crate) sun_transform: Option<LightMapTransform>,
+    pub(crate) moon_transform: Option<LightMapTransform>,
 }
 
 #[cfg(test)]
