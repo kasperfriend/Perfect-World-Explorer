@@ -595,6 +595,11 @@ mod tests {
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn all_godray_wgsl_shaders_parse_and_validate() {
+        assert_eq!(
+            gpu::MARCH_SHADER.matches("return vec2<f32>(0.0,0.0);").count(),
+            2,
+            "both static and dynamic visibility must reject out-of-footprint samples"
+        );
         for (label, source) in [
             ("god-ray march", gpu::MARCH_SHADER),
             ("god-ray temporal", gpu::TEMPORAL_SHADER),
