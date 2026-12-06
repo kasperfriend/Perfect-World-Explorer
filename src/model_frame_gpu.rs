@@ -1038,16 +1038,19 @@ mod tests {
                 position_radius: [9.0, 5.0, 5.0, 8.0],
                 color: [1.0; 4],
                 attenuation: [1.0, 0.0, 0.0, 0.0],
+                ambient: [0.0; 4],
             },
             ClusterLight {
                 position_radius: [5.0, 5.0, 5.0, 8.0],
                 color: [1.0; 4],
                 attenuation: [1.0, 0.0, 0.0, 0.0],
+                ambient: [0.0; 4],
             },
             ClusterLight {
                 position_radius: [100.0, 5.0, 5.0, 1.0],
                 color: [1.0; 4],
                 attenuation: [1.0, 0.0, 0.0, 0.0],
+                ambient: [0.0; 4],
             },
         ];
         let (headers, indices) = ClusteredLightData::build(&clusters, &lights, 1).unwrap();
