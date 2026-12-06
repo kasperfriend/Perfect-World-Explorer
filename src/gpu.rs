@@ -5007,6 +5007,7 @@ impl Renderer {
             // work beyond the page binds and the draws themselves.
             let slot = crate::world_objects::GpuPage::world_view_slot(pass_kind);
             crate::world_objects::GpuPage::draw_world_culled(
+                &self.device,
                 &self.world_pages,
                 &self.world_draw_cmds[slot],
                 &mut p,
@@ -5035,6 +5036,7 @@ impl Renderer {
         if self.world_done {
             let slot = crate::world_objects::GpuPage::world_view_slot(pass_kind);
             crate::world_objects::GpuPage::draw_world_culled(
+                &self.device,
                 &self.world_pages,
                 &self.world_draw_cmds[slot],
                 &mut p,
