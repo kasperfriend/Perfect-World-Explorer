@@ -252,6 +252,7 @@ mod gpu {
 
         pub(crate) fn record(
             &mut self,device:&wgpu::Device,queue:&wgpu::Queue,encoder:&mut wgpu::CommandEncoder,
+            timestamp_queries: Option<&wgpu::QuerySet>,
             frame:&super::super::frame::FrameParams,settings:&super::super::plan::Settings,
             depth:&TextureView,motion:&TextureView,motion_coverage:&TextureView,has_object_motion:bool,
             unjittered_view_projection:Mat4,visibility:&super::super::light_visibility::LightVisibilityViews<'_>,
@@ -314,6 +315,9 @@ mod gpu {
                     wgpu::BindGroupEntry{binding:7,resource:wgpu::BindingResource::TextureView(&self.targets.history_views[write])},
                     wgpu::BindGroupEntry{binding:8,resource:wgpu::BindingResource::TextureView(&self.targets.history_depth_views[write])},
                 ]});
+            if let Some(queries) = timestamp_queries {
+                encoder.write_timestamp(queries, crate::gpu::GPU_QUERY_GODRAYS_START);
+            }
             {
                 let mut pass=encoder.begin_compute_pass(&wgpu::ComputePassDescriptor{label:Some("raywatcher independent god-ray exponential march"),timestamp_writes:None});
                 pass.set_pipeline(&self.march_pipeline);pass.set_bind_group(0,&march_bg,&[]);
@@ -323,6 +327,9 @@ mod gpu {
                 let mut pass=encoder.begin_compute_pass(&wgpu::ComputePassDescriptor{label:Some("raywatcher independent god-ray temporal reprojection"),timestamp_writes:None});
                 pass.set_pipeline(&self.temporal_pipeline);pass.set_bind_group(0,&temporal_bg,&[]);
                 pass.dispatch_workgroups(hw.div_ceil(8),hh.div_ceil(8),1);
+            }
+            if let Some(queries) = timestamp_queries {
+                encoder.write_timestamp(queries, crate::gpu::GPU_QUERY_GODRAYS_END);
             }
             self.history_index=write;self.previous_view_projection=Some(unjittered_view_projection);
             self.previous_sources=Some(sources);self.active=true;
