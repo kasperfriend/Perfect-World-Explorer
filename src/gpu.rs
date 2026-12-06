@@ -14116,6 +14116,12 @@ mod handoff_exit_tests {
         assert!(host_resize.contains("for _ in 0..4"));
         assert!(host_resize.contains("client_size(hwnd)"));
         assert!(host_resize.contains("actual != (target_width as u32, target_height as u32)"));
+        assert!(host_resize.contains("0x0004_0000 | 0x0001_0000"));
+        assert!(
+            host_resize.contains("save_host_loading_placement(hwnd, handle);")
+                && host_resize.contains("0x0010 | 0x0020"),
+            "loading mode locks the frame after saving the original style for restoration"
+        );
 
         let start = runtime
             .find("fn resize_child_windows(parent: Hwnd)")
