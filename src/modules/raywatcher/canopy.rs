@@ -1122,10 +1122,11 @@ mod gpu {
                 settings.canopy_moon_shafts || (settings.godrays_enabled && settings.godrays_moon_enabled),
             ) && moon_dir.y
                 > super::super::frame::CELESTIAL_SHAFT_MIN_DIRECTION_Y;
-            // Directional fog scattering is suppressed while the independent
-            // god-ray pass is enabled. Ambient fog in-scattering remains intact.
-            let fog_sun_active = sun_active && !settings.godrays_enabled;
-            let fog_moon_active = moon_active && !settings.godrays_enabled;
+            // Canopy fog/shafts and volumetric god rays are independent layers.
+            // Keep the canopy's own directional contribution when both are on;
+            // the two layers are composited separately in the HDR destination.
+            let fog_sun_active = sun_active;
+            let fog_moon_active = moon_active;
             let celestial_sources = (fog_sun_active, fog_moon_active);
             let celestial_changed =
                 celestial_sources_changed(self.previous_celestial_sources, celestial_sources);
@@ -1221,7 +1222,7 @@ mod gpu {
                 quality: [
                     frame.frame,
                     quality.fog_steps(),
-                    u32::from(settings.canopy_moon_shafts && !settings.godrays_enabled),
+                    u32::from(settings.canopy_moon_shafts),
                     scale,
                 ],
                 celestial: [u32::from(fog_sun_active), u32::from(fog_moon_active), 0, 0],
