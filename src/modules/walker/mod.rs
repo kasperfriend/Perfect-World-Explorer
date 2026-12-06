@@ -3,6 +3,7 @@
 //! belong to this module; disabling it restores the host's free-flight path.
 
 pub(crate) mod archive;
+mod diagnostics;
 mod audio;
 mod character;
 mod collision;
