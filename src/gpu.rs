@@ -13892,15 +13892,6 @@ mod frame_snapshot_tests {
         }
     }
 
-    /// The `.sdr.` water/lava curtains (kind 2.02/2.12, the downward-scroll
-    /// scripts) draw in their own blended pass: `fs` drops their fragments,
-    /// `fs_sdr` keeps only theirs and returns the client's surface alpha
-    /// `texture.a * diffuse.a` (bmd_baked.rs: `0x7a9785` `ALPHAOP(4)` =
-    /// `MODULATE`) through `SRCALPHA`/`INVSRCALPHA`. Before the split the
-    /// shared alpha-test cutout drew the sheets opaque — the reported
-    /// "waterfalls are a white plain texture with no transparency". The
-    /// wiring is source-pinned because the second entry point and the blend
-    /// state are what carry the law.
     #[test]
     fn native_water_refraction_is_not_distance_gated() {
         let src = source();
@@ -13920,6 +13911,15 @@ mod frame_snapshot_tests {
         assert!(src.contains("Client 0x7cca50 renders the sky and the scene above this"));
     }
 
+    /// The `.sdr.` water/lava curtains (kind 2.02/2.12, the downward-scroll
+    /// scripts) draw in their own blended pass: `fs` drops their fragments,
+    /// `fs_sdr` keeps only theirs and returns the client's surface alpha
+    /// `texture.a * diffuse.a` (bmd_baked.rs: `0x7a9785` `ALPHAOP(4)` =
+    /// `MODULATE`) through `SRCALPHA`/`INVSRCALPHA`. Before the split the
+    /// shared alpha-test cutout drew the sheets opaque — the reported
+    /// "waterfalls are a white plain texture with no transparency". The
+    /// wiring is source-pinned because the second entry point and the blend
+    /// state are what carry the law.
     #[test]
     fn sdr_water_curtains_draw_in_their_own_blended_pass() {
         assert!(SHADER.contains("fn sdr_blend_band(kind:f32)->bool"));
