@@ -24,9 +24,7 @@
 //!   `own - neighbour` doubling steps (never more than the level span), and a
 //!   missing/unloaded neighbour leaves the edge at the block's own step.
 
-#[path = "lod_policy.rs"]
-mod lod_policy;
-use self::lod_policy::UnifiedLodPolicy;
+use crate::lod_policy::UnifiedLodPolicy;
 
 /// Cells per block edge. `world.trn2` @20; 32 for the shipped world.
 pub const CELLS: usize = 32;
