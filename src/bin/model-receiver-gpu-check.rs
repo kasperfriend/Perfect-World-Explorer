@@ -9,6 +9,14 @@ mod ecmodel;
 mod mem_stats;
 #[path = "../model_asset.rs"]
 mod model_asset;
+#[path = "../lod_policy.rs"]
+mod lod_policy;
+#[path = "../model_dds.rs"]
+mod model_dds;
+#[path = "../model_texture_gpu.rs"]
+mod model_texture_gpu;
+#[path = "../render_scale.rs"]
+mod render_scale;
 #[path = "../model_light.rs"]
 mod model_light;
 #[path = "../model_material.rs"]
