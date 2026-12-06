@@ -285,6 +285,7 @@ struct PageVisibleRuns {
     view: Pass,
     sdr_only: bool,
     runs: Vec<(u32, u32)>,
+    indirect: Option<std::sync::Arc<wgpu::Buffer>>,
 }
 
 fn selected_visible_runs_into(
@@ -2734,12 +2735,14 @@ impl GpuPage {
 
     pub fn draw_selected_culled<'a>(
         &'a self,
+        device: &wgpu::Device,
         pass: &mut wgpu::RenderPass<'a>,
         reflected: bool,
         view: Pass,
         frustum: &[[f32; 4]; 6],
         sdr_only: bool,
     ) {
+        use wgpu::util::DeviceExt;
         let frustum = cached_culling_frustum(*frustum);
         {
             let mut cache = self.visible_cache.borrow_mut();
@@ -2762,6 +2765,26 @@ impl GpuPage {
                     sdr_only,
                     &mut runs,
                 );
+                let indirect = if crate::indirect_args::multi_draw(device) && runs.len() > 1 {
+                    let commands: Vec<_> = runs
+                        .iter()
+                        .map(|(start, end)| crate::indirect_args::DrawIndexedArgs {
+                            index_count: end - start,
+                            instance_count: 1,
+                            first_index: *start,
+                            base_vertex: 0,
+                            first_instance: 0,
+                        })
+                        .collect();
+                    let args = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                        label: Some("local scenery visible indirect draws"),
+                        contents: bytemuck::cast_slice(&commands),
+                        usage: wgpu::BufferUsages::INDIRECT,
+                    });
+                    Some(std::sync::Arc::new(args))
+                } else {
+                    None
+                };
                 if cache.len() == PAGE_VISIBLE_CACHE_LIMIT {
                     cache.remove(0);
                 }
@@ -2770,6 +2793,7 @@ impl GpuPage {
                     view,
                     sdr_only,
                     runs,
+                    indirect,
                 });
             }
         }
@@ -2791,8 +2815,12 @@ impl GpuPage {
         );
         pass.set_vertex_buffer(0, self.vertex.slice(..));
         pass.set_index_buffer(self.index.slice(..), self.index_format);
-        for &(start, end) in &visible.runs {
-            pass.draw_indexed(start..end, 0, 0..1);
+        if let Some(args) = &visible.indirect {
+            pass.multi_draw_indexed_indirect(args, 0, visible.runs.len() as u32);
+        } else {
+            for &(start, end) in &visible.runs {
+                pass.draw_indexed(start..end, 0, 0..1);
+            }
         }
     }
     /// Convenience wrapper for callers that hold the raw order (the atlas
