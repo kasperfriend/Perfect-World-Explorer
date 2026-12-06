@@ -437,6 +437,14 @@ impl LibrarianAssets {
 mod tests {
     use super::*;
     #[test]
+    fn archive_texture_keys_normalize_case_and_separators() {
+        assert_eq!(
+            normalize_archive_path("Building\\Textures\\Stone\\Wall.DDS"),
+            "building/textures/stone/wall.dds"
+        );
+    }
+
+    #[test]
     fn missing_archives_can_use_loose_model_files() {
         let root = std::env::temp_dir().join(format!("librarian-loose-{}", std::process::id()));
         std::fs::create_dir_all(root.join("models/test")).unwrap();
