@@ -46,6 +46,17 @@ pub fn effective_distance(requested: f32, camera_far: f32) -> f32 {
     requested.min(camera_far).min(MAX_DISTANCE)
 }
 
+/// Stop the volume march just in front of the first raster surface. This avoids
+/// integrating the final sample through a terrain/building receiver and leaving
+/// a bright contact halo on the surface itself.
+pub fn stop_before_surface(max_distance: f32, surface_distance: f32) -> f32 {
+    if !surface_distance.is_finite() || surface_distance <= 0.0 {
+        return max_distance.max(0.0);
+    }
+    let clearance = (surface_distance * 0.002).max(0.5);
+    max_distance.max(0.0).min((surface_distance - clearance).max(0.0))
+}
+
 pub fn step_distance(step: u32, jitter: f32, steps: u32, max_distance: f32) -> f32 {
     let count = steps.max(1) as f32;
     let u = ((step as f32 + jitter.clamp(0.0, 0.999_999)) / count).clamp(0.0, 1.0);
@@ -436,7 +447,15 @@ fn godray_march(@builtin(global_invocation_id) id:vec3<u32>){
  let ray=normalize(far_world-p.eye.xyz);
  let depth=textureLoad(scene_depth,vec2<i32>(pixel),0);
  var max_dist=min(p.config.z,4096.0);
- if(depth>0.0){let h=p.inv_view_projection*vec4<f32>(ndc,depth,1.0);let world=h.xyz/max(abs(h.w),1e-5)*sign(h.w);max_dist=min(max_dist,distance(world,p.eye.xyz));}
+ if(depth>0.0){
+  let h=p.inv_view_projection*vec4<f32>(ndc,depth,1.0);
+  let world=h.xyz/max(abs(h.w),1e-5)*sign(h.w);
+  let surface_distance=distance(world,p.eye.xyz);
+  // Keep the final integration segment in front of the raster receiver. Without
+  // this clearance the last jittered sample can land on terrain and paint a
+  // false bright shaft/contact halo directly onto the surface.
+  max_dist=min(max_dist,max(surface_distance-max(0.5,surface_distance*0.002),0.0));
+ }
  if(max_dist<=1.0){textureStore(out_rays,vec2<i32>(id.xy),vec4<f32>(0.0));return;}
  let steps=max(p.quality.y,16u);let jitter=hash_noise(id.xy,p.quality.x);
  let sun_phase=hg(dot(ray,p.sun_dir.xyz),p.medium.w)*12.5663706;
@@ -572,4 +591,11 @@ mod tests {
     #[test] fn horizon_and_visibility_gate_sources(){assert!(source_enabled(true,0.2,false));assert!(!source_enabled(true,-0.2,false));assert!(!source_enabled(false,0.8,true));assert!(source_enabled(true,0.2,true));}
     #[test] fn temporal_rejection_is_bounded(){assert!(reject_history(0.0,0.0,true,false));assert!(reject_history(0.0,0.0,false,true));assert!(reject_history(49.0,0.0,false,false));assert!(!reject_history(2.0,3.0,false,false));}
     #[test] fn distance_is_sanitised(){assert_eq!(effective_distance(f32::NAN,5000.0),DEFAULT_DISTANCE);assert_eq!(effective_distance(100.0,5000.0),MIN_DISTANCE);assert_eq!(effective_distance(5000.0,1200.0),1200.0);}
+    #[test] fn march_stops_before_solid_receivers(){
+        assert_eq!(stop_before_surface(2048.0,1000.0),998.0);
+        assert_eq!(stop_before_surface(400.0,1000.0),400.0);
+        assert_eq!(stop_before_surface(100.0,20.0),19.5);
+        assert_eq!(stop_before_surface(100.0,0.0),100.0);
+        assert_eq!(stop_before_surface(100.0,f32::NAN),100.0);
+    }
 }
