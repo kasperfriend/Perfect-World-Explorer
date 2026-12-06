@@ -764,6 +764,28 @@ mod tests {
         }
     }
     #[test]
+    fn packed_action_content_key_is_stable_across_pose_action_indices() {
+        let tracks = [track(1, 5.0)];
+        let bones = [1usize];
+        let first = GpuAnimationClip::pack(&tracks, &bones, 3)
+            .unwrap()
+            .unwrap();
+        let second = GpuAnimationClip::pack(&tracks, &bones, 91)
+            .unwrap()
+            .unwrap();
+        assert_ne!(first.action_key, second.action_key);
+        assert_eq!(first.content_key, second.content_key);
+        assert_eq!(
+            bytemuck::cast_slice::<GpuAnimationKey, u8>(first.keys.as_slice()),
+            bytemuck::cast_slice::<GpuAnimationKey, u8>(second.keys.as_slice())
+        );
+        assert_eq!(
+            bytemuck::cast_slice::<GpuAnimationTrack, u8>(first.tracks.as_slice()),
+            bytemuck::cast_slice::<GpuAnimationTrack, u8>(second.tracks.as_slice())
+        );
+    }
+
+    #[test]
     fn evaluate_into_has_zero_allocations_after_warmup() {
         let skeleton = skeleton();
         let tracks = vec![track(1, 5.), track(0, 3.)];
