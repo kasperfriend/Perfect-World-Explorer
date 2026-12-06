@@ -78,7 +78,7 @@ pub fn segment_scattering(extinction: f32, step_length: f32) -> f32 {
 mod gpu {
     use super::*;
     use crate::mem_stats::{Category, TrackedGpuTexture};
-    use wgpu::{BindGroup, BindGroupLayout, ComputePipeline, TextureView};
+    use wgpu::{BindGroupLayout, ComputePipeline, TextureView};
 
     #[repr(C)]
     #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
