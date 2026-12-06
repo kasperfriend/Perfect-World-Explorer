@@ -488,7 +488,8 @@ fn static_visibility(map_tex:texture_2d<f32>,uv:vec2<f32>,depth:f32)->vec2<f32>{
  let edge=smoothstep(0.18,0.72,hi-lo);
  // Preserve thin opaque silhouettes where bilinear filtering washes blockers
  // into weak penumbrae; smooth regions retain the original bilinear result.
- let fade=footprint_fade(uv,dim);\n return vec2<f32>(mix(average,nearest,edge*0.35)*fade,(hi-lo)*fade);
+ let fade=footprint_fade(uv,dim);
+ return vec2<f32>(mix(average,nearest,edge*0.35)*fade,(hi-lo)*fade);
 }
 fn dynamic_visibility(tex:texture_depth_2d,uv:vec2<f32>,depth:f32)->vec2<f32>{
  // Outside the finite light-map footprint there is no visibility proof.
@@ -510,7 +511,8 @@ fn dynamic_visibility(tex:texture_depth_2d,uv:vec2<f32>,depth:f32)->vec2<f32>{
  let nearest=select(select(va,vb,f.x>=0.5),select(vc,vd,f.x>=0.5),f.y>=0.5);
  let edge=smoothstep(0.18,0.72,hi-lo);
  // Preserve moving thin occluders without making every shadow nearest-neighbour.
- let fade=footprint_fade(uv,dim);\n return vec2<f32>(mix(average,nearest,edge*0.30)*fade,(hi-lo)*fade);
+ let fade=footprint_fade(uv,dim);
+ return vec2<f32>(mix(average,nearest,edge*0.30)*fade,(hi-lo)*fade);
 }
 fn hash_cell(p:vec3<f32>)->f32{
  let h=dot(p,vec3<f32>(127.1,311.7,74.7));
@@ -738,7 +740,9 @@ mod tests {
         assert!(gpu::MARCH_SHADER.contains("fn atmospheric_variation("));
         assert!(gpu::MARCH_SHADER.contains("*atmospheric_variation(world)"));
         assert!(gpu::MARCH_SHADER.contains("mix(average,nearest,edge*0.35)"));
-        assert!(gpu::MARCH_SHADER.contains("mix(average,nearest,edge*0.30)"));\n        assert!(gpu::MARCH_SHADER.contains("fn footprint_fade("));\n        assert_eq!(gpu::MARCH_SHADER.matches("let fade=footprint_fade(uv,dim);").count(), 2);
+        assert!(gpu::MARCH_SHADER.contains("mix(average,nearest,edge*0.30)"));
+        assert!(gpu::MARCH_SHADER.contains("fn footprint_fade("));
+        assert_eq!(gpu::MARCH_SHADER.matches("let fade=footprint_fade(uv,dim);").count(), 2);
         assert!(gpu::MARCH_SHADER.contains("let t1=pow(u1,1.45)*max_dist"));
         assert!(gpu::MARCH_SHADER.contains("let ds=max(t1-t0,0.0)"));
         assert!(gpu::MARCH_SHADER.contains("Interleaved-gradient noise"));
