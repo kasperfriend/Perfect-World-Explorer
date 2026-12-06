@@ -4519,6 +4519,20 @@ fn draw_one(
         f.point_position = point.position;
         f.attenuation = point.attenuation;
     }
+    let animation_changed = slot
+        .draw
+        .as_ref()
+        .map(|draw| draw.requires_rebuild_for_pose_animations(&posed.meshes))
+        .transpose()?
+        .unwrap_or(false);
+    if animation_changed {
+        // Changing from one action clip to another changes the immutable GPU
+        // keyframe stream and its SKI binding. Recreate this one retained draw;
+        // the receiver and texture caches keep shader/material resources shared.
+        slot.draw = None;
+        slot.geometry_dirty = true;
+        slot.vertex_fog = None;
+    }
     let cluster_bounds = crate::model_frame_gpu::ClusterBounds {
         min: [position[0] - 24.0, position[1] - 24.0, position[2] - 24.0],
         max: [position[0] + 24.0, position[1] + 24.0, position[2] + 24.0],
