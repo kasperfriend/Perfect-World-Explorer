@@ -40,6 +40,8 @@ mod gfx_player;
 // `sky_gpu`'s own test reads `sky_time::night_weight`, so a `--test` build of
 // this target needs the module. `world_models_gpu` draws sky through the same
 // module, which is why this target carries `sky_gpu` at all.
+#[path = "../lod_policy.rs"]
+mod lod_policy;
 #[path = "../model_asset.rs"]
 mod model_asset;
 #[path = "../model_attachment.rs"]
@@ -52,6 +54,8 @@ mod model_draw;
 mod model_draw_fixture;
 #[path = "../model_draw_gpu.rs"]
 mod model_draw_gpu;
+#[path = "../model_frame_gpu.rs"]
+mod model_frame_gpu;
 #[path = "../model_light.rs"]
 mod model_light;
 #[path = "../model_material.rs"]
@@ -394,6 +398,21 @@ fn main() {
         [[64, 128, 191, 255], [191, 64, 128, 255]],
     );
     println!("::notice::production GPU skinning passed: weighted and rigid source vertices -> compute -> retained raster buffers");
+    // Exercise the same frame-encoder path used by live world models (no
+    // standalone staging belt or separate skinning submission).
+    let mut frame_skin_encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("world model frame-encoder skinning regression"),
+    });
+    gpu_draw
+        .update_posed_gpu(&queue, &mut frame_skin_encoder, &asset, &gpu_poses, frame)
+        .unwrap();
+    queue.submit(Some(frame_skin_encoder.finish()));
+    check(
+        &device,
+        &queue,
+        &gpu_draw,
+        [[64, 128, 191, 255], [191, 64, 128, 255]],
+    );
     // Four opaque meshes exercise the parallel render-bundle recording branch.
     let (mut parallel_asset, _) = model_draw_fixture::fixture();
     let repeated_mesh = parallel_asset.skins[0].data.meshes[0].clone();
@@ -770,7 +789,8 @@ fn main() {
             bounds_min: [-2., -2., -1.5],
             bounds_max: [2., 2., 2.5],
             flags: 1,
-        }],
+        }]
+        .into(),
     };
     world.update(&device, &queue, opaque_dim, [13., 0., 0.], &lights, 0., 17);
     check(

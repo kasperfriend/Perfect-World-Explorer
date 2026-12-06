@@ -433,6 +433,7 @@ fn main() {
                     &dv,
                     if cutoff { None } else { Some((&vb, &ib, 0)) },
                     (&vb, &ib, 6),
+                    |_| 0,
                     None,
                     &[],
                     &[(0, 6)],

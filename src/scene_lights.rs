@@ -2,7 +2,17 @@
 //! Client scene-light grid and candidate selection in 0x425470 / 0x4250c0.
 //! Published runtime lights feed ordinary world-model queries. GFX controller
 //! playback/production is a separate, still unfinished integration path.
-use std::{fs, path::Path};
+
+use ahash::AHashMap;
+use std::{
+    fs,
+    ops::{Deref, DerefMut},
+    path::Path,
+    sync::atomic::{AtomicU64, Ordering},
+};
+
+static NEXT_STATIC_GRID_ID: AtomicU64 = AtomicU64::new(1);
+static NEXT_SCENE_LIGHT_REVISION: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct SceneLight {
@@ -17,9 +27,100 @@ pub struct SceneLight {
     pub bounds_max: [f32; 3],
     pub flags: u32,
 }
+/// Vec-compatible scene-light storage with an exact mutation revision.
+/// Scene lights are immutable after world load in the viewer, but the public
+/// Vec-style operations remain available to tools and tests. Any mutable access
+/// invalidates the revision, including same-length element replacement.
+#[derive(Debug, Clone)]
+pub struct SceneLightRecords {
+    records: Vec<SceneLight>,
+    revision: u64,
+}
+
+impl Default for SceneLightRecords {
+    fn default() -> Self {
+        Self {
+            records: Vec::new(),
+            revision: 0,
+        }
+    }
+}
+
+impl From<Vec<SceneLight>> for SceneLightRecords {
+    fn from(records: Vec<SceneLight>) -> Self {
+        Self {
+            records,
+            revision: NEXT_SCENE_LIGHT_REVISION.fetch_add(1, Ordering::Relaxed),
+        }
+    }
+}
+
+impl SceneLightRecords {
+    fn revision(&self) -> u64 {
+        self.revision
+    }
+}
+
+impl Deref for SceneLightRecords {
+    type Target = Vec<SceneLight>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.records
+    }
+}
+
+impl DerefMut for SceneLightRecords {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.revision = NEXT_SCENE_LIGHT_REVISION.fetch_add(1, Ordering::Relaxed);
+        &mut self.records
+    }
+}
+
+impl IntoIterator for SceneLightRecords {
+    type Item = SceneLight;
+    type IntoIter = std::vec::IntoIter<SceneLight>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.records.into_iter()
+    }
+}
+
+impl<'a> IntoIterator for &'a SceneLightRecords {
+    type Item = &'a SceneLight;
+    type IntoIter = std::slice::Iter<'a, SceneLight>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.records.iter()
+    }
+}
+
+impl<'a> IntoIterator for &'a mut SceneLightRecords {
+    type Item = &'a mut SceneLight;
+    type IntoIter = std::slice::IterMut<'a, SceneLight>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.revision = NEXT_SCENE_LIGHT_REVISION.fetch_add(1, Ordering::Relaxed);
+        self.records.iter_mut()
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct SceneLights {
-    pub lights: Vec<SceneLight>,
+    pub lights: SceneLightRecords,
+}
+
+impl SceneLights {
+    pub fn new(lights: Vec<SceneLight>) -> Self {
+        Self {
+            lights: lights.into(),
+        }
+    }
+}
+
+impl From<Vec<SceneLight>> for SceneLights {
+    fn from(lights: Vec<SceneLight>) -> Self {
+        Self::new(lights)
+    }
 }
 fn u32_at(b: &[u8], p: usize) -> Result<u32, String> {
     Ok(u32::from_le_bytes(
@@ -83,7 +184,9 @@ impl SceneLights {
             }
             lights.push(light);
         }
-        Ok(Self { lights })
+        Ok(Self {
+            lights: lights.into(),
+        })
     }
 }
 /// Runtime effect light fields read by 0x42592f–0x425b09.
@@ -95,18 +198,39 @@ pub struct DynamicLight {
     pub color: [f32; 4],
 }
 
+/// Last consumed value and its position in publication order. The order matters
+/// because cell ties retain the source's first three candidates.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct PublishedLight {
+    light: DynamicLight,
+    position: usize,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct LightPublication {
+    identity: u64,
+    light: DynamicLight,
+    order: u64,
+}
+
 /// Per-consumption GFX publication queue, not the set of live FX objects.
-/// Retail AddLightParam suppresses duplicate insertion by object identity;
-/// params may change while the first insertion position is retained. The
-/// consumer clears publication membership after building dynamic cells
-/// (0x425bf8..0x425c2c), so live objects must publish again next update.
+/// Unregister uses swap-remove; the sequence key restores authored publication
+/// order only when a removal has actually disturbed the vector.
 #[derive(Default, Debug)]
 pub struct LightPublications {
-    entries: Vec<(u64, DynamicLight)>,
+    entries: Vec<LightPublication>,
+    entry_indices: AHashMap<u64, usize>,
+    previous: AHashMap<u64, PublishedLight>,
+    next_order: u64,
+    order_dirty: bool,
+    ordered_entries: Vec<(u64, DynamicLight)>,
+    changed: bool,
+    last_grid_identity: Option<u64>,
+    last_grid_revision: Option<u64>,
 }
 impl LightPublications {
-    /// Pending publications for this frame. Membership is not live-light state:
-    /// it is cleared by `consume_into` after the dynamic cells are built.
+    /// Pending publications for this frame. Membership is cleared after the
+    /// dynamic cells have consumed the complete live set.
     pub fn len(&self) -> usize {
         self.entries.len()
     }
@@ -115,19 +239,80 @@ impl LightPublications {
         self.entries.is_empty()
     }
     pub fn publish(&mut self, identity: u64, light: DynamicLight) {
-        if let Some((_, current)) = self.entries.iter_mut().find(|(id, _)| *id == identity) {
-            *current = light;
+        let position = if let Some(position) = self.entry_indices.get(&identity).copied() {
+            self.entries[position].light = light;
+            position
         } else {
-            self.entries.push((identity, light));
+            let position = self.entries.len();
+            let order = self.next_order;
+            self.next_order = self.next_order.wrapping_add(1);
+            self.entries.push(LightPublication {
+                identity,
+                light,
+                order,
+            });
+            self.entry_indices.insert(identity, position);
+            position
+        };
+        let unchanged = self
+            .previous
+            .get(&identity)
+            .is_some_and(|previous| previous.position == position && previous.light == light);
+        if !unchanged {
+            self.changed = true;
         }
     }
-    /// Destroy/unregister before consumption, preserving other insertion order.
+    /// Destroy/unregister before consumption, preserving remaining order.
     pub fn unregister(&mut self, identity: u64) {
-        self.entries.retain(|(id, _)| *id != identity);
+        let Some(position) = self.entry_indices.remove(&identity) else {
+            return;
+        };
+        self.entries.swap_remove(position);
+        if let Some(moved) = self.entries.get(position) {
+            self.entry_indices.insert(moved.identity, position);
+        }
+        self.order_dirty = true;
+        self.changed = true;
     }
     pub fn consume_into(&mut self, grid: &mut StaticGrid) {
-        let lights: Vec<_> = self.entries.drain(..).map(|(_, light)| light).collect();
-        grid.update_dynamic(&lights);
+        // Each emitter already evaluates its live light. If every identity,
+        // position and value matches the previous frame, the dynamic grid is
+        // unchanged too: skip its second full scan, copies and cell rebuild.
+        let grid_is_synced = self.last_grid_identity == Some(grid.identity)
+            && self.last_grid_revision == Some(grid.revision);
+        let changed = self.changed || self.entries.len() != self.previous.len() || !grid_is_synced;
+        if changed {
+            if self.order_dirty {
+                self.entries.sort_unstable_by_key(|entry| entry.order);
+            }
+            self.ordered_entries.clear();
+            self.ordered_entries.extend(
+                self.entries
+                    .iter()
+                    .map(|entry| (entry.identity, entry.light)),
+            );
+            grid.update_dynamic_entries(&self.ordered_entries);
+            self.previous.clear();
+            self.previous
+                .extend(self.ordered_entries.iter().enumerate().map(
+                    |(position, (identity, light))| {
+                        (
+                            *identity,
+                            PublishedLight {
+                                light: *light,
+                                position,
+                            },
+                        )
+                    },
+                ));
+            self.last_grid_identity = Some(grid.identity);
+            self.last_grid_revision = Some(grid.revision);
+        }
+        self.entries.clear();
+        self.entry_indices.clear();
+        self.ordered_entries.clear();
+        self.order_dirty = false;
+        self.changed = false;
     }
 }
 
@@ -136,9 +321,11 @@ impl LightPublications {
 /// A separate runtime list is rebuilt by update_dynamic.
 #[derive(Debug)]
 pub struct StaticGrid {
+    identity: u64,
     center: [f32; 3],
     initialized: bool,
     static_records: Vec<SceneLight>,
+    static_source_revision: Option<u64>,
     cells: [Vec<usize>; 100],
     dynamic_cells: [Vec<usize>; 100],
     dynamic: Vec<DynamicLight>,
@@ -148,9 +335,11 @@ pub struct StaticGrid {
 impl Default for StaticGrid {
     fn default() -> Self {
         Self {
+            identity: NEXT_STATIC_GRID_ID.fetch_add(1, Ordering::Relaxed),
             center: [0.; 3],
             initialized: false,
             static_records: Vec::new(),
+            static_source_revision: None,
             cells: std::array::from_fn(|_| Vec::new()),
             dynamic_cells: std::array::from_fn(|_| Vec::new()),
             dynamic: Vec::new(),
@@ -160,24 +349,23 @@ impl Default for StaticGrid {
 }
 impl StaticGrid {
     pub fn update(&mut self, lights: &SceneLights, center: [f32; 3]) {
-        // The cheap tests come first: the retail rule is a move of one 12-unit
-        // cell in X or Z, and comparing the captured corpus is a record-by-record
-        // comparison of every light on the map. Flying fast crosses a cell nearly
-        // every frame, so the old order paid that whole comparison — and then
-        // rebuilt anyway — on each of those frames. The corpus test only has to
-        // answer "did the map change under a camera that did not", which cannot
-        // matter while the camera is moving.
+        // The source revision changes on every mutable Vec-style access, so a
+        // stationary camera can recognize its immutable light corpus in O(1).
+        // Camera cell crossings retain the client's original 12-unit threshold.
+        let source_revision = lights.lights.revision();
         if self.initialized
             && (center[0] - self.center[0]).abs() < 12.
             && (center[2] - self.center[2]).abs() < 12.
-            && self.static_records == lights.lights
+            && self.static_source_revision == Some(source_revision)
         {
             return;
         }
-        // A replacement scene corpus invalidates cached indices even if the
-        // camera did not move. Stable client data retains the retail threshold.
+        // A Vec-style mutation bumps the source revision, so even a same-length
+        // replacement invalidates captured indices without an O(N) comparison
+        // on every stationary frame.
         self.revision = self.revision.wrapping_add(1);
         self.static_records.clone_from(&lights.lights);
+        self.static_source_revision = Some(source_revision);
         self.center = center;
         self.initialized = true;
         for cell in &mut self.cells {
@@ -219,9 +407,33 @@ impl StaticGrid {
     /// Rebuild the dynamic list each frame. The client takes at most three
     /// runtime candidates per cell in source order (0x425b09).
     pub fn update_dynamic(&mut self, lights: &[DynamicLight]) {
+        if self.dynamic.as_slice() == lights {
+            return;
+        }
         self.revision = self.revision.wrapping_add(1);
         self.dynamic.clear();
         self.dynamic.extend_from_slice(lights);
+        self.rebuild_dynamic_cells();
+    }
+
+    fn update_dynamic_entries(&mut self, entries: &[(u64, DynamicLight)]) {
+        if self.dynamic.len() == entries.len()
+            && self
+                .dynamic
+                .iter()
+                .zip(entries)
+                .all(|(current, (_, next))| current == next)
+        {
+            return;
+        }
+        self.revision = self.revision.wrapping_add(1);
+        self.dynamic.clear();
+        self.dynamic
+            .extend(entries.iter().map(|(_, light)| light.clone()));
+        self.rebuild_dynamic_cells();
+    }
+
+    fn rebuild_dynamic_cells(&mut self) {
         for cell in &mut self.dynamic_cells {
             cell.clear();
         }
@@ -378,9 +590,26 @@ mod tests {
     }
 
     #[test]
+    fn scene_light_record_revision_tracks_mutable_vec_access() {
+        let mut records = SceneLightRecords::from(vec![fixture([0.; 3], 10.)]);
+        let original = records.revision();
+        assert_eq!(records.len(), 1);
+        records[0] = fixture([100.; 3], 10.);
+        let replaced = records.revision();
+        assert_ne!(
+            replaced, original,
+            "same-length index replacement invalidates the corpus"
+        );
+        records.push(fixture([200.; 3], 10.));
+        assert_ne!(records.revision(), replaced, "push invalidates the corpus");
+        records.clear();
+        assert_eq!(records.len(), 0);
+    }
+
+    #[test]
     fn replacing_static_corpus_invalidates_cells_without_camera_motion() {
         let mut lights = SceneLights {
-            lights: vec![fixture([0.; 3], 10.)],
+            lights: vec![fixture([0.; 3], 10.)].into(),
         };
         let mut grid = StaticGrid::default();
         grid.update(&lights, [0.; 3]);
@@ -401,7 +630,7 @@ mod tests {
     #[test]
     fn grid_revision_tracks_static_and_dynamic_rebuilds() {
         let lights = SceneLights {
-            lights: vec![fixture([0.; 3], 10.)],
+            lights: vec![fixture([0.; 3], 10.)].into(),
         };
         let mut grid = StaticGrid::default();
         let initial = grid.revision();
@@ -411,8 +640,22 @@ mod tests {
         // An unchanged static corpus and stationary camera retain the revision.
         grid.update(&lights, [0.; 3]);
         assert_eq!(grid.revision(), static_revision);
+
+        // Identical runtime publications are not a candidate-set rebuild.
         grid.update_dynamic(&[]);
-        assert_ne!(grid.revision(), static_revision);
+        assert_eq!(grid.revision(), static_revision);
+        let runtime = [DynamicLight {
+            position: [1., 0., 0.],
+            radius: 20.,
+            color: [0.5; 4],
+        }];
+        grid.update_dynamic(&runtime);
+        let dynamic_revision = grid.revision();
+        assert_ne!(dynamic_revision, static_revision);
+        grid.update_dynamic(&runtime);
+        assert_eq!(grid.revision(), dynamic_revision);
+        grid.update_dynamic(&[]);
+        assert_ne!(grid.revision(), dynamic_revision);
     }
 
     #[test]
@@ -483,13 +726,46 @@ mod tests {
         assert!(q.entries.is_empty());
     }
     #[test]
+    fn unchanged_frame_publications_skip_grid_work_and_sync_each_grid() {
+        let light = |x| DynamicLight {
+            position: [x, 100., 0.],
+            radius: 20.,
+            color: [0.5; 4],
+        };
+        let mut publications = LightPublications::default();
+        let mut first_grid = StaticGrid::default();
+        first_grid.update(&SceneLights::default(), [0.; 3]);
+
+        publications.publish(7, light(1.));
+        publications.publish(8, light(2.));
+        publications.consume_into(&mut first_grid);
+        let revision = first_grid.revision();
+
+        // A stable frame still receives every light from the owner, but it no
+        // longer scans/copies the whole list into the already-synchronized grid.
+        publications.publish(7, light(1.));
+        publications.publish(8, light(2.));
+        publications.consume_into(&mut first_grid);
+        assert_eq!(first_grid.revision(), revision);
+
+        // A new grid must receive the set even when the frame data itself is
+        // identical to the previous consumer's data.
+        let mut second_grid = StaticGrid::default();
+        second_grid.update(&SceneLights::default(), [0.; 3]);
+        publications.publish(7, light(1.));
+        publications.publish(8, light(2.));
+        publications.consume_into(&mut second_grid);
+        assert_eq!(second_grid.dynamic_lights(), &[light(1.), light(2.)]);
+    }
+
+    #[test]
     fn candidate_range_is_not_a_query_cutoff_and_night_does_not_change_priority() {
         let first = fixture([0., 100., 0.], 1.);
         let mut second = first.clone();
         second.flags = 0;
         second.diffuse = [1.; 4];
         let lights = SceneLights {
-            lights: vec![first.clone(), second],
+            lights: vec![first.clone(), second].into(),
         };
         let mut grid = StaticGrid::default();
         grid.update(&lights, [0., 100., 0.]);
@@ -515,7 +791,7 @@ mod tests {
     #[test]
     fn runtime_light_replaces_static_only_when_strictly_closer() {
         let lights = SceneLights {
-            lights: vec![fixture([8., 100., 0.], 20.)],
+            lights: vec![fixture([8., 100., 0.], 20.)].into(),
         };
         let mut grid = StaticGrid::default();
         grid.update(&lights, [0., 100., 0.]);
@@ -542,7 +818,7 @@ mod tests {
     #[test]
     fn query_bounds_are_inclusive_and_edge_indices_are_clamped() {
         let lights = SceneLights {
-            lights: vec![fixture([0., 100., 0.], 1.)],
+            lights: vec![fixture([0., 100., 0.], 1.)].into(),
         };
         let mut grid = StaticGrid::default();
         grid.update(&lights, [0., 100., 0.]);
@@ -607,7 +883,7 @@ mod tests {
             }
         }
         let lights = SceneLights {
-            lights: vec![light(0., 20., 1), light(30., 5., 0)],
+            lights: vec![light(0., 20., 1), light(30., 5., 0)].into(),
         };
         let mut grid = StaticGrid::default();
         grid.update(&lights, [0., 100., 0.]);

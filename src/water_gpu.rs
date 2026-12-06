@@ -202,6 +202,8 @@ struct Targets {
     terrain_depth: crate::mem_stats::TrackedGpuTexture,
     width: u32,
     height: u32,
+    reflection_width: u32,
+    reflection_height: u32,
     bind: wgpu::BindGroup,
 }
 /// The largest `|x|` or `|z|` a decoded texel of the water normal map holds,
@@ -228,6 +230,18 @@ fn normal_extent(frames: &[Vec<image::RgbaImage>]) -> f32 {
         }
     }
     extent.clamp(0., 1.)
+}
+
+/// Reflections are rendered at half linear resolution. The water shader samples
+/// them by normalized screen UV, so aspect and alignment are unchanged while
+/// reflection color/depth bandwidth and fill rate fall to one quarter.
+const WATER_REFLECTION_DIVISOR: u32 = 2;
+
+fn reflection_extent(width: u32, height: u32) -> (u32, u32) {
+    (
+        width.max(1).div_ceil(WATER_REFLECTION_DIVISOR).max(1),
+        height.max(1).div_ceil(WATER_REFLECTION_DIVISOR).max(1),
+    )
 }
 
 const WATER_NORMAL_POOL_BUDGET: u64 = 128 * 1024 * 1024;
@@ -894,7 +908,11 @@ impl WaterGpu {
         screen: &wgpu::Sampler,
         tile: &wgpu::Sampler,
     ) -> Targets {
-        let (rw, rh) = if reflections { (w, h) } else { (1, 1) };
+        let (rw, rh) = if reflections {
+            reflection_extent(w, h)
+        } else {
+            (1, 1)
+        };
         let reflection = color(device, format, rw, rh);
         let refraction = color(device, format, w, h);
         let scene = color(device, format, w, h);
@@ -1002,6 +1020,8 @@ impl WaterGpu {
             terrain_depth,
             width: w.max(1),
             height: h.max(1),
+            reflection_width: rw,
+            reflection_height: rh,
             bind,
         }
     }
@@ -1009,10 +1029,16 @@ impl WaterGpu {
     pub fn normal_extent(&self) -> f32 {
         self.normal_extent
     }
+    pub fn reflection_extent(&self) -> (u32, u32) {
+        (
+            self.targets.reflection_width,
+            self.targets.reflection_height,
+        )
+    }
 
-    /// Toggle full-resolution water reflection color + depth targets.
+    /// Toggle half-resolution water reflection color + depth targets.
     /// When disabled on a water map, allocates `reflection` and `reflect_depth`
-    /// at `1x1` instead of `(w, h)`, reallocating lazily if re-enabled.
+    /// at `1x1` instead of their half-resolution extent, reallocating lazily if re-enabled.
     pub fn set_reflections(&mut self, device: &wgpu::Device, w: u32, h: u32, enabled: bool) {
         if self.reflections_enabled == enabled {
             return;
@@ -1021,7 +1047,13 @@ impl WaterGpu {
         if !self.has_water {
             return;
         }
-        let (rw, rh) = if enabled { (w, h) } else { (1, 1) };
+        let (rw, rh) = if enabled {
+            reflection_extent(w, h)
+        } else {
+            (1, 1)
+        };
+        self.targets.reflection_width = rw;
+        self.targets.reflection_height = rh;
         self.targets.reflection = color(device, self.format, rw, rh);
         self.targets.reflect_depth = crate::mem_stats::TrackedGpuTexture::estimated(
             super::gpu::depth(device, rw, rh),
@@ -1248,6 +1280,7 @@ impl WaterGpu {
         depth: &wgpu::TextureView,
         far: Option<(&wgpu::Buffer, &wgpu::Buffer, u32)>,
         near: (&wgpu::Buffer, &wgpu::Buffer, u32),
+        near_base_vertex: fn(u32) -> i32,
         scissor: Option<[u32; 4]>,
         far_runs: &[(u32, u32)],
         near_runs: &[(u32, u32)],
@@ -1301,8 +1334,8 @@ impl WaterGpu {
                 pass.set_pipeline(&self.edge_near);
                 pass.set_vertex_buffer(0, near.0.slice(..));
                 pass.set_index_buffer(near.1.slice(..), wgpu::IndexFormat::Uint32);
-                for &(start, count) in near_runs {
-                    pass.draw_indexed(start..start + count, 0, 0..1);
+                for (indices, base_vertex) in near_edge_draws(near_runs, near_base_vertex) {
+                    pass.draw_indexed(indices, base_vertex, 0..1);
                 }
             }
         }
@@ -1376,6 +1409,13 @@ mod animation_tests {
     /// can actually sample: `texel * 2 - 1` of the red and blue channels, over
     /// every frame and every mip.
     #[test]
+    fn reflection_targets_use_half_resolution_without_changing_aspect() {
+        assert_eq!(super::reflection_extent(3440, 1440), (1720, 720));
+        assert_eq!(super::reflection_extent(1921, 1081), (961, 541));
+        assert_eq!(super::reflection_extent(1, 1), (1, 1));
+    }
+
+    #[test]
     fn the_normal_extent_is_the_widest_component_the_shader_can_sample() {
         use image::RgbaImage;
         let flat = RgbaImage::from_pixel(4, 4, image::Rgba([128, 128, 128, 255]));
@@ -1434,5 +1474,52 @@ mod animation_tests {
         assert!(normal_phase(0.957) < 1e-4);
         assert!((normal_phase(3600000.0 + 0.0165) - normal_phase(3600000.0) - 0.5).abs() < 1e-3);
         assert_eq!(normal_phase(f64::NAN), 0.);
+    }
+}
+
+/// Translate persistent near-terrain index slots into render-pass draw arguments.
+/// This keeps the edge-alpha terrain pass on the same vertex-slot convention as
+/// TerrainGpu::draw without allocating a temporary command list.
+fn near_edge_draws(
+    runs: &[(u32, u32)],
+    base_vertex: fn(u32) -> i32,
+) -> impl Iterator<Item = (std::ops::Range<u32>, i32)> + '_ {
+    runs.iter()
+        .map(move |&(start, count)| (start..start + count, base_vertex(start)))
+}
+
+#[cfg(test)]
+mod near_edge_slot_tests {
+    use super::near_edge_draws;
+
+    const TEST_INDEX_CAPACITY: u32 = 10;
+    const TEST_VERTEX_CAPACITY: i32 = 7;
+
+    fn test_base_vertex(index_start: u32) -> i32 {
+        (index_start / TEST_INDEX_CAPACITY) as i32 * TEST_VERTEX_CAPACITY
+    }
+
+    #[test]
+    fn every_near_edge_run_uses_the_base_vertex_for_its_own_slot() {
+        let runs = [
+            (0, 6),
+            (TEST_INDEX_CAPACITY, 6),
+            (3 * TEST_INDEX_CAPACITY, 12),
+        ];
+
+        assert_eq!(
+            near_edge_draws(&runs, test_base_vertex).collect::<Vec<_>>(),
+            vec![
+                (0..6, 0),
+                (
+                    TEST_INDEX_CAPACITY..TEST_INDEX_CAPACITY + 6,
+                    TEST_VERTEX_CAPACITY
+                ),
+                (
+                    3 * TEST_INDEX_CAPACITY..3 * TEST_INDEX_CAPACITY + 12,
+                    3 * TEST_VERTEX_CAPACITY,
+                ),
+            ]
+        );
     }
 }
