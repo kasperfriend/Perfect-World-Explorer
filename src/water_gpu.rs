@@ -1302,7 +1302,11 @@ impl WaterGpu {
                 pass.set_vertex_buffer(0, near.0.slice(..));
                 pass.set_index_buffer(near.1.slice(..), wgpu::IndexFormat::Uint32);
                 for &(start, count) in near_runs {
-                    pass.draw_indexed(start..start + count, 0, 0..1);
+                    pass.draw_indexed(
+                        start..start + count,
+                        crate::terrain_gpu::near_terrain_base_vertex(start),
+                        0..1,
+                    );
                 }
             }
         }
@@ -1436,3 +1440,27 @@ mod animation_tests {
         assert_eq!(normal_phase(f64::NAN), 0.);
     }
 }
+
+#[cfg(test)]
+mod near_edge_slot_tests {
+    use super::*;
+
+    #[test]
+    fn near_edge_draws_use_the_same_slot_base_vertex_as_near_terrain() {
+        const BLOCK_INDEX_CAPACITY: u32 =
+            (crate::terrain_lod::CELLS * crate::terrain_lod::CELLS * 6) as u32;
+        const BLOCK_VERTEX_CAPACITY: i32 =
+            ((crate::terrain_lod::CELLS + 1) * (crate::terrain_lod::CELLS + 1)) as i32;
+
+        assert_eq!(crate::terrain_gpu::near_terrain_base_vertex(0), 0);
+        assert_eq!(
+            crate::terrain_gpu::near_terrain_base_vertex(BLOCK_INDEX_CAPACITY),
+            BLOCK_VERTEX_CAPACITY
+        );
+        assert_eq!(
+            crate::terrain_gpu::near_terrain_base_vertex(3 * BLOCK_INDEX_CAPACITY),
+            3 * BLOCK_VERTEX_CAPACITY
+        );
+    }
+}
+
