@@ -5495,8 +5495,7 @@ fn emit_grid(
     } else {
         1.
     };
-    let matrix = context.element_matrix(Vec3::Z)
-        * Mat4::from_scale(Vec3::splat(keypoint_scale));
+    let matrix = context.element_matrix(Vec3::Z) * Mat4::from_scale(Vec3::splat(keypoint_scale));
     // A grid decal is a class of its own (`A3DGridDecalEx`, ids 210/211) and it
     // scrolls its sheet from `TexSpeed` whatever `TexRow`/`TexCol` say: the
     // curtain fixtures author `TexRow: 1`, `TexCol: 1`, `TexSpeed: -0.4`, and a
@@ -5672,12 +5671,7 @@ fn emit_grid(
                     Vec3::new(x + half, grid.z_offset, z + half),
                 ]
             };
-            let vertex_indices = [
-                index,
-                index + 1,
-                index + columns,
-                index + columns + 1,
-            ];
+            let vertex_indices = [index, index + 1, index + columns, index + columns + 1];
             for (slot, corner) in corners.into_iter().enumerate() {
                 let world = if let Some(vertices) = ground_vertices.as_ref() {
                     vertices[vertex_indices[slot]]
@@ -7816,15 +7810,7 @@ fn emit_bolts(
             if direction.length_squared() <= 1e-12 {
                 continue;
             }
-            grow_bolt(
-                bolts,
-                bolt,
-                origin,
-                direction,
-                1,
-                1,
-                context.scale,
-            );
+            grow_bolt(bolts, bolt, origin, direction, 1, 1, context.scale);
             if bolts.segments.len() >= MAX_SEGMENTS {
                 break;
             }
@@ -7841,10 +7827,12 @@ fn emit_bolts(
     let uv = flipbook_uv(context.common, context.clock);
     for segment in &bolts.segments {
         let camera = context.view.position;
-        let mut side_start = segment.direction
+        let mut side_start = segment
+            .direction
             .cross(segment.start - camera)
             .normalize_or_zero();
-        let mut side_end = segment.direction
+        let mut side_end = segment
+            .direction
             .cross(segment.end - camera)
             .normalize_or_zero();
         if side_start.length_squared() <= 1e-12 || side_end.length_squared() <= 1e-12 {
@@ -7884,9 +7872,8 @@ fn bolt_directions(per_bolts: u32, circles: u32) -> Vec<Vec3> {
         return Vec::new();
     }
     let ring_count = per_bolts.saturating_mul(2);
-    let mut directions = Vec::with_capacity(
-        circles as usize * (per_bolts.saturating_sub(1) as usize) * 2 + 2,
-    );
+    let mut directions =
+        Vec::with_capacity(circles as usize * (per_bolts.saturating_sub(1) as usize) * 2 + 2);
     for index in 0..ring_count {
         let angle = std::f32::consts::TAU * index as f32 / ring_count as f32;
         directions.push(Vec3::new(angle.sin(), angle.cos(), 0.));
@@ -7927,8 +7914,7 @@ fn bolt_noise_buffer(rng: &mut Rng) -> ([[f32; 256]; 2], f32) {
             for index in 0..256 {
                 let previous = raw[(index + 255) & 255];
                 let next = raw[(index + 1) & 255];
-                result[channel][index] =
-                    previous * 0.25 + raw[index] * 0.5 + next * 0.25;
+                result[channel][index] = previous * 0.25 + raw[index] * 0.5 + next * 0.25;
             }
         }
     }
@@ -7946,8 +7932,8 @@ fn bolt_noise_value(buffer: &[[f32; 256]; 2], channel: usize, x: f32) -> f32 {
     let fraction = x - floor;
     let index = (floor as i64).rem_euclid(256) as usize;
     let next = (index + 1) & 255;
-    let value = buffer[channel][index]
-        + (buffer[channel][next] - buffer[channel][index]) * fraction;
+    let value =
+        buffer[channel][index] + (buffer[channel][next] - buffer[channel][index]) * fraction;
     // A3DNoiseBase defaults to turbulence mode: fabs(LERP(...)) then the
     // authored base amplitude 2.0 is applied to the single active octave.
     value.abs() * 2.
@@ -7981,12 +7967,8 @@ fn build_bolt_stroke(
         direction,
         bolts.rng.unit() * std::f32::consts::TAU,
     );
-    let deviated_direction = rotate_about(
-        direction,
-        up,
-        bolts.rng.unit() * bolt.deviation,
-    )
-    .normalize_or_zero();
+    let deviated_direction =
+        rotate_about(direction, up, bolts.rng.unit() * bolt.deviation).normalize_or_zero();
     if deviated_direction.length_squared() <= 1e-12 {
         return;
     }
@@ -8012,9 +7994,7 @@ fn build_bolt_stroke(
         let angle = bolt_noise_value(&noise, 0, sample_x) * std::f32::consts::TAU;
         let amplitude = bolt_noise_value(&noise, 1, sample_x) * bolt.stroke_amplitude;
         let random_up = rotate_about(up, deviated_direction, angle);
-        points[index] = start
-            + deviated_direction * (distance * ratio)
-            + random_up * amplitude;
+        points[index] = start + deviated_direction * (distance * ratio) + random_up * amplitude;
     }
     for index in 0..=8 {
         let ratio = index as f32 / 8.;
@@ -8059,11 +8039,9 @@ fn grow_bolt(
     let max_steps = bolt.max_steps as f32;
     let ratio_start = (step - 1) as f32 / max_steps;
     let ratio_end = step as f32 / max_steps;
-    let width_start =
-        bolt.width_start + (bolt.width_end - bolt.width_start) * ratio_start;
+    let width_start = bolt.width_start + (bolt.width_end - bolt.width_start) * ratio_start;
     let width_end = bolt.width_start + (bolt.width_end - bolt.width_start) * ratio_end;
-    let alpha_start =
-        bolt.alpha_start + (bolt.alpha_end - bolt.alpha_start) * ratio_start;
+    let alpha_start = bolt.alpha_start + (bolt.alpha_end - bolt.alpha_start) * ratio_start;
     let alpha_end = bolt.alpha_start + (bolt.alpha_end - bolt.alpha_start) * ratio_end;
     build_bolt_stroke(
         bolts,
@@ -8221,8 +8199,14 @@ mod tests {
             }
             high - low
         };
-        assert!((extent(false) - 2.).abs() < 1e-4, "keypoint scale is ignored by default");
-        assert!((extent(true) - 4.).abs() < 1e-4, "AffByScl doubles the local width");
+        assert!(
+            (extent(false) - 2.).abs() < 1e-4,
+            "keypoint scale is ignored by default"
+        );
+        assert!(
+            (extent(true) - 4.).abs() < 1e-4,
+            "AffByScl doubles the local width"
+        );
     }
 
     #[test]
@@ -8250,12 +8234,24 @@ mod tests {
             .flat_map(|quad| quad.positions.map(Vec3::from_array))
             .collect();
         let bounds = |axis: usize| {
-            let low = points.iter().map(|point| point.to_array()[axis]).fold(f32::MAX, f32::min);
-            let high = points.iter().map(|point| point.to_array()[axis]).fold(f32::MIN, f32::max);
+            let low = points
+                .iter()
+                .map(|point| point.to_array()[axis])
+                .fold(f32::MAX, f32::min);
+            let high = points
+                .iter()
+                .map(|point| point.to_array()[axis])
+                .fold(f32::MIN, f32::max);
             high - low
         };
-        assert!((bounds(1) - 4.).abs() < 1e-4, "local X becomes camera-plane up");
-        assert!((bounds(2) - 2.).abs() < 1e-4, "local Y follows the element axis");
+        assert!(
+            (bounds(1) - 4.).abs() < 1e-4,
+            "local X becomes camera-plane up"
+        );
+        assert!(
+            (bounds(2) - 2.).abs() < 1e-4,
+            "local Y follows the element axis"
+        );
         assert!(bounds(0).abs() < 1e-4);
     }
 
@@ -14748,9 +14744,9 @@ mod tests {
     fn native_bolt_direction_layout_has_the_expected_ring_count() {
         let directions = bolt_directions(3, 3);
         assert_eq!(directions.len(), 14);
-        assert!(directions.iter().all(|direction| {
-            direction.is_finite() && (direction.length() - 1.).abs() < 1e-5
-        }));
+        assert!(directions
+            .iter()
+            .all(|direction| { direction.is_finite() && (direction.length() - 1.).abs() < 1e-5 }));
         let flat = bolt_directions(3, 1);
         assert_eq!(flat.len(), 6);
         assert!(flat.iter().all(|direction| direction.z.abs() < 1e-6));
