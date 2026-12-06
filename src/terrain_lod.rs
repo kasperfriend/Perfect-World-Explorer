@@ -89,7 +89,7 @@ impl LodConfig {
     /// client re-evaluates the two comparisons every frame (`0x77e467..0x77e4a3`)
     /// and switches exactly at the threshold.
     pub fn level(&self, distance: f32) -> u8 {
-        crate::model_frame_gpu::UnifiedLodPolicy {
+        crate::lod_policy::UnifiedLodPolicy {
             near_distance: self.near * self.block_scale,
             far_distance: self.far * self.block_scale,
             hysteresis: 0.0,
@@ -103,7 +103,7 @@ impl LodConfig {
         let dz = centre[1] - cam[1];
         let distance = (dx * dx + dz * dz).sqrt();
         let offset = self.block_size * HALF_DIAGONAL;
-        crate::model_frame_gpu::UnifiedLodPolicy {
+        crate::lod_policy::UnifiedLodPolicy {
             near_distance: self.near * self.block_scale,
             far_distance: self.far * self.block_scale,
             hysteresis: 0.0,

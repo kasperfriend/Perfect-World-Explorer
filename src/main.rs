@@ -95,6 +95,7 @@ mod grass_wind;
 mod hiz;
 mod indirect_args;
 mod latency;
+mod lod_policy;
 #[cfg(windows)]
 mod launcher_ui;
 mod light_consumers;

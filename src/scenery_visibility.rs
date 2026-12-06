@@ -504,7 +504,7 @@ impl RegionResidency {
                 let dz = eye[1] - center[1];
                 let d_sq = dx * dx + dz * dz;
                 let was = self.resident.contains(&index);
-                let policy = crate::model_frame_gpu::UnifiedLodPolicy {
+                let policy = crate::lod_policy::UnifiedLodPolicy {
                     near_distance: threshold,
                     far_distance: threshold,
                     hysteresis: margin,

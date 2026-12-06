@@ -295,48 +295,7 @@ fn cluster_point_light(light: ClusterLight, world_position: vec3<f32>) -> vec3<f
 }
 "#;
 
-/// Common conservative distance policy. Terrain levels and scenery scale use
-/// the same world-space thresholds so a shared edge cannot select contradictory
-/// near/far bands simply because it belongs to a different renderer.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct UnifiedLodPolicy {
-    pub near_distance: f32,
-    pub far_distance: f32,
-    pub hysteresis: f32,
-}
-impl Default for UnifiedLodPolicy {
-    fn default() -> Self { Self { near_distance: 120.0, far_distance: 600.0, hysteresis: 0.0 } }
-}
-impl UnifiedLodPolicy {
-    pub fn level(self, distance: f32, previous: u8) -> u8 {
-        if !distance.is_finite() { return 0; }
-        let distance = distance.max(0.0);
-        let near = self.near_distance.max(0.0);
-        let far = self.far_distance.max(near);
-        let h = self.hysteresis.max(0.0);
-        match previous {
-            3 if distance <= near + h => 3,
-            2 if distance > near - h && distance <= far + h => 2,
-            1 if distance > far - h => 1,
-            _ if distance <= near => 3,
-            _ if distance <= far => 2,
-            _ => 1,
-        }
-    }
-    /// Strict-boundary variant used by the native terrain block selector.
-    pub fn level_exclusive(self, distance: f32) -> u8 {
-        if !distance.is_finite() { return 0; }
-        let distance = distance.max(0.0);
-        let near = self.near_distance.max(0.0);
-        let far = self.far_distance.max(near);
-        if near > 0.0 && distance < near { 3 }
-        else if far > 0.0 && distance < far { 2 }
-        else { 1 }
-    }
-    pub fn scenery_scale(self, distance: f32, previous: u8) -> f32 {
-        match self.level(distance, previous) { 3 => 1.0, 2 => 0.5, _ => 0.25 }
-    }
-}
+pub use crate::lod_policy::UnifiedLodPolicy;
 
 #[cfg(test)]
 mod tests {
