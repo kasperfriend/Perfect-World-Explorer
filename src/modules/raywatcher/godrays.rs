@@ -713,6 +713,7 @@ mod tests {
         assert!(gpu::MARCH_SHADER.contains("Interleaved-gradient noise"));
         assert!(gpu::MARCH_SHADER.contains("let sun_soft_phase"));
         assert!(gpu::MARCH_SHADER.contains("let moon_soft_phase"));
+        assert!(gpu::TEMPORAL_SHADER.contains("bitcast<f32>(p.flags.y)"));
     }
 
     #[test]
