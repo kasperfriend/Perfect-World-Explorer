@@ -4059,6 +4059,8 @@ pub struct RaywatcherGpu {
     last_traced_hardware: Option<bool>,
     /// Optional canopy fog resources are compiled only after the module setting is enabled.
     canopy: Option<super::canopy::CanopyFogGpu>,
+    /// Independent volumetric god rays; consumes the shared canopy visibility maps.
+    godrays: Option<super::godrays::GodRaysGpu>,
 }
 
 // SAFETY: the initialized value is sent once from its construction worker to
@@ -4559,6 +4561,7 @@ impl RaywatcherGpu {
             traced_last_frame: false,
             last_traced_hardware: None,
             canopy: None,
+            godrays: None,
         }
     }
 
@@ -5277,9 +5280,8 @@ impl RaywatcherGpu {
     /// or its harvested scene is replaced. The GPU object can be retained while
     /// a detached DXR worker finishes, so this must not depend on dropping self.
     pub fn invalidate_canopy(&mut self) {
-        if let Some(canopy) = self.canopy.as_mut() {
-            canopy.invalidate_history();
-        }
+        if let Some(canopy) = self.canopy.as_mut() { canopy.invalidate_history(); }
+        if let Some(godrays) = self.godrays.as_mut() { godrays.invalidate_history(); }
     }
 
     pub fn discard_completed_background_work(&mut self) -> bool {
@@ -5748,32 +5750,37 @@ impl RaywatcherGpu {
             );
         }
 
-        // Canopy fog runs after the core trace/denoiser and only on this
-        // Raywatcher main-view record path. Reflection/refraction views never
-        // call this method. The setting is opt-in, so pipelines remain lazy.
-        if settings.canopy_fog_enabled {
+        // The shared visibility-map owner is lazy and exists whenever either
+        // volumetric effect needs it. Fog may be disabled while god rays continue
+        // to use the exact same static and current-frame dynamic occluder maps.
+        if settings.canopy_fog_enabled || settings.godrays_enabled {
             let render_extent = self.render_extent;
             let resolution_scale = settings.canopy_resolution_scale;
             let canopy = self.canopy.get_or_insert_with(|| {
                 super::canopy::CanopyFogGpu::new(device, render_extent, resolution_scale)
             });
             canopy.record(
-                device,
-                queue,
-                encoder,
-                &self.scene,
-                params,
-                settings,
-                has_object_mv,
-                walker_rt_verts,
-                &self.depth,
-                &self.motion,
-                &self.motion_coverage,
-                unjittered_vp,
-                timestamp_queries,
+                device, queue, encoder, &self.scene, params, settings,
+                settings.canopy_fog_enabled, has_object_mv, walker_rt_verts,
+                &self.depth, &self.motion, &self.motion_coverage,
+                unjittered_vp, timestamp_queries,
             );
-        } else if let Some(canopy) = self.canopy.as_mut() {
-            canopy.invalidate_history();
+            if settings.godrays_enabled && self.scene.counts.nodes > 0 && self.scene.counts.triangles > 0 {
+                let visibility = canopy.visibility_views();
+                let godrays = self.godrays.get_or_insert_with(|| {
+                    super::godrays::GodRaysGpu::new(device, self.render_extent)
+                });
+                godrays.record(
+                    device, queue, encoder, params, settings,
+                    &self.depth, &self.motion, &self.motion_coverage,
+                    has_object_mv, unjittered_vp, &visibility,
+                );
+            } else if let Some(godrays) = self.godrays.as_mut() {
+                godrays.invalidate_history();
+            }
+        } else {
+            if let Some(canopy) = self.canopy.as_mut() { canopy.invalidate_history(); }
+            if let Some(godrays) = self.godrays.as_mut() { godrays.invalidate_history(); }
         }
 
         self.frames = self.frames.saturating_add(1);
@@ -6555,6 +6562,9 @@ impl RaywatcherGpu {
             if let Some(canopy) = self.canopy.as_mut() {
                 canopy.composite(device, encoder, destination, &self.depth);
             }
+            if let Some(godrays) = self.godrays.as_mut() {
+                godrays.composite(device, encoder, destination, &self.depth);
+            }
             return;
         }
         // For DLSS RR and replace-raster mode, the RT output is already a full
@@ -6637,6 +6647,9 @@ impl RaywatcherGpu {
         drop(rp);
         if let Some(canopy) = self.canopy.as_mut() {
             canopy.composite(device, encoder, destination, &self.depth);
+        }
+        if let Some(godrays) = self.godrays.as_mut() {
+            godrays.composite(device, encoder, destination, &self.depth);
         }
     }
 
