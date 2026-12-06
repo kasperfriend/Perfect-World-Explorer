@@ -13970,8 +13970,13 @@ mod handoff_exit_tests {
             "the loading child must not publish a second top-level window"
         );
         assert!(
-            windows_code.contains("[\"PerfectWorldExplorerLoading\", \"Window Class\"]"),
-            "host resizes must target render surfaces without stretching launcher controls"
+            windows_code.contains("wide(\"PerfectWorldExplorerLoading\")")
+                && windows_code.contains("wide(\"Window Class\")"),
+            "host resizing must handle the loading and renderer children separately"
+        );
+        assert!(
+            windows_code.contains("centered_child_position(width, height, child_width, child_height)"),
+            "the native-size loading child must be re-centred without stretching launcher controls"
         );
         assert!(
             windows_code.contains("const HOST_WINDOWED_STYLE: u32 = 0x00cf_0000;"),
