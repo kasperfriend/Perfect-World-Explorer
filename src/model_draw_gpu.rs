@@ -1004,6 +1004,33 @@ impl Draw {
             texture_count,
         })
     }
+    /// Check whether any retained SKI palette needs a different action clip.
+    /// The draw can be recreated from the current pose while reusing its
+    /// receiver pipelines, texture cache and shared material arrays.
+    pub fn requires_rebuild_for_pose_animations(
+        &self,
+        poses: &[PosedMesh],
+    ) -> Result<bool, String> {
+        for (index, mesh) in self.meshes.iter().enumerate() {
+            let Some(mesh) = mesh else {
+                continue;
+            };
+            let pose = poses
+                .get(self.pose_of[index])
+                .ok_or("model pose does not cover every retained mesh")?;
+            match (&pose.gpu_skin, mesh.mesh.is_gpu_skinned()) {
+                (Some(gpu_skin), true) => {
+                    if !self.receiver.animation_clip_matches(&mesh.mesh, gpu_skin)? {
+                        return Ok(true);
+                    }
+                }
+                (None, false) => {}
+                _ => return Err("model pose skin mode changed; rebuild retained draw".into()),
+            }
+        }
+        Ok(false)
+    }
+
     /// Update the single world-space light cluster for this retained model.
     /// Candidate selection is supplied by the scene grid; the shared builder
     /// performs bounds rejection, stable nearest-light ordering and overflow
