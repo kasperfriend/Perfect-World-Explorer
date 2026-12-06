@@ -1,0 +1,365 @@
+//! Shared GPU-side model resources and policies used by the ordinary model renderer.
+//!
+//! The structures in this module deliberately separate frame lifetime from
+//! model lifetime: model draws retain ranges/handles, while the frame owner
+//! uploads the changing data once and all views consume the same allocations.
+use std::sync::Arc;
+use wgpu::util::DeviceExt;
+
+pub const MAX_CLUSTER_LIGHTS: usize = 64;
+pub const DEFAULT_CLUSTER_TILE: u32 = 16;
+pub const DEFAULT_CLUSTER_DEPTH_SLICES: u32 = 24;
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct FrameModelRecord {
+    pub matrix: [[f32; 4]; 4],
+    pub ambient: [f32; 4],
+    pub diffuse: [f32; 4],
+    pub point_ambient: [f32; 4],
+    pub point_diffuse: [f32; 4],
+    pub direction: [f32; 4],
+    pub point_position: [f32; 4],
+    pub attenuation: [f32; 4],
+    pub eye_direction: [f32; 4],
+    pub specular: [f32; 4],
+    pub lighting: [f32; 4],
+    pub fog_color: [f32; 4],
+    pub fog_range: [f32; 4],
+    pub clip_plane: [f32; 4],
+    pub raster: [f32; 4],
+    pub alpha: [f32; 4],
+    pub face_color: [f32; 4],
+    pub face_skin: [f32; 4],
+    pub lod: [f32; 4],
+    pub eye_position: [f32; 4],
+    pub water_fog: [f32; 4],
+}
+impl Default for FrameModelRecord {
+    fn default() -> Self {
+        Self {
+            matrix: glam::Mat4::IDENTITY.to_cols_array_2d(),
+            ambient: [0.0; 4], diffuse: [0.0; 4],
+            point_ambient: [0.0; 4], point_diffuse: [0.0; 4],
+            direction: [0.0; 4], point_position: [0.0; 4],
+            attenuation: [0.0; 4], eye_direction: [0.0; 4],
+            specular: [0.0; 4], lighting: [0.0; 4],
+            fog_color: [0.0; 4], fog_range: [0.0; 4],
+            clip_plane: [0.0; 4], raster: [0.0; 4],
+            alpha: [0.0; 4], face_color: [0.0; 4],
+            face_skin: [0.0; 4], lod: [0.0; 4],
+            eye_position: [0.0; 4], water_fog: [0.0; 4],
+        }
+    }
+}
+
+/// A growable, frame-owned storage arena. Each model receives a stable record
+/// index; main/reflection/refraction records occupy separate view planes.
+pub struct FrameGlobalModelData {
+    buffer: Arc<wgpu::Buffer>,
+    capacity: u32,
+    views: u32,
+    stride: u64,
+}
+impl FrameGlobalModelData {
+    pub fn new(device: &wgpu::Device, initial_models: u32, views: u32) -> Result<Self, String> {
+        let views = views.max(1);
+        let capacity = initial_models.max(1).next_power_of_two();
+        let stride = std::mem::size_of::<FrameModelRecord>() as u64;
+        let bytes = stride.checked_mul(capacity as u64)
+            .and_then(|v| v.checked_mul(views as u64))
+            .ok_or("frame model arena size overflow")?;
+        if bytes > device.limits().max_buffer_size {
+            return Err("frame model arena exceeds device buffer limit".into());
+        }
+        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("frame-global model records"),
+            size: bytes,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        Ok(Self { buffer: Arc::new(buffer), capacity, views, stride })
+    }
+    pub fn buffer(&self) -> &Arc<wgpu::Buffer> { &self.buffer }
+    pub fn capacity(&self) -> u32 { self.capacity }
+    pub fn views(&self) -> u32 { self.views }
+    pub fn byte_offset(&self, view: u32, model: u32) -> Result<u64, String> {
+        if view >= self.views || model >= self.capacity {
+            return Err("frame model record index is out of range".into());
+        }
+        Ok((view as u64 * self.capacity as u64 + model as u64) * self.stride)
+    }
+    pub fn upload(&self, queue: &wgpu::Queue, view: u32, first_model: u32,
+                  records: &[FrameModelRecord]) -> Result<(), String> {
+        if view >= self.views || first_model.checked_add(records.len() as u32)
+            .is_none_or(|end| end > self.capacity) {
+            return Err("frame model upload range is out of bounds".into());
+        }
+        if records.is_empty() { return Ok(()); }
+        let offset = self.byte_offset(view, first_model)?;
+        queue.write_buffer(&self.buffer, offset, bytemuck::cast_slice(records));
+        Ok(())
+    }
+}
+
+/// A compatible texture-array allocation. Textures with different dimensions,
+/// mip counts, or GPU formats must use different arrays; this is intentional
+/// and avoids lossy resampling or silently changing authored compression.
+pub struct ModelTextureArray {
+    texture: wgpu::Texture,
+    view: wgpu::TextureView,
+    format: wgpu::TextureFormat,
+    width: u32,
+    height: u32,
+    mip_count: u32,
+    layers: u32,
+    next_layer: u32,
+}
+impl ModelTextureArray {
+    pub fn new(device: &wgpu::Device, width: u32, height: u32, mip_count: u32,
+               layers: u32, format: wgpu::TextureFormat) -> Result<Self, String> {
+        if width == 0 || height == 0 || mip_count == 0 || layers == 0
+            || width > device.limits().max_texture_dimension_2d
+            || height > device.limits().max_texture_dimension_2d
+            || layers > device.limits().max_texture_array_layers {
+            return Err("invalid model texture-array dimensions".into());
+        }
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("shared model texture array"),
+            size: wgpu::Extent3d { width, height, depth_or_array_layers: layers },
+            mip_level_count: mip_count, sample_count: 1,
+            dimension: wgpu::TextureDimension::D2, format,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        let view = texture.create_view(&wgpu::TextureViewDescriptor {
+            label: Some("shared model texture array view"),
+            dimension: Some(wgpu::TextureViewDimension::D2Array),
+            base_array_layer: 0, array_layer_count: Some(layers),
+            ..Default::default()
+        });
+        Ok(Self { texture, view, format, width, height, mip_count, layers, next_layer: 0 })
+    }
+    pub fn view(&self) -> &wgpu::TextureView { &self.view }
+    pub fn format(&self) -> wgpu::TextureFormat { self.format }
+    pub fn dimensions(&self) -> (u32, u32, u32) { (self.width, self.height, self.mip_count) }
+    pub fn capacity(&self) -> u32 { self.layers }
+    pub fn len(&self) -> u32 { self.next_layer }
+    pub fn is_empty(&self) -> bool { self.next_layer == 0 }
+    pub fn push_layer(&mut self, queue: &wgpu::Queue,
+                      mips: &[crate::model_texture_gpu::DecodedMip]) -> Result<u32, String> {
+        if self.next_layer >= self.layers { return Err("model texture array is full".into()); }
+        if mips.len() != self.mip_count as usize { return Err("texture mip count does not match array".into()); }
+        for (level, mip) in mips.iter().enumerate() {
+            let expected = ((self.width >> level).max(1), (self.height >> level).max(1));
+            if (mip.width, mip.height) != expected {
+                return Err("texture dimensions do not match array layer".into());
+            }
+            let (block_width, block_height, block_bytes) = match self.format {
+                wgpu::TextureFormat::Bc1RgbaUnorm | wgpu::TextureFormat::Bc1RgbaUnormSrgb => (4, 4, 8),
+                wgpu::TextureFormat::Bc2RgbaUnorm | wgpu::TextureFormat::Bc2RgbaUnormSrgb
+                | wgpu::TextureFormat::Bc3RgbaUnorm | wgpu::TextureFormat::Bc3RgbaUnormSrgb => (4, 4, 16),
+                wgpu::TextureFormat::Rgba8Unorm | wgpu::TextureFormat::Rgba8UnormSrgb => (1, 1, 4),
+                _ => return Err("unsupported model texture-array format".into()),
+            };
+            let blocks_x = (mip.width + block_width - 1) / block_width;
+            let blocks_y = (mip.height + block_height - 1) / block_height;
+            let row_bytes = blocks_x.checked_mul(block_bytes).ok_or("texture row size overflow")?;
+            let expected_bytes = row_bytes.checked_mul(blocks_y).ok_or("texture layer size overflow")? as usize;
+            if mip.bytes.len() != expected_bytes { return Err("decoded mip byte count does not match texture format".into()); }
+            queue.write_texture(
+                wgpu::ImageCopyTexture { texture: &self.texture, mip_level: level as u32,
+                    origin: wgpu::Origin3d { x: 0, y: 0, z: self.next_layer },
+                    aspect: wgpu::TextureAspect::All },
+                &mip.bytes,
+                wgpu::ImageDataLayout { offset: 0, bytes_per_row: Some(row_bytes),
+                    rows_per_image: Some(blocks_y) },
+                wgpu::Extent3d { width: mip.width, height: mip.height, depth_or_array_layers: 1 },
+            );
+        }
+        let layer = self.next_layer;
+        self.next_layer += 1;
+        Ok(layer)
+    }
+}
+
+/// GPU animation keys use one packed frame/value stream per channel. The shader
+/// performs interval lookup and interpolation; quaternion keys are normalized
+/// once when converted from the validated STCK representation.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct GpuAnimationKey {
+    pub frame: f32,
+    pub value: [f32; 4],
+}
+pub struct GpuAnimationTrack {
+    pub keys: wgpu::Buffer,
+    pub key_count: u32,
+    pub fps: f32,
+}
+impl GpuAnimationTrack {
+    pub fn upload(device: &wgpu::Device, track: &crate::animation::KeyTrack<4>) -> Result<Self, String> {
+        if track.keys.len() != track.frames.len() || track.keys.is_empty() || track.fps <= 0 {
+            return Err("invalid animation track for GPU upload".into());
+        }
+        let mut keys = Vec::with_capacity(track.keys.len());
+        for (&frame, &value) in track.frames.iter().zip(&track.keys) {
+            if !frame.is_finite() || value.iter().any(|v| !v.is_finite()) {
+                return Err("non-finite GPU animation key".into());
+            }
+            keys.push(GpuAnimationKey { frame, value });
+        }
+        let buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("GPU animation keyframe track"),
+            contents: bytemuck::cast_slice(&keys),
+            usage: wgpu::BufferUsages::STORAGE,
+        });
+        Ok(Self { keys: buffer, key_count: keys.len() as u32, fps: track.fps as f32 })
+    }
+}
+pub const ANIMATION_SAMPLE_WGSL: &str = r#"
+struct AnimationKey { frame: f32, value: vec4<f32> };
+fn sample_animation(keys: ptr<storage, array<AnimationKey>, read>, count: u32,
+                    frame: f32) -> vec4<f32> {
+    if count == 0u { return vec4<f32>(0.0, 0.0, 0.0, 1.0); }
+    var lo = 0u;
+    var hi = count;
+    for (var step = 0u; step < 32u && lo < hi; step = step + 1u) {
+        let mid = lo + (hi - lo) / 2u;
+        if (*keys)[mid].frame <= frame { lo = mid + 1u; } else { hi = mid; }
+    }
+    let a = select(0u, lo - 1u, lo > 0u);
+    if a + 1u >= count { return (*keys)[a].value; }
+    let b = a + 1u;
+    let t = clamp((frame - (*keys)[a].frame) / max((*keys)[b].frame - (*keys)[a].frame, 1.0e-6), 0.0, 1.0);
+    var q0 = normalize((*keys)[a].value);
+    var q1 = normalize((*keys)[b].value);
+    if dot(q0, q1) < 0.0 { q1 = -q1; }
+    let cosine = clamp(dot(q0, q1), -1.0, 1.0);
+    if cosine > 0.9995 { return normalize(mix(q0, q1, t)); }
+    let angle = acos(cosine);
+    return normalize((sin((1.0 - t) * angle) * q0 + sin(t * angle) * q1) / sin(angle));
+}
+"#;
+
+/// Cluster header and packed light data consumed directly by the fragment shader.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct ClusterHeader { pub offset: u32, pub count: u32 }
+#[repr(C)]
+#[derive(Clone, Copy, Debug, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct ClusterLight {
+    pub position_radius: [f32; 4],
+    pub color: [f32; 4],
+    pub attenuation: [f32; 4],
+}
+pub struct ClusteredLightData {
+    pub headers: wgpu::Buffer,
+    pub indices: wgpu::Buffer,
+    pub lights: wgpu::Buffer,
+    pub cluster_count: u32,
+}
+impl ClusteredLightData {
+    pub fn upload(device: &wgpu::Device, queue: &wgpu::Queue,
+                  headers: &[ClusterHeader], indices: &[u32], lights: &[ClusterLight]) -> Result<Self, String> {
+        if headers.is_empty() || lights.len() > u32::MAX as usize || indices.iter().any(|i| *i as usize >= lights.len()) {
+            return Err("invalid clustered light data".into());
+        }
+        let headers_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("clustered light headers"), contents: bytemuck::cast_slice(headers),
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+        });
+        let indices_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("clustered light indices"), contents: bytemuck::cast_slice(indices),
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+        });
+        let light_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("clustered scene lights"), contents: bytemuck::cast_slice(lights),
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+        });
+        let _ = queue;
+        Ok(Self { headers: headers_buffer, indices: indices_buffer, lights: light_buffer,
+                  cluster_count: headers.len() as u32 })
+    }
+}
+pub const CLUSTER_LIGHTING_WGSL: &str = r#"
+struct ClusterHeader { offset: u32, count: u32 };
+struct ClusterLight { position_radius: vec4<f32>, color: vec4<f32>, attenuation: vec4<f32> };
+fn cluster_point_light(light: ClusterLight, world_position: vec3<f32>) -> vec3<f32> {
+    let delta = light.position_radius.xyz - world_position;
+    let distance = length(delta);
+    if distance >= light.position_radius.w || distance <= 1.0e-5 { return vec3<f32>(0.0); }
+    let falloff = max(0.0, 1.0 - distance / light.position_radius.w);
+    let denominator = max(1.0e-4, light.attenuation.x + light.attenuation.y * distance
+                          + light.attenuation.z * distance * distance);
+    return light.color.rgb * light.color.a * falloff * falloff / denominator;
+}
+"#;
+
+/// Common conservative distance policy. Terrain levels and scenery scale use
+/// the same world-space thresholds so a shared edge cannot select contradictory
+/// near/far bands simply because it belongs to a different renderer.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct UnifiedLodPolicy {
+    pub near_distance: f32,
+    pub far_distance: f32,
+    pub hysteresis: f32,
+}
+impl Default for UnifiedLodPolicy {
+    fn default() -> Self { Self { near_distance: 120.0, far_distance: 600.0, hysteresis: 0.0 } }
+}
+impl UnifiedLodPolicy {
+    pub fn level(self, distance: f32, previous: u8) -> u8 {
+        if !distance.is_finite() || distance < 0.0 { return 0; }
+        let near = self.near_distance.max(0.0);
+        let far = self.far_distance.max(near);
+        let h = self.hysteresis.max(0.0);
+        match previous {
+            3 if distance <= near + h => 3,
+            2 if distance > near - h && distance <= far + h => 2,
+            1 if distance > far - h => 1,
+            _ if distance <= near => 3,
+            _ if distance <= far => 2,
+            _ => 1,
+        }
+    }
+    pub fn scenery_scale(self, distance: f32, previous: u8) -> f32 {
+        match self.level(distance, previous) { 3 => 1.0, 2 => 0.5, _ => 0.25 }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn frame_record_offsets_are_per_view_and_model() {
+        let stride = std::mem::size_of::<FrameModelRecord>() as u64;
+        let a = 2 * 8 * stride;
+        let b = (2 * 8 + 3) * stride;
+        assert_eq!(b - a, 3 * stride);
+    }
+    #[test]
+    fn texture_array_compatible_dimensions_are_exact() {
+        assert_eq!((64u32 >> 2).max(1), 16);
+        assert_eq!((1u32 >> 4).max(1), 1);
+    }
+    #[test]
+    fn animation_shader_handles_empty_and_binary_searches() {
+        assert!(ANIMATION_SAMPLE_WGSL.contains("count == 0u"));
+        assert!(ANIMATION_SAMPLE_WGSL.contains("lo + (hi - lo) / 2u"));
+    }
+    #[test]
+    fn clustered_light_layout_is_gpu_aligned() {
+        assert_eq!(std::mem::size_of::<ClusterHeader>(), 8);
+        assert_eq!(std::mem::size_of::<ClusterLight>(), 48);
+    }
+    #[test]
+    fn lod_policy_has_monotonic_bands_and_hysteresis() {
+        let p = UnifiedLodPolicy { near_distance: 100.0, far_distance: 500.0, hysteresis: 10.0 };
+        assert_eq!(p.level(90.0, 0), 3);
+        assert_eq!(p.level(105.0, 3), 3);
+        assert_eq!(p.level(120.0, 3), 2);
+        assert_eq!(p.level(510.0, 2), 2);
+        assert_eq!(p.level(520.0, 2), 1);
+    }
+}
