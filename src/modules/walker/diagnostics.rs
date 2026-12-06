@@ -599,7 +599,7 @@ fn append_client_report(out: &mut String, selected: &Path) -> String {
                 catalogue.mounts.len(), catalogue.flights.len()
             ));
             if !class_ids.is_empty() {
-                summary.push_str(&format!(" · Class IDs: {}", class_ids.iter().map(u16::to_string).collect::<Vec<_>>().join(", ")));
+                summary.push_str(&format!(" · Class IDs: {}", class_ids.iter().map(|id| id.to_string()).collect::<Vec<_>>().join(", ")));
             }
             if let Some(warning) = &assets.catalog_warning {
                 writeln!(out, "Catalogue/archive warning: {}", compact(warning, 700)).unwrap();
