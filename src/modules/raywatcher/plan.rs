@@ -528,7 +528,7 @@ impl Settings {
     /// True when this configuration enables a ray-traced replacement or the
     /// independent volumetric god-ray pass.
     pub fn replaces_effects(&self) -> bool {
-        self.mode.enabled() && (self.effects.count() > 0 || self.godrays_enabled)
+        self.godrays_enabled || (self.mode.enabled() && self.effects.count() > 0)
     }
 }
 
@@ -820,9 +820,9 @@ mod tests {
     }
 
     #[test]
-    fn god_rays_can_run_without_enabling_a_core_ray_effect() {
+    fn god_rays_can_run_without_enabling_a_core_ray_effect_or_ray_mode() {
         let mut s = settings();
-        s.mode = RayTracingMode::Hardware;
+        s.mode = RayTracingMode::Off;
         s.effects = Effects {
             shadows: false, lighting: false, reflections: false,
             ambient_occlusion: false, global_illumination: false,
