@@ -983,7 +983,7 @@ impl Receiver {
                     visibility: wgpu::ShaderStages::FRAGMENT,
                     ty: wgpu::BindingType::Texture {
                         sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                        view_dimension: wgpu::TextureViewDimension::D2,
+                        view_dimension: wgpu::TextureViewDimension::D2Array,
                         multisampled: false,
                     },
                     count: None,
@@ -999,7 +999,7 @@ impl Receiver {
                     visibility: wgpu::ShaderStages::FRAGMENT,
                     ty: wgpu::BindingType::Texture {
                         sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                        view_dimension: wgpu::TextureViewDimension::D2,
+                        view_dimension: wgpu::TextureViewDimension::D2Array,
                         multisampled: false,
                     },
                     count: None,
@@ -1009,7 +1009,7 @@ impl Receiver {
                     visibility: wgpu::ShaderStages::FRAGMENT,
                     ty: wgpu::BindingType::Texture {
                         sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                        view_dimension: wgpu::TextureViewDimension::D2,
+                        view_dimension: wgpu::TextureViewDimension::D2Array,
                         multisampled: false,
                     },
                     count: None,
@@ -2099,10 +2099,10 @@ struct Params {
  face_color:vec4<f32>,face_skin:vec4<f32>,lod:vec4<f32>,eye_position:vec4<f32>,water_fog:vec4<f32>
 };
 @group(0) @binding(0) var<uniform> p:Params;
-@group(0) @binding(1) var image:texture_2d<f32>;
+@group(0) @binding(1) var image:texture_2d_array<f32>;
 @group(0) @binding(2) var image_sampler:sampler;
-@group(0) @binding(3) var highlight_image:texture_2d<f32>;
-@group(0) @binding(4) var gloss_image:texture_2d<f32>;
+@group(0) @binding(3) var highlight_image:texture_2d_array<f32>;
+@group(0) @binding(4) var gloss_image:texture_2d_array<f32>;
 struct InstanceData { model:mat4x4<f32>, normal:mat4x4<f32> };
 @group(0) @binding(5) var<storage,read> instances:array<InstanceData>;
 struct Input {@location(0) position:vec3<f32>,@location(1) normal:vec3<f32>,@location(2) uv:vec2<f32>,@location(3) fog:f32,@builtin(instance_index) instance:u32};
@@ -2123,9 +2123,9 @@ struct Output {@builtin(position) position:vec4<f32>,@location(0) uv:vec2<f32>,@
 @fragment fn fs(v:Output,@builtin(front_facing) front:bool)->@location(0) vec4<f32> {
  if p.raster.x<0.5 && front==(p.raster.y>0.5) {discard;}
  if dot(vec4<f32>(v.world,1.),p.clip_plane)<0. {discard;}
- let t=textureSampleBias(image,image_sampler,v.uv,p.lod.x);
- let h=textureSampleBias(highlight_image,image_sampler,v.uv,p.lod.x);
- let g=textureSampleBias(gloss_image,image_sampler,v.uv,p.lod.x);
+ let t=textureSampleBias(image,image_sampler,vec3<f32>(v.uv,p.lod.y),p.lod.x);
+ let h=textureSampleBias(highlight_image,image_sampler,vec3<f32>(v.uv,p.lod.z),p.lod.x);
+ let g=textureSampleBias(gloss_image,image_sampler,vec3<f32>(v.uv,p.lod.w),p.lod.x);
  var rgb=t.rgb;
  // Native armor/fashion write v0.a. Other ordinary model shaders use base
  // alpha as opacity too; dedicated shaders below override that calculation.
