@@ -117,6 +117,7 @@ pub struct Cmaa2Gpu {
     args_pipeline: wgpu::ComputePipeline,
     candidates_pipeline: wgpu::ComputePipeline,
     present_pipeline: wgpu::RenderPipeline,
+    args_group: wgpu::BindGroup,
     buffers: Buffers,
     extent: (u32, u32),
 }
@@ -174,6 +175,24 @@ impl Cmaa2Gpu {
             multisample: Default::default(),
             multiview: None,
         });
+        let args_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("CMAA2 candidate argument inputs"),
+            layout: &args_pipeline.get_bind_group_layout(0),
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: buffers.control.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: buffers.candidates.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 9,
+                    resource: buffers.arguments.as_entire_binding(),
+                },
+            ],
+        });
         if let Some(error) = pollster::block_on(device.pop_error_scope()) {
             return Err(format!("CMAA2 pipeline validation failed: {error}"));
         }
@@ -182,6 +201,7 @@ impl Cmaa2Gpu {
             args_pipeline,
             candidates_pipeline,
             present_pipeline,
+            args_group,
             buffers,
             extent,
         })
@@ -189,7 +209,27 @@ impl Cmaa2Gpu {
 
     pub fn resize(&mut self, device: &wgpu::Device, extent: (u32, u32)) -> Result<(), String> {
         if self.extent != extent {
-            self.buffers = Buffers::new(device, extent)?;
+            let buffers = Buffers::new(device, extent)?;
+            let args_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("CMAA2 candidate argument inputs"),
+                layout: &self.args_pipeline.get_bind_group_layout(0),
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 4,
+                        resource: buffers.control.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 5,
+                        resource: buffers.candidates.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 9,
+                        resource: buffers.arguments.as_entire_binding(),
+                    },
+                ],
+            });
+            self.buffers = buffers;
+            self.args_group = args_group;
             self.extent = extent;
         }
         Ok(())
@@ -230,24 +270,6 @@ impl Cmaa2Gpu {
                 wgpu::BindGroupEntry {
                     binding: 6,
                     resource: self.buffers.heads.as_entire_binding(),
-                },
-            ],
-        });
-        let args_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("CMAA2 candidate argument inputs"),
-            layout: &self.args_pipeline.get_bind_group_layout(0),
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: self.buffers.control.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 5,
-                    resource: self.buffers.candidates.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 9,
-                    resource: self.buffers.arguments.as_entire_binding(),
                 },
             ],
         });
@@ -322,7 +344,7 @@ impl Cmaa2Gpu {
                 timestamp_writes: None,
             });
             pass.set_pipeline(&self.args_pipeline);
-            pass.set_bind_group(0, &args_group, &[]);
+            pass.set_bind_group(0, &self.args_group, &[]);
             pass.dispatch_workgroups(1, 1, 1);
         }
         {
