@@ -1194,9 +1194,11 @@ pub struct World {
     instance_transforms: Vec<crate::model_receiver_gpu::InstanceData>,
     /// Non-representative slots are skipped while their representative issues
     /// one instanced draw for the complete same-asset batch.
-    instanced_members: Vec<bool>,
+    instanced_members: Vec<u32>,
+    /// Marker value identifying the latest draw pass without clearing every slot.
+    draw_marker_generation: u32,
     /// Batch representatives already had their draw updated before instance binding.
-    preupdated_slots: Vec<bool>,
+    preupdated_slots: Vec<u32>,
     /// Exact inputs that determine alpha ordering; retained so a static view
     /// does not repeat the insertion-sort walk across every alpha mesh.
     alpha_cached_missing_bounds: usize,
@@ -1446,6 +1448,7 @@ impl World {
                 crate::model_receiver_gpu::InstanceData::CAPACITY,
             ),
             instanced_members: Vec::new(),
+            draw_marker_generation: 0,
             preupdated_slots: Vec::new(),
             scratch_candidates: Vec::new(),
             scratch_failures: Vec::new(),
@@ -2956,6 +2959,7 @@ impl World {
             instance_candidates,
             instance_transforms,
             instanced_members,
+            draw_marker_generation,
             preupdated_slots,
             alpha_revision,
             ..
@@ -3140,10 +3144,19 @@ impl World {
         // exact uniform equality below is required before a batch is submitted.
         // Their base vertices contain the representative's world transform, and
         // each instance applies the relative transform to recover its own placement.
-        instanced_members.resize(slots.len(), false);
-        instanced_members.fill(false);
-        preupdated_slots.resize(slots.len(), false);
-        preupdated_slots.fill(false);
+        let marker_generation = draw_marker_generation.wrapping_add(1);
+        if marker_generation == 0 {
+            // A 32-bit wrap is practically unreachable, but keep zero reserved
+            // for slots that have never been marked.
+            instanced_members.fill(0);
+            preupdated_slots.fill(0);
+            *draw_marker_generation = 1;
+        } else {
+            *draw_marker_generation = marker_generation;
+        }
+        let marker_generation = (*draw_marker_generation).max(1);
+        instanced_members.resize(slots.len(), 0);
+        preupdated_slots.resize(slots.len(), 0);
         instance_candidates.sort_unstable();
         let mut start = 0;
         while start < instance_candidates.len() {
@@ -3258,7 +3271,7 @@ impl World {
                         static_bvh,
                     );
                     draw_visibility.clear();
-                    preupdated_slots[representative] = true;
+                    preupdated_slots[representative] = marker_generation;
                     if slots[representative].draw.take().is_some() {
                         alpha_changed = true;
                     }
@@ -3281,7 +3294,7 @@ impl World {
                 });
                 if batched {
                     for &(_, _, _, index) in &batch[1..] {
-                        instanced_members[index] = true;
+                        instanced_members[index] = marker_generation;
                         slots[index].geometry_dirty = true;
                         // The representative owns the shared GPU-skinned mesh
                         // buffers; release duplicate per-instance Draws now.
@@ -3294,8 +3307,8 @@ impl World {
             start = end;
         }
         for &index in current_draw_indices.iter() {
-            if instanced_members.get(index).copied().unwrap_or(false)
-                || preupdated_slots.get(index).copied().unwrap_or(false)
+            if instanced_members.get(index).copied().unwrap_or(0) == marker_generation
+                || preupdated_slots.get(index).copied().unwrap_or(0) == marker_generation
             {
                 continue;
             }
@@ -3484,7 +3497,7 @@ impl World {
             .iter()
             .enumerate()
             .filter(|(index, slot)| {
-                slot.draw.is_some() || self.instanced_members.get(*index).copied().unwrap_or(false)
+                slot.draw.is_some() || self.instanced_members.get(*index).copied().unwrap_or(0) == self.draw_marker_generation
             })
             .count();
         let failed = self.slots.iter().filter(|s| s.failed).count() + self.assets.unloaded.len();
@@ -3587,7 +3600,7 @@ impl World {
             Ordering::Relaxed,
         );
         for &index in &self.current_draw_indices {
-            if self.instanced_members.get(index).copied().unwrap_or(false) {
+            if self.instanced_members.get(index).copied().unwrap_or(0) == self.draw_marker_generation {
                 continue;
             }
             if let Some(draw) = &self.slots[index].draw {
