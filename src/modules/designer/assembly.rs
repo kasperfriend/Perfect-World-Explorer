@@ -539,7 +539,7 @@ impl Character {
                         design.equipment.mount
                     )
                 })?;
-            if item.class_mask & design.class.bit() == 0 {
+            if !item.allows_class_id(design.class.index() as u32) {
                 return Err(format!(
                     "mount {} does not allow {}",
                     item.id,

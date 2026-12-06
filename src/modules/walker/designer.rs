@@ -4,7 +4,10 @@
 use super::character::starter_design;
 use crate::modules::designer::{
     assets::{Assets, UserPreset},
-    catalog::{Class, Gender},
+    catalog::{
+        class_allows_gender_id, class_gender_label_for_id, class_name_for_id, class_race_for_id,
+        Class, Gender, Race,
+    },
     controls,
     customize::CharacterDesign,
 };
@@ -40,7 +43,8 @@ impl Designer {
         let mut available = Vec::new();
         for class in Class::ALL {
             for gender in Gender::ALL {
-                if class.allows(gender)
+                if class_allows_gender_id(class.index() as u32, gender)
+                    && assets.catalog.supports_class_id(class.index() as u32)
                     && assets.contains(&class.body_model(gender))
                     && assets.contains(&class.default_ini(gender))
                     && !assets.body_variants(class, gender).is_empty()
@@ -140,17 +144,36 @@ impl Designer {
         let mut class = self.design.class;
         let mut gender = self.design.gender;
         if !available.contains(&(class, gender)) {
-            (class, gender) = available
-                .iter()
-                .copied()
-                .find(|(candidate, _)| *candidate == class)
-                .unwrap_or(available[0]);
+            (class, gender) = available.iter().copied()
+                .find(|(candidate, _)| *candidate == class).unwrap_or(available[0]);
         }
+
+        let available_races: Vec<_> = Race::ALL.into_iter()
+            .filter(|race| available.iter().any(|(candidate, _)| candidate.race() == *race))
+            .collect();
+        let mut race = class.race();
+        egui::ComboBox::from_label("Race")
+            .selected_text(race.name())
+            .show_ui(ui, |ui| {
+                for choice in &available_races {
+                    ui.selectable_value(&mut race, *choice, choice.name());
+                }
+            });
+        if race != class.race() {
+            if let Some((next_class, next_gender)) = available.iter().copied()
+                .find(|(candidate, candidate_gender)| candidate.race() == race && *candidate_gender == gender)
+                .or_else(|| available.iter().copied().find(|(candidate, _)| candidate.race() == race))
+            {
+                class = next_class;
+                gender = next_gender;
+            }
+        }
+
         egui::ComboBox::from_label("Profession")
             .selected_text(class.name())
             .show_ui(ui, |ui| {
                 for choice in Class::ALL {
-                    if available.iter().any(|(candidate, _)| *candidate == choice) {
+                    if choice.race() == race && available.iter().any(|(candidate, _)| *candidate == choice) {
                         ui.selectable_value(&mut class, choice, choice.name());
                     }
                 }
@@ -165,14 +188,37 @@ impl Designer {
                 }
             });
         if !available.contains(&(class, gender)) {
-            gender = available[0].1;
-            class = available[0].0;
+            if let Some((_, available_gender)) = available.iter().copied()
+                .find(|(candidate, _)| *candidate == class)
+            {
+                gender = available_gender;
+            } else {
+                (class, gender) = available[0];
+            }
         }
         let mut rebuild = if class != self.design.class || gender != self.design.gender {
             self.load_default(assets, class, gender)
         } else {
             None
         };
+
+        let additional_classes = assets.catalog.additional_class_ids();
+        if !additional_classes.is_empty() {
+            let detected = additional_classes.iter().map(|id| {
+                let name = class_name_for_id(*id).map(str::to_owned)
+                    .unwrap_or_else(|| format!("Class {id}"));
+                let race = class_race_for_id(*id).map(|race| race.name()).unwrap_or("unknown race");
+                let gender = class_gender_label_for_id(*id).unwrap_or("gender not recorded");
+                format!("{name} (ID {id}, {race}, {gender})")
+            }).collect::<Vec<_>>().join(", ");
+            ui.label(egui::RichText::new(format!(
+                "Additional classes detected in this client: {detected}"
+            )).small());
+            ui.colored_label(
+                egui::Color32::YELLOW,
+                "These class records are recognised, but their player-model paths and compatible equipment are not yet mapped in Walker. Where the client uses HD customization, that separate format is also not yet read. They are withheld rather than assigned an incorrect legacy model.",
+            );
+        }
 
         let mut selected_preset = None;
         egui::ComboBox::from_label("Native preset")

@@ -66,6 +66,24 @@ impl Gender {
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum Race {
+    Human, WingedElf, Untamed, Tideborn, Earthguard, Nightshade,
+}
+impl Race {
+    pub const ALL: [Self; 6] = [Self::Human, Self::WingedElf, Self::Untamed, Self::Tideborn, Self::Earthguard, Self::Nightshade];
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Human => "Human",
+            Self::WingedElf => "Winged Elf",
+            Self::Untamed => "Untamed",
+            Self::Tideborn => "Tideborn",
+            Self::Earthguard => "Earthguard",
+            Self::Nightshade => "Nightshade",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 #[repr(usize)]
 pub enum Class {
     Blademaster = 0,
@@ -101,6 +119,9 @@ impl Class {
     }
     pub fn bit(self) -> u32 {
         1 << self.index()
+    }
+    pub fn race(self) -> Race {
+        class_race_for_id(self.index() as u32).expect("every Walker class has a race")
     }
     pub fn name(self) -> &'static str {
         match self {
@@ -294,6 +315,50 @@ impl Class {
     }
 }
 
+/// Known client class IDs. IDs 0-11 have legacy Walker rig definitions;
+/// later IDs are catalogued so the UI can report what the selected client adds.
+pub fn class_name_for_id(id: u32) -> Option<&'static str> {
+    Some(match id {
+        0 => "Blademaster", 1 => "Wizard", 2 => "Psychic", 3 => "Venomancer",
+        4 => "Barbarian", 5 => "Assassin", 6 => "Archer", 7 => "Cleric",
+        8 => "Seeker", 9 => "Mystic", 10 => "Duskblade", 11 => "Stormbringer",
+        12 => "Technician", 13 => "Edgerunner", 14 => "Wildwalker", 15 => "Bard",
+        16 => "Blood Spirit / Reaper", 17 => "Azure Dragon",
+        _ => return None,
+    })
+}
+pub fn class_race_for_id(id: u32) -> Option<Race> {
+    Some(match id {
+        0 | 1 | 12 => Race::Human,
+        2 | 5 | 15 => Race::Tideborn,
+        3 | 4 | 14 => Race::Untamed,
+        6 | 7 | 13 => Race::WingedElf,
+        8 | 9 | 16 => Race::Earthguard,
+        10 | 11 | 17 => Race::Nightshade,
+        _ => return None,
+    })
+}
+pub fn class_gender_label_for_id(id: u32) -> Option<&'static str> {
+    match id {
+        3 | 12 => Some("Female only"),
+        4 | 13 | 14 => Some("Male only"),
+        0..=17 => Some("Male and female"),
+        _ => None,
+    }
+}
+pub fn class_allows_gender_id(id: u32, gender: Gender) -> bool {
+    match class_gender_label_for_id(id) {
+        Some("Female only") => gender == Gender::Female,
+        Some("Male only") => gender == Gender::Male,
+        Some("Male and female") => true,
+        _ => false,
+    }
+}
+/// Essence class-compatibility values are bit masks indexed by numeric client class ID.
+pub fn class_mask_allows_id(mask: u32, class_id: u32) -> bool {
+    class_id < u32::BITS && mask & (1u32 << class_id) != 0
+}
+
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum ArmorSlot {
     Head,
@@ -474,7 +539,10 @@ pub struct FlightItem {
 }
 impl FlightItem {
     pub fn allows(&self, class: Class) -> bool {
-        self.class_mask.map_or(true, |mask| mask & class.bit() != 0)
+        self.allows_class_id(class.index() as u32)
+    }
+    pub fn allows_class_id(&self, class_id: u32) -> bool {
+        self.class_mask.map_or(true, |mask| class_mask_allows_id(mask, class_id))
     }
 }
 
@@ -545,6 +613,9 @@ impl MountItem {
     pub fn has_loadable_model(&self) -> bool {
         !self.model.is_empty() && self.model != "0"
     }
+    pub fn allows_class_id(&self, class_id: u32) -> bool {
+        class_mask_allows_id(self.class_mask, class_id)
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -571,6 +642,8 @@ pub struct Catalog {
     pub npcs: Vec<NpcItem>,
     pub monsters: Vec<MonsterItem>,
     pub class_speeds: HashMap<Class, ClassSpeeds>,
+    /// Raw client class IDs, including classes this Walker build cannot yet assemble.
+    pub class_speeds_by_id: HashMap<u32, ClassSpeeds>,
     pub weapon_actions: HashMap<u32, i32>,
     pub armor_equip_masks: HashMap<u32, u32>,
     pub fashion_equip_masks: HashMap<u32, u32>,
@@ -855,17 +928,16 @@ impl Catalog {
             });
         }
         for record in tables.get("CHARRACTER_CLASS_CONFIG") {
-            let class_id = record_u32(record, "character_class_id")? as usize;
-            if let Some(class) = Class::ALL.get(class_id).copied() {
-                catalog.class_speeds.insert(
-                    class,
-                    ClassSpeeds {
-                        walk: record_f32(record, "walk_speed")?,
-                        run: record_f32(record, "run_speed")?,
-                        swim: record_f32(record, "swim_speed")?,
-                        fly: record_f32(record, "fly_speed")?,
-                    },
-                );
+            let class_id = record_u32(record, "character_class_id")?;
+            let speeds = ClassSpeeds {
+                walk: record_f32(record, "walk_speed")?,
+                run: record_f32(record, "run_speed")?,
+                swim: record_f32(record, "swim_speed")?,
+                fly: record_f32(record, "fly_speed")?,
+            };
+            catalog.class_speeds_by_id.insert(class_id, speeds);
+            if let Some(class) = usize::try_from(class_id).ok().and_then(|index| Class::ALL.get(index)).copied() {
+                catalog.class_speeds.insert(class, speeds);
             }
         }
         for record in tables.get("FASHION_SUB_TYPE") {
@@ -948,11 +1020,26 @@ impl Catalog {
     pub fn monster(&self, id: u32) -> Option<&MonsterItem> {
         self.monsters.iter().find(|item| item.id == id)
     }
+    /// Sorted IDs actually present in the loaded client's class table.
+    pub fn class_ids(&self) -> Vec<u32> {
+        let mut ids: Vec<_> = self.class_speeds_by_id.keys().copied().collect();
+        ids.sort_unstable();
+        ids
+    }
+    /// An empty table means this revision did not expose a readable class list.
+    pub fn supports_class_id(&self, class_id: u32) -> bool {
+        self.class_speeds_by_id.is_empty() || self.class_speeds_by_id.contains_key(&class_id)
+    }
+    pub fn additional_class_ids(&self) -> Vec<u32> {
+        self.class_ids().into_iter().filter(|id| *id >= Class::ALL.len() as u32).collect()
+    }
+    pub fn speeds_for_id(&self, class_id: u32) -> Option<ClassSpeeds> {
+        self.class_speeds_by_id.get(&class_id).copied()
+    }
     pub fn speeds(&self, class: Class) -> Option<ClassSpeeds> {
         Some(
-            self.class_speeds
-                .get(&class)
-                .copied()
+            self.speeds_for_id(class.index() as u32)
+                .or_else(|| self.class_speeds.get(&class).copied())
                 .unwrap_or(ClassSpeeds {
                     // ponytail: clients without a decoded speed table use conservative
                     // common movement defaults until their native table is understood.
@@ -976,7 +1063,7 @@ impl Catalog {
         let mut items: Vec<_> = self
             .mounts
             .iter()
-            .filter(|item| item.class_mask & class.bit() != 0 && item.has_loadable_model())
+            .filter(|item| item.allows_class_id(class.index() as u32) && item.has_loadable_model())
             .collect();
         items.sort_by(|a, b| a.name.cmp(&b.name).then(a.id.cmp(&b.id)));
         items
@@ -988,7 +1075,7 @@ impl Catalog {
             .filter(|item| {
                 item.part == part
                     && item.gender == gender as u32
-                    && item.class_mask & class.bit() != 0
+                    && class_mask_allows_id(item.class_mask, class.index() as u32)
                     && item.facepill_only == 0
             })
             .collect();
@@ -1002,7 +1089,7 @@ impl Catalog {
             .filter(|item| {
                 item.part == part
                     && item.gender == gender as u32
-                    && item.class_mask & class.bit() != 0
+                    && class_mask_allows_id(item.class_mask, class.index() as u32)
                     && item.facepill_only == 0
             })
             .collect();
@@ -1015,7 +1102,7 @@ impl Catalog {
             .iter()
             .filter(|item| {
                 item.gender == gender as u32
-                    && item.class_mask & class.bit() != 0
+                    && class_mask_allows_id(item.class_mask, class.index() as u32)
                     && item.facepill_only == 0
             })
             .collect();
@@ -1026,7 +1113,10 @@ impl Catalog {
         let mut items: Vec<_> = self
             .presets
             .iter()
-            .filter(|item| item.class_mask & class.bit() != 0 && item.gender == gender as u32)
+            .filter(|item| {
+                class_mask_allows_id(item.class_mask, class.index() as u32)
+                    && item.gender == gender as u32
+            })
             .collect();
         items.sort_by(|a, b| a.name.cmp(&b.name).then(a.id.cmp(&b.id)));
         items
@@ -1255,19 +1345,17 @@ fn parse_record(section: usize, record: &[u8], catalog: &mut Catalog) -> Result<
             gender: u32_at(record, 200)?,
         }),
         72 => {
-            let class_id = u32_at(record, 68)? as usize;
-            let class = *Class::ALL
-                .get(class_id)
-                .ok_or_else(|| format!("invalid v27 class id {class_id}"))?;
-            catalog.class_speeds.insert(
-                class,
-                ClassSpeeds {
-                    walk: f32_at(record, 96)?,
-                    run: f32_at(record, 100)?,
-                    swim: f32_at(record, 104)?,
-                    fly: f32_at(record, 108)?,
-                },
-            );
+            let class_id = u32_at(record, 68)?;
+            let speeds = ClassSpeeds {
+                walk: f32_at(record, 96)?,
+                run: f32_at(record, 100)?,
+                swim: f32_at(record, 104)?,
+                fly: f32_at(record, 108)?,
+            };
+            catalog.class_speeds_by_id.insert(class_id, speeds);
+            if let Some(class) = usize::try_from(class_id).ok().and_then(|index| Class::ALL.get(index)).copied() {
+                catalog.class_speeds.insert(class, speeds);
+            }
         }
         77 => catalog.faling.push(ExtraSkin {
             id,
@@ -1983,5 +2071,63 @@ mod tests {
             "models/test_flight_alt.ecm"
         );
         assert_eq!(catalog.speeds(Class::Blademaster).unwrap().run, 5.25);
+    }
+
+    #[test]
+    fn keeps_future_class_ids_from_schema_catalogues() {
+        let class = elements_config::synthetic_record(
+            190, "PW_1.5.6_v190", "CHARRACTER_CLASS_CONFIG",
+            &[
+                ("character_class_id", TestValue::Int(16)),
+                ("walk_speed", TestValue::Float(1.75)),
+                ("run_speed", TestValue::Float(6.25)),
+                ("swim_speed", TestValue::Float(3.5)),
+                ("fly_speed", TestValue::Float(5.75)),
+            ],
+        ).unwrap();
+        let bytes = elements_config::synthetic_file(
+            190, "PW_1.5.6_v190", &[("CHARRACTER_CLASS_CONFIG", vec![class])],
+        ).unwrap();
+        let catalog = Catalog::parse(&bytes).unwrap();
+        assert_eq!(catalog.class_ids(), vec![16]);
+        assert_eq!(catalog.additional_class_ids(), vec![16]);
+        assert!(catalog.supports_class_id(16));
+        assert!(!catalog.supports_class_id(17));
+        assert_eq!(catalog.speeds_for_id(16).unwrap().run, 6.25);
+        assert_eq!(catalog.class_speeds.len(), 0);
+    }
+
+    #[test]
+    fn preserves_unknown_v27_class_speed_records_instead_of_rejecting_catalogue() {
+        let mut record = vec![0; 160];
+        put_i32(&mut record, 68, 17);
+        put_f32(&mut record, 96, 1.75);
+        put_f32(&mut record, 100, 6.25);
+        put_f32(&mut record, 104, 3.5);
+        put_f32(&mut record, 108, 5.75);
+        let mut catalog = Catalog::default();
+        parse_record(72, &record, &mut catalog).unwrap();
+        assert_eq!(catalog.speeds_for_id(17).unwrap().run, 6.25);
+        assert!(catalog.class_ids().contains(&17));
+        assert_eq!(catalog.class_speeds.len(), 0);
+    }
+
+    #[test]
+    fn class_identity_and_masks_cover_known_later_ids_without_fabricating_rigs() {
+        assert_eq!(Class::Blademaster.race(), Race::Human);
+        assert_eq!(Class::Psychic.race(), Race::Tideborn);
+        assert_eq!(class_name_for_id(12), Some("Technician"));
+        assert_eq!(class_race_for_id(13), Some(Race::WingedElf));
+        assert_eq!(class_name_for_id(16), Some("Blood Spirit / Reaper"));
+        assert_eq!(class_name_for_id(17), Some("Azure Dragon"));
+        assert_eq!(class_gender_label_for_id(14), Some("Male only"));
+        assert!(class_allows_gender_id(12, Gender::Female));
+        assert!(!class_allows_gender_id(12, Gender::Male));
+        assert!(class_allows_gender_id(13, Gender::Male));
+        assert!(!class_allows_gender_id(13, Gender::Female));
+        assert!(class_mask_allows_id(1 << 16, 16));
+        assert!(class_mask_allows_id(1 << 17, 17));
+        assert!(!class_mask_allows_id(u32::MAX, 32));
+        assert!(!class_mask_allows_id(1 << 11, 17));
     }
 }

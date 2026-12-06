@@ -782,7 +782,7 @@ fn weapon_combo(
             catalog
                 .weapons
                 .iter()
-                .filter(|item| item.class_mask & class.bit() != 0)
+                .filter(|item| crate::modules::designer::catalog::class_mask_allows_id(item.class_mask, class.index() as u32))
                 .filter(|item| item_matches(item.id, &item.name, query))
                 .map(|item| (item.id, format!("{} — {}", item.id, item.name)))
                 .collect()
@@ -913,7 +913,13 @@ fn armor_combo(
             catalog
                 .armor
                 .iter()
-                .filter(|item| item.slot == slot && item.class_mask & class.bit() != 0)
+                .filter(|item| {
+                    item.slot == slot
+                        && crate::modules::designer::catalog::class_mask_allows_id(
+                            item.class_mask,
+                            class.index() as u32,
+                        )
+                })
                 .filter(|item| item_matches(item.id, &item.name, query))
                 .map(|item| (item.id, format!("{} — {}", item.id, item.name)))
                 .collect()

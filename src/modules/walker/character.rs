@@ -16,7 +16,7 @@ use crate::{
             Character as Assembly, CharacterMeshes, CharacterPose, TravelAnimation, TravelState,
         },
         assets::Assets,
-        catalog::{ArmorSlot, Class, FlightMode, Gender},
+        catalog::{class_mask_allows_id, ArmorSlot, Class, FlightMode, Gender},
         customize::CharacterDesign,
     },
 };
@@ -772,7 +772,7 @@ pub(super) fn starter_design(
     };
     if weapon_record.item_level != 0
         || weapon_record.required_level != 1
-        || weapon_record.class_mask & class.bit() == 0
+        || !class_mask_allows_id(weapon_record.class_mask, class.index() as u32)
     {
         return Ok(design);
     }
