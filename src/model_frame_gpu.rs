@@ -341,6 +341,29 @@ pub struct ClusterLight {
     pub color: [f32; 4],
     pub attenuation: [f32; 4],
 }
+#[derive(Clone, Copy, Debug)]
+pub struct ClusterBounds {
+    pub min: [f32; 3],
+    pub max: [f32; 3],
+}
+impl ClusterBounds {
+    fn intersects_sphere(&self, light: &ClusterLight) -> bool {
+        let p = light.position_radius;
+        if p.iter().any(|v| !v.is_finite()) || p[3] <= 0.0
+            || self.min.iter().chain(self.max.iter()).any(|v| !v.is_finite())
+            || (0..3).any(|axis| self.min[axis] > self.max[axis]) {
+            return false;
+        }
+        let distance_squared: f32 = (0..3).map(|axis| {
+            let nearest = p[axis].clamp(self.min[axis], self.max[axis]);
+            (p[axis] - nearest) * (p[axis] - nearest)
+        }).sum();
+        distance_squared <= p[3] * p[3]
+    }
+    fn center(&self) -> [f32; 3] {
+        std::array::from_fn(|axis| (self.min[axis] + self.max[axis]) * 0.5)
+    }
+}
 pub struct ClusteredLightData {
     pub headers: wgpu::Buffer,
     pub indices: wgpu::Buffer,
@@ -348,21 +371,66 @@ pub struct ClusteredLightData {
     pub cluster_count: u32,
 }
 impl ClusteredLightData {
+    /// Build a deterministic cluster list. Overflow keeps the nearest lights to
+    /// each cluster centre (then source order), so dense cells never lose an
+    /// arbitrary light because of hash-map iteration order.
+    pub fn build(
+        clusters: &[ClusterBounds],
+        lights: &[ClusterLight],
+        max_per_cluster: usize,
+    ) -> Result<(Vec<ClusterHeader>, Vec<u32>), String> {
+        if clusters.is_empty() || max_per_cluster == 0
+            || max_per_cluster > MAX_CLUSTER_LIGHTS
+            || lights.len() > u32::MAX as usize
+            || lights.iter().any(|l| l.position_radius.iter().chain(l.color.iter())
+                .chain(l.attenuation.iter()).any(|v| !v.is_finite())
+                || l.position_radius[3] < 0.0) {
+            return Err("invalid clustered light build input".into());
+        }
+        let mut headers = Vec::with_capacity(clusters.len());
+        let mut indices = Vec::new();
+        for bounds in clusters {
+            let center = bounds.center();
+            let mut candidates: Vec<(f32, u32)> = lights.iter().enumerate()
+                .filter(|(_, light)| bounds.intersects_sphere(light))
+                .map(|(index, light)| {
+                    let d2 = (0..3).map(|axis| {
+                        let d = light.position_radius[axis] - center[axis];
+                        d * d
+                    }).sum();
+                    (d2, index as u32)
+                }).collect();
+            candidates.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+            let count = candidates.len().min(max_per_cluster);
+            let offset = u32::try_from(indices.len()).map_err(|_| "cluster index buffer exceeds u32")?;
+            indices.extend(candidates.into_iter().take(count).map(|(_, index)| index));
+            headers.push(ClusterHeader { offset, count: count as u32 });
+        }
+        Ok((headers, indices))
+    }
+
     pub fn upload(device: &wgpu::Device,
                   headers: &[ClusterHeader], indices: &[u32], lights: &[ClusterLight]) -> Result<Self, String> {
-        if headers.is_empty() || lights.len() > u32::MAX as usize || indices.iter().any(|i| *i as usize >= lights.len()) {
+        if headers.is_empty() || lights.len() > u32::MAX as usize
+            || headers.iter().any(|h| h.count as usize > MAX_CLUSTER_LIGHTS
+                || (h.offset as usize).checked_add(h.count as usize).is_none_or(|end| end > indices.len()))
+            || indices.iter().any(|i| *i as usize >= lights.len()) {
             return Err("invalid clustered light data".into());
         }
+        let empty_index = [0u32];
+        let empty_light = [ClusterLight::zeroed()];
+        let index_bytes = if indices.is_empty() { bytemuck::cast_slice(&empty_index) } else { bytemuck::cast_slice(indices) };
+        let light_bytes = if lights.is_empty() { bytemuck::cast_slice(&empty_light) } else { bytemuck::cast_slice(lights) };
         let headers_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("clustered light headers"), contents: bytemuck::cast_slice(headers),
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
         });
         let indices_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("clustered light indices"), contents: bytemuck::cast_slice(indices),
+            label: Some("clustered light indices"), contents: index_bytes,
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
         });
         let light_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("clustered scene lights"), contents: bytemuck::cast_slice(lights),
+            label: Some("clustered scene lights"), contents: light_bytes,
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
         });
         Ok(Self { headers: headers_buffer, indices: indices_buffer, lights: light_buffer,
@@ -404,6 +472,24 @@ mod tests {
     fn animation_shader_handles_empty_and_binary_searches() {
         assert!(ANIMATION_SAMPLE_WGSL.contains("count == 0u"));
         assert!(ANIMATION_SAMPLE_WGSL.contains("lo + (hi - lo) / 2u"));
+    }
+    #[test]
+    fn clustered_builder_culls_sorts_and_bounds_overflow() {
+        let clusters = [ClusterBounds { min: [0.0; 3], max: [10.0; 3] }];
+        let lights = [
+            ClusterLight { position_radius: [9.0, 5.0, 5.0, 8.0], color: [1.0; 4], attenuation: [1.0, 0.0, 0.0] },
+            ClusterLight { position_radius: [5.0, 5.0, 5.0, 8.0], color: [1.0; 4], attenuation: [1.0, 0.0, 0.0] },
+            ClusterLight { position_radius: [100.0, 5.0, 5.0, 1.0], color: [1.0; 4], attenuation: [1.0, 0.0, 0.0] },
+        ];
+        let (headers, indices) = ClusteredLightData::build(&clusters, &lights, 1).unwrap();
+        assert_eq!(headers, [ClusterHeader { offset: 0, count: 1 }]);
+        assert_eq!(indices, [1]);
+    }
+    #[test]
+    fn clustered_builder_rejects_invalid_cluster_limits() {
+        let bounds = [ClusterBounds { min: [0.0; 3], max: [1.0; 3] }];
+        assert!(ClusteredLightData::build(&bounds, &[], 0).is_err());
+        assert!(ClusteredLightData::build(&bounds, &[], MAX_CLUSTER_LIGHTS + 1).is_err());
     }
     #[test]
     fn clustered_light_layout_is_gpu_aligned() {
