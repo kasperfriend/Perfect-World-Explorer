@@ -9322,10 +9322,10 @@ pub fn run(
         .as_ref()
         .is_some_and(|loading| loading.restores_host_after_load())
     {
-        // Keep the loading child at its native image size through terrain and
-        // GPU preparation. Only now return the persistent host to the saved
-        // render mode; WM_SIZE expands the renderer child while re-centering
-        // (never resizing) the loading child above it.
+        // Keep the loading child at its native image size and picker position
+        // through terrain and GPU preparation. Only now restore the renderer's
+        // saved size/mode; normal windowed restores retain the picker origin,
+        // so the loading image does not jump while the renderer starts behind it.
         crate::windows_setup::prepare_host_window(host_window, settings.fullscreen);
     }
     window.set_visible(true);
@@ -14241,16 +14241,20 @@ mod handoff_exit_tests {
         let block = &code[prepare..end];
         assert!(
             block
-                .find("restore_host_loading_placement(handle);")
+                .find("let picker_origin = restore_host_loading_placement(handle);")
                 .unwrap()
                 < block
-                    .find("restore_last_render_placement(handle as Hwnd);")
+                    .find("restore_last_render_placement(handle as Hwnd, picker_origin);")
                     .unwrap()
                 && block
-                    .find("restore_last_render_placement(handle as Hwnd);")
+                    .find("restore_last_render_placement(handle as Hwnd, picker_origin);")
                     .unwrap()
                     < block.find("set_host_fullscreen(handle, true);").unwrap(),
-            "restore the picker snapshot first, then the saved renderer placement and fullscreen mode"
+            "restore the picker snapshot first, then renderer size/mode while retaining the picker origin"
+        );
+        assert!(
+            windows.contains("preserve_window_placement_origin(placement, keep_origin)"),
+            "the saved renderer dimensions must not overwrite the picker position"
         );
         assert!(
             block.contains("resize_child_windows(handle as Hwnd);"),
