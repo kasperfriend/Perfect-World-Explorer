@@ -2872,6 +2872,20 @@ fn world_culled_commands_from_meta(pages: &[WorldPageMeta]) -> [WorldDrawList; W
 mod page_tests {
     use super::*;
 
+    #[test]
+    fn cached_culling_frustum_is_stable_for_sub_cell_motion_and_conservative() {
+        let base = broad_test_frustum();
+        let mut moved = base;
+        moved[0][3] -= 0.6;
+        moved[1][3] -= 0.6;
+        moved[2][3] += 0.6;
+        moved[3][3] += 0.6;
+        assert_eq!(cached_culling_frustum(base), cached_culling_frustum(moved));
+        let broad = cached_culling_frustum(base);
+        assert!(aabb_in_frustum(&broad, [104.0; 3], [104.5; 3]));
+        assert!(!aabb_in_frustum(&base, [104.0; 3], [104.5; 3]));
+    }
+
     fn broad_test_frustum() -> [[f32; 4]; 6] {
         [
             [1., 0., 0., 100.],

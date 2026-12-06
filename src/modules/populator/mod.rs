@@ -4754,17 +4754,21 @@ mod tests {
     fn occupancy_grid_queries_local_cells_and_tracks_incremental_moves() {
         let mut grid = OccupancyGrid::default();
         grid.rebuild(&[Vec3::new(0.0, 0.0, 0.0), Vec3::new(40.0, 0.0, 40.0)]);
+        assert_eq!(grid.cells.len(), 2);
         assert!(!grid.is_clear(Vec3::new(0.5, 0.0, 0.0), 1.0, None));
         assert!(grid.is_clear(Vec3::new(0.5, 0.0, 0.0), 1.0, Some(0)));
         assert!(grid.is_clear(Vec3::new(20.0, 0.0, 20.0), 1.0, None));
 
         grid.update(0, Vec3::new(24.0, 0.0, 24.0));
+        assert_eq!(grid.cells.len(), 2, "empty old cells are removed on movement");
         assert!(grid.is_clear(Vec3::new(0.5, 0.0, 0.0), 1.0, None));
         assert!(!grid.is_clear(Vec3::new(24.5, 0.0, 24.0), 1.0, None));
 
         let inserted = grid.push(Vec3::new(-16.0, 0.0, -16.0));
         assert_eq!(inserted, 2);
         assert!(!grid.is_clear(Vec3::new(-15.5, 0.0, -16.0), 1.0, None));
+        grid.rebuild(&[Vec3::new(80.0, 0.0, 80.0)]);
+        assert_eq!(grid.cells.len(), 1, "rebuilds discard every stale bucket");
     }
 
     #[test]
