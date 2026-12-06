@@ -13902,6 +13902,25 @@ mod frame_snapshot_tests {
     /// wiring is source-pinned because the second entry point and the blend
     /// state are what carry the law.
     #[test]
+    fn native_water_refraction_is_not_distance_gated() {
+        let src = source();
+        // A main-view copy is not a substitute for the plane-specific
+        // above/below-water sky and fog setup. Keep this regression pinned to
+        // the production loop so a distance shortcut cannot silently return.
+        assert!(!src.contains("WATER_REFRACTION_NEAR_DISTANCE"));
+        assert!(!src.contains("main_scene_refraction_ready"));
+        assert_eq!(
+            src.matches(
+                "self.queue_water_main_runs(matrix, (w, h), refraction_scissor, batch_idx);"
+            )
+            .count(),
+            1
+        );
+        assert!(src.contains("if camera.pos.y > plane {"));
+        assert!(src.contains("Client 0x7cca50 renders the sky and the scene above this"));
+    }
+
+    #[test]
     fn sdr_water_curtains_draw_in_their_own_blended_pass() {
         assert!(SHADER.contains("fn sdr_blend_band(kind:f32)->bool"));
         assert!(SHADER.contains("@fragment fn fs_sdr("));
