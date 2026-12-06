@@ -7673,9 +7673,10 @@ impl Renderer {
                 refracted.fog_color = pass_fog.color4();
                 self.queue
                     .write_buffer(&self.reflected_uniform, 0, bytemuck::bytes_of(&refracted));
+                let water_is_srgb = self.water.is_srgb();
                 let linear = |x: f32| -> f64 {
                     let x = x.clamp(0., 1.);
-                    if !self.water.is_srgb() {
+                    if !water_is_srgb {
                         return x as f64;
                     }
                     if x <= 0.04045 {
