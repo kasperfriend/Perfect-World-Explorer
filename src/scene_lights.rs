@@ -425,8 +425,7 @@ impl StaticGrid {
         night: f32,
         primary: Option<([f32; 3], f32, [f32; 4], [f32; 4], [f32; 3])>,
         out: &mut Vec<T>,
-    )
-    where
+    ) where
         T: From<ClusterLightCandidate>,
     {
         out.clear();
@@ -450,21 +449,24 @@ impl StaticGrid {
         let x = (((point[0] - min_x) * INV_CELL) as usize).min(9);
         let z = (((max_z - point[2]) * INV_CELL) as usize).min(9);
         let cell = z * 10 + x;
-        let primary_matches = |
-            position: [f32; 3],
-            range: f32,
-            diffuse: [f32; 4],
-            ambient: [f32; 4],
-            attenuation: [f32; 3],
-        | {
+        let primary_matches = |position: [f32; 3],
+                               range: f32,
+                               diffuse: [f32; 4],
+                               ambient: [f32; 4],
+                               attenuation: [f32; 3]| {
             primary.is_some_and(
-                |(primary_position, primary_range, primary_diffuse, primary_ambient, primary_attenuation)| {
+                |(
+                    primary_position,
+                    primary_range,
+                    primary_diffuse,
+                    primary_ambient,
+                    primary_attenuation,
+                )| {
                     position.map(f32::to_bits) == primary_position.map(f32::to_bits)
                         && range.to_bits() == primary_range.to_bits()
                         && diffuse.map(f32::to_bits) == primary_diffuse.map(f32::to_bits)
                         && ambient.map(f32::to_bits) == primary_ambient.map(f32::to_bits)
-                        && attenuation.map(f32::to_bits)
-                            == primary_attenuation.map(f32::to_bits)
+                        && attenuation.map(f32::to_bits) == primary_attenuation.map(f32::to_bits)
                 },
             )
         };
