@@ -5163,8 +5163,8 @@ fn main() {
     #[cfg(windows)]
     if viewer_mode && !host_child {
         // Finish the loading-sized phase by returning the same host window to
-        // the main viewer's saved display mode. The loading child is resized
-        // with it until the renderer is ready to replace that child.
+        // the main viewer's saved display mode. The loading child keeps its native
+        // image size and is re-centered; only the renderer expands to fill the host.
         windows_setup::prepare_host_window(host_window, saved.fullscreen);
     }
     let run_result = world_load::recoverable_map_operation(move || {
