@@ -880,6 +880,7 @@ struct CachedPointLight {
     ambient: [f32; 4],
     diffuse: [f32; 4],
     position: [f32; 3],
+    range: f32,
     attenuation: [f32; 3],
 }
 
@@ -891,6 +892,7 @@ fn cached_point_light_batch_hash(point: Option<CachedPointLight>) -> Option<u64>
             .into_iter()
             .chain(point.diffuse)
             .chain(point.position)
+            .chain([point.range])
             .chain(point.attenuation)
         {
             hash = (hash ^ u64::from(value.to_bits())).wrapping_mul(0x100000001b3);
@@ -931,6 +933,7 @@ fn same_cached_point_light(a: Option<CachedPointLight>, b: Option<CachedPointLig
             a.ambient.map(f32::to_bits) == b.ambient.map(f32::to_bits)
                 && a.diffuse.map(f32::to_bits) == b.diffuse.map(f32::to_bits)
                 && a.position.map(f32::to_bits) == b.position.map(f32::to_bits)
+                && a.range.to_bits() == b.range.to_bits()
                 && a.attenuation.map(f32::to_bits) == b.attenuation.map(f32::to_bits)
         }
         _ => false,
@@ -946,6 +949,7 @@ mod cached_point_light_batch_tests {
             ambient: [ambient_red, 0.2, 0.3, 1.0],
             diffuse: [0.4, 0.5, 0.6, 1.0],
             position: [7.0, 8.0, 9.0],
+            range: 10.0,
             attenuation: [0.0, 0.4, 0.0],
         }
     }
@@ -4409,6 +4413,7 @@ fn refresh_cached_point_light(
             ambient: point.ambient,
             diffuse: point.diffuse,
             position: point.position,
+            range: point.range,
             attenuation: point.stored_attenuation,
         });
         slot.light_cache_valid = true;
