@@ -94,6 +94,12 @@ pub fn moon_illumination(sun_direction: Vec3, moon_direction: Vec3) -> f32 {
         .powf(1.25)
 }
 
+/// Relative radiance delta with a shared floor, stable near black and
+/// responsive when either celestial source rises or sets.
+pub fn relative_radiance_change(old: Vec3, new: Vec3) -> f32 {
+    old.distance(new) / old.length().max(new.length()).max(0.02)
+}
+
 pub fn reject_history(dx: f32, dy: f32, camera_cut: bool, source_changed: bool) -> bool {
     camera_cut || source_changed || !dx.is_finite() || !dy.is_finite()
         || dx*dx + dy*dy > MAX_HISTORY_MOTION_PIXELS * MAX_HISTORY_MOTION_PIXELS
@@ -224,7 +230,7 @@ mod gpu {
         previous_sources: Option<(bool,bool)>,
         previous_light_directions: Option<(Vec3, Vec3)>,
         previous_map_centers: Option<(Vec3, Vec3)>,
-        previous_sun_radiance: Option<Vec3>,
+        previous_source_radiance: Option<(Vec3, Vec3)>,
         active: bool,
         composite_module: wgpu::ShaderModule,
         composite_layout: wgpu::BindGroupLayout,
@@ -284,7 +290,7 @@ mod gpu {
                 march_layout,temporal_layout,march_pipeline,temporal_pipeline,
                 march_params:uniform_buffer::<MarchParams>(device,"raywatcher god-ray march params"),
                 temporal_params:uniform_buffer::<TemporalParams>(device,"raywatcher god-ray temporal params"),
-                targets,extent,half_extent,history_index:0,previous_view_projection:None,previous_sources:None,previous_light_directions:None,previous_map_centers:None,previous_sun_radiance:None,active:false,
+                targets,extent,half_extent,history_index:0,previous_view_projection:None,previous_sources:None,previous_light_directions:None,previous_map_centers:None,previous_source_radiance:None,active:false,
                 composite_module,composite_layout,composite_pipelines:Vec::new(),
             }
         }
@@ -293,11 +299,11 @@ mod gpu {
             if self.extent==extent { return; }
             let (targets,half)=make_targets(device,extent);
             self.targets=targets;self.extent=extent;self.half_extent=half;self.history_index=0;
-            self.previous_view_projection=None;self.previous_sources=None;self.previous_light_directions=None;self.previous_map_centers=None;self.previous_sun_radiance=None;self.active=false;
+            self.previous_view_projection=None;self.previous_sources=None;self.previous_light_directions=None;self.previous_map_centers=None;self.previous_source_radiance=None;self.active=false;
         }
 
         pub(crate) fn invalidate_history(&mut self) {
-            self.active=false;self.history_index=0;self.previous_view_projection=None;self.previous_sources=None;self.previous_light_directions=None;self.previous_map_centers=None;self.previous_sun_radiance=None;
+            self.active=false;self.history_index=0;self.previous_view_projection=None;self.previous_sources=None;self.previous_light_directions=None;self.previous_map_centers=None;self.previous_source_radiance=None;
         }
 
         pub(crate) fn record(
@@ -333,6 +339,10 @@ mod gpu {
             let moon_transform=visibility.moon_transform.unwrap_or(moon_candidate);
             let (hw,hh)=self.half_extent;
             let sun_radiance=if sun_on { frame.sun.colour*frame.sun.intensity } else { Vec3::ZERO };
+            let lunar_illumination=moon_illumination(sun_transform.direction,moon_transform.direction);
+            let moon_radiance=if moon_on {
+                Vec3::new(0.30,0.48,1.0)*lunar_illumination
+            } else { Vec3::ZERO };
             let params=MarchParams {
                 inv_view_projection:frame.inv_view_projection.to_cols_array_2d(),
                 eye:frame.eye.extend(1.0).to_array(),
@@ -347,7 +357,7 @@ mod gpu {
                 config:[MAP_COVERAGE,MAP_MAX_DISTANCE,effective_distance(settings.godrays_max_distance,frame.far),settings.godrays_intensity],
                 medium:[settings.godrays_medium_density,settings.godrays_medium_height,-256.0,0.72],
                 scattering:[
-                    moon_illumination(sun_transform.direction,moon_transform.direction),
+                    lunar_illumination,
                     0.45,
                     0.0,
                     0.0,
@@ -381,8 +391,9 @@ mod gpu {
                 let moon_angle = if moon_on { old.1.dot(light_directions.1).clamp(-1.0, 1.0).acos() } else { 0.0 };
                 sun_angle.max(moon_angle)
             });
-            let relative_radiance_change = self.previous_sun_radiance.map_or(0.0, |old| {
-                old.distance(sun_radiance) / old.length().max(sun_radiance.length()).max(0.02)
+            let relative_radiance_change = self.previous_source_radiance.map_or(0.0, |old| {
+                relative_radiance_change(old.0, sun_radiance)
+                    .max(relative_radiance_change(old.1, moon_radiance))
             });
             let radiance_changed=relative_radiance_change>0.75;
             let history_valid=self.previous_view_projection.is_some()&&!camera_cut&&!source_changed&&!light_changed&&!map_recentered&&!radiance_changed;
@@ -427,7 +438,7 @@ mod gpu {
             }
             self.history_index=write;self.previous_view_projection=Some(unjittered_view_projection);
             self.previous_sources=Some(sources);self.previous_light_directions=Some(light_directions);
-            self.previous_map_centers=Some(map_centers);self.previous_sun_radiance=Some(sun_radiance);self.active=true;
+            self.previous_map_centers=Some(map_centers);self.previous_source_radiance=Some((sun_radiance,moon_radiance));self.active=true;
             if frame.frame % 60 == 0 {
                 crate::diag!(TimingFrame, "[Raywatcher][GodRays] frame={} encode_cpu_ms={:.3} march=exponential steps={} half_extent={}x{} distance={:.0} intensity={:.2}",
                     frame.frame, encode_started.elapsed().as_secs_f64() * 1000.0, settings.godrays_quality.steps(), hw, hh,
@@ -821,6 +832,8 @@ mod tests {
         assert!(quarter > 0.35 && quarter < 0.5);
         assert!((full - 1.0).abs() < 1.0e-6);
         assert_eq!(moon_illumination(Vec3::ZERO, -sun), 0.0);
+        assert!(relative_radiance_change(Vec3::ZERO, Vec3::ZERO).abs() < 1.0e-6);
+        assert!(relative_radiance_change(Vec3::ZERO, Vec3::splat(0.2)) > 0.9);
     }
 
     #[test]
