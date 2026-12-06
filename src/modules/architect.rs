@@ -4700,9 +4700,20 @@ impl Architect {
                     self.multi_scene_items.clear();
                 }
             }
+            // A click on an existing source-scene model should be a usable
+            // move operation, not merely a selection. Promote it to the
+            // reversible project layer on pointer-down, just as a gizmo drag
+            // does, while leaving the client map data untouched.
+            if source_is_frontmost
+                && self.cursor == CursorMode::Select
+                && self.selected_placement.is_none()
+            {
+                if let Some(position) = self.selected_scene_transform {
+                    self.add_selected_asset_at_position(position);
+                }
+            }
             self.object_drag_axis = axis_pick;
             self.object_drag_group.clear();
-            self.object_drag_start_hit = hit.map(|position| position.to_array());
             self.object_drag_start_axis_parameter = pointer.and_then(|pointer| {
                 let axis = match self.object_drag_axis {
                     Some(0) => Some(Vec3::X),
@@ -4727,10 +4738,9 @@ impl Architect {
                 .is_some_and(|object| !object.locked);
             self.object_dragging = self.cursor == CursorMode::Select
                 && selected_is_unlocked
-                && ((self.selected_placements.len() > 1
-                    && (hit.is_some() || self.object_drag_axis.is_some()))
-                    || (self.selected_placements.len() <= 1
-                        && (hit.is_some() || self.object_drag_axis.is_some())));
+                && (source_is_frontmost
+                    || hit.is_some()
+                    || self.object_drag_axis.is_some());
             if self.object_dragging && self.selected_placements.len() > 1 {
                 self.object_drag_group = self
                     .selected_placements
@@ -4750,11 +4760,28 @@ impl Architect {
             self.object_drag_start_pointer = pointer;
             if let Some(index) = self.selected_placement {
                 self.object_drag_start_position = self.project.objects[index].position;
-                if let Some(hit) = hit {
-                    let position = self.project.objects[index].position;
-                    self.object_drag_y_offset = position[1] - hit.y;
-                    self.object_drag_xz_offset = [position[0] - hit.x, position[2] - hit.z];
-                }
+            }
+            // Prefer the terrain hit, but fall back to a horizontal plane at
+            // the object's own height. This keeps body-drag working when the
+            // model is visible but the terrain ray misses (cliffs, bridges,
+            // overhangs, or a camera looking above the ground).
+            let drag_hit = hit.or_else(|| {
+                pointer.and_then(|pointer| {
+                    Self::ray_plane_hit(
+                        pointer,
+                        screen,
+                        view_projection,
+                        self.object_drag_start_position[1],
+                    )
+                })
+            });
+            self.object_drag_start_hit = drag_hit.map(|position| position.to_array());
+            if let Some(hit) = drag_hit {
+                self.object_drag_y_offset = self.object_drag_start_position[1] - hit.y;
+                self.object_drag_xz_offset = [
+                    self.object_drag_start_position[0] - hit.x,
+                    self.object_drag_start_position[2] - hit.z,
+                ];
             }
             self.object_drag_start_rotation_vector = if self.transform_mode == TransformMode::Rotate
             {
@@ -4906,6 +4933,16 @@ impl Architect {
             self.marquee_current = None;
         }
         if self.object_dragging && down && self.cursor == CursorMode::Select {
+            let drag_hit = hit.or_else(|| {
+                pointer.and_then(|pointer| {
+                    Self::ray_plane_hit(
+                        pointer,
+                        screen,
+                        view_projection,
+                        self.object_drag_start_position[1],
+                    )
+                })
+            });
             let indices = if self.object_drag_group.is_empty() {
                 self.selected_placement.into_iter().collect::<Vec<_>>()
             } else {
@@ -4939,7 +4976,7 @@ impl Architect {
                             }
                             _ => self
                                 .object_drag_start_hit
-                                .zip(hit)
+                                .zip(drag_hit)
                                 .map(|(start, current)| current - Vec3::from_array(start)),
                         };
                         if let Some(delta) = delta {
@@ -4974,7 +5011,7 @@ impl Architect {
                                     }
                                 }
                                 _ => {
-                                    if let Some(hit) = hit {
+                                    if let Some(hit) = drag_hit {
                                         object.position = [
                                             hit.x + self.object_drag_xz_offset[0],
                                             hit.y + self.object_drag_y_offset,
