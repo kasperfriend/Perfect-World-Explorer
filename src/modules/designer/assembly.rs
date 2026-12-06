@@ -239,7 +239,16 @@ impl Character {
             .class
             .head_skin(design.gender, design.customize.body_id);
         let head_skin = if assets.contains(&head_skin_path) {
-            Some(load_skin(assets, &head_skin_path)?)
+            match load_skin(assets, &head_skin_path) {
+                Ok(skin) => Some(skin),
+                Err(error) => {
+                    warnings.push(format!(
+                        "separate head SKI {} could not be loaded: {error}; using the head geometry in its body skin",
+                        head_skin_path
+                    ));
+                    None
+                }
+            }
         } else {
             warnings.push(format!(
                 "{} has no separate head SKI {}; using the head geometry in its body skin",
