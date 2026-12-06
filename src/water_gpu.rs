@@ -202,6 +202,8 @@ struct Targets {
     terrain_depth: crate::mem_stats::TrackedGpuTexture,
     width: u32,
     height: u32,
+    reflection_width: u32,
+    reflection_height: u32,
     bind: wgpu::BindGroup,
 }
 /// The largest `|x|` or `|z|` a decoded texel of the water normal map holds,
@@ -228,6 +230,18 @@ fn normal_extent(frames: &[Vec<image::RgbaImage>]) -> f32 {
         }
     }
     extent.clamp(0., 1.)
+}
+
+/// Reflections are rendered at half linear resolution. The water shader samples
+/// them by normalized screen UV, so aspect and alignment are unchanged while
+/// reflection color/depth bandwidth and fill rate fall to one quarter.
+const WATER_REFLECTION_DIVISOR: u32 = 2;
+
+fn reflection_extent(width: u32, height: u32) -> (u32, u32) {
+    (
+        width.max(1).div_ceil(WATER_REFLECTION_DIVISOR).max(1),
+        height.max(1).div_ceil(WATER_REFLECTION_DIVISOR).max(1),
+    )
 }
 
 const WATER_NORMAL_POOL_BUDGET: u64 = 128 * 1024 * 1024;
@@ -894,7 +908,11 @@ impl WaterGpu {
         screen: &wgpu::Sampler,
         tile: &wgpu::Sampler,
     ) -> Targets {
-        let (rw, rh) = if reflections { (w, h) } else { (1, 1) };
+        let (rw, rh) = if reflections {
+            reflection_extent(w, h)
+        } else {
+            (1, 1)
+        };
         let reflection = color(device, format, rw, rh);
         let refraction = color(device, format, w, h);
         let scene = color(device, format, w, h);
@@ -1002,12 +1020,20 @@ impl WaterGpu {
             terrain_depth,
             width: w.max(1),
             height: h.max(1),
+            reflection_width: rw,
+            reflection_height: rh,
             bind,
         }
     }
     /// See [`normal_extent`]. Bounded to `0..1`.
     pub fn normal_extent(&self) -> f32 {
         self.normal_extent
+    }
+    pub fn reflection_extent(&self) -> (u32, u32) {
+        (
+            self.targets.reflection_width,
+            self.targets.reflection_height,
+        )
     }
 
     /// Toggle full-resolution water reflection color + depth targets.
@@ -1021,7 +1047,13 @@ impl WaterGpu {
         if !self.has_water {
             return;
         }
-        let (rw, rh) = if enabled { (w, h) } else { (1, 1) };
+        let (rw, rh) = if enabled {
+            reflection_extent(w, h)
+        } else {
+            (1, 1)
+        };
+        self.targets.reflection_width = rw;
+        self.targets.reflection_height = rh;
         self.targets.reflection = color(device, self.format, rw, rh);
         self.targets.reflect_depth = crate::mem_stats::TrackedGpuTexture::estimated(
             super::gpu::depth(device, rw, rh),
@@ -1376,6 +1408,13 @@ mod animation_tests {
     /// from this number, so it has to be the decoded-component maximum the shader
     /// can actually sample: `texel * 2 - 1` of the red and blue channels, over
     /// every frame and every mip.
+    #[test]
+    fn reflection_targets_use_half_resolution_without_changing_aspect() {
+        assert_eq!(super::reflection_extent(3440, 1440), (1720, 720));
+        assert_eq!(super::reflection_extent(1921, 1081), (961, 541));
+        assert_eq!(super::reflection_extent(1, 1), (1, 1));
+    }
+
     #[test]
     fn the_normal_extent_is_the_widest_component_the_shader_can_sample() {
         use image::RgbaImage;
