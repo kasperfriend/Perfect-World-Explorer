@@ -327,6 +327,9 @@ impl Character {
             }
         }
 
+        // Shared even when the client has no separate face rig: third-eye
+        // GFX metadata still belongs to the character design in body-only mode.
+        let customized = &effective_design.customize.face;
         let body_head = bone_index(&body.skeleton, "Bip01 Head");
         let mut face_model = None;
         let mut face_skins = FaceSkinSlots::default();
@@ -359,7 +362,6 @@ impl Character {
                         |path| assets.read(path),
                     )?;
                     let mut face_skins = FaceSkinSlots::default();
-                    let customized = &effective_design.customize.face;
 
                     if customized.id_hair_model != 0 {
                         match assets
