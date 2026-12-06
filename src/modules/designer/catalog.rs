@@ -991,40 +991,50 @@ impl Catalog {
         self.armor.iter().find(|item| item.id == id)
     }
 
-    /// A deterministic first-level weapon from this client's own catalogue.
-    /// Walker verifies the referenced model exists before equipping it.
+    /// Compatible first-level weapons in deterministic ID order. Walker checks
+    /// each candidate's model file and continues when a catalogue entry is stale.
+    pub fn starter_weapons_for_class(
+        &self,
+        class: Class,
+    ) -> impl Iterator<Item = &WeaponItem> {
+        self.weapons.iter().filter(move |item| {
+            item.id != 0
+                && item.required_level == 1
+                && item.item_level == 0
+                && class_mask_allows_id(item.class_mask, class.index() as u32)
+                && !item.right_model.is_empty()
+                && item.right_model != "0"
+        })
+    }
+
     pub fn starter_weapon_for_class(&self, class: Class) -> Option<&WeaponItem> {
-        self.weapons
-            .iter()
-            .filter(|item| {
-                item.id != 0
-                    && item.required_level == 1
-                    && item.item_level == 0
-                    && class_mask_allows_id(item.class_mask, class.index() as u32)
-                    && !item.right_model.is_empty()
-                    && item.right_model != "0"
-            })
+        self.starter_weapons_for_class(class)
             .min_by_key(|item| item.id)
     }
 
-    /// A deterministic first-level armor piece for a specific body slot.
-    /// Walker verifies the generated skin path before equipping the record.
+    /// Compatible first-level armor in deterministic ID order for one body slot.
+    pub fn starter_armors_for_class(
+        &self,
+        class: Class,
+        slot: ArmorSlot,
+    ) -> impl Iterator<Item = &ArmorItem> {
+        self.armor.iter().filter(move |item| {
+            item.id != 0
+                && item.slot == slot
+                && item.required_level == 1
+                && item.item_level == 0
+                && class_mask_allows_id(item.class_mask, class.index() as u32)
+                && !item.realname.is_empty()
+                && item.realname != "0"
+        })
+    }
+
     pub fn starter_armor_for_class(
         &self,
         class: Class,
         slot: ArmorSlot,
     ) -> Option<&ArmorItem> {
-        self.armor
-            .iter()
-            .filter(|item| {
-                item.id != 0
-                    && item.slot == slot
-                    && item.required_level == 1
-                    && item.item_level == 0
-                    && class_mask_allows_id(item.class_mask, class.index() as u32)
-                    && !item.realname.is_empty()
-                    && item.realname != "0"
-            })
+        self.starter_armors_for_class(class, slot)
             .min_by_key(|item| item.id)
     }
     pub fn fashion_item(&self, id: u32) -> Option<&FashionItem> {

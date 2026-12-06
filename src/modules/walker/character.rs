@@ -779,8 +779,9 @@ pub(super) fn starter_design(
         .or_else(|| {
             assets
                 .catalog
-                .starter_weapon_for_class(class)
+                .starter_weapons_for_class(class)
                 .filter(|item| is_usable_weapon(item))
+                .min_by_key(|item| item.id)
         });
     design.equipment.weapon = weapon.map_or(0, |item| item.id);
     design.equipment.fashion_mode = false;
@@ -811,8 +812,9 @@ pub(super) fn starter_design(
             .or_else(|| {
                 assets
                     .catalog
-                    .starter_armor_for_class(class, slot)
+                    .starter_armors_for_class(class, slot)
                     .filter(|item| has_skin(item))
+                    .min_by_key(|item| item.id)
             });
         if let Some(item) = item {
             design.equipment.set_armor(slot, item.id);
