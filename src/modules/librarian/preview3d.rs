@@ -412,9 +412,18 @@ struct BmdPreviewTexture {
 }
 impl BmdPreviewTexture {
     fn sample(&self, u: f32, v: f32) -> [f32; 4] {
+        if self.width == 0
+            || self.height == 0
+            || self.rgba.len() != self.width.saturating_mul(self.height).saturating_mul(4)
+        {
+            return [1.0; 4];
+        }
+        // Malformed BMD UVs must not propagate NaNs into raster coordinates.
+        let u = if u.is_finite() { u.rem_euclid(1.0) } else { 0.0 };
+        let v = if v.is_finite() { v.rem_euclid(1.0) } else { 0.0 };
         let wrap = |value: i32, size: usize| value.rem_euclid(size as i32) as usize;
-        let x = u.rem_euclid(1.0) * self.width as f32 - 0.5;
-        let y = v.rem_euclid(1.0) * self.height as f32 - 0.5;
+        let x = u * self.width as f32 - 0.5;
+        let y = v * self.height as f32 - 0.5;
         let x0 = x.floor() as i32;
         let y0 = y.floor() as i32;
         let tx = x - x.floor();
@@ -1308,6 +1317,10 @@ mod tests {
         assert_eq!(texture.sample(0.25, 0.25), [1.0, 0.0, 0.0, 1.0]);
         assert_eq!(texture.sample(0.75, 0.25), [0.0, 1.0, 0.0, 1.0]);
         assert_eq!(texture.sample(1.25, 0.25), [1.0, 0.0, 0.0, 1.0]);
+        assert!(texture
+            .sample(f32::NAN, f32::INFINITY)
+            .iter()
+            .all(|channel| channel.is_finite()));
     }
 
     #[test]
