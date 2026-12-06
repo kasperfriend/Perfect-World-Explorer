@@ -899,6 +899,31 @@ fn cached_point_light_batch_hash(point: Option<CachedPointLight>) -> Option<u64>
     })
 }
 
+fn cached_cluster_light_batch_hash(
+    point: Option<CachedPointLight>,
+    cluster: &[crate::model_frame_gpu::ClusterLight],
+) -> Option<u64> {
+    if point.is_none() && cluster.is_empty() {
+        return None;
+    }
+    let mut hash = 0xcbf29ce484222325_u64;
+    if let Some(point) = point {
+        for value in point
+            .ambient
+            .into_iter()
+            .chain(point.diffuse)
+            .chain(point.position)
+            .chain(point.attenuation)
+        {
+            hash = (hash ^ u64::from(value.to_bits())).wrapping_mul(0x100000001b3);
+        }
+    }
+    for byte in bytemuck::cast_slice::<crate::model_frame_gpu::ClusterLight, u8>(cluster) {
+        hash = (hash ^ u64::from(*byte)).wrapping_mul(0x100000001b3);
+    }
+    Some(hash)
+}
+
 fn same_cached_point_light(a: Option<CachedPointLight>, b: Option<CachedPointLight>) -> bool {
     match (a, b) {
         (None, None) => true,
@@ -1198,6 +1223,9 @@ struct Slot {
     light_cache_night: u32,
     light_cache_position: [u32; 3],
     light_cache: Option<CachedPointLight>,
+    /// Candidate point lights in this placement's native grid cell, excluding
+    /// the nearest light already supplied through the ordinary model constants.
+    cluster_lights: Vec<crate::model_frame_gpu::ClusterLight>,
     /// Cached once per source-light revision/position and reused by every view pass.
     light_cache_batch_hash: Option<u64>,
 }
@@ -1802,6 +1830,7 @@ impl World {
                 light_cache_night: 0,
                 light_cache_position: [0; 3],
                 light_cache: None,
+                cluster_lights: Vec::with_capacity(16),
                 light_cache_batch_hash: None,
             })
             .collect();
@@ -4387,7 +4416,14 @@ fn refresh_cached_point_light(
         slot.light_cache_night = night_bits;
         slot.light_cache_position = point_position;
         slot.light_cache = point;
-        slot.light_cache_batch_hash = cached_point_light_batch_hash(point);
+        grid.cluster_candidates_into(
+            position,
+            night,
+            point.map(|light| (light.position, light.diffuse)),
+            &mut slot.cluster_lights,
+        );
+        slot.light_cache_batch_hash =
+            cached_cluster_light_batch_hash(point, &slot.cluster_lights);
         point
     };
     point
