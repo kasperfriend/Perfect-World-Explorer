@@ -1134,7 +1134,16 @@ mod gpu {
                 celestial_sources_changed(self.previous_celestial_sources, celestial_sources);
 
             let quality = settings.canopy_sun_quality;
-            let sun_refresh = self.visibility.sun_requires_refresh(frame.frame, quality.sun_refresh_frames(), force_map_refresh);
+            // The visibility maps are shared, but their refresh budget must not
+            // be owned by a disabled consumer. When both layers are active, use
+            // the faster cadence required by either one.
+            let sun_refresh_interval = match (run_fog, settings.godrays_enabled) {
+                (true, true) => quality.sun_refresh_frames().min(settings.godrays_quality.sun_refresh_frames()),
+                (true, false) => quality.sun_refresh_frames(),
+                (false, true) => settings.godrays_quality.sun_refresh_frames(),
+                (false, false) => 1,
+            };
+            let sun_refresh = self.visibility.sun_requires_refresh(frame.frame, sun_refresh_interval, force_map_refresh);
             let moon_refresh = self.visibility.moon_requires_refresh(frame.frame, force_map_refresh);
 
             let make_shaft_params = |transform: LightMapTransform| ShaftParams {
