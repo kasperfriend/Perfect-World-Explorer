@@ -29,6 +29,15 @@ fn candidate_buffer_bytes(pixels: u64, max_binding: u64) -> u64 {
     pixels.saturating_mul(4).max(16).min(max_binding)
 }
 
+fn candidate_work_budget(candidate_capacity: u64, max_workgroups: u32) -> u32 {
+    let workgroups = u64::from(max_workgroups.max(1));
+    let dispatch_capacity = workgroups.saturating_mul(workgroups).saturating_mul(128);
+    candidate_capacity
+        .min(dispatch_capacity)
+        .min(8192)
+        .max(1) as u32
+}
+
 fn storage_buffer(
     device: &wgpu::Device,
     label: &'static str,
@@ -67,9 +76,10 @@ impl Buffers {
             .min(MAX_BLEND_ITEMS * 8)
             .min(max_binding);
         let candidate_capacity = candidate_bytes / 4;
-        let max_workgroups = u64::from(device.limits().max_compute_workgroups_per_dimension.max(1));
-        let dispatch_capacity = max_workgroups.saturating_mul(max_workgroups).saturating_mul(128);
-        let candidate_limit = candidate_capacity.min(dispatch_capacity).min(8192).max(1) as u32;
+        let candidate_limit = candidate_work_budget(
+            candidate_capacity,
+            device.limits().max_compute_workgroups_per_dimension,
+        );
         Ok(Self {
             edges: storage_buffer(
                 device,
@@ -381,7 +391,15 @@ impl Cmaa2Gpu {
 
 #[cfg(test)]
 mod tests {
-    use super::{candidate_buffer_bytes, MAX_BLEND_ITEMS, SHADER};
+    use super::{candidate_buffer_bytes, candidate_work_budget, MAX_BLEND_ITEMS, SHADER};
+
+    #[test]
+    fn candidate_work_budget_adapts_to_device_dispatch_limits() {
+        assert_eq!(candidate_work_budget(1_000_000, 1), 128);
+        assert_eq!(candidate_work_budget(4_096, 1_024), 4_096);
+        assert_eq!(candidate_work_budget(100_000, 1_024), 8_192);
+        assert_eq!(candidate_work_budget(0, 0), 1);
+    }
 
     #[test]
     fn candidate_buffer_holds_all_four_pixels_per_quad_when_limits_allow() {
