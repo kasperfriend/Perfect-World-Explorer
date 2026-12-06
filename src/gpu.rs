@@ -4878,15 +4878,20 @@ impl Renderer {
                 .write_buffer(&self.index, 0, bytemuck::cast_slice(indices));
         }
     }
-    fn prepare_opaque_culling(&mut self, pass_kind: Pass, frustum: &[[f32; 4]; 6]) {
+    fn prepare_opaque_culling(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        pass_kind: Pass,
+        frustum: &[[f32; 4]; 6],
+    ) {
         let slot = crate::world_objects::GpuPage::world_view_slot(pass_kind);
         if self.world_done {
             let list = &mut self.world_draw_cmds[slot];
             crate::world_objects::GpuPage::prepare_world_culled(
-                &self.device, list, frustum, false,
+                &self.device, &self.queue, encoder, list, frustum, false,
             );
             crate::world_objects::GpuPage::prepare_world_culled(
-                &self.device, list, frustum, true,
+                &self.device, &self.queue, encoder, list, frustum, true,
             );
         } else {
             for page in &mut self.local_pages {
@@ -5315,6 +5320,7 @@ impl Renderer {
         let frustum = crate::world_objects::frustum_planes_from_matrix(matrix.to_cols_array());
         self.far_trees.update_resident_frustum(&self.queue, &mut e, frustum);
         self.prepare_opaque_culling(
+            &mut e,
             if full_world { Pass::FullMap } else { Pass::Minimap },
             &frustum,
         );
@@ -7347,7 +7353,7 @@ impl Renderer {
         // above the plane). No water plane on screen, no reader.
         let water_edge_reads_terrain_depth = has_visible_complex_water;
         lap(STAGE_SETUP, &mut stage_ms, &mut lap_at);
-        self.prepare_opaque_culling(main_pass, &frustum);
+        self.prepare_opaque_culling(&mut e, main_pass, &frustum);
         self.draw_opaque(
             &mut e,
             "main scene",
@@ -7688,7 +7694,7 @@ impl Renderer {
                 let fog = camera.underwater_fog.color;
                 let mut re = self.device.create_command_encoder(&Default::default());
                 self.far_trees.update_resident_frustum(&self.queue, &mut re, frustum);
-                self.prepare_opaque_culling(Pass::Refraction, &frustum);
+                self.prepare_opaque_culling(&mut re, Pass::Refraction, &frustum);
                 self.draw_opaque(
                     &mut re,
                     "underwater refraction",
@@ -7904,7 +7910,7 @@ impl Renderer {
             let mut e = self.device.create_command_encoder(&Default::default());
             self.queue_reflected_runs(matrix * flip, &mut e);
             self.far_trees.update_resident_frustum(&self.queue, &mut e, reflected_frustum);
-            self.prepare_opaque_culling(Pass::Reflection, &reflected_frustum);
+            self.prepare_opaque_culling(&mut e, Pass::Reflection, &reflected_frustum);
             self.draw_opaque(
                 &mut e,
                 "reflection",
