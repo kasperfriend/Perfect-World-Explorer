@@ -2407,6 +2407,14 @@ impl World {
     pub fn effect_producer_count(&self) -> usize {
         self.producers.len()
     }
+    /// Whether this frame's model world can contribute moving geometry to
+    /// the depth buffer. Static models remain valid Hi-Z occluders; animated
+    /// poses and emitted effect sheets invalidate temporal occlusion history.
+    pub fn has_dynamic_occluders(&self) -> bool {
+        !self.pose_update_indices.is_empty()
+            || !self.effect_quads.is_empty()
+            || self.effects.is_some()
+    }
     /// Radius of the client's effect distance fade, in world units.
     ///
     /// `CECSceneBlock::SetResLoadDists` sets `SCNRES_EFFECT` to 60 units in its
