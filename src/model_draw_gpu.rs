@@ -244,6 +244,8 @@ pub struct Draw {
     uniform: std::sync::Arc<crate::mem_stats::TrackedGpuBuffer>,
     uniform_mesh_stride: u64,
     uniform_slot_stride: u64,
+    uniform_base_offset: u64,
+    uniform_upload_size: u64,
     /// Reused CPU bytes for one whole per-view upload.
     uniform_upload_scratch: std::cell::RefCell<Vec<u8>>,
     /// Dynamic instance count; the shared storage buffer is retained by every
@@ -277,29 +279,46 @@ pub struct Draw {
 /// Pipeline objects are immutable; thousands of placements must not each
 /// compile and retain the same opaque/alpha pipelines.
 #[derive(Default)]
-pub struct ReceiverCache(std::collections::HashMap<String, std::sync::Arc<raster::Receiver>>);
+#[derive(Default)]
+pub struct ReceiverCache {
+    pipelines: std::collections::HashMap<String, std::sync::Arc<raster::Receiver>>,
+    frame_model_data: Option<std::sync::Arc<crate::model_frame_gpu::FrameGlobalModelData>>,
+}
 impl ReceiverCache {
+    fn frame_model_data(
+        &mut self,
+        device: &wgpu::Device,
+    ) -> Result<std::sync::Arc<crate::model_frame_gpu::FrameGlobalModelData>, String> {
+        if self.frame_model_data.is_none() {
+            self.frame_model_data = Some(std::sync::Arc::new(
+                crate::model_frame_gpu::FrameGlobalModelData::new(
+                    device, 8192, raster::VIEW_UNIFORM_SLOTS as u32,
+                )?,
+            ));
+        }
+        Ok(std::sync::Arc::clone(self.frame_model_data.as_ref().unwrap()))
+    }
     /// Drop pipelines which no live receiving draw owns. Kept draws pin their
     /// shared receivers; re-entering a cold region can recreate its variants.
     pub fn trim_unreferenced(&mut self) {
-        self.0
+        self.pipelines
             .retain(|_, receiver| std::sync::Arc::strong_count(receiver) > 1);
     }
 
     #[allow(dead_code)]
     pub fn len(&self) -> usize {
-        self.0.len()
+        self.pipelines.len()
     }
     fn get(
         &mut self,
         key: String,
         create: impl FnOnce() -> Result<raster::Receiver, String>,
     ) -> Result<std::sync::Arc<raster::Receiver>, String> {
-        if let Some(receiver) = self.0.get(&key) {
+        if let Some(receiver) = self.pipelines.get(&key) {
             return Ok(receiver.clone());
         }
         let receiver = std::sync::Arc::new(create()?);
-        self.0.insert(key, receiver.clone());
+        self.pipelines.insert(key, receiver.clone());
         Ok(receiver)
     }
 }
@@ -506,40 +525,40 @@ impl Draw {
             None => None,
         };
         let mut meshes = Vec::with_capacity(prepared.len());
-        let uniform_mesh_stride = raster::aligned_uniform_stride(
-            std::mem::size_of::<raster::Params>() as u64,
-            u64::from(device.limits().min_uniform_buffer_offset_alignment),
-        );
-        let uniform_slot_stride = uniform_mesh_stride
-            .checked_mul(prepared.len().max(1) as u64)
-            .ok_or("model uniform arena size overflow")?;
-        let uniform_bytes = uniform_slot_stride
-            .checked_mul(raster::VIEW_UNIFORM_SLOTS as u64)
-            .ok_or("model uniform arena size overflow")?;
+        let frame_model_data = receivers.frame_model_data(device)?;
+        let record_count = u32::try_from(prepared.len().max(1))
+            .map_err(|_| "too many model meshes for frame-global storage")?;
+        let first_record = frame_model_data.allocate_records(record_count)?;
+        let uniform_mesh_stride = frame_model_data.record_stride();
+        let uniform_slot_stride = frame_model_data.view_stride();
+        let uniform_base_offset = first_record as u64 * uniform_mesh_stride;
+        let uniform_upload_size = uniform_mesh_stride
+            .checked_mul(record_count as u64)
+            .ok_or("frame model upload size overflow")?;
+        let required_end = uniform_base_offset
+            .checked_add(uniform_slot_stride * (raster::VIEW_UNIFORM_SLOTS as u64 - 1))
+            .and_then(|offset| offset.checked_add(uniform_upload_size))
+            .ok_or("frame model arena range overflow")?;
         if uniform_slot_stride > u32::MAX as u64
-            || uniform_slot_stride * (raster::VIEW_UNIFORM_SLOTS as u64 - 1) > u32::MAX as u64
-            || uniform_bytes > device.limits().max_buffer_size
-            || uniform_bytes > usize::MAX as u64
+            || required_end > frame_model_data.buffer().size()
+            || uniform_upload_size > usize::MAX as u64
         {
-            return Err("model uniform arena exceeds device limits".into());
+            return Err("frame-global model arena range exceeds device limits".into());
         }
-        let mut uniform_initial = vec![0u8; uniform_bytes as usize];
+        let uniform = std::sync::Arc::clone(frame_model_data.buffer());
+        let mut uniform_initial = vec![0u8; uniform_upload_size as usize];
+        for (mesh_index, params) in params.iter().enumerate() {
+            let start = mesh_index * uniform_mesh_stride as usize;
+            let bytes = bytemuck::bytes_of(params);
+            uniform_initial[start..start + bytes.len()].copy_from_slice(bytes);
+        }
         for view_slot in 0..raster::VIEW_UNIFORM_SLOTS {
-            for (mesh_index, params) in params.iter().enumerate() {
-                let start = (view_slot as u64 * uniform_slot_stride
-                    + mesh_index as u64 * uniform_mesh_stride) as usize;
-                let bytes = bytemuck::bytes_of(params);
-                uniform_initial[start..start + bytes.len()].copy_from_slice(bytes);
-            }
+            queue.write_buffer(
+                &uniform,
+                uniform_base_offset + view_slot as u64 * uniform_slot_stride,
+                &uniform_initial,
+            );
         }
-        let uniform = std::sync::Arc::new(crate::mem_stats::TrackedGpuBuffer::new(
-            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("draw-level per-view model uniform arena"),
-                contents: &uniform_initial,
-                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            }),
-            crate::mem_stats::Category::Other,
-        ));
         let initial_instances =
             vec![raster::InstanceData::identity(); raster::InstanceData::CAPACITY];
         let instance_buffer = std::sync::Arc::new(crate::mem_stats::TrackedGpuBuffer::new(
@@ -649,7 +668,7 @@ impl Draw {
                 let vertices = vertices(m, frame.vertex_fog);
                 raster::Mesh::new(device, &vertices, m.indices.as_ref())?
             };
-            let uniform_base_offset = index as u64 * uniform_mesh_stride;
+            let mesh_uniform_base_offset = uniform_base_offset + index as u64 * uniform_mesh_stride;
             let binding = match &alpha_receiver {
                 Some(receiver) if alpha => receiver.binding_in_arena(
                     device,
@@ -661,7 +680,7 @@ impl Draw {
                     &instance_buffer,
                     &culled_instance_buffer,
                     &uniform,
-                    uniform_base_offset,
+                    mesh_uniform_base_offset,
                     uniform_slot_stride as u32,
                 ),
                 _ => receiver.binding_in_arena(
@@ -760,7 +779,9 @@ impl Draw {
             uniform,
             uniform_mesh_stride,
             uniform_slot_stride,
-            uniform_upload_scratch: std::cell::RefCell::new(vec![0; uniform_slot_stride as usize]),
+            uniform_base_offset,
+            uniform_upload_size,
+            uniform_upload_scratch: std::cell::RefCell::new(vec![0; uniform_upload_size as usize]),
             instance_count: std::cell::Cell::new(1),
             instance_buffer,
             culled_instance_buffer,
@@ -882,7 +903,7 @@ impl Draw {
         self.fill_uniform_scratch(&mut scratch, params)?;
         queue.write_buffer(
             &self.uniform,
-            slot as u64 * self.uniform_slot_stride,
+            self.uniform_base_offset + slot as u64 * self.uniform_slot_stride,
             &scratch,
         );
         Ok(())
@@ -899,7 +920,7 @@ impl Draw {
         self.fill_uniform_scratch(&mut scratch, params)?;
         upload.write_at(
             &self.uniform,
-            slot as u64 * self.uniform_slot_stride,
+            self.uniform_base_offset + slot as u64 * self.uniform_slot_stride,
             &scratch,
         )
     }

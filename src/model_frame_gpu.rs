@@ -3,7 +3,7 @@
 //! The structures in this module deliberately separate frame lifetime from
 //! model lifetime: model draws retain ranges/handles, while the frame owner
 //! uploads the changing data once and all views consume the same allocations.
-use std::sync::Arc;
+use std::sync::{atomic::{AtomicU32, Ordering}, Arc};
 use wgpu::util::DeviceExt;
 
 pub const MAX_CLUSTER_LIGHTS: usize = 64;
@@ -56,38 +56,54 @@ impl Default for FrameModelRecord {
 /// A growable, frame-owned storage arena. Each model receives a stable record
 /// index; main/reflection/refraction records occupy separate view planes.
 pub struct FrameGlobalModelData {
-    buffer: Arc<wgpu::Buffer>,
+    buffer: Arc<crate::mem_stats::TrackedGpuBuffer>,
     capacity: u32,
     views: u32,
     stride: u64,
+    next_record: AtomicU32,
 }
 impl FrameGlobalModelData {
     pub fn new(device: &wgpu::Device, initial_models: u32, views: u32) -> Result<Self, String> {
         let views = views.max(1);
-        let capacity = initial_models.max(1).next_power_of_two();
-        let stride = std::mem::size_of::<FrameModelRecord>() as u64;
+        let capacity = initial_models.max(1).checked_next_power_of_two()
+            .ok_or("frame model arena capacity overflow")?;
+        let stride = crate::model_receiver_gpu::aligned_uniform_stride(
+            std::mem::size_of::<FrameModelRecord>() as u64,
+            u64::from(device.limits().min_uniform_buffer_offset_alignment),
+        );
         let bytes = stride.checked_mul(capacity as u64)
             .and_then(|v| v.checked_mul(views as u64))
             .ok_or("frame model arena size overflow")?;
         if bytes > device.limits().max_buffer_size {
             return Err("frame model arena exceeds device buffer limit".into());
         }
-        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("frame-global model records"),
-            size: bytes,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        Ok(Self { buffer: Arc::new(buffer), capacity, views, stride })
+        let buffer = crate::mem_stats::TrackedGpuBuffer::new(
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("frame-global model records"),
+                size: bytes,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }),
+            crate::mem_stats::Category::Other,
+        );
+        Ok(Self { buffer: Arc::new(buffer), capacity, views, stride, next_record: AtomicU32::new(0) })
     }
-    pub fn buffer(&self) -> &Arc<wgpu::Buffer> { &self.buffer }
+    pub fn buffer(&self) -> &Arc<crate::mem_stats::TrackedGpuBuffer> { &self.buffer }
     pub fn capacity(&self) -> u32 { self.capacity }
     pub fn views(&self) -> u32 { self.views }
+    pub fn record_stride(&self) -> u64 { self.stride }
+    pub fn view_stride(&self) -> u64 { self.stride * self.capacity as u64 }
+    pub fn allocate_records(&self, count: u32) -> Result<u32, String> {
+        let count = count.max(1);
+        self.next_record.fetch_update(Ordering::AcqRel, Ordering::Acquire, |start| {
+            start.checked_add(count).filter(|end| *end <= self.capacity)
+        }).map_err(|_| "frame-global model record arena is full".to_string())
+    }
     pub fn byte_offset(&self, view: u32, model: u32) -> Result<u64, String> {
         if view >= self.views || model >= self.capacity {
             return Err("frame model record index is out of range".into());
         }
-        Ok((view as u64 * self.capacity as u64 + model as u64) * self.stride)
+        Ok(view as u64 * self.view_stride() + model as u64 * self.stride)
     }
     pub fn upload(&self, queue: &wgpu::Queue, view: u32, first_model: u32,
                   records: &[FrameModelRecord]) -> Result<(), String> {
@@ -97,7 +113,13 @@ impl FrameGlobalModelData {
         }
         if records.is_empty() { return Ok(()); }
         let offset = self.byte_offset(view, first_model)?;
-        queue.write_buffer(&self.buffer, offset, bytemuck::cast_slice(records));
+        let mut bytes = vec![0u8; self.stride as usize * records.len()];
+        let record_size = std::mem::size_of::<FrameModelRecord>();
+        for (index, record) in records.iter().enumerate() {
+            let start = index * self.stride as usize;
+            bytes[start..start + record_size].copy_from_slice(bytemuck::bytes_of(record));
+        }
+        queue.write_buffer(&self.buffer, offset, &bytes);
         Ok(())
     }
 }
