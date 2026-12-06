@@ -315,6 +315,26 @@ impl Character {
             }
         }
 
+        let body_head = bone_index(&body.skeleton, "Bip01 Head");
+        let mut face_model = None;
+        let mut face_skins = FaceSkinSlots::default();
+        let mut texture_stages = Vec::new();
+        let mut face_controls = Vec::new();
+        let mut face_neck = None;
+        let mut original_neck = None;
+
+        if assets.has_face_rig(design.class, design.gender, design.customize.body_id) {
+            if body_head.is_none() {
+                warnings.push(format!(
+                    "{} {} has separate face files but its body skeleton has no Bip01 Head attachment; rendering the body without a separate face",
+                    design.class.name(),
+                    design.gender.name()
+                ));
+            } else {
+                let face_result = (|| -> Result<
+                    (ModelAsset, FaceSkinSlots, Vec<FaceTextureStage>, Vec<BoneControl>, usize, Mat4),
+                    String,
+                > {
         let face_bon = design
             .class
             .face_asset(design.gender, design.customize.body_id, "bon");
@@ -431,6 +451,46 @@ impl Character {
             .map(|(bone, matrix)| BoneControl { bone, matrix })
             .collect::<Vec<_>>();
 
+
+                    let face_neck = bone_index(&face_model.skeleton, "脖子对齐")
+                        .ok_or("face skeleton has no 脖子对齐 attachment bone")?;
+                    let original_neck =
+                        Mat4::from_cols_array(&face_model.skeleton.bones[face_neck].relative);
+                    if !original_neck.is_finite() || !original_neck.inverse().is_finite() {
+                        return Err("non-invertible/non-finite native neck attachment matrix".into());
+                    }
+                    Ok((
+                        face_model,
+                        face_skins,
+                        texture_stages,
+                        face_controls,
+                        face_neck,
+                        original_neck,
+                    ))
+                })();
+
+                match face_result {
+                    Ok((model, skins, stages, controls, neck, original)) => {
+                        face_model = Some(model);
+                        face_skins = skins;
+                        texture_stages = stages;
+                        face_controls = controls;
+                        face_neck = Some(neck);
+                        original_neck = Some(original);
+                    }
+                    Err(error) => warnings.push(format!(
+                        "separate face rig unavailable: {error}; rendering the body's own head geometry instead"
+                    )),
+                }
+            }
+        } else {
+            warnings.push(format!(
+                "{} {} has no separate face BON/SKI for body {}; rendering the body's own head geometry",
+                design.class.name(),
+                design.gender.name(),
+                design.customize.body_id
+            ));
+        }
         let body_head = bone_index(&body.skeleton, "Bip01 Head")
             .ok_or("body skeleton has no Bip01 Head attachment bone")?;
         let face_neck = bone_index(&face_model.skeleton, "脖子对齐")
