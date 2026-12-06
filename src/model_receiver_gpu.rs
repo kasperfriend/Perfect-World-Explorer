@@ -2448,6 +2448,7 @@ impl Receiver {
         slot: usize,
     ) {
         pass.set_bind_group(0, &binding.bind, &[binding.dynamic_offset(slot)]);
+        pass.set_bind_group(1, binding.cluster_lighting.bind_group(), &[]);
         pass.set_vertex_buffer(0, mesh.vertex.slice(..));
         pass.set_index_buffer(mesh.index.slice(..), wgpu::IndexFormat::Uint16);
         pass.draw_indexed(0..mesh.count, 0, 0..instances);
