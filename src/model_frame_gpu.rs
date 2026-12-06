@@ -5,7 +5,7 @@
 //! uploads the changing data once and all views consume the same allocations.
 use std::sync::{
     atomic::{AtomicU32, Ordering},
-    Arc,
+    Arc, Mutex,
 };
 use wgpu::util::DeviceExt;
 
@@ -74,6 +74,7 @@ pub struct FrameGlobalModelData {
     views: u32,
     stride: u64,
     next_record: AtomicU32,
+    free_records: Mutex<Vec<(u32, u32)>>,
 }
 impl FrameGlobalModelData {
     pub fn new(device: &wgpu::Device, initial_models: u32, views: u32) -> Result<Self, String> {
@@ -108,6 +109,7 @@ impl FrameGlobalModelData {
             views,
             stride,
             next_record: AtomicU32::new(0),
+            free_records: Mutex::new(Vec::new()),
         })
     }
     pub fn buffer(&self) -> &Arc<crate::mem_stats::TrackedGpuBuffer> {
@@ -127,11 +129,48 @@ impl FrameGlobalModelData {
     }
     pub fn allocate_records(&self, count: u32) -> Result<u32, String> {
         let count = count.max(1);
+        {
+            let mut free = self
+                .free_records
+                .lock()
+                .map_err(|_| "frame-global model free-list lock poisoned".to_string())?;
+            if let Some(index) = free.iter().position(|(_, available)| *available >= count) {
+                let (first, available) = free[index];
+                if available == count {
+                    free.swap_remove(index);
+                } else {
+                    free[index] = (first + count, available - count);
+                }
+                return Ok(first);
+            }
+        }
         self.next_record
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |start| {
                 start.checked_add(count).filter(|end| *end <= self.capacity)
             })
             .map_err(|_| "frame-global model record arena is full".to_string())
+    }
+    /// Return a draw's record range when its retained GPU resources are dropped.
+    pub fn release_records(&self, first: u32, count: u32) {
+        if count == 0 || first.checked_add(count).is_none_or(|end| end > self.capacity) {
+            return;
+        }
+        let Ok(mut free) = self.free_records.lock() else {
+            return;
+        };
+        free.push((first, count));
+        free.sort_unstable_by_key(|range| range.0);
+        let mut merged: Vec<(u32, u32)> = Vec::with_capacity(free.len());
+        for (start, length) in free.drain(..) {
+            if let Some((previous_start, previous_length)) = merged.last_mut() {
+                if previous_start.checked_add(*previous_length) == Some(start) {
+                    *previous_length += length;
+                    continue;
+                }
+            }
+            merged.push((start, length));
+        }
+        *free = merged;
     }
     pub fn byte_offset(&self, view: u32, model: u32) -> Result<u64, String> {
         if view >= self.views || model >= self.capacity {
