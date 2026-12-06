@@ -29,6 +29,11 @@ impl GodRayQuality {
     pub const fn steps(self) -> u32 {
         match self { Self::Low => 16, Self::Medium => 20, Self::High => 24 }
     }
+    /// Shared light maps refresh at the cadence required by the active volume
+    /// consumer; lower quality may reuse them for one additional frame.
+    pub const fn sun_refresh_frames(self) -> u32 {
+        match self { Self::Low => 2, Self::Medium | Self::High => 1 }
+    }
 }
 
 pub const MIN_DISTANCE: f32 = 256.0;
@@ -631,7 +636,7 @@ mod tests {
             .unwrap_or_else(|error| panic!("{label} WGSL validation failed: {error:?}"));
         }
     }
-    #[test] fn quality_steps(){assert_eq!(GodRayQuality::Low.steps(),16);assert_eq!(GodRayQuality::Medium.steps(),20);assert_eq!(GodRayQuality::High.steps(),24);}
+    #[test] fn quality_steps(){assert_eq!(GodRayQuality::Low.steps(),16);assert_eq!(GodRayQuality::Medium.steps(),20);assert_eq!(GodRayQuality::High.steps(),24);assert_eq!(GodRayQuality::Low.sun_refresh_frames(),2);assert_eq!(GodRayQuality::High.sun_refresh_frames(),1);}
     #[test] fn exponential_steps_are_monotonic(){let d:Vec<_>=(0..24).map(|i|step_distance(i,0.5,24,2048.0)).collect();assert!(d.windows(2).all(|w|w[1]>w[0]));assert!(d[3]<204.8&&d[23]>1843.2);}
     #[test] fn phase_is_finite_and_positive(){for c in [-1.0,-0.5,0.0,0.5,1.0]{let v=phase_hg(c,0.65);assert!(v.is_finite()&&v>0.0);}}
     #[test] fn horizon_and_visibility_gate_sources(){assert!(source_enabled(true,0.2,false));assert!(!source_enabled(true,-0.2,false));assert!(!source_enabled(false,0.8,true));assert!(source_enabled(true,0.2,true));}
