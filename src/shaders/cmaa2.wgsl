@@ -75,7 +75,7 @@ const EDGE_KERNEL: u32 = 16u;
 const CANDIDATE_THREADS: u32 = 128u;
 const MAX_ITEMS_PER_QUAD: u32 = 32u;
 const BLEND_ITEM_SLOTS: u32 = 768u;
-const MAX_CANDIDATE_COUNT: u32 = 8192u;
+const MAX_CANDIDATE_COUNT: u32 = 2048u;
 fn local_contrast_amount() -> f32 { return select(0.10, 0.15, EXTRA_SHARPNESS); }
 fn simple_shape_blur() -> f32 { return select(0.10, 0.07, EXTRA_SHARPNESS); }
 fn dampening_effect() -> f32 { return select(0.15, 0.11, EXTRA_SHARPNESS); }
@@ -593,7 +593,9 @@ fn cmaa2_candidates(
     var sum = vec4<f32>(0.0);
     // The bound keeps corrupt data from hanging the GPU, as in the reference.
     for (var i = 0u; header != NO_ITEM && i < MAX_ITEMS_PER_QUAD; i++) {
-        let item = items_view[header & 0x1FFFFFFFu];
+        let item_index = header & 0x1FFFFFFFu;
+        if item_index >= arrayLength(&items_view) { break; }
+        let item = items_view[item_index];
         if (header >> 30u) == slot {
             let weight = 0.8 + f32((header >> 29u) & 1u);
             sum += vec4<f32>(unpack_color(item.y) * weight, weight);
