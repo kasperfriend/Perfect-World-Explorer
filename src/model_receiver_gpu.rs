@@ -2419,6 +2419,7 @@ impl Receiver {
         slot: usize,
     ) {
         pass.set_bind_group(0, &binding.bind, &[binding.dynamic_offset(slot)]);
+        pass.set_bind_group(1, binding.cluster_lighting.bind_group(), &[]);
         pass.set_vertex_buffer(0, mesh.vertex.slice(..));
         pass.set_index_buffer(mesh.index.slice(..), wgpu::IndexFormat::Uint16);
         pass.draw_indexed(0..mesh.count, 0, 0..1);
@@ -2433,6 +2434,7 @@ impl Receiver {
         slot: usize,
     ) {
         pass.set_bind_group(0, &binding.culled_bind, &[binding.dynamic_offset(slot)]);
+        pass.set_bind_group(1, binding.cluster_lighting.bind_group(), &[]);
         pass.set_vertex_buffer(0, mesh.vertex.slice(..));
         pass.set_index_buffer(mesh.index.slice(..), wgpu::IndexFormat::Uint16);
         pass.draw_indexed_indirect(draw_args, args_offset);
@@ -2510,6 +2512,7 @@ impl Receiver {
         encoder.set_pipeline(&self.pipeline);
         for (mesh, binding) in meshes {
             encoder.set_bind_group(0, &binding.bind, &[binding.dynamic_offset(slot)]);
+            encoder.set_bind_group(1, binding.cluster_lighting.bind_group(), &[]);
             encoder.set_vertex_buffer(0, mesh.vertex.slice(..));
             encoder.set_index_buffer(mesh.index.slice(..), wgpu::IndexFormat::Uint16);
             encoder.draw_indexed(0..mesh.count, 0, 0..instances);
