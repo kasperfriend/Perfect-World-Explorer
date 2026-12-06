@@ -2642,8 +2642,14 @@ fn preserve_window_placement_origin(
     origin: Option<Point>,
 ) -> HostWindowPlacement {
     if let Some(origin) = origin {
-        let width = placement.normal_position.right - placement.normal_position.left;
-        let height = placement.normal_position.bottom - placement.normal_position.top;
+        let width = placement
+            .normal_position
+            .right
+            .saturating_sub(placement.normal_position.left);
+        let height = placement
+            .normal_position
+            .bottom
+            .saturating_sub(placement.normal_position.top);
         placement.normal_position.left = origin.x;
         placement.normal_position.top = origin.y;
         placement.normal_position.right = origin.x.saturating_add(width);
