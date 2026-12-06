@@ -11,7 +11,7 @@ All keys live in the existing `[raywatcher]` settings section:
 - `godrays_medium_density`: independent Beer–Lambert extinction coefficient, clamped to 0–0.002 (default 0.00042)
 - `godrays_medium_height`: vertical density ramp scale, clamped to 128–2048 world units (default 768)
 - `godrays_max_distance`: independent march limit, clamped to 256–4096 world units (default 2048)
-- `godrays_quality`: `low` (16), `medium` (20), or `high` (24) samples
+- `godrays_quality`: `low` (16), `medium` (24), or `high` (32) samples
 - `godrays_moon_enabled`: enables the moon source (default `true`)
 
 The march target is always half resolution. Medium density and vertical falloff are independent of the canopy-fog medium. Quality selects 16/24/32 stratified integration steps. The shared static and dynamic visibility maps are 768×768; edge-aware visibility reconstruction preserves narrow silhouettes without hard nearest-neighbour filtering.
@@ -19,9 +19,9 @@ The march target is always half resolution. Medium density and vertical falloff 
 ## Rendering path
 
 1. Raywatcher's shared celestial visibility owner refreshes the existing 768×768 sun/moon BVH transmittance maps at its existing cadence and renders current-frame dynamic character/Populator occluder depth maps.
-2. The god-ray compute pass reconstructs each half-resolution view ray from reversed-Z depth, caps the ray just in front of the first visible surface (with a small receiver clearance) or at the independent god-ray distance, and integrates 16–24 exponentially distributed samples.
+2. The god-ray compute pass reconstructs each half-resolution view ray from reversed-Z depth, caps the ray just in front of the first visible surface (with a small receiver clearance) or at the independent god-ray distance, and integrates 16/24/32 exponentially distributed samples, according to the selected quality.
 3. Each sample evaluates Beer–Lambert extinction and a Henyey–Greenstein phase term. Stratified jitter moves the evaluation point inside each exponential segment while integrating the complete segment range, including the final tail. A subtle, broader secondary phase contribution adds atmospheric softness without introducing a screen-space blur or independent fog overlay. The source is gated by local visibility contrast in the shared static and current-frame dynamic maps, so uniformly unoccluded space does not add a broad coloured fog layer. The volume march does not issue per-sample scene/DXR queries; the shared light-space visibility maps are still ray-traced from Raywatcher's scene BVH.
-4. A separate temporal pass reprojects with object motion when available and camera matrices otherwise. It rejects camera cuts, out-of-bounds/large motion, depth disagreement, large light-direction jumps, smoothly reduces history weight during gradual celestial movement or radiance changes, and rejects visibility-map recentering, and clamps history to the current 3×3 neighborhood.
+4. A separate temporal pass reprojects with object motion when available and camera matrices otherwise. It rejects camera cuts, out-of-bounds or excessive motion, depth disagreement, large light-direction jumps, and visibility-map recentering. During gradual celestial movement or radiance changes, it smoothly reduces history weight. History is clamped to the current 3×3 neighborhood.
 5. A depth-aware bilateral upsample adds the result to the HDR destination. The composite uses additive blending and emits no alpha coverage, so it does not replace or tint the underlying image.
 
 Canopy fog and god rays are independent layers. Enabling god rays does not disable canopy fog's ambient or directional sun/moon scattering, and the canopy moon-shaft toggle remains effective. If both are enabled, canopy fog is composited first with its transmittance blend, then god rays are added with a separate additive HDR composite. Their density, distance, start-distance, quality, intensity, and history remain independent. This intentionally allows both layers to contribute; tune their strengths separately if their combined radiance is too strong.
