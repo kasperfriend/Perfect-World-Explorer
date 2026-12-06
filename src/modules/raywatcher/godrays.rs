@@ -85,6 +85,19 @@ pub fn reject_history(dx: f32, dy: f32, camera_cut: bool, source_changed: bool) 
         || dx*dx + dy*dy > MAX_HISTORY_MOTION_PIXELS * MAX_HISTORY_MOTION_PIXELS
 }
 
+pub fn temporal_history_weight(light_angle_radians: f32, relative_radiance_change: f32) -> f32 {
+    fn smoothstep(edge0: f32, edge1: f32, value: f32) -> f32 {
+        let t = ((value - edge0) / (edge1 - edge0)).clamp(0.0, 1.0);
+        t * t * (3.0 - 2.0 * t)
+    }
+    if !light_angle_radians.is_finite() || !relative_radiance_change.is_finite() {
+        return 0.0;
+    }
+    let angle = smoothstep(0.5_f32.to_radians(), 4.0_f32.to_radians(), light_angle_radians);
+    let radiance = smoothstep(0.05, 0.35, relative_radiance_change.abs());
+    0.86 * (1.0 - 0.75 * angle).min(1.0 - 0.65 * radiance)
+}
+
 pub fn segment_scattering(extinction: f32, step_length: f32) -> f32 {
     if !extinction.is_finite() || !step_length.is_finite() || extinction <= 0.0 || step_length <= 0.0 { return 0.0; }
     1.0 - (-(extinction * step_length).clamp(0.0, 80.0)).exp()
@@ -265,11 +278,11 @@ mod gpu {
             if self.extent==extent { return; }
             let (targets,half)=make_targets(device,extent);
             self.targets=targets;self.extent=extent;self.half_extent=half;self.history_index=0;
-            self.previous_view_projection=None;self.previous_sources=None;self.previous_light_directions=None;self.previous_map_centers=None;self.previous_sun_radiance=None;self.previous_sun_radiance=None;self.active=false;
+            self.previous_view_projection=None;self.previous_sources=None;self.previous_light_directions=None;self.previous_map_centers=None;self.previous_sun_radiance=None;self.active=false;
         }
 
         pub(crate) fn invalidate_history(&mut self) {
-            self.active=false;self.history_index=0;self.previous_view_projection=None;self.previous_sources=None;self.previous_light_directions=None;self.previous_map_centers=None;
+            self.active=false;self.history_index=0;self.previous_view_projection=None;self.previous_sources=None;self.previous_light_directions=None;self.previous_map_centers=None;self.previous_sun_radiance=None;
         }
 
         pub(crate) fn record(
@@ -342,14 +355,24 @@ mod gpu {
             let map_recentered=self.previous_map_centers.is_some_and(|old|
                 (sun_on && old.0.distance(map_centers.0)>64.0)
                 || (moon_on && old.1.distance(map_centers.1)>64.0));
-            let radiance_changed=self.previous_sun_radiance.is_some_and(|old| sun_on &&
-                old.distance(sun_radiance)>old.length().max(sun_radiance.length()).max(0.02)*0.12);
+            let light_angle = self.previous_light_directions.map_or(0.0, |old| {
+                let sun_angle = if sun_on { old.0.dot(light_directions.0).clamp(-1.0, 1.0).acos() } else { 0.0 };
+                let moon_angle = if moon_on { old.1.dot(light_directions.1).clamp(-1.0, 1.0).acos() } else { 0.0 };
+                sun_angle.max(moon_angle)
+            });
+            let relative_radiance_change = self.previous_sun_radiance.map_or(0.0, |old| {
+                old.distance(sun_radiance) / old.length().max(sun_radiance.length()).max(0.02)
+            });
+            let radiance_changed=relative_radiance_change>0.75;
             let history_valid=self.previous_view_projection.is_some()&&!camera_cut&&!source_changed&&!light_changed&&!map_recentered&&!radiance_changed;
+            let history_weight=if history_valid {
+                temporal_history_weight(light_angle,relative_radiance_change)
+            } else { 0.0 };
             let previous_vp=self.previous_view_projection.unwrap_or(unjittered_view_projection);
             let temporal=TemporalParams {
                 previous_vp_times_current_inverse:(previous_vp*frame.inv_view_projection).to_cols_array_2d(),
                 extents:[frame.extent.0,frame.extent.1,hw,hh],
-                flags:[u32::from(history_valid),2,frame.frame,u32::from(has_object_motion)],
+                flags:[u32::from(history_valid),history_weight.to_bits(),frame.frame,u32::from(has_object_motion)],
             };
             queue.write_buffer(&self.temporal_params,0,bytemuck::bytes_of(&temporal));
             let read=self.history_index;let write=1-read;
@@ -612,7 +635,7 @@ fn godray_temporal(@builtin(global_invocation_id) id:vec3<u32>){
      let v=textureLoad(raw,tap,0);lo=min(lo,v);hi=max(hi,v);
     }}
     let old=clamp(textureLoad(history,old_coord,0),lo-vec4<f32>(0.02),hi+vec4<f32>(0.02));
-    result=mix(current,old,0.86);
+    result=mix(current,old,clamp(bitcast<f32>(p.flags.y),0.0,0.95));
    }
   }
  }
@@ -704,6 +727,18 @@ mod tests {
     #[test] fn exponential_steps_are_monotonic(){let d:Vec<_>=(0..32).map(|i|step_distance(i,0.5,32,2048.0)).collect();assert!(d.windows(2).all(|w|w[1]>w[0]));assert!(d[3]<204.8&&d[31]>1843.2);}
     #[test] fn phase_is_finite_and_positive(){for c in [-1.0,-0.5,0.0,0.5,1.0]{let v=phase_hg(c,0.65);assert!(v.is_finite()&&v>0.0);}}
     #[test] fn horizon_and_visibility_gate_sources(){assert!(source_enabled(true,0.2,false));assert!(!source_enabled(true,-0.2,false));assert!(!source_enabled(false,0.8,true));assert!(source_enabled(true,0.2,true));}
+    #[test]
+    fn temporal_weight_fades_smoothly_with_light_changes() {
+        let stable = temporal_history_weight(0.0, 0.0);
+        let small_change = temporal_history_weight(1.0_f32.to_radians(), 0.0);
+        let large_change = temporal_history_weight(5.0_f32.to_radians(), 0.0);
+        let radiance_change = temporal_history_weight(0.0, 0.2);
+        assert!((stable - 0.86).abs() < 1.0e-6);
+        assert!(small_change < stable && small_change > large_change);
+        assert!(radiance_change < stable);
+        assert_eq!(temporal_history_weight(f32::NAN, 0.0), 0.0);
+    }
+
     #[test] fn temporal_rejection_is_bounded(){assert!(reject_history(0.0,0.0,true,false));assert!(reject_history(0.0,0.0,false,true));assert!(reject_history(49.0,0.0,false,false));assert!(!reject_history(2.0,3.0,false,false));}
     #[test] fn distance_is_sanitised(){assert_eq!(effective_distance(f32::NAN,5000.0),DEFAULT_DISTANCE);assert_eq!(effective_distance(100.0,5000.0),MIN_DISTANCE);assert_eq!(effective_distance(5000.0,1200.0),1200.0);}
     #[test] fn march_stops_before_solid_receivers(){
