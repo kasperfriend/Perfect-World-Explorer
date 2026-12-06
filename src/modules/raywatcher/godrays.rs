@@ -350,8 +350,8 @@ mod gpu {
             let map_centers=(sun_transform.center,moon_transform.center);
             let source_changed=self.previous_sources.is_some_and(|old|old!=sources);
             let light_changed=self.previous_light_directions.is_some_and(|old|
-                (sun_on && old.0.dot(light_directions.0)<0.99995)
-                || (moon_on && old.1.dot(light_directions.1)<0.99995));
+                (sun_on && old.0.dot(light_directions.0)<0.99)
+                || (moon_on && old.1.dot(light_directions.1)<0.99));
             let map_recentered=self.previous_map_centers.is_some_and(|old|
                 (sun_on && old.0.distance(map_centers.0)>64.0)
                 || (moon_on && old.1.distance(map_centers.1)>64.0));
