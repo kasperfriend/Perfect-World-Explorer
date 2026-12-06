@@ -184,7 +184,7 @@ impl Heights {
 
         // Bound lookup depth. Compaction is infrequent and preserves the same
         // newest-write-wins semantics while keeping each ordinary commit cheap.
-        const MAX_EDIT_LAYERS: usize = 64;
+        const MAX_EDIT_LAYERS: usize = 16;
         if next.len() >= MAX_EDIT_LAYERS {
             let mut merged = HashMap::new();
             for layer in &next {
@@ -1405,7 +1405,7 @@ mod tests {
         assert_eq!(normals.at(index), [100, 0, 0]);
         assert_eq!(old_reader.cell(index).unwrap(), (height(7, 5), normal(7, 5)));
         assert_eq!(heights.reader().cell(index).unwrap(), (100.0, [100, 0, 0]));
-        assert!(heights.0.edits.read().unwrap().len() < 64);
+        assert!(heights.0.edits.read().unwrap().len() < 16);
     }
 
     #[test]
