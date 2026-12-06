@@ -89,6 +89,32 @@ Expanding the schema list requires a matching layout and real-client validation;
 other public CFG collections were deliberately not copied because their
 record lengths disagreed with the layouts already validated in this branch.
 
+
+## Walker diagnostics report
+
+The **Walker → Diagnostics** subtab can scan several installed clients in one
+run. Add each client folder with **Add client folder…** (or paste a path), then
+press **Scan selected clients**. The folder picker adds one folder per click;
+up to 12 unique folders are accepted. The scan runs off the UI thread and
+writes `Walker-Client-Diagnostics.txt` beside the Explorer executable. In a
+development `target/debug` or `target/release` run, the portable root resolves
+back to the project root.
+
+Each client section includes the detected client folder and release/build
+identity, executable fingerprint and PE version details, data-file revisions,
+available PCK inventory and version markers, plus the catalogue tables and
+class IDs the current parser could read. For each mapped legacy class/gender,
+it checks the default character INI, counts complete body/head/face variants,
+parses the selected body ECM/SMD/BON and face BON/SKI resources, and records
+the external STCK action-track references that loaded or failed. Missing or
+invalid action tracks are listed with the action name and resolved path (up to
+8 examples per rig), while total counts are retained.
+
+The report is a compact text diagnostic, not a copy of game assets. It reads
+the selected installations without modifying them. The scan is bounded to 12
+client folders and omits bulk binary data, texture contents and long asset
+inventories so the useful parser and compatibility findings remain readable.
+
 ## References
 
 - [Wings of Rebirth HD customization notes](https://pwi.fandom.com/wiki/PWI_Wings_of_Rebirth/Content_Update_Patch_Notes) — HD mode is optional for Technician and Edgerunner, and classic customization remains available.
