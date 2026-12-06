@@ -146,7 +146,7 @@ fn main(@builtin(global_invocation_id) id:vec3<u32>) {
  // batches. The sphere encloses the full vertical tree and is deliberately
  // wider than the authored height to keep branch/frond overhangs conservative.
  let center=position+vec3<f32>(0.,constants.height*0.5,0.);
- let radius=max(constants.height*0.85,2.0);
+ let radius=max(constants.height*1.5,2.0);
  for(var plane_index=0u;plane_index<6u;plane_index=plane_index+1u){
   let plane=p.frustum[plane_index];
   let normal_length=length(plane.xyz);
@@ -216,6 +216,29 @@ fn group_table(groups: &[Group], batches: &[Batch]) -> Vec<GroupInfo> {
 #[allow(dead_code)]
 pub fn lod_admits(bounds: Option<[f32; 4]>, p: [f32; 3]) -> bool {
     cutoff_residency::contains(bounds, p)
+}
+
+/// Conservative sphere test shared with the tree LOD compute shader. The
+/// vertical centre and radius deliberately enclose branch/frond overhangs;
+/// plane normals need not be normalized.
+pub fn tree_in_frustum(
+    planes: &[[f32; 4]; 6],
+    position: [f32; 3],
+    height: f32,
+) -> bool {
+    let center = [position[0], position[1] + height * 0.5, position[2]];
+    let radius = (height * 1.5).max(2.0);
+    planes.iter().all(|plane| {
+        let distance = plane[0] * center[0]
+            + plane[1] * center[1]
+            + plane[2] * center[2]
+            + plane[3];
+        let normal_length = (plane[0] * plane[0]
+            + plane[1] * plane[1]
+            + plane[2] * plane[2])
+            .sqrt();
+        distance >= -radius * normal_length
+    })
 }
 
 /// World- or local-space tree triangle retained for ray-tracing harvest.
@@ -2127,6 +2150,41 @@ impl FarTrees {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::tree_in_frustum;
+
+    #[test]
+    fn frustum_rejects_only_trees_wholly_outside_a_plane() {
+        let planes = [
+            [1., 0., 0., 10.],
+            [-1., 0., 0., 10.],
+            [0., 1., 0., 10.],
+            [0., -1., 0., 10.],
+            [0., 0., 1., 10.],
+            [0., 0., -1., 10.],
+        ];
+        assert!(tree_in_frustum(&planes, [0., 0., 0.], 12.));
+        // Radius is 1.5 * height, so a tree at x=-28 is entirely beyond
+        // the left plane while one at x=-27 still intersects its guard sphere.
+        assert!(!tree_in_frustum(&planes, [-28., 0., 0.], 12.));
+        assert!(tree_in_frustum(&planes, [-27., 0., 0.], 12.));
+    }
+
+    #[test]
+    fn frustum_test_handles_non_unit_planes() {
+        let planes = [
+            [2., 0., 0., 20.],
+            [-2., 0., 0., 20.],
+            [0., 2., 0., 20.],
+            [0., -2., 0., 20.],
+            [0., 0., 2., 20.],
+            [0., 0., -2., 20.],
+        ];
+        assert!(!tree_in_frustum(&planes, [-30., 0., 0.], 4.));
+        assert!(tree_in_frustum(&planes, [-20., 0., 0.], 4.));
+    }
 
 #[cfg(test)]
 mod tests {
