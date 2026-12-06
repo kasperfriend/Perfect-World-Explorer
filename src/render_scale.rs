@@ -1277,7 +1277,7 @@ impl RenderScale {
         queue.write_buffer(&self.taa_params, 0, bytemuck::bytes_of(&params));
 
         let source_view = self.view();
-        // Temporal accumulation must see the unfiltered jittered samples. Applying
+        // Temporal accumulation uses the stable current frame. Applying
         // SMAA before history made every frame spatially softer and accumulated that
         // softness for the full history lifetime. Reserve a native output target and
         // apply one SMAA resolve after the TAA frame has been reconstructed.
