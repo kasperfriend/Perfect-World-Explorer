@@ -1668,7 +1668,7 @@ mod tests {
                 );
                 let expected =
                     pose.body.absolute[character.body_head] * character.original_neck.inverse();
-                let actual = pose.face.model.to_cols_array();
+                let actual = pose.face.as_ref().expect("test fixture has a separate face rig").model.to_cols_array();
                 let expected = expected.to_cols_array();
                 assert!(
                     actual
@@ -1745,7 +1745,7 @@ mod tests {
                 .face_texture(design.customize.face.id_moustache_tex as u32)
                 .map(|texture| texture.high.clone());
             let character = Character::assemble(design, &mut assets).unwrap();
-            let face = &character.face;
+            let face = character.face.as_ref().expect("test fixture has a separate face rig");
             for part in [0, 4] {
                 let name = format!("model人脸_{part}");
                 let (mesh, _) = face.skins[character.face_skins.face]
@@ -1826,7 +1826,7 @@ mod tests {
                 let brow_color = design.customize.face.color_brow;
                 let skin_color = design.customize.face.color_face;
                 let character = Character::assemble(design, &mut assets).unwrap();
-                let face = &character.face;
+                let face = character.face.as_ref().expect("test fixture has a separate face rig");
                 for (mesh_index, mesh) in face.skins[character.face_skins.face]
                     .data
                     .meshes
@@ -1885,7 +1885,7 @@ mod tests {
         let eyeball_color = design.customize.face.color_eye_ball;
         let skin_color = design.customize.face.color_face;
         let character = Character::assemble(design, &mut assets).unwrap();
-        let face = &character.face;
+        let face = character.face.as_ref().expect("test fixture has a separate face rig");
         let mut eye = false;
         let mut eyeball = false;
         for (mesh_index, mesh) in face.skins[character.face_skins.face]
