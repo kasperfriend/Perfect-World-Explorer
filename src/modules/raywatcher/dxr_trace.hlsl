@@ -1296,7 +1296,14 @@ void trace_pass(uint3 id : SV_DispatchThreadID) {
             float f0 = is_water ? 0.0204 : (metalness > 0.1 ? 0.55 : 0.04);
             float m = 1.0 - saturate(dot(-view_dir, h));
             float m2 = m * m;
-            float fresnel = f0 + (1.0 - f0) * (m2 * m2 * m);
+            float native_min_reflect = clamp(
+                0.23 * max(params.eye.y - world_pos.y, 0.0) / max(params.fog.w, 1e-6),
+                0.11,
+                0.23);
+            // Match the native water shader's 11..23% camera-height-dependent
+            // mirror floor; physical F0=0.0204 alone leaves the surface clear.
+            float fresnel = max(f0 + (1.0 - f0) * (m2 * m2 * m),
+                                is_water ? native_min_reflect : 0.0);
             float3 fresnel_rgb = (metalness > 0.1) ? lerp(float3(fresnel, fresnel, fresnel), metal_tint * fresnel, metalness) : float3(fresnel, fresnel, fresnel);
             float trim_scale = 1.0;
             // Always use opacity-aware traversal, including distant water rays.
@@ -1340,7 +1347,8 @@ void trace_pass(uint3 id : SV_DispatchThreadID) {
                 refl_dist = rhit.t;
             } else {
                 float3 sky_col = apply_twilight_scattering(sample_sky_reflection(reflect_dir), reflect_dir, params.sun_dir.xyz, sun_strength, bits_twilight_sky);
-                refl_col = sky_col * (fresnel_rgb * trim_scale * 0.65 * (1.0 - fog_t));
+                float sky_reflection_scale = is_water ? 1.0 : 0.65;
+                refl_col = sky_col * (fresnel_rgb * trim_scale * sky_reflection_scale * (1.0 - fog_t));
             }
 
             // Feature #8: Analytical reflections of animated world effects & point lights (skip negligible matte trims).
