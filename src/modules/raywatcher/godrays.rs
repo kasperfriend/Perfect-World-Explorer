@@ -96,6 +96,7 @@ mod gpu {
         moon_up: [f32; 4],
         moon_center: [f32; 4],
         config: [f32; 4], // map coverage, map depth range, max distance, intensity
+        medium: [f32; 4], // extinction, vertical scale, base altitude, sun anisotropy
         extents: [u32; 4], // full width/height, half width/height
         quality: [u32; 4], // frame, steps, sun enabled, moon enabled
     }
@@ -261,7 +262,7 @@ mod gpu {
         ) {
             let encode_started = Instant::now();
             self.resize(device,frame.extent);self.active=false;
-            if settings.godrays_intensity<=0.0 { self.invalidate_history();return; }
+            if settings.godrays_intensity<=0.0 || settings.godrays_medium_density<=0.0 { self.invalidate_history();return; }
             let sun_transform=visibility.sun_transform.unwrap_or_else(||super::super::light_visibility::light_map_transform(frame.eye,frame.celestial_shafts.sun_direction));
             let moon_transform=visibility.moon_transform.unwrap_or_else(||super::super::light_visibility::light_map_transform(frame.eye,frame.celestial_shafts.moon_direction));
             let sun_on=source_enabled(frame.celestial_shafts.sun_visible,sun_transform.direction.y,false);
@@ -281,6 +282,7 @@ mod gpu {
                 moon_right:moon_transform.right.extend(0.0).to_array(),moon_up:moon_transform.up.extend(0.0).to_array(),
                 moon_center:moon_transform.center.extend(1.0).to_array(),
                 config:[MAP_COVERAGE,MAP_MAX_DISTANCE,effective_distance(settings.godrays_max_distance,frame.far),settings.godrays_intensity],
+                medium:[settings.godrays_medium_density,settings.godrays_medium_height,-256.0,0.68],
                 extents:[frame.extent.0,frame.extent.1,hw,hh],
                 quality:[frame.frame,settings.godrays_quality.steps(),u32::from(sun_on),u32::from(moon_on)],
             };
@@ -377,7 +379,7 @@ struct MarchParams {
  inv_view_projection:mat4x4<f32>, eye:vec4<f32>, sun_dir:vec4<f32>, moon_dir:vec4<f32>,
  sun_colour:vec4<f32>, moon_colour:vec4<f32>, sun_right:vec4<f32>, sun_up:vec4<f32>, sun_center:vec4<f32>,
  moon_right:vec4<f32>, moon_up:vec4<f32>, moon_center:vec4<f32>,
- config:vec4<f32>, extents:vec4<u32>, quality:vec4<u32>,
+ config:vec4<f32>, medium:vec4<f32>, extents:vec4<u32>, quality:vec4<u32>,
 };
 @group(0) @binding(0) var<uniform> p:MarchParams;
 @group(0) @binding(1) var scene_depth:texture_depth_2d;
@@ -435,15 +437,15 @@ fn godray_march(@builtin(global_invocation_id) id:vec3<u32>){
  if(depth>0.0){let h=p.inv_view_projection*vec4<f32>(ndc,depth,1.0);let world=h.xyz/max(abs(h.w),1e-5)*sign(h.w);max_dist=min(max_dist,distance(world,p.eye.xyz));}
  if(max_dist<=1.0){textureStore(out_rays,vec2<i32>(id.xy),vec4<f32>(0.0));return;}
  let steps=max(p.quality.y,16u);let jitter=hash_noise(id.xy,p.quality.x);
- let sun_phase=hg(dot(ray,p.sun_dir.xyz),0.68)*12.5663706;
+ let sun_phase=hg(dot(ray,p.sun_dir.xyz),p.medium.w)*12.5663706;
  let moon_phase=hg(dot(ray,p.moon_dir.xyz),0.42)*12.5663706;
  var trans=1.0;var radiance=vec3<f32>(0.0);var prev=0.0;
  for(var i=0u;i<steps;i=i+1u){
   let u=(f32(i)+jitter)/f32(steps);let t=pow(clamp(u,0.0,1.0),1.65)*max_dist;
   let ds=max(t-prev,0.0);prev=t;if(ds<=0.0){continue;}
   let world=p.eye.xyz+ray*t;
-  let height=clamp((world.y+256.0)/768.0,0.0,1.0);
-  let density=0.00042*mix(0.25,1.0,height);
+  let height=clamp((world.y-p.medium.z)/max(p.medium.y,1.0),0.0,1.0);
+  let density=p.medium.x*mix(0.25,1.0,height);
   let attenuation=exp(-density*ds);
   var source=vec3<f32>(0.0);
   if(p.quality.z!=0u){
