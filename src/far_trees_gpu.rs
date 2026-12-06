@@ -64,6 +64,8 @@ pub(crate) struct LodParams {
     pub(crate) bounds: [f32; 4],
     /// `placements, groups, bounds_active, 0`.
     pub(crate) counts: [u32; 4],
+    /// Conservative world-space frustum planes for GPU-side placement rejection.
+    pub(crate) frustum: [[f32; 4]; 6],
 }
 
 /// The LOD selection pass.
@@ -79,7 +81,7 @@ pub(crate) struct LodParams {
 /// which can move a distance by ~1e-7 relative — inside a transition window that
 /// changes the fade fraction, never whether the tree is drawn.
 pub(crate) const LOD_COMPUTE: &str = r#"
-struct LodParamsGpu {camera:vec4<f32>,bounds:vec4<f32>,counts:vec4<u32>};
+struct LodParamsGpu {camera:vec4<f32>,bounds:vec4<f32>,counts:vec4<u32>,frustum:array<vec4<f32>,6>};
 struct Placement {pos_height:vec4<f32>,group:u32,pad0:u32,pad1:u32,pad2:u32};
 struct GroupInfo {height:f32,args_base:u32,first_instance:u32,capacity:u32};
 struct Args {index_count:u32,instance_count:atomic<u32>,first_index:u32,base_vertex:i32,first_instance:u32};
@@ -140,6 +142,16 @@ fn main(@builtin(global_invocation_id) id:vec3<u32>) {
   if position.z<p.bounds.z || position.z>=p.bounds.w {return;}
  }
  let constants=groups[placement.group];
+ // Reject trees wholly outside any frustum plane before touching the LOD
+ // batches. The sphere encloses the full vertical tree and is deliberately
+ // wider than the authored height to keep branch/frond overhangs conservative.
+ let center=position+vec3<f32>(0.,constants.height*0.5,0.);
+ let radius=max(constants.height*0.85,2.0);
+ for(var plane_index=0u;plane_index<6u;plane_index=plane_index+1u){
+  let plane=p.frustum[plane_index];
+  let normal_length=length(plane.xyz);
+  if dot(plane.xyz,center)+plane.w < -radius*normal_length {return;}
+ }
  let distance=client_distance(position,p.camera.xyz);
  if distance<0. {return;}
  let selection=select_level(distance,constants.height,p.camera.w);
@@ -587,7 +599,7 @@ pub struct FarTrees {
     rt_species: std::sync::Arc<[RtTreeSpecies]>,
     /// Slots in the instance buffer: three level slices per placement.
     capacity: usize,
-    last_resident_update: Option<([f32; 3], f32, Option<[f32; 4]>)>,
+    last_resident_update: Option<([f32; 3], f32, Option<[f32; 4]>, [[f32; 4]; 6])>,
     /// The LOD selection pass: a camera move dispatches this instead of walking
     /// every placement on the CPU and re-uploading the instance buffer.
     lod_pipeline: wgpu::ComputePipeline,
@@ -1890,11 +1902,12 @@ impl FarTrees {
         camera: [f32; 3],
         scale: f32,
         bounds: Option<[f32; 4]>,
+        frustum: [[f32; 4]; 6],
     ) {
         if self.placements == 0 {
             return;
         }
-        let key = (camera, scale, bounds);
+        let key = (camera, scale, bounds, frustum);
         if self.last_resident_update == Some(key) {
             return;
         }
@@ -1907,6 +1920,7 @@ impl FarTrees {
                 u32::from(bounds.is_some()),
                 0,
             ],
+            frustum,
         };
         // Zero the per-batch instance counts, keep the static draw spans.
         queue.write_buffer(&self.lod_args, 0, &self.lod_args_reset);

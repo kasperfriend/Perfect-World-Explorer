@@ -7259,12 +7259,14 @@ impl Renderer {
         // Tree LOD is a compute pass whose indirect arguments are consumed by
         // the main scene draw below. Record it into this frame encoder rather
         // than submitting a separate command buffer before rendering.
+        let frustum = crate::world_objects::frustum_planes_from_matrix(matrix.to_cols_array());
         self.far_trees.update_resident_lods(
             &self.queue,
             &mut e,
             camera.pos.to_array(),
             self.detail.tree_lod_scale * lod_scale(self.detail.scenery_quality, Class::Trees),
             resident_bounds,
+            frustum,
         );
         // The object-motion attachment is cleared here, before any pass that may
         // write it, so a frame with no producer still hands the motion-vector
@@ -7298,7 +7300,6 @@ impl Renderer {
         // One frustum for the whole frame: the main scene, its models and both
         // refraction passes all read the same matrix, and this used to be
         // extracted from it three times per frame.
-        let frustum = crate::world_objects::frustum_planes_from_matrix(matrix.to_cols_array());
         // Classify water batches once for this view. The same visible set drives
         // the main depth-copy decision, optional refraction copy, and later water
         // rendering; repeating the four-corner clip test in each consumer wastes
