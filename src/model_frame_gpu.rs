@@ -274,10 +274,11 @@ impl ModelTextureArray {
 /// GPU animation keys use one packed frame/value stream per channel. The shader
 /// performs interval lookup and interpolation; quaternion keys are normalized
 /// once when converted from the validated STCK representation.
-#[repr(C)]
+#[repr(C, align(16))]
 #[derive(Clone, Copy, Debug, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct GpuAnimationKey {
     pub frame: f32,
+    pub padding: [f32; 3],
     pub value: [f32; 4],
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -303,9 +304,9 @@ impl GpuAnimationTrack {
             return Err("invalid animation track for GPU upload".into());
         }
         let mut keys: Vec<_> = frames.iter().copied().zip(values.iter().copied())
-            .map(|(frame, value)| GpuAnimationKey { frame, value }).collect();
+            .map(|(frame, value)| GpuAnimationKey { frame, padding: [0.0; 3], value }).collect();
         if keys.is_empty() {
-            keys.push(GpuAnimationKey { frame: 0.0, value: [0.0, 0.0, 0.0, 1.0] });
+            keys.push(GpuAnimationKey { frame: 0.0, padding: [0.0; 3], value: [0.0, 0.0, 0.0, 1.0] });
         }
         let buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("GPU animation keyframe track"),
@@ -653,6 +654,12 @@ mod tests {
         )
         .validate(&module)
         .expect("GPU animation sampling WGSL must validate");
+    }
+    #[test]
+    fn animation_key_layout_matches_wgsl_storage_alignment() {
+        assert_eq!(std::mem::align_of::<GpuAnimationKey>(), 16);
+        assert_eq!(std::mem::offset_of!(GpuAnimationKey, value), 16);
+        assert_eq!(std::mem::size_of::<GpuAnimationKey>(), 32);
     }
     #[test]
     fn animation_shader_handles_empty_and_binary_searches() {
