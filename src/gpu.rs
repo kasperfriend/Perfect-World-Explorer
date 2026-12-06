@@ -7720,7 +7720,14 @@ impl Renderer {
                 };
                 let fog = camera.underwater_fog.color;
                 let mut re = self.device.create_command_encoder(&Default::default());
-                self.far_trees.update_resident_frustum(&self.queue, &mut re, frustum);
+                self.far_trees.update_resident_lods(
+                    &self.queue,
+                    &mut re,
+                    camera.pos.to_array(),
+                    self.detail.tree_lod_scale * lod_scale(self.detail.scenery_quality, Class::Trees),
+                    resident_bounds,
+                    frustum,
+                );
                 self.prepare_opaque_culling(&mut re, Pass::Refraction, &frustum);
                 self.draw_opaque(
                     &mut re,
@@ -7937,7 +7944,18 @@ impl Renderer {
             let reflection_extent = self.water.reflection_extent();
             let mut e = self.device.create_command_encoder(&Default::default());
             self.queue_reflected_runs(matrix * flip, &mut e);
-            self.far_trees.update_resident_frustum(&self.queue, &mut e, reflected_frustum);
+            // Reflections are a lower-detail view: mirror the camera across the
+            // water plane and advance tree LOD boundaries sooner to avoid
+            // spending main-view geometry on half-resolution targets.
+            let reflection_camera = [camera.pos.x, 2. * plane - camera.pos.y, camera.pos.z];
+            self.far_trees.update_resident_lods(
+                &self.queue,
+                &mut e,
+                reflection_camera,
+                self.detail.tree_lod_scale * lod_scale(self.detail.scenery_quality, Class::Trees) * 0.7,
+                resident_bounds,
+                reflected_frustum,
+            );
             self.prepare_opaque_culling(&mut e, Pass::Reflection, &reflected_frustum);
             self.draw_opaque(
                 &mut e,
