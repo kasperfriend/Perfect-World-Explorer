@@ -2730,11 +2730,22 @@ fn restore_host_loading_placement(handle: usize) -> Option<Point> {
             x: placement.normal_position.left,
             y: placement.normal_position.top,
         };
-        let mut live_rect = WindowRect::default();
+        // WINDOWPLACEMENT uses workspace coordinates, unlike GetWindowRect's
+        // screen coordinates. Read the live placement directly so moving the
+        // loading window cannot be undone and no coordinate-space conversion
+        // is needed when applying that position to the restored frame.
+        let mut live_placement = HostWindowPlacement {
+            length: std::mem::size_of::<HostWindowPlacement>() as u32,
+            flags: 0,
+            show_cmd: 0,
+            min_position: Point::default(),
+            max_position: Point::default(),
+            normal_position: WindowRect::default(),
+        };
         let live_origin = unsafe {
-            (GetWindowRect(hwnd, &mut live_rect) != 0).then_some(Point {
-                x: live_rect.left,
-                y: live_rect.top,
+            (GetWindowPlacement(hwnd, &mut live_placement) != 0).then_some(Point {
+                x: live_placement.normal_position.left,
+                y: live_placement.normal_position.top,
             })
         };
         let origin = loading_restore_origin(live_origin, saved_origin);
