@@ -703,6 +703,8 @@ pub struct FrameParams {
     /// Un-dimmed environment radiance for isotropic volumetric fog scattering.
     /// Surface ambient may be darkened independently for night-time GI/shading.
     pub fog_ambient: Vec3,
+    /// Regional underwater fog end used by the native water Fresnel minimum.
+    pub water_fog_end: f32,
     pub lighting: LightingRecord,
     /// Reflection ray budget per pixel.
     pub bounces: u32,
@@ -1030,6 +1032,7 @@ mod tests {
             sun: Sun::from_lighting(&lighting()),
             celestial_shafts: CelestialShafts::default(),
             fog_ambient: lighting().environment(),
+            water_fog_end: 500.0,
             lighting: lighting(),
             bounces: 1,
             samples: 1,
