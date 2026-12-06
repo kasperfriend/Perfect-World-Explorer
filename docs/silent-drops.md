@@ -6,7 +6,7 @@ Every place a loader can lose a value without saying so, classified. Generated b
 |---|---|
 | named | 10 |
 | unreachable | 0 |
-| probe | 50 |
+| probe | 48 |
 | fix | 0 |
 | ? | 0 |
 
@@ -43,8 +43,6 @@ Every place a loader can lose a value without saying so, classified. Generated b
 | `src/modules/librarian/icons.rs` | 81 | `ok-question` | **probe** | `let dds_height = u32::from_le_bytes(dds[12..16].try_into().ok()?);` |
 | `src/modules/librarian/icons.rs` | 82 | `ok-question` | **probe** | `let dds_width = u32::from_le_bytes(dds[16..20].try_into().ok()?);` |
 | `src/modules/librarian/icons.rs` | 83 | `ok-question` | **probe** | `let fourcc: &[u8; 4] = dds[84..88].try_into().ok()?;` |
-| `src/modules/walker/diagnostics.rs` | 248 | `ok-question` | **probe** | `.ok()?;` |
-| `src/modules/walker/diagnostics.rs` | 264 | `ok-question` | **probe** | `.ok()?;` |
 | `src/modules/raywatcher/dxr.rs` | 52 | `ok-question` | **probe** | `\|\| u32::from_le_bytes(bytes[8..12].try_into().ok()?) != PIPELINE_LIBRARY_VERSION` |
 | `src/modules/raywatcher/dxr.rs` | 54 | `ok-question` | **probe** | `\|\| u64::from_le_bytes(bytes[20..28].try_into().ok()?) != driver_version` |
 | `src/modules/raywatcher/dxr.rs` | 58 | `ok-question` | **probe** | `let payload_len = usize::try_from(u64::from_le_bytes(bytes[28..36].try_into().ok()?)).ok()?;` |
@@ -74,3 +72,4 @@ Every place a loader can lose a value without saying so, classified. Generated b
 | `src/world_catalog.rs` | 286 | `else-continue` | **named** | `else {` |
 | `src/world_catalog.rs` | 562 | `ok-question` | **probe** | `let number = digits.parse::<u32>().ok()?;` |
 | `src/world_objects.rs` | 131 | `else-continue` | **named** | `} else {` |
+
