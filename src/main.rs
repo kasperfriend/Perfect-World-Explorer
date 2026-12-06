@@ -95,11 +95,11 @@ mod grass_wind;
 mod hiz;
 mod indirect_args;
 mod latency;
-mod lod_policy;
 #[cfg(windows)]
 mod launcher_ui;
 mod light_consumers;
 mod load_status;
+mod lod_policy;
 // The throughput sparkline is drawn by the standalone loading window and by the
 // in-viewer overlay a world change shows, and the overlay is compiled on every
 // host, so this module is no longer Windows-only.
