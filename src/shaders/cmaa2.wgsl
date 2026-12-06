@@ -75,7 +75,7 @@ const EDGE_KERNEL: u32 = 16u;
 const CANDIDATE_THREADS: u32 = 128u;
 const MAX_ITEMS_PER_QUAD: u32 = 32u;
 const BLEND_ITEM_SLOTS: u32 = 768u;
-const MAX_CANDIDATE_COUNT: u32 = 4096u;
+const MAX_CANDIDATE_COUNT: u32 = 8192u;
 // Workgroups per row of an indirect dispatch; longer lists wrap to further rows, which keeps
 // every dimension within the device limit at any extent.
 const DISPATCH_ROW: u32 = 4096u;
