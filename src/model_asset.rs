@@ -699,7 +699,7 @@ impl ModelAsset {
             .tracks
             .get(action)
             .ok_or("model action index out of range")?;
-        let tracks = match set {
+        let tracks: &[animation::BoneTrack] = match set {
             Some(t) => &t.tracks,
             None
                 if self
