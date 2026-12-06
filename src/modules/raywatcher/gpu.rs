@@ -5320,7 +5320,7 @@ impl RaywatcherGpu {
     /// During a scene rebuild the old DXR tracer remains available; first-use
     /// initialization and missing software BVHs correctly report not-ready.
     pub fn can_trace_this_frame(&self, hardware_mode: bool) -> bool {
-        if hardware_mode && !self.dxr_failed && plan.effects.count() > 0 {
+        if hardware_mode && !self.dxr_failed {
             self.dxr.is_some()
         } else {
             software_fallback_ready(self.scene.counts.triangles, self.scene.counts.nodes)
@@ -5410,7 +5410,7 @@ impl RaywatcherGpu {
         // Hardware is preparing a new AS, retain the previous complete RT image
         // (or leave the raster untouched on first use) instead of doubling the
         // load with a Software trace on every frame.
-        if hardware_mode && !self.dxr_failed {
+        if hardware_mode && !self.dxr_failed && plan.effects.count() > 0 {
             if self.dxr_init.is_some() {
                 if !self.poll_dxr_initialization(device) && self.dxr.is_none() {
                     // First-use initialization has no active tracer yet. Keep
