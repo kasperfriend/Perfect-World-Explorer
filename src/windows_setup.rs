@@ -583,7 +583,7 @@ struct HostWindowPlacement {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
 struct Point {
     x: i32,
     y: i32,
@@ -817,14 +817,12 @@ pub fn resize_host_for_loading(handle: usize, width: u32, height: u32) {
         // Keep the restored window's origin rather than centering the loading
         // screen on the monitor. Clamp only when needed to keep it reachable.
         for _ in 0..4 {
-            let x = window_position.left.clamp(
-                work.left,
-                (work.right - outer_width).max(work.left),
-            );
-            let y = window_position.top.clamp(
-                work.top,
-                (work.bottom - outer_height).max(work.top),
-            );
+            let x = window_position
+                .left
+                .clamp(work.left, (work.right - outer_width).max(work.left));
+            let y = window_position
+                .top
+                .clamp(work.top, (work.bottom - outer_height).max(work.top));
             if SetWindowPos(
                 hwnd,
                 std::ptr::null_mut(),
@@ -2837,10 +2835,7 @@ mod tests {
                 bottom: 1060,
             },
         };
-        let kept = preserve_window_placement_origin(
-            placement,
-            Some(Point { x: 70, y: 90 }),
-        );
+        let kept = preserve_window_placement_origin(placement, Some(Point { x: 70, y: 90 }));
         assert_eq!(
             (
                 kept.normal_position.left,
