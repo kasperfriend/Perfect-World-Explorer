@@ -4995,7 +4995,7 @@ impl Renderer {
         p.draw_indexed(self.terrain_end..local_end, 0, 0..1);
         if !self.world_done {
             for page in &self.local_pages {
-                page.draw_selected_culled(&mut p, reflected, pass_kind, frustum, false);
+                page.draw_selected_culled(&self.device, &mut p, reflected, pass_kind, frustum, false);
             }
         }
         // Do not submit world pages on top of the same locally streamed
@@ -5030,7 +5030,7 @@ impl Renderer {
         p.draw_indexed(self.terrain_end..local_end, 0, 0..1);
         if !self.world_done {
             for page in &self.local_pages {
-                page.draw_selected_culled(&mut p, reflected, pass_kind, frustum, true);
+                page.draw_selected_culled(&self.device, &mut p, reflected, pass_kind, frustum, true);
             }
         }
         if self.world_done {
