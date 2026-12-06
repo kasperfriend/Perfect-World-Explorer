@@ -605,8 +605,7 @@ extern "system" {
 
 /// One decoded loading-screen picture and the GDI surface sized to the window.
 ///
-/// The artwork is decoded at its native dimensions and darkened behind the
-/// status strip once, on the loading thread, before the window is shown.
+/// A decoded loading-screen image and its native-size top-down GDI surface.
 struct LoadingArt {
     bits: Vec<u8>,
     width: u32,
@@ -639,7 +638,12 @@ impl LoadingArt {
         bits[12..14].copy_from_slice(&1u16.to_le_bytes());
         bits[14..16].copy_from_slice(&32u16.to_le_bytes());
         bits.extend_from_slice(&crate::loading_screen::to_bgra(&blended));
-        Ok(Self { bits, width, height, label })
+        Ok(Self {
+            bits,
+            width,
+            height,
+            label,
+        })
     }
 
     fn info(&self) -> &BitmapInfo {
@@ -1070,28 +1074,66 @@ fn centered_child_position(
 fn resize_child_windows(parent: Hwnd) {
     unsafe {
         let (width, height) = client_size(parent);
+
         // Keep the loading artwork at native size. Re-centre it when the host
         // returns to the saved renderer dimensions, without stretching it.
         let loading_class = wide("PerfectWorldExplorerLoading");
-        let mut loading = FindWindowExW(parent, std::ptr::null_mut(), loading_class.as_ptr(), std::ptr::null());
+        let mut loading = FindWindowExW(
+            parent,
+            std::ptr::null_mut(),
+            loading_class.as_ptr(),
+            std::ptr::null(),
+        );
         while !loading.is_null() {
             let (child_width, child_height) = client_size(loading);
             let (x, y) = centered_child_position(width, height, child_width, child_height);
-            if SetWindowPos(loading, std::ptr::null_mut(), x, y, child_width as i32, child_height as i32,
-                0x0004 | 0x0010 | 0x4000) == 0 {
+            if SetWindowPos(
+                loading,
+                std::ptr::null_mut(),
+                x,
+                y,
+                child_width as i32,
+                child_height as i32,
+                0x0004 | 0x0010 | 0x4000, // NOZORDER | NOACTIVATE | ASYNCWINDOWPOS
+            ) == 0
+            {
                 eprintln!("[Window] could not reposition native-size loading child");
             }
-            loading = FindWindowExW(parent, loading, loading_class.as_ptr(), std::ptr::null());
+            loading = FindWindowExW(
+                parent,
+                loading,
+                loading_class.as_ptr(),
+                std::ptr::null(),
+            );
         }
+
         // The renderer alone fills the restored host client area.
         let renderer_class = wide("Window Class");
-        let mut renderer = FindWindowExW(parent, std::ptr::null_mut(), renderer_class.as_ptr(), std::ptr::null());
+        let mut renderer = FindWindowExW(
+            parent,
+            std::ptr::null_mut(),
+            renderer_class.as_ptr(),
+            std::ptr::null(),
+        );
         while !renderer.is_null() {
-            if SetWindowPos(renderer, std::ptr::null_mut(), 0, 0, width as i32, height as i32,
-                0x0004 | 0x0010 | 0x4000) == 0 {
+            if SetWindowPos(
+                renderer,
+                std::ptr::null_mut(),
+                0,
+                0,
+                width as i32,
+                height as i32,
+                0x0004 | 0x0010 | 0x4000, // NOZORDER | NOACTIVATE | ASYNCWINDOWPOS
+            ) == 0
+            {
                 eprintln!("[Window] could not resize renderer child");
             }
-            renderer = FindWindowExW(parent, renderer, renderer_class.as_ptr(), std::ptr::null());
+            renderer = FindWindowExW(
+                parent,
+                renderer,
+                renderer_class.as_ptr(),
+                std::ptr::null(),
+            );
         }
     }
 }
@@ -1672,7 +1714,7 @@ fn loading_background(
     match LoadingArt::new(image, label.clone()) {
         Ok(art) => (Some(art), label),
         Err(error) => {
-            eprintln!("Loading screen artwork could not be fitted: {error}");
+            eprintln!("Loading screen artwork could not be prepared: {error}");
             (None, error)
         }
     }
