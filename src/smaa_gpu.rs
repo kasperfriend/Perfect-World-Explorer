@@ -504,4 +504,160 @@ mod tests {
         assert_eq!(area.dimensions(), (160, 560));
         assert_eq!(search.dimensions(), (64, 16));
     }
+
+        fn software_vulkan_device() -> (wgpu::Device, wgpu::Queue) {
+            let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+                backends: wgpu::Backends::VULKAN,
+                ..Default::default()
+            });
+            let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::LowPower,
+                compatible_surface: None,
+                force_fallback_adapter: true,
+            }))
+            .expect("software Vulkan adapter (lavapipe)");
+            pollster::block_on(adapter.request_device(
+                &wgpu::DeviceDescriptor {
+                    label: Some("AA software-Vulkan regression device"),
+                    required_features: wgpu::Features::empty(),
+                    required_limits: wgpu::Limits::downlevel_defaults(),
+                },
+                None,
+            ))
+            .expect("AA software-Vulkan device")
+        }
+
+        fn diagonal_rgba8(width: u32, height: u32) -> Vec<u8> {
+            let mut data = Vec::with_capacity((width * height * 4) as usize);
+            for y in 0..height {
+                for x in 0..width {
+                    let value = if x > y { 255 } else { 0 };
+                    data.extend_from_slice(&[value, value, value, 255]);
+                }
+            }
+            data
+        }
+
+        fn read_rgba8(
+            device: &wgpu::Device,
+            queue: &wgpu::Queue,
+            texture: &wgpu::Texture,
+            width: u32,
+            height: u32,
+        ) -> Vec<u8> {
+            let row_bytes = width * 4;
+            let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("AA software-Vulkan readback"),
+                size: u64::from(row_bytes) * u64::from(height),
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            });
+            let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("AA software-Vulkan readback"),
+            });
+            encoder.copy_texture_to_buffer(
+                wgpu::ImageCopyTexture {
+                    texture,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                wgpu::ImageCopyBuffer {
+                    buffer: &buffer,
+                    layout: wgpu::ImageDataLayout {
+                        offset: 0,
+                        bytes_per_row: Some(row_bytes),
+                        rows_per_image: Some(height),
+                    },
+                },
+                wgpu::Extent3d {
+                    width,
+                    height,
+                    depth_or_array_layers: 1,
+                },
+            );
+            queue.submit(Some(encoder.finish()));
+            let slice = buffer.slice(..);
+            let (sender, receiver) = std::sync::mpsc::channel();
+            slice.map_async(wgpu::MapMode::Read, move |result| {
+                let _ = sender.send(result);
+            });
+            device.poll(wgpu::Maintain::Wait);
+            receiver
+                .recv()
+                .expect("readback callback")
+                .expect("readback map");
+            let bytes = slice.get_mapped_range().to_vec();
+            buffer.unmap();
+            bytes
+        }
+
+        fn assert_nonblack_edge_result(bytes: &[u8]) {
+            let mut dark = 0usize;
+            let mut bright = 0usize;
+            let mut blended = 0usize;
+            for pixel in bytes.chunks_exact(4) {
+                let value = pixel[0];
+                dark += usize::from(value < 24);
+                bright += usize::from(value > 231);
+                blended += usize::from((24..=231).contains(&value));
+            }
+            assert!(dark > 100, "filtered frame lost its dark half ({dark} pixels)");
+            assert!(bright > 100, "filtered frame lost its bright half ({bright} pixels)");
+            assert!(blended > 0, "edge pass produced no antialiased transition pixels");
+        }
+
+    #[test]
+    #[ignore = "requires software Vulkan; run in the PR's lavapipe regression step"]
+    fn software_vulkan_smaa_keeps_scene_and_blends_a_diagonal() {
+        let (device, queue) = software_vulkan_device();
+        let (width, height) = (64u32, 64u32);
+        let format = wgpu::TextureFormat::Rgba8UnormSrgb;
+        let source = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("SMAA synthetic diagonal source"),
+            size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        let pixels = diagonal_rgba8(width, height);
+        queue.write_texture(
+            wgpu::ImageCopyTexture {
+                texture: &source,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            &pixels,
+            wgpu::ImageDataLayout {
+                offset: 0,
+                bytes_per_row: Some(width * 4),
+                rows_per_image: Some(height),
+            },
+            wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+        );
+        let target = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("SMAA synthetic diagonal target"),
+            size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let smaa = super::SmaaGpu::new(&device, &queue, format, (width, height))
+            .expect("SMAA pipelines initialize on software Vulkan");
+        smaa.present(
+            &device,
+            &queue,
+            &source.create_view(&Default::default()),
+            &target.create_view(&Default::default()),
+        );
+        device.poll(wgpu::Maintain::Wait);
+        assert_nonblack_edge_result(&read_rgba8(&device, &queue, &target, width, height));
+    }
 }
