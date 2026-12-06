@@ -2083,7 +2083,10 @@ impl World {
         // producer set changes, even when unrelated hooked roots are present.
         if *producer_activation_key != Some(key) {
             let mut static_census = [0usize; 4];
-            for producer in producers.iter_mut().filter(|producer| producer.hook.is_none()) {
+            for producer in producers
+                .iter_mut()
+                .filter(|producer| producer.hook.is_none())
+            {
                 let dx = producer.position[0] - x;
                 let dz = producer.position[2] - z;
                 let near = dx * dx + dz * dz <= radius * radius;
