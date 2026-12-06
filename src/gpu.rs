@@ -14170,9 +14170,7 @@ mod handoff_exit_tests {
         assert!(paint.contains("let draw_top = top.max(0).min(art.height as i32);"));
         let paint_compact = paint.split_whitespace().collect::<Vec<_>>().join(" ");
         assert!(
-            paint_compact.contains(
-                "draw_width as i32, rows, 0, draw_top, draw_width as i32, rows"
-            ),
+            paint_compact.contains("draw_width as i32, rows, 0, draw_top, draw_width as i32, rows"),
             "source and destination extents must match for a 1:1 bitmap copy"
         );
         assert!(
@@ -14272,7 +14270,9 @@ mod handoff_exit_tests {
             loading_restore
                 .find("GetWindowPlacement(hwnd, &mut live_placement)")
                 .unwrap()
-                < loading_restore.find("SetWindowPlacement(hwnd, &placement)").unwrap(),
+                < loading_restore
+                    .find("SetWindowPlacement(hwnd, &placement)")
+                    .unwrap(),
             "capture the user's final dragged position before restoring the host"
         );
         assert!(
