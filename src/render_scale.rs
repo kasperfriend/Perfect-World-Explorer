@@ -311,7 +311,7 @@ struct TaaParams {
     clipping_mode: u32,
     jitter_delta: vec2<f32>,
     history_weight: f32,
-    _pad2: f32,
+    history_filter: u32,
     _pad3: vec2<u32>,
 };
 @group(0) @binding(0) var frame: texture_2d<f32>;
@@ -339,6 +339,42 @@ struct TaaOut {
 fn clamp_pixel(p: vec2<i32>, size: vec2<i32>) -> vec2<i32> {
     return clamp(p, vec2<i32>(0), size - vec2<i32>(1));
 }
+fn sample_history_catmull_rom(uv: vec2<f32>, half_texel: vec2<f32>, size: vec2<i32>) -> vec3<f32> {
+    let dimensions = vec2<f32>(size);
+    let texel_size = 1.0 / dimensions;
+    let sample_pos = clamp(uv, half_texel, vec2<f32>(1.0) - half_texel) * dimensions;
+    let tex_pos1 = floor(sample_pos - vec2<f32>(0.5)) + vec2<f32>(0.5);
+    let f = sample_pos - tex_pos1;
+
+    // Catmull-Rom weights for a four-texel footprint on each axis.
+    let w0 = f * (-0.5 + f * (1.0 - 0.5 * f));
+    let w1 = vec2<f32>(1.0) + f * f * (-2.5 + 1.5 * f);
+    let w2 = f * (0.5 + f * (2.0 - 1.5 * f));
+    let w3 = f * f * (-0.5 + 0.5 * f);
+
+    // Combine the middle pair per axis so hardware bilinear filtering can
+    // evaluate their weighted contribution in one fetch.
+    let w12 = w1 + w2;
+    let offset12 = w2 / max(w12, vec2<f32>(1e-5));
+    let uv0 = clamp((tex_pos1 - vec2<f32>(1.0)) * texel_size, half_texel, vec2<f32>(1.0) - half_texel);
+    let uv12 = clamp((tex_pos1 + offset12) * texel_size, half_texel, vec2<f32>(1.0) - half_texel);
+    let uv3 = clamp((tex_pos1 + vec2<f32>(2.0)) * texel_size, half_texel, vec2<f32>(1.0) - half_texel);
+
+    var result = vec3<f32>(0.0);
+    result += textureSampleLevel(history_color, samp, vec2<f32>(uv0.x, uv0.y), 0.0).rgb * w0.x * w0.y;
+    result += textureSampleLevel(history_color, samp, vec2<f32>(uv12.x, uv0.y), 0.0).rgb * w12.x * w0.y;
+    result += textureSampleLevel(history_color, samp, vec2<f32>(uv3.x, uv0.y), 0.0).rgb * w3.x * w0.y;
+
+    result += textureSampleLevel(history_color, samp, vec2<f32>(uv0.x, uv12.y), 0.0).rgb * w0.x * w12.y;
+    result += textureSampleLevel(history_color, samp, vec2<f32>(uv12.x, uv12.y), 0.0).rgb * w12.x * w12.y;
+    result += textureSampleLevel(history_color, samp, vec2<f32>(uv3.x, uv12.y), 0.0).rgb * w3.x * w12.y;
+
+    result += textureSampleLevel(history_color, samp, vec2<f32>(uv0.x, uv3.y), 0.0).rgb * w0.x * w3.y;
+    result += textureSampleLevel(history_color, samp, vec2<f32>(uv12.x, uv3.y), 0.0).rgb * w12.x * w3.y;
+    result += textureSampleLevel(history_color, samp, vec2<f32>(uv3.x, uv3.y), 0.0).rgb * w3.x * w3.y;
+    return result;
+}
+
 fn rgb_to_ycocg(rgb: vec3<f32>) -> vec3<f32> {
     let co = rgb.r - rgb.b;
     let t = rgb.b + co * 0.5;
@@ -490,12 +526,17 @@ fn catmull_rom_weights(t: f32) -> vec4<f32> {
         clip_min = mean - sigma;
         clip_max = mean + sigma;
     }
-    let previous_color = textureSampleLevel(
-        history_color,
-        samp,
-        clamp(previous_uv, half_texel, vec2<f32>(1.0) - half_texel),
-        0.0
-    ).rgb;
+    var previous_color: vec3<f32>;
+    if params.history_filter == 1u {
+        previous_color = sample_history_catmull_rom(previous_uv, half_texel, history_size);
+    } else {
+        previous_color = textureSampleLevel(
+            history_color,
+            samp,
+            clamp(previous_uv, half_texel, vec2<f32>(1.0) - half_texel),
+            0.0
+        ).rgb;
+    }
     let previous_ycocg = rgb_to_ycocg(previous_color);
     let clipped_history = clamp(previous_ycocg, clip_min, clip_max);
     let resolved = mix(current.rgb, ycocg_to_rgb(clipped_history), history_weight);
@@ -628,7 +669,7 @@ struct TaaParams {
     clipping_mode: u32,
     jitter_delta: [f32; 2],
     history_weight: f32,
-    pad2: f32,
+    history_filter: u32,
     tail_pad: [u32; 2],
 }
 
@@ -1179,6 +1220,7 @@ impl RenderScale {
         apply_smaa: bool,
         history_scale: u8,
         history_clip: crate::view_settings::TaaHistoryClip,
+        history_filter: crate::view_settings::TaaHistoryFilter,
     ) {
         self.ensure_taa_targets(device, history_scale);
         if camera_cut {
@@ -1200,7 +1242,7 @@ impl RenderScale {
                 self.taa_previous_jitter.1 - self.taa_current_jitter.1,
             ],
             history_weight: 0.90,
-            pad2: 0.0,
+            history_filter: history_filter.shader_mode(),
             tail_pad: [0; 2],
         };
         queue.write_buffer(&self.taa_params, 0, bytemuck::bytes_of(&params));
@@ -2104,6 +2146,7 @@ mod tests {
         assert_eq!(std::mem::offset_of!(TaaParams, clipping_mode), 148);
         assert_eq!(std::mem::offset_of!(TaaParams, jitter_delta), 152);
         assert_eq!(std::mem::offset_of!(TaaParams, history_weight), 160);
+        assert_eq!(std::mem::offset_of!(TaaParams, history_filter), 164);
         assert_eq!(std::mem::offset_of!(TaaParams, tail_pad), 168);
         for sample in 1..=8 {
             let x = halton(sample, 2);
