@@ -11796,7 +11796,7 @@ pub fn run(
                                                                 (Aa::Smaa, "SMAA 1x (reference)"),
                                                             ] {
                                                                 let response = ui.add_enabled(
-                                                                    !vendor_native_aa,
+                                                                    true,
                                                                     egui::SelectableLabel::new(settings.antialiasing == mode, label),
                                                                 );
                                                                 if response.clicked() {
@@ -11804,7 +11804,7 @@ pub fn run(
                                                                 }
                                                             }
                                                             let smaa_taa = ui.add_enabled(
-                                                                !vendor_native_aa && settings.upscaling == crate::UpscaleMethod::Off,
+                                                                true,
                                                                 egui::SelectableLabel::new(settings.antialiasing == Aa::SmaaTaa, "SMAA + TAA (temporal hybrid)"),
                                                             );
                                                             if smaa_taa.clicked() {
@@ -11820,7 +11820,7 @@ pub fn run(
                                                                     && crate::quality_available(provider, crate::UpscaleQuality::NativeAa);
                                                                 let selected = settings.antialiasing == mode;
                                                                 let response = ui.add_enabled(
-                                                                    available && (!vendor_native_aa || selected),
+                                                                    available,
                                                                     egui::SelectableLabel::new(selected, label),
                                                                 );
                                                                 if response.clicked() {
@@ -11832,7 +11832,7 @@ pub fn run(
                                                                 (Aa::TaaU, "TAAU (stable temporal upscaling)"),
                                                             ] {
                                                                 let response = ui.add_enabled(
-                                                                    !vendor_native_aa && settings.upscaling == crate::UpscaleMethod::Off,
+                                                                    true,
                                                                     egui::SelectableLabel::new(settings.antialiasing == mode, label),
                                                                 );
                                                                 if response.clicked() {
@@ -11840,7 +11840,7 @@ pub fn run(
                                                                 }
                                                             }
                                                             let ssaa = ui.add_enabled(
-                                                                !vendor_native_aa && settings.upscaling == crate::UpscaleMethod::Off,
+                                                                true,
                                                                 egui::SelectableLabel::new(settings.antialiasing == Aa::Ssaa, "SSAA (Lanczos 2)"),
                                                             );
                                                             if ssaa.clicked() {
@@ -11925,12 +11925,6 @@ pub fn run(
                                                         settings.upscaling = crate::UpscaleMethod::Off;
                                                         settings.upscale_quality = crate::UpscaleQuality::Quality;
                                                     }
-                                                    // Leaving a vendor-native AA mode must also disable the provider
-                                                    // that supplied it; otherwise "Off" would leave Native AA running.
-                                                    if vendor_native_aa && settings.antialiasing == Aa::Off {
-                                                        settings.upscaling = crate::UpscaleMethod::Off;
-                                                        settings.upscale_quality = crate::UpscaleQuality::Quality;
-                                                    }
                                                     match settings.antialiasing {
                                                         Aa::Dlaa=>{settings.upscaling=crate::UpscaleMethod::Dlss;settings.upscale_quality=crate::UpscaleQuality::NativeAa;}
                                                         Aa::Fsr3NativeAa=>{settings.upscaling=crate::UpscaleMethod::Fsr3;settings.upscale_quality=crate::UpscaleQuality::NativeAa;}
@@ -11941,7 +11935,7 @@ pub fn run(
                                                         Aa::Fxaa|Aa::Mlaa|Aa::Smaa if settings.upscaling!=crate::UpscaleMethod::Off && settings.upscaling!=crate::UpscaleMethod::Fsr1=>settings.upscaling=crate::UpscaleMethod::Off,
                                                         _=>{}
                                                     }
-                                                    ui.label(egui::RichText::new("SMAA 1x uses reference luma-edge detection, diagonal/corner searches and the reference area/search lookup textures; SMAA + TAA feeds that spatial resolve into the temporal reprojection pass at native resolution. It is a viewer hybrid, not a claim of reference SMAA T2x. FXAA is the faster single-pass option; MLAA is a simpler two-pass morphological filter. TAA uses stable-projection depth/object-motion reprojection, disocclusion rejection and neighborhood-clipped history; optional 200% history runs at twice the output dimensions per axis and resolves with Mitchell-Netravali filtering; choose AABB or variance clipping and bilinear or Catmull-Rom history sampling. TAAU reconstructs directly into display-resolution history from a 50%–100% render scale using clamped Catmull–Rom, YCoCg neighborhood clipping and motion-adaptive feedback. SSAA uses a continuous 100%–200% render-scale slider and a Lanczos-2 resolve. DLAA, FSR Native AA and XeSS Native AA use each vendor's temporal native-resolution reconstruction and require the matching SDK/GPU. TAA/TAAU/SSAA require Upscaling Off; FXAA/MLAA/SMAA can follow FSR 1. Vendor-native AA modes lock out other AA choices until switched Off.").small().weak());egui::ComboBox::from_label("Anisotropic filtering").selected_text(format!("{}x",settings.anisotropy)).show_ui(ui,|ui|{for level in [1u8,2,4,8,16]{ui.selectable_value(&mut settings.anisotropy,level,format!("{level}x"));}});ui.label(egui::RichText::new("Improves texture sharpness at grazing angles. Restart the viewer after changing this value.").small().weak());let upscaling_off=settings.upscaling==crate::UpscaleMethod::Off;
+                                                    ui.label(egui::RichText::new("SMAA 1x uses reference luma-edge detection, diagonal/corner searches and the reference area/search lookup textures; SMAA + TAA feeds that spatial resolve into the temporal reprojection pass at native resolution. It is a viewer hybrid, not a claim of reference SMAA T2x. FXAA is the faster single-pass option; MLAA is a simpler two-pass morphological filter. TAA uses stable-projection depth/object-motion reprojection, disocclusion rejection and neighborhood-clipped history; optional 200% history runs at twice the output dimensions per axis and resolves with Mitchell-Netravali filtering; choose AABB or variance clipping and bilinear or Catmull-Rom history sampling. TAAU reconstructs directly into display-resolution history from a 50%–100% render scale using clamped Catmull–Rom, YCoCg neighborhood clipping and motion-adaptive feedback. SSAA uses a continuous 100%–200% render-scale slider and a Lanczos-2 resolve. DLAA, FSR Native AA and XeSS Native AA use each vendor's temporal native-resolution reconstruction and require the matching SDK/GPU. TAA/TAAU/SSAA require Upscaling Off; FXAA/MLAA/SMAA can follow FSR 1. Switching away from DLAA, FSR Native AA or XeSS Native AA automatically releases its provider; choosing another Native AA entry switches directly to that provider.").small().weak());egui::ComboBox::from_label("Anisotropic filtering").selected_text(format!("{}x",settings.anisotropy)).show_ui(ui,|ui|{for level in [1u8,2,4,8,16]{ui.selectable_value(&mut settings.anisotropy,level,format!("{level}x"));}});ui.label(egui::RichText::new("Improves texture sharpness at grazing angles. Restart the viewer after changing this value.").small().weak());let upscaling_off=settings.upscaling==crate::UpscaleMethod::Off;
                                                     let is_ssaa=settings.antialiasing.is_supersampling();
                                                     let resolution_min=if settings.antialiasing==Aa::TaaU{50.0}else if is_ssaa{100.0}else{10.0};
                                                     let resolution_max=if settings.antialiasing==Aa::TaaU{100.0}else{200.0};
