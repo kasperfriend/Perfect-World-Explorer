@@ -39,9 +39,15 @@
 
 use std::collections::{HashMap, HashSet};
 
+// Standalone visibility tests compile this file as their crate root;
+// production builds share the crate-wide policy with terrain.
+#[cfg(test)]
 #[path = "lod_policy.rs"]
 mod lod_policy;
+#[cfg(test)]
 use self::lod_policy::UnifiedLodPolicy;
+#[cfg(not(test))]
+use crate::lod_policy::UnifiedLodPolicy;
 
 /// Native write sites and constants, kept for traceability.
 #[allow(dead_code)]
