@@ -424,7 +424,10 @@ impl Residency {
                     census.evicted += usize::from(self.remove_block(key));
                     continue;
                 }
-                let current = self.blocks.get(&key).map(|block| (block.level, block.cases));
+                let current = self
+                    .blocks
+                    .get(&key)
+                    .map(|block| (block.level, block.cases));
                 if current == Some((level, cases)) {
                     continue;
                 }
@@ -1142,11 +1145,7 @@ mod tests {
         let win = window(0, 0, 4, 1);
         let mut residency = Residency::default();
         residency
-            .update_stitched_parallel(
-                &win,
-                |_, _| (3, [0; 4]),
-                |x, _, _, _| Ok(block(x as f32)),
-            )
+            .update_stitched_parallel(&win, |_, _| (3, [0; 4]), |x, _, _, _| Ok(block(x as f32)))
             .unwrap();
         let original = residency.snapshot(&win);
 
@@ -1186,11 +1185,7 @@ mod tests {
             .update_stitched(&win, |_, _| (3, [0; 4]), |_, _, _| Ok(block(1.0)))
             .unwrap();
         residency
-            .update_stitched(
-                &win,
-                |_, _| (3, [0, 0, 0, 1]),
-                |_, _, _| Ok(block(2.0)),
-            )
+            .update_stitched(&win, |_, _| (3, [0, 0, 0, 1]), |_, _, _| Ok(block(2.0)))
             .unwrap();
 
         let calls = std::cell::Cell::new(0);
@@ -1230,7 +1225,9 @@ mod tests {
         assert!(residency.variants.len() <= MAX_VARIANT_CACHE_ENTRIES);
         assert!(residency.variant_bytes <= MAX_VARIANT_CACHE_BYTES);
         assert!(!residency.variants.contains_key(&((0, 0), 3, [0; 4])));
-        assert!(residency.variants.contains_key(&((count - 1, 0), 3, [0; 4])));
+        assert!(residency
+            .variants
+            .contains_key(&((count - 1, 0), 3, [0; 4])));
     }
 
     #[test]
