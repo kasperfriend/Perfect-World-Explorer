@@ -1,6 +1,6 @@
 //! Optional canopy-transmittance volumetric shafts for Raywatcher.
 //!
-//! The only scene rays in this effect are the two 512x512 light-space maps.
+//! The only scene rays in this effect are the two 768x768 light-space maps.
 //! The quarter-resolution fog march samples those maps; it never traces a
 //! shadow ray. The CPU helpers below are the reference for the shader's
 //! transmittance, phase, step-distribution and temporal-rejection rules.
@@ -10,7 +10,7 @@ use glam::{Mat4, Vec3};
 #[cfg(not(target_arch = "wasm32"))]
 use std::time::Instant;
 
-pub const SHAFT_MAP_SIZE: u32 = 512;
+pub const SHAFT_MAP_SIZE: u32 = 768;
 const SHAFT_MAP_COVERAGE: f32 = 2048.0;
 const SHAFT_MAX_DISTANCE: f32 = 4096.0;
 const MAX_FOG_START_DISTANCE: f32 = 1024.0;
@@ -367,14 +367,14 @@ mod gpu {
         );
         let sun = tracked_texture(
             device,
-            "raywatcher canopy sun transmittance 512",
+            "raywatcher canopy sun transmittance 768",
             SHAFT_MAP_SIZE,
             SHAFT_MAP_SIZE,
             wgpu::TextureFormat::Rgba16Float,
         );
         let moon = tracked_texture(
             device,
-            "raywatcher canopy moon transmittance 512",
+            "raywatcher canopy moon transmittance 768",
             SHAFT_MAP_SIZE,
             SHAFT_MAP_SIZE,
             wgpu::TextureFormat::Rgba16Float,
@@ -1318,7 +1318,7 @@ mod gpu {
                 );
                 let started = Instant::now();
                 let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                    label: Some("raywatcher canopy sun shaft map 512x512"),
+                    label: Some("raywatcher canopy sun shaft map 768x768"),
                     timestamp_writes: None,
                 });
                 pass.set_pipeline(&self.shaft_sun_pipeline);
@@ -1340,7 +1340,7 @@ mod gpu {
                 );
                 let started = Instant::now();
                 let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                    label: Some("raywatcher canopy moon shaft map 512x512"),
+                    label: Some("raywatcher canopy moon shaft map 768x768"),
                     timestamp_writes: None,
                 });
                 pass.set_pipeline(&self.shaft_moon_pipeline);
@@ -1748,8 +1748,8 @@ fn trace_shaft(origin: vec3<f32>) -> vec4<f32> {
 
 @compute @workgroup_size(8, 8, 1)
 fn shaft_map_sun(@builtin(global_invocation_id) id: vec3<u32>) {
-    if id.x >= 512u || id.y >= 512u { return; }
-    let uv = (vec2<f32>(id.xy) + vec2<f32>(0.5)) / 512.0;
+    if id.x >= 768u || id.y >= 768u { return; }
+    let uv = (vec2<f32>(id.xy) + vec2<f32>(0.5)) / 768.0;
     let origin = shaft.eye.xyz
         + shaft.right.xyz * ((uv.x - 0.5) * shaft.map.x)
         + shaft.up.xyz * ((uv.y - 0.5) * shaft.map.x);
@@ -1758,8 +1758,8 @@ fn shaft_map_sun(@builtin(global_invocation_id) id: vec3<u32>) {
 
 @compute @workgroup_size(8, 8, 1)
 fn shaft_map_moon(@builtin(global_invocation_id) id: vec3<u32>) {
-    if id.x >= 512u || id.y >= 512u { return; }
-    let uv = (vec2<f32>(id.xy) + vec2<f32>(0.5)) / 512.0;
+    if id.x >= 768u || id.y >= 768u { return; }
+    let uv = (vec2<f32>(id.xy) + vec2<f32>(0.5)) / 768.0;
     let origin = shaft.eye.xyz
         + shaft.right.xyz * ((uv.x - 0.5) * shaft.map.x)
         + shaft.up.xyz * ((uv.y - 0.5) * shaft.map.x);
@@ -1813,7 +1813,7 @@ fn map_visibility(map_tex: texture_2d<f32>, uv: vec2<f32>, sample_depth: f32) ->
     let dim = vec2<i32>(textureDimensions(map_tex));
     // The old integer lookup produced razor-sharp one-map-texel transitions.
     // Bilinear filtering makes leaf gaps and object silhouettes blend smoothly
-    // across adjacent 512x512 shaft texels rather than snapping between them.
+    // across adjacent 768x768 shaft texels rather than snapping between them.
     let sample_pos = uv * vec2<f32>(dim) - vec2<f32>(0.5);
     let base = vec2<i32>(floor(sample_pos));
     let frac = fract(sample_pos);
