@@ -1241,22 +1241,23 @@ impl RenderScale {
                 self.taa_previous_jitter.0 - self.taa_current_jitter.0,
                 self.taa_previous_jitter.1 - self.taa_current_jitter.1,
             ],
-            history_weight: 0.90,
+            // The SMAA hybrid applies its spatial resolve after temporal accumulation;
+            // a lower history weight helps it track camera motion without dragging edges.
+            history_weight: if apply_smaa { 0.76 } else { 0.90 },
             history_filter: history_filter.shader_mode(),
             tail_pad: [0; 2],
         };
         queue.write_buffer(&self.taa_params, 0, bytemuck::bytes_of(&params));
 
         let source_view = self.view();
-        // SMAA + TAA is a native-resolution hybrid: SMAA performs its
-        // subpixel edge search first, then temporal reprojection stabilizes
-        // the spatial result over the camera's eight-phase jitter sequence.
-        // It deliberately stays at 1.0x so depth and motion remain aligned.
-        let smaa_resolved = if apply_smaa {
+        // Temporal accumulation must see the unfiltered jittered samples. Applying
+        // SMAA before history made every frame spatially softer and accumulated that
+        // softness for the full history lifetime. Reserve a native output target and
+        // apply one SMAA resolve after the TAA frame has been reconstructed.
+        let smaa_output_view = if apply_smaa {
             self.ensure_aa_frame(device);
             if self.smaa.is_none() && !self.smaa_failed {
-                match crate::smaa_gpu::SmaaGpu::new(device, queue, self.format, self.output_extent)
-                {
+                match crate::smaa_gpu::SmaaGpu::new(device, queue, self.format, self.output_extent) {
                     Ok(smaa) => self.smaa = Some(smaa),
                     Err(error) => {
                         eprintln!(
@@ -1266,19 +1267,16 @@ impl RenderScale {
                     }
                 }
             }
-            self.smaa.as_ref().map(|smaa| {
-                let view = self
-                    .aa_frame
+            self.smaa.as_ref().map(|_| {
+                self.aa_frame
                     .as_ref()
                     .unwrap()
-                    .create_view(&Default::default());
-                smaa.present(device, queue, &source_view, &view);
-                view
+                    .create_view(&Default::default())
             })
         } else {
             None
         };
-        let current_view = smaa_resolved.as_ref().unwrap_or(&source_view);
+        let current_view = &source_view;
         let depth_view = depth.create_view(&wgpu::TextureViewDescriptor {
             aspect: wgpu::TextureAspect::All,
             ..Default::default()
@@ -1389,7 +1387,7 @@ impl RenderScale {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("TAA resolved frame present"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: target,
+                    view: smaa_output_view.as_ref().unwrap_or(target),
                     resolve_target: None,
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
@@ -1409,6 +1407,10 @@ impl RenderScale {
             pass.draw(0..3, 0..1);
         }
         queue.submit(Some(encoder.finish()));
+
+        if let (Some(smaa), Some(smaa_input)) = (self.smaa.as_ref(), smaa_output_view.as_ref()) {
+            smaa.present(device, queue, smaa_input, target);
+        }
 
         self.taa_history_index = next_index;
         self.taa_history_valid = true;

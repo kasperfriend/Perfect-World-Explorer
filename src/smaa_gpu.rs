@@ -252,6 +252,9 @@ impl SmaaGpu {
                 bind_group_layouts: &[&blend_layout],
                 push_constant_ranges: &[],
             });
+        // Capture backend-specific pipeline validation failures (including target-format
+        // mismatches) instead of keeping an invalid pipeline that presents a black frame.
+        device.push_error_scope(wgpu::ErrorFilter::Validation);
         let edge_pipeline = pipeline(
             device,
             "SMAA reference luma edge detection",
@@ -302,6 +305,9 @@ impl SmaaGpu {
             }),
             crate::mem_stats::Category::Other,
         );
+        if let Some(error) = pollster::block_on(device.pop_error_scope()) {
+            return Err(format!("SMAA pipeline validation failed: {error}"));
+        }
         Ok(Self {
             extent,
             edge_target: tracked_target(
