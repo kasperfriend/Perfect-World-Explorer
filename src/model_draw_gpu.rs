@@ -257,7 +257,6 @@ pub struct Draw {
     instance_buffer: std::sync::Arc<crate::mem_stats::TrackedGpuBuffer>,
     culled_instance_buffer: std::sync::Arc<crate::mem_stats::TrackedGpuBuffer>,
     instance_cull_bounds: crate::mem_stats::TrackedGpuBuffer,
-    instance_cull_count: crate::mem_stats::TrackedGpuBuffer,
     instance_cull_args: crate::mem_stats::TrackedGpuBuffer,
     instance_cull_mesh_count: u32,
     instance_culling_enabled: std::cell::Cell<bool>,
@@ -766,14 +765,6 @@ impl Draw {
             }),
             crate::mem_stats::Category::Other,
         );
-        let instance_cull_count = crate::mem_stats::TrackedGpuBuffer::new(
-            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("static model instance visible counter"),
-                contents: bytemuck::bytes_of(&0u32),
-                usage: wgpu::BufferUsages::STORAGE,
-            }),
-            crate::mem_stats::Category::Other,
-        );
         let skin_params_stride = raster::aligned_uniform_stride(
             std::mem::size_of::<raster::SkinParams>() as u64,
             u64::from(device.limits().min_uniform_buffer_offset_alignment),
@@ -926,10 +917,16 @@ impl Draw {
                 first_instance: 0,
             });
         }
+        let mut instance_cull_output = Vec::with_capacity(
+            std::mem::size_of::<u32>()
+                + std::mem::size_of_val(instance_draw_args.as_slice()),
+        );
+        instance_cull_output.extend_from_slice(bytemuck::bytes_of(&0u32));
+        instance_cull_output.extend_from_slice(bytemuck::cast_slice(&instance_draw_args));
         let instance_cull_args = crate::mem_stats::TrackedGpuBuffer::new(
             device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("static model per-mesh indirect draw arguments"),
-                contents: bytemuck::cast_slice(&instance_draw_args),
+                label: Some("static model cull counter and indirect draw arguments"),
+                contents: &instance_cull_output,
                 usage: wgpu::BufferUsages::STORAGE
                     | wgpu::BufferUsages::INDIRECT
                     | wgpu::BufferUsages::COPY_DST,
@@ -963,7 +960,6 @@ impl Draw {
             instance_buffer,
             culled_instance_buffer,
             instance_cull_bounds,
-            instance_cull_count,
             instance_cull_args,
             instance_cull_mesh_count,
             instance_culling_enabled: std::cell::Cell::new(false),
@@ -1772,7 +1768,6 @@ impl Draw {
             &self.instance_buffer,
             &self.instance_cull_bounds,
             &self.culled_instance_buffer,
-            &self.instance_cull_count,
             &self.instance_cull_args,
             &params,
         );
@@ -1797,7 +1792,7 @@ impl Draw {
         let slot = self.active_uniform_slot.load(Ordering::Relaxed) as usize;
         if self.instance_culling_enabled.get() {
             self.receiver.set_pipeline(pass);
-            let mut args_index = 0u64;
+            let mut args_index = std::mem::size_of::<u32>() as u64;
             for (index, mesh) in self.meshes.iter().enumerate() {
                 let Some(mesh) = mesh else { continue };
                 if self.alpha_meshes.binary_search(&index).is_ok() {
