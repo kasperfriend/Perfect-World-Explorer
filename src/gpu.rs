@@ -11131,10 +11131,9 @@ pub fn run(
                                             camera_jumped,
                                             settings.taa_history_scale,
                                             max_texture_dimension,
-                                            !matches!(
-                                                settings.antialiasing,
-                                                crate::view_settings::Antialiasing::SmaaTaa
-                                            ),
+                                            // Until output-space reprojection is validated with camera
+                                            // motion, TAAU stays unjittered to avoid visible image shake.
+                                            settings.antialiasing == crate::view_settings::Antialiasing::Taa,
                                         ),
                                         None => unjittered_vp,
                                     },
