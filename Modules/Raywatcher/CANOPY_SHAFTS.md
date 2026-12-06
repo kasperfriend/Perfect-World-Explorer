@@ -1,4 +1,4 @@
-See [GODRAYS.md](GODRAYS.md) for the separate volumetric god-ray pass and its controls.
+See [GODRAYS.md](GODRAYS.md) for the separate volumetric god-ray pass and its controls. Canopy fog/shafts and god rays retain independent media and histories; when both are enabled, both layers are composited rather than one suppressing the other.
 
 # Raywatcher canopy-transmittance shafts
 
