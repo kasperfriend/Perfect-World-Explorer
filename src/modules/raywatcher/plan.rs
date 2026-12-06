@@ -393,6 +393,10 @@ pub struct Settings {
     pub godrays_enabled: bool,
     /// Additive HDR radiance multiplier (0..=4).
     pub godrays_intensity: f32,
+    /// Independent volumetric medium extinction coefficient.
+    pub godrays_medium_density: f32,
+    /// Vertical scale over which the god-ray medium density rises.
+    pub godrays_medium_height: f32,
     /// World-space maximum integration distance (256..=4096).
     pub godrays_max_distance: f32,
     /// Independent half-resolution march quality.
@@ -455,6 +459,8 @@ impl Default for Settings {
             canopy_resolution_scale: 4,
             godrays_enabled: false,
             godrays_intensity: 1.0,
+            godrays_medium_density: 0.00042,
+            godrays_medium_height: 768.0,
             godrays_max_distance: 2048.0,
             godrays_quality: super::godrays::GodRayQuality::Medium,
             godrays_moon_enabled: true,
@@ -513,6 +519,8 @@ impl Settings {
             self.canopy_resolution_scale = 4;
         }
         self.godrays_intensity = finite_or(self.godrays_intensity, 1.0).clamp(0.0, 4.0);
+        self.godrays_medium_density = finite_or(self.godrays_medium_density, 0.00042).clamp(0.0, 0.002);
+        self.godrays_medium_height = finite_or(self.godrays_medium_height, 768.0).clamp(128.0, 2048.0);
         self.godrays_max_distance =
             finite_or(self.godrays_max_distance, 2048.0).clamp(256.0, 4096.0);
     }
