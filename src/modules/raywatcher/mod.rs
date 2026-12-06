@@ -39,6 +39,7 @@ pub mod dxr;
 pub mod frame;
 pub mod godrays;
 pub mod harvest;
+pub mod light_visibility;
 pub mod plan;
 pub mod shade;
 
