@@ -128,11 +128,19 @@ impl GpuAnimationClip {
             if track.position.keys.is_empty()
                 || track.position.frames.len() != track.position.keys.len()
                 || track.position.fps <= 0
-                || track.position.frames.windows(2).any(|pair| pair[0] >= pair[1])
+                || track
+                    .position
+                    .frames
+                    .windows(2)
+                    .any(|pair| pair[0] >= pair[1])
                 || track.rotation.keys.is_empty()
                 || track.rotation.frames.len() != track.rotation.keys.len()
                 || track.rotation.fps <= 0
-                || track.rotation.frames.windows(2).any(|pair| pair[0] >= pair[1])
+                || track
+                    .rotation
+                    .frames
+                    .windows(2)
+                    .any(|pair| pair[0] >= pair[1])
             {
                 return Err("GPU animation contains an empty or invalid channel".into());
             }
@@ -151,7 +159,10 @@ impl GpuAnimationClip {
             let rotation_offset = u32::try_from(keys.len())
                 .map_err(|_| "GPU animation rotation key offset exceeds u32")?;
             for (&frame, &value) in track.rotation.frames.iter().zip(&track.rotation.keys) {
-                let length_squared = value.iter().map(|component| component * component).sum::<f32>();
+                let length_squared = value
+                    .iter()
+                    .map(|component| component * component)
+                    .sum::<f32>();
                 if !frame.is_finite()
                     || value.iter().any(|component| !component.is_finite())
                     || !length_squared.is_finite()
@@ -166,8 +177,7 @@ impl GpuAnimationClip {
                 });
             }
             packed_tracks.push(GpuAnimationTrack {
-                bone: u32::try_from(bone)
-                    .map_err(|_| "GPU animation bone index exceeds u32")?,
+                bone: u32::try_from(bone).map_err(|_| "GPU animation bone index exceeds u32")?,
                 position_offset,
                 position_count: u32::try_from(track.position.keys.len())
                     .map_err(|_| "GPU animation position track exceeds u32")?,
@@ -767,9 +777,7 @@ mod tests {
     fn packed_action_content_key_is_stable_across_pose_action_indices() {
         let tracks = [track(1, 5.0)];
         let bones = [1usize];
-        let first = GpuAnimationClip::pack(&tracks, &bones, 3)
-            .unwrap()
-            .unwrap();
+        let first = GpuAnimationClip::pack(&tracks, &bones, 3).unwrap().unwrap();
         let second = GpuAnimationClip::pack(&tracks, &bones, 91)
             .unwrap()
             .unwrap();
@@ -865,7 +873,10 @@ mod tests {
         assert_eq!(hierarchy.animation_seconds, 0.0);
         assert_eq!(clip.tracks.len(), 2);
         assert_eq!(
-            clip.tracks.iter().map(|track| track.bone).collect::<Vec<_>>(),
+            clip.tracks
+                .iter()
+                .map(|track| track.bone)
+                .collect::<Vec<_>>(),
             [0, 1]
         );
 
