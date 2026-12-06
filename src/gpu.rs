@@ -7726,12 +7726,11 @@ impl Renderer {
             self.reflection_cached_view = None;
             self.reflection_cached_plane = None;
         }
-        self.scene_passes = 1
-            + visible
-                .iter()
-                .filter(|batch| !batch.simple)
-                .map(|_| if rt_water_reflections { 1 } else { 2 })
-                .sum::<u32>();
+        self.scene_passes = 1 + visible
+            .iter()
+            .filter(|batch| !batch.simple)
+            .map(|_| if rt_water_reflections { 1 } else { 2 })
+            .sum::<u32>();
         if skip_reflection_update {
             self.scene_passes = self.scene_passes.saturating_sub(1);
         }
