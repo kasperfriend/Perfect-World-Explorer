@@ -650,16 +650,26 @@ fn append_character_rig(
         .map(|design| design.customize.body_id)
         .unwrap_or(0);
 
+    let default_ini_present = assets.contains(&default_path);
+    let body_skin = class.body_skin(gender, default_body_id);
+    let head_skin = class.head_skin(gender, default_body_id);
+    let face_bon = class.face_asset(gender, default_body_id, "bon");
+    let face_ski = class.face_asset(gender, default_body_id, "ski");
+    let head_present = assets.has_head_skin(class, gender, default_body_id);
+    let face_present = assets.has_face_rig(class, gender, default_body_id);
+
     writeln!(
         out,
-        "\n{} — default INI: {}; complete body/head/face variants: {}",
+        "\n{} — default INI: {}; body variants: {}; separate head SKI: {}; separate face BON/SKI: {}",
         label,
-        if default_design.is_ok() { "valid" } else { "unavailable" },
-        body_variants.len()
+        if default_ini_present { "present" } else { "missing (neutral fallback)" },
+        body_variants.len(),
+        if head_present { "available" } else { "missing" },
+        if face_present { "available" } else { "missing" }
     ).unwrap();
     writeln!(out, "  body ECM: {}", body_path).unwrap();
-    if !assets.contains(&default_path) {
-        writeln!(out, "  default INI missing: {default_path}").unwrap();
+    if !default_ini_present {
+        writeln!(out, "  default INI missing: {default_path}; neutral customization values are used").unwrap();
     }
     if let Err(error) = &default_design {
         writeln!(out, "  default design: {}", compact(error, 420)).unwrap();
@@ -667,7 +677,7 @@ fn append_character_rig(
     if !body_variants.is_empty() {
         writeln!(
             out,
-            "  complete body IDs: {}",
+            "  body variant IDs: {}",
             body_variants
                 .iter()
                 .take(16)
@@ -677,10 +687,6 @@ fn append_character_rig(
         ).unwrap();
     }
 
-    let body_skin = class.body_skin(gender, default_body_id);
-    let head_skin = class.head_skin(gender, default_body_id);
-    let face_bon = class.face_asset(gender, default_body_id, "bon");
-    let face_ski = class.face_asset(gender, default_body_id, "ski");
     let body_status = skin_status(assets, &body_skin);
     let head_status = skin_status(assets, &head_skin);
     let face_bon_status = skeleton_status(assets, &face_bon);
