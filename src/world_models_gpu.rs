@@ -1655,6 +1655,7 @@ pub struct World {
     /// Reused candidate/order/transform storage for opaque static-model batches.
     instance_candidates: Vec<(usize, Option<(usize, u32)>, Option<u64>, usize)>,
     instance_transforms: Vec<crate::model_receiver_gpu::InstanceData>,
+    instance_cull_bounds_scratch: Vec<crate::model_receiver_gpu::InstanceCullBounds>,
     /// Non-representative slots are skipped while their representative issues
     /// one instanced draw for the complete same-asset batch.
     instanced_members: Vec<u32>,
@@ -1914,6 +1915,9 @@ impl World {
             main_visibility_indices: Vec::new(),
             instance_candidates: Vec::new(),
             instance_transforms: Vec::with_capacity(
+                crate::model_receiver_gpu::InstanceData::CAPACITY,
+            ),
+            instance_cull_bounds_scratch: Vec::with_capacity(
                 crate::model_receiver_gpu::InstanceData::CAPACITY,
             ),
             instanced_members: Vec::new(),
@@ -3227,6 +3231,8 @@ impl World {
             current_visibility_revision,
             instance_candidates,
             instance_transforms,
+            instance_cull_bounds_scratch,
+            frustum,
             instanced_members,
             draw_marker_generation,
             preupdated_slots,
@@ -3567,6 +3573,51 @@ impl World {
                         .is_ok()
                 });
                 if batched {
+                    // Static opaque groups upload one compacted instance stream.
+                    // Animated poses and placements without authored/conservative
+                    // world bounds retain the original direct/instanced path.
+                    if batch_key.1.is_none() {
+                        if let (Some(planes), Some(view_encoder)) =
+                            (frustum, encoder.as_deref_mut())
+                        {
+                            instance_cull_bounds_scratch.clear();
+                            let mut complete_bounds = true;
+                            for &(_, _, _, index) in batch {
+                                match static_world_bounds.get(index).copied().flatten() {
+                                    Some((center, radius))
+                                        if radius.is_finite()
+                                            && radius >= 0.0
+                                            && center.iter().all(|value| value.is_finite()) =>
+                                    {
+                                        instance_cull_bounds_scratch.push(
+                                            crate::model_receiver_gpu::InstanceCullBounds {
+                                                sphere: [center[0], center[1], center[2], radius],
+                                            },
+                                        );
+                                    }
+                                    _ => {
+                                        complete_bounds = false;
+                                        break;
+                                    }
+                                }
+                            }
+                            if complete_bounds
+                                && instance_cull_bounds_scratch.len() == batch.len()
+                            {
+                                if let Some(draw) = slots[representative].draw.as_ref() {
+                                    // Failure only disables this optimization; the
+                                    // regular retained instanced draw remains valid.
+                                    let _ = draw.prepare_instance_culling(
+                                        device,
+                                        queue,
+                                        view_encoder,
+                                        &planes,
+                                        instance_cull_bounds_scratch,
+                                    );
+                                }
+                            }
+                        }
+                    }
                     for &(_, _, _, index) in &batch[1..] {
                         instanced_members[index] = marker_generation;
                         slots[index].geometry_dirty = true;
