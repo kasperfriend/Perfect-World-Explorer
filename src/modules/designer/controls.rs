@@ -101,361 +101,361 @@ pub(crate) fn show(
         });
 
     if face_available {
-    egui::CollapsingHeader::new("Face shape and complexion").show(ui, |ui| {
-        changed |= shape_combo(ui, state, catalog, design, 0, "Face shape 1", 0);
-        changed |= shape_combo(ui, state, catalog, design, 0, "Face shape 2", 1);
-        slider!(
-            ui,
-            "BlendFace",
-            "blendFaceShape",
-            blend_face_shape,
-            "Shape blend"
-        );
-        changed |= texture_combo(ui, state, catalog, design, 0, "Face texture", FaceId::Face);
-        ui.horizontal(|ui| {
-            id!(ui, id_third_eye, "Third-eye GFX ID");
+        egui::CollapsingHeader::new("Face shape and complexion").show(ui, |ui| {
+            changed |= shape_combo(ui, state, catalog, design, 0, "Face shape 1", 0);
+            changed |= shape_combo(ui, state, catalog, design, 0, "Face shape 2", 1);
+            slider!(
+                ui,
+                "BlendFace",
+                "blendFaceShape",
+                blend_face_shape,
+                "Shape blend"
+            );
+            changed |= texture_combo(ui, state, catalog, design, 0, "Face texture", FaceId::Face);
+            ui.horizontal(|ui| {
+                id!(ui, id_third_eye, "Third-eye GFX ID");
+            });
         });
-    });
 
-    egui::CollapsingHeader::new("Forehead, temples and cheeks").show(ui, |ui| {
-        slider!(
-            ui,
-            "Forehead",
-            "offsetForeheadH",
-            offset_forehead_h,
-            "Forehead horizontal"
-        );
-        slider!(
-            ui,
-            "Forehead",
-            "offsetForeheadV",
-            offset_forehead_v,
-            "Forehead vertical"
-        );
-        slider!(
-            ui,
-            "Forehead",
-            "offsetForeheadZ",
-            offset_forehead_z,
-            "Forehead depth"
-        );
-        slider!(
-            ui,
-            "Forehead",
-            "rotateForehead",
-            rotate_forehead,
-            "Forehead rotation"
-        );
-        slider!(
-            ui,
-            "Forehead",
-            "scaleForehead",
-            scale_forehead,
-            "Forehead scale"
-        );
-        slider!(
-            ui,
-            "YokeBone",
-            "offsetYokeBoneH",
-            offset_yoke_bone_h,
-            "Temple horizontal"
-        );
-        slider!(
-            ui,
-            "YokeBone",
-            "offsetYokeBoneV",
-            offset_yoke_bone_v,
-            "Temple vertical"
-        );
-        slider!(
-            ui,
-            "YokeBone",
-            "offsetYokeBoneZ",
-            offset_yoke_bone_z,
-            "Temple depth"
-        );
-        slider!(
-            ui,
-            "YokeBone",
-            "rotateYokeBone",
-            rotate_yoke_bone,
-            "Temple rotation"
-        );
-        slider!(
-            ui,
-            "YokeBone",
-            "scaleYokeBone",
-            scale_yoke_bone,
-            "Temple scale"
-        );
-        slider!(
-            ui,
-            "Cheek",
-            "offsetCheekH",
-            offset_cheek_h,
-            "Cheek horizontal"
-        );
-        slider!(
-            ui,
-            "Cheek",
-            "offsetCheekV",
-            offset_cheek_v,
-            "Cheek vertical"
-        );
-        slider!(ui, "Cheek", "offsetCheekZ", offset_cheek_z, "Cheek depth");
-        slider!(ui, "Cheek", "scaleCheek", scale_cheek, "Cheek scale");
-    });
-
-    egui::CollapsingHeader::new("Chin and jaw").show(ui, |ui| {
-        slider!(ui, "Chain", "offsetChainV", offset_chain_v, "Chin vertical");
-        slider!(ui, "Chain", "offsetChainZ", offset_chain_z, "Chin depth");
-        slider!(ui, "Chain", "rotateChain", rotate_chain, "Chin rotation");
-        slider!(ui, "Chain", "scaleChainH", scale_chain_h, "Chin width");
-        slider!(ui, "Jaw", "offsetJawH", offset_jaw_h, "Jaw horizontal");
-        slider!(ui, "Jaw", "offsetJawV", offset_jaw_v, "Jaw vertical");
-        slider!(ui, "Jaw", "offsetJawZ", offset_jaw_z, "Jaw depth");
-        slider!(
-            ui,
-            "Jaw",
-            "scaleJawSpecial",
-            scale_jaw_special,
-            "Jaw special scale"
-        );
-        slider!(ui, "Jaw", "scaleJawH", scale_jaw_h, "Jaw width");
-        slider!(ui, "Jaw", "scaleJawV", scale_jaw_v, "Jaw height");
-    });
-
-    egui::CollapsingHeader::new("Eyes and eyelids").show(ui, |ui| {
-        changed |= shape_combo(ui, state, catalog, design, 1, "Eye shape", 2);
-        changed |= texture_combo(
-            ui,
-            state,
-            catalog,
-            design,
-            1,
-            "Eye base texture",
-            FaceId::EyeBase,
-        );
-        changed |= texture_combo(
-            ui,
-            state,
-            catalog,
-            design,
-            1,
-            "Eye highlight texture",
-            FaceId::EyeHigh,
-        );
-        changed |= texture_combo(
-            ui,
-            state,
-            catalog,
-            design,
-            6,
-            "Eyeball texture",
-            FaceId::Eyeball,
-        );
-        changed |= color(ui, "Eyelid color", &mut design.customize.face.color_eye);
-        changed |= color(
-            ui,
-            "Eyeball color",
-            &mut design.customize.face.color_eye_ball,
-        );
-        ui.label("Right eye / first native controller set");
-        slider!(ui, "Eye", "scaleEyeH", scale_eye_h, "Width");
-        slider!(ui, "Eye", "scaleEyeV", scale_eye_v, "Height");
-        slider!(ui, "Eye", "rotateEye", rotate_eye, "Rotation");
-        slider!(ui, "Eye", "offsetEyeH", offset_eye_h, "Horizontal offset");
-        slider!(ui, "Eye", "offsetEyeV", offset_eye_v, "Vertical offset");
-        slider!(ui, "Eye", "offseteyeZ", offset_eye_z, "Depth");
-        slider!(ui, "Eye", "scaleEyeBall", scale_eye_ball, "Eyeball scale");
-        ui.label("Left eye / second native controller set");
-        slider!(ui, "Eye", "scaleEyeH2", scale_eye_h2, "Width 2");
-        slider!(ui, "Eye", "scaleEyeV2", scale_eye_v2, "Height 2");
-        slider!(ui, "Eye", "rotateEye2", rotate_eye2, "Rotation 2");
-        slider!(
-            ui,
-            "Eye",
-            "offsetEyeH2",
-            offset_eye_h2,
-            "Horizontal offset 2"
-        );
-        slider!(ui, "Eye", "offsetEyeV2", offset_eye_v2, "Vertical offset 2");
-        slider!(ui, "Eye", "offseteyeZ2", offset_eye_z2, "Depth 2");
-        slider!(
-            ui,
-            "Eye",
-            "scaleEyeBall2",
-            scale_eye_ball2,
-            "Eyeball scale 2"
-        );
-    });
-
-    egui::CollapsingHeader::new("Eyebrows").show(ui, |ui| {
-        changed |= shape_combo(ui, state, catalog, design, 2, "Brow shape", 3);
-        changed |= texture_combo(ui, state, catalog, design, 3, "Brow texture", FaceId::Brow);
-        changed |= color(ui, "Brow color", &mut design.customize.face.color_brow);
-        slider!(ui, "Brow", "scaleBrowH", scale_brow_h, "Width");
-        slider!(ui, "Brow", "scaleBrowV", scale_brow_v, "Height");
-        slider!(ui, "Brow", "rotateBrow", rotate_brow, "Rotation");
-        slider!(
-            ui,
-            "Brow",
-            "offsetBrowH",
-            offset_brow_h,
-            "Horizontal offset"
-        );
-        slider!(ui, "Brow", "offsetBrowV", offset_brow_v, "Vertical offset");
-        slider!(ui, "Brow", "offsetBrowZ", offset_brow_z, "Depth");
-        slider!(ui, "Brow", "scaleBrowH2", scale_brow_h2, "Width 2");
-        slider!(ui, "Brow", "scaleBrowV2", scale_brow_v2, "Height 2");
-        slider!(ui, "Brow", "rotateBrow2", rotate_brow2, "Rotation 2");
-        slider!(
-            ui,
-            "Brow",
-            "offsetBrowH2",
-            offset_brow_h2,
-            "Horizontal offset 2"
-        );
-        slider!(
-            ui,
-            "Brow",
-            "offsetBrowV2",
-            offset_brow_v2,
-            "Vertical offset 2"
-        );
-        slider!(ui, "Brow", "offsetBrowZ2", offset_brow_z2, "Depth 2");
-    });
-
-    egui::CollapsingHeader::new("Nose").show(ui, |ui| {
-        changed |= shape_combo(ui, state, catalog, design, 3, "Nose tip shape", 4);
-        changed |= shape_combo(ui, state, catalog, design, 4, "Nose bridge shape", 5);
-        changed |= texture_combo(ui, state, catalog, design, 5, "Nose texture", FaceId::Nose);
-        slider!(ui, "Nose", "scaleNoseTipH", scale_nose_tip_h, "Tip width");
-        slider!(ui, "Nose", "scaleNoseTipV", scale_nose_tip_v, "Tip height");
-        slider!(ui, "Nose", "scaleNoseTipZ", scale_nose_tip_z, "Tip depth");
-        slider!(
-            ui,
-            "Nose",
-            "offsetNoseTipV",
-            offset_nose_tip_v,
-            "Tip vertical offset"
-        );
-        slider!(
-            ui,
-            "Nose",
-            "scaleBridgeTipH",
-            scale_bridge_tip_h,
-            "Bridge width"
-        );
-        slider!(
-            ui,
-            "Nose",
-            "OffsetBridgeTipZ",
-            offset_bridge_tip_z,
-            "Bridge depth"
-        );
-    });
-
-    egui::CollapsingHeader::new("Mouth").show(ui, |ui| {
-        changed |= shape_combo(ui, state, catalog, design, 5, "Upper lip line", 6);
-        changed |= shape_combo(ui, state, catalog, design, 6, "Middle lip line", 7);
-        changed |= shape_combo(ui, state, catalog, design, 7, "Lower lip line", 8);
-        changed |= texture_combo(
-            ui,
-            state,
-            catalog,
-            design,
-            4,
-            "Mouth texture",
-            FaceId::Mouth,
-        );
-        changed |= color(ui, "Mouth color", &mut design.customize.face.color_mouth);
-        slider!(
-            ui,
-            "Mouth",
-            "thickUpLip",
-            thick_up_lip,
-            "Upper lip thickness"
-        );
-        slider!(
-            ui,
-            "Mouth",
-            "thickDownLip",
-            thick_down_lip,
-            "Lower lip thickness"
-        );
-        slider!(ui, "Mouth", "scaleMouthH", scale_mouth_h, "Width");
-        slider!(
-            ui,
-            "Mouth",
-            "offsetMouthV",
-            offset_mouth_v,
-            "Vertical offset"
-        );
-        slider!(ui, "Mouth", "offsetMOuthZ", offset_mouth_z, "Depth");
-        slider!(
-            ui,
-            "Mouth",
-            "offsetCornerOfMouthSpecial",
-            offset_corner_of_mouth_special,
-            "Corner offset"
-        );
-        slider!(ui, "Mouth", "scaleMouthH2", scale_mouth_h2, "Width 2");
-        slider!(
-            ui,
-            "Mouth",
-            "offsetCornerOfMouthSpecial2",
-            offset_corner_of_mouth_special2,
-            "Corner offset 2"
-        );
-    });
-
-    egui::CollapsingHeader::new("Ears, hair and facial hair").show(ui, |ui| {
-        changed |= shape_combo(ui, state, catalog, design, 8, "Ear shape", 9);
-        slider!(ui, "Ear", "scaleEar", scale_ear, "Ear scale");
-        slider!(ui, "Ear", "offsetEarV", offset_ear_v, "Ear vertical offset");
-        changed |= hair_combo(ui, state, catalog, design);
-        changed |= texture_combo(ui, state, catalog, design, 8, "Hair texture", FaceId::Hair);
-        changed |= color(ui, "Hair color", &mut design.customize.face.color_hair);
-        ui.horizontal(|ui| {
-            id!(ui, id_moustache_skin, "Goatee skin ID");
+        egui::CollapsingHeader::new("Forehead, temples and cheeks").show(ui, |ui| {
+            slider!(
+                ui,
+                "Forehead",
+                "offsetForeheadH",
+                offset_forehead_h,
+                "Forehead horizontal"
+            );
+            slider!(
+                ui,
+                "Forehead",
+                "offsetForeheadV",
+                offset_forehead_v,
+                "Forehead vertical"
+            );
+            slider!(
+                ui,
+                "Forehead",
+                "offsetForeheadZ",
+                offset_forehead_z,
+                "Forehead depth"
+            );
+            slider!(
+                ui,
+                "Forehead",
+                "rotateForehead",
+                rotate_forehead,
+                "Forehead rotation"
+            );
+            slider!(
+                ui,
+                "Forehead",
+                "scaleForehead",
+                scale_forehead,
+                "Forehead scale"
+            );
+            slider!(
+                ui,
+                "YokeBone",
+                "offsetYokeBoneH",
+                offset_yoke_bone_h,
+                "Temple horizontal"
+            );
+            slider!(
+                ui,
+                "YokeBone",
+                "offsetYokeBoneV",
+                offset_yoke_bone_v,
+                "Temple vertical"
+            );
+            slider!(
+                ui,
+                "YokeBone",
+                "offsetYokeBoneZ",
+                offset_yoke_bone_z,
+                "Temple depth"
+            );
+            slider!(
+                ui,
+                "YokeBone",
+                "rotateYokeBone",
+                rotate_yoke_bone,
+                "Temple rotation"
+            );
+            slider!(
+                ui,
+                "YokeBone",
+                "scaleYokeBone",
+                scale_yoke_bone,
+                "Temple scale"
+            );
+            slider!(
+                ui,
+                "Cheek",
+                "offsetCheekH",
+                offset_cheek_h,
+                "Cheek horizontal"
+            );
+            slider!(
+                ui,
+                "Cheek",
+                "offsetCheekV",
+                offset_cheek_v,
+                "Cheek vertical"
+            );
+            slider!(ui, "Cheek", "offsetCheekZ", offset_cheek_z, "Cheek depth");
+            slider!(ui, "Cheek", "scaleCheek", scale_cheek, "Cheek scale");
         });
-        changed |= texture_combo(
-            ui,
-            state,
-            catalog,
-            design,
-            9,
-            "Goatee texture",
-            FaceId::Goatee,
-        );
-        ui.horizontal(|ui| {
-            id!(ui, id_faling_skin, "Faling skin ID");
+
+        egui::CollapsingHeader::new("Chin and jaw").show(ui, |ui| {
+            slider!(ui, "Chain", "offsetChainV", offset_chain_v, "Chin vertical");
+            slider!(ui, "Chain", "offsetChainZ", offset_chain_z, "Chin depth");
+            slider!(ui, "Chain", "rotateChain", rotate_chain, "Chin rotation");
+            slider!(ui, "Chain", "scaleChainH", scale_chain_h, "Chin width");
+            slider!(ui, "Jaw", "offsetJawH", offset_jaw_h, "Jaw horizontal");
+            slider!(ui, "Jaw", "offsetJawV", offset_jaw_v, "Jaw vertical");
+            slider!(ui, "Jaw", "offsetJawZ", offset_jaw_z, "Jaw depth");
+            slider!(
+                ui,
+                "Jaw",
+                "scaleJawSpecial",
+                scale_jaw_special,
+                "Jaw special scale"
+            );
+            slider!(ui, "Jaw", "scaleJawH", scale_jaw_h, "Jaw width");
+            slider!(ui, "Jaw", "scaleJawV", scale_jaw_v, "Jaw height");
         });
-        changed |= texture_combo(
-            ui,
-            state,
-            catalog,
-            design,
-            10,
-            "Faling texture",
-            FaceId::Faling,
-        );
-        changed |= texture_combo(
-            ui,
-            state,
-            catalog,
-            design,
-            7,
-            "Moustache texture",
-            FaceId::Moustache,
-        );
-        changed |= color(
-            ui,
-            "Facial-hair color",
-            &mut design.customize.face.color_moustache,
-        );
-    });
+
+        egui::CollapsingHeader::new("Eyes and eyelids").show(ui, |ui| {
+            changed |= shape_combo(ui, state, catalog, design, 1, "Eye shape", 2);
+            changed |= texture_combo(
+                ui,
+                state,
+                catalog,
+                design,
+                1,
+                "Eye base texture",
+                FaceId::EyeBase,
+            );
+            changed |= texture_combo(
+                ui,
+                state,
+                catalog,
+                design,
+                1,
+                "Eye highlight texture",
+                FaceId::EyeHigh,
+            );
+            changed |= texture_combo(
+                ui,
+                state,
+                catalog,
+                design,
+                6,
+                "Eyeball texture",
+                FaceId::Eyeball,
+            );
+            changed |= color(ui, "Eyelid color", &mut design.customize.face.color_eye);
+            changed |= color(
+                ui,
+                "Eyeball color",
+                &mut design.customize.face.color_eye_ball,
+            );
+            ui.label("Right eye / first native controller set");
+            slider!(ui, "Eye", "scaleEyeH", scale_eye_h, "Width");
+            slider!(ui, "Eye", "scaleEyeV", scale_eye_v, "Height");
+            slider!(ui, "Eye", "rotateEye", rotate_eye, "Rotation");
+            slider!(ui, "Eye", "offsetEyeH", offset_eye_h, "Horizontal offset");
+            slider!(ui, "Eye", "offsetEyeV", offset_eye_v, "Vertical offset");
+            slider!(ui, "Eye", "offseteyeZ", offset_eye_z, "Depth");
+            slider!(ui, "Eye", "scaleEyeBall", scale_eye_ball, "Eyeball scale");
+            ui.label("Left eye / second native controller set");
+            slider!(ui, "Eye", "scaleEyeH2", scale_eye_h2, "Width 2");
+            slider!(ui, "Eye", "scaleEyeV2", scale_eye_v2, "Height 2");
+            slider!(ui, "Eye", "rotateEye2", rotate_eye2, "Rotation 2");
+            slider!(
+                ui,
+                "Eye",
+                "offsetEyeH2",
+                offset_eye_h2,
+                "Horizontal offset 2"
+            );
+            slider!(ui, "Eye", "offsetEyeV2", offset_eye_v2, "Vertical offset 2");
+            slider!(ui, "Eye", "offseteyeZ2", offset_eye_z2, "Depth 2");
+            slider!(
+                ui,
+                "Eye",
+                "scaleEyeBall2",
+                scale_eye_ball2,
+                "Eyeball scale 2"
+            );
+        });
+
+        egui::CollapsingHeader::new("Eyebrows").show(ui, |ui| {
+            changed |= shape_combo(ui, state, catalog, design, 2, "Brow shape", 3);
+            changed |= texture_combo(ui, state, catalog, design, 3, "Brow texture", FaceId::Brow);
+            changed |= color(ui, "Brow color", &mut design.customize.face.color_brow);
+            slider!(ui, "Brow", "scaleBrowH", scale_brow_h, "Width");
+            slider!(ui, "Brow", "scaleBrowV", scale_brow_v, "Height");
+            slider!(ui, "Brow", "rotateBrow", rotate_brow, "Rotation");
+            slider!(
+                ui,
+                "Brow",
+                "offsetBrowH",
+                offset_brow_h,
+                "Horizontal offset"
+            );
+            slider!(ui, "Brow", "offsetBrowV", offset_brow_v, "Vertical offset");
+            slider!(ui, "Brow", "offsetBrowZ", offset_brow_z, "Depth");
+            slider!(ui, "Brow", "scaleBrowH2", scale_brow_h2, "Width 2");
+            slider!(ui, "Brow", "scaleBrowV2", scale_brow_v2, "Height 2");
+            slider!(ui, "Brow", "rotateBrow2", rotate_brow2, "Rotation 2");
+            slider!(
+                ui,
+                "Brow",
+                "offsetBrowH2",
+                offset_brow_h2,
+                "Horizontal offset 2"
+            );
+            slider!(
+                ui,
+                "Brow",
+                "offsetBrowV2",
+                offset_brow_v2,
+                "Vertical offset 2"
+            );
+            slider!(ui, "Brow", "offsetBrowZ2", offset_brow_z2, "Depth 2");
+        });
+
+        egui::CollapsingHeader::new("Nose").show(ui, |ui| {
+            changed |= shape_combo(ui, state, catalog, design, 3, "Nose tip shape", 4);
+            changed |= shape_combo(ui, state, catalog, design, 4, "Nose bridge shape", 5);
+            changed |= texture_combo(ui, state, catalog, design, 5, "Nose texture", FaceId::Nose);
+            slider!(ui, "Nose", "scaleNoseTipH", scale_nose_tip_h, "Tip width");
+            slider!(ui, "Nose", "scaleNoseTipV", scale_nose_tip_v, "Tip height");
+            slider!(ui, "Nose", "scaleNoseTipZ", scale_nose_tip_z, "Tip depth");
+            slider!(
+                ui,
+                "Nose",
+                "offsetNoseTipV",
+                offset_nose_tip_v,
+                "Tip vertical offset"
+            );
+            slider!(
+                ui,
+                "Nose",
+                "scaleBridgeTipH",
+                scale_bridge_tip_h,
+                "Bridge width"
+            );
+            slider!(
+                ui,
+                "Nose",
+                "OffsetBridgeTipZ",
+                offset_bridge_tip_z,
+                "Bridge depth"
+            );
+        });
+
+        egui::CollapsingHeader::new("Mouth").show(ui, |ui| {
+            changed |= shape_combo(ui, state, catalog, design, 5, "Upper lip line", 6);
+            changed |= shape_combo(ui, state, catalog, design, 6, "Middle lip line", 7);
+            changed |= shape_combo(ui, state, catalog, design, 7, "Lower lip line", 8);
+            changed |= texture_combo(
+                ui,
+                state,
+                catalog,
+                design,
+                4,
+                "Mouth texture",
+                FaceId::Mouth,
+            );
+            changed |= color(ui, "Mouth color", &mut design.customize.face.color_mouth);
+            slider!(
+                ui,
+                "Mouth",
+                "thickUpLip",
+                thick_up_lip,
+                "Upper lip thickness"
+            );
+            slider!(
+                ui,
+                "Mouth",
+                "thickDownLip",
+                thick_down_lip,
+                "Lower lip thickness"
+            );
+            slider!(ui, "Mouth", "scaleMouthH", scale_mouth_h, "Width");
+            slider!(
+                ui,
+                "Mouth",
+                "offsetMouthV",
+                offset_mouth_v,
+                "Vertical offset"
+            );
+            slider!(ui, "Mouth", "offsetMOuthZ", offset_mouth_z, "Depth");
+            slider!(
+                ui,
+                "Mouth",
+                "offsetCornerOfMouthSpecial",
+                offset_corner_of_mouth_special,
+                "Corner offset"
+            );
+            slider!(ui, "Mouth", "scaleMouthH2", scale_mouth_h2, "Width 2");
+            slider!(
+                ui,
+                "Mouth",
+                "offsetCornerOfMouthSpecial2",
+                offset_corner_of_mouth_special2,
+                "Corner offset 2"
+            );
+        });
+
+        egui::CollapsingHeader::new("Ears, hair and facial hair").show(ui, |ui| {
+            changed |= shape_combo(ui, state, catalog, design, 8, "Ear shape", 9);
+            slider!(ui, "Ear", "scaleEar", scale_ear, "Ear scale");
+            slider!(ui, "Ear", "offsetEarV", offset_ear_v, "Ear vertical offset");
+            changed |= hair_combo(ui, state, catalog, design);
+            changed |= texture_combo(ui, state, catalog, design, 8, "Hair texture", FaceId::Hair);
+            changed |= color(ui, "Hair color", &mut design.customize.face.color_hair);
+            ui.horizontal(|ui| {
+                id!(ui, id_moustache_skin, "Goatee skin ID");
+            });
+            changed |= texture_combo(
+                ui,
+                state,
+                catalog,
+                design,
+                9,
+                "Goatee texture",
+                FaceId::Goatee,
+            );
+            ui.horizontal(|ui| {
+                id!(ui, id_faling_skin, "Faling skin ID");
+            });
+            changed |= texture_combo(
+                ui,
+                state,
+                catalog,
+                design,
+                10,
+                "Faling texture",
+                FaceId::Faling,
+            );
+            changed |= texture_combo(
+                ui,
+                state,
+                catalog,
+                design,
+                7,
+                "Moustache texture",
+                FaceId::Moustache,
+            );
+            changed |= color(
+                ui,
+                "Facial-hair color",
+                &mut design.customize.face.color_moustache,
+            );
+        });
 
     }
 
