@@ -186,7 +186,7 @@ impl Diagnostics {
                 ui.label("Add every game client you want to compare. All selected folders will be scanned together and exported into one report.");
                 ui.horizontal(|ui| {
                     if ui.add_enabled(self.pending_folders.len() < MAX_CLIENTS, egui::Button::new("Browse and add folder…")).clicked() {
-                        if let Some(path) = pick_client_folder() {
+                        for path in pick_client_folders() {
                             self.add_pending_folder(path);
                         }
                     }
@@ -317,70 +317,147 @@ fn normalized_path(path: &Path) -> String {
         .to_lowercase()
 }
 
-/// Native folder picker used by the multi-folder selection dialog.
+/// Native multi-folder picker used by the client selection dialog.
 #[cfg(windows)]
-fn pick_client_folder() -> Option<PathBuf> {
+fn pick_client_folders() -> Vec<PathBuf> {
     use std::os::windows::process::CommandExt;
 
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     let script = r#"
-Add-Type -AssemblyName System.Windows.Forms
-[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
-$dialog = New-Object System.Windows.Forms.FolderBrowserDialog
-$dialog.Description = 'Select a Perfect World client root or element folder'
-$dialog.ShowNewFolderButton = $false
-if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
-    [Console]::WriteLine($dialog.SelectedPath)
+$source = @'
+using System;
+using System.Runtime.InteropServices;
+using System.Collections.Generic;
+[ComImport, Guid("D57C7288-D4AD-4768-BE02-9D969532D960"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+interface IFileOpenDialog {
+ [PreserveSig] int Show(IntPtr parent);
+ [PreserveSig] int SetFileTypes(uint count, IntPtr types);
+ [PreserveSig] int SetFileTypeIndex(uint index);
+ [PreserveSig] int GetFileTypeIndex(out uint index);
+ [PreserveSig] int Advise(IntPtr sink, out uint cookie);
+ [PreserveSig] int Unadvise(uint cookie);
+ [PreserveSig] int SetOptions(uint options);
+ [PreserveSig] int GetOptions(out uint options);
+ [PreserveSig] int SetDefaultFolder(IntPtr folder);
+ [PreserveSig] int SetFolder(IntPtr folder);
+ [PreserveSig] int GetFolder(out IntPtr folder);
+ [PreserveSig] int GetCurrentSelection(out IntPtr item);
+ [PreserveSig] int SetFileName([MarshalAs(UnmanagedType.LPWStr)] string name);
+ [PreserveSig] int GetFileName(out IntPtr name);
+ [PreserveSig] int SetTitle([MarshalAs(UnmanagedType.LPWStr)] string title);
+ [PreserveSig] int SetOkButtonLabel([MarshalAs(UnmanagedType.LPWStr)] string text);
+ [PreserveSig] int SetFileNameLabel([MarshalAs(UnmanagedType.LPWStr)] string text);
+ [PreserveSig] int GetResult(out IntPtr item);
+ [PreserveSig] int AddPlace(IntPtr item, int alignment);
+ [PreserveSig] int SetDefaultExtension([MarshalAs(UnmanagedType.LPWStr)] string extension);
+ [PreserveSig] int Close(int result);
+ [PreserveSig] int SetClientGuid(ref Guid guid);
+ [PreserveSig] int ClearClientData();
+ [PreserveSig] int SetFilter(IntPtr filter);
+ [PreserveSig] int GetResults(out IShellItemArray items);
+ [PreserveSig] int GetSelectedItems(out IShellItemArray items);
 }
+[ComImport, Guid("43826D1E-E718-42EE-BC55-A1E261C37BFE"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+interface IShellItem {
+ [PreserveSig] int BindToHandler(IntPtr bind, ref Guid handler, ref Guid iid, out IntPtr result);
+ [PreserveSig] int GetParent(out IntPtr parent);
+ [PreserveSig] int GetDisplayName(uint kind, out IntPtr name);
+ [PreserveSig] int GetAttributes(uint mask, out uint attributes);
+ [PreserveSig] int Compare(IntPtr item, uint hint, out int order);
+}
+[ComImport, Guid("B63EA76D-1F85-456F-A19C-48159EFA858B"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+interface IShellItemArray {
+ [PreserveSig] int BindToHandler(IntPtr bind, ref Guid handler, ref Guid iid, out IntPtr result);
+ [PreserveSig] int GetPropertyStore(int flags, ref Guid iid, out IntPtr store);
+ [PreserveSig] int GetPropertyDescriptionList(IntPtr key, ref Guid iid, out IntPtr list);
+ [PreserveSig] int GetAttributes(uint flags, uint mask, out uint attributes);
+ [PreserveSig] int GetCount(out uint count);
+ [PreserveSig] int GetItemAt(uint index, out IShellItem item);
+ [PreserveSig] int EnumItems(out IntPtr enumerator);
+}
+[ComImport, Guid("DC1C5A9C-E88A-4DDE-A5A1-60F82A20AEF7"), ClassInterface(ClassInterfaceType.None)]
+class FileOpenDialog {}
+public static class MultiFolderPicker {
+ public static string[] Pick() {
+  IFileOpenDialog dialog = (IFileOpenDialog)new FileOpenDialog();
+  uint options; dialog.GetOptions(out options);
+  dialog.SetOptions(options | 0x20 | 0x40 | 0x200);
+  dialog.SetTitle("Select Perfect World client folders (Ctrl/Shift for multiple)");
+  if (dialog.Show(IntPtr.Zero) < 0) { Marshal.ReleaseComObject(dialog); return new string[0]; }
+  IShellItemArray items; dialog.GetResults(out items);
+  uint count; items.GetCount(out count);
+  var paths = new List<string>();
+  for (uint i = 0; i < count; i++) {
+   IShellItem item; items.GetItemAt(i, out item);
+   IntPtr name; item.GetDisplayName(0x80058000, out name);
+   if (name != IntPtr.Zero) { paths.Add(Marshal.PtrToStringUni(name)); Marshal.FreeCoTaskMem(name); }
+   Marshal.ReleaseComObject(item);
+  }
+  Marshal.ReleaseComObject(items); Marshal.ReleaseComObject(dialog);
+  return paths.ToArray();
+ }
+}
+'@
+Add-Type -TypeDefinition $source
+[MultiFolderPicker]::Pick() | ForEach-Object { [Console]::WriteLine($_) }
 "#;
     let output = Command::new("powershell.exe")
         .args(["-NoProfile", "-STA", "-WindowStyle", "Hidden", "-Command", script])
         .creation_flags(CREATE_NO_WINDOW)
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let selected = String::from_utf8_lossy(&output.stdout).trim().to_owned();
-    (!selected.is_empty()).then(|| PathBuf::from(selected))
+        .output();
+    let Ok(output) = output else { return Vec::new(); };
+    if !output.status.success() { return Vec::new(); }
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .map(str::trim)
+        .filter(|path| !path.is_empty())
+        .map(PathBuf::from)
+        .collect()
 }
 
 #[cfg(target_os = "macos")]
-fn pick_client_folder() -> Option<PathBuf> {
-    let output = Command::new("osascript")
-        .args([
-            "-e",
-            "POSIX path of (choose folder with prompt \"Select a Perfect World client folder\")",
-        ])
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let selected = String::from_utf8_lossy(&output.stdout).trim().to_owned();
-    (!selected.is_empty()).then(|| PathBuf::from(selected))
+fn pick_client_folders() -> Vec<PathBuf> {
+    let script = r#"set selectedFolders to choose folder with multiple selections allowed with prompt "Select Perfect World client folders"
+set outputText to ""
+repeat with selectedFolder in selectedFolders
+    set outputText to outputText & (POSIX path of selectedFolder) & linefeed
+end repeat
+return outputText"#;
+    let output = Command::new("osascript").args(["-e", script]).output();
+    let Ok(output) = output else { return Vec::new(); };
+    if !output.status.success() { return Vec::new(); }
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .map(str::trim)
+        .filter(|path| !path.is_empty())
+        .map(PathBuf::from)
+        .collect()
 }
 
 #[cfg(all(unix, not(target_os = "macos")))]
-fn pick_client_folder() -> Option<PathBuf> {
+fn pick_client_folders() -> Vec<PathBuf> {
     let output = Command::new("zenity")
         .args([
             "--file-selection",
             "--directory",
-            "--title=Select a Perfect World client folder",
+            "--multiple",
+            "--separator=\n",
+            "--title=Select Perfect World client folders",
         ])
         .output()
         .or_else(|_| {
             Command::new("kdialog")
                 .args(["--getexistingdirectory", ".", "Select a Perfect World client folder"])
                 .output()
-        })
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let selected = String::from_utf8_lossy(&output.stdout).trim().to_owned();
-    (!selected.is_empty()).then(|| PathBuf::from(selected))
+        });
+    let Ok(output) = output else { return Vec::new(); };
+    if !output.status.success() { return Vec::new(); }
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .map(str::trim)
+        .filter(|path| !path.is_empty())
+        .map(PathBuf::from)
+        .collect()
 }
 
 fn build_report(folders: &[PathBuf]) -> DiagnosticReport {
