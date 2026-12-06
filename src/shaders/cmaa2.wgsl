@@ -161,7 +161,7 @@ fn store_color_sample(pixel: vec2<i32>, color: vec3<f32>, complex_shape: bool) {
 
 var<workgroup> frac_edges_h: array<vec4<f32>, 256>;
 var<workgroup> frac_edges_v: array<vec4<f32>, 256>;
-var<private> lumas: array<f32, 8>;
+var<private> lumas: array<f32, 9>;
 var<private> quad_edges: array<vec2<f32>, 4>;
 var<private> hood: array<vec2<f32>, 16>;
 var<private> confirmed: array<vec4<f32>, 4>;
@@ -286,7 +286,7 @@ fn cmaa2_edges(
     let center = local.x + local.y * EDGE_KERNEL;
     let in_kernel = local.x != 0u && local.x != EDGE_KERNEL - 1u
         && local.y != 0u && local.y != EDGE_KERNEL - 1u;
-    for (var i = 0; i < 8; i++) {
+    for (var i = 0; i < 9; i++) {
         lumas[i] = edge_luma(load_rgb(pixel + vec2<i32>(i % 3, i / 3)));
     }
     quad_edges[0] = edge_pair(0, 0);
