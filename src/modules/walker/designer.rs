@@ -354,6 +354,11 @@ impl Designer {
             ui,
             &mut self.design,
             assets,
+            assets.has_face_rig(
+                self.design.class,
+                self.design.gender,
+                self.design.customize.body_id,
+            ),
             &assets.bounds,
             &mut self.control_state,
         ) {
