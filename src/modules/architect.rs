@@ -5439,6 +5439,27 @@ mod tests {
     }
 
     #[test]
+    fn invalid_world_positions_are_rejected_for_placement_and_source_copy() {
+        let mut editor = Architect::new(PathBuf::from("/client/element"), None, "a01".into());
+        editor.selected_asset = Some("models.pck::models/test.ecm".into());
+        editor.add_selected_asset_at_position([f32::NAN, 0.0, 0.0]);
+        assert!(editor.project.objects.is_empty());
+        assert!(editor.project.source_map.is_empty());
+        assert!(editor.status.contains("non-finite"));
+
+        editor.multi_scene_items.insert(
+            0,
+            (
+                "models.pck::models/test.ecm".into(),
+                [f32::INFINITY, 0.0, 0.0],
+            ),
+        );
+        editor.duplicate_selected_scene_item();
+        assert!(editor.project.objects.is_empty());
+        assert!(editor.status.contains("no supported native placement adapter"));
+    }
+
+    #[test]
     fn source_gizmo_target_survives_missing_hierarchy_row_index() {
         let mut editor = Architect::new(PathBuf::from("/client/element"), None, "a01".into());
         editor.selected_scene_object = None;
