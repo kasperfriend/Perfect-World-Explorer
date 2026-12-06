@@ -659,7 +659,7 @@ impl Character {
                         .tracks
                         .get(action)
                         .ok_or("character action index out of range")?;
-                    let tracks = match set {
+                    let tracks: &[crate::animation::BoneTrack] = match set {
                         Some(tracks) => &tracks.tracks,
                         None
                             if self
