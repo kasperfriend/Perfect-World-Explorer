@@ -1249,6 +1249,7 @@ fn upload_dds(
         TrackedTexture {
             texture,
             _allocation: allocation,
+            copy_source: false,
         },
         d.format.alpha_texture(),
     ))
