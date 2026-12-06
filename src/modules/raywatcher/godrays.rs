@@ -274,12 +274,27 @@ mod gpu {
             let encode_started = Instant::now();
             self.resize(device,frame.extent);self.active=false;
             if settings.godrays_intensity<=0.0 || settings.godrays_medium_density<=0.0 { self.invalidate_history();return; }
-            let sun_transform=visibility.sun_transform.unwrap_or_else(||super::super::light_visibility::light_map_transform(frame.eye,frame.celestial_shafts.sun_direction));
-            let moon_transform=visibility.moon_transform.unwrap_or_else(||super::super::light_visibility::light_map_transform(frame.eye,frame.celestial_shafts.moon_direction));
-            let sun_on=source_enabled(frame.celestial_shafts.sun_visible,sun_transform.direction.y,false);
-            let moon_on=settings.godrays_moon_enabled&&source_enabled(frame.celestial_shafts.moon_visible,moon_transform.direction.y,true);
+            let sun_candidate=super::super::light_visibility::light_map_transform(frame.eye,frame.celestial_shafts.sun_direction);
+            let moon_candidate=super::super::light_visibility::light_map_transform(frame.eye,frame.celestial_shafts.moon_direction);
+            let sun_on=source_enabled(frame.celestial_shafts.sun_visible,sun_candidate.direction.y,false);
+            let moon_on=settings.godrays_moon_enabled&&source_enabled(frame.celestial_shafts.moon_visible,moon_candidate.direction.y,true);
             let sources=(sun_on,moon_on);
-            if !sun_on&&!moon_on { self.previous_view_projection=None;self.previous_sources=Some(sources);return; }
+            if !sun_on&&!moon_on {
+                self.previous_view_projection=None;
+                self.previous_sources=Some(sources);
+                return;
+            }
+            // The shared maps are only valid after CanopyFogGpu has traced
+            // this scene's BVH. Never sample newly allocated or stale textures
+            // when the scene has no RT geometry / map generation was skipped.
+            if (sun_on && visibility.sun_transform.is_none())
+                || (moon_on && visibility.moon_transform.is_none())
+            {
+                self.invalidate_history();
+                return;
+            }
+            let sun_transform=visibility.sun_transform.unwrap_or(sun_candidate);
+            let moon_transform=visibility.moon_transform.unwrap_or(moon_candidate);
             let (hw,hh)=self.half_extent;
             let params=MarchParams {
                 inv_view_projection:frame.inv_view_projection.to_cols_array_2d(),
