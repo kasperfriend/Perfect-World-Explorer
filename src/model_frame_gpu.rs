@@ -129,7 +129,7 @@ impl FrameGlobalModelData {
 /// and avoids lossy resampling or silently changing authored compression.
 pub struct ModelTextureArray {
     texture: wgpu::Texture,
-    view: wgpu::TextureView,
+    view: std::sync::Arc<wgpu::TextureView>,
     format: wgpu::TextureFormat,
     width: u32,
     height: u32,
