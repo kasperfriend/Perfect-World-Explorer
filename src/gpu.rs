@@ -7664,6 +7664,7 @@ impl Renderer {
                     &reflect_depth,
                     self.terrain_gpu.edge_mesh(),
                     self.terrain_gpu.near_mesh(),
+                    crate::terrain_gpu::near_terrain_base_vertex,
                     refraction_scissor,
                     &self.water_far_terrain_runs,
                     &self.water_terrain_runs,
