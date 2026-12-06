@@ -5002,15 +5002,18 @@ impl Renderer {
             timestamp_writes: None,
             occlusion_query_set: None,
         });
-        if clear_color.is_none() {
+        if clear_color.is_none() && sky_reflected {
             // The water shader samples the reflected background at displaced
-            // screen UVs. Draw the sky over the whole target so no sampled sky
+            // screen UVs. Draw that sky over the whole target so no sampled sky
             // texel can fall into the clear colour; keep expensive world geometry
             // restricted to the conservative water scissor below.
-            self.sky.draw(&mut p, sky_reflected);
+            self.sky.draw(&mut p, true);
         }
         if let Some([x, y, w, h]) = scissor {
             p.set_scissor_rect(x, y, w, h);
+        }
+        if clear_color.is_none() && !sky_reflected {
+            self.sky.draw(&mut p, false);
         }
         // Each pass submits only the blocks its own matrix keeps (`block+0x74`);
         // the caller has queued the matching records for this submit.
