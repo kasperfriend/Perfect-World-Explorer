@@ -3130,7 +3130,11 @@ impl GpuPage {
                 let page = &pages[batch.page];
                 pass.set_bind_group(
                     0,
-                    if reflected { &page.reflected } else { &page.normal },
+                    if reflected {
+                        &page.reflected
+                    } else {
+                        &page.normal
+                    },
                     &[],
                 );
                 pass.set_vertex_buffer(0, page.vertex.slice(..));
@@ -3144,7 +3148,11 @@ impl GpuPage {
                     let page = &pages[page_index];
                     pass.set_bind_group(
                         0,
-                        if reflected { &page.reflected } else { &page.normal },
+                        if reflected {
+                            &page.reflected
+                        } else {
+                            &page.normal
+                        },
                         &[],
                     );
                     pass.set_vertex_buffer(0, page.vertex.slice(..));
@@ -3226,12 +3234,9 @@ impl GpuPage {
         sdr_only: bool,
     ) {
         let frustum = cached_culling_frustum(*frustum);
-        let Some(visible) = self
-            .visible_cache
-            .iter()
-            .rev()
-            .find(|entry| entry.frustum == frustum && entry.view == view && entry.sdr_only == sdr_only)
-        else {
+        let Some(visible) = self.visible_cache.iter().rev().find(|entry| {
+            entry.frustum == frustum && entry.view == view && entry.sdr_only == sdr_only
+        }) else {
             return;
         };
         if visible.runs.is_empty() {
@@ -3239,7 +3244,11 @@ impl GpuPage {
         }
         pass.set_bind_group(
             0,
-            if reflected { &self.reflected } else { &self.normal },
+            if reflected {
+                &self.reflected
+            } else {
+                &self.normal
+            },
             &[],
         );
         pass.set_vertex_buffer(0, self.vertex.slice(..));
