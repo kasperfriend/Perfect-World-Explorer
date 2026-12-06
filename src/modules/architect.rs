@@ -158,6 +158,9 @@ pub struct Architect {
     brush_dragging: bool,
     last_brush_position: Option<[f32; 3]>,
     object_dragging: bool,
+    /// Source-scene object awaiting an actual body-drag gesture. A simple
+    /// click must select, not silently create a duplicate.
+    source_drag_pending: Option<(String, [f32; 3], egui::Pos2)>,
     object_drag_y_offset: f32,
     object_drag_xz_offset: [f32; 2],
     object_drag_axis: Option<usize>,
@@ -273,6 +276,7 @@ impl Architect {
             brush_dragging: false,
             last_brush_position: None,
             object_dragging: false,
+            source_drag_pending: None,
             object_drag_y_offset: 0.,
             object_drag_xz_offset: [0.; 2],
             object_drag_axis: None,
@@ -1097,6 +1101,7 @@ impl Architect {
 
     fn cancel_object_drag(&mut self) {
         self.object_dragging = false;
+        self.source_drag_pending = None;
         self.object_drag_axis = None;
         self.object_drag_start_pointer = None;
         self.object_drag_start_hit = None;
@@ -4704,12 +4709,13 @@ impl Architect {
             // move operation, not merely a selection. Promote it to the
             // reversible project layer on pointer-down, just as a gizmo drag
             // does, while leaving the client map data untouched.
-            if source_is_frontmost
-                && self.cursor == CursorMode::Select
-                && self.selected_placement.is_none()
-            {
-                if let Some(position) = self.selected_scene_transform {
-                    self.add_selected_asset_at_position(position);
+            if source_is_frontmost && self.cursor == CursorMode::Select {
+                if let (Some(asset), Some(position), Some(pointer)) = (
+                    self.selected_asset.clone(),
+                    self.selected_scene_transform,
+                    pointer,
+                ) {
+                    self.source_drag_pending = Some((asset, position, pointer));
                 }
             }
             self.object_drag_axis = axis_pick;
@@ -4738,9 +4744,7 @@ impl Architect {
                 .is_some_and(|object| !object.locked);
             self.object_dragging = self.cursor == CursorMode::Select
                 && selected_is_unlocked
-                && (source_is_frontmost
-                    || hit.is_some()
-                    || self.object_drag_axis.is_some());
+                && (hit.is_some() || self.object_drag_axis.is_some());
             if self.object_dragging && self.selected_placements.len() > 1 {
                 self.object_drag_group = self
                     .selected_placements
@@ -4795,6 +4799,43 @@ impl Architect {
             } else {
                 None
             };
+        }
+        // Promote a source-scene model only after the pointer actually
+        // moves. This preserves normal click-to-select behavior while making
+        // dragging the model body a direct, non-destructive move gesture.
+        if down {
+            if let (Some((asset, position, start)), Some(current)) =
+                (self.source_drag_pending.clone(), pointer)
+            {
+                if current.distance(start) >= 3.0 {
+                    let before = self.project.objects.clone();
+                    self.selected_asset = Some(asset);
+                    self.selected_scene_transform = Some(position);
+                    self.add_selected_asset_at_position(position);
+                    if self.selected_placement.is_some() {
+                        self.object_dragging = true;
+                        self.object_drag_snapshot = Some(before);
+                        self.object_drag_start_pointer = Some(start);
+                        self.object_drag_start_position = position;
+                        self.object_drag_group.clear();
+                        let start_hit = Self::ray_plane_hit(
+                            start,
+                            screen,
+                            view_projection,
+                            position[1],
+                        );
+                        self.object_drag_start_hit = start_hit.map(|hit| hit.to_array());
+                        if let Some(hit) = start_hit {
+                            self.object_drag_y_offset = position[1] - hit.y;
+                            self.object_drag_xz_offset =
+                                [position[0] - hit.x, position[2] - hit.z];
+                        }
+                    }
+                    self.source_drag_pending = None;
+                }
+            }
+        } else if released || !down {
+            self.source_drag_pending = None;
         }
         if self.marquee_start.is_some() && down && self.cursor == CursorMode::MultiSelect {
             self.marquee_current = pointer.or(self.marquee_current);
