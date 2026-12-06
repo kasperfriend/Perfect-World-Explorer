@@ -418,9 +418,6 @@ impl Residency {
         let mut stale: Vec<(usize, usize, u8, [u8; 4], bool)> = Vec::new();
         for y in window.y0..window.y1 {
             for x in window.x0..window.x1 {
-                let (level, cases) = state_of(x, y)        let mut stale: Vec<(usize, usize, u8, [u8; 4], bool)> = Vec::new();
-        for y in window.y0..window.y1 {
-            for x in window.x0..window.x1 {
                 let key = (x, y);
                 let (level, cases) = state_of(x, y);
                 if level == 0 {
