@@ -540,8 +540,8 @@ impl Settings {
     /// True when this configuration enables core ray effects or either
     /// independent volumetric effect (canopy fog or god rays).
     pub fn replaces_effects(&self) -> bool {
-        self.canopy_fog_enabled || self.godrays_enabled
-            || (self.mode.enabled() && self.effects.count() > 0)
+        self.mode.enabled()
+            && (self.effects.count() > 0 || self.canopy_fog_enabled || self.godrays_enabled)
     }
 }
 
@@ -635,19 +635,19 @@ impl Plan {
         hardware_rays: bool,
         reconstruction_available: impl Fn(RayReconstruction) -> bool,
     ) -> Plan {
-        let core_effects = if settings.mode.enabled() {
-            settings.effects
-        } else {
-            Effects::NONE
-        };
+        // All Raywatcher effects, including canopy fog and god rays, are
+        // ray-tracing features. Never schedule their visibility passes while
+        // the module's ray-tracing mode is Off.
+        if !settings.mode.enabled() {
+            return Plan::OFF;
+        }
+        let core_effects = settings.effects;
         let has_core_effects = core_effects.count() > 0;
         let has_volumetrics = settings.canopy_fog_enabled || settings.godrays_enabled;
         if !has_core_effects && !has_volumetrics {
             return Plan::OFF;
         }
-        if has_core_effects && settings.mode == RayTracingMode::Hardware && !hardware_rays {
-            // Core ray-traced effects require ray queries. Independent
-            // volumetrics use the CPU BVH visibility maps instead.
+        if settings.mode == RayTracingMode::Hardware && !hardware_rays {
             return Plan::OFF;
         }
         let render = (render.0.max(1), render.1.max(1));
@@ -840,52 +840,41 @@ mod tests {
     }
 
     #[test]
-    fn god_rays_can_run_without_enabling_a_core_ray_effect_or_ray_mode() {
+    fn volumetrics_do_not_run_when_raywatcher_mode_is_off() {
         let mut s = settings();
         s.mode = RayTracingMode::Off;
-        s.effects = Effects {
-            shadows: false, lighting: false, reflections: false,
-            ambient_occlusion: false, global_illumination: false,
-            contact_shadows: false, moonlit_night: false, twilight_sky: false,
-        };
+        s.effects = Effects::NONE;
+        s.canopy_fog_enabled = true;
         s.godrays_enabled = true;
-        s.replace_raster = true;
-        s.reconstruction = RayReconstruction::DlssRayReconstruction;
+        assert!(!s.replaces_effects());
+        assert_eq!(Plan::decide(&s, (1920, 1080), false, |_| true), Plan::OFF);
+    }
+
+    #[test]
+    fn volumetrics_run_inside_software_raywatcher_without_core_effects() {
+        let mut s = settings();
+        s.mode = RayTracingMode::Software;
+        s.effects = Effects::NONE;
+        s.canopy_fog_enabled = true;
+        s.godrays_enabled = true;
         assert!(s.replaces_effects());
         let plan = Plan::decide(&s, (1920, 1080), false, |_| true);
         assert!(plan.trace);
         assert_eq!(plan.effects.count(), 0);
-        assert_eq!(plan.ray_scale, 2, "volumetrics-only plans use the software budget");
-        assert!(!plan.replace_raster, "god rays must preserve raster output");
-        assert_eq!(plan.reconstruction, RayReconstruction::Off);
-    }
-
-    #[test]
-    fn canopy_fog_and_god_rays_blend_without_core_ray_effects() {
-        let mut s = settings();
-        s.mode = RayTracingMode::Off;
-        s.effects = Effects::default();
-        s.canopy_fog_enabled = true;
-        s.godrays_enabled = true;
-        let plan = Plan::decide(&s, (1920, 1080), false, |_| true);
-        assert!(plan.trace);
-        assert_eq!(plan.effects.count(), 0);
+        assert_eq!(plan.ray_scale, 2);
         assert!(!plan.replace_raster);
         assert_eq!(plan.reconstruction, RayReconstruction::Off);
     }
 
     #[test]
-    fn canopy_fog_runs_independently_of_core_ray_mode() {
+    fn hardware_volumetrics_require_hardware_ray_queries() {
         let mut s = settings();
-        s.mode = RayTracingMode::Off;
-        s.effects = Effects::default();
+        s.mode = RayTracingMode::Hardware;
+        s.effects = Effects::NONE;
         s.canopy_fog_enabled = true;
-        assert!(s.replaces_effects());
-        let plan = Plan::decide(&s, (1920, 1080), false, |_| true);
-        assert!(plan.trace);
-        assert_eq!(plan.effects.count(), 0, "fog-only must not turn on default core effects");
-        assert!(!plan.replace_raster);
-        assert_eq!(plan.reconstruction, RayReconstruction::Off);
+        s.godrays_enabled = true;
+        assert_eq!(Plan::decide(&s, (1920, 1080), false, |_| true), Plan::OFF);
+        assert!(Plan::decide(&s, (1920, 1080), true, |_| true).trace);
     }
 
     #[test]
