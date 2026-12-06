@@ -519,6 +519,18 @@ pub struct GpuAnimationSampler {
     key_count: u32,
     interpolation: u32,
 }
+
+fn animation_frame(seconds: f32, fps: f32) -> Result<f32, String> {
+    if !seconds.is_finite() || !fps.is_finite() || fps < 0.0 {
+        return Err("invalid GPU animation sample time or frame rate".into());
+    }
+    let frame = seconds.max(0.0) * fps;
+    if !frame.is_finite() {
+        return Err("GPU animation frame time overflow".into());
+    }
+    Ok(frame)
+}
+
 impl GpuAnimationSampler {
     pub fn new(device: &wgpu::Device, track: &GpuAnimationTrack) -> Self {
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -574,15 +586,8 @@ impl GpuAnimationSampler {
         }
     }
     pub fn dispatch(&self, queue: &wgpu::Queue, encoder: &mut wgpu::CommandEncoder, seconds: f32) -> Result<(), String> {
-        if !seconds.is_finite() {
-            return Err("nonfinite GPU animation sample time".into());
-        }
-        let frame = seconds.max(0.0) * self.fps;
-        if !frame.is_finite() {
-            return Err("GPU animation frame time overflow".into());
-        }
         let params = AnimationSampleParams {
-            frame,
+            frame: animation_frame(seconds, self.fps)?,
             key_count: self.key_count,
             interpolation: self.interpolation,
             padding: 0,
@@ -819,6 +824,14 @@ mod tests {
         )
         .validate(&module)
         .expect("GPU animation sampling WGSL must validate");
+    }
+    #[test]
+    fn animation_frame_rejects_nonfinite_inputs_and_overflow() {
+        assert_eq!(animation_frame(2.0, 30.0).unwrap(), 60.0);
+        assert_eq!(animation_frame(-2.0, 30.0).unwrap(), 0.0);
+        assert!(animation_frame(f32::NAN, 30.0).is_err());
+        assert!(animation_frame(1.0, f32::INFINITY).is_err());
+        assert!(animation_frame(f32::MAX, 2.0).is_err());
     }
     #[test]
     fn animation_key_layout_matches_wgsl_storage_alignment() {
