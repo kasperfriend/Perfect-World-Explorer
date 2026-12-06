@@ -626,8 +626,8 @@ impl Plan {
             return Plan::OFF;
         }
         if settings.effects.count() > 0 && settings.mode == RayTracingMode::Hardware && !hardware_rays {
-            // The caller falls back to Software before it gets here, but a plan
-            // must never promise a path the adapter cannot run.
+            // Core ray-traced effects require ray queries. The independent
+            // god-ray-only path uses the CPU BVH visibility maps instead.
             return Plan::OFF;
         }
         let render = (render.0.max(1), render.1.max(1));
