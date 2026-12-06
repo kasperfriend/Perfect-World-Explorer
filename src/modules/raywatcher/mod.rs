@@ -370,14 +370,16 @@ impl Raywatcher {
             None
         };
         let summary = if plan.trace {
+            let volumetric = if self.settings.godrays_enabled { " | god rays" } else { "" };
             format!(
-                "{} | {}x{} rays | {} bounce{} | {}",
+                "{} | {}x{} rays | {} bounce{} | {}{}",
                 self.effective_mode().label(),
                 plan.grid.0,
                 plan.grid.1,
                 plan.bounces,
                 if plan.bounces == 1 { "" } else { "s" },
                 plan.reconstruction.label(),
+                volumetric,
             )
         } else if self.settings.mode.enabled() {
             "on, nothing replaced".to_string()
