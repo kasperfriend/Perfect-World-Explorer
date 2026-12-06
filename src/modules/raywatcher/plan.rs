@@ -537,8 +537,8 @@ impl Settings {
             finite_or(self.godrays_max_distance, 2048.0).clamp(256.0, 4096.0);
     }
 
-    /// True when this configuration enables a ray-traced replacement or the
-    /// independent volumetric god-ray pass.
+    /// True when this configuration enables core ray effects or either
+    /// independent volumetric effect (canopy fog or god rays).
     pub fn replaces_effects(&self) -> bool {
         self.canopy_fog_enabled || self.godrays_enabled
             || (self.mode.enabled() && self.effects.count() > 0)
@@ -857,6 +857,20 @@ mod tests {
         assert_eq!(plan.effects.count(), 0);
         assert_eq!(plan.ray_scale, 2, "volumetrics-only plans use the software budget");
         assert!(!plan.replace_raster, "god rays must preserve raster output");
+        assert_eq!(plan.reconstruction, RayReconstruction::Off);
+    }
+
+    #[test]
+    fn canopy_fog_and_god_rays_blend_without_core_ray_effects() {
+        let mut s = settings();
+        s.mode = RayTracingMode::Off;
+        s.effects = Effects::default();
+        s.canopy_fog_enabled = true;
+        s.godrays_enabled = true;
+        let plan = Plan::decide(&s, (1920, 1080), false, |_| true);
+        assert!(plan.trace);
+        assert_eq!(plan.effects.count(), 0);
+        assert!(!plan.replace_raster);
         assert_eq!(plan.reconstruction, RayReconstruction::Off);
     }
 
