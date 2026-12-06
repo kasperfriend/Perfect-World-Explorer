@@ -1333,7 +1333,8 @@ impl RenderScale {
         let smaa_output_view = if apply_smaa {
             self.ensure_aa_frame(device);
             if self.smaa.is_none() && !self.smaa_failed {
-                match crate::smaa_gpu::SmaaGpu::new(device, queue, self.format, self.output_extent) {
+                match crate::smaa_gpu::SmaaGpu::new(device, queue, self.format, self.output_extent)
+                {
                     Ok(smaa) => self.smaa = Some(smaa),
                     Err(error) => {
                         eprintln!(
@@ -2166,9 +2167,8 @@ mod tests {
     use super::{
         halton, mip_bias, mip_gradient_scale, scaled_extent, set_mip_bias,
         taa_camera_discontinuity, taa_history_estimated_bytes, taa_history_extent,
-        taa_jitter_for_frame, TAA_HISTORY_BUDGET_BYTES,
-        TaaParams, LANCZOS_SHADER, MITCHELL_SHADER, MLAA_BLEND_SHADER, MLAA_EDGE_SHADER,
-        TAA_SHADER,
+        taa_jitter_for_frame, TaaParams, LANCZOS_SHADER, MITCHELL_SHADER, MLAA_BLEND_SHADER,
+        MLAA_EDGE_SHADER, TAA_HISTORY_BUDGET_BYTES, TAA_SHADER,
     };
 
     #[test]
@@ -2249,7 +2249,9 @@ mod tests {
     fn smaa_taa_keeps_camera_samples_stable_while_taa_keeps_its_sequence() {
         assert_eq!(taa_jitter_for_frame(0, false), (0.0, 0.0));
         assert_eq!(taa_jitter_for_frame(7, false), (0.0, 0.0));
-        let samples: Vec<_> = (0..8).map(|frame| taa_jitter_for_frame(frame, true)).collect();
+        let samples: Vec<_> = (0..8)
+            .map(|frame| taa_jitter_for_frame(frame, true))
+            .collect();
         assert_eq!(samples.len(), 8);
         assert!(samples.iter().all(|(x, y)| x.abs() < 0.5 && y.abs() < 0.5));
         assert_ne!(samples[0], samples[1]);
