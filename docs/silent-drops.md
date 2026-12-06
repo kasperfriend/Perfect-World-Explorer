@@ -7,7 +7,7 @@ Every place a loader can lose a value without saying so, classified. Generated b
 | named | 10 |
 | unreachable | 0 |
 | probe | 48 |
-| fix | 1 |
+| fix | 0 |
 | ? | 0 |
 
 ## Sites
@@ -39,7 +39,6 @@ Every place a loader can lose a value without saying so, classified. Generated b
 | `src/gpu.rs` | 7573 | `else-continue` | **probe** | `} else {` |
 | `src/grass_random.rs` | 144 | `else-continue` | **probe** | `else {` |
 | `src/loading_screen.rs` | 292 | `ok-question` | **probe** | `let number = number.parse::<u32>().ok()?;` |
-| `src/modules/designer/assembly.rs` | 300 | `unwrap_or_default` | **fix** | `.unwrap_or_default();` |
 | `src/modules/librarian/elements.rs` | 31 | `ok-question` | **probe** | `let raw: [u8; 4] = bytes.get(..4)?.try_into().ok()?;` |
 | `src/modules/librarian/icons.rs` | 81 | `ok-question` | **probe** | `let dds_height = u32::from_le_bytes(dds[12..16].try_into().ok()?);` |
 | `src/modules/librarian/icons.rs` | 82 | `ok-question` | **probe** | `let dds_width = u32::from_le_bytes(dds[16..20].try_into().ok()?);` |
