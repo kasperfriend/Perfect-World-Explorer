@@ -93,12 +93,14 @@ record lengths disagreed with the layouts already validated in this branch.
 ## Walker diagnostics report
 
 The **Walker → Diagnostics** subtab can scan several installed clients in one
-run. Add each client folder with **Add client folder…** (or paste a path), then
-press **Scan selected clients**. The folder picker adds one folder per click;
-up to 12 unique folders are accepted. The scan runs off the UI thread and
-writes `Walker-Client-Diagnostics.txt` beside the Explorer executable. In a
-development `target/debug` or `target/release` run, the portable root resolves
-back to the project root.
+run. Open **Select client folders…**, add the client folders to the selection,
+remove any unwanted entries, and confirm with **Use selected folders**. Up to
+12 unique folders are accepted. Press **Scan selected clients** to run the
+background scan; compact per-client summaries appear directly in the tab.
+Scanning does not write a file automatically. Press **Export to text file** to
+create the single organized `Walker-Client-Diagnostics.txt` report beside the
+Explorer executable. In a development `target/debug` or `target/release` run,
+the portable root resolves back to the project root.
 
 Each client section includes the detected client folder and release/build
 identity, executable fingerprint and PE version details, data-file revisions,
