@@ -618,7 +618,7 @@ fn godray_march(@builtin(global_invocation_id) id:vec3<u32>){
   max_dist=min(max_dist,max(surface_distance-max(0.5,surface_distance*0.002),0.0));
  }
  if(max_dist<=1.0){textureStore(out_rays,vec2<i32>(id.xy),vec4<f32>(0.0));return;}
- let steps=max(p.quality.y,16u);let jitter=hash_noise(id.xy,p.quality.x);
+ let steps=max(p.quality.y,16u);
  let sun_cos=dot(ray,p.sun_dir.xyz);let moon_cos=dot(ray,p.moon_dir.xyz);
  // Three phase lobes provide a defined hierarchy: crisp forward shafts,
  // medium penumbrae, and a restrained broad halo. Their mix broadens with
@@ -638,7 +638,11 @@ fn godray_march(@builtin(global_invocation_id) id:vec3<u32>){
   let t0=pow(u0,1.45)*max_dist;let t1=pow(u1,1.45)*max_dist;
   // Jitter only the evaluation point, not the interval boundaries: every
   // segment is integrated and the final tail is no longer dropped.
-  let sample_u=mix(u0,u1,0.2+jitter*0.6);
+  // Decorrelate each stratum along the ray. Reusing one pixel jitter for
+  // every segment places all samples at the same relative interval position,
+  // which can form coherent bands in long, nearly uniform shafts.
+  let sample_jitter=hash_noise(id.xy+vec2<u32>(i*17u,i*131u),p.quality.x);
+  let sample_u=mix(u0,u1,0.2+sample_jitter*0.6);
   let t=pow(sample_u,1.45)*max_dist;let ds=max(t1-t0,0.0);
   if(ds<=0.0){continue;}
   let distance_softening=smoothstep(max_dist*0.15,max_dist*0.90,t)*clamp(p.scattering.y,0.0,1.0);
@@ -849,6 +853,7 @@ mod tests {
         assert!(gpu::MARCH_SHADER.contains("let t1=pow(u1,1.45)*max_dist"));
         assert!(gpu::MARCH_SHADER.contains("let ds=max(t1-t0,0.0)"));
         assert!(gpu::MARCH_SHADER.contains("Interleaved-gradient noise"));
+        assert!(gpu::MARCH_SHADER.contains("hash_noise(id.xy+vec2<u32>(i*17u,i*131u),p.quality.x)"));
         assert!(gpu::MARCH_SHADER.contains("let sun_phase_primary"));
         assert!(gpu::MARCH_SHADER.contains("let sun_phase_mid"));
         assert!(gpu::MARCH_SHADER.contains("let sun_phase_broad"));
