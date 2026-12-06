@@ -861,6 +861,20 @@ mod tests {
     }
 
     #[test]
+    fn canopy_fog_runs_independently_of_core_ray_mode() {
+        let mut s = settings();
+        s.mode = RayTracingMode::Off;
+        s.effects = Effects::default();
+        s.canopy_fog_enabled = true;
+        assert!(s.replaces_effects());
+        let plan = Plan::decide(&s, (1920, 1080), false, |_| true);
+        assert!(plan.trace);
+        assert_eq!(plan.effects.count(), 0, "fog-only must not turn on default core effects");
+        assert!(!plan.replace_raster);
+        assert_eq!(plan.reconstruction, RayReconstruction::Off);
+    }
+
+    #[test]
     fn hardware_without_ray_queries_is_never_planned() {
         let mut s = settings();
         s.mode = RayTracingMode::Hardware;
