@@ -61,9 +61,8 @@ pub struct RayParams {
     pub point_lights_pos_rad: [[f32; 4]; 128],
     /// Matching light colours: `rgb` colour, `w` intensity.
     pub point_lights_col_int: [[f32; 4]; 128],
-    /// Conservative world-space point-light BVH metadata and nodes. Leaf nodes
-    /// reference ranges in point_light_order; internal nodes use left=index+1
-    /// and max.w=right-child, matching the scene BVH encoding.
+    /// Conservative world-space point-light BVH metadata: `x` active node count,
+    /// `w` regional underwater fog end for native water Fresnel parity.
     pub point_light_bvh_meta: [f32; 4],
     pub point_light_bvh_min: [[f32; 4]; 63],
     pub point_light_bvh_max: [[f32; 4]; 63],
@@ -322,7 +321,12 @@ impl RayParams {
             ],
             point_lights_pos_rad: pl_pos_rad,
             point_lights_col_int: pl_col_int,
-            point_light_bvh_meta: [light_bvh_nodes.len() as f32, 0.0, 0.0, 0.0],
+            point_light_bvh_meta: [
+                light_bvh_nodes.len() as f32,
+                0.0,
+                0.0,
+                params.water_fog_end.max(1e-6),
+            ],
             point_light_bvh_min: light_bvh_min,
             point_light_bvh_max: light_bvh_max,
             point_light_order: light_order,
@@ -7316,12 +7320,18 @@ mod shader_optimization_regression_tests {
             .contains("if (bits_reflections && is_water && roughness <= params.effects.x"));
         assert!(RAY_SHADER.contains("is_water && dot(base_normal, view_dir) > 0.0"));
         assert!(RAY_SHADER.contains("select(0.04, 0.0204, is_water)"));
+        assert!(RAY_SHADER.contains("params.point_light_bvh_meta.w"));
+        assert!(RAY_SHADER.contains("select(0.0, native_min_reflect, is_water)"));
+        assert!(RAY_SHADER.contains("select(0.65, 1.0, is_water)"));
         assert!(!RAY_SHADER.contains("complexity = max(complexity, 0.42)"));
         assert!(dxr.contains("if (is_water && !trace_water_reflection)"));
         assert!(dxr.contains("float3 h = refl_base_n;"));
         assert!(dxr.contains("if (!is_water)"));
         assert!(dxr.contains("if (is_water && dot(normal, view_dir) > 0.0)"));
         assert!(dxr.contains("is_water ? 0.0204"));
+        assert!(dxr.contains("params.point_light_bvh_meta.w"));
+        assert!(dxr.contains("is_water ? native_min_reflect : 0.0"));
+        assert!(dxr.contains("is_water ? 1.0 : 0.65"));
         assert!(!dxr.contains("complexity = max(complexity, 0.42)"));
     }
 
