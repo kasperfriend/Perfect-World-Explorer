@@ -989,12 +989,9 @@ pub fn prepare_host_window(handle: usize, fullscreen: bool) {
     if !host_window_exists(handle) {
         return;
     }
-    // The saved placement supplies the correct monitor and normal rectangle.
-    // Windowed mode in this viewer is maximized; borderless fullscreen is then
-    // applied from that restored windowed state so exiting fullscreen returns
-    // to the normal render mode rather than the temporary loading dimensions.
+    // Restore the exact last renderer placement (normal/maximized show state,
+    // size, position, and style) captured before the native-size loading phase.
     restore_host_loading_placement(handle);
-    unsafe { ShowWindow(handle as Hwnd, 3) }; // SW_MAXIMIZE
     if fullscreen {
         set_host_fullscreen(handle, true);
     }
