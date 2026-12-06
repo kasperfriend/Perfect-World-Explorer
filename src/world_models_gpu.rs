@@ -3239,6 +3239,7 @@ impl World {
             alpha_revision,
             ..
         } = self;
+        let frustum = *frustum;
         let mut alpha_changed = false;
 
         // Retain the common main/reflection/refraction views. In a static world,
