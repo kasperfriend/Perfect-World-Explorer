@@ -12,7 +12,6 @@ const EDGE_GROUP_PIXELS: u32 = 28;
 const CONTROL_BYTES: u64 = 12;
 const ARGUMENT_BYTES: u64 = 12;
 const MAX_CANDIDATES: u64 = 65_536;
-const MAX_CANDIDATE_DISPATCH: u32 = 4_096;
 const MAX_BLEND_ITEMS: u64 = 262_144;
 
 struct Buffers {
@@ -348,12 +347,11 @@ impl Cmaa2Gpu {
 
 #[cfg(test)]
 mod tests {
-    use super::{MAX_BLEND_ITEMS, MAX_CANDIDATE_DISPATCH, MAX_CANDIDATES, SHADER};
+    use super::{MAX_BLEND_ITEMS, MAX_CANDIDATES, SHADER};
 
     #[test]
     fn work_lists_have_hard_per_frame_caps() {
         assert_eq!(MAX_CANDIDATES, 65_536);
-        assert_eq!(MAX_CANDIDATE_DISPATCH, 4_096);
         assert_eq!(MAX_BLEND_ITEMS, 262_144);
         assert!(SHADER.contains("const MAX_CANDIDATE_COUNT: u32 = 4096u;"));
         assert!(SHADER.contains("COUNT_CANDIDATE_STRIDE"));
