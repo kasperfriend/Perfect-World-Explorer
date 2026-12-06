@@ -963,12 +963,12 @@ pub fn prepare_host_window(handle: usize, fullscreen: bool) {
     if !host_window_exists(handle) {
         return;
     }
+    // RestoreWindowPlacement carries the exact previous show command and normal
+    // rectangle. Do not force SW_MAXIMIZE here: windowed mode must return to the
+    // size, position, and state that were active before the loading screen.
     restore_host_loading_placement(handle);
-    // The viewer's existing windowed mode is maximized. The launcher/loading
-    // phase temporarily shrinks the shared host, so restore maximized state
-    // before saving the placement for a possible fullscreen toggle.
-    unsafe { ShowWindow(handle as Hwnd, 3) }; // SW_MAXIMIZE
     if fullscreen {
+        // Save the restored windowed placement before switching to borderless.
         set_host_fullscreen(handle, true);
     }
 }
