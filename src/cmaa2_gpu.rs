@@ -12,7 +12,10 @@ const EDGE_GROUP_PIXELS: u32 = 28;
 const CONTROL_BYTES: u64 = 20;
 const ARGUMENT_BYTES: u64 = 12;
 const MAX_BLEND_ITEMS: u64 = 262_144;
-const MAX_CANDIDATES: u32 = 8192;
+// The portable compute path has a full-frame edge pass and per-pixel resolve.
+// Keep it off very large outputs where driver watchdogs can stall the viewer.
+const MAX_CMAA2_PIXELS: u64 = 2_500_000;
+const MAX_CANDIDATES: u32 = 2048;
 const REQUIRED_STORAGE_BUFFERS: u32 = 5;
 
 struct Buffers {
@@ -23,6 +26,10 @@ struct Buffers {
     heads: TrackedGpuBuffer,
     items: TrackedGpuBuffer,
     candidate_limit: u32,
+}
+
+fn extent_within_work_budget(extent: (u32, u32)) -> bool {
+    u64::from(extent.0.max(1)).saturating_mul(u64::from(extent.1.max(1))) <= MAX_CMAA2_PIXELS
 }
 
 fn candidate_buffer_bytes(candidate_capacity: u64, max_binding: u64) -> u64 {
@@ -140,6 +147,12 @@ impl Cmaa2Gpu {
         format: wgpu::TextureFormat,
         extent: (u32, u32),
     ) -> Result<Self, String> {
+        if !extent_within_work_budget(extent) {
+            let pixels = u64::from(extent.0.max(1)) * u64::from(extent.1.max(1));
+            return Err(format!(
+                "CMAA2 is limited to {MAX_CMAA2_PIXELS} output pixels on this portable compute path; this target has {pixels} pixels"
+            ));
+        }
         let available_storage_buffers = device.limits().max_storage_buffers_per_shader_stage;
         if available_storage_buffers < REQUIRED_STORAGE_BUFFERS {
             return Err(format!(
@@ -408,10 +421,19 @@ mod tests {
     use super::{candidate_buffer_bytes, candidate_work_budget, MAX_BLEND_ITEMS, SHADER};
 
     #[test]
+    fn cmaa2_refuses_full_frame_workloads_above_the_safe_pixel_budget() {
+        assert!(super::extent_within_work_budget((1920, 1080)));
+        assert!(super::extent_within_work_budget((2500, 1000)));
+        assert!(!super::extent_within_work_budget((2560, 1440)));
+        assert!(!super::extent_within_work_budget((3440, 1440)));
+        assert!(super::extent_within_work_budget((0, 0)));
+    }
+
+    #[test]
     fn candidate_work_budget_adapts_to_device_dispatch_limits() {
         assert_eq!(candidate_work_budget(1_000_000, 1), 128);
-        assert_eq!(candidate_work_budget(4_096, 1_024), 4_096);
-        assert_eq!(candidate_work_budget(100_000, 1_024), 8_192);
+        assert_eq!(candidate_work_budget(4_096, 1_024), 2_048);
+        assert_eq!(candidate_work_budget(100_000, 1_024), 2_048);
         assert_eq!(candidate_work_budget(0, 0), 1);
     }
 
@@ -425,7 +447,7 @@ mod tests {
     #[test]
     fn work_lists_have_hard_per_frame_caps() {
         assert_eq!(MAX_BLEND_ITEMS, 262_144);
-        assert!(SHADER.contains("const MAX_CANDIDATE_COUNT: u32 = 8192u;"));
+        assert!(SHADER.contains("const MAX_CANDIDATE_COUNT: u32 = 2048u;"));
         assert!(SHADER
             .contains("min(atomicLoad(&control[COUNT_CANDIDATE_LIMIT]), MAX_CANDIDATE_COUNT)"));
         assert!(SHADER.contains("COUNT_CANDIDATE_ROW"));
