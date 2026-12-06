@@ -1,0 +1,29 @@
+# Raywatcher independent volumetric god rays
+
+The independent god-ray pass adds celestial-light scattering without changing the canopy-fog medium, density, near-camera start, or integration distance. It is disabled by default.
+
+## Controls
+
+All keys live in the existing `[raywatcher]` settings section:
+
+- `godrays_enabled`: enables the effect (default `false`)
+- `godrays_intensity`: additive HDR radiance multiplier, clamped to 0–4 (default 1)
+- `godrays_max_distance`: independent march limit, clamped to 256–4096 world units (default 2048)
+- `godrays_quality`: `low` (16), `medium` (20), or `high` (24) samples
+- `godrays_moon_enabled`: enables the moon source (default `true`)
+
+The march target is always half resolution. Quality changes the number of exponential integration steps, not the resolution of the shared visibility maps.
+
+## Rendering path
+
+1. Raywatcher's shared celestial visibility owner refreshes the existing 512×512 sun/moon BVH transmittance maps at its existing cadence and renders current-frame dynamic character/Populator occluder depth maps.
+2. The god-ray compute pass reconstructs each half-resolution view ray from reversed-Z depth, caps the ray at the first visible surface or the independent god-ray distance, and integrates 16–24 exponentially distributed samples.
+3. Each sample evaluates Beer–Lambert extinction and a Henyey–Greenstein phase term. Visibility is read from the shared static maps and current-frame dynamic depth maps; the march performs no scene or DXR ray queries.
+4. A separate temporal pass reprojects with object motion when available and camera matrices otherwise. It rejects camera cuts, out-of-bounds/large motion, and depth disagreement, and clamps history to the current 3×3 neighborhood.
+5. A depth-aware bilateral upsample adds the result to the HDR destination. The composite uses additive blending and emits no alpha coverage, so it does not replace or tint the underlying image.
+
+When god rays are enabled, canopy fog keeps its ambient/environment in-scattering but suppresses its directional sun/moon contribution. This prevents the same celestial source from being counted in both effects. Canopy fog's own density, distance, and start-distance controls remain unchanged.
+
+## Limitations and validation
+
+The effect requires the CPU BVH visibility-map path and uses the existing light-space map footprint (2048 world units) and depth range (4096 world units). The volumetric integration distance is independently adjustable up to 4096 units; samples outside the finite visibility-map footprint are treated as unoccluded. Runtime image quality, adapter storage-texture support, and GPU timing should be checked on the target machine.
