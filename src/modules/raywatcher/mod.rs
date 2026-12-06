@@ -184,6 +184,8 @@ impl Raywatcher {
             || settings.canopy_shaft_strength != self.settings.canopy_shaft_strength
             || settings.godrays_enabled != self.settings.godrays_enabled
             || settings.godrays_intensity != self.settings.godrays_intensity
+            || settings.godrays_medium_density != self.settings.godrays_medium_density
+            || settings.godrays_medium_height != self.settings.godrays_medium_height
             || settings.godrays_max_distance != self.settings.godrays_max_distance
             || settings.godrays_quality != self.settings.godrays_quality
             || settings.godrays_moon_enabled != self.settings.godrays_moon_enabled
@@ -520,6 +522,8 @@ impl Raywatcher {
         ui.checkbox(&mut settings.godrays_enabled, "Enable independent volumetric god rays")
             .on_hover_text("Separate celestial scattering from canopy fog. Uses shared light visibility; its distance and intensity do not affect fog.");
         ui.add(egui::Slider::new(&mut settings.godrays_intensity, 0.0..=4.0).text("God-ray intensity"));
+        ui.add(egui::Slider::new(&mut settings.godrays_medium_density, 0.0..=0.002).text("God-ray medium density").step_by(0.00002));
+        ui.add(egui::Slider::new(&mut settings.godrays_medium_height, 128.0..=2048.0).text("God-ray medium height").step_by(32.0));
         ui.add(egui::Slider::new(&mut settings.godrays_max_distance, godrays::MIN_DISTANCE..=godrays::MAX_DISTANCE)
             .text("God-ray max distance (world units)").step_by(64.0));
         ui.horizontal(|ui| {
@@ -824,6 +828,10 @@ impl Raywatcher {
             .expect("writing Raywatcher settings into String is infallible");
         writeln!(out, "godrays_intensity={}", self.settings.godrays_intensity)
             .expect("writing Raywatcher settings into String is infallible");
+        writeln!(out, "godrays_medium_density={}", self.settings.godrays_medium_density)
+            .expect("writing Raywatcher settings into String is infallible");
+        writeln!(out, "godrays_medium_height={}", self.settings.godrays_medium_height)
+            .expect("writing Raywatcher settings into String is infallible");
         writeln!(out, "godrays_max_distance={}", self.settings.godrays_max_distance)
             .expect("writing Raywatcher settings into String is infallible");
         writeln!(out, "godrays_quality={}", self.settings.godrays_quality.token())
@@ -974,6 +982,8 @@ impl Raywatcher {
         }
         if let Some(v) = get("godrays_enabled").and_then(parse_flag) { s.godrays_enabled = v; }
         if let Some(v) = get("godrays_intensity").and_then(|v| v.parse::<f32>().ok()) { s.godrays_intensity = v; }
+        if let Some(v) = get("godrays_medium_density").and_then(|v| v.parse::<f32>().ok()) { s.godrays_medium_density = v; }
+        if let Some(v) = get("godrays_medium_height").and_then(|v| v.parse::<f32>().ok()) { s.godrays_medium_height = v; }
         if let Some(v) = get("godrays_max_distance").and_then(|v| v.parse::<f32>().ok()) { s.godrays_max_distance = v; }
         if let Some(v) = get("godrays_quality").and_then(|v| godrays::GodRayQuality::parse(&v)) { s.godrays_quality = v; }
         if let Some(v) = get("godrays_moon_enabled").and_then(parse_flag) { s.godrays_moon_enabled = v; }
@@ -1387,6 +1397,8 @@ mod tests {
         s.canopy_fog_enabled = true;
         s.godrays_enabled = true;
         s.godrays_intensity = 2.25;
+        s.godrays_medium_density = 0.00073;
+        s.godrays_medium_height = 1152.0;
         s.godrays_max_distance = 3072.0;
         s.godrays_quality = godrays::GodRayQuality::High;
         s.godrays_moon_enabled = false;
