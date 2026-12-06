@@ -465,12 +465,7 @@ impl WorldGpuCull {
             .map(|command| WorldCullInput {
                 min: [command.min[0], command.min[1], command.min[2], 0.0],
                 max: [command.max[0], command.max[1], command.max[2], 0.0],
-                draw: [
-                    command.start,
-                    command.end,
-                    u32::from(command.has_sdr),
-                    0,
-                ],
+                draw: [command.start, command.end, u32::from(command.has_sdr), 0],
             })
             .collect();
         let input_bytes = bytemuck::cast_slice(&input_data);
@@ -671,7 +666,6 @@ impl WorldGpuCull {
         self.prepared[variant] = true;
     }
 }
-
 
 fn selected_visible_runs_into(
     count: u32,
