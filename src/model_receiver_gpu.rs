@@ -1189,6 +1189,7 @@ impl ClusterLightingBuffers {
             position_radius: [0.0; 4],
             color: [0.0; 4],
             attenuation: [1.0, 0.0, 0.0, 0.0],
+            ambient: [0.0; 4],
         };
         let headers = crate::mem_stats::TrackedGpuBuffer::new(
             device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
