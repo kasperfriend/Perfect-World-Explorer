@@ -4519,7 +4519,12 @@ fn draw_one(
         f.point_position = point.position;
         f.attenuation = point.attenuation;
     }
+    let cluster_bounds = crate::model_frame_gpu::ClusterBounds {
+        min: [position[0] - 24.0, position[1] - 24.0, position[2] - 24.0],
+        max: [position[0] + 24.0, position[1] + 24.0, position[2] + 24.0],
+    };
     if let Some(draw) = &mut slot.draw {
+        draw.update_clustered_lighting(queue, cluster_bounds, &slot.cluster_lights)?;
         if slot.geometry_dirty || slot.vertex_fog != Some(f.vertex_fog) {
             if let Some(encoder) = encoder.as_deref_mut() {
                 draw.update_posed_gpu(queue, encoder, asset, &posed.meshes, f)?;
@@ -4573,6 +4578,7 @@ fn draw_one(
             Ok((texture, alpha))
         },
     )?;
+    created.update_clustered_lighting(queue, cluster_bounds, &slot.cluster_lights)?;
     if let Some(encoder) = encoder {
         created.update_posed_gpu(queue, encoder, asset, &posed.meshes, f)?;
     }
