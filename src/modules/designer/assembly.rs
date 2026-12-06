@@ -661,7 +661,15 @@ impl Character {
                         .ok_or("character action index out of range")?;
                     let tracks = match set {
                         Some(tracks) => &tracks.tracks,
-                        None if !self.body.skeleton.embedded_tracks.is_empty() => {
+                        None
+                            if self
+                                .body
+                                .model
+                                .actions
+                                .get(action)
+                                .is_some_and(|clip| clip.track_file.is_empty())
+                                && !self.body.skeleton.embedded_tracks.is_empty() =>
+                        {
                             &self.body.skeleton.embedded_tracks
                         }
                         // A missing external clip follows native player
