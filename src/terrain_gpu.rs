@@ -2171,6 +2171,12 @@ fn terrain_base_vertex(index_start: u32, vertex_stride: usize) -> i32 {
     (slot * vertex_stride) as i32
 }
 
+/// Base vertex for an index range in the persistent near-terrain block arena.
+/// Near water-edge rendering must use the same slot offset as the terrain pass.
+pub(crate) fn near_terrain_base_vertex(index_start: u32) -> i32 {
+    terrain_base_vertex(index_start, TERRAIN_BLOCK_VERTEX_CAPACITY)
+}
+
 #[cfg(test)]
 mod terrain_base_vertex_tests {
     use super::*;
@@ -2190,6 +2196,15 @@ mod terrain_base_vertex_tests {
                 (3 * TERRAIN_BLOCK_INDEX_CAPACITY) as u32,
                 TERRAIN_BLOCK_VERTEX_CAPACITY
             ),
+            (3 * TERRAIN_BLOCK_VERTEX_CAPACITY) as i32
+        );
+        assert_eq!(near_terrain_base_vertex(0), 0);
+        assert_eq!(
+            near_terrain_base_vertex(TERRAIN_BLOCK_INDEX_CAPACITY as u32),
+            TERRAIN_BLOCK_VERTEX_CAPACITY as i32
+        );
+        assert_eq!(
+            near_terrain_base_vertex((3 * TERRAIN_BLOCK_INDEX_CAPACITY) as u32),
             (3 * TERRAIN_BLOCK_VERTEX_CAPACITY) as i32
         );
     }
