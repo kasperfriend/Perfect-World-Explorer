@@ -32,7 +32,15 @@ pub(super) struct Diagnostics {
     path_input: String,
     status: String,
     scanning: bool,
-    result_rx: Option<Receiver<Result<(), String>>>,
+    result_rx: Option<Receiver<Result<DiagnosticReport, String>>>,
+    selecting: bool,
+    pending_folders: Vec<PathBuf>,
+    report: Option<DiagnosticReport>,
+}
+
+struct DiagnosticReport {
+    text: String,
+    summaries: Vec<String>,
 }
 
 impl Diagnostics {
@@ -50,18 +58,23 @@ impl Diagnostics {
 
         ui.horizontal_wrapped(|ui| {
             if ui
-                .add_enabled(!self.scanning && self.folders.len() < MAX_CLIENTS, egui::Button::new("Add client folder…"))
+                .add_enabled(!self.scanning, egui::Button::new("Select client folders…"))
                 .clicked()
             {
-                if let Some(path) = pick_client_folder() {
-                    self.add_folder(path);
-                }
+                self.pending_folders = self.folders.clone();
+                self.selecting = true;
             }
             if ui
                 .add_enabled(!self.scanning && !self.folders.is_empty(), egui::Button::new("Scan selected clients"))
                 .clicked()
             {
                 self.start_scan();
+            }
+            if ui
+                .add_enabled(!self.scanning && self.report.is_some(), egui::Button::new("Export to text file"))
+                .clicked()
+            {
+                self.export_report();
             }
             if ui
                 .add_enabled(!self.scanning && !self.folders.is_empty(), egui::Button::new("Clear list"))
@@ -84,6 +97,10 @@ impl Diagnostics {
                 self.path_input.clear();
             }
         });
+
+        if self.selecting {
+            self.selection_ui(ui.ctx());
+        }
 
         ui.separator();
         ui.label(format!("Selected clients: {} / {MAX_CLIENTS}", self.folders.len()));
@@ -130,15 +147,23 @@ impl Diagnostics {
         if !self.status.is_empty() {
             ui.label(&self.status);
         }
-        ui.label(
-            egui::RichText::new(format!(
-                "Output: {}",
-                crate::app_paths::root_dir().join(REPORT_NAME).display()
-            ))
-            .small()
-            .weak()
-            .monospace(),
-        );
+        if let Some(report) = &self.report {
+            ui.separator();
+            ui.heading("Scan results");
+            ui.label(egui::RichText::new(format!("{} client(s) scanned", report.summaries.len())).small().weak());
+            egui::ScrollArea::vertical()
+                .id_source("walker_diagnostics_summary")
+                .max_height(210.0)
+                .show(ui, |ui| {
+                    for (index, summary) in report.summaries.iter().enumerate() {
+                        ui.group(|ui| {
+                            ui.label(egui::RichText::new(format!("Client {}", index + 1)).strong());
+                            ui.label(summary);
+                        });
+                    }
+                });
+            ui.label(egui::RichText::new(format!("Export destination: {}", crate::app_paths::root_dir().join(REPORT_NAME).display())).small().weak().monospace());
+        }
         ui.label(
             egui::RichText::new(
                 "The report includes client/build markers, data and archive versions, detected class IDs, body/face rig availability, skeleton/action counts, and missing or invalid animation tracks. It does not copy game assets.",
@@ -146,6 +171,65 @@ impl Diagnostics {
             .small()
             .weak(),
         );
+    }
+
+    fn selection_ui(&mut self, ctx: &egui::Context) {
+        let mut open = self.selecting;
+        egui::Window::new("Select Walker client folders")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(true)
+            .default_width(520.0)
+            .show(ctx, |ui| {
+                ui.label("Add every game client you want to compare. All selected folders will be scanned together and exported into one report.");
+                ui.horizontal(|ui| {
+                    if ui.add_enabled(self.pending_folders.len() < MAX_CLIENTS, egui::Button::new("Browse and add folder…")).clicked() {
+                        if let Some(path) = pick_client_folder() {
+                            self.add_pending_folder(path);
+                        }
+                    }
+                    ui.label(format!("{} / {MAX_CLIENTS} selected", self.pending_folders.len()));
+                });
+                ui.separator();
+                egui::ScrollArea::vertical().max_height(230.0).show(ui, |ui| {
+                    let mut remove = None;
+                    for (index, path) in self.pending_folders.iter().enumerate() {
+                        ui.horizontal(|ui| {
+                            ui.label(egui::RichText::new(path.display().to_string()).small().monospace());
+                            if ui.button("Remove").clicked() { remove = Some(index); }
+                        });
+                    }
+                    if let Some(index) = remove { self.pending_folders.remove(index); }
+                });
+                ui.separator();
+                ui.horizontal(|ui| {
+                    if ui.button("Use selected folders").clicked() {
+                        self.folders = self.pending_folders.clone();
+                        self.report = None;
+                        self.status = format!("{} client folder(s) selected.", self.folders.len());
+                        self.selecting = false;
+                    }
+                    if ui.button("Cancel").clicked() { self.selecting = false; }
+                });
+            });
+        self.selecting = open && self.selecting;
+    }
+
+    fn add_pending_folder(&mut self, path: PathBuf) {
+        if self.pending_folders.len() >= MAX_CLIENTS {
+            self.status = format!("The limit is {MAX_CLIENTS} client folders per scan.");
+            return;
+        }
+        if !path.is_dir() {
+            self.status = format!("Not a folder: {}", path.display());
+            return;
+        }
+        let key = normalized_path(&path);
+        if self.pending_folders.iter().any(|existing| normalized_path(existing) == key) {
+            self.status = "That client folder is already selected.".into();
+            return;
+        }
+        self.pending_folders.push(path);
     }
 
     fn add_folder(&mut self, path: PathBuf) {
@@ -171,19 +255,16 @@ impl Diagnostics {
             return;
         }
         let folders = self.folders.clone();
-        let output = crate::app_paths::root_dir().join(REPORT_NAME);
         let (tx, rx) = mpsc::channel();
         self.scanning = true;
-        self.status = "The scan is running. The report will be saved when it finishes.".into();
+        self.status = "Scanning selected clients…".into();
         self.result_rx = Some(rx);
 
         let spawn = thread::Builder::new()
             .name("walker-client-diagnostics".into())
             .spawn(move || {
                 let report = build_report(&folders);
-                let result = fs::write(&output, report)
-                    .map_err(|error| format!("Could not write {}: {error}", output.display()));
-                let _ = tx.send(result);
+                let _ = tx.send(Ok(report));
             });
         if let Err(error) = spawn {
             self.scanning = false;
@@ -192,14 +273,24 @@ impl Diagnostics {
         }
     }
 
+    fn export_report(&mut self) {
+        let Some(report) = &self.report else { return; };
+        let output = crate::app_paths::root_dir().join(REPORT_NAME);
+        match fs::write(&output, &report.text) {
+            Ok(()) => self.status = format!("Export complete: {}", output.display()),
+            Err(error) => self.status = format!("Could not export {}: {error}", output.display()),
+        }
+    }
+
     fn poll_result(&mut self) {
         let result = self.result_rx.as_ref().map(Receiver::try_recv);
         match result {
             None | Some(Err(TryRecvError::Empty)) => {}
-            Some(Ok(Ok(()))) => {
+            Some(Ok(Ok(report))) => {
                 self.scanning = false;
                 self.result_rx = None;
-                self.status = format!("Diagnostics complete. Saved {}", REPORT_NAME);
+                self.status = format!("Scan complete: {} client(s). Review the summaries, then export when ready.", report.summaries.len());
+                self.report = Some(report);
             }
             Some(Ok(Err(error))) => {
                 self.scanning = false;
@@ -223,9 +314,7 @@ fn normalized_path(path: &Path) -> String {
         .to_lowercase()
 }
 
-/// Each click adds one folder to the multi-client selection. Repeating the
-/// picker is intentional: the standard Windows folder browser is single-pick,
-/// while the Walker report itself accepts and scans up to twelve clients.
+/// Native folder picker used by the multi-folder selection dialog.
 #[cfg(windows)]
 fn pick_client_folder() -> Option<PathBuf> {
     use std::os::windows::process::CommandExt;
@@ -291,8 +380,9 @@ fn pick_client_folder() -> Option<PathBuf> {
     (!selected.is_empty()).then(|| PathBuf::from(selected))
 }
 
-fn build_report(folders: &[PathBuf]) -> String {
+fn build_report(folders: &[PathBuf]) -> DiagnosticReport {
     let mut out = String::new();
+    let mut summaries = Vec::new();
     writeln!(out, "PERFECT WORLD EXPLORER — WALKER CLIENT DIAGNOSTICS").unwrap();
     writeln!(out, "Generated: {:?}", std::time::SystemTime::now()).unwrap();
     writeln!(out, "Clients selected: {}", folders.len()).unwrap();
@@ -309,7 +399,7 @@ fn build_report(folders: &[PathBuf]) -> String {
         writeln!(out, "\n{}", "=".repeat(76)).unwrap();
         writeln!(out, "CLIENT {} — {}", index + 1, selected.display()).unwrap();
         writeln!(out, "{}", "=".repeat(76)).unwrap();
-        append_client_report(&mut out, selected);
+        summaries.push(append_client_report(&mut out, selected));
     }
     if folders.len() > MAX_CLIENTS {
         writeln!(
@@ -318,7 +408,7 @@ fn build_report(folders: &[PathBuf]) -> String {
             folders.len() - MAX_CLIENTS
         ).unwrap();
     }
-    out
+    DiagnosticReport { text: out, summaries }
 }
 
 fn has_client_markers(folder: &Path) -> bool {
@@ -347,7 +437,7 @@ fn element_folder(selected: &Path, scan: &client_detect::Scan) -> PathBuf {
     }
 }
 
-fn append_client_report(out: &mut String, selected: &Path) {
+fn append_client_report(out: &mut String, selected: &Path) -> String {
     let first_scan = client_detect::scan(selected);
     let element = element_folder(selected, &first_scan);
     let scan = if element == first_scan.element {
@@ -358,7 +448,14 @@ fn append_client_report(out: &mut String, selected: &Path) {
 
     writeln!(out, "Element folder: {}", element.display()).unwrap();
     writeln!(out, "\n[Client identity and data]").unwrap();
-    out.push_str(&scan.report());
+    let identity_report = scan.report();
+    out.push_str(&identity_report);
+    let identity_summary = identity_report.lines()
+        .filter(|line| !line.trim().is_empty())
+        .take(4)
+        .collect::<Vec<_>>()
+        .join(" · ");
+    let mut summary = format!("{} — {}", selected.file_name().and_then(|name| name.to_str()).unwrap_or("Client"), compact(&identity_summary, 260));
 
     writeln!(out, "\n[Walker catalogue]").unwrap();
     match Assets::open(&element) {
@@ -416,8 +513,17 @@ fn append_client_report(out: &mut String, selected: &Path) {
                     ).unwrap();
                 }
             }
+            summary.push_str(&format!(
+                " · Catalogue: {} weapons, {} armor, {} fashion, {} mounts, {} flights",
+                catalogue.weapons.len(), catalogue.armor.len(), catalogue.fashion.len(),
+                catalogue.mounts.len(), catalogue.flights.len()
+            ));
+            if !class_ids.is_empty() {
+                summary.push_str(&format!(" · Class IDs: {}", class_ids.iter().map(u16::to_string).collect::<Vec<_>>().join(", ")));
+            }
             if let Some(warning) = &assets.catalog_warning {
                 writeln!(out, "Catalogue/archive warning: {}", compact(warning, 700)).unwrap();
+                summary.push_str(&format!(" · Warning: {}", compact(warning, 180)));
             }
 
             writeln!(out, "\n[Walker character rig compatibility]").unwrap();
@@ -440,8 +546,10 @@ fn append_client_report(out: &mut String, selected: &Path) {
                 out,
                 "Rig-level results are unavailable because the model archive could not be opened."
             ).unwrap();
+            summary.push_str(&format!(" · Walker assets unavailable: {}", compact(&error, 180)));
         }
     }
+    summary
 }
 
 fn append_character_rig(
@@ -650,10 +758,11 @@ mod tests {
             .map(|index| PathBuf::from(format!("client-{index}")))
             .collect::<Vec<_>>();
         let report = build_report(&folders);
-        assert!(report.contains("CLIENT 1"));
-        assert!(report.contains("CLIENT 12"));
-        assert!(report.contains("2 additional selected folder(s) were skipped"));
-        assert!(!report.contains("CLIENT 13"));
+        assert!(report.text.contains("CLIENT 1"));
+        assert!(report.text.contains("CLIENT 12"));
+        assert!(report.text.contains("2 additional selected folder(s) were skipped"));
+        assert!(!report.text.contains("CLIENT 13"));
+        assert_eq!(report.summaries.len(), MAX_CLIENTS);
     }
 
     #[test]
