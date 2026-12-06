@@ -149,7 +149,7 @@ impl Designer {
             );
             ui.colored_label(
                 egui::Color32::YELLOW,
-                "These class records are recognised, but their player-model paths and compatible equipment are not yet mapped in Walker. Where the client uses HD customization, that separate format is also not yet read. They are withheld rather than assigned an incorrect legacy model.",
+                "These class records are recognised but are not yet spawnable. Technician and Edgerunner support both classic and HD customization in the game client; Walker still needs their classic rig paths and classic-compatible equipment mapped. Wildwalker, Bard, Blood Spirit/Reaper and Azure Dragon also need verified rig and item mappings. HD customization and the 1.8.9 folded item-class mask are separate formats and are not guessed.",
             );
         }
 
