@@ -3205,6 +3205,10 @@ struct Renderer {
     /// target. Reported once a second so the saving is visible in the log.
     water_scissored: u32,
     water_scissor_cover: f32,
+    /// Main-view key and cadence for a single cached water reflection.
+    reflection_frame_index: u64,
+    reflection_cached_view: Option<[[f32; 4]; 4]>,
+    reflection_cached_plane: Option<f32>,
     world_glow: crate::post_gpu::WorldGlow,
     celestial_visibility: crate::client_sun::Visibility,
     /// Raw `+0x80` disc-flag word from the default area, before the viewer's
@@ -3428,6 +3432,8 @@ fn resize_world_targets(renderer: &mut Renderer, w: u32, h: u32) {
     renderer.depth = tracked_depth(&renderer.device, w, h);
     renderer.hiz = create_world_hiz(&renderer.device, &renderer.depth, w, h);
     renderer.hiz_view_projection = None;
+    renderer.reflection_cached_view = None;
+    renderer.reflection_cached_plane = None;
     let (object_mv, object_mv_view, object_coverage, object_coverage_view) =
         object_mv_target(&renderer.device, w, h);
     renderer.object_mv = object_mv;
@@ -4246,6 +4252,9 @@ impl Renderer {
             scene_passes: 1,
             water_scissored: 0,
             water_scissor_cover: 0.,
+            reflection_frame_index: 0,
+            reflection_cached_view: None,
+            reflection_cached_plane: None,
             world_glow: crate::post_gpu::WorldGlow::default(),
             celestial_visibility: crate::client_sun::Visibility::default(),
             celestial_flags: 0x18,
@@ -7689,6 +7698,29 @@ impl Renderer {
         // below. Nothing here is duplicated work to remove — a mirror is a mirror
         // — but the count is what decides how much world the frame rasterises, so
         // it goes into the `TimingFrame` line rather than staying invisible.
+        self.reflection_frame_index = self.reflection_frame_index.wrapping_add(1);
+        let reflection_view_key = matrix.to_cols_array_2d();
+        let reflection_plane_key = visible.first().map(|batch| batch.height);
+        let reflection_scene_is_static = camera.water_reflections
+            && !rt_water_reflections
+            && camera.underwater_depth <= 0.0
+            && visible.len() == 1
+            && !visible[0].simple
+            && !self.models.as_ref().is_some_and(|world| world.has_dynamic_occluders())
+            && self.far_trees.batch_count() == 0
+            && self.cloud.is_none()
+            && !camera.world_effects
+            && !self.modules.walker_active()
+            && !self.modules.populator_active();
+        let reflection_cache_matches = reflection_scene_is_static
+            && self.reflection_cached_view == Some(reflection_view_key)
+            && self.reflection_cached_plane == reflection_plane_key;
+        let skip_reflection_update =
+            reflection_cache_matches && self.reflection_frame_index % 2 == 0;
+        if !reflection_scene_is_static {
+            self.reflection_cached_view = None;
+            self.reflection_cached_plane = None;
+        }
         self.scene_passes = 1
             + visible
                 .iter()
@@ -7704,6 +7736,9 @@ impl Renderer {
                     }
                 })
                 .sum::<u32>();
+        if skip_reflection_update {
+            self.scene_passes = self.scene_passes.saturating_sub(1);
+        }
         let mut simple_encoder: Option<wgpu::CommandEncoder> = None;
         // The main-scene fallback is identical for consecutive distant water
         // batches. Reuse the refraction target until a nearby clipped pass
@@ -8001,6 +8036,24 @@ impl Renderer {
                 self.queue.submit(Some(water_encoder.finish()));
                 continue;
             }
+            if skip_reflection_update {
+                // Only one static plane is visible and the reflected camera is
+                // unchanged. Keep the last half-resolution reflection while
+                // still drawing this frame's freshly rendered water surface.
+                let mut water_encoder =
+                    self.device.create_command_encoder(&Default::default());
+                self.water.draw_water(
+                    &mut water_encoder,
+                    scene_target,
+                    &scene_depth,
+                    &self.vertex,
+                    &self.index,
+                    batch.start,
+                    batch.end,
+                );
+                self.queue.submit(Some(water_encoder.finish()));
+                continue;
+            }
             let flip = Mat4::from_translation(Vec3::new(0., 2. * plane, 0.))
                 * Mat4::from_scale(Vec3::new(1., -1., 1.));
             let reflected_frustum =
@@ -8155,6 +8208,10 @@ impl Renderer {
                 batch.start,
                 batch.end,
             );
+            if reflection_scene_is_static {
+                self.reflection_cached_view = Some(reflection_view_key);
+                self.reflection_cached_plane = reflection_plane_key;
+            }
             self.queue.submit(Some(e.finish()));
         }
         if let Some(e) = simple_encoder {
