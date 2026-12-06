@@ -14802,12 +14802,16 @@ mod tests {
         assert_eq!(straight.last().unwrap().end, Vec3::Y * 3.);
         assert_eq!(jagged.last().unwrap().end, Vec3::Y * 3.);
         assert!(straight.iter().all(|segment| {
-            segment.start.x.abs() < 1e-6 && segment.start.z.abs() < 1e-6
-                && segment.end.x.abs() < 1e-6 && segment.end.z.abs() < 1e-6
+            segment.start.x.abs() < 1e-6
+                && segment.start.z.abs() < 1e-6
+                && segment.end.x.abs() < 1e-6
+                && segment.end.z.abs() < 1e-6
         }));
         assert!(jagged.iter().any(|segment| {
-            segment.start.x.abs() > 1e-5 || segment.start.z.abs() > 1e-5
-                || segment.end.x.abs() > 1e-5 || segment.end.z.abs() > 1e-5
+            segment.start.x.abs() > 1e-5
+                || segment.start.z.abs() > 1e-5
+                || segment.end.x.abs() > 1e-5
+                || segment.end.z.abs() > 1e-5
         }));
         assert!((straight.first().unwrap().width_start - 0.15).abs() < 1e-6);
         assert!((straight.last().unwrap().width_end - 0.03).abs() < 1e-6);
