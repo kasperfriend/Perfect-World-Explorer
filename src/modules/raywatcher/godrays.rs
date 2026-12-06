@@ -146,7 +146,7 @@ mod gpu {
         moon_center: [f32; 4],
         config: [f32; 4], // map coverage, map depth range, max distance, intensity
         medium: [f32; 4], // extinction, vertical scale, base altitude, sun anisotropy
-        scattering: [f32; 4], // moon illumination, light-path extinction scale, reserved, reserved
+        scattering: [f32; 4], // moon illumination, distance-dependent lobe softening, reserved, reserved
         extents: [u32; 4], // full width/height, half width/height
         quality: [u32; 4], // frame, steps, sun enabled, moon enabled
     }
@@ -358,7 +358,7 @@ mod gpu {
                 medium:[settings.godrays_medium_density,settings.godrays_medium_height,-256.0,0.72],
                 scattering:[
                     lunar_illumination,
-                    0.45,
+                    1.0,
                     0.0,
                     0.0,
                 ],
@@ -602,8 +602,9 @@ fn godray_march(@builtin(global_invocation_id) id:vec3<u32>){
  let steps=max(p.quality.y,16u);let jitter=hash_noise(id.xy,p.quality.x);
  let sun_cos=dot(ray,p.sun_dir.xyz);let moon_cos=dot(ray,p.moon_dir.xyz);
  // Three phase lobes provide a defined hierarchy: crisp forward shafts,
- // medium penumbrae, and a restrained broad halo. Each is visibility-gated
- // independently below, so the broad lobe cannot turn into a fog overlay.
+ // medium penumbrae, and a restrained broad halo. Their mix broadens with
+ // camera-to-sample distance while view transmittance attenuates distant light.
+ let distance_softening=smoothstep(max_dist*0.15,max_dist*0.90,t)*clamp(p.scattering.y,0.0,1.0);
  let sun_phase_primary=hg(sun_cos,p.medium.w)*12.5663706;
  let sun_phase_mid=hg(sun_cos,0.48)*12.5663706;
  let sun_phase_broad=hg(sun_cos,0.18)*12.5663706;
@@ -639,13 +640,13 @@ fn godray_march(@builtin(global_invocation_id) id:vec3<u32>){
    let sharp=vis*smoothstep(0.025,0.30,contrast);
    let mid=vis*smoothstep(0.01,0.46,contrast);
    let broad=vis*smoothstep(0.01,0.72,contrast);
-   // Attenuate light travelling from the celestial source to this volume
-   // sample. View-ray transmittance is integrated separately below.
-   let light_transmittance=exp(-density*max(d,0.0)*p.scattering.y);
-   let sun_scattering=sun_phase_primary*sharp*0.62
-       +sun_phase_mid*mid*0.28
-       +sun_phase_broad*broad*0.10;
-   source+=p.sun_colour.rgb*sun_horizon*light_transmittance*sun_scattering;
+   let primary_weight=mix(0.70,0.42,distance_softening);
+   let mid_weight=mix(0.24,0.38,distance_softening);
+   let broad_weight=mix(0.06,0.20,distance_softening);
+   let sun_scattering=sun_phase_primary*sharp*primary_weight
+       +sun_phase_mid*mid*mid_weight
+       +sun_phase_broad*broad*broad_weight;
+   source+=p.sun_colour.rgb*sun_horizon*sun_scattering;
   }
   if(p.quality.w!=0u){
    let muv=map_uv(world,p.moon_center.xyz,p.moon_right.xyz,p.moon_up.xyz);
@@ -657,12 +658,14 @@ fn godray_march(@builtin(global_invocation_id) id:vec3<u32>){
    let sharp=vis*smoothstep(0.025,0.30,contrast);
    let mid=vis*smoothstep(0.01,0.46,contrast);
    let broad=vis*smoothstep(0.01,0.72,contrast);
-   let light_transmittance=exp(-density*max(d,0.0)*p.scattering.y);
+   let moon_primary_weight=mix(0.72,0.48,distance_softening);
+   let moon_mid_weight=mix(0.23,0.36,distance_softening);
+   let moon_broad_weight=mix(0.05,0.16,distance_softening);
    let moon_scattering=lunar_illumination*(
-       moon_phase_primary*sharp*0.16
-       +moon_phase_mid*mid*0.055
-       +moon_phase_broad*broad*0.012);
-   source+=p.moon_colour.rgb*moon_horizon*light_transmittance*moon_scattering;
+       moon_phase_primary*sharp*moon_primary_weight*0.16
+       +moon_phase_mid*mid*moon_mid_weight*0.16
+       +moon_phase_broad*broad*moon_broad_weight*0.16);
+   source+=p.moon_colour.rgb*moon_horizon*moon_scattering;
   }
   radiance+=trans*(1.0-attenuation)*source;
   trans*=attenuation;if(trans<0.01){break;}
@@ -805,7 +808,8 @@ mod tests {
         assert!(gpu::MARCH_SHADER.contains("let sun_phase_primary"));
         assert!(gpu::MARCH_SHADER.contains("let sun_phase_mid"));
         assert!(gpu::MARCH_SHADER.contains("let sun_phase_broad"));
-        assert!(gpu::MARCH_SHADER.contains("let light_transmittance=exp(-density*max(d,0.0)*p.scattering.y)"));
+        assert!(gpu::MARCH_SHADER.contains("let distance_softening=smoothstep(max_dist*0.15,max_dist*0.90,t)"));
+        assert!(gpu::MARCH_SHADER.contains("let primary_weight=mix(0.70,0.42,distance_softening)"));
         assert!(gpu::MARCH_SHADER.contains("lunar_illumination*("));
         assert!(gpu::MARCH_SHADER.contains("bitcast<u32>(i32(p.x))"));
         assert!(gpu::TEMPORAL_SHADER.contains("bitcast<f32>(p.flags.y)"));
