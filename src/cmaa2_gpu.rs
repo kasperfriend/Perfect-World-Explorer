@@ -12,6 +12,7 @@ const EDGE_GROUP_PIXELS: u32 = 28;
 const CONTROL_BYTES: u64 = 20;
 const ARGUMENT_BYTES: u64 = 12;
 const MAX_BLEND_ITEMS: u64 = 262_144;
+const REQUIRED_STORAGE_BUFFERS: u32 = 5;
 
 struct Buffers {
     edges: TrackedGpuBuffer,
@@ -135,6 +136,12 @@ impl Cmaa2Gpu {
         format: wgpu::TextureFormat,
         extent: (u32, u32),
     ) -> Result<Self, String> {
+        let available_storage_buffers = device.limits().max_storage_buffers_per_shader_stage;
+        if available_storage_buffers < REQUIRED_STORAGE_BUFFERS {
+            return Err(format!(
+                "CMAA2 requires {REQUIRED_STORAGE_BUFFERS} compute storage-buffer bindings; device supports {available_storage_buffers}"
+            ));
+        }
         let buffers = Buffers::new(device, extent)?;
         device.push_error_scope(wgpu::ErrorFilter::Validation);
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
