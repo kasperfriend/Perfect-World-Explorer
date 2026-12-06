@@ -1011,6 +1011,9 @@ pub fn prepare_host_window(handle: usize, fullscreen: bool) {
     if fullscreen {
         set_host_fullscreen(handle, true);
     }
+    // Resize the renderer child against the restored host synchronously before
+    // winit shows it. The loading child is only re-centred with SWP_NOSIZE.
+    resize_child_windows(handle as Hwnd);
 }
 
 /// Set a renderer child behind or in front of its sibling windows. The loading
