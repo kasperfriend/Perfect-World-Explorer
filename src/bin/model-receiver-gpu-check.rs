@@ -15,6 +15,10 @@ mod model_light;
 mod model_material;
 #[path = "../model_receiver_gpu.rs"]
 mod model_receiver_gpu;
+#[path = "../scene_lights.rs"]
+mod scene_lights;
+#[path = "../model_frame_gpu.rs"]
+mod model_frame_gpu;
 #[path = "../skeleton.rs"]
 mod skeleton;
 #[path = "../skeleton_pose.rs"]
