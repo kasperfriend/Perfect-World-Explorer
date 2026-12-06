@@ -30,20 +30,13 @@ pub enum Antialiasing {
     Mlaa,
     Smaa,
     SmaaTaa,
-    Cmaa2,
     Dlaa,
     Fsr3NativeAa,
     Fsr4NativeAa,
     XessNativeAa,
     Taa,
     TaaU,
-    Ssaa1_1x,
-    Ssaa1_2x,
-    Ssaa1_25x,
-    Ssaa1_5x,
-    Ssaa2x,
-    Ssaa3x,
-    Ssaa4x,
+    Ssaa,
 }
 impl Antialiasing {
     pub fn label(self) -> &'static str {
@@ -53,20 +46,13 @@ impl Antialiasing {
             Self::Mlaa => "MLAA",
             Self::Smaa => "SMAA 1x",
             Self::SmaaTaa => "SMAA + TAA (temporal hybrid)",
-            Self::Cmaa2 => "CMAA2 (conservative)",
             Self::Dlaa => "DLAA (NVIDIA)",
             Self::Fsr3NativeAa => "FSR 3.1 Native AA",
             Self::Fsr4NativeAa => "FSR 4.1 Native AA",
             Self::XessNativeAa => "XeSS Native AA",
             Self::Taa => "TAA",
             Self::TaaU => "TAAU (Temporal Upscaling)",
-            Self::Ssaa1_1x => "SSAA 1.1x",
-            Self::Ssaa1_2x => "SSAA 1.2x",
-            Self::Ssaa1_25x => "SSAA 1.25x",
-            Self::Ssaa1_5x => "SSAA 1.5x",
-            Self::Ssaa2x => "SSAA 2x",
-            Self::Ssaa3x => "SSAA 3x",
-            Self::Ssaa4x => "SSAA 4x",
+            Self::Ssaa => "SSAA (Lanczos 2)",
         }
     }
     fn parse(v: &str) -> Option<Self> {
@@ -76,20 +62,14 @@ impl Antialiasing {
             "mlaa" => Some(Self::Mlaa),
             "smaa" => Some(Self::Smaa),
             "smaa_taa" => Some(Self::SmaaTaa),
-            "cmaa2" => Some(Self::Cmaa2),
             "dlaa" => Some(Self::Dlaa),
             "fsr3_native_aa" => Some(Self::Fsr3NativeAa),
             "fsr4_native_aa" => Some(Self::Fsr4NativeAa),
             "xess_native_aa" => Some(Self::XessNativeAa),
             "taa" => Some(Self::Taa),
             "taau" => Some(Self::TaaU),
-            "ssaa1_1x" => Some(Self::Ssaa1_1x),
-            "ssaa1_2x" => Some(Self::Ssaa1_2x),
-            "ssaa1_25x" => Some(Self::Ssaa1_25x),
-            "ssaa1_5x" => Some(Self::Ssaa1_5x),
-            "ssaa2x" => Some(Self::Ssaa2x),
-            "ssaa3x" => Some(Self::Ssaa3x),
-            "ssaa4x" => Some(Self::Ssaa4x),
+            "ssaa" | "ssaa1_1x" | "ssaa1_2x" | "ssaa1_25x" | "ssaa1_5x"
+            | "ssaa2x" | "ssaa3x" | "ssaa4x" => Some(Self::Ssaa),
             _ => None,
         }
     }
@@ -100,65 +80,52 @@ impl Antialiasing {
             Self::Mlaa => "mlaa",
             Self::Smaa => "smaa",
             Self::SmaaTaa => "smaa_taa",
-            Self::Cmaa2 => "cmaa2",
             Self::Dlaa => "dlaa",
             Self::Fsr3NativeAa => "fsr3_native_aa",
             Self::Fsr4NativeAa => "fsr4_native_aa",
             Self::XessNativeAa => "xess_native_aa",
             Self::Taa => "taa",
             Self::TaaU => "taau",
-            Self::Ssaa1_1x => "ssaa1_1x",
-            Self::Ssaa1_2x => "ssaa1_2x",
-            Self::Ssaa1_25x => "ssaa1_25x",
-            Self::Ssaa1_5x => "ssaa1_5x",
-            Self::Ssaa2x => "ssaa2x",
-            Self::Ssaa3x => "ssaa3x",
-            Self::Ssaa4x => "ssaa4x",
+            Self::Ssaa => "ssaa",
         }
     }
 
-    /// Native render scale selected by this mode. Supersampling presets are
-    /// fixed pixel-count ratios; all other modes retain the user slider.
+    /// SSAA uses the persisted render-scale slider over 100% and resolves it
+    /// with Lanczos-2. Temporal AA modes stay at native resolution.
     pub fn render_scale(self, slider: f32) -> f32 {
         match self {
             Self::Taa | Self::SmaaTaa => 100.0,
-            Self::Ssaa1_1x => 104.9,
-            Self::Ssaa1_2x => 109.5,
-            Self::Ssaa1_25x => 111.8,
-            Self::Ssaa1_5x => 122.5,
-            Self::Ssaa2x => 141.4,
-            Self::Ssaa3x => 173.2,
-            Self::Ssaa4x => 200.0,
+            Self::Ssaa => slider.clamp(100.0, 200.0),
             _ => slider,
         }
     }
 
     pub fn is_supersampling(self) -> bool {
-        matches!(
-            self,
-            Self::Ssaa1_1x
-                | Self::Ssaa1_2x
-                | Self::Ssaa1_25x
-                | Self::Ssaa1_5x
-                | Self::Ssaa2x
-                | Self::Ssaa3x
-                | Self::Ssaa4x
-        )
+        self == Self::Ssaa
     }
 
     pub fn is_fixed_scale(self) -> bool {
+        matches!(self, Self::Taa | Self::SmaaTaa)
+    }
+
+    pub fn is_vendor_native(self) -> bool {
         matches!(
             self,
-            Self::Taa
-                | Self::SmaaTaa
-                | Self::Ssaa1_1x
-                | Self::Ssaa1_2x
-                | Self::Ssaa1_25x
-                | Self::Ssaa1_5x
-                | Self::Ssaa2x
-                | Self::Ssaa3x
-                | Self::Ssaa4x
+            Self::Dlaa | Self::Fsr3NativeAa | Self::Fsr4NativeAa | Self::XessNativeAa
         )
+    }
+
+    fn legacy_ssaa_scale(token: &str) -> Option<f32> {
+        match token {
+            "ssaa1_1x" => Some(104.9),
+            "ssaa1_2x" => Some(109.5),
+            "ssaa1_25x" => Some(111.8),
+            "ssaa1_5x" => Some(122.5),
+            "ssaa2x" => Some(141.4),
+            "ssaa3x" => Some(173.2),
+            "ssaa4x" => Some(200.0),
+            _ => None,
+        }
     }
 }
 
@@ -611,6 +578,7 @@ impl ViewSettings {
         // the other in the file, so resolve the pair after the key loop.
         let mut legacy_fsr_bare = false;
         let mut legacy_fsr_version: Option<u32> = None;
+        let mut legacy_ssaa_scale: Option<f32> = None;
         for line in text.lines().take(100) {
             let Some((k, v)) = line.split_once('=') else {
                 continue;
@@ -702,6 +670,7 @@ impl ViewSettings {
                     if let Some(x) = Antialiasing::parse(v) {
                         s.antialiasing = x;
                     }
+                    legacy_ssaa_scale = Antialiasing::legacy_ssaa_scale(v).or(legacy_ssaa_scale);
                 }
                 "anisotropy" => {
                     if let Ok(x) = v.parse::<u8>() {
@@ -851,6 +820,12 @@ impl ViewSettings {
                 }
                 _ => {}
             }
+        }
+        if let Some(scale) = legacy_ssaa_scale {
+            s.resolution_scale = scale;
+        }
+        if s.antialiasing.is_supersampling() {
+            s.resolution_scale = s.resolution_scale.clamp(100.0, 200.0);
         }
         if !s.atmospheric_fog_explicit && (!legacy_v1 || !s.atmospheric_fog) {
             // Version 1 wrote `false` even when the user had never touched the
@@ -1891,44 +1866,49 @@ effect_shaft=up\neffect_distance=125.5\nlogging_mask=7\nlogging_dir=C:\\pwe-logs
         for (token, mode) in [
             ("smaa", Antialiasing::Smaa),
             ("smaa_taa", Antialiasing::SmaaTaa),
-            ("cmaa2", Antialiasing::Cmaa2),
             ("dlaa", Antialiasing::Dlaa),
             ("fsr3_native_aa", Antialiasing::Fsr3NativeAa),
             ("fsr4_native_aa", Antialiasing::Fsr4NativeAa),
             ("xess_native_aa", Antialiasing::XessNativeAa),
+            ("ssaa", Antialiasing::Ssaa),
         ] {
             let decoded = ViewSettings::decode(&format!("antialiasing={token}"));
             assert_eq!(decoded.antialiasing, mode);
             assert_eq!(ViewSettings::decode(&decoded.encode()).antialiasing, mode);
         }
+        assert!(Antialiasing::Dlaa.is_vendor_native());
+        assert!(Antialiasing::Fsr3NativeAa.is_vendor_native());
+        assert!(Antialiasing::Fsr4NativeAa.is_vendor_native());
+        assert!(Antialiasing::XessNativeAa.is_vendor_native());
+        assert!(!Antialiasing::Smaa.is_vendor_native());
+
         assert_eq!(Antialiasing::Taa.render_scale(175.0), 100.0);
         assert!(Antialiasing::Taa.is_fixed_scale());
         assert_eq!(Antialiasing::SmaaTaa.render_scale(175.0), 100.0);
         assert!(Antialiasing::SmaaTaa.is_fixed_scale());
         assert!(!Antialiasing::SmaaTaa.is_supersampling());
-        for (token, mode, scale) in [
-            ("ssaa1_1x", Antialiasing::Ssaa1_1x, 104.9),
-            ("ssaa1_2x", Antialiasing::Ssaa1_2x, 109.5),
-            ("ssaa1_25x", Antialiasing::Ssaa1_25x, 111.8),
-            ("ssaa1_5x", Antialiasing::Ssaa1_5x, 122.5),
-            ("ssaa2x", Antialiasing::Ssaa2x, 141.4),
-            ("ssaa3x", Antialiasing::Ssaa3x, 173.2),
-            ("ssaa4x", Antialiasing::Ssaa4x, 200.0),
+        assert_eq!(Antialiasing::Ssaa.render_scale(100.0), 100.0);
+        assert_eq!(Antialiasing::Ssaa.render_scale(141.4), 141.4);
+        assert_eq!(Antialiasing::Ssaa.render_scale(250.0), 200.0);
+        assert!(Antialiasing::Ssaa.is_supersampling());
+        assert!(!Antialiasing::Ssaa.is_fixed_scale());
+
+        for (token, scale) in [
+            ("ssaa1_1x", 104.9),
+            ("ssaa1_2x", 109.5),
+            ("ssaa1_25x", 111.8),
+            ("ssaa1_5x", 122.5),
+            ("ssaa2x", 141.4),
+            ("ssaa3x", 173.2),
+            ("ssaa4x", 200.0),
         ] {
-            let decoded = ViewSettings::decode(&format!("antialiasing={token}"));
-            assert_eq!(decoded.antialiasing, mode);
-            assert_eq!(ViewSettings::decode(&decoded.encode()).antialiasing, mode);
-            assert!((mode.render_scale(100.0) - scale).abs() < 0.01);
-            assert!(mode.is_supersampling());
-            assert!(mode.is_fixed_scale());
+            let decoded = ViewSettings::decode(&format!("resolution_scale=100\nantialiasing={token}"));
+            assert_eq!(decoded.antialiasing, Antialiasing::Ssaa);
+            assert_eq!(decoded.resolution_scale, scale);
+            assert_eq!(ViewSettings::decode(&decoded.encode()), decoded);
         }
-        assert_eq!(
-            ViewSettings::decode("antialiasing=ssaa4x").antialiasing,
-            Antialiasing::Ssaa4x
-        );
-        assert!((Antialiasing::Ssaa2x.render_scale(100.0) - 141.4).abs() < 0.01);
-        assert_eq!(Antialiasing::Ssaa4x.render_scale(100.0), 200.0);
-        assert!(Antialiasing::Ssaa4x.is_supersampling());
+        let below_native = ViewSettings::decode("antialiasing=ssaa\nresolution_scale=70");
+        assert_eq!(below_native.resolution_scale, 100.0);
         assert_eq!(
             ViewSettings::decode("antialiasing=unknown").antialiasing,
             Antialiasing::Off
