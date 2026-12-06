@@ -1172,6 +1172,8 @@ pub struct World {
     /// Hook-free scene placements keep their activation result until the view,
     /// resident window, day/night state or producer set changes.
     has_hooked_producers: bool,
+    /// Stable producer indices; resolving hooks never scans unrelated scene effects.
+    hooked_producer_indices: Vec<usize>,
     /// Only these parent models need off-screen poses for hook-attached effects.
     hooked_pose_slots: Vec<bool>,
     /// Sorted sparse set of models whose playback clock or effect hook needs per-frame work.
@@ -1458,6 +1460,7 @@ impl World {
             terrain: None,
             producers: Vec::new(),
             has_hooked_producers: false,
+            hooked_producer_indices: Vec::new(),
             hooked_pose_slots,
             pose_update_indices,
             producer_activation_key: None,
@@ -1880,6 +1883,7 @@ impl World {
                 }
                 if hook_index.is_some() {
                     self.has_hooked_producers = true;
+                    self.hooked_producer_indices.push(self.producers.len());
                     mark_hooked_pose_slot(&mut self.hooked_pose_slots, index);
                     insert_pose_update_index(&mut self.pose_update_indices, index);
                 }
@@ -2897,17 +2901,19 @@ impl World {
     /// a destroyed parent all surface as recorded failures instead of leaving a
     /// light attached to a stale or invented transform.
     fn resolve_attachments(&mut self, has_hooked_producers: bool) {
-        if !has_hooked_producers {
+        if !has_hooked_producers || self.hooked_producer_indices.is_empty() {
             self.counters
                 .producer_unhooked_skips
                 .fetch_add(self.producers.len(), Ordering::Relaxed);
+            self.has_hooked_producers = false;
             return;
         }
-        // The model/pose and owner stores are separate fields, so resolve and
-        // apply each attachment in one pass. The former two temporary vectors
-        // allocated and copied once per producer on every rendered frame.
+        // Scene effects make up most producer lists and have no attachment.
+        // Visit only the stable indices installed for hooked model events.
+        // Keeping producer slots stable also preserves attenuation indices.
         let Self {
             producers,
+            hooked_producer_indices,
             slots,
             assets,
             owners,
@@ -2916,14 +2922,13 @@ impl World {
             reported,
             ..
         } = self;
-        producers.retain_mut(|producer| {
-            let Some(binding) = &producer.hook else {
-                counters
-                    .producer_unhooked_skips
-                    .fetch_add(1, Ordering::Relaxed);
-                return true;
-            };
-            let outcome = (|| -> Result<Option<[f32; 16]>, String> {
+        counters
+            .producer_unhooked_skips
+            .fetch_add(producers.len().saturating_sub(hooked_producer_indices.len()), Ordering::Relaxed);
+        hooked_producer_indices.retain(|&index| {
+            let producer = &mut producers[index];
+            let binding = producer.hook.as_ref().expect("hook index must name a hooked producer");
+            let outcome = (|| -> Result<[f32; 16], String> {
                 let slot = slots
                     .get(binding.instance)
                     .ok_or_else(|| "parent slot is gone".to_string())?;
@@ -2933,9 +2938,7 @@ impl World {
                     .ok_or_else(|| "parent instance is gone".to_string())?;
                 let posed = match &slot.posed {
                     Some(Ok(posed)) => posed,
-                    Some(Err(error)) => {
-                        return Err(format!("parent pose failed: {error}"));
-                    }
+                    Some(Err(error)) => return Err(format!("parent pose failed: {error}")),
                     None => return Err("parent has no pose".into()),
                 };
                 let asset = assets
@@ -2944,20 +2947,29 @@ impl World {
                     .ok_or_else(|| "parent asset is gone".to_string())?;
                 let hook = asset.hook_matrix_at(&posed.pose, binding.hook_index)?;
                 let composed = model_attachment::world(hook, binding.local)?;
-                Ok(Some(composed.to_cols_array()))
+                Ok(composed.to_cols_array())
             })();
             match outcome {
-                Ok(parent) => owners.set_attachment(producer.identity, parent),
+                Ok(parent) => {
+                    owners.set_attachment(producer.identity, Some(parent));
+                    true
+                }
                 Err(error) => {
                     counters
                         .effect_runtime_errors
                         .fetch_add(1, Ordering::Relaxed);
                     reported.push(format!("producer {}: {error}", producer.identity));
                     owners.remove(producer.identity, publications);
+                    producer.hook = None;
+                    producer.active = false;
                     false
                 }
             }
         });
+        if hooked_producer_indices.is_empty() {
+            self.has_hooked_producers = false;
+            self.producer_activation_key = None;
+        }
     }
     /// Upload this frame's already-evaluated poses. Runs for every pass without
     /// touching playback, producer clocks or publications.
