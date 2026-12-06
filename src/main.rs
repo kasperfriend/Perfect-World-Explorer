@@ -5160,13 +5160,8 @@ fn main() {
         }
         world_handoff::publish_progress("Selected map failed; preparing the main world...");
     }
-    #[cfg(windows)]
-    if viewer_mode && !host_child {
-        // Finish the loading-sized phase by returning the same host window to
-        // the main viewer's saved display mode. The loading child keeps its native
-        // image size and is re-centered; only the renderer expands to fill the host.
-        windows_setup::prepare_host_window(host_window, saved.fullscreen);
-    }
+    // The native loading screen stays at its decoded dimensions through GPU
+    // preparation. The host is restored immediately before the renderer is shown.
     let run_result = world_load::recoverable_map_operation(move || {
         let mut t = t;
         match args.len() {
