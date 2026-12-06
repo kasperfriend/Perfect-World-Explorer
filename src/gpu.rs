@@ -13986,9 +13986,12 @@ mod handoff_exit_tests {
             "host resizing must handle the loading and renderer children separately"
         );
         assert!(
-            windows_code
-                .contains("centered_child_position(width, height, child_width, child_height)"),
-            "the native-size loading child must be re-centred without stretching launcher controls"
+            !windows_code.contains("centered_child_position"),
+            "the native-size loading screen must never be centered during the transition"
+        );
+        assert!(
+            windows_code.contains("const LOADING_CHILD_ORIGIN: (i32, i32) = (0, 0);"),
+            "the loading artwork must stay anchored at the host origin"
         );
         assert!(
             windows_code.contains("const HOST_WINDOWED_STYLE: u32 = 0x00cf_0000;"),
@@ -14068,7 +14071,7 @@ mod handoff_exit_tests {
     }
 
     #[test]
-    fn host_resize_uses_native_async_window_position_for_loading_child() {
+    fn host_resize_uses_native_async_window_position_for_renderer_child() {
         let windows = include_str!("windows_setup.rs");
         let start = windows
             .find("fn resize_child_windows(parent: Hwnd)")
@@ -14080,8 +14083,12 @@ mod handoff_exit_tests {
         let block = &windows[start..end];
         assert!(block.contains("SetWindowPos("));
         assert!(
+            !block.contains("PerfectWorldExplorerLoading"),
+            "host resizes must not move or resize the native-size loading child"
+        );
+        assert!(
             block.contains("0x4000"),
-            "the host must use SWP_ASYNCWINDOWPOS for cross-thread child windows"
+            "renderer child resizing must use SWP_ASYNCWINDOWPOS across threads"
         );
         assert!(
             !block.contains("PostMessageW("),
@@ -14114,6 +14121,13 @@ mod handoff_exit_tests {
             .map(|offset| start + offset)
             .expect("the end of the loading-size transition");
         let host_resize = &runtime[start..end];
+        assert!(host_resize.contains("GetWindowRect(hwnd, &mut window_position)"));
+        assert!(host_resize.contains("window_position.left"));
+        assert!(host_resize.contains("window_position.top"));
+        assert!(
+            !host_resize.contains("((work.right - work.left - outer_width) / 2)"),
+            "the image-sized host must preserve its position instead of centering on the monitor"
+        );
         assert!(host_resize.contains("for _ in 0..4"));
         assert!(host_resize.contains("client_size(hwnd)"));
         assert!(host_resize.contains("actual != (target_width as u32, target_height as u32)"));
@@ -14133,12 +14147,15 @@ mod handoff_exit_tests {
             .expect("the end of the host resize handler");
         let resize = &runtime[start..end];
         assert!(
-            resize.contains("centered_child_position(width, height, child_width, child_height)"),
-            "host resizing should reposition the loading child without changing its size"
+            !resize.contains("PerfectWorldExplorerLoading")
+                && !resize.contains("centered_child_position"),
+            "host resizing must leave the native-size loading child at its original position"
         );
         assert!(
-            resize.contains("0x0001 | 0x0004 | 0x0010 | 0x4000"),
-            "loading-child repositioning must use SWP_NOSIZE"
+            resize.contains("width as i32")
+                && resize.contains("height as i32")
+                && resize.contains("0x0004 | 0x0010 | 0x4000"),
+            "only the renderer child should track host size asynchronously"
         );
 
         let start = runtime
@@ -14174,7 +14191,7 @@ mod handoff_exit_tests {
             .expect("the end of the loading window runtime");
         let loading = &runtime[start..end];
         assert!(loading.contains("let (width, height) = source_size;"));
-        assert!(loading.contains("centered_child_position(host_width, host_height, width, height)"));
+        assert!(loading.contains("let (x, y) = LOADING_CHILD_ORIGIN;"));
         assert!(runtime.contains("restore_host_after_load: resize_host"));
     }
 
