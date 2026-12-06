@@ -266,10 +266,17 @@ fn cached_culling_frustum(planes: [[f32; 4]; 6]) -> [[f32; 4]; 6] {
 }
 
 #[derive(Clone, Debug)]
+struct WorldIndirectPage {
+    page: usize,
+    args: std::sync::Arc<wgpu::Buffer>,
+    count: u32,
+}
+#[derive(Clone, Debug)]
 struct WorldVisibleRuns {
     frustum: [[f32; 4]; 6],
     sdr_only: bool,
     runs: Vec<(usize, u32, u32)>,
+    indirect: Vec<WorldIndirectPage>,
 }
 
 #[derive(Clone, Debug)]
@@ -2616,6 +2623,7 @@ impl GpuPage {
     }
 
     pub fn draw_world_culled<'a>(
+        device: &wgpu::Device,
         pages: &'a [Self],
         list: &WorldDrawList,
         pass: &mut wgpu::RenderPass<'a>,
@@ -2635,6 +2643,40 @@ impl GpuPage {
             } else {
                 let mut runs = Vec::new();
                 world_visible_runs_into(list, &frustum, sdr_only, &mut runs);
+                // Runs are already in source order. Group adjacent commands by
+                // page and let capable adapters submit each page's list with
+                // one multi-draw call; retain the CPU runs for the fallback.
+                let mut indirect = Vec::new();
+                if crate::indirect_args::multi_draw(device) {
+                    let mut cursor = 0usize;
+                    while cursor < runs.len() {
+                        let page = runs[cursor].0;
+                        let start = cursor;
+                        while cursor < runs.len() && runs[cursor].0 == page {
+                            cursor += 1;
+                        }
+                        let commands: Vec<_> = runs[start..cursor]
+                            .iter()
+                            .map(|(_, first, end)| crate::indirect_args::DrawIndexedArgs {
+                                index_count: end - first,
+                                instance_count: 1,
+                                first_index: *first,
+                                base_vertex: 0,
+                                first_instance: 0,
+                            })
+                            .collect();
+                        let args = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                            label: Some("whole-world scenery visible indirect draws"),
+                            contents: bytemuck::cast_slice(&commands),
+                            usage: wgpu::BufferUsages::INDIRECT,
+                        });
+                        indirect.push(WorldIndirectPage {
+                            page,
+                            args: std::sync::Arc::new(args),
+                            count: commands.len() as u32,
+                        });
+                    }
+                }
                 if cache.len() == WORLD_VISIBLE_CACHE_LIMIT {
                     cache.remove(0);
                 }
@@ -2642,6 +2684,7 @@ impl GpuPage {
                     frustum,
                     sdr_only,
                     runs,
+                    indirect,
                 });
             }
         }
@@ -2649,10 +2692,9 @@ impl GpuPage {
         let Some(visible) = cache.last() else {
             return;
         };
-        let mut bound = None;
-        for &(page_index, start, end) in &visible.runs {
-            if bound != Some(page_index) {
-                let page = &pages[page_index];
+        if !visible.indirect.is_empty() {
+            for batch in &visible.indirect {
+                let page = &pages[batch.page];
                 pass.set_bind_group(
                     0,
                     if reflected {
@@ -2664,9 +2706,28 @@ impl GpuPage {
                 );
                 pass.set_vertex_buffer(0, page.vertex.slice(..));
                 pass.set_index_buffer(page.index.slice(..), page.index_format);
-                bound = Some(page_index);
+                pass.multi_draw_indexed_indirect(&batch.args, 0, batch.count);
             }
-            pass.draw_indexed(start..end, 0, 0..1);
+        } else {
+            let mut bound = None;
+            for &(page_index, start, end) in &visible.runs {
+                if bound != Some(page_index) {
+                    let page = &pages[page_index];
+                    pass.set_bind_group(
+                        0,
+                        if reflected {
+                            &page.reflected
+                        } else {
+                            &page.normal
+                        },
+                        &[],
+                    );
+                    pass.set_vertex_buffer(0, page.vertex.slice(..));
+                    pass.set_index_buffer(page.index.slice(..), page.index_format);
+                    bound = Some(page_index);
+                }
+                pass.draw_indexed(start..end, 0, 0..1);
+            }
         }
     }
 
