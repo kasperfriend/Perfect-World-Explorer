@@ -468,6 +468,43 @@ mod tests {
         data
     }
 
+    fn checkerboard_rgba8(width: u32, height: u32) -> Vec<u8> {
+        let mut data = Vec::with_capacity((width * height * 4) as usize);
+        for y in 0..height {
+            for x in 0..width {
+                let value = if (x + y) & 1 == 0 { 255 } else { 0 };
+                data.extend_from_slice(&[value, value, value, 255]);
+            }
+        }
+        data
+    }
+
+    fn software_vulkan_device_with_binding_limit(
+        max_storage_buffer_binding_size: u32,
+    ) -> (wgpu::Device, wgpu::Queue) {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+            backends: wgpu::Backends::VULKAN,
+            ..Default::default()
+        });
+        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::LowPower,
+            compatible_surface: None,
+            force_fallback_adapter: true,
+        }))
+        .expect("software Vulkan adapter (lavapipe)");
+        let mut limits = wgpu::Limits::downlevel_defaults();
+        limits.max_storage_buffer_binding_size = max_storage_buffer_binding_size;
+        pollster::block_on(adapter.request_device(
+            &wgpu::DeviceDescriptor {
+                label: Some("CMAA2 overflow regression device"),
+                required_features: wgpu::Features::empty(),
+                required_limits: limits,
+            },
+            None,
+        ))
+        .expect("software Vulkan device with constrained storage bindings")
+    }
+
     fn read_rgba8(
         device: &wgpu::Device,
         queue: &wgpu::Queue,
@@ -657,6 +694,76 @@ mod tests {
             &resized_target,
             resized_width,
             resized_height,
+        ));
+
+        // Force candidate-list wraparound: at 64x64, edge/head storage needs
+        // 4096 bytes, while this device permits only 4096 bytes per binding.
+        // A checkerboard emits more candidates than the resulting 1024 slots.
+        let (overflow_device, overflow_queue) =
+            software_vulkan_device_with_binding_limit(4096);
+        let overflow_source = overflow_device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("CMAA2 overflowing checkerboard source"),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        let checkerboard = checkerboard_rgba8(width, height);
+        overflow_queue.write_texture(
+            wgpu::ImageCopyTexture {
+                texture: &overflow_source,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            &checkerboard,
+            wgpu::ImageDataLayout {
+                offset: 0,
+                bytes_per_row: Some(width * 4),
+                rows_per_image: Some(height),
+            },
+            wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+        );
+        let overflow_target = overflow_device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("CMAA2 overflowing checkerboard target"),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let overflow_cmaa2 = super::Cmaa2Gpu::new(&overflow_device, format, (width, height))
+            .expect("CMAA2 initializes with a constrained storage binding");
+        overflow_cmaa2.present(
+            &overflow_device,
+            &overflow_queue,
+            &overflow_source.create_view(&Default::default()),
+            &overflow_target.create_view(&Default::default()),
+        );
+        overflow_device.poll(wgpu::Maintain::Wait);
+        assert_nonblack_edge_result(&read_rgba8(
+            &overflow_device,
+            &overflow_queue,
+            &overflow_target,
+            width,
+            height,
         ));
     }
 }
