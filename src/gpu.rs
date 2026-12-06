@@ -3241,6 +3241,9 @@ struct Renderer {
     index_capacity: u64,
     count: u32,
     depth: crate::mem_stats::TrackedGpuTexture,
+    /// Previous-frame conservative depth pyramid for static scenery occlusion.
+    hiz: Option<crate::hiz::Pyramid>,
+    hiz_view_projection: Option<[[f32; 4]; 4]>,
     /// Signed pixel-space object motion, stored without a coverage channel.
     #[allow(dead_code)]
     object_mv: crate::mem_stats::TrackedGpuTexture,
@@ -3322,6 +3325,19 @@ pub(crate) fn tracked_depth(
         depth(device, w, h),
         crate::mem_stats::Category::RenderTarget,
     )
+}
+
+fn create_world_hiz(
+    device: &wgpu::Device,
+    depth: &crate::mem_stats::TrackedGpuTexture,
+    width: u32,
+    height: u32,
+) -> Option<crate::hiz::Pyramid> {
+    let mut pyramid =
+        crate::hiz::Pyramid::new_half_resolution(device, width.max(1), height.max(1)).ok()?;
+    let depth_view = depth.create_view(&wgpu::TextureViewDescriptor::default());
+    pyramid.set_depth_view(device, &depth_view);
+    Some(pyramid)
 }
 
 /// Build one placement per native `CECSceneBlock` class (0x424020). ECWLD's
@@ -3410,6 +3426,8 @@ pub fn ten_class_placements(t: &Terrain) -> Vec<crate::scenery_visibility::Place
 /// intermediates stay at the full window size and are resized separately.
 fn resize_world_targets(renderer: &mut Renderer, w: u32, h: u32) {
     renderer.depth = tracked_depth(&renderer.device, w, h);
+    renderer.hiz = create_world_hiz(&renderer.device, &renderer.depth, w, h);
+    renderer.hiz_view_projection = None;
     let (object_mv, object_mv_view, object_coverage, object_coverage_view) =
         object_mv_target(&renderer.device, w, h);
     renderer.object_mv = object_mv;
@@ -4246,6 +4264,8 @@ impl Renderer {
             index,
             index_capacity,
             count,
+            hiz: create_world_hiz(&device, &d, w, h),
+            hiz_view_projection: None,
             depth: d,
             object_mv,
             object_mv_view,
