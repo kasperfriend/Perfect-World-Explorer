@@ -1425,9 +1425,7 @@ mod animation_tests {
         // Both channels contribute at once: independent max-component bounds
         // would return 1, but the actual sampled displacement is sqrt(2).
         let diagonal = RgbaImage::from_pixel(2, 2, image::Rgba([0, 128, 255, 255]));
-        assert!(
-            (super::normal_extent(&[vec![diagonal]]) - 2.0_f32.sqrt()).abs() < 1e-6
-        );
+        assert!((super::normal_extent(&[vec![diagonal]]) - 2.0_f32.sqrt()).abs() < 1e-6);
     }
 
     #[test]
