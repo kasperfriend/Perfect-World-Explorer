@@ -14168,18 +14168,37 @@ mod handoff_exit_tests {
     }
 
     #[test]
-    fn initial_loading_restores_maximized_windowed_mode_before_fullscreen() {
+    fn initial_loading_restores_the_remembered_render_placement_before_fullscreen() {
         let windows = include_str!("windows_setup.rs");
         let code = windows
             .split("#[cfg(test)]")
             .next()
             .expect("the Windows runtime source");
-        assert!(code.contains("save_host_loading_placement(hwnd, handle);"));
-        assert!(code.contains("restore_host_loading_placement(handle);"));
+        assert!(code.contains("last_render_placement_path()"));
+        assert!(code.contains("crate::app_paths::settings_file(\"viewer-window-placement.txt\")"));
+        assert!(code.contains("save_last_render_placement(hwnd);"));
+        assert!(code.contains("0x0003 =>"));
+        assert!(code.contains("FindWindowExW("));
+        let resize = code
+            .find("pub fn resize_host_for_loading(")
+            .expect("loading-size transition");
+        let resize_end = code[resize..]
+            .find("/// Switch the host itself to borderless fullscreen")
+            .map(|offset| resize + offset)
+            .expect("end of loading-size transition");
+        let resize_block = &code[resize..resize_end];
         assert!(
-            code.contains("SetWindowPlacement(hwnd, &placement)"),
-            "the saved placement restores the original monitor and normal rectangle"
+            resize_block
+                .find("restore_last_render_placement(hwnd);")
+                .unwrap()
+                < resize_block.find("save_host_loading_placement(hwnd, handle);").unwrap(),
+            "capture the remembered render placement before shrinking the host"
         );
+        let wm_size = code
+            .find("resize_child_windows(hwnd);")
+            .expect("host WM_SIZE handler");
+        assert!(code[wm_size..wm_size + 120].contains("save_last_render_placement(hwnd);"));
+
         let prepare = code
             .find("pub fn prepare_host_window(")
             .expect("host display-mode restoration");
@@ -14188,17 +14207,16 @@ mod handoff_exit_tests {
             .map(|offset| prepare + offset)
             .expect("end of host display-mode restoration");
         let block = &code[prepare..end];
-        let restore = block
-            .find("restore_host_loading_placement(handle);")
-            .expect("restore saved host placement");
-        let maximize = block
-            .find("ShowWindow(handle as Hwnd, 3)")
-            .expect("restore maximized windowed mode");
-        let fullscreen = block
-            .find("set_host_fullscreen(handle, true);")
-            .expect("optional borderless fullscreen");
-        assert!(restore < maximize && maximize < fullscreen);
-        assert!(block.contains("SW_MAXIMIZE"));
+        assert!(
+            block
+                .find("restore_host_loading_placement(handle);")
+                .unwrap()
+                < block.find("set_host_fullscreen(handle, true);").unwrap()
+        );
+        assert!(
+            !block.contains("ShowWindow(handle as Hwnd, 3)"),
+            "restoration must not override a remembered non-maximized render size"
+        );
     }
 
     #[test]
