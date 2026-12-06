@@ -829,11 +829,15 @@ mod tests {
             contact_shadows: false, moonlit_night: false, twilight_sky: false,
         };
         s.godrays_enabled = true;
+        s.replace_raster = true;
+        s.reconstruction = RayReconstruction::DlssRayReconstruction;
         assert!(s.replaces_effects());
         let plan = Plan::decide(&s, (1920, 1080), false, |_| true);
         assert!(plan.trace);
         assert_eq!(plan.effects.count(), 0);
         assert_eq!(plan.ray_scale, 2, "volumetrics-only plans use the software budget");
+        assert!(!plan.replace_raster, "god rays must preserve raster output");
+        assert_eq!(plan.reconstruction, RayReconstruction::Off);
     }
 
     #[test]
