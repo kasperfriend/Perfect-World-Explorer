@@ -356,7 +356,10 @@ mod tests {
 
     #[test]
     fn candidate_buffer_holds_all_four_pixels_per_quad_when_limits_allow() {
-        assert_eq!(candidate_buffer_bytes(1920 * 1080, 128 * 1024 * 1024), 1920 * 1080 * 4);
+        assert_eq!(
+            candidate_buffer_bytes(1920 * 1080, 128 * 1024 * 1024),
+            1920 * 1080 * 4
+        );
         assert_eq!(candidate_buffer_bytes(1920 * 1080, 1024), 1024);
     }
 
@@ -366,6 +369,7 @@ mod tests {
         assert!(SHADER.contains("const MAX_CANDIDATE_COUNT: u32 = 8192u;"));
         assert!(SHADER.contains("COUNT_CANDIDATE_STRIDE"));
         assert!(SHADER.contains("let candidate_stride = atomicLoad"));
+        assert!(SHADER.contains("var<private> lumas: array<f32, 9>;"));
     }
 
     #[test]
