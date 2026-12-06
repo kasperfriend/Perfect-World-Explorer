@@ -637,11 +637,19 @@ impl LoadingArt {
     ) -> Result<Self, String> {
         let width = width.max(1);
         let height = height.max(1);
-        let fitted = crate::loading_screen::fill(&image, width, height)?;
+        // The initial loading surface is built from the decoded image at its
+        // native dimensions. Only a later, explicit user resize needs a fit;
+        // startup must never resample or crop the client's original artwork.
+        let fitted = (image.dimensions() != (width, height))
+            .then(|| crate::loading_screen::fill(&image, width, height))
+            .transpose()?;
+        let pixels = fitted
+            .as_ref()
+            .map_or_else(|| image.as_raw(), |fitted| fitted.as_raw());
         // The status strip is blended here, once, because GDI cannot alpha-blend
         // a drawn rectangle over a bitmap.
         let blended = crate::loading_screen::overlay_strip(
-            fitted.as_raw(),
+            pixels,
             width,
             height,
             OVERLAY_STRIP_HEIGHT,
@@ -804,8 +812,8 @@ pub fn resize_host_for_loading(handle: usize, width: u32, height: u32) {
         let mut frame = WindowRect {
             left: 0,
             top: 0,
-            right: width.max(320) as i32,
-            bottom: height.max(240) as i32,
+            right: width.max(1).min(i32::MAX as u32) as i32,
+            bottom: height.max(1).min(i32::MAX as u32) as i32,
         };
         if AdjustWindowRectEx(&mut frame, style, 0, ex_style) == 0 {
             eprintln!("[Window] could not calculate loading-window frame size");
@@ -1687,28 +1695,6 @@ fn monitor_work_area(hwnd: Hwnd) -> Option<WindowRect> {
     }
 }
 
-fn fit_loading_window_size(handle: usize, width: u32, height: u32) -> (u32, u32) {
-    // Use the monitor containing the persistent host. GetSystemMetrics only
-    // describes the primary display and can shrink/crop artwork on other screens.
-    let work = monitor_work_area(handle as Hwnd).unwrap_or(WindowRect {
-        left: 0,
-        top: 0,
-        right: unsafe { GetSystemMetrics(0) },
-        bottom: unsafe { GetSystemMetrics(1) },
-    });
-    let screen_width = (work.right - work.left).max(640) as u32;
-    let screen_height = (work.bottom - work.top).max(480) as u32;
-    let max_width = screen_width.saturating_sub(48).max(320);
-    let max_height = screen_height.saturating_sub(96).max(240);
-    let scale = (max_width as f32 / width.max(1) as f32)
-        .min(max_height as f32 / height.max(1) as f32)
-        .min(1.0);
-    (
-        ((width.max(320) as f32 * scale).round() as u32).max(320),
-        ((height.max(240) as f32 * scale).round() as u32).max(240),
-    )
-}
-
 /// Pick the client's random loading screen and decode it for a `width` x
 /// `height` window.
 ///
@@ -1768,10 +1754,15 @@ fn loading_background(
     let (source_width, source_height) = image.dimensions();
     let label = format!("{} ({}x{})", picture.path, source_width, source_height);
     eprintln!(
-        "Loading screen: {label} from {}, fitted to {width}x{height}",
+        "Loading screen: {label} from {}, using native image dimensions",
         element.join(crate::loading_screen::ARCHIVE_NAME).display()
     );
-    match LoadingArt::new(std::sync::Arc::new(image), width, height, label.clone()) {
+    match LoadingArt::new(
+        std::sync::Arc::new(image),
+        source_width,
+        source_height,
+        label.clone(),
+    ) {
         Ok(art) => (Some(art), label),
         Err(error) => {
             eprintln!("Loading screen artwork could not be fitted: {error}");
@@ -1832,9 +1823,9 @@ impl LoadingWindow {
             *guard = Some(status_tx);
         }
 
-        // Decode and size the host on its owning thread. The loading child has
-        // the exact decoded image size (within the active monitor), not a
-        // separate maximised window or a hard-coded 1280x720 surface.
+        // Decode and size the host on its owning thread. The loading child uses
+        // the decoded image's native pixel dimensions; monitor size never scales
+        // or crops the artwork.
         let (mut art, note) = match client {
             Some(root) => {
                 let element = crate::loading_screen::element_folder(root);
@@ -1853,9 +1844,7 @@ impl LoadingWindow {
             .map(|picture| picture.source.dimensions())
             .unwrap_or((1280, 720));
         if resize_host {
-            let (loading_width, loading_height) =
-                fit_loading_window_size(host_window, source_size.0, source_size.1);
-            resize_host_for_loading(host_window, loading_width, loading_height);
+            resize_host_for_loading(host_window, source_size.0, source_size.1);
         }
         let host = host_window;
         // Raw Win32 handles are not Send. Transfer the opaque handle value
