@@ -2539,6 +2539,13 @@ fn save_last_render_placement(hwnd: Hwnd) {
         if GetWindowLongW(hwnd, -16) as u32 & 0x8000_0000 != 0 {
             return;
         }
+        // The renderer child can be created behind the loading screen. Its
+        // presence alone does not mean the host has returned to render mode:
+        // never persist the temporary image-sized placement as the next render
+        // placement while the loading snapshot is still active.
+        if host_loading_placement_path(hwnd as usize).exists() {
+            return;
+        }
         // The persistent host exists during client selection too. Only record
         // dimensions after a renderer child has actually been created.
         let renderer_class = wide("Window Class");
