@@ -434,6 +434,8 @@ mod tests {
         assert!(SHADER.contains("slot < arrayLength(&candidates)"));
         assert!(SHADER.contains("atomicLoad(&candidates[candidate])"));
         assert!(SHADER.contains("iteration < 86u"));
+        assert!(SHADER.contains("if local < total"));
+        assert!(SHADER.contains("total - 1u - local"));
         assert!(SHADER.contains("var<private> lumas: array<f32, 9>;"));
     }
 
