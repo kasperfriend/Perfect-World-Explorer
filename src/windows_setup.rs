@@ -608,11 +608,10 @@ struct LoadingArt {
     bits: Vec<u8>,
     width: u32,
     height: u32,
-    label: String,
 }
 impl LoadingArt {
     /// Build a top-down BGRA DIB without scaling or cropping the source image.
-    fn new(image: image::RgbaImage, label: String) -> Result<Self, String> {
+    fn new(image: image::RgbaImage) -> Result<Self, String> {
         let (width, height) = image.dimensions();
         if width == 0 || height == 0 {
             return Err("Loading image has empty dimensions".into());
@@ -640,7 +639,6 @@ impl LoadingArt {
             bits,
             width,
             height,
-            label,
         })
     }
 
@@ -1709,7 +1707,7 @@ fn loading_background(
         "Loading screen: {label} from {}, using native image dimensions",
         element.join(crate::loading_screen::ARCHIVE_NAME).display()
     );
-    match LoadingArt::new(image, label.clone()) {
+    match LoadingArt::new(image) {
         Ok(art) => (Some(art), label),
         Err(error) => {
             eprintln!("Loading screen artwork could not be prepared: {error}");
@@ -2594,7 +2592,7 @@ mod tests {
     #[test]
     fn loading_art_preserves_decoded_pixel_dimensions() {
         let image = image::RgbaImage::from_pixel(13, 7, image::Rgba([10, 20, 30, 255]));
-        let art = LoadingArt::new(image, "native-size-test".into()).unwrap();
+        let art = LoadingArt::new(image).unwrap();
         assert_eq!((art.width, art.height), (13, 7));
         assert_eq!(art.bits.len(), std::mem::size_of::<BitmapInfo>() + 13 * 7 * 4);
     }
