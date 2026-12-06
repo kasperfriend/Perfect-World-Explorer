@@ -9,7 +9,7 @@ use crate::mem_stats::{Category, TrackedGpuBuffer};
 
 const SHADER: &str = include_str!("shaders/cmaa2.wgsl");
 const EDGE_GROUP_PIXELS: u32 = 28;
-const CONTROL_BYTES: u64 = 12;
+const CONTROL_BYTES: u64 = 20;
 const ARGUMENT_BYTES: u64 = 12;
 const MAX_BLEND_ITEMS: u64 = 262_144;
 
@@ -20,6 +20,7 @@ struct Buffers {
     candidates: TrackedGpuBuffer,
     heads: TrackedGpuBuffer,
     items: TrackedGpuBuffer,
+    candidate_limit: u32,
 }
 
 fn candidate_buffer_bytes(pixels: u64, max_binding: u64) -> u64 {
@@ -65,6 +66,10 @@ impl Buffers {
         let item_bytes = (pixels.div_ceil(2).max(32) * 8)
             .min(MAX_BLEND_ITEMS * 8)
             .min(max_binding);
+        let candidate_capacity = candidate_bytes / 4;
+        let max_workgroups = u64::from(device.limits().max_compute_workgroups_per_dimension.max(1));
+        let dispatch_capacity = max_workgroups.saturating_mul(max_workgroups).saturating_mul(128);
+        let candidate_limit = candidate_capacity.min(dispatch_capacity).min(8192).max(1) as u32;
         Ok(Self {
             edges: storage_buffer(
                 device,
@@ -102,6 +107,7 @@ impl Buffers {
                 item_bytes,
                 wgpu::BufferUsages::empty(),
             ),
+            candidate_limit,
         })
     }
 }
@@ -198,7 +204,8 @@ impl Cmaa2Gpu {
     ) {
         // The edge pass resets every quad head and writes every edge word; only
         // the two append counters need an explicit clear before this frame.
-        queue.write_buffer(&self.buffers.control, 0, &[0u8; CONTROL_BYTES as usize]);
+        let control = [0u32, 0, 0, 0, self.buffers.candidate_limit];
+        queue.write_buffer(&self.buffers.control, 0, bytemuck::cast_slice(&control));
 
         let edge_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("CMAA2 edge inputs"),
@@ -361,6 +368,7 @@ mod tests {
             1920 * 1080 * 4
         );
         assert_eq!(candidate_buffer_bytes(1920 * 1080, 1024), 1024);
+        assert_eq!(candidate_buffer_bytes(1, 1), 16);
     }
 
     #[test]
@@ -368,6 +376,9 @@ mod tests {
         assert_eq!(MAX_BLEND_ITEMS, 262_144);
         assert!(SHADER.contains("const MAX_CANDIDATE_COUNT: u32 = 8192u;"));
         assert!(SHADER.contains("COUNT_CANDIDATE_STRIDE"));
+        assert!(SHADER.contains("COUNT_CANDIDATE_START"));
+        assert!(SHADER.contains("atomicStore(&candidates[slot % capacity]"));
+        assert!(SHADER.contains("atomicLoad(&candidates[ring_index])"));
         assert!(SHADER.contains("let candidate_stride = atomicLoad"));
         assert!(SHADER.contains("var<private> lumas: array<f32, 9>;"));
     }
