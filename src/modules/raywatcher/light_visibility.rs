@@ -54,7 +54,12 @@ pub(crate) struct LightVisibilityState {
 
 impl LightVisibilityState {
     pub(crate) fn camera_requires_refresh(&self, eye: Vec3) -> bool {
-        self.previous_eye.map_or(true, |old| old.distance(eye) > 192.0)
+        // Compare against the origin that actually generated the cached maps,
+        // not the previous rendered frame. Comparing frame-to-frame movement
+        // misses a long walk made of many small steps and lets the light-space
+        // projection drift arbitrarily far from the camera.
+        let anchor = self.sun_transform.or(self.moon_transform);
+        anchor.map_or(true, |transform| transform.center.distance(eye) > 192.0)
     }
 
     pub(crate) fn sun_requires_refresh(&self, frame: u32, interval: u32, force: bool) -> bool {
@@ -100,6 +105,16 @@ mod tests {
             assert!(t.direction.dot(t.right).abs() < 1.0e-5);
             assert!(t.direction.dot(t.up).abs() < 1.0e-5);
         }
+    }
+
+    #[test]
+    fn camera_refresh_uses_cached_map_origin_not_previous_frame() {
+        let mut state = LightVisibilityState::default();
+        let origin = Vec3::ZERO;
+        state.sun_transform = Some(light_map_transform(origin, Vec3::Y));
+        state.previous_eye = Some(Vec3::new(190.0, 0.0, 0.0));
+        assert!(state.camera_requires_refresh(Vec3::new(200.0, 0.0, 0.0)));
+        assert!(!state.camera_requires_refresh(Vec3::new(150.0, 0.0, 0.0)));
     }
 
     #[test]
