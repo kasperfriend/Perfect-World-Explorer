@@ -2594,6 +2594,18 @@ mod instance_data_tests {
     }
 
     #[test]
+    fn gpu_animation_pose_shader_parses_and_validates() {
+        let module = naga::front::wgsl::parse_str(ANIMATION_POSE_WGSL)
+            .unwrap_or_else(|error| panic!("{}", error.emit_to_string(ANIMATION_POSE_WGSL)));
+        naga::valid::Validator::new(
+            naga::valid::ValidationFlags::all(),
+            naga::valid::Capabilities::all(),
+        )
+        .validate(&module)
+        .expect("production GPU animation pose shader must validate");
+    }
+
+    #[test]
     fn static_instance_compute_culling_shader_parses_and_validates() {
         let module = naga::front::wgsl::parse_str(INSTANCE_CULL_WGSL)
             .unwrap_or_else(|error| panic!("{}", error.emit_to_string(INSTANCE_CULL_WGSL)));
