@@ -1908,10 +1908,11 @@ fn spec(id: u32, fields: &[Field], version: u32) -> Result<Spec, String> {
                 // single-path record takes the one row it has.
                 let mut paths: Vec<String> =
                     lookup.all("Path").into_iter().map(str::to_string).collect();
-                if let Ok(count) = lookup.integer("PathNum", 0) {
-                    if count > 0 {
-                        paths.truncate(count as usize);
-                    }
+                if version >= 88 {
+                    let count = lookup.integer("PathNum", 0)?.max(0) as usize;
+                    paths.truncate(count);
+                } else {
+                    paths.truncate(1);
                 }
                 paths
             },
@@ -3242,19 +3243,31 @@ mod tests {
         assert!(!authored.write_z, "an authored zero stays off");
     }
 
-    /// The sound's file list is `PathNum` rows of `Path` at root version 88
-    /// or later: `GFXSOUNDIMP::Load` (A3DGFXSoundImp.cpp) reads the count
-    /// and then exactly that many names into its `RandStringContainer(5)`,
-    /// and `ChangeSoundFile` draws one at random per sound change. The
-    /// editor labels that list DropFileNames; two rows are two takes of one
-    /// cue, and the count is the number of rows, not a boolean.
+    /// Before GFX version 88 the native loader reads exactly one Path and
+    /// never consumes PathNum or subsequent rows.
     #[test]
-    fn a_sound_carries_its_whole_path_list() {
-        let sound = "GFXELEMENTID: 170\nName: s\nSrcBlend: 5\nDestBlend: 2\n\
-            PathNum: 2\nPath: Sfx\\a.wav\nPath: Sfx\\b.wav\nSoundVer: 1\nForce2D: 0\n\
-            IsLoop: 0\nVolume: 100\nMinDist: 6.000000\nMaxDist: 25.000000\n\
+    fn a_legacy_sound_uses_only_its_single_path() {
+        let sound = "GFXELEMENTID: 170\nName: s\nSrcBlend: 5\nDestBlend: 2\n\\
+            PathNum: 2\nPath: Sfx\\a.wav\nPath: Sfx\\b.wav\nSoundVer: 1\nForce2D: 0\n\\
+            IsLoop: 0\nVolume: 100\nMinDist: 6.000000\nMaxDist: 25.000000\n\\
             StartTime: 0\nKEYPOINTCOUNT: 0\n";
         let root = parse(&(header37(1) + sound)).unwrap();
+        let Spec::Sound(sound) = &root.elements[0].spec else {
+            panic!("element 170 is a sound");
+        };
+        assert_eq!(sound.path, "Sfx\\a.wav");
+        assert_eq!(sound.paths, ["Sfx\\a.wav"]);
+    }
+
+    /// Version 88+ reads PathNum followed by exactly that many alternate takes.
+    #[test]
+    fn a_version_88_sound_reads_its_counted_path_list() {
+        let sound = "GFXELEMENTID: 170\nName: s\nSrcBlend: 5\nDestBlend: 2\n\\
+            PathNum: 2\nPath: Sfx\\a.wav\nPath: Sfx\\b.wav\nPath: Sfx\\ignored.wav\n\\
+            SoundVer: 1\nForce2D: 0\nIsLoop: 0\nVolume: 100\nMinDist: 6.000000\n\\
+            MaxDist: 25.000000\nStartTime: 0\nKEYPOINTCOUNT: 0\n";
+        let header = header37(1).replace("MOXTVersion: 37", "MOXTVersion: 88");
+        let root = parse(&(header + sound)).unwrap();
         let Spec::Sound(sound) = &root.elements[0].spec else {
             panic!("element 170 is a sound");
         };
