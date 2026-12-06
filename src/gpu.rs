@@ -14105,6 +14105,18 @@ mod handoff_exit_tests {
         assert!(!runtime.contains("resize_in_flight"));
 
         let start = runtime
+            .find("fn resize_host_for_loading(")
+            .expect("the host's loading-size transition");
+        let end = runtime[start..]
+            .find("/// Switch the host itself to borderless fullscreen")
+            .map(|offset| start + offset)
+            .expect("the end of the loading-size transition");
+        let host_resize = &runtime[start..end];
+        assert!(host_resize.contains("for _ in 0..4"));
+        assert!(host_resize.contains("client_size(hwnd)"));
+        assert!(host_resize.contains("actual != (target_width as u32, target_height as u32)"));
+
+        let start = runtime
             .find("fn resize_child_windows(parent: Hwnd)")
             .expect("the persistent host resize handler");
         let end = runtime[start..]
@@ -14122,6 +14134,24 @@ mod handoff_exit_tests {
         );
 
         let start = runtime
+            .find("fn paint_loading_art_band(")
+            .expect("the native-size loading image paint path");
+        let end = runtime[start..]
+            .find("/// Draw the status overlay:")
+            .map(|offset| start + offset)
+            .expect("the end of the loading image paint path");
+        let paint = &runtime[start..end];
+        assert!(paint.contains("let draw_width = width.min(art.width);"));
+        assert!(paint.contains("let draw_top = top.max(0).min(art.height as i32);"));
+        assert!(paint.contains("draw_width as i32,\n            rows,\n            0,\n            draw_top,\n            draw_width as i32,\n            rows"));
+        assert!(
+            !paint.contains("source_top")
+                && !paint.contains("source_bottom")
+                && !paint.contains("height as u64"),
+            "painting must not remap the source image to a different client size"
+        );
+
+        let start = runtime
             .find("pub fn start_for(")
             .expect("the embedded loading window entry point");
         let end = runtime[start..]
@@ -14133,10 +14163,11 @@ mod handoff_exit_tests {
         assert!(loading.contains(
             "centered_child_position(host_width, host_height, width, height)"
         ));
+        assert!(runtime.contains("restore_host_after_load: resize_host"));
     }
 
     #[test]
-    fn initial_loading_restores_the_exact_saved_placement_before_fullscreen() {
+    fn initial_loading_restores_maximized_windowed_mode_before_fullscreen() {
         let windows = include_str!("windows_setup.rs");
         let code = windows
             .split("#[cfg(test)]")
@@ -14146,7 +14177,7 @@ mod handoff_exit_tests {
         assert!(code.contains("restore_host_loading_placement(handle);"));
         assert!(
             code.contains("SetWindowPlacement(hwnd, &placement)"),
-            "the saved WINDOWPLACEMENT restores the previous position, size, and show state"
+            "the saved placement restores the original monitor and normal rectangle"
         );
         let prepare = code
             .find("pub fn prepare_host_window(")
@@ -14156,17 +14187,39 @@ mod handoff_exit_tests {
             .map(|offset| prepare + offset)
             .expect("end of host display-mode restoration");
         let block = &code[prepare..end];
+        let restore = block
+            .find("restore_host_loading_placement(handle);")
+            .expect("restore saved host placement");
+        let maximize = block
+            .find("ShowWindow(handle as Hwnd, 3)")
+            .expect("restore maximized windowed mode");
+        let fullscreen = block
+            .find("set_host_fullscreen(handle, true);")
+            .expect("optional borderless fullscreen");
+        assert!(restore < maximize && maximize < fullscreen);
+        assert!(block.contains("SW_MAXIMIZE"));
+    }
+
+    #[test]
+    fn initial_loading_keeps_native_screen_until_gpu_preparation_finishes() {
+        let main = include_str!("main.rs");
         assert!(
-            block
-                .find("restore_host_loading_placement(handle);")
-                .unwrap()
-                < block.find("set_host_fullscreen(handle, true);").unwrap()
+            !main.contains("prepare_host_window(host_window, saved.fullscreen)"),
+            "terrain completion alone must not restore the render-sized host"
         );
-        assert!(
-            !block.contains("ShowWindow(handle as Hwnd, 3)")
-                && !block.contains("SW_MAXIMIZE"),
-            "windowed startup must honor the saved show state instead of forcing maximized mode"
-        );
+
+        let gpu = include_str!("gpu.rs");
+        let run = gpu.find("pub fn run(").expect("GPU startup");
+        let prepare = gpu[run..]
+            .find("prepare_host_window(host_window, settings.fullscreen)")
+            .map(|offset| run + offset)
+            .expect("restore host after GPU preparation");
+        let show = gpu[run..]
+            .find("window.set_visible(true);")
+            .map(|offset| run + offset)
+            .expect("renderer visibility");
+        assert!(prepare < show, "restore the host before showing the renderer");
+        assert!(gpu[run..prepare].contains("loading.restores_host_after_load()"));
     }
 
     /// A failed handoff must not leave the shared host with no renderer.
