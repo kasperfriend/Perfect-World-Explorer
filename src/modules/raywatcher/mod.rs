@@ -371,15 +371,34 @@ impl Raywatcher {
         } else {
             None
         };
-        let summary = if plan.trace && plan.effects.count() == 0 && self.settings.godrays_enabled {
+        let summary = if plan.trace && plan.effects.count() == 0 {
+            let mut layers = Vec::new();
+            if self.settings.canopy_fog_enabled {
+                layers.push("canopy fog");
+            }
+            if self.settings.godrays_enabled {
+                layers.push("god rays");
+            }
             format!(
-                "{} | god rays | {}x{} half-resolution volume",
+                "{} | {} | {}x{} volume",
                 self.effective_mode().label(),
+                layers.join(" + "),
                 plan.render.0.div_ceil(2),
                 plan.render.1.div_ceil(2),
             )
         } else if plan.trace {
-            let volumetric = if self.settings.godrays_enabled { " | god rays" } else { "" };
+            let mut volumetric = Vec::new();
+            if self.settings.canopy_fog_enabled {
+                volumetric.push("canopy fog");
+            }
+            if self.settings.godrays_enabled {
+                volumetric.push("god rays");
+            }
+            let suffix = if volumetric.is_empty() {
+                String::new()
+            } else {
+                format!(" | {}", volumetric.join(" + "))
+            };
             format!(
                 "{} | {}x{} rays | {} bounce{} | {}{}",
                 self.effective_mode().label(),
@@ -388,7 +407,7 @@ impl Raywatcher {
                 plan.bounces,
                 if plan.bounces == 1 { "" } else { "s" },
                 plan.reconstruction.label(),
-                volumetric,
+                suffix,
             )
         } else if self.settings.mode.enabled() {
             "on, nothing replaced".to_string()
