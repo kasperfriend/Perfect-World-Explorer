@@ -499,24 +499,29 @@ impl Draw {
             label: Some("compact compatible model textures into shared arrays"),
         });
         let mut copied_any = false;
+        let max_layers = device.limits().max_texture_array_layers.max(1) as usize;
         for ((width, height, mip_count, format), members) in groups {
-            if members.len() < 2 {
-                continue;
+            // Split very large compatible sets rather than failing a whole draw
+            // when a device's array-layer limit is lower than the asset count.
+            for chunk in members.chunks(max_layers) {
+                if chunk.len() < 2 {
+                    continue;
+                }
+                let mut array = crate::model_frame_gpu::ModelTextureArray::new(
+                    device, width, height, mip_count, chunk.len() as u32, format,
+                )?;
+                for (layer, &index) in chunk.iter().enumerate() {
+                    let copied = array.push_texture(&mut array_encoder, &textures[index])?;
+                    debug_assert_eq!(copied, layer as u32);
+                    texture_layers[index] = copied;
+                }
+                let view = array.view_arc();
+                for &index in chunk {
+                    texture_views[index] = Some(std::sync::Arc::clone(&view));
+                }
+                texture_arrays.push(array);
+                copied_any = true;
             }
-            let mut array = crate::model_frame_gpu::ModelTextureArray::new(
-                device, width, height, mip_count, members.len() as u32, format,
-            )?;
-            for (layer, &index) in members.iter().enumerate() {
-                let copied = array.push_texture(&mut array_encoder, &textures[index])?;
-                debug_assert_eq!(copied, layer as u32);
-                texture_layers[index] = copied;
-            }
-            let view = array.view_arc();
-            for &index in &members {
-                texture_views[index] = Some(std::sync::Arc::clone(&view));
-            }
-            texture_arrays.push(array);
-            copied_any = true;
         }
         if copied_any {
             queue.submit(Some(array_encoder.finish()));
