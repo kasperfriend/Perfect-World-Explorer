@@ -1666,8 +1666,11 @@ mod tests {
                     class.name(),
                     gender.name()
                 );
-                let expected =
-                    pose.body.absolute[character.body_head] * character.original_neck.inverse();
+                let body_head = character.body_head.expect("test fixture has a body head bone");
+                let original_neck = character
+                    .original_neck
+                    .expect("test fixture has a separate face rig");
+                let expected = pose.body.absolute[body_head] * original_neck.inverse();
                 let actual = pose.face.as_ref().expect("test fixture has a separate face rig").model.to_cols_array();
                 let expected = expected.to_cols_array();
                 assert!(
