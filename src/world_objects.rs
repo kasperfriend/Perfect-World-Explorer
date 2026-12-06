@@ -3278,7 +3278,7 @@ mod page_tests {
                 start: 0,
                 end: 1,
             }],
-            visible_cache: RefCell::new(Vec::new()),
+            visible_cache: Vec::new(),
         };
         let mut runs = Vec::with_capacity(2);
         let allocation = runs.as_ptr();
