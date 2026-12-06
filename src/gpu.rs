@@ -13986,7 +13986,8 @@ mod handoff_exit_tests {
             "host resizing must handle the loading and renderer children separately"
         );
         assert!(
-            windows_code.contains("centered_child_position(width, height, child_width, child_height)"),
+            windows_code
+                .contains("centered_child_position(width, height, child_width, child_height)"),
             "the native-size loading child must be re-centred without stretching launcher controls"
         );
         assert!(
@@ -14150,7 +14151,13 @@ mod handoff_exit_tests {
         let paint = &runtime[start..end];
         assert!(paint.contains("let draw_width = width.min(art.width);"));
         assert!(paint.contains("let draw_top = top.max(0).min(art.height as i32);"));
-        assert!(paint.contains("draw_width as i32,\n            rows,\n            0,\n            draw_top,\n            draw_width as i32,\n            rows"));
+        let paint_compact = paint.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(
+            paint_compact.contains(
+                "draw_width as i32, rows, 0, draw_top, draw_width as i32, rows"
+            ),
+            "source and destination extents must match for a 1:1 bitmap copy"
+        );
         assert!(
             !paint.contains("source_top")
                 && !paint.contains("source_bottom")
@@ -14167,9 +14174,7 @@ mod handoff_exit_tests {
             .expect("the end of the loading window runtime");
         let loading = &runtime[start..end];
         assert!(loading.contains("let (width, height) = source_size;"));
-        assert!(loading.contains(
-            "centered_child_position(host_width, host_height, width, height)"
-        ));
+        assert!(loading.contains("centered_child_position(host_width, host_height, width, height)"));
         assert!(runtime.contains("restore_host_after_load: resize_host"));
     }
 
@@ -14197,7 +14202,9 @@ mod handoff_exit_tests {
             resize_block
                 .find("restore_last_render_placement(hwnd);")
                 .unwrap()
-                < resize_block.find("save_host_loading_placement(hwnd, handle);").unwrap(),
+                < resize_block
+                    .find("save_host_loading_placement(hwnd, handle);")
+                    .unwrap(),
             "capture the remembered render placement before shrinking the host"
         );
         let wm_size = code
@@ -14247,7 +14254,10 @@ mod handoff_exit_tests {
             .find("window.set_visible(true);")
             .map(|offset| run + offset)
             .expect("renderer visibility");
-        assert!(prepare < show, "restore the host before showing the renderer");
+        assert!(
+            prepare < show,
+            "restore the host before showing the renderer"
+        );
         assert!(gpu[run..prepare].contains("loading.restores_host_after_load()"));
     }
 
