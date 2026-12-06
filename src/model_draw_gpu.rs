@@ -362,7 +362,7 @@ impl Draw {
     #[allow(clippy::too_many_arguments)]
     pub fn with_textures(
         device: &wgpu::Device,
-        _queue: &wgpu::Queue,
+        queue: &wgpu::Queue,
         format: wgpu::TextureFormat,
         depth: Option<(wgpu::TextureFormat, wgpu::CompareFunction)>,
         depth_write: bool,
