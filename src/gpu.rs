@@ -14205,6 +14205,10 @@ mod handoff_exit_tests {
         assert!(code.contains("last_render_placement_path()"));
         assert!(code.contains("crate::app_paths::settings_file(\"viewer-window-placement.txt\")"));
         assert!(code.contains("save_last_render_placement(hwnd);"));
+        assert!(
+            code.contains("host_loading_placement_path(hwnd as usize).exists()"),
+            "moving the temporary loading window must not overwrite remembered renderer size/style"
+        );
         assert!(code.contains("0x0003 =>"));
         assert!(code.contains("FindWindowExW("));
         let resize = code
