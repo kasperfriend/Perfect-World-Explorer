@@ -187,9 +187,16 @@ impl Assets {
                 path
             ));
         }
+        if !self.has_head_skin(class, gender, design.customize.body_id) {
+            self.push_compatibility_warning(format!(
+                "{} {} has no separate head SKI; Walker will retain the head geometry in the selected body skin",
+                class.name(),
+                gender.name()
+            ));
+        }
         if !self.has_face_rig(class, gender, design.customize.body_id) {
             self.push_compatibility_warning(format!(
-                "{} {} has a body rig but no complete native head/face asset set; Walker will render the body's own head geometry and disable separate face assembly",
+                "{} {} has no separate face BON/SKI; Walker will render the body's own head geometry without a separate face rig",
                 class.name(),
                 gender.name()
             ));
