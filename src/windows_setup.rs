@@ -812,8 +812,8 @@ pub fn resize_host_for_loading(handle: usize, width: u32, height: u32) {
             if delta_width == 0 && delta_height == 0 {
                 break;
             }
-            outer_width = (outer_width + delta_width).max(target_width);
-            outer_height = (outer_height + delta_height).max(target_height);
+            outer_width = outer_width.saturating_add(delta_width).max(target_width);
+            outer_height = outer_height.saturating_add(delta_height).max(target_height);
         }
 
         let actual = client_size(hwnd);
