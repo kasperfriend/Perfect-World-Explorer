@@ -40,6 +40,8 @@ mod gfx_player;
 // `sky_gpu`'s own test reads `sky_time::night_weight`, so a `--test` build of
 // this target needs the module. `world_models_gpu` draws sky through the same
 // module, which is why this target carries `sky_gpu` at all.
+#[path = "../lod_policy.rs"]
+mod lod_policy;
 #[path = "../model_asset.rs"]
 mod model_asset;
 #[path = "../model_attachment.rs"]
@@ -50,11 +52,9 @@ mod model_dds;
 mod model_draw;
 #[path = "../../tools/fixtures/model_draw.rs"]
 mod model_draw_fixture;
+#[path = "../model_draw_gpu.rs"]
 #[path = "../model_frame_gpu.rs"]
 mod model_frame_gpu;
-#[path = "../lod_policy.rs"]
-mod lod_policy;
-#[path = "../model_draw_gpu.rs"]
 mod model_draw_gpu;
 #[path = "../model_light.rs"]
 mod model_light;
