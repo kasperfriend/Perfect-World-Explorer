@@ -701,9 +701,18 @@ impl ModelAsset {
             .ok_or("model action index out of range")?;
         let tracks = match set {
             Some(t) => &t.tracks,
-            None if !self.skeleton.embedded_tracks.is_empty() => &self.skeleton.embedded_tracks,
-            // The native player can draw the authored bind pose when a
-            // particular external action clip cannot be bound.
+            None
+                if self
+                    .model
+                    .actions
+                    .get(action)
+                    .is_some_and(|clip| clip.track_file.is_empty())
+                    && !self.skeleton.embedded_tracks.is_empty() =>
+            {
+                &self.skeleton.embedded_tracks
+            }
+            // An authored external clip that failed to load is not replaced
+            // with another action's legacy embedded tracks.
             None => &[],
         };
         skeleton_pose::evaluate(&self.skeleton, tracks, seconds, world)
