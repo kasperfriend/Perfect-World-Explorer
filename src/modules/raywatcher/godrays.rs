@@ -387,7 +387,11 @@ mod gpu {
             let sun_transform=visibility.sun_transform.unwrap_or(sun_candidate);
             let moon_transform=visibility.moon_transform.unwrap_or(moon_candidate);
             let (hw,hh)=self.half_extent;
-            let sun_angular_radius = frame.sun.angular_radius.clamp(0.001, 0.02);
+            let sun_angular_radius = if frame.sun.angular_radius.is_finite() {
+                frame.sun.angular_radius.clamp(0.001, 0.02)
+            } else {
+                0.00465
+            };
             let moon_angular_radius = 0.0045;
             // The moon can eclipse the sun even when moonlight shafts are
             // disabled; source visibility is a celestial geometry concern,
