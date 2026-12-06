@@ -306,7 +306,7 @@ impl RayParams {
                 config.bias,
                 if plan.replace_raster { 0. } else { 1. },
             ],
-            fog: [fog.0, fog.1, 5.0, params.water_fog_end.max(1e-6)],
+            fog: [fog.0, fog.1, 5.0, 0.0],
             counts: [
                 counts[0] as f32,
                 counts[1] as f32,
@@ -6998,6 +6998,7 @@ mod phase_r1_tests {
         assert_eq!(packed.point_lights_pos_rad[127][0], 127.0);
         assert_eq!(packed.point_lights_col_int[127][3], 3.0);
         assert_eq!(packed.point_light_bvh_meta[0] as usize, 63);
+        assert_eq!(packed.point_light_bvh_meta[3], params.water_fog_end);
         let mut packed_indices = Vec::new();
         for group in packed.point_light_order {
             packed_indices.extend(group);
