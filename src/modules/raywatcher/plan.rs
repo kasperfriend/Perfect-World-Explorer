@@ -521,7 +521,7 @@ impl Settings {
     /// when the renderer must draw the ray-traced world instead of the raster
     /// one.
     pub fn replaces_effects(&self) -> bool {
-        self.mode.enabled() && self.effects.count() > 0
+        self.mode.enabled() && (self.effects.count() > 0 || self.godrays_enabled)
     }
 }
 
