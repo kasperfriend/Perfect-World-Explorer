@@ -162,7 +162,9 @@ pub struct TravelAnimation {
 pub struct Character {
     pub design: CharacterDesign,
     pub body: ModelAsset,
-    pub face: ModelAsset,
+    /// Separate CECFace rig. Some newer clients place all head geometry in the
+    /// body skin and ship no separate BON/SKI face package.
+    pub face: Option<ModelAsset>,
     pub weapons: Vec<WeaponModel>,
     pub flight: Option<FlightModel>,
     pub mount: Option<MountModel>,
@@ -173,14 +175,14 @@ pub struct Character {
     pub warnings: Vec<String>,
     body_scales: Vec<BoneScale>,
     face_controls: Vec<BoneControl>,
-    body_head: usize,
-    face_neck: usize,
-    original_neck: Mat4,
+    body_head: Option<usize>,
+    face_neck: Option<usize>,
+    original_neck: Option<Mat4>,
 }
 
 pub struct CharacterPose {
     pub body: Pose,
-    pub face: Pose,
+    pub face: Option<Pose>,
     pub weapons: Vec<Pose>,
     pub flight: Option<Pose>,
     pub mount: Option<Pose>,
@@ -236,10 +238,24 @@ impl Character {
         let head_skin_path = design
             .class
             .head_skin(design.gender, design.customize.body_id);
-        let head_skin = load_skin(assets, &head_skin_path)?;
-        let head_mesh_count = head_skin.data.meshes.len();
-        let mut body_skins = vec![load_skin(assets, &body_skin_path)?, head_skin];
-        let mut body_skin_paths = vec![body_skin_path, head_skin_path];
+        let head_skin = if assets.contains(&head_skin_path) {
+            Some(load_skin(assets, &head_skin_path)?)
+        } else {
+            warnings.push(format!(
+                "{} has no separate head SKI {}; using the head geometry in its body skin",
+                design.class.name(),
+                head_skin_path
+            ));
+            None
+        };
+        let head_mesh_count = head_skin.as_ref().map_or(0, |skin| skin.data.meshes.len());
+        let head_skin_index = head_skin.as_ref().map(|_| 1usize);
+        let mut body_skins = vec![load_skin(assets, &body_skin_path)?];
+        let mut body_skin_paths = vec![body_skin_path];
+        if let Some(head_skin) = head_skin {
+            body_skin_paths.push(head_skin_path);
+            body_skins.push(head_skin);
+        }
         let mut diffuse_alpha_meshes = std::collections::HashSet::new();
         for part in &equipment {
             match load_skin(assets, &part.path) {
@@ -270,7 +286,9 @@ impl Character {
         body.model.skins = body_skin_paths;
         body.texture_overrides = HashMap::new();
         body.mesh_tints = HashMap::new();
-        body.hidden_meshes = (0..head_mesh_count).map(|mesh| (1, mesh)).collect();
+        body.hidden_meshes = head_skin_index
+            .map(|skin| (0..head_mesh_count).map(|mesh| (skin, mesh)).collect())
+            .unwrap_or_default();
         body.diffuse_alpha_meshes = diffuse_alpha_meshes;
         if let Some(base) = body.skins.first_mut() {
             // CECPlayer::LoadBodySkin's default body material override.
