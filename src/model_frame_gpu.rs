@@ -762,6 +762,16 @@ pub struct ClusterLight {
     /// Independent ambient RGB contribution.
     pub ambient: [f32; 4],
 }
+impl From<crate::scene_lights::ClusterLightCandidate> for ClusterLight {
+    fn from(candidate: crate::scene_lights::ClusterLightCandidate) -> Self {
+        Self {
+            position_radius: candidate.position_radius,
+            color: candidate.color,
+            attenuation: candidate.attenuation,
+            ambient: candidate.ambient,
+        }
+    }
+}
 #[derive(Clone, Copy, Debug)]
 pub struct ClusterBounds {
     pub min: [f32; 3],
