@@ -1200,7 +1200,7 @@ mod tests {
                 |_, _| (3, [0; 4]),
                 |_, _, _| {
                     calls.set(calls.get() + 1);
-                    Err("unexpected rebuild".into())
+                    Err::<(Vec<Vertex>, Vec<u32>, [f32; 6]), String>("unexpected rebuild".into())
                 },
             )
             .unwrap();
