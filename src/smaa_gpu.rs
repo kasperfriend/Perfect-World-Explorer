@@ -431,12 +431,14 @@ impl SmaaGpu {
             &self.search_view,
             &self.subsample_indices,
         );
+        let old_weight_group = std::mem::replace(&mut self.weight_group, weight_group);
+        drop(old_weight_group);
+        let old_edge_view = std::mem::replace(&mut self.edge_view, edge_view);
+        let old_weight_view = std::mem::replace(&mut self.weight_view, weight_view);
+        drop((old_edge_view, old_weight_view));
         self.extent = extent;
         self.edge_target = edge_target;
         self.weight_target = weight_target;
-        self.edge_view = edge_view;
-        self.weight_view = weight_view;
-        self.weight_group = weight_group;
     }
 
     pub fn present(
