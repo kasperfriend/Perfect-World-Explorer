@@ -83,7 +83,9 @@ impl PersistentWorkerPool {
                                     (job.task)(job.context, job.worker_index)
                                 }),
                             );
-                            let _ = job.completed.send(result);
+                            if job.completed.send(result).is_err() {
+                                break;
+                            }
                         }
                     })
                     .is_ok()
