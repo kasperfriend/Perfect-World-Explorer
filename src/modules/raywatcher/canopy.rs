@@ -1090,6 +1090,7 @@ mod gpu {
             scene: &super::super::gpu::SceneBuffers,
             frame: &super::super::frame::FrameParams,
             settings: &super::super::plan::Settings,
+            run_fog: bool,
             has_object_motion: bool,
             dynamic_vertices: &[[f32; 3]],
             depth: &wgpu::TextureView,
@@ -1112,6 +1113,7 @@ mod gpu {
             let moon_dir = frame.celestial_shafts.moon_direction.normalize_or_zero();
             let sun_candidate = light_map_transform(eye, sun_dir);
             let moon_candidate = light_map_transform(eye, moon_dir);
+            let moved_far = self.visibility.previous_eye.is_some_and(|old| old.distance(eye) > 192.0);
             let force_map_refresh = self.visibility.camera_requires_refresh(eye);
             let sun_active = sun_term_enabled(frame.celestial_shafts.sun_visible)
                 && sun_dir.y > super::super::frame::SUN_SHAFT_MIN_DIRECTION_Y;
@@ -1267,15 +1269,10 @@ mod gpu {
                     bytemuck::cast_slice(&dynamic_vertices[..dynamic_vertex_count as usize]),
                 );
             }
-            let bind_fog = self.fog_bind_group(device, depth);
-            let bind_temporal = self.temporal_bind_group(
-                device,
-                depth,
-                motion,
-                motion_coverage,
-                history_read,
-                history_write,
-            );
+            let bind_fog = run_fog.then(|| self.fog_bind_group(device, depth));
+            let bind_temporal = run_fog.then(|| self.temporal_bind_group(
+                device, depth, motion, motion_coverage, history_read, history_write,
+            ));
 
             let mut shaft_cpu_ms = 0.0;
             if let Some(queries) = timestamp_queries {
@@ -1359,34 +1356,37 @@ mod gpu {
             }
 
             let fog_started = Instant::now();
-            {
+            if run_fog {
                 let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                     label: Some("raywatcher canopy volumetric fog quarter-resolution"),
                     timestamp_writes: None,
                 });
                 pass.set_pipeline(&self.fog_pipeline);
-                pass.set_bind_group(0, &bind_fog, &[]);
+                pass.set_bind_group(0, bind_fog.as_ref().expect("fog bindings created when enabled"), &[]);
                 pass.dispatch_workgroups(fw.div_ceil(8), fh.div_ceil(8), 1);
-            }
-            if let Some(queries) = timestamp_queries {
-                encoder.write_timestamp(queries, crate::gpu::GPU_QUERY_CANOPY_FOG_END);
-            }
-            let fog_cpu_ms = fog_started.elapsed().as_secs_f64() * 1000.0;
-            {
+                drop(pass);
+                if let Some(queries) = timestamp_queries {
+                    encoder.write_timestamp(queries, crate::gpu::GPU_QUERY_CANOPY_FOG_END);
+                }
                 let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                     label: Some("raywatcher canopy motion-reprojected temporal accumulation"),
                     timestamp_writes: None,
                 });
                 pass.set_pipeline(&self.temporal_pipeline);
-                pass.set_bind_group(0, &bind_temporal, &[]);
+                pass.set_bind_group(0, bind_temporal.as_ref().expect("temporal bindings created when enabled"), &[]);
                 pass.dispatch_workgroups(fw.div_ceil(8), fh.div_ceil(8), 1);
+                drop(pass);
+                self.history_index = history_write;
+                self.previous_view_projection = Some(unjittered_view_projection);
+                self.previous_celestial_sources = Some(celestial_sources);
+                self.active = true;
+            } else {
+                self.previous_view_projection = None;
+                self.previous_celestial_sources = None;
+                self.active = false;
             }
-
-            self.history_index = history_write;
-            self.previous_view_projection = Some(unjittered_view_projection);
+            let fog_cpu_ms = fog_started.elapsed().as_secs_f64() * 1000.0;
             self.visibility.finish_frame(eye);
-            self.previous_celestial_sources = Some(celestial_sources);
-            self.active = true;
             if frame.frame % 60 == 0 {
                 eprintln!(
                     "[Raywatcher][Canopy] frame={} fog_encode_cpu_ms={:.3} shaft_map_encode_cpu_ms={:.3} pipeline_compile_ms={:.3} (GPU pass durations are in TimingFrame telemetry when timestamp queries are available)",
