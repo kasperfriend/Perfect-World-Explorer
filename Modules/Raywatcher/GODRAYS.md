@@ -20,7 +20,7 @@ The march target is always half resolution. Medium density and vertical falloff 
 
 1. Raywatcher's shared celestial visibility owner refreshes the existing 512×512 sun/moon BVH transmittance maps at its existing cadence and renders current-frame dynamic character/Populator occluder depth maps.
 2. The god-ray compute pass reconstructs each half-resolution view ray from reversed-Z depth, caps the ray at the first visible surface or the independent god-ray distance, and integrates 16–24 exponentially distributed samples.
-3. Each sample evaluates Beer–Lambert extinction and a Henyey–Greenstein phase term. Visibility is read from the shared static maps and current-frame dynamic depth maps; the march performs no scene or DXR ray queries.
+3. Each sample evaluates Beer–Lambert extinction and a Henyey–Greenstein phase term. The source is gated by local visibility contrast in the shared static and current-frame dynamic maps, so uniformly unoccluded space does not add a broad coloured fog layer. The march performs no scene or DXR ray queries.
 4. A separate temporal pass reprojects with object motion when available and camera matrices otherwise. It rejects camera cuts, out-of-bounds/large motion, and depth disagreement, and clamps history to the current 3×3 neighborhood.
 5. A depth-aware bilateral upsample adds the result to the HDR destination. The composite uses additive blending and emits no alpha coverage, so it does not replace or tint the underlying image.
 
