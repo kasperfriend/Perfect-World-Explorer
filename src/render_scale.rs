@@ -1224,6 +1224,12 @@ impl RenderScale {
         matrix
     }
 
+    /// The temporal camera projection is deliberately unjittered; callers that
+    /// forward jitter metadata to frame-generation APIs must receive zero too.
+    pub fn taa_jitter(&self) -> (f32, f32) {
+        (0.0, 0.0)
+    }
+
     /// Reproject and accumulate at the selected history resolution. When input
     /// and output extents differ this becomes temporal upscaling: current
     /// colour/depth and motion are sampled at render resolution.
