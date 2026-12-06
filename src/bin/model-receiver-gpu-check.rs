@@ -1,6 +1,26 @@
 //! Raster regression through production posed-mesh/material/light/texture,
 //! encoded fog and SRCALPHA blending, not merely a compute lighting helper.
 #![allow(dead_code)]
+
+// This standalone GPU fixture includes render_scale.rs without the main binary.
+// Supply the two crate-root items that module expects; keep their eligibility
+// rule identical to the production FSR 1 gate.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum UpscaleMethod {
+    Fsr1,
+}
+
+fn fsr1_eligible(input: (u32, u32), output: (u32, u32)) -> bool {
+    input.0 > 0
+        && input.1 > 0
+        && output.0 > 0
+        && output.1 > 0
+        && input.0 <= output.0
+        && input.1 <= output.1
+        && u64::from(input.0) * 2 >= u64::from(output.0)
+        && u64::from(input.1) * 2 >= u64::from(output.1)
+        && input != output
+}
 #[path = "../animation.rs"]
 mod animation;
 #[path = "../ecmodel.rs"]
