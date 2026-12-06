@@ -664,9 +664,9 @@ impl Character {
                         None if !self.body.skeleton.embedded_tracks.is_empty() => {
                             &self.body.skeleton.embedded_tracks
                         }
-                        None => {
-                            return Err("character action has no external or embedded tracks".into())
-                        }
+                        // A missing external clip follows native player
+                        // behavior: keep the character drawable in its bind pose.
+                        None => &[]
                     };
                     (tracks, seconds)
                 }
