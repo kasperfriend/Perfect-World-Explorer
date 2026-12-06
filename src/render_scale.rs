@@ -159,6 +159,61 @@ fn lanczos2(x: f32) -> f32 {
 }
 "#;
 
+const MITCHELL_SHADER: &str = r#"
+@group(0) @binding(0) var frame: texture_2d<f32>;
+@group(0) @binding(1) var samp: sampler;
+struct VOut { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> };
+@vertex fn vs(@builtin(vertex_index) id: u32) -> VOut {
+    var o: VOut;
+    let x = f32((id << 1u) & 2u);
+    let y = f32(id & 2u);
+    o.pos = vec4<f32>(x * 2.0 - 1.0, 1.0 - y * 2.0, 0.0, 1.0);
+    o.uv = vec2<f32>(x, y);
+    return o;
+}
+fn mitchell_netravali(x: f32) -> f32 {
+    let a = abs(x);
+    let b = 1.0 / 3.0;
+    let c = 1.0 / 3.0;
+    if (a < 1.0) {
+        return ((12.0 - 9.0 * b - 6.0 * c) * a * a * a
+            + (-18.0 + 12.0 * b + 6.0 * c) * a * a
+            + (6.0 - 2.0 * b)) / 6.0;
+    }
+    if (a < 2.0) {
+        return ((-b - 6.0 * c) * a * a * a
+            + (6.0 * b + 30.0 * c) * a * a
+            + (-12.0 * b - 48.0 * c) * a
+            + (8.0 * b + 24.0 * c)) / 6.0;
+    }
+    return 0.0;
+}
+@fragment fn fs(i: VOut) -> @location(0) vec4<f32> {
+    let size = vec2<i32>(textureDimensions(frame));
+    let source = i.uv * vec2<f32>(size) - vec2<f32>(0.5);
+    let base = vec2<i32>(floor(source));
+    let frac = source - floor(source);
+    // Widen the support by the source/output footprint when reducing a 2x
+    // history to the native window extent.
+    let footprint = max(
+        vec2<f32>(1.0),
+        vec2<f32>(size) * abs(vec2<f32>(dpdx(i.uv).x, dpdy(i.uv).y))
+    );
+    var sum = vec4<f32>(0.0);
+    var weight_sum = 0.0;
+    for (var y = -4; y <= 4; y = y + 1) {
+        let wy = mitchell_netravali((f32(y) - frac.y) / footprint.y);
+        for (var x = -4; x <= 4; x = x + 1) {
+            let weight = mitchell_netravali((f32(x) - frac.x) / footprint.x) * wy;
+            let p = clamp(base + vec2<i32>(x, y), vec2<i32>(0), size - vec2<i32>(1));
+            sum += textureLoad(frame, p, 0) * weight;
+            weight_sum += weight;
+        }
+    }
+    return sum / max(weight_sum, 0.0001);
+}
+"#;
+
 const MLAA_EDGE_SHADER: &str = r#"
 @group(0) @binding(0) var frame: texture_2d<f32>;
 @group(0) @binding(1) var samp: sampler;
@@ -310,11 +365,11 @@ fn catmull_rom_weights(t: f32) -> vec4<f32> {
 }
 @fragment fn fs(i: VOut) -> TaaOut {
     let size = vec2<i32>(textureDimensions(frame));
-    let output_extent = params.output_size;
-    let output_size = vec2<i32>(output_extent);
-    let output_pixel = clamp_pixel(vec2<i32>(i.pos.xy), output_size);
+    let history_size = vec2<i32>(textureDimensions(history_color));
+    let history_extent = vec2<f32>(history_size);
     let render_size = vec2<f32>(size);
-    let uv = (vec2<f32>(output_pixel) + vec2<f32>(0.5)) / output_extent;
+    let output_pixel = clamp_pixel(vec2<i32>(i.pos.xy), history_size);
+    let uv = (vec2<f32>(output_pixel) + vec2<f32>(0.5)) / history_extent;
     let render_position = uv * render_size - vec2<f32>(0.5);
     let base_pixel = vec2<i32>(floor(render_position));
     let fraction = fract(render_position);
@@ -368,7 +423,7 @@ fn catmull_rom_weights(t: f32) -> vec4<f32> {
             previous_uv = vec2<f32>(
                 (previous_ndc.x + 1.0) * 0.5,
                 (1.0 - previous_ndc.y) * 0.5
-            );
+            ) + (uv - render_uv);
             if depth > 1e-6 {
                 expected_previous_depth = previous_clip.z / previous_clip.w;
             }
@@ -380,13 +435,13 @@ fn catmull_rom_weights(t: f32) -> vec4<f32> {
     // Convert it to the actual jittered history coordinates.
     if covered > 0.5 {
         let object_motion = textureLoad(object_mv, p, 0).xy;
-        previous_uv = render_uv
+        previous_uv = uv
             + object_motion / render_size
-            + params.jitter_delta / output_extent;
+            + params.jitter_delta / history_extent;
         reprojection_valid = true;
     }
 
-    let half_texel = vec2<f32>(0.5) / output_extent;
+    let half_texel = vec2<f32>(0.5) / history_extent;
     let inside = all(previous_uv >= half_texel) && all(previous_uv <= vec2<f32>(1.0) - half_texel);
     var history_weight = 0.0;
     if params.history_valid != 0u && reprojection_valid && inside {
@@ -398,7 +453,7 @@ fn catmull_rom_weights(t: f32) -> vec4<f32> {
             let motion_confidence = clamp(1.0 - length(output_motion) * 0.06, 0.10, 1.0);
             history_weight = min(params.history_weight, 0.60) * motion_confidence;
         } else {
-            let previous_pixel = clamp_pixel(vec2<i32>(previous_uv * output_extent), output_size);
+            let previous_pixel = clamp_pixel(vec2<i32>(previous_uv * history_extent), history_size);
             let stored_depth = textureLoad(history_depth, previous_pixel, 0).r;
             let depth_tolerance = max(0.001, abs(expected_previous_depth) * 0.025);
             if abs(stored_depth - expected_previous_depth) <= depth_tolerance {
@@ -534,6 +589,22 @@ fn target_texture(
     )
 }
 
+/// Native or 2x-per-axis temporal history, bounded by the device texture limit.
+/// 200% uses four times as many history texels as the output.
+fn taa_history_extent(
+    output_extent: (u32, u32),
+    history_scale: u8,
+    max_dimension: u32,
+) -> (u32, u32) {
+    let (width, height) = (output_extent.0.max(1), output_extent.1.max(1));
+    let limit = max_dimension.max(1);
+    if history_scale >= 200 && width <= limit / 2 && height <= limit / 2 {
+        (width * 2, height * 2)
+    } else {
+        (width, height)
+    }
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 struct TaaParams {
@@ -557,6 +628,7 @@ pub struct RenderScale {
     pipeline: wgpu::RenderPipeline,
     fxaa_pipeline: wgpu::RenderPipeline,
     lanczos_pipeline: wgpu::RenderPipeline,
+    mitchell_pipeline: wgpu::RenderPipeline,
     mlaa_edge_pipeline: wgpu::RenderPipeline,
     mlaa_blend_pipeline: wgpu::RenderPipeline,
     mlaa_blend_layout: wgpu::BindGroupLayout,
@@ -690,6 +762,32 @@ impl RenderScale {
             },
             fragment: Some(wgpu::FragmentState {
                 module: &lanczos_shader,
+                entry_point: "fs",
+                targets: &[Some(wgpu::ColorTargetState {
+                    format,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            primitive: Default::default(),
+            depth_stencil: None,
+            multisample: Default::default(),
+            multiview: None,
+        });
+        let mitchell_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("Mitchell-Netravali temporal history resolve WGSL"),
+            source: wgpu::ShaderSource::Wgsl(MITCHELL_SHADER.into()),
+        });
+        let mitchell_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("Mitchell-Netravali temporal history resolve"),
+            layout: Some(&pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &mitchell_shader,
+                entry_point: "vs",
+                buffers: &[],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &mitchell_shader,
                 entry_point: "fs",
                 targets: &[Some(wgpu::ColorTargetState {
                     format,
@@ -928,6 +1026,7 @@ impl RenderScale {
             pipeline,
             fxaa_pipeline,
             lanczos_pipeline,
+            mitchell_pipeline,
             mlaa_edge_pipeline,
             mlaa_blend_pipeline,
             mlaa_blend_layout,
@@ -997,9 +1096,14 @@ impl RenderScale {
         self.taa_extent = (0, 0);
     }
 
-    fn ensure_taa_targets(&mut self, device: &wgpu::Device) {
-        if self.taa_extent != self.output_extent || self.taa_history_color[0].is_none() {
-            let (w, h) = self.output_extent;
+    fn ensure_taa_targets(&mut self, device: &wgpu::Device, history_scale: u8) {
+        let extent = taa_history_extent(
+            self.output_extent,
+            history_scale,
+            device.limits().max_texture_dimension_2d,
+        );
+        if self.taa_extent != extent || self.taa_history_color[0].is_none() {
+            let (w, h) = extent;
             self.taa_history_color = [
                 Some(target_texture(device, self.format, w, h)),
                 Some(target_texture(device, self.format, w, h)),
@@ -1008,7 +1112,7 @@ impl RenderScale {
                 Some(taa_depth_texture(device, w, h)),
                 Some(taa_depth_texture(device, w, h)),
             ];
-            self.taa_extent = self.output_extent;
+            self.taa_extent = extent;
             self.taa_history_index = 0;
             self.taa_history_valid = false;
             self.taa_previous_vp = None;
@@ -1016,10 +1120,17 @@ impl RenderScale {
         }
     }
 
-    /// Apply an 8-phase display-pixel Halton jitter for standalone TAA/TAAU.
+    /// Apply an 8-phase Halton jitter measured in temporal-history pixels.
     /// The sequence advances only after the matching history resolve is submitted.
-    pub fn taa_jittered_matrix(&mut self, matrix: glam::Mat4, reset: bool) -> glam::Mat4 {
-        if reset || self.taa_extent != self.output_extent {
+    pub fn taa_jittered_matrix(
+        &mut self,
+        matrix: glam::Mat4,
+        reset: bool,
+        history_scale: u8,
+        max_dimension: u32,
+    ) -> glam::Mat4 {
+        let history_extent = taa_history_extent(self.output_extent, history_scale, max_dimension);
+        if reset || self.taa_extent != history_extent {
             self.reset_taa_history();
         }
         let sample = self.taa_frame_index % 8 + 1;
@@ -1027,8 +1138,8 @@ impl RenderScale {
         self.taa_current_jitter = jitter;
         let mut shear = glam::Mat4::IDENTITY;
         shear.w_axis = glam::Vec4::new(
-            2.0 * jitter.0 / self.output_extent.0.max(1) as f32,
-            -2.0 * jitter.1 / self.output_extent.1.max(1) as f32,
+            2.0 * jitter.0 / history_extent.0 as f32,
+            -2.0 * jitter.1 / history_extent.1 as f32,
             0.0,
             1.0,
         );
@@ -1053,8 +1164,9 @@ impl RenderScale {
         current_vp: glam::Mat4,
         camera_cut: bool,
         apply_smaa: bool,
+        history_scale: u8,
     ) {
-        self.ensure_taa_targets(device);
+        self.ensure_taa_targets(device, history_scale);
         if camera_cut {
             self.taa_history_valid = false;
             self.taa_previous_vp = None;
@@ -1225,7 +1337,11 @@ impl RenderScale {
                 timestamp_writes: None,
                 occlusion_query_set: None,
             });
-            pass.set_pipeline(&self.pipeline);
+            pass.set_pipeline(if self.taa_extent == self.output_extent {
+                &self.pipeline
+            } else {
+                &self.mitchell_pipeline
+            });
             pass.set_bind_group(0, &present_group, &[]);
             pass.draw(0..3, 0..1);
         }
@@ -1908,7 +2024,7 @@ impl RenderScale {
 mod tests {
     use super::{
         halton, mip_bias, mip_gradient_scale, scaled_extent, set_mip_bias, TaaParams,
-        LANCZOS_SHADER, MLAA_BLEND_SHADER, MLAA_EDGE_SHADER, TAA_SHADER,
+        LANCZOS_SHADER, MITCHELL_SHADER, MLAA_BLEND_SHADER, MLAA_EDGE_SHADER, TAA_SHADER,
     };
 
     #[test]
@@ -1942,6 +2058,18 @@ mod tests {
     }
 
     #[test]
+    fn mitchell_history_resolve_shader_parses_and_validates() {
+        let module = naga::front::wgsl::parse_str(MITCHELL_SHADER)
+            .unwrap_or_else(|error| panic!("invalid Mitchell-Netravali WGSL: {error}"));
+        naga::valid::Validator::new(
+            naga::valid::ValidationFlags::all(),
+            naga::valid::Capabilities::all(),
+        )
+        .validate(&module)
+        .expect("Mitchell-Netravali WGSL validation");
+    }
+
+    #[test]
     fn taa_shader_parses_and_validates() {
         let module = naga::front::wgsl::parse_str(TAA_SHADER)
             .unwrap_or_else(|error| panic!("invalid TAA WGSL: {error}"));
@@ -1969,6 +2097,14 @@ mod tests {
             assert!((0.0..1.0).contains(&y));
         }
         assert_ne!(halton(1, 2), halton(2, 2));
+    }
+
+    #[test]
+    fn temporal_history_extent_is_bounded_and_four_times_the_texels() {
+        assert_eq!(taa_history_extent((1920, 1080), 100, 8192), (1920, 1080));
+        assert_eq!(taa_history_extent((1920, 1080), 200, 8192), (3840, 2160));
+        assert_eq!(taa_history_extent((1920, 1080), 200, 3000), (1920, 1080));
+        assert_eq!(taa_history_extent((4096, 2160), 200, 8192), (4096, 2160));
     }
 
     #[test]
