@@ -2441,55 +2441,57 @@ impl Architect {
                     })
                     .filter(|hit| hit.is_finite() && (0.0..=1.0).contains(&hit.z));
                 if ray_depth.is_some() || (0.0..=1.0).contains(&clip.z) {
-                let point = egui::pos2(
-                    screen.left() + (clip.x + 1.) * 0.5 * screen.width(),
-                    screen.top() + (1. - clip.y) * 0.5 * screen.height(),
-                );
-                let bounds_score = Some(bounds).and_then(|(min, max)| {
-                        let mut rect = egui::Rect::NOTHING;
-                        let mut projected_count = 0usize;
-                        for bits in 0..8 {
-                            let local = Vec3::new(
-                                if bits & 1 == 0 { min[0] } else { max[0] },
-                                if bits & 2 == 0 { min[1] } else { max[1] },
-                                if bits & 4 == 0 { min[2] } else { max[2] },
-                            );
-                            let clip =
-                                view_projection.project_point3(Vec3::from_array(position) + local);
-                            if clip.is_finite() && (0.0..=1.0).contains(&clip.z) {
-                                rect.extend_with(egui::pos2(
-                                    screen.left() + (clip.x + 1.) * 0.5 * screen.width(),
-                                    screen.top() + (1. - clip.y) * 0.5 * screen.height(),
-                                ));
-                                projected_count += 1;
-                            }
+                    let point = egui::pos2(
+                        screen.left() + (clip.x + 1.) * 0.5 * screen.width(),
+                        screen.top() + (1. - clip.y) * 0.5 * screen.height(),
+                    );
+                    let (min, max) = bounds;
+                    let mut rect = egui::Rect::NOTHING;
+                    let mut projected_count = 0usize;
+                    for bits in 0..8 {
+                        let local = Vec3::new(
+                            if bits & 1 == 0 { min[0] } else { max[0] },
+                            if bits & 2 == 0 { min[1] } else { max[1] },
+                            if bits & 4 == 0 { min[2] } else { max[2] },
+                        );
+                        let corner =
+                            view_projection.project_point3(Vec3::from_array(position) + local);
+                        if corner.is_finite() && (0.0..=1.0).contains(&corner.z) {
+                            rect.extend_with(egui::pos2(
+                                screen.left() + (corner.x + 1.) * 0.5 * screen.width(),
+                                screen.top() + (1. - corner.y) * 0.5 * screen.height(),
+                            ));
+                            projected_count += 1;
                         }
-                        (projected_count > 0).then_some(rect.expand(10.0))
-                    });
-                let score = if ray_depth.is_some() {
-                    -1.0
-                } else if let Some(rect) = bounds_score {
-                    let dx = (rect.left() - pointer.x)
-                        .max(0.0)
-                        .max(pointer.x - rect.right());
-                    let dy = (rect.top() - pointer.y)
-                        .max(0.0)
-                        .max(pointer.y - rect.bottom());
-                    dx.hypot(dy) / 14.0
-                } else {
-                    point.distance(pointer) / Self::source_pick_radius(asset)
-                };
-                let depth = ray_depth.map_or(clip.z, |hit| hit.z);
-                if score <= 1.0
-                    && nearest_scene
-                        .as_ref()
-                        .is_none_or(|(_, best_score, best_depth, _, _)| {
-                            score < *best_score - 0.025
-                                || ((score - *best_score).abs() <= 0.025 && depth > *best_depth)
-                        })
-                {
-                    nearest_scene = Some((scene_index, score, depth, asset.to_string(), position));
-                }
+                    }
+                    let bounds_score =
+                        (projected_count > 0).then_some(rect.expand(10.0));
+                    let score = if ray_depth.is_some() {
+                        -1.0
+                    } else if let Some(rect) = bounds_score {
+                        let dx = (rect.left() - pointer.x)
+                            .max(0.0)
+                            .max(pointer.x - rect.right());
+                        let dy = (rect.top() - pointer.y)
+                            .max(0.0)
+                            .max(pointer.y - rect.bottom());
+                        dx.hypot(dy) / 14.0
+                    } else {
+                        point.distance(pointer) / Self::source_pick_radius(asset)
+                    };
+                    let depth = ray_depth.map_or(clip.z, |hit| hit.z);
+                    if score <= 1.0
+                        && nearest_scene
+                            .as_ref()
+                            .is_none_or(|(_, best_score, best_depth, _, _)| {
+                                score < *best_score - 0.025
+                                    || ((score - *best_score).abs() <= 0.025
+                                        && depth > *best_depth)
+                            })
+                    {
+                        nearest_scene =
+                            Some((scene_index, score, depth, asset.to_string(), position));
+                    }
                 }
             }
             scene_index += 1;
