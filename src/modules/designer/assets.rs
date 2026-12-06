@@ -210,21 +210,13 @@ impl Assets {
     /// their own body geometry and must not borrow another class's face.
     /// Numbered body assets use bodyID + 1.
     pub fn body_variants(&self, class: Class, gender: Gender) -> Vec<u16> {
-        if !self.contains(&class.body_model(gender)) {
-            return Vec::new();
-        }
-        let count = if class.numbered_body() { 16 } else { 1 };
-        (0..count)
-            .filter(|&body_id| self.contains(&class.body_skin(gender, body_id)))
-            .collect()
+        body_variants_with(class, gender, |path| self.contains(path))
     }
 
     /// Whether the selected body variant can also assemble the separate native
     /// head/face rig. This is optional for a body-only character.
     pub fn has_face_rig(&self, class: Class, gender: Gender, body_id: u16) -> bool {
-        self.contains(&class.head_skin(gender, body_id))
-            && self.contains(&class.face_asset(gender, body_id, "bon"))
-            && self.contains(&class.face_asset(gender, body_id, "ski"))
+        has_face_rig_with(class, gender, body_id, |path| self.contains(path))
     }
 
     pub fn apply_preset(&mut self, design: &mut CharacterDesign, path: &str) -> Result<(), String> {
@@ -302,6 +294,31 @@ impl Assets {
     }
 }
 
+fn body_variants_with(
+    class: Class,
+    gender: Gender,
+    mut contains: impl FnMut(&str) -> bool,
+) -> Vec<u16> {
+    if !contains(&class.body_model(gender)) {
+        return Vec::new();
+    }
+    let count = if class.numbered_body() { 16 } else { 1 };
+    (0..count)
+        .filter(|&body_id| contains(&class.body_skin(gender, body_id)))
+        .collect()
+}
+
+fn has_face_rig_with(
+    class: Class,
+    gender: Gender,
+    body_id: u16,
+    mut contains: impl FnMut(&str) -> bool,
+) -> bool {
+    contains(&class.head_skin(gender, body_id))
+        && contains(&class.face_asset(gender, body_id, "bon"))
+        && contains(&class.face_asset(gender, body_id, "ski"))
+}
+
 #[derive(Clone, Debug)]
 pub struct UserPreset {
     pub name: String,
@@ -341,6 +358,34 @@ fn valid_preset_name(name: &str) -> Result<&str, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn body_only_clients_remain_spawnable_without_separate_head_or_face_files() {
+        let class = Class::Seeker;
+        let gender = Gender::Male;
+        let mut files = std::collections::HashSet::new();
+        files.insert(class.body_model(gender));
+        files.insert(class.body_skin(gender, 0));
+
+        let variants = body_variants_with(class, gender, |path| files.contains(path));
+        assert_eq!(variants, vec![0]);
+        assert!(!has_face_rig_with(class, gender, 0, |path| files.contains(path)));
+    }
+
+    #[test]
+    fn numbered_body_variants_are_discovered_only_when_their_own_skins_exist() {
+        let class = Class::Venomancer;
+        let gender = Gender::Female;
+        let mut files = std::collections::HashSet::new();
+        files.insert(class.body_model(gender));
+        for body_id in [0, 2, 5] {
+            files.insert(class.body_skin(gender, body_id));
+        }
+        assert_eq!(
+            body_variants_with(class, gender, |path| files.contains(path)),
+            vec![0, 2, 5]
+        );
+    }
+
     #[test]
     fn loose_paths_cannot_escape_element_directory() {
         assert!(safe_relative("../outside.ini").is_err());
