@@ -125,11 +125,40 @@ impl Designer {
         if let Some(warning) = &assets.catalog_warning {
             ui.colored_label(egui::Color32::YELLOW, warning);
         }
+        let additional_classes = assets.catalog.additional_class_ids();
+        if !additional_classes.is_empty() {
+            let detected = additional_classes
+                .iter()
+                .map(|id| {
+                    let name = class_name_for_id(*id)
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| format!("Class {id}"));
+                    let race = class_race_for_id(*id)
+                        .map(|race| race.name())
+                        .unwrap_or("unknown race");
+                    let gender = class_gender_label_for_id(*id)
+                        .unwrap_or("gender not recorded");
+                    format!("{name} (ID {id}, {race}, {gender})")
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            ui.label(
+                egui::RichText::new(format!(
+                    "Additional classes detected in this client: {detected}"
+                ))
+                .small(),
+            );
+            ui.colored_label(
+                egui::Color32::YELLOW,
+                "These class records are recognised, but their player-model paths and compatible equipment are not yet mapped in Walker. Where the client uses HD customization, that separate format is also not yet read. They are withheld rather than assigned an incorrect legacy model.",
+            );
+        }
+
         let available = Self::available_characters(assets);
         if available.is_empty() {
             ui.colored_label(
                 egui::Color32::LIGHT_RED,
-                "This client has no complete supported Walker character assets.",
+                "This client has no complete Walker rig that the current assembly code can safely build. Any newer classes listed above are detected but not yet renderable.",
             );
             return None;
         }
@@ -201,24 +230,6 @@ impl Designer {
         } else {
             None
         };
-
-        let additional_classes = assets.catalog.additional_class_ids();
-        if !additional_classes.is_empty() {
-            let detected = additional_classes.iter().map(|id| {
-                let name = class_name_for_id(*id).map(str::to_owned)
-                    .unwrap_or_else(|| format!("Class {id}"));
-                let race = class_race_for_id(*id).map(|race| race.name()).unwrap_or("unknown race");
-                let gender = class_gender_label_for_id(*id).unwrap_or("gender not recorded");
-                format!("{name} (ID {id}, {race}, {gender})")
-            }).collect::<Vec<_>>().join(", ");
-            ui.label(egui::RichText::new(format!(
-                "Additional classes detected in this client: {detected}"
-            )).small());
-            ui.colored_label(
-                egui::Color32::YELLOW,
-                "These class records are recognised, but their player-model paths and compatible equipment are not yet mapped in Walker. Where the client uses HD customization, that separate format is also not yet read. They are withheld rather than assigned an incorrect legacy model.",
-            );
-        }
 
         let mut selected_preset = None;
         egui::ComboBox::from_label("Native preset")
