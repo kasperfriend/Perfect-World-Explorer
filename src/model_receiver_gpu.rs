@@ -2031,7 +2031,10 @@ impl Receiver {
             .as_ref()
             .ok_or("GPU animation clip check used with a CPU mesh")?;
         Ok(animation_clip_matches(
-            skin.palette.animation.as_ref().map(|resources| &resources.stream.clip),
+            skin.palette
+                .animation
+                .as_ref()
+                .map(|resources| &resources.stream.clip),
             pose.hierarchy.animation.as_ref(),
         ))
     }
@@ -2274,7 +2277,11 @@ impl Receiver {
             return Err("GPU model skin pose changed hierarchy or remap".into());
         }
         if let Some(sample) = animation_params_for_pose(&skin.palette, pose)? {
-            let animation = skin.palette.animation.as_ref().ok_or("GPU animation resources are missing")?;
+            let animation = skin
+                .palette
+                .animation
+                .as_ref()
+                .ok_or("GPU animation resources are missing")?;
             upload.write(&animation.params, bytemuck::bytes_of(&sample))?;
         } else if !pose.hierarchy.local.is_empty() {
             let mut scratch = skin
@@ -2312,7 +2319,11 @@ impl Receiver {
             return Err("GPU model skin pose changed hierarchy or remap".into());
         }
         if let Some(sample) = animation_params_for_pose(&skin.palette, pose)? {
-            let animation = skin.palette.animation.as_ref().ok_or("GPU animation resources are missing")?;
+            let animation = skin
+                .palette
+                .animation
+                .as_ref()
+                .ok_or("GPU animation resources are missing")?;
             queue.write_buffer(&animation.params, 0, bytemuck::bytes_of(&sample));
         } else if !pose.hierarchy.local.is_empty() {
             let mut scratch = skin
