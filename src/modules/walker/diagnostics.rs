@@ -193,22 +193,20 @@ impl Diagnostics {
     }
 
     fn poll_result(&mut self) {
-        let Some(receiver) = &self.result_rx else {
-            return;
-        };
-        match receiver.try_recv() {
-            Ok(Ok(())) => {
+        let result = self.result_rx.as_ref().map(Receiver::try_recv);
+        match result {
+            None | Some(Err(TryRecvError::Empty)) => {}
+            Some(Ok(Ok(()))) => {
                 self.scanning = false;
                 self.result_rx = None;
                 self.status = format!("Diagnostics complete. Saved {}", REPORT_NAME);
             }
-            Ok(Err(error)) => {
+            Some(Ok(Err(error))) => {
                 self.scanning = false;
                 self.result_rx = None;
                 self.status = error;
             }
-            Err(TryRecvError::Empty) => {}
-            Err(TryRecvError::Disconnected) => {
+            Some(Err(TryRecvError::Disconnected)) => {
                 self.scanning = false;
                 self.result_rx = None;
                 self.status = "Diagnostics stopped unexpectedly; no report was written.".into();
@@ -493,13 +491,13 @@ fn append_character_rig(
     let head_skin = class.head_skin(gender, default_body_id);
     let face_bon = class.face_asset(gender, default_body_id, "bon");
     let face_ski = class.face_asset(gender, default_body_id, "ski");
+    let body_status = skin_status(assets, &body_skin);
+    let head_status = skin_status(assets, &head_skin);
+    let face_bon_status = skeleton_status(assets, &face_bon);
+    let face_ski_status = skin_status(assets, &face_ski);
     let _ = writeln!(
         out,
-        "  selected skins: body [{}], head [{}], face BON [{}], face SKI [{}]",
-        skin_status(assets, &body_skin),
-        skin_status(assets, &head_skin),
-        skeleton_status(assets, &face_bon),
-        skin_status(assets, &face_ski)
+        "  selected skins: body [{body_status}], head [{head_status}], face BON [{face_bon_status}], face SKI [{face_ski_status}]"
     );
 
     if !assets.contains(&body_path) {
