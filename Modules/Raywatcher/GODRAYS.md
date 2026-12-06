@@ -8,11 +8,13 @@ All keys live in the existing `[raywatcher]` settings section:
 
 - `godrays_enabled`: enables the effect (default `false`)
 - `godrays_intensity`: additive HDR radiance multiplier, clamped to 0–4 (default 1)
+- `godrays_medium_density`: independent Beer–Lambert extinction coefficient, clamped to 0–0.002 (default 0.00042)
+- `godrays_medium_height`: vertical density ramp scale, clamped to 128–2048 world units (default 768)
 - `godrays_max_distance`: independent march limit, clamped to 256–4096 world units (default 2048)
 - `godrays_quality`: `low` (16), `medium` (20), or `high` (24) samples
 - `godrays_moon_enabled`: enables the moon source (default `true`)
 
-The march target is always half resolution. Quality changes the number of exponential integration steps, not the resolution of the shared visibility maps.
+The march target is always half resolution. Medium density and vertical falloff are independent of the canopy-fog medium. Quality changes the number of exponential integration steps, not the resolution of the shared visibility maps.
 
 ## Rendering path
 
