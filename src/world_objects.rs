@@ -8,7 +8,6 @@ use crate::{
 };
 use glam::Vec3;
 use std::{
-    cell::RefCell,
     collections::HashMap,
     path::PathBuf,
     sync::{
