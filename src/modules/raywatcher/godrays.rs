@@ -461,6 +461,13 @@ struct MarchParams {
 fn map_uv(world:vec3<f32>,center:vec3<f32>,right:vec3<f32>,up:vec3<f32>)->vec2<f32>{
  let rel=world-center;return vec2<f32>(dot(rel,right),dot(rel,up))/p.config.x+vec2<f32>(0.5);
 }
+fn footprint_fade(uv:vec2<f32>,dim:vec2<i32>)->f32{
+ // Fade only inside the traced footprint. Outside it, visibility remains zero;
+ // the two-texel transition avoids a hard shaft cutoff at the map border.
+ let edge=min(min(uv.x,uv.y),min(1.0-uv.x,1.0-uv.y));
+ let texel_distance=edge*min(f32(dim.x),f32(dim.y));
+ return smoothstep(0.0,2.0,texel_distance);
+}
 fn static_visibility(map_tex:texture_2d<f32>,uv:vec2<f32>,depth:f32)->vec2<f32>{
  // Outside the finite light-map footprint there is no visibility proof.
  // Treat it as unlit instead of inventing an open path that can paint false
@@ -481,7 +488,7 @@ fn static_visibility(map_tex:texture_2d<f32>,uv:vec2<f32>,depth:f32)->vec2<f32>{
  let edge=smoothstep(0.18,0.72,hi-lo);
  // Preserve thin opaque silhouettes where bilinear filtering washes blockers
  // into weak penumbrae; smooth regions retain the original bilinear result.
- return vec2<f32>(mix(average,nearest,edge*0.55),hi-lo);
+ let fade=footprint_fade(uv,dim);\n return vec2<f32>(mix(average,nearest,edge*0.55)*fade,(hi-lo)*fade);
 }
 fn dynamic_visibility(tex:texture_depth_2d,uv:vec2<f32>,depth:f32)->vec2<f32>{
  // Outside the finite light-map footprint there is no visibility proof.
@@ -503,7 +510,7 @@ fn dynamic_visibility(tex:texture_depth_2d,uv:vec2<f32>,depth:f32)->vec2<f32>{
  let nearest=select(select(va,vb,f.x>=0.5),select(vc,vd,f.x>=0.5),f.y>=0.5);
  let edge=smoothstep(0.18,0.72,hi-lo);
  // Preserve moving thin occluders without making every shadow nearest-neighbour.
- return vec2<f32>(mix(average,nearest,edge*0.45),hi-lo);
+ let fade=footprint_fade(uv,dim);\n return vec2<f32>(mix(average,nearest,edge*0.45)*fade,(hi-lo)*fade);
 }
 fn hg(c:f32,g:f32)->f32{let gg=clamp(g,-0.95,0.95);let den=pow(max(1.0+gg*gg-2.0*gg*clamp(c,-1.0,1.0),1e-5),1.5);return (1.0-gg*gg)/(12.5663706*den);}
 fn hash_noise(pixel:vec2<u32>,frame:u32)->f32{
@@ -707,7 +714,7 @@ mod tests {
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn visibility_sampling_preserves_silhouettes_and_full_segment_integration() {
-        assert!(gpu::MARCH_SHADER.contains("let edge=smoothstep(0.18,0.72,hi-lo)"));
+        assert!(gpu::MARCH_SHADER.contains("let edge=smoothstep(0.18,0.72,hi-lo)"));\n        assert!(gpu::MARCH_SHADER.contains("fn footprint_fade("));\n        assert_eq!(gpu::MARCH_SHADER.matches("let fade=footprint_fade(uv,dim);").count(), 2);
         assert!(gpu::MARCH_SHADER.contains("let t1=pow(u1,1.45)*max_dist"));
         assert!(gpu::MARCH_SHADER.contains("let ds=max(t1-t0,0.0)"));
         assert!(gpu::MARCH_SHADER.contains("Interleaved-gradient noise"));
