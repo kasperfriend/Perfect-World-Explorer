@@ -115,21 +115,46 @@ fn decode_rgba(bytes: &[u8]) -> Result<(image::RgbaImage, bool), String> {
     Ok((image.into_rgba8(), alpha_texture))
 }
 
+const PREVIEW_TEXTURE_MAX_SIDE: u32 = 2048;
+const PREVIEW_TEXTURE_MAX_PIXELS: u64 = 4 * 1024 * 1024;
+
+/// Keep the software-rendered preview's CPU texture footprint bounded. Native
+/// world rendering still uploads the original full-resolution client texture.
+fn preview_dimensions(width: u32, height: u32) -> (u32, u32) {
+    if width == 0 || height == 0 {
+        return (0, 0);
+    }
+    let scale = (PREVIEW_TEXTURE_MAX_SIDE as f64 / width as f64)
+        .min(PREVIEW_TEXTURE_MAX_SIDE as f64 / height as f64)
+        .min((PREVIEW_TEXTURE_MAX_PIXELS as f64 / (width as f64 * height as f64)).sqrt())
+        .min(1.0);
+    (
+        ((width as f64 * scale).floor() as u32).max(1),
+        ((height as f64 * scale).floor() as u32).max(1),
+    )
+}
+
 /// Decode a single client-authored image for the lightweight Architect
-/// preview. DDS goes through the same DXT1/DXT3/DXT5 and uncompressed BGRA /
-/// RGB565 decoding as native model uploads; TGA/PNG/JPEG use the normal image
-/// decoder. Keeping this helper shared prevents the editor preview from
-/// substituting an untextured white/vertex-colour model on common game DDS files.
+/// preview. DDS chooses an authored mip before decoding; other image formats
+/// are reduced after decode. The native renderer continues using full assets.
 pub(crate) fn decode_preview_rgba(bytes: &[u8]) -> Result<image::RgbaImage, String> {
     if bytes.starts_with(b"DDS ") {
         let dds = Dds::parse(bytes)?;
-        let mip = dds.mips.first().ok_or("DDS has no base mip")?;
+        let mip = dds
+            .mips
+            .iter()
+            .find(|mip| {
+                let pixels = mip.width as u64 * mip.height as u64;
+                mip.width > 0
+                    && mip.height > 0
+                    && mip.width <= PREVIEW_TEXTURE_MAX_SIDE
+                    && mip.height <= PREVIEW_TEXTURE_MAX_SIDE
+                    && pixels <= PREVIEW_TEXTURE_MAX_PIXELS
+            })
+            .ok_or("DDS has no mip within the preview texture limits")?;
         let pixel_count = (mip.width as u64)
             .checked_mul(mip.height as u64)
             .ok_or("DDS preview dimensions overflow")?;
-        if mip.width == 0 || mip.height == 0 || pixel_count > 64 * 1024 * 1024 {
-            return Err("DDS preview dimensions exceed the safety limit".into());
-        }
         let capacity = usize::try_from(
             pixel_count
                 .checked_mul(4)
@@ -141,7 +166,21 @@ pub(crate) fn decode_preview_rgba(bytes: &[u8]) -> Result<image::RgbaImage, Stri
         return image::RgbaImage::from_raw(mip.width, mip.height, rgba)
             .ok_or_else(|| "DDS preview decoder returned an invalid pixel buffer".into());
     }
-    decode_rgba(bytes).map(|(image, _)| image)
+    let (image, _) = decode_rgba(bytes)?;
+    let (width, height) = preview_dimensions(image.width(), image.height());
+    if width == 0 || height == 0 {
+        return Err("preview image has zero dimensions".into());
+    }
+    if (width, height) == image.dimensions() {
+        Ok(image)
+    } else {
+        Ok(image::imageops::resize(
+            &image,
+            width,
+            height,
+            image::imageops::FilterType::Triangle,
+        ))
+    }
 }
 
 fn upload_image(
@@ -303,6 +342,14 @@ mod tests {
         let (image, alpha) = decode_rgba(&tga(24, &[3, 2, 1])).unwrap();
         assert!(!alpha);
         assert_eq!(image.into_raw(), [1, 2, 3, 255]);
+    }
+
+    #[test]
+    fn preview_dimensions_keep_large_images_within_budget() {
+        assert_eq!(preview_dimensions(4096, 4096), (2048, 2048));
+        assert_eq!(preview_dimensions(8192, 1024), (2048, 256));
+        assert_eq!(preview_dimensions(1, 1), (1, 1));
+        assert_eq!(preview_dimensions(0, 10), (0, 0));
     }
 
     #[test]
