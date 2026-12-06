@@ -9317,6 +9317,16 @@ pub fn run(
     let loading = loading;
     #[cfg(windows)]
     let mut loading_stop_requested = false;
+    if loading
+        .as_ref()
+        .is_some_and(|loading| loading.restores_host_after_load())
+    {
+        // Keep the loading child at its native image size through terrain and
+        // GPU preparation. Only now return the persistent host to the saved
+        // render mode; WM_SIZE expands the renderer child while re-centering
+        // (never resizing) the loading child above it.
+        crate::windows_setup::prepare_host_window(host_window, settings.fullscreen);
+    }
     window.set_visible(true);
     #[cfg(windows)]
     if let Ok(hwnd) = window_hwnd(&window) {
