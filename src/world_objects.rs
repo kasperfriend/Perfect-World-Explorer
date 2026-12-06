@@ -316,6 +316,7 @@ struct WorldGpuCull {
     outputs: [wgpu::Buffer; 2],
     _dummy_hiz_texture: wgpu::Texture,
     dummy_hiz_view: wgpu::TextureView,
+    prepared: [bool; 2],
 }
 
 const WORLD_CULL_SHADER: &str = r#"
@@ -592,6 +593,7 @@ impl WorldGpuCull {
             outputs,
             _dummy_hiz_texture: dummy_hiz_texture,
             dummy_hiz_view,
+            prepared: [false, false],
         })
     }
 
@@ -606,6 +608,7 @@ impl WorldGpuCull {
     ) {
         use wgpu::util::DeviceExt;
         let variant = usize::from(sdr_only);
+        self.prepared[variant] = false;
         let (view_projection, hiz_info, hiz_view) = if let Some((pyramid, matrix)) = hiz {
             let (width, height) = pyramid.extent();
             (
@@ -3089,7 +3092,7 @@ impl GpuPage {
         let frustum = cached_culling_frustum(*frustum);
         let variant = usize::from(sdr_only);
         if let Some(cull) = list.gpu_cull.as_ref() {
-            if cull.prepared_frusta[variant] == Some(frustum) {
+            if cull.prepared[variant] {
                 let mut cursor = 0usize;
                 while cursor < list.cmds.len() {
                     let page_index = list.cmds[cursor].page;
