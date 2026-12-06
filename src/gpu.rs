@@ -7878,7 +7878,16 @@ impl Renderer {
                     .write_buffer(&self.reflected_uniform, 0, bytemuck::bytes_of(&above));
                 let mut re = self.device.create_command_encoder(&Default::default());
                 self.far_trees.update_resident_frustum(&self.queue, &mut re, frustum);
-                self.prepare_opaque_culling(&mut re, Pass::Refraction, &frustum);
+                Self::prepare_opaque_culling(
+                    &self.device,
+                    self.world_done,
+                    &mut self.world_draw_cmds,
+                    &mut self.local_pages,
+                    &mut re,
+                    Pass::Refraction,
+                    &frustum,
+                    None,
+                );
                 self.draw_opaque(
                     &mut re,
                     "above-water refraction",
