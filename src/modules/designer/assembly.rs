@@ -491,14 +491,6 @@ impl Character {
                 design.customize.body_id
             ));
         }
-        let body_head = bone_index(&body.skeleton, "Bip01 Head")
-            .ok_or("body skeleton has no Bip01 Head attachment bone")?;
-        let face_neck = bone_index(&face_model.skeleton, "脖子对齐")
-            .ok_or("face skeleton has no 脖子对齐 attachment bone")?;
-        let original_neck = Mat4::from_cols_array(&face_model.skeleton.bones[face_neck].relative);
-        if !original_neck.is_finite() || !original_neck.inverse().is_finite() {
-            return Err("non-invertible/non-finite native neck attachment matrix".into());
-        }
         let body_scales = body_scales(&body.skeleton, &design);
 
         let mut weapons = Vec::new();
