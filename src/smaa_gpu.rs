@@ -546,6 +546,26 @@ mod tests {
     }
 
     #[test]
+    fn edge_search_is_bounded_and_handles_texture_boundaries() {
+        // The reference search stops within a fixed pixel radius in all four
+        // directions. Clamp-to-edge samplers make the quarter-texel probes at
+        // the image border deterministic rather than reading undefined texels.
+        assert!(WEIGHT_SHADER.contains("const SMAA_MAX_SEARCH_STEPS: i32 = 16;"));
+        assert!(WEIGHT_SHADER.contains("const SMAA_MAX_SEARCH_STEPS_DIAG: i32 = 8;"));
+        assert!(WEIGHT_SHADER.contains("f32(SMAA_MAX_SEARCH_STEPS)"));
+        for direction in [
+            "while (texCoord.x > end",
+            "while (texCoord.x < end",
+            "while (texCoord.y > end",
+            "while (texCoord.y < end",
+        ] {
+            assert!(WEIGHT_SHADER.contains(direction), "missing bounded search: {direction}");
+        }
+        assert!(EDGE_SHADER.contains("textureSampleLevel"));
+        assert!(WEIGHT_SHADER.contains("textureSampleLevel"));
+    }
+
+    #[test]
     fn reference_lookup_assets_decode() {
         let area = image::load_from_memory(&decode_base64(AREA_B64).unwrap()).unwrap();
         let search = image::load_from_memory(&decode_base64(SEARCH_B64).unwrap()).unwrap();
@@ -706,6 +726,45 @@ mod tests {
             &target.create_view(&Default::default()),
         );
         device.poll(wgpu::Maintain::Wait);
-        assert_nonblack_edge_result(&read_rgba8(&device, &queue, &target, width, height));
+        let diagonal = read_rgba8(&device, &queue, &target, width, height);
+        assert_nonblack_edge_result(&diagonal);
+
+        // A high-contrast line touching the top and left image borders exercises
+        // the clamped search taps at the exact edge, not only interior diagonals.
+        let mut border = Vec::with_capacity((width * height * 4) as usize);
+        for y in 0..height {
+            for x in 0..width {
+                let value = if x == 0 || y == 0 { 255 } else { 0 };
+                border.extend_from_slice(&[value, value, value, 255]);
+            }
+        }
+        queue.write_texture(
+            wgpu::ImageCopyTexture {
+                texture: &source,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            &border,
+            wgpu::ImageDataLayout {
+                offset: 0,
+                bytes_per_row: Some(width * 4),
+                rows_per_image: Some(height),
+            },
+            wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+        );
+        smaa.present(
+            &device,
+            &queue,
+            &source.create_view(&Default::default()),
+            &target.create_view(&Default::default()),
+        );
+        device.poll(wgpu::Maintain::Wait);
+        let border_result = read_rgba8(&device, &queue, &target, width, height);
+        assert_nonblack_edge_result(&border_result);
+        let top_left = &border_result[..4];
+        let bottom_right = &border_result[((height - 1) * width * 4 + (width - 1) * 4) as usize..];
+        assert!(top_left[0] > 100, "SMAA lost the bright border corner: {}", top_left[0]);
+        assert!(bottom_right[0] < 24, "SMAA leaked the bright border across the image");
     }
 }
