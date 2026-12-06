@@ -517,9 +517,8 @@ impl Settings {
             finite_or(self.godrays_max_distance, 2048.0).clamp(256.0, 4096.0);
     }
 
-    /// True when this configuration replaces at least one original effect, i.e.
-    /// when the renderer must draw the ray-traced world instead of the raster
-    /// one.
+    /// True when this configuration enables a ray-traced replacement or the
+    /// independent volumetric god-ray pass.
     pub fn replaces_effects(&self) -> bool {
         self.mode.enabled() && (self.effects.count() > 0 || self.godrays_enabled)
     }
@@ -806,6 +805,23 @@ mod tests {
             assert!(plan.trace);
             assert_eq!(plan.effects.count(), 1);
         }
+    }
+
+    #[test]
+    fn god_rays_can_run_without_enabling_a_core_ray_effect() {
+        let mut s = settings();
+        s.mode = RayTracingMode::Hardware;
+        s.effects = Effects {
+            shadows: false, lighting: false, reflections: false,
+            ambient_occlusion: false, global_illumination: false,
+            contact_shadows: false, moonlit_night: false, twilight_sky: false,
+        };
+        s.godrays_enabled = true;
+        assert!(s.replaces_effects());
+        let plan = Plan::decide(&s, (1920, 1080), false, |_| true);
+        assert!(plan.trace);
+        assert_eq!(plan.effects.count(), 0);
+        assert_eq!(plan.ray_scale, 2, "volumetrics-only plans use the software budget");
     }
 
     #[test]
