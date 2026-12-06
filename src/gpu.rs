@@ -4040,6 +4040,7 @@ impl Renderer {
             Some(&terrain_gpu.grass_light_layout),
         );
         let d = depth_tex;
+        let hiz = create_world_hiz(&device, &d, w, h);
         let (object_mv, object_mv_view, object_coverage, object_coverage_view) =
             object_mv_target(&device, w, h);
         let post = crate::post_gpu::PostGpu::new(&device, format, w, h);
@@ -4264,7 +4265,7 @@ impl Renderer {
             index,
             index_capacity,
             count,
-            hiz: create_world_hiz(&device, &d, w, h),
+            hiz,
             hiz_view_projection: None,
             depth: d,
             object_mv,
@@ -7521,7 +7522,8 @@ impl Renderer {
             true,
             reset_history,
         );
-        let hiz_frame_is_static = self.world_done
+        let hiz_frame_is_static = crate::indirect_args::multi_draw(&self.device)
+            && self.world_done
             && self.models.is_none()
             && self.far_trees.batch_count() == 0
             && self.cloud.is_none()
