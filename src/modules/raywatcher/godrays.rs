@@ -196,6 +196,7 @@ mod gpu {
         previous_sources: Option<(bool,bool)>,
         previous_light_directions: Option<(Vec3, Vec3)>,
         previous_map_centers: Option<(Vec3, Vec3)>,
+        previous_sun_radiance: Option<Vec3>,
         active: bool,
         composite_module: wgpu::ShaderModule,
         composite_layout: wgpu::BindGroupLayout,
@@ -255,7 +256,7 @@ mod gpu {
                 march_layout,temporal_layout,march_pipeline,temporal_pipeline,
                 march_params:uniform_buffer::<MarchParams>(device,"raywatcher god-ray march params"),
                 temporal_params:uniform_buffer::<TemporalParams>(device,"raywatcher god-ray temporal params"),
-                targets,extent,half_extent,history_index:0,previous_view_projection:None,previous_sources:None,previous_light_directions:None,previous_map_centers:None,active:false,
+                targets,extent,half_extent,history_index:0,previous_view_projection:None,previous_sources:None,previous_light_directions:None,previous_map_centers:None,previous_sun_radiance:None,active:false,
                 composite_module,composite_layout,composite_pipelines:Vec::new(),
             }
         }
@@ -264,7 +265,7 @@ mod gpu {
             if self.extent==extent { return; }
             let (targets,half)=make_targets(device,extent);
             self.targets=targets;self.extent=extent;self.half_extent=half;self.history_index=0;
-            self.previous_view_projection=None;self.previous_sources=None;self.previous_light_directions=None;self.previous_map_centers=None;self.active=false;
+            self.previous_view_projection=None;self.previous_sources=None;self.previous_light_directions=None;self.previous_map_centers=None;self.previous_sun_radiance=None;self.previous_sun_radiance=None;self.active=false;
         }
 
         pub(crate) fn invalidate_history(&mut self) {
@@ -303,12 +304,13 @@ mod gpu {
             let sun_transform=visibility.sun_transform.unwrap_or(sun_candidate);
             let moon_transform=visibility.moon_transform.unwrap_or(moon_candidate);
             let (hw,hh)=self.half_extent;
+            let sun_radiance=if sun_on { frame.sun.colour*frame.sun.intensity } else { Vec3::ZERO };
             let params=MarchParams {
                 inv_view_projection:frame.inv_view_projection.to_cols_array_2d(),
                 eye:frame.eye.extend(1.0).to_array(),
                 sun_dir:sun_transform.direction.extend(0.0).to_array(),
                 moon_dir:moon_transform.direction.extend(0.0).to_array(),
-                sun_colour:(if sun_on { frame.sun.colour*frame.sun.intensity } else { Vec3::ZERO }).extend(0.0).to_array(),
+                sun_colour:sun_radiance.extend(0.0).to_array(),
                 moon_colour:Vec3::new(0.30,0.48,1.0).extend(0.0).to_array(),
                 sun_right:sun_transform.right.extend(0.0).to_array(),sun_up:sun_transform.up.extend(0.0).to_array(),
                 sun_center:sun_transform.center.extend(1.0).to_array(),
@@ -340,7 +342,9 @@ mod gpu {
             let map_recentered=self.previous_map_centers.is_some_and(|old|
                 (sun_on && old.0.distance(map_centers.0)>64.0)
                 || (moon_on && old.1.distance(map_centers.1)>64.0));
-            let history_valid=self.previous_view_projection.is_some()&&!camera_cut&&!source_changed&&!light_changed&&!map_recentered;
+            let radiance_changed=self.previous_sun_radiance.is_some_and(|old| sun_on &&
+                old.distance(sun_radiance)>old.length().max(sun_radiance.length()).max(0.02)*0.12);
+            let history_valid=self.previous_view_projection.is_some()&&!camera_cut&&!source_changed&&!light_changed&&!map_recentered&&!radiance_changed;
             let previous_vp=self.previous_view_projection.unwrap_or(unjittered_view_projection);
             let temporal=TemporalParams {
                 previous_vp_times_current_inverse:(previous_vp*frame.inv_view_projection).to_cols_array_2d(),
@@ -379,7 +383,7 @@ mod gpu {
             }
             self.history_index=write;self.previous_view_projection=Some(unjittered_view_projection);
             self.previous_sources=Some(sources);self.previous_light_directions=Some(light_directions);
-            self.previous_map_centers=Some(map_centers);self.active=true;
+            self.previous_map_centers=Some(map_centers);self.previous_sun_radiance=Some(sun_radiance);self.active=true;
             if frame.frame % 60 == 0 {
                 crate::diag!(TimingFrame, "[Raywatcher][GodRays] frame={} encode_cpu_ms={:.3} march=exponential steps={} half_extent={}x{} distance={:.0} intensity={:.2}",
                     frame.frame, encode_started.elapsed().as_secs_f64() * 1000.0, settings.godrays_quality.steps(), hw, hh,
