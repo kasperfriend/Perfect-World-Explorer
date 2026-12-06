@@ -2435,12 +2435,9 @@ impl Architect {
                             Vec3::from_array(position) + Vec3::from_array(bounds.0),
                             Vec3::from_array(position) + Vec3::from_array(bounds.1),
                         )
-                    })
-                    .map(|distance| {
-                        view_projection.project_point3(
-                            ray.expect("ray depth requires a viewport ray").0
-                                + ray.expect("ray depth requires a viewport ray").1 * distance,
-                        )
+                        .map(|distance| {
+                            view_projection.project_point3(origin + direction * distance)
+                        })
                     })
                     .filter(|hit| hit.is_finite() && (0.0..=1.0).contains(&hit.z));
                 if ray_depth.is_some() || (0.0..=1.0).contains(&clip.z) {
@@ -4544,11 +4541,9 @@ impl Architect {
                                     bounds.0,
                                     bounds.1,
                                 )
-                            })
-                            .map(|distance| {
-                                let (origin, direction) =
-                                    ray.expect("ray depth requires a viewport ray");
-                                view_projection.project_point3(origin + direction * distance)
+                                .map(|distance| {
+                                    view_projection.project_point3(origin + direction * distance)
+                                })
                             })
                             .filter(|hit| hit.is_finite() && (0.0..=1.0).contains(&hit.z));
                         let score = if ray_depth.is_some() {
@@ -5602,19 +5597,17 @@ mod tests {
             ),
             Some(0.0)
         );
-        assert_eq!(
-            Architect::ray_transformed_bounds_distance(
-                origin,
-                direction,
-                [0.0; 3],
-                [0.0, std::f32::consts::FRAC_PI_2, 0.0],
-                2.0,
-                [1.0; 3],
-                [-1.0; 3],
-                [1.0; 3],
-            ),
-            Some(3.0)
-        );
+        assert!(Architect::ray_transformed_bounds_distance(
+            origin,
+            direction,
+            [0.0; 3],
+            [0.0, std::f32::consts::FRAC_PI_2, 0.0],
+            2.0,
+            [1.0; 3],
+            [-1.0; 3],
+            [1.0; 3],
+        )
+        .is_some_and(|distance| (distance - 3.0).abs() < 1.0e-4));
         assert_eq!(
             Architect::ray_aabb_distance(
                 origin,
