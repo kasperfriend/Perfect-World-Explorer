@@ -488,7 +488,7 @@ fn static_visibility(map_tex:texture_2d<f32>,uv:vec2<f32>,depth:f32)->vec2<f32>{
  let edge=smoothstep(0.18,0.72,hi-lo);
  // Preserve thin opaque silhouettes where bilinear filtering washes blockers
  // into weak penumbrae; smooth regions retain the original bilinear result.
- let fade=footprint_fade(uv,dim);\n return vec2<f32>(mix(average,nearest,edge*0.55)*fade,(hi-lo)*fade);
+ let fade=footprint_fade(uv,dim);\n return vec2<f32>(mix(average,nearest,edge*0.35)*fade,(hi-lo)*fade);
 }
 fn dynamic_visibility(tex:texture_depth_2d,uv:vec2<f32>,depth:f32)->vec2<f32>{
  // Outside the finite light-map footprint there is no visibility proof.
@@ -510,7 +510,26 @@ fn dynamic_visibility(tex:texture_depth_2d,uv:vec2<f32>,depth:f32)->vec2<f32>{
  let nearest=select(select(va,vb,f.x>=0.5),select(vc,vd,f.x>=0.5),f.y>=0.5);
  let edge=smoothstep(0.18,0.72,hi-lo);
  // Preserve moving thin occluders without making every shadow nearest-neighbour.
- let fade=footprint_fade(uv,dim);\n return vec2<f32>(mix(average,nearest,edge*0.45)*fade,(hi-lo)*fade);
+ let fade=footprint_fade(uv,dim);\n return vec2<f32>(mix(average,nearest,edge*0.30)*fade,(hi-lo)*fade);
+}
+fn hash_cell(p:vec3<f32>)->f32{
+ let h=dot(p,vec3<f32>(127.1,311.7,74.7));
+ return fract(sin(h)*43758.5453);
+}
+fn world_noise(p:vec3<f32>)->f32{
+ let cell=floor(p);let f=fract(p);let u=f*f*(vec3<f32>(3.0)-2.0*f);
+ let a=mix(hash_cell(cell),hash_cell(cell+vec3<f32>(1.0,0.0,0.0)),u.x);
+ let b=mix(hash_cell(cell+vec3<f32>(0.0,1.0,0.0)),hash_cell(cell+vec3<f32>(1.0,1.0,0.0)),u.x);
+ let c=mix(hash_cell(cell+vec3<f32>(0.0,0.0,1.0)),hash_cell(cell+vec3<f32>(1.0,0.0,1.0)),u.x);
+ let d=mix(hash_cell(cell+vec3<f32>(0.0,1.0,1.0)),hash_cell(cell+vec3<f32>(1.0,1.0,1.0)),u.x);
+ return mix(mix(a,b,u.y),mix(c,d,u.y),u.z);
+}
+fn atmospheric_variation(world:vec3<f32>)->f32{
+ // World-anchored frequencies prevent camera-relative swimming; the weaker
+ // fine octave breaks up broad uniform bands without becoming visible grain.
+ let broad=world_noise(world*0.012);
+ let fine=world_noise(world*0.035);
+ return clamp(0.78+0.30*broad+0.10*fine,0.65,1.18);
 }
 fn hg(c:f32,g:f32)->f32{let gg=clamp(g,-0.95,0.95);let den=pow(max(1.0+gg*gg-2.0*gg*clamp(c,-1.0,1.0),1e-5),1.5);return (1.0-gg*gg)/(12.5663706*den);}
 fn hash_noise(pixel:vec2<u32>,frame:u32)->f32{
@@ -562,7 +581,7 @@ fn godray_march(@builtin(global_invocation_id) id:vec3<u32>){
   let height=clamp((world.y-p.medium.z)/max(p.medium.y,1.0),0.0,1.0);
   // Atmospheric density decreases with altitude rather than increasing above
   // the horizon, avoiding an artificial bright high-altitude fog wash.
-  let density=p.medium.x*mix(1.0,0.32,height);
+  let density=p.medium.x*mix(1.0,0.32,height)*atmospheric_variation(world);
   let attenuation=exp(-density*ds);
   var source=vec3<f32>(0.0);
   if(p.quality.z!=0u){
@@ -714,7 +733,12 @@ mod tests {
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn visibility_sampling_preserves_silhouettes_and_full_segment_integration() {
-        assert!(gpu::MARCH_SHADER.contains("let edge=smoothstep(0.18,0.72,hi-lo)"));\n        assert!(gpu::MARCH_SHADER.contains("fn footprint_fade("));\n        assert_eq!(gpu::MARCH_SHADER.matches("let fade=footprint_fade(uv,dim);").count(), 2);
+        assert!(gpu::MARCH_SHADER.contains("let edge=smoothstep(0.18,0.72,hi-lo)"));
+        assert!(gpu::MARCH_SHADER.contains("fn world_noise("));
+        assert!(gpu::MARCH_SHADER.contains("fn atmospheric_variation("));
+        assert!(gpu::MARCH_SHADER.contains("*atmospheric_variation(world)"));
+        assert!(gpu::MARCH_SHADER.contains("mix(average,nearest,edge*0.35)"));
+        assert!(gpu::MARCH_SHADER.contains("mix(average,nearest,edge*0.30)"));\n        assert!(gpu::MARCH_SHADER.contains("fn footprint_fade("));\n        assert_eq!(gpu::MARCH_SHADER.matches("let fade=footprint_fade(uv,dim);").count(), 2);
         assert!(gpu::MARCH_SHADER.contains("let t1=pow(u1,1.45)*max_dist"));
         assert!(gpu::MARCH_SHADER.contains("let ds=max(t1-t0,0.0)"));
         assert!(gpu::MARCH_SHADER.contains("Interleaved-gradient noise"));
