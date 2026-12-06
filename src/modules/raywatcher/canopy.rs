@@ -538,11 +538,7 @@ mod gpu {
         scale: u32,
         history_index: usize,
         previous_view_projection: Option<Mat4>,
-        previous_eye: Option<Vec3>,
-        last_sun_refresh: Option<u32>,
-        last_moon_refresh: Option<u32>,
-        sun_map_transform: Option<LightMapTransform>,
-        moon_map_transform: Option<LightMapTransform>,
+        visibility: super::super::light_visibility::LightVisibilityState,
         previous_celestial_sources: Option<(bool, bool)>,
         pipeline_compile_ms: f64,
         active: bool,
@@ -837,11 +833,7 @@ mod gpu {
                 },
                 history_index: 0,
                 previous_view_projection: None,
-                previous_eye: None,
-                last_sun_refresh: None,
-                last_moon_refresh: None,
-                sun_map_transform: None,
-                moon_map_transform: None,
+                visibility: super::super::light_visibility::LightVisibilityState::default(),
                 previous_celestial_sources: None,
                 pipeline_compile_ms,
                 active: false,
@@ -863,11 +855,7 @@ mod gpu {
             self.scale = scale;
             self.history_index = 0;
             self.previous_view_projection = None;
-            self.previous_eye = None;
-            self.last_sun_refresh = None;
-            self.last_moon_refresh = None;
-            self.sun_map_transform = None;
-            self.moon_map_transform = None;
+            self.visibility.reset();
             self.previous_celestial_sources = None;
             self.active = false;
         }
@@ -878,12 +866,8 @@ mod gpu {
             // previous frame over the scene after the checkbox is disabled.
             self.active = false;
             self.previous_view_projection = None;
-            self.previous_eye = None;
             self.history_index = 0;
-            self.last_sun_refresh = None;
-            self.last_moon_refresh = None;
-            self.sun_map_transform = None;
-            self.moon_map_transform = None;
+            self.visibility.reset();
             self.previous_celestial_sources = None;
         }
 
@@ -1114,10 +1098,8 @@ mod gpu {
             let moon_dir = frame.celestial_shafts.moon_direction.normalize_or_zero();
             let sun_candidate = light_map_transform(eye, sun_dir);
             let moon_candidate = light_map_transform(eye, moon_dir);
-            let moved_far = self
-                .previous_eye
-                .is_some_and(|old| old.distance(eye) > 192.0);
-            let force_map_refresh = self.previous_eye.is_none() || moved_far;
+            let moved_far = self.visibility.camera_requires_refresh(eye) && self.visibility.previous_eye.is_some();
+            let force_map_refresh = self.visibility.camera_requires_refresh(eye);
             let sun_active = sun_term_enabled(frame.celestial_shafts.sun_visible)
                 && sun_dir.y > super::super::frame::SUN_SHAFT_MIN_DIRECTION_Y;
             let moon_active = moon_term_enabled(
@@ -1130,15 +1112,8 @@ mod gpu {
                 celestial_sources_changed(self.previous_celestial_sources, celestial_sources);
 
             let quality = settings.canopy_sun_quality;
-            let sun_refresh = self.sun_map_transform.is_none()
-                || should_refresh_map(
-                    frame.frame,
-                    self.last_sun_refresh,
-                    force_map_refresh,
-                    quality.sun_refresh_frames(),
-                );
-            let moon_refresh = self.moon_map_transform.is_none()
-                || should_refresh_map(frame.frame, self.last_moon_refresh, force_map_refresh, 2);
+            let sun_refresh = self.visibility.sun_requires_refresh(frame.frame, quality.sun_refresh_frames(), force_map_refresh);
+            let moon_refresh = self.visibility.moon_requires_refresh(frame.frame, force_map_refresh);
 
             let make_shaft_params = |transform: LightMapTransform| ShaftParams {
                 eye: transform.center.extend(1.0).to_array(),
@@ -1154,7 +1129,7 @@ mod gpu {
             };
             if sun_active {
                 if sun_refresh {
-                    self.sun_map_transform = Some(sun_candidate);
+                    self.visibility.sun_transform = Some(sun_candidate);
                     queue.write_buffer(
                         &self.shaft_sun_params,
                         0,
@@ -1162,11 +1137,11 @@ mod gpu {
                     );
                 }
             } else {
-                self.last_sun_refresh = None;
+                self.visibility.last_sun_refresh = None;
             }
             if moon_active {
                 if moon_refresh {
-                    self.moon_map_transform = Some(moon_candidate);
+                    self.visibility.moon_transform = Some(moon_candidate);
                     queue.write_buffer(
                         &self.shaft_moon_params,
                         0,
@@ -1174,12 +1149,12 @@ mod gpu {
                     );
                 }
             } else {
-                self.last_moon_refresh = None;
+                self.visibility.last_moon_refresh = None;
             }
 
             // Keep each cached texture paired with the exact projection that generated it.
-            let sun_map = self.sun_map_transform.unwrap_or(sun_candidate);
-            let moon_map = self.moon_map_transform.unwrap_or(moon_candidate);
+            let sun_map = self.visibility.sun_transform.unwrap_or(sun_candidate);
+            let moon_map = self.visibility.moon_transform.unwrap_or(moon_candidate);
             let scale = self.scale;
             let (fw, fh) = self.fog_extent;
             let fog_params = FogParams {
@@ -1294,10 +1269,10 @@ mod gpu {
                 encoder.write_timestamp(queries, crate::gpu::GPU_QUERY_CANOPY_SHAFT_START);
             }
             if !sun_active {
-                self.last_sun_refresh = None;
+                self.visibility.last_sun_refresh = None;
             }
             if !moon_active {
-                self.last_moon_refresh = None;
+                self.visibility.last_moon_refresh = None;
             }
             if sun_active && sun_refresh {
                 let bind_sun_shaft = self.shaft_bind_group(
@@ -1319,7 +1294,7 @@ mod gpu {
                 pass.dispatch_workgroups(SHAFT_MAP_SIZE.div_ceil(8), SHAFT_MAP_SIZE.div_ceil(8), 1);
                 drop(pass);
                 shaft_cpu_ms += started.elapsed().as_secs_f64() * 1000.0;
-                self.last_sun_refresh = Some(frame.frame);
+                self.visibility.last_sun_refresh = Some(frame.frame);
             }
             if moon_active && moon_refresh {
                 let bind_moon_shaft = self.shaft_bind_group(
@@ -1341,7 +1316,7 @@ mod gpu {
                 pass.dispatch_workgroups(SHAFT_MAP_SIZE.div_ceil(8), SHAFT_MAP_SIZE.div_ceil(8), 1);
                 drop(pass);
                 shaft_cpu_ms += started.elapsed().as_secs_f64() * 1000.0;
-                self.last_moon_refresh = Some(frame.frame);
+                self.visibility.last_moon_refresh = Some(frame.frame);
             }
             let dynamic_started = Instant::now();
             if sun_active {
@@ -1396,7 +1371,7 @@ mod gpu {
 
             self.history_index = history_write;
             self.previous_view_projection = Some(unjittered_view_projection);
-            self.previous_eye = Some(eye);
+            self.visibility.finish_frame(eye);
             self.previous_celestial_sources = Some(celestial_sources);
             self.active = true;
             if frame.frame % 60 == 0 {
