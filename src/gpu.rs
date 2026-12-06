@@ -14257,6 +14257,15 @@ mod handoff_exit_tests {
             "the saved renderer dimensions must not overwrite the picker position"
         );
         assert!(
+            windows.contains("GetWindowPlacement(hwnd, &mut live_placement)"),
+            "use the live dragged host position in WINDOWPLACEMENT workspace coordinates"
+        );
+        assert!(
+            windows.contains("live_placement.normal_position.left")
+                && windows.contains("live_placement.normal_position.top"),
+            "restore the original screen position from the window's current placement, not the pre-load snapshot"
+        );
+        assert!(
             block.contains("resize_child_windows(handle as Hwnd);"),
             "resize the renderer child immediately after restoring the host and before showing it"
         );
