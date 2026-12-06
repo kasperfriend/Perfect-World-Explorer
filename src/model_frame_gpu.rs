@@ -571,7 +571,7 @@ impl ClusteredLightData {
             return Err("invalid clustered light data".into());
         }
         let empty_index = [0u32];
-        let empty_light = [ClusterLight { position_radius: [0.0; 4], color: [0.0; 4], attenuation: [1.0, 0.0, 0.0] }];
+        let empty_light = [ClusterLight { position_radius: [0.0; 4], color: [0.0; 4], attenuation: [1.0, 0.0, 0.0, 0.0] }];
         let index_bytes = if indices.is_empty() { bytemuck::cast_slice(&empty_index) } else { bytemuck::cast_slice(indices) };
         let light_bytes = if lights.is_empty() { bytemuck::cast_slice(&empty_light) } else { bytemuck::cast_slice(lights) };
         let headers_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
