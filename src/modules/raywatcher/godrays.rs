@@ -385,7 +385,7 @@ mod gpu {
         }
     }
 
-    const MARCH_SHADER:&str=r#"
+    pub(super) const MARCH_SHADER:&str=r#"
 struct MarchParams {
  inv_view_projection:mat4x4<f32>, eye:vec4<f32>, sun_dir:vec4<f32>, moon_dir:vec4<f32>,
  sun_colour:vec4<f32>, moon_colour:vec4<f32>, sun_right:vec4<f32>, sun_up:vec4<f32>, sun_center:vec4<f32>,
@@ -494,7 +494,7 @@ fn godray_march(@builtin(global_invocation_id) id:vec3<u32>){
 }
 "#;
 
-    const TEMPORAL_SHADER:&str=r#"
+    pub(super) const TEMPORAL_SHADER:&str=r#"
 struct TemporalParams{previous_vp_times_current_inverse:mat4x4<f32>,extents:vec4<u32>,flags:vec4<u32>};
 @group(0) @binding(0) var<uniform> p:TemporalParams;
 @group(0) @binding(1) var scene_depth:texture_depth_2d;
@@ -552,7 +552,7 @@ fn godray_temporal(@builtin(global_invocation_id) id:vec3<u32>){
 }
 "#;
 
-    const COMPOSITE_SHADER:&str=r#"
+    pub(super) const COMPOSITE_SHADER:&str=r#"
 @group(0) @binding(0) var rays:texture_2d<f32>;
 @group(0) @binding(1) var rays_depth:texture_2d<f32>;
 @group(0) @binding(2) var scene_depth:texture_depth_2d;
