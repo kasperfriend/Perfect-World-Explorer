@@ -1888,7 +1888,9 @@ impl RenderScale {
                         timestamp_writes: None,
                         occlusion_query_set: None,
                     });
-                    pass.set_pipeline(&self.pipeline);
+                    // CMAA2 could not safely run on this target/device. Keep a
+                    // spatial antialiasing pass active instead of silently dropping to bilinear.
+                    pass.set_pipeline(&self.fxaa_pipeline);
                     pass.set_bind_group(0, &group, &[]);
                     pass.draw(0..3, 0..1);
                 }
