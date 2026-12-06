@@ -980,6 +980,7 @@ mod tests {
     }
     fn hook_file() -> skeleton::Skeleton {
         let mut s = skeleton::Skeleton {
+            asset_generation: skeleton::next_asset_generation(),
             version: 6,
             start: 0,
             end: 0,
