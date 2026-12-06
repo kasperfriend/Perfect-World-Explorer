@@ -517,8 +517,8 @@ fn godray_march(@builtin(global_invocation_id) id:vec3<u32>){
  let moon_phase=hg(moon_cos,0.32)*12.5663706;
  let sun_soft_phase=hg(sun_cos,0.22)*12.5663706;
  let moon_soft_phase=hg(moon_cos,0.16)*12.5663706;
- let sun_horizon=smoothstep(0.015,0.12,p.sun_dir.y);
- let moon_horizon=smoothstep(0.01,0.09,p.moon_dir.y);
+ let sun_horizon=smoothstep(0.10,0.24,p.sun_dir.y);
+ let moon_horizon=smoothstep(0.03,0.13,p.moon_dir.y);
  var trans=1.0;var radiance=vec3<f32>(0.0);
  for(var i=0u;i<steps;i=i+1u){
   let u0=f32(i)/f32(steps);let u1=f32(i+1u)/f32(steps);
