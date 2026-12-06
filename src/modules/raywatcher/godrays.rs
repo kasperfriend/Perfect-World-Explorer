@@ -80,6 +80,20 @@ pub fn source_enabled(visible: bool, direction_y: f32, moon: bool) -> bool {
         && direction_y > if moon { MOON_HORIZON_MIN_Y } else { SUN_HORIZON_MIN_Y }
 }
 
+/// Approximate the illuminated lunar fraction from the apparent directions
+/// to the sun and moon. Opposite directions produce a full moon; aligned
+/// directions produce a new moon. The exponent keeps thin crescents restrained.
+pub fn moon_illumination(sun_direction: Vec3, moon_direction: Vec3) -> f32 {
+    let sun = sun_direction.normalize_or_zero();
+    let moon = moon_direction.normalize_or_zero();
+    if sun == Vec3::ZERO || moon == Vec3::ZERO {
+        return 0.0;
+    }
+    ((1.0 - sun.dot(moon).clamp(-1.0, 1.0)) * 0.5)
+        .clamp(0.0, 1.0)
+        .powf(1.25)
+}
+
 pub fn reject_history(dx: f32, dy: f32, camera_cut: bool, source_changed: bool) -> bool {
     camera_cut || source_changed || !dx.is_finite() || !dy.is_finite()
         || dx*dx + dy*dy > MAX_HISTORY_MOTION_PIXELS * MAX_HISTORY_MOTION_PIXELS
@@ -126,6 +140,7 @@ mod gpu {
         moon_center: [f32; 4],
         config: [f32; 4], // map coverage, map depth range, max distance, intensity
         medium: [f32; 4], // extinction, vertical scale, base altitude, sun anisotropy
+        scattering: [f32; 4], // moon illumination, light-path extinction scale, reserved, reserved
         extents: [u32; 4], // full width/height, half width/height
         quality: [u32; 4], // frame, steps, sun enabled, moon enabled
     }
@@ -330,7 +345,13 @@ mod gpu {
                 moon_right:moon_transform.right.extend(0.0).to_array(),moon_up:moon_transform.up.extend(0.0).to_array(),
                 moon_center:moon_transform.center.extend(1.0).to_array(),
                 config:[MAP_COVERAGE,MAP_MAX_DISTANCE,effective_distance(settings.godrays_max_distance,frame.far),settings.godrays_intensity],
-                medium:[settings.godrays_medium_density,settings.godrays_medium_height,-256.0,0.68],
+                medium:[settings.godrays_medium_density,settings.godrays_medium_height,-256.0,0.72],
+                scattering:[
+                    moon_illumination(sun_transform.direction,moon_transform.direction),
+                    0.45,
+                    0.0,
+                    0.0,
+                ],
                 extents:[frame.extent.0,frame.extent.1,hw,hh],
                 quality:[frame.frame,settings.godrays_quality.steps(),u32::from(sun_on),u32::from(moon_on)],
             };
@@ -448,7 +469,7 @@ struct MarchParams {
  inv_view_projection:mat4x4<f32>, eye:vec4<f32>, sun_dir:vec4<f32>, moon_dir:vec4<f32>,
  sun_colour:vec4<f32>, moon_colour:vec4<f32>, sun_right:vec4<f32>, sun_up:vec4<f32>, sun_center:vec4<f32>,
  moon_right:vec4<f32>, moon_up:vec4<f32>, moon_center:vec4<f32>,
- config:vec4<f32>, medium:vec4<f32>, extents:vec4<u32>, quality:vec4<u32>,
+ config:vec4<f32>, medium:vec4<f32>, scattering:vec4<f32>, extents:vec4<u32>, quality:vec4<u32>,
 };
 @group(0) @binding(0) var<uniform> p:MarchParams;
 @group(0) @binding(1) var scene_depth:texture_depth_2d;
@@ -515,8 +536,13 @@ fn dynamic_visibility(tex:texture_depth_2d,uv:vec2<f32>,depth:f32)->vec2<f32>{
  return vec2<f32>(mix(average,nearest,edge*0.30)*fade,(hi-lo)*fade);
 }
 fn hash_cell(p:vec3<f32>)->f32{
- let h=dot(p,vec3<f32>(127.1,311.7,74.7));
- return fract(sin(h)*43758.5453);
+ // Integer avalanche hash avoids a transcendental sin per lattice corner.
+ var h=bitcast<u32>(i32(p.x))*0x8da6b343u
+      ^bitcast<u32>(i32(p.y))*0xd8163841u
+      ^bitcast<u32>(i32(p.z))*0xcb1ab31fu;
+ h=h^(h>>16u);h=h*0x7feb352du;h=h^(h>>15u);
+ h=h*0x846ca68bu;h=h^(h>>16u);
+ return f32(h&0x00ffffffu)*(1.0/16777215.0);
 }
 fn world_noise(p:vec3<f32>)->f32{
  let cell=floor(p);let f=fract(p);let u=f*f*(vec3<f32>(3.0)-2.0*f);
@@ -564,10 +590,16 @@ fn godray_march(@builtin(global_invocation_id) id:vec3<u32>){
  if(max_dist<=1.0){textureStore(out_rays,vec2<i32>(id.xy),vec4<f32>(0.0));return;}
  let steps=max(p.quality.y,16u);let jitter=hash_noise(id.xy,p.quality.x);
  let sun_cos=dot(ray,p.sun_dir.xyz);let moon_cos=dot(ray,p.moon_dir.xyz);
- let sun_phase=hg(sun_cos,p.medium.w)*12.5663706;
- let moon_phase=hg(moon_cos,0.32)*12.5663706;
- let sun_soft_phase=hg(sun_cos,0.22)*12.5663706;
- let moon_soft_phase=hg(moon_cos,0.16)*12.5663706;
+ // Three phase lobes provide a defined hierarchy: crisp forward shafts,
+ // medium penumbrae, and a restrained broad halo. Each is visibility-gated
+ // independently below, so the broad lobe cannot turn into a fog overlay.
+ let sun_phase_primary=hg(sun_cos,p.medium.w)*12.5663706;
+ let sun_phase_mid=hg(sun_cos,0.48)*12.5663706;
+ let sun_phase_broad=hg(sun_cos,0.18)*12.5663706;
+ let moon_phase_primary=hg(moon_cos,0.48)*12.5663706;
+ let moon_phase_mid=hg(moon_cos,0.30)*12.5663706;
+ let moon_phase_broad=hg(moon_cos,0.12)*12.5663706;
+ let lunar_illumination=p.scattering.x;
  let sun_horizon=smoothstep(0.10,0.24,p.sun_dir.y);
  let moon_horizon=smoothstep(0.03,0.13,p.moon_dir.y);
  var trans=1.0;var radiance=vec3<f32>(0.0);
@@ -593,9 +625,16 @@ fn godray_march(@builtin(global_invocation_id) id:vec3<u32>){
    let dynamic_data=dynamic_visibility(dynamic_sun,suv,d);
    let vis=static_data.x*dynamic_data.x;
    let contrast=max(static_data.y,dynamic_data.y);
-   let sharp=vis*smoothstep(0.02,0.35,contrast);
-   let soft=vis*smoothstep(0.01,0.62,contrast);
-   source+=p.sun_colour.rgb*sun_horizon*(sun_phase*sharp+sun_soft_phase*soft*0.10);
+   let sharp=vis*smoothstep(0.025,0.30,contrast);
+   let mid=vis*smoothstep(0.01,0.46,contrast);
+   let broad=vis*smoothstep(0.01,0.72,contrast);
+   // Attenuate light travelling from the celestial source to this volume
+   // sample. View-ray transmittance is integrated separately below.
+   let light_transmittance=exp(-density*max(d,0.0)*p.scattering.y);
+   let sun_scattering=sun_phase_primary*sharp*0.62
+       +sun_phase_mid*mid*0.28
+       +sun_phase_broad*broad*0.10;
+   source+=p.sun_colour.rgb*sun_horizon*light_transmittance*sun_scattering;
   }
   if(p.quality.w!=0u){
    let muv=map_uv(world,p.moon_center.xyz,p.moon_right.xyz,p.moon_up.xyz);
@@ -604,9 +643,15 @@ fn godray_march(@builtin(global_invocation_id) id:vec3<u32>){
    let dynamic_data=dynamic_visibility(dynamic_moon,muv,d);
    let vis=static_data.x*dynamic_data.x;
    let contrast=max(static_data.y,dynamic_data.y);
-   let sharp=vis*smoothstep(0.02,0.35,contrast);
-   let soft=vis*smoothstep(0.01,0.62,contrast);
-   source+=p.moon_colour.rgb*moon_horizon*(0.12*moon_phase*sharp+0.012*moon_soft_phase*soft);
+   let sharp=vis*smoothstep(0.025,0.30,contrast);
+   let mid=vis*smoothstep(0.01,0.46,contrast);
+   let broad=vis*smoothstep(0.01,0.72,contrast);
+   let light_transmittance=exp(-density*max(d,0.0)*p.scattering.y);
+   let moon_scattering=lunar_illumination*(
+       moon_phase_primary*sharp*0.16
+       +moon_phase_mid*mid*0.055
+       +moon_phase_broad*broad*0.012);
+   source+=p.moon_colour.rgb*moon_horizon*light_transmittance*moon_scattering;
   }
   radiance+=trans*(1.0-attenuation)*source;
   trans*=attenuation;if(trans<0.01){break;}
@@ -746,8 +791,12 @@ mod tests {
         assert!(gpu::MARCH_SHADER.contains("let t1=pow(u1,1.45)*max_dist"));
         assert!(gpu::MARCH_SHADER.contains("let ds=max(t1-t0,0.0)"));
         assert!(gpu::MARCH_SHADER.contains("Interleaved-gradient noise"));
-        assert!(gpu::MARCH_SHADER.contains("let sun_soft_phase"));
-        assert!(gpu::MARCH_SHADER.contains("let moon_soft_phase"));
+        assert!(gpu::MARCH_SHADER.contains("let sun_phase_primary"));
+        assert!(gpu::MARCH_SHADER.contains("let sun_phase_mid"));
+        assert!(gpu::MARCH_SHADER.contains("let sun_phase_broad"));
+        assert!(gpu::MARCH_SHADER.contains("let light_transmittance=exp(-density*max(d,0.0)*p.scattering.y)"));
+        assert!(gpu::MARCH_SHADER.contains("lunar_illumination*("));
+        assert!(gpu::MARCH_SHADER.contains("bitcast<u32>(i32(p.x))"));
         assert!(gpu::TEMPORAL_SHADER.contains("bitcast<f32>(p.flags.y)"));
     }
 
@@ -763,6 +812,17 @@ mod tests {
     #[test] fn exponential_steps_are_monotonic(){let d:Vec<_>=(0..32).map(|i|step_distance(i,0.5,32,2048.0)).collect();assert!(d.windows(2).all(|w|w[1]>w[0]));assert!(d[3]<204.8&&d[31]>1843.2);}
     #[test] fn phase_is_finite_and_positive(){for c in [-1.0,-0.5,0.0,0.5,1.0]{let v=phase_hg(c,0.65);assert!(v.is_finite()&&v>0.0);}}
     #[test] fn horizon_and_visibility_gate_sources(){assert!(source_enabled(true,0.2,false));assert!(!source_enabled(true,-0.2,false));assert!(!source_enabled(false,0.8,true));assert!(source_enabled(true,0.2,true));}
+    #[test]
+    fn lunar_illumination_tracks_new_quarter_and_full_moon_geometry() {
+        let sun = Vec3::X;
+        assert!(moon_illumination(sun, sun).abs() < 1.0e-6);
+        let quarter = moon_illumination(sun, Vec3::Y);
+        let full = moon_illumination(sun, -sun);
+        assert!(quarter > 0.35 && quarter < 0.5);
+        assert!((full - 1.0).abs() < 1.0e-6);
+        assert_eq!(moon_illumination(Vec3::ZERO, -sun), 0.0);
+    }
+
     #[test]
     fn temporal_weight_fades_smoothly_with_light_changes() {
         let stable = temporal_history_weight(0.0, 0.0);
