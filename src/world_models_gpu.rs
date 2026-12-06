@@ -2924,12 +2924,18 @@ impl World {
             producer_activation_key,
             ..
         } = self;
-        counters
-            .producer_unhooked_skips
-            .fetch_add(producers.len().saturating_sub(hooked_producer_indices.len()), Ordering::Relaxed);
+        counters.producer_unhooked_skips.fetch_add(
+            producers
+                .len()
+                .saturating_sub(hooked_producer_indices.len()),
+            Ordering::Relaxed,
+        );
         hooked_producer_indices.retain(|&index| {
             let producer = &mut producers[index];
-            let binding = producer.hook.as_ref().expect("hook index must name a hooked producer");
+            let binding = producer
+                .hook
+                .as_ref()
+                .expect("hook index must name a hooked producer");
             let outcome = (|| -> Result<[f32; 16], String> {
                 let slot = slots
                     .get(binding.instance)
@@ -3650,7 +3656,9 @@ impl World {
             Ordering::Relaxed,
         );
         for &index in &self.current_draw_indices {
-            if self.instanced_members.get(index).copied().unwrap_or(0) == self.draw_marker_generation {
+            if self.instanced_members.get(index).copied().unwrap_or(0)
+                == self.draw_marker_generation
+            {
                 continue;
             }
             if let Some(draw) = &self.slots[index].draw {
