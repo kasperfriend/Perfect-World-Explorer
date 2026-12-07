@@ -589,12 +589,15 @@ impl Draw {
     pub fn vertex_count(&self) -> usize {
         self.order
             .iter()
-            .map(|(index, count)| {
-                let vertices = *count as usize;
-                if self.order_keys.get(*index).is_some_and(|key| key.pipeline.pull) {
-                    vertices * 6
+            .map(|draw| {
+                if self
+                    .order_keys
+                    .get(draw.key_index)
+                    .is_some_and(|key| key.pipeline.pull)
+                {
+                    draw.count as usize * 6
                 } else {
-                    vertices
+                    draw.count as usize
                 }
             })
             .sum()
@@ -1041,16 +1044,12 @@ impl Draw {
 
     pub fn draw<'a>(&'a self, pass: &mut wgpu::RenderPass<'a>) {
         let mut last_pipeline = None;
-        for (key_index, count) in &self.order {
-            let Some(key) = self.order_keys.get(*key_index) else {
-                continue;
-            };
+        for draw in &self.order {
+            let Some(key) = self.order_keys.get(draw.key_index) else { continue; };
             let (Some(bucket), Some(pipeline)) =
                 (self.buckets.get(key), self.pipelines.get(&key.pipeline))
             else {
-                eprintln!(
-                    "[GFX effects] missing cached draw bucket or pipeline; skipping stale draw entry"
-                );
+                eprintln!("[GFX effects] missing cached draw bucket or pipeline; skipping stale draw entry");
                 continue;
             };
             if last_pipeline != Some(key.pipeline) {
@@ -1060,40 +1059,15 @@ impl Draw {
             pass.set_bind_group(0, &bucket.binding, &[]);
             if key.pipeline.pull {
                 pass.set_bind_group(1, &self.quad_binding, &[]);
-                pass.draw(0..6, bucket.quad_start..bucket.quad_start + *count);
-            } else if let Some(buffer) = bucket.buffer.as_ref() {
-                pass.set_vertex_buffer(0, buffer.slice(..));
-                pass.draw(0..*count, 0..1);
+                pass.draw(0..6, draw.first..draw.first + draw.count);
+            } else {
+                pass.set_vertex_buffer(0, self.mesh_buffer.slice(..));
+                pass.draw(draw.first..draw.first + draw.count, 0..1);
             }
         }
     }
 
-    /// Publish where this frame's blended sheets are, as motion, into the
-    /// object-motion attachment.
-    ///
-    /// The colour pass draws the sheets with `depth_write_enabled: false` — a
-    /// quad slot has no Z-write in the client either — so the depth buffer keeps
-    /// whatever opaque surface lies behind them. The shared motion-vector pass
-    /// rebuilds motion from that buffer alone, so a torch glow, a portal sheet or
-    /// a waterfall in front of a distant wall was reprojected at the *wall's*
-    /// distance: the sheet slid against the world whenever the camera
-    /// translated, and frame generation, which interpolates with those vectors,
-    /// doubled it.
-    ///
-    /// The first fix gave the sheets a depth of their own and let the shared pass
-    /// read the vector off it. That occluded everything drawn later — the sheets
-    /// are the nearest blended content in the scene, so the water surface and the
-    /// player behind a flame lost the pixels the flame covered. This publishes
-    /// the vector instead: sheets are static in world space (they animate their
-    /// UVs, not their position), so their motion is a pure camera reprojection of
-    /// their own interpolated world position, which the vertex stage already
-    /// carries. No depth write, nothing occluded, and the vector is the sheet's
-    /// own rather than the wall's — for everything but the element-160 meshes,
-    /// which write depth through `WriteZ` and are skipped here.
-    ///
-    /// Runs in its own pass immediately after `draw`, so the frame block and the
-    /// bucket order still describe this view, and so the attachment is written
-    /// once per pixel in the same order the sheets were blended.
+    /// Publish the blended sheets' own motion vectors into the object-motion attachment.
     pub fn draw_motion<'a>(
         &'a mut self,
         queue: &wgpu::Queue,
@@ -1101,14 +1075,7 @@ impl Draw {
         current_vp: [[f32; 4]; 4],
         extent: (u32, u32),
     ) {
-        // The frame block written by the main view's `update`, which is the last
-        // one written before this pass runs.
-        let Some(params) = self.last_params else {
-            return;
-        };
-        // A packet cut, a load or a first frame has no history: reprojecting
-        // against itself publishes the zero motion of a still sheet instead of a
-        // jump the length of the teleport.
+        let Some(params) = self.last_params else { return; };
         let previous = self.prev_motion_vp.unwrap_or(current_vp);
         self.prev_motion_vp = Some(current_vp);
         queue.write_buffer(
@@ -1122,23 +1089,14 @@ impl Draw {
             }),
         );
         let mut last = None;
-        for (key_index, count) in &self.order {
-            let Some(key) = self.order_keys.get(*key_index) else {
-                continue;
-            };
-            if key.pipeline.write_depth {
-                continue;
-            }
-            let motion = PipelineKey {
-                motion: true,
-                ..key.pipeline
-            };
+        for draw in &self.order {
+            let Some(key) = self.order_keys.get(draw.key_index) else { continue; };
+            if key.pipeline.write_depth { continue; }
+            let motion = PipelineKey { motion: true, ..key.pipeline };
             let (Some(bucket), Some(pipeline)) =
                 (self.buckets.get(key), self.pipelines.get(&motion))
             else {
-                eprintln!(
-                    "[GFX effects] missing cached motion bucket or pipeline; skipping stale motion entry"
-                );
+                eprintln!("[GFX effects] missing cached motion bucket or pipeline; skipping stale draw entry");
                 continue;
             };
             if last != Some(key.pipeline) {
@@ -1146,8 +1104,13 @@ impl Draw {
                 last = Some(key.pipeline);
             }
             pass.set_bind_group(0, &bucket.binding, &[]);
-            pass.set_vertex_buffer(0, bucket.buffer.slice(..));
-            pass.draw(0..*count, 0..1);
+            if key.pipeline.pull {
+                pass.set_bind_group(1, &self.quad_binding, &[]);
+                pass.draw(0..6, draw.first..draw.first + draw.count);
+            } else {
+                pass.set_vertex_buffer(0, self.mesh_buffer.slice(..));
+                pass.draw(draw.first..draw.first + draw.count, 0..1);
+            }
         }
     }
 
@@ -2010,18 +1973,22 @@ mod tests {
         assert_eq!(draw.texture_count(), 2);
         assert_eq!(draw.order.len(), 3, "four quads collapse into three groups");
         assert_eq!(draw.vertex_count(), 24);
-        assert_eq!(draw.order_keys[draw.order[0].0].layer, 0);
-        assert!(draw.order_keys[draw.order[0].0].pipeline.depth_test, "depth-tested first");
-        assert_eq!(draw.order_keys[draw.order[2].0].layer, 1);
-        assert_eq!(draw.order[2].1, 12);
+        assert_eq!(draw.order_keys[draw.order[0].key_index].layer, 0);
+        assert!(draw.order_keys[draw.order[0].key_index].pipeline.depth_test, "depth-tested first");
+        assert_eq!(draw.order_keys[draw.order[2].key_index].layer, 1);
+        assert_eq!(draw.order[2].count, 2);
         // The second frame reused the cached buffers: every group's buffer can
         // still hold its own draw (a 6-vertex group only needs 8), and the pair
         // that grew to twelve vertices kept a buffer at least that large.
-        assert!(draw.order.iter().all(|(key_index, count)| draw
-            .order_keys
-            .get(*key_index)
-            .and_then(|key| draw.buckets.get(key))
-            .is_some_and(|bucket| bucket.capacity >= *count as usize)));
+        assert!(draw.order.iter().all(|record| {
+            let Some(key) = draw.order_keys.get(record.key_index) else { return false; };
+            draw.buckets.contains_key(key)
+                && if key.pipeline.pull {
+                    record.first + record.count <= draw.quad_upload.len() as u32
+                } else {
+                    record.first + record.count <= draw.mesh_upload.len() as u32
+                }
+        }));
     }
 
     /// Element 160 draws through `A3DSkinModel`, so its vertex colour is the
@@ -2524,7 +2491,7 @@ mod tests {
             &mut read,
         )
         .unwrap();
-        let small = draw.buckets.values().next().unwrap().capacity;
+        let small = draw.quad_capacity;
         let burst: Vec<EffectQuad> = (0..200)
             .map(|_| quad("a.png", 5, 2, 0, false, [1.; 4]))
             .collect();
@@ -2539,8 +2506,8 @@ mod tests {
             &mut read,
         )
         .unwrap();
-        let large = draw.buckets.values().next().unwrap().capacity;
-        assert!(large >= 200 * 6, "{small} -> {large}");
+        let large = draw.quad_capacity;
+        assert!(large >= 200, "{small} -> {large}");
         assert_eq!(draw.vertex_count(), 200 * 6);
         // Emptying the frame keeps the group but draws nothing.
         draw.update(
