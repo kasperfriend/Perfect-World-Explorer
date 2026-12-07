@@ -84,8 +84,10 @@ done.
     The Graphics tab lists **FSR 1** (in-tree WGSL EASU + RCAS spatial pass,
     no FFX context and no SDK), **FSR 2** (FFX provider 2.3.4), **FSR 3.1**
     (FFX provider 3.1.6) and **FSR 4.1** (FFX provider 4.1.2, ML; the option
-    is disabled up front unless an RDNA 4 / RX 9000 series AMD GPU is
-    detected). Legacy `upscaling=fsr` + `fsr_version=` settings migrate on
+    is enabled for AMD RX 6000/7000/9000 discrete GPUs and the supported
+    Ryzen AI / Ryzen Z2 APU families identified by the adapter name). This
+    viewer currently uses the Windows/DX12 provider; the SDK's Vulkan backend
+    is not yet integrated. Legacy `upscaling=fsr` + `fsr_version=` settings migrate on
     read (`1|2|3|4` → `fsr1|fsr2|fsr3|fsr4`; absent/`0` → `fsr4`). The AMD
     loader DLL is
     loaded with LoadLibraryW/GetProcAddress; the FFX 2.4.0 upscaler provider

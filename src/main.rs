@@ -164,6 +164,7 @@ mod sky_config;
 mod sky_geometry;
 mod sky_gpu;
 mod sky_time;
+mod smaa_gpu;
 mod world_audio;
 // Accessors that only the Phase 5 diagnostic and the future weather wiring use
 // are kept public and unreferenced here, like `client_sun`.
@@ -2648,15 +2649,38 @@ fn sdk_reason(sdk: &SdkReport, what: &str) -> String {
     }
 }
 
-/// Name-based gate for the RDNA 4 generation that FSR 4's ML provider
-/// targets (RX 9060/9070 family, desktop and mobile). AMD exposes no
-/// feature-query API in the in-tree FFX headers, so this is deliberately
-/// conservative: anything ambiguous is reported as unsupported, and a false
-/// positive still fails safe at context creation (the frame loop falls back
-/// to bilinear with a log line).
-pub fn is_rdna4(name: &str) -> bool {
+/// Name-based gate for AMD FSR Upscaling 4.1.2 (the ML provider).
+///
+/// SDK 2.4 supports discrete Radeon RX 6000/7000/9000 GPUs and selected Ryzen
+/// AI / Ryzen Z2 APUs. Adapter names normally expose the GPU model rather than
+/// the host CPU, so the explicit APU entries below cover the iGPU names AMD
+/// lists for those devices. Ambiguous generic "AMD Radeon Graphics" names stay
+/// disabled rather than advertising an ML path that may not exist.
+pub fn is_fsr4_supported_gpu(name: &str) -> bool {
     let name = name.to_ascii_lowercase();
-    name.contains("rx 90") || name.contains("rx90") || name.contains("radeon 90")
+
+    let discrete = ["rx 6", "rx6", "rx 7", "rx7", "rx 9", "rx9"]
+        .iter()
+        .any(|family| name.contains(family));
+    let apu_name = [
+        "ryzen ai max 300",
+        "ryzen ai max 395",
+        "ryzen ai max 400",
+        "ryzen ai 9 300",
+        "ryzen ai 9 365",
+        "ryzen ai 9 400",
+        "ryzen ai z2 extreme",
+        "ryzen z2 extreme",
+        "ryzen z2 a",
+        "radeon 8060s",
+        "radeon 8050s",
+        "radeon 890m",
+        "radeon 880m",
+    ]
+    .iter()
+    .any(|model| name.contains(model));
+
+    discrete || apu_name
 }
 
 /// EASU is specified for up to 4x area upscaling (at most 2x per axis), not
@@ -2681,6 +2705,11 @@ pub fn support(method: UpscaleMethod, gpu: &GpuFacts, sdk: &SdkReport) -> Suppor
         UpscaleMethod::Dlss => {
             if gpu.cpu_fallback {
                 Support::Disabled("Requires an NVIDIA RTX GPU (software adapter detected)".into())
+            } else if !gpu.backend.eq_ignore_ascii_case("dx12") {
+                Support::Disabled(format!(
+                    "This viewer's DLSS integration requires the Direct3D 12 backend (detected: {})",
+                    gpu.backend
+                ))
             } else if !gpu.is_nvidia() {
                 Support::Disabled(format!(
                     "Requires an NVIDIA RTX GPU (detected: {})",
@@ -2707,6 +2736,11 @@ pub fn support(method: UpscaleMethod, gpu: &GpuFacts, sdk: &SdkReport) -> Suppor
         UpscaleMethod::Fsr2 | UpscaleMethod::Fsr3 | UpscaleMethod::Fsr4 => {
             let sdk_missing = if gpu.cpu_fallback {
                 Some("Requires a real GPU (software adapter detected)".to_string())
+            } else if !gpu.backend.eq_ignore_ascii_case("dx12") {
+                Some(format!(
+                    "This viewer's FSR 2/3/4 integration requires the Direct3D 12 backend (detected: {})",
+                    gpu.backend
+                ))
             } else if !sdk.fsr_upscale {
                 Some(sdk_reason(
                     sdk,
@@ -2731,22 +2765,19 @@ pub fn support(method: UpscaleMethod, gpu: &GpuFacts, sdk: &SdkReport) -> Suppor
                         "FSR 3.1 (provider 3.1.6) via FFX — AMD, NVIDIA and Intel GPUs",
                     ),
                     UpscaleMethod::Fsr4 => {
-                        // FSR 4's ML path is only exposed on RDNA 4
-                        // (RX 9000 series); AMD hardware below that falls
-                        // back to bilinear at context creation, but the
-                        // option is marked unavailable up front instead.
-                        if !gpu.is_amd() {
+                        // FSR SDK 2.4 adds RX 6000 GPUs and selected Ryzen AI /
+                        // Ryzen Z2 APUs to the existing RX 7000/9000 support.
+                        // Keep the AMD vendor check separate from the name
+                        // classifier so another vendor cannot pass by naming.
+                        if !gpu.is_amd() || !is_fsr4_supported_gpu(&gpu.name) {
                             Support::Disabled(format!(
-                                "FSR 4 ML requires an AMD Radeon RX 9000 series GPU (detected: {})",
-                                gpu.name
-                            ))
-                        } else if !is_rdna4(&gpu.name) {
-                            Support::Disabled(format!(
-                                "FSR 4 ML requires an AMD Radeon RX 9000 series GPU (detected: {})",
+                                "FSR 4.1.2 ML requires an AMD Radeon RX 6000/7000/9000 GPU or a supported Ryzen AI / Ryzen Z2 APU (detected: {})",
                                 gpu.name
                             ))
                         } else {
-                            Support::Available("FSR 4.1 (provider 4.1.2) via FFX on RDNA 4")
+                            Support::Available(
+                                "FSR 4.1.2 ML via FFX on supported Radeon GPUs and Ryzen APUs",
+                            )
                         }
                     }
                     _ => unreachable!("matched above"),
@@ -2758,6 +2789,11 @@ pub fn support(method: UpscaleMethod, gpu: &GpuFacts, sdk: &SdkReport) -> Suppor
                 Support::Disabled(
                     "Requires an Intel Arc or DP4a-capable GPU (software adapter detected)".into(),
                 )
+            } else if !gpu.backend.eq_ignore_ascii_case("dx12") {
+                Support::Disabled(format!(
+                    "This viewer's XeSS integration requires the Direct3D 12 backend (detected: {})",
+                    gpu.backend
+                ))
             } else if !sdk.xess {
                 Support::Disabled(sdk_reason(sdk, "XeSS SDK (libxess.dll)"))
             } else if gpu.is_intel() {
@@ -2784,6 +2820,11 @@ pub fn support_framegen(
                 Support::Disabled(
                     "Requires an NVIDIA RTX 40 series GPU (software adapter detected)".into(),
                 )
+            } else if !gpu.backend.eq_ignore_ascii_case("dx12") {
+                Support::Disabled(format!(
+                    "This viewer's DLSS Frame Generation integration requires the Direct3D 12 backend (detected: {})",
+                    gpu.backend
+                ))
             } else if !gpu.is_nvidia() {
                 Support::Disabled(format!(
                     "Requires an NVIDIA RTX 40 series or later GPU (detected: {})",
@@ -2806,6 +2847,11 @@ pub fn support_framegen(
         FrameGenMethod::Fsr => {
             if gpu.cpu_fallback {
                 Support::Disabled("Requires a real GPU (software adapter detected)".into())
+            } else if !gpu.backend.eq_ignore_ascii_case("dx12") {
+                Support::Disabled(format!(
+                    "This viewer's FSR Frame Generation integration requires the Direct3D 12 backend (detected: {})",
+                    gpu.backend
+                ))
             } else if !sdk.fsr_frame_generation {
                 Support::Disabled(sdk_reason(
                     sdk,
@@ -3162,10 +3208,57 @@ mod tests {
         for gpu in [nvidia_rtx4070(), amd_rx9070(), intel_arc_a770()] {
             assert!(support(UpscaleMethod::Fsr1, &gpu, &no_sdk()).is_available());
         }
+        let mut vulkan = nvidia_rtx4070();
+        vulkan.backend = "vulkan".into();
+        assert!(support(UpscaleMethod::Fsr1, &vulkan, &no_sdk()).is_available());
         assert!(support(UpscaleMethod::Fsr1, &software(), &no_sdk())
             .reason()
             .unwrap()
             .contains("software adapter"));
+    }
+
+    #[test]
+    fn native_vendor_integrations_report_dx12_backend_requirements() {
+        let mut nvidia_vk = nvidia_rtx4070();
+        nvidia_vk.backend = "vulkan".into();
+        for method in [
+            UpscaleMethod::Dlss,
+            UpscaleMethod::Fsr2,
+            UpscaleMethod::Fsr3,
+        ] {
+            assert!(support(method, &nvidia_vk, &full_sdk())
+                .reason()
+                .unwrap()
+                .contains("Direct3D 12"));
+        }
+
+        let mut amd_vk = amd_rx9070();
+        amd_vk.backend = "vulkan".into();
+        assert!(support(UpscaleMethod::Fsr4, &amd_vk, &full_sdk())
+            .reason()
+            .unwrap()
+            .contains("Direct3D 12"));
+
+        let mut intel_vk = intel_arc_a770();
+        intel_vk.backend = "vulkan".into();
+        assert!(support(UpscaleMethod::Xess, &intel_vk, &full_sdk())
+            .reason()
+            .unwrap()
+            .contains("Direct3D 12"));
+
+        for method in [FrameGenMethod::Dlss, FrameGenMethod::Fsr] {
+            let gpu = if method == FrameGenMethod::Dlss {
+                &nvidia_vk
+            } else {
+                &amd_vk
+            };
+            assert!(
+                support_framegen(method, UpscaleMethod::Off, gpu, &full_sdk())
+                    .reason()
+                    .unwrap()
+                    .contains("Direct3D 12")
+            );
+        }
     }
 
     #[test]
@@ -3188,22 +3281,40 @@ mod tests {
     }
 
     #[test]
-    fn fsr4_is_gated_to_rdna4() {
-        let rdna4 =
+    fn fsr4_supports_current_discrete_generations_and_selected_apus() {
+        let rx9070 =
             GpuFacts::from_parts(VENDOR_AMD, 0x744c, "AMD Radeon RX 9070 XT", "dx12", false);
-        assert!(support(UpscaleMethod::Fsr4, &rdna4, &full_sdk()).is_available());
-        // Pre-RDNA-4 AMD is disabled with a reason, not silently substituted.
-        assert!(support(UpscaleMethod::Fsr4, &amd_rx7900xtx(), &full_sdk())
+        let rx6800 =
+            GpuFacts::from_parts(VENDOR_AMD, 0x73bf, "AMD Radeon RX 6800 XT", "dx12", false);
+        let apu = GpuFacts::from_parts(
+            VENDOR_AMD,
+            0x1900,
+            "AMD Radeon 8060S Graphics",
+            "dx12",
+            false,
+        );
+
+        assert!(support(UpscaleMethod::Fsr4, &rx9070, &full_sdk()).is_available());
+        assert!(support(UpscaleMethod::Fsr4, &amd_rx7900xtx(), &full_sdk()).is_available());
+        assert!(support(UpscaleMethod::Fsr4, &rx6800, &full_sdk()).is_available());
+        assert!(support(UpscaleMethod::Fsr4, &apu, &full_sdk()).is_available());
+
+        // FSR 4.1.2 is not advertised for older unsupported Radeon generations.
+        let rx5700 =
+            GpuFacts::from_parts(VENDOR_AMD, 0x731f, "AMD Radeon RX 5700 XT", "dx12", false);
+        assert!(support(UpscaleMethod::Fsr4, &rx5700, &full_sdk())
             .reason()
             .unwrap()
-            .contains("RX 9000"));
-        // Non-AMD is disabled too.
+            .contains("RX 6000/7000/9000"));
+
+        // The AMD-only FSR 4 ML provider is not exposed on other vendors.
         assert!(support(UpscaleMethod::Fsr4, &nvidia_rtx4070(), &full_sdk())
             .reason()
             .unwrap()
-            .contains("RX 9000"));
+            .contains("RX 6000/7000/9000"));
+
         // SDK still required on supported hardware.
-        assert!(support(UpscaleMethod::Fsr4, &rdna4, &no_sdk())
+        assert!(support(UpscaleMethod::Fsr4, &rx9070, &no_sdk())
             .reason()
             .unwrap()
             .contains("FSR SDK"));
@@ -3694,13 +3805,30 @@ mod tests {
     }
 
     #[test]
-    fn is_rdna4_matches_rx_9_models_only() {
-        assert!(is_rdna4("AMD Radeon RX 9070 XT"));
-        assert!(is_rdna4("AMD Radeon RX 9060"));
-        assert!(is_rdna4("AMD Radeon RX 9010M XT"));
-        assert!(!is_rdna4("AMD Radeon RX 7900 XTX"));
-        assert!(!is_rdna4("NVIDIA GeForce RTX 4070"));
-        assert!(!is_rdna4("Intel Arc A770"));
+    fn fsr4_name_gate_covers_supported_gpus_without_widening_to_all_amd() {
+        for name in [
+            "AMD Radeon RX 9070 XT",
+            "AMD Radeon RX 7900 XTX",
+            "AMD Radeon RX 6800 XT",
+            "AMD Radeon 8060S Graphics",
+            "AMD Radeon 890M Graphics",
+            "AMD Ryzen AI Max 395",
+            "AMD Ryzen AI 9 365",
+            "AMD Ryzen Z2 Extreme",
+            "AMD Ryzen Z2 A",
+        ] {
+            assert!(is_fsr4_supported_gpu(name), "{name}");
+        }
+        for name in [
+            "AMD Radeon RX 5700 XT",
+            "AMD Radeon RX 580",
+            "AMD Radeon 780M Graphics",
+            "AMD Radeon Graphics",
+            "NVIDIA GeForce RTX 4070",
+            "Intel Arc A770",
+        ] {
+            assert!(!is_fsr4_supported_gpu(name), "{name}");
+        }
     }
 
     #[test]

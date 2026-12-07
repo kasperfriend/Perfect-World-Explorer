@@ -27,6 +27,7 @@ impl Renderer {
             mag_filter: wgpu::FilterMode::Linear,
             min_filter: wgpu::FilterMode::Linear,
             mipmap_filter: wgpu::FilterMode::Linear,
+            anisotropy_clamp: crate::terrain_upload::anisotropy(),
             ..Default::default()
         });
         Self {
