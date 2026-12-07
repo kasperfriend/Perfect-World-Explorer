@@ -1346,9 +1346,8 @@ impl Walker {
                             Some(draw)
                         }
                         Err(error) => {
-                            initialization_warnings.push(format!(
-                                "static character GFX decal pass disabled: {error}"
-                            ));
+                            initialization_warnings
+                                .push(format!("static character GFX decal pass disabled: {error}"));
                             None
                         }
                     }
@@ -1368,9 +1367,8 @@ impl Walker {
                 ) {
                     Ok(draw) => Some(draw),
                     Err(error) => {
-                        initialization_warnings.push(format!(
-                            "animated character GFX effects disabled: {error}"
-                        ));
+                        initialization_warnings
+                            .push(format!("animated character GFX effects disabled: {error}"));
                         None
                     }
                 };
@@ -1426,7 +1424,9 @@ impl Walker {
                 || gpu.model_indices.len() != gpu.draws.len()
                 || gpu.disabled_draws.len() != gpu.draws.len()
             {
-                return Err("travel model topology changed without rebuilding GPU resources".into());
+                return Err(
+                    "travel model topology changed without rebuilding GPU resources".into(),
+                );
             }
             let mut quads = None;
             if pose_uploaded {
@@ -1458,12 +1458,9 @@ impl Walker {
                     let model = models
                         .get(gpu.model_indices[index])
                         .ok_or("retained Walker model draw index is invalid")?;
-                    if let Err(error) = gpu.draws[index].update_posed(
-                        queue,
-                        model.asset,
-                        model.poses,
-                        model_frame,
-                    ) {
+                    if let Err(error) =
+                        gpu.draws[index].update_posed(queue, model.asset, model.poses, model_frame)
+                    {
                         if matches!(gpu.parts[index], ModelPart::Body) {
                             return Err(format!("body model pose: {error}"));
                         }
@@ -1476,26 +1473,25 @@ impl Walker {
                 }
                 let mut disable_gfx = false;
                 let next_quads = if let Some(gfx) = gpu.gfx.as_ref() {
-                    match character.gfx.quads(&character.assembly, &character.posed.pose) {
-                        Ok(next) => match gfx.update(
-                            queue,
-                            frame.matrix,
-                            frame.clip_plane,
-                            &next,
-                        ) {
-                            Ok(()) => Some(next),
-                            Err(error) => {
-                                update_warnings.push(format!(
+                    match character
+                        .gfx
+                        .quads(&character.assembly, &character.posed.pose)
+                    {
+                        Ok(next) => {
+                            match gfx.update(queue, frame.matrix, frame.clip_plane, &next) {
+                                Ok(()) => Some(next),
+                                Err(error) => {
+                                    update_warnings.push(format!(
                                     "static character GFX decals disabled after update: {error}"
                                 ));
-                                disable_gfx = true;
-                                None
+                                    disable_gfx = true;
+                                    None
+                                }
                             }
-                        },
+                        }
                         Err(error) => {
-                            update_warnings.push(format!(
-                                "static character GFX decals disabled: {error}"
-                            ));
+                            update_warnings
+                                .push(format!("static character GFX decals disabled: {error}"));
                             disable_gfx = true;
                             None
                         }
@@ -1543,7 +1539,12 @@ impl Walker {
         if !update_warnings.is_empty() {
             self.last_error = Some(format!(
                 "Walker optional render parts: {}",
-                update_warnings.iter().take(8).cloned().collect::<Vec<_>>().join("; ")
+                update_warnings
+                    .iter()
+                    .take(8)
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join("; ")
             ));
         }
         // The animated roots advance once per frame, keyed to the pose
