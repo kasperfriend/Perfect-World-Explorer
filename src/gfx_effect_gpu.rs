@@ -1800,16 +1800,17 @@ mod tests {
         assert_eq!(draw.texture_count(), 2);
         assert_eq!(draw.order.len(), 3, "four quads collapse into three groups");
         assert_eq!(draw.vertex_count(), 24);
-        assert_eq!(draw.order[0].0.layer, 0);
-        assert!(draw.order[0].0.pipeline.depth_test, "depth-tested first");
-        assert_eq!(draw.order[2].0.layer, 1);
+        assert_eq!(draw.order_keys[draw.order[0].0].layer, 0);
+        assert!(draw.order_keys[draw.order[0].0].pipeline.depth_test, "depth-tested first");
+        assert_eq!(draw.order_keys[draw.order[2].0].layer, 1);
         assert_eq!(draw.order[2].1, 12);
         // The second frame reused the cached buffers: every group's buffer can
         // still hold its own draw (a 6-vertex group only needs 8), and the pair
         // that grew to twelve vertices kept a buffer at least that large.
-        assert!(draw.order.iter().all(|(key, count)| draw
-            .buckets
-            .get(key)
+        assert!(draw.order.iter().all(|(key_index, count)| draw
+            .order_keys
+            .get(*key_index)
+            .and_then(|key| draw.buckets.get(key))
             .is_some_and(|bucket| bucket.capacity >= *count as usize)));
     }
 
