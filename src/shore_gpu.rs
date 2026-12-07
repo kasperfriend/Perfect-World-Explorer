@@ -492,7 +492,7 @@ impl ShoreGpu {
         bounds: Option<[f32; 4]>,
         fog_range: [f32; 4],
         fog_color: [f32; 4],
-    ) {
+    ) -> wgpu::CommandBuffer {
         let u = Uniform {
             matrix: matrix.to_cols_array_2d(),
             eye_night: [eye.x, eye.y, eye.z, night],
@@ -544,7 +544,7 @@ impl ShoreGpu {
             pass.set_index_buffer(self.indices.slice(..), wgpu::IndexFormat::Uint32);
             pass.draw_indexed(0..self.count, 0, 0..1);
         }
-        queue.submit(Some(e.finish()));
+        e.finish()
     }
 }
 
