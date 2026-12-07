@@ -1290,7 +1290,7 @@ struct Output {
  o.fog=quad.fog.x;
  // This is the same unlit quad path as `vs`: zero normal and directional
  // constants leave the authored per-corner colour unchanged.
- o.color=model_specular_variant_diffuse(position,vec3<f32>(0.),p.light.xyz,vec3<f32>(0.),vec3<f32>(1.,0.,0.),quad.colors[corner],vec4<f32>(0.),vec4<f32>(0.),0.);
+ o.color=model_specular_variant_diffuse(position,vec3<f32>(0.),p.light.xyz,vec3<f32>(0.),vec3<f32>(1.,0.,0.),quad.colors[corner],vec4<f32>(0.),vec4<f32>(0.),vec4<f32>(0.),0.);
  o.specular=model_directional_specular(vec3<f32>(0.),p.light.xyz,p.eye.xyz,0.,vec3<f32>(0.));
  return o;
 }
