@@ -1507,7 +1507,11 @@ impl Walker {
                 if disable_gfx {
                     gpu.gfx = None;
                 }
-                quads = Some(next_quads.unwrap_or_default());
+                quads = if disable_gfx {
+                    Some(Vec::new())
+                } else {
+                    next_quads
+                };
             }
             if pose_uploaded {
                 let gfx_update = gpu.gfx.as_ref().map(|gfx| {
