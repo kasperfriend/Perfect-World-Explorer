@@ -4973,6 +4973,10 @@ impl Renderer {
     }
     fn prepare_opaque_culling(
         device: &wgpu::Device,
+        format: wgpu::TextureFormat,
+        regular_pipeline: &wgpu::RenderPipeline,
+        sdr_pipeline: &wgpu::RenderPipeline,
+        world_pages: &[crate::world_objects::GpuPage],
         world_done: bool,
         world_draw_cmds: &mut [crate::world_objects::WorldDrawList;
                  crate::world_objects::WORLD_VIEWS],
@@ -4988,13 +4992,25 @@ impl Renderer {
             crate::world_objects::GpuPage::prepare_world_culled(
                 device, encoder, list, frustum, false, hiz,
             );
+            crate::world_objects::GpuPage::prepare_world_culled_bundles(
+                device, format, regular_pipeline, sdr_pipeline, world_pages, list, frustum, false,
+            );
             crate::world_objects::GpuPage::prepare_world_culled(
                 device, encoder, list, frustum, true, hiz,
+            );
+            crate::world_objects::GpuPage::prepare_world_culled_bundles(
+                device, format, regular_pipeline, sdr_pipeline, world_pages, list, frustum, true,
             );
         } else {
             for page in local_pages {
                 page.prepare_selected_culled(device, pass_kind, frustum, false);
+                page.prepare_selected_culled_bundles(
+                    device, format, regular_pipeline, sdr_pipeline, pass_kind, frustum, false,
+                );
                 page.prepare_selected_culled(device, pass_kind, frustum, true);
+                page.prepare_selected_culled_bundles(
+                    device, format, regular_pipeline, sdr_pipeline, pass_kind, frustum, true,
+                );
             }
         }
     }
@@ -5123,7 +5139,7 @@ impl Renderer {
         p.draw_indexed(self.terrain_end..local_end, 0, 0..1);
         if !self.world_done {
             for page in &self.local_pages {
-                page.draw_selected_culled(&mut p, reflected, pass_kind, frustum, false);
+                page.draw_selected_culled(&mut p, reflected, pass_kind, frustum, false, true);
             }
         }
         // Do not submit world pages on top of the same locally streamed
@@ -5141,7 +5157,8 @@ impl Renderer {
                 reflected,
                 frustum,
                 false,
-            );
+            true,
+        );
         }
         // The `.sdr.` water/lava curtains draw in their own blended pass over
         // the finished scene: `fs_sdr` keeps only kind 2.02/2.12 and drops
@@ -5157,7 +5174,7 @@ impl Renderer {
         p.draw_indexed(self.terrain_end..local_end, 0, 0..1);
         if !self.world_done {
             for page in &self.local_pages {
-                page.draw_selected_culled(&mut p, reflected, pass_kind, frustum, true);
+                page.draw_selected_culled(&mut p, reflected, pass_kind, frustum, true, true);
             }
         }
         if self.world_done {
@@ -5169,7 +5186,8 @@ impl Renderer {
                 reflected,
                 frustum,
                 true,
-            );
+            true,
+        );
         }
     }
     fn draw_models(
@@ -5427,6 +5445,10 @@ impl Renderer {
             .update_resident_frustum(&self.queue, &mut e, frustum);
         Self::prepare_opaque_culling(
             &self.device,
+            self.module_format,
+            &self.shared.scenery_pipeline,
+            &self.shared.sdr_blend_pipeline,
+            &self.world_pages,
             self.world_done,
             &mut self.world_draw_cmds,
             &mut self.local_pages,
@@ -7490,6 +7512,10 @@ impl Renderer {
         };
         Self::prepare_opaque_culling(
             &self.device,
+            self.module_format,
+            &self.shared.scenery_pipeline,
+            &self.shared.sdr_blend_pipeline,
+            &self.world_pages,
             self.world_done,
             &mut self.world_draw_cmds,
             &mut self.local_pages,
@@ -7873,6 +7899,10 @@ impl Renderer {
                 );
                 Self::prepare_opaque_culling(
                     &self.device,
+                    self.module_format,
+                    &self.shared.scenery_pipeline,
+                    &self.shared.sdr_blend_pipeline,
+                    &self.world_pages,
                     self.world_done,
                     &mut self.world_draw_cmds,
                     &mut self.local_pages,
@@ -7948,6 +7978,10 @@ impl Renderer {
                     .update_resident_frustum(&self.queue, &mut re, frustum);
                 Self::prepare_opaque_culling(
                     &self.device,
+                    self.module_format,
+                    &self.shared.scenery_pipeline,
+                    &self.shared.sdr_blend_pipeline,
+                    &self.world_pages,
                     self.world_done,
                     &mut self.world_draw_cmds,
                     &mut self.local_pages,
@@ -8139,6 +8173,10 @@ impl Renderer {
             );
             Self::prepare_opaque_culling(
                 &self.device,
+                self.module_format,
+                &self.shared.scenery_pipeline,
+                &self.shared.sdr_blend_pipeline,
+                &self.world_pages,
                 self.world_done,
                 &mut self.world_draw_cmds,
                 &mut self.local_pages,
