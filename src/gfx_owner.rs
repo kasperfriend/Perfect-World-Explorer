@@ -276,6 +276,8 @@ struct Owner {
     /// owner keeps publishing its lights, which is what it did before the graph
     /// was implemented at all.
     player_failed: bool,
+    /// Whether this owner already has an entry in the lazy player-build queue.
+    player_queued: bool,
     /// Distance fade, 0..1, multiplied into the root alpha every tick.
     ///
     /// The client fades a placed effect rather than popping it:
@@ -342,6 +344,10 @@ pub struct Status {
 
 pub struct Manager {
     owners: Vec<Owner>,
+    /// Ready owners, queued by stable identity so removals cannot stale an index.
+    players_waiting: std::collections::VecDeque<u64>,
+    /// Reused world-space quads published by the latest effect tick.
+    frame_quads: Vec<EffectQuad>,
     /// Manager light-priority limit (native `[[0x9b3eec]+0x28]+0x134`). An
     /// element whose authored `Priority` exceeds this value is skipped by the
     /// publication gate at `0x70ba3c..0x70ba44` while still advancing. The
@@ -540,6 +546,8 @@ impl Manager {
     pub fn new() -> Self {
         Self {
             owners: Vec::new(),
+            players_waiting: std::collections::VecDeque::new(),
+            frame_quads: Vec::new(),
             priority_limit: i32::MAX,
             failures: Vec::new(),
             unsupported: Vec::new(),
@@ -649,6 +657,7 @@ impl Manager {
             state: State::Pending,
             player: None,
             player_failed: false,
+            player_queued: false,
             attenuation: 1.,
         });
         self.index.insert(identity, index);
@@ -700,6 +709,7 @@ impl Manager {
             return false;
         };
         self.owners[index].request.active = active;
+        self.enqueue_player(index);
         true
     }
 
@@ -768,6 +778,8 @@ impl Manager {
         }
         self.removed += self.owners.len();
         self.owners.clear();
+        self.players_waiting.clear();
+        self.frame_quads.clear();
         self.index.clear();
     }
 
@@ -798,6 +810,16 @@ impl Manager {
                 Ok(true) => {}
                 Ok(false) => finished.push(owner.request.identity),
                 Err(e) => failed.push((owner.request.identity, e)),
+            }
+            if self.effects
+                && owner.player.is_none()
+                && !owner.player_failed
+                && owner.request.active
+                && owner.elapsed >= owner.request.start_ms
+                && !owner.player_queued
+            {
+                owner.player_queued = true;
+                self.players_waiting.push_back(owner.request.identity);
             }
         }
         for identity in finished {
@@ -841,8 +863,11 @@ impl Manager {
         if enabled {
             return;
         }
+        self.players_waiting.clear();
+        self.frame_quads.clear();
         for owner in &mut self.owners {
             owner.player = None;
+            owner.player_queued = false;
         }
     }
 
@@ -889,7 +914,7 @@ impl Manager {
     /// query, so this entry point leaves `MatchGrnd` and `GroundHeight` inert;
     /// [`Self::effect_quads_with_ground`] is the one that can.
     pub fn effect_quads(&mut self, delta_ms: u32, view: &View) -> Vec<EffectQuad> {
-        self.effect_quads_with_ground(delta_ms, view, None)
+        self.effect_quads_with_ground(delta_ms, view, None).to_vec()
     }
 
     /// The same pass with the world's terrain in hand, so a ground-matched decal
@@ -906,10 +931,10 @@ impl Manager {
         delta_ms: u32,
         view: &View,
         terrain: Option<crate::gfx_player::GroundHeightQuery<'_>>,
-    ) -> Vec<EffectQuad> {
-        let mut out = Vec::new();
+    ) -> &[EffectQuad] {
+        self.frame_quads.clear();
         if !self.effects {
-            return out;
+            return &self.frame_quads;
         }
         // Report only when one is due; the rows themselves allocate, so nothing
         // is collected on the frames between reports.
@@ -1021,14 +1046,15 @@ impl Manager {
                         None,
                         terrain,
                     )
-                    .map(|()| (player.quads().to_vec(), player.clock_ms()))
+                    .map(|()| player.clock_ms())
             };
             match stepped {
-                Ok((quads, clock)) => {
+                Ok(clock) => {
+                    let quads = owner.player.as_ref().map_or(&[][..], Player::quads);
                     if let Some(rows) = rows.as_mut() {
-                        rows.push(census_row(&owner.request.path, &quads, clock));
+                        rows.push(census_row(&owner.request.path, quads, clock));
                     }
-                    out.extend(quads);
+                    self.frame_quads.extend_from_slice(quads);
                 }
                 Err(error) => {
                     failures.push((owner.request.origin.clone(), error));
@@ -1043,7 +1069,7 @@ impl Manager {
             // A file, not stderr: the shipped Windows build has no console, so a
             // report a user is asked to paste has to land somewhere they can
             // open. Overwritten every interval, so the newest view wins.
-            let report = census_report(&mut rows, out.len(), &mut self.census_clocks);
+            let report = census_report(&mut rows, self.frame_quads.len(), &mut self.census_clocks);
             eprint!("{report}");
             crate::diag!(RenderEffects, "{}", report.trim_end());
             if let Err(error) = std::fs::write("effect-census.txt", &report) {
@@ -1051,7 +1077,12 @@ impl Manager {
                     .push(format!("effect census not written: {error}"));
             }
         }
-        out
+        &self.frame_quads
+    }
+
+    /// Current frame's already-advanced effect quads.
+    pub fn quads(&self) -> &[EffectQuad] {
+        &self.frame_quads
     }
 
     /// Build the animated root for one visible owner, at most one per call, and
@@ -1060,14 +1091,23 @@ impl Manager {
         if !self.effects {
             return;
         }
-        let Some(index) = self.owners.iter().position(|owner| {
-            matches!(owner.state, State::Live { .. })
+        let index = loop {
+            let Some(identity) = self.players_waiting.pop_front() else {
+                return;
+            };
+            let Some(index) = self.position_of(identity) else {
+                continue;
+            };
+            let owner = &mut self.owners[index];
+            owner.player_queued = false;
+            if matches!(owner.state, State::Live { .. })
                 && owner.player.is_none()
                 && !owner.player_failed
                 && owner.request.active
                 && owner.elapsed >= owner.request.start_ms
-        }) else {
-            return;
+            {
+                break index;
+            }
         };
         let path = self.owners[index].request.path.clone();
         let origin = self.owners[index].request.origin.clone();
@@ -1278,6 +1318,24 @@ impl Manager {
             lights,
             light_error,
         };
+        self.enqueue_player(index);
+    }
+
+    fn enqueue_player(&mut self, index: usize) {
+        let Some(owner) = self.owners.get_mut(index) else {
+            return;
+        };
+        if self.effects
+            && matches!(owner.state, State::Live { .. })
+            && owner.player.is_none()
+            && !owner.player_failed
+            && owner.request.active
+            && owner.elapsed >= owner.request.start_ms
+            && !owner.player_queued
+        {
+            owner.player_queued = true;
+            self.players_waiting.push_back(owner.request.identity);
+        }
     }
 
     fn decode(text: &str) -> Result<Vec<Emitter>, String> {
