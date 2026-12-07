@@ -56,6 +56,13 @@ mod view_settings {
         Fxaa,
         Mlaa,
         Smaa,
+        Ssaa,
+    }
+
+    impl Antialiasing {
+        pub fn is_supersampling(self) -> bool {
+            self == Self::Ssaa
+        }
     }
 
     #[derive(Clone, Copy, PartialEq, Eq)]
