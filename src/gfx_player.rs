@@ -130,8 +130,8 @@ const ALPHA_CUTOFF: f32 = 5. / 255.;
 /// One textured, blended quad in world space, ready for the effect pass.
 #[derive(Clone, Debug, PartialEq)]
 pub struct EffectQuad {
-    /// Archive path (`gfx/textures/...`), already normalized.
-    pub texture: String,
+    /// Interned archive path (`gfx/textures/...`), shared by every frame and owner.
+    pub texture: std::sync::Arc<str>,
     /// D3D8 `D3DBLEND` values, exactly as authored.
     pub source_blend: u32,
     pub destination_blend: u32,
@@ -181,10 +181,10 @@ pub struct EffectQuad {
 /// draws it with a triangle-list pipeline instead of the quad one.
 #[derive(Clone, Debug, PartialEq)]
 pub struct EffectMesh {
-    /// Archive path of the diffuse texture, same normalization as a quad's.
-    pub texture: String,
+    /// Interned archive path of the diffuse texture.
+    pub texture: std::sync::Arc<str>,
     /// World-space triangle soup: three consecutive vertices per triangle.
-    pub vertices: Vec<EffectVertex>,
+    pub vertices: std::sync::Arc<[EffectVertex]>,
     /// Element 160's `WriteZ`: whether this mesh writes depth as it draws.
     /// `A3DGFXModel::PrepareRenderSkinModel` sets `ZWRITEENABLE` from
     /// `m_bZWriteEnable`, which starts false and only the version-49 key raises,
@@ -401,8 +401,8 @@ fn build_model_meshes(
             continue;
         }
         meshes.push(EffectMesh {
-            texture: mesh.texture.clone(),
-            vertices,
+            texture: std::sync::Arc::<str>::from(mesh.texture.as_str()),
+            vertices: vertices.into(),
             write_depth: false,
             material: mesh.material,
         });
@@ -1009,6 +1009,10 @@ struct Sampled {
 struct ElementRuntime {
     /// Index into `Root::elements`.
     index: usize,
+    /// Slot in `Player::models`, assigned once while the root is built.
+    model_slot: Option<usize>,
+    /// Interned diffuse path for this element, avoiding a path allocation per frame.
+    texture: Option<std::sync::Arc<str>>,
     /// The keypoint the controller state was seeded from; -1 reseeds.
     seeded: isize,
     /// Which play of the element's clock `state` belongs to. A controller
@@ -1044,6 +1048,8 @@ struct ElementRuntime {
 
 /// Everything one element needs to place and colour its geometry.
 struct ElementContext<'a> {
+    /// The root's interned texture path, when the element has one.
+    texture: Option<&'a std::sync::Arc<str>>,
     /// The element's authored id. The client branches on it everywhere: `0x723ab0`
     /// hands ids 120 to 125 six different emitter factories, and the surface
     /// samplers differ per class, so a divergence that applies to one class has to
@@ -1592,13 +1598,24 @@ impl Player {
         let mut warnings: Vec<String> = Vec::new();
         let mut elements = Vec::with_capacity(root.elements.len());
         let mut textures = Vec::new();
+        let mut next_model_slot = 0usize;
         for (index, element) in root.elements.iter().enumerate() {
-            if !element.common.texture.is_empty() {
+            let model_slot = if matches!(element.spec, Spec::Model(_)) {
+                let slot = next_model_slot;
+                next_model_slot += 1;
+                Some(slot)
+            } else {
+                None
+            };
+            let texture = if !element.common.texture.is_empty() {
                 let path = texture_path(&element.common.texture)?;
                 if !textures.contains(&path) {
-                    textures.push(path);
+                    textures.push(path.clone());
                 }
-            }
+                Some(std::sync::Arc::<str>::from(path))
+            } else {
+                None
+            };
             let runtime = match &element.spec {
                 Spec::Particle(_) => Runtime::Particles(Emitter {
                     particles: Vec::new(),
@@ -1673,6 +1690,8 @@ impl Player {
             }
             elements.push(ElementRuntime {
                 index,
+                model_slot,
+                texture,
                 seeded: -1,
                 play: 0.,
                 state,
@@ -1971,7 +1990,7 @@ impl Player {
         let mut rng = self.rng;
         rng.next_u32();
         let mut stats = Stats::default();
-        let mut out = Vec::new();
+        self.quads.clear();
 
         // The parent basis is normalized exactly like the verified static decal
         // path, so a non-uniform placement cannot shear the billboards. A
@@ -2067,16 +2086,11 @@ impl Player {
             let element = &self.root.elements[index];
             // Models are stored in element order, skipping the elements that are
             // not models, so find this element's turn by counting earlier models.
-            let model_slot = self.root.elements[..index]
-                .iter()
-                .filter(|element| matches!(element.spec, Spec::Model(_)))
-                .count();
-            // The instance owns this element's action clock, so the frame is
-            // posed per tick instead of once at load.
-            let model_instance = match self.root.elements[index].spec {
-                Spec::Model(_) => self.models.get_mut(model_slot),
-                _ => None,
-            };
+            // The model slot was assigned once at load; looking it up by counting
+            // preceding elements made every frame quadratic in the root size.
+            let model_instance = self.elements[slot]
+                .model_slot
+                .and_then(|model_slot| self.models.get_mut(model_slot));
             let runtime = &mut self.elements[slot];
             let done = advance_element(
                 element,
@@ -2090,7 +2104,7 @@ impl Player {
                 color_scale,
                 [self.root.aabb_center, self.root.aabb_half],
                 &mut stats,
-                &mut out,
+                &mut self.quads,
                 model_instance,
                 drape,
                 root_name,
@@ -2112,7 +2126,7 @@ impl Player {
             distance,
         );
         self.rng = rng;
-        stats.quads = out.len();
+        stats.quads = self.quads.len();
         let loops = self.loops();
         // The clock channel: the whole root once a frame. This is the line that
         // answers "is it running at all, and at what rate", which is the first
@@ -2147,7 +2161,6 @@ impl Player {
             frames.is_some()
         );
         self.stats = stats;
-        self.quads = out;
         self.finished = finished && !loops;
         Ok(())
     }
@@ -2366,6 +2379,7 @@ fn advance_element(
         placement
     });
     let context = ElementContext {
+        texture: runtime.texture.as_ref(),
         id: element.id,
         placement,
         shaft: shaft_mode(),
@@ -3760,7 +3774,10 @@ fn push_quad(
     // and the UV channel are wired at this one funnel instead of in each class.
     log_card(context, texture, positions, uv, color, out.len());
     out.push(EffectQuad {
-        texture: texture.to_string(),
+        texture: context
+            .texture
+            .filter(|interned| interned.as_ref() == texture)
+            .map_or_else(|| std::sync::Arc::<str>::from(texture), std::sync::Arc::clone),
         source_blend: context.common.source_blend,
         destination_blend: context.common.destination_blend,
         depth_test: depth_test(context.common, context.version),
@@ -4915,7 +4932,7 @@ fn emit_model(
             continue;
         }
         out.push(EffectQuad {
-            texture: mesh.texture.clone(),
+            texture: std::sync::Arc::<str>::from(mesh.texture.as_str()),
             source_blend: context.common.source_blend,
             destination_blend: context.common.destination_blend,
             depth_test: depth_test(context.common, context.version),
@@ -4929,8 +4946,8 @@ fn emit_model(
             color,
             vertex_colors: None,
             mesh: Some(EffectMesh {
-                texture: mesh.texture.clone(),
-                vertices: placed,
+                texture: std::sync::Arc::<str>::from(mesh.texture.as_str()),
+                vertices: placed.into(),
                 write_depth,
                 material: mesh.material,
             }),
@@ -9552,6 +9569,7 @@ mod tests {
 
     fn spawn_context<'a>(view: &'a View, common: &'a Common) -> ElementContext<'a> {
         ElementContext {
+            texture: None,
             id: 123,
             placement: Mat4::IDENTITY,
             shaft: EffectShaft::Client,
