@@ -341,8 +341,6 @@ unsafe fn advance_owner_chunk(context: usize, worker_index: usize) {
         }
     }
 }
-
-
 /// Publication identity: owner serial in the high half, element index in the
 /// low half. Two owners can never collide, and destruction removes exactly the
 /// elements that owner published.
@@ -1079,8 +1077,7 @@ impl Manager {
         }
 
         if !advances.is_empty() {
-            let worker_count =
-                crate::world_models_gpu::persistent_worker_count(advances.len());
+            let worker_count = crate::world_models_gpu::persistent_worker_count(advances.len());
             let context = OwnerAdvanceContext {
                 owners: self.owners.as_mut_ptr(),
                 advances: advances.as_ptr(),
@@ -1550,13 +1547,8 @@ Rad_2D: 0\nCtrlMethodCount: 0\n";
         let player = Manager::player(SPRITE_ROOT, &path, &mut no_children).unwrap();
         let mut req = request(identity, true);
         req.path = path;
-        req.transform = placement_transform(
-            [identity as f32, 0., 0.],
-            [0., 0., 1.],
-            [0., 1., 0.],
-            1.,
-        )
-        .unwrap();
+        req.transform =
+            placement_transform([identity as f32, 0., 0.], [0., 0., 1.], [0., 1., 0.], 1.).unwrap();
         Owner {
             serial: identity,
             request: req,
@@ -1609,7 +1601,10 @@ Rad_2D: 0\nCtrlMethodCount: 0\n";
             failures: serial_failures.as_mut_ptr(),
         };
         unsafe {
-            advance_owner_chunk(&serial_context as *const OwnerAdvanceContext<'_> as usize, 0);
+            advance_owner_chunk(
+                &serial_context as *const OwnerAdvanceContext<'_> as usize,
+                0,
+            );
         }
 
         let mut parallel_failures = std::iter::repeat_with(|| None)
