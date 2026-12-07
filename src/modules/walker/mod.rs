@@ -159,7 +159,7 @@ fn eased_camera_distance(current: f32, target: f32, delta: f32) -> f32 {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 enum ModelPart {
     Body,
     Face,
