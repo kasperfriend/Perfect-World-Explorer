@@ -412,6 +412,7 @@ fn build_model_meshes(
 
 /// Camera basis handed to the player so billboards face the viewer.
 #[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug)]
 pub struct View {
     pub position: Vec3,
     pub right: Vec3,
