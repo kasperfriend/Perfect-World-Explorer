@@ -663,7 +663,8 @@ impl Draw {
         }
         // Group and order: `RenderLayer` first, then depth-tested quads, then
         // the blend pair and the texture so a group reuses one pipeline.
-        let mut groups: Vec<(BucketKey, Vec<Vertex>)> = Vec::new();
+        let mut groups: Vec<(BucketKey, Vec<Vertex>, Vec<QuadRecord>)> = Vec::new();
+        self.quad_upload.clear();
         self.scratch_index.clear();
         for quad in quads {
             let texture_id = match self.texture_ids.get(quad.texture.as_ref()) {
@@ -681,8 +682,9 @@ impl Draw {
                 depth_test: quad.depth_test,
                 write_depth: quad.mesh.as_ref().is_some_and(|mesh| mesh.write_depth),
                 motion: false,
+                pull: quad.mesh.is_none(),
             };
-            let position = if groups.last_mut().is_some_and(|(last_key, _)| {
+            let position = if groups.last_mut().is_some_and(|(last_key, _, _)| {
                 last_key.layer == quad.layer
                     && last_key.pipeline == pipeline
                     && last_key.priority == quad.priority
@@ -704,18 +706,18 @@ impl Draw {
                         // An empty scratch pool is an allocation miss, not a failed
                         // load. State that fallback explicitly rather than using
                         // Default to hide any other value loss.
-                        let mut verts = match self.scratch_pool.pop() {
-                            Some(verts) => verts,
-                            None => Vec::new(),
-                        };
+                        let mut verts = self.scratch_pool.pop().unwrap_or_default();
                         verts.clear();
+                        let mut compact = self.quad_scratch_pool.pop().unwrap_or_default();
+                        compact.clear();
                         self.scratch_index.insert(key.clone(), groups.len());
-                        groups.push((key, verts));
+                        groups.push((key, verts, compact));
                         groups.len() - 1
                     }
                 }
             };
             let vertices = &mut groups[position].1;
+            let compact_quads = &mut groups[position].2;
             if let Some(mesh) = &quad.mesh {
                 // A model element arrives as a triangle soup already in world
                 // space, so it needs no corner expansion and no winding order.
@@ -742,28 +744,24 @@ impl Draw {
             // A3DBLEND_ONE` (code 2 in `model_queue::blend_factor`), which is the
             // client's additive slot.
             let fog = if quad.destination_blend == 2 { 2. } else { 1. };
-            for slot in [0usize, 1, 3, 0, 3, 2] {
-                vertices.push(Vertex {
-                    position: quad.positions[slot],
-                    uv: quad.uv[slot],
-                    // A grid carries one authored colour per corner and the
-                    // pipeline interpolates it across the cell; every other
-                    // class paints the whole quad with `color`.
-                    lit: quad.vertex_colors.map_or(quad.color, |colors| colors[slot]),
-                    directional: [0.; 4],
-                    normal: [0.; 3],
-                    specular: [0.; 4],
-                    fog,
-                });
-            }
+            compact_quads.push(QuadRecord {
+                positions: quad.positions.map(|position| {
+                    [position[0], position[1], position[2], 1.]
+                }),
+                uvs: quad.uv,
+                colors: std::array::from_fn(|corner| {
+                    quad.vertex_colors.map_or(quad.color, |colors| colors[corner])
+                }),
+                fog: [fog, 0., 0., 0.],
+            });
         }
         let order_is_unchanged = groups.len() == self.order_keys.len()
             && groups
                 .iter()
                 .zip(&self.order_keys)
-                .all(|((key, _), previous)| key == previous);
+                .all(|((key, _, _), previous)| key == previous);
         if !order_is_unchanged {
-            groups.sort_by(|(a, _), (b, _)| {
+            groups.sort_by(|(a, _, _), (b, _, _)| {
             a.layer
                 .cmp(&b.layer)
                 // Depth writers establish the buffer the blended sheets are
@@ -795,7 +793,7 @@ impl Draw {
         self.order_keys.clear();
         self.order.reserve(groups.len());
         self.order_keys.reserve(groups.len());
-        for (key, vertices) in &groups {
+        for (key, vertices, compact_quads) in &groups {
             if vertices.is_empty() {
                 continue;
             }
@@ -851,19 +849,31 @@ impl Draw {
                     self.pipelines.insert(motion, pipeline);
                 }
             }
+            let quad_start = self.quad_upload.len() as u32;
+            if key.pipeline.pull {
+                self.quad_upload.extend_from_slice(compact_quads);
+            }
             let was_fallback = self.buckets.get(key).is_some_and(|b| b.bound_fallback);
             if !self.buckets.contains_key(key) {
                 let binding = self.binding_for(device, entry, key.tile);
-                let capacity = vertices.len().next_power_of_two();
-                let buffer = crate::mem_stats::TrackedGpuBuffer::new(
-                    device.create_buffer(&wgpu::BufferDescriptor {
-                        label: Some("GFX effect quad batch"),
-                        size: (capacity * std::mem::size_of::<Vertex>()) as u64,
-                        usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-                        mapped_at_creation: false,
-                    }),
-                    crate::mem_stats::Category::Other,
-                );
+                let capacity = if key.pipeline.pull {
+                    compact_quads.len()
+                } else {
+                    vertices.len().next_power_of_two()
+                };
+                let buffer = if key.pipeline.pull {
+                    None
+                } else {
+                    Some(crate::mem_stats::TrackedGpuBuffer::new(
+                        device.create_buffer(&wgpu::BufferDescriptor {
+                            label: Some("GFX effect model mesh batch"),
+                            size: (capacity * std::mem::size_of::<Vertex>()) as u64,
+                            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                            mapped_at_creation: false,
+                        }),
+                        crate::mem_stats::Category::Other,
+                    ))
+                };
                 self.buckets.insert(
                     key.clone(),
                     Bucket {
@@ -871,6 +881,7 @@ impl Draw {
                         binding,
                         buffer,
                         capacity,
+                        quad_start,
                         bound_fallback: !loaded,
                     },
                 );
@@ -890,25 +901,63 @@ impl Draw {
                 Some(bucket) => bucket,
                 None => continue,
             };
-            if vertices.len() > bucket.capacity {
-                bucket.capacity = vertices.len().next_power_of_two();
-                bucket.buffer = crate::mem_stats::TrackedGpuBuffer::new(
-                    device.create_buffer(&wgpu::BufferDescriptor {
-                        label: Some("GFX effect quad batch"),
-                        size: (bucket.capacity * std::mem::size_of::<Vertex>()) as u64,
-                        usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-                        mapped_at_creation: false,
-                    }),
-                    crate::mem_stats::Category::Other,
-                );
+            bucket.quad_start = quad_start;
+            if key.pipeline.pull {
+                bucket.capacity = compact_quads.len();
+            } else {
+                if vertices.len() > bucket.capacity {
+                    bucket.capacity = vertices.len().next_power_of_two();
+                    bucket.buffer = Some(crate::mem_stats::TrackedGpuBuffer::new(
+                        device.create_buffer(&wgpu::BufferDescriptor {
+                            label: Some("GFX effect model mesh batch"),
+                            size: (bucket.capacity * std::mem::size_of::<Vertex>()) as u64,
+                            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                            mapped_at_creation: false,
+                        }),
+                        crate::mem_stats::Category::Other,
+                    ));
+                }
+                if let Some(buffer) = bucket.buffer.as_ref() {
+                    queue.write_buffer(buffer, 0, bytemuck::cast_slice(vertices));
+                }
             }
-            queue.write_buffer(&bucket.buffer, 0, bytemuck::cast_slice(vertices));
+            let count = if key.pipeline.pull {
+                compact_quads.len() as u32
+            } else {
+                vertices.len() as u32
+            };
             self.order_keys.push(key.clone());
-            self.order.push((self.order_keys.len() - 1, vertices.len() as u32));
+            self.order.push((self.order_keys.len() - 1, count));
         }
-        for (_, mut verts) in groups {
+        for (_, mut verts, mut compact) in groups {
             verts.clear();
+            compact.clear();
             self.scratch_pool.push(verts);
+            self.quad_scratch_pool.push(compact);
+        }
+        let required_quads = self.quad_upload.len().max(1);
+        if required_quads > self.quad_capacity {
+            self.quad_capacity = required_quads.next_power_of_two();
+            self.quad_buffer = crate::mem_stats::TrackedGpuBuffer::new(
+                device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("GFX effect compact quad records"),
+                    size: (self.quad_capacity * std::mem::size_of::<QuadRecord>()) as u64,
+                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                }),
+                crate::mem_stats::Category::Other,
+            );
+            self.quad_binding = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("GFX effect compact quad records binding"),
+                layout: &self.quad_layout,
+                entries: &[wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: self.quad_buffer.as_entire_binding(),
+                }],
+            });
+        }
+        if !self.quad_upload.is_empty() {
+            queue.write_buffer(&self.quad_buffer, 0, bytemuck::cast_slice(&self.quad_upload));
         }
         Ok(())
     }
