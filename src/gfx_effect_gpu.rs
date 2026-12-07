@@ -896,21 +896,6 @@ impl Draw {
                 Some(entry) => (entry, true),
                 None => (&self.fallback, false),
             };
-            let was_fallback = self
-                .buckets
-                .iter()
-                .any(|(bucket_key, bucket)| {
-                    bucket_key.layer == key.layer
-                        && bucket_key.priority == key.priority
-                        && bucket_key.tile == key.tile
-                        && bucket_key.texture == key.texture
-                        && bucket_key.pipeline.source == key.pipeline.source
-                        && bucket_key.pipeline.destination == key.pipeline.destination
-                        && bucket_key.pipeline.depth_test == key.pipeline.depth_test
-                        && bucket_key.pipeline.write_depth == key.pipeline.write_depth
-                        && bucket.bound_fallback
-                });
-
             for segment in &group.segments {
                 let pull = matches!(segment, GroupSegment::Quads(_));
                 let draw_key = BucketKey {
@@ -944,7 +929,12 @@ impl Draw {
                             bound_fallback: !loaded,
                         },
                     );
-                } else if loaded && was_fallback {
+                } else if loaded
+                    && self
+                        .buckets
+                        .get(&draw_key)
+                        .is_some_and(|bucket| bucket.bound_fallback)
+                {
                     let binding = self.binding_for(device, entry, draw_key.tile);
                     if let Some(bucket) = self.buckets.get_mut(&draw_key) {
                         bucket.binding = binding;
@@ -2598,6 +2588,7 @@ mod tests {
             depth_test,
             write_depth: false,
             motion: false,
+        pull: false,
         };
         let mut sorted = vec![
             BucketKey {
@@ -2660,6 +2651,7 @@ mod tests {
             depth_test: true,
             write_depth: true,
             motion: false,
+        pull: false,
         };
         let sheet = PipelineKey {
             source: 5,
@@ -2667,6 +2659,7 @@ mod tests {
             depth_test: true,
             write_depth: false,
             motion: false,
+        pull: false,
         };
         let mut sorted = vec![
             BucketKey {
