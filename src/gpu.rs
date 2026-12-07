@@ -5854,6 +5854,7 @@ impl Renderer {
         encoder: &mut wgpu::CommandEncoder,
         render_extent: (u32, u32),
         matrix: Mat4,
+        inverse_matrix: Mat4,
         unjittered_vp: Mat4,
         jitter: (f32, f32),
         reset_history: bool,
@@ -6541,7 +6542,7 @@ impl Renderer {
         };
         let params = FrameParams {
             eye: camera.pos,
-            inv_view_projection: matrix.inverse(),
+            inv_view_projection: inverse_matrix,
             view_projection: matrix,
             extent: render_extent,
             grid: plan.grid,
@@ -7123,6 +7124,7 @@ impl Renderer {
         target: &wgpu::TextureView,
         target_raw: &wgpu::TextureView,
         matrix: Mat4,
+        inverse_matrix: Mat4,
         camera: &Camera,
         w: u32,
         h: u32,
@@ -7316,7 +7318,7 @@ impl Renderer {
             &self.queue,
             &crate::water_gpu::WaterUniform {
                 matrix: matrix.to_cols_array_2d(),
-                inverse_matrix: matrix.inverse().to_cols_array_2d(),
+                inverse_matrix: inverse_matrix.to_cols_array_2d(),
                 eye_time: [camera.pos.x, camera.pos.y, camera.pos.z, frame.elapsed],
                 size: [
                     w as f32,
@@ -11756,6 +11758,7 @@ pub fn run(
                                     },
                                 },
                             };
+                            let inverse_world_matrix = world_matrix.inverse();
                             // Milliseconds per rendered frame, as the vendors want
                             // it: NGX scales how much it denoises / anti-aliases by
                             // how far content moves per frame
@@ -11796,6 +11799,7 @@ pub fn run(
                                 &world_view,
                                 &world_raw_view,
                                 world_matrix,
+                                inverse_world_matrix,
                                 &camera,
                                 world_extent.0,
                                 world_extent.1,
@@ -11832,6 +11836,7 @@ pub fn run(
                                     &mut ray_encoder,
                                     world_extent,
                                     world_matrix,
+                                    inverse_world_matrix,
                                     unjittered_vp,
                                     frame_jitter,
                                     camera_jumped,
