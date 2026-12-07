@@ -3243,11 +3243,19 @@ impl GpuPage {
         reflected: bool,
         frustum: &[[f32; 4]; 6],
         sdr_only: bool,
+        execute_bundle: bool,
     ) {
         let frustum = cached_culling_frustum(*frustum);
         let variant = usize::from(sdr_only);
         if let Some(cull) = list.gpu_cull.as_ref() {
             if cull.prepared[variant] {
+                if execute_bundle {
+                    let bundle_slot = variant * 2 + usize::from(reflected);
+                    if let Some(bundle) = list.gpu_bundles[bundle_slot].as_ref() {
+                        pass.execute_bundles(std::iter::once(bundle));
+                        return;
+                    }
+                }
                 let mut cursor = 0usize;
                 while cursor < list.cmds.len() {
                     let page_index = list.cmds[cursor].page;
@@ -3284,6 +3292,12 @@ impl GpuPage {
         else {
             return;
         };
+        if execute_bundle {
+            if let Some(bundle) = visible.bundles[usize::from(reflected)].as_ref() {
+                pass.execute_bundles(std::iter::once(bundle));
+                return;
+            }
+        }
         if !visible.indirect.is_empty() {
             for batch in &visible.indirect {
                 let page = &pages[batch.page];
@@ -3385,6 +3399,61 @@ impl GpuPage {
         });
     }
 
+    /// Build the regular/reflected render bundles for a cached local-page
+    /// visibility result. A cache hit reuses both bundles without re-recording.
+    pub fn prepare_selected_culled_bundles(
+        &mut self,
+        device: &wgpu::Device,
+        format: wgpu::TextureFormat,
+        regular_pipeline: &wgpu::RenderPipeline,
+        sdr_pipeline: &wgpu::RenderPipeline,
+        view: Pass,
+        frustum: &[[f32; 4]; 6],
+        sdr_only: bool,
+    ) {
+        let frustum = cached_culling_frustum(*frustum);
+        let Some(visible) = self.visible_cache.iter_mut().rev().find(|entry| {
+            entry.frustum == frustum && entry.view == view && entry.sdr_only == sdr_only
+        }) else {
+            return;
+        };
+        if visible.runs.is_empty() {
+            return;
+        }
+        let pipeline = if sdr_only { sdr_pipeline } else { regular_pipeline };
+        for reflected in [false, true] {
+            let slot = usize::from(reflected);
+            if visible.bundles[slot].is_some() {
+                continue;
+            }
+            let mut encoder =
+                scenery_bundle_encoder(device, format, "local scenery visibility bundle");
+            encoder.set_pipeline(pipeline);
+            encoder.set_bind_group(
+                0,
+                if reflected { &self.reflected } else { &self.normal },
+                &[],
+            );
+            encoder.set_vertex_buffer(0, self.vertex.slice(..));
+            encoder.set_index_buffer(self.index.slice(..), self.index_format);
+            if let Some(args) = visible.indirect.as_ref() {
+                for command_index in 0..visible.runs.len() {
+                    encoder.draw_indexed_indirect(
+                        args,
+                        command_index as u64 * crate::indirect_args::DRAW_ARGS,
+                    );
+                }
+            } else {
+                for &(start, end) in &visible.runs {
+                    encoder.draw_indexed(start..end, 0, 0..1);
+                }
+            }
+            visible.bundles[slot] = Some(encoder.finish(&wgpu::RenderBundleDescriptor {
+                label: Some("local scenery visibility bundle"),
+            }));
+        }
+    }
+
     pub fn draw_selected_culled<'a>(
         &'a self,
         pass: &mut wgpu::RenderPass<'a>,
@@ -3392,6 +3461,7 @@ impl GpuPage {
         view: Pass,
         frustum: &[[f32; 4]; 6],
         sdr_only: bool,
+        execute_bundle: bool,
     ) {
         let frustum = cached_culling_frustum(*frustum);
         let Some(visible) = self.visible_cache.iter().rev().find(|entry| {
@@ -3401,6 +3471,12 @@ impl GpuPage {
         };
         if visible.runs.is_empty() {
             return;
+        }
+        if execute_bundle {
+            if let Some(bundle) = visible.bundles[usize::from(reflected)].as_ref() {
+                pass.execute_bundles(std::iter::once(bundle));
+                return;
+            }
         }
         pass.set_bind_group(
             0,
