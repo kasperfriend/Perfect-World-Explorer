@@ -43,11 +43,10 @@ pub fn prepare<'a>(
     // equivalent still fail here instead of being approximated.
     crate::model_queue::blend_factor(settings.source_blend)?;
     crate::model_queue::blend_factor(settings.destination_blend)?;
-    if settings.original_color >> 24 != 255
-        || asset.mesh_tints.values().any(|color| color >> 24 != 255)
-    {
-        return Err("ordinary model draw requires opaque ARGB color overrides".into());
-    }
+    // Native ECM/CUS color overrides are ARGB values, but the ordinary
+    // material path consumes only RGB. Mesh opacity is calculated separately
+    // from material and texture alpha, so the stored high byte is not an
+    // opacity constraint and must be preserved unchanged.
     let expected: usize = asset.skins.iter().map(|s| s.data.meshes.len()).sum();
     if poses.len() != expected {
         return Err("model pose does not cover every retained mesh".into());
@@ -116,9 +115,8 @@ pub fn prepare<'a>(
         } else {
             asset.mesh_color(pose.skin, pose.mesh, settings.original_color)
         };
-        if color >> 24 != 255 {
-            return Err("ordinary model draw requires an opaque mesh color".into());
-        }
+        // Preserve the full native ARGB value. The renderer uses its RGB
+        // bytes for tinting; opacity is supplied by the material/texture path.
         let mut vertices = Vec::with_capacity(if gpu_skin { 0 } else { pose.vertices.len() });
         for (index, source) in mesh.vertices.iter().enumerate() {
             // A GPU-skinned pose references immutable source position/normal;
@@ -264,6 +262,27 @@ mod tests {
         assert_eq!(p[0].indices.as_ref(), [0, 1, 2]);
     }
     #[test]
+    fn native_argb_color_overrides_keep_their_high_byte_without_rejecting_the_draw() {
+        let (mut asset, poses) = fixture();
+        asset.descriptor.original_color = Some(0x2080a0c0);
+        asset.mesh_tints.insert((0, 0), 0x4080a0c0);
+
+        let prepared = prepare(&asset, &poses).unwrap();
+        assert_eq!(prepared[0].color, 0x4080a0c0);
+    }
+
+    #[test]
+    fn dedicated_face_shader_accepts_nonopaque_argb_without_changing_opacity() {
+        let (mut asset, poses) = fixture();
+        let face = FaceShader::Face { color: 0x2080a0c0 };
+        asset.face_shaders.insert((0, 0), face.clone());
+
+        let prepared = prepare(&asset, &poses).unwrap();
+        assert_eq!(prepared[0].color, u32::MAX);
+        assert_eq!(prepared[0].face_shader, Some(&face));
+    }
+
+    #[test]
     fn native_face_shader_owns_skin_color_without_generic_material_tint() {
         let (mut asset, poses) = fixture();
         let color = 0xfff6f0e9;
@@ -374,11 +393,11 @@ mod tests {
         assert!(prepare(&asset, &duplicates).is_err());
     }
     #[test]
-    fn rejects_unverified_overrides_and_invalid_indices_or_floats() {
+    fn rejects_unsupported_blends_invalid_indices_and_nonfinite_geometry() {
         for kind in 0..7 {
             let (mut a, mut p) = fixture();
             match kind {
-                0 => a.descriptor.original_color = Some(0x80808080),
+                0 => a.descriptor.source_blend = Some(11),
                 1 => a.descriptor.destination_blend = Some(11),
                 2 => a.skins[0].data.meshes[0].material = -1,
                 3 => a.skins[0].data.meshes[0].texture = -2,
