@@ -1022,8 +1022,12 @@ mod tests {
     }
 
     fn put_string(bytes: &mut Vec<u8>, value: &str) {
-        put_u32(bytes, value.len() as u32);
-        bytes.extend_from_slice(value.as_bytes());
+        // SMD string tables are GBK. Keep Chinese track fixtures faithful to
+        // the client format instead of feeding UTF-8 into its decoder.
+        let (encoded, _, had_errors) = encoding_rs::GBK.encode(value);
+        assert!(!had_errors, "test fixture contains text outside GBK");
+        put_u32(bytes, encoded.len() as u32);
+        bytes.extend_from_slice(&encoded);
     }
 
     fn rig_files(skin_count: u32) -> (Vec<u8>, Vec<u8>, Vec<u8>) {

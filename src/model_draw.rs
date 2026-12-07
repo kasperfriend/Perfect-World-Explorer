@@ -381,7 +381,7 @@ mod tests {
                 0 => a.descriptor.original_color = Some(0x80808080),
                 1 => a.descriptor.destination_blend = Some(11),
                 2 => a.skins[0].data.meshes[0].material = -1,
-                3 => a.skins[0].data.meshes[0].texture = -1,
+                3 => a.skins[0].data.meshes[0].texture = -2,
                 4 => a.skins[0].data.meshes[0].indices[2] = 99,
                 5 => p[0].vertices[0].position[0] = f32::NAN,
                 _ => a.skins[0].data.meshes[0].vertices[0].uv[1] = f32::INFINITY,
