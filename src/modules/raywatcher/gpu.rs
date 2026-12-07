@@ -51,7 +51,7 @@ pub struct RayParams {
     pub tuning: [f32; 4],
     /// `x` roughness cutoff, `y` effect bits, `z` bias, `w` unused.
     pub effects: [f32; 4],
-    /// `x` fog start, `y` fog end, `z` AO radius, `w` unused.
+    /// `x` fog start, `y` fog end, `z` AO radius, `w` regional underwater fog end.
     pub fog: [f32; 4],
     /// `x` triangle count, `y` node count, `z` material count, `w` debug view mode.
     pub counts: [f32; 4],
@@ -61,9 +61,8 @@ pub struct RayParams {
     pub point_lights_pos_rad: [[f32; 4]; 128],
     /// Matching light colours: `rgb` colour, `w` intensity.
     pub point_lights_col_int: [[f32; 4]; 128],
-    /// Conservative world-space point-light BVH metadata and nodes. Leaf nodes
-    /// reference ranges in point_light_order; internal nodes use left=index+1
-    /// and max.w=right-child, matching the scene BVH encoding.
+    /// Conservative world-space point-light BVH metadata: `x` active node count,
+    /// `w` regional underwater fog end for native water Fresnel parity.
     pub point_light_bvh_meta: [f32; 4],
     pub point_light_bvh_min: [[f32; 4]; 63],
     pub point_light_bvh_max: [[f32; 4]; 63],
@@ -307,7 +306,7 @@ impl RayParams {
                 config.bias,
                 if plan.replace_raster { 0. } else { 1. },
             ],
-            fog: [fog.0, fog.1, 5.0, 0.],
+            fog: [fog.0, fog.1, 5.0, 0.0],
             counts: [
                 counts[0] as f32,
                 counts[1] as f32,
@@ -322,7 +321,12 @@ impl RayParams {
             ],
             point_lights_pos_rad: pl_pos_rad,
             point_lights_col_int: pl_col_int,
-            point_light_bvh_meta: [light_bvh_nodes.len() as f32, 0.0, 0.0, 0.0],
+            point_light_bvh_meta: [
+                light_bvh_nodes.len() as f32,
+                0.0,
+                0.0,
+                params.water_fog_end.max(1e-6),
+            ],
             point_light_bvh_min: light_bvh_min,
             point_light_bvh_max: light_bvh_max,
             point_light_order: light_order,
@@ -1811,7 +1815,18 @@ fn trace_pass(@builtin(global_invocation_id) id: vec3<u32>) {
             let f0 = select(0.04, 0.0204, is_water);
             let m = 1.0 - clamp(dot(-view_dir, h), 0.0, 1.0);
             let m2 = m * m;
-            let fresnel = f0 + (1.0 - f0) * (m2 * m2 * m);
+            let native_min_reflect = clamp(
+                0.23 * max(params.eye.y - point.y, 0.0) / max(params.fog.w, 1e-6),
+                0.11,
+                0.23,
+            );
+            // Native water enforces an 11..23% camera-height-dependent mirror
+            // floor. A physical 2.04% dielectric F0 alone makes the replaced
+            // raster mirror disappear and leaves water looking transparent.
+            let fresnel = max(
+                f0 + (1.0 - f0) * (m2 * m2 * m),
+                select(0.0, native_min_reflect, is_water),
+            );
             let trim_scale = 1.0;
             let refl_max_t = select(min(params.lens.y, 180.0), min(params.lens.y, 900.0), is_water);
             let rhit = closest_hit(ray_origin, reflect_dir, bias, refl_max_t);
@@ -1845,7 +1860,8 @@ fn trace_pass(@builtin(global_invocation_id) id: vec3<u32>) {
                 refl_dist = rhit.t;
             } else {
                 let sky_col = sample_sky_reflection(reflect_dir);
-                refl_col = sky_col * (fresnel * trim_scale * 0.65 * (1.0 - fog_t));
+                let sky_reflection_scale = select(0.65, 1.0, is_water);
+                refl_col = sky_col * (fresnel * trim_scale * sky_reflection_scale * (1.0 - fog_t));
             }
             if (bits_lighting && pl_count > 0u && fog_t < 0.92) {
                 let fx_refl = trace_effect_light_reflections(ray_origin, reflect_dir, eff_max_t, pl_count);
@@ -6971,6 +6987,7 @@ mod phase_r1_tests {
             sun: super::super::frame::Sun::from_lighting(&lighting),
             celestial_shafts: super::super::frame::CelestialShafts::default(),
             fog_ambient: lighting.environment(),
+            water_fog_end: 500.0,
             lighting,
             bounces: 2,
             samples: 1,
@@ -6981,6 +6998,7 @@ mod phase_r1_tests {
         assert_eq!(packed.point_lights_pos_rad[127][0], 127.0);
         assert_eq!(packed.point_lights_col_int[127][3], 3.0);
         assert_eq!(packed.point_light_bvh_meta[0] as usize, 63);
+        assert_eq!(packed.point_light_bvh_meta[3], params.water_fog_end);
         let mut packed_indices = Vec::new();
         for group in packed.point_light_order {
             packed_indices.extend(group);
@@ -7196,6 +7214,7 @@ mod phase_r1_tests {
             sun: super::super::frame::Sun::from_lighting(&lighting),
             celestial_shafts: super::super::frame::CelestialShafts::default(),
             fog_ambient: lighting.environment(),
+            water_fog_end: 500.0,
             lighting,
             bounces: 1,
             samples: 1,
@@ -7302,12 +7321,20 @@ mod shader_optimization_regression_tests {
             .contains("if (bits_reflections && is_water && roughness <= params.effects.x"));
         assert!(RAY_SHADER.contains("is_water && dot(base_normal, view_dir) > 0.0"));
         assert!(RAY_SHADER.contains("select(0.04, 0.0204, is_water)"));
+        // The WGSL layout stores the regional water-fog end in fog.w;
+        // the DXR parameter layout keeps it in point_light_bvh_meta.w.
+        assert!(RAY_SHADER.contains("max(params.fog.w, 1e-6)"));
+        assert!(RAY_SHADER.contains("select(0.0, native_min_reflect, is_water)"));
+        assert!(RAY_SHADER.contains("select(0.65, 1.0, is_water)"));
         assert!(!RAY_SHADER.contains("complexity = max(complexity, 0.42)"));
         assert!(dxr.contains("if (is_water && !trace_water_reflection)"));
         assert!(dxr.contains("float3 h = refl_base_n;"));
         assert!(dxr.contains("if (!is_water)"));
         assert!(dxr.contains("if (is_water && dot(normal, view_dir) > 0.0)"));
         assert!(dxr.contains("is_water ? 0.0204"));
+        assert!(dxr.contains("params.point_light_bvh_meta.w"));
+        assert!(dxr.contains("is_water ? native_min_reflect : 0.0"));
+        assert!(dxr.contains("is_water ? 1.0 : 0.65"));
         assert!(!dxr.contains("complexity = max(complexity, 0.42)"));
     }
 

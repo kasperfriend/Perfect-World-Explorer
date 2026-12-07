@@ -7,6 +7,8 @@
 #![allow(dead_code)]
 #[path = "../bmd_baked.rs"]
 mod bmd_baked;
+#[path = "../lod_policy.rs"]
+mod lod_policy;
 #[path = "../scenery_visibility.rs"]
 mod scenery_visibility;
 use scenery_visibility::{

@@ -6,6 +6,7 @@
 //! alpha meshes use the model's authored D3D8 blend factors and are submitted
 //! through the retail alpha insertion order by `world_models_gpu`. Hidden meshes
 //! are not submitted at all.
+use bytemuck::Zeroable;
 use std::sync::atomic::{AtomicU32, Ordering};
 use wgpu::util::DeviceExt;
 
@@ -16,7 +17,7 @@ use crate::{
     model_texture_gpu,
 };
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub struct Frame {
     pub blend_enabled: bool,
     pub matrix: [[f32; 4]; 4],
@@ -224,6 +225,9 @@ pub struct Draw {
     blend_enabled: bool,
     receiver: std::sync::Arc<raster::Receiver>,
     alpha_receiver: Option<std::sync::Arc<raster::Receiver>>,
+    cluster_lighting: std::sync::Arc<raster::ClusterLightingBuffers>,
+    alpha_cluster_lighting: Option<std::sync::Arc<raster::ClusterLightingBuffers>>,
+    cluster_lighting_hash: std::cell::Cell<Option<u64>>,
     /// Indexed by prepared-mesh position; `None` is a hidden queue mesh.
     meshes: Vec<Option<Mesh>>,
     /// Pose index each retained mesh was built from, in the same order as
@@ -234,43 +238,156 @@ pub struct Draw {
     /// Immutable opaque commands recorded once; mutable GPU buffer contents are
     /// still updated in place for animation and per-view constants.
     opaque_bundles: Vec<wgpu::RenderBundle>,
+    /// Per-view bundles for the current opaque instance count; rebuilt only
+    /// when batch membership changes, never when instance transforms move.
+    opaque_instanced_bundles: Option<Vec<wgpu::RenderBundle>>,
+    opaque_instanced_count: u32,
     active_uniform_slot: AtomicU32,
+    /// Shared contiguous material/light records, laid out by view then submesh.
+    uniform: std::sync::Arc<crate::mem_stats::TrackedGpuBuffer>,
+    uniform_mesh_stride: u64,
+    uniform_slot_stride: u64,
+    uniform_base_offset: u64,
+    uniform_upload_size: u64,
+    /// Releases the arena range when this retained draw is dropped.
+    _frame_model_allocation: FrameModelRecordLease,
+    /// Reused CPU bytes for one whole per-view upload.
+    uniform_upload_scratch: std::cell::RefCell<Vec<u8>>,
     /// Dynamic instance count; the shared storage buffer is retained by every
     /// mesh binding in this draw and starts with one identity transform.
     instance_count: std::cell::Cell<u32>,
+    /// Input/output and culling streams shared by every mesh in an opaque batch.
+    instance_buffer: std::sync::Arc<crate::mem_stats::TrackedGpuBuffer>,
+    culled_instance_buffer: std::sync::Arc<crate::mem_stats::TrackedGpuBuffer>,
+    instance_cull_bounds: crate::mem_stats::TrackedGpuBuffer,
+    instance_cull_args: crate::mem_stats::TrackedGpuBuffer,
+    instance_cull_mesh_count: u32,
+    instance_culling_enabled: std::cell::Cell<bool>,
+    /// Last submitted transforms; static instance groups upload only on change.
+    instance_cache: std::cell::RefCell<Vec<raster::InstanceData>>,
     /// Reused uniform payloads avoid per-frame allocations on camera turns.
     constant_scratch: std::cell::RefCell<Vec<raster::Params>>,
+    /// Exact Frame key per view ring slot; immutable Draw materials need no rebuild on a hit.
+    last_frames: std::cell::RefCell<[Option<Frame>; raster::VIEW_UNIFORM_SLOTS]>,
     // Queue writes copy the bytes, so one vertex Vec can serve every submesh/frame.
     scratch_vertices: std::cell::RefCell<Vec<raster::Vertex>>,
-    // Keep authored textures alive and share repeated per-skin texture slots.
-    textures: Vec<std::sync::Arc<model_texture_gpu::TrackedTexture>>,
+    /// Palette identities already uploaded during the current pose update.
+    palette_upload_scratch: Vec<(usize, usize)>,
+    /// Per-mesh compute constants share one aligned allocation and one upload.
+    skin_params_buffer: std::sync::Arc<crate::mem_stats::TrackedGpuBuffer>,
+    skin_params_stride: u64,
+    skin_params_upload_scratch: std::cell::RefCell<Vec<u8>>,
+    /// Original texture handles backing single-layer views and shared array layers.
+    /// Keeping them here pins their tracked GPU allocations for this draw's lifetime.
+    _source_textures: Vec<std::sync::Arc<model_texture_gpu::TrackedTexture>>,
+    /// Shared compatible texture arrays backing the material D2Array views.
+    texture_arrays: Vec<std::sync::Arc<crate::model_frame_gpu::ModelTextureArray>>,
+    texture_count: usize,
 }
 /// Pipeline objects are immutable; thousands of placements must not each
 /// compile and retain the same opaque/alpha pipelines.
 #[derive(Default)]
-pub struct ReceiverCache(std::collections::HashMap<String, std::sync::Arc<raster::Receiver>>);
+pub struct ReceiverCache {
+    pipelines: std::collections::HashMap<String, std::sync::Arc<raster::Receiver>>,
+    frame_model_data: Vec<std::sync::Arc<crate::model_frame_gpu::FrameGlobalModelData>>,
+    /// Texture arrays shared by retained draws; source Arcs prevent pointer-key reuse.
+    shared_texture_layers: std::collections::HashMap<usize, SharedTextureLayer>,
+}
+struct SharedTextureLayer {
+    source: std::sync::Arc<model_texture_gpu::TrackedTexture>,
+    array: std::sync::Arc<crate::model_frame_gpu::ModelTextureArray>,
+    view: std::sync::Arc<wgpu::TextureView>,
+    layer: u32,
+}
+struct FrameModelRecordLease {
+    arena: std::sync::Arc<crate::model_frame_gpu::FrameGlobalModelData>,
+    first: u32,
+    count: u32,
+}
+impl Drop for FrameModelRecordLease {
+    fn drop(&mut self) {
+        self.arena.release_records(self.first, self.count);
+    }
+}
 impl ReceiverCache {
+    fn allocate_frame_model_records(
+        &mut self,
+        device: &wgpu::Device,
+        count: u32,
+    ) -> Result<
+        (
+            std::sync::Arc<crate::model_frame_gpu::FrameGlobalModelData>,
+            u32,
+            FrameModelRecordLease,
+        ),
+        String,
+    > {
+        for arena in &self.frame_model_data {
+            if let Ok(first) = arena.allocate_records(count) {
+                let arena = std::sync::Arc::clone(arena);
+                let lease = FrameModelRecordLease {
+                    arena: std::sync::Arc::clone(&arena),
+                    first,
+                    count: count.max(1),
+                };
+                return Ok((arena, first, lease));
+            }
+        }
+        let arena = std::sync::Arc::new(crate::model_frame_gpu::FrameGlobalModelData::new(
+            device,
+            count.max(8192),
+            raster::VIEW_UNIFORM_SLOTS as u32,
+        )?);
+        let first = arena.allocate_records(count)?;
+        self.frame_model_data.push(std::sync::Arc::clone(&arena));
+        let lease = FrameModelRecordLease {
+            arena: std::sync::Arc::clone(&arena),
+            first,
+            count: count.max(1),
+        };
+        Ok((arena, first, lease))
+    }
     /// Drop pipelines which no live receiving draw owns. Kept draws pin their
     /// shared receivers; re-entering a cold region can recreate its variants.
     pub fn trim_unreferenced(&mut self) {
-        self.0
+        self.pipelines
             .retain(|_, receiver| std::sync::Arc::strong_count(receiver) > 1);
+
+        // Every cache entry owns one array Arc; a live Draw owns one additional
+        // Arc per distinct array. Drop all layer/source references once no Draw
+        // retains that array, keeping region streaming from growing this cache
+        // without bound.
+        let mut array_entries = std::collections::HashMap::<usize, (usize, usize)>::new();
+        for shared in self.shared_texture_layers.values() {
+            let identity = std::sync::Arc::as_ptr(&shared.array) as usize;
+            let entry = array_entries
+                .entry(identity)
+                .or_insert_with(|| (std::sync::Arc::strong_count(&shared.array), 0));
+            entry.1 += 1;
+        }
+        self.shared_texture_layers.retain(|_, shared| {
+            let identity = std::sync::Arc::as_ptr(&shared.array) as usize;
+            let Some((strong_count, entries)) = array_entries.get(&identity) else {
+                return false;
+            };
+            strong_count > entries
+        });
     }
 
     #[allow(dead_code)]
     pub fn len(&self) -> usize {
-        self.0.len()
+        self.pipelines.len()
     }
     fn get(
         &mut self,
         key: String,
         create: impl FnOnce() -> Result<raster::Receiver, String>,
     ) -> Result<std::sync::Arc<raster::Receiver>, String> {
-        if let Some(receiver) = self.0.get(&key) {
+        if let Some(receiver) = self.pipelines.get(&key) {
             return Ok(receiver.clone());
         }
         let receiver = std::sync::Arc::new(create()?);
-        self.0.insert(key, receiver.clone());
+        self.pipelines.insert(key, receiver.clone());
         Ok(receiver)
     }
 }
@@ -315,7 +432,7 @@ impl Draw {
     #[allow(clippy::too_many_arguments)]
     pub fn with_textures(
         device: &wgpu::Device,
-        _queue: &wgpu::Queue,
+        queue: &wgpu::Queue,
         format: wgpu::TextureFormat,
         depth: Option<(wgpu::TextureFormat, wgpu::CompareFunction)>,
         depth_write: bool,
@@ -351,7 +468,7 @@ impl Draw {
         };
         let settings = asset.descriptor.render_settings();
         // Validate every frame/material before allocating or uploading anything.
-        let params: Vec<_> = prepared
+        let mut params: Vec<_> = prepared
             .iter()
             .map(|m| frame.params(m.material, m.color, m.diffuse_alpha_only, m.face_shader))
             .collect::<Result<_, _>>()?;
@@ -427,6 +544,115 @@ impl Draw {
             };
             glosses.push(index);
         }
+        // Reuse array layers retained by ReceiverCache before grouping new
+        // textures. Pointer identity is stable because each cache entry keeps
+        // the source Arc alive for as long as its array layer is addressable.
+        let texture_count = textures.len();
+        let mut texture_views: Vec<Option<std::sync::Arc<wgpu::TextureView>>> =
+            (0..texture_count).map(|_| None).collect();
+        let mut texture_layers = vec![0u32; texture_count];
+        let mut texture_arrays: Vec<std::sync::Arc<crate::model_frame_gpu::ModelTextureArray>> =
+            Vec::new();
+        let mut groups: Vec<((u32, u32, u32, wgpu::TextureFormat), Vec<usize>)> = Vec::new();
+        for (index, texture) in textures.iter().enumerate() {
+            let identity = std::sync::Arc::as_ptr(texture) as usize;
+            if let Some(shared) = receivers.shared_texture_layers.get(&identity) {
+                if !std::sync::Arc::ptr_eq(&shared.source, texture) {
+                    return Err("shared model texture identity was unexpectedly reused".into());
+                }
+                texture_views[index] = Some(std::sync::Arc::clone(&shared.view));
+                texture_layers[index] = shared.layer;
+                if !texture_arrays
+                    .iter()
+                    .any(|array| std::sync::Arc::ptr_eq(array, &shared.array))
+                {
+                    texture_arrays.push(std::sync::Arc::clone(&shared.array));
+                }
+                continue;
+            }
+            let Some(key) = texture.array_compatibility() else {
+                continue;
+            };
+            if let Some((_, members)) = groups.iter_mut().find(|(candidate, _)| *candidate == key) {
+                if !members
+                    .iter()
+                    .any(|&member| std::sync::Arc::ptr_eq(&textures[member], texture))
+                {
+                    members.push(index);
+                }
+            } else {
+                groups.push((key, vec![index]));
+            }
+        }
+        let mut array_encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("share compatible model textures across retained draws"),
+        });
+        let mut copied_any = false;
+        let max_layers = device.limits().max_texture_array_layers.max(1) as usize;
+        for ((width, height, mip_count, format), members) in groups {
+            for chunk in members.chunks(max_layers) {
+                if chunk.len() < 2 {
+                    continue;
+                }
+                let mut array = crate::model_frame_gpu::ModelTextureArray::new(
+                    device,
+                    width,
+                    height,
+                    mip_count,
+                    chunk.len() as u32,
+                    format,
+                )?;
+                let mut inserted = Vec::with_capacity(chunk.len());
+                for &index in chunk {
+                    let layer = array.push_texture(&mut array_encoder, &textures[index])?;
+                    inserted.push((index, layer));
+                }
+                let array = std::sync::Arc::new(array);
+                let view = array.view_arc();
+                for (index, layer) in inserted {
+                    let identity = std::sync::Arc::as_ptr(&textures[index]) as usize;
+                    receivers.shared_texture_layers.insert(
+                        identity,
+                        SharedTextureLayer {
+                            source: std::sync::Arc::clone(&textures[index]),
+                            array: std::sync::Arc::clone(&array),
+                            view: std::sync::Arc::clone(&view),
+                            layer,
+                        },
+                    );
+                    texture_views[index] = Some(std::sync::Arc::clone(&view));
+                    texture_layers[index] = layer;
+                }
+                texture_arrays.push(array);
+                copied_any = true;
+            }
+        }
+        if copied_any {
+            queue.submit(Some(array_encoder.finish()));
+        }
+        // Resolve every alias through the cache after grouping: base,
+        // highlight and gloss paths can intentionally refer to the same Arc.
+        // Anything still ungrouped uses its original one-layer array view.
+        for (index, texture) in textures.iter().enumerate() {
+            if texture_views[index].is_some() {
+                continue;
+            }
+            let identity = std::sync::Arc::as_ptr(texture) as usize;
+            if let Some(shared) = receivers.shared_texture_layers.get(&identity) {
+                texture_views[index] = Some(std::sync::Arc::clone(&shared.view));
+                texture_layers[index] = shared.layer;
+            } else {
+                texture_views[index] = Some(std::sync::Arc::new(texture.single_layer_array_view()));
+            }
+        }
+        for index in 0..prepared.len() {
+            let base = loaded[index].0;
+            let highlight = highlights[index].unwrap_or(base);
+            let gloss = glosses[index].unwrap_or(base);
+            params[index].lod[1] = texture_layers[base] as f32;
+            params[index].lod[2] = texture_layers[highlight] as f32;
+            params[index].lod[3] = texture_layers[gloss] as f32;
+        }
         // Queue classification uses the recovered 1.4.2 rule. `0x7a5830`
         // reads `invisible`, `transparency` and the authored blend pair from
         // the model instance and the shader/alpha texture flags from the mesh's
@@ -476,7 +702,46 @@ impl Draw {
             )?),
             None => None,
         };
+        let cluster_lighting = receiver.create_cluster_lighting(device)?;
+        let alpha_cluster_lighting = alpha_receiver
+            .as_ref()
+            .map(|alpha_receiver| alpha_receiver.create_cluster_lighting(device))
+            .transpose()?;
         let mut meshes = Vec::with_capacity(prepared.len());
+        let record_count = u32::try_from(prepared.len().max(1))
+            .map_err(|_| "too many model meshes for frame-global storage")?;
+        let (frame_model_data, first_record, frame_model_allocation) =
+            receivers.allocate_frame_model_records(device, record_count)?;
+        let uniform_mesh_stride = frame_model_data.record_stride();
+        let uniform_slot_stride = frame_model_data.view_stride();
+        let uniform_base_offset = first_record as u64 * uniform_mesh_stride;
+        let uniform_upload_size = uniform_mesh_stride
+            .checked_mul(record_count as u64)
+            .ok_or("frame model upload size overflow")?;
+        let required_end = uniform_base_offset
+            .checked_add(uniform_slot_stride * (raster::VIEW_UNIFORM_SLOTS as u64 - 1))
+            .and_then(|offset| offset.checked_add(uniform_upload_size))
+            .ok_or("frame model arena range overflow")?;
+        if uniform_slot_stride > u32::MAX as u64
+            || required_end > frame_model_data.buffer().size()
+            || uniform_upload_size > usize::MAX as u64
+        {
+            return Err("frame-global model arena range exceeds device limits".into());
+        }
+        let uniform = std::sync::Arc::clone(frame_model_data.buffer());
+        let mut uniform_initial = vec![0u8; uniform_upload_size as usize];
+        for (mesh_index, params) in params.iter().enumerate() {
+            let start = mesh_index * uniform_mesh_stride as usize;
+            let bytes = bytemuck::bytes_of(params);
+            uniform_initial[start..start + bytes.len()].copy_from_slice(bytes);
+        }
+        for view_slot in 0..raster::VIEW_UNIFORM_SLOTS {
+            queue.write_buffer(
+                &uniform,
+                uniform_base_offset + view_slot as u64 * uniform_slot_stride,
+                &uniform_initial,
+            );
+        }
         let initial_instances =
             vec![raster::InstanceData::identity(); raster::InstanceData::CAPACITY];
         let instance_buffer = std::sync::Arc::new(crate::mem_stats::TrackedGpuBuffer::new(
@@ -487,7 +752,54 @@ impl Draw {
             }),
             crate::mem_stats::Category::Other,
         ));
+        let culled_instance_buffer = std::sync::Arc::new(crate::mem_stats::TrackedGpuBuffer::new(
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("compacted visible model instance transforms"),
+                size: (std::mem::size_of::<raster::InstanceData>() * raster::InstanceData::CAPACITY)
+                    as u64,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }),
+            crate::mem_stats::Category::Other,
+        ));
+        let initial_instance_bounds = vec![
+            raster::InstanceCullBounds {
+                sphere: [0.0, 0.0, 0.0, 0.0],
+            };
+            raster::InstanceData::CAPACITY
+        ];
+        let instance_cull_bounds = crate::mem_stats::TrackedGpuBuffer::new(
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("static model instance world-space bounds"),
+                contents: bytemuck::cast_slice(&initial_instance_bounds),
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            }),
+            crate::mem_stats::Category::Other,
+        );
+        let skin_params_stride = raster::aligned_uniform_stride(
+            std::mem::size_of::<raster::SkinParams>() as u64,
+            u64::from(device.limits().min_uniform_buffer_offset_alignment),
+        );
+        let skin_params_bytes = skin_params_stride
+            .checked_mul(prepared.len().max(1) as u64)
+            .ok_or("model skin parameter arena size overflow")?;
+        if skin_params_bytes > device.limits().max_buffer_size
+            || skin_params_bytes > usize::MAX as u64
+        {
+            return Err("model skin parameter arena exceeds device limits".into());
+        }
+        let skin_params_initial = vec![0u8; skin_params_bytes as usize];
+        let skin_params_buffer = std::sync::Arc::new(crate::mem_stats::TrackedGpuBuffer::new(
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("draw-level GPU skin dispatch parameters"),
+                contents: &skin_params_initial,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            }),
+            crate::mem_stats::Category::Other,
+        ));
         let mut alpha_meshes = Vec::new();
+        let mut shared_skin_palettes =
+            std::collections::HashMap::<usize, std::sync::Arc<raster::SkinPaletteBuffer>>::new();
         for index in 0..prepared.len() {
             let m = &prepared[index];
             let state = states[index];
@@ -497,11 +809,15 @@ impl Draw {
             }
             let (texture, alpha_texture) = loaded[index];
             let bounds = initial_bounds(asset, m.skin, m.mesh)?;
-            let view = textures[texture].create_view(&Default::default());
-            let highlight =
-                textures[highlights[index].unwrap_or(texture)].create_view(&Default::default());
-            let gloss =
-                textures[glosses[index].unwrap_or(texture)].create_view(&Default::default());
+            let view = texture_views[texture]
+                .as_ref()
+                .ok_or("base model texture view was not prepared")?;
+            let highlight = texture_views[highlights[index].unwrap_or(texture)]
+                .as_ref()
+                .ok_or("highlight model texture view was not prepared")?;
+            let gloss = texture_views[glosses[index].unwrap_or(texture)]
+                .as_ref()
+                .ok_or("gloss model texture view was not prepared")?;
             let alpha = state.queue == model_queue::Queue::Alpha;
             let retained_mesh = if let Some(gpu_skin) = m.gpu_skin.as_ref() {
                 let source = asset
@@ -509,13 +825,30 @@ impl Draw {
                     .get(m.skin)
                     .and_then(|skin| skin.data.meshes.get(m.mesh))
                     .ok_or("GPU-skinned draw lost its source SKI mesh")?;
-                receiver.new_skinned_mesh(device, source, m.indices.as_ref(), gpu_skin)?
+                let palette_key = std::sync::Arc::as_ptr(&gpu_skin.remap) as usize;
+                let palette = if let Some(palette) = shared_skin_palettes.get(&palette_key) {
+                    std::sync::Arc::clone(palette)
+                } else {
+                    let palette = receiver.create_skin_palette(device, gpu_skin)?;
+                    shared_skin_palettes.insert(palette_key, std::sync::Arc::clone(&palette));
+                    palette
+                };
+                receiver.new_skinned_mesh_with_shared_params(
+                    device,
+                    source,
+                    m.indices.as_ref(),
+                    gpu_skin,
+                    palette,
+                    std::sync::Arc::clone(&skin_params_buffer),
+                    index as u64 * skin_params_stride,
+                )?
             } else {
                 let vertices = vertices(m, frame.vertex_fog);
                 raster::Mesh::new(device, &vertices, m.indices.as_ref())?
             };
+            let mesh_uniform_base_offset = uniform_base_offset + index as u64 * uniform_mesh_stride;
             let binding = match &alpha_receiver {
-                Some(receiver) if alpha => receiver.binding(
+                Some(alpha_receiver) if alpha => alpha_receiver.binding_in_arena_with_clusters(
                     device,
                     &view,
                     &highlight,
@@ -523,8 +856,17 @@ impl Draw {
                     sampler,
                     &params[index],
                     &instance_buffer,
+                    &culled_instance_buffer,
+                    &uniform,
+                    mesh_uniform_base_offset,
+                    uniform_slot_stride as u32,
+                    std::sync::Arc::clone(
+                        alpha_cluster_lighting
+                            .as_ref()
+                            .ok_or("alpha model receiver has no clustered-light binding")?,
+                    ),
                 ),
-                _ => receiver.binding(
+                _ => receiver.binding_in_arena_with_clusters(
                     device,
                     &view,
                     &highlight,
@@ -532,6 +874,11 @@ impl Draw {
                     sampler,
                     &params[index],
                     &instance_buffer,
+                    &culled_instance_buffer,
+                    &uniform,
+                    mesh_uniform_base_offset,
+                    uniform_slot_stride as u32,
+                    std::sync::Arc::clone(&cluster_lighting),
                 ),
             }?;
             if alpha {
@@ -561,6 +908,47 @@ impl Draw {
                 }
             })
             .collect();
+        let mut instance_draw_args: Vec<raster::DrawIndexedArgs> = meshes
+            .iter()
+            .enumerate()
+            .filter_map(|(index, mesh)| {
+                if alpha_meshes.binary_search(&index).is_ok() {
+                    return None;
+                }
+                mesh.as_ref().map(|mesh| raster::DrawIndexedArgs {
+                    index_count: mesh.indices.len() as u32,
+                    instance_count: 0,
+                    first_index: 0,
+                    base_vertex: 0,
+                    first_instance: 0,
+                })
+            })
+            .collect();
+        let instance_cull_mesh_count = instance_draw_args.len() as u32;
+        if instance_draw_args.is_empty() {
+            instance_draw_args.push(raster::DrawIndexedArgs {
+                index_count: 0,
+                instance_count: 0,
+                first_index: 0,
+                base_vertex: 0,
+                first_instance: 0,
+            });
+        }
+        let mut instance_cull_output = Vec::with_capacity(
+            std::mem::size_of::<u32>() + std::mem::size_of_val(instance_draw_args.as_slice()),
+        );
+        instance_cull_output.extend_from_slice(bytemuck::bytes_of(&0u32));
+        instance_cull_output.extend_from_slice(bytemuck::cast_slice(&instance_draw_args));
+        let instance_cull_args = crate::mem_stats::TrackedGpuBuffer::new(
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("static model cull counter and indirect draw arguments"),
+                contents: &instance_cull_output,
+                usage: wgpu::BufferUsages::STORAGE
+                    | wgpu::BufferUsages::INDIRECT
+                    | wgpu::BufferUsages::COPY_DST,
+            }),
+            crate::mem_stats::Category::Other,
+        );
         let opaque_bundles = if opaque_meshes.is_empty() {
             Vec::new()
         } else {
@@ -570,17 +958,234 @@ impl Draw {
             blend_enabled: frame.blend_enabled,
             receiver,
             alpha_receiver,
+            cluster_lighting,
+            alpha_cluster_lighting,
+            cluster_lighting_hash: std::cell::Cell::new(None),
             meshes,
             pose_of,
             alpha_meshes,
             opaque_bundles,
+            opaque_instanced_bundles: None,
+            opaque_instanced_count: 1,
             active_uniform_slot: AtomicU32::new(frame.uniform_slot() as u32),
+            uniform,
+            uniform_mesh_stride,
+            uniform_slot_stride,
+            uniform_base_offset,
+            uniform_upload_size,
+            _frame_model_allocation: frame_model_allocation,
+            uniform_upload_scratch: std::cell::RefCell::new(vec![0; uniform_upload_size as usize]),
             instance_count: std::cell::Cell::new(1),
-            constant_scratch: std::cell::RefCell::new(Vec::new()),
-            scratch_vertices: std::cell::RefCell::new(Vec::new()),
-            textures,
+            instance_buffer,
+            culled_instance_buffer,
+            instance_cull_bounds,
+            instance_cull_args,
+            instance_cull_mesh_count,
+            instance_culling_enabled: std::cell::Cell::new(false),
+            instance_cache: std::cell::RefCell::new(Vec::with_capacity(
+                raster::InstanceData::CAPACITY,
+            )),
+            constant_scratch: std::cell::RefCell::new(Vec::with_capacity(prepared.len())),
+            last_frames: std::cell::RefCell::new([None; raster::VIEW_UNIFORM_SLOTS]),
+            scratch_vertices: std::cell::RefCell::new(Vec::with_capacity(
+                prepared
+                    .iter()
+                    .map(|mesh| mesh.vertex_count)
+                    .max()
+                    .unwrap_or(0),
+            )),
+            palette_upload_scratch: Vec::with_capacity(shared_skin_palettes.len()),
+            skin_params_buffer,
+            skin_params_stride,
+            skin_params_upload_scratch: std::cell::RefCell::new(vec![
+                0;
+                skin_params_stride as usize
+                    * prepared.len().max(1)
+            ]),
+            _source_textures: textures,
+            texture_arrays,
+            texture_count,
         })
     }
+    /// Check whether any retained SKI palette needs a different action clip.
+    /// The draw can be recreated from the current pose while reusing its
+    /// receiver pipelines, texture cache and shared material arrays.
+    pub fn requires_rebuild_for_pose_animations(
+        &self,
+        poses: &[PosedMesh],
+    ) -> Result<bool, String> {
+        for (index, mesh) in self.meshes.iter().enumerate() {
+            let Some(mesh) = mesh else {
+                continue;
+            };
+            let pose = poses
+                .get(self.pose_of[index])
+                .ok_or("model pose does not cover every retained mesh")?;
+            match (&pose.gpu_skin, mesh.mesh.is_gpu_skinned()) {
+                (Some(gpu_skin), true) => {
+                    if !self.receiver.animation_clip_matches(&mesh.mesh, gpu_skin)? {
+                        return Ok(true);
+                    }
+                }
+                (None, false) => {}
+                _ => return Err("model pose skin mode changed; rebuild retained draw".into()),
+            }
+        }
+        Ok(false)
+    }
+
+    /// Update the single world-space light cluster for this retained model.
+    /// Candidate selection is supplied by the scene grid; the shared builder
+    /// performs bounds rejection, stable nearest-light ordering and overflow
+    /// capping before the fixed-capacity GPU buffers are updated.
+    pub fn update_clustered_lighting(
+        &self,
+        queue: &wgpu::Queue,
+        bounds: crate::model_frame_gpu::ClusterBounds,
+        candidates: &[crate::model_frame_gpu::ClusterLight],
+    ) -> Result<(), String> {
+        let (headers, indices) = crate::model_frame_gpu::ClusteredLightData::build(
+            &[bounds],
+            candidates,
+            crate::model_frame_gpu::MAX_CLUSTER_LIGHTS,
+        )?;
+        let selected: Vec<_> = indices
+            .iter()
+            .map(|&index| {
+                candidates
+                    .get(index as usize)
+                    .copied()
+                    .ok_or("cluster builder returned an invalid light index")
+            })
+            .collect::<Result<_, _>>()?;
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        use std::hash::Hasher;
+        hasher.write(bytemuck::cast_slice(&headers));
+        hasher.write(bytemuck::cast_slice(&selected));
+        let hash = hasher.finish();
+        if self.cluster_lighting_hash.get() == Some(hash) {
+            return Ok(());
+        }
+        self.cluster_lighting.update(queue, &selected)?;
+        if let Some(alpha) = self.alpha_cluster_lighting.as_ref() {
+            alpha.update(queue, &selected)?;
+        }
+        self.cluster_lighting_hash.set(Some(hash));
+        Ok(())
+    }
+
+    fn write_skin_params_batch_staged(
+        &self,
+        upload: &mut raster::UploadContext<'_>,
+        poses: &[PosedMesh],
+        fog: f32,
+    ) -> Result<(), String> {
+        let mut scratch = self.skin_params_upload_scratch.borrow_mut();
+        if scratch.len() != self.skin_params_stride as usize * self.meshes.len() {
+            return Err("model skin params do not match retained mesh topology".into());
+        }
+        scratch.fill(0);
+        let params_size = std::mem::size_of::<raster::SkinParams>();
+        for (index, mesh) in self.meshes.iter().enumerate() {
+            let Some(mesh) = mesh else {
+                continue;
+            };
+            let pose = poses
+                .get(self.pose_of[index])
+                .ok_or("model pose does not cover every retained mesh")?;
+            let Some(gpu_skin) = &pose.gpu_skin else {
+                continue;
+            };
+            let params = raster::skin_dispatch_params(&mesh.mesh, gpu_skin, fog)?;
+            let start = index * self.skin_params_stride as usize;
+            scratch[start..start + params_size].copy_from_slice(bytemuck::bytes_of(&params));
+        }
+        upload.write(&self.skin_params_buffer, &scratch)
+    }
+
+    fn write_skin_params_batch(
+        &self,
+        queue: &wgpu::Queue,
+        poses: &[PosedMesh],
+        fog: f32,
+    ) -> Result<(), String> {
+        let mut scratch = self.skin_params_upload_scratch.borrow_mut();
+        if scratch.len() != self.skin_params_stride as usize * self.meshes.len() {
+            return Err("model skin params do not match retained mesh topology".into());
+        }
+        scratch.fill(0);
+        let params_size = std::mem::size_of::<raster::SkinParams>();
+        for (index, mesh) in self.meshes.iter().enumerate() {
+            let Some(mesh) = mesh else {
+                continue;
+            };
+            let pose = poses
+                .get(self.pose_of[index])
+                .ok_or("model pose does not cover every retained mesh")?;
+            let Some(gpu_skin) = &pose.gpu_skin else {
+                continue;
+            };
+            let params = raster::skin_dispatch_params(&mesh.mesh, gpu_skin, fog)?;
+            let start = index * self.skin_params_stride as usize;
+            scratch[start..start + params_size].copy_from_slice(bytemuck::bytes_of(&params));
+        }
+        queue.write_buffer(&self.skin_params_buffer, 0, &scratch);
+        Ok(())
+    }
+
+    fn fill_uniform_scratch(
+        &self,
+        scratch: &mut [u8],
+        params: &[raster::Params],
+    ) -> Result<(), String> {
+        if params.len() != self.meshes.len() || scratch.len() != self.uniform_upload_size as usize {
+            return Err("model uniform payload does not match retained mesh topology".into());
+        }
+        scratch.fill(0);
+        let params_size = std::mem::size_of::<raster::Params>();
+        for (index, (mesh, params)) in self.meshes.iter().zip(params).enumerate() {
+            if mesh.is_none() {
+                continue;
+            }
+            let start = index * self.uniform_mesh_stride as usize;
+            scratch[start..start + params_size].copy_from_slice(bytemuck::bytes_of(params));
+        }
+        Ok(())
+    }
+
+    fn write_uniforms(
+        &self,
+        queue: &wgpu::Queue,
+        slot: usize,
+        params: &[raster::Params],
+    ) -> Result<(), String> {
+        let slot = slot % raster::VIEW_UNIFORM_SLOTS;
+        let mut scratch = self.uniform_upload_scratch.borrow_mut();
+        self.fill_uniform_scratch(&mut scratch, params)?;
+        queue.write_buffer(
+            &self.uniform,
+            self.uniform_base_offset + slot as u64 * self.uniform_slot_stride,
+            &scratch,
+        );
+        Ok(())
+    }
+
+    fn write_uniforms_staged(
+        &self,
+        upload: &mut raster::UploadContext<'_>,
+        slot: usize,
+        params: &[raster::Params],
+    ) -> Result<(), String> {
+        let slot = slot % raster::VIEW_UNIFORM_SLOTS;
+        let mut scratch = self.uniform_upload_scratch.borrow_mut();
+        self.fill_uniform_scratch(&mut scratch, params)?;
+        upload.write_at(
+            &self.uniform,
+            self.uniform_base_offset + slot as u64 * self.uniform_slot_stride,
+            &scratch,
+        )
+    }
+
     /// All validation precedes queue writes: an invalid last mesh must not
     /// leave earlier meshes displaying half of a new animation frame.
     pub fn update(
@@ -639,9 +1244,10 @@ impl Draw {
                     fog: frame.vertex_fog,
                 }));
                 gpu.mesh.update(queue, &scratch)?;
-                gpu.binding.update_slot(queue, &constants[index], slot)?;
             }
         }
+        self.write_uniforms(queue, slot, &constants)?;
+        self.last_frames.borrow_mut()[slot] = Some(frame);
         Ok(())
     }
     /// Upload a pose whose topology has not changed since this draw was built.
@@ -675,6 +1281,7 @@ impl Draw {
         constants.clear();
         for (index, gpu) in self.meshes.iter().enumerate() {
             let Some(gpu) = gpu else {
+                constants.push(raster::Params::zeroed());
                 continue;
             };
             let pose = self
@@ -715,7 +1322,6 @@ impl Draw {
 
         // The reusable staging belt copies each converted mesh into the
         // view encoder; one vertex scratch Vec serves every submesh.
-        let mut params_index = 0usize;
         let scratch = self.scratch_vertices.get_mut();
         for (index, gpu) in self.meshes.iter().enumerate() {
             let Some(gpu) = gpu else {
@@ -737,12 +1343,9 @@ impl Draw {
                     }),
             );
             gpu.mesh.update(queue, scratch)?;
-            let params = constants
-                .get(params_index)
-                .ok_or("missing validated model constants")?;
-            gpu.binding.update_slot(queue, params, slot)?;
-            params_index += 1;
         }
+        self.write_uniforms(queue, slot, &constants)?;
+        self.last_frames.borrow_mut()[slot] = Some(frame);
         Ok(())
     }
     /// World-owned immutable topology: pass changes only require constants,
@@ -759,10 +1362,17 @@ impl Draw {
         let slot = frame.uniform_slot();
         self.active_uniform_slot
             .store(slot as u32, Ordering::Relaxed);
+        if self.last_frames.borrow()[slot] == Some(frame) {
+            return Ok(());
+        }
         let original = asset.descriptor.render_settings().original_color;
         let mut constant_scratch = self.constant_scratch.borrow_mut();
         constant_scratch.clear();
-        for mesh in self.meshes.iter().flatten() {
+        for mesh in &self.meshes {
+            let Some(mesh) = mesh else {
+                constant_scratch.push(raster::Params::zeroed());
+                continue;
+            };
             let skin = asset.skins.get(mesh.key.0).ok_or("missing retained skin")?;
             let source = skin
                 .data
@@ -787,9 +1397,8 @@ impl Draw {
                 mesh.face_shader.as_ref(),
             )?);
         }
-        for (mesh, params) in self.meshes.iter().flatten().zip(constant_scratch.iter()) {
-            mesh.binding.update_slot(queue, params, slot)?;
-        }
+        self.write_uniforms(queue, slot, &constant_scratch)?;
+        self.last_frames.borrow_mut()[slot] = Some(frame);
         Ok(())
     }
 
@@ -814,6 +1423,7 @@ impl Draw {
         constants.clear();
         for (index, gpu) in self.meshes.iter().enumerate() {
             let Some(gpu) = gpu else {
+                constants.push(raster::Params::zeroed());
                 continue;
             };
             let pose = self
@@ -852,16 +1462,158 @@ impl Draw {
 
         // Queue writes copy their bytes before returning, so one vertex staging
         // Vec can serve every mesh without allocating a Vec per submesh.
-        let mut params_index = 0usize;
         let scratch = self.scratch_vertices.get_mut();
+        let mut has_gpu_skin = false;
+        {
+            let uploaded_palettes = &mut self.palette_upload_scratch;
+            uploaded_palettes.clear();
+            for (index, gpu) in self.meshes.iter().enumerate() {
+                let Some(gpu) = gpu else {
+                    continue;
+                };
+                let pose = &poses[self.pose_of[index]];
+                if let Some(gpu_skin) = &pose.gpu_skin {
+                    let palette_key = std::sync::Arc::as_ptr(&gpu_skin.remap) as usize;
+                    if !uploaded_palettes.iter().any(|(key, _)| *key == palette_key) {
+                        self.receiver
+                            .update_skin_palette_staged(upload, &gpu.mesh, gpu_skin)?;
+                        uploaded_palettes.push((palette_key, index));
+                    }
+                    has_gpu_skin = true;
+                } else {
+                    let source = &asset.skins[pose.skin].data.meshes[pose.mesh];
+                    scratch.clear();
+                    scratch.extend(source.vertices.iter().zip(&pose.vertices).map(
+                        |(source, posed)| raster::Vertex {
+                            position: posed.position,
+                            normal: posed.normal,
+                            uv: source.uv,
+                            fog: frame.vertex_fog,
+                        },
+                    ));
+                    gpu.mesh.update_staged(upload, scratch)?;
+                }
+            }
+        }
+        self.write_uniforms_staged(upload, slot, &constants)?;
+        if has_gpu_skin {
+            self.write_skin_params_batch_staged(upload, poses, frame.vertex_fog)?;
+        }
+        if has_gpu_skin {
+            let mut animation_pass = self
+                .receiver
+                .begin_animation_compute_pass(upload.encoder_mut());
+            for &(_, index) in self.palette_upload_scratch.iter() {
+                let gpu = self.meshes[index]
+                    .as_ref()
+                    .ok_or("GPU animation batch lost its retained mesh")?;
+                self.receiver
+                    .dispatch_animation(&mut animation_pass, &gpu.mesh)?;
+            }
+        }
+        if has_gpu_skin {
+            let mut pose_pass = self.receiver.begin_pose_compute_pass(upload.encoder_mut());
+            for &(_, index) in self.palette_upload_scratch.iter() {
+                let gpu = self.meshes[index]
+                    .as_ref()
+                    .ok_or("GPU hierarchy batch lost its retained mesh")?;
+                self.receiver
+                    .dispatch_pose_hierarchy(&mut pose_pass, &gpu.mesh)?;
+            }
+        }
+        if has_gpu_skin {
+            let mut pass = self.receiver.begin_skin_compute_pass(upload.encoder_mut());
+            for (index, gpu) in self.meshes.iter().enumerate() {
+                let Some(gpu) = gpu else {
+                    continue;
+                };
+                let pose = &poses[self.pose_of[index]];
+                if pose.gpu_skin.is_some() {
+                    self.receiver.dispatch_skin(&mut pass, &gpu.mesh)?;
+                }
+            }
+        }
+        self.last_frames.borrow_mut()[slot] = Some(frame);
+        Ok(())
+    }
+    pub fn update_posed_gpu(
+        &mut self,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        asset: &ModelAsset,
+        poses: &[PosedMesh],
+        frame: Frame,
+    ) -> Result<(), String> {
+        if frame.blend_enabled != self.blend_enabled {
+            return Err("model pass blending changed; rebuild its pipeline".into());
+        }
+        let slot = frame.uniform_slot();
+        self.active_uniform_slot
+            .store(slot as u32, Ordering::Relaxed);
+        let original = asset.descriptor.render_settings().original_color;
+
+        // Validate every retained pose and cache all material parameters before
+        // the first GPU write. Constant scratch is reused across camera turns.
+        let mut constants = self.constant_scratch.borrow_mut();
+        constants.clear();
+        for (index, gpu) in self.meshes.iter().enumerate() {
+            let Some(gpu) = gpu else {
+                constants.push(raster::Params::zeroed());
+                continue;
+            };
+            let pose = self
+                .pose_of
+                .get(index)
+                .and_then(|&pose| poses.get(pose))
+                .ok_or("model pose does not cover every retained mesh")?;
+            if (pose.skin, pose.mesh) != gpu.key
+                || pose.gpu_skin.is_some() != gpu.mesh.is_gpu_skinned()
+                || pose.gpu_skin.is_none() && pose.vertices.len() != gpu.vertices
+            {
+                return Err("model pose no longer matches the retained draw".into());
+            }
+            let skin = asset.skins.get(pose.skin).ok_or("missing retained skin")?;
+            let source = skin
+                .data
+                .meshes
+                .get(pose.mesh)
+                .ok_or("missing retained mesh")?;
+            let material = usize::try_from(source.material)
+                .ok()
+                .and_then(|i| skin.data.materials.get(i))
+                .ok_or("missing retained material")?;
+            let color = if gpu.face_shader.is_some() {
+                u32::MAX
+            } else {
+                asset.mesh_color(pose.skin, pose.mesh, original)
+            };
+            constants.push(frame.params(
+                material,
+                color,
+                gpu.diffuse_alpha_only,
+                gpu.face_shader.as_ref(),
+            )?);
+        }
+
+        // Queue writes copy their bytes before returning, so one vertex staging
+        // Vec can serve every mesh without allocating a Vec per submesh.
+        let scratch = self.scratch_vertices.get_mut();
+        let uploaded_palettes = &mut self.palette_upload_scratch;
+        uploaded_palettes.clear();
+        let mut has_gpu_skin = false;
         for (index, gpu) in self.meshes.iter().enumerate() {
             let Some(gpu) = gpu else {
                 continue;
             };
             let pose = &poses[self.pose_of[index]];
             if let Some(gpu_skin) = &pose.gpu_skin {
-                self.receiver
-                    .update_skin_staged(upload, &gpu.mesh, gpu_skin, frame.vertex_fog)?;
+                let palette_key = std::sync::Arc::as_ptr(&gpu_skin.remap) as usize;
+                if !uploaded_palettes.iter().any(|(key, _)| *key == palette_key) {
+                    self.receiver
+                        .update_skin_palette(queue, &gpu.mesh, gpu_skin)?;
+                    uploaded_palettes.push((palette_key, index));
+                }
+                has_gpu_skin = true;
             } else {
                 let source = &asset.skins[pose.skin].data.meshes[pose.mesh];
                 scratch.clear();
@@ -873,14 +1625,46 @@ impl Draw {
                         fog: frame.vertex_fog,
                     },
                 ));
-                gpu.mesh.update_staged(upload, scratch)?;
+                gpu.mesh.update(queue, scratch)?;
             }
-            let params = constants
-                .get(params_index)
-                .ok_or("missing validated model constants")?;
-            gpu.binding.update_staged_slot(upload, params, slot)?;
-            params_index += 1;
         }
+        self.write_uniforms(queue, slot, &constants)?;
+        if has_gpu_skin {
+            self.write_skin_params_batch(queue, poses, frame.vertex_fog)?;
+        }
+        if has_gpu_skin {
+            let mut animation_pass = self.receiver.begin_animation_compute_pass(encoder);
+            for &(_, index) in self.palette_upload_scratch.iter() {
+                let gpu = self.meshes[index]
+                    .as_ref()
+                    .ok_or("GPU animation batch lost its retained mesh")?;
+                self.receiver
+                    .dispatch_animation(&mut animation_pass, &gpu.mesh)?;
+            }
+        }
+        if has_gpu_skin {
+            let mut pose_pass = self.receiver.begin_pose_compute_pass(encoder);
+            for &(_, index) in self.palette_upload_scratch.iter() {
+                let gpu = self.meshes[index]
+                    .as_ref()
+                    .ok_or("GPU hierarchy batch lost its retained mesh")?;
+                self.receiver
+                    .dispatch_pose_hierarchy(&mut pose_pass, &gpu.mesh)?;
+            }
+        }
+        if has_gpu_skin {
+            let mut pass = self.receiver.begin_skin_compute_pass(encoder);
+            for (index, gpu) in self.meshes.iter().enumerate() {
+                let Some(gpu) = gpu else {
+                    continue;
+                };
+                let pose = &poses[self.pose_of[index]];
+                if pose.gpu_skin.is_some() {
+                    self.receiver.dispatch_skin(&mut pass, &gpu.mesh)?;
+                }
+            }
+        }
+        self.last_frames.borrow_mut()[slot] = Some(frame);
         Ok(())
     }
     pub fn update_constants_staged(
@@ -895,10 +1679,17 @@ impl Draw {
         let slot = frame.uniform_slot();
         self.active_uniform_slot
             .store(slot as u32, Ordering::Relaxed);
+        if self.last_frames.borrow()[slot] == Some(frame) {
+            return Ok(());
+        }
         let original = asset.descriptor.render_settings().original_color;
         let mut constant_scratch = self.constant_scratch.borrow_mut();
         constant_scratch.clear();
-        for mesh in self.meshes.iter().flatten() {
+        for mesh in &self.meshes {
+            let Some(mesh) = mesh else {
+                constant_scratch.push(raster::Params::zeroed());
+                continue;
+            };
             let skin = asset.skins.get(mesh.key.0).ok_or("missing retained skin")?;
             let source = skin
                 .data
@@ -923,9 +1714,8 @@ impl Draw {
                 mesh.face_shader.as_ref(),
             )?);
         }
-        for (mesh, params) in self.meshes.iter().flatten().zip(constant_scratch.iter()) {
-            mesh.binding.update_staged_slot(upload, params, slot)?;
-        }
+        self.write_uniforms_staged(upload, slot, &constant_scratch)?;
+        self.last_frames.borrow_mut()[slot] = Some(frame);
         Ok(())
     }
 
@@ -976,11 +1766,13 @@ impl Draw {
             && self.alpha_meshes.is_empty()
             && self.meshes.iter().any(Option::is_some)
     }
-    pub fn set_instances_staged(
-        &self,
-        upload: &mut raster::UploadContext<'_>,
+    pub fn set_instances(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
         instances: &[raster::InstanceData],
     ) -> Result<(), String> {
+        self.instance_culling_enabled.set(false);
         if !self.supports_instancing() {
             return Err("model draw is not eligible for opaque instancing".into());
         }
@@ -993,12 +1785,103 @@ impl Draw {
             .flatten()
             .next()
             .ok_or("instanced model has no retained mesh")?;
-        binding.binding.update_instances_staged(upload, instances)?;
+        let mut cached = self.instance_cache.borrow_mut();
+        if cached.as_slice() != instances {
+            binding.binding.update_instances(queue, instances)?;
+            cached.clear();
+            cached.extend_from_slice(instances);
+        }
+        let count = instances.len() as u32;
+        if self.opaque_instanced_count != count {
+            let opaque_meshes: Vec<_> = self
+                .meshes
+                .iter()
+                .enumerate()
+                .filter_map(|(index, mesh)| {
+                    if self.alpha_meshes.binary_search(&index).is_ok() {
+                        return None;
+                    }
+                    mesh.as_ref().map(|mesh| (&mesh.mesh, &mesh.binding))
+                })
+                .collect();
+            let bundles = self
+                .receiver
+                .opaque_instanced_bundles(device, &opaque_meshes, count)?;
+            self.opaque_instanced_bundles = Some(bundles);
+            self.opaque_instanced_count = count;
+        }
+        self.instance_count.set(count);
+        Ok(())
+    }
+    pub fn set_instances_staged(
+        &self,
+        upload: &mut raster::UploadContext<'_>,
+        instances: &[raster::InstanceData],
+    ) -> Result<(), String> {
+        self.instance_culling_enabled.set(false);
+        if !self.supports_instancing() {
+            return Err("model draw is not eligible for opaque instancing".into());
+        }
+        if instances.len() < 2 || instances.len() > raster::InstanceData::CAPACITY {
+            return Err("opaque model instance batch size is outside the supported range".into());
+        }
+        let binding = self
+            .meshes
+            .iter()
+            .flatten()
+            .next()
+            .ok_or("instanced model has no retained mesh")?;
+        let mut cached = self.instance_cache.borrow_mut();
+        if cached.as_slice() != instances {
+            binding.binding.update_instances_staged(upload, instances)?;
+            cached.clear();
+            cached.extend_from_slice(instances);
+        }
         self.instance_count.set(instances.len() as u32);
         Ok(())
     }
     pub fn reset_instance_count(&self) {
         self.instance_count.set(1);
+        self.instance_culling_enabled.set(false);
+    }
+
+    /// Prepare compute visibility and indirect arguments for a batch whose
+    /// members all have conservative world-space sphere bounds.
+    pub fn prepare_instance_culling(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        frustum: &[[f32; 4]; 6],
+        bounds: &[raster::InstanceCullBounds],
+    ) -> Result<(), String> {
+        let instance_count = self.instance_count.get() as usize;
+        if instance_count < 2
+            || instance_count > raster::InstanceData::CAPACITY
+            || bounds.len() != instance_count
+            || self.instance_cull_mesh_count == 0
+            || bounds.iter().any(|bound| {
+                bound.sphere.iter().any(|value| !value.is_finite()) || bound.sphere[3] < 0.0
+            })
+        {
+            return Err("static model instance culling bounds are incomplete or invalid".into());
+        }
+        queue.write_buffer(&self.instance_cull_bounds, 0, bytemuck::cast_slice(bounds));
+        let params = raster::InstanceCullParams {
+            planes: *frustum,
+            counts: [instance_count as u32, self.instance_cull_mesh_count, 0, 0],
+        };
+        self.receiver.dispatch_instance_culling(
+            device,
+            encoder,
+            &self.instance_buffer,
+            &self.instance_cull_bounds,
+            &self.culled_instance_buffer,
+            &self.instance_cull_args,
+            &params,
+        );
+        self.instance_culling_enabled.set(true);
+        Ok(())
     }
     pub fn instance_count(&self) -> u32 {
         self.instance_count.get()
@@ -1016,6 +1899,36 @@ impl Draw {
             return;
         }
         let slot = self.active_uniform_slot.load(Ordering::Relaxed) as usize;
+        if self.instance_culling_enabled.get() {
+            self.receiver.set_pipeline(pass);
+            let mut args_index = std::mem::size_of::<u32>() as u64;
+            for (index, mesh) in self.meshes.iter().enumerate() {
+                let Some(mesh) = mesh else { continue };
+                if self.alpha_meshes.binary_search(&index).is_ok() {
+                    continue;
+                }
+                self.receiver.draw_bound_indirect_slot(
+                    pass,
+                    &mesh.mesh,
+                    &mesh.binding,
+                    &self.instance_cull_args,
+                    args_index,
+                    slot,
+                );
+                args_index += std::mem::size_of::<raster::DrawIndexedArgs>() as u64;
+            }
+            return;
+        }
+        if self.opaque_instanced_count == count {
+            if let Some(bundle) = self
+                .opaque_instanced_bundles
+                .as_ref()
+                .and_then(|bundles| bundles.get(slot))
+            {
+                pass.execute_bundles(std::iter::once(bundle));
+                return;
+            }
+        }
         self.receiver.set_pipeline(pass);
         for (index, mesh) in self.meshes.iter().enumerate() {
             let Some(mesh) = mesh else { continue };
@@ -1096,7 +2009,7 @@ impl Draw {
         self.meshes.len()
     }
     pub fn texture_count(&self) -> usize {
-        self.textures.len()
+        self.texture_count
     }
 }
 fn initial_bounds(

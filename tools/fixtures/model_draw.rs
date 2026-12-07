@@ -26,6 +26,7 @@ pub fn fixture() -> (ModelAsset, Vec<PosedMesh>) {
             properties: vec![],
         },
         skeleton: crate::skeleton::Skeleton {
+            asset_generation: crate::skeleton::next_asset_generation(),
             version: 6,
             start: 0,
             end: 1,
