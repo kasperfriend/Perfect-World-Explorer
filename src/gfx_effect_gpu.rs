@@ -143,7 +143,7 @@ struct BucketKey {
     /// so a tile group binds the WRAP sampler and every other group CLAMPs.
     tile: bool,
     pipeline: PipelineKey,
-    texture: String,
+    texture: std::sync::Arc<str>,
 }
 
 struct TextureEntry {
@@ -178,7 +178,7 @@ pub struct Draw {
     pipeline_layout: wgpu::PipelineLayout,
     shader: wgpu::ShaderModule,
     pipelines: HashMap<PipelineKey, wgpu::RenderPipeline>,
-    textures: HashMap<String, TextureEntry>,
+    textures: HashMap<std::sync::Arc<str>, TextureEntry>,
     buckets: HashMap<BucketKey, Bucket>,
     uniform: crate::mem_stats::TrackedGpuBuffer,
     sampler_repeat: wgpu::Sampler,
@@ -1200,7 +1200,7 @@ mod tests {
                     vertex([-1., -1., 0.]),
                     vertex([3., -1., 0.]),
                     vertex([-1., 3., 0.]),
-                ],
+                ].into(),
                 write_depth: false,
                 material: Some(material),
             }),
