@@ -5126,8 +5126,8 @@ fn posed_model_instance(
             // skin and is fixed here: `A3DSkinModel` shades with the mesh's own
             // coefficients, scaled by the element diffuse at draw time.
             meshes.push(EffectMesh {
-                texture,
-                vertices,
+                texture: std::sync::Arc::<str>::from(texture.as_str()),
+                vertices: vertices.into(),
                 write_depth: false,
                 material,
             });
@@ -8034,7 +8034,7 @@ mod tests {
                     uv: [0., 0.],
                     normal: [0., 0., 1.],
                 },
-            ],
+            ].into(),
             write_depth: false,
             material: None,
         };
