@@ -3134,7 +3134,11 @@ impl GpuPage {
         if !visible.indirect.is_empty() || visible.runs.len() <= 2 {
             return;
         }
-        let pipeline = if sdr_only { sdr_pipeline } else { regular_pipeline };
+        let pipeline = if sdr_only {
+            sdr_pipeline
+        } else {
+            regular_pipeline
+        };
         for reflected in [false, true] {
             let reflected_slot = usize::from(reflected);
             if visible.bundles[reflected_slot].is_some() {
@@ -3149,7 +3153,11 @@ impl GpuPage {
                     let page = &pages[page_index];
                     encoder.set_bind_group(
                         0,
-                        if reflected { &page.reflected } else { &page.normal },
+                        if reflected {
+                            &page.reflected
+                        } else {
+                            &page.normal
+                        },
                         &[],
                     );
                     encoder.set_vertex_buffer(0, page.vertex.slice(..));
@@ -3158,10 +3166,9 @@ impl GpuPage {
                 }
                 encoder.draw_indexed(start..end, 0, 0..1);
             }
-            visible.bundles[reflected_slot] =
-                Some(encoder.finish(&wgpu::RenderBundleDescriptor {
-                    label: Some("whole-world scenery CPU-cull bundle"),
-                }));
+            visible.bundles[reflected_slot] = Some(encoder.finish(&wgpu::RenderBundleDescriptor {
+                label: Some("whole-world scenery CPU-cull bundle"),
+            }));
         }
     }
 
@@ -3342,7 +3349,11 @@ impl GpuPage {
         if visible.runs.len() <= 2 || visible.indirect.is_some() {
             return;
         }
-        let pipeline = if sdr_only { sdr_pipeline } else { regular_pipeline };
+        let pipeline = if sdr_only {
+            sdr_pipeline
+        } else {
+            regular_pipeline
+        };
         for reflected in [false, true] {
             let slot = usize::from(reflected);
             if visible.bundles[slot].is_some() {
@@ -3353,7 +3364,11 @@ impl GpuPage {
             encoder.set_pipeline(pipeline);
             encoder.set_bind_group(
                 0,
-                if reflected { &self.reflected } else { &self.normal },
+                if reflected {
+                    &self.reflected
+                } else {
+                    &self.normal
+                },
                 &[],
             );
             encoder.set_vertex_buffer(0, self.vertex.slice(..));
