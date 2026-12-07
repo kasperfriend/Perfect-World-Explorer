@@ -272,40 +272,18 @@ fn parse_with_layout(bytes: &[u8], layout: &Layout) -> Result<ParsedTables, Stri
                     skip_talk_proc(bytes, offset).map_err(|error| format!("{context}: {error}"))?;
             }
             TableKind::Special20 => {
+                // Skill-tome subtype data has a variable block followed by
+                // the ordinary counted array of fixed-size subtype records.
                 offset = skip_variable_block(bytes, offset, true)
                     .map_err(|error| format!("{context}: {error}"))?;
+                offset = parse_fixed_table(bytes, offset, table, &context, &mut tables)?;
             }
             TableKind::Special100 => {
                 offset = skip_variable_block(bytes, offset, false)
                     .map_err(|error| format!("{context}: {error}"))?;
             }
             TableKind::Fixed => {
-                let count = read_u32(bytes, offset)
-                    .map_err(|error| format!("{context} count: {error}"))?
-                    as usize;
-                let start = offset.checked_add(4).ok_or("table offset overflow")?;
-                if table.record_size == 0 {
-                    if count != 0 {
-                        return Err(format!("{context} has records but a zero record size"));
-                    }
-                    offset = start;
-                    continue;
-                }
-                let end = advance(bytes, start, count, table.record_size).map_err(|error| {
-                    format!("{context} has {count} records at offset {offset}: {error}")
-                })?;
-                if !table.fields.is_empty() {
-                    let mut records = Vec::with_capacity(count);
-                    for index in 0..count {
-                        let begin = start + index * table.record_size;
-                        records.push(decode_record(
-                            &bytes[begin..begin + table.record_size],
-                            table,
-                        )?);
-                    }
-                    tables.insert(table.name.clone(), records);
-                }
-                offset = end;
+                offset = parse_fixed_table(bytes, offset, table, &context, &mut tables)?;
             }
         }
     }
@@ -318,6 +296,40 @@ fn parse_with_layout(bytes: &[u8], layout: &Layout) -> Result<ParsedTables, Stri
         ));
     }
     Ok(ParsedTables::new(tables))
+}
+
+fn parse_fixed_table(
+    bytes: &[u8],
+    offset: usize,
+    table: &Table,
+    context: &str,
+    tables: &mut HashMap<String, Vec<Record>>,
+) -> Result<usize, String> {
+    let count = read_u32(bytes, offset)
+        .map_err(|error| format!("{context} count: {error}"))? as usize;
+    let start = offset.checked_add(4).ok_or("table offset overflow")?;
+    if table.record_size == 0 {
+        if count != 0 {
+            return Err(format!("{context} has records but a zero record size"));
+        }
+        return Ok(start);
+    }
+
+    let end = advance(bytes, start, count, table.record_size).map_err(|error| {
+        format!("{context} has {count} records at offset {offset}: {error}")
+    })?;
+    if !table.fields.is_empty() {
+        let mut records = Vec::with_capacity(count);
+        for index in 0..count {
+            let begin = start + index * table.record_size;
+            records.push(decode_record(
+                &bytes[begin..begin + table.record_size],
+                table,
+            )?);
+        }
+        tables.insert(table.name.clone(), records);
+    }
+    Ok(end)
 }
 
 fn decode_record(bytes: &[u8], table: &Table) -> Result<Record, String> {
@@ -542,28 +554,37 @@ fn synthetic_file_for_layout(
                 bytes.extend_from_slice(&0u32.to_le_bytes());
                 bytes.extend_from_slice(&0u32.to_le_bytes());
                 bytes.extend_from_slice(&0u32.to_le_bytes());
+                append_synthetic_fixed_rows(&mut bytes, table, records)?;
             }
             TableKind::Special100 => {
                 bytes.extend_from_slice(&0u32.to_le_bytes());
                 bytes.extend_from_slice(&0u32.to_le_bytes());
             }
-            TableKind::Fixed => {
-                let rows = records
-                    .iter()
-                    .find(|(name, _)| *name == table.name)
-                    .map(|(_, rows)| rows.as_slice())
-                    .unwrap_or(&[]);
-                bytes.extend_from_slice(&(rows.len() as u32).to_le_bytes());
-                for record in rows {
-                    if record.len() != table.record_size {
-                        return Err(format!("wrong synthetic record size for {}", table.name));
-                    }
-                    bytes.extend_from_slice(record);
-                }
-            }
+            TableKind::Fixed => append_synthetic_fixed_rows(&mut bytes, table, records)?,
         }
     }
     Ok(bytes)
+}
+
+#[cfg(test)]
+fn append_synthetic_fixed_rows(
+    bytes: &mut Vec<u8>,
+    table: &Table,
+    records: &[(&str, Vec<Vec<u8>>)],
+) -> Result<(), String> {
+    let rows = records
+        .iter()
+        .find(|(name, _)| *name == table.name)
+        .map(|(_, rows)| rows.as_slice())
+        .unwrap_or(&[]);
+    bytes.extend_from_slice(&(rows.len() as u32).to_le_bytes());
+    for record in rows {
+        if record.len() != table.record_size {
+            return Err(format!("wrong synthetic record size for {}", table.name));
+        }
+        bytes.extend_from_slice(record);
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -596,6 +617,7 @@ fn synthetic_file_with_conversation(layout: &Layout) -> Vec<u8> {
                 bytes.extend_from_slice(&0u32.to_le_bytes());
                 bytes.extend_from_slice(&0u32.to_le_bytes());
                 bytes.extend_from_slice(&0u32.to_le_bytes());
+                bytes.extend_from_slice(&0u32.to_le_bytes());
             }
             TableKind::Special100 => {
                 bytes.extend_from_slice(&0u32.to_le_bytes());
@@ -612,7 +634,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn every_bundled_layout_skips_variable_sections_and_reaches_eof() {
+    fn every_bundled_layout_consumes_special_subtype_rows_and_reaches_eof() {
         let versions: std::collections::BTreeSet<u32> = DATASETS
             .iter()
             .flat_map(|dataset| dataset.lines())
@@ -624,7 +646,20 @@ mod tests {
 
         for version in versions {
             for layout in layouts_for(version).expect("bundled layout") {
-                let bytes = synthetic_file_for_layout(&layout, &[])
+                let special_rows: Vec<(&str, Vec<Vec<u8>>)> = layout
+                    .tables
+                    .iter()
+                    .filter(|table| matches!(table.kind, TableKind::Special20))
+                    .map(|table| {
+                        assert_eq!(
+                            table.record_size, 68,
+                            "{} special-20 subtype rows must be 68 bytes",
+                            layout.variant
+                        );
+                        (table.name.as_str(), vec![vec![0x5a; table.record_size]; 2])
+                    })
+                    .collect();
+                let bytes = synthetic_file_for_layout(&layout, &special_rows)
                     .unwrap_or_else(|error| panic!("{}: {error}", layout.variant));
                 assert!(
                     parse_with_layout(&bytes, &layout).is_ok(),
