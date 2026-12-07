@@ -7750,8 +7750,13 @@ mod reflection_sampling_regression_tests {
 
     #[test]
     fn volumetrics_only_frames_are_marked_ready_for_the_host_compositor() {
+        let marker = [
+            "if plan.effects.count() == 0 && (settings.canopy_fog_enabled || ",
+            "settings.godrays_enabled)",
+        ]
+        .concat();
         let branch = GPU_SOURCE
-            .split("if plan.effects.count() == 0 && (settings.canopy_fog_enabled || settings.godrays_enabled)")
+            .split(&marker)
             .nth(1)
             .expect("volumetrics-only record path")
             .split("// Build the 1:1 depth-anchored G-buffer")
