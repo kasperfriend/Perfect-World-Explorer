@@ -46,8 +46,8 @@ function Find-LlvmProfdata {
         throw "Could not locate the Rust compiler sysroot."
     }
     $hostLine = (& rustc -vV | Select-String "^host:").ToString()
-    $host = ($hostLine -split ":", 2)[1].Trim()
-    $candidate = Join-Path $sysroot "lib\rustlib\$host\bin\llvm-profdata.exe"
+    $rustHost = ($hostLine -split ":", 2)[1].Trim()
+    $candidate = Join-Path $sysroot "lib\rustlib\$rustHost\bin\llvm-profdata.exe"
     if (Test-Path $candidate) {
         return $candidate
     }
