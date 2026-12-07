@@ -1262,6 +1262,7 @@ impl Walker {
                 mipmap_filter: wgpu::FilterMode::Linear,
                 ..Default::default()
             });
+            let mut initialization_warnings = Vec::new();
             let result = (|| -> Result<Gpu, String> {
                 let character = self.character.as_ref().ok_or("Walker character missing")?;
                 let assets = self.assets.as_mut().ok_or("Walker assets missing")?;
