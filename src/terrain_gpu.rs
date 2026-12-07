@@ -1636,12 +1636,34 @@ impl TerrainGpu {
             last_near_runs: Vec::new(),
             last_far_runs: Vec::new(),
             bundle_format: format,
-            normal_bundle: device.create_render_bundle(&wgpu::RenderBundleDescriptor { label: Some("terrain normal placeholder") }),
-            reflect_bundle: device.create_render_bundle(&wgpu::RenderBundleDescriptor { label: Some("terrain reflection placeholder") }),
+            normal_bundle: Self::empty_bundle(device, format, "terrain normal placeholder"),
+            reflect_bundle: Self::empty_bundle(device, format, "terrain reflection placeholder"),
         };
         terrain_gpu.record_gpu_culled_bundles(device);
         Ok(terrain_gpu)
     }
+    fn empty_bundle(
+        device: &wgpu::Device,
+        format: wgpu::TextureFormat,
+        label: &'static str,
+    ) -> wgpu::RenderBundle {
+        let color_formats = [Some(format)];
+        let encoder = device.create_render_bundle_encoder(
+            &wgpu::RenderBundleEncoderDescriptor {
+                label: Some(label),
+                color_formats: &color_formats,
+                depth_stencil: Some(wgpu::RenderBundleDepthStencil {
+                    format: wgpu::TextureFormat::Depth32Float,
+                    depth_read_only: false,
+                    stencil_read_only: true,
+                }),
+                sample_count: 1,
+                multiview: None,
+            },
+        );
+        encoder.finish(&wgpu::RenderBundleDescriptor { label: Some(label) })
+    }
+
     /// Record the stable GPU-culling draw stream for both scene bindings.
     /// The command buffers themselves are rewritten by compute each frame; only
     /// their handles, pipeline state and span count are captured here.
@@ -1972,6 +1994,7 @@ impl TerrainGpu {
         self.far = upload.far.as_ref().map(|mesh| FarGpu::upload(device, mesh));
         self.last_near_runs.clear();
         self.last_far_runs.clear();
+        drop(stager);
         self.record_gpu_culled_bundles(device);
         Ok(())
     }
