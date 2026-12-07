@@ -11,6 +11,9 @@ use std::{
 pub struct Archive {
     package: Option<pck::Package>,
     entries: HashMap<String, pck::Entry>,
+    /// Unique (parent-directory, filename) suffixes for external STCK clips.
+    /// A None value means more than one archive path shares that suffix.
+    track_suffixes: HashMap<String, Option<String>>,
     root: Option<PathBuf>,
     label: String,
 }
@@ -37,6 +40,7 @@ impl Archive {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Self {
                 package: None,
                 entries: HashMap::new(),
+                track_suffixes: HashMap::new(),
                 root: Some(root.to_path_buf()),
                 label: path
                     .file_name()
@@ -53,14 +57,19 @@ impl Archive {
         path: &Path,
         root: Option<PathBuf>,
     ) -> Result<Self, String> {
-        let entries = package
+        let entries: HashMap<String, pck::Entry> = package
             .directory()?
             .into_iter()
             .map(|entry| (ecmodel::normalize(&entry.name), entry))
             .collect();
+        let mut track_suffixes = HashMap::new();
+        for path in entries.keys() {
+            index_track_suffix(&mut track_suffixes, path);
+        }
         Ok(Self {
             package: Some(package),
             entries,
+            track_suffixes,
             root,
             label: path
                 .file_name()
@@ -92,6 +101,32 @@ impl Archive {
                 .is_some_and(|path| path.is_file())
     }
 
+    /// Read a relocated .stck only when its final directory and filename
+    /// identify exactly one archive member. This avoids borrowing a clip from
+    /// another class when client builds move animation directories.
+    pub fn read_unique_track_suffix(&self, path: &str) -> Result<Option<Vec<u8>>, String> {
+        let Some(suffix) = track_suffix_key(path) else {
+            return Ok(None);
+        };
+        let Some(Some(candidate)) = self.track_suffixes.get(&suffix) else {
+            return Ok(None);
+        };
+        let entry = self
+            .entries
+            .get(candidate)
+            .ok_or_else(|| {
+                format!(
+                    "indexed track path disappeared from {}: {candidate}",
+                    self.label
+                )
+            })?;
+        let package = self
+            .package
+            .as_ref()
+            .ok_or_else(|| format!("{} package handle is unavailable", self.label))?;
+        package.read(entry).map(Some)
+    }
+
     pub fn read(&self, path: &str) -> Result<Vec<u8>, String> {
         let normalized = ecmodel::normalize(path);
         if let Some(entry) = self.entries.get(&normalized) {
@@ -113,10 +148,60 @@ impl Archive {
     }
 }
 
+fn track_suffix_key(path: &str) -> Option<String> {
+    let normalized = ecmodel::normalize(path);
+    if !normalized.ends_with(".stck") {
+        return None;
+    }
+    let mut components = normalized.rsplitn(3, '/');
+    let filename = components.next()?;
+    let directory = components.next()?;
+    if filename.is_empty() || directory.is_empty() {
+        return None;
+    }
+    Some(format!("{directory}/{filename}"))
+}
+
+fn index_track_suffix(index: &mut HashMap<String, Option<String>>, path: &str) {
+    let Some(suffix) = track_suffix_key(path) else {
+        return;
+    };
+    match index.entry(suffix) {
+        std::collections::hash_map::Entry::Vacant(entry) => {
+            entry.insert(Some(path.to_owned()));
+        }
+        std::collections::hash_map::Entry::Occupied(mut entry) => {
+            entry.insert(None);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::Archive;
+    use super::{index_track_suffix, track_suffix_key, Archive};
     use std::fs;
+
+    #[test]
+    fn stck_suffix_index_requires_a_unique_directory_and_filename_pair() {
+        let mut index = std::collections::HashMap::new();
+        index_track_suffix(&mut index, "models/players/class-a/tcks_class-a/ex_ok.stck");
+        assert_eq!(
+            index.get("tcks_class-a/ex_ok.stck"),
+            Some(&Some(
+                "models/players/class-a/tcks_class-a/ex_ok.stck".to_owned()
+            ))
+        );
+
+        index_track_suffix(&mut index, "models/alternate/class-a/tcks_class-a/ex_ok.stck");
+        assert_eq!(index.get("tcks_class-a/ex_ok.stck"), Some(&None));
+
+        assert_eq!(
+            track_suffix_key("models/a/tcks_a/run.stck").as_deref(),
+            Some("tcks_a/run.stck")
+        );
+        assert!(track_suffix_key("models/a/run.smd").is_none());
+        assert!(track_suffix_key("run.stck").is_none());
+    }
 
     #[test]
     fn optional_archive_reads_loose_client_assets_and_rejects_parent_paths() {

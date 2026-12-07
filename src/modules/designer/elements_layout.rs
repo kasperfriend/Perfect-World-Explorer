@@ -857,7 +857,7 @@ fn skip_control_block(
     Ok(end)
 }
 
-fn skip_talk_proc(bytes: &[u8], offset: usize) -> Result<usize, String> {
+pub(crate) fn skip_talk_proc(bytes: &[u8], offset: usize) -> Result<usize, String> {
     let count = read_u32(bytes, offset)? as usize;
     let mut cursor = offset.checked_add(4).ok_or("talk table overflow")?;
     for _ in 0..count {

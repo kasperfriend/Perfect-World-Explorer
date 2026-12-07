@@ -211,8 +211,10 @@ impl Character {
             .contains(&design.customize.body_id)
         {
             return Err(format!(
-                "body ID {} does not have a complete authentic body/head/face set",
-                design.customize.body_id
+                "body ID {} is unavailable for {} {}: this client has no matching body ECM/SKI variant",
+                design.customize.body_id,
+                design.class.name(),
+                design.gender.name()
             ));
         }
         let mut warnings = Vec::new();

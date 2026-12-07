@@ -6,7 +6,7 @@
 
 use std::collections::HashMap;
 
-use super::elements_layout::{FieldValue, ParsedTables, Record};
+use super::elements_layout::{skip_talk_proc, FieldValue, ParsedTables, Record};
 
 #[derive(Clone, Copy)]
 enum TableKind {
@@ -257,25 +257,36 @@ fn parse_with_layout(bytes: &[u8], layout: &Layout) -> Result<ParsedTables, Stri
     let mut offset = 4usize;
     let mut tables: HashMap<String, Vec<Record>> = HashMap::new();
     for table in &layout.tables {
-        offset = advance(bytes, offset, 1, table.skip_bytes)?;
+        let context = format!("table {} ({})", table.index, table.name);
+        offset = advance(bytes, offset, 1, table.skip_bytes)
+            .map_err(|error| format!("{context} padding: {error}"))?;
         match table.kind {
-            TableKind::Conversation => offset = skip_conversation(bytes, offset)?,
-            TableKind::Special20 => offset = skip_variable_block(bytes, offset, true)?,
-            TableKind::Special100 => offset = skip_variable_block(bytes, offset, false)?,
+            TableKind::Conversation => {
+                offset = skip_talk_proc(bytes, offset)
+                    .map_err(|error| format!("{context}: {error}"))?;
+            }
+            TableKind::Special20 => {
+                offset = skip_variable_block(bytes, offset, true)
+                    .map_err(|error| format!("{context}: {error}"))?;
+            }
+            TableKind::Special100 => {
+                offset = skip_variable_block(bytes, offset, false)
+                    .map_err(|error| format!("{context}: {error}"))?;
+            }
             TableKind::Fixed => {
-                let count = read_u32(bytes, offset)? as usize;
+                let count = read_u32(bytes, offset)
+                    .map_err(|error| format!("{context} count: {error}"))? as usize;
                 let start = offset.checked_add(4).ok_or("table offset overflow")?;
                 if table.record_size == 0 {
                     if count != 0 {
-                        return Err(format!(
-                            "table {} has records but a zero record size",
-                            table.index
-                        ));
+                        return Err(format!("{context} has records but a zero record size"));
                     }
                     offset = start;
                     continue;
                 }
-                let end = advance(bytes, start, count, table.record_size)?;
+                let end = advance(bytes, start, count, table.record_size).map_err(|error| {
+                    format!("{context} has {count} records at offset {offset}: {error}")
+                })?;
                 if !table.fields.is_empty() {
                     let mut records = Vec::with_capacity(count);
                     for index in 0..count {
@@ -365,30 +376,6 @@ fn decode_record(bytes: &[u8], table: &Table) -> Result<Record, String> {
         record.insert(field.name.clone(), value);
     }
     Ok(record)
-}
-
-fn skip_conversation(bytes: &[u8], offset: usize) -> Result<usize, String> {
-    let haystack = bytes
-        .get(offset..)
-        .ok_or("conversation offset exceeds file")?;
-    let patterns: [&[u8]; 2] = [b"facedata\\", b"facedata/"];
-    let marker = patterns
-        .iter()
-        .filter_map(|pattern| {
-            haystack
-                .windows(pattern.len())
-                .position(|window| window.eq_ignore_ascii_case(pattern))
-                .map(|position| offset + position)
-        })
-        .min()
-        .ok_or_else(|| "conversation terminator path facedata\\ was not found".to_string())?;
-    let end = marker
-        .checked_sub(72)
-        .ok_or("conversation marker is before its next-table header")?;
-    if end < offset {
-        return Err("conversation marker is too close to the table start".to_string());
-    }
-    Ok(end)
 }
 
 fn skip_variable_block(bytes: &[u8], offset: usize, has_tail: bool) -> Result<usize, String> {
@@ -539,12 +526,11 @@ fn synthetic_file_for_layout(
 ) -> Result<Vec<u8>, String> {
     let mut bytes = Vec::new();
     bytes.extend_from_slice(&(0x3000_0000u32 | layout.version).to_le_bytes());
-    let mut conversation_pending = false;
 
     for table in &layout.tables {
         bytes.resize(bytes.len() + table.skip_bytes, 0);
         match table.kind {
-            TableKind::Conversation => conversation_pending = true,
+            TableKind::Conversation => bytes.extend_from_slice(&0u32.to_le_bytes()),
             TableKind::Special20 => {
                 bytes.extend_from_slice(&0u32.to_le_bytes());
                 bytes.extend_from_slice(&0u32.to_le_bytes());
@@ -555,40 +541,11 @@ fn synthetic_file_for_layout(
                 bytes.extend_from_slice(&0u32.to_le_bytes());
             }
             TableKind::Fixed => {
-                let supplied = records
+                let rows = records
                     .iter()
                     .find(|(name, _)| *name == table.name)
                     .map(|(_, rows)| rows.as_slice())
                     .unwrap_or(&[]);
-                let generated_marker;
-                let rows = if conversation_pending && supplied.is_empty() {
-                    if table.skip_bytes != 0 || table.record_size < 77 {
-                        return Err(
-                            "synthetic conversation fixture has an unexpected face-table layout"
-                                .to_string(),
-                        );
-                    }
-                    let mut marker = vec![0; table.record_size];
-                    marker[68..77].copy_from_slice(b"facedata\\");
-                    generated_marker = vec![marker];
-                    generated_marker.as_slice()
-                } else {
-                    supplied
-                };
-                if conversation_pending {
-                    if table.skip_bytes != 0
-                        || rows
-                            .first()
-                            .and_then(|record| record.get(68..77))
-                            .map_or(true, |bytes| !bytes.eq_ignore_ascii_case(b"facedata\\"))
-                    {
-                        return Err(
-                            "synthetic face record lacks the conversation face-path marker"
-                                .to_string(),
-                        );
-                    }
-                    conversation_pending = false;
-                }
                 bytes.extend_from_slice(&(rows.len() as u32).to_le_bytes());
                 for record in rows {
                     if record.len() != table.record_size {
@@ -599,10 +556,48 @@ fn synthetic_file_for_layout(
             }
         }
     }
-    if conversation_pending {
-        return Err("conversation table had no following face texture table".to_string());
-    }
     Ok(bytes)
+}
+
+#[cfg(test)]
+fn synthetic_file_with_conversation(layout: &Layout) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    bytes.extend_from_slice(&(0x3000_0000u32 | layout.version).to_le_bytes());
+
+    for table in &layout.tables {
+        bytes.resize(bytes.len() + table.skip_bytes, 0);
+        match table.kind {
+            TableKind::Conversation => {
+                // A path-looking byte sequence inside an opaque conversation
+                // option must not be mistaken for the next table's boundary.
+                bytes.extend_from_slice(&1u32.to_le_bytes());
+                let mut conversation = vec![0u8; 132];
+                for (index, unit) in "Example dialogue".encode_utf16().enumerate() {
+                    let start = 4 + index * 2;
+                    conversation[start..start + 2].copy_from_slice(&unit.to_le_bytes());
+                }
+                bytes.extend_from_slice(&conversation);
+                bytes.extend_from_slice(&1u32.to_le_bytes()); // one window
+                bytes.extend_from_slice(&[0u8; 8]); // window ID and parent ID
+                bytes.extend_from_slice(&0u32.to_le_bytes()); // empty window text
+                bytes.extend_from_slice(&1u32.to_le_bytes()); // one option
+                let mut option = vec![0u8; 136];
+                option[32..41].copy_from_slice(b"facedata\\");
+                bytes.extend_from_slice(&option);
+            }
+            TableKind::Special20 => {
+                bytes.extend_from_slice(&0u32.to_le_bytes());
+                bytes.extend_from_slice(&0u32.to_le_bytes());
+                bytes.extend_from_slice(&0u32.to_le_bytes());
+            }
+            TableKind::Special100 => {
+                bytes.extend_from_slice(&0u32.to_le_bytes());
+                bytes.extend_from_slice(&0u32.to_le_bytes());
+            }
+            TableKind::Fixed => bytes.extend_from_slice(&0u32.to_le_bytes()),
+        }
+    }
+    bytes
 }
 
 #[cfg(test)]
@@ -624,6 +619,27 @@ mod tests {
             for layout in layouts_for(version).expect("bundled layout") {
                 let bytes = synthetic_file_for_layout(&layout, &[])
                     .unwrap_or_else(|error| panic!("{}: {error}", layout.variant));
+                assert!(
+                    parse_with_layout(&bytes, &layout).is_ok(),
+                    "{}",
+                    layout.variant
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn conversation_payload_cannot_shift_the_face_texture_table() {
+        for version in [10, 12, 13, 70, 85, 127] {
+            let layouts = layouts_for(version).unwrap();
+            assert!(!layouts.is_empty(), "missing v{version} layout");
+            for layout in layouts {
+                assert!(
+                    layout.tables.iter().any(|table| matches!(table.kind, TableKind::Conversation)),
+                    "{} has no TALK_PROC table to exercise",
+                    layout.variant
+                );
+                let bytes = synthetic_file_with_conversation(&layout);
                 assert!(
                     parse_with_layout(&bytes, &layout).is_ok(),
                     "{}",

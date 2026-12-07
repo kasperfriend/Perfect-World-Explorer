@@ -122,6 +122,14 @@ impl Assets {
             return self.configs.read(&normalized);
         }
         if normalized.starts_with("models/") {
+            if self.models.contains(&normalized) {
+                return self.models.read(&normalized);
+            }
+            if normalized.ends_with(".stck") {
+                if let Some(bytes) = self.models.read_unique_track_suffix(&normalized)? {
+                    return Ok(bytes);
+                }
+            }
             return self.models.read(&normalized);
         }
         if normalized.starts_with("textures/") {

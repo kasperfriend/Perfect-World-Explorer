@@ -40,14 +40,19 @@ A dash means that file was not staged in the measured corpus, **not** that the
 reader fails on it. `elements.data`/`tasks.data` rows are the revisions declared
 in their headers. For `elements.data`, the displayed version is the low 16-bit
 revision (for example, v27); the full header word also carries a separate family
-marker. The Librarian and Character Designer read the native v27 layout,
-dedicated v7/v156/v159 layouts, and schema-driven layouts bundled for the
-DataTranslator revision set (selected revisions from v6 through v190, including
-the measured v10, v12, v70 and v127 pairs). Every bundled layout is exercised
-against an exact-length synthetic fixture. The v10/v12/v70/v127 schemas are
-therefore covered by parser tests, but real catalog files for those client
-builds have not yet been checked into the validation corpus. Revisions without
-a bundled schema are still reported by version and refused rather than guessed.
+marker. The Librarian and Character Designer read the native v27 layout, dedicated
+v7/v156/v159 layouts, and schema-driven layouts bundled for the DataTranslator
+revision set (selected revisions from v6 through v190). Every bundled layout is
+exercised against an exact-length synthetic fixture. The Walker diagnostic
+corpus now includes real client files for v10/v12/v13/v70/v85/v127, v159 and
+v268-v585. Before the structural TALK_PROC fix, v159 was the only complete
+catalogue parse; v10/v12/v13/v70/v85/v127 failed full-layout validation, while
+v268 and newer have no bundled schemas. The config parser now shares the
+bounded TALK_PROC reader used by the dedicated legacy reader, with a regression
+fixture that embeds path-looking bytes inside an opaque conversation option.
+The affected real clients still need rescanning to verify complete catalogues.
+Revisions without a bundled schema remain reported by version and refused
+rather than guessed.
 
 ### Package revisions
 

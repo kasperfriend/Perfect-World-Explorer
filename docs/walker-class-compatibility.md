@@ -37,9 +37,11 @@ clients may localize or rename classes differently; ID 16 is called
 | 17 | Azure Dragon | Nightshade | None |
 
 The code knows the names, races and gender rules for IDs 0-17. Runtime
-availability is still driven by class records in the selected client, not by
-assuming every client has the full roster. Unrecognised IDs are retained as
-numeric IDs and reported without inventing a name or race.
+availability for the legacy IDs 0-11 is driven by the selected client's actual
+class-specific body ECM/SKI files and the known folder mapping, not by requiring
+a class table or assuming every client has the full roster. The class table is
+optional metadata for catalogue-dependent behavior. Unrecognised IDs are
+retained as numeric IDs and reported without inventing a name or race.
 
 ## What Walker can assemble today
 
@@ -49,19 +51,20 @@ executable fingerprints are mostly unverified, so these labels should be
 understood as the diagnostic folder/build labels and data revisions, not as
 independently authenticated executable versions.
 
+- **Body-rig coverage:** the 22 supported legacy class/gender combinations
+  (Venomancer female-only and Barbarian male-only) appear in stages. Each of
+  the three 1.3.x clients has 10/22 body ECM/SKI combinations. The 1.4.4 and
+  1.4.8 clients have 18/22. Starting with the 1.5.2 client, all 22 are present
+  through the 1.8.4 client.
 - **Class IDs 0-7:** the classic Blademaster, Wizard, Psychic, Venomancer,
   Barbarian, Assassin, Archer and Cleric body-folder mappings are present in
-  the inspected clients in varying combinations. The oldest three clients
-  contain only the older body folders; combinations whose ECM/SKI files are
-  absent are not offered.
-- **Class IDs 8-11:** Seeker, Mystic, Duskblade and Stormbringer are not merely
-  future catalogue entries in this client set. The 1.4.x-and-later reports
-  show their actual body ECM/SKI assets. In the 1.5.2-1.8.4 group, those eight
-  male/female body rigs are parseable, but their separate head SKI and face
-  BON/SKI files are absent. Walker therefore assembles the body from that
-  character's own files, omits the separate face model, and disables facial
-  customization controls. It never substitutes a different class's head or
-  face.
+  the older clients in varying combinations and in all later reports. Walker
+  offers only combinations whose body ECM and body SKI are actually present.
+- **Class IDs 8-11:** Seeker and Mystic body rigs first appear in the 1.4.4
+  report (and are present in 1.4.8). Duskblade and Stormbringer first appear
+  in the 1.5.2 report. Their bodies remain usable when separate head SKI or
+  face BON/SKI assets are absent; Walker uses the body's own geometry and
+  never substitutes another class's head or face.
 - **Optional default customization INIs:** many reported clients do not ship
   `userdata/character/characterXY.ini` for the selected class/gender. When
   present, Walker reads the client's INI as before. When absent, Walker starts
@@ -74,19 +77,26 @@ independently authenticated executable versions.
   the body's head bone.
 - **Legacy animation:** the 1.3.x reports contain SMD v5/v6 rigs with embedded
   tracks and no external STCK references. The later reports contain SMD v8/v9
-  rigs with external STCK dependencies. Missing or invalid external tracks are
-  handled per action: that action uses its bind pose while the remaining body
-  rig remains drawable. The 1.8.4 Blademaster Female report has 778 external
-  references and none loaded; that is an animation limitation, not a reason to
-  reject the whole body.
-- **Catalogue-dependent equipment:** none of these 12 reports yielded a
-  readable class table or Walker weapon/armor/fashion/flight/mount catalogue
-  from `elements.data`. Walker therefore cannot truthfully promise native
-  starter equipment, catalogue presets, class speeds or item-mask validation
-  for these clients. The body remains spawnable without that catalogue, but
-  catalogue-only equipment is omitted. This does not mean those game clients
-  themselves lack equipment; it means the current reader has not decoded the
-  supplied data revisions.
+  rigs with external STCK dependencies. Missing or invalid clips are isolated
+  per action: an unresolved action keeps its bind pose while the remaining
+  character remains spawnable. In the 1.8.4 report, Blademaster Female had
+  0/778 external tracks loaded even though its body rig and meshes prepared
+  successfully. Walker now retries a missing STCK using the final
+  track-directory/filename pair only when that pair identifies one unique
+  entry in `models.pck`; duplicate or absent matches are never guessed and
+  continue to use the bind pose. The supplied report cannot establish whether
+  the new fallback resolves any of those 778 paths; rescan that client to
+  measure it.
+- **Catalogue-dependent equipment:** client 7 (elements.data v159) successfully
+  decoded 2,742 weapons, 2,532 armor pieces, 2,714 fashion items, 458 face
+  textures, 157 face shapes, 435 hair entries, 1,114 flights and 175 mounts,
+  with class IDs 0-11. The other 11 reports had no complete catalogue. The
+  pre-fix scan failed configured-layout validation for v10/v12/v13/v70/v85/
+  v127; this branch now parses TALK_PROC structurally instead of searching
+  arbitrary conversation bytes for a face-texture path, but those real files
+  still need to be rescanned. Revisions v268/v340/v402/v531/v585 have no
+  bundled schema and remain catalogue-limited until their layouts are
+  validated. This does not mean those clients lack the in-game items.
 - **Classes 12-17:** their names/races/gender restrictions remain metadata
   only in this Explorer. None of the supplied diagnostic sections reports a
   mapped body ECM/SKI for those IDs, so they are not exposed as spawnable
@@ -106,13 +116,17 @@ are not inferred by modulo arithmetic or guessed bit shifts.
 
 ## Client-data limits
 
-The uploaded clients report `elements.data` revisions from v10 through
-v585, with `tasks.data` revisions moving independently. Those files did not
-match the bundled catalogue layouts, so Walker reports the revision and stops
-instead of guessing record offsets. This no longer blocks body discovery:
-the body ECM/SKI inventory is checked directly. Catalogue-dependent equipment
-and class tables remain unavailable until each data revision has a validated
-reader.
+The uploaded clients report `elements.data` revisions v10, v12, v13, v70,
+v85, v127, v159, v268, v340, v402, v531 and v585; `tasks.data` revisions
+move independently. Client 7 (v159) parsed a full catalogue. The older
+schema-backed revisions v10/v12/v13/v70/v85/v127 failed the supplied pre-fix
+scan because the config parser searched conversation payload bytes for a
+`facedata\\` marker. This branch replaces that heuristic with the same
+bounded TALK_PROC parser used by the dedicated legacy reader. The real files
+must still be rescanned to confirm their catalogues. Revisions v268 and newer
+have no bundled Walker schema and remain explicitly unparsed until their
+layouts are validated. Body discovery does not depend on these tables: Walker
+checks the selected client's body ECM/SKI paths directly.
 
 
 ## Walker diagnostics report

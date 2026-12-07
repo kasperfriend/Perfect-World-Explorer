@@ -69,7 +69,7 @@ impl Designer {
                 .find(|choice| *choice == (self.design.class, self.design.gender))
                 .or_else(|| available.first().copied())
                 .ok_or_else(|| {
-                    "the loaded client has no complete supported Walker body/head/face set"
+                    "the loaded client has no supported class/gender combination with both a loadable body ECM and body SKI"
                         .to_owned()
                 })?;
             self.design = starter_design(assets, class, gender)?;
