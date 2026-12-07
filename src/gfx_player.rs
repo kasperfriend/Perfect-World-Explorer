@@ -9058,7 +9058,7 @@ mod tests {
         assert_eq!(expected.len(), 1);
         assert_eq!(actual.len(), expected.len());
         for (want, got) in expected.iter().zip(actual) {
-            assert_eq!(want.texture, got.texture);
+            assert_eq!(want.texture.as_str(), got.texture.as_ref());
             assert_eq!(want.source_blend, got.source_blend);
             assert_eq!(want.destination_blend, got.destination_blend);
             assert_eq!(want.depth_test, got.depth_test);
