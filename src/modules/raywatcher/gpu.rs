@@ -5513,6 +5513,10 @@ impl RaywatcherGpu {
             self.prev_view_projection = None;
             self.last_traced_hardware = None;
             self.volumetrics_only_last_frame = true;
+            // The host compositor is gated by traced_last_frame(). Volumetrics
+            // do not run the core path tracer, but they still produce a complete
+            // raster-plus-volume frame that must reach composite_to().
+            self.traced_last_frame = true;
             return;
         }
 
@@ -5849,6 +5853,22 @@ impl RaywatcherGpu {
         self.frames = self.frames.saturating_add(1);
         self.last_traced_hardware = Some(traced_hw);
         self.traced_last_frame = true;
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn volumetrics_only_frames_are_marked_ready_for_the_host_compositor() {
+        let source = include_str!("gpu.rs");
+        let branch = source
+            .split("if plan.effects.count() == 0 && (settings.canopy_fog_enabled || settings.godrays_enabled)")
+            .nth(1)
+            .expect("volumetrics-only record path")
+            .split("// Build the 1:1 depth-anchored G-buffer")
+            .next()
+            .expect("volumetrics-only branch body");
+        assert!(branch.contains("self.volumetrics_only_last_frame = true;"));
+        assert!(branch.contains("self.traced_last_frame = true;"));
+        assert!(branch.contains("return;"));
     }
 
     /// Record the in-house temporal + à-trous denoiser passes.
