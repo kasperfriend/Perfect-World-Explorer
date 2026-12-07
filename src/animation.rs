@@ -99,6 +99,24 @@ impl<const N: usize> KeyTrack<N> {
             }
             keys.push(a)
         }
+        if quaternion {
+            if N != 4 {
+                return Err("invalid quaternion track width".into());
+            }
+            for key in &mut keys {
+                let values: &mut [f32] = key;
+                let q = Quat::from_xyzw(values[0], values[1], values[2], values[3]);
+                let length_squared = q.length_squared();
+                if !length_squared.is_finite() || length_squared <= 1.0e-12 {
+                    return Err("invalid quaternion key".into());
+                }
+                let q = q.normalize();
+                values[0] = q.x;
+                values[1] = q.y;
+                values[2] = q.z;
+                values[3] = q.w;
+            }
+        }
         let mut frames = Vec::with_capacity(n);
         let mut length = 0;
         let mut compression = 0;
@@ -186,6 +204,46 @@ impl<const N: usize> KeyTrack<N> {
             (frame - self.frames[a]) / (self.frames[i] - self.frames[a]),
         ))
     }
+
+    /// Locate the active interval while retaining the previous interval index.
+    /// Playback normally moves forward, so this is O(1) per track per frame;
+    /// a binary-search fallback handles seeks, loops, and action changes.
+    fn interval_from_cursor(
+        &self,
+        seconds: f32,
+        cursor: &mut usize,
+    ) -> Option<(usize, usize, f32)> {
+        if self.keys.is_empty() || self.frames.is_empty() || !seconds.is_finite() {
+            return None;
+        }
+        let frame = (seconds.max(0.) * self.fps as f32).max(0.);
+        let last = self.frames.len() - 1;
+        *cursor = (*cursor).min(last);
+
+        if frame < self.frames[*cursor] {
+            let upper = self.frames.partition_point(|key| *key <= frame);
+            if upper == 0 {
+                *cursor = 0;
+                return Some((0, 0, 0.));
+            }
+            *cursor = upper - 1;
+        } else {
+            while *cursor < last && self.frames[*cursor + 1] <= frame {
+                *cursor += 1;
+            }
+        }
+
+        let a = *cursor;
+        if a == last {
+            Some((a, a, 0.))
+        } else {
+            Some((
+                a,
+                a + 1,
+                (frame - self.frames[a]) / (self.frames[a + 1] - self.frames[a]),
+            ))
+        }
+    }
 }
 impl KeyTrack<3> {
     pub fn sample(&self, seconds: f32) -> Option<[f32; 3]> {
@@ -196,17 +254,31 @@ impl KeyTrack<3> {
                 .to_array(),
         )
     }
+
+    pub(crate) fn sample_from_cursor(&self, seconds: f32, cursor: &mut usize) -> Option<[f32; 3]> {
+        let (a, b, t) = self.interval_from_cursor(seconds, cursor)?;
+        Some(
+            Vec3::from_array(self.keys[a])
+                .lerp(Vec3::from_array(self.keys[b]), t)
+                .to_array(),
+        )
+    }
 }
 impl KeyTrack<4> {
     pub fn sample(&self, seconds: f32) -> Option<[f32; 4]> {
         let (a, b, t) = self.interval(seconds)?;
-        let q = |i| Quat::from_array(self.keys[i]).normalize();
-        let x = q(a);
-        let y = q(b);
-        if !x.is_finite() || !y.is_finite() {
-            return None;
-        }
-        Some(x.slerp(y, t).normalize().to_array())
+        let x = Quat::from_array(self.keys[a]);
+        let y = Quat::from_array(self.keys[b]);
+        debug_assert!(x.is_finite() && y.is_finite());
+        Some(x.slerp(y, t).to_array())
+    }
+
+    pub(crate) fn sample_from_cursor(&self, seconds: f32, cursor: &mut usize) -> Option<[f32; 4]> {
+        let (a, b, t) = self.interval_from_cursor(seconds, cursor)?;
+        let x = Quat::from_array(self.keys[a]);
+        let y = Quat::from_array(self.keys[b]);
+        debug_assert!(x.is_finite() && y.is_finite());
+        Some(x.slerp(y, t).to_array())
     }
 }
 #[derive(Clone, Debug)]
@@ -300,6 +372,61 @@ mod tests {
     fn f(b: &mut Vec<u8>, v: f32) {
         word(b, v.to_bits())
     }
+    #[test]
+    fn cursor_sampling_matches_binary_search_across_forward_playback_and_seeks() {
+        let position = KeyTrack {
+            fps: 10,
+            keys: vec![[0., 0., 0.], [3., 0., 0.], [7., 0., 0.], [10., 0., 0.]],
+            frames: vec![0., 3., 7., 10.],
+            length_ms: 1000,
+            compression: 0,
+        };
+        let rotation = KeyTrack {
+            fps: 10,
+            keys: vec![
+                [0., 0., 0., 1.],
+                [0., 0.2, 0., 0.98],
+                [0., 0.6, 0., 0.8],
+                [0., 1., 0., 0.],
+            ],
+            frames: vec![0., 3., 7., 10.],
+            length_ms: 1000,
+            compression: 0,
+        };
+        let mut position_cursor = 0;
+        let mut rotation_cursor = 0;
+        for seconds in [0., 0.1, 0.3, 0.35, 0.7, 0.9, 1.0, 0.2, 0.4, 2.0] {
+            let expected_position = position.sample(seconds).unwrap();
+            let actual_position = position
+                .sample_from_cursor(seconds, &mut position_cursor)
+                .unwrap();
+            for (a, b) in actual_position.into_iter().zip(expected_position) {
+                assert!((a - b).abs() < 1e-6);
+            }
+            let expected_rotation = rotation.sample(seconds).unwrap();
+            let actual_rotation = rotation
+                .sample_from_cursor(seconds, &mut rotation_cursor)
+                .unwrap();
+            for (a, b) in actual_rotation.into_iter().zip(expected_rotation) {
+                assert!((a - b).abs() < 1e-6);
+            }
+        }
+    }
+
+    #[test]
+    fn cursor_sampling_rejects_empty_tracks_without_panicking() {
+        let empty = KeyTrack::<3> {
+            fps: 30,
+            keys: Vec::new(),
+            frames: Vec::new(),
+            length_ms: 0,
+            compression: 0,
+        };
+        let mut cursor = 0;
+        assert_eq!(empty.sample(0.0), None);
+        assert_eq!(empty.sample_from_cursor(0.0, &mut cursor), None);
+    }
+
     #[test]
     fn parses_and_samples_version_1_tracks() {
         let mut b = b"MOXBKCTS".to_vec();

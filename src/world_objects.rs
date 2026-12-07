@@ -176,6 +176,13 @@ fn fold_page_spans(placements: &[PlacementRange], view: Pass) -> Vec<(u32, u32)>
     fold_page_spans_counted(placements, view).0
 }
 
+fn page_draw_args(spans: &[(u32, u32)]) -> Vec<crate::indirect_args::DrawIndexedArgs> {
+    spans
+        .iter()
+        .map(|&(start, end)| crate::indirect_args::record(start..end, 0..1))
+        .collect()
+}
+
 /// One opaque scenery draw: a page and a contiguous span of its index buffer.
 ///
 /// Several `PlacementRange`s can fold into one command (see
@@ -215,10 +222,578 @@ pub struct WorldDrawChunk {
     pub end: usize,
 }
 
-#[derive(Clone, Debug, Default)]
+const WORLD_VISIBLE_CACHE_LIMIT: usize = 8;
+const PAGE_VISIBLE_CACHE_LIMIT: usize = 12;
+
+/// Quantize view planes and grow them slightly so a cache entry remains
+/// conservative while the camera moves within its world-space cell.
+fn cached_culling_frustum(planes: [[f32; 4]; 6]) -> [[f32; 4]; 6] {
+    const NORMAL_STEP: f32 = 1.0 / 16_384.0;
+    const DISTANCE_STEP: f32 = 2.0;
+    const GUARD_BAND: f32 = 6.0;
+    let mut cached = planes;
+    for plane in &mut cached {
+        let [x, y, z, distance] = *plane;
+        let length = (x * x + y * y + z * z).sqrt();
+        if !length.is_finite() || length <= 1.0e-6 {
+            *plane = [0.0; 4];
+            continue;
+        }
+        let normal = [x / length, y / length, z / length];
+        let quantized = [
+            (normal[0] / NORMAL_STEP).round() * NORMAL_STEP,
+            (normal[1] / NORMAL_STEP).round() * NORMAL_STEP,
+            (normal[2] / NORMAL_STEP).round() * NORMAL_STEP,
+        ];
+        let quantized_length = (quantized[0] * quantized[0]
+            + quantized[1] * quantized[1]
+            + quantized[2] * quantized[2])
+            .sqrt();
+        if !quantized_length.is_finite() || quantized_length <= 1.0e-6 {
+            *plane = [0.0; 4];
+            continue;
+        }
+        let coarse_distance = (distance / length / DISTANCE_STEP).round() * DISTANCE_STEP;
+        *plane = [
+            quantized[0] / quantized_length,
+            quantized[1] / quantized_length,
+            quantized[2] / quantized_length,
+            coarse_distance + GUARD_BAND,
+        ];
+    }
+    cached
+}
+
+#[derive(Clone, Debug)]
+struct WorldIndirectPage {
+    page: usize,
+    args: std::sync::Arc<wgpu::Buffer>,
+    count: u32,
+}
+#[derive(Clone, Debug)]
+struct WorldVisibleRuns {
+    frustum: [[f32; 4]; 6],
+    sdr_only: bool,
+    runs: Vec<(usize, u32, u32)>,
+    indirect: Vec<WorldIndirectPage>,
+}
+
+#[derive(Clone, Debug)]
+struct PageVisibleRuns {
+    frustum: [[f32; 4]; 6],
+    view: Pass,
+    sdr_only: bool,
+    runs: Vec<(u32, u32)>,
+    indirect: Option<std::sync::Arc<wgpu::Buffer>>,
+}
+
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+#[repr(C)]
+struct WorldCullInput {
+    min: [f32; 4],
+    max: [f32; 4],
+    draw: [u32; 4],
+}
+
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+#[repr(C)]
+struct WorldCullParams {
+    planes: [[f32; 4]; 6],
+    view_projection: [[f32; 4]; 4],
+    hiz_info: [u32; 4],
+    counts: [u32; 4],
+}
+
+/// Fixed-slot GPU culling for static world scenery. One output argument record
+/// is retained for every authored command, so the GPU can reject commands
+/// without a CPU readback or an atomic compaction pass. Consecutive records for
+/// one page are submitted as one multi-draw call, preserving authored order.
+struct WorldGpuCull {
+    pipeline: wgpu::ComputePipeline,
+    // Retained because the bind groups reference the immutable input data.
+    _input: wgpu::Buffer,
+    layout: wgpu::BindGroupLayout,
+    outputs: [wgpu::Buffer; 2],
+    _dummy_hiz_texture: wgpu::Texture,
+    dummy_hiz_view: wgpu::TextureView,
+    prepared: [bool; 2],
+}
+
+const WORLD_CULL_SHADER: &str = r#"
+struct CullInput {
+    min: vec4<f32>,
+    max: vec4<f32>,
+    draw: vec4<u32>,
+};
+struct CullParams {
+    planes: array<vec4<f32>, 6>,
+    view_projection: mat4x4<f32>,
+    hiz_info: vec4<u32>,
+    counts: vec4<u32>,
+};
+struct DrawIndexedArgs {
+    index_count: u32,
+    instance_count: u32,
+    first_index: u32,
+    base_vertex: i32,
+    first_instance: u32,
+};
+@group(0) @binding(0) var<storage, read> commands: array<CullInput>;
+@group(0) @binding(1) var<uniform> params: CullParams;
+@group(0) @binding(2) var<storage, read_write> output: array<DrawIndexedArgs>;
+@group(0) @binding(3) var depth_pyramid: texture_2d<f32>;
+
+fn finite_f32(value: f32) -> bool {
+    return value >= -3.0e38 && value <= 3.0e38;
+}
+
+// Reversed-Z conservative occlusion. Any near-plane crossing, invalid clip,
+// empty/off-screen rectangle or clear-depth hole retains the draw.
+fn occluded(aabb_min: vec3<f32>, aabb_max: vec3<f32>) -> bool {
+    if params.hiz_info.w == 0u || params.hiz_info.z == 0u {
+        return false;
+    }
+    var pixel_min = vec2<f32>(1.0e20, 1.0e20);
+    var pixel_max = vec2<f32>(-1.0e20, -1.0e20);
+    var nearest_depth = 0.0;
+    for (var corner = 0u; corner < 8u; corner += 1u) {
+        let use_max = vec3<bool>(
+            (corner & 1u) != 0u,
+            (corner & 2u) != 0u,
+            (corner & 4u) != 0u
+        );
+        let point = select(aabb_min, aabb_max, use_max);
+        let clip = params.view_projection * vec4<f32>(point, 1.0);
+        if !finite_f32(clip.w) || clip.w <= 0.001 {
+            return false;
+        }
+        let ndc = clip.xyz / clip.w;
+        if !finite_f32(ndc.x) || !finite_f32(ndc.y) || !finite_f32(ndc.z)
+            || ndc.x < -2.0 || ndc.x > 2.0 || ndc.y < -2.0 || ndc.y > 2.0
+            || ndc.z < 0.0 || ndc.z >= 1.0 {
+            return false;
+        }
+        let pixel = vec2<f32>(
+            (ndc.x * 0.5 + 0.5) * f32(params.hiz_info.x),
+            (0.5 - ndc.y * 0.5) * f32(params.hiz_info.y)
+        );
+        if !finite_f32(pixel.x) || !finite_f32(pixel.y) {
+            return false;
+        }
+        pixel_min = min(pixel_min, pixel);
+        pixel_max = max(pixel_max, pixel);
+        nearest_depth = max(nearest_depth, ndc.z);
+    }
+    if pixel_max.x < 0.0 || pixel_max.y < 0.0
+        || pixel_min.x >= f32(params.hiz_info.x)
+        || pixel_min.y >= f32(params.hiz_info.y) {
+        return false;
+    }
+    let min_pixel = vec2<i32>(
+        i32(max(0.0, floor(pixel_min.x) - 2.0)),
+        i32(max(0.0, floor(pixel_min.y) - 2.0))
+    );
+    let max_pixel = vec2<i32>(
+        i32(min(f32(params.hiz_info.x - 1u), ceil(pixel_max.x) + 2.0)),
+        i32(min(f32(params.hiz_info.y - 1u), ceil(pixel_max.y) + 2.0))
+    );
+    var selected_mip = params.hiz_info.z - 1u;
+    for (var mip = 0u; mip < params.hiz_info.z; mip += 1u) {
+        let shift = mip;
+        let x0 = u32(min_pixel.x) >> shift;
+        let y0 = u32(min_pixel.y) >> shift;
+        let x1 = u32(max_pixel.x) >> shift;
+        let y1 = u32(max_pixel.y) >> shift;
+        if x1 - x0 < 2u && y1 - y0 < 2u {
+            selected_mip = mip;
+            break;
+        }
+    }
+    let mip_size = textureDimensions(depth_pyramid, i32(selected_mip));
+    let shift = selected_mip;
+    let x0 = min(u32(min_pixel.x) >> shift, mip_size.x - 1u);
+    let y0 = min(u32(min_pixel.y) >> shift, mip_size.y - 1u);
+    let x1 = min(u32(max_pixel.x) >> shift, mip_size.x - 1u);
+    let y1 = min(u32(max_pixel.y) >> shift, mip_size.y - 1u);
+    let threshold = nearest_depth + 0.002;
+    if !finite_f32(threshold) || threshold >= 1.0 {
+        return false;
+    }
+    for (var y = y0; y <= y1; y += 1u) {
+        for (var x = x0; x <= x1; x += 1u) {
+            let depth = textureLoad(depth_pyramid, vec2<i32>(i32(x), i32(y)), i32(selected_mip)).r;
+            if !finite_f32(depth) || depth <= 0.0 || depth <= threshold {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+@compute @workgroup_size(64)
+fn cull(@builtin(global_invocation_id) id: vec3<u32>) {
+    let index = id.x;
+    if (index >= params.counts.x) {
+        return;
+    }
+    let command = commands[index];
+    var visible = !(params.counts.y != 0u && command.draw.z == 0u);
+    for (var plane_index = 0u; plane_index < 6u; plane_index += 1u) {
+        let plane = params.planes[plane_index];
+        let support = select(command.min.xyz, command.max.xyz, plane.xyz >= vec3<f32>(0.0));
+        if (dot(plane.xyz, support) + plane.w < 0.0) {
+            visible = false;
+        }
+    }
+    if visible && occluded(command.min.xyz, command.max.xyz) {
+        visible = false;
+    }
+    let index_count = select(0u, command.draw.y - command.draw.x, visible);
+    let instance_count = select(0u, 1u, visible);
+    output[index] = DrawIndexedArgs(index_count, instance_count, command.draw.x, 0, 0u);
+}
+"#;
+
+impl WorldGpuCull {
+    fn new(device: &wgpu::Device, commands: &[WorldDrawCmd]) -> Option<Self> {
+        use wgpu::util::DeviceExt;
+        if commands.is_empty() {
+            return None;
+        }
+        let input_data: Vec<_> = commands
+            .iter()
+            .map(|command| WorldCullInput {
+                min: [command.min[0], command.min[1], command.min[2], 0.0],
+                max: [command.max[0], command.max[1], command.max[2], 0.0],
+                draw: [command.start, command.end, u32::from(command.has_sdr), 0],
+            })
+            .collect();
+        let input_bytes = bytemuck::cast_slice(&input_data);
+        let input_size = input_bytes.len() as u64;
+        let output_size = commands.len() as u64 * crate::indirect_args::DRAW_ARGS;
+        let limits = device.limits();
+        if input_size > limits.max_storage_buffer_binding_size as u64
+            || output_size > limits.max_storage_buffer_binding_size as u64
+            || input_size > limits.max_buffer_size
+            || output_size > limits.max_buffer_size
+        {
+            return None;
+        }
+
+        let input = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("immutable world scenery cull inputs"),
+            contents: input_bytes,
+            usage: wgpu::BufferUsages::STORAGE,
+        });
+        let outputs = std::array::from_fn(|variant| {
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(if variant == 0 {
+                    "world scenery indirect commands"
+                } else {
+                    "world scenery SDR indirect commands"
+                }),
+                size: output_size,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::INDIRECT,
+                mapped_at_creation: false,
+            })
+        });
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("world scenery compute frustum culling"),
+            source: wgpu::ShaderSource::Wgsl(WORLD_CULL_SHADER.into()),
+        });
+        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("world scenery compute culling layout"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: false },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+            ],
+        });
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("world scenery compute culling pipeline layout"),
+            bind_group_layouts: &[&layout],
+            push_constant_ranges: &[],
+        });
+        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("world scenery compute frustum culling"),
+            layout: Some(&pipeline_layout),
+            module: &shader,
+            entry_point: "cull",
+        });
+        let dummy_hiz_texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("world scenery disabled Hi-Z fallback"),
+            size: wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::R32Float,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        let dummy_hiz_view = dummy_hiz_texture.create_view(&wgpu::TextureViewDescriptor {
+            label: Some("world scenery disabled Hi-Z view"),
+            format: Some(wgpu::TextureFormat::R32Float),
+            dimension: Some(wgpu::TextureViewDimension::D2),
+            aspect: wgpu::TextureAspect::All,
+            base_mip_level: 0,
+            mip_level_count: Some(1),
+            base_array_layer: 0,
+            array_layer_count: Some(1),
+        });
+        Some(Self {
+            pipeline,
+            _input: input,
+            layout,
+            outputs,
+            _dummy_hiz_texture: dummy_hiz_texture,
+            dummy_hiz_view,
+            prepared: [false, false],
+        })
+    }
+
+    fn prepare(
+        &mut self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        frustum: [[f32; 4]; 6],
+        sdr_only: bool,
+        count: usize,
+        hiz: Option<(&crate::hiz::Pyramid, [[f32; 4]; 4])>,
+    ) {
+        use wgpu::util::DeviceExt;
+        let variant = usize::from(sdr_only);
+        self.prepared[variant] = false;
+        let (view_projection, hiz_info, hiz_view) = if let Some((pyramid, matrix)) = hiz {
+            let (width, height) = pyramid.extent();
+            (
+                matrix,
+                [width, height, pyramid.levels().len() as u32, 1],
+                pyramid.view(),
+            )
+        } else {
+            (
+                glam::Mat4::IDENTITY.to_cols_array_2d(),
+                [1, 1, 1, 0],
+                &self.dummy_hiz_view,
+            )
+        };
+        let params = WorldCullParams {
+            planes: frustum,
+            view_projection,
+            hiz_info,
+            counts: [count as u32, u32::from(sdr_only), 0, 0],
+        };
+        // Every view recorded in a frame encoder gets its own immutable
+        // parameter allocation. Queue::write_buffer batches writes ahead of
+        // the next submit, so reusing one uniform here would make earlier
+        // reflection dispatches observe the last water plane's frustum.
+        let params_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("world scenery culling view parameters"),
+            contents: bytemuck::bytes_of(&params),
+            usage: wgpu::BufferUsages::UNIFORM,
+        });
+        let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("world scenery culling view resources"),
+            layout: &self.layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: self._input.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: params_buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: self.outputs[variant].as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::TextureView(hiz_view),
+                },
+            ],
+        });
+        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some("compute-cull static world scenery placements"),
+            timestamp_writes: None,
+        });
+        pass.set_pipeline(&self.pipeline);
+        pass.set_bind_group(0, &bind, &[]);
+        pass.dispatch_workgroups((count as u32).div_ceil(64), 1, 1);
+        drop(pass);
+        self.prepared[variant] = true;
+    }
+}
+
+fn selected_visible_runs_into(
+    count: u32,
+    placements: &[PlacementRange],
+    bounds: &[PlacementBounds],
+    page_min: [f32; 3],
+    page_max: [f32; 3],
+    page_has_sdr: bool,
+    view: Pass,
+    frustum: &[[f32; 4]; 6],
+    sdr_only: bool,
+    runs: &mut Vec<(u32, u32)>,
+) {
+    runs.clear();
+    if count == 0 || (sdr_only && !page_has_sdr) || !aabb_in_frustum(frustum, page_min, page_max) {
+        return;
+    }
+    if placements.is_empty() {
+        runs.push((0, count));
+        return;
+    }
+
+    let mut cursor: Option<(u32, u32)> = None;
+    for (range, bound) in placements.iter().zip(bounds) {
+        if (sdr_only && !bound.has_sdr)
+            || !allows_with_context(view, range.visibility, RenderContext::default())
+            || !aabb_in_frustum(frustum, bound.min, bound.max)
+        {
+            continue;
+        }
+        let start = range.start.min(count);
+        let end = range.end.min(count);
+        if start >= end {
+            continue;
+        }
+        match &mut cursor {
+            Some((_, previous_end)) if *previous_end == start => *previous_end = end,
+            Some((previous_start, previous_end)) => {
+                runs.push((*previous_start, *previous_end));
+                cursor = Some((start, end));
+            }
+            None => cursor = Some((start, end)),
+        }
+    }
+    if let Some(run) = cursor {
+        runs.push(run);
+    }
+}
+
+fn selected_visible_runs(
+    count: u32,
+    placements: &[PlacementRange],
+    bounds: &[PlacementBounds],
+    page_min: [f32; 3],
+    page_max: [f32; 3],
+    page_has_sdr: bool,
+    view: Pass,
+    frustum: &[[f32; 4]; 6],
+    sdr_only: bool,
+) -> Vec<(u32, u32)> {
+    let mut runs = Vec::new();
+    selected_visible_runs_into(
+        count,
+        placements,
+        bounds,
+        page_min,
+        page_max,
+        page_has_sdr,
+        view,
+        frustum,
+        sdr_only,
+        &mut runs,
+    );
+    runs
+}
+
+fn world_visible_runs_into(
+    list: &WorldDrawList,
+    frustum: &[[f32; 4]; 6],
+    sdr_only: bool,
+    runs: &mut Vec<(usize, u32, u32)>,
+) {
+    runs.clear();
+    let mut pending: Option<(usize, u32, u32)> = None;
+    for chunk in &list.chunks {
+        if (sdr_only && !chunk.has_sdr) || !aabb_in_frustum(frustum, chunk.min, chunk.max) {
+            continue;
+        }
+        for command in &list.cmds[chunk.start..chunk.end] {
+            if (sdr_only && !command.has_sdr) || !aabb_in_frustum(frustum, command.min, command.max)
+            {
+                continue;
+            }
+            match pending {
+                Some((page, start, end)) if page == command.page && end == command.start => {
+                    pending = Some((page, start, command.end));
+                }
+                Some(run) => {
+                    runs.push(run);
+                    pending = Some((command.page, command.start, command.end));
+                }
+                None => pending = Some((command.page, command.start, command.end)),
+            }
+        }
+    }
+    if let Some(run) = pending {
+        runs.push(run);
+    }
+}
+
+fn world_visible_runs(
+    list: &WorldDrawList,
+    frustum: &[[f32; 4]; 6],
+    sdr_only: bool,
+) -> Vec<(usize, u32, u32)> {
+    let mut runs = Vec::new();
+    world_visible_runs_into(list, frustum, sdr_only, &mut runs);
+    runs
+}
+
+#[derive(Default)]
 pub struct WorldDrawList {
     pub cmds: Vec<WorldDrawCmd>,
     pub chunks: Vec<WorldDrawChunk>,
+    /// GPU frustum culling of static scenery; initialized on the first capable view.
+    gpu_cull: Option<WorldGpuCull>,
+    /// CPU fallback visibility for adapters without multi-draw indirect support.
+    visible_cache: Vec<WorldVisibleRuns>,
 }
 
 pub fn frustum_planes_from_matrix(m: [f32; 16]) -> [[f32; 4]; 6] {
@@ -1788,12 +2363,22 @@ pub struct GpuPage {
     _index_allocation: crate::mem_stats::Allocation,
     atlas_format: wgpu::TextureFormat,
     placements: Vec<PlacementRange>,
+    /// Per-view contiguous ranges folded once at upload. These are the same
+    /// index ranges draw_selected used to rebuild and allocate every frame.
+    draw_spans: [Vec<(u32, u32)>; 3],
+    /// Immutable GPU command lists batch all visible spans of each view into one call.
+    draw_args: [Option<wgpu::Buffer>; 3],
+    /// Pages with no placement records are explicit diagnostic full-page draws.
+    full_draw: bool,
     bounds: Vec<PlacementBounds>,
     page_min: [f32; 3],
     page_max: [f32; 3],
     page_has_sdr: bool,
     rt_triangles: Arc<[RtMeshTriangle]>,
     rt_diag: RtPageDiag,
+    /// Static placement bounds are re-tested only when this page's view changes.
+    /// Separate cached visibility for ordinary and SDR-only replays.
+    visible_cache: Vec<PageVisibleRuns>,
 }
 #[derive(Clone)]
 struct WorldPageMeta {
@@ -2245,6 +2830,34 @@ impl GpuPage {
             crate::mem_stats::Allocation::new(crate::mem_stats::Category::Other, vertex.size());
         let index_allocation =
             crate::mem_stats::Allocation::new(crate::mem_stats::Category::Other, index.size());
+        let full_draw = page.placements.is_empty();
+        if full_draw {
+            eprintln!("scenery page has no placement visibility ranges; drawing all indices");
+        }
+        // Main, fog, minimap and full-map share the default visibility rule.
+        // Only reflection/refraction have different native gates.
+        let draw_spans = [
+            fold_page_spans(&page.placements, Pass::Main),
+            fold_page_spans(&page.placements, Pass::Reflection),
+            fold_page_spans(&page.placements, Pass::Refraction),
+        ];
+        let draw_args = if device
+            .features()
+            .contains(wgpu::Features::MULTI_DRAW_INDIRECT)
+        {
+            std::array::from_fn(|index| {
+                let commands = page_draw_args(&draw_spans[index]);
+                (!commands.is_empty()).then(|| {
+                    device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                        label: Some("scenery page indirect draw list"),
+                        contents: bytemuck::cast_slice(&commands),
+                        usage: wgpu::BufferUsages::INDIRECT,
+                    })
+                })
+            })
+        } else {
+            std::array::from_fn(|_| None)
+        };
         Self {
             vertex,
             index,
@@ -2260,12 +2873,16 @@ impl GpuPage {
             _index_allocation: index_allocation,
             atlas_format,
             placements: page.placements,
+            draw_spans,
+            draw_args,
+            full_draw,
             bounds: page.bounds,
             page_min: page.page_min,
             page_max: page.page_max,
             page_has_sdr: page.page_has_sdr,
             rt_triangles,
             rt_diag,
+            visible_cache: Vec::new(),
         }
     }
     pub fn index_bytes_saved(&self) -> u64 {
@@ -2292,13 +2909,21 @@ impl GpuPage {
         );
         pass.set_vertex_buffer(0, self.vertex.slice(..));
         pass.set_index_buffer(self.index.slice(..), self.index_format);
-        if self.placements.is_empty() {
-            eprintln!("scenery page has no placement visibility ranges; drawing all indices");
+        if self.full_draw {
             pass.draw_indexed(0..self.count, 0, 0..1);
             return;
         }
-        for (start, end) in fold_page_spans(&self.placements, view) {
-            pass.draw_indexed(start..end, 0, 0..1);
+        let view_index = match view {
+            Pass::Main | Pass::Fog | Pass::Minimap | Pass::FullMap => 0,
+            Pass::Reflection => 1,
+            Pass::Refraction => 2,
+        };
+        if let Some(args) = &self.draw_args[view_index] {
+            pass.multi_draw_indexed_indirect(args, 0, self.draw_spans[view_index].len() as u32);
+        } else {
+            for &(start, end) in &self.draw_spans[view_index] {
+                pass.draw_indexed(start..end, 0, 0..1);
+            }
         }
     }
     /// Freeze the original submission sequence once loading is complete.
@@ -2378,63 +3003,226 @@ impl GpuPage {
         world_culled_commands_from_meta(&metadata)
     }
 
+    pub fn prepare_world_culled(
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        list: &mut WorldDrawList,
+        frustum: &[[f32; 4]; 6],
+        sdr_only: bool,
+        hiz: Option<(&crate::hiz::Pyramid, [[f32; 4]; 4])>,
+    ) {
+        let frustum = cached_culling_frustum(*frustum);
+        if crate::indirect_args::multi_draw(device) {
+            if list.gpu_cull.is_none() {
+                list.gpu_cull = WorldGpuCull::new(device, &list.cmds);
+            }
+            if let Some(cull) = list.gpu_cull.as_mut() {
+                cull.prepare(device, encoder, frustum, sdr_only, list.cmds.len(), hiz);
+                return;
+            }
+        }
+        // CPU fallback for devices without storage-buffer/MultiDraw support or
+        // command lists larger than the adapter's storage-buffer binding limit.
+        if let Some(index) = list
+            .visible_cache
+            .iter()
+            .position(|entry| entry.frustum == frustum && entry.sdr_only == sdr_only)
+        {
+            let entry = list.visible_cache.remove(index);
+            list.visible_cache.push(entry);
+            return;
+        }
+        let mut runs = Vec::new();
+        world_visible_runs_into(list, &frustum, sdr_only, &mut runs);
+        let mut indirect = Vec::new();
+        if crate::indirect_args::multi_draw(device) {
+            use wgpu::util::DeviceExt;
+            let mut cursor = 0usize;
+            while cursor < runs.len() {
+                let page = runs[cursor].0;
+                let start = cursor;
+                while cursor < runs.len() && runs[cursor].0 == page {
+                    cursor += 1;
+                }
+                let commands: Vec<_> = runs[start..cursor]
+                    .iter()
+                    .map(|(_, first, end)| crate::indirect_args::DrawIndexedArgs {
+                        index_count: end - first,
+                        instance_count: 1,
+                        first_index: *first,
+                        base_vertex: 0,
+                        first_instance: 0,
+                    })
+                    .collect();
+                let args = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("whole-world scenery visible indirect draws"),
+                    contents: bytemuck::cast_slice(&commands),
+                    usage: wgpu::BufferUsages::INDIRECT,
+                });
+                indirect.push(WorldIndirectPage {
+                    page,
+                    args: std::sync::Arc::new(args),
+                    count: commands.len() as u32,
+                });
+            }
+        }
+        if list.visible_cache.len() == WORLD_VISIBLE_CACHE_LIMIT {
+            list.visible_cache.remove(0);
+        }
+        list.visible_cache.push(WorldVisibleRuns {
+            frustum,
+            sdr_only,
+            runs,
+            indirect,
+        });
+    }
+
     pub fn draw_world_culled<'a>(
         pages: &'a [Self],
-        list: &WorldDrawList,
+        list: &'a WorldDrawList,
         pass: &mut wgpu::RenderPass<'a>,
         reflected: bool,
         frustum: &[[f32; 4]; 6],
         sdr_only: bool,
     ) {
-        let mut bound = None;
-        let mut pending: Option<(usize, u32, u32)> = None;
-        let mut counters = PlacementCounters::default();
-        for chunk in &list.chunks {
-            if (sdr_only && !chunk.has_sdr) || !aabb_in_frustum(frustum, chunk.min, chunk.max) {
-                counters.culled_by_frustum += 1;
-                continue;
-            }
-            for cmd in &list.cmds[chunk.start..chunk.end] {
-                if sdr_only && !cmd.has_sdr {
-                    counters.culled_by_sdr += 1;
-                    continue;
-                }
-                if !aabb_in_frustum(frustum, cmd.min, cmd.max) {
-                    counters.culled_by_frustum += 1;
-                    continue;
-                }
-                counters.drawn += 1;
-                if let Some((cur_page, cur_start, cur_end)) = pending {
-                    if cur_page == cmd.page && cur_end == cmd.start {
-                        pending = Some((cur_page, cur_start, cmd.end));
-                        counters.merged_contiguous += 1;
-                        continue;
+        let frustum = cached_culling_frustum(*frustum);
+        let variant = usize::from(sdr_only);
+        if let Some(cull) = list.gpu_cull.as_ref() {
+            if cull.prepared[variant] {
+                let mut cursor = 0usize;
+                while cursor < list.cmds.len() {
+                    let page_index = list.cmds[cursor].page;
+                    let start = cursor;
+                    while cursor < list.cmds.len() && list.cmds[cursor].page == page_index {
+                        cursor += 1;
                     }
-                    if bound != Some(cur_page) {
-                        let p = &pages[cur_page];
-                        pass.set_bind_group(
-                            0,
-                            if reflected { &p.reflected } else { &p.normal },
-                            &[],
-                        );
-                        pass.set_vertex_buffer(0, p.vertex.slice(..));
-                        pass.set_index_buffer(p.index.slice(..), p.index_format);
-                        bound = Some(cur_page);
-                    }
-                    pass.draw_indexed(cur_start..cur_end, 0, 0..1);
+                    let page = &pages[page_index];
+                    pass.set_bind_group(
+                        0,
+                        if reflected {
+                            &page.reflected
+                        } else {
+                            &page.normal
+                        },
+                        &[],
+                    );
+                    pass.set_vertex_buffer(0, page.vertex.slice(..));
+                    pass.set_index_buffer(page.index.slice(..), page.index_format);
+                    pass.multi_draw_indexed_indirect(
+                        &cull.outputs[variant],
+                        start as u64 * crate::indirect_args::DRAW_ARGS,
+                        (cursor - start) as u32,
+                    );
                 }
-                pending = Some((cmd.page, cmd.start, cmd.end));
+                return;
             }
         }
-        if let Some((cur_page, cur_start, cur_end)) = pending {
-            if bound != Some(cur_page) {
-                let p = &pages[cur_page];
-                pass.set_bind_group(0, if reflected { &p.reflected } else { &p.normal }, &[]);
-                pass.set_vertex_buffer(0, p.vertex.slice(..));
-                pass.set_index_buffer(p.index.slice(..), p.index_format);
+        let Some(visible) = list
+            .visible_cache
+            .iter()
+            .rev()
+            .find(|entry| entry.frustum == frustum && entry.sdr_only == sdr_only)
+        else {
+            return;
+        };
+        if !visible.indirect.is_empty() {
+            for batch in &visible.indirect {
+                let page = &pages[batch.page];
+                pass.set_bind_group(
+                    0,
+                    if reflected {
+                        &page.reflected
+                    } else {
+                        &page.normal
+                    },
+                    &[],
+                );
+                pass.set_vertex_buffer(0, page.vertex.slice(..));
+                pass.set_index_buffer(page.index.slice(..), page.index_format);
+                pass.multi_draw_indexed_indirect(&batch.args, 0, batch.count);
             }
-            pass.draw_indexed(cur_start..cur_end, 0, 0..1);
+        } else {
+            let mut bound = None;
+            for &(page_index, start, end) in &visible.runs {
+                if bound != Some(page_index) {
+                    let page = &pages[page_index];
+                    pass.set_bind_group(
+                        0,
+                        if reflected {
+                            &page.reflected
+                        } else {
+                            &page.normal
+                        },
+                        &[],
+                    );
+                    pass.set_vertex_buffer(0, page.vertex.slice(..));
+                    pass.set_index_buffer(page.index.slice(..), page.index_format);
+                    bound = Some(page_index);
+                }
+                pass.draw_indexed(start..end, 0, 0..1);
+            }
         }
+    }
+
+    pub fn prepare_selected_culled(
+        &mut self,
+        device: &wgpu::Device,
+        view: Pass,
+        frustum: &[[f32; 4]; 6],
+        sdr_only: bool,
+    ) {
+        use wgpu::util::DeviceExt;
+        let frustum = cached_culling_frustum(*frustum);
+        if let Some(index) = self.visible_cache.iter().position(|entry| {
+            entry.frustum == frustum && entry.view == view && entry.sdr_only == sdr_only
+        }) {
+            let entry = self.visible_cache.remove(index);
+            self.visible_cache.push(entry);
+            return;
+        }
+        let mut runs = Vec::new();
+        selected_visible_runs_into(
+            self.count,
+            &self.placements,
+            &self.bounds,
+            self.page_min,
+            self.page_max,
+            self.page_has_sdr,
+            view,
+            &frustum,
+            sdr_only,
+            &mut runs,
+        );
+        let indirect = if crate::indirect_args::multi_draw(device) && runs.len() > 1 {
+            let commands: Vec<_> = runs
+                .iter()
+                .map(|(start, end)| crate::indirect_args::DrawIndexedArgs {
+                    index_count: end - start,
+                    instance_count: 1,
+                    first_index: *start,
+                    base_vertex: 0,
+                    first_instance: 0,
+                })
+                .collect();
+            let args = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("local scenery visible indirect draws"),
+                contents: bytemuck::cast_slice(&commands),
+                usage: wgpu::BufferUsages::INDIRECT,
+            });
+            Some(std::sync::Arc::new(args))
+        } else {
+            None
+        };
+        if self.visible_cache.len() == PAGE_VISIBLE_CACHE_LIMIT {
+            self.visible_cache.remove(0);
+        }
+        self.visible_cache.push(PageVisibleRuns {
+            frustum,
+            view,
+            sdr_only,
+            runs,
+            indirect,
+        });
     }
 
     pub fn draw_selected_culled<'a>(
@@ -2445,13 +3233,13 @@ impl GpuPage {
         frustum: &[[f32; 4]; 6],
         sdr_only: bool,
     ) {
-        if self.count == 0 {
+        let frustum = cached_culling_frustum(*frustum);
+        let Some(visible) = self.visible_cache.iter().rev().find(|entry| {
+            entry.frustum == frustum && entry.view == view && entry.sdr_only == sdr_only
+        }) else {
             return;
-        }
-        if sdr_only && !self.page_has_sdr {
-            return;
-        }
-        if !aabb_in_frustum(frustum, self.page_min, self.page_max) {
+        };
+        if visible.runs.is_empty() {
             return;
         }
         pass.set_bind_group(
@@ -2465,43 +3253,12 @@ impl GpuPage {
         );
         pass.set_vertex_buffer(0, self.vertex.slice(..));
         pass.set_index_buffer(self.index.slice(..), self.index_format);
-        if self.placements.is_empty() {
-            pass.draw_indexed(0..self.count, 0, 0..1);
-            return;
-        }
-        let mut cursor = None::<(u32, u32)>;
-        let mut counters = PlacementCounters::default();
-        for (r, b) in self.placements.iter().zip(&self.bounds) {
-            if sdr_only && !b.has_sdr {
-                counters.culled_by_sdr += 1;
-                continue;
+        if let Some(args) = &visible.indirect {
+            pass.multi_draw_indexed_indirect(args, 0, visible.runs.len() as u32);
+        } else {
+            for &(start, end) in &visible.runs {
+                pass.draw_indexed(start..end, 0, 0..1);
             }
-            if !allows_with_context(view, r.visibility, RenderContext::default()) {
-                counters.hidden_by_view += 1;
-                continue;
-            }
-            if !aabb_in_frustum(frustum, b.min, b.max) {
-                counters.culled_by_frustum += 1;
-                continue;
-            }
-            let start = r.start.min(self.count);
-            let end = r.end.min(self.count);
-            if start >= end {
-                counters.empty_span += 1;
-                continue;
-            }
-            counters.drawn += 1;
-            match &mut cursor {
-                Some((_, prev_end)) if *prev_end == start => *prev_end = end,
-                Some((prev_start, prev_end)) => {
-                    pass.draw_indexed(*prev_start..*prev_end, 0, 0..1);
-                    cursor = Some((start, end));
-                }
-                None => cursor = Some((start, end)),
-            }
-        }
-        if let Some((start, end)) = cursor {
-            pass.draw_indexed(start..end, 0, 0..1);
         }
     }
     /// Convenience wrapper for callers that hold the raw order (the atlas
@@ -2626,7 +3383,12 @@ fn world_culled_commands_from_meta(pages: &[WorldPageMeta]) -> [WorldDrawList; W
                 end,
             });
         }
-        WorldDrawList { cmds: out, chunks }
+        WorldDrawList {
+            cmds: out,
+            chunks,
+            gpu_cull: None,
+            visible_cache: Vec::new(),
+        }
     };
     [
         build(Pass::Main),
@@ -2638,6 +3400,345 @@ fn world_culled_commands_from_meta(pages: &[WorldPageMeta]) -> [WorldDrawList; W
 #[cfg(test)]
 mod page_tests {
     use super::*;
+
+    #[test]
+    fn world_scenery_compute_cull_shader_parses_and_validates() {
+        let module = naga::front::wgsl::parse_str(WORLD_CULL_SHADER)
+            .unwrap_or_else(|error| panic!("{}", error.emit_to_string(WORLD_CULL_SHADER)));
+        naga::valid::Validator::new(
+            naga::valid::ValidationFlags::all(),
+            naga::valid::Capabilities::all(),
+        )
+        .validate(&module)
+        .expect("world scenery culling WGSL must validate");
+    }
+
+    #[test]
+    fn cached_culling_frustum_is_stable_for_sub_cell_motion_and_conservative() {
+        let base = broad_test_frustum();
+        let mut moved = base;
+        moved[0][3] -= 0.6;
+        moved[1][3] -= 0.6;
+        moved[2][3] += 0.6;
+        moved[3][3] += 0.6;
+        assert_eq!(cached_culling_frustum(base), cached_culling_frustum(moved));
+        let broad = cached_culling_frustum(base);
+        assert!(aabb_in_frustum(&broad, [104.0; 3], [104.5; 3]));
+        assert!(!aabb_in_frustum(&base, [104.0; 3], [104.5; 3]));
+    }
+
+    fn broad_test_frustum() -> [[f32; 4]; 6] {
+        [
+            [1., 0., 0., 100.],
+            [-1., 0., 0., 100.],
+            [0., 1., 0., 100.],
+            [0., -1., 0., 100.],
+            [0., 0., 1., 100.],
+            [0., 0., -1., 100.],
+        ]
+    }
+
+    #[test]
+    fn cached_local_visibility_builder_preserves_native_gates_and_contiguous_ranges() {
+        let placements = [
+            PlacementRange {
+                start: 0,
+                end: 10,
+                export_id: 1,
+                order: 0,
+                visibility: Visibility {
+                    reflect: true,
+                    refract: false,
+                },
+            },
+            PlacementRange {
+                start: 10,
+                end: 20,
+                export_id: 2,
+                order: 1,
+                visibility: Visibility {
+                    reflect: true,
+                    refract: false,
+                },
+            },
+            PlacementRange {
+                start: 20,
+                end: 30,
+                export_id: 3,
+                order: 2,
+                visibility: Visibility {
+                    reflect: false,
+                    refract: true,
+                },
+            },
+            PlacementRange {
+                start: 30,
+                end: 40,
+                export_id: 4,
+                order: 3,
+                visibility: Visibility {
+                    reflect: true,
+                    refract: true,
+                },
+            },
+        ];
+        let bounds = [
+            PlacementBounds {
+                min: [-5.; 3],
+                max: [5.; 3],
+                has_sdr: true,
+            },
+            PlacementBounds {
+                min: [-5.; 3],
+                max: [5.; 3],
+                has_sdr: true,
+            },
+            PlacementBounds {
+                min: [-5.; 3],
+                max: [5.; 3],
+                has_sdr: true,
+            },
+            PlacementBounds {
+                min: [200.; 3],
+                max: [210.; 3],
+                has_sdr: true,
+            },
+        ];
+        let frustum = broad_test_frustum();
+        assert_eq!(
+            selected_visible_runs(
+                40,
+                &placements,
+                &bounds,
+                [-10.; 3],
+                [10.; 3],
+                true,
+                Pass::Reflection,
+                &frustum,
+                false
+            ),
+            vec![(0, 20)]
+        );
+        assert_eq!(
+            selected_visible_runs(
+                40,
+                &placements,
+                &bounds,
+                [-10.; 3],
+                [10.; 3],
+                true,
+                Pass::Refraction,
+                &frustum,
+                false
+            ),
+            vec![(20, 30)]
+        );
+    }
+
+    #[test]
+    fn cached_sdr_visibility_keeps_only_pages_and_placements_with_sdr() {
+        let placements = [
+            PlacementRange {
+                start: 0,
+                end: 10,
+                export_id: 1,
+                order: 0,
+                visibility: Visibility {
+                    reflect: true,
+                    refract: true,
+                },
+            },
+            PlacementRange {
+                start: 10,
+                end: 20,
+                export_id: 2,
+                order: 1,
+                visibility: Visibility {
+                    reflect: true,
+                    refract: true,
+                },
+            },
+        ];
+        let bounds = [
+            PlacementBounds {
+                min: [-5.; 3],
+                max: [5.; 3],
+                has_sdr: true,
+            },
+            PlacementBounds {
+                min: [-5.; 3],
+                max: [5.; 3],
+                has_sdr: false,
+            },
+        ];
+        let frustum = broad_test_frustum();
+        assert_eq!(
+            selected_visible_runs(
+                20,
+                &placements,
+                &bounds,
+                [-10.; 3],
+                [10.; 3],
+                true,
+                Pass::Main,
+                &frustum,
+                true
+            ),
+            vec![(0, 10)]
+        );
+        assert!(selected_visible_runs(
+            20,
+            &placements,
+            &bounds,
+            [-10.; 3],
+            [10.; 3],
+            false,
+            Pass::Main,
+            &frustum,
+            true
+        )
+        .is_empty());
+    }
+
+    #[test]
+    fn cached_world_visibility_merges_adjacent_draws_without_changing_order() {
+        let frustum = broad_test_frustum();
+        let list = WorldDrawList {
+            cmds: vec![
+                WorldDrawCmd {
+                    page: 0,
+                    start: 0,
+                    end: 10,
+                    min: [-5.; 3],
+                    max: [5.; 3],
+                    has_sdr: true,
+                },
+                WorldDrawCmd {
+                    page: 0,
+                    start: 10,
+                    end: 20,
+                    min: [-5.; 3],
+                    max: [5.; 3],
+                    has_sdr: true,
+                },
+                WorldDrawCmd {
+                    page: 1,
+                    start: 0,
+                    end: 10,
+                    min: [-5.; 3],
+                    max: [5.; 3],
+                    has_sdr: true,
+                },
+                WorldDrawCmd {
+                    page: 1,
+                    start: 10,
+                    end: 20,
+                    min: [200.; 3],
+                    max: [210.; 3],
+                    has_sdr: true,
+                },
+            ],
+            chunks: vec![WorldDrawChunk {
+                min: [-10.; 3],
+                max: [10.; 3],
+                has_sdr: true,
+                start: 0,
+                end: 4,
+            }],
+            gpu_cull: None,
+            visible_cache: Vec::new(),
+        };
+        assert_eq!(
+            world_visible_runs(&list, &frustum, false),
+            vec![(0, 0, 20), (1, 0, 10)]
+        );
+    }
+
+    #[test]
+    fn selected_visibility_refills_the_existing_run_allocation() {
+        let placements = [PlacementRange {
+            start: 0,
+            end: 10,
+            export_id: 1,
+            order: 0,
+            visibility: Visibility {
+                reflect: true,
+                refract: true,
+            },
+        }];
+        let bounds = [PlacementBounds {
+            min: [-5.; 3],
+            max: [5.; 3],
+            has_sdr: true,
+        }];
+        let frustum = broad_test_frustum();
+        let mut runs = Vec::with_capacity(2);
+        let allocation = runs.as_ptr();
+
+        selected_visible_runs_into(
+            10,
+            &placements,
+            &bounds,
+            [-10.; 3],
+            [10.; 3],
+            true,
+            Pass::Main,
+            &frustum,
+            false,
+            &mut runs,
+        );
+        assert_eq!(runs, vec![(0, 10)]);
+        assert_eq!(runs.as_ptr(), allocation);
+
+        selected_visible_runs_into(
+            10,
+            &placements,
+            &bounds,
+            [-10.; 3],
+            [10.; 3],
+            true,
+            Pass::Main,
+            &frustum,
+            false,
+            &mut runs,
+        );
+        assert_eq!(runs, vec![(0, 10)]);
+        assert_eq!(runs.as_ptr(), allocation);
+    }
+
+    #[test]
+    fn world_visibility_refills_the_existing_run_allocation() {
+        let frustum = broad_test_frustum();
+        let list = WorldDrawList {
+            cmds: vec![WorldDrawCmd {
+                page: 0,
+                start: 0,
+                end: 10,
+                min: [-5.; 3],
+                max: [5.; 3],
+                has_sdr: true,
+            }],
+            chunks: vec![WorldDrawChunk {
+                min: [-10.; 3],
+                max: [10.; 3],
+                has_sdr: true,
+                start: 0,
+                end: 1,
+            }],
+            gpu_cull: None,
+            visible_cache: Vec::new(),
+        };
+        let mut runs = Vec::with_capacity(2);
+        let allocation = runs.as_ptr();
+
+        world_visible_runs_into(&list, &frustum, false, &mut runs);
+        assert_eq!(runs, vec![(0, 0, 10)]);
+        assert_eq!(runs.as_ptr(), allocation);
+
+        world_visible_runs_into(&list, &frustum, false, &mut runs);
+        assert_eq!(runs, vec![(0, 0, 10)]);
+        assert_eq!(runs.as_ptr(), allocation);
+    }
 
     #[test]
     fn index_format_is_selected_per_page_vertex_count() {
@@ -2923,6 +4024,23 @@ mod page_tests {
             .map(|(start, end)| end - start)
             .sum();
         assert_eq!(drawn, 30 + 80);
+    }
+
+    #[test]
+    fn page_indirect_args_preserve_span_order_and_index_ranges() {
+        let args = page_draw_args(&[(0, 12), (24, 36), (48, 60)]);
+        assert_eq!(args.len(), 3);
+        assert_eq!(
+            args.iter().map(|arg| arg.first_index).collect::<Vec<_>>(),
+            vec![0, 24, 48]
+        );
+        assert_eq!(
+            args.iter().map(|arg| arg.index_count).collect::<Vec<_>>(),
+            vec![12, 12, 12]
+        );
+        assert!(args.iter().all(|arg| {
+            arg.instance_count == 1 && arg.base_vertex == 0 && arg.first_instance == 0
+        }));
     }
 
     #[test]

@@ -95,6 +95,84 @@ impl FlightActionSet {
         match mode {
             FlightMode::Wing => {
                 let stem = match std::path::Path::new(model_path)
+        customize::CharacterDesign,
+    },
+};
+use glam::{Mat4, Vec3};
+
+const HEAD_EYE_OFFSET: f32 = 0.075;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Motion {
+    Stand,
+    Run,
+    Swim,
+    WaterIdle,
+    JumpStart,
+    JumpLoop,
+    Land,
+    RideStand,
+    RideRun,
+    RideJumpStart,
+    RideJumpLoop,
+    RideLand,
+    FlyTakeoff,
+    FlyHover,
+    FlyForward,
+    FlyDescendHigh,
+    FlyDescendLow,
+    FlyLand,
+}
+
+fn hides_soulsphere(motion: Motion) -> bool {
+    matches!(motion, Motion::JumpStart | Motion::JumpLoop | Motion::Land)
+}
+
+#[derive(Default)]
+struct FlightActionSet {
+    takeoff: Option<usize>,
+    hover: Option<usize>,
+    forward: Option<usize>,
+    descend_high: Option<usize>,
+    descend_low: Option<usize>,
+    land: Option<usize>,
+}
+
+impl FlightActionSet {
+    fn body(
+        combined: &[ecmodel::CombinedAction],
+        actions: &[ecmodel::Action],
+        mode: FlightMode,
+    ) -> Self {
+        let prefix = match mode {
+            FlightMode::Wing => "翅膀",
+            FlightMode::FlySword | FlightMode::DoubleWheel => "飞剑",
+        };
+        Self {
+            takeoff: find_prefixed(combined, actions, &[prefix], &["起飞_通用", "起飞"]),
+            hover: find_prefixed(combined, actions, &[prefix], &["悬停_通用", "悬停"]),
+            forward: find_prefixed(combined, actions, &[prefix], &["前进_通用", "前进"]),
+            descend_high: find_prefixed(
+                combined,
+                actions,
+                &[prefix],
+                &["高空下降_通用", "高空下降"],
+            ),
+            descend_low: find_prefixed(
+                combined,
+                actions,
+                &[prefix],
+                &["低空下降_通用", "低空下降"],
+            ),
+            land: find_prefixed(combined, actions, &[prefix], &["落地_通用", "落地"]),
+        }
+    }
+
+    fn child(actions: &[ecmodel::Action], mode: FlightMode, model_path: &str) -> Self {
+        let no_combined = &[];
+        match mode {
+            FlightMode::Wing => {
+                let stem = match std::path::Path::new(model_path)
                     .file_stem()
                     .and_then(|name| name.to_str())
                 {
@@ -729,20 +807,12 @@ pub struct Posed {
 fn starter_loadout(class: Class) -> (u32, [u32; 4]) {
     use Class::*;
     let weapon = match class {
-        Blademaster => 2097,                             // Wooden Sword
-        Barbarian => 2258,                               // Splintered Club
-        Archer => 2250,                                  // Wooden Bow
-        Assassin => 26331,                               // Bonerazor (Assassin-only record)
-        Psychic => 26332,                                // Lesser Soulsphere (Psychic-only record)
-        Wizard | Venomancer | Cleric => 2251,            // Wand
-        Seeker | Mystic | Duskblade | Stormbringer => 0, // Select from the loaded catalogue below.
     };
     // Heavy, light, and arcane armor respectively: upper, wrist, lower, foot.
     let armor = match class {
         Blademaster | Barbarian => [8451, 8535, 8456, 8459],
         Archer | Assassin => [8453, 8536, 8457, 8460],
         Wizard | Psychic | Venomancer | Cleric => [8455, 8537, 8458, 8461],
-        Seeker | Mystic | Duskblade | Stormbringer => [0; 4],
     };
     (weapon, armor)
 }
@@ -750,81 +820,22 @@ fn starter_loadout(class: Class) -> (u32, [u32; 4]) {
 /// Deterministic Walker preview equipment selected from authentic item-level-0
 /// weapons and level-1 armor in `elements.data`. This is an Explorer loadout,
 /// not a claim to have recovered the server's new-character grant table.
-/// Deterministic Walker preview equipment selected from authentic first-level
-/// weapons and armor in the loaded client's own `elements.data` catalogue.
-/// Preferred IDs preserve the inspected PW142 loadout; other supported classes
-/// and client revisions fall back to the lowest-ID compatible native records.
-/// This is an Explorer loadout, not the server's new-character grant table.
 pub(super) fn starter_design(
     assets: &mut Assets,
     class: Class,
     gender: Gender,
 ) -> Result<CharacterDesign, String> {
-    let mut design = assets.default_design(class, gender)?;
-    let (preferred_weapon, preferred_armor) = starter_loadout(class);
-
-    let is_usable_weapon = |item: &crate::modules::designer::catalog::WeaponItem| {
-        item.id != 0
-            && item.required_level == 1
-            && item.item_level == 0
-            && class_mask_allows_id(item.class_mask, class.index() as u32)
-            && !item.right_model.is_empty()
-            && item.right_model != "0"
-            && assets.contains(&item.right_model)
-    };
-    let weapon = assets
         .catalog
-        .weapon(preferred_weapon)
-        .filter(|item| is_usable_weapon(item))
-        .or_else(|| {
-            assets
-                .catalog
-                .starter_weapons_for_class(class)
-                .filter(|item| is_usable_weapon(item))
-                .min_by_key(|item| item.id)
-        });
-    design.equipment.weapon = weapon.map_or(0, |item| item.id);
-    design.equipment.fashion_mode = false;
+    {
+    }
 
-    for (index, slot) in [
-        ArmorSlot::Upper,
-        ArmorSlot::Wrist,
         ArmorSlot::Lower,
         ArmorSlot::Foot,
     ]
     .into_iter()
-    .enumerate()
     {
-        let has_skin = |item: &crate::modules::designer::catalog::ArmorItem| {
-            item.slot == slot
-                && item.required_level == 1
-                && item.item_level == 0
-                && class_mask_allows_id(item.class_mask, class.index() as u32)
-                && !item.realname.is_empty()
-                && item.realname != "0"
-                && assets.contains(&class.equipment_skin(gender, &item.realname, 0))
-        };
-        let preferred_id = preferred_armor[index];
-        let item = (preferred_id != 0)
-            .then(|| assets.catalog.armor_item(preferred_id))
-            .flatten()
-            .filter(|item| has_skin(item))
-            .or_else(|| {
-                assets
-                    .catalog
-                    .starter_armors_for_class(class, slot)
-                    .filter(|item| has_skin(item))
-                    .min_by_key(|item| item.id)
-            });
-        if let Some(item) = item {
-            design.equipment.set_armor(slot, item.id);
-            design.equipment.set_native_default_armor(slot, false);
-        } else {
-            design.equipment.set_armor(slot, 0);
-            design.equipment.set_native_default_armor(slot, true);
         }
     }
-
     Ok(design)
 }
 
@@ -1353,19 +1364,18 @@ mod tests {
     use glam::Quat;
 
     fn posed_with_head(head: Mat4) -> Posed {
-        let identity = || skeleton_pose::Pose {
-            absolute: vec![Mat4::IDENTITY],
-            skin: vec![Mat4::IDENTITY],
-            model: Mat4::IDENTITY,
+        let identity = || {
+            let mut pose = skeleton_pose::Pose::default();
+            pose.absolute = vec![Mat4::IDENTITY];
+            pose.skin = vec![Mat4::IDENTITY];
+            pose
+        };
+        let mut body = skeleton_pose::Pose::default();
+        body.absolute = vec![head];
+        body.skin = vec![Mat4::IDENTITY];
         };
         Posed {
             pose: CharacterPose {
-                body: skeleton_pose::Pose {
-                    absolute: vec![head],
-                    skin: vec![Mat4::IDENTITY],
-                    model: Mat4::IDENTITY,
-                },
-                face: Some(identity()),
                 weapons: Vec::new(),
                 flight: None,
                 mount: None,
@@ -1506,18 +1516,9 @@ mod tests {
 
     #[test]
     fn starter_loadout_is_nonzero_and_uses_class_specific_authentic_records() {
-        for class in Class::ALL.into_iter().take(8) {
             let (weapon, armor) = starter_loadout(class);
             assert_ne!(weapon, 0, "{} weapon", class.name());
             assert!(armor.iter().all(|id| *id != 0), "{} armor", class.name());
-        }
-        for class in [
-            Class::Seeker,
-            Class::Mystic,
-            Class::Duskblade,
-            Class::Stormbringer,
-        ] {
-            assert_eq!(starter_loadout(class), (0, [0; 4]));
         }
         assert_eq!(starter_loadout(Class::Assassin).0, 26331);
         assert_eq!(starter_loadout(Class::Psychic).0, 26332);
@@ -1534,7 +1535,6 @@ mod tests {
         }
         let mut assets = Assets::open(element).unwrap();
         let mut count = 0;
-        for class in Class::ALL.into_iter().take(8) {
             for gender in Gender::ALL {
                 if !class.allows(gender) {
                     continue;

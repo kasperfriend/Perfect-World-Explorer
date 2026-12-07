@@ -152,6 +152,24 @@ pub fn hook_matrix(
         .iter()
         .find(|h| h.name == name)
         .ok_or_else(|| format!("model has no hook named {name:?}"))?;
+    hook_world_matrix(hook, pose)
+}
+
+/// World matrix of a hook whose stable skeleton index was resolved at install time.
+pub fn hook_matrix_at(
+    skeleton: &skeleton::Skeleton,
+    pose: &skeleton_pose::Pose,
+    index: usize,
+) -> Result<Mat4, String> {
+    let hook = skeleton
+        .hooks
+        .get(index)
+        .ok_or_else(|| format!("model hook index {index} is out of range"))?;
+    hook_world_matrix(hook, pose)
+}
+
+fn hook_world_matrix(hook: &skeleton::Hook, pose: &skeleton_pose::Pose) -> Result<Mat4, String> {
+    let name = hook.name.as_str();
     let local = Mat4::from_cols_array(&hook.matrix);
     if !local.is_finite() {
         return Err(format!("hook {name:?} has a non-finite matrix"));
@@ -170,10 +188,175 @@ pub fn hook_matrix(
 /// duplicate their bone matrices for every submesh.
 #[derive(Clone)]
 pub struct GpuSkinPose {
-    pub palette: std::sync::Arc<Vec<Mat4>>,
-    /// Rigid SKI meshes use the direct skeleton blend-array index, not the
-    /// weighted v9 skin-name remap. The compute shader takes this matrix alone.
-    pub rigid: Option<Mat4>,
+    /// Sampled local transforms and immutable hierarchy data are evaluated by
+    /// the GPU before the existing vertex-skinning compute dispatch.
+    pub hierarchy: skeleton_pose::GpuPoseHierarchy,
+    /// Maps SKI joint slots to skeleton blend-array indices. The final entry
+    /// addresses the virtual model matrix, as in the CPU palette.
+    pub remap: std::sync::Arc<Vec<u32>>,
+    /// Rigid meshes index the full skeleton blend array directly.
+    pub rigid_bone: Option<u32>,
+}
+
+pub struct PosedMesh {
+    pub skin: usize,
+    pub mesh: usize,
+    pub vertices: Vec<skin_pose::PosedVertex>,
+    /// Present only when the caller requests GPU deformation. CPU preview
+    /// consumers keep using the fully deformed vertices path.
+    pub gpu_skin: Option<GpuSkinPose>,
+}
+
+pub fn has_nonfinite_weights(vertex: &skin::Vertex) -> bool {
+    vertex.weights.iter().any(|weight| !weight.is_finite())
+}
+
+/// Triangles made non-finite by an authored bad weight cannot be rasterized by
+/// the native client either. Return the unchanged-finite subset, or `None`
+/// when no recovery is needed. The source mesh and its weights are never
+/// rewritten, and no replacement bind pose/weights are invented.
+pub fn indices_without_nonfinite_weights(mesh: &skin::Mesh) -> Option<Vec<u16>> {
+    if !mesh.vertices.iter().any(has_nonfinite_weights) {
+        return None;
+    }
+    let invalid = mesh
+        .vertices
+        .iter()
+        .map(has_nonfinite_weights)
+        .collect::<Vec<_>>();
+    let mut indices = Vec::with_capacity(mesh.indices.len());
+    for triangle in mesh.indices.chunks_exact(3) {
+        if triangle.iter().all(|&index| !invalid[index as usize]) {
+            indices.extend_from_slice(triangle);
+        }
+    }
+    Some(indices)
+}
+
+pub fn nonfinite_weight_triangle_count(mesh: &skin::Mesh) -> usize {
+    indices_without_nonfinite_weights(mesh)
+        .map(|indices| (mesh.indices.len() - indices.len()) / 3)
+        .unwrap_or(0)
+}
+
+/// Strip one trailing `amd` segment from the *directory* of a path.
+///
+/// The retail pack ships skin-less duplicate folders where only the leaf
+/// directory carries the suffix: `models/npcs/npc/女npc21amd/女npc21.ski` does
+/// not exist, while `models/npcs/npc/女npc21/女npc21.ski` does and the two
+/// `.smd` files are otherwise identical. Matched case-insensitively and only as
+/// a whole segment, so an ordinary name that merely ends in those letters is
+/// left alone. Returns the input unchanged when there is nothing to strip.
+fn without_variant_suffix(path: &str) -> String {
+    let Some((dir, leaf)) = path.rsplit_once('/') else {
+        return path.to_string();
+    };
+    let Some((head, folder)) = dir.rsplit_once('/') else {
+        return path.to_string();
+    };
+    if folder.len() <= 3 || !folder.as_bytes()[folder.len() - 3..].eq_ignore_ascii_case(b"amd") {
+        return path.to_string();
+    }
+    let base = &folder[..folder.len() - 3];
+    format!("{head}/{base}/{leaf}")
+}
+fn relative(descriptor: &str, reference: &str) -> String {
+    let reference = ecmodel::normalize(reference);
+    if reference.starts_with("models/") {
+        reference
+    } else {
+        let parent = descriptor.rsplit_once('/').map_or("", |p| p.0);
+        ecmodel::normalize(&format!("{parent}/{reference}"))
+    }
+}
+/// Track files are immutable and often shared by many authored ECM variants.
+/// Retain one parsed copy per archive path for the world, not per descriptor.
+#[derive(Default)]
+pub struct TrackCache(std::collections::HashMap<String, std::sync::Arc<animation::TrackSet>>);
+
+impl ModelAsset {
+    /// The caller owns archive I/O and caching. Every read receives a normalized
+    /// package path. Errors retain the actual dependency path, including GBK
+    /// names, instead of replacing missing geometry with a placeholder.
+    pub fn load_with(
+        descriptor_path: &str,
+        read: impl FnMut(&str) -> Result<Vec<u8>, String>,
+    ) -> Result<Self, String> {
+        Self::load_impl(descriptor_path, read, true)
+    }
+
+    /// Load `LSF_UNIQUESKIN` geometry while preserving the native missing-SKI
+    /// behavior. `A3DSkinModel::AddSkinFile` returns `false` (zero), not `-1`,
+    /// when a skin cannot be read, so `A3DSkinModelMan`'s negative-result check
+    /// continues without that skin. Return every skipped dependency as a
+    /// warning; never substitute another skin or hide rig/action failures.
+    pub fn load_unique_with(
+        descriptor_path: &str,
+        mut read: impl FnMut(&str) -> Result<Vec<u8>, String>,
+    ) -> Result<(Self, Vec<String>), String> {
+        let mut warnings = Vec::new();
+        let asset = Self::load_cached_impl(
+            descriptor_path,
+            &mut read,
+            &mut TrackCache::default(),
+            true,
+            Some(&mut warnings),
+        )?;
+        Ok((asset, warnings))
+    }
+
+    /// Load an ECM/SMD/BON rig without reading its authored skin menu. This is
+    /// the native `A3DSkinModel::LSF_NOSKIN` path used by `CECPlayer`: the
+    /// caller installs its selected body/equipment/head skins afterwards.
+    pub fn load_without_skins_with(
+        descriptor_path: &str,
+        read: impl FnMut(&str) -> Result<Vec<u8>, String>,
+    ) -> Result<Self, String> {
+        Self::load_impl(descriptor_path, read, false)
+    }
+
+    fn load_impl(
+        descriptor_path: &str,
+        mut read: impl FnMut(&str) -> Result<Vec<u8>, String>,
+        load_skins: bool,
+    ) -> Result<Self, String> {
+        Self::load_cached_impl(
+            descriptor_path,
+            &mut read,
+            &mut TrackCache::default(),
+            load_skins,
+            None,
+        )
+    }
+    pub fn load_cached(
+        descriptor_path: &str,
+        mut read: impl FnMut(&str) -> Result<Vec<u8>, String>,
+        cache: &mut TrackCache,
+    ) -> Result<Self, String> {
+        Self::load_cached_impl(descriptor_path, &mut read, cache, true, None)
+    }
+    fn load_cached_impl(
+        descriptor_path: &str,
+        mut read: impl FnMut(&str) -> Result<Vec<u8>, String>,
+        cache: &mut TrackCache,
+        load_skins: bool,
+        mut missing_skins: Option<&mut Vec<String>>,
+    ) -> Result<Self, String> {
+        let descriptor_path = ecmodel::normalize(descriptor_path);
+        let mut bytes = |p: &str| read(p).map_err(|e| format!("{p}: {e}"));
+        let descriptor = ecmodel::parse_ecm(&bytes(&descriptor_path)?)
+            .map_err(|e| format!("{descriptor_path}: {e}"))?;
+        let mut model = ecmodel::parse_smd(&bytes(&descriptor.skin_model_path)?)
+            .map_err(|e| format!("{}: {e}", descriptor.skin_model_path))?;
+        let skeleton_path = relative(&descriptor.skin_model_path, &model.skeleton);
+        let skeleton = skeleton::Skeleton::parse(&bytes(&skeleton_path)?)
+            .map_err(|e| format!("{skeleton_path}: {e}"))?;
+        let mut skins = Vec::new();
+        let mut loaded_skin_paths = Vec::new();
+        // The descriptor's own AddiSkinPath list is authoritative. The `.smd`
+        // list is a menu of skins that exist for the model family; in
+        // models.pck 228 of its 247 unresolvable entries are simply the naming
+        // of a variant that the `.ecm` selects explicitly (`冬1.ecm` ->
 }
 
 pub struct PosedMesh {
@@ -416,6 +599,106 @@ impl ModelAsset {
             let mut path = primary.clone();
             let data = match bytes(&path) {
                 Ok(b) => skin::Skin::parse(&b).map_err(|e| format!("{path}: {e}"))?,
+    }
+
+    fn load_impl(
+        descriptor_path: &str,
+        mut read: impl FnMut(&str) -> Result<Vec<u8>, String>,
+        load_skins: bool,
+    ) -> Result<Self, String> {
+        Self::load_cached_impl(
+            descriptor_path,
+            &mut read,
+            &mut TrackCache::default(),
+            load_skins,
+            None,
+        )
+    }
+    pub fn load_cached(
+        descriptor_path: &str,
+        mut read: impl FnMut(&str) -> Result<Vec<u8>, String>,
+        cache: &mut TrackCache,
+    ) -> Result<Self, String> {
+    }
+    fn load_cached_impl(
+        descriptor_path: &str,
+        mut read: impl FnMut(&str) -> Result<Vec<u8>, String>,
+        cache: &mut TrackCache,
+        load_skins: bool,
+        mut missing_skins: Option<&mut Vec<String>>,
+    ) -> Result<Self, String> {
+        let descriptor_path = ecmodel::normalize(descriptor_path);
+        let mut bytes = |p: &str| read(p).map_err(|e| format!("{p}: {e}"));
+        let descriptor = ecmodel::parse_ecm(&bytes(&descriptor_path)?)
+            .map_err(|e| format!("{descriptor_path}: {e}"))?;
+        let mut model = ecmodel::parse_smd(&bytes(&descriptor.skin_model_path)?)
+            .map_err(|e| format!("{}: {e}", descriptor.skin_model_path))?;
+        let skeleton_path = relative(&descriptor.skin_model_path, &model.skeleton);
+        let skeleton = skeleton::Skeleton::parse(&bytes(&skeleton_path)?)
+            .map_err(|e| format!("{skeleton_path}: {e}"))?;
+        let mut skins = Vec::new();
+        let mut loaded_skin_paths = Vec::new();
+        // The descriptor's own AddiSkinPath list is authoritative. The `.smd`
+        // list is a menu of skins that exist for the model family; in
+        // models.pck 228 of its 247 unresolvable entries are simply the naming
+        // of a variant that the `.ecm` selects explicitly (`冬1.ecm` ->
+        // `冬1.SKI`). Using the descriptor list first is what keeps those
+        // models drawable instead of failing the whole load.
+        //
+        // `AddiSkinPath` values are stored *pack-root relative but without the
+        // `models/` prefix*: `NPCs\\怪物\\31水生其它\\旋龟\\浮游锯齿.ski` is
+        // `models/npcs/怪物/31水生其它/旋龟/浮游锯齿.ski` in the archive.
+        // Prefixing `models/` resolves 1,455 of the 1,473 references; resolving
+        // against the `.ecm`'s own directory instead resolves almost none,
+        // because these values already carry their full directory.
+        let smd_dir = descriptor
+            .skin_model_path
+            .rsplit_once('/')
+            .map(|p| p.0.to_string());
+        let references: Vec<(String, Option<String>)> = if !load_skins {
+            Vec::new()
+        } else if descriptor.additional_skins.is_empty() {
+            model
+                .skins
+                .iter()
+                .map(|r| (relative(&descriptor.skin_model_path, r), None))
+                .collect()
+        } else {
+            descriptor
+                .additional_skins
+                .iter()
+                .map(|r| {
+                    // Keep the directory the value already carries; only add the
+                    // missing `models/` prefix.
+                    let full = ecmodel::normalize(r);
+                    let primary = if full.starts_with("models/") {
+                        full.clone()
+                    } else {
+                        format!("models/{full}")
+                    };
+                    // Secondary: the bare leaf next to the `.smd`, which is how
+                    // the remaining family variants are found.
+                    let leaf = full.rsplit('/').next().unwrap_or(full.as_str());
+                    let beside = smd_dir.as_ref().map(|d| format!("{d}/{leaf}"));
+                    (primary, beside)
+                })
+                .collect()
+        };
+        for (primary, smd_fallback) in &references {
+            let smd_fallback = smd_fallback.clone();
+            // Some authored model variants are skin-less siblings: an `amd`
+            // folder carries its own .ecm/.smd/.bon but reuses the base
+            // model's skin from the sibling folder without the suffix. In
+            // models.pck that accounts for 247 of 2,228 .smd models. Strict
+            // callers retry against the base folder and still fail loudly if
+            // neither resolves. Native unique-skin callers skip those Explorer
+            // recovery candidates and report the authored missing path instead.
+            // `path` is reassigned to whichever candidate actually loaded, so
+            // the stored asset names its real source rather than the first
+            // guess.
+            let mut path = primary.clone();
+            let data = match bytes(&path) {
+                Ok(b) => skin::Skin::parse(&b).map_err(|e| format!("{path}: {e}"))?,
                 Err(first) => {
                     // Try the same name relative to the `.smd`, then the
                     // skin-less `amd` sibling folder, and only then give up.
@@ -465,40 +748,7 @@ impl ModelAsset {
         }
         let mut tracks = Vec::with_capacity(model.actions.len());
         for action in &model.actions {
-            let set =
-                if let Some(path) = model.action_track_path(&descriptor.skin_model_path, action) {
-                    let path = ecmodel::normalize(&path);
-                    let loaded = match cache.0.get(&path).cloned() {
-                        Some(tracks) => Ok(tracks),
-                        None => bytes(&path).and_then(|raw| {
-                            animation::TrackSet::parse(&raw)
-                                .map(std::sync::Arc::new)
-                                .map_err(|error| format!("{path}: {error}"))
-                        }),
-                    };
-                    let validated = loaded.and_then(|tracks| {
-                        tracks
-                            .validate_joint_count(skeleton.joints.len())
-                            .map_err(|error| format!("{path}: {error}"))?;
-                        cache
-                            .0
-                            .entry(path.clone())
-                            .or_insert_with(|| tracks.clone());
-                        Ok(tracks)
-                    });
-                    match validated {
-                        Ok(tracks) => Some(tracks),
-                        Err(error) => {
-                            if let Some(warnings) = missing_tracks.as_deref_mut() {
-                                warnings.push(error);
-                                None
-                            } else {
-                                return Err(error);
-                            }
-                        }
                     }
-                } else {
-                    None
                 };
             tracks.push(set);
         }
@@ -687,9 +937,6 @@ impl ModelAsset {
         let pose = skeleton_pose::evaluate(&self.skeleton, tracks, seconds, world)?;
         self.meshes_from_pose(&pose)
     }
-    /// The evaluated pose itself, for consumers that need bone/hook matrices
-    /// (an attached effect resolves its hook from this pose, not from the
-    /// deformed vertices).
     pub fn action_pose(
         &self,
         action: usize,
@@ -700,20 +947,7 @@ impl ModelAsset {
             .tracks
             .get(action)
             .ok_or("model action index out of range")?;
-        let tracks: &[animation::BoneTrack] = match set {
             Some(t) => &t.tracks,
-            None if self
-                .model
-                .actions
-                .get(action)
-                .is_some_and(|clip| clip.track_file.is_empty())
-                && !self.skeleton.embedded_tracks.is_empty() =>
-            {
-                &self.skeleton.embedded_tracks
-            }
-            // An authored external clip that failed to load is not replaced
-            // with another action's legacy embedded tracks.
-            None => &[],
         };
         skeleton_pose::evaluate(&self.skeleton, tracks, seconds, world)
     }
@@ -737,37 +971,20 @@ impl ModelAsset {
     pub fn hook_matrix(&self, pose: &skeleton_pose::Pose, name: &str) -> Result<Mat4, String> {
         hook_matrix(&self.skeleton, pose, name)
     }
-    /// Build lightweight per-mesh pose records for the production renderer.
-    /// Bone and hook evaluation remains CPU-side, but all weighted and rigid
-    /// vertex deformation is dispatched on the GPU. The zeroed vertex records
-    /// are finite validation tombstones; source position/normal/UV/weights are
-    /// uploaded once by the retained GPU mesh and never CPU-deformed here.
     pub fn gpu_meshes_from_pose(
         &self,
         pose: &skeleton_pose::Pose,
     ) -> Result<Vec<PosedMesh>, String> {
         let total: usize = self.skins.iter().map(|s| s.data.meshes.len()).sum();
-        let mut meshes = Vec::with_capacity(total);
         for (skin_index, asset) in self.skins.iter().enumerate() {
-            // This also validates every v9 skin-bone name, including on skins
-            // that happen to contain rigid meshes only.
-            let palette =
-                std::sync::Arc::new(skeleton_pose::palette(&asset.data, &self.skeleton, pose)?);
             for (mesh_index, data) in asset.data.meshes.iter().enumerate() {
-                let rigid = data
                     .rigid_bone
-                    .map(|bone| skeleton_pose::rigid_matrix(pose, bone))
                     .transpose()?;
-                if rigid.is_none() {
-                    // Match the CPU path's palette validation: every stored
-                    // joint index must address the remapped palette even when
-                    // its corresponding weight is zero.
                     for vertex in &data.vertices {
                         if !has_nonfinite_weights(vertex)
                             && vertex
                                 .joints
                                 .iter()
-                                .any(|&joint| palette.get(joint as usize).is_none())
                         {
                             return Err("skin palette index out of bounds".into());
                         }
@@ -776,18 +993,12 @@ impl ModelAsset {
                 meshes.push(PosedMesh {
                     skin: skin_index,
                     mesh: mesh_index,
-                    // GPU consumers need only the source SKI stream and palette;
-                    // allocating one dummy CPU vertex per source vertex would
-                    // reintroduce per-frame geometry memory traffic.
                     vertices: Vec::new(),
                     gpu_skin: Some(GpuSkinPose {
-                        palette: palette.clone(),
-                        rigid,
                     }),
                 });
             }
         }
-        Ok(meshes)
     }
 
     pub fn meshes_from_pose(&self, pose: &skeleton_pose::Pose) -> Result<Vec<PosedMesh>, String> {
@@ -933,14 +1144,6 @@ mod tests {
     }
 
     fn hook_pose() -> skeleton_pose::Pose {
-        skeleton_pose::Pose {
-            absolute: vec![
-                Mat4::from_translation(glam::Vec3::new(0., 2., 0.)),
-                Mat4::from_translation(glam::Vec3::new(0., 4., 0.)),
-            ],
-            skin: Vec::new(),
-            model: Mat4::from_translation(glam::Vec3::new(5., 0., 0.)),
-        }
     }
 
     #[test]
@@ -1022,12 +1225,6 @@ mod tests {
     }
 
     fn put_string(bytes: &mut Vec<u8>, value: &str) {
-        // SMD string tables are GBK. Keep Chinese track fixtures faithful to
-        // the client format instead of feeding UTF-8 into its decoder.
-        let (encoded, _, had_errors) = encoding_rs::GBK.encode(value);
-        assert!(!had_errors, "test fixture contains text outside GBK");
-        put_u32(bytes, encoded.len() as u32);
-        bytes.extend_from_slice(&encoded);
     }
 
     fn rig_files(skin_count: u32) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
@@ -1055,24 +1252,6 @@ mod tests {
         (ecm, smd, bon)
     }
 
-    fn rig_files_with_missing_track() -> (Vec<u8>, Vec<u8>, Vec<u8>) {
-        let mut files = rig_files(0);
-        let mut smd = b"MOXBDMSA".to_vec();
-        for value in [8, 0, 1, 0, 0] {
-            put_u32(&mut smd, value);
-        }
-        smd.resize(88, 0);
-        put_string(&mut smd, "rig.bon");
-        put_string(&mut smd, "");
-        put_string(&mut smd, "tcks_羽芒男");
-        put_string(&mut smd, "时装动作_天使弓箭_通用");
-        put_u32(&mut smd, 0.0_f32.to_bits());
-        put_u32(&mut smd, 1.0_f32.to_bits());
-        put_string(&mut smd, "时装动作_天使弓箭_通用.stck");
-        files.1 = smd;
-        files
-    }
-
     fn read_rig(path: &str, files: &(Vec<u8>, Vec<u8>, Vec<u8>)) -> Result<Vec<u8>, String> {
         match path {
             "models/a.ecm" => Ok(files.0.clone()),
@@ -1094,36 +1273,6 @@ mod tests {
         assert!(asset.skins.is_empty());
         assert_eq!(asset.model.skins, ["unselected.ski"]);
         assert_eq!(reads, ["models/a.ecm", "models/a.smd", "models/rig.bon"]);
-    }
-
-    #[test]
-    fn skinless_player_rig_treats_missing_external_stck_as_a_per_action_warning() {
-        let files = rig_files_with_missing_track();
-        let (asset, warnings) =
-            ModelAsset::load_without_skins_with_report("Models\\a.ecm", |path| {
-                read_rig(path, &files)
-            })
-            .unwrap();
-
-        assert_eq!(asset.tracks.len(), 1);
-        assert!(asset.tracks[0].is_none());
-        assert_eq!(warnings.len(), 1, "{warnings:?}");
-        assert!(
-            warnings[0].contains("models/tcks_羽芒男/时装动作_天使弓箭_通用.stck"),
-            "{:?}",
-            warnings[0]
-        );
-        // The missing action clip must not prevent the otherwise valid rig
-        // from producing its authored bind pose.
-        asset.action_pose(0, 0.0, Mat4::IDENTITY).unwrap();
-
-        // Ordinary model loading remains strict; optionality is limited to
-        // native skinless player/pet rigs.
-        let error = match ModelAsset::load_with("Models\\a.ecm", |path| read_rig(path, &files)) {
-            Ok(_) => panic!("ordinary model loading accepted a missing external STCK"),
-            Err(error) => error,
-        };
-        assert!(error.contains("时装动作_天使弓箭_通用.stck"), "{error}");
     }
 
     #[test]

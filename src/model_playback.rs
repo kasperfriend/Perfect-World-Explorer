@@ -13,6 +13,10 @@ pub struct Playback {
     /// the same policy instead of the value the tick loop has decremented.
     loops: i32,
     speed: f32,
+    /// Monotonic milliseconds since this play began, used across loop wraps.
+    elapsed_ms: u64,
+    /// Fractional milliseconds retained by fixed-step playback.
+    speed_remainder: f64,
 }
 impl Playback {
     pub fn new(asset: &ModelAsset, combined: Option<usize>) -> Result<Self, String> {
@@ -25,6 +29,8 @@ impl Playback {
                 remaining: 0,
                 loops: 0,
                 speed: 1.,
+                elapsed_ms: 0,
+                speed_remainder: 0.0,
             });
         };
         let combined = asset
@@ -87,6 +93,8 @@ impl Playback {
             remaining,
             loops: remaining,
             speed,
+            elapsed_ms: 0,
+            speed_remainder: 0.0,
         })
     }
     /// A directly named action with the caller's own loop budget.
@@ -146,10 +154,12 @@ impl Playback {
             remaining: loops,
             loops,
             speed,
+            elapsed_ms: 0,
+            speed_remainder: 0.0,
         })
     }
     /// CECModel::Tick 0x6d0e4f–0x6d0e62 truncates delta*speed on EACH tick;
-    /// it does not retain fractional milliseconds across ticks.
+    /// this entry point keeps that source behavior for callers using wall ticks.
     pub fn tick(&mut self, delta_ms: u32) -> Result<(), String> {
         let scaled = delta_ms as f32 * self.speed;
         if !scaled.is_finite() || scaled >= u32::MAX as f32 {
@@ -158,6 +168,80 @@ impl Playback {
         self.advance(scaled as u32);
         Ok(())
     }
+
+    /// Fixed-step playback carries fractional speed products between ticks.
+    pub fn tick_fixed(&mut self, delta_ms: u32) -> Result<(), String> {
+        let scaled = delta_ms as f64 * f64::from(self.speed) + self.speed_remainder;
+        if !scaled.is_finite() || scaled >= u32::MAX as f64 {
+            return Err("model fixed tick overflow".into());
+        }
+        let whole = scaled.trunc();
+        self.speed_remainder = scaled - whole;
+        self.advance(whole as u32);
+        Ok(())
+    }
+
+    /// Monotonic playhead position used by the render interpolator.
+    pub fn interpolation_position(&self) -> Option<(usize, u64)> {
+        self.action.map(|action| (action, self.elapsed_ms))
+    }
+
+    /// Sample between fixed simulation states. Track sampling still receives
+    /// fractional seconds and performs its original position/slerp interpolation.
+    pub fn sample_interpolated(
+        &self,
+        previous: Option<(usize, u64)>,
+        alpha: f32,
+    ) -> Option<(usize, f32)> {
+        let action = self.action?;
+        let Some((_, previous_ms)) =
+            previous.filter(|(previous_action, _)| *previous_action == action)
+        else {
+            return self.sample();
+        };
+        if previous_ms > self.elapsed_ms {
+            // A restart reset the playhead; do not interpolate across it.
+            return self.sample();
+        }
+        let alpha = if alpha.is_finite() {
+            alpha.clamp(0.0, 1.0) as f64
+        } else {
+            0.0
+        };
+        let start = self.start as f64;
+        let end = self.end as f64;
+        let duration = (self.end as u64 - self.start as u64 + 1) as f64;
+        let time_ms = if self.remaining == 0 {
+            // A finite action holds its last frame. Interpolate into that frame
+            // on the simulation step that completes the final loop.
+            let total = duration * self.loops.max(1) as f64;
+            let previous_time = if previous_ms as f64 >= total {
+                end
+            } else {
+                start + (previous_ms as f64 % duration)
+            };
+            previous_time + (end - previous_time) * alpha
+        } else {
+            let elapsed = previous_ms as f64 + (self.elapsed_ms - previous_ms) as f64 * alpha;
+            start + elapsed.rem_euclid(duration)
+        };
+        Some((action, time_ms as f32 * 0.001))
+    }
+
+    /// Advance fixed steps and retain the state immediately before the latest
+    /// step for interpolation into the current display frame.
+    pub fn advance_fixed_interpolated(
+        &mut self,
+        previous: &mut Option<(usize, u64)>,
+        steps: u32,
+        alpha: f32,
+    ) -> Result<Option<(usize, f32)>, String> {
+        for _ in 0..steps {
+            *previous = self.interpolation_position();
+            self.tick_fixed(FIXED_STEP_MS)?;
+        }
+        Ok(self.sample_interpolated(*previous, alpha))
+    }
     fn advance(&mut self, delta: u32) {
         if self.action.is_none() || self.remaining == 0 || delta == 0 {
             return;
@@ -165,6 +249,7 @@ impl Playback {
         let absolute = self.current as u64 + delta as u64;
         if absolute <= self.end as u64 {
             self.current = absolute as u32;
+            self.elapsed_ms = self.elapsed_ms.saturating_add(delta as u64);
             return;
         }
         let duration = self.end as u64 - self.start as u64 + 1;
@@ -172,6 +257,9 @@ impl Playback {
             self.current = self.end;
             if self.remaining > 0 {
                 self.remaining = 0;
+                self.elapsed_ms = duration.saturating_mul(self.loops.max(1) as u64);
+            } else {
+                self.elapsed_ms = self.elapsed_ms.saturating_add(delta as u64);
             }
             return;
         }
@@ -179,11 +267,13 @@ impl Playback {
         if self.remaining > 0 && wraps >= self.remaining as u64 {
             self.remaining = 0;
             self.current = self.end;
+            self.elapsed_ms = duration.saturating_mul(self.loops as u64);
         } else {
             if self.remaining > 0 {
                 self.remaining -= wraps as i32;
             }
             self.current = (absolute - wraps * duration) as u32;
+            self.elapsed_ms = self.elapsed_ms.saturating_add(delta as u64);
         }
     }
     /// A stopped finite action keeps the last sampled bone state; a scene
@@ -204,7 +294,34 @@ impl Playback {
         if self.action.is_some() {
             self.current = self.start;
             self.remaining = self.loops;
+            self.elapsed_ms = 0;
+            self.speed_remainder = 0.0;
         }
+    }
+}
+
+/// Ordinary scene-model simulation advances at 125 Hz. Display frames sample
+/// between fixed states at fractional time, without lowering keyframe quality.
+pub const FIXED_STEP_MS: u32 = 8;
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct FixedStepClock {
+    accumulated_ms: u64,
+}
+
+impl FixedStepClock {
+    /// Add the complete frame delta and return every elapsed fixed update.
+    /// Long stalls are caught up rather than silently losing animation time.
+    pub fn advance(&mut self, delta_ms: u32) -> u32 {
+        self.accumulated_ms = self.accumulated_ms.saturating_add(u64::from(delta_ms));
+        let steps = (self.accumulated_ms / u64::from(FIXED_STEP_MS)) as u32;
+        self.accumulated_ms %= u64::from(FIXED_STEP_MS);
+        steps
+    }
+
+    /// Fraction of the next fixed interval represented by this rendered frame.
+    pub fn alpha(&self) -> f32 {
+        self.accumulated_ms as f32 / FIXED_STEP_MS as f32
     }
 }
 /// The scene loader imports MSVCRT.dll!rand at IAT 0x8d5478 and applies
@@ -225,6 +342,19 @@ impl SceneRandom {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn fixed_step_clock_catches_up_every_millisecond_after_long_stalls() {
+        let mut clock = FixedStepClock::default();
+        assert_eq!(clock.advance(7), 0);
+        assert!((clock.alpha() - 0.875).abs() < f32::EPSILON);
+        assert_eq!(clock.advance(1), 1);
+        assert_eq!(clock.alpha(), 0.0);
+        assert_eq!(clock.advance(249), 31);
+        assert!((clock.alpha() - 0.125).abs() < f32::EPSILON);
+        assert_eq!(clock.advance(1000), 125);
+        assert!((clock.alpha() - 0.125).abs() < f32::EPSILON);
+    }
+
     #[test]
     fn scene_initial_tick_matches_msvcrt_sequence_and_range() {
         let mut random = SceneRandom::new(1);
@@ -326,6 +456,37 @@ mod tests {
         assert_eq!(p.current, 1000);
         assert!(!p.stopped());
     }
+    #[test]
+    fn fixed_step_speed_carries_fractional_milliseconds() {
+        let a = asset();
+        let mut p = Playback::from_action(&a, 0, -1, 0.33).unwrap();
+        for _ in 0..125 {
+            p.tick_fixed(FIXED_STEP_MS).unwrap();
+        }
+        assert_eq!(p.current, 1330);
+    }
+
+    #[test]
+    fn fixed_step_render_interpolation_is_fractional_and_handles_loop_wrap() {
+        let a = asset();
+        let mut p = Playback::from_action(&a, 0, -1, 1.0).unwrap();
+        let mut previous = None;
+        let at_half = p
+            .advance_fixed_interpolated(&mut previous, 1, 0.5)
+            .unwrap()
+            .unwrap();
+        assert_eq!(at_half.0, 0);
+        assert!((at_half.1 - 1.004).abs() < 1e-6);
+        let at_current = p.sample_interpolated(previous, 1.0).unwrap();
+        assert!((at_current.1 - 1.008).abs() < 1e-6);
+
+        p.tick(992).unwrap();
+        let before_wrap = p.interpolation_position();
+        p.tick_fixed(FIXED_STEP_MS).unwrap();
+        let after_wrap = p.sample_interpolated(before_wrap, 0.5).unwrap();
+        assert!(after_wrap.1 >= 1.0 && after_wrap.1 < 1.01);
+    }
+
     #[test]
     fn a_named_model_action_counts_whole_plays_and_holds_the_last_frame() {
         let a = asset();

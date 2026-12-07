@@ -258,11 +258,11 @@ pub fn evaluate_controlled(
             return Err("cyclic character pose hierarchy".into());
         }
     }
-    Ok(Pose {
-        absolute,
-        skin,
-        model,
-    })
+    let mut pose = Pose::default();
+    pose.absolute = absolute;
+    pose.skin = skin;
+    pose.model = model;
+    Ok(pose)
 }
 
 #[cfg(test)]
@@ -275,6 +275,7 @@ mod tests {
 
     fn skeleton(class: u32) -> Skeleton {
         Skeleton {
+            asset_generation: crate::skeleton::next_asset_generation(),
             version: 6,
             start: 0,
             end: 1,

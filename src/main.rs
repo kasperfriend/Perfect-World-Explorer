@@ -1,4 +1,5 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
+
 use flate2::read::ZlibDecoder;
 use std::{
     env, fs,
@@ -91,12 +92,14 @@ mod grass;
 mod grass_instances;
 mod grass_mips;
 mod grass_wind;
+mod hiz;
 mod indirect_args;
 mod latency;
 #[cfg(windows)]
 mod launcher_ui;
 mod light_consumers;
 mod load_status;
+mod lod_policy;
 // The throughput sparkline is drawn by the standalone loading window and by the
 // in-viewer overlay a world change shows, and the overlay is compiled on every
 // host, so this module is no longer Windows-only.
@@ -119,6 +122,7 @@ mod model_draw;
 #[path = "../tools/fixtures/model_draw.rs"]
 mod model_draw_fixture;
 mod model_draw_gpu;
+mod model_frame_gpu;
 mod model_light;
 mod model_material;
 mod model_playback;
@@ -154,6 +158,7 @@ mod sky_config;
 mod sky_geometry;
 mod sky_gpu;
 mod sky_time;
+mod smaa_gpu;
 mod world_audio;
 // Accessors that only the Phase 5 diagnostic and the future weather wiring use
 // are kept public and unreferenced here, like `client_sun`.
@@ -2638,15 +2643,38 @@ fn sdk_reason(sdk: &SdkReport, what: &str) -> String {
     }
 }
 
-/// Name-based gate for the RDNA 4 generation that FSR 4's ML provider
-/// targets (RX 9060/9070 family, desktop and mobile). AMD exposes no
-/// feature-query API in the in-tree FFX headers, so this is deliberately
-/// conservative: anything ambiguous is reported as unsupported, and a false
-/// positive still fails safe at context creation (the frame loop falls back
-/// to bilinear with a log line).
-pub fn is_rdna4(name: &str) -> bool {
+/// Name-based gate for AMD FSR Upscaling 4.1.2 (the ML provider).
+///
+/// SDK 2.4 supports discrete Radeon RX 6000/7000/9000 GPUs and selected Ryzen
+/// AI / Ryzen Z2 APUs. Adapter names normally expose the GPU model rather than
+/// the host CPU, so the explicit APU entries below cover the iGPU names AMD
+/// lists for those devices. Ambiguous generic "AMD Radeon Graphics" names stay
+/// disabled rather than advertising an ML path that may not exist.
+pub fn is_fsr4_supported_gpu(name: &str) -> bool {
     let name = name.to_ascii_lowercase();
-    name.contains("rx 90") || name.contains("rx90") || name.contains("radeon 90")
+
+    let discrete = ["rx 6", "rx6", "rx 7", "rx7", "rx 9", "rx9"]
+        .iter()
+        .any(|family| name.contains(family));
+    let apu_name = [
+        "ryzen ai max 300",
+        "ryzen ai max 395",
+        "ryzen ai max 400",
+        "ryzen ai 9 300",
+        "ryzen ai 9 365",
+        "ryzen ai 9 400",
+        "ryzen ai z2 extreme",
+        "ryzen z2 extreme",
+        "ryzen z2 a",
+        "radeon 8060s",
+        "radeon 8050s",
+        "radeon 890m",
+        "radeon 880m",
+    ]
+    .iter()
+    .any(|model| name.contains(model));
+
+    discrete || apu_name
 }
 
 /// EASU is specified for up to 4x area upscaling (at most 2x per axis), not
@@ -2671,6 +2699,11 @@ pub fn support(method: UpscaleMethod, gpu: &GpuFacts, sdk: &SdkReport) -> Suppor
         UpscaleMethod::Dlss => {
             if gpu.cpu_fallback {
                 Support::Disabled("Requires an NVIDIA RTX GPU (software adapter detected)".into())
+            } else if !gpu.backend.eq_ignore_ascii_case("dx12") {
+                Support::Disabled(format!(
+                    "This viewer's DLSS integration requires the Direct3D 12 backend (detected: {})",
+                    gpu.backend
+                ))
             } else if !gpu.is_nvidia() {
                 Support::Disabled(format!(
                     "Requires an NVIDIA RTX GPU (detected: {})",
@@ -2697,6 +2730,11 @@ pub fn support(method: UpscaleMethod, gpu: &GpuFacts, sdk: &SdkReport) -> Suppor
         UpscaleMethod::Fsr2 | UpscaleMethod::Fsr3 | UpscaleMethod::Fsr4 => {
             let sdk_missing = if gpu.cpu_fallback {
                 Some("Requires a real GPU (software adapter detected)".to_string())
+            } else if !gpu.backend.eq_ignore_ascii_case("dx12") {
+                Some(format!(
+                    "This viewer's FSR 2/3/4 integration requires the Direct3D 12 backend (detected: {})",
+                    gpu.backend
+                ))
             } else if !sdk.fsr_upscale {
                 Some(sdk_reason(
                     sdk,
@@ -2721,22 +2759,19 @@ pub fn support(method: UpscaleMethod, gpu: &GpuFacts, sdk: &SdkReport) -> Suppor
                         "FSR 3.1 (provider 3.1.6) via FFX — AMD, NVIDIA and Intel GPUs",
                     ),
                     UpscaleMethod::Fsr4 => {
-                        // FSR 4's ML path is only exposed on RDNA 4
-                        // (RX 9000 series); AMD hardware below that falls
-                        // back to bilinear at context creation, but the
-                        // option is marked unavailable up front instead.
-                        if !gpu.is_amd() {
+                        // FSR SDK 2.4 adds RX 6000 GPUs and selected Ryzen AI /
+                        // Ryzen Z2 APUs to the existing RX 7000/9000 support.
+                        // Keep the AMD vendor check separate from the name
+                        // classifier so another vendor cannot pass by naming.
+                        if !gpu.is_amd() || !is_fsr4_supported_gpu(&gpu.name) {
                             Support::Disabled(format!(
-                                "FSR 4 ML requires an AMD Radeon RX 9000 series GPU (detected: {})",
-                                gpu.name
-                            ))
-                        } else if !is_rdna4(&gpu.name) {
-                            Support::Disabled(format!(
-                                "FSR 4 ML requires an AMD Radeon RX 9000 series GPU (detected: {})",
+                                "FSR 4.1.2 ML requires an AMD Radeon RX 6000/7000/9000 GPU or a supported Ryzen AI / Ryzen Z2 APU (detected: {})",
                                 gpu.name
                             ))
                         } else {
-                            Support::Available("FSR 4.1 (provider 4.1.2) via FFX on RDNA 4")
+                            Support::Available(
+                                "FSR 4.1.2 ML via FFX on supported Radeon GPUs and Ryzen APUs",
+                            )
                         }
                     }
                     _ => unreachable!("matched above"),
@@ -2748,6 +2783,11 @@ pub fn support(method: UpscaleMethod, gpu: &GpuFacts, sdk: &SdkReport) -> Suppor
                 Support::Disabled(
                     "Requires an Intel Arc or DP4a-capable GPU (software adapter detected)".into(),
                 )
+            } else if !gpu.backend.eq_ignore_ascii_case("dx12") {
+                Support::Disabled(format!(
+                    "This viewer's XeSS integration requires the Direct3D 12 backend (detected: {})",
+                    gpu.backend
+                ))
             } else if !sdk.xess {
                 Support::Disabled(sdk_reason(sdk, "XeSS SDK (libxess.dll)"))
             } else if gpu.is_intel() {
@@ -2774,6 +2814,11 @@ pub fn support_framegen(
                 Support::Disabled(
                     "Requires an NVIDIA RTX 40 series GPU (software adapter detected)".into(),
                 )
+            } else if !gpu.backend.eq_ignore_ascii_case("dx12") {
+                Support::Disabled(format!(
+                    "This viewer's DLSS Frame Generation integration requires the Direct3D 12 backend (detected: {})",
+                    gpu.backend
+                ))
             } else if !gpu.is_nvidia() {
                 Support::Disabled(format!(
                     "Requires an NVIDIA RTX 40 series or later GPU (detected: {})",
@@ -2796,6 +2841,11 @@ pub fn support_framegen(
         FrameGenMethod::Fsr => {
             if gpu.cpu_fallback {
                 Support::Disabled("Requires a real GPU (software adapter detected)".into())
+            } else if !gpu.backend.eq_ignore_ascii_case("dx12") {
+                Support::Disabled(format!(
+                    "This viewer's FSR Frame Generation integration requires the Direct3D 12 backend (detected: {})",
+                    gpu.backend
+                ))
             } else if !sdk.fsr_frame_generation {
                 Support::Disabled(sdk_reason(
                     sdk,
@@ -3152,10 +3202,57 @@ mod tests {
         for gpu in [nvidia_rtx4070(), amd_rx9070(), intel_arc_a770()] {
             assert!(support(UpscaleMethod::Fsr1, &gpu, &no_sdk()).is_available());
         }
+        let mut vulkan = nvidia_rtx4070();
+        vulkan.backend = "vulkan".into();
+        assert!(support(UpscaleMethod::Fsr1, &vulkan, &no_sdk()).is_available());
         assert!(support(UpscaleMethod::Fsr1, &software(), &no_sdk())
             .reason()
             .unwrap()
             .contains("software adapter"));
+    }
+
+    #[test]
+    fn native_vendor_integrations_report_dx12_backend_requirements() {
+        let mut nvidia_vk = nvidia_rtx4070();
+        nvidia_vk.backend = "vulkan".into();
+        for method in [
+            UpscaleMethod::Dlss,
+            UpscaleMethod::Fsr2,
+            UpscaleMethod::Fsr3,
+        ] {
+            assert!(support(method, &nvidia_vk, &full_sdk())
+                .reason()
+                .unwrap()
+                .contains("Direct3D 12"));
+        }
+
+        let mut amd_vk = amd_rx9070();
+        amd_vk.backend = "vulkan".into();
+        assert!(support(UpscaleMethod::Fsr4, &amd_vk, &full_sdk())
+            .reason()
+            .unwrap()
+            .contains("Direct3D 12"));
+
+        let mut intel_vk = intel_arc_a770();
+        intel_vk.backend = "vulkan".into();
+        assert!(support(UpscaleMethod::Xess, &intel_vk, &full_sdk())
+            .reason()
+            .unwrap()
+            .contains("Direct3D 12"));
+
+        for method in [FrameGenMethod::Dlss, FrameGenMethod::Fsr] {
+            let gpu = if method == FrameGenMethod::Dlss {
+                &nvidia_vk
+            } else {
+                &amd_vk
+            };
+            assert!(
+                support_framegen(method, UpscaleMethod::Off, gpu, &full_sdk())
+                    .reason()
+                    .unwrap()
+                    .contains("Direct3D 12")
+            );
+        }
     }
 
     #[test]
@@ -3178,22 +3275,40 @@ mod tests {
     }
 
     #[test]
-    fn fsr4_is_gated_to_rdna4() {
-        let rdna4 =
+    fn fsr4_supports_current_discrete_generations_and_selected_apus() {
+        let rx9070 =
             GpuFacts::from_parts(VENDOR_AMD, 0x744c, "AMD Radeon RX 9070 XT", "dx12", false);
-        assert!(support(UpscaleMethod::Fsr4, &rdna4, &full_sdk()).is_available());
-        // Pre-RDNA-4 AMD is disabled with a reason, not silently substituted.
-        assert!(support(UpscaleMethod::Fsr4, &amd_rx7900xtx(), &full_sdk())
+        let rx6800 =
+            GpuFacts::from_parts(VENDOR_AMD, 0x73bf, "AMD Radeon RX 6800 XT", "dx12", false);
+        let apu = GpuFacts::from_parts(
+            VENDOR_AMD,
+            0x1900,
+            "AMD Radeon 8060S Graphics",
+            "dx12",
+            false,
+        );
+
+        assert!(support(UpscaleMethod::Fsr4, &rx9070, &full_sdk()).is_available());
+        assert!(support(UpscaleMethod::Fsr4, &amd_rx7900xtx(), &full_sdk()).is_available());
+        assert!(support(UpscaleMethod::Fsr4, &rx6800, &full_sdk()).is_available());
+        assert!(support(UpscaleMethod::Fsr4, &apu, &full_sdk()).is_available());
+
+        // FSR 4.1.2 is not advertised for older unsupported Radeon generations.
+        let rx5700 =
+            GpuFacts::from_parts(VENDOR_AMD, 0x731f, "AMD Radeon RX 5700 XT", "dx12", false);
+        assert!(support(UpscaleMethod::Fsr4, &rx5700, &full_sdk())
             .reason()
             .unwrap()
-            .contains("RX 9000"));
-        // Non-AMD is disabled too.
+            .contains("RX 6000/7000/9000"));
+
+        // The AMD-only FSR 4 ML provider is not exposed on other vendors.
         assert!(support(UpscaleMethod::Fsr4, &nvidia_rtx4070(), &full_sdk())
             .reason()
             .unwrap()
-            .contains("RX 9000"));
+            .contains("RX 6000/7000/9000"));
+
         // SDK still required on supported hardware.
-        assert!(support(UpscaleMethod::Fsr4, &rdna4, &no_sdk())
+        assert!(support(UpscaleMethod::Fsr4, &rx9070, &no_sdk())
             .reason()
             .unwrap()
             .contains("FSR SDK"));
@@ -3684,13 +3799,30 @@ mod tests {
     }
 
     #[test]
-    fn is_rdna4_matches_rx_9_models_only() {
-        assert!(is_rdna4("AMD Radeon RX 9070 XT"));
-        assert!(is_rdna4("AMD Radeon RX 9060"));
-        assert!(is_rdna4("AMD Radeon RX 9010M XT"));
-        assert!(!is_rdna4("AMD Radeon RX 7900 XTX"));
-        assert!(!is_rdna4("NVIDIA GeForce RTX 4070"));
-        assert!(!is_rdna4("Intel Arc A770"));
+    fn fsr4_name_gate_covers_supported_gpus_without_widening_to_all_amd() {
+        for name in [
+            "AMD Radeon RX 9070 XT",
+            "AMD Radeon RX 7900 XTX",
+            "AMD Radeon RX 6800 XT",
+            "AMD Radeon 8060S Graphics",
+            "AMD Radeon 890M Graphics",
+            "AMD Ryzen AI Max 395",
+            "AMD Ryzen AI 9 365",
+            "AMD Ryzen Z2 Extreme",
+            "AMD Ryzen Z2 A",
+        ] {
+            assert!(is_fsr4_supported_gpu(name), "{name}");
+        }
+        for name in [
+            "AMD Radeon RX 5700 XT",
+            "AMD Radeon RX 580",
+            "AMD Radeon 780M Graphics",
+            "AMD Radeon Graphics",
+            "NVIDIA GeForce RTX 4070",
+            "Intel Arc A770",
+        ] {
+            assert!(!is_fsr4_supported_gpu(name), "{name}");
+        }
     }
 
     #[test]
@@ -4783,20 +4915,43 @@ fn main() {
     world_load::install_recoverable_panic_hook();
     #[allow(unused_mut)]
     let mut args: Vec<_> = env::args_os().collect();
-    // `--world <id>` is an explicit startup override from a replacement-process
-    // handoff. Validate it before any path or process argument is constructed.
+    // `--world` selects a destination; `--host-window` attaches this
+    // process to the already visible top-level window. `--host-child` marks
+    // replacement processes that must never destroy or own that host.
     let mut requested_world: Option<String> = None;
+    let mut requested_host_window: Option<usize> = None;
+    let mut host_child_arg = false;
     let mut index = 1usize;
     while index < args.len() {
-        if args[index].to_string_lossy() == "--world" {
-            if index + 1 >= args.len() {
-                eprintln!("Error: --world requires a map ID");
-                std::process::exit(2);
+        let argument = args[index].to_string_lossy().into_owned();
+        match argument.as_str() {
+            "--world" => {
+                if index + 1 >= args.len() {
+                    eprintln!("Error: --world requires a map ID");
+                    std::process::exit(2);
+                }
+                requested_world = Some(args[index + 1].to_string_lossy().into_owned());
+                args.drain(index..index + 2);
             }
-            requested_world = Some(args[index + 1].to_string_lossy().into_owned());
-            args.drain(index..index + 2);
-        } else {
-            index += 1;
+            "--host-window" => {
+                if index + 1 >= args.len() {
+                    eprintln!("Error: --host-window requires a Win32 HWND value");
+                    std::process::exit(2);
+                }
+                match args[index + 1].to_string_lossy().parse::<usize>() {
+                    Ok(handle) if handle != 0 => requested_host_window = Some(handle),
+                    _ => {
+                        eprintln!("Error: --host-window must be a nonzero decimal HWND value");
+                        std::process::exit(2);
+                    }
+                }
+                args.drain(index..index + 2);
+            }
+            "--host-child" => {
+                host_child_arg = true;
+                args.remove(index);
+            }
+            _ => index += 1,
         }
     }
     if let Some(id) = requested_world.as_deref() {
@@ -4865,9 +5020,14 @@ fn main() {
         }
     }
     #[cfg(windows)]
+    let mut host_window = requested_host_window;
+    #[cfg(windows)]
     if args.len() == 1 {
         match windows_setup::start_window() {
-            Ok(Some(path)) => args.push(path.into_os_string()),
+            Ok(Some((path, hwnd))) => {
+                args.push(path.into_os_string());
+                host_window = Some(hwnd);
+            }
             Ok(None) => return,
             Err(e) => {
                 windows_setup::show_error(&e);
@@ -4881,6 +5041,32 @@ fn main() {
         );
         std::process::exit(2)
     }
+    let viewer_mode = args.len() == 2;
+    #[cfg(windows)]
+    let host_child = host_child_arg || world_handoff::is_handoff_child();
+    #[cfg(not(windows))]
+    let _host_child = host_child_arg;
+    #[cfg(windows)]
+    let host_window = if viewer_mode {
+        match host_window {
+            Some(handle) if windows_setup::host_window_exists(handle) => handle,
+            Some(_) => {
+                eprintln!("Error: the supplied host window no longer exists");
+                std::process::exit(2);
+            }
+            None => match windows_setup::create_shell_window() {
+                Ok(handle) => handle,
+                Err(error) => {
+                    windows_setup::show_error(&error);
+                    return;
+                }
+            },
+        }
+    } else {
+        0
+    };
+    #[cfg(windows)]
+    let host_owner = !host_child;
     let path = PathBuf::from(&args[1]);
     // A direct map directory still belongs to the containing client; logs must
     // resolve against that root rather than nesting inside the map folder.
@@ -4950,10 +5136,9 @@ fn main() {
     objects::set_model_load_logger(log_model_load);
     objects::set_unbounded_textures(saved.all_to_vram);
     let all_to_vram = saved.all_to_vram;
-    let viewer_mode = args.len() == 2;
-    // The old process's non-interactive overlay is the only loading UI for a
-    // handoff child. Create the standalone loading window once, before terrain
-    // fallback, so a second attempt never opens another Win32 window.
+    // There is one persistent top-level host. The initial process embeds the
+    // loading artwork in it; replacement processes reuse the same HWND and let
+    // the still-visible parent renderer show the handoff overlay.
     //
     // The window opens before the map resolves, so no `Terrain` exists yet to
     // name the client's `element` folder: the user's selection is resolved here
@@ -4962,35 +5147,42 @@ fn main() {
     // the window on its plain background and says so, instead of failing the
     // load over artwork.
     //
-    // The window also opens for a handoff child, because a world change from the
-    // Teleport List used to leave nothing on screen but the old process's name.
-    // The child runs this window on its own thread while it loads terrain, so
-    // the picture and the DirectStorage readout stay live during the part of the
-    // change that actually takes the time. The old process hides its own copy as
-    // soon as the child publishes its HWND.
+    // A normal handoff child skips this child window: the outgoing renderer
+    // draws the destination picture in the same host while the replacement loads.
+    // A recovery restart without a handoff watcher may still show the loading
+    // child, but it leaves the already active host mode and size unchanged.
     #[cfg(windows)]
-    let loading = {
+    let loading = if viewer_mode && !world_handoff::is_handoff_child() {
         let resolved = world_catalog::resolve(&path, Some(&selected_world)).ok();
         let element = resolved
             .as_ref()
             .map(|map| map.element.clone())
             .unwrap_or_else(|| loading_screen::element_folder(&path));
-        // The destination's own names, so the picture is matched to the place
-        // instead of only drawn at random.
         let location = resolved
             .as_ref()
             .map(|map| loading_screen::Location::new(&map.id, &map.display_name, &map.name));
         Some(windows_setup::LoadingWindow::start_for(
             Some(&element),
             location.as_ref(),
+            host_window,
+            !host_child,
         ))
+    } else {
+        None
     };
     // Loading terrain is the only operation that can be retried in-process.
     // PR #40 showed that retrying `gpu::run` after a visible window has been
     // created fails with "EventLoop can't be recreated"; a post-load failure
     // therefore restarts a fresh process on the main world.
     let mut preferred_world = selected_world.clone();
-    let load_terrain = |world_id: &str, notice: Option<String>| -> Result<Terrain, String> {
+    // The host HWND belongs to this thread. Keep its message queue moving while
+    // expensive terrain reads run elsewhere, otherwise the close button and
+    // resize messages stall until the entire world has loaded.
+    let load_path = path.clone();
+    let load_client_root = client_root.clone();
+    let load_direct_without_safe_id = direct_without_safe_id;
+    let load_all_to_vram = all_to_vram;
+    let load_terrain = move |world_id: &str, notice: Option<String>| -> Result<Terrain, String> {
         let fallback = notice.is_some();
         let progress = if fallback {
             "Selected map failed; preparing the main world...".to_string()
@@ -5001,36 +5193,89 @@ fn main() {
         // An unsafe direct folder name is resolved from the path itself on the
         // first attempt; the fallback retry uses the owning client root and the
         // safe main-world ID, so a broken instance can still return to `world`.
-        let preferred = if direct_without_safe_id && !fallback {
+        let preferred = if load_direct_without_safe_id && !fallback {
             None
         } else {
             Some(world_id)
         };
         let load_root = if fallback {
-            client_root.as_path()
+            load_client_root.as_path()
         } else {
-            path.as_path()
+            load_path.as_path()
         };
-        terrain(load_root, all_to_vram, preferred, notice)
+        terrain(load_root, load_all_to_vram, preferred, notice)
     };
-    let (t, fallback_notice) =
-        match world_load::load_with_main_world_fallback_notified(&preferred_world, load_terrain) {
-            Ok((loaded, notice)) => (loaded, notice),
-            Err(error) => {
-                // A replacement child must report failure before showing its
-                // own error; otherwise the old window would wait for a
-                // readiness signal that will never arrive.
-                world_handoff::publish_failure(&error);
-                eprintln!("Error: {error}");
-                #[cfg(windows)]
-                drop(loading);
-                #[cfg(windows)]
-                if !world_handoff::is_handoff_child() {
+    #[cfg(windows)]
+    let loading_result = {
+        let load_world = preferred_world.clone();
+        let (result_tx, result_rx) = std::sync::mpsc::channel();
+        let worker = std::thread::Builder::new()
+            .name("initial-world-load".into())
+            .spawn(move || {
+                let result =
+                    world_load::load_with_main_world_fallback_notified(&load_world, load_terrain);
+                let _ = result_tx.send(result);
+            });
+        match worker {
+            Ok(worker) => {
+                let result = loop {
+                    match result_rx.recv_timeout(std::time::Duration::from_millis(16)) {
+                        Ok(result) => break result,
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                            // A handoff child does not own the top-level host;
+                            // the original renderer continues to pump it.
+                            if host_window != 0
+                                && ((!host_child && !windows_setup::pump_host_messages())
+                                    || !windows_setup::host_window_exists(host_window))
+                            {
+                                // The user closed the host. Detach the worker and
+                                // let process shutdown terminate it; never block
+                                // the close path on a potentially long disk load.
+                                drop(worker);
+                                return;
+                            }
+                        }
+                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                            break Err("World loading worker exited without a result".into());
+                        }
+                    }
+                };
+                if worker.join().is_err() {
+                    Err("World loading worker panicked".to_string())
+                } else {
+                    result
+                }
+            }
+            Err(error) => Err(format!("Unable to start world loading worker: {error}")),
+        }
+    };
+    #[cfg(not(windows))]
+    let loading_result =
+        world_load::load_with_main_world_fallback_notified(&preferred_world, load_terrain);
+    let (t, fallback_notice) = match loading_result {
+        Ok((loaded, notice)) => (loaded, notice),
+        Err(error) => {
+            // A replacement child must report failure before showing its
+            // own error; otherwise the old window would wait for a
+            // readiness signal that will never arrive.
+            world_handoff::publish_failure(&error);
+            eprintln!("Error: {error}");
+            #[cfg(windows)]
+            drop(loading);
+            #[cfg(windows)]
+            {
+                if !host_child {
                     windows_setup::show_error(&error);
                 }
-                std::process::exit(1);
+                if host_owner {
+                    windows_setup::close_host_window(host_window);
+                } else if host_child && !world_handoff::is_handoff_child() {
+                    windows_setup::request_host_close(host_window);
+                }
             }
-        };
+            std::process::exit(1);
+        }
+    };
     if let Some(notice) = fallback_notice.as_deref() {
         preferred_world = "world".into();
         // The fallback is a recovery, not a choice: `selected_world` stays the
@@ -5042,21 +5287,27 @@ fn main() {
         }
         eprintln!("{notice}");
         #[cfg(windows)]
-        if !world_handoff::is_handoff_child() {
+        if !host_child {
             windows_setup::show_error(notice);
         }
         world_handoff::publish_progress("Selected map failed; preparing the main world...");
     }
+    // The native loading screen stays at its decoded dimensions through GPU
+    // preparation. The host is restored immediately before the renderer is shown.
     let run_result = world_load::recoverable_map_operation(move || {
         let mut t = t;
         match args.len() {
             #[cfg(windows)]
-            2 => gpu::run(t, all_to_vram, loading),
+            2 => gpu::run(t, all_to_vram, host_window, loading),
             #[cfg(not(windows))]
-            2 => gpu::run(t, all_to_vram),
-            3 => export_png(&t, Path::new(&args[2])),
-            4 if args[2] == "--preview-3d" => viewer::preview(&mut t, Path::new(&args[3])),
-            4 if args[2] == "--gpu-preview" => gpu::preview(t, Path::new(&args[3]), None),
+            2 => gpu::run(t, all_to_vram, 0),
+            3 => export_png(&t, Path::new(&args[2])).map(|_| gpu::RunExit::CloseHost),
+            4 if args[2] == "--preview-3d" => {
+                viewer::preview(&mut t, Path::new(&args[3])).map(|_| gpu::RunExit::CloseHost)
+            }
+            4 if args[2] == "--gpu-preview" => {
+                gpu::preview(t, Path::new(&args[3]), None).map(|_| gpu::RunExit::CloseHost)
+            }
             9 if args[2] == "--gpu-preview-at" => {
                 let mut coords = [0f32; 5];
                 for i in 0..5 {
@@ -5065,7 +5316,7 @@ fn main() {
                         .parse::<f32>()
                         .map_err(|_| "invalid camera number")?;
                 }
-                gpu::preview(t, Path::new(&args[8]), Some(coords))
+                gpu::preview(t, Path::new(&args[8]), Some(coords)).map(|_| gpu::RunExit::CloseHost)
             }
             9 if args[2] == "--preview-at" => {
                 let mut coords = [0f32; 5];
@@ -5084,77 +5335,118 @@ fn main() {
                     coords[3],
                     coords[4],
                 )
+                .map(|_| gpu::RunExit::CloseHost)
             }
             _ => Err("invalid arguments".into()),
         }
     })
     .and_then(|result| result);
-    if let Err(error) = run_result {
-        if world_load::post_load_failure_decision(&preferred_world, viewer_mode)
-            == world_load::PostLoadDecision::RestartMainWorld
-        {
-            // Same rule as the terrain fallback above: restart on the main
-            // world, but leave `selected_world` alone so the map the user chose
-            // is tried again on the next launch instead of being forgotten.
-            if let Err(save_error) = saved.save() {
-                eprintln!("Could not persist the recovered main-world session: {save_error}");
-            }
-            let notice = format!(
-                "Map {} failed after loading. The explorer is restarting in the main world.\n\n{error}",
-                preferred_world
-            );
-            eprintln!("{notice}");
-            let restarted = env::current_exe()
-                .map_err(|e| e.to_string())
-                .and_then(|exe| {
-                    let mut command = std::process::Command::new(exe);
-                    command.arg(&client_root).arg("--world").arg("world");
-                    world_handoff::clear_child_environment(&mut command);
-                    #[cfg(windows)]
-                    {
-                        use std::os::windows::process::CommandExt;
-                        // Do not flash a console window behind the GUI restart.
-                        command.creation_flags(0x08000000);
+    match run_result {
+        Ok(exit) => {
+            #[cfg(windows)]
+            match exit {
+                gpu::RunExit::HandoffComplete => {
+                    // Only the original process owns and pumps the host HWND.
+                    // Every replaced renderer process can exit immediately; the
+                    // original host owner remains alive to handle the user's close.
+                    if host_owner {
+                        windows_setup::wait_for_host_close(host_window, true);
                     }
-                    command
-                        .spawn()
-                        .map(|_| ())
-                        .map_err(|restart_error| restart_error.to_string())
-                });
-            match restarted {
-                Ok(()) => {
-                    // Publish after the fresh process exists. The parent sees a
-                    // progress notice and readiness, so it exits its overlay
-                    // instead of leaving a second window with a failure dialog.
-                    // The restart deliberately inherits no handoff files.
-                    world_handoff::publish_progress(&notice);
-                    world_handoff::signal_ready();
-                    #[cfg(windows)]
-                    if !world_handoff::is_handoff_child() {
-                        windows_setup::show_error(&notice);
-                    }
-                    return;
                 }
-                Err(restart_error) => {
-                    let fatal =
-                        format!("{notice}\n\nCould not restart the explorer: {restart_error}");
-                    world_handoff::publish_failure(&fatal);
-                    eprintln!("Error: {fatal}");
-                    #[cfg(windows)]
-                    if !world_handoff::is_handoff_child() {
-                        windows_setup::show_error(&fatal);
+                gpu::RunExit::CloseHost => {
+                    windows_setup::request_host_close(host_window);
+                    if host_owner {
+                        windows_setup::wait_for_host_close(host_window, true);
                     }
-                    std::process::exit(1);
                 }
             }
+            #[cfg(not(windows))]
+            let _ = exit;
         }
-        world_handoff::publish_failure(&error);
-        eprintln!("Error: {error}");
-        #[cfg(windows)]
-        if !world_handoff::is_handoff_child() {
-            windows_setup::show_error(&error);
+        Err(error) => {
+            if world_load::post_load_failure_decision(&preferred_world, viewer_mode)
+                == world_load::PostLoadDecision::RestartMainWorld
+            {
+                // Restart in the main world without replacing the user's
+                // selected-world preference or creating another top-level HWND.
+                if let Err(save_error) = saved.save() {
+                    eprintln!("Could not persist the recovered main-world session: {save_error}");
+                }
+                let notice = format!(
+                    "Map {} failed after loading. The explorer is restarting in the main world.\n\n{error}",
+                    preferred_world
+                );
+                eprintln!("{notice}");
+                let restarted = env::current_exe()
+                    .map_err(|e| e.to_string())
+                    .and_then(|exe| {
+                        let mut command = std::process::Command::new(exe);
+                        command.arg(&client_root).arg("--world").arg("world");
+                        #[cfg(windows)]
+                        command
+                            .arg("--host-window")
+                            .arg(host_window.to_string())
+                            .arg("--host-child");
+                        world_handoff::clear_child_environment(&mut command);
+                        #[cfg(windows)]
+                        {
+                            use std::os::windows::process::CommandExt;
+                            command.creation_flags(0x08000000);
+                        }
+                        command
+                            .spawn()
+                            .map(|_| ())
+                            .map_err(|restart_error| restart_error.to_string())
+                    });
+                match restarted {
+                    Ok(()) => {
+                        world_handoff::publish_progress(&notice);
+                        world_handoff::signal_ready();
+                        #[cfg(windows)]
+                        if !host_child {
+                            windows_setup::show_error(&notice);
+                        }
+                        #[cfg(windows)]
+                        if host_owner {
+                            windows_setup::wait_for_host_close(host_window, true);
+                        }
+                        return;
+                    }
+                    Err(restart_error) => {
+                        let fatal =
+                            format!("{notice}\n\nCould not restart the explorer: {restart_error}");
+                        world_handoff::publish_failure(&fatal);
+                        eprintln!("Error: {fatal}");
+                        #[cfg(windows)]
+                        {
+                            if !host_child {
+                                windows_setup::show_error(&fatal);
+                            }
+                            if host_owner {
+                                windows_setup::close_host_window(host_window);
+                            } else if host_child && !world_handoff::is_handoff_child() {
+                                windows_setup::request_host_close(host_window);
+                            }
+                        }
+                        std::process::exit(1);
+                    }
+                }
+            }
+            world_handoff::publish_failure(&error);
+            eprintln!("Error: {error}");
+            #[cfg(windows)]
+            {
+                if !host_child {
+                    windows_setup::show_error(&error);
+                }
+                if host_owner {
+                    windows_setup::close_host_window(host_window);
+                } else if host_child && !world_handoff::is_handoff_child() {
+                    windows_setup::request_host_close(host_window);
+                }
+            }
+            std::process::exit(1);
         }
-        std::process::exit(1);
     }
 }
 

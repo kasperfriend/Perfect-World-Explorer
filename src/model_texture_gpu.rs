@@ -260,7 +260,37 @@ pub fn upload_decoded(
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
         format,
-        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING
+            | wgpu::TextureUsages::COPY_DST
+            | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+    let allocation_bytes = decoded.gpu_bytes();
+    let allocation = crate::mem_stats::Allocation::new(
+        crate::mem_stats::Category::ModelTexture,
+        allocation_bytes,
+    );
+    let bc_format = match decoded.format {
+        DecodedFormat::Rgba8 => None,
+        DecodedFormat::Dxt1 => Some(Format::Dxt1),
+        DecodedFormat::Dxt3 => Some(Format::Dxt3),
+        DecodedFormat::Dxt5 => Some(Format::Dxt5),
+    };
+    for (level, mip) in decoded.mips.iter().enumerate() {
+        if let Some(bc_format) = bc_format {
+            write_bc_mip(
+                queue,
+                &texture,
+                level as u32,
+                mip.width,
+                mip.height,
+                bc_format,
+                &mip.bytes,
+            );
+        } else {
+            write_rgba_mip(
+                queue,
+                &texture,
         view_formats: &[],
     });
     let allocation_bytes = decoded.gpu_bytes();

@@ -164,7 +164,7 @@ impl Modules {
     }
 
     pub fn populator_rt_triangles(
-        &self,
+        &mut self,
         eye: glam::Vec3,
         out: &mut Vec<[f32; 3]>,
         max_tris: usize,
