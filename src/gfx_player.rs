@@ -4952,7 +4952,7 @@ fn emit_model(
             color,
             vertex_colors: None,
             mesh: Some(EffectMesh {
-                texture: std::sync::Arc::<str>::from(mesh.texture.as_str()),
+                texture: std::sync::Arc::clone(&mesh.texture),
                 vertices: placed.into(),
                 write_depth,
                 material: mesh.material,
