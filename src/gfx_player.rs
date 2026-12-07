@@ -401,7 +401,7 @@ fn build_model_meshes(
             continue;
         }
         meshes.push(EffectMesh {
-            texture: std::sync::Arc::<str>::from(mesh.texture.as_str()),
+            texture: std::sync::Arc::<str>::from(mesh.texture.as_ref()),
             vertices: vertices.into(),
             write_depth: false,
             material: mesh.material,
@@ -4855,7 +4855,7 @@ fn emit_model(
         format!(
             "{} {:?}",
             at(context),
-            meshes.first().map(|mesh| mesh.texture.as_str())
+            meshes.first().map(|mesh| mesh.texture.as_ref())
         ),
         5000,
         "{} id={} meshes={} vertices={} textures={:?} at ({:.2},{:.2},{:.2}) scale={:.3}",
@@ -4865,7 +4865,7 @@ fn emit_model(
         meshes.iter().map(|mesh| mesh.vertices.len()).sum::<usize>(),
         meshes
             .iter()
-            .map(|mesh| mesh.texture.as_str())
+            .map(|mesh| mesh.texture.as_ref())
             .take(4)
             .collect::<Vec<_>>(),
         context.placement.w_axis.x,
@@ -13999,7 +13999,7 @@ mod tests {
         let textures: Vec<&str> = models
             .iter()
             .flat_map(|element| element.meshes())
-            .map(|mesh| mesh.texture.as_str())
+            .map(|mesh| mesh.texture.as_ref())
             .collect();
         assert_eq!(
             textures.first().copied(),
