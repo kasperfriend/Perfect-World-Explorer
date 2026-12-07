@@ -58,8 +58,10 @@ independently authenticated executable versions.
   through the 1.8.4 client.
 - **Class IDs 0-7:** the classic Blademaster, Wizard, Psychic, Venomancer,
   Barbarian, Assassin, Archer and Cleric body-folder mappings are present in
-  the older clients in varying combinations and in all later reports. Walker
-  offers only combinations whose body ECM and body SKI are actually present.
+  the older clients in varying combinations and in all later reports. Psychic
+  and Assassin male/female body pairs are absent from all three 1.3.x reports
+  and present from the 1.4.4 report onward. Walker offers only combinations
+  whose body ECM and body SKI are actually present.
 - **Class IDs 8-11:** Seeker and Mystic body rigs first appear in the 1.4.4
   report (and are present in 1.4.8). Duskblade and Stormbringer first appear
   in the 1.5.2 report. Their bodies remain usable when separate head SKI or
