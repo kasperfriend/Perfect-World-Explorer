@@ -6794,7 +6794,7 @@ impl Renderer {
                                         )
                                     })
                                     .unwrap_or(glam::Vec3::ZERO);
-                                (c, ext, q.color, mesh.texture.as_str(), em)
+                                (c, ext, q.color, mesh.texture.as_ref(), em)
                             } else {
                                 let p0 = glam::Vec3::from_array(q.positions[0]);
                                 if (p0.x - camera.pos.x).abs() > max_eff_d
@@ -6819,7 +6819,7 @@ impl Renderer {
                                 } else {
                                     q.color
                                 };
-                                (c, ext, rgba, q.texture.as_str(), glam::Vec3::ZERO)
+                                (c, ext, rgba, q.texture.as_ref(), glam::Vec3::ZERO)
                             };
 
                         if !center.is_finite() {
