@@ -572,6 +572,12 @@ fn footprint_fade(uv:vec2<f32>,dim:vec2<i32>)->f32{
  let texel_distance=edge*min(f32(dim.x),f32(dim.y));
  return smoothstep(0.0,2.0,texel_distance);
 }
+fn static_tap_visibility(d:vec4<f32>,sample_depth:f32)->f32{
+ return select(clamp(d.x,0.0,1.0),0.0,sample_depth<d.y&&d.y<p.config.y);
+}
+fn dynamic_tap_visibility(stored_depth:f32,sample_depth:f32)->f32{
+ return select(0.0,1.0,stored_depth>=1.0||sample_depth>=stored_depth*p.config.y);
+}
 fn static_visibility(map_tex:texture_2d<f32>,uv:vec2<f32>,depth:f32,angular_radius:f32)->vec3<f32>{
  // Outside the finite light-map footprint there is no visibility proof.
  // Treat it as unlit instead of inventing an open path that can paint false
@@ -591,8 +597,20 @@ fn static_visibility(map_tex:texture_2d<f32>,uv:vec2<f32>,depth:f32,angular_radi
   penumbra+=smoothstep(0.5,3.0,penumbra_texels)*w;
   if(w>nearest_weight){nearest=vis;nearest_weight=w;}
  }}
+ // The original bilinear footprint is only four 2.67 m map texels
+ // wide. A sparse two-texel cross catches nearby canopy/building edges that
+ // sit just outside that footprint without turning fully open space into fog.
+ let last=dim-vec2<i32>(1);
+ let n0=textureLoad(map_tex,clamp(base+vec2<i32>(-2,0),vec2<i32>(0),last),0);
+ let n1=textureLoad(map_tex,clamp(base+vec2<i32>(2,0),vec2<i32>(0),last),0);
+ let n2=textureLoad(map_tex,clamp(base+vec2<i32>(0,-2),vec2<i32>(0),last),0);
+ let n3=textureLoad(map_tex,clamp(base+vec2<i32>(0,2),vec2<i32>(0),last),0);
+ let nv0=static_tap_visibility(n0,depth);let nv1=static_tap_visibility(n1,depth);
+ let nv2=static_tap_visibility(n2,depth);let nv3=static_tap_visibility(n3,depth);
+ lo=min(lo,min(min(nv0,nv1),min(nv2,nv3)));
+ hi=max(hi,max(max(nv0,nv1),max(nv2,nv3)));
  let average=select(1.0,v/max(wsum,1e-5),wsum>0.0);
- let edge=smoothstep(0.18,0.72,hi-lo);
+ let edge=smoothstep(0.12,0.62,hi-lo);
  // Nearby blockers retain a crisp silhouette; distant blockers receive a
  // wider, source-angular-radius penumbra through more bilinear reconstruction.
  let penumbra_factor=select(0.0,penumbra/max(wsum,1e-5),wsum>0.0);
@@ -616,6 +634,17 @@ fn dynamic_visibility(tex:texture_depth_2d,uv:vec2<f32>,depth:f32,angular_radius
  let vc=select(0.0,1.0,c>=1.0||depth>=c*p.config.y);
  let vd=select(0.0,1.0,d>=1.0||depth>=d*p.config.y);
  let lo=min(min(va,vb),min(vc,vd));let hi=max(max(va,vb),max(vc,vd));
+ // Match the wider static-map edge footprint for moving Walker/Populator
+ // occluders; otherwise their fine silhouettes can disappear between taps.
+ let n0=textureLoad(tex,clamp(base+vec2<i32>(-2,0),vec2<i32>(0),last),0);
+ let n1=textureLoad(tex,clamp(base+vec2<i32>(2,0),vec2<i32>(0),last),0);
+ let n2=textureLoad(tex,clamp(base+vec2<i32>(0,-2),vec2<i32>(0),last),0);
+ let n3=textureLoad(tex,clamp(base+vec2<i32>(0,2),vec2<i32>(0),last),0);
+ let nv0=dynamic_tap_visibility(n0,depth);let nv1=dynamic_tap_visibility(n1,depth);
+ let nv2=dynamic_tap_visibility(n2,depth);let nv3=dynamic_tap_visibility(n3,depth);
+ let edge_lo=min(min(nv0,nv1),min(nv2,nv3));
+ let edge_hi=max(max(nv0,nv1),max(nv2,nv3));
+ let all_lo=min(lo,edge_lo);let all_hi=max(hi,edge_hi);
  let gap_a=select(max(a*p.config.y-depth,0.0),0.0,a>=1.0);
  let gap_b=select(max(b*p.config.y-depth,0.0),0.0,b>=1.0);
  let gap_c=select(max(c*p.config.y-depth,0.0),0.0,c>=1.0);
@@ -631,7 +660,7 @@ fn dynamic_visibility(tex:texture_depth_2d,uv:vec2<f32>,depth:f32,angular_radius
  // Moving blockers use the same angular-size penumbra as static geometry.
  let nearest_mix=mix(0.45,0.10,penumbra);
  let fade=footprint_fade(uv,dim);
- return vec3<f32>(mix(average,nearest,edge*nearest_mix)*fade,(hi-lo)*fade,penumbra*fade);
+ return vec3<f32>(mix(average,nearest,edge*nearest_mix)*fade,(all_hi-all_lo)*fade,penumbra*fade);
 }
 fn hash_cell(p:vec3<f32>)->f32{
  // Integer avalanche hash avoids a transcendental sin per lattice corner.
@@ -738,9 +767,12 @@ fn godray_march(@builtin(global_invocation_id) id:vec3<u32>){
    let vis=static_data.x*dynamic_data.x;
    let contrast=max(static_data.y,dynamic_data.y);
    let penumbra=max(static_data.z,dynamic_data.z);
-   let sharp=vis*smoothstep(0.025,0.30,contrast);
-   let mid=vis*smoothstep(0.01,0.46,contrast);
-   let broad=vis*smoothstep(0.01,0.72,contrast);
+   // Gentle edge thresholds retain narrow foliage and soft architectural
+   // transitions. The wider light-space contrast footprint above provides
+   // beam definition without adding a uniform coloured haze layer.
+   let sharp=vis*smoothstep(0.008,0.16,contrast);
+   let mid=vis*smoothstep(0.004,0.24,contrast);
+   let broad=vis*smoothstep(0.002,0.36,contrast);
    let softening=clamp(max(distance_softening,penumbra),0.0,1.0);
    let primary_weight=mix(0.70,0.42,softening);
    let mid_weight=mix(0.24,0.38,softening);
@@ -758,9 +790,9 @@ fn godray_march(@builtin(global_invocation_id) id:vec3<u32>){
    let vis=static_data.x*dynamic_data.x;
    let contrast=max(static_data.y,dynamic_data.y);
    let penumbra=max(static_data.z,dynamic_data.z);
-   let sharp=vis*smoothstep(0.025,0.30,contrast);
-   let mid=vis*smoothstep(0.01,0.46,contrast);
-   let broad=vis*smoothstep(0.01,0.72,contrast);
+   let sharp=vis*smoothstep(0.008,0.16,contrast);
+   let mid=vis*smoothstep(0.004,0.24,contrast);
+   let broad=vis*smoothstep(0.002,0.36,contrast);
    let moon_softening=clamp(max(distance_softening,penumbra),0.0,1.0);
    let moon_primary_weight=mix(0.72,0.48,moon_softening);
    let moon_mid_weight=mix(0.23,0.36,moon_softening);
@@ -922,6 +954,10 @@ mod tests {
         assert!(gpu::MARCH_SHADER.contains("p.scattering.w"));
         assert!(gpu::MARCH_SHADER.contains("let nearest_mix=mix(0.55,0.12,penumbra_factor)"));
         assert!(gpu::MARCH_SHADER.contains("let nearest_mix=mix(0.45,0.10,penumbra)"));
+        assert!(gpu::MARCH_SHADER.contains("fn static_tap_visibility("));
+        assert!(gpu::MARCH_SHADER.contains("let n0=textureLoad(tex,clamp(base+vec2<i32>(-2,0)"));
+        assert!(gpu::MARCH_SHADER.contains("return vec3<f32>(mix(average,nearest,edge*nearest_mix)*fade,(all_hi-all_lo)*fade,penumbra*fade)"));
+        assert!(gpu::MARCH_SHADER.contains("smoothstep(0.008,0.16,contrast)"));
         assert!(gpu::MARCH_SHADER.contains("fn footprint_fade("));
         assert_eq!(gpu::MARCH_SHADER.matches("let fade=footprint_fade(uv,dim);").count(), 2);
         assert!(gpu::MARCH_SHADER.contains("let t1=pow(u1,1.45)*max_dist"));
