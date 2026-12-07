@@ -2825,9 +2825,7 @@ impl World {
         // default view: the default puts the eye at the world origin, which
         // turns every billboard away from a player standing in a waterfall and
         // looks exactly like "the map has no effects".
-        let view = match crate::gfx_player::View::try_from_inverse_view_projection(
-            inverse_matrix,
-        ) {
+        let view = match crate::gfx_player::View::try_from_inverse_view_projection(inverse_matrix) {
             Ok(view) => view,
             Err(error) => {
                 self.counters
@@ -2845,8 +2843,20 @@ impl World {
         let trace = if !self.effect_trace_printed {
             let status = self.owners.status();
             let warning_count = self.owners.effect_warnings().len();
-            let load_failures = self.owners.failures().iter().take(3).cloned().collect::<Vec<_>>();
-            let graph_failures = self.owners.effect_failures().iter().take(3).cloned().collect::<Vec<_>>();
+            let load_failures = self
+                .owners
+                .failures()
+                .iter()
+                .take(3)
+                .cloned()
+                .collect::<Vec<_>>();
+            let graph_failures = self
+                .owners
+                .effect_failures()
+                .iter()
+                .take(3)
+                .cloned()
+                .collect::<Vec<_>>();
             self.effect_trace_printed = true;
             Some((status, warning_count, load_failures, graph_failures))
         } else {
