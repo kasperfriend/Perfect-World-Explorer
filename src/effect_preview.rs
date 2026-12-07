@@ -1151,7 +1151,8 @@ mod tests {
                     vertex([100., 0., -50.], [0., 0.]),
                     vertex([102., 4., -50.], [1., 0.]),
                     vertex([100., 4., -48.], [0., 1.]),
-                ].into(),
+                ]
+                .into(),
                 write_depth: false,
                 material: None,
             }),
