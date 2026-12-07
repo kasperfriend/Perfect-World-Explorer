@@ -13647,10 +13647,12 @@ pub fn preview(
                 format: Some(fmt.remove_srgb_suffix()),
                 ..Default::default()
             });
+            let matrix = cam.matrix(width, height, cam.far);
             r.render(
                 &view,
                 &raw,
-                cam.matrix(width, height, cam.far),
+                matrix,
+                matrix.inverse(),
                 cam,
                 width,
                 height,
@@ -13695,13 +13697,15 @@ pub fn preview(
             on.len() / 4
         );
     }
+    let matrix = cam.matrix(width, height, cam.far);
     renderer.render(
         &target.create_view(&Default::default()),
         &target.create_view(&wgpu::TextureViewDescriptor {
             format: Some(fmt.remove_srgb_suffix()),
             ..Default::default()
         }),
-        cam.matrix(width, height, cam.far),
+        matrix,
+        matrix.inverse(),
         &cam,
         width,
         height,
