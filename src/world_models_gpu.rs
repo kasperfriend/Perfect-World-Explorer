@@ -12,7 +12,7 @@ use crate::{
 };
 use sha2::Digest;
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
     fs::File,
     path::Path,
     sync::atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -2838,6 +2838,18 @@ impl World {
                 return;
             }
         };
+        // Capture diagnostic metadata before borrowing the reusable frame slice
+        // from the owner manager. The slice remains borrowed through GPU upload.
+        let trace = if !self.effect_trace_printed {
+            let status = self.owners.status();
+            let warning_count = self.owners.effect_warnings().len();
+            let load_failures = self.owners.failures().iter().take(3).cloned().collect::<Vec<_>>();
+            let graph_failures = self.owners.effect_failures().iter().take(3).cloned().collect::<Vec<_>>();
+            self.effect_trace_printed = true;
+            Some((status, warning_count, load_failures, graph_failures))
+        } else {
+            None
+        };
         // The field and the owner manager are separate places, so the sampler
         // borrows one and the pass advances the other.
         let sampler: Option<crate::gfx_player::GroundHeightQuery<'_>> = self.terrain.as_deref();
@@ -2849,8 +2861,7 @@ impl World {
         // the roots could be unloaded, out of radius, failed to parse, or drawing
         // off screen, and all four look identical from the outside. This costs
         // one line per run.
-        if !self.effect_trace_printed {
-            let status = self.owners.status();
+        if let Some((status, warning_count, load_failures, graph_failures)) = trace {
             eprintln!(
                 "World effects: {} installed, {} loaded, {} pending, {} playing, \
                  {} frames ticked, {} quads this frame, eye ({:.0},{:.0},{:.0}); \
@@ -2866,15 +2877,14 @@ impl World {
                 view.position.z,
                 status.failures,
                 status.player_failures,
-                self.owners.effect_warnings().len(),
+                warning_count,
             );
-            for line in self.owners.failures().iter().take(3) {
+            for line in load_failures {
                 eprintln!("World effects: load failure: {line}");
             }
-            for line in self.owners.effect_failures().iter().take(3) {
+            for line in graph_failures {
                 eprintln!("World effects: graph failure: {line}");
             }
-            self.effect_trace_printed = true;
         }
         let Self {
             effects,
