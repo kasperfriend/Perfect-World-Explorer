@@ -827,9 +827,7 @@ impl Draw {
                     // authored Priority says.
                     .then_with(|| b.pipeline.write_depth.cmp(&a.pipeline.write_depth))
                     .then_with(|| a.priority.cmp(&b.priority))
-                    .then_with(|| {
-                        a.pipeline.depth_test.cmp(&b.pipeline.depth_test).reverse()
-                    })
+                    .then_with(|| a.pipeline.depth_test.cmp(&b.pipeline.depth_test).reverse())
                     .then_with(|| a.pipeline.source.cmp(&b.pipeline.source))
                     .then_with(|| a.pipeline.destination.cmp(&b.pipeline.destination))
                     .then_with(|| {
@@ -1086,7 +1084,9 @@ impl Draw {
         );
         let mut last = None;
         for draw in &self.order {
-            let Some(key) = self.order_keys.get(draw.key_index) else { continue; };
+            let Some(key) = self.order_keys.get(draw.key_index) else {
+                continue;
+            };
             if key.pipeline.write_depth {
                 continue;
             }
