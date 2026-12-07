@@ -30,8 +30,8 @@ Every place a loader can lose a value without saying so, classified. Generated b
 | `src/client_detect.rs` | 1826 | `ok-question` | **probe** | `let declared = u64::from(u32::from_le_bytes(prefix[4..8].try_into().ok()?));` |
 | `src/dlss/loader.rs` | 1100 | `ok-question` | **probe** | `bytes.get(offset..offset + 2)?.try_into().ok()?,` |
 | `src/dlss/loader.rs` | 1105 | `ok-question` | **probe** | `bytes.get(offset..offset + 4)?.try_into().ok()?,` |
-| `src/gfx_effect_gpu.rs` | 839 | `else-continue` | **named** | `else {` |
-| `src/gfx_effect_gpu.rs` | 919 | `else-continue` | **named** | `else {` |
+| `src/gfx_effect_gpu.rs` | 1041 | `else-continue` | **named** | `else {` |
+| `src/gfx_effect_gpu.rs` | 1088 | `else-continue` | **named** | `else {` |
 | `src/grass_random.rs` | 144 | `else-continue` | **probe** | `else {` |
 | `src/loading_screen.rs` | 292 | `ok-question` | **probe** | `let number = number.parse::<u32>().ok()?;` |
 | `src/modules/librarian/elements.rs` | 31 | `ok-question` | **probe** | `let raw: [u8; 4] = bytes.get(..4)?.try_into().ok()?;` |
