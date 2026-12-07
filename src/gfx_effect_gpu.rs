@@ -50,6 +50,17 @@ struct Vertex {
     fog: f32,
 }
 
+/// One compact storage record per sprite quad. The shader pulls the six
+/// vertices in the client's exact [0, 1, 3, 0, 3, 2] order.
+#[repr(C, align(16))]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct QuadRecord {
+    positions: [[f32; 4]; 4],
+    uvs: [[f32; 2]; 4],
+    colors: [[f32; 4]; 4],
+    fog: [f32; 4],
+}
+
 /// The light an element-160 mesh is shaded with, in the client's own terms.
 ///
 /// `A3DGFXModel::UpdateModel` builds an `A3DSkinModel::LIGHTINFO` from
@@ -117,6 +128,8 @@ struct PipelineKey {
     /// of the shipped 447 models author `1`, 131 author `0`, 201 predate the key.
     /// Without it a crystal cannot occlude the sheet drawn after it.
     write_depth: bool,
+    /// Sprite quads use storage-buffer vertex pulling; meshes retain the vertex-buffer path.
+    pull: bool,
     /// The motion twin used by the sheet-motion pass, not by the colour pass.
     ///
     /// A blended sheet may not write depth while it is being coloured — the next
@@ -158,9 +171,11 @@ struct TextureEntry {
 struct Bucket {
     pipeline: PipelineKey,
     binding: wgpu::BindGroup,
-    buffer: crate::mem_stats::TrackedGpuBuffer,
-    /// Vertices the buffer holds; the CPU side is refilled every frame.
+    buffer: Option<crate::mem_stats::TrackedGpuBuffer>,
+    /// Vertices for a mesh bucket or quad instances for a pulled bucket.
     capacity: usize,
+    /// First quad record in the frame's shared storage buffer.
+    quad_start: u32,
     /// Whether `binding` points at the placeholder rather than the real
     /// texture. A bucket built while the texture was missing must rebind
     /// once it loads — the cache key matches, so nothing else would.
@@ -175,6 +190,12 @@ pub struct Draw {
     device_format: wgpu::TextureFormat,
     depth: Option<(wgpu::TextureFormat, wgpu::CompareFunction)>,
     binding_layout: wgpu::BindGroupLayout,
+    quad_layout: wgpu::BindGroupLayout,
+    quad_buffer: crate::mem_stats::TrackedGpuBuffer,
+    quad_binding: wgpu::BindGroup,
+    quad_capacity: usize,
+    quad_upload: Vec<QuadRecord>,
+    quad_scratch_pool: Vec<Vec<QuadRecord>>,
     pipeline_layout: wgpu::PipelineLayout,
     shader: wgpu::ShaderModule,
     pipelines: HashMap<PipelineKey, wgpu::RenderPipeline>,
@@ -376,9 +397,40 @@ impl Draw {
                 },
             ],
         });
+        let quad_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("GFX effect quad storage layout"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::VERTEX,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Storage { read_only: true },
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            }],
+        });
+        let quad_capacity = 1usize;
+        let quad_buffer = crate::mem_stats::TrackedGpuBuffer::new(
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("GFX effect compact quad records"),
+                size: (quad_capacity * std::mem::size_of::<QuadRecord>()) as u64,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }),
+            crate::mem_stats::Category::Other,
+        );
+        let quad_binding = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("GFX effect compact quad records binding"),
+            layout: &quad_layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: quad_buffer.as_entire_binding(),
+            }],
+        });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("GFX effect pipeline layout"),
-            bind_group_layouts: &[&binding_layout],
+            bind_group_layouts: &[&binding_layout, &quad_layout],
             push_constant_ranges: &[],
         });
         // `model_light::WGSL` is the ported skin-model vertex lighting
@@ -451,6 +503,12 @@ impl Draw {
             device_format: format,
             depth,
             binding_layout,
+            quad_layout,
+            quad_buffer,
+            quad_binding,
+            quad_capacity,
+            quad_upload: Vec::new(),
+            quad_scratch_pool: Vec::new(),
             pipeline_layout,
             shader,
             pipelines: HashMap::new(),
