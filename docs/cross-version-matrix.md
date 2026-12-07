@@ -52,7 +52,9 @@ special table prefixes: 68-byte `SKILLTOME_SUB_TYPE` rows and 148-byte
 `NPC_WAR_TOWERBUILD_SERVICE` rows. v70 has two structural candidates for the
 same numeric revision; the names-only candidate has no explicit field
 mappings, so the parser selects the field-rich candidate and continues to
-reject disagreements between equally informative candidates. v159 remains a
+reject disagreements between equally informative candidates. The selected
+`ParsedTables` are then converted through `Catalog::from_parsed_tables`, just
+like the dedicated versioned readers. v159 remains a
 previously verified complete catalogue. v10/v13/v85/v127 still need raw-file
 validation. The bounded TALK_PROC reader remains a separate structural
 correction, not the cause of the old pre-TALK_PROC offsets. Revisions without
