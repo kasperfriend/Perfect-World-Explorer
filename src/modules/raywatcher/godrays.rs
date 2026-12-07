@@ -656,7 +656,7 @@ fn dynamic_visibility(tex:texture_depth_2d,uv:vec2<f32>,depth:f32,angular_radius
  let penumbra=mix(mix(pen_a,pen_b,f.x),mix(pen_c,pen_d,f.x),f.y);
  let average=mix(mix(va,vb,f.x),mix(vc,vd,f.x),f.y);
  let nearest=select(select(va,vb,f.x>=0.5),select(vc,vd,f.x>=0.5),f.y>=0.5);
- let edge=smoothstep(0.18,0.72,hi-lo);
+ let edge=smoothstep(0.12,0.62,all_hi-all_lo);
  // Moving blockers use the same angular-size penumbra as static geometry.
  let nearest_mix=mix(0.45,0.10,penumbra);
  let fade=footprint_fade(uv,dim);
