@@ -796,9 +796,6 @@ pub struct WorldDrawList {
     pub chunks: Vec<WorldDrawChunk>,
     /// GPU frustum culling of static scenery; initialized on the first capable view.
     gpu_cull: Option<WorldGpuCull>,
-    /// GPU-cull bundles use stable indirect output buffers and are reused per view.
-    /// Slots are regular/reflected for each of the regular/SDR blend pipelines.
-    gpu_bundles: [Option<wgpu::RenderBundle>; 4],
     /// CPU fallback visibility for adapters without multi-draw indirect support.
     visible_cache: Vec<WorldVisibleRuns>,
 }
@@ -3044,7 +3041,6 @@ impl GpuPage {
         if crate::indirect_args::multi_draw(device) {
             if list.gpu_cull.is_none() {
                 list.gpu_cull = WorldGpuCull::new(device, &list.cmds);
-                list.gpu_bundles = std::array::from_fn(|_| None);
             }
             if let Some(cull) = list.gpu_cull.as_mut() {
                 cull.prepare(device, encoder, frustum, sdr_only, list.cmds.len(), hiz);
@@ -3108,9 +3104,9 @@ impl GpuPage {
         });
     }
 
-    /// Records reusable page-command bundles after the view's visibility list
-    /// has been prepared. GPU-cull bundles reference the persistent indirect
-    /// output buffer, so only the culling dispatch changes from frame to frame.
+    /// Records reusable commands for the CPU-culling fallback. The native
+    /// MultiDrawIndirect path is intentionally left alone: one multi-draw call
+    /// per page is cheaper than expanding it into individual bundle commands.
     pub fn prepare_world_culled_bundles(
         device: &wgpu::Device,
         format: wgpu::TextureFormat,
@@ -3121,60 +3117,9 @@ impl GpuPage {
         frustum: &[[f32; 4]; 6],
         sdr_only: bool,
     ) {
-        let variant = usize::from(sdr_only);
-        let pipeline = if sdr_only { sdr_pipeline } else { regular_pipeline };
-        let slot = variant * 2;
-
         if list.gpu_cull.is_some() {
-            for reflected in [false, true] {
-                let bundle_slot = slot + usize::from(reflected);
-                if list.gpu_bundles[bundle_slot].is_some() {
-                    continue;
-                }
-                let bundle = {
-                    let cull = list.gpu_cull.as_ref().expect("checked above");
-                    let mut encoder = scenery_bundle_encoder(
-                        device,
-                        format,
-                        "whole-world scenery GPU-cull bundle",
-                    );
-                    encoder.set_pipeline(pipeline);
-                    let mut cursor = 0usize;
-                    while cursor < list.cmds.len() {
-                        let page_index = list.cmds[cursor].page;
-                        let start = cursor;
-                        while cursor < list.cmds.len()
-                            && list.cmds[cursor].page == page_index
-                        {
-                            cursor += 1;
-                        }
-                        let page = &pages[page_index];
-                        encoder.set_bind_group(
-                            0,
-                            if reflected { &page.reflected } else { &page.normal },
-                            &[],
-                        );
-                        encoder.set_vertex_buffer(0, page.vertex.slice(..));
-                        encoder.set_index_buffer(page.index.slice(..), page.index_format);
-                        // RenderBundleEncoder (wgpu 0.19) has single-draw
-                        // indirect commands, not multi-draw; keep each record
-                        // in authored order while still batching all binds.
-                        for command_index in start..cursor {
-                            encoder.draw_indexed_indirect(
-                                &cull.outputs[variant],
-                                command_index as u64 * crate::indirect_args::DRAW_ARGS,
-                            );
-                        }
-                    }
-                    encoder.finish(&wgpu::RenderBundleDescriptor {
-                        label: Some("whole-world scenery GPU-cull bundle"),
-                    })
-                };
-                list.gpu_bundles[bundle_slot] = Some(bundle);
-            }
             return;
         }
-
         let frustum = cached_culling_frustum(*frustum);
         let Some(visible) = list
             .visible_cache
@@ -3184,20 +3129,24 @@ impl GpuPage {
         else {
             return;
         };
+        // Keep one- and two-draw results on the direct path; bundling only pays
+        // when it replaces a meaningful sequence of individually issued draws.
+        if !visible.indirect.is_empty() || visible.runs.len() <= 2 {
+            return;
+        }
+        let pipeline = if sdr_only { sdr_pipeline } else { regular_pipeline };
         for reflected in [false, true] {
             let reflected_slot = usize::from(reflected);
             if visible.bundles[reflected_slot].is_some() {
                 continue;
             }
-            let mut encoder = scenery_bundle_encoder(
-                device,
-                format,
-                "whole-world scenery CPU-cull bundle",
-            );
+            let mut encoder =
+                scenery_bundle_encoder(device, format, "whole-world scenery CPU-cull bundle");
             encoder.set_pipeline(pipeline);
-            if !visible.indirect.is_empty() {
-                for batch in &visible.indirect {
-                    let page = &pages[batch.page];
+            let mut bound = None;
+            for &(page_index, start, end) in &visible.runs {
+                if bound != Some(page_index) {
+                    let page = &pages[page_index];
                     encoder.set_bind_group(
                         0,
                         if reflected { &page.reflected } else { &page.normal },
@@ -3205,29 +3154,9 @@ impl GpuPage {
                     );
                     encoder.set_vertex_buffer(0, page.vertex.slice(..));
                     encoder.set_index_buffer(page.index.slice(..), page.index_format);
-                    for command_index in 0..batch.count {
-                        encoder.draw_indexed_indirect(
-                            &batch.args,
-                            command_index as u64 * crate::indirect_args::DRAW_ARGS,
-                        );
-                    }
+                    bound = Some(page_index);
                 }
-            } else {
-                let mut bound = None;
-                for &(page_index, start, end) in &visible.runs {
-                    if bound != Some(page_index) {
-                        let page = &pages[page_index];
-                        encoder.set_bind_group(
-                            0,
-                            if reflected { &page.reflected } else { &page.normal },
-                            &[],
-                        );
-                        encoder.set_vertex_buffer(0, page.vertex.slice(..));
-                        encoder.set_index_buffer(page.index.slice(..), page.index_format);
-                        bound = Some(page_index);
-                    }
-                    encoder.draw_indexed(start..end, 0, 0..1);
-                }
+                encoder.draw_indexed(start..end, 0, 0..1);
             }
             visible.bundles[reflected_slot] =
                 Some(encoder.finish(&wgpu::RenderBundleDescriptor {
@@ -3249,13 +3178,6 @@ impl GpuPage {
         let variant = usize::from(sdr_only);
         if let Some(cull) = list.gpu_cull.as_ref() {
             if cull.prepared[variant] {
-                if execute_bundle {
-                    let bundle_slot = variant * 2 + usize::from(reflected);
-                    if let Some(bundle) = list.gpu_bundles[bundle_slot].as_ref() {
-                        pass.execute_bundles(std::iter::once(bundle));
-                        return;
-                    }
-                }
                 let mut cursor = 0usize;
                 while cursor < list.cmds.len() {
                     let page_index = list.cmds[cursor].page;
@@ -3417,7 +3339,7 @@ impl GpuPage {
         }) else {
             return;
         };
-        if visible.runs.is_empty() {
+        if visible.runs.len() <= 2 || visible.indirect.is_some() {
             return;
         }
         let pipeline = if sdr_only { sdr_pipeline } else { regular_pipeline };
