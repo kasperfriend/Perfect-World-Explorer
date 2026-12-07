@@ -1644,8 +1644,6 @@ pub struct World {
     effects: Option<gfx_effect_gpu::Draw>,
     /// The one-line effect trace has been printed for this world.
     effect_trace_printed: bool,
-    /// Quads the installed roots drew this frame, uploaded to [`Self::effects`].
-    effect_quads: Vec<crate::gfx_player::EffectQuad>,
     /// Every `.gfx` member of the attached archive, grouped by its authored name
     /// so a module can ask for "a waterfall" instead of a path.
     catalog: crate::gfx_catalog::Catalog,
@@ -1933,7 +1931,6 @@ impl World {
             attenuation_settled: false,
             effects: None,
             effect_trace_printed: false,
-            effect_quads: Vec::new(),
             catalog: crate::gfx_catalog::Catalog::default(),
             catalog_spawns: 0,
             view: None,
@@ -2453,7 +2450,7 @@ impl World {
     /// poses and emitted effect sheets invalidate temporal occlusion history.
     pub fn has_dynamic_occluders(&self) -> bool {
         !self.pose_update_indices.is_empty()
-            || !self.effect_quads.is_empty()
+            || !self.owners.quads().is_empty()
             || self.effects.is_some()
     }
     /// Radius of the client's effect distance fade, in world units.
@@ -2812,7 +2809,6 @@ impl World {
         delta_ms: u32,
     ) {
         if !self.owners.effects_enabled() {
-            self.effect_quads.clear();
             return;
         }
         // The billboards need a camera basis and `Frame` carries only the
@@ -2832,7 +2828,7 @@ impl World {
                 if !self.reported.contains(&error) {
                     self.reported.push(error);
                 }
-                self.effect_quads.clear();
+                self.owners.clear_quads();
                 return;
             }
         };
@@ -2876,14 +2872,12 @@ impl World {
         }
         let Self {
             effects,
-            effect_quads,
             read,
             format,
             reported,
             counters,
             ..
         } = self;
-        *effect_quads = quads;
         if effects.is_none() {
             // The same reverse-Z depth buffer the world's models use, so an
             // effect in front of a wall is occluded by nothing and one behind it
@@ -2941,7 +2935,7 @@ impl World {
         if let Err(error) = draw.update(
             device,
             queue,
-            effect_quads,
+            quads,
             frame.matrix,
             frame.clip_plane,
             [view.position.x, view.position.y, view.position.z, 0.],
@@ -2994,7 +2988,7 @@ impl World {
     pub fn set_effects_enabled(&mut self, enabled: bool) {
         self.owners.set_effects_enabled(enabled);
         if !enabled {
-            self.effect_quads.clear();
+            self.owners.clear_quads();
         }
     }
 
@@ -3016,7 +3010,7 @@ impl World {
         self.grid.dynamic_lights()
     }
     pub fn effect_quad_count(&self) -> usize {
-        self.effect_quads.len()
+        self.owners.quads().len()
     }
 
     /// Textures the effect pass could not decode, newest first. A bucket whose
@@ -3033,7 +3027,7 @@ impl World {
     /// `effect_preview` frames its shot from these, and a test can measure what
     /// a root actually draws instead of trusting its authored numbers.
     pub fn effect_quads(&self) -> &[crate::gfx_player::EffectQuad] {
-        &self.effect_quads
+        self.owners.quads()
     }
 
     /// Cached dominant linear emissive RGB colour of a loaded effect texture.
