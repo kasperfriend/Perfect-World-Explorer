@@ -61,11 +61,23 @@ pub(crate) fn parse_tables(bytes: &[u8], version: u32) -> Result<ParsedTables, S
         return Err(format!("no bundled elements.data schema for v{version}"));
     }
 
-    let mut successes: Vec<(String, ParsedTables)> = Vec::new();
+    let mut successes: Vec<(usize, String, ParsedTables)> = Vec::new();
     let mut failures = Vec::new();
     for layout in &layouts {
         match parse_with_layout(bytes, layout) {
-            Ok(parsed) => successes.push((layout.variant.clone(), parsed)),
+            Ok(parsed) => {
+                // Some revision IDs have both a complete DataTranslator
+                // layout and an older names-only layout. Both can reach EOF,
+                // but only the former decodes the catalogue fields Walker
+                // consumes. Prefer the candidate with the greatest explicit
+                // field coverage; equal-coverage disagreements stay errors.
+                let field_coverage = layout
+                    .tables
+                    .iter()
+                    .map(|table| table.fields.len())
+                    .sum();
+                successes.push((field_coverage, layout.variant.clone(), parsed));
+            }
             Err(error) => failures.push(format!("{}: {error}", layout.variant)),
         }
     }
@@ -75,20 +87,32 @@ pub(crate) fn parse_tables(bytes: &[u8], version: u32) -> Result<ParsedTables, S
             "no configured layout matched elements.data v{version}: {}",
             failures.into_iter().take(3).collect::<Vec<_>>().join("; ")
         )),
-        1 => Ok(successes.remove(0).1),
         _ => {
-            let first = &successes[0].1;
-            if successes.iter().skip(1).all(|(_, parsed)| parsed == first) {
-                Ok(successes.remove(0).1)
+            let best_coverage = successes
+                .iter()
+                .map(|(coverage, _, _)| *coverage)
+                .max()
+                .unwrap_or(0);
+            let mut best = successes
+                .into_iter()
+                .filter(|(coverage, _, _)| *coverage == best_coverage)
+                .collect::<Vec<_>>();
+            if best.len() == 1 {
+                Ok(best.remove(0).2)
             } else {
-                Err(format!(
-                    "ambiguous configured layouts for elements.data v{version}: {}",
-                    successes
-                        .iter()
-                        .map(|(variant, _)| variant.as_str())
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                ))
+                let first = &best[0].2;
+                if best.iter().skip(1).all(|(_, _, parsed)| parsed == first) {
+                    Ok(best.remove(0).2)
+                } else {
+                    Err(format!(
+                        "ambiguous configured layouts for elements.data v{version}: {}",
+                        best
+                            .iter()
+                            .map(|(_, variant, _)| variant.as_str())
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    ))
+                }
             }
         }
     }
@@ -704,6 +728,26 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn prefers_the_field_rich_v70_layout_when_both_variants_match() {
+        let layout = layouts_for(70)
+            .unwrap()
+            .into_iter()
+            .max_by_key(|layout| {
+                layout.tables.iter().map(|table| table.fields.len()).sum::<usize>()
+            })
+            .expect("v70 layout");
+        let skill_tome = synthetic_record(70, &layout.variant, "FLYSWORD_ESSENCE", &[])
+            .expect("v70 flight record");
+        let bytes = synthetic_file_for_layout(
+            &layout,
+            &[("FLYSWORD_ESSENCE", vec![skill_tome])],
+        )
+        .expect("v70 fixture");
+        let parsed = parse_tables(&bytes, 70).expect("choose a usable v70 layout");
+        assert_eq!(parsed.get("FLYSWORD_ESSENCE").len(), 1);
     }
 
     #[test]
