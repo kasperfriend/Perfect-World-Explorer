@@ -465,40 +465,41 @@ impl ModelAsset {
         }
         let mut tracks = Vec::with_capacity(model.actions.len());
         for action in &model.actions {
-            let set = if let Some(path) =
-                model.action_track_path(&descriptor.skin_model_path, action)
-            {
-                let path = ecmodel::normalize(&path);
-                let loaded = match cache.0.get(&path).cloned() {
-                    Some(tracks) => Ok(tracks),
-                    None => bytes(&path)
-                        .and_then(|raw| {
+            let set =
+                if let Some(path) = model.action_track_path(&descriptor.skin_model_path, action) {
+                    let path = ecmodel::normalize(&path);
+                    let loaded = match cache.0.get(&path).cloned() {
+                        Some(tracks) => Ok(tracks),
+                        None => bytes(&path).and_then(|raw| {
                             animation::TrackSet::parse(&raw)
                                 .map(std::sync::Arc::new)
                                 .map_err(|error| format!("{path}: {error}"))
                         }),
-                };
-                let validated = loaded.and_then(|tracks| {
-                    tracks
-                        .validate_joint_count(skeleton.joints.len())
-                        .map_err(|error| format!("{path}: {error}"))?;
-                    cache.0.entry(path.clone()).or_insert_with(|| tracks.clone());
-                    Ok(tracks)
-                });
-                match validated {
-                    Ok(tracks) => Some(tracks),
-                    Err(error) => {
-                        if let Some(warnings) = missing_tracks.as_deref_mut() {
-                            warnings.push(error);
-                            None
-                        } else {
-                            return Err(error);
+                    };
+                    let validated = loaded.and_then(|tracks| {
+                        tracks
+                            .validate_joint_count(skeleton.joints.len())
+                            .map_err(|error| format!("{path}: {error}"))?;
+                        cache
+                            .0
+                            .entry(path.clone())
+                            .or_insert_with(|| tracks.clone());
+                        Ok(tracks)
+                    });
+                    match validated {
+                        Ok(tracks) => Some(tracks),
+                        Err(error) => {
+                            if let Some(warnings) = missing_tracks.as_deref_mut() {
+                                warnings.push(error);
+                                None
+                            } else {
+                                return Err(error);
+                            }
                         }
                     }
-                }
-            } else {
-                None
-            };
+                } else {
+                    None
+                };
             tracks.push(set);
         }
         // Full model loads retain strict combined-action validation. The
@@ -701,13 +702,12 @@ impl ModelAsset {
             .ok_or("model action index out of range")?;
         let tracks: &[animation::BoneTrack] = match set {
             Some(t) => &t.tracks,
-            None
-                if self
-                    .model
-                    .actions
-                    .get(action)
-                    .is_some_and(|clip| clip.track_file.is_empty())
-                    && !self.skeleton.embedded_tracks.is_empty() =>
+            None if self
+                .model
+                .actions
+                .get(action)
+                .is_some_and(|clip| clip.track_file.is_empty())
+                && !self.skeleton.embedded_tracks.is_empty() =>
             {
                 &self.skeleton.embedded_tracks
             }

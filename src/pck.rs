@@ -1059,7 +1059,9 @@ impl Package {
                 .continuations
                 .last()
                 .ok_or("split package has no continuation")?;
-            let offset = len.checked_sub(4).ok_or("split package trailer is truncated")?;
+            let offset = len
+                .checked_sub(4)
+                .ok_or("split package trailer is truncated")?;
             at_shared(file, offset, 4)?
         } else {
             let end = package_end(&mut self.first)?;

@@ -388,7 +388,10 @@ impl Draw {
                         }
                         (
                             std::sync::Arc::new(model_texture_gpu::upload_solid_rgba8(
-                                device, queue, [255, 255, 255, 255], "model diffuse fallback",
+                                device,
+                                queue,
+                                [255, 255, 255, 255],
+                                "model diffuse fallback",
                             )),
                             false,
                         )
@@ -418,7 +421,10 @@ impl Draw {
                                 eprintln!("[ModelDraw] optional face highlight {highlight} unavailable: {error}; using transparent fallback");
                                 (
                                     std::sync::Arc::new(model_texture_gpu::upload_solid_rgba8(
-                                        device, queue, [255, 255, 255, 0], "model face highlight fallback",
+                                        device,
+                                        queue,
+                                        [255, 255, 255, 0],
+                                        "model face highlight fallback",
                                     )),
                                     true,
                                 )
@@ -448,7 +454,10 @@ impl Draw {
                                 eprintln!("[ModelDraw] optional face gloss {gloss} unavailable: {error}; using transparent fallback");
                                 (
                                     std::sync::Arc::new(model_texture_gpu::upload_solid_rgba8(
-                                        device, queue, [255, 255, 255, 0], "model face gloss fallback",
+                                        device,
+                                        queue,
+                                        [255, 255, 255, 0],
+                                        "model face gloss fallback",
                                     )),
                                     true,
                                 )
