@@ -1,4 +1,5 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
+
 use flate2::read::ZlibDecoder;
 use std::{
     env, fs,
@@ -91,12 +92,14 @@ mod grass;
 mod grass_instances;
 mod grass_mips;
 mod grass_wind;
+mod hiz;
 mod indirect_args;
 mod latency;
 #[cfg(windows)]
 mod launcher_ui;
 mod light_consumers;
 mod load_status;
+mod lod_policy;
 // The throughput sparkline is drawn by the standalone loading window and by the
 // in-viewer overlay a world change shows, and the overlay is compiled on every
 // host, so this module is no longer Windows-only.
@@ -119,6 +122,7 @@ mod model_draw;
 #[path = "../tools/fixtures/model_draw.rs"]
 mod model_draw_fixture;
 mod model_draw_gpu;
+mod model_frame_gpu;
 mod model_light;
 mod model_material;
 mod model_playback;

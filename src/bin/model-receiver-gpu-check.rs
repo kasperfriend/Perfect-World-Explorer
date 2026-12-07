@@ -1,20 +1,54 @@
 //! Raster regression through production posed-mesh/material/light/texture,
 //! encoded fog and SRCALPHA blending, not merely a compute lighting helper.
 #![allow(dead_code)]
+
+// This standalone GPU fixture includes render_scale.rs without the main binary.
+// Supply the two crate-root items that module expects; keep their eligibility
+// rule identical to the production FSR 1 gate.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum UpscaleMethod {
+    Fsr1,
+}
+
+fn fsr1_eligible(input: (u32, u32), output: (u32, u32)) -> bool {
+    input.0 > 0
+        && input.1 > 0
+        && output.0 > 0
+        && output.1 > 0
+        && input.0 <= output.0
+        && input.1 <= output.1
+        && u64::from(input.0) * 2 >= u64::from(output.0)
+        && u64::from(input.1) * 2 >= u64::from(output.1)
+        && input != output
+}
 #[path = "../animation.rs"]
 mod animation;
 #[path = "../ecmodel.rs"]
 mod ecmodel;
+#[path = "../fsr1_gpu.rs"]
+mod fsr1_gpu;
+#[path = "../lod_policy.rs"]
+mod lod_policy;
 #[path = "../mem_stats.rs"]
 mod mem_stats;
 #[path = "../model_asset.rs"]
 mod model_asset;
+#[path = "../model_dds.rs"]
+mod model_dds;
+#[path = "../model_frame_gpu.rs"]
+mod model_frame_gpu;
 #[path = "../model_light.rs"]
 mod model_light;
 #[path = "../model_material.rs"]
 mod model_material;
 #[path = "../model_receiver_gpu.rs"]
 mod model_receiver_gpu;
+#[path = "../model_texture_gpu.rs"]
+mod model_texture_gpu;
+#[path = "../render_scale.rs"]
+mod render_scale;
+#[path = "../scene_lights.rs"]
+mod scene_lights;
 #[path = "../skeleton.rs"]
 mod skeleton;
 #[path = "../skeleton_pose.rs"]
@@ -78,7 +112,14 @@ fn main() {
         },
         image.size(),
     );
-    let view = image.create_view(&Default::default());
+    // The production model bind-group layout uses D2Array for all three
+    // material texture bindings, even for a texture backed by one layer.
+    let view = image.create_view(&wgpu::TextureViewDescriptor {
+        dimension: Some(wgpu::TextureViewDimension::D2Array),
+        base_array_layer: 0,
+        array_layer_count: Some(1),
+        ..Default::default()
+    });
     let sampler = device.create_sampler(&Default::default());
     let target = device.create_texture(&wgpu::TextureDescriptor {
         label: None,
@@ -346,7 +387,12 @@ fn main() {
         },
         highlight.size(),
     );
-    let highlight_view = highlight.create_view(&Default::default());
+    let highlight_view = highlight.create_view(&wgpu::TextureViewDescriptor {
+        dimension: Some(wgpu::TextureViewDimension::D2Array),
+        base_array_layer: 0,
+        array_layer_count: Some(1),
+        ..Default::default()
+    });
     let gloss = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("native eyeball gloss"),
         size: image.size(),
@@ -368,7 +414,12 @@ fn main() {
         },
         gloss.size(),
     );
-    let gloss_view = gloss.create_view(&Default::default());
+    let gloss_view = gloss.create_view(&wgpu::TextureViewDescriptor {
+        dimension: Some(wgpu::TextureViewDimension::D2Array),
+        base_array_layer: 0,
+        array_layer_count: Some(1),
+        ..Default::default()
+    });
     let brow = [0.5, 0.25, 0.125, 1.];
     let skin = [0.25, 0.75, 0.5, 1.];
     let ambient = [0.5, 0.6, 0.7, 0.8];

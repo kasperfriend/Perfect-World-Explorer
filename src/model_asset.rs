@@ -152,6 +152,24 @@ pub fn hook_matrix(
         .iter()
         .find(|h| h.name == name)
         .ok_or_else(|| format!("model has no hook named {name:?}"))?;
+    hook_world_matrix(hook, pose)
+}
+
+/// World matrix of a hook whose stable skeleton index was resolved at install time.
+pub fn hook_matrix_at(
+    skeleton: &skeleton::Skeleton,
+    pose: &skeleton_pose::Pose,
+    index: usize,
+) -> Result<Mat4, String> {
+    let hook = skeleton
+        .hooks
+        .get(index)
+        .ok_or_else(|| format!("model hook index {index} is out of range"))?;
+    hook_world_matrix(hook, pose)
+}
+
+fn hook_world_matrix(hook: &skeleton::Hook, pose: &skeleton_pose::Pose) -> Result<Mat4, String> {
+    let name = hook.name.as_str();
     let local = Mat4::from_cols_array(&hook.matrix);
     if !local.is_finite() {
         return Err(format!("hook {name:?} has a non-finite matrix"));
@@ -170,10 +188,14 @@ pub fn hook_matrix(
 /// duplicate their bone matrices for every submesh.
 #[derive(Clone)]
 pub struct GpuSkinPose {
-    pub palette: std::sync::Arc<Vec<Mat4>>,
-    /// Rigid SKI meshes use the direct skeleton blend-array index, not the
-    /// weighted v9 skin-name remap. The compute shader takes this matrix alone.
-    pub rigid: Option<Mat4>,
+    /// Sampled local transforms and immutable hierarchy data are evaluated by
+    /// the GPU before the existing vertex-skinning compute dispatch.
+    pub hierarchy: skeleton_pose::GpuPoseHierarchy,
+    /// Maps SKI joint slots to skeleton blend-array indices. The final entry
+    /// addresses the virtual model matrix, as in the CPU palette.
+    pub remap: std::sync::Arc<Vec<u32>>,
+    /// Rigid meshes index the full skeleton blend array directly.
+    pub rigid_bone: Option<u32>,
 }
 
 pub struct PosedMesh {
@@ -646,9 +668,82 @@ impl ModelAsset {
         let pose = skeleton_pose::evaluate(&self.skeleton, tracks, seconds, world)?;
         self.meshes_from_pose(&pose)
     }
-    /// The evaluated pose itself, for consumers that need bone/hook matrices
-    /// (an attached effect resolves its hook from this pose, not from the
-    /// deformed vertices).
+    /// Reuse a caller-owned pose's bone/hierarchy storage while sampling an
+    /// action. Long-lived actors should keep one Pose instead of allocating
+    /// multiple bone-sized vectors on every animation update.
+    pub fn action_pose_into(
+        &self,
+        action: usize,
+        seconds: f32,
+        world: Mat4,
+        pose: &mut skeleton_pose::Pose,
+    ) -> Result<(), String> {
+        self.action_pose_into_mode(action, seconds, world, pose, false)
+    }
+
+    /// Sample an ordinary render pose without composing CPU absolute/skin
+    /// matrices. The production GPU path evaluates the validated hierarchy.
+    pub fn gpu_action_pose_into(
+        &self,
+        action: usize,
+        seconds: f32,
+        world: Mat4,
+        pose: &mut skeleton_pose::Pose,
+    ) -> Result<(), String> {
+        self.action_pose_into_mode(action, seconds, world, pose, true)
+    }
+
+    fn action_pose_into_mode(
+        &self,
+        action: usize,
+        seconds: f32,
+        world: Mat4,
+        pose: &mut skeleton_pose::Pose,
+        gpu: bool,
+    ) -> Result<(), String> {
+        let set = self
+            .tracks
+            .get(action)
+            .ok_or("model action index out of range")?;
+        let tracks = match set {
+            Some(t) => &t.tracks,
+            None if !self.skeleton.embedded_tracks.is_empty() => &self.skeleton.embedded_tracks,
+            None => return Err("action has neither external nor embedded bone tracks".into()),
+        };
+        if gpu {
+            skeleton_pose::evaluate_gpu_action_into(
+                &self.skeleton,
+                action,
+                tracks,
+                seconds,
+                world,
+                pose,
+            )
+        } else {
+            skeleton_pose::evaluate_action_into(
+                &self.skeleton,
+                action,
+                tracks,
+                seconds,
+                world,
+                pose,
+            )
+        }
+    }
+
+    /// Reuse caller-owned storage for a clip retargeted onto this skeleton.
+    pub fn pose_tracks_at_time_into(
+        &self,
+        tracks: &[animation::BoneTrack],
+        seconds: f32,
+        world: Mat4,
+        pose: &mut skeleton_pose::Pose,
+    ) -> Result<(), String> {
+        skeleton_pose::evaluate_into(&self.skeleton, tracks, seconds, world, pose)
+    }
+
+    /// Evaluate a pose for consumers that need bone/hook matrices (an attached
+    /// effect resolves its hook from this pose, not from the deformed vertices).
     pub fn action_pose(
         &self,
         action: usize,
@@ -672,6 +767,21 @@ impl ModelAsset {
         let pose = self.bind_pose(world)?;
         self.meshes_from_pose(&pose)
     }
+    pub fn bind_pose_into(
+        &self,
+        world: Mat4,
+        pose: &mut skeleton_pose::Pose,
+    ) -> Result<(), String> {
+        skeleton_pose::evaluate_into(&self.skeleton, &[], 0., world, pose)
+    }
+
+    pub fn gpu_bind_pose_into(
+        &self,
+        world: Mat4,
+        pose: &mut skeleton_pose::Pose,
+    ) -> Result<(), String> {
+        skeleton_pose::evaluate_gpu_into(&self.skeleton, &[], 0., world, pose)
+    }
     pub fn bind_pose(&self, world: Mat4) -> Result<skeleton_pose::Pose, String> {
         skeleton_pose::evaluate(&self.skeleton, &[], 0., world)
     }
@@ -686,37 +796,62 @@ impl ModelAsset {
     pub fn hook_matrix(&self, pose: &skeleton_pose::Pose, name: &str) -> Result<Mat4, String> {
         hook_matrix(&self.skeleton, pose, name)
     }
-    /// Build lightweight per-mesh pose records for the production renderer.
-    /// Bone and hook evaluation remains CPU-side, but all weighted and rigid
-    /// vertex deformation is dispatched on the GPU. The zeroed vertex records
-    /// are finite validation tombstones; source position/normal/UV/weights are
-    /// uploaded once by the retained GPU mesh and never CPU-deformed here.
+    /// World matrix of a hook using its previously resolved skeleton index.
+    pub fn hook_matrix_at(&self, pose: &skeleton_pose::Pose, index: usize) -> Result<Mat4, String> {
+        hook_matrix_at(&self.skeleton, pose, index)
+    }
+    /// Build lightweight per-mesh descriptors for the production GPU path.
+    /// Ordinary poses send sampled local transforms and validated hierarchy
+    /// data to the GPU; CPU-composed poses remain available for hook consumers.
+    /// Vertex deformation is always performed by the retained compute pipeline.
     pub fn gpu_meshes_from_pose(
         &self,
         pose: &skeleton_pose::Pose,
     ) -> Result<Vec<PosedMesh>, String> {
+        let mut meshes = Vec::new();
+        self.gpu_meshes_from_pose_into(pose, &mut meshes)?;
+        Ok(meshes)
+    }
+
+    /// Fill retained GPU-skinning descriptors. The caller clears prior frame
+    /// descriptors first so shared local-transform and SKI remap Arcs stay cheap.
+    pub fn gpu_meshes_from_pose_into(
+        &self,
+        pose: &skeleton_pose::Pose,
+        meshes: &mut Vec<PosedMesh>,
+    ) -> Result<(), String> {
         let total: usize = self.skins.iter().map(|s| s.data.meshes.len()).sum();
-        let mut meshes = Vec::with_capacity(total);
+        meshes.clear();
+        meshes.reserve(total);
         for (skin_index, asset) in self.skins.iter().enumerate() {
-            // This also validates every v9 skin-bone name, including on skins
-            // that happen to contain rigid meshes only.
-            let palette =
-                std::sync::Arc::new(skeleton_pose::palette(&asset.data, &self.skeleton, pose)?);
+            let (hierarchy, remap) = skeleton_pose::gpu_hierarchy_for_skin(
+                pose,
+                &asset.data,
+                &self.skeleton,
+                skin_index,
+            )?;
             for (mesh_index, data) in asset.data.meshes.iter().enumerate() {
-                let rigid = data
+                let rigid_bone = data
                     .rigid_bone
-                    .map(|bone| skeleton_pose::rigid_matrix(pose, bone))
+                    .map(|bone| -> Result<u32, String> {
+                        let index = usize::try_from(bone)
+                            .map_err(|_| "negative rigid bone index".to_string())?;
+                        if index > self.skeleton.bones.len() {
+                            return Err("rigid bone index out of range".to_string());
+                        }
+                        u32::try_from(index)
+                            .map_err(|_| "skeleton exceeds GPU bone index range".to_string())
+                    })
                     .transpose()?;
-                if rigid.is_none() {
-                    // Match the CPU path's palette validation: every stored
-                    // joint index must address the remapped palette even when
-                    // its corresponding weight is zero.
+                if rigid_bone.is_none() {
+                    // Validate all four stored indices, including zero-weight
+                    // entries, against the version-specific SKI remap.
                     for vertex in &data.vertices {
                         if !has_nonfinite_weights(vertex)
                             && vertex
                                 .joints
                                 .iter()
-                                .any(|&joint| palette.get(joint as usize).is_none())
+                                .any(|&joint| remap.get(joint as usize).is_none())
                         {
                             return Err("skin palette index out of bounds".into());
                         }
@@ -725,18 +860,16 @@ impl ModelAsset {
                 meshes.push(PosedMesh {
                     skin: skin_index,
                     mesh: mesh_index,
-                    // GPU consumers need only the source SKI stream and palette;
-                    // allocating one dummy CPU vertex per source vertex would
-                    // reintroduce per-frame geometry memory traffic.
                     vertices: Vec::new(),
                     gpu_skin: Some(GpuSkinPose {
-                        palette: palette.clone(),
-                        rigid,
+                        hierarchy: hierarchy.clone(),
+                        remap: remap.clone(),
+                        rigid_bone,
                     }),
                 });
             }
         }
-        Ok(meshes)
+        Ok(())
     }
 
     pub fn meshes_from_pose(&self, pose: &skeleton_pose::Pose) -> Result<Vec<PosedMesh>, String> {
@@ -857,6 +990,7 @@ mod tests {
     }
     fn hook_file() -> skeleton::Skeleton {
         let mut s = skeleton::Skeleton {
+            asset_generation: skeleton::next_asset_generation(),
             version: 6,
             start: 0,
             end: 0,
@@ -882,14 +1016,29 @@ mod tests {
     }
 
     fn hook_pose() -> skeleton_pose::Pose {
-        skeleton_pose::Pose {
-            absolute: vec![
-                Mat4::from_translation(glam::Vec3::new(0., 2., 0.)),
-                Mat4::from_translation(glam::Vec3::new(0., 4., 0.)),
-            ],
-            skin: Vec::new(),
-            model: Mat4::from_translation(glam::Vec3::new(5., 0., 0.)),
-        }
+        let mut pose = skeleton_pose::Pose::default();
+        pose.absolute = vec![
+            Mat4::from_translation(glam::Vec3::new(0., 2., 0.)),
+            Mat4::from_translation(glam::Vec3::new(0., 4., 0.)),
+        ];
+        pose.model = Mat4::from_translation(glam::Vec3::new(5., 0., 0.));
+        pose
+    }
+
+    #[test]
+    fn indexed_hook_lookup_matches_name_lookup_and_rejects_invalid_indices() {
+        let s = hook_file();
+        let pose = hook_pose();
+        assert_eq!(
+            hook_matrix(&s, &pose, "weapon").unwrap(),
+            hook_matrix_at(&s, &pose, 0).unwrap()
+        );
+        assert_eq!(
+            hook_matrix(&s, &pose, "root").unwrap(),
+            hook_matrix_at(&s, &pose, 1).unwrap()
+        );
+        let error = hook_matrix_at(&s, &pose, 8).unwrap_err();
+        assert!(error.contains("index 8"), "{error}");
     }
 
     #[test]

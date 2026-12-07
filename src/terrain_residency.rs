@@ -142,6 +142,8 @@ pub struct Census {
     pub evicted: usize,
     /// Resident blocks re-meshed because their level or stitching changed.
     pub remeshed: usize,
+    /// Previously built level/stitch variants restored without rebuilding geometry.
+    pub reused: usize,
     /// Triangles held by the resident blocks.
     pub triangles: u32,
 }
@@ -177,12 +179,19 @@ pub struct BlockSnapshot {
 
 /// Resident block geometry, owned across rebuilds so that entering blocks are
 /// the only ones meshed and evicted blocks release their vertices.
+type VariantKey = ((usize, usize), u8, [u8; 4]);
+
+/// Keep recently used detail/stitch variants for quick LOD-boundary re-entry.
+const MAX_VARIANT_CACHE_ENTRIES: usize = 512;
+const MAX_VARIANT_CACHE_BYTES: usize = 64 * 1024 * 1024;
+
 #[derive(Default)]
 pub struct Residency {
     blocks: std::collections::HashMap<(usize, usize), Block>,
-    // Maintained as blocks enter, change mesh, and leave the window. Computing
-    // this diagnostic by walking the entire resident HashMap after every
-    // crossing added a second O(resident blocks) pass to terrain rebuilds.
+    variants: std::collections::HashMap<VariantKey, Block>,
+    variant_order: std::collections::VecDeque<VariantKey>,
+    variant_bytes: usize,
+    // Maintained incrementally so the diagnostic is O(1) between rebuilds.
     triangles: u32,
 }
 
@@ -206,6 +215,54 @@ impl Residency {
         self.triangles
     }
 
+    fn block_variant_bytes(block: &Block) -> usize {
+        std::mem::size_of_val(block.vertices.as_ref())
+            .saturating_add(std::mem::size_of_val(block.indices.as_ref()))
+    }
+
+    fn cache_variant(&mut self, key: (usize, usize), block: Block) {
+        let variant = (key, block.level, block.cases);
+        if let Some(previous) = self.variants.remove(&variant) {
+            self.variant_bytes = self
+                .variant_bytes
+                .saturating_sub(Self::block_variant_bytes(&previous));
+            self.variant_order.retain(|entry| *entry != variant);
+        }
+        self.variant_bytes = self
+            .variant_bytes
+            .saturating_add(Self::block_variant_bytes(&block));
+        self.variants.insert(variant, block);
+        self.variant_order.push_back(variant);
+        while self.variants.len() > MAX_VARIANT_CACHE_ENTRIES
+            || self.variant_bytes > MAX_VARIANT_CACHE_BYTES
+        {
+            let Some(oldest) = self.variant_order.pop_front() else {
+                break;
+            };
+            if let Some(previous) = self.variants.remove(&oldest) {
+                self.variant_bytes = self
+                    .variant_bytes
+                    .saturating_sub(Self::block_variant_bytes(&previous));
+            }
+        }
+    }
+
+    fn take_cached_variant(
+        &mut self,
+        key: (usize, usize),
+        level: u8,
+        cases: [u8; 4],
+    ) -> Option<Block> {
+        let variant = (key, level, cases);
+        let block = self.variants.remove(&variant)?;
+        self.variant_order.retain(|entry| *entry != variant);
+        self.variant_bytes = self
+            .variant_bytes
+            .saturating_sub(Self::block_variant_bytes(&block));
+        Some(block)
+    }
+
+    /// Remove active geometry but retain its exact LOD/stitch variant.
     fn remove_block(&mut self, key: (usize, usize)) -> bool {
         let Some(block) = self.blocks.remove(&key) else {
             return false;
@@ -213,14 +270,17 @@ impl Residency {
         self.triangles = self
             .triangles
             .saturating_sub((block.indices.len() / 3) as u32);
+        self.cache_variant(key, block);
         true
     }
 
     fn insert_block(&mut self, key: (usize, usize), mut block: Block) {
-        // Hash geometry once at insertion/remesh, not again for every resident
-        // block on every camera-window update.
-        block.fingerprint = geometry_fingerprint(&block.vertices, &block.indices);
-        block.max_index = block.indices.iter().copied().max().unwrap_or(0);
+        // Worker-built geometry has no fingerprint yet. Cached blocks retain
+        // their validated hash/index bounds and can be restored without a scan.
+        if block.fingerprint == 0 {
+            block.fingerprint = geometry_fingerprint(&block.vertices, &block.indices);
+            block.max_index = block.indices.iter().copied().max().unwrap_or(0);
+        }
         let new_triangles = (block.indices.len() / 3) as u32;
         if let Some(previous) = self.blocks.insert(key, block) {
             self.triangles = self
@@ -261,43 +321,55 @@ impl Residency {
         I: Into<std::sync::Arc<[u32]>>,
     {
         let mut census = Census::default();
-        // Eviction first: the client's loader drops the slots the window left.
-        let before = self.blocks.len();
-        let mut evicted_triangles = 0u32;
-        self.blocks.retain(|&(x, y), block| {
-            let keep = window.contains(x, y);
-            if !keep {
-                evicted_triangles =
-                    evicted_triangles.saturating_add((block.indices.len() / 3) as u32);
-            }
-            keep
-        });
-        self.triangles = self.triangles.saturating_sub(evicted_triangles);
-        census.evicted = before - self.blocks.len();
+        // Keep recently evicted blocks as bounded LOD variants so a quick
+        // camera return can restore their geometry without rebuilding.
+        let outside: Vec<_> = self
+            .blocks
+            .keys()
+            .filter(|&&(x, y)| !window.contains(x, y))
+            .copied()
+            .collect();
+        for key in outside {
+            census.evicted += usize::from(self.remove_block(key));
+        }
         for y in window.y0..window.y1 {
             for x in window.x0..window.x1 {
+                let key = (x, y);
                 let (level, cases) = state_of(x, y);
                 if level == 0 {
                     // No mesh for this block (`block+0x70 == 0`).
-                    census.evicted += usize::from(self.remove_block((x, y)));
+                    census.evicted += usize::from(self.remove_block(key));
                     continue;
                 }
-                let stale = match self.blocks.get(&(x, y)) {
+                let stale = match self.blocks.get(&key) {
                     Some(block) => block.level != level || block.cases != cases,
                     None => true,
                 };
                 if !stale {
                     continue;
                 }
+                if let Some(cached) = self.take_cached_variant(key, level, cases) {
+                    if self.blocks.contains_key(&key) {
+                        self.remove_block(key);
+                    }
+                    self.insert_block(key, cached);
+                    census.reused += 1;
+                    continue;
+                }
+
+                // Build before replacing the active variant so a failed builder
+                // cannot discard the last valid terrain geometry.
                 let (vertices, indices, bounds) = build(x, y, level)
                     .map_err(|e| format!("terrain block ({x},{y}) level {level}: {e}"))?;
-                if self.blocks.contains_key(&(x, y)) {
+                let was_present = self.blocks.contains_key(&key);
+                if was_present {
+                    self.remove_block(key);
                     census.remeshed += 1;
                 } else {
                     census.loaded += 1;
                 }
                 self.insert_block(
-                    (x, y),
+                    key,
                     Block {
                         level,
                         cases,
@@ -334,31 +406,39 @@ impl Residency {
         I: Into<std::sync::Arc<[u32]>> + Send + 'static,
     {
         let mut census = Census::default();
-        let before = self.blocks.len();
-        let mut evicted_triangles = 0u32;
-        self.blocks.retain(|&(x, y), block| {
-            let keep = window.contains(x, y);
-            if !keep {
-                evicted_triangles =
-                    evicted_triangles.saturating_add((block.indices.len() / 3) as u32);
-            }
-            keep
-        });
-        self.triangles = self.triangles.saturating_sub(evicted_triangles);
-        census.evicted = before - self.blocks.len();
-
+        let outside: Vec<_> = self
+            .blocks
+            .keys()
+            .filter(|&&(x, y)| !window.contains(x, y))
+            .copied()
+            .collect();
+        for key in outside {
+            census.evicted += usize::from(self.remove_block(key));
+        }
         let mut stale: Vec<(usize, usize, u8, [u8; 4], bool)> = Vec::new();
         for y in window.y0..window.y1 {
             for x in window.x0..window.x1 {
+                let key = (x, y);
                 let (level, cases) = state_of(x, y);
                 if level == 0 {
-                    census.evicted += usize::from(self.remove_block((x, y)));
+                    census.evicted += usize::from(self.remove_block(key));
                     continue;
                 }
-                match self.blocks.get(&(x, y)) {
-                    Some(block) if block.level == level && block.cases == cases => continue,
-                    Some(_) => stale.push((x, y, level, cases, true)),
-                    None => stale.push((x, y, level, cases, false)),
+                let current = self
+                    .blocks
+                    .get(&key)
+                    .map(|block| (block.level, block.cases));
+                if current == Some((level, cases)) {
+                    continue;
+                }
+                if let Some(cached) = self.take_cached_variant(key, level, cases) {
+                    if current.is_some() {
+                        self.remove_block(key);
+                    }
+                    self.insert_block(key, cached);
+                    census.reused += 1;
+                } else {
+                    stale.push((x, y, level, cases, current.is_some()));
                 }
             }
         }
@@ -422,6 +502,7 @@ impl Residency {
                 let (x, y, level, cases, was_present, vertices, indices, bounds) =
                     item.ok_or("terrain stitching worker omitted a block result")?;
                 if was_present {
+                    self.remove_block((x, y));
                     census.remeshed += 1;
                 } else {
                     census.loaded += 1;
@@ -444,6 +525,7 @@ impl Residency {
                 let (vertices, indices, bounds) = build(x, y, level, cases)
                     .map_err(|e| format!("terrain block ({x},{y}) level {level}: {e}"))?;
                 if was_present {
+                    self.remove_block((x, y));
                     census.remeshed += 1;
                 } else {
                     census.loaded += 1;
@@ -990,6 +1072,7 @@ mod tests {
                 loaded: 4,
                 evicted: 0,
                 remeshed: 0,
+                reused: 0,
                 triangles: 4
             }
         );
@@ -1009,6 +1092,142 @@ mod tests {
         assert_eq!(spans.len(), 4);
         assert!(spans.iter().all(|s| s.block.0 >= 1));
         assert_eq!(indices.len(), 12);
+    }
+
+    #[test]
+    fn returning_to_a_recent_lod_level_reuses_the_exact_cached_mesh() {
+        let mut residency = Residency::default();
+        let win = window(0, 0, 1, 1);
+        residency
+            .update_stitched(&win, |_, _| (3, [0; 4]), |_, _, _| Ok(block(1.0)))
+            .unwrap();
+        let original = residency.snapshot(&win).remove(0);
+
+        let coarser = residency
+            .update_stitched(&win, |_, _| (2, [0; 4]), |_, _, _| Ok(block(2.0)))
+            .unwrap();
+        assert_eq!(coarser.remeshed, 1);
+        assert_eq!(coarser.reused, 0);
+
+        let restored = residency
+            .update_stitched(
+                &win,
+                |_, _| (3, [0; 4]),
+                |_, _, _| -> Result<(Vec<Vertex>, Vec<u32>, [f32; 6]), String> {
+                    panic!("recently used detailed terrain must be restored from the variant cache")
+                },
+            )
+            .unwrap();
+        assert_eq!(restored.reused, 1);
+        assert_eq!(restored.loaded, 0);
+        assert_eq!(restored.remeshed, 0);
+        assert_eq!(restored.triangles, 1);
+
+        let now = residency.snapshot(&win).remove(0);
+        assert_eq!(now.fingerprint, original.fingerprint);
+        assert!(std::sync::Arc::ptr_eq(&now.vertices, &original.vertices));
+        assert!(std::sync::Arc::ptr_eq(&now.indices, &original.indices));
+
+        let restored_coarser = residency
+            .update_stitched(
+                &win,
+                |_, _| (2, [0; 4]),
+                |_, _, _| -> Result<(Vec<Vertex>, Vec<u32>, [f32; 6]), String> {
+                    panic!("the previous coarser variant must also remain cached")
+                },
+            )
+            .unwrap();
+        assert_eq!(restored_coarser.reused, 1);
+    }
+
+    #[test]
+    fn parallel_residency_restores_cached_lod_variants_without_worker_jobs() {
+        let win = window(0, 0, 4, 1);
+        let mut residency = Residency::default();
+        residency
+            .update_stitched_parallel(&win, |_, _| (3, [0; 4]), |x, _, _, _| Ok(block(x as f32)))
+            .unwrap();
+        let original = residency.snapshot(&win);
+
+        residency
+            .update_stitched_parallel(
+                &win,
+                |_, _| (2, [0; 4]),
+                |x, _, _, _| Ok(block(x as f32 + 10.0)),
+            )
+            .unwrap();
+
+        let restored = residency
+            .update_stitched_parallel(
+                &win,
+                |_, _| (3, [0; 4]),
+                |_, _, _, _| -> Result<(Vec<Vertex>, Vec<u32>, [f32; 6]), String> {
+                    panic!("all requested variants are cached; no worker should be scheduled")
+                },
+            )
+            .unwrap();
+        assert_eq!(restored.reused, 4);
+        assert_eq!(restored.loaded, 0);
+        assert_eq!(restored.remeshed, 0);
+        let current = residency.snapshot(&win);
+        for (before, after) in original.iter().zip(&current) {
+            assert_eq!(before.fingerprint, after.fingerprint);
+            assert!(std::sync::Arc::ptr_eq(&before.vertices, &after.vertices));
+            assert!(std::sync::Arc::ptr_eq(&before.indices, &after.indices));
+        }
+    }
+
+    #[test]
+    fn stitch_edge_cases_are_part_of_the_cached_variant_key() {
+        let mut residency = Residency::default();
+        let win = window(0, 0, 1, 1);
+        residency
+            .update_stitched(&win, |_, _| (3, [0; 4]), |_, _, _| Ok(block(1.0)))
+            .unwrap();
+        residency
+            .update_stitched(&win, |_, _| (3, [0, 0, 0, 1]), |_, _, _| Ok(block(2.0)))
+            .unwrap();
+
+        let calls = std::cell::Cell::new(0);
+        let restored = residency
+            .update_stitched(
+                &win,
+                |_, _| (3, [0; 4]),
+                |_, _, _| {
+                    calls.set(calls.get() + 1);
+                    Err::<(Vec<Vertex>, Vec<u32>, [f32; 6]), String>("unexpected rebuild".into())
+                },
+            )
+            .unwrap();
+        assert_eq!(calls.get(), 0);
+        assert_eq!(restored.reused, 1);
+        assert_eq!(residency.blocks[&(0, 0)].cases, [0; 4]);
+    }
+
+    #[test]
+    fn cached_lod_variants_stay_within_entry_and_byte_budgets() {
+        let mut residency = Residency::default();
+        let count = MAX_VARIANT_CACHE_ENTRIES + 1;
+        let win = window(0, 0, count, 1);
+        residency
+            .update_stitched(&win, |_, _| (3, [0; 4]), |x, _, _| Ok(block(x as f32)))
+            .unwrap();
+        let disabled = residency
+            .update_stitched(
+                &win,
+                |_, _| (0, [0; 4]),
+                |_, _, _| -> Result<(Vec<Vertex>, Vec<u32>, [f32; 6]), String> {
+                    panic!("level-zero terrain must not be rebuilt")
+                },
+            )
+            .unwrap();
+        assert_eq!(disabled.evicted, count);
+        assert!(residency.variants.len() <= MAX_VARIANT_CACHE_ENTRIES);
+        assert!(residency.variant_bytes <= MAX_VARIANT_CACHE_BYTES);
+        assert!(!residency.variants.contains_key(&((0, 0), 3, [0; 4])));
+        assert!(residency
+            .variants
+            .contains_key(&((count - 1, 0), 3, [0; 4])));
     }
 
     #[test]

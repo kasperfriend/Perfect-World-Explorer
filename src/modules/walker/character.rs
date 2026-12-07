@@ -1326,18 +1326,18 @@ mod tests {
     use glam::Quat;
 
     fn posed_with_head(head: Mat4) -> Posed {
-        let identity = || skeleton_pose::Pose {
-            absolute: vec![Mat4::IDENTITY],
-            skin: vec![Mat4::IDENTITY],
-            model: Mat4::IDENTITY,
+        let identity = || {
+            let mut pose = skeleton_pose::Pose::default();
+            pose.absolute = vec![Mat4::IDENTITY];
+            pose.skin = vec![Mat4::IDENTITY];
+            pose
         };
+        let mut body = skeleton_pose::Pose::default();
+        body.absolute = vec![head];
+        body.skin = vec![Mat4::IDENTITY];
         Posed {
             pose: CharacterPose {
-                body: skeleton_pose::Pose {
-                    absolute: vec![head],
-                    skin: vec![Mat4::IDENTITY],
-                    model: Mat4::IDENTITY,
-                },
+                body,
                 face: identity(),
                 weapons: Vec::new(),
                 flight: None,
