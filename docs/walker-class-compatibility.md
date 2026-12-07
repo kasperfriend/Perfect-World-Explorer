@@ -92,12 +92,17 @@ independently authenticated executable versions.
 - **Catalogue-dependent equipment:** client 7 (elements.data v159) successfully
   decoded 2,742 weapons, 2,532 armor pieces, 2,714 fashion items, 458 face
   textures, 157 face shapes, 435 hair entries, 1,114 flights and 175 mounts,
-  with class IDs 0-11. The other 11 reports had no complete catalogue. In the
-  new scan, the schema-backed v10/v12/v13/v70/v85/v127 files still fail at
-  fixed tables before the TALK_PROC section. The structural TALK_PROC reader
-  is a separate parser correction and does not resolve these fixed-table
-  count mismatches. Their actual record strides/offsets need byte-level
-  validation against the corresponding client `elements.data` binaries.
+  with class IDs 0-11. Raw-binary checks now parse the supplied v12 and v70
+  `elements.data` files all the way to EOF. Both use two serialized arrays
+  after special blocks: `SKILLTOME_SUB_TYPE` (68-byte records) and
+  `NPC_WAR_TOWERBUILD_SERVICE` (148-byte records). The earlier reader skipped
+  only the prefixes, so it interpreted the first array's count as the next
+  table's count. The v70 file also matches a names-only v70 layout structurally;
+  when candidates both reach EOF, the parser now prefers the one with more
+  explicit field mappings and still rejects equal-coverage disagreements.
+  v10/v13/v85/v127 still need raw-file validation. The TALK_PROC correction is
+  a separate structural fix, and these two uploaded binaries do not validate
+  every client that reports the same revision.
   Revisions v268/v340/v402/v531/v585 have no bundled schema and remain
   catalogue-limited until their layouts are validated. This does not mean
   those clients lack the in-game items.
@@ -122,15 +127,17 @@ are not inferred by modulo arithmetic or guessed bit shifts.
 
 The uploaded clients report `elements.data` revisions v10, v12, v13, v70,
 v85, v127, v159, v268, v340, v402, v531 and v585; `tasks.data` revisions
-move independently. Client 7 (v159) parsed a full catalogue. The older
-schema-backed revisions v10/v12/v13/v70/v85/v127 still fail the supplied
-real-file scans at fixed tables before TALK_PROC. The structural TALK_PROC
-reader is therefore a separate correctness fix, not the resolution for those
-count mismatches. Their schema metadata is bundled, but real table sizes and
-offsets still require byte-level validation against the client files.
-Revisions v268 and newer have no bundled Walker schema and remain explicitly
-unparsed until their layouts are validated. Body discovery does not depend on
-these tables: Walker checks the selected client's body ECM/SKI paths directly.
+move independently. Full catalogue walks to exact EOF are now verified against
+the supplied v12 and v70 raw binaries, in addition to the previously parsed
+v159 client. v12 and v70 both contain the 68-byte skill-tome subtype array
+after table 20's variable block and the 148-byte NPC tower-build service array
+after table 100's control block. The v70 duplicate-revision candidates are
+disambiguated in favor of the layout with explicit field mappings. v10, v13,
+v85 and v127 still need raw-file validation; the structural TALK_PROC reader
+remains a separate correctness fix. Revisions v268 and newer have no bundled
+Walker schema and remain explicitly unparsed until their layouts are
+validated. Body discovery does not depend on these tables: Walker checks the
+selected client's body ECM/SKI paths directly.
 
 
 ## Walker diagnostics report

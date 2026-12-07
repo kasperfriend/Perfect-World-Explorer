@@ -46,17 +46,17 @@ revision set (selected revisions from v6 through v190). The Librarian's own
 record-table reader remains v27-only. Every bundled Character Designer layout
 is exercised against an exact-length synthetic fixture. The Walker diagnostic
 corpus now includes real client files for v10/v12/v13/v70/v85/v127, v159 and
-v268-v585. Before the structural TALK_PROC fix, v159 was the only complete
-catalogue parse; v10/v12/v13/v70/v85/v127 failed full-layout validation, while
-v268 and newer have no bundled schemas. The config parser now shares the bounded TALK_PROC reader used by the dedicated
-legacy reader, with a regression fixture that embeds path-looking bytes inside
-an opaque conversation option. The supplied v10/v12/v13/v70/v85/v127 scans
-still fail before TALK_PROC at fixed tables, so that fix alone does not resolve
-those catalogue layouts. Their schema metadata exists, but the real-file table
-sizes/offsets remain unverified and require byte-level validation against the
-real client files before their schemas can be called compatible. Revisions
-without a bundled schema remain reported by version and refused rather than
-guessed.
+v268-v585. The supplied v12 and v70 raw binaries now pass a full table walk to
+exact EOF after the reader consumes both serialized arrays that follow the
+special table prefixes: 68-byte `SKILLTOME_SUB_TYPE` rows and 148-byte
+`NPC_WAR_TOWERBUILD_SERVICE` rows. v70 has two structural candidates for the
+same numeric revision; the names-only candidate has no explicit field
+mappings, so the parser selects the field-rich candidate and continues to
+reject disagreements between equally informative candidates. v159 remains a
+previously verified complete catalogue. v10/v13/v85/v127 still need raw-file
+validation. The bounded TALK_PROC reader remains a separate structural
+correction, not the cause of the old pre-TALK_PROC offsets. Revisions without
+a bundled schema remain reported by version and refused rather than guessed.
 
 ### Package revisions
 
