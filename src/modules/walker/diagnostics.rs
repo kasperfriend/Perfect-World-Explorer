@@ -780,7 +780,7 @@ fn append_character_rig(
     }
 
     // This is the same character-construction and bind-pose path Walker uses.
-    // It distinguishes "the rig files parse" from "the player can be spawned".
+    // It distinguishes assembly from the later render validation and GPU assets.
     if !body_variants.is_empty() {
         let spawn = super::character::starter_design(assets, class, gender).and_then(|design| {
             super::character::Character::load(assets, design, glam::Mat4::IDENTITY)
@@ -793,6 +793,106 @@ fn append_character_rig(
                     character.warnings.len()
                 )
                 .unwrap();
+
+                match super::render_models(&character, &character.posed.meshes) {
+                    Ok(models) => {
+                        let mut prepared_count = 0usize;
+                        let mut render_errors = Vec::new();
+                        for model in models {
+                            let label = match model.part {
+                                super::ModelPart::Body => "body",
+                                super::ModelPart::Face => "face",
+                                super::ModelPart::Weapon { right: true } => "right weapon",
+                                super::ModelPart::Weapon { right: false } => "left weapon",
+                                super::ModelPart::Flight => "flight",
+                                super::ModelPart::Mount => "mount",
+                            };
+                            match crate::model_draw::prepare(model.asset, model.poses) {
+                                Ok(prepared) => prepared_count += prepared.len(),
+                                Err(error) => render_errors.push(format!("{label}: {error}")),
+                            }
+                        }
+                        if render_errors.is_empty() {
+                            writeln!(
+                                out,
+                                "  model draw preparation: OK; {prepared_count} drawable mesh(es)"
+                            )
+                            .unwrap();
+                        } else {
+                            writeln!(
+                                out,
+                                "  model draw preparation FAILED: {}",
+                                render_errors.iter().take(4).cloned().collect::<Vec<_>>().join("; ")
+                            )
+                            .unwrap();
+                        }
+                    }
+                    Err(error) => writeln!(
+                        out,
+                        "  model draw preparation FAILED: {}",
+                        compact(&error, 500)
+                    )
+                    .unwrap(),
+                }
+
+                match character.gfx.quads(&character.assembly, &character.posed.pose) {
+                    Ok(quads) => {
+                        let paths = quads
+                            .iter()
+                            .map(|quad| quad.texture.clone())
+                            .collect::<BTreeSet<_>>();
+                        let mut decoded = 0usize;
+                        let mut failures = Vec::new();
+                        for path in &paths {
+                            let result = assets.read(path).and_then(|bytes| {
+                                crate::model_texture_gpu::decode_for_gpu(
+                                    &bytes,
+                                    crate::model_texture_gpu::UploadMode::Decoded,
+                                    false,
+                                    u32::MAX,
+                                )
+                                .map(|_| ())
+                                .map_err(|error| format!("{path}: {error}"))
+                            });
+                            match result {
+                                Ok(()) => decoded += 1,
+                                Err(error) => failures.push(error),
+                            }
+                        }
+                        writeln!(
+                            out,
+                            "  static character GFX decals: {} quad(s), {decoded}/{} texture(s) decoded",
+                            quads.len(),
+                            paths.len()
+                        )
+                        .unwrap();
+                        for error in failures.iter().take(3) {
+                            writeln!(out, "    GFX texture failure: {}", compact(error, 280))
+                                .unwrap();
+                        }
+                    }
+                    Err(error) => writeln!(
+                        out,
+                        "  static character GFX decals: could not prepare: {}",
+                        compact(&error, 500)
+                    )
+                    .unwrap(),
+                }
+
+                if !character.warnings.is_empty() {
+                    writeln!(out, "  compatibility/action warning details (up to 4):").unwrap();
+                    for warning in character.warnings.iter().take(4) {
+                        writeln!(out, "    {}", compact(warning, 320)).unwrap();
+                    }
+                    if character.warnings.len() > 4 {
+                        writeln!(
+                            out,
+                            "    … {} additional warning(s) omitted",
+                            character.warnings.len() - 4
+                        )
+                        .unwrap();
+                    }
+                }
             }
             Err(error) => {
                 writeln!(out, "  CPU spawn/pose FAILED: {}", compact(&error, 700)).unwrap();
@@ -837,9 +937,16 @@ fn skin_status(
                     };
                     let mut found = false;
                     for candidate in &paths {
-                        let result = texture_cache
-                            .entry(candidate.clone())
-                            .or_insert_with(|| assets.read_model_texture(candidate).map(|_| ()));
+                        let result = texture_cache.entry(candidate.clone()).or_insert_with(|| {
+                            let bytes = assets.read_model_texture(candidate)?;
+                            crate::model_texture_gpu::decode_for_gpu(
+                                &bytes,
+                                crate::model_texture_gpu::UploadMode::Decoded,
+                                false,
+                                u32::MAX,
+                            )
+                            .map(|_| ())
+                        });
                         if result.is_ok() {
                             found = true;
                             break;
@@ -852,7 +959,7 @@ fn skin_status(
                     }
                 }
                 let mut status = format!(
-                    "OK v{}; {} mesh(es), {} bone name(s); texture files {resolved}/{} found; untextured meshes={untextured}",
+                    "OK v{}; {} mesh(es), {} bone name(s); texture images decoded {resolved}/{}; untextured meshes={untextured}",
                     asset.data.version,
                     asset.data.meshes.len(),
                     asset.data.bones.len(),
