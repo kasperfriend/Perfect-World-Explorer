@@ -981,7 +981,9 @@ impl Draw {
             // at the end of the frame. The largest authored group layout becomes
             // a reusable high-water mark just like the vertex/quad payload pools.
             group.segments.clear();
-            self.segment_scratch_pool.push(group.segments);
+            if self.segment_scratch_pool.len() < BUCKET_CACHE_LIMIT {
+                self.segment_scratch_pool.push(group.segments);
+            }
         }
         self.group_scratch = groups;
 
