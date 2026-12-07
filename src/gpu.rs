@@ -4993,23 +4993,49 @@ impl Renderer {
                 device, encoder, list, frustum, false, hiz,
             );
             crate::world_objects::GpuPage::prepare_world_culled_bundles(
-                device, format, regular_pipeline, sdr_pipeline, world_pages, list, frustum, false,
+                device,
+                format,
+                regular_pipeline,
+                sdr_pipeline,
+                world_pages,
+                list,
+                frustum,
+                false,
             );
             crate::world_objects::GpuPage::prepare_world_culled(
                 device, encoder, list, frustum, true, hiz,
             );
             crate::world_objects::GpuPage::prepare_world_culled_bundles(
-                device, format, regular_pipeline, sdr_pipeline, world_pages, list, frustum, true,
+                device,
+                format,
+                regular_pipeline,
+                sdr_pipeline,
+                world_pages,
+                list,
+                frustum,
+                true,
             );
         } else {
             for page in local_pages {
                 page.prepare_selected_culled(device, pass_kind, frustum, false);
                 page.prepare_selected_culled_bundles(
-                    device, format, regular_pipeline, sdr_pipeline, pass_kind, frustum, false,
+                    device,
+                    format,
+                    regular_pipeline,
+                    sdr_pipeline,
+                    pass_kind,
+                    frustum,
+                    false,
                 );
                 page.prepare_selected_culled(device, pass_kind, frustum, true);
                 page.prepare_selected_culled_bundles(
-                    device, format, regular_pipeline, sdr_pipeline, pass_kind, frustum, true,
+                    device,
+                    format,
+                    regular_pipeline,
+                    sdr_pipeline,
+                    pass_kind,
+                    frustum,
+                    true,
                 );
             }
         }
