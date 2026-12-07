@@ -228,16 +228,8 @@ impl HighResolutionWaitTimer {
         let ticks = remaining.as_nanos().saturating_add(99) / 100;
         let ticks = ticks.min(i64::MAX as u128) as i64;
         let due_time = -ticks.max(1);
-        let armed = unsafe {
-            SetWaitableTimer(
-                self.handle,
-                &due_time,
-                0,
-                None,
-                std::ptr::null_mut(),
-                0,
-            )
-        };
+        let armed =
+            unsafe { SetWaitableTimer(self.handle, &due_time, 0, None, std::ptr::null_mut(), 0) };
         if armed == 0 {
             return false;
         }
