@@ -7203,6 +7203,7 @@ impl Renderer {
         let mut stage_ms = [0f64; STAGE_COUNT];
         let mut lap_at = crate::diagnostics::enabled(crate::diagnostics::Channel::TimingFrame)
             .then(Instant::now);
+        let mut frame_commands = Vec::with_capacity(8);
         let mut e = self.device.create_command_encoder(&Default::default());
         self.scene_passes = 1;
         self.water_scissored = 0;
@@ -7481,6 +7482,11 @@ impl Renderer {
                 .cloned(),
         );
         let has_visible_complex_water = visible.iter().any(|b| !b.simple);
+        // When there is no mirrored scene view, camera uniforms are stable for
+        // every command buffer in this frame. Collect the main scene, water
+        // surfaces, shoreline and post chain and submit them together.
+        let defer_frame_submit =
+            ui_test() || !camera.water_reflections || visible.iter().all(|batch| batch.simple);
 
         // The main depth is copied into the water's `terrain_depth` for the edge
         // reconstruction, which only the water surface reads (and only when it is
@@ -7652,12 +7658,16 @@ impl Renderer {
         if let Some(queries) = gpu_timestamps {
             e.write_timestamp(queries, GPU_QUERY_SCENE_END);
         }
-        self.queue.submit(Some(e.finish()));
+        if defer_frame_submit {
+            frame_commands.push(e.finish());
+        } else {
+            self.queue.submit(Some(e.finish()));
+        }
         lap(STAGE_ATMOSPHERE, &mut stage_ms, &mut lap_at);
         // Diagnostic mode for exercising window/input UI on memory-limited software GPUs.
         if ui_test() {
             if use_post {
-                self.post.render(
+                if let Some(command) = self.post.render(
                     &self.device,
                     &self.queue,
                     target,
@@ -7675,7 +7685,12 @@ impl Renderer {
                     glow_parameters,
                     camera.client_gamma,
                     camera.gamma_setting,
-                );
+                ) {
+                    frame_commands.push(command);
+                }
+            }
+            if !frame_commands.is_empty() {
+                self.queue.submit(frame_commands.drain(..));
             }
             self.visible_water_batches = visible;
             self.end_frame(stage_ms, lap_at);
@@ -7722,10 +7737,10 @@ impl Renderer {
                     batch.end,
                 );
             }
-            self.queue.submit(Some(e.finish()));
+            frame_commands.push(e.finish());
             lap(STAGE_EXTRA_VIEWS, &mut stage_ms, &mut lap_at);
             if let Some(shore) = &self.shore {
-                shore.draw(
+                frame_commands.push(shore.draw(
                     &self.device,
                     &self.queue,
                     scene_target_raw,
@@ -7737,10 +7752,10 @@ impl Renderer {
                     self.resident_bounds(),
                     frame.fog_range,
                     frame.fog_color,
-                );
+                ));
             }
             if use_post {
-                self.post.render(
+                if let Some(command) = self.post.render(
                     &self.device,
                     &self.queue,
                     target,
@@ -7758,7 +7773,12 @@ impl Renderer {
                     glow_parameters,
                     camera.client_gamma,
                     camera.gamma_setting,
-                );
+                ) {
+                    frame_commands.push(command);
+                }
+            }
+            if !frame_commands.is_empty() {
+                self.queue.submit(frame_commands.drain(..));
             }
             self.visible_water_batches = visible;
             lap(STAGE_POST, &mut stage_ms, &mut lap_at);
@@ -8281,12 +8301,12 @@ impl Renderer {
             self.queue.submit(Some(e.finish()));
         }
         if let Some(e) = simple_encoder {
-            self.queue.submit(Some(e.finish()));
+            frame_commands.push(e.finish());
         }
         self.visible_water_batches = visible;
         lap(STAGE_EXTRA_VIEWS, &mut stage_ms, &mut lap_at);
         if let Some(shore) = &self.shore {
-            shore.draw(
+            frame_commands.push(shore.draw(
                 &self.device,
                 &self.queue,
                 scene_target_raw,
@@ -8298,10 +8318,10 @@ impl Renderer {
                 self.resident_bounds(),
                 frame.fog_range,
                 frame.fog_color,
-            );
+            ));
         }
         if use_post {
-            self.post.render(
+            if let Some(command) = self.post.render(
                 &self.device,
                 &self.queue,
                 target,
@@ -8319,7 +8339,12 @@ impl Renderer {
                 glow_parameters,
                 camera.client_gamma,
                 camera.gamma_setting,
-            );
+            ) {
+                frame_commands.push(command);
+            }
+        }
+        if !frame_commands.is_empty() {
+            self.queue.submit(frame_commands.drain(..));
         }
         lap(STAGE_POST, &mut stage_ms, &mut lap_at);
         self.end_frame(stage_ms, lap_at);
