@@ -796,6 +796,18 @@ jobs:
             & $exe
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
+      - name: Validate LLVM PGO helper syntax
+        shell: pwsh
+        run: |
+          $tokens = $null
+          $errors = $null
+          $script = Join-Path $PWD "tools/pgo.ps1"
+          [System.Management.Automation.Language.Parser]::ParseFile($script, [ref]$tokens, [ref]$errors) | Out-Null
+          if ($errors.Count -gt 0) {
+            $errors | ForEach-Object { Write-Error $_ }
+            exit 1
+          }
+          Write-Host "tools/pgo.ps1 parses successfully"
       - name: Build standalone viewer
         shell: pwsh
         run: |
