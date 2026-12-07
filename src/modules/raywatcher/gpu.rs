@@ -5855,22 +5855,6 @@ impl RaywatcherGpu {
         self.traced_last_frame = true;
     }
 
-    #[cfg(test)]
-    #[test]
-    fn volumetrics_only_frames_are_marked_ready_for_the_host_compositor() {
-        let source = include_str!("gpu.rs");
-        let branch = source
-            .split("if plan.effects.count() == 0 && (settings.canopy_fog_enabled || settings.godrays_enabled)")
-            .nth(1)
-            .expect("volumetrics-only record path")
-            .split("// Build the 1:1 depth-anchored G-buffer")
-            .next()
-            .expect("volumetrics-only branch body");
-        assert!(branch.contains("self.volumetrics_only_last_frame = true;"));
-        assert!(branch.contains("self.traced_last_frame = true;"));
-        assert!(branch.contains("return;"));
-    }
-
     /// Record the in-house temporal + à-trous denoiser passes.
     pub fn record_denoise(
         &mut self,
@@ -7763,6 +7747,20 @@ mod reflection_sampling_regression_tests {
 
     const DXR_SHADER: &str = include_str!("dxr_trace.hlsl");
     const GPU_SOURCE: &str = include_str!("gpu.rs");
+
+    #[test]
+    fn volumetrics_only_frames_are_marked_ready_for_the_host_compositor() {
+        let branch = GPU_SOURCE
+            .split("if plan.effects.count() == 0 && (settings.canopy_fog_enabled || settings.godrays_enabled)")
+            .nth(1)
+            .expect("volumetrics-only record path")
+            .split("// Build the 1:1 depth-anchored G-buffer")
+            .next()
+            .expect("volumetrics-only branch body");
+        assert!(branch.contains("self.volumetrics_only_last_frame = true;"));
+        assert!(branch.contains("self.traced_last_frame = true;"));
+        assert!(branch.contains("return;"));
+    }
 
     #[test]
     fn temporal_reprojection_uses_bilinear_depth_validated_history() {
