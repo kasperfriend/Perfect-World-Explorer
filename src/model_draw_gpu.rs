@@ -277,6 +277,9 @@ pub struct Draw {
     skin_params_buffer: std::sync::Arc<crate::mem_stats::TrackedGpuBuffer>,
     skin_params_stride: u64,
     skin_params_upload_scratch: std::cell::RefCell<Vec<u8>>,
+    /// Original texture handles backing single-layer views and shared array layers.
+    /// Keeping them here pins their tracked GPU allocations for this draw's lifetime.
+    _source_textures: Vec<std::sync::Arc<model_texture_gpu::TrackedTexture>>,
     /// Shared compatible texture arrays backing the material D2Array views.
     texture_arrays: Vec<std::sync::Arc<crate::model_frame_gpu::ModelTextureArray>>,
     texture_count: usize,
@@ -999,6 +1002,7 @@ impl Draw {
                 skin_params_stride as usize
                     * prepared.len().max(1)
             ]),
+            _source_textures: textures,
             texture_arrays,
             texture_count,
         })
