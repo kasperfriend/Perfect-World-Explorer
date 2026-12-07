@@ -1050,6 +1050,25 @@ impl Package {
         })
     }
 
+    /// Read the revision word from the trailer-bearing piece. In a split
+    /// package the trailer lives in the final continuation, not the first
+    /// `.pck` file.
+    pub fn version(&mut self) -> Result<u32, String> {
+        let bytes = if self.is_split() {
+            let (file, len) = self
+                .continuations
+                .last()
+                .ok_or("split package has no continuation")?;
+            let offset = len.checked_sub(4).ok_or("split package trailer is truncated")?;
+            at_shared(file, offset, 4)?
+        } else {
+            let end = package_end(&mut self.first)?;
+            let offset = end.checked_sub(4).ok_or("package trailer is truncated")?;
+            at_shared(&self.first, offset, 4)?
+        };
+        u32le(&bytes, 0)
+    }
+
     /// Whether the package is stored as a `.pck` plus continuations.
     pub fn is_split(&self) -> bool {
         !self.continuations.is_empty()

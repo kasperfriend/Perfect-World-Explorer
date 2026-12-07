@@ -1712,14 +1712,22 @@ fn scan_archive(element: &Path, name: &str) -> ArchiveInfo {
             return info;
         }
     };
-    // A `.pck` at `MAX_FILE_PACKAGE` is one half of a split archive; the rest
-    // is in the `.pkx` of the same stem. `src/pck.rs` is handed a single open
-    // file and cannot follow the continuation, so the split is named here with
-    // the file that holds the other half instead of being reported as a
-    // truncated package.
+
+    // Use the complete package reader, not the single-file directory helper:
+    // clients can split one logical archive over .pck, .pkx and .pkx1.
     let continuation = split_continuation(element, name);
-    // Retail v2 PCK first, then the Angelica trailer the config packs use.
-    let (kind, directory) = match crate::pck::directory(&mut file) {
+    let mut package = None;
+    let pck_directory = match crate::pck::Package::open(&path) {
+        Ok(mut opened) => match opened.directory() {
+            Ok(entries) => {
+                package = Some(opened);
+                Ok(entries)
+            }
+            Err(error) => Err(error),
+        },
+        Err(error) => Err(error),
+    };
+    let (kind, directory) = match pck_directory {
         Ok(entries) => (ContainerKind::Pck, Ok(entries)),
         Err(pck_error) => match crate::angelica_pck::directory(&mut file) {
             Ok(entries) => (ContainerKind::Angelica, Ok(entries)),
@@ -1727,7 +1735,7 @@ fn scan_archive(element: &Path, name: &str) -> ArchiveInfo {
                 ContainerKind::Unknown,
                 Err(match continuation {
                     Some(pkx) => format!(
-                        "{pck_error}; {angelica_error} · the other half is in {}",
+                        "{pck_error}; {angelica_error} · continuation present at {}",
                         pkx.display()
                     ),
                     None => format!("{pck_error}; {angelica_error}"),
@@ -1736,24 +1744,24 @@ fn scan_archive(element: &Path, name: &str) -> ArchiveInfo {
         },
     };
     info.kind = kind;
-    info.version = container_version(&path, kind);
+    info.version = match package.as_mut() {
+        Some(package) => package.version().ok(),
+        None => container_version(&path, kind),
+    };
     match directory {
         Ok(entries) => {
             info.entries = Some(entries.len());
-            // `PackDLL::FillPackVersion` writes `<pack stem>\version.sw` into
-            // the pack it patches. A patcher-written marker looks like that,
-            // but the shipped 1.5.2 `script.pck` carries a bare `version.sw`
-            // instead -- a two-entry pack whose whole content is that file --
-            // and matching only the prefixed name meant the one real marker
-            // staged here was never read. Both spellings name the same thing,
-            // so both are accepted.
             let stem = name.strip_suffix(".pck").unwrap_or(name);
-            let prefixed = format!("{stem}\\version.sw");
+            let prefixed = format!("{stem}\\\\version.sw");
             if let Some(entry) = entries.iter().find(|entry| {
                 entry.name.eq_ignore_ascii_case(&prefixed)
                     || entry.name.eq_ignore_ascii_case("version.sw")
             }) {
-                match crate::pck::read_entry(&mut file, entry) {
+                let marker = match package.as_ref() {
+                    Some(package) => package.read(entry),
+                    None => crate::pck::read_entry(&mut file, entry),
+                };
+                match marker {
                     Ok(bytes) => {
                         info.pack_version = Some(
                             String::from_utf8_lossy(&bytes)

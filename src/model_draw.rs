@@ -6,6 +6,9 @@ use crate::{
 };
 use std::borrow::Cow;
 
+/// Internal sentinel for SKI meshes whose native texture index is -1.
+pub(crate) const UNTEXTURED_TEXTURE_PATH: &str = "__pwe_untextured_mesh__";
+
 #[derive(Clone, Copy, Debug)]
 pub struct Vertex {
     pub position: [f32; 3],
@@ -97,9 +100,14 @@ pub fn prepare<'a>(
         {
             return Err("nonfinite model material".into());
         }
-        let texture = usize::try_from(mesh.texture)
-            .map_err(|_| "untextured ordinary model draw is not implemented")?;
-        let texture_paths = asset.texture_paths(pose.skin, texture)?;
+        let texture_paths = match mesh.texture {
+            -1 => [
+                UNTEXTURED_TEXTURE_PATH.to_owned(),
+                UNTEXTURED_TEXTURE_PATH.to_owned(),
+            ],
+            texture if texture >= 0 => asset.texture_paths(pose.skin, texture as usize)?,
+            _ => return Err("model mesh has an invalid negative texture index".into()),
+        };
         let face_shader = asset.face_shaders.get(&(pose.skin, pose.mesh));
         // Dedicated native pixel shaders consume their own constants. Native
         // does not also modulate the material by the part/body colour.
@@ -226,6 +234,20 @@ mod tests {
             assert!(prepare(&asset, &p).is_err());
         }
     }
+    #[test]
+    fn untextured_ski_meshes_keep_their_geometry_for_a_white_fallback() {
+        let (mut asset, poses) = fixture();
+        asset.skins[0].data.meshes[0].texture = -1;
+        let prepared = prepare(&asset, &poses).unwrap();
+        assert_eq!(
+            prepared[0].texture_paths,
+            [
+                UNTEXTURED_TEXTURE_PATH.to_owned(),
+                UNTEXTURED_TEXTURE_PATH.to_owned()
+            ]
+        );
+    }
+
     #[test]
     fn joins_posed_geometry_to_authored_uv_material_and_texture() {
         let (asset, poses) = fixture();

@@ -315,7 +315,7 @@ impl Draw {
     #[allow(clippy::too_many_arguments)]
     pub fn with_textures(
         device: &wgpu::Device,
-        _queue: &wgpu::Queue,
+        queue: &wgpu::Queue,
         format: wgpu::TextureFormat,
         depth: Option<(wgpu::TextureFormat, wgpu::CompareFunction)>,
         depth_write: bool,
@@ -366,17 +366,34 @@ impl Draw {
             } else {
                 let mut failures = Vec::new();
                 let mut result = None;
-                for path in &m.texture_paths {
-                    let attempt = load(path);
-                    match attempt {
-                        Ok(t) => {
-                            result = Some(t);
-                            break;
+                if m.texture_paths[0] != crate::model_draw::UNTEXTURED_TEXTURE_PATH {
+                    for path in &m.texture_paths {
+                        match load(path) {
+                            Ok(texture) => {
+                                result = Some(texture);
+                                break;
+                            }
+                            Err(error) => failures.push(format!("{path}: {error}")),
                         }
-                        Err(e) => failures.push(format!("{path}: {e}")),
                     }
                 }
-                let (texture, alpha) = result.ok_or_else(|| failures.join("; "))?;
+                let (texture, alpha) = match result {
+                    Some(texture) => texture,
+                    None => {
+                        if !failures.is_empty() {
+                            eprintln!(
+                                "[ModelDraw] skin {} mesh {} has no readable diffuse texture ({}); drawing geometry with a white fallback",
+                                m.skin, m.mesh, failures.join("; ")
+                            );
+                        }
+                        (
+                            std::sync::Arc::new(model_texture_gpu::upload_solid_rgba8(
+                                device, queue, [255, 255, 255, 255], "model diffuse fallback",
+                            )),
+                            false,
+                        )
+                    }
+                };
                 let index = textures.len();
                 textures.push(texture);
                 cache.insert(m.texture_paths.clone(), (index, alpha));
@@ -395,8 +412,18 @@ impl Draw {
                     if let Some(&index) = highlight_cache.get(highlight) {
                         Some(index)
                     } else {
-                        let (texture, _) =
-                            load(highlight).map_err(|error| format!("{highlight}: {error}"))?;
+                        let (texture, _) = match load(highlight) {
+                            Ok(texture) => texture,
+                            Err(error) => {
+                                eprintln!("[ModelDraw] optional face highlight {highlight} unavailable: {error}; using transparent fallback");
+                                (
+                                    std::sync::Arc::new(model_texture_gpu::upload_solid_rgba8(
+                                        device, queue, [255, 255, 255, 0], "model face highlight fallback",
+                                    )),
+                                    true,
+                                )
+                            }
+                        };
                         let index = textures.len();
                         textures.push(texture);
                         highlight_cache.insert(highlight.to_owned(), index);
@@ -415,8 +442,18 @@ impl Draw {
                     if let Some(&index) = gloss_cache.get(gloss) {
                         Some(index)
                     } else {
-                        let (texture, _) =
-                            load(gloss).map_err(|error| format!("{gloss}: {error}"))?;
+                        let (texture, _) = match load(gloss) {
+                            Ok(texture) => texture,
+                            Err(error) => {
+                                eprintln!("[ModelDraw] optional face gloss {gloss} unavailable: {error}; using transparent fallback");
+                                (
+                                    std::sync::Arc::new(model_texture_gpu::upload_solid_rgba8(
+                                        device, queue, [255, 255, 255, 0], "model face gloss fallback",
+                                    )),
+                                    true,
+                                )
+                            }
+                        };
                         let index = textures.len();
                         textures.push(texture);
                         gloss_cache.insert(gloss.to_owned(), index);

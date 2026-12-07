@@ -1279,7 +1279,13 @@ impl Walker {
                         model.asset,
                         model.poses,
                         frame,
-                        |path| assets.read(path),
+                        |path| {
+                            if path.starts_with("models/") || path.starts_with("textures/") {
+                                assets.read_model_texture(path)
+                            } else {
+                                assets.read(path)
+                            }
+                        },
                     )?);
                 }
                 let decal_quads = character

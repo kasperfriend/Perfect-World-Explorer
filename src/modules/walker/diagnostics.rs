@@ -5,6 +5,7 @@
 //! class catalogue and native model parsers as the application itself.
 
 use std::{
+    collections::{BTreeSet, HashMap},
     fmt::Write as FmtWrite,
     fs,
     path::{Path, PathBuf},
@@ -19,7 +20,7 @@ use crate::{
         assets::Assets,
         catalog::{class_name_for_id, Class, Gender},
     },
-    model_asset::ModelAsset,
+    model_asset::{ModelAsset, SkinAsset},
 };
 
 const REPORT_NAME: &str = "Walker-Client-Diagnostics.txt";
@@ -470,7 +471,7 @@ fn build_report(folders: &[PathBuf]) -> DiagnosticReport {
     writeln!(out, "Clients selected: {}", folders.len()).unwrap();
     writeln!(
         out,
-        "Scope: client metadata, archive inventory, Walker legacy body rigs and their referenced animation dependencies"
+        "Scope: client metadata, archive inventory, Walker body/head/face rigs, referenced textures and CPU spawn/pose probes"
     ).unwrap();
     writeln!(
         out,
@@ -609,12 +610,13 @@ fn append_client_report(out: &mut String, selected: &Path) -> String {
             }
 
             writeln!(out, "\n[Walker character rig compatibility]").unwrap();
+            let mut texture_cache = HashMap::<String, Result<(), String>>::new();
             for class in Class::ALL {
                 for gender in Gender::ALL {
                     if !class.allows(gender) {
                         continue;
                     }
-                    append_character_rig(out, &mut assets, class, gender);
+                    append_character_rig(out, &mut assets, class, gender, &mut texture_cache);
                 }
             }
         }
@@ -639,6 +641,7 @@ fn append_character_rig(
     assets: &mut Assets,
     class: Class,
     gender: Gender,
+    texture_cache: &mut HashMap<String, Result<(), String>>,
 ) {
     let label = format!("{} {}", class.name(), gender.name());
     let body_path = class.body_model(gender);
@@ -687,10 +690,10 @@ fn append_character_rig(
         ).unwrap();
     }
 
-    let body_status = skin_status(assets, &body_skin);
-    let head_status = skin_status(assets, &head_skin);
+    let body_status = skin_status(assets, &body_skin, texture_cache);
+    let head_status = skin_status(assets, &head_skin, texture_cache);
     let face_bon_status = skeleton_status(assets, &face_bon);
-    let face_ski_status = skin_status(assets, &face_ski);
+    let face_ski_status = skin_status(assets, &face_ski, texture_cache);
     writeln!(
         out,
         "  selected skins: body [{body_status}], head [{head_status}], face BON [{face_bon_status}], face SKI [{face_ski_status}]"
@@ -775,17 +778,97 @@ fn append_character_rig(
             writeln!(out, "  rig parse failed: {}", compact(&error, 900)).unwrap();
         }
     }
+
+    // This is the same character-construction and bind-pose path Walker uses.
+    // It distinguishes "the rig files parse" from "the player can be spawned".
+    if !body_variants.is_empty() {
+        let spawn = super::character::starter_design(assets, class, gender).and_then(|design| {
+            super::character::Character::load(assets, design, glam::Mat4::IDENTITY)
+        });
+        match spawn {
+            Ok(character) => {
+                writeln!(
+                    out,
+                    "  CPU spawn/pose: OK; {} compatibility/action warning(s)",
+                    character.warnings.len()
+                )
+                .unwrap();
+            }
+            Err(error) => {
+                writeln!(out, "  CPU spawn/pose FAILED: {}", compact(&error, 700)).unwrap();
+            }
+        }
+    }
 }
 
-fn skin_status(assets: &mut Assets, path: &str) -> String {
+fn skin_status(
+    assets: &mut Assets,
+    path: &str,
+    texture_cache: &mut HashMap<String, Result<(), String>>,
+) -> String {
     match assets.read(path) {
         Ok(bytes) => match crate::skin::Skin::parse(&bytes) {
-            Ok(skin) => format!(
-                "OK v{}; {} mesh(es), {} bone name(s)",
-                skin.version,
-                skin.meshes.len(),
-                skin.bones.len()
-            ),
+            Ok(skin) => {
+                let asset = SkinAsset {
+                    path: crate::ecmodel::normalize(path),
+                    data: skin,
+                };
+                let used_textures: BTreeSet<usize> = asset
+                    .data
+                    .meshes
+                    .iter()
+                    .filter_map(|mesh| usize::try_from(mesh.texture).ok())
+                    .collect();
+                let untextured = asset
+                    .data
+                    .meshes
+                    .iter()
+                    .filter(|mesh| mesh.texture == -1)
+                    .count();
+                let mut resolved = 0usize;
+                let mut missing = Vec::new();
+                for index in used_textures.iter().copied() {
+                    let paths = match asset.texture_paths(index) {
+                        Ok(paths) => paths,
+                        Err(error) => {
+                            missing.push(format!("texture {index}: {error}"));
+                            continue;
+                        }
+                    };
+                    let mut found = false;
+                    for candidate in &paths {
+                        let result = texture_cache
+                            .entry(candidate.clone())
+                            .or_insert_with(|| assets.read_model_texture(candidate).map(|_| ()));
+                        if result.is_ok() {
+                            found = true;
+                            break;
+                        }
+                    }
+                    if found {
+                        resolved += 1;
+                    } else {
+                        missing.push(format!("texture {index}: {}", paths.join(" | ")));
+                    }
+                }
+                let mut status = format!(
+                    "OK v{}; {} mesh(es), {} bone name(s); texture files {resolved}/{} found; untextured meshes={untextured}",
+                    asset.data.version,
+                    asset.data.meshes.len(),
+                    asset.data.bones.len(),
+                    used_textures.len()
+                );
+                if !missing.is_empty() {
+                    status.push_str(&format!(
+                        "; missing: {}",
+                        missing.iter().take(3).cloned().collect::<Vec<_>>().join("; ")
+                    ));
+                    if missing.len() > 3 {
+                        status.push_str(&format!("; {} more missing", missing.len() - 3));
+                    }
+                }
+                status
+            }
             Err(error) => format!("parse error: {}", compact(&error, 160)),
         },
         Err(error) => format!("missing: {}", compact(&error, 160)),

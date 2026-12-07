@@ -987,6 +987,37 @@ pub fn upload(
     upload_with_alpha(device, queue, bytes, mode).map(|(texture, _)| texture)
 }
 
+/// Upload a 1x1 RGBA fallback without invoking the image decoder.
+pub fn upload_solid_rgba8(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    rgba: [u8; 4],
+    label: &str,
+) -> TrackedTexture {
+    let texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some(label),
+        size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    queue.write_texture(
+        wgpu::ImageCopyTexture {
+            texture: &texture,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        &rgba,
+        wgpu::ImageDataLayout { offset: 0, bytes_per_row: Some(4), rows_per_image: Some(1) },
+        wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
+    );
+    TrackedTexture::track(texture, 4, label)
+}
+
 /// Extract the dominant linear emissive RGB colour of an effect texture (DDS or
 /// TGA/BMP/PNG) once at load time so white-tinted glowing effects (beams,
 /// portals, rings, wandering lights) cast light matching their real texture hue.

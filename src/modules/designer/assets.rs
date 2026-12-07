@@ -91,6 +91,25 @@ impl Assets {
         })
     }
 
+    /// Model-local texture references can be stored in either models.pck or
+    /// textures.pck. Retry the exact normalized key in the sibling archive.
+    pub fn read_model_texture(&self, path: &str) -> Result<Vec<u8>, String> {
+        let normalized = ecmodel::normalize(path);
+        let (primary, fallback) = if normalized.starts_with("models/") {
+            (&self.models, &self.textures)
+        } else if normalized.starts_with("textures/") {
+            (&self.textures, &self.models)
+        } else {
+            return Err(format!("not a model texture path: {normalized}"));
+        };
+        match primary.read(&normalized) {
+            Ok(bytes) => Ok(bytes),
+            Err(primary_error) => fallback.read(&normalized).map_err(|fallback_error| {
+                format!("{primary_error}; sibling archive fallback: {fallback_error}")
+            }),
+        }
+    }
+
     pub fn read(&mut self, path: &str) -> Result<Vec<u8>, String> {
         let normalized = ecmodel::normalize(path);
         if normalized.starts_with("gfx/") {
