@@ -478,7 +478,7 @@ fn census_row(path: &str, quads: &[EffectQuad], clock: f32) -> CensusRow {
             (corners[0][1] + corners[1][1] + corners[2][1] + corners[3][1]) / 4.,
             (corners[0][2] + corners[1][2] + corners[2][2] + corners[3][2]) / 4.,
         ];
-        row.texture = quad.texture.clone();
+        row.texture = quad.texture.to_string();
         row.source = quad.source_blend;
         row.destination = quad.destination_blend;
         row.alpha = quad.color[3];
