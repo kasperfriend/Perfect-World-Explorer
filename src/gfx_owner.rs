@@ -1538,7 +1538,7 @@ mod tests {
     }
 
     fn animated_test_owner(identity: u64) -> Owner {
-        const SPRITE_ROOT: &str = "MOXTVersion: 37\nDedaultScale: 2\nPlaySpeed: 1\nDefaultAlpha: 0.5\nGFXELEMENTCOUNT: 1\n\
+        const SPRITE_ROOT: &str = "MOXTVersion: 37\nDedaultScale: 2\nPlaySpeed: 1\nDefaultAlpha: 0.5\nRaytrace: 0\nFadeByDist: 0\nFadeStart: 0\nFadeEnd: 0\nVec: 0, 0, 0\nVec: 1, 1, 1\nShakeCam: 0\nGFXELEMENTCOUNT: 1\n\
 GFXELEMENTID: 100\nName: glow\nSrcBlend: 5\nDestBlend: 2\nRepeatCount: 1\nRepeatDelay: 0\n\
 TexFile: particles\\\\glow.dds\nBindEle: \nZEnable: 0\nMatchGrnd: 0\nTexRow: 1\nTexCol: 1\n\
 TexInterval: 50\nPriority: 2\nIsDummy: 0\nDummyEle: \nWarp: 0\nWidth: 0.25\nHeight: 0.5\n\
