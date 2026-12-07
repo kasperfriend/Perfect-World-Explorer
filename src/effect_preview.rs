@@ -316,7 +316,7 @@ fn quad_bounds(quads: &[crate::gfx_player::EffectQuad]) -> Option<([f32; 3], [f3
         // published frame showed a speck.
         match &quad.mesh {
             Some(mesh) => {
-                for vertex in &mesh.vertices {
+                for vertex in mesh.vertices.iter() {
                     add(&vertex.position);
                 }
             }
@@ -910,7 +910,7 @@ fn dump_quads(quads: &[crate::gfx_player::EffectQuad], limit: usize) -> Vec<Stri
         let mut min = [f32::INFINITY; 3];
         let mut max = [f32::NEG_INFINITY; 3];
         let mut any = false;
-        for vertex in &mesh.vertices {
+        for vertex in mesh.vertices.iter() {
             if !vertex.position.iter().all(|value| value.is_finite()) {
                 continue;
             }
