@@ -2545,7 +2545,7 @@ mod tests {
                 layer: 0,
                 priority: 0,
                 pipeline: pipeline(5, 2, false),
-                texture: "a".into(),
+                texture: 2,
                 tile: false,
             },
         ];
@@ -2588,7 +2588,7 @@ mod tests {
             depth_test,
             write_depth: false,
             motion: false,
-        pull: false,
+            pull: false,
         };
         let mut sorted = vec![
             BucketKey {
@@ -2634,7 +2634,7 @@ mod tests {
         );
         assert_eq!(sorted[1].texture, 1);
         // Layer still dominates: a priority-1 element in layer 1 comes last.
-        assert_eq!(sorted[2].texture, "later-layer");
+        assert_eq!(sorted[2].texture, 2);
     }
 
     /// A model slot is a skin draw, not a quad slot, so element 160's `WriteZ`
@@ -2651,7 +2651,7 @@ mod tests {
             depth_test: true,
             write_depth: true,
             motion: false,
-        pull: false,
+            pull: false,
         };
         let sheet = PipelineKey {
             source: 5,
@@ -2659,7 +2659,7 @@ mod tests {
             depth_test: true,
             write_depth: false,
             motion: false,
-        pull: false,
+            pull: false,
         };
         let mut sorted = vec![
             BucketKey {
