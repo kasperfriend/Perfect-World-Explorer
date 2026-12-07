@@ -760,10 +760,7 @@ impl Draw {
             };
             let group = &mut groups[position];
             if let Some(mesh) = &quad.mesh {
-                let append_to_last = matches!(
-                    group.segments.last(),
-                    Some(GroupSegment::Meshes(_))
-                );
+                let append_to_last = matches!(group.segments.last(), Some(GroupSegment::Meshes(_)));
                 if !append_to_last {
                     let mut vertices = self.scratch_pool.pop().unwrap_or_else(Vec::new);
                     vertices.clear();
@@ -785,10 +782,7 @@ impl Draw {
                     });
                 }
             } else {
-                let append_to_last = matches!(
-                    group.segments.last(),
-                    Some(GroupSegment::Quads(_))
-                );
+                let append_to_last = matches!(group.segments.last(), Some(GroupSegment::Quads(_)));
                 if !append_to_last {
                     let mut compact = self.quad_scratch_pool.pop().unwrap_or_else(Vec::new);
                     compact.clear();
@@ -802,12 +796,13 @@ impl Draw {
                 // client corner order [0, 1, 3, 0, 3, 2].
                 let fog = if quad.destination_blend == 2 { 2. } else { 1. };
                 compact.push(QuadRecord {
-                    positions: quad.positions.map(|position| {
-                        [position[0], position[1], position[2], 1.]
-                    }),
+                    positions: quad
+                        .positions
+                        .map(|position| [position[0], position[1], position[2], 1.]),
                     uvs: quad.uv,
                     colors: std::array::from_fn(|corner| {
-                        quad.vertex_colors.map_or(quad.color, |colors| colors[corner])
+                        quad.vertex_colors
+                            .map_or(quad.color, |colors| colors[corner])
                     }),
                     fog: [fog, 0., 0., 0.],
                 });
@@ -833,10 +828,7 @@ impl Draw {
                     .then_with(|| b.pipeline.write_depth.cmp(&a.pipeline.write_depth))
                     .then_with(|| a.priority.cmp(&b.priority))
                     .then_with(|| {
-                        a.pipeline
-                            .depth_test
-                            .cmp(&b.pipeline.depth_test)
-                            .reverse()
+                        a.pipeline.depth_test.cmp(&b.pipeline.depth_test).reverse()
                     })
                     .then_with(|| a.pipeline.source.cmp(&b.pipeline.source))
                     .then_with(|| a.pipeline.destination.cmp(&b.pipeline.destination))
@@ -852,7 +844,10 @@ impl Draw {
         self.group_order_keys
             .extend(groups.iter().map(|group| group.key.clone()));
 
-        let segment_count = groups.iter().map(|group| group.segments.len()).sum::<usize>();
+        let segment_count = groups
+            .iter()
+            .map(|group| group.segments.len())
+            .sum::<usize>();
         if self.buckets.len() + segment_count > BUCKET_CACHE_LIMIT {
             self.buckets.clear();
         }
@@ -874,8 +869,7 @@ impl Draw {
                     ) {
                         Ok(texture) => {
                             let view = texture.create_view(&Default::default());
-                            let emissive_color =
-                                model_texture_gpu::sample_emissive_rgb(&bytes);
+                            let emissive_color = model_texture_gpu::sample_emissive_rgb(&bytes);
                             self.textures.insert(
                                 key.texture,
                                 TextureEntry {
@@ -1003,7 +997,11 @@ impl Draw {
             });
         }
         if !self.quad_upload.is_empty() {
-            queue.write_buffer(&self.quad_buffer, 0, bytemuck::cast_slice(&self.quad_upload));
+            queue.write_buffer(
+                &self.quad_buffer,
+                0,
+                bytemuck::cast_slice(&self.quad_upload),
+            );
         }
 
         let required_meshes = self.mesh_upload.len().max(1);
@@ -1020,7 +1018,11 @@ impl Draw {
             );
         }
         if !self.mesh_upload.is_empty() {
-            queue.write_buffer(&self.mesh_buffer, 0, bytemuck::cast_slice(&self.mesh_upload));
+            queue.write_buffer(
+                &self.mesh_buffer,
+                0,
+                bytemuck::cast_slice(&self.mesh_upload),
+            );
         }
         Ok(())
     }
@@ -1035,7 +1037,9 @@ impl Draw {
     pub fn draw<'a>(&'a self, pass: &mut wgpu::RenderPass<'a>) {
         let mut last_pipeline = None;
         for draw in &self.order {
-            let Some(key) = self.order_keys.get(draw.key_index) else { continue; };
+            let Some(key) = self.order_keys.get(draw.key_index) else {
+                continue;
+            };
             let (Some(bucket), Some(pipeline)) =
                 (self.buckets.get(key), self.pipelines.get(&key.pipeline))
             else {
@@ -1065,7 +1069,9 @@ impl Draw {
         current_vp: [[f32; 4]; 4],
         extent: (u32, u32),
     ) {
-        let Some(params) = self.last_params else { return; };
+        let Some(params) = self.last_params else {
+            return;
+        };
         let previous = self.prev_motion_vp.unwrap_or(current_vp);
         self.prev_motion_vp = Some(current_vp);
         queue.write_buffer(
@@ -1081,8 +1087,13 @@ impl Draw {
         let mut last = None;
         for draw in &self.order {
             let Some(key) = self.order_keys.get(draw.key_index) else { continue; };
-            if key.pipeline.write_depth { continue; }
-            let motion = PipelineKey { motion: true, ..key.pipeline };
+            if key.pipeline.write_depth {
+                continue;
+            }
+            let motion = PipelineKey {
+                motion: true,
+                ..key.pipeline
+            };
             let (Some(bucket), Some(pipeline)) =
                 (self.buckets.get(key), self.pipelines.get(&motion))
             else {
@@ -1399,7 +1410,8 @@ mod tests {
                     vertex([-1., -1., 0.]),
                     vertex([3., -1., 0.]),
                     vertex([-1., 3., 0.]),
-                ].into(),
+                ]
+                .into(),
                 write_depth: false,
                 material: Some(material),
             }),
@@ -1964,14 +1976,19 @@ mod tests {
         assert_eq!(draw.order.len(), 3, "four quads collapse into three groups");
         assert_eq!(draw.vertex_count(), 24);
         assert_eq!(draw.order_keys[draw.order[0].key_index].layer, 0);
-        assert!(draw.order_keys[draw.order[0].key_index].pipeline.depth_test, "depth-tested first");
+        assert!(
+            draw.order_keys[draw.order[0].key_index].pipeline.depth_test,
+            "depth-tested first"
+        );
         assert_eq!(draw.order_keys[draw.order[2].key_index].layer, 1);
         assert_eq!(draw.order[2].count, 2);
         // The second frame reused the cached buffers: every group's buffer can
         // still hold its own draw (a 6-vertex group only needs 8), and the pair
         // that grew to twelve vertices kept a buffer at least that large.
         assert!(draw.order.iter().all(|record| {
-            let Some(key) = draw.order_keys.get(record.key_index) else { return false; };
+            let Some(key) = draw.order_keys.get(record.key_index) else {
+                return false;
+            };
             draw.buckets.contains_key(key)
                 && if key.pipeline.pull {
                     record.first + record.count <= draw.quad_upload.len() as u32
