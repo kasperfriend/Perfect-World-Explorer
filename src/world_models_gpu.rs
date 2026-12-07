@@ -48,7 +48,7 @@ struct Producer {
 const POSE_MODELS_PER_WORKER: usize = 256;
 const MAX_POSE_WORKERS: usize = 16;
 
-type PersistentTask = unsafe fn(usize, usize);
+pub(crate) type PersistentTask = unsafe fn(usize, usize);
 
 struct PersistentJob {
     context: usize,
