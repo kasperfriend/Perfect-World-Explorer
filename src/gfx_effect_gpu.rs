@@ -247,6 +247,9 @@ pub struct Draw {
     order: Vec<DrawOrder>,
     scratch_index: HashMap<BucketKey, usize>,
     scratch_pool: Vec<Vec<Vertex>>,
+    /// Reuse the per-frame grouping and segment containers as well as payload buffers.
+    group_scratch: Vec<EffectGroup>,
+    segment_scratch_pool: Vec<Vec<GroupSegment>>,
     failed: Vec<String>,
 }
 
@@ -560,6 +563,8 @@ impl Draw {
             order: Vec::new(),
             scratch_index: HashMap::new(),
             scratch_pool: Vec::new(),
+            group_scratch: Vec::new(),
+            segment_scratch_pool: Vec::new(),
             failed: Vec::new(),
         })
     }
@@ -710,7 +715,9 @@ impl Draw {
         }
         // Group and order: `RenderLayer` first, then depth-tested quads, then
         // the blend pair and the texture so a group reuses one pipeline.
-        let mut groups: Vec<EffectGroup> = Vec::new();
+        let mut groups = std::mem::take(&mut self.group_scratch);
+        // The previous update returns only empty groups to this scratch vector.
+        groups.clear();
         self.quad_upload.clear();
         self.mesh_upload.clear();
         self.scratch_index.clear();
@@ -750,10 +757,9 @@ impl Draw {
                     Some(position) => *position,
                     None => {
                         self.scratch_index.insert(key.clone(), groups.len());
-                        groups.push(EffectGroup {
-                            key,
-                            segments: Vec::new(),
-                        });
+                        let mut segments = self.segment_scratch_pool.pop().unwrap_or_default();
+                        segments.clear();
+                        groups.push(EffectGroup { key, segments });
                         groups.len() - 1
                     }
                 }
@@ -958,8 +964,8 @@ impl Draw {
 
         // Return CPU scratch allocations to their pools. The two GPU streams
         // are each uploaded once, regardless of the number of texture groups.
-        for group in groups {
-            for segment in group.segments {
+        for mut group in groups.drain(..) {
+            for segment in group.segments.drain(..) {
                 match segment {
                     GroupSegment::Quads(mut records) => {
                         records.clear();
@@ -971,7 +977,13 @@ impl Draw {
                     }
                 }
             }
+            // Keep each group's segment-vector capacity instead of discarding it
+            // at the end of the frame. The largest authored group layout becomes
+            // a reusable high-water mark just like the vertex/quad payload pools.
+            group.segments.clear();
+            self.segment_scratch_pool.push(group.segments);
         }
+        self.group_scratch = groups;
 
         let required_quads = self.quad_upload.len().max(1);
         if required_quads > self.quad_capacity {
