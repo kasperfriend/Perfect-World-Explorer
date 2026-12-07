@@ -323,6 +323,9 @@ pub struct TerrainGpu {
     scratch_records: Vec<crate::indirect_args::DrawIndexedArgs>,
     last_near_runs: Vec<(u32, u32)>,
     last_far_runs: Vec<(u32, u32)>,
+    bundle_format: wgpu::TextureFormat,
+    normal_bundle: wgpu::RenderBundle,
+    reflect_bundle: wgpu::RenderBundle,
 }
 /// Owned worker result; dropped immediately after upload, never retained as a CPU mirror.
 pub struct TerrainUpload {
@@ -1591,7 +1594,7 @@ impl TerrainGpu {
             }),
             crate::mem_stats::Category::Other,
         );
-        Ok(Self {
+        let mut terrain_gpu = Self {
             pipeline,
             far_pipeline,
             shared,
@@ -1632,8 +1635,108 @@ impl TerrainGpu {
             scratch_records: Vec::new(),
             last_near_runs: Vec::new(),
             last_far_runs: Vec::new(),
-        })
+            bundle_format: format,
+            normal_bundle: device.create_render_bundle(&wgpu::RenderBundleDescriptor { label: Some("terrain normal placeholder") }),
+            reflect_bundle: device.create_render_bundle(&wgpu::RenderBundleDescriptor { label: Some("terrain reflection placeholder") }),
+        };
+        terrain_gpu.record_gpu_culled_bundles(device);
+        Ok(terrain_gpu)
     }
+    /// Record the stable GPU-culling draw stream for both scene bindings.
+    /// The command buffers themselves are rewritten by compute each frame; only
+    /// their handles, pipeline state and span count are captured here.
+    fn record_gpu_culled_bundles(&mut self, device: &wgpu::Device) {
+        fn record(
+            device: &wgpu::Device,
+            format: wgpu::TextureFormat,
+            pipeline: &wgpu::RenderPipeline,
+            far_pipeline: &wgpu::RenderPipeline,
+            bind: &wgpu::BindGroup,
+            far: Option<&FarGpu>,
+            near_vertex: &wgpu::Buffer,
+            near_index: &wgpu::Buffer,
+            far_args: &wgpu::Buffer,
+            far_count: u32,
+            near_args: &wgpu::Buffer,
+            near_count: u32,
+            label: &'static str,
+        ) -> wgpu::RenderBundle {
+            let color_formats = [Some(format)];
+            let mut encoder = device.create_render_bundle_encoder(
+                &wgpu::RenderBundleEncoderDescriptor {
+                    label: Some(label),
+                    color_formats: &color_formats,
+                    depth_stencil: Some(wgpu::RenderBundleDepthStencil {
+                        format: wgpu::TextureFormat::Depth32Float,
+                        depth_read_only: false,
+                        stencil_read_only: true,
+                    }),
+                    sample_count: 1,
+                    multiview: None,
+                },
+            );
+            if let Some(far) = far {
+                if far_count > 0 {
+                    encoder.set_pipeline(far_pipeline);
+                    encoder.set_bind_group(0, bind, &[]);
+                    encoder.set_vertex_buffer(0, far.vertex.slice(..));
+                    encoder.set_index_buffer(far.index.slice(..), wgpu::IndexFormat::Uint32);
+                    for index in 0..far_count {
+                        encoder.draw_indexed_indirect(
+                            far_args,
+                            index as u64 * crate::indirect_args::DRAW_ARGS,
+                        );
+                    }
+                }
+            }
+            if near_count > 0 {
+                encoder.set_pipeline(pipeline);
+                encoder.set_bind_group(0, bind, &[]);
+                encoder.set_vertex_buffer(0, near_vertex.slice(..));
+                encoder.set_index_buffer(near_index.slice(..), wgpu::IndexFormat::Uint32);
+                for index in 0..near_count {
+                    encoder.draw_indexed_indirect(
+                        near_args,
+                        index as u64 * crate::indirect_args::DRAW_ARGS,
+                    );
+                }
+            }
+            encoder.finish(&wgpu::RenderBundleDescriptor { label: Some(label) })
+        }
+
+        let (near_vertex, near_index, _) = self.near_arena.mesh();
+        self.normal_bundle = record(
+            device,
+            self.bundle_format,
+            &self.pipeline,
+            &self.far_pipeline,
+            &self.bind,
+            self.far.as_ref(),
+            near_vertex,
+            near_index,
+            &self.far_args,
+            self.far_cull_span_count,
+            &self.near_args,
+            self.near_cull_span_count,
+            "terrain GPU culled normal",
+        );
+        self.reflect_bundle = record(
+            device,
+            self.bundle_format,
+            &self.pipeline,
+            &self.far_pipeline,
+            &self.reflect_bind,
+            self.far.as_ref(),
+            near_vertex,
+            near_index,
+            &self.far_args,
+            self.far_cull_span_count,
+            &self.near_args,
+            self.near_cull_span_count,
+            "terrain GPU culled reflection",
+        );
+    }
+
     /// Refresh stable GPU slots for the resident terrain blocks. Blocks whose
     /// geometry fingerprint is unchanged retain their slot and upload no bytes.
     pub fn update_block_arena(
@@ -1642,7 +1745,9 @@ impl TerrainGpu {
         queue: &wgpu::Queue,
         blocks: &[crate::terrain_residency::BlockSnapshot],
     ) -> Result<(usize, usize, Vec<crate::terrain_residency::Span>), String> {
-        self.near_arena.update(device, queue, blocks)
+        let result = self.near_arena.update(device, queue, blocks);
+        self.record_gpu_culled_bundles(device);
+        result
     }
 
     /// Upload immutable per-block culling bounds when terrain residency changes.
@@ -1785,6 +1890,7 @@ impl TerrainGpu {
             self.far_cull_bind = None;
         }
         self.far_cull_span_count = far_count as u32;
+        self.record_gpu_culled_bundles(device);
     }
 
     /// Whether this adapter and the persisted environment switch select the
@@ -1866,6 +1972,7 @@ impl TerrainGpu {
         self.far = upload.far.as_ref().map(|mesh| FarGpu::upload(device, mesh));
         self.last_near_runs.clear();
         self.last_far_runs.clear();
+        self.record_gpu_culled_bundles(device);
         Ok(())
     }
     /// `runs` is the per-view visibility result (`block+0x74`): `None` draws the
@@ -2093,6 +2200,14 @@ impl TerrainGpu {
         runs: Option<&[(u32, u32)]>,
         far_runs: Option<&[(u32, u32)]>,
     ) {
+        if self.gpu_culled_near && self.gpu_culled_far {
+            p.execute_bundles(std::iter::once(if reflected {
+                &self.reflect_bundle
+            } else {
+                &self.normal_bundle
+            }));
+            return;
+        }
         let bind = if reflected {
             &self.reflect_bind
         } else {
