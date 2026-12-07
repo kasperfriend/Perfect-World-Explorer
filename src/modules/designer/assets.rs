@@ -329,8 +329,9 @@ fn default_design_from_optional_ini(
     bytes: Option<&[u8]>,
 ) -> Result<(CharacterDesign, bool), String> {
     match bytes {
-        Some(bytes) => CharacterDesign::from_default_ini(class, gender, bytes)
-            .map(|design| (design, false)),
+        Some(bytes) => {
+            CharacterDesign::from_default_ini(class, gender, bytes).map(|design| (design, false))
+        }
         None => Ok((CharacterDesign::new(class, gender), true)),
     }
 }

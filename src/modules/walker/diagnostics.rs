@@ -16,11 +16,11 @@ use std::{
 
 use crate::{
     client_detect,
+    model_asset::{ModelAsset, SkinAsset},
     modules::designer::{
         assets::Assets,
         catalog::{class_name_for_id, Class, Gender},
     },
-    model_asset::{ModelAsset, SkinAsset},
 };
 
 const REPORT_NAME: &str = "Walker-Client-Diagnostics.txt";
@@ -66,19 +66,28 @@ impl Diagnostics {
                 self.selecting = true;
             }
             if ui
-                .add_enabled(!self.scanning && !self.folders.is_empty(), egui::Button::new("Scan selected clients"))
+                .add_enabled(
+                    !self.scanning && !self.folders.is_empty(),
+                    egui::Button::new("Scan selected clients"),
+                )
                 .clicked()
             {
                 self.start_scan();
             }
             if ui
-                .add_enabled(!self.scanning && self.report.is_some(), egui::Button::new("Export to text file"))
+                .add_enabled(
+                    !self.scanning && self.report.is_some(),
+                    egui::Button::new("Export to text file"),
+                )
                 .clicked()
             {
                 self.export_report();
             }
             if ui
-                .add_enabled(!self.scanning && !self.folders.is_empty(), egui::Button::new("Clear list"))
+                .add_enabled(
+                    !self.scanning && !self.folders.is_empty(),
+                    egui::Button::new("Clear list"),
+                )
                 .clicked()
             {
                 self.folders.clear();
@@ -91,7 +100,10 @@ impl Diagnostics {
             ui.label("Or add a path:");
             ui.text_edit_singleline(&mut self.path_input);
             if ui
-                .add_enabled(!self.scanning && !self.path_input.trim().is_empty(), egui::Button::new("Add"))
+                .add_enabled(
+                    !self.scanning && !self.path_input.trim().is_empty(),
+                    egui::Button::new("Add"),
+                )
                 .clicked()
             {
                 let path = PathBuf::from(self.path_input.trim());
@@ -105,7 +117,10 @@ impl Diagnostics {
         }
 
         ui.separator();
-        ui.label(format!("Selected clients: {} / {MAX_CLIENTS}", self.folders.len()));
+        ui.label(format!(
+            "Selected clients: {} / {MAX_CLIENTS}",
+            self.folders.len()
+        ));
         egui::ScrollArea::vertical()
             .id_source("walker_diagnostics_client_folders")
             .max_height(170.0)
@@ -153,7 +168,11 @@ impl Diagnostics {
         if let Some(report) = &self.report {
             ui.separator();
             ui.heading("Scan results");
-            ui.label(egui::RichText::new(format!("{} client(s) scanned", report.summaries.len())).small().weak());
+            ui.label(
+                egui::RichText::new(format!("{} client(s) scanned", report.summaries.len()))
+                    .small()
+                    .weak(),
+            );
             egui::ScrollArea::vertical()
                 .id_source("walker_diagnostics_summary")
                 .max_height(210.0)
@@ -165,7 +184,15 @@ impl Diagnostics {
                         });
                     }
                 });
-            ui.label(egui::RichText::new(format!("Export destination: {}", crate::app_paths::root_dir().join(REPORT_NAME).display())).small().weak().monospace());
+            ui.label(
+                egui::RichText::new(format!(
+                    "Export destination: {}",
+                    crate::app_paths::root_dir().join(REPORT_NAME).display()
+                ))
+                .small()
+                .weak()
+                .monospace(),
+            );
         }
         ui.label(
             egui::RichText::new(
@@ -228,7 +255,11 @@ impl Diagnostics {
             return;
         }
         let key = normalized_path(&path);
-        if self.pending_folders.iter().any(|existing| normalized_path(existing) == key) {
+        if self
+            .pending_folders
+            .iter()
+            .any(|existing| normalized_path(existing) == key)
+        {
             self.status = "That client folder is already selected.".into();
             return;
         }
@@ -245,7 +276,11 @@ impl Diagnostics {
             return;
         }
         let key = normalized_path(&path);
-        if self.folders.iter().any(|existing| normalized_path(existing) == key) {
+        if self
+            .folders
+            .iter()
+            .any(|existing| normalized_path(existing) == key)
+        {
             self.status = "That client folder is already in the list.".into();
             return;
         }
@@ -280,7 +315,9 @@ impl Diagnostics {
     }
 
     fn export_report(&mut self) {
-        let Some(report) = &self.report else { return; };
+        let Some(report) = &self.report else {
+            return;
+        };
         let output = crate::app_paths::root_dir().join(REPORT_NAME);
         match fs::write(&output, &report.text) {
             Ok(()) => self.status = format!("Export complete: {}", output.display()),
@@ -295,7 +332,10 @@ impl Diagnostics {
             Some(Ok(Ok(report))) => {
                 self.scanning = false;
                 self.result_rx = None;
-                self.status = format!("Scan complete: {} client(s). Review the summaries, then export when ready.", report.summaries.len());
+                self.status = format!(
+                    "Scan complete: {} client(s). Review the summaries, then export when ready.",
+                    report.summaries.len()
+                );
                 self.report = Some(report);
             }
             Some(Ok(Err(error))) => {
@@ -405,11 +445,22 @@ Add-Type -TypeDefinition $source
 [MultiFolderPicker]::Pick() | ForEach-Object { [Console]::WriteLine($_) }
 "#;
     let output = Command::new("powershell.exe")
-        .args(["-NoProfile", "-STA", "-WindowStyle", "Hidden", "-Command", script])
+        .args([
+            "-NoProfile",
+            "-STA",
+            "-WindowStyle",
+            "Hidden",
+            "-Command",
+            script,
+        ])
         .creation_flags(CREATE_NO_WINDOW)
         .output();
-    let Ok(output) = output else { return Vec::new(); };
-    if !output.status.success() { return Vec::new(); }
+    let Ok(output) = output else {
+        return Vec::new();
+    };
+    if !output.status.success() {
+        return Vec::new();
+    }
     String::from_utf8_lossy(&output.stdout)
         .lines()
         .map(str::trim)
@@ -427,8 +478,12 @@ repeat with selectedFolder in selectedFolders
 end repeat
 return outputText"#;
     let output = Command::new("osascript").args(["-e", script]).output();
-    let Ok(output) = output else { return Vec::new(); };
-    if !output.status.success() { return Vec::new(); }
+    let Ok(output) = output else {
+        return Vec::new();
+    };
+    if !output.status.success() {
+        return Vec::new();
+    }
     String::from_utf8_lossy(&output.stdout)
         .lines()
         .map(str::trim)
@@ -450,11 +505,19 @@ fn pick_client_folders() -> Vec<PathBuf> {
         .output()
         .or_else(|_| {
             Command::new("kdialog")
-                .args(["--getexistingdirectory", ".", "Select a Perfect World client folder"])
+                .args([
+                    "--getexistingdirectory",
+                    ".",
+                    "Select a Perfect World client folder",
+                ])
                 .output()
         });
-    let Ok(output) = output else { return Vec::new(); };
-    if !output.status.success() { return Vec::new(); }
+    let Ok(output) = output else {
+        return Vec::new();
+    };
+    if !output.status.success() {
+        return Vec::new();
+    }
     String::from_utf8_lossy(&output.stdout)
         .lines()
         .map(str::trim)
@@ -476,7 +539,8 @@ fn build_report(folders: &[PathBuf]) -> DiagnosticReport {
     writeln!(
         out,
         "No client assets are copied into this report. Per-client output is intentionally bounded."
-    ).unwrap();
+    )
+    .unwrap();
 
     for (index, selected) in folders.iter().take(MAX_CLIENTS).enumerate() {
         writeln!(out, "\n{}", "=".repeat(76)).unwrap();
@@ -489,9 +553,13 @@ fn build_report(folders: &[PathBuf]) -> DiagnosticReport {
             out,
             "\n{} additional selected folder(s) were skipped; the report limit is {MAX_CLIENTS}.",
             folders.len() - MAX_CLIENTS
-        ).unwrap();
+        )
+        .unwrap();
     }
-    DiagnosticReport { text: out, summaries }
+    DiagnosticReport {
+        text: out,
+        summaries,
+    }
 }
 
 fn has_client_markers(folder: &Path) -> bool {
@@ -533,12 +601,20 @@ fn append_client_report(out: &mut String, selected: &Path) -> String {
     writeln!(out, "\n[Client identity and data]").unwrap();
     let identity_report = scan.report();
     out.push_str(&identity_report);
-    let identity_summary = identity_report.lines()
+    let identity_summary = identity_report
+        .lines()
         .filter(|line| !line.trim().is_empty())
         .take(4)
         .collect::<Vec<_>>()
         .join(" · ");
-    let mut summary = format!("{} — {}", selected.file_name().and_then(|name| name.to_str()).unwrap_or("Client"), compact(&identity_summary, 260));
+    let mut summary = format!(
+        "{} — {}",
+        selected
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("Client"),
+        compact(&identity_summary, 260)
+    );
 
     writeln!(out, "\n[Walker catalogue]").unwrap();
     match Assets::open(&element) {
@@ -550,7 +626,8 @@ fn append_client_report(out: &mut String, selected: &Path) -> String {
                 out,
                 "elements.data: {}",
                 elements_version.as_deref().unwrap_or("not detected")
-            ).unwrap();
+            )
+            .unwrap();
             writeln!(
                 out,
                 "Catalogue records: weapons={}, armor={}, fashion={}, face textures={}, face shapes={}, hair={}, flights={}, mounts={}",
@@ -593,16 +670,27 @@ fn append_client_report(out: &mut String, selected: &Path) -> String {
                         out,
                         "Class IDs beyond Walker's mapped legacy rigs: {}",
                         newer.join(", ")
-                    ).unwrap();
+                    )
+                    .unwrap();
                 }
             }
             summary.push_str(&format!(
                 " · Catalogue: {} weapons, {} armor, {} fashion, {} mounts, {} flights",
-                catalogue.weapons.len(), catalogue.armor.len(), catalogue.fashion.len(),
-                catalogue.mounts.len(), catalogue.flights.len()
+                catalogue.weapons.len(),
+                catalogue.armor.len(),
+                catalogue.fashion.len(),
+                catalogue.mounts.len(),
+                catalogue.flights.len()
             ));
             if !class_ids.is_empty() {
-                summary.push_str(&format!(" · Class IDs: {}", class_ids.iter().map(|id| id.to_string()).collect::<Vec<_>>().join(", ")));
+                summary.push_str(&format!(
+                    " · Class IDs: {}",
+                    class_ids
+                        .iter()
+                        .map(|id| id.to_string())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ));
             }
             if let Some(warning) = &assets.catalog_warning {
                 writeln!(out, "Catalogue/archive warning: {}", compact(warning, 700)).unwrap();
@@ -625,12 +713,17 @@ fn append_client_report(out: &mut String, selected: &Path) -> String {
                 out,
                 "Could not initialize the Walker asset readers: {}",
                 compact(&error, 1200)
-            ).unwrap();
+            )
+            .unwrap();
             writeln!(
                 out,
                 "Rig-level results are unavailable because the model archive could not be opened."
-            ).unwrap();
-            summary.push_str(&format!(" · Walker assets unavailable: {}", compact(&error, 180)));
+            )
+            .unwrap();
+            summary.push_str(&format!(
+                " · Walker assets unavailable: {}",
+                compact(&error, 180)
+            ));
         }
     }
     summary
@@ -672,7 +765,11 @@ fn append_character_rig(
     ).unwrap();
     writeln!(out, "  body ECM: {}", body_path).unwrap();
     if !default_ini_present {
-        writeln!(out, "  default INI missing: {default_path}; neutral customization values are used").unwrap();
+        writeln!(
+            out,
+            "  default INI missing: {default_path}; neutral customization values are used"
+        )
+        .unwrap();
     }
     if let Err(error) = &default_design {
         writeln!(out, "  default design: {}", compact(error, 420)).unwrap();
@@ -687,7 +784,8 @@ fn append_character_rig(
                 .map(u16::to_string)
                 .collect::<Vec<_>>()
                 .join(", ")
-        ).unwrap();
+        )
+        .unwrap();
     }
 
     let body_status = skin_status(assets, &body_skin, texture_cache);
@@ -713,7 +811,8 @@ fn append_character_rig(
                 body.skeleton.joints.len(),
                 body.skeleton.hooks.len(),
                 body.skeleton.embedded_tracks.len()
-            ).unwrap();
+            )
+            .unwrap();
             let external = body
                 .model
                 .actions
@@ -739,9 +838,14 @@ fn append_character_rig(
                 external,
                 loaded,
                 missing
-            ).unwrap();
+            )
+            .unwrap();
             if missing > 0 {
-                writeln!(out, "  missing/invalid external action tracks (up to {MAX_TRACK_EXAMPLES}):").unwrap();
+                writeln!(
+                    out,
+                    "  missing/invalid external action tracks (up to {MAX_TRACK_EXAMPLES}):"
+                )
+                .unwrap();
                 let mut shown = 0;
                 for (index, action) in body.model.actions.iter().enumerate() {
                     if action.track_file.is_empty()
@@ -770,7 +874,8 @@ fn append_character_rig(
                         out,
                         "    … {} additional track warning(s) omitted",
                         warnings.len() - MAX_TRACK_EXAMPLES
-                    ).unwrap();
+                    )
+                    .unwrap();
                 }
             }
         }
@@ -822,7 +927,12 @@ fn append_character_rig(
                             writeln!(
                                 out,
                                 "  model draw preparation FAILED: {}",
-                                render_errors.iter().take(4).cloned().collect::<Vec<_>>().join("; ")
+                                render_errors
+                                    .iter()
+                                    .take(4)
+                                    .cloned()
+                                    .collect::<Vec<_>>()
+                                    .join("; ")
                             )
                             .unwrap();
                         }
@@ -835,7 +945,10 @@ fn append_character_rig(
                     .unwrap(),
                 }
 
-                match character.gfx.quads(&character.assembly, &character.posed.pose) {
+                match character
+                    .gfx
+                    .quads(&character.assembly, &character.posed.pose)
+                {
                     Ok(quads) => {
                         let paths = quads
                             .iter()
@@ -968,7 +1081,12 @@ fn skin_status(
                 if !missing.is_empty() {
                     status.push_str(&format!(
                         "; missing: {}",
-                        missing.iter().take(3).cloned().collect::<Vec<_>>().join("; ")
+                        missing
+                            .iter()
+                            .take(3)
+                            .cloned()
+                            .collect::<Vec<_>>()
+                            .join("; ")
                     ));
                     if missing.len() > 3 {
                         status.push_str(&format!("; {} more missing", missing.len() - 3));
@@ -1016,10 +1134,8 @@ mod tests {
 
     #[test]
     fn nested_element_folder_is_found_when_world_maps_are_absent() {
-        let root = std::env::temp_dir().join(format!(
-            "pwe-walker-diagnostics-{}",
-            std::process::id()
-        ));
+        let root =
+            std::env::temp_dir().join(format!("pwe-walker-diagnostics-{}", std::process::id()));
         let element = root.join("element");
         fs::create_dir_all(element.join("data")).unwrap();
         fs::write(element.join("models.pck"), b"placeholder").unwrap();
@@ -1038,7 +1154,9 @@ mod tests {
         let report = build_report(&folders);
         assert!(report.text.contains("CLIENT 1"));
         assert!(report.text.contains("CLIENT 12"));
-        assert!(report.text.contains("2 additional selected folder(s) were skipped"));
+        assert!(report
+            .text
+            .contains("2 additional selected folder(s) were skipped"));
         assert!(!report.text.contains("CLIENT 13"));
         assert_eq!(report.summaries.len(), MAX_CLIENTS);
     }

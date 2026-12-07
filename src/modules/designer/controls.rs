@@ -456,7 +456,6 @@ pub(crate) fn show(
                 &mut design.customize.face.color_moustache,
             );
         });
-
     }
 
     egui::CollapsingHeader::new("Armor, fashion and weapons").show(ui, |ui| {

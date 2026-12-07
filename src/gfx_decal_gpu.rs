@@ -84,8 +84,7 @@ impl Draw {
         quads: &[gfx_decal::Quad],
         read: impl FnMut(&str) -> Result<Vec<u8>, String>,
     ) -> Result<Self, String> {
-        Self::new_internal(device, queue, format, depth, quads, read, false)
-            .map(|(draw, _)| draw)
+        Self::new_internal(device, queue, format, depth, quads, read, false).map(|(draw, _)| draw)
     }
 
     /// Build the available static decal subset without allowing an absent or

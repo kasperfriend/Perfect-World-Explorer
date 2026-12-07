@@ -1324,9 +1324,8 @@ impl Walker {
                 {
                     Ok(quads) => (quads, true),
                     Err(error) => {
-                        initialization_warnings.push(format!(
-                            "static character GFX decals skipped: {error}"
-                        ));
+                        initialization_warnings
+                            .push(format!("static character GFX decals skipped: {error}"));
                         (Vec::new(), false)
                     }
                 };

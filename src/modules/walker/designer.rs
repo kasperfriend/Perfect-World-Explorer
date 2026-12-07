@@ -112,7 +112,9 @@ impl Designer {
             Ok(design) => {
                 self.design = design;
                 self.initialized = true;
-                self.status = if assets.catalog.weapons.is_empty() && assets.catalog.armor.is_empty() {
+                self.status = if assets.catalog.weapons.is_empty()
+                    && assets.catalog.armor.is_empty()
+                {
                     "Walker body loaded. This client's elements.data catalogue is not readable yet, so catalogue-only starter equipment is omitted.".into()
                 } else {
                     "Authentic client-compatible level-one preview equipment equipped.".into()
