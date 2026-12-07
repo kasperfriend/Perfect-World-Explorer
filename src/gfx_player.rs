@@ -412,7 +412,6 @@ fn build_model_meshes(
 
 /// Camera basis handed to the player so billboards face the viewer.
 #[derive(Clone, Copy, Debug)]
-#[derive(Clone, Copy, Debug)]
 pub struct View {
     pub position: Vec3,
     pub right: Vec3,
@@ -1599,6 +1598,8 @@ impl Player {
         let mut warnings: Vec<String> = Vec::new();
         let mut elements = Vec::with_capacity(root.elements.len());
         let mut textures = Vec::new();
+        let mut texture_intern: std::collections::HashMap<String, std::sync::Arc<str>> =
+            std::collections::HashMap::new();
         let mut next_model_slot = 0usize;
         for (index, element) in root.elements.iter().enumerate() {
             let model_slot = if matches!(element.spec, Spec::Model(_)) {
@@ -1610,10 +1611,14 @@ impl Player {
             };
             let texture = if !element.common.texture.is_empty() {
                 let path = texture_path(&element.common.texture)?;
-                if !textures.contains(&path) {
+                if let Some(interned) = texture_intern.get(&path) {
+                    Some(std::sync::Arc::clone(interned))
+                } else {
                     textures.push(path.clone());
+                    let interned = std::sync::Arc::<str>::from(path.as_str());
+                    texture_intern.insert(path, std::sync::Arc::clone(&interned));
+                    Some(interned)
                 }
-                Some(std::sync::Arc::<str>::from(path))
             } else {
                 None
             };
@@ -4933,7 +4938,7 @@ fn emit_model(
             continue;
         }
         out.push(EffectQuad {
-            texture: std::sync::Arc::<str>::from(mesh.texture.as_str()),
+            texture: std::sync::Arc::clone(&mesh.texture),
             source_blend: context.common.source_blend,
             destination_blend: context.common.destination_blend,
             depth_test: depth_test(context.common, context.version),
