@@ -2,6 +2,7 @@ name: PR checks and Windows build
 
 on:
   pull_request:
+    types: [opened, reopened, synchronize, edited, ready_for_review]
   push:
     branches: [main]
   workflow_dispatch:
