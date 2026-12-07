@@ -97,7 +97,13 @@ impl PersistentWorkerPool {
 
 /// Run disjoint work on persistent process-lifetime workers. The caller-owned
 /// context remains alive until every worker acknowledges completion.
-fn run_persistent_tasks(context: usize, task: PersistentTask, workers: usize) {
+pub(crate) fn persistent_worker_count(work_items: usize) -> usize {
+    work_items
+        .min(PersistentWorkerPool::shared().senders.len())
+        .max(1)
+}
+
+pub(crate) fn run_persistent_tasks(context: usize, task: PersistentTask, workers: usize) {
     let pool = PersistentWorkerPool::shared();
     let workers = workers.min(pool.senders.len());
     if workers == 0 {
