@@ -12,10 +12,10 @@ use crate::{
 };
 use sha2::Digest;
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::{BTreeMap, HashMap},
     fs::File,
     path::Path,
-    sync::atomic::{AtomicUsize, Ordering},
+    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 #[path = "terrain_cutoff.rs"]
 mod cutoff_residency;
@@ -192,8 +192,10 @@ fn mark_hooked_pose_slot(slots: &mut [bool], slot_index: usize) {
     }
 }
 
-fn insert_pose_update_index(indices: &mut BTreeSet<usize>, index: usize) {
-    indices.insert(index);
+fn insert_pose_update_index(indices: &mut Vec<usize>, index: usize) {
+    if let Err(position) = indices.binary_search(&index) {
+        indices.insert(position, index);
+    }
 }
 
 /// Advance per-pass slot markers without clearing arrays proportional to the
@@ -778,11 +780,11 @@ mod draw_visibility_cache_tests {
 
     #[test]
     fn pose_update_indices_remain_sorted_and_unique() {
-        let mut indices = BTreeSet::from([1, 4, 9]);
+        let mut indices = vec![1, 4, 9];
         insert_pose_update_index(&mut indices, 4);
         insert_pose_update_index(&mut indices, 7);
         insert_pose_update_index(&mut indices, 0);
-        assert_eq!(indices.into_iter().collect::<Vec<_>>(), vec![0, 1, 4, 7, 9]);
+        assert_eq!(indices, vec![0, 1, 4, 7, 9]);
     }
 
     #[test]
@@ -1619,7 +1621,7 @@ pub struct World {
     /// this module is also compiled into binaries whose crate root has no
     /// `navigation` (the shipped survey tools), and the query is all the effect
     /// pass needs anyway.
-    terrain: Option<Box<dyn Fn(f32, f32) -> Option<f32> + Send>>,
+    terrain: Option<Box<dyn Fn(f32, f32) -> Option<f32> + Send + Sync>>,
     producers: Vec<Producer>,
     /// Model-event hooks can move producer positions after every pose update.
     /// Hook-free scene placements keep their activation result until the view,
@@ -1630,9 +1632,7 @@ pub struct World {
     /// Only these parent models need off-screen poses for hook-attached effects.
     hooked_pose_slots: Vec<bool>,
     /// Ordered set of models whose playback clock or effect hook needs per-frame work.
-    pose_update_indices: BTreeSet<usize>,
-    /// Reusable sorted index snapshot shared with persistent pose workers.
-    pose_update_scratch: Vec<usize>,
+    pose_update_indices: Vec<usize>,
     producer_activation_key: Option<ProducerActivationKey>,
     /// Only scene effects currently carry attenuation; model-event producers
     /// keep authored alpha. Indices avoid scanning every non-attenuating event.
@@ -1924,7 +1924,7 @@ impl World {
             hooked_producer_indices: Vec::new(),
             hooked_pose_slots,
             pose_update_indices,
-            pose_update_scratch: Vec::new(),
+
             producer_activation_key: None,
             attenuating_producers: Vec::new(),
             attenuation_key: None,
@@ -2775,18 +2775,18 @@ impl World {
     /// the first frame.
     pub fn set_terrain<F>(&mut self, height: F)
     where
-        F: Fn(f32, f32) -> Option<f32> + Send + 'static,
+        F: Fn(f32, f32) -> Option<f32> + Send + Sync + 'static,
     {
-        let broken = std::cell::Cell::new(false);
+        let broken = AtomicBool::new(false);
         self.terrain = Some(Box::new(move |x: f32, z: f32| {
-            if broken.get() {
+            if broken.load(Ordering::Acquire) {
                 return None;
             }
             let read = || height(x, z);
             match std::panic::catch_unwind(std::panic::AssertUnwindSafe(read)) {
                 Ok(value) => value,
                 Err(_) => {
-                    broken.set(true);
+                    broken.store(true, Ordering::Release);
                     None
                 }
             }
@@ -3059,7 +3059,6 @@ impl World {
             slots,
             hooked_pose_slots,
             pose_update_indices,
-            pose_update_scratch,
             simulation_clock,
             resident_bounds,
             pose_culling,
@@ -3071,11 +3070,10 @@ impl World {
         let bounds = *resident_bounds;
         let defer_non_hook_poses = *pose_culling;
 
-        // Static slots never enter this list. The ordered-set snapshot is reused
-        // between frames so the persistent workers touch animated instances only.
-        pose_update_scratch.clear();
-        pose_update_scratch.extend(pose_update_indices.iter().copied());
-        let animated = pose_update_scratch.len();
+        // Static slots never enter this sorted vector. Its order is maintained
+        // only when an animated/hooked model is inserted, avoiding a tree walk and
+        // a copied snapshot on every frame.
+        let animated = pose_update_indices.len();
         let mut total = PoseUpdateStats::default();
         let workers = if animated > POSE_MODELS_PER_WORKER {
             pose_worker_count(animated)
@@ -3090,7 +3088,7 @@ impl World {
                 slots: slots.as_mut_ptr(),
                 assets: assets.assets.as_ptr(),
                 hooked_pose_slots: hooked_pose_slots.as_ptr(),
-                indices: pose_update_scratch.as_ptr(),
+                indices: pose_update_indices.as_ptr(),
                 index_count: animated,
                 worker_count: workers,
                 bounds,
@@ -3109,7 +3107,7 @@ impl World {
                 total.accumulate(*stats);
             }
         } else {
-            for &index in pose_update_scratch.iter() {
+            for &index in pose_update_indices.iter() {
                 let asset_index = assets.instances[index].asset;
                 total.accumulate(advance_pose_index(
                     &mut assets.instances[index],
