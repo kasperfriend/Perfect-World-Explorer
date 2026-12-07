@@ -8829,7 +8829,7 @@ mod tests {
             assert_eq!(meshes.len(), 1, "one mesh for one model element");
             let mut min = [f32::INFINITY; 3];
             let mut max = [f32::NEG_INFINITY; 3];
-            for vertex in &meshes[0].vertices {
+            for vertex in meshes[0].vertices.iter() {
                 for axis in 0..3 {
                     min[axis] = min[axis].min(vertex.position[axis]);
                     max[axis] = max[axis].max(vertex.position[axis]);
@@ -10481,7 +10481,7 @@ mod tests {
         for texture in curves {
             let wanted = texture_path(&texture).unwrap();
             assert!(
-                player.quads().iter().any(|q| q.texture == wanted),
+                player.quads().iter().any(|q| q.texture.as_ref() == wanted.as_str()),
                 "curve texture {wanted} never reached the quad list"
             );
         }
