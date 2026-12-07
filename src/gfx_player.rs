@@ -3783,7 +3783,10 @@ fn push_quad(
         texture: context
             .texture
             .filter(|interned| interned.as_ref() == texture)
-            .map_or_else(|| std::sync::Arc::<str>::from(texture), std::sync::Arc::clone),
+            .map_or_else(
+                || std::sync::Arc::<str>::from(texture),
+                std::sync::Arc::clone,
+            ),
         source_blend: context.common.source_blend,
         destination_blend: context.common.destination_blend,
         depth_test: depth_test(context.common, context.version),
@@ -8040,7 +8043,8 @@ mod tests {
                     uv: [0., 0.],
                     normal: [0., 0., 1.],
                 },
-            ].into(),
+            ]
+            .into(),
             write_depth: false,
             material: None,
         };
@@ -10481,7 +10485,10 @@ mod tests {
         for texture in curves {
             let wanted = texture_path(&texture).unwrap();
             assert!(
-                player.quads().iter().any(|q| q.texture.as_ref() == wanted.as_str()),
+                player
+                    .quads()
+                    .iter()
+                    .any(|q| q.texture.as_ref() == wanted.as_str()),
                 "curve texture {wanted} never reached the quad list"
             );
         }
