@@ -1085,6 +1085,11 @@ impl Manager {
         &self.frame_quads
     }
 
+    /// Discard the published frame when its view could not be reconstructed.
+    pub fn clear_quads(&mut self) {
+        self.frame_quads.clear();
+    }
+
     /// Build the animated root for one visible owner, at most one per call, and
     /// record the failure once if it will not build.
     fn build_one_player(&mut self) {
