@@ -1245,13 +1245,12 @@ struct Params { matrix:mat4x4<f32>, clip_plane:vec4<f32>, camera:vec4<f32>, ligh
 @group(0) @binding(0) var<uniform> p:Params;
 @group(0) @binding(1) var image:texture_2d<f32>;
 @group(0) @binding(2) var image_sampler:sampler;
-struct QuadRecord {
- positions:array<vec4<f32>,4>,
- uvs:array<vec2<f32>,4>,
- colors:array<vec4<f32>,4>,
- fog:vec4<f32>,
-};
-@group(1) @binding(0) var<storage,read> quad_records:array<QuadRecord>;
+// Keep the storage binding flat. Naga/wgpu 0.19 requires dynamic indices
+// to address the runtime-sized storage array itself; dynamically indexing a
+// fixed-size array nested inside a storage struct is rejected by validation.
+// Each CPU QuadRecord is exactly eleven vec4 words: four positions, two packed
+// UV pairs, four colours and one fog word.
+@group(1) @binding(0) var<storage,read> quad_words:array<vec4<f32>>;
 struct Input {
  @location(0) position:vec3<f32>,
  @location(1) uv:vec2<f32>,
@@ -1301,16 +1300,20 @@ fn quad_corner(vertex_index:u32)->u32 {
 }
 @vertex fn vs_quad(@builtin(vertex_index) vertex_index:u32,@builtin(instance_index) instance_index:u32)->Output {
  let corner=quad_corner(vertex_index);
- let quad=quad_records[instance_index];
- let position=quad.positions[corner].xyz;
+ let base=instance_index*11u;
+ let position=quad_words[base+corner].xyz;
+ let uv_pair=quad_words[base+4u+(corner/2u)];
+ let uv=select(uv_pair.xy,uv_pair.zw,(corner%2u)==1u);
+ let colour=quad_words[base+6u+corner];
+ let fog=quad_words[base+10u].x;
  var o:Output;
  o.position=p.matrix*vec4<f32>(position,1.);
  o.world=position;
- o.uv=quad.uvs[corner];
- o.fog=quad.fog.x;
+ o.uv=uv;
+ o.fog=fog;
  // This is the same unlit quad path as `vs`: zero normal and directional
  // constants leave the authored per-corner colour unchanged.
- o.color=model_specular_variant_diffuse(position,vec3<f32>(0.),p.light.xyz,vec3<f32>(0.),vec3<f32>(1.,0.,0.),quad.colors[corner],vec4<f32>(0.),vec4<f32>(0.),vec4<f32>(0.),0.);
+ o.color=model_specular_variant_diffuse(position,vec3<f32>(0.),p.light.xyz,vec3<f32>(0.),vec3<f32>(1.,0.,0.),colour,vec4<f32>(0.),vec4<f32>(0.),vec4<f32>(0.),0.);
  o.specular=model_directional_specular(vec3<f32>(0.),p.light.xyz,p.eye.xyz,0.,vec3<f32>(0.));
  return o;
 }
