@@ -161,8 +161,8 @@ pub struct DataFileInfo {
 ///   tool prints (`27` for the inspected 1.4.2 client, `6`, `12`, `70`, `85`,
 ///   `253`, `267` for other releases). This is the low half of the `u32`.
 /// * the high half is the table-family marker `0x3000`, so the whole word for
-///   the 1.4.2 client is `0x3000_001b` — the exact constant the Librarian and
-///   Designer readers compare against.
+///   the 1.4.2 client is `0x3000_001b` — the exact constant the legacy v27
+///   record-table readers compare against.
 ///
 /// Reading the version out of the high half (or calling the low half a "flag")
 /// is the mistake this struct exists to prevent: it would report v27 as `0x1b`.
@@ -1417,7 +1417,7 @@ fn scan_elements(element: &Path) -> Option<DataFileInfo> {
     let support = if header.is_v27_layout() {
         "v27 layout, read by the Librarian/Designer readers"
     } else {
-        "no v27 reader: element/record tables are reported, not parsed"
+        "non-v27 revision; Walker catalogue support is schema/version dependent"
     };
     info.detail = Some(format!(
         "{} · timestamp 0x{:08x} · family 0x{:04x} · {} bytes",
@@ -1932,7 +1932,7 @@ pub fn scan(selected: &Path) -> Scan {
                 // The exact layout the Designer/Librarian readers implement.
             } else {
                 scan.notes.push(format!(
-                    "elements.data is {}. The world itself does not depend on it, but the Character Designer and Librarian read the v27 layout only, so their sections report the version and stop.",
+                    "elements.data is {}. The world itself does not depend on it. The Librarian's record-table reader remains v27-only; Walker's Character Designer also tries dedicated and bundled versioned schemas, but catalogue options are omitted when the selected file does not match a validated layout. Walker body discovery is independent of elements.data.",
                     header.describe()
                 ));
             }
@@ -2580,9 +2580,11 @@ mod tests {
         assert_eq!(elements.raw, Some(0x3000_001d));
         assert_eq!(elements.version.as_deref(), Some("v29"));
         assert!(
-            scan.notes
-                .iter()
-                .any(|note| note.contains("v29") && note.contains("v27 layout")),
+            scan.notes.iter().any(|note| {
+                note.contains("v29")
+                    && note.contains("versioned schemas")
+                    && note.contains("body discovery is independent")
+            }),
             "{:?}",
             scan.notes
         );

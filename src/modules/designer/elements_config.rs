@@ -49,6 +49,12 @@ struct Layout {
     tables: Vec<Table>,
 }
 
+pub(crate) fn has_bundled_layout(version: u32) -> bool {
+    layouts_for(version)
+        .map(|layouts| !layouts.is_empty())
+        .unwrap_or(false)
+}
+
 pub(crate) fn parse_tables(bytes: &[u8], version: u32) -> Result<ParsedTables, String> {
     let layouts = layouts_for(version)?;
     if layouts.is_empty() {
@@ -262,8 +268,8 @@ fn parse_with_layout(bytes: &[u8], layout: &Layout) -> Result<ParsedTables, Stri
             .map_err(|error| format!("{context} padding: {error}"))?;
         match table.kind {
             TableKind::Conversation => {
-                offset = skip_talk_proc(bytes, offset)
-                    .map_err(|error| format!("{context}: {error}"))?;
+                offset =
+                    skip_talk_proc(bytes, offset).map_err(|error| format!("{context}: {error}"))?;
             }
             TableKind::Special20 => {
                 offset = skip_variable_block(bytes, offset, true)
@@ -275,7 +281,8 @@ fn parse_with_layout(bytes: &[u8], layout: &Layout) -> Result<ParsedTables, Stri
             }
             TableKind::Fixed => {
                 let count = read_u32(bytes, offset)
-                    .map_err(|error| format!("{context} count: {error}"))? as usize;
+                    .map_err(|error| format!("{context} count: {error}"))?
+                    as usize;
                 let start = offset.checked_add(4).ok_or("table offset overflow")?;
                 if table.record_size == 0 {
                     if count != 0 {
@@ -635,7 +642,10 @@ mod tests {
             assert!(!layouts.is_empty(), "missing v{version} layout");
             for layout in layouts {
                 assert!(
-                    layout.tables.iter().any(|table| matches!(table.kind, TableKind::Conversation)),
+                    layout
+                        .tables
+                        .iter()
+                        .any(|table| matches!(table.kind, TableKind::Conversation)),
                     "{} has no TALK_PROC table to exercise",
                     layout.variant
                 );
@@ -646,6 +656,22 @@ mod tests {
                     layout.variant
                 );
             }
+        }
+    }
+
+    #[test]
+    fn reports_the_real_bundled_schema_coverage() {
+        for version in [10, 12, 13, 70, 85, 127, 159] {
+            assert!(
+                has_bundled_layout(version),
+                "expected bundled schema for v{version}"
+            );
+        }
+        for version in [268, 340, 402, 531, 585, 999] {
+            assert!(
+                !has_bundled_layout(version),
+                "unexpected bundled schema for v{version}"
+            );
         }
     }
 

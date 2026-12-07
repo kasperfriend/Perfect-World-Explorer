@@ -14,6 +14,9 @@ pub struct Archive {
     /// Unique (parent-directory, filename) suffixes for external STCK clips.
     /// A None value means more than one archive path shares that suffix.
     track_suffixes: HashMap<String, Option<String>>,
+    /// Unique basenames for STCK clips whose authored directory was relocated.
+    /// A None value means more than one archive entry has the same filename.
+    track_names: HashMap<String, Option<String>>,
     root: Option<PathBuf>,
     label: String,
 }
@@ -41,6 +44,7 @@ impl Archive {
                 package: None,
                 entries: HashMap::new(),
                 track_suffixes: HashMap::new(),
+                track_names: HashMap::new(),
                 root: Some(root.to_path_buf()),
                 label: path
                     .file_name()
@@ -63,13 +67,16 @@ impl Archive {
             .map(|entry| (ecmodel::normalize(&entry.name), entry))
             .collect();
         let mut track_suffixes = HashMap::new();
+        let mut track_names = HashMap::new();
         for path in entries.keys() {
             index_track_suffix(&mut track_suffixes, path);
+            index_track_name(&mut track_names, path);
         }
         Ok(Self {
             package: Some(package),
             entries,
             track_suffixes,
+            track_names,
             root,
             label: path
                 .file_name()
@@ -111,15 +118,36 @@ impl Archive {
         let Some(Some(candidate)) = self.track_suffixes.get(&suffix) else {
             return Ok(None);
         };
-        let entry = self
-            .entries
-            .get(candidate)
-            .ok_or_else(|| {
-                format!(
-                    "indexed track path disappeared from {}: {candidate}",
-                    self.label
-                )
-            })?;
+        let entry = self.entries.get(candidate).ok_or_else(|| {
+            format!(
+                "indexed track path disappeared from {}: {candidate}",
+                self.label
+            )
+        })?;
+        let package = self
+            .package
+            .as_ref()
+            .ok_or_else(|| format!("{} package handle is unavailable", self.label))?;
+        package.read(entry).map(Some)
+    }
+
+    /// Read a relocated .stck by filename only when that basename occurs once
+    /// in the entire archive. This is deliberately weaker than a directory
+    /// match and therefore runs only after the unique parent-directory match
+    /// has failed. Ambiguous names are never selected.
+    pub fn read_unique_track_name(&self, path: &str) -> Result<Option<Vec<u8>>, String> {
+        let Some(name) = track_name_key(path) else {
+            return Ok(None);
+        };
+        let Some(Some(candidate)) = self.track_names.get(&name) else {
+            return Ok(None);
+        };
+        let entry = self.entries.get(candidate).ok_or_else(|| {
+            format!(
+                "indexed track filename disappeared from {}: {candidate}",
+                self.label
+            )
+        })?;
         let package = self
             .package
             .as_ref()
@@ -176,15 +204,43 @@ fn index_track_suffix(index: &mut HashMap<String, Option<String>>, path: &str) {
     }
 }
 
+fn track_name_key(path: &str) -> Option<String> {
+    let normalized = ecmodel::normalize(path);
+    if !normalized.ends_with(".stck") {
+        return None;
+    }
+    let name = normalized.rsplit('/').next()?;
+    (!name.is_empty()).then(|| name.to_owned())
+}
+
+fn index_track_name(index: &mut HashMap<String, Option<String>>, path: &str) {
+    let Some(name) = track_name_key(path) else {
+        return;
+    };
+    match index.entry(name) {
+        std::collections::hash_map::Entry::Vacant(entry) => {
+            entry.insert(Some(path.to_owned()));
+        }
+        std::collections::hash_map::Entry::Occupied(mut entry) => {
+            entry.insert(None);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{index_track_suffix, track_suffix_key, Archive};
+    use super::{
+        index_track_name, index_track_suffix, track_name_key, track_suffix_key, Archive,
+    };
     use std::fs;
 
     #[test]
     fn stck_suffix_index_requires_a_unique_directory_and_filename_pair() {
         let mut index = std::collections::HashMap::new();
-        index_track_suffix(&mut index, "models/players/class-a/tcks_class-a/ex_ok.stck");
+        index_track_suffix(
+            &mut index,
+            "models/players/class-a/tcks_class-a/ex_ok.stck",
+        );
         assert_eq!(
             index.get("tcks_class-a/ex_ok.stck"),
             Some(&Some(
@@ -192,7 +248,10 @@ mod tests {
             ))
         );
 
-        index_track_suffix(&mut index, "models/alternate/class-a/tcks_class-a/ex_ok.stck");
+        index_track_suffix(
+            &mut index,
+            "models/alternate/class-a/tcks_class-a/ex_ok.stck",
+        );
         assert_eq!(index.get("tcks_class-a/ex_ok.stck"), Some(&None));
 
         assert_eq!(
@@ -201,6 +260,32 @@ mod tests {
         );
         assert!(track_suffix_key("models/a/run.smd").is_none());
         assert!(track_suffix_key("run.stck").is_none());
+    }
+
+    #[test]
+    fn stck_basename_fallback_requires_one_archive_match() {
+        let mut index = std::collections::HashMap::new();
+        index_track_name(
+            &mut index,
+            "models/players/class-a/tcks_class-a/ex_ok.stck",
+        );
+        assert_eq!(
+            index.get("ex_ok.stck"),
+            Some(&Some(
+                "models/players/class-a/tcks_class-a/ex_ok.stck".to_owned()
+            ))
+        );
+        assert_eq!(
+            track_name_key("models/players/class-b/tcks_class-b/ex_ok.stck").as_deref(),
+            Some("ex_ok.stck")
+        );
+
+        index_track_name(
+            &mut index,
+            "models/players/class-b/tcks_class-b/ex_ok.stck",
+        );
+        assert_eq!(index.get("ex_ok.stck"), Some(&None));
+        assert!(track_name_key("models/players/class-a/body.smd").is_none());
     }
 
     #[test]

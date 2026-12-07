@@ -40,19 +40,23 @@ A dash means that file was not staged in the measured corpus, **not** that the
 reader fails on it. `elements.data`/`tasks.data` rows are the revisions declared
 in their headers. For `elements.data`, the displayed version is the low 16-bit
 revision (for example, v27); the full header word also carries a separate family
-marker. The Librarian and Character Designer read the native v27 layout, dedicated
+marker. Walker's Character Designer reads the native v27 layout, dedicated
 v7/v156/v159 layouts, and schema-driven layouts bundled for the DataTranslator
-revision set (selected revisions from v6 through v190). Every bundled layout is
-exercised against an exact-length synthetic fixture. The Walker diagnostic
+revision set (selected revisions from v6 through v190). The Librarian's own
+record-table reader remains v27-only. Every bundled Character Designer layout
+is exercised against an exact-length synthetic fixture. The Walker diagnostic
 corpus now includes real client files for v10/v12/v13/v70/v85/v127, v159 and
 v268-v585. Before the structural TALK_PROC fix, v159 was the only complete
 catalogue parse; v10/v12/v13/v70/v85/v127 failed full-layout validation, while
-v268 and newer have no bundled schemas. The config parser now shares the
-bounded TALK_PROC reader used by the dedicated legacy reader, with a regression
-fixture that embeds path-looking bytes inside an opaque conversation option.
-The affected real clients still need rescanning to verify complete catalogues.
-Revisions without a bundled schema remain reported by version and refused
-rather than guessed.
+v268 and newer have no bundled schemas. The config parser now shares the bounded TALK_PROC reader used by the dedicated
+legacy reader, with a regression fixture that embeds path-looking bytes inside
+an opaque conversation option. The supplied v10/v12/v13/v70/v85/v127 scans
+still fail before TALK_PROC at fixed tables, so that fix alone does not resolve
+those catalogue layouts. Their schema metadata exists, but the real-file table
+sizes/offsets remain unverified and require byte-level validation against the
+real client files before their schemas can be called compatible. Revisions
+without a bundled schema remain reported by version and refused rather than
+guessed.
 
 ### Package revisions
 

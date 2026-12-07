@@ -81,24 +81,26 @@ independently authenticated executable versions.
   tracks and no external STCK references. The later reports contain SMD v8/v9
   rigs with external STCK dependencies. Missing or invalid clips are isolated
   per action: an unresolved action keeps its bind pose while the remaining
-  character remains spawnable. In the 1.8.4 report, Blademaster Female had
-  0/778 external tracks loaded even though its body rig and meshes prepared
-  successfully. Walker now retries a missing STCK using the final
-  track-directory/filename pair only when that pair identifies one unique
-  entry in `models.pck`; duplicate or absent matches are never guessed and
-  continue to use the bind pose. The supplied report cannot establish whether
-  the new fallback resolves any of those 778 paths; rescan that client to
-  measure it.
+  character remains spawnable. In this new report, the 1.8.4 Blademaster Female
+  still has 0/778 external tracks loaded even though its body rig and meshes
+  prepare successfully. The exact path and final directory/filename lookup
+  both fail for this rig. Walker now also tries a filename-only lookup, but
+  accepts it only when exactly one `.stck` member in the entire `models.pck`
+  has that basename. Ambiguous names remain unresolved and the normal STCK
+  parser still validates the joint count before a clip can be used. The new
+  report must be rescanned to measure this stricter fallback.
 - **Catalogue-dependent equipment:** client 7 (elements.data v159) successfully
   decoded 2,742 weapons, 2,532 armor pieces, 2,714 fashion items, 458 face
   textures, 157 face shapes, 435 hair entries, 1,114 flights and 175 mounts,
-  with class IDs 0-11. The other 11 reports had no complete catalogue. The
-  pre-fix scan failed configured-layout validation for v10/v12/v13/v70/v85/
-  v127; this branch now parses TALK_PROC structurally instead of searching
-  arbitrary conversation bytes for a face-texture path, but those real files
-  still need to be rescanned. Revisions v268/v340/v402/v531/v585 have no
-  bundled schema and remain catalogue-limited until their layouts are
-  validated. This does not mean those clients lack the in-game items.
+  with class IDs 0-11. The other 11 reports had no complete catalogue. In the
+  new scan, the schema-backed v10/v12/v13/v70/v85/v127 files still fail at
+  fixed tables before the TALK_PROC section. The structural TALK_PROC reader
+  is a separate parser correction and does not resolve these fixed-table
+  count mismatches. Their actual record strides/offsets need byte-level
+  validation against the corresponding client `elements.data` binaries.
+  Revisions v268/v340/v402/v531/v585 have no bundled schema and remain
+  catalogue-limited until their layouts are validated. This does not mean
+  those clients lack the in-game items.
 - **Classes 12-17:** their names/races/gender restrictions remain metadata
   only in this Explorer. None of the supplied diagnostic sections reports a
   mapped body ECM/SKI for those IDs, so they are not exposed as spawnable
@@ -121,14 +123,14 @@ are not inferred by modulo arithmetic or guessed bit shifts.
 The uploaded clients report `elements.data` revisions v10, v12, v13, v70,
 v85, v127, v159, v268, v340, v402, v531 and v585; `tasks.data` revisions
 move independently. Client 7 (v159) parsed a full catalogue. The older
-schema-backed revisions v10/v12/v13/v70/v85/v127 failed the supplied pre-fix
-scan because the config parser searched conversation payload bytes for a
-`facedata\\` marker. This branch replaces that heuristic with the same
-bounded TALK_PROC parser used by the dedicated legacy reader. The real files
-must still be rescanned to confirm their catalogues. Revisions v268 and newer
-have no bundled Walker schema and remain explicitly unparsed until their
-layouts are validated. Body discovery does not depend on these tables: Walker
-checks the selected client's body ECM/SKI paths directly.
+schema-backed revisions v10/v12/v13/v70/v85/v127 still fail the supplied
+real-file scans at fixed tables before TALK_PROC. The structural TALK_PROC
+reader is therefore a separate correctness fix, not the resolution for those
+count mismatches. Their schema metadata is bundled, but real table sizes and
+offsets still require byte-level validation against the client files.
+Revisions v268 and newer have no bundled Walker schema and remain explicitly
+unparsed until their layouts are validated. Body discovery does not depend on
+these tables: Walker checks the selected client's body ECM/SKI paths directly.
 
 
 ## Walker diagnostics report
