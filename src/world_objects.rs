@@ -3358,17 +3358,8 @@ impl GpuPage {
             );
             encoder.set_vertex_buffer(0, self.vertex.slice(..));
             encoder.set_index_buffer(self.index.slice(..), self.index_format);
-            if let Some(args) = visible.indirect.as_ref() {
-                for command_index in 0..visible.runs.len() {
-                    encoder.draw_indexed_indirect(
-                        args,
-                        command_index as u64 * crate::indirect_args::DRAW_ARGS,
-                    );
-                }
-            } else {
-                for &(start, end) in &visible.runs {
-                    encoder.draw_indexed(start..end, 0, 0..1);
-                }
+            for &(start, end) in &visible.runs {
+                encoder.draw_indexed(start..end, 0, 0..1);
             }
             visible.bundles[slot] = Some(encoder.finish(&wgpu::RenderBundleDescriptor {
                 label: Some("local scenery visibility bundle"),
