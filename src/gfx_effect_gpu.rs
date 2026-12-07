@@ -241,7 +241,7 @@ pub struct Draw {
     /// The view-projection the previous sheet-motion pass used.
     prev_motion_vp: Option<[[f32; 4]; 4]>,
     /// Group order is cached separately from the draw records (mesh/quad runs).
-    group_order_keys: Vec<BucketKey>,
+    group_input_keys: Vec<BucketKey>,
     /// Draw records carry only an indexed key and an offset/count into the frame buffers.
     order_keys: Vec<BucketKey>,
     order: Vec<DrawOrder>,
@@ -555,7 +555,7 @@ impl Draw {
             sampler_repeat,
             sampler_clamp,
             fallback,
-            group_order_keys: Vec::new(),
+            group_input_keys: Vec::new(),
             order_keys: Vec::new(),
             order: Vec::new(),
             scratch_index: HashMap::new(),
@@ -816,12 +816,15 @@ impl Draw {
 
         // The group keys deliberately exclude the pulled/mesh representation,
         // so this comparison is the same stable grouping identity as before.
-        let order_is_unchanged = groups.len() == self.group_order_keys.len()
+        let order_is_unchanged = groups.len() == self.group_input_keys.len()
             && groups
                 .iter()
-                .zip(&self.group_order_keys)
+                .zip(&self.group_input_keys)
                 .all(|(group, previous)| group.key == *previous);
         if !order_is_unchanged {
+            self.group_input_keys.clear();
+            self.group_input_keys
+                .extend(groups.iter().map(|group| group.key.clone()));
             groups.sort_by(|a, b| {
                 let a = &a.key;
                 let b = &b.key;
@@ -847,11 +850,6 @@ impl Draw {
                     .then_with(|| a.tile.cmp(&b.tile))
             });
         }
-        self.group_order_keys.clear();
-        self.group_order_keys.reserve(groups.len());
-        self.group_order_keys
-            .extend(groups.iter().map(|group| group.key.clone()));
-
         let segment_count = groups.iter().map(|group| group.segments.len()).sum::<usize>();
         if self.buckets.len() + segment_count > BUCKET_CACHE_LIMIT {
             self.buckets.clear();
