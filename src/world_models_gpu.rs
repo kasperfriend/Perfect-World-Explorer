@@ -2749,7 +2749,8 @@ impl World {
             self.resolve_attachments(has_hooked_producers);
             self.apply_activation(night, delta_ms, center);
             self.owners.update(delta_ms, &mut self.publications);
-            self.update_effects(device, queue, frame, delta_ms);
+            let inverse_matrix = glam::Mat4::from_cols_array_2d(&frame.matrix).inverse();
+            self.update_effects(device, queue, frame, inverse_matrix, delta_ms);
             self.grid.update(lights, center);
             self.publications.consume_into(&mut self.grid);
         } else {
@@ -2812,6 +2813,7 @@ impl World {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         frame: Frame,
+        inverse_matrix: glam::Mat4,
         delta_ms: u32,
     ) {
         if !self.owners.effects_enabled() {
@@ -2824,7 +2826,7 @@ impl World {
         // turns every billboard away from a player standing in a waterfall and
         // looks exactly like "the map has no effects".
         let view = match crate::gfx_player::View::try_from_inverse_view_projection(
-            glam::Mat4::from_cols_array_2d(&frame.matrix).inverse(),
+            inverse_matrix,
         ) {
             Ok(view) => view,
             Err(error) => {
