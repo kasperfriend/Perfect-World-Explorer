@@ -1691,12 +1691,30 @@ impl FarTrees {
         // the tree residency object is rebuilt. Record one indexed-indirect draw
         // per batch (the wgpu 0.19 render-bundle encoder has no multi-draw method).
         let bundle = Self::record_bundle(
-            device, format, &pipeline, &bind, &vertices, &indices,
-            &instances, &batches, &lod_args, one_call, "far trees",
+            device,
+            format,
+            &pipeline,
+            &bind,
+            &vertices,
+            &indices,
+            &instances,
+            &batches,
+            &lod_args,
+            one_call,
+            "far trees",
         );
         let reflected_bundle = Self::record_bundle(
-            device, format, &pipeline, &reflected_bind, &vertices, &indices,
-            &instances, &batches, &lod_args, one_call, "far trees reflected",
+            device,
+            format,
+            &pipeline,
+            &reflected_bind,
+            &vertices,
+            &indices,
+            &instances,
+            &batches,
+            &lod_args,
+            one_call,
+            "far trees reflected",
         );
         eprintln!(
             "Uploaded {} tree placements in {} GPU LOD batches ({} textures, {}px atlas{} with foliage mips, {})",
@@ -1755,8 +1773,8 @@ impl FarTrees {
         label: &'static str,
     ) -> wgpu::RenderBundle {
         let color_formats = [Some(format)];
-        let mut encoder = device.create_render_bundle_encoder(
-            &wgpu::RenderBundleEncoderDescriptor {
+        let mut encoder =
+            device.create_render_bundle_encoder(&wgpu::RenderBundleEncoderDescriptor {
                 label: Some(label),
                 color_formats: &color_formats,
                 depth_stencil: Some(wgpu::RenderBundleDepthStencil {
@@ -1766,8 +1784,7 @@ impl FarTrees {
                 }),
                 sample_count: 1,
                 multiview: None,
-            },
-        );
+            });
         encoder.set_pipeline(pipeline);
         encoder.set_bind_group(0, bind, &[]);
         encoder.set_vertex_buffer(0, vertices.slice(..));
@@ -1777,16 +1794,12 @@ impl FarTrees {
             if multi_draw_layout {
                 encoder.set_vertex_buffer(1, instances.slice(..));
             } else {
-                encoder.set_vertex_buffer(
-                    1,
-                    instances.slice(batch.instances.start as u64 * stride..),
-                );
+                encoder
+                    .set_vertex_buffer(1, instances.slice(batch.instances.start as u64 * stride..));
             }
             encoder.draw_indexed_indirect(lod_args, index as u64 * DRAW_ARGS);
         }
-        encoder.finish(&wgpu::RenderBundleDescriptor {
-            label: Some(label),
-        })
+        encoder.finish(&wgpu::RenderBundleDescriptor { label: Some(label) })
     }
 
     /// Select every placement's LOD on the GPU.
