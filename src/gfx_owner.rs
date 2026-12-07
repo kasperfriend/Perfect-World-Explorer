@@ -290,6 +290,58 @@ struct Owner {
     /// time-of-day branch — so this is an alpha ramp, not activation.
     attenuation: f32,
 }
+/// One owner's immutable frame inputs, prepared before parallel simulation.
+#[derive(Clone, Copy)]
+struct OwnerAdvance {
+    owner_index: usize,
+    transform: Mat4,
+    scale: f32,
+    alpha: f32,
+}
+
+/// Stack-backed context for disjoint owner simulation. The caller keeps every
+/// pointer target alive until the persistent worker pool acknowledges all jobs.
+/// Each task writes only the Player and failure slot for its unique owner index.
+struct OwnerAdvanceContext<'a> {
+    owners: *mut Owner,
+    advances: *const OwnerAdvance,
+    advance_count: usize,
+    worker_count: usize,
+    delta_ms: f32,
+    view: View,
+    terrain: Option<crate::gfx_player::GroundHeightQuery<'a>>,
+    failures: *mut Option<String>,
+}
+
+unsafe fn advance_owner_chunk(context: usize, worker_index: usize) {
+    // SAFETY: effect_quads_with_ground runs the pool synchronously and keeps
+    // this stack context and its arrays alive until every worker has joined.
+    // The chunk formula gives every worker disjoint advance indices, and each
+    // entry names a unique owner and failure slot.
+    let context = &*(context as *const OwnerAdvanceContext<'_>);
+    let chunk = context.advance_count.div_ceil(context.worker_count);
+    let start = worker_index * chunk;
+    let end = (start + chunk).min(context.advance_count);
+    for advance_index in start..end {
+        let advance = *context.advances.add(advance_index);
+        let owner = &mut *context.owners.add(advance.owner_index);
+        let Some(player) = owner.player.as_mut() else {
+            continue;
+        };
+        if let Err(error) = player.advance_with_terrain(
+            context.delta_ms,
+            &context.view,
+            advance.transform,
+            advance.scale,
+            advance.alpha,
+            None,
+            context.terrain,
+        ) {
+            *context.failures.add(advance.owner_index) = Some(error);
+        }
+    }
+}
+
 
 /// Publication identity: owner serial in the high half, element index in the
 /// low half. Two owners can never collide, and destruction removes exactly the
@@ -945,8 +997,15 @@ impl Manager {
             }
             _ => None,
         };
-        let mut failures = Vec::new();
-        for owner in &mut self.owners {
+
+        // Prepare independent owner updates in their original manager order.
+        // Workers only mutate each owner's private Player; publication, census
+        // rows and errors are merged below in that same stable order.
+        let mut advances = Vec::with_capacity(self.owners.len());
+        let mut failures = std::iter::repeat_with(|| None)
+            .take(self.owners.len())
+            .collect::<Vec<Option<String>>>();
+        for (owner_index, owner) in self.owners.iter_mut().enumerate() {
             if !matches!(owner.state, State::Live { .. }) {
                 continue;
             }
@@ -961,10 +1020,6 @@ impl Manager {
                         owner.request.start_ms
                     );
                 }
-                // Culling is the channel that filled a report with one repeated
-                // line per root per frame. Keyed by root, so every root says
-                // once why it is not drawn, and says it again only every ten
-                // seconds while that stays true.
                 crate::diag_keyed!(
                     EffectCulling,
                     format!("{} skipped", owner.request.path),
@@ -977,30 +1032,16 @@ impl Manager {
                 );
                 continue;
             }
-            // The record's alpha is the *target* of the client's distance fade,
-            // not a second factor beside it: `FadeGFX` ramps the root to
-            // `max_alpha * fAlpha` and then holds it there, so the drawn alpha is
-            // `fAlpha * fade`. An owner with no `outer` colour draws at the
-            // fade alone (full alpha when nothing attenuates it).
             let alpha = owner.request.outer.map_or(1., |outer| outer[3]) * owner.attenuation;
             let world = match owner.request.world_transform() {
                 Ok(columns) => columns,
                 Err(error) => {
-                    failures.push((owner.request.origin.clone(), error));
+                    failures[owner_index] = Some(error);
                     owner.player = None;
                     continue;
                 }
             };
             let transform = Mat4::from_cols_array(&world);
-            // `0x5b3700` bakes the record's scale into the placement, but
-            // `Player::advance` normalizes that basis before it fans anything
-            // out — the client does the same in `A3DGFXEx::SetParentTM`
-            // (A3DGFXEx.cpp:1589-1595) and carries the scale separately, as
-            // `SetScale(record scale)` right after the placement
-            // (EC_ManOrnament.cpp:950-952). So the scale has to be handed over
-            // on its own or it is lost. Measured against the 9 November census:
-            // the roof bagua is authored 0.304 and came out 44.8 units wide
-            // instead of 13.6, and `水门_瀑布` is authored 2.736.
             let authored_scale = placement_scale(&world);
             crate::diag_keyed!(
                 EffectCulling,
@@ -1027,48 +1068,65 @@ impl Manager {
                 world[9],
                 world[10]
             );
-            let stepped = {
-                let Some(player) = owner.player.as_mut() else {
-                    continue;
-                };
-                // The player carries the placement's speed itself
-                // (`A3DGFXEx::SetPlaySpeed` is handed the record's `fSpeed`), so
-                // it is advanced by the *frame* delta. `scaled` above is for the
-                // owner clock, the lifetime window and the light emitters, all of
-                // which are in the record's own time base.
-                player
-                    .advance_with_terrain(
-                        delta_ms as f32,
-                        view,
-                        transform,
-                        authored_scale,
-                        alpha,
-                        None,
-                        terrain,
-                    )
-                    .map(|()| player.clock_ms())
+            if owner.player.is_some() {
+                advances.push(OwnerAdvance {
+                    owner_index,
+                    transform,
+                    scale: authored_scale,
+                    alpha,
+                });
+            }
+        }
+
+        if !advances.is_empty() {
+            let worker_count =
+                crate::world_models_gpu::persistent_worker_count(advances.len());
+            let context = OwnerAdvanceContext {
+                owners: self.owners.as_mut_ptr(),
+                advances: advances.as_ptr(),
+                advance_count: advances.len(),
+                worker_count,
+                delta_ms: delta_ms as f32,
+                view: *view,
+                terrain,
+                failures: failures.as_mut_ptr(),
             };
-            match stepped {
-                Ok(clock) => {
-                    let quads = owner.player.as_ref().map_or(&[][..], Player::quads);
+            crate::world_models_gpu::run_persistent_tasks(
+                &context as *const OwnerAdvanceContext<'_> as usize,
+                advance_owner_chunk,
+                worker_count,
+            );
+        }
+
+        // Workers write one failure slot per owner and never publish quads.
+        // Merge in owner order so both effect-failure text and quad ordering are
+        // deterministic regardless of worker completion order.
+        let mut advance_cursor = 0usize;
+        for owner_index in 0..self.owners.len() {
+            if let Some(error) = failures[owner_index].take() {
+                self.effect_failures.push(format!(
+                    "{}: {error}",
+                    self.owners[owner_index].request.origin
+                ));
+                self.owners[owner_index].player = None;
+                continue;
+            }
+            if advances
+                .get(advance_cursor)
+                .is_some_and(|advance| advance.owner_index == owner_index)
+            {
+                let owner = &self.owners[owner_index];
+                if let Some(player) = owner.player.as_ref() {
+                    let quads = player.quads();
                     if let Some(rows) = rows.as_mut() {
-                        rows.push(census_row(&owner.request.path, quads, clock));
+                        rows.push(census_row(&owner.request.path, quads, player.clock_ms()));
                     }
                     self.frame_quads.extend_from_slice(quads);
                 }
-                Err(error) => {
-                    failures.push((owner.request.origin.clone(), error));
-                    owner.player = None;
-                }
+                advance_cursor += 1;
             }
         }
-        for (origin, error) in failures {
-            self.effect_failures.push(format!("{origin}: {error}"));
-        }
         if let Some(mut rows) = rows {
-            // A file, not stderr: the shipped Windows build has no console, so a
-            // report a user is asked to paste has to land somewhere they can
-            // open. Overwritten every interval, so the newest view wins.
             let report = census_report(&mut rows, self.frame_quads.len(), &mut self.census_clocks);
             eprint!("{report}");
             crate::diag!(RenderEffects, "{}", report.trim_end());
