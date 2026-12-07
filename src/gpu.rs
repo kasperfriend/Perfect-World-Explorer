@@ -5157,8 +5157,8 @@ impl Renderer {
                 reflected,
                 frustum,
                 false,
-            true,
-        );
+                true,
+            );
         }
         // The `.sdr.` water/lava curtains draw in their own blended pass over
         // the finished scene: `fs_sdr` keeps only kind 2.02/2.12 and drops
@@ -5186,8 +5186,8 @@ impl Renderer {
                 reflected,
                 frustum,
                 true,
-            true,
-        );
+                true,
+            );
         }
     }
     fn draw_models(
