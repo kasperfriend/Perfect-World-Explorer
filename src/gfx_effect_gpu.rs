@@ -553,7 +553,17 @@ impl Draw {
     }
 
     pub fn vertex_count(&self) -> usize {
-        self.order.iter().map(|(_, count)| *count as usize).sum()
+        self.order
+            .iter()
+            .map(|(index, count)| {
+                let vertices = *count as usize;
+                if self.order_keys.get(*index).is_some_and(|key| key.pipeline.pull) {
+                    vertices * 6
+                } else {
+                    vertices
+                }
+            })
+            .sum()
     }
 
     /// Update only view-dependent constants. Secondary views call this instead
@@ -794,7 +804,7 @@ impl Draw {
         self.order.reserve(groups.len());
         self.order_keys.reserve(groups.len());
         for (key, vertices, compact_quads) in &groups {
-            if vertices.is_empty() {
+            if vertices.is_empty() && compact_quads.is_empty() {
                 continue;
             }
             let texture_path = self.texture_paths[key.texture as usize].clone();
@@ -988,8 +998,13 @@ impl Draw {
                 last_pipeline = Some(key.pipeline);
             }
             pass.set_bind_group(0, &bucket.binding, &[]);
-            pass.set_vertex_buffer(0, bucket.buffer.slice(..));
-            pass.draw(0..*count, 0..1);
+            if key.pipeline.pull {
+                pass.set_bind_group(1, &self.quad_binding, &[]);
+                pass.draw(0..6, bucket.quad_start..bucket.quad_start + *count);
+            } else if let Some(buffer) = bucket.buffer.as_ref() {
+                pass.set_vertex_buffer(0, buffer.slice(..));
+                pass.draw(0..*count, 0..1);
+            }
         }
     }
 
@@ -1149,18 +1164,22 @@ impl Draw {
                 write_mask: wgpu::ColorWrites::ALL,
             })]
         };
-        let buffers = [wgpu::VertexBufferLayout {
-            array_stride: std::mem::size_of::<Vertex>() as u64,
-            step_mode: wgpu::VertexStepMode::Vertex,
-            attributes: &attributes,
-        }];
+        let buffers = if key.pull {
+            Vec::new()
+        } else {
+            vec![wgpu::VertexBufferLayout {
+                array_stride: std::mem::size_of::<Vertex>() as u64,
+                step_mode: wgpu::VertexStepMode::Vertex,
+                attributes: &attributes,
+            }]
+        };
         Ok(
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some("native GFX effect receiver"),
                 layout: Some(&self.pipeline_layout),
                 vertex: wgpu::VertexState {
                     module: &self.shader,
-                    entry_point: "vs",
+                    entry_point: if key.pull { "vs_quad" } else { "vs" },
                     buffers: &buffers,
                 },
                 fragment: Some(wgpu::FragmentState {
@@ -1202,6 +1221,13 @@ struct Params { matrix:mat4x4<f32>, clip_plane:vec4<f32>, camera:vec4<f32>, ligh
 @group(0) @binding(0) var<uniform> p:Params;
 @group(0) @binding(1) var image:texture_2d<f32>;
 @group(0) @binding(2) var image_sampler:sampler;
+struct QuadRecord {
+ positions:array<vec4<f32>,4>,
+ uvs:array<vec2<f32>,4>,
+ colors:array<vec4<f32>,4>,
+ fog:vec4<f32>,
+};
+@group(1) @binding(0) var<storage,read> quad_records:array<QuadRecord>;
 struct Input {
  @location(0) position:vec3<f32>,
  @location(1) uv:vec2<f32>,
@@ -1237,6 +1263,22 @@ struct Output {
  // evaluated; a quad's `specular` is zero and its normal is zero, which the
  // function rejects with a zero result.
  o.specular=model_directional_specular(v.normal,p.light.xyz,p.eye.xyz,v.specular.w,v.specular.rgb);
+ return o;
+}
+@vertex fn vs_quad(@builtin(vertex_index) vertex_index:u32,@builtin(instance_index) instance_index:u32)->Output {
+ let corner_order=array<u32,6>(0u,1u,3u,0u,3u,2u);
+ let corner=corner_order[vertex_index];
+ let quad=quad_records[instance_index];
+ let position=quad.positions[corner].xyz;
+ var o:Output;
+ o.position=p.matrix*vec4<f32>(position,1.);
+ o.world=position;
+ o.uv=quad.uvs[corner];
+ o.fog=quad.fog.x;
+ // This is the same unlit quad path as `vs`: zero normal and directional
+ // constants leave the authored per-corner colour unchanged.
+ o.color=model_specular_variant_diffuse(position,vec3<f32>(0.),p.light.xyz,vec3<f32>(0.),vec3<f32>(1.,0.,0.),quad.colors[corner],vec4<f32>(0.),vec4<f32>(0.),0.);
+ o.specular=model_directional_specular(vec3<f32>(0.),p.light.xyz,p.eye.xyz,0.,vec3<f32>(0.));
  return o;
 }
 @fragment fn fs(v:Output)->@location(0) vec4<f32> {
@@ -2465,6 +2507,7 @@ mod tests {
             depth_test,
             write_depth: false,
             motion: false,
+            pull: false,
         };
         let mut sorted = vec![
             BucketKey {
