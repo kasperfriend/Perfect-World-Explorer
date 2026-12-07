@@ -270,21 +270,25 @@ struct WorldIndirectPage {
     args: std::sync::Arc<wgpu::Buffer>,
     count: u32,
 }
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 struct WorldVisibleRuns {
     frustum: [[f32; 4]; 6],
     sdr_only: bool,
     runs: Vec<(usize, u32, u32)>,
     indirect: Vec<WorldIndirectPage>,
+    /// Reusable opaque draws for the two uniform/bind-group variants.
+    bundles: [Option<wgpu::RenderBundle>; 2],
 }
 
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 struct PageVisibleRuns {
     frustum: [[f32; 4]; 6],
     view: Pass,
     sdr_only: bool,
     runs: Vec<(u32, u32)>,
     indirect: Option<std::sync::Arc<wgpu::Buffer>>,
+    /// False is the primary camera bind group; true is the reflected one.
+    bundles: [Option<wgpu::RenderBundle>; 2],
 }
 
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
@@ -792,6 +796,9 @@ pub struct WorldDrawList {
     pub chunks: Vec<WorldDrawChunk>,
     /// GPU frustum culling of static scenery; initialized on the first capable view.
     gpu_cull: Option<WorldGpuCull>,
+    /// GPU-cull bundles use stable indirect output buffers and are reused per view.
+    /// Slots are regular/reflected for each of the regular/SDR blend pipelines.
+    gpu_bundles: [Option<wgpu::RenderBundle>; 4],
     /// CPU fallback visibility for adapters without multi-draw indirect support.
     visible_cache: Vec<WorldVisibleRuns>,
 }
@@ -3015,6 +3022,7 @@ impl GpuPage {
         if crate::indirect_args::multi_draw(device) {
             if list.gpu_cull.is_none() {
                 list.gpu_cull = WorldGpuCull::new(device, &list.cmds);
+                list.gpu_bundles = std::array::from_fn(|_| None);
             }
             if let Some(cull) = list.gpu_cull.as_mut() {
                 cull.prepare(device, encoder, frustum, sdr_only, list.cmds.len(), hiz);
@@ -3074,6 +3082,7 @@ impl GpuPage {
             sdr_only,
             runs,
             indirect,
+            bundles: [None, None],
         });
     }
 
@@ -3222,6 +3231,7 @@ impl GpuPage {
             sdr_only,
             runs,
             indirect,
+            bundles: [None, None],
         });
     }
 
