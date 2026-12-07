@@ -143,7 +143,7 @@ struct BucketKey {
     /// so a tile group binds the WRAP sampler and every other group CLAMPs.
     tile: bool,
     pipeline: PipelineKey,
-    texture: std::sync::Arc<str>,
+    texture: u32,
 }
 
 struct TextureEntry {
@@ -178,7 +178,10 @@ pub struct Draw {
     pipeline_layout: wgpu::PipelineLayout,
     shader: wgpu::ShaderModule,
     pipelines: HashMap<PipelineKey, wgpu::RenderPipeline>,
-    textures: HashMap<std::sync::Arc<str>, TextureEntry>,
+    textures: HashMap<u32, TextureEntry>,
+    /// Per-draw integer IDs; paths are interned once and IDs are stable for this draw.
+    texture_ids: HashMap<std::sync::Arc<str>, u32>,
+    texture_paths: Vec<std::sync::Arc<str>>,
     buckets: HashMap<BucketKey, Bucket>,
     uniform: crate::mem_stats::TrackedGpuBuffer,
     sampler_repeat: wgpu::Sampler,
@@ -198,8 +201,9 @@ pub struct Draw {
     last_params: Option<Params>,
     /// The view-projection the previous sheet-motion pass used.
     prev_motion_vp: Option<[[f32; 4]; 4]>,
-    /// This frame's groups in draw order, with their vertex counts.
-    order: Vec<(BucketKey, u32)>,
+    /// Sorted keys are stored once; the hot draw order carries only an index and count.
+    order_keys: Vec<BucketKey>,
+    order: Vec<(usize, u32)>,
     scratch_index: HashMap<BucketKey, usize>,
     scratch_pool: Vec<Vec<Vertex>>,
     failed: Vec<String>,
@@ -451,6 +455,8 @@ impl Draw {
             shader,
             pipelines: HashMap::new(),
             textures: HashMap::new(),
+            texture_ids: HashMap::new(),
+            texture_paths: Vec::new(),
             buckets: HashMap::new(),
             uniform,
             last_params: None,
@@ -458,6 +464,7 @@ impl Draw {
             sampler_repeat,
             sampler_clamp,
             fallback,
+            order_keys: Vec::new(),
             order: Vec::new(),
             scratch_index: HashMap::new(),
             scratch_pool: Vec::new(),
@@ -480,8 +487,9 @@ impl Draw {
 
     /// Cached dominant linear emissive RGB colour of a loaded effect texture.
     pub fn texture_emissive_color(&self, texture: &str) -> [f32; 3] {
-        self.textures
+        self.texture_ids
             .get(texture)
+            .and_then(|id| self.textures.get(id))
             .map(|e| e.emissive_color)
             .unwrap_or([1.0, 1.0, 1.0])
     }
@@ -600,6 +608,15 @@ impl Draw {
         let mut groups: Vec<(BucketKey, Vec<Vertex>)> = Vec::new();
         self.scratch_index.clear();
         for quad in quads {
+            let texture_id = match self.texture_ids.get(quad.texture.as_ref()) {
+                Some(id) => *id,
+                None => {
+                    let id = self.texture_paths.len() as u32;
+                    self.texture_paths.push(quad.texture.clone());
+                    self.texture_ids.insert(quad.texture.clone(), id);
+                    id
+                }
+            };
             let pipeline = PipelineKey {
                 source: quad.source_blend,
                 destination: quad.destination_blend,
@@ -612,7 +629,7 @@ impl Draw {
                     && last_key.pipeline == pipeline
                     && last_key.priority == quad.priority
                     && last_key.tile == quad.tile
-                    && last_key.texture == quad.texture.as_str()
+                    && last_key.texture == texture_id
             }) {
                 groups.len() - 1
             } else {
@@ -621,7 +638,7 @@ impl Draw {
                     pipeline,
                     priority: quad.priority,
                     tile: quad.tile,
-                    texture: quad.texture.clone(),
+                    texture: texture_id,
                 };
                 match self.scratch_index.get(&key) {
                     Some(position) => *position,
@@ -682,7 +699,13 @@ impl Draw {
                 });
             }
         }
-        groups.sort_by(|(a, _), (b, _)| {
+        let order_is_unchanged = groups.len() == self.order_keys.len()
+            && groups
+                .iter()
+                .zip(&self.order_keys)
+                .all(|((key, _), previous)| key == previous);
+        if !order_is_unchanged {
+            groups.sort_by(|(a, _), (b, _)| {
             a.layer
                 .cmp(&b.layer)
                 // Depth writers establish the buffer the blended sheets are
@@ -699,21 +722,27 @@ impl Draw {
                 .then_with(|| a.pipeline.depth_test.cmp(&b.pipeline.depth_test).reverse())
                 .then_with(|| a.pipeline.source.cmp(&b.pipeline.source))
                 .then_with(|| a.pipeline.destination.cmp(&b.pipeline.destination))
-                .then_with(|| a.texture.cmp(&b.texture))
+                .then_with(|| {
+                    self.texture_paths[a.texture as usize]
+                        .cmp(&self.texture_paths[b.texture as usize])
+                })
                 .then_with(|| a.tile.cmp(&b.tile))
-        });
+            });
 
         if self.buckets.len() + groups.len() > BUCKET_CACHE_LIMIT {
             self.buckets.clear();
         }
         self.order.clear();
+        self.order_keys.clear();
         self.order.reserve(groups.len());
+        self.order_keys.reserve(groups.len());
         for (key, vertices) in &groups {
             if vertices.is_empty() {
                 continue;
             }
+            let texture_path = self.texture_paths[key.texture as usize].clone();
             if !self.textures.contains_key(&key.texture) {
-                match read(&key.texture) {
+                match read(&texture_path) {
                     Ok(bytes) => {
                         match model_texture_gpu::upload(
                             device,
@@ -725,7 +754,7 @@ impl Draw {
                                 let view = texture.create_view(&Default::default());
                                 let emissive_color = model_texture_gpu::sample_emissive_rgb(&bytes);
                                 self.textures.insert(
-                                    key.texture.clone(),
+                                    key.texture,
                                     TextureEntry {
                                         texture,
                                         view,
@@ -733,14 +762,14 @@ impl Draw {
                                     },
                                 );
                             }
-                            Err(error) => self.note_failure(&key.texture, &error),
+                            Err(error) => self.note_failure(&texture_path, &error),
                         }
                     }
                     // The element still draws, with the white stand-in: the
                     // quads and their authored colour survive (the NOTEX
                     // vertex-colour law), only the map is lost. Returning here
                     // instead would delete the bucket and the element with it.
-                    Err(error) => self.note_failure(&key.texture, &error),
+                    Err(error) => self.note_failure(&texture_path, &error),
                 }
             }
             let (entry, loaded) = match self.textures.get(&key.texture) {
@@ -815,7 +844,8 @@ impl Draw {
                 );
             }
             queue.write_buffer(&bucket.buffer, 0, bytemuck::cast_slice(vertices));
-            self.order.push((key.clone(), vertices.len() as u32));
+            self.order_keys.push(key.clone());
+            self.order.push((self.order_keys.len() - 1, vertices.len() as u32));
         }
         for (_, mut verts) in groups {
             verts.clear();
@@ -833,7 +863,10 @@ impl Draw {
 
     pub fn draw<'a>(&'a self, pass: &mut wgpu::RenderPass<'a>) {
         let mut last_pipeline = None;
-        for (key, count) in &self.order {
+        for (key_index, count) in &self.order {
+            let Some(key) = self.order_keys.get(*key_index) else {
+                continue;
+            };
             let (Some(bucket), Some(pipeline)) =
                 (self.buckets.get(key), self.pipelines.get(&key.pipeline))
             else {
@@ -906,7 +939,10 @@ impl Draw {
             }),
         );
         let mut last = None;
-        for (key, count) in &self.order {
+        for (key_index, count) in &self.order {
+            let Some(key) = self.order_keys.get(*key_index) else {
+                continue;
+            };
             if key.pipeline.write_depth {
                 continue;
             }
@@ -2326,14 +2362,14 @@ mod tests {
                 layer: 1,
                 priority: 0,
                 pipeline: pipeline(5, 2, false),
-                texture: "b".into(),
+                texture: 1,
                 tile: false,
             },
             BucketKey {
                 layer: 0,
                 priority: 0,
                 pipeline: pipeline(5, 6, true),
-                texture: "a".into(),
+                texture: 0,
                 tile: false,
             },
             BucketKey {
@@ -2389,21 +2425,21 @@ mod tests {
                 layer: 0,
                 priority: 4,
                 pipeline: pipeline(5, 2, true),
-                texture: "flash".into(),
+                texture: 1,
                 tile: false,
             },
             BucketKey {
                 layer: 0,
                 priority: 1,
                 pipeline: pipeline(5, 2, true),
-                texture: "dust".into(),
+                texture: 0,
                 tile: false,
             },
             BucketKey {
                 layer: 1,
                 priority: 1,
                 pipeline: pipeline(5, 2, true),
-                texture: "later-layer".into(),
+                texture: 2,
                 tile: false,
             },
         ];
@@ -2423,10 +2459,10 @@ mod tests {
                 .then_with(|| a.tile.cmp(&b.tile))
         });
         assert_eq!(
-            sorted[0].texture, "dust",
+            sorted[0].texture, 0,
             "priority 1 inside layer 0 draws before priority 4"
         );
-        assert_eq!(sorted[1].texture, "flash");
+        assert_eq!(sorted[1].texture, 1);
         // Layer still dominates: a priority-1 element in layer 1 comes last.
         assert_eq!(sorted[2].texture, "later-layer");
     }
@@ -2458,21 +2494,21 @@ mod tests {
                 layer: 0,
                 priority: 1,
                 pipeline: sheet,
-                texture: "sheet".into(),
+                texture: 0,
                 tile: false,
             },
             BucketKey {
                 layer: 0,
                 priority: 4,
                 pipeline: model,
-                texture: "model".into(),
+                texture: 1,
                 tile: false,
             },
             BucketKey {
                 layer: 1,
                 priority: 1,
                 pipeline: model,
-                texture: "later-layer-model".into(),
+                texture: 2,
                 tile: false,
             },
         ];
@@ -2488,11 +2524,11 @@ mod tests {
                 .then_with(|| a.tile.cmp(&b.tile))
         });
         assert_eq!(
-            sorted[0].texture, "model",
+            sorted[0].texture, 1,
             "the depth writer goes first even at priority 4"
         );
-        assert_eq!(sorted[1].texture, "sheet");
-        assert_eq!(sorted[2].texture, "later-layer-model");
+        assert_eq!(sorted[1].texture, 0);
+        assert_eq!(sorted[2].texture, 2);
         // A writer and a non-writer must not share a pipeline: the state differs.
         assert_ne!(sorted[0].pipeline, sorted[1].pipeline);
     }
