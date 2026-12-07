@@ -803,6 +803,28 @@ pub struct WorldDrawList {
     visible_cache: Vec<WorldVisibleRuns>,
 }
 
+/// These bundles target the same single-colour, Depth32Float opaque pass used by
+/// the scenery pipelines. Scissor state remains owned by the render pass and is
+/// therefore still valid for water's restricted secondary views.
+fn scenery_bundle_encoder<'a>(
+    device: &'a wgpu::Device,
+    format: wgpu::TextureFormat,
+    label: &str,
+) -> wgpu::RenderBundleEncoder<'a> {
+    let color_formats = [Some(format)];
+    device.create_render_bundle_encoder(&wgpu::RenderBundleEncoderDescriptor {
+        label: Some(label),
+        color_formats: &color_formats,
+        depth_stencil: Some(wgpu::RenderBundleDepthStencil {
+            format: wgpu::TextureFormat::Depth32Float,
+            depth_read_only: false,
+            stencil_read_only: false,
+        }),
+        sample_count: 1,
+        multiview: None,
+    })
+}
+
 pub fn frustum_planes_from_matrix(m: [f32; 16]) -> [[f32; 4]; 6] {
     let r0 = [m[0], m[4], m[8], m[12]];
     let r1 = [m[1], m[5], m[9], m[13]];
@@ -3084,6 +3106,134 @@ impl GpuPage {
             indirect,
             bundles: [None, None],
         });
+    }
+
+    /// Records reusable page-command bundles after the view's visibility list
+    /// has been prepared. GPU-cull bundles reference the persistent indirect
+    /// output buffer, so only the culling dispatch changes from frame to frame.
+    pub fn prepare_world_culled_bundles(
+        device: &wgpu::Device,
+        format: wgpu::TextureFormat,
+        regular_pipeline: &wgpu::RenderPipeline,
+        sdr_pipeline: &wgpu::RenderPipeline,
+        pages: &[Self],
+        list: &mut WorldDrawList,
+        frustum: &[[f32; 4]; 6],
+        sdr_only: bool,
+    ) {
+        let variant = usize::from(sdr_only);
+        let pipeline = if sdr_only { sdr_pipeline } else { regular_pipeline };
+        let slot = variant * 2;
+
+        if list.gpu_cull.is_some() {
+            for reflected in [false, true] {
+                let bundle_slot = slot + usize::from(reflected);
+                if list.gpu_bundles[bundle_slot].is_some() {
+                    continue;
+                }
+                let bundle = {
+                    let cull = list.gpu_cull.as_ref().expect("checked above");
+                    let mut encoder = scenery_bundle_encoder(
+                        device,
+                        format,
+                        "whole-world scenery GPU-cull bundle",
+                    );
+                    encoder.set_pipeline(pipeline);
+                    let mut cursor = 0usize;
+                    while cursor < list.cmds.len() {
+                        let page_index = list.cmds[cursor].page;
+                        let start = cursor;
+                        while cursor < list.cmds.len()
+                            && list.cmds[cursor].page == page_index
+                        {
+                            cursor += 1;
+                        }
+                        let page = &pages[page_index];
+                        encoder.set_bind_group(
+                            0,
+                            if reflected { &page.reflected } else { &page.normal },
+                            &[],
+                        );
+                        encoder.set_vertex_buffer(0, page.vertex.slice(..));
+                        encoder.set_index_buffer(page.index.slice(..), page.index_format);
+                        // RenderBundleEncoder (wgpu 0.19) has single-draw
+                        // indirect commands, not multi-draw; keep each record
+                        // in authored order while still batching all binds.
+                        for command_index in start..cursor {
+                            encoder.draw_indexed_indirect(
+                                &cull.outputs[variant],
+                                command_index as u64 * crate::indirect_args::DRAW_ARGS,
+                            );
+                        }
+                    }
+                    encoder.finish(&wgpu::RenderBundleDescriptor {
+                        label: Some("whole-world scenery GPU-cull bundle"),
+                    })
+                };
+                list.gpu_bundles[bundle_slot] = Some(bundle);
+            }
+            return;
+        }
+
+        let frustum = cached_culling_frustum(*frustum);
+        let Some(visible) = list
+            .visible_cache
+            .iter_mut()
+            .rev()
+            .find(|entry| entry.frustum == frustum && entry.sdr_only == sdr_only)
+        else {
+            return;
+        };
+        for reflected in [false, true] {
+            let reflected_slot = usize::from(reflected);
+            if visible.bundles[reflected_slot].is_some() {
+                continue;
+            }
+            let mut encoder = scenery_bundle_encoder(
+                device,
+                format,
+                "whole-world scenery CPU-cull bundle",
+            );
+            encoder.set_pipeline(pipeline);
+            if !visible.indirect.is_empty() {
+                for batch in &visible.indirect {
+                    let page = &pages[batch.page];
+                    encoder.set_bind_group(
+                        0,
+                        if reflected { &page.reflected } else { &page.normal },
+                        &[],
+                    );
+                    encoder.set_vertex_buffer(0, page.vertex.slice(..));
+                    encoder.set_index_buffer(page.index.slice(..), page.index_format);
+                    for command_index in 0..batch.count {
+                        encoder.draw_indexed_indirect(
+                            &batch.args,
+                            command_index as u64 * crate::indirect_args::DRAW_ARGS,
+                        );
+                    }
+                }
+            } else {
+                let mut bound = None;
+                for &(page_index, start, end) in &visible.runs {
+                    if bound != Some(page_index) {
+                        let page = &pages[page_index];
+                        encoder.set_bind_group(
+                            0,
+                            if reflected { &page.reflected } else { &page.normal },
+                            &[],
+                        );
+                        encoder.set_vertex_buffer(0, page.vertex.slice(..));
+                        encoder.set_index_buffer(page.index.slice(..), page.index_format);
+                        bound = Some(page_index);
+                    }
+                    encoder.draw_indexed(start..end, 0, 0..1);
+                }
+            }
+            visible.bundles[reflected_slot] =
+                Some(encoder.finish(&wgpu::RenderBundleDescriptor {
+                    label: Some("whole-world scenery CPU-cull bundle"),
+                }));
+        }
     }
 
     pub fn draw_world_culled<'a>(
