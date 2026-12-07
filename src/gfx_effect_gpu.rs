@@ -171,15 +171,30 @@ struct TextureEntry {
 struct Bucket {
     pipeline: PipelineKey,
     binding: wgpu::BindGroup,
-    buffer: Option<crate::mem_stats::TrackedGpuBuffer>,
-    /// Vertices for a mesh bucket or quad instances for a pulled bucket.
-    capacity: usize,
-    /// First quad record in the frame's shared storage buffer.
-    quad_start: u32,
     /// Whether `binding` points at the placeholder rather than the real
     /// texture. A bucket built while the texture was missing must rebind
     /// once it loads — the cache key matches, so nothing else would.
     bound_fallback: bool,
+}
+
+enum GroupSegment {
+    Quads(Vec<QuadRecord>),
+    Meshes(Vec<Vertex>),
+}
+
+struct EffectGroup {
+    /// The original grouping/sort key; `pull` is false here so meshes and quads
+    /// with otherwise identical state remain one ordered group.
+    key: BucketKey,
+    /// Runs of quad and mesh data in their original per-owner order.
+    segments: Vec<GroupSegment>,
+}
+
+#[derive(Clone, Copy)]
+struct DrawOrder {
+    key_index: usize,
+    first: u32,
+    count: u32,
 }
 
 /// How many distinct (layer, state, texture) groups are cached before the pass
@@ -196,6 +211,9 @@ pub struct Draw {
     quad_capacity: usize,
     quad_upload: Vec<QuadRecord>,
     quad_scratch_pool: Vec<Vec<QuadRecord>>,
+    mesh_buffer: crate::mem_stats::TrackedGpuBuffer,
+    mesh_capacity: usize,
+    mesh_upload: Vec<Vertex>,
     pipeline_layout: wgpu::PipelineLayout,
     shader: wgpu::ShaderModule,
     pipelines: HashMap<PipelineKey, wgpu::RenderPipeline>,
@@ -222,9 +240,11 @@ pub struct Draw {
     last_params: Option<Params>,
     /// The view-projection the previous sheet-motion pass used.
     prev_motion_vp: Option<[[f32; 4]; 4]>,
-    /// Sorted keys are stored once; the hot draw order carries only an index and count.
+    /// Group order is cached separately from the draw records (mesh/quad runs).
+    group_order_keys: Vec<BucketKey>,
+    /// Draw records carry only an indexed key and an offset/count into the frame buffers.
     order_keys: Vec<BucketKey>,
-    order: Vec<(usize, u32)>,
+    order: Vec<DrawOrder>,
     scratch_index: HashMap<BucketKey, usize>,
     scratch_pool: Vec<Vec<Vertex>>,
     failed: Vec<String>,
@@ -428,6 +448,16 @@ impl Draw {
                 resource: quad_buffer.as_entire_binding(),
             }],
         });
+        let mesh_capacity = 1usize;
+        let mesh_buffer = crate::mem_stats::TrackedGpuBuffer::new(
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("GFX effect mesh vertex stream"),
+                size: (mesh_capacity * std::mem::size_of::<Vertex>()) as u64,
+                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }),
+            crate::mem_stats::Category::Other,
+        );
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("GFX effect pipeline layout"),
             bind_group_layouts: &[&binding_layout, &quad_layout],
@@ -509,6 +539,9 @@ impl Draw {
             quad_capacity,
             quad_upload: Vec::new(),
             quad_scratch_pool: Vec::new(),
+            mesh_buffer,
+            mesh_capacity,
+            mesh_upload: Vec::new(),
             pipeline_layout,
             shader,
             pipelines: HashMap::new(),
@@ -522,6 +555,7 @@ impl Draw {
             sampler_repeat,
             sampler_clamp,
             fallback,
+            group_order_keys: Vec::new(),
             order_keys: Vec::new(),
             order: Vec::new(),
             scratch_index: HashMap::new(),
