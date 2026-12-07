@@ -773,7 +773,7 @@ impl Draw {
                     unreachable!("mesh segment was just created");
                 };
                 let (lit, directional, specular) = shade(mesh, quad.color, light);
-                for vertex in &mesh.vertices {
+                for vertex in mesh.vertices.iter() {
                     vertices.push(Vertex {
                         position: vertex.position,
                         uv: vertex.uv,
