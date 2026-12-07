@@ -765,7 +765,7 @@ impl Draw {
                     Some(GroupSegment::Meshes(_))
                 );
                 if !append_to_last {
-                    let mut vertices = self.scratch_pool.pop().unwrap_or_default();
+                    let mut vertices = self.scratch_pool.pop().unwrap_or_else(Vec::new);
                     vertices.clear();
                     group.segments.push(GroupSegment::Meshes(vertices));
                 }
@@ -790,7 +790,7 @@ impl Draw {
                     Some(GroupSegment::Quads(_))
                 );
                 if !append_to_last {
-                    let mut compact = self.quad_scratch_pool.pop().unwrap_or_default();
+                    let mut compact = self.quad_scratch_pool.pop().unwrap_or_else(Vec::new);
                     compact.clear();
                     group.segments.push(GroupSegment::Quads(compact));
                 }
