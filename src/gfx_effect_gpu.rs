@@ -757,7 +757,10 @@ impl Draw {
                     Some(position) => *position,
                     None => {
                         self.scratch_index.insert(key.clone(), groups.len());
-                        let mut segments = self.segment_scratch_pool.pop().unwrap_or_default();
+                        let mut segments = match self.segment_scratch_pool.pop() {
+                            Some(segments) => segments,
+                            None => Vec::new(),
+                        };
                         segments.clear();
                         groups.push(EffectGroup { key, segments });
                         groups.len() - 1
