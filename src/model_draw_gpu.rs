@@ -1134,7 +1134,7 @@ impl Draw {
         scratch: &mut [u8],
         params: &[raster::Params],
     ) -> Result<(), String> {
-        if params.len() != self.meshes.len() || scratch.len() != self.uniform_slot_stride as usize {
+        if params.len() != self.meshes.len() || scratch.len() != self.uniform_upload_size as usize {
             return Err("model uniform payload does not match retained mesh topology".into());
         }
         scratch.fill(0);
