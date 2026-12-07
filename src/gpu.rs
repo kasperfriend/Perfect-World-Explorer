@@ -220,6 +220,47 @@ impl FrameSnapshot {
         crate::scenery_visibility::secondary_view(pass, self.elapsed)
     }
 }
+/// Cache egui's CPU tessellation when an immediate-mode frame produces
+/// exactly the same clipped shapes. The UI still runs every frame (so input,
+/// animation and game-state changes are observed), but static menus and HUD
+/// geometry do not need to be tessellated repeatedly.
+#[derive(Default)]
+struct EguiTessellationCache {
+    shapes: Option<Vec<egui::epaint::ClippedShape>>,
+    jobs: Vec<egui::epaint::ClippedPrimitive>,
+    pixels_per_point_bits: u32,
+    size_in_pixels: [u32; 2],
+}
+
+impl EguiTessellationCache {
+    fn get_or_tessellate<'a>(
+        &'a mut self,
+        context: &egui::Context,
+        shapes: Vec<egui::epaint::ClippedShape>,
+        pixels_per_point: f32,
+        size_in_pixels: [u32; 2],
+        force_refresh: bool,
+    ) -> &'a [egui::epaint::ClippedPrimitive] {
+        let pixels_per_point_bits = pixels_per_point.to_bits();
+        let unchanged = !force_refresh
+            && self.pixels_per_point_bits == pixels_per_point_bits
+            && self.size_in_pixels == size_in_pixels
+            && self
+                .shapes
+                .as_deref()
+                .is_some_and(|cached| cached == shapes.as_slice());
+        if !unchanged {
+            // Clone only on a cache miss: tessellate consumes the shape list,
+            // while the retained copy is the equality key for the next frame.
+            self.jobs = context.tessellate(shapes.clone(), pixels_per_point);
+            self.shapes = Some(shapes);
+            self.pixels_per_point_bits = pixels_per_point_bits;
+            self.size_in_pixels = size_in_pixels;
+        }
+        &self.jobs
+    }
+}
+
 fn minimap_matrix(x: f32, z: f32, range: f32) -> Mat4 {
     let eye = Vec3::new(x, 10000., z);
     // Game world +Z is north. Flip horizontal clip space because the
@@ -9952,6 +9993,7 @@ pub fn run(
     let mut element_dir = t.element.clone();
     let (mut request_tx, mut result_rx) = start_world_streamer(t, vegetation_authored_mips)?;
     let egui_ctx = egui::Context::default();
+    let mut egui_tessellation_cache = EguiTessellationCache::default();
     // The interface is drawn with egui's built-in Latin faces, and a zone name,
     // an item name or a message straight out of the client is Chinese. Without
     // the client's own font each such glyph is a tofu box: `Entering` over a
@@ -12589,7 +12631,7 @@ if settings.upscaling!=crate::UpscaleMethod::Off || settings.frame_generation!=c
                                     if settings.show_zone_entry {if let Some((name,started))=&zone_banner {let elapsed=started.elapsed().as_secs_f32();if elapsed<4. {let alpha=(elapsed.min(4.-elapsed)*2.).clamp(0.,1.);egui::Area::new(egui::Id::new("zone-entry")).anchor(egui::Align2::CENTER_TOP,egui::vec2(0.,65.)).interactable(false).show(ctx,|ui|{ui.label(egui::RichText::new(format!("Entering {name}")).size(24.).color(egui::Color32::from_white_alpha((alpha*255.) as u8)));});}}}
                                 });
                                 egui_state.handle_platform_output(&window,output.platform_output);
-                                let jobs=egui_ctx.tessellate(output.shapes,output.pixels_per_point);
+                                let jobs=egui_tessellation_cache.get_or_tessellate(&egui_ctx,output.shapes,output.pixels_per_point,[config.width,config.height],!output.textures_delta.set.is_empty());
                                 let screen=egui_wgpu::ScreenDescriptor{size_in_pixels:[config.width,config.height],pixels_per_point:output.pixels_per_point};
                                 for (id,delta) in &output.textures_delta.set {egui_renderer.update_texture(&renderer.device,&renderer.queue,*id,delta);}
                                 let mut encoder=renderer.device.create_command_encoder(&Default::default());
