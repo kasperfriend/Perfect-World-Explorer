@@ -1537,6 +1537,114 @@ mod tests {
         grid
     }
 
+    fn animated_test_owner(identity: u64) -> Owner {
+        const SPRITE_ROOT: &str = "MOXTVersion: 37\nDedaultScale: 2\nPlaySpeed: 1\nDefaultAlpha: 0.5\nGFXELEMENTCOUNT: 1\n\
+GFXELEMENTID: 100\nName: glow\nSrcBlend: 5\nDestBlend: 2\nRepeatCount: 1\nRepeatDelay: 0\n\
+TexFile: particles\\\\glow.dds\nBindEle: \nZEnable: 0\nMatchGrnd: 0\nTexRow: 1\nTexCol: 1\n\
+TexInterval: 50\nPriority: 2\nIsDummy: 0\nDummyEle: \nWarp: 0\nWidth: 0.25\nHeight: 0.5\n\
+RotFromView: 0\nGrndNormOnly: 0\nStartTime: 0\nKEYPOINTCOUNT: 1\nInterpolateMode: 0\n\
+TimeSpan: -1\nPosition: 1, 2, 3\nColor: -1\nScale: 2\nDirection: 0, 0, 0, 1\n\
+Rad_2D: 0\nCtrlMethodCount: 0\n";
+        let path = format!("gfx/test/sprite_{identity}.gfx");
+        let mut no_children = |_: &str| Err("unexpected test child".to_string());
+        let player = Manager::player(SPRITE_ROOT, &path, &mut no_children).unwrap();
+        let mut req = request(identity, true);
+        req.path = path;
+        req.transform = placement_transform(
+            [identity as f32, 0., 0.],
+            [0., 0., 1.],
+            [0., 1., 0.],
+            1.,
+        )
+        .unwrap();
+        Owner {
+            serial: identity,
+            request: req,
+            elapsed: 0,
+            state: State::Live {
+                lights: Vec::new(),
+                light_error: None,
+            },
+            player: Some(player),
+            player_failed: false,
+            player_queued: false,
+            attenuation: 1.,
+        }
+    }
+
+    fn owner_advance_inputs(owners: &[Owner]) -> Vec<OwnerAdvance> {
+        owners
+            .iter()
+            .enumerate()
+            .map(|(owner_index, owner)| {
+                let world = owner.request.world_transform().unwrap();
+                OwnerAdvance {
+                    owner_index,
+                    transform: Mat4::from_cols_array(&world),
+                    scale: placement_scale(&world),
+                    alpha: 1.,
+                }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn parallel_owner_simulation_matches_serial_fixed_seed_output() {
+        let mut serial = (1..=5).map(animated_test_owner).collect::<Vec<_>>();
+        let mut parallel = (1..=5).map(animated_test_owner).collect::<Vec<_>>();
+        let serial_advances = owner_advance_inputs(&serial);
+        let parallel_advances = owner_advance_inputs(&parallel);
+        let view = View::default();
+        let mut serial_failures = std::iter::repeat_with(|| None)
+            .take(serial.len())
+            .collect::<Vec<Option<String>>>();
+        let serial_context = OwnerAdvanceContext {
+            owners: serial.as_mut_ptr(),
+            advances: serial_advances.as_ptr(),
+            advance_count: serial_advances.len(),
+            worker_count: 1,
+            delta_ms: 33.,
+            view,
+            terrain: None,
+            failures: serial_failures.as_mut_ptr(),
+        };
+        unsafe {
+            advance_owner_chunk(&serial_context as *const OwnerAdvanceContext<'_> as usize, 0);
+        }
+
+        let mut parallel_failures = std::iter::repeat_with(|| None)
+            .take(parallel.len())
+            .collect::<Vec<Option<String>>>();
+        let worker_count =
+            crate::world_models_gpu::persistent_worker_count(parallel_advances.len());
+        let parallel_context = OwnerAdvanceContext {
+            owners: parallel.as_mut_ptr(),
+            advances: parallel_advances.as_ptr(),
+            advance_count: parallel_advances.len(),
+            worker_count,
+            delta_ms: 33.,
+            view,
+            terrain: None,
+            failures: parallel_failures.as_mut_ptr(),
+        };
+        crate::world_models_gpu::run_persistent_tasks(
+            &parallel_context as *const OwnerAdvanceContext<'_> as usize,
+            advance_owner_chunk,
+            worker_count,
+        );
+
+        assert_eq!(serial_failures, parallel_failures);
+        let serial_output = serial
+            .iter()
+            .map(|owner| owner.player.as_ref().unwrap().quads().to_vec())
+            .collect::<Vec<_>>();
+        let parallel_output = parallel
+            .iter()
+            .map(|owner| owner.player.as_ref().unwrap().quads().to_vec())
+            .collect::<Vec<_>>();
+        assert_eq!(serial_output, parallel_output);
+    }
+
     #[test]
     fn placement_transform_normalizes_basis_and_applies_authored_scale() {
         let m = placement_transform([10., 2., -3.], [0., 0., 2.], [0., 2., 2.], 3.).unwrap();
