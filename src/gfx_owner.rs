@@ -398,6 +398,11 @@ pub struct Manager {
     players_waiting: std::collections::VecDeque<u64>,
     /// Reused world-space quads published by the latest effect tick.
     frame_quads: Vec<EffectQuad>,
+    /// Reused owner work lists; their capacities follow the largest live world.
+    advance_scratch: Vec<OwnerAdvance>,
+    failure_scratch: Vec<Option<String>>,
+    /// Census rows are diagnostic-only, but retain capacity between reports.
+    census_scratch: Vec<CensusRow>,
     /// Manager light-priority limit (native `[[0x9b3eec]+0x28]+0x134`). An
     /// element whose authored `Priority` exceeds this value is skipped by the
     /// publication gate at `0x70ba3c..0x70ba44` while still advancing. The
@@ -598,6 +603,9 @@ impl Manager {
             owners: Vec::new(),
             players_waiting: std::collections::VecDeque::new(),
             frame_quads: Vec::new(),
+            advance_scratch: Vec::new(),
+            failure_scratch: Vec::new(),
+            census_scratch: Vec::new(),
             priority_limit: i32::MAX,
             failures: Vec::new(),
             unsupported: Vec::new(),
@@ -991,18 +999,25 @@ impl Manager {
         let mut rows = match self.census.as_mut() {
             Some(census) if std::time::Instant::now() >= census.next => {
                 census.next = std::time::Instant::now() + CENSUS_INTERVAL;
-                Some(Vec::with_capacity(self.owners.len()))
+                let mut rows = std::mem::take(&mut self.census_scratch);
+                rows.clear();
+                Some(rows)
             }
             _ => None,
         };
 
+        // Reuse the previous frame's work-list allocations. Owner count can grow
+        // while streaming, so resize only when the scene actually needs more slots.
+        let mut advances = std::mem::take(&mut self.advance_scratch);
+        advances.clear();
+        let mut failures = std::mem::take(&mut self.failure_scratch);
+        failures.clear();
+        failures.resize_with(self.owners.len(), || None);
+
         // Prepare independent owner updates in their original manager order.
         // Workers only mutate each owner's private Player; publication, census
         // rows and errors are merged below in that same stable order.
-        let mut advances = Vec::with_capacity(self.owners.len());
-        let mut failures = std::iter::repeat_with(|| None)
-            .take(self.owners.len())
-            .collect::<Vec<Option<String>>>();
+
         for (owner_index, owner) in self.owners.iter_mut().enumerate() {
             if !matches!(owner.state, State::Live { .. }) {
                 continue;
@@ -1131,7 +1146,11 @@ impl Manager {
                 self.effect_warnings
                     .push(format!("effect census not written: {error}"));
             }
+            rows.clear();
+            self.census_scratch = rows;
         }
+        self.advance_scratch = advances;
+        self.failure_scratch = failures;
         &self.frame_quads
     }
 
