@@ -2209,7 +2209,6 @@ impl FarTrees {
         } else {
             &self.bundle
         }));
-
     }
 }
 
