@@ -463,244 +463,6 @@ impl Walker {
                         total_tris += mesh.indices.len() / 3;
                     }
                 }
-    /// Quads for the pose that is already uploaded. Reflection/refraction
-    /// passes reuse them instead of recomputing every hook matrix again.
-    quads: Vec<gfx_decal::Quad>,
-    pose_generation: u64,
-    /// The animated roots: keypoint clocks, controllers, particles, ribbons,
-    /// lightning and nested children, submitted through their own pass so the
-    /// per-bucket blend factors stay exact.
-    // Keep the sampler alive alongside bind groups that reference it.
-    _sampler: wgpu::Sampler,
-}
-
-fn render_models<'a>(
-    character: &'a Character,
-    meshes: &'a CharacterMeshes,
-) -> Result<Vec<RenderModel<'a>>, String> {
-    let assembly = &character.assembly;
-    let mut models = Vec::with_capacity(4 + assembly.weapons.len());
-    models.push(RenderModel {
-        part: ModelPart::Body,
-        asset: &assembly.body,
-        poses: &meshes.body,
-    });
-    models.extend(
-        assembly
-            .weapons
-            .iter()
-            .zip(&meshes.weapons)
-            .filter(|(_, posed)| !posed.is_empty())
-            .map(|(weapon, posed)| RenderModel {
-                part: ModelPart::Weapon {
-                    // HH_qiu is also a native right-hand hanger (Psychic
-                    // soulspheres); only the explicit left hook is left-hand.
-                    right: weapon.hook != "HH_lefthandweapon",
-                },
-                asset: &weapon.asset,
-                poses: posed,
-            }),
-    );
-    if !meshes.flight.is_empty() {
-        let flight = assembly
-            .flight
-            .as_ref()
-            .ok_or("flight meshes have no asset")?;
-        models.push(RenderModel {
-            part: ModelPart::Flight,
-            asset: &flight.asset,
-            poses: &meshes.flight,
-        });
-    }
-    if !meshes.mount.is_empty() {
-        let mount = assembly
-            .mount
-            .as_ref()
-            .ok_or("mount meshes have no asset")?;
-        models.push(RenderModel {
-            part: ModelPart::Mount,
-            asset: &mount.asset,
-            poses: &meshes.mount,
-        });
-    }
-    Ok(models)
-}
-
-pub struct Walker {
-    element: Option<PathBuf>,
-    map: Option<MapSpace>,
-    water: Vec<WaterArea>,
-    assets: Option<Assets>,
-    designer: Designer,
-    settings: Settings,
-    body: Option<Body>,
-    character: Option<Character>,
-    facing: Vec3,
-    camera_position: Option<Vec3>,
-    /// Incremented once per simulation frame, so the second and later render
-    /// passes of that frame can refresh only their per-pass constants.
-    pose_generation: u64,
-    travel: TravelState,
-    flight_hotkey: Hotkey,
-    mount_hotkey: Hotkey,
-    capture: Option<HotkeyAction>,
-    capture_wait_release: bool,
-    flight_was_down: bool,
-    mount_was_down: bool,
-    jump_was_down: bool,
-    gpu: Option<Gpu>,
-    gpu_failed: bool,
-    /// Wall clock of the previous `render`, because the animated GFX roots need
-    /// a millisecond delta and the host's frame carries none.
-    last_render: Option<std::time::Instant>,
-    last_error: Option<String>,
-    /// `configs/sound.txt` from the client's `configs.pck`, keyed by event id.
-    /// Empty when the archive lacks the member; the built-in names then stand
-    /// in, and `sound_table_error` says why.
-    sound_table: std::collections::HashMap<u16, String>,
-    sound_table_error: Option<String>,
-    audio: audio::CharacterAudio,
-    collision: collision::Collision,
-    /// Free-standing roots from the effect catalogue, placed in the world and
-    /// submitted through the same pass as the character's own effects.
-    gallery: gallery::Gallery,
-}
-
-impl Default for Walker {
-    fn default() -> Self {
-        Self {
-            element: None,
-            map: None,
-            water: Vec::new(),
-            assets: None,
-            designer: Designer::default(),
-            settings: Settings::default(),
-            body: None,
-            character: None,
-            facing: Vec3::NEG_Z,
-            camera_position: None,
-            pose_generation: 0,
-            travel: TravelState::Ground,
-            flight_hotkey: Hotkey {
-                key: KeyCode::KeyF,
-                control: true,
-            },
-            mount_hotkey: Hotkey {
-                key: KeyCode::KeyH,
-                control: true,
-            },
-            capture: None,
-            capture_wait_release: false,
-            flight_was_down: false,
-            mount_was_down: false,
-            jump_was_down: false,
-            gpu: None,
-            gpu_failed: false,
-            last_render: None,
-            last_error: None,
-            sound_table: std::collections::HashMap::new(),
-            sound_table_error: None,
-            audio: audio::CharacterAudio::default(),
-            gallery: gallery::Gallery::default(),
-            collision: collision::Collision::default(),
-        }
-    }
-}
-
-struct PopulationFloors<'a> {
-    collision: &'a collision::Collision,
-    water: &'a [WaterArea],
-}
-
-impl crate::modules::populator::FloorSource for PopulationFloors<'_> {
-    fn lowest_floor(&self, feet: Vec3, extents: Vec3, max_up: f32) -> Option<f32> {
-        crate::modules::populator::FloorSource::lowest_floor(self.collision, feet, extents, max_up)
-    }
-
-    fn floor_stamp(&self) -> u64 {
-        crate::modules::populator::FloorSource::floor_stamp(self.collision)
-    }
-
-    fn sight_blocked(&self, from: Vec3, to: Vec3) -> bool {
-        crate::modules::populator::FloorSource::sight_blocked(self.collision, from, to)
-    }
-
-    fn solid_at(&self, feet: Vec3, extents: Vec3) -> bool {
-        crate::modules::populator::FloorSource::solid_at(self.collision, feet, extents)
-    }
-
-    fn water_height(&self, x: f32, z: f32) -> Option<f32> {
-        physics::water_height(self.water, x, z)
-    }
-}
-
-impl Walker {
-    pub fn with_host(
-        element: PathBuf,
-        map: MapSpace,
-        water: Vec<WaterArea>,
-        scene: &crate::scene::Scene,
-        ornaments: Vec<crate::scene::Ornament>,
-    ) -> Self {
-        let audio = audio::CharacterAudio::new(&element);
-        let (sound_table, sound_table_error) = audio::load_sound_table(&element);
-        if let Some(error) = &sound_table_error {
-            eprintln!(
-                "Movement sound: using the built-in names, because {}",
-                error
-            );
-        } else {
-            eprintln!(
-                "Movement sound: {} event ids from configs/sound.txt",
-                sound_table.len()
-            );
-        }
-        let collision = collision::Collision::new(element.clone(), scene, &ornaments);
-        Self {
-            gallery: gallery::Gallery::new(element.clone()),
-            element: Some(element),
-            map: Some(map),
-            water,
-            audio,
-            sound_table,
-            sound_table_error,
-            collision,
-            ..Self::default()
-        }
-    }
-
-    pub fn is_active(&self) -> bool {
-        self.body.is_some() && self.character.is_some()
-    }
-
-    /// World-space foot position of the active Walker character plus whether it is flying.
-    pub fn world_pos(&self) -> Option<(Vec3, bool)> {
-        let body = self.body.as_ref()?;
-        self.character.as_ref()?;
-        Some((body.position, self.travel == TravelState::Flying))
-    }
-
-    /// Collect posed world-space triangle vertices (`[a, b, c]` per triangle) of the active
-    /// Walker character (body, weapons, flight wings/sword, mount) for real-time RT shadows
-    /// and water reflections. Capped at `max_tris` via uniform stride to keep dynamic BLAS builds fast.
-    pub fn rt_triangles(&self, out: &mut Vec<[f32; 3]>, max_tris: usize) {
-        let Some(character) = self.character.as_ref() else {
-            return;
-        };
-        let Ok(models) = render_models(character, &character.posed.meshes) else {
-            return;
-        };
-        let mut total_tris = 0usize;
-        for model in &models {
-            if matches!(model.part, ModelPart::Face) {
-                continue;
-            }
-            for posed in model.poses {
-                if let Some(skin) = model.asset.skins.get(posed.skin) {
-                    if let Some(mesh) = skin.data.meshes.get(posed.mesh) {
-                        total_tris += mesh.indices.len() / 3;
-                    }
-                }
             }
         }
         if total_tris == 0 {
@@ -1500,12 +1262,17 @@ impl Walker {
                 anisotropy_clamp: crate::terrain_upload::anisotropy(),
                 ..Default::default()
             });
+            let mut initialization_warnings = Vec::new();
             let result = (|| -> Result<Gpu, String> {
                 let character = self.character.as_ref().ok_or("Walker character missing")?;
                 let assets = self.assets.as_mut().ok_or("Walker assets missing")?;
                 let models = render_models(character, &character.posed.meshes)?;
                 let mut draws = Vec::with_capacity(models.len());
                 let mut parts = Vec::with_capacity(models.len());
+                let mut model_indices = Vec::with_capacity(models.len());
+                let mut disabled_draws = Vec::with_capacity(models.len());
+                for (model_index, model) in models.iter().enumerate() {
+                    let draw = model_draw_gpu::Draw::new(
                         device,
                         queue,
                         format,
@@ -1517,8 +1284,81 @@ impl Walker {
                         &sampler,
                         model.asset,
                         model.poses,
-                        |path| assets.read(path),
+                        model_frame,
+                        |path| {
+                            if path.starts_with("models/") || path.starts_with("textures/") {
+                                assets.read_model_texture(path)
+                            } else {
+                                assets.read(path)
+                            }
+                        },
+                    );
+                    match draw {
+                        Ok(draw) => {
+                            draws.push(draw);
+                            parts.push(model.part);
+                            model_indices.push(model_index);
+                            disabled_draws.push(false);
+                        }
+                        Err(error) if matches!(model.part, ModelPart::Body) => {
+                            return Err(format!("body model draw: {error}"));
+                        }
+                        Err(error) => {
+                            let label = match model.part {
+                                ModelPart::Face => "face",
+                                ModelPart::Weapon { right: true } => "right-hand weapon",
+                                ModelPart::Weapon { right: false } => "left-hand weapon",
+                                ModelPart::Flight => "flight model",
+                                ModelPart::Mount => "mount",
+                                ModelPart::Body => unreachable!(),
+                            };
+                            initialization_warnings.push(format!(
+                                "{label} draw skipped; body remains renderable: {error}"
+                            ));
+                        }
+                    }
                 }
+                let (decal_quads, gfx_enabled) = match character
+                    .gfx
+                    .quads(&character.assembly, &character.posed.pose)
+                {
+                    Ok(quads) => (quads, true),
+                    Err(error) => {
+                        initialization_warnings.push(format!(
+                            "static character GFX decals skipped: {error}"
+                        ));
+                        (Vec::new(), false)
+                    }
+                };
+                let gfx = if gfx_enabled {
+                    match gfx_decal_gpu::Draw::new_tolerant(
+                        device,
+                        queue,
+                        format,
+                        Some((
+                            wgpu::TextureFormat::Depth32Float,
+                            wgpu::CompareFunction::Greater,
+                        )),
+                        &decal_quads,
+                        |path| assets.read(path),
+                    ) {
+                        Ok((draw, warnings)) => {
+                            initialization_warnings.extend(warnings);
+                            Some(draw)
+                        }
+                        Err(error) => {
+                            initialization_warnings.push(format!(
+                                "static character GFX decal pass disabled: {error}"
+                            ));
+                            None
+                        }
+                    }
+                } else {
+                    None
+                };
+                // The animated effect pass is auxiliary too. Unsupported target
+                // formats or effect pipelines must not suppress a valid body.
+                let effects = match gfx_effect_gpu::Draw::new(
                     device,
                     queue,
                     format,
@@ -1526,9 +1366,21 @@ impl Walker {
                         wgpu::TextureFormat::Depth32Float,
                         wgpu::CompareFunction::Greater,
                     )),
+                ) {
+                    Ok(draw) => Some(draw),
+                    Err(error) => {
+                        initialization_warnings.push(format!(
+                            "animated character GFX effects disabled: {error}"
+                        ));
+                        None
+                    }
+                };
                 Ok(Gpu {
                     draws,
                     parts,
+                    model_indices,
+                    model_count: models.len(),
+                    disabled_draws,
                     gfx,
                     quads: decal_quads.clone(),
                     pose_generation: self.pose_generation,
@@ -1537,6 +1389,20 @@ impl Walker {
                 })
             })();
             match result {
+                Ok(gpu) => {
+                    if !initialization_warnings.is_empty() {
+                        self.last_error = Some(format!(
+                            "Walker optional render parts: {}",
+                            initialization_warnings
+                                .iter()
+                                .take(8)
+                                .cloned()
+                                .collect::<Vec<_>>()
+                                .join("; ")
+                        ));
+                    }
+                    self.gpu = Some(gpu);
+                }
                 Err(error) => {
                     self.last_error = Some(format!("Walker rendering: {error}"));
                     self.gpu_failed = true;
@@ -1552,15 +1418,106 @@ impl Walker {
             .gpu
             .as_ref()
             .is_some_and(|gpu| gpu.pose_generation == self.pose_generation);
+        let mut update_warnings = Vec::new();
         let update = (|| -> Result<Option<Vec<gfx_decal::Quad>>, String> {
             let gpu = self.gpu.as_mut().ok_or("Walker GPU draws missing")?;
             let character = self.character.as_ref().ok_or("Walker character missing")?;
             let models = render_models(character, &character.posed.meshes)?;
+            if models.len() != gpu.model_count
+                || gpu.model_indices.len() != gpu.draws.len()
+                || gpu.disabled_draws.len() != gpu.draws.len()
+            {
+                return Err("travel model topology changed without rebuilding GPU resources".into());
             }
             let mut quads = None;
             if pose_uploaded {
+                for index in 0..gpu.draws.len() {
+                    if gpu.disabled_draws[index] {
+                        continue;
+                    }
+                    let model = models
+                        .get(gpu.model_indices[index])
+                        .ok_or("retained Walker model draw index is invalid")?;
+                    if let Err(error) =
+                        gpu.draws[index].update_constants(queue, model.asset, model_frame)
+                    {
+                        if matches!(gpu.parts[index], ModelPart::Body) {
+                            return Err(format!("body model constants: {error}"));
+                        }
+                        update_warnings.push(format!(
+                            "optional {:?} model constants disabled: {error}",
+                            gpu.parts[index]
+                        ));
+                        gpu.disabled_draws[index] = true;
+                    }
                 }
             } else {
+                for index in 0..gpu.draws.len() {
+                    if gpu.disabled_draws[index] {
+                        continue;
+                    }
+                    let model = models
+                        .get(gpu.model_indices[index])
+                        .ok_or("retained Walker model draw index is invalid")?;
+                    if let Err(error) = gpu.draws[index].update_posed(
+                        queue,
+                        model.asset,
+                        model.poses,
+                        model_frame,
+                    ) {
+                        if matches!(gpu.parts[index], ModelPart::Body) {
+                            return Err(format!("body model pose: {error}"));
+                        }
+                        update_warnings.push(format!(
+                            "optional {:?} model pose disabled: {error}",
+                            gpu.parts[index]
+                        ));
+                        gpu.disabled_draws[index] = true;
+                    }
+                }
+                let mut disable_gfx = false;
+                let next_quads = if let Some(gfx) = gpu.gfx.as_ref() {
+                    match character.gfx.quads(&character.assembly, &character.posed.pose) {
+                        Ok(next) => match gfx.update(
+                            queue,
+                            frame.matrix,
+                            frame.clip_plane,
+                            &next,
+                        ) {
+                            Ok(()) => Some(next),
+                            Err(error) => {
+                                update_warnings.push(format!(
+                                    "static character GFX decals disabled after update: {error}"
+                                ));
+                                disable_gfx = true;
+                                None
+                            }
+                        },
+                        Err(error) => {
+                            update_warnings.push(format!(
+                                "static character GFX decals disabled: {error}"
+                            ));
+                            disable_gfx = true;
+                            None
+                        }
+                    }
+                } else {
+                    None
+                };
+                if disable_gfx {
+                    gpu.gfx = None;
+                }
+                quads = Some(next_quads.unwrap_or_default());
+            }
+            if pose_uploaded {
+                let gfx_update = gpu.gfx.as_ref().map(|gfx| {
+                    gfx.update(queue, frame.matrix, frame.clip_plane, gpu.quads.as_slice())
+                });
+                if let Some(Err(error)) = gfx_update {
+                    update_warnings.push(format!(
+                        "static character GFX decals disabled after frame update: {error}"
+                    ));
+                    gpu.gfx = None;
                 }
             }
             Ok(quads)
@@ -1579,6 +1536,12 @@ impl Walker {
                 self.gpu = None;
                 return;
             }
+        }
+        if !update_warnings.is_empty() {
+            self.last_error = Some(format!(
+                "Walker optional render parts: {}",
+                update_warnings.iter().take(8).cloned().collect::<Vec<_>>().join("; ")
+            ));
         }
         // The animated roots advance once per frame, keyed to the pose
         // generation, because the host calls `render` once per pass (main,
@@ -1632,6 +1595,18 @@ impl Walker {
                         directional_specular: frame.directional_specular,
                         eye_direction: frame.eye_direction,
                     };
+                    if let Some(effects) = gpu.effects.as_mut() {
+                        effects.update(
+                            device,
+                            queue,
+                            &quads,
+                            frame.matrix,
+                            frame.clip_plane,
+                            [view.position.x, view.position.y, view.position.z, 0.],
+                            Some(light),
+                            &mut |path| assets.read(path),
+                        )?;
+                    }
                 }
                 Ok(quads)
             })();
@@ -1656,6 +1631,21 @@ impl Walker {
                 eye_direction: frame.eye_direction,
             };
             if let Some(gpu) = self.gpu.as_mut() {
+                if let Some(effects) = gpu.effects.as_mut() {
+                    if let Err(error) = effects.update_view_frame(
+                        queue,
+                        frame.matrix,
+                        frame.clip_plane,
+                        [
+                            frame.eye_position[0],
+                            frame.eye_position[1],
+                            frame.eye_position[2],
+                            0.,
+                        ],
+                        Some(light),
+                    ) {
+                        self.last_error = Some(format!("Walker effects frame: {error}"));
+                    }
                 }
             }
         }
@@ -1685,6 +1675,10 @@ impl Walker {
                 .character
                 .as_ref()
                 .is_some_and(|character| character.soulsphere_hidden());
+            for (index, (draw, part)) in gpu.draws.iter().zip(&gpu.parts).enumerate() {
+                if gpu.disabled_draws.get(index).copied().unwrap_or(true) {
+                    continue;
+                }
                 match part_visibility(part, self.settings.first_person, soulsphere_hidden) {
                     PartVisibility::Hidden => {}
                     // Skin 1 is the separate native head installed by
@@ -1695,6 +1689,12 @@ impl Walker {
                     }
                     PartVisibility::All => draw.draw(&mut pass),
                 }
+            }
+            if let Some(gfx) = &gpu.gfx {
+                gfx.draw_quads(&mut pass);
+            }
+            if let Some(effects) = &gpu.effects {
+                effects.draw(&mut pass);
             }
         }
     }

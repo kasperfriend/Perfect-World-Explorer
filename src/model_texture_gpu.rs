@@ -291,34 +291,6 @@ pub fn upload_decoded(
             write_rgba_mip(
                 queue,
                 &texture,
-        view_formats: &[],
-    });
-    let allocation_bytes = decoded.gpu_bytes();
-    let allocation = crate::mem_stats::Allocation::new(
-        crate::mem_stats::Category::ModelTexture,
-        allocation_bytes,
-    );
-    let bc_format = match decoded.format {
-        DecodedFormat::Rgba8 => None,
-        DecodedFormat::Dxt1 => Some(Format::Dxt1),
-        DecodedFormat::Dxt3 => Some(Format::Dxt3),
-        DecodedFormat::Dxt5 => Some(Format::Dxt5),
-    };
-    for (level, mip) in decoded.mips.iter().enumerate() {
-        if let Some(bc_format) = bc_format {
-            write_bc_mip(
-                queue,
-                &texture,
-                level as u32,
-                mip.width,
-                mip.height,
-                bc_format,
-                &mip.bytes,
-            );
-        } else {
-            write_rgba_mip(
-                queue,
-                &texture,
                 level as u32,
                 mip.width,
                 mip.height,
@@ -330,6 +302,7 @@ pub fn upload_decoded(
         TrackedTexture {
             texture,
             _allocation: allocation,
+            copy_source: true,
         },
         decoded.alpha_texture,
     ))
@@ -447,8 +420,32 @@ use std::ops::Deref;
 pub struct TrackedTexture {
     texture: wgpu::Texture,
     _allocation: crate::mem_stats::Allocation,
+    copy_source: bool,
 }
 impl TrackedTexture {
+    /// Exact compatibility key for a D2 texture-array group. Only textures
+    /// created by our uploader carry COPY_SRC and can be compacted into arrays.
+    pub fn array_compatibility(&self) -> Option<(u32, u32, u32, wgpu::TextureFormat)> {
+        if !self.copy_source {
+            return None;
+        }
+        let size = self.texture.size();
+        (size.depth_or_array_layers == 1).then_some((
+            size.width,
+            size.height,
+            self.texture.mip_level_count(),
+            self.texture.format(),
+        ))
+    }
+    /// Create a one-layer D2Array view for textures that cannot share an array.
+    pub fn single_layer_array_view(&self) -> wgpu::TextureView {
+        self.texture.create_view(&wgpu::TextureViewDescriptor {
+            dimension: Some(wgpu::TextureViewDimension::D2Array),
+            base_array_layer: 0,
+            array_layer_count: Some(1),
+            ..Default::default()
+        })
+    }
     /// Adopt an existing GPU texture into the model-texture memory accounting.
     /// Used for fixed fallback textures that do not pass through the image decoder.
     pub fn track(texture: wgpu::Texture, bytes: u64, label: &str) -> Self {
@@ -463,6 +460,7 @@ impl TrackedTexture {
                 crate::mem_stats::Category::ModelTexture,
                 bytes,
             ),
+            copy_source: false,
         }
     }
 }
@@ -987,6 +985,7 @@ fn upload_image(
         TrackedTexture {
             texture,
             _allocation: allocation,
+            copy_source: false,
         },
         alpha_texture,
     ))
@@ -1295,6 +1294,7 @@ fn upload_dds(
         TrackedTexture {
             texture,
             _allocation: allocation,
+            copy_source: false,
         },
         d.format.alpha_texture(),
     ))

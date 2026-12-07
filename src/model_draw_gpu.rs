@@ -485,8 +485,7 @@ impl Draw {
                 let mut result = None;
                 if m.texture_paths[0] != crate::model_draw::UNTEXTURED_TEXTURE_PATH {
                     for path in &m.texture_paths {
-                        let attempt = load(path);
-                        match attempt {
+                        match load(path) {
                             Ok(texture) => {
                                 result = Some(texture);
                                 break;
