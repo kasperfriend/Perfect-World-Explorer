@@ -47,6 +47,47 @@ mod model_receiver_gpu;
 mod model_texture_gpu;
 #[path = "../render_scale.rs"]
 mod render_scale;
+#[path = "../smaa_gpu.rs"]
+mod smaa_gpu;
+mod view_settings {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    pub enum Antialiasing {
+        Off,
+        Fxaa,
+        Mlaa,
+        Smaa,
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    pub enum TaaHistoryClip {
+        Aabb,
+        Variance,
+    }
+
+    impl TaaHistoryClip {
+        pub fn shader_mode(self) -> u32 {
+            match self {
+                Self::Aabb => 0,
+                Self::Variance => 1,
+            }
+        }
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    pub enum TaaHistoryFilter {
+        Bilinear,
+        CatmullRom,
+    }
+
+    impl TaaHistoryFilter {
+        pub fn shader_mode(self) -> u32 {
+            match self {
+                Self::Bilinear => 0,
+                Self::CatmullRom => 1,
+            }
+        }
+    }
+}
 #[path = "../scene_lights.rs"]
 mod scene_lights;
 #[path = "../skeleton.rs"]
