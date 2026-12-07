@@ -210,8 +210,7 @@ struct Gpu {
     model_indices: Vec<usize>,
     model_count: usize,
     disabled_draws: Vec<bool>,
-    gfx: gfx_decal_gpu::Draw,
-    gfx_enabled: bool,
+    gfx: Option<gfx_decal_gpu::Draw>,
     /// Quads for the pose that is already uploaded. Reflection/refraction
     /// passes reuse them instead of recomputing every hook matrix again.
     quads: Vec<gfx_decal::Quad>,
@@ -219,7 +218,7 @@ struct Gpu {
     /// The animated roots: keypoint clocks, controllers, particles, ribbons,
     /// lightning and nested children, submitted through their own pass so the
     /// per-bucket blend factors stay exact.
-    effects: gfx_effect_gpu::Draw,
+    effects: Option<gfx_effect_gpu::Draw>,
     // Keep the sampler alive alongside bind groups that reference it.
     _sampler: wgpu::Sampler,
 }
@@ -1330,7 +1329,35 @@ impl Walker {
                         (Vec::new(), false)
                     }
                 };
-                let (gfx, decal_warnings) = gfx_decal_gpu::Draw::new_tolerant(
+                let gfx = if gfx_enabled {
+                    match gfx_decal_gpu::Draw::new_tolerant(
+                        device,
+                        queue,
+                        format,
+                        Some((
+                            wgpu::TextureFormat::Depth32Float,
+                            wgpu::CompareFunction::Greater,
+                        )),
+                        &decal_quads,
+                        |path| assets.read(path),
+                    ) {
+                        Ok((draw, warnings)) => {
+                            initialization_warnings.extend(warnings);
+                            Some(draw)
+                        }
+                        Err(error) => {
+                            initialization_warnings.push(format!(
+                                "static character GFX decal pass disabled: {error}"
+                            ));
+                            None
+                        }
+                    }
+                } else {
+                    None
+                };
+                // The animated effect pass is auxiliary too. Unsupported target
+                // formats or effect pipelines must not suppress a valid body.
+                let effects = match gfx_effect_gpu::Draw::new(
                     device,
                     queue,
                     format,
@@ -1338,21 +1365,15 @@ impl Walker {
                         wgpu::TextureFormat::Depth32Float,
                         wgpu::CompareFunction::Greater,
                     )),
-                    &decal_quads,
-                    |path| assets.read(path),
-                )?;
-                initialization_warnings.extend(decal_warnings);
-                // The effects pass renders into the same reverse-Z depth the
-                // models and the static decals use, so occlusion stays consistent.
-                let effects = gfx_effect_gpu::Draw::new(
-                    device,
-                    queue,
-                    format,
-                    Some((
-                        wgpu::TextureFormat::Depth32Float,
-                        wgpu::CompareFunction::Greater,
-                    )),
-                )?;
+                ) {
+                    Ok(draw) => Some(draw),
+                    Err(error) => {
+                        initialization_warnings.push(format!(
+                            "animated character GFX effects disabled: {error}"
+                        ));
+                        None
+                    }
+                };
                 Ok(Gpu {
                     draws,
                     parts,
@@ -1360,7 +1381,6 @@ impl Walker {
                     model_count: models.len(),
                     disabled_draws,
                     gfx,
-                    gfx_enabled,
                     quads: decal_quads.clone(),
                     pose_generation: self.pose_generation,
                     effects,
@@ -1454,46 +1474,49 @@ impl Walker {
                         gpu.disabled_draws[index] = true;
                     }
                 }
-                let next_quads = if gpu.gfx_enabled {
+                let mut disable_gfx = false;
+                let next_quads = if let Some(gfx) = gpu.gfx.as_ref() {
                     match character.gfx.quads(&character.assembly, &character.posed.pose) {
-                        Ok(quads) => quads,
+                        Ok(next) => match gfx.update(
+                            queue,
+                            frame.matrix,
+                            frame.clip_plane,
+                            &next,
+                        ) {
+                            Ok(()) => Some(next),
+                            Err(error) => {
+                                update_warnings.push(format!(
+                                    "static character GFX decals disabled after update: {error}"
+                                ));
+                                disable_gfx = true;
+                                None
+                            }
+                        },
                         Err(error) => {
                             update_warnings.push(format!(
                                 "static character GFX decals disabled: {error}"
                             ));
-                            gpu.gfx_enabled = false;
-                            Vec::new()
+                            disable_gfx = true;
+                            None
                         }
                     }
                 } else {
-                    Vec::new()
+                    None
                 };
-                if gpu.gfx_enabled {
-                    if let Err(error) = gpu.gfx.update(
-                        queue,
-                        frame.matrix,
-                        frame.clip_plane,
-                        &next_quads,
-                    ) {
-                        update_warnings.push(format!(
-                            "static character GFX decals disabled after update: {error}"
-                        ));
-                        gpu.gfx_enabled = false;
-                    }
+                if disable_gfx {
+                    gpu.gfx = None;
                 }
-                quads = Some(next_quads);
+                quads = Some(next_quads.unwrap_or_default());
             }
-            if pose_uploaded && gpu.gfx_enabled {
-                if let Err(error) = gpu.gfx.update(
-                    queue,
-                    frame.matrix,
-                    frame.clip_plane,
-                    gpu.quads.as_slice(),
-                ) {
+            if pose_uploaded {
+                let gfx_update = gpu.gfx.as_ref().map(|gfx| {
+                    gfx.update(queue, frame.matrix, frame.clip_plane, gpu.quads.as_slice())
+                });
+                if let Some(Err(error)) = gfx_update {
                     update_warnings.push(format!(
                         "static character GFX decals disabled after frame update: {error}"
                     ));
-                    gpu.gfx_enabled = false;
+                    gpu.gfx = None;
                 }
             }
             Ok(quads)
@@ -1571,16 +1594,18 @@ impl Walker {
                         directional_specular: frame.directional_specular,
                         eye_direction: frame.eye_direction,
                     };
-                    gpu.effects.update(
-                        device,
-                        queue,
-                        &quads,
-                        frame.matrix,
-                        frame.clip_plane,
-                        [view.position.x, view.position.y, view.position.z, 0.],
-                        Some(light),
-                        &mut |path| assets.read(path),
-                    )?;
+                    if let Some(effects) = gpu.effects.as_mut() {
+                        effects.update(
+                            device,
+                            queue,
+                            &quads,
+                            frame.matrix,
+                            frame.clip_plane,
+                            [view.position.x, view.position.y, view.position.z, 0.],
+                            Some(light),
+                            &mut |path| assets.read(path),
+                        )?;
+                    }
                 }
                 Ok(quads)
             })();
@@ -1605,19 +1630,21 @@ impl Walker {
                 eye_direction: frame.eye_direction,
             };
             if let Some(gpu) = self.gpu.as_mut() {
-                if let Err(error) = gpu.effects.update_view_frame(
-                    queue,
-                    frame.matrix,
-                    frame.clip_plane,
-                    [
-                        frame.eye_position[0],
-                        frame.eye_position[1],
-                        frame.eye_position[2],
-                        0.,
-                    ],
-                    Some(light),
-                ) {
-                    self.last_error = Some(format!("Walker effects frame: {error}"));
+                if let Some(effects) = gpu.effects.as_mut() {
+                    if let Err(error) = effects.update_view_frame(
+                        queue,
+                        frame.matrix,
+                        frame.clip_plane,
+                        [
+                            frame.eye_position[0],
+                            frame.eye_position[1],
+                            frame.eye_position[2],
+                            0.,
+                        ],
+                        Some(light),
+                    ) {
+                        self.last_error = Some(format!("Walker effects frame: {error}"));
+                    }
                 }
             }
         }
@@ -1662,10 +1689,12 @@ impl Walker {
                     PartVisibility::All => draw.draw(&mut pass),
                 }
             }
-            if gpu.gfx_enabled {
-                gpu.gfx.draw_quads(&mut pass);
+            if let Some(gfx) = &gpu.gfx {
+                gfx.draw_quads(&mut pass);
             }
-            gpu.effects.draw(&mut pass);
+            if let Some(effects) = &gpu.effects {
+                effects.draw(&mut pass);
+            }
         }
     }
 }
