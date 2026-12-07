@@ -728,6 +728,7 @@ impl Draw {
                 })
                 .then_with(|| a.tile.cmp(&b.tile))
             });
+        }
 
         if self.buckets.len() + groups.len() > BUCKET_CACHE_LIMIT {
             self.buckets.clear();
