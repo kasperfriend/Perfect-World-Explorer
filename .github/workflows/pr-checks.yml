@@ -3,7 +3,7 @@ name: PR checks and Windows build
 on:
   pull_request:
   push:
-    branches: [main, walker-client-version-content]
+    branches: [main]
   workflow_dispatch:
 
 permissions:
