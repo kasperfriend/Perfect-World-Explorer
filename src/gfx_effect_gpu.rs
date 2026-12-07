@@ -1289,9 +1289,18 @@ struct Output {
  o.specular=model_directional_specular(v.normal,p.light.xyz,p.eye.xyz,v.specular.w,v.specular.rgb);
  return o;
 }
+fn quad_corner(vertex_index:u32)->u32 {
+ switch vertex_index {
+  case 0u: { return 0u; }
+  case 1u: { return 1u; }
+  case 2u: { return 3u; }
+  case 3u: { return 0u; }
+  case 4u: { return 3u; }
+  default: { return 2u; }
+ }
+}
 @vertex fn vs_quad(@builtin(vertex_index) vertex_index:u32,@builtin(instance_index) instance_index:u32)->Output {
- let corner_order=array<u32,6>(0u,1u,3u,0u,3u,2u);
- let corner=corner_order[vertex_index];
+ let corner=quad_corner(vertex_index);
  let quad=quad_records[instance_index];
  let position=quad.positions[corner].xyz;
  var o:Output;
