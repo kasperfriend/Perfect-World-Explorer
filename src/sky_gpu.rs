@@ -838,8 +838,8 @@ impl SkyGpu {
         label: &'static str,
     ) -> wgpu::RenderBundle {
         let color_formats = [Some(format)];
-        let mut encoder = device.create_render_bundle_encoder(
-            &wgpu::RenderBundleEncoderDescriptor {
+        let mut encoder =
+            device.create_render_bundle_encoder(&wgpu::RenderBundleEncoderDescriptor {
                 label: Some(label),
                 color_formats: &color_formats,
                 depth_stencil: Some(wgpu::RenderBundleDepthStencil {
@@ -849,8 +849,7 @@ impl SkyGpu {
                 }),
                 sample_count: 1,
                 multiview: None,
-            },
-        );
+            });
         encoder.set_pipeline(pipeline);
         encoder.set_bind_group(0, bind, &[]);
         encoder.draw(0..3, 0..1);
@@ -1287,7 +1286,8 @@ impl SkyGpu {
             multiview: None,
         });
         let normal_bundle = Self::record_bundle(device, format, &pipeline, &normal, "sky normal");
-        let reflected_bundle = Self::record_bundle(device, format, &pipeline, &reflected, "sky reflected");
+        let reflected_bundle =
+            Self::record_bundle(device, format, &pipeline, &reflected, "sky reflected");
         Ok(Self {
             glow_center,
             moon_halo_offset,
@@ -1465,10 +1465,18 @@ impl SkyGpu {
         // the scene depth view changes (the caller invokes this on resize or
         // target recreation, not in the steady-state frame loop).
         self.normal_bundle = Self::record_bundle(
-            device, self.color_format, &self.pipeline, &self.normal, "sky normal",
+            device,
+            self.color_format,
+            &self.pipeline,
+            &self.normal,
+            "sky normal",
         );
         self.reflected_bundle = Self::record_bundle(
-            device, self.color_format, &self.pipeline, &self.reflected, "sky reflected",
+            device,
+            self.color_format,
+            &self.pipeline,
+            &self.reflected,
+            "sky reflected",
         );
     }
     pub fn draw<'a>(&'a self, pass: &mut wgpu::RenderPass<'a>, reflected: bool) {
