@@ -753,7 +753,9 @@ impl Catalog {
             Some(Err(primary)) => elements_config::parse_tables(bytes, version)
                 .and_then(Self::from_parsed_tables)
                 .map_err(|fallback| format!("{primary}; configured-layout fallback: {fallback}")),
-            None => match elements_config::parse_tables(bytes, version) {
+            None => match elements_config::parse_tables(bytes, version)
+                .and_then(Self::from_parsed_tables)
+            {
                 Ok(catalog) => Ok(catalog),
                 Err(error) if elements_config::has_bundled_layout(version) => Err(format!(
                     "elements.data v{version} has bundled schema metadata, but none of its layouts matched this file: {error}"
