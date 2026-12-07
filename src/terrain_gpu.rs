@@ -1648,19 +1648,17 @@ impl TerrainGpu {
         label: &'static str,
     ) -> wgpu::RenderBundle {
         let color_formats = [Some(format)];
-        let encoder = device.create_render_bundle_encoder(
-            &wgpu::RenderBundleEncoderDescriptor {
-                label: Some(label),
-                color_formats: &color_formats,
-                depth_stencil: Some(wgpu::RenderBundleDepthStencil {
-                    format: wgpu::TextureFormat::Depth32Float,
-                    depth_read_only: false,
-                    stencil_read_only: true,
-                }),
-                sample_count: 1,
-                multiview: None,
-            },
-        );
+        let encoder = device.create_render_bundle_encoder(&wgpu::RenderBundleEncoderDescriptor {
+            label: Some(label),
+            color_formats: &color_formats,
+            depth_stencil: Some(wgpu::RenderBundleDepthStencil {
+                format: wgpu::TextureFormat::Depth32Float,
+                depth_read_only: false,
+                stencil_read_only: true,
+            }),
+            sample_count: 1,
+            multiview: None,
+        });
         encoder.finish(&wgpu::RenderBundleDescriptor { label: Some(label) })
     }
 
@@ -1684,8 +1682,8 @@ impl TerrainGpu {
             label: &'static str,
         ) -> wgpu::RenderBundle {
             let color_formats = [Some(format)];
-            let mut encoder = device.create_render_bundle_encoder(
-                &wgpu::RenderBundleEncoderDescriptor {
+            let mut encoder =
+                device.create_render_bundle_encoder(&wgpu::RenderBundleEncoderDescriptor {
                     label: Some(label),
                     color_formats: &color_formats,
                     depth_stencil: Some(wgpu::RenderBundleDepthStencil {
@@ -1695,8 +1693,7 @@ impl TerrainGpu {
                     }),
                     sample_count: 1,
                     multiview: None,
-                },
-            );
+                });
             if let Some(far) = far {
                 if far_count > 0 {
                     encoder.set_pipeline(far_pipeline);
