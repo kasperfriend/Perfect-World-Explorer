@@ -279,8 +279,11 @@ fn parse_with_layout(bytes: &[u8], layout: &Layout) -> Result<ParsedTables, Stri
                 offset = parse_fixed_table(bytes, offset, table, &context, &mut tables)?;
             }
             TableKind::Special100 => {
+                // The Windows MD5/control payload precedes the normal
+                // NPC_WAR_TOWERBUILD_SERVICE array in elements.data.
                 offset = skip_variable_block(bytes, offset, false)
                     .map_err(|error| format!("{context}: {error}"))?;
+                offset = parse_fixed_table(bytes, offset, table, &context, &mut tables)?;
             }
             TableKind::Fixed => {
                 offset = parse_fixed_table(bytes, offset, table, &context, &mut tables)?;
@@ -557,8 +560,9 @@ fn synthetic_file_for_layout(
                 append_synthetic_fixed_rows(&mut bytes, table, records)?;
             }
             TableKind::Special100 => {
+                bytes.extend_from_slice(&0xee35_679fu32.to_le_bytes());
                 bytes.extend_from_slice(&0u32.to_le_bytes());
-                bytes.extend_from_slice(&0u32.to_le_bytes());
+                append_synthetic_fixed_rows(&mut bytes, table, records)?;
             }
             TableKind::Fixed => append_synthetic_fixed_rows(&mut bytes, table, records)?,
         }
@@ -620,6 +624,7 @@ fn synthetic_file_with_conversation(layout: &Layout) -> Vec<u8> {
                 bytes.extend_from_slice(&0u32.to_le_bytes());
             }
             TableKind::Special100 => {
+                bytes.extend_from_slice(&0xee35_679fu32.to_le_bytes());
                 bytes.extend_from_slice(&0u32.to_le_bytes());
                 bytes.extend_from_slice(&0u32.to_le_bytes());
             }
@@ -649,12 +654,19 @@ mod tests {
                 let special_rows: Vec<(&str, Vec<Vec<u8>>)> = layout
                     .tables
                     .iter()
-                    .filter(|table| matches!(table.kind, TableKind::Special20))
+                    .filter(|table| {
+                        matches!(table.kind, TableKind::Special20 | TableKind::Special100)
+                    })
                     .map(|table| {
+                        let expected_size = match table.kind {
+                            TableKind::Special20 => 68,
+                            TableKind::Special100 => 148,
+                            _ => unreachable!(),
+                        };
                         assert_eq!(
-                            table.record_size, 68,
-                            "{} special-20 subtype rows must be 68 bytes",
-                            layout.variant
+                            table.record_size, expected_size,
+                            "{} special table {} has an unexpected record size",
+                            layout.variant, table.name
                         );
                         (table.name.as_str(), vec![vec![0x5a; table.record_size]; 2])
                     })
