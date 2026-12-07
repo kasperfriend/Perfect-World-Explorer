@@ -5445,7 +5445,7 @@ impl Renderer {
             .update_resident_frustum(&self.queue, &mut e, frustum);
         Self::prepare_opaque_culling(
             &self.device,
-            self.module_format,
+            self.shared.format,
             &self.shared.scenery_pipeline,
             &self.shared.sdr_blend_pipeline,
             &self.world_pages,
@@ -7512,7 +7512,7 @@ impl Renderer {
         };
         Self::prepare_opaque_culling(
             &self.device,
-            self.module_format,
+            self.shared.format,
             &self.shared.scenery_pipeline,
             &self.shared.sdr_blend_pipeline,
             &self.world_pages,
@@ -7899,7 +7899,7 @@ impl Renderer {
                 );
                 Self::prepare_opaque_culling(
                     &self.device,
-                    self.module_format,
+                    self.shared.format,
                     &self.shared.scenery_pipeline,
                     &self.shared.sdr_blend_pipeline,
                     &self.world_pages,
@@ -7978,7 +7978,7 @@ impl Renderer {
                     .update_resident_frustum(&self.queue, &mut re, frustum);
                 Self::prepare_opaque_culling(
                     &self.device,
-                    self.module_format,
+                    self.shared.format,
                     &self.shared.scenery_pipeline,
                     &self.shared.sdr_blend_pipeline,
                     &self.world_pages,
@@ -8173,7 +8173,7 @@ impl Renderer {
             );
             Self::prepare_opaque_culling(
                 &self.device,
-                self.module_format,
+                self.shared.format,
                 &self.shared.scenery_pipeline,
                 &self.shared.sdr_blend_pipeline,
                 &self.world_pages,
