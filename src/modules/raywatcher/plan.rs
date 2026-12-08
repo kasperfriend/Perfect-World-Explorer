@@ -477,7 +477,7 @@ impl Default for Settings {
             canopy_fog_haze: 0.55,
             canopy_fog_pockets: 0.35,
             canopy_shaft_strength: 1.0,
-            canopy_resolution_scale: 4,
+            canopy_resolution_scale: 2,
             godrays_enabled: false,
             godrays_intensity: 1.0,
             godrays_medium_density: 0.00042,
@@ -540,7 +540,7 @@ impl Settings {
         self.canopy_fog_pockets = finite_or(self.canopy_fog_pockets, 0.35).clamp(0.0, 2.0);
         self.canopy_shaft_strength = finite_or(self.canopy_shaft_strength, 1.0).clamp(0.0, 8.0);
         if !matches!(self.canopy_resolution_scale, 1 | 2 | 4 | 8) {
-            self.canopy_resolution_scale = 4;
+            self.canopy_resolution_scale = 2;
         }
         self.godrays_intensity = finite_or(self.godrays_intensity, 1.0).clamp(0.0, 4.0);
         self.godrays_medium_density = finite_or(self.godrays_medium_density, 0.00042).clamp(0.0, 0.002);
