@@ -4034,6 +4034,8 @@ mod page_tests {
                 start: 0,
                 end: 4,
             }],
+            groups: Vec::new(),
+            any_sdr: true,
             gpu_cull: None,
             visible_cache: Vec::new(),
         };
@@ -4114,6 +4116,8 @@ mod page_tests {
                 start: 0,
                 end: 1,
             }],
+            groups: Vec::new(),
+            any_sdr: true,
             gpu_cull: None,
             visible_cache: Vec::new(),
         };
