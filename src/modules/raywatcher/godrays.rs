@@ -1449,7 +1449,7 @@ mod tests {
         assert!(gpu::MARCH_SHADER.contains("surface_distance-max(4.0,surface_distance*0.01)"));
         assert!(gpu::MARCH_SHADER.contains("let broad_weight=mix(0.02,0.08,softening)"));
         assert!(gpu::MARCH_SHADER.contains("var segment_start=0.0;"));
-        assert!(gpu::MARCH_SHADER.contains("let t=mix(t0,t1,sample_jitter);"));
+        assert!(gpu::MARCH_SHADER.contains("let t=0.5*(t0+t1);"));
         assert!(gpu::MARCH_SHADER.contains("let ds=max(t1-t0,0.0)"));
         assert!(!gpu::MARCH_SHADER.contains("let t=pow(sample_u,1.45)*max_dist"));
         assert!(!gpu::MARCH_SHADER.contains("fn hash_noise("));
@@ -1469,7 +1469,7 @@ mod tests {
         ));
         assert!(gpu::MARCH_SHADER.contains("let primary_weight=mix(0.74,0.56,softening)"));
         assert!(gpu::MARCH_SHADER.contains("lunar_illumination*("));
-        assert!(gpu::MARCH_SHADER.contains("fn hash_noise(pixel:vec2<u32>,frame:u32)->f32"));
+
         assert!(gpu::TEMPORAL_SHADER.contains("bitcast<f32>(p.flags.y)"));
         assert!(gpu::TEMPORAL_SHADER
             .contains("abs(old_z-expected)/max(expected,1e-5)<=0.008"));
