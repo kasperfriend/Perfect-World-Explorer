@@ -104,7 +104,7 @@ pub fn phase_hg(cos_theta: f32, anisotropy: f32) -> f32 {
     let g = anisotropy.clamp(-0.95, 0.95);
     let c = cos_theta.clamp(-1.0, 1.0);
     let denominator = (1.0 + g * g - 2.0 * g * c).max(1.0e-5).powf(1.5);
-    (1.0 - g*g) / (4.0 * std::f32::consts::PI * denominator)
+    (1.0 - g * g) / (4.0 * std::f32::consts::PI * denominator)
 }
 
 pub fn source_enabled(visible: bool, direction_y: f32, moon: bool) -> bool {
@@ -343,24 +343,59 @@ mod gpu {
             history,
             history_depth,
         };
-        (targets,half)
+        (targets, half)
     }
 
-    fn texture_entry(binding:u32, sample_type:wgpu::TextureSampleType, stages:wgpu::ShaderStages) -> wgpu::BindGroupLayoutEntry {
-        wgpu::BindGroupLayoutEntry { binding, visibility:stages, ty:wgpu::BindingType::Texture {
-            sample_type, view_dimension:wgpu::TextureViewDimension::D2, multisampled:false }, count:None }
+    fn texture_entry(
+        binding: u32,
+        sample_type: wgpu::TextureSampleType,
+        stages: wgpu::ShaderStages,
+    ) -> wgpu::BindGroupLayoutEntry {
+        wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: stages,
+            ty: wgpu::BindingType::Texture {
+                sample_type,
+                view_dimension: wgpu::TextureViewDimension::D2,
+                multisampled: false,
+            },
+            count: None,
+        }
     }
-    fn storage_entry(binding:u32,format:wgpu::TextureFormat)->wgpu::BindGroupLayoutEntry {
-        wgpu::BindGroupLayoutEntry { binding, visibility:wgpu::ShaderStages::COMPUTE, ty:wgpu::BindingType::StorageTexture {
-            access:wgpu::StorageTextureAccess::WriteOnly,format,view_dimension:wgpu::TextureViewDimension::D2 }, count:None }
+
+    fn storage_entry(binding: u32, format: wgpu::TextureFormat) -> wgpu::BindGroupLayoutEntry {
+        wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::COMPUTE,
+            ty: wgpu::BindingType::StorageTexture {
+                access: wgpu::StorageTextureAccess::WriteOnly,
+                format,
+                view_dimension: wgpu::TextureViewDimension::D2,
+            },
+            count: None,
+        }
     }
-    fn uniform_entry(binding:u32)->wgpu::BindGroupLayoutEntry {
-        wgpu::BindGroupLayoutEntry { binding, visibility:wgpu::ShaderStages::COMPUTE, ty:wgpu::BindingType::Buffer {
-            ty:wgpu::BufferBindingType::Uniform,has_dynamic_offset:false,min_binding_size:None },count:None }
+
+    fn uniform_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
+        wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::COMPUTE,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Uniform,
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            },
+            count: None,
+        }
     }
-    fn uniform_buffer<T:bytemuck::Pod>(device:&wgpu::Device,label:&str)->wgpu::Buffer {
-        device.create_buffer(&wgpu::BufferDescriptor { label:Some(label),size:std::mem::size_of::<T>() as u64,
-            usage:wgpu::BufferUsages::UNIFORM|wgpu::BufferUsages::COPY_DST,mapped_at_creation:false })
+
+    fn uniform_buffer<T: bytemuck::Pod>(device: &wgpu::Device, label: &str) -> wgpu::Buffer {
+        device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some(label),
+            size: std::mem::size_of::<T>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        })
     }
 
     pub(crate) struct GodRaysGpu {
@@ -371,75 +406,180 @@ mod gpu {
         march_params: wgpu::Buffer,
         temporal_params: wgpu::Buffer,
         targets: Targets,
-        extent: (u32,u32),
-        half_extent: (u32,u32),
+        extent: (u32, u32),
+        half_extent: (u32, u32),
         history_index: usize,
         previous_view_projection: Option<Mat4>,
-        previous_sources: Option<(bool,bool)>,
+        previous_sources: Option<(bool, bool)>,
         previous_light_directions: Option<(Vec3, Vec3)>,
         previous_map_centers: Option<(Vec3, Vec3)>,
         previous_source_radiance: Option<(Vec3, Vec3)>,
         active: bool,
         composite_module: wgpu::ShaderModule,
         composite_layout: wgpu::BindGroupLayout,
-        composite_pipelines: Vec<(wgpu::TextureFormat,wgpu::RenderPipeline)>,
+        composite_pipelines: Vec<(wgpu::TextureFormat, wgpu::RenderPipeline)>,
     }
 
     impl GodRaysGpu {
-        pub(crate) fn new(device:&wgpu::Device,extent:(u32,u32))->Self {
-            let march_module=device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                label:Some("raywatcher independent volumetric god-ray march"),source:wgpu::ShaderSource::Wgsl(MARCH_SHADER.into()) });
-            let march_layout=device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                label:Some("raywatcher god-ray march bindings"),entries:&[
+        pub(crate) fn new(device: &wgpu::Device, extent: (u32, u32)) -> Self {
+            let march_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("raywatcher independent volumetric god-ray march"),
+                source: wgpu::ShaderSource::Wgsl(MARCH_SHADER.into()),
+            });
+            let march_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("raywatcher god-ray march bindings"),
+                entries: &[
                     uniform_entry(0),
-                    texture_entry(1,wgpu::TextureSampleType::Depth,wgpu::ShaderStages::COMPUTE),
-                    texture_entry(2,wgpu::TextureSampleType::Float{filterable:false},wgpu::ShaderStages::COMPUTE),
-                    texture_entry(3,wgpu::TextureSampleType::Float{filterable:false},wgpu::ShaderStages::COMPUTE),
-                    texture_entry(4,wgpu::TextureSampleType::Depth,wgpu::ShaderStages::COMPUTE),
-                    texture_entry(5,wgpu::TextureSampleType::Depth,wgpu::ShaderStages::COMPUTE),
-                    storage_entry(6,wgpu::TextureFormat::Rgba16Float),
-                ]});
-            let march_pipeline_layout=device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label:Some("raywatcher god-ray march pipeline layout"),bind_group_layouts:&[&march_layout],push_constant_ranges:&[] });
-            let march_pipeline=device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                label:Some("raywatcher half-resolution god-ray march"),layout:Some(&march_pipeline_layout),
-                module:&march_module,entry_point:"godray_march" });
+                    texture_entry(
+                        1,
+                        wgpu::TextureSampleType::Depth,
+                        wgpu::ShaderStages::COMPUTE,
+                    ),
+                    texture_entry(
+                        2,
+                        wgpu::TextureSampleType::Float { filterable: false },
+                        wgpu::ShaderStages::COMPUTE,
+                    ),
+                    texture_entry(
+                        3,
+                        wgpu::TextureSampleType::Float { filterable: false },
+                        wgpu::ShaderStages::COMPUTE,
+                    ),
+                    texture_entry(
+                        4,
+                        wgpu::TextureSampleType::Depth,
+                        wgpu::ShaderStages::COMPUTE,
+                    ),
+                    texture_entry(
+                        5,
+                        wgpu::TextureSampleType::Depth,
+                        wgpu::ShaderStages::COMPUTE,
+                    ),
+                    storage_entry(6, wgpu::TextureFormat::Rgba16Float),
+                ],
+            });
+            let march_pipeline_layout =
+                device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                    label: Some("raywatcher god-ray march pipeline layout"),
+                    bind_group_layouts: &[&march_layout],
+                    push_constant_ranges: &[],
+                });
+            let march_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some("raywatcher half-resolution god-ray march"),
+                layout: Some(&march_pipeline_layout),
+                module: &march_module,
+                entry_point: "godray_march",
+            });
 
-            let temporal_module=device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                label:Some("raywatcher god-ray temporal reprojection"),source:wgpu::ShaderSource::Wgsl(TEMPORAL_SHADER.into()) });
-            let temporal_layout=device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                label:Some("raywatcher god-ray temporal bindings"),entries:&[
-                    uniform_entry(0),
-                    texture_entry(1,wgpu::TextureSampleType::Depth,wgpu::ShaderStages::COMPUTE),
-                    texture_entry(2,wgpu::TextureSampleType::Float{filterable:false},wgpu::ShaderStages::COMPUTE),
-                    texture_entry(3,wgpu::TextureSampleType::Float{filterable:false},wgpu::ShaderStages::COMPUTE),
-                    texture_entry(4,wgpu::TextureSampleType::Float{filterable:false},wgpu::ShaderStages::COMPUTE),
-                    texture_entry(5,wgpu::TextureSampleType::Float{filterable:false},wgpu::ShaderStages::COMPUTE),
-                    texture_entry(6,wgpu::TextureSampleType::Float{filterable:false},wgpu::ShaderStages::COMPUTE),
-                    storage_entry(7,wgpu::TextureFormat::Rgba16Float),
-                    storage_entry(8,wgpu::TextureFormat::R32Float),
-                ]});
-            let temporal_pipeline_layout=device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label:Some("raywatcher god-ray temporal pipeline layout"),bind_group_layouts:&[&temporal_layout],push_constant_ranges:&[] });
-            let temporal_pipeline=device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                label:Some("raywatcher god-ray temporal reprojection"),layout:Some(&temporal_pipeline_layout),
-                module:&temporal_module,entry_point:"godray_temporal" });
+            let temporal_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("raywatcher god-ray temporal reprojection"),
+                source: wgpu::ShaderSource::Wgsl(TEMPORAL_SHADER.into()),
+            });
+            let temporal_layout =
+                device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                    label: Some("raywatcher god-ray temporal bindings"),
+                    entries: &[
+                        uniform_entry(0),
+                        texture_entry(
+                            1,
+                            wgpu::TextureSampleType::Depth,
+                            wgpu::ShaderStages::COMPUTE,
+                        ),
+                        texture_entry(
+                            2,
+                            wgpu::TextureSampleType::Float { filterable: false },
+                            wgpu::ShaderStages::COMPUTE,
+                        ),
+                        texture_entry(
+                            3,
+                            wgpu::TextureSampleType::Float { filterable: false },
+                            wgpu::ShaderStages::COMPUTE,
+                        ),
+                        texture_entry(
+                            4,
+                            wgpu::TextureSampleType::Float { filterable: false },
+                            wgpu::ShaderStages::COMPUTE,
+                        ),
+                        texture_entry(
+                            5,
+                            wgpu::TextureSampleType::Float { filterable: false },
+                            wgpu::ShaderStages::COMPUTE,
+                        ),
+                        texture_entry(
+                            6,
+                            wgpu::TextureSampleType::Float { filterable: false },
+                            wgpu::ShaderStages::COMPUTE,
+                        ),
+                        storage_entry(7, wgpu::TextureFormat::Rgba16Float),
+                        storage_entry(8, wgpu::TextureFormat::R32Float),
+                    ],
+                });
+            let temporal_pipeline_layout =
+                device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                    label: Some("raywatcher god-ray temporal pipeline layout"),
+                    bind_group_layouts: &[&temporal_layout],
+                    push_constant_ranges: &[],
+                });
+            let temporal_pipeline =
+                device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                    label: Some("raywatcher god-ray temporal reprojection"),
+                    layout: Some(&temporal_pipeline_layout),
+                    module: &temporal_module,
+                    entry_point: "godray_temporal",
+                });
 
-            let composite_layout=device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                label:Some("raywatcher god-ray bilateral composite bindings"),entries:&[
-                    texture_entry(0,wgpu::TextureSampleType::Float{filterable:false},wgpu::ShaderStages::FRAGMENT),
-                    texture_entry(1,wgpu::TextureSampleType::Float{filterable:false},wgpu::ShaderStages::FRAGMENT),
-                    texture_entry(2,wgpu::TextureSampleType::Depth,wgpu::ShaderStages::FRAGMENT),
-                ]});
-            let composite_module=device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                label:Some("raywatcher god-ray additive HDR composite"),source:wgpu::ShaderSource::Wgsl(COMPOSITE_SHADER.into()) });
-            let (targets,half_extent)=make_targets(device,extent);
+            let composite_layout =
+                device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                    label: Some("raywatcher god-ray bilateral composite bindings"),
+                    entries: &[
+                        texture_entry(
+                            0,
+                            wgpu::TextureSampleType::Float { filterable: false },
+                            wgpu::ShaderStages::FRAGMENT,
+                        ),
+                        texture_entry(
+                            1,
+                            wgpu::TextureSampleType::Float { filterable: false },
+                            wgpu::ShaderStages::FRAGMENT,
+                        ),
+                        texture_entry(
+                            2,
+                            wgpu::TextureSampleType::Depth,
+                            wgpu::ShaderStages::FRAGMENT,
+                        ),
+                    ],
+                });
+            let composite_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("raywatcher god-ray additive HDR composite"),
+                source: wgpu::ShaderSource::Wgsl(COMPOSITE_SHADER.into()),
+            });
+            let (targets, half_extent) = make_targets(device, extent);
             Self {
-                march_layout,temporal_layout,march_pipeline,temporal_pipeline,
-                march_params:uniform_buffer::<MarchParams>(device,"raywatcher god-ray march params"),
-                temporal_params:uniform_buffer::<TemporalParams>(device,"raywatcher god-ray temporal params"),
-                targets,extent,half_extent,history_index:0,previous_view_projection:None,previous_sources:None,previous_light_directions:None,previous_map_centers:None,previous_source_radiance:None,active:false,
-                composite_module,composite_layout,composite_pipelines:Vec::new(),
+                march_layout,
+                temporal_layout,
+                march_pipeline,
+                temporal_pipeline,
+                march_params: uniform_buffer::<MarchParams>(
+                    device,
+                    "raywatcher god-ray march params",
+                ),
+                temporal_params: uniform_buffer::<TemporalParams>(
+                    device,
+                    "raywatcher god-ray temporal params",
+                ),
+                targets,
+                extent,
+                half_extent,
+                history_index: 0,
+                previous_view_projection: None,
+                previous_sources: None,
+                previous_light_directions: None,
+                previous_map_centers: None,
+                previous_source_radiance: None,
+                active: false,
+                composite_module,
+                composite_layout,
+                composite_pipelines: Vec::new(),
             }
         }
 
