@@ -2370,6 +2370,7 @@ mod tests {
     #[test]
     fn moon_map_is_shared_without_leaking_godrays_toggle_into_canopy() {
         assert!(!moon_visibility_needed(true, false, false, false, true));
+        assert!(!moon_visibility_needed(true, false, true, true, false));
         assert!(!moon_visibility_needed(true, false, false, true, false));
         assert!(moon_visibility_needed(true, false, false, true, true));
         assert!(!moon_visibility_needed(true, true, false, false, true));
