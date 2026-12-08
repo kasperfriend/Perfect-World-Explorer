@@ -22,7 +22,7 @@ use crate::{
     gfx_player::{effect_texture_id, effect_texture_path, EffectMesh, EffectQuad},
     model_queue, model_texture_gpu,
 };
-use std::collections::HashMap;
+type FastMap<K, V> = ahash::AHashMap<K, V>;
 use wgpu::util::DeviceExt;
 
 #[repr(C)]
@@ -189,7 +189,6 @@ struct TextureEntry {
 }
 
 struct Bucket {
-    pipeline: PipelineKey,
     binding: wgpu::BindGroup,
     /// Whether `binding` points at the placeholder rather than the real
     /// texture. A bucket built while the texture was missing must rebind
@@ -218,7 +217,12 @@ struct EffectGroup {
 
 #[derive(Clone, Copy)]
 struct DrawOrder {
-    key_index: usize,
+    bucket_index: usize,
+    pipeline_index: usize,
+    motion_pipeline_index: Option<usize>,
+    pipeline_key: PipelineKey,
+    pull: bool,
+    write_depth: bool,
     first: u32,
     count: u32,
 }
@@ -243,11 +247,14 @@ pub struct Draw {
     mesh_upload: Vec<Vertex>,
     pipeline_layout: wgpu::PipelineLayout,
     shader: wgpu::ShaderModule,
-    pipelines: HashMap<PipelineKey, wgpu::RenderPipeline>,
-    textures: HashMap<u32, TextureEntry>,
+    /// Draw records cache indices so the render pass performs no hash lookups.
+    pipelines: Vec<(PipelineKey, wgpu::RenderPipeline)>,
+    pipeline_indices: FastMap<PipelineKey, usize>,
+    textures: FastMap<u32, TextureEntry>,
     /// Paths are resolved only once per process-wide texture ID, never per quad.
     texture_paths: Vec<String>,
-    buckets: HashMap<BucketKey, Bucket>,
+    buckets: Vec<(BucketKey, Bucket)>,
+    bucket_indices: FastMap<BucketKey, usize>,
     uniform: crate::mem_stats::TrackedGpuBuffer,
     sampler_repeat: wgpu::Sampler,
     sampler_clamp: wgpu::Sampler,
@@ -268,10 +275,9 @@ pub struct Draw {
     prev_motion_vp: Option<[[f32; 4]; 4]>,
     /// Group order is cached separately from the draw records (mesh/quad runs).
     group_order_keys: Vec<BucketKey>,
-    /// Draw records carry only an indexed key and an offset/count into the frame buffers.
-    order_keys: Vec<BucketKey>,
+    /// Reused hash index for grouping new frame quads before final draw order.
     order: Vec<DrawOrder>,
-    scratch_index: HashMap<BucketKey, usize>,
+    scratch_index: FastMap<BucketKey, usize>,
     scratch_pool: Vec<Vec<Vertex>>,
     /// Reuse the per-frame grouping and segment containers as well as payload buffers.
     group_scratch: Vec<EffectGroup>,
@@ -573,10 +579,12 @@ impl Draw {
             mesh_upload: Vec::new(),
             pipeline_layout,
             shader,
-            pipelines: HashMap::new(),
-            textures: HashMap::new(),
+            pipelines: Vec::new(),
+            pipeline_indices: FastMap::default(),
+            textures: FastMap::default(),
             texture_paths: Vec::new(),
-            buckets: HashMap::new(),
+            buckets: Vec::new(),
+            bucket_indices: FastMap::default(),
             uniform,
             last_params: None,
             prev_motion_vp: None,
@@ -584,9 +592,8 @@ impl Draw {
             sampler_clamp,
             fallback,
             group_order_keys: Vec::new(),
-            order_keys: Vec::new(),
             order: Vec::new(),
-            scratch_index: HashMap::new(),
+            scratch_index: FastMap::default(),
             scratch_pool: Vec::new(),
             group_scratch: Vec::new(),
             segment_scratch_pool: Vec::new(),
@@ -626,11 +633,7 @@ impl Draw {
         self.order
             .iter()
             .map(|draw| {
-                if self
-                    .order_keys
-                    .get(draw.key_index)
-                    .is_some_and(|key| key.pipeline.pull)
-                {
+                if draw.pull {
                     draw.count as usize * 6
                 } else {
                     draw.count as usize
@@ -903,11 +906,10 @@ impl Draw {
             .sum::<usize>();
         if self.buckets.len() + segment_count > BUCKET_CACHE_LIMIT {
             self.buckets.clear();
+            self.bucket_indices.clear();
         }
         self.order.clear();
-        self.order_keys.clear();
         self.order.reserve(segment_count);
-        self.order_keys.reserve(segment_count);
 
         for group in &groups {
             let key = &group.key;
@@ -957,42 +959,59 @@ impl Draw {
                     },
                     ..key.clone()
                 };
-                if !self.pipelines.contains_key(&draw_key.pipeline) {
-                    let pipeline = self.pipeline(device, draw_key.pipeline)?;
-                    self.pipelines.insert(draw_key.pipeline, pipeline);
-                }
-                if !draw_key.pipeline.write_depth {
+                let pipeline_index = match self.pipeline_indices.get(&draw_key.pipeline) {
+                    Some(index) => *index,
+                    None => {
+                        let pipeline = self.pipeline(device, draw_key.pipeline)?;
+                        let index = self.pipelines.len();
+                        self.pipelines.push((draw_key.pipeline, pipeline));
+                        self.pipeline_indices.insert(draw_key.pipeline, index);
+                        index
+                    }
+                };
+                let motion_pipeline_index = if draw_key.pipeline.write_depth {
+                    None
+                } else {
                     let motion = PipelineKey {
                         motion: true,
                         ..draw_key.pipeline
                     };
-                    if !self.pipelines.contains_key(&motion) {
-                        let pipeline = self.pipeline(device, motion)?;
-                        self.pipelines.insert(motion, pipeline);
+                    Some(match self.pipeline_indices.get(&motion) {
+                        Some(index) => *index,
+                        None => {
+                            let pipeline = self.pipeline(device, motion)?;
+                            let index = self.pipelines.len();
+                            self.pipelines.push((motion, pipeline));
+                            self.pipeline_indices.insert(motion, index);
+                            index
+                        }
+                    })
+                };
+                let bucket_index = match self.bucket_indices.get(&draw_key) {
+                    Some(index) => {
+                        let index = *index;
+                        if loaded && self.buckets[index].1.bound_fallback {
+                            let binding = self.binding_for(device, entry, draw_key.tile);
+                            let bucket = &mut self.buckets[index].1;
+                            bucket.binding = binding;
+                            bucket.bound_fallback = false;
+                        }
+                        index
                     }
-                }
-                if !self.buckets.contains_key(&draw_key) {
-                    let binding = self.binding_for(device, entry, draw_key.tile);
-                    self.buckets.insert(
-                        draw_key.clone(),
-                        Bucket {
-                            pipeline: draw_key.pipeline,
-                            binding,
-                            bound_fallback: !loaded,
-                        },
-                    );
-                } else if loaded
-                    && self
-                        .buckets
-                        .get(&draw_key)
-                        .is_some_and(|bucket| bucket.bound_fallback)
-                {
-                    let binding = self.binding_for(device, entry, draw_key.tile);
-                    if let Some(bucket) = self.buckets.get_mut(&draw_key) {
-                        bucket.binding = binding;
-                        bucket.bound_fallback = false;
+                    None => {
+                        let binding = self.binding_for(device, entry, draw_key.tile);
+                        let index = self.buckets.len();
+                        self.buckets.push((
+                            draw_key.clone(),
+                            Bucket {
+                                binding,
+                                bound_fallback: !loaded,
+                            },
+                        ));
+                        self.bucket_indices.insert(draw_key.clone(), index);
+                        index
                     }
-                }
+                };
 
                 let (first, count) = match segment {
                     GroupSegment::Quads { first, count, .. } => {
@@ -1014,10 +1033,13 @@ impl Draw {
                         (first, vertices.len() as u32)
                     }
                 };
-                let key_index = self.order_keys.len();
-                self.order_keys.push(draw_key);
                 self.order.push(DrawOrder {
-                    key_index,
+                    bucket_index,
+                    pipeline_index,
+                    motion_pipeline_index,
+                    pipeline_key: draw_key.pipeline,
+                    pull,
+                    write_depth: draw_key.pipeline.write_depth,
                     first,
                     count,
                 });
@@ -1106,21 +1128,18 @@ impl Draw {
     pub fn draw<'a>(&'a self, pass: &mut wgpu::RenderPass<'a>) {
         let mut last_pipeline = None;
         for draw in &self.order {
-            let Some(key) = self.order_keys.get(draw.key_index) else {
+            let Some((_, bucket)) = self.buckets.get(draw.bucket_index) else {
                 continue;
             };
-            let (Some(bucket), Some(pipeline)) =
-                (self.buckets.get(key), self.pipelines.get(&key.pipeline))
-            else {
-                eprintln!("[GFX effects] missing cached draw bucket or pipeline; skipping stale draw entry");
+            let Some((_, pipeline)) = self.pipelines.get(draw.pipeline_index) else {
                 continue;
             };
-            if last_pipeline != Some(key.pipeline) {
+            if last_pipeline != Some(draw.pipeline_key) {
                 pass.set_pipeline(pipeline);
-                last_pipeline = Some(key.pipeline);
+                last_pipeline = Some(draw.pipeline_key);
             }
             pass.set_bind_group(0, &bucket.binding, &[]);
-            if key.pipeline.pull {
+            if draw.pull {
                 pass.set_bind_group(1, &self.quad_binding, &[]);
                 pass.draw(0..6, draw.first..draw.first + draw.count);
             } else {
@@ -1155,28 +1174,21 @@ impl Draw {
         );
         let mut last = None;
         for draw in &self.order {
-            let Some(key) = self.order_keys.get(draw.key_index) else {
+            let Some(motion_pipeline_index) = draw.motion_pipeline_index else {
                 continue;
             };
-            if key.pipeline.write_depth {
-                continue;
-            }
-            let motion = PipelineKey {
-                motion: true,
-                ..key.pipeline
-            };
-            let (Some(bucket), Some(pipeline)) =
-                (self.buckets.get(key), self.pipelines.get(&motion))
-            else {
-                eprintln!("[GFX effects] missing cached motion bucket or pipeline; skipping stale draw entry");
+            let Some((_, bucket)) = self.buckets.get(draw.bucket_index) else {
                 continue;
             };
-            if last != Some(key.pipeline) {
+            let Some((_, pipeline)) = self.pipelines.get(motion_pipeline_index) else {
+                continue;
+            };
+            if last != Some(draw.pipeline_key) {
                 pass.set_pipeline(pipeline);
-                last = Some(key.pipeline);
+                last = Some(draw.pipeline_key);
             }
             pass.set_bind_group(0, &bucket.binding, &[]);
-            if key.pipeline.pull {
+            if draw.pull {
                 pass.set_bind_group(1, &self.quad_binding, &[]);
                 pass.draw(0..6, draw.first..draw.first + draw.count);
             } else {
