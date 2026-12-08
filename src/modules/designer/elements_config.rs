@@ -102,7 +102,8 @@ pub(crate) fn parse_tables(bytes: &[u8], version: u32) -> Result<ParsedTables, S
                 } else {
                     Err(format!(
                         "ambiguous configured layouts for elements.data v{version}: {}",
-                        best.iter().map(|(_, variant, _)| variant.as_str())
+                        best.iter()
+                            .map(|(_, variant, _)| variant.as_str())
                             .collect::<Vec<_>>()
                             .join(", ")
                     ))
