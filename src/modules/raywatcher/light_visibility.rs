@@ -6,6 +6,11 @@
 
 use glam::Vec3;
 
+/// Rebuild a light-space map once its angular drift would move the far edge
+/// by roughly half a 768-map texel (4096 units / 768 texels).
+pub(crate) const LIGHT_MAP_DIRECTION_EPSILON: f32 = 0.0003;
+pub(crate) const LIGHT_MAP_MAX_AGE_FRAMES: u32 = 2;
+
 /// Stable light-space basis and world-space origin used by both sun and moon
 /// visibility maps. The values are pure frame data; GPU resources remain owned
 /// by the Raywatcher visibility pass.
@@ -84,14 +89,46 @@ impl LightVisibilityState {
                 && self.moon_transform.map_or(true, |map| map.center.distance(eye) > 192.0))
     }
 
-    pub(crate) fn sun_requires_refresh(&self, frame: u32, interval: u32, force: bool) -> bool {
+    pub(crate) fn sun_requires_refresh(
+        &self,
+        frame: u32,
+        force: bool,
+        direction: Vec3,
+    ) -> bool {
+        let direction_changed = self.sun_transform.map_or(true, |cached| {
+            !direction.is_finite()
+                || cached.direction.distance_squared(direction)
+                    > LIGHT_MAP_DIRECTION_EPSILON * LIGHT_MAP_DIRECTION_EPSILON
+        });
         self.sun_transform.is_none()
-            || should_refresh_map(frame, self.last_sun_refresh, force, interval)
+            || direction_changed
+            || should_refresh_map(
+                frame,
+                self.last_sun_refresh,
+                force,
+                LIGHT_MAP_MAX_AGE_FRAMES,
+            )
     }
 
-    pub(crate) fn moon_requires_refresh(&self, frame: u32, force: bool) -> bool {
+    pub(crate) fn moon_requires_refresh(
+        &self,
+        frame: u32,
+        force: bool,
+        direction: Vec3,
+    ) -> bool {
+        let direction_changed = self.moon_transform.map_or(true, |cached| {
+            !direction.is_finite()
+                || cached.direction.distance_squared(direction)
+                    > LIGHT_MAP_DIRECTION_EPSILON * LIGHT_MAP_DIRECTION_EPSILON
+        });
         self.moon_transform.is_none()
-            || should_refresh_map(frame, self.last_moon_refresh, force, 2)
+            || direction_changed
+            || should_refresh_map(
+                frame,
+                self.last_moon_refresh,
+                force,
+                LIGHT_MAP_MAX_AGE_FRAMES,
+            )
     }
 
     pub(crate) fn reset(&mut self) {
@@ -146,6 +183,32 @@ mod tests {
         assert!(!state.camera_requires_refresh(Vec3::ZERO, true, false));
         assert!(state.camera_requires_refresh(Vec3::ZERO, false, true));
         assert!(!state.camera_requires_refresh(Vec3::ZERO, false, false));
+    }
+
+    #[test]
+    fn light_maps_reuse_sub_texel_drift_but_refresh_on_visible_direction_changes() {
+        let mut state = LightVisibilityState::default();
+        state.sun_transform = Some(light_map_transform(Vec3::ZERO, Vec3::Y));
+        state.moon_transform = Some(light_map_transform(Vec3::ZERO, Vec3::Y));
+        state.last_sun_refresh = Some(10);
+        state.last_moon_refresh = Some(10);
+
+        assert!(!state.sun_requires_refresh(11, false, Vec3::Y));
+        assert!(!state.moon_requires_refresh(11, false, Vec3::Y));
+        assert!(state.sun_requires_refresh(
+            11,
+            false,
+            Vec3::new(LIGHT_MAP_DIRECTION_EPSILON * 2.0, 1.0, 0.0).normalize(),
+        ));
+        assert!(state.moon_requires_refresh(
+            11,
+            false,
+            Vec3::new(0.0, 1.0, LIGHT_MAP_DIRECTION_EPSILON * 2.0).normalize(),
+        ));
+        assert!(state.sun_requires_refresh(11, true, Vec3::Y));
+        assert!(state.moon_requires_refresh(11, true, Vec3::Y));
+        assert!(state.sun_requires_refresh(12, false, Vec3::Y));
+        assert!(state.moon_requires_refresh(12, false, Vec3::Y));
     }
 
     #[test]
