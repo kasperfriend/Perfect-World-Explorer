@@ -2453,8 +2453,12 @@ mod tests {
         // Inspect production code only: this test contains the legacy patterns
         // in its own negative assertions, which must not self-match.
         let production_source = source.split("#[cfg(test)]").next().unwrap_or(source);
-        assert!(production_source.contains("let fog_sun_active = sun_active;"));
-        assert!(production_source.contains("let fog_moon_active = moon_active;"));
+        assert!(production_source.contains(
+            "let fog_sun_active = fog_directional_active && sun_source_visible;"
+        ));
+        assert!(production_source.contains("let fog_moon_active = fog_directional_active"));
+        assert!(production_source.contains("let moon_active = moon_visibility_needed("));
+        assert!(!production_source.contains("let fog_moon_active = moon_active;"));
         assert!(production_source.contains("u32::from(settings.canopy_moon_shafts),"));
         assert!(!production_source.contains("sun_active && !settings.godrays_enabled"));
         assert!(!production_source.contains("moon_active && !settings.godrays_enabled"));
