@@ -2118,7 +2118,7 @@ fn fog_march(@builtin(global_invocation_id) id: vec3<u32>) {
         // supplies just enough in-scattering to keep the fog from going black.
         var source = max(
             fog.ambient_colour.rgb * 0.72,
-            vec3<f32>(0.08, 0.10, 0.14),
+            vec3<f32>(0.18, 0.21, 0.26),
         );
         if sun_on {
             let sun_uv = sun_uv_origin + sun_uv_step * t;
@@ -2412,7 +2412,7 @@ mod tests {
         assert!(gpu::CANOPY_SHADER.contains("let density = fog.fog.x * (base_density + haze_density);"));
         assert!(!gpu::CANOPY_SHADER.contains("frame_index & 255u"));
         assert!(gpu::CANOPY_SHADER.contains("fog.ambient_colour.rgb * 0.72"));
-        assert!(gpu::CANOPY_SHADER.contains("vec3<f32>(0.08, 0.10, 0.14)"));
+        assert!(gpu::CANOPY_SHADER.contains("vec3<f32>(0.18, 0.21, 0.26)"));
     }
 
     #[test]
