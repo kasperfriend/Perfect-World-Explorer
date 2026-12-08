@@ -1021,14 +1021,18 @@ impl Manager {
         delta_ms: u32,
         view: &View,
         terrain: Option<crate::gfx_player::GroundHeightQuery<'_>>,
-    ) -> (&[EffectQuad], &[crate::gfx_player::EffectMesh]) {
+    ) -> (&[EffectQuad], &[crate::gfx_player::EffectMesh], (usize, usize)) {
         self.frame_quads.clear();
         self.frame_meshes.clear();
         self.last_advance_count = 0;
         self.last_worker_count = 1;
         if !self.effects {
             crate::perf_timing::effect_quads(0);
-            return (&self.frame_quads, &self.frame_meshes);
+            return (
+                &self.frame_quads,
+                &self.frame_meshes,
+                (self.last_advance_count, self.last_worker_count),
+            );
         }
         // Report only when one is due; the rows themselves allocate, so nothing
         // is collected on the frames between reports.
@@ -1206,7 +1210,11 @@ impl Manager {
         self.advance_scratch = advances;
         self.failure_scratch = failures;
         crate::perf_timing::effect_quads(self.frame_quads.len() as u64);
-        (&self.frame_quads, &self.frame_meshes)
+        (
+            &self.frame_quads,
+            &self.frame_meshes,
+            (self.last_advance_count, self.last_worker_count),
+        )
     }
 
     /// Current frame's already-advanced effect quads.
@@ -1484,12 +1492,6 @@ impl Manager {
         }
         let definitions = crate::gfx_light::parse(text)?;
         Ok(definitions.into_iter().map(Emitter::new).collect())
-    }
-
-    /// Number of effect owners advanced and workers used by the latest
-    /// `effect_geometry_with_ground` call. A worker count of one is the serial path.
-    pub fn last_workload(&self) -> (usize, usize) {
-        (self.last_advance_count, self.last_worker_count)
     }
 
     pub fn status(&self) -> Status {

@@ -2966,11 +2966,10 @@ impl World {
         // borrows one and the pass advances the other.
         let sampler: Option<crate::gfx_player::GroundHeightQuery<'_>> = self.terrain.as_deref();
         let simulation_started = std::time::Instant::now();
-        let (quads, meshes) = self
+        let (quads, meshes, (owners_advanced, workers_used)) = self
             .owners
             .effect_geometry_with_ground(delta_ms, &view, sampler);
         let simulation_ms = simulation_started.elapsed().as_secs_f64() * 1000.0;
-        let (owners_advanced, workers_used) = self.owners.last_workload();
         let quads_produced = quads.len();
         // Say once, on stderr, what the invisible pipeline is doing. Nothing in
         // the world told a user *which* stage was empty when no effect appeared:
