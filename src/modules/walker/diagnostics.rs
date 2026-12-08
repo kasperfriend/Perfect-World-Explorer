@@ -178,23 +178,31 @@ impl Diagnostics {
                     + progress.fraction.clamp(0.0, 1.0))
                     / total as f32)
                     .clamp(0.0, 1.0);
-                ui.add(
-                    egui::ProgressBar::new(overall)
-                        .desired_width(ui.available_width())
-                        .text(format!(
-                            "Client {} / {} · {:.0}%",
-                            progress.client_index + 1,
-                            total,
-                            overall * 100.0
-                        )),
-                );
                 ui.label(
                     egui::RichText::new(format!(
-                        "{} · {}",
+                        "Current client: {} · {}",
                         progress.client_name, progress.phase
                     ))
                     .small()
                     .weak(),
+                );
+                ui.add(
+                    egui::ProgressBar::new(progress.fraction.clamp(0.0, 1.0))
+                        .desired_width(ui.available_width())
+                        .text(format!(
+                            "Current client · {:.0}%",
+                            progress.fraction.clamp(0.0, 1.0) * 100.0
+                        )),
+                );
+                ui.add(
+                    egui::ProgressBar::new(overall)
+                        .desired_width(ui.available_width())
+                        .text(format!(
+                            "Overall · client {} / {} · {:.0}%",
+                            progress.client_index + 1,
+                            total,
+                            overall * 100.0
+                        )),
                 );
             } else {
                 ui.horizontal(|ui| {
