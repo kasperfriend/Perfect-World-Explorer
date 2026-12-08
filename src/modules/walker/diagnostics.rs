@@ -196,7 +196,7 @@ impl Diagnostics {
         }
         ui.label(
             egui::RichText::new(
-                "The report includes client/build markers, data and archive versions, detected class IDs, body/face rig availability, skeleton/action counts, and missing or invalid animation tracks. It does not copy game assets.",
+                "The report includes client/build markers, data and archive versions, model asset-extension counts, candidate player-model folders, detected class IDs, body/face rig availability, skeleton/action counts, and missing or invalid animation tracks. Asset discovery is metadata-only and bounded; it does not copy game assets.",
             )
             .small()
             .weak(),
