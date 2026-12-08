@@ -1686,13 +1686,22 @@ Rad_2D: 0\nCtrlMethodCount: 0\n";
         assert_eq!(serial_failures, parallel_failures);
         let serial_output = serial
             .iter()
-            .map(|owner| owner.player.as_ref().unwrap().quads().to_vec())
+            .map(|owner| {
+                let player = owner.player.as_ref().unwrap();
+                (player.quads().to_vec(), player.mesh_table().to_vec())
+            })
             .collect::<Vec<_>>();
         let parallel_output = parallel
             .iter()
-            .map(|owner| owner.player.as_ref().unwrap().quads().to_vec())
+            .map(|owner| {
+                let player = owner.player.as_ref().unwrap();
+                (player.quads().to_vec(), player.mesh_table().to_vec())
+            })
             .collect::<Vec<_>>();
-        assert_eq!(serial_output, parallel_output);
+        assert_eq!(
+            serial_output, parallel_output,
+            "parallel output must match serial quad IDs, mesh indices and mesh payloads"
+        );
     }
 
     #[test]
