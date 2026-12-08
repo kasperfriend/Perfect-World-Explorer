@@ -417,7 +417,7 @@ pub struct Settings {
     pub godrays_medium_height: f32,
     /// World-space maximum integration distance (256..=4096).
     pub godrays_max_distance: f32,
-    /// Independent half-resolution march quality.
+    /// Independent quality tier; selects render scale and 16/24/32 march steps.
     pub godrays_quality: super::godrays::GodRayQuality,
     /// Permit moonlight scattering when the moon is above the horizon.
     pub godrays_moon_enabled: bool,
