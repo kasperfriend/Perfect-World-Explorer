@@ -388,7 +388,7 @@ pub struct Settings {
     pub canopy_sun_quality: super::canopy::ShaftQuality,
     /// Trace the bluish moon shaft map at night (every second frame).
     pub canopy_moon_shafts: bool,
-    /// Fog density slider in thousandths: 1.0 means an extinction coefficient of 0.001.
+    /// Fog density slider: 1.0 means an extinction coefficient of 0.0015 per world unit.
     pub canopy_fog_density: f32,
     /// World-space ceiling at which the fog density fades out.
     pub canopy_fog_top_height: f32,
