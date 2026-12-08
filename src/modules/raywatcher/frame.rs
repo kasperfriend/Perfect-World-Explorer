@@ -594,8 +594,17 @@ pub fn tracked_celestial_light(
     };
     let sun_horizon = crate::sky_celestial::SUN_CENTER_HORIZON_RADIANS;
     if state.sun_elevation > sun_horizon {
-        let raw = crate::sky_celestial::direction(state.sun_elevation, state.azimuth);
-        let dir = Vec3::from_array(raw).normalize_or_zero();
+        let dir = Vec3::from_array(
+            crate::sky_celestial::center_direction(
+                crate::sky_celestial::DiscKind::Sun,
+                &state,
+                state.night_strength,
+            )
+            .unwrap_or_else(|_| {
+                crate::sky_celestial::direction(state.sun_elevation, state.azimuth)
+            }),
+        )
+        .normalize_or_zero();
         let elev_fade = ((state.sun_elevation - sun_horizon) / 0.14).clamp(0.0, 1.0);
         let elev_norm = ((state.sun_elevation - sun_horizon) / 0.85).clamp(0.0, 1.0);
         let noon_t = (elev_norm / 0.55).clamp(0.0, 1.0);
@@ -612,8 +621,17 @@ pub fn tracked_celestial_light(
             return (dir, sun_col, intensity, false);
         }
     } else if state.moon_elevation > 0.03 {
-        let raw = crate::sky_celestial::direction(state.moon_elevation, state.azimuth);
-        let dir = Vec3::from_array(raw).normalize_or_zero();
+        let dir = Vec3::from_array(
+            crate::sky_celestial::center_direction(
+                crate::sky_celestial::DiscKind::Moon,
+                &state,
+                state.night_strength,
+            )
+            .unwrap_or_else(|_| {
+                crate::sky_celestial::direction(state.moon_elevation, state.azimuth)
+            }),
+        )
+        .normalize_or_zero();
         let elev_fade = ((state.moon_elevation - 0.03) / 0.14).clamp(0.0, 1.0);
         // Cool silvery moonlight: casts real directional moon shadows while
         // shadowed/unlit regions stay pitch black (and daytime GI stays off).
