@@ -234,8 +234,8 @@ impl PostGpu {
             crate::mem_stats::Category::Other,
         );
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-            mag_filter: wgpu::FilterMode::Linear,
-            min_filter: wgpu::FilterMode::Linear,
+            mag_filter: wgpu::MipmapFilterMode::Linear,
+            min_filter: wgpu::MipmapFilterMode::Linear,
             ..Default::default()
         });
         let tex = |binding| wgpu::BindGroupLayoutEntry {
@@ -287,8 +287,8 @@ impl PostGpu {
         });
         let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("post pipeline"),
-            bind_group_layouts: &[&layout],
-            push_constant_ranges: &[],
+            bind_group_layouts: &[Some(&layout)],
+            immediate_size: 0,
         });
         let make = |entry, target_format| {
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -296,12 +296,14 @@ impl PostGpu {
                 layout: Some(&pl),
                 vertex: wgpu::VertexState {
                     module: &shader,
-                    entry_point: "vs",
+                    entry_point: Some("vs"),
+                compilation_options: Default::default(),
                     buffers: &[],
                 },
                 fragment: Some(wgpu::FragmentState {
                     module: &shader,
-                    entry_point: entry,
+                    entry_point: Some(entry),
+                compilation_options: Default::default(),
                     targets: &[Some(wgpu::ColorTargetState {
                         format: target_format,
                         blend: None,
@@ -311,7 +313,7 @@ impl PostGpu {
                 primitive: Default::default(),
                 depth_stencil: None,
                 multisample: Default::default(),
-                multiview: None,
+                multiview_mask: None,
             })
         };
         Self {
@@ -441,6 +443,8 @@ impl PostGpu {
             .expect("post scene texture must be active")
             .create_view(&wgpu::TextureViewDescriptor {
                 format: Some(self.format.remove_srgb_suffix()),
+
+                usage: None,
                 ..Default::default()
             })
     }
@@ -605,6 +609,7 @@ impl PostGpu {
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view: output,
                     resolve_target: None,
+                        depth_slice: None,
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
                         store: wgpu::StoreOp::Store,
@@ -613,6 +618,7 @@ impl PostGpu {
                 depth_stencil_attachment: None,
                 timestamp_writes: None,
                 occlusion_query_set: None,
+                    multiview_mask: None,
             });
             pass.set_pipeline(&self.fog_pipeline);
             pass.set_bind_group(0, &group, &[]);
@@ -631,6 +637,7 @@ impl PostGpu {
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view: output,
                     resolve_target: None,
+                        depth_slice: None,
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
                         store: wgpu::StoreOp::Store,
@@ -639,6 +646,7 @@ impl PostGpu {
                 depth_stencil_attachment: None,
                 timestamp_writes: None,
                 occlusion_query_set: None,
+                    multiview_mask: None,
             });
             pass.set_pipeline(&self.warp_pipeline);
             pass.set_bind_group(0, &group, &[]);
@@ -655,6 +663,7 @@ impl PostGpu {
                     color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                         view: downsample_view,
                         resolve_target: None,
+                        depth_slice: None,
                         ops: wgpu::Operations {
                             load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
                             store: wgpu::StoreOp::Store,
@@ -663,6 +672,7 @@ impl PostGpu {
                     depth_stencil_attachment: None,
                     timestamp_writes: None,
                     occlusion_query_set: None,
+                    multiview_mask: None,
                 });
                 pass.set_pipeline(&self.downsample_pipeline);
                 pass.set_bind_group(0, &group, &[]);
@@ -674,6 +684,7 @@ impl PostGpu {
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view: &blur,
                     resolve_target: None,
+                        depth_slice: None,
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
                         store: wgpu::StoreOp::Store,
@@ -682,6 +693,7 @@ impl PostGpu {
                 depth_stencil_attachment: None,
                 timestamp_writes: None,
                 occlusion_query_set: None,
+                    multiview_mask: None,
             });
             pass.set_pipeline(&self.horizontal);
             pass.set_bind_group(0, &group, &[]);
@@ -709,6 +721,7 @@ impl PostGpu {
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view: composite_target.as_ref().unwrap_or(target),
                     resolve_target: None,
+                        depth_slice: None,
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
                         store: wgpu::StoreOp::Store,
@@ -717,6 +730,7 @@ impl PostGpu {
                 depth_stencil_attachment: None,
                 timestamp_writes: None,
                 occlusion_query_set: None,
+                    multiview_mask: None,
             });
             pass.set_pipeline(if plan.sharpen {
                 &self.encoded_finish
@@ -734,6 +748,7 @@ impl PostGpu {
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view: target,
                     resolve_target: None,
+                        depth_slice: None,
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
                         store: wgpu::StoreOp::Store,
@@ -742,6 +757,7 @@ impl PostGpu {
                 depth_stencil_attachment: None,
                 timestamp_writes: None,
                 occlusion_query_set: None,
+                    multiview_mask: None,
             });
             pass.set_pipeline(&self.sharpen_finish);
             pass.set_bind_group(0, &group, &[]);

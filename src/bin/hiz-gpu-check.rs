@@ -52,7 +52,6 @@ fn main() {
             required_features: wgpu::Features::empty(),
             required_limits: wgpu::Limits::downlevel_defaults(),
         },
-        None,
     ))
     .expect("failed to create Hi-Z regression device");
 
@@ -80,24 +79,26 @@ fn main() {
         layout: None,
         vertex: wgpu::VertexState {
             module: &module,
-            entry_point: "vs",
+            entry_point: Some("vs"),
+                compilation_options: Default::default(),
             buffers: &[],
         },
         fragment: Some(wgpu::FragmentState {
             module: &module,
-            entry_point: "fs",
+            entry_point: Some("fs"),
+                compilation_options: Default::default(),
             targets: &[],
         }),
         primitive: wgpu::PrimitiveState::default(),
         depth_stencil: Some(wgpu::DepthStencilState {
             format: wgpu::TextureFormat::Depth32Float,
-            depth_write_enabled: true,
-            depth_compare: wgpu::CompareFunction::Greater,
+            depth_write_enabled: Some(true),
+            depth_compare: Some(wgpu::CompareFunction::Greater),
             stencil: Default::default(),
             bias: Default::default(),
         }),
         multisample: Default::default(),
-        multiview: None,
+        multiview_mask: None,
     });
 
     let pyramid = hiz::Pyramid::new(&device, WIDTH, HEIGHT).expect("Hi-Z allocation failed");
@@ -126,6 +127,7 @@ fn main() {
             }),
             timestamp_writes: None,
             occlusion_query_set: None,
+                    multiview_mask: None,
         });
         pass.set_pipeline(&pipeline);
         pass.draw(0..3, 0..1);
@@ -149,15 +151,15 @@ fn main() {
         pyramid.levels().iter().zip(copy_layouts.iter()).enumerate()
     {
         encoder.copy_texture_to_buffer(
-            wgpu::ImageCopyTexture {
+            wgpu::TexelCopyTextureInfo {
                 texture: pyramid.texture(),
                 mip_level: index as u32,
                 origin: wgpu::Origin3d::ZERO,
                 aspect: wgpu::TextureAspect::All,
             },
-            wgpu::ImageCopyBuffer {
+            wgpu::TexelCopyBufferInfo {
                 buffer: &readback,
-                layout: wgpu::ImageDataLayout {
+                layout: wgpu::TexelCopyBufferLayout {
                     offset: *offset,
                     bytes_per_row: Some(*row_pitch as u32),
                     rows_per_image: Some(level.height),
@@ -177,7 +179,7 @@ fn main() {
     slice.map_async(wgpu::MapMode::Read, move |result| {
         let _ = tx.send(result);
     });
-    device.poll(wgpu::Maintain::Wait);
+    device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None }).unwrap();
     rx.recv()
         .expect("readback callback dropped")
         .expect("Hi-Z readback mapping failed");
@@ -242,15 +244,15 @@ fn main() {
         half.levels().iter().zip(half_layouts.iter()).enumerate()
     {
         half_encoder.copy_texture_to_buffer(
-            wgpu::ImageCopyTexture {
+            wgpu::TexelCopyTextureInfo {
                 texture: half.texture(),
                 mip_level: index as u32,
                 origin: wgpu::Origin3d::ZERO,
                 aspect: wgpu::TextureAspect::All,
             },
-            wgpu::ImageCopyBuffer {
+            wgpu::TexelCopyBufferInfo {
                 buffer: &half_readback,
-                layout: wgpu::ImageDataLayout {
+                layout: wgpu::TexelCopyBufferLayout {
                     offset: *offset,
                     bytes_per_row: Some(*row_pitch as u32),
                     rows_per_image: Some(level.height),
@@ -269,7 +271,7 @@ fn main() {
     half_slice.map_async(wgpu::MapMode::Read, move |result| {
         let _ = half_tx.send(result);
     });
-    device.poll(wgpu::Maintain::Wait);
+    device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None }).unwrap();
     half_rx
         .recv()
         .expect("half-resolution readback callback dropped")

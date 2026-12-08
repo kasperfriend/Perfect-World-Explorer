@@ -17,7 +17,6 @@ fn main() {
             required_features: wgpu::Features::empty(),
             required_limits: wgpu::Limits::downlevel_defaults(),
         },
-        None,
     ))
     .unwrap();
     let output = device.create_buffer(&wgpu::BufferDescriptor {
@@ -87,7 +86,8 @@ fn main() {
         label: None,
         layout: None,
         module: &module,
-        entry_point: "main",
+        compilation_options: Default::default(),
+        entry_point: Some("main"),
     });
     let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: None,
@@ -112,9 +112,9 @@ fn main() {
     let slice = read.slice(..);
     let (tx, rx) = std::sync::mpsc::channel();
     slice.map_async(wgpu::MapMode::Read, move |r| tx.send(r).unwrap());
-    device.poll(wgpu::Maintain::Wait);
+    device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None }).unwrap();
     rx.recv().unwrap().unwrap();
-    let bytes = slice.get_mapped_range();
+    let bytes = slice.get_mapped_range().expect("mapped buffer range");
     let results: &[f32] = bytemuck::cast_slice(&bytes);
     for i in 0..CASES as usize {
         let mut p = LightInput {
