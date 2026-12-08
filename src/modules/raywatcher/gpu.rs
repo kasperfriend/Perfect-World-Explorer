@@ -5437,10 +5437,16 @@ impl RaywatcherGpu {
             }
         }
         // A DXR failure may leave the current snapshot with triangles but no
-        // CPU BVH. Do not dispatch Software against dummy buffers; native raster
-        // effects remain active until the CPU scene is ready.
+        // CPU BVH. Do not dispatch Software against dummy buffers. Ambient
+        // canopy fog is the exception: it needs only raster depth and the
+        // environment source, so it can still run over the untouched raster
+        // scene while all visibility-map-dependent effects remain disabled.
+        let ambient_fog_fallback = self.dxr_failed
+            && !software_fallback_ready(self.scene.counts.triangles, self.scene.counts.nodes)
+            && settings.canopy_fog_active();
         if self.dxr_failed
             && !software_fallback_ready(self.scene.counts.triangles, self.scene.counts.nodes)
+            && !ambient_fog_fallback
         {
             return;
         }
@@ -5468,7 +5474,7 @@ impl RaywatcherGpu {
         // A god-ray-only plan leaves the native raster scene intact and
         // skips the core path tracer entirely. It still prepares the shared
         // light-space visibility maps and records the independent volume pass.
-        if plan.effects.count() == 0 && settings.volumetrics_active() {
+        if (plan.effects.count() == 0 || ambient_fog_fallback) && settings.volumetrics_active() {
             if has_object_mv {
                 encoder.copy_texture_to_texture(
                     wgpu::ImageCopyTexture { texture: motion, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
@@ -7757,6 +7763,9 @@ mod reflection_sampling_regression_tests {
             .split("// Build the 1:1 depth-anchored G-buffer")
             .next()
             .expect("volumetrics-only branch body");
+        assert!(branch.contains("let ambient_fog_fallback = self.dxr_failed"));
+        assert!(branch.contains("&& settings.canopy_fog_active();"));
+        assert!(branch.contains("(plan.effects.count() == 0 || ambient_fog_fallback)"));
         assert!(branch.contains("let has_static_bvh ="));
         assert!(branch.contains("let run_fog = settings.canopy_fog_active();"));
         assert!(branch.contains("let run_godrays = has_static_bvh && settings.godrays_active();"));
