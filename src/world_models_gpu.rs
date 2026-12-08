@@ -853,13 +853,13 @@ mod draw_visibility_cache_tests {
     }
 
     #[test]
-    fn pose_workers_are_bounded_by_batch_size_and_cached_parallelism() {
+    fn pose_workers_are_bounded_by_small_workload_threshold_and_dynamic_chunk_size() {
         assert_eq!(pose_worker_count_for(0, 16), 1);
-        assert_eq!(pose_worker_count_for(127, 16), 1);
-        assert_eq!(pose_worker_count_for(255, 16), 1);
-        assert_eq!(pose_worker_count_for(256, 16), 1);
-        assert_eq!(pose_worker_count_for(257, 16), 2);
-        assert_eq!(pose_worker_count_for(1024, 16), 4);
+        assert_eq!(pose_worker_count_for(63, 16), 1);
+        assert_eq!(pose_worker_count_for(64, 16), 8);
+        assert_eq!(pose_worker_count_for(255, 16), 16);
+        assert_eq!(pose_worker_count_for(256, 16), 16);
+        assert_eq!(pose_worker_count_for(1024, 4), 4);
         assert_eq!(pose_worker_count_for(4096, 64), MAX_POSE_WORKERS);
         assert_eq!(pose_worker_count_for(4096, 0), 1);
     }
