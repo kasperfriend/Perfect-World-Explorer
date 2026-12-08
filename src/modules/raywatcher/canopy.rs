@@ -2806,7 +2806,7 @@ mod tests {
             before_loop.contains("let start_distance = clamp(fog.map_data.z, 0.0, max_distance)")
         );
         assert!(before_loop.contains("if max_distance <= start_distance"));
-        assert!(loop_body.contains("let t = start_distance"));
+        assert!(loop_body.contains("let t = 0.5 * (t0 + t1);"));
         assert!(loop_body.contains("pow("));
         assert!(shader.contains("pow(\n                map_visibility(sun_map"));
         assert!(shader.contains("pow(\n                map_visibility(moon_map"));
