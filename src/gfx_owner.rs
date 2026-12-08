@@ -1008,6 +1008,7 @@ impl Manager {
         self.frame_quads.clear();
         self.frame_meshes.clear();
         if !self.effects {
+            crate::perf_timing::effect_quads(0);
             return &self.frame_quads;
         }
         // Report only when one is due; the rows themselves allocate, so nothing
@@ -1109,6 +1110,9 @@ impl Manager {
 
         if !advances.is_empty() {
             let worker_count = crate::world_models_gpu::persistent_worker_count(advances.len());
+            if worker_count > 1 {
+                crate::perf_timing::owner_dispatch(advances.len() as u64);
+            }
             let next_chunk = std::sync::atomic::AtomicUsize::new(0);
             let context = OwnerAdvanceContext {
                 owners: self.owners.as_mut_ptr(),
@@ -1179,6 +1183,7 @@ impl Manager {
         }
         self.advance_scratch = advances;
         self.failure_scratch = failures;
+        crate::perf_timing::effect_quads(self.frame_quads.len() as u64);
         &self.frame_quads
     }
 
