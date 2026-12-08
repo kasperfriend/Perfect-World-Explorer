@@ -914,8 +914,12 @@ fn dump_quads(
     // five times too big cannot hide inside a union box.
     let mut lines: Vec<String> = Vec::new();
     for quad in quads {
-        let Some(mesh_index) = quad.mesh_index else { continue };
-        let Some(mesh) = meshes.get(mesh_index as usize) else { continue };
+        let Some(mesh_index) = quad.mesh_index else {
+            continue;
+        };
+        let Some(mesh) = meshes.get(mesh_index as usize) else {
+            continue;
+        };
         let mut min = [f32::INFINITY; 3];
         let mut max = [f32::NEG_INFINITY; 3];
         let mut any = false;
@@ -1168,8 +1172,8 @@ mod tests {
             vertex_colors: None,
             mesh_index: Some(0),
         };
-        let (min, max) = quad_bounds(&[quad], std::slice::from_ref(&mesh))
-            .expect("a mesh has bounds");
+        let (min, max) =
+            quad_bounds(&[quad], std::slice::from_ref(&mesh)).expect("a mesh has bounds");
         assert_eq!(
             (min, max),
             ([100., 0., -50.], [102., 4., -48.]),
@@ -1484,7 +1488,11 @@ mod tests {
                                     // quads from every zoom would be a wall of
                                     // identical lines.
                                     if env_u32("PWE_PREVIEW_QUADS", 0) != 0 && *zoom == zooms[0] {
-                                        for quad in dump_quads(world.effect_quads(), world.effect_meshes(), 24) {
+                                        for quad in dump_quads(
+                                            world.effect_quads(),
+                                            world.effect_meshes(),
+                                            24,
+                                        ) {
                                             report.push_str(&quad);
                                             report.push('\n');
                                             eprintln!("preview: {quad}");
