@@ -543,8 +543,10 @@ impl Settings {
             self.canopy_resolution_scale = 2;
         }
         self.godrays_intensity = finite_or(self.godrays_intensity, 1.0).clamp(0.0, 4.0);
-        self.godrays_medium_density = finite_or(self.godrays_medium_density, 0.00042).clamp(0.0, 0.002);
-        self.godrays_medium_height = finite_or(self.godrays_medium_height, 768.0).clamp(128.0, 2048.0);
+        self.godrays_medium_density =
+            finite_or(self.godrays_medium_density, 0.00042).clamp(0.0, 0.002);
+        self.godrays_medium_height =
+            finite_or(self.godrays_medium_height, 768.0).clamp(128.0, 2048.0);
         self.godrays_max_distance =
             finite_or(self.godrays_max_distance, 2048.0).clamp(256.0, 4096.0);
     }
@@ -893,10 +895,16 @@ mod tests {
         assert_eq!(Plan::decide(&s, (1920, 1080), false, |_| true), Plan::OFF);
         s.godrays_enabled = false;
         s.canopy_fog_density = 1.0;
-        assert!(!s.canopy_fog_active(), "zero fog distance cannot produce fog");
+        assert!(
+            !s.canopy_fog_active(),
+            "zero fog distance cannot produce fog"
+        );
         s.canopy_fog_distance = 1024.0;
         s.canopy_fog_start_distance = 1024.0;
-        assert!(!s.canopy_fog_active(), "fog start at the far limit leaves no integration range");
+        assert!(
+            !s.canopy_fog_active(),
+            "fog start at the far limit leaves no integration range"
+        );
         s.canopy_fog_start_distance = 0.0;
         assert!(s.canopy_fog_active());
         s.godrays_enabled = true;
