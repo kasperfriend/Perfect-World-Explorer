@@ -720,6 +720,17 @@ impl Plan {
 /// finest one that fits. When even the coarsest grid is still over budget (a
 /// pathological budget, never the shipped constants) the coarsest legal scale is
 /// returned so the caller still allocates something.
+/// Hardware transport can skip the CPU BVH only when no volumetric layer
+/// needs the shared compute visibility maps, or when DXR has already failed
+/// and Software fallback must rebuild that BVH.
+pub fn should_skip_cpu_bvh_for_hardware(
+    hardware_mode: bool,
+    hardware_failed: bool,
+    volumetrics_active: bool,
+) -> bool {
+    hardware_mode && !hardware_failed && !volumetrics_active
+}
+
 pub fn grid_scale(render: (u32, u32), budget: u64, samples: u32) -> u32 {
     let samples = samples.max(1) as u64;
     let cost = |scale: u32| {
@@ -964,6 +975,14 @@ mod tests {
         let plan = Plan::decide(&s, (1920, 1080), true, |_| true);
         assert_eq!(plan.ray_scale, 1, "Hardware traces full 1080p");
         assert_eq!(plan.grid, (1920, 1080));
+    }
+
+    #[test]
+    fn hardware_keeps_cpu_bvh_for_shared_volumetric_visibility() {
+        assert!(!should_skip_cpu_bvh_for_hardware(true, false, true));
+        assert!(should_skip_cpu_bvh_for_hardware(true, false, false));
+        assert!(!should_skip_cpu_bvh_for_hardware(true, true, false));
+        assert!(!should_skip_cpu_bvh_for_hardware(false, false, false));
     }
 
     #[test]
