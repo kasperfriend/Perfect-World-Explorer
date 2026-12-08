@@ -25,6 +25,14 @@ pub(crate) struct UpdatePassTiming {
     pub(crate) effect_simulation_ms: f64,
     pub(crate) effect_upload_ms: f64,
     pub(crate) model_draw_encode_ms: f64,
+    /// Per-model CPU preparation, excluding time spent assembling staged uploads.
+    pub(crate) model_prepare_ms: f64,
+    /// CPU time assembling and recording staged buffer uploads.
+    pub(crate) model_staged_upload_ms: f64,
+    /// CPU time recording the view-wide animation, hierarchy and skin compute passes.
+    pub(crate) model_skin_compute_record_ms: f64,
+    /// CPU time recording model and effect draws inside the render pass.
+    pub(crate) model_render_pass_encode_ms: f64,
     pub(crate) pose_owners_visited: usize,
     pub(crate) pose_workers_used: usize,
     pub(crate) effect_owners_advanced: usize,
@@ -1698,6 +1706,8 @@ pub struct World {
     /// maps share an identical GPU texture without unbounded residency.
     content_textures: std::sync::Arc<TexturePool>,
     receivers: crate::model_draw_gpu::ReceiverCache,
+    /// Reused across main/reflection/refraction model submissions.
+    upload_belt: wgpu::util::StagingBelt,
     sampler: wgpu::Sampler,
     format: wgpu::TextureFormat,
     grid: StaticGrid,
@@ -2005,6 +2015,7 @@ impl World {
             textures: ahash::AHashMap::new(),
             content_textures,
             receivers: Default::default(),
+            upload_belt: wgpu::util::StagingBelt::new(256 * 1024),
             sampler,
             format: format.remove_srgb_suffix(),
             grid: StaticGrid::default(),
@@ -2855,7 +2866,7 @@ impl World {
             self.update_effect_frame(queue, frame);
         }
         let model_draw_started = std::time::Instant::now();
-        self.draw_models(device, queue, frame, night, advance, encoder);
+        self.draw_models(device, queue, frame, night, advance, encoder, &mut timing);
         timing.model_draw_encode_ms = model_draw_started.elapsed().as_secs_f64() * 1000.0;
         // Alpha sorting is view-dependent too: reflection/refraction must use
         // their own visible candidate set and eye, not the main-view queue.
@@ -3391,12 +3402,14 @@ impl World {
         night: f32,
         advance: bool,
         mut encoder: Option<&mut wgpu::CommandEncoder>,
+        timing: &mut UpdatePassTiming,
     ) {
         let gpu_uploads = encoder.is_some();
-        let mut upload_belt = wgpu::util::StagingBelt::new(256 * 1024);
-        let mut upload = encoder.as_deref_mut().map(|encoder| {
-            crate::model_receiver_gpu::UploadContext::new(device, encoder, &mut upload_belt)
-        });
+        if gpu_uploads {
+            // The previous view has submitted its encoder before this World is
+            // updated again, so recalling here is safely past the submit boundary.
+            self.upload_belt.recall();
+        }
         let visibility_key = DrawVisibilityKey {
             bounds: self.resident_bounds,
             frustum: self.frustum.map(cached_visibility_frustum),
@@ -3415,6 +3428,7 @@ impl World {
             textures,
             content_textures,
             receivers,
+            upload_belt,
             sampler,
             format,
             grid,
@@ -3435,6 +3449,9 @@ impl World {
             alpha_revision,
             ..
         } = self;
+        let mut upload = encoder.as_deref_mut().map(|encoder| {
+            crate::model_receiver_gpu::UploadContext::new(device, encoder, upload_belt)
+        });
         let frustum = *frustum;
         let mut alpha_changed = false;
 
@@ -3716,6 +3733,8 @@ impl World {
                 let sample = slots[representative]
                     .interpolated_sample
                     .map(|(action, time)| (action, f32::from_bits(time)));
+                let staged_before = timing.model_staged_upload_ms;
+                let prepare_started = std::time::Instant::now();
                 let outcome = draw_one(
                     device,
                     queue,
@@ -3731,7 +3750,11 @@ impl World {
                     content_textures.as_ref(),
                     receivers,
                     upload.as_mut(),
+                    &mut timing.model_staged_upload_ms,
                 );
+                let elapsed_ms = prepare_started.elapsed().as_secs_f64() * 1000.0;
+                let staged_ms = timing.model_staged_upload_ms - staged_before;
+                timing.model_prepare_ms += (elapsed_ms - staged_ms).max(0.0);
                 if slots[representative].draw_generation != previous_generation {
                     alpha_changed = true;
                 }
@@ -3859,6 +3882,8 @@ impl World {
             let sample = slot
                 .interpolated_sample
                 .map(|(action, time)| (action, f32::from_bits(time)));
+            let staged_before = timing.model_staged_upload_ms;
+            let prepare_started = std::time::Instant::now();
             let outcome = draw_one(
                 device,
                 queue,
@@ -3874,7 +3899,11 @@ impl World {
                 content_textures.as_ref(),
                 receivers,
                 upload.as_mut(),
+                &mut timing.model_staged_upload_ms,
             );
+            let elapsed_ms = prepare_started.elapsed().as_secs_f64() * 1000.0;
+            let staged_ms = timing.model_staged_upload_ms - staged_before;
+            timing.model_prepare_ms += (elapsed_ms - staged_ms).max(0.0);
             if slot.draw_generation != previous_generation {
                 alpha_changed = true;
             }
@@ -3896,9 +3925,12 @@ impl World {
             }
         }
         if let Some(upload) = upload.as_mut() {
-            if let Err(error) =
-                dispatch_pending_model_skinning(slots, current_draw_indices, upload.encoder_mut())
-            {
+            let compute_started = std::time::Instant::now();
+            let dispatch_result =
+                dispatch_pending_model_skinning(slots, current_draw_indices, upload.encoder_mut());
+            timing.model_skin_compute_record_ms +=
+                compute_started.elapsed().as_secs_f64() * 1000.0;
+            if let Err(error) = dispatch_result {
                 counters.draw_errors.fetch_add(1, Ordering::Relaxed);
                 reported.push(format!("batched model skinning: {error}"));
                 for &index in current_draw_indices.iter() {
@@ -4639,6 +4671,7 @@ fn draw_one(
     content_textures: &TexturePool,
     receivers: &mut crate::model_draw_gpu::ReceiverCache,
     mut upload: Option<&mut crate::model_receiver_gpu::UploadContext<'_>>,
+    staged_upload_ms: &mut f64,
 ) -> Result<(), String> {
     debug_assert!(slot.light_cache_valid);
     let point = slot.light_cache;
@@ -4727,14 +4760,17 @@ fn draw_one(
         draw.update_clustered_lighting(queue, cluster_bounds, &slot.cluster_lights)?;
         if slot.geometry_dirty || slot.vertex_fog != Some(f.vertex_fog) {
             if let Some(upload) = upload.as_deref_mut() {
-                draw.prepare_posed_staged(upload, asset, &posed.meshes, f)?;
+                *staged_upload_ms +=
+                    draw.prepare_posed_staged(upload, asset, &posed.meshes, f)?;
             } else {
                 draw.update_posed(queue, asset, &posed.meshes, f)?;
             }
             slot.geometry_dirty = false;
             slot.vertex_fog = Some(f.vertex_fog);
         } else if let Some(upload) = upload.as_deref_mut() {
+            let upload_started = std::time::Instant::now();
             draw.update_constants_staged(upload, asset, f)?;
+            *staged_upload_ms += upload_started.elapsed().as_secs_f64() * 1000.0;
         } else {
             draw.update_constants(queue, asset, f)?;
         }
@@ -4782,7 +4818,8 @@ fn draw_one(
     )?;
     created.update_clustered_lighting(queue, cluster_bounds, &slot.cluster_lights)?;
     if let Some(upload) = upload.as_deref_mut() {
-        created.prepare_posed_staged(upload, asset, &posed.meshes, f)?;
+        *staged_upload_ms +=
+            created.prepare_posed_staged(upload, asset, &posed.meshes, f)?;
     }
     slot.geometry_dirty = false;
     slot.vertex_fog = Some(f.vertex_fog);

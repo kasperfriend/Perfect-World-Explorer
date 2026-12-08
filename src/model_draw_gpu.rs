@@ -1445,7 +1445,7 @@ impl Draw {
         asset: &ModelAsset,
         poses: &[PosedMesh],
         frame: Frame,
-    ) -> Result<(), String> {
+    ) -> Result<f64, String> {
         if frame.blend_enabled != self.blend_enabled {
             return Err("model pass blending changed; rebuild its pipeline".into());
         }
@@ -1504,6 +1504,9 @@ impl Draw {
             }
         }
 
+        // Validation and material-constant construction above are model prep.
+        // Measure vertex/palette/uniform staging work independently.
+        let staged_upload_started = std::time::Instant::now();
         if constants_dirty {
             self.write_uniforms_staged(upload, slot, &constants)?;
         }
@@ -1546,7 +1549,7 @@ impl Draw {
             self.write_skin_params_batch_staged(upload, poses, frame.vertex_fog)?;
         }
         self.last_frames.borrow_mut()[slot] = Some(frame);
-        Ok(())
+        Ok(staged_upload_started.elapsed().as_secs_f64() * 1000.0)
     }
 
     pub(crate) fn has_pending_gpu_skin(&self) -> bool {

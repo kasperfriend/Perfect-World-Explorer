@@ -5381,7 +5381,7 @@ impl Renderer {
             // mirror/refraction frustum. Hook parents remain exempt in World.
             models.set_pose_culling(true);
             models.set_keep_unbounded(crate::objects::unbounded_textures());
-            let update_timing = models.update_pass_gpu(
+            let mut update_timing = models.update_pass_gpu(
                 &self.device,
                 &self.queue,
                 encoder,
@@ -5414,12 +5414,15 @@ impl Renderer {
                 timestamp_writes: None,
                 occlusion_query_set: None,
             });
+            let model_render_started = Instant::now();
             models.draw(&mut pass);
+            update_timing.model_render_pass_encode_ms =
+                model_render_started.elapsed().as_secs_f64() * 1000.0;
             let model_draw_encode_ms = update_timing.model_draw_encode_ms
                 + draw_encode_started.elapsed().as_secs_f64() * 1000.0;
             crate::diag!(
                 TimingFrame,
-                "models {:?}: pose advance {:.3} ms ({} owners, {} workers); effect simulation {:.3} ms ({} owners, {} workers, {} quads); effect upload {:.3} ms; model draw encode {:.3} ms",
+                "models {:?}: pose advance {:.3} ms ({} owners, {} workers); effect simulation {:.3} ms ({} owners, {} workers, {} quads); effect upload {:.3} ms; per-model prep {:.3} ms; staged uploads {:.3} ms; skin compute record {:.3} ms; model render encode {:.3} ms; model update/visibility encode {:.3} ms",
                 view,
                 update_timing.pose_advance_ms,
                 update_timing.pose_owners_visited,
@@ -5429,6 +5432,10 @@ impl Renderer {
                 update_timing.effect_workers_used,
                 update_timing.effect_quads_produced,
                 update_timing.effect_upload_ms,
+                update_timing.model_prepare_ms,
+                update_timing.model_staged_upload_ms,
+                update_timing.model_skin_compute_record_ms,
+                update_timing.model_render_pass_encode_ms,
                 model_draw_encode_ms
             );
         }
