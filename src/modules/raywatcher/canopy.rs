@@ -1801,10 +1801,15 @@ fn phase_hg(cos_theta: f32, g: f32) -> f32 {
 }
 
 fn hash_noise(p: vec3<f32>, frame_index: u32) -> f32 {
-    let phase = f32(frame_index & 255u) * 0.013;
-    let wave = sin(p.x * 0.0021 + phase) * sin(p.z * 0.0017 - phase * 0.7)
+    // Two world-space scales break up the old almost-uniform fog sheet while
+    // keeping the density field smooth enough to avoid noisy pixel-sized blobs.
+    let phase = f32(frame_index & 255u) * 0.006;
+    let fine = sin(p.x * 0.0021 + phase) * sin(p.z * 0.0017 - phase * 0.7)
         * sin(p.y * 0.0028 + phase * 0.31);
-    return 0.80 + 0.20 * (0.5 + 0.5 * wave);
+    let broad = sin(p.x * 0.00075 + phase * 0.31)
+        * sin(p.z * 0.00105 - phase * 0.23);
+    let variation = clamp(fine * 0.65 + broad * 0.35, -1.0, 1.0);
+    return 0.62 + 0.38 * (0.5 + 0.5 * variation);
 }
 
 fn map_uv(world: vec3<f32>, center: vec3<f32>, right: vec3<f32>, up: vec3<f32>) -> vec2<f32> {
@@ -1918,7 +1923,6 @@ fn fog_march(@builtin(global_invocation_id) id: vec3<u32>) {
     // Interleaved-gradient (blue-noise-style) screen jitter, decorrelated each frame.
     let phase = f32(fog.quality.x & 63u) * vec2<f32>(0.754877666, 0.569840296);
     let jitter = fract(52.9829189 * fract(dot(vec2<f32>(id.xy) + phase, vec2<f32>(0.06711056, 0.00583715))));
-    var previous_t = start_distance;
     var transmittance = 1.0;
     var scatter = vec3<f32>(0.0);
     // Strength zero produces no shaft radiance, so avoid all map work in that case.
@@ -1936,18 +1940,35 @@ fn fog_march(@builtin(global_invocation_id) id: vec3<u32>) {
         moon_phase = phase_hg(dot(ray_dir, fog.moon_dir.xyz), 0.3) * 12.5663706;
     }
     for (var step = 0u; step < steps; step = step + 1u) {
-        let u = (f32(step) + jitter) / f32(steps);
-        let t = start_distance
-            + (max_distance - start_distance) * pow(clamp(u, 0.0, 1.0), 1.65);
-        let segment = max(t - previous_t, 0.0);
-        previous_t = t;
+        // Jitter the sample inside a fixed integration interval, not the
+        // interval boundary. This integrates the near segment and final tail
+        // every frame instead of dropping/overweighting random ray sections.
+        let u0 = f32(step) / f32(steps);
+        let u1 = f32(step + 1u) / f32(steps);
+        let sample_u = mix(u0, u1, jitter);
+        let range = max_distance - start_distance;
+        let t0 = start_distance + range * pow(u0, 1.65);
+        let t1 = start_distance + range * pow(u1, 1.65);
+        let t = start_distance + range * pow(sample_u, 1.65);
+        let segment = max(t1 - t0, 0.0);
         let world = fog.eye.xyz + ray_dir * t;
-        let height = smoothstep(0.0, 180.0, fog.fog.y - world.y);
-        let density = fog.fog.x * height * hash_noise(world, fog.quality.x);
+        let height_below_ceiling = max(fog.fog.y - world.y, 0.0);
+        let height = smoothstep(0.0, 180.0, height_below_ceiling)
+            * exp(-max(height_below_ceiling - 180.0, 0.0) / 1800.0);
+        // Build atmospheric perspective gradually with view distance. Nearby
+        // objects stay clear while distant terrain receives the fuller veil.
+        let distance_fade = smoothstep(
+            max(start_distance + 1.0, fog.fog.w * 0.015),
+            max(start_distance + 2.0, fog.fog.w * 0.32),
+            t,
+        );
+        let density = fog.fog.x * height * distance_fade * hash_noise(world, fog.quality.x);
         if density <= 1e-6 { continue; }
         // Ambient/environment in-scattering is isotropic and always present.
         // Directional Sun/Moon terms add shafts but never gate the base fog.
-        var source = fog.ambient_colour.rgb;
+        // Keep the ambient veil restrained; directional light supplies the
+        // stronger colour and depth cues instead of washing the whole frame.
+        var source = fog.ambient_colour.rgb * 0.68;
         if sun_on {
             let sun_uv = map_uv(world, fog.sun_map_center.xyz, fog.right.xyz, fog.up.xyz);
             let sun_origin = fog.sun_map_center.xyz
@@ -2190,6 +2211,15 @@ mod tests {
         assert!(include_str!("canopy.rs").contains(
             "let allocation_scale = if matches!(scale, 1 | 2 | 4 | 8) { scale } else { 4 };"
         ));
+    }
+
+    #[test]
+    fn fog_march_integrates_complete_jittered_segments_and_builds_distance() {
+        assert!(gpu::CANOPY_SHADER.contains("let t0 = start_distance + range * pow(u0, 1.65)"));
+        assert!(gpu::CANOPY_SHADER.contains("let t1 = start_distance + range * pow(u1, 1.65)"));
+        assert!(gpu::CANOPY_SHADER.contains("let segment = max(t1 - t0, 0.0)"));
+        assert!(gpu::CANOPY_SHADER.contains("let distance_fade = smoothstep("));
+        assert!(gpu::CANOPY_SHADER.contains("fog.ambient_colour.rgb * 0.68"));
     }
 
     #[test]
