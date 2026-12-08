@@ -278,6 +278,8 @@ struct WorldVisibleRuns {
     indirect: Vec<WorldIndirectPage>,
     /// Reusable opaque draws for the two uniform/bind-group variants.
     bundles: [Option<wgpu::RenderBundle>; 2],
+    /// Consecutive preparations with an unchanged visible-run sequence.
+    stable_frames: u8,
 }
 
 #[derive(Debug)]
@@ -289,6 +291,8 @@ struct PageVisibleRuns {
     indirect: Option<std::sync::Arc<wgpu::Buffer>>,
     /// False is the primary camera bind group; true is the reflected one.
     bundles: [Option<wgpu::RenderBundle>; 2],
+    /// Consecutive preparations with an unchanged visible-run sequence.
+    stable_frames: u8,
 }
 
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
@@ -3054,7 +3058,8 @@ impl GpuPage {
             .iter()
             .position(|entry| entry.frustum == frustum && entry.sdr_only == sdr_only)
         {
-            let entry = list.visible_cache.remove(index);
+            let mut entry = list.visible_cache.remove(index);
+            entry.stable_frames = entry.stable_frames.saturating_add(1).min(3);
             list.visible_cache.push(entry);
             return;
         }
@@ -3095,12 +3100,19 @@ impl GpuPage {
         if list.visible_cache.len() == WORLD_VISIBLE_CACHE_LIMIT {
             list.visible_cache.remove(0);
         }
+        let stable_frames = list
+            .visible_cache
+            .iter()
+            .rev()
+            .find(|entry| entry.sdr_only == sdr_only && entry.runs == runs)
+            .map_or(1, |entry| entry.stable_frames.saturating_add(1).min(3));
         list.visible_cache.push(WorldVisibleRuns {
             frustum,
             sdr_only,
             runs,
             indirect,
             bundles: [None, None],
+            stable_frames,
         });
     }
 
@@ -3116,6 +3128,7 @@ impl GpuPage {
         list: &mut WorldDrawList,
         frustum: &[[f32; 4]; 6],
         sdr_only: bool,
+        reflected: bool,
     ) {
         if list.gpu_cull.is_some() {
             return;
@@ -3131,7 +3144,9 @@ impl GpuPage {
         };
         // Keep one- and two-draw results on the direct path; bundling only pays
         // when it replaces a meaningful sequence of individually issued draws.
-        if !visible.indirect.is_empty() || visible.runs.len() <= 2 {
+        // Avoid recording while the camera is still changing. The visible
+        // run sequence must be stable for three consecutive frame preparations.
+        if !visible.indirect.is_empty() || visible.runs.len() <= 2 || visible.stable_frames < 3 {
             return;
         }
         let pipeline = if sdr_only {
@@ -3139,11 +3154,8 @@ impl GpuPage {
         } else {
             regular_pipeline
         };
-        for reflected in [false, true] {
-            let reflected_slot = usize::from(reflected);
-            if visible.bundles[reflected_slot].is_some() {
-                continue;
-            }
+        let slot = usize::from(reflected);
+        if visible.bundles[slot].is_none() {
             let mut encoder =
                 scenery_bundle_encoder(device, format, "whole-world scenery CPU-cull bundle");
             encoder.set_pipeline(pipeline);
@@ -3153,11 +3165,7 @@ impl GpuPage {
                     let page = &pages[page_index];
                     encoder.set_bind_group(
                         0,
-                        if reflected {
-                            &page.reflected
-                        } else {
-                            &page.normal
-                        },
+                        if reflected { &page.reflected } else { &page.normal },
                         &[],
                     );
                     encoder.set_vertex_buffer(0, page.vertex.slice(..));
@@ -3166,7 +3174,7 @@ impl GpuPage {
                 }
                 encoder.draw_indexed(start..end, 0, 0..1);
             }
-            visible.bundles[reflected_slot] = Some(encoder.finish(&wgpu::RenderBundleDescriptor {
+            visible.bundles[slot] = Some(encoder.finish(&wgpu::RenderBundleDescriptor {
                 label: Some("whole-world scenery CPU-cull bundle"),
             }));
         }
@@ -3272,13 +3280,15 @@ impl GpuPage {
         view: Pass,
         frustum: &[[f32; 4]; 6],
         sdr_only: bool,
+        reflected: bool,
     ) {
         use wgpu::util::DeviceExt;
         let frustum = cached_culling_frustum(*frustum);
         if let Some(index) = self.visible_cache.iter().position(|entry| {
             entry.frustum == frustum && entry.view == view && entry.sdr_only == sdr_only
         }) {
-            let entry = self.visible_cache.remove(index);
+            let mut entry = self.visible_cache.remove(index);
+            entry.stable_frames = entry.stable_frames.saturating_add(1).min(3);
             self.visible_cache.push(entry);
             return;
         }
@@ -3318,6 +3328,12 @@ impl GpuPage {
         if self.visible_cache.len() == PAGE_VISIBLE_CACHE_LIMIT {
             self.visible_cache.remove(0);
         }
+        let stable_frames = self
+            .visible_cache
+            .iter()
+            .rev()
+            .find(|entry| entry.view == view && entry.sdr_only == sdr_only && entry.runs == runs)
+            .map_or(1, |entry| entry.stable_frames.saturating_add(1).min(3));
         self.visible_cache.push(PageVisibleRuns {
             frustum,
             view,
@@ -3325,6 +3341,7 @@ impl GpuPage {
             runs,
             indirect,
             bundles: [None, None],
+            stable_frames,
         });
     }
 
@@ -3346,7 +3363,7 @@ impl GpuPage {
         }) else {
             return;
         };
-        if visible.runs.len() <= 2 || visible.indirect.is_some() {
+        if visible.runs.len() <= 2 || visible.indirect.is_some() || visible.stable_frames < 3 {
             return;
         }
         let pipeline = if sdr_only {
@@ -3354,21 +3371,14 @@ impl GpuPage {
         } else {
             regular_pipeline
         };
-        for reflected in [false, true] {
-            let slot = usize::from(reflected);
-            if visible.bundles[slot].is_some() {
-                continue;
-            }
+        let slot = usize::from(reflected);
+        if visible.bundles[slot].is_none() {
             let mut encoder =
                 scenery_bundle_encoder(device, format, "local scenery visibility bundle");
             encoder.set_pipeline(pipeline);
             encoder.set_bind_group(
                 0,
-                if reflected {
-                    &self.reflected
-                } else {
-                    &self.normal
-                },
+                if reflected { &self.reflected } else { &self.normal },
                 &[],
             );
             encoder.set_vertex_buffer(0, self.vertex.slice(..));
