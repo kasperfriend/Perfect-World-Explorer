@@ -207,6 +207,7 @@ mod gpu {
         scattering: [f32; 4], // moon illumination, distance softening, sun angular radius, moon angular radius
         extents: [u32; 4],    // full width/height, half width/height
         quality: [u32; 4],    // frame, steps, sun enabled, moon enabled
+        flags: [u32; 4],      // current-frame dynamic occluders, reserved
     }
 
     #[repr(C)]
@@ -685,6 +686,7 @@ mod gpu {
                     u32::from(sun_on),
                     u32::from(moon_on),
                 ],
+                flags: [u32::from(visibility.has_dynamic_occluders), 0, 0, 0],
             };
             queue.write_buffer(&self.march_params, 0, bytemuck::bytes_of(&params));
             let march_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -979,7 +981,7 @@ struct MarchParams {
  inv_view_projection:mat4x4<f32>, eye:vec4<f32>, sun_dir:vec4<f32>, moon_dir:vec4<f32>,
  sun_colour:vec4<f32>, moon_colour:vec4<f32>, sun_right:vec4<f32>, sun_up:vec4<f32>, sun_center:vec4<f32>,
  moon_right:vec4<f32>, moon_up:vec4<f32>, moon_center:vec4<f32>,
- config:vec4<f32>, medium:vec4<f32>, scattering:vec4<f32>, extents:vec4<u32>, quality:vec4<u32>,
+ config:vec4<f32>, medium:vec4<f32>, scattering:vec4<f32>, extents:vec4<u32>, quality:vec4<u32>, flags:vec4<u32>,
 };
 @group(0) @binding(0) var<uniform> p:MarchParams;
 @group(0) @binding(1) var scene_depth:texture_depth_2d;
@@ -1204,7 +1206,8 @@ fn godray_march(@builtin(global_invocation_id) id:vec3<u32>){
    let suv=sun_uv_origin+sun_uv_step*t;
    let d=sun_depth_origin+sun_depth_step*t;
    let static_data=static_visibility(sun_map,suv,d,p.scattering.z);
-   let dynamic_data=dynamic_visibility(dynamic_sun,suv,d,p.scattering.z);
+   var dynamic_data=vec3<f32>(1.0,0.0,0.0);
+   if(p.flags.x!=0u){dynamic_data=dynamic_visibility(dynamic_sun,suv,d,p.scattering.z);}
    let vis=static_data.x*dynamic_data.x;
    let contrast=max(static_data.y,dynamic_data.y);
    let penumbra=max(static_data.z,dynamic_data.z);
@@ -1227,7 +1230,8 @@ fn godray_march(@builtin(global_invocation_id) id:vec3<u32>){
    let muv=moon_uv_origin+moon_uv_step*t;
    let d=moon_depth_origin+moon_depth_step*t;
    let static_data=static_visibility(moon_map,muv,d,p.scattering.w);
-   let dynamic_data=dynamic_visibility(dynamic_moon,muv,d,p.scattering.w);
+   var dynamic_data=vec3<f32>(1.0,0.0,0.0);
+   if(p.flags.x!=0u){dynamic_data=dynamic_visibility(dynamic_moon,muv,d,p.scattering.w);}
    let vis=static_data.x*dynamic_data.x;
    let contrast=max(static_data.y,dynamic_data.y);
    let penumbra=max(static_data.z,dynamic_data.z);
@@ -1396,6 +1400,9 @@ mod tests {
     fn visibility_sampling_preserves_silhouettes_and_full_segment_integration() {
         assert!(gpu::MARCH_SHADER.contains("let edge=smoothstep(0.12,0.62,hi-lo)"));
         assert!(gpu::MARCH_SHADER.contains("let edge=smoothstep(0.12,0.62,all_hi-all_lo)"));
+        assert!(gpu::MARCH_SHADER.contains("if(p.flags.x!=0u){dynamic_data=dynamic_visibility(dynamic_sun"));
+        assert!(gpu::MARCH_SHADER.contains("if(p.flags.x!=0u){dynamic_data=dynamic_visibility(dynamic_moon"));
+        assert!(gpu::MARCH_SHADER.contains("flags: [u32::from(visibility.has_dynamic_occluders), 0, 0, 0]"));
         assert!(gpu::MARCH_SHADER.contains("fn world_noise("));
         assert!(gpu::MARCH_SHADER.contains("fn atmospheric_variation("));
         assert!(!gpu::MARCH_SHADER.contains("fn world_noise_2d("));
