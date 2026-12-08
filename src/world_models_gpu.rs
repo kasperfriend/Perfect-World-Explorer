@@ -110,8 +110,7 @@ impl PersistentWorkerPool {
                     senders.push(sender);
                 }
             }
-            let (completed_tx, completed_rx) =
-                std::sync::mpsc::sync_channel(MAX_POSE_WORKERS);
+            let (completed_tx, completed_rx) = std::sync::mpsc::sync_channel(MAX_POSE_WORKERS);
             PersistentWorkerPool {
                 senders,
                 completion: std::sync::Mutex::new(CompletionChannel {
@@ -140,9 +139,8 @@ pub(crate) fn run_persistent_tasks(context: usize, task: PersistentTask, workers
     let pool = PersistentWorkerPool::shared();
     let workers = workers.min(pool.senders.len());
     if workers <= 1 {
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
-            task(context, 0)
-        }));
+        let result =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe { task(context, 0) }));
         if let Err(payload) = result {
             std::panic::resume_unwind(payload);
         }
