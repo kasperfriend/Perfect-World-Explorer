@@ -101,31 +101,74 @@ impl Archive {
     }
 
     /// Compact, metadata-only inventory for Walker diagnostics. This reuses the
-    /// archive directory index already built at open time; it never reads or
-    /// exports asset payloads. Player directories are reported as candidates,
-    /// not asserted to be class mappings (regional clients may use new layouts).
+    /// archive directory index and performs a bounded walk of loose player
+    /// files; it never reads or exports asset payloads. Player directories are
+    /// candidates, not asserted class mappings (regional clients may differ).
     pub fn diagnostic_inventory(&self) -> (Vec<(String, usize)>, Vec<String>) {
+        const MAX_LOOSE_FILES: usize = 50_000;
         let mut extensions = std::collections::BTreeMap::<String, usize>::new();
         let mut player_directories = std::collections::BTreeSet::<String>::new();
+        let mut indexed_paths = std::collections::HashSet::<String>::new();
         for path in self.entries.keys() {
-            if let Some(extension) = Path::new(path).extension().and_then(|value| value.to_str()) {
-                *extensions
-                    .entry(extension.to_ascii_lowercase())
-                    .or_default() += 1;
-            }
-            let mut parts = path.split('/');
-            if parts.next() == Some("models") && parts.next() == Some("players") {
-                if let Some(directory) = parts.next() {
-                    if !directory.is_empty() {
-                        player_directories.insert(directory.to_owned());
+            indexed_paths.insert(path.clone());
+            record_diagnostic_path(path, &mut extensions, &mut player_directories);
+        }
+
+        // Some regional clients unpack models beside (or instead of) models.pck.
+        // Walk only models/players, never the whole game folder, and cap work.
+        if let Some(root) = &self.root {
+            let players = root.join("models/players");
+            let mut pending = vec![players];
+            let mut visited_files = 0usize;
+            while let Some(directory) = pending.pop() {
+                let Ok(entries) = fs::read_dir(&directory) else { continue };
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    let Ok(kind) = entry.file_type() else { continue };
+                    if kind.is_dir() {
+                        pending.push(path);
+                    } else if kind.is_file() {
+                        visited_files += 1;
+                        if visited_files > MAX_LOOSE_FILES {
+                            break;
+                        }
+                        let Ok(relative) = path.strip_prefix(root) else { continue };
+                        let normalized = ecmodel::normalize(&relative.to_string_lossy());
+                        if indexed_paths.insert(normalized.clone()) {
+                            record_diagnostic_path(
+                                &normalized,
+                                &mut extensions,
+                                &mut player_directories,
+                            );
+                        }
                     }
                 }
+                if visited_files > MAX_LOOSE_FILES { break; }
             }
         }
+
         (
             extensions.into_iter().collect(),
             player_directories.into_iter().collect(),
         )
+    }
+
+    fn record_diagnostic_path(
+        path: &str,
+        extensions: &mut std::collections::BTreeMap<String, usize>,
+        player_directories: &mut std::collections::BTreeSet<String>,
+    ) {
+        if let Some(extension) = Path::new(path).extension().and_then(|value| value.to_str()) {
+            *extensions.entry(extension.to_ascii_lowercase()).or_default() += 1;
+        }
+        let mut parts = path.split('/');
+        if parts.next() == Some("models") && parts.next() == Some("players") {
+            if let Some(directory) = parts.next() {
+                if !directory.is_empty() {
+                    player_directories.insert(directory.to_owned());
+                }
+            }
+        }
     }
 
     pub fn contains(&self, path: &str) -> bool {
@@ -317,20 +360,18 @@ mod tests {
     }
 
     #[test]
-    fn diagnostic_inventory_counts_model_extensions_and_player_folder_candidates() {
+    fn diagnostic_inventory_counts_loose_model_extensions_and_player_folder_candidates() {
         let root = std::env::temp_dir().join(format!("pw-walker-inventory-{}", std::process::id()));
         fs::create_dir_all(root.join("models/players/class-a")).unwrap();
+        fs::create_dir_all(root.join("models/players/class-b")).unwrap();
         fs::write(root.join("models/players/class-a/body.ecm"), b"ecm").unwrap();
         fs::write(root.join("models/players/class-a/body.ski"), b"ski").unwrap();
         fs::write(root.join("models/players/class-b/body.bon"), b"bon").unwrap();
 
         let archive = Archive::open_optional(&root.join("models.pck"), &root).unwrap();
-        // The metadata inventory is deliberately archive-index-only. Loose
-        // files remain discoverable by contains()/the per-rig tests, but are
-        // not recursively enumerated as part of this compact summary.
         let (extensions, folders) = archive.diagnostic_inventory();
-        assert!(extensions.is_empty());
-        assert!(folders.is_empty());
+        assert_eq!(extensions, vec![("bon".into(), 1), ("ecm".into(), 1), ("ski".into(), 1)]);
+        assert_eq!(folders, vec!["class-a".to_owned(), "class-b".to_owned()]);
 
         fs::remove_dir_all(root).unwrap();
     }
