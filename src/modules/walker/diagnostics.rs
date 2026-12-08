@@ -1348,7 +1348,10 @@ mod tests {
             event.0 == 1 && event.1 == 2 && event.3 == "walker-progress-client-b"
         }));
         assert!(events.iter().any(|event| {
-            event.0 == 0 && event.2 >= 0.38 && event.4.starts_with("Checking ")
+            event.0 == 0 && event.2 >= 0.96 && event.4.starts_with("Walker archives unavailable")
+        }));
+        assert!(events.iter().any(|event| {
+            event.0 == 1 && event.4 == "Detecting executable and client data"
         }));
         assert_eq!(events.last().map(|event| event.2), Some(1.0));
         assert_eq!(events.last().map(|event| event.4.as_str()), Some("Client complete"));
