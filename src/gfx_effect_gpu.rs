@@ -738,7 +738,15 @@ impl Draw {
         read: &mut dyn FnMut(&str) -> Result<Vec<u8>, String>,
     ) -> Result<(), String> {
         self.update_with_meshes(
-            device, queue, quads, &[], matrix, clip_plane, camera, light, read,
+            device,
+            queue,
+            quads,
+            &[],
+            matrix,
+            clip_plane,
+            camera,
+            light,
+            read,
         )
     }
 
@@ -784,20 +792,22 @@ impl Draw {
             let texture_id = quad.texture_id;
             let texture_index = texture_id as usize;
             if self.texture_paths.len() <= texture_index {
-                self.texture_paths.resize_with(texture_index + 1, String::new);
+                self.texture_paths
+                    .resize_with(texture_index + 1, String::new);
             }
             if self.texture_paths[texture_index].is_empty() {
-                self.texture_paths[texture_index] = effect_texture_path(texture_id)
-                    .ok_or_else(|| format!("effect quad references unknown texture ID {texture_id}"))?;
+                self.texture_paths[texture_index] =
+                    effect_texture_path(texture_id).ok_or_else(|| {
+                        format!("effect quad references unknown texture ID {texture_id}")
+                    })?;
             }
-            let mesh = match quad.mesh_index {
-                Some(index) => Some(
-                    meshes
-                        .get(index as usize)
-                        .ok_or_else(|| format!("effect quad references missing mesh index {index}"))?,
-                ),
-                None => None,
-            };
+            let mesh =
+                match quad.mesh_index {
+                    Some(index) => Some(meshes.get(index as usize).ok_or_else(|| {
+                        format!("effect quad references missing mesh index {index}")
+                    })?),
+                    None => None,
+                };
             let key = BucketKey {
                 layer: quad.layer,
                 pipeline: PipelineKey {
@@ -1665,9 +1675,7 @@ mod tests {
         light: Option<EffectLight>,
         read: &mut dyn FnMut(&str) -> Result<Vec<u8>, String>,
     ) -> [f32; 4] {
-        render_with_camera_and_meshes(
-            draw, harness, background, quads, &[], camera, light, read,
-        )
+        render_with_camera_and_meshes(draw, harness, background, quads, &[], camera, light, read)
     }
 
     fn render_with_camera_and_meshes(
@@ -2115,10 +2123,7 @@ mod tests {
         assert_eq!(draw.order.len(), 3, "four quads collapse into three groups");
         assert_eq!(draw.vertex_count(), 24);
         assert_eq!(draw.buckets[draw.order[0].bucket_index].0.layer, 0);
-        assert!(
-            draw.order[0].pipeline_key.depth_test,
-            "depth-tested first"
-        );
+        assert!(draw.order[0].pipeline_key.depth_test, "depth-tested first");
         assert_eq!(draw.buckets[draw.order[2].bucket_index].0.layer, 1);
         assert_eq!(draw.order[2].count, 2);
         // The second frame reused the cached buffers: every group's buffer can
@@ -2127,8 +2132,7 @@ mod tests {
         assert!(draw.order.iter().all(|record| {
             draw.buckets.get(record.bucket_index).is_some()
                 && draw.pipelines.get(record.pipeline_index).is_some()
-                && record.motion_pipeline_index.is_some()
-                    == !record.write_depth
+                && record.motion_pipeline_index.is_some() == !record.write_depth
                 && if record.pull {
                     record.first + record.count <= draw.quad_upload.len() as u32
                 } else {
