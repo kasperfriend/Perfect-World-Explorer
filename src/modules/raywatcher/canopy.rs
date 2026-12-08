@@ -176,7 +176,7 @@ pub fn accumulate_transmittance(
 }
 
 /// Convert the Fog density slider (0..=3) into world-space extinction.
-/// A slider value of 1.0 is the established coefficient of 0.001.
+/// A slider value of 1.0 is the visible medium coefficient of 0.0015.
 pub fn fog_extinction_coefficient(slider_value: f32) -> f32 {
     if slider_value.is_finite() {
         slider_value.clamp(0.0, 3.0) * FOG_DENSITY_UNIT
@@ -826,7 +826,7 @@ mod gpu {
             let allocation_scale = if matches!(scale, 1 | 2 | 4 | 8) {
                 scale
             } else {
-                4
+                2
             };
             let (targets, fog_extent) = make_targets(device, render_extent, allocation_scale);
             let shaft_sun_params = uniform_buffer::<ShaftParams>(device, "canopy sun shaft params");
@@ -864,7 +864,7 @@ mod gpu {
                 scale: if matches!(scale, 1 | 2 | 4 | 8) {
                     scale
                 } else {
-                    4
+                    2
                 },
                 history_index: 0,
                 previous_view_projection: None,
@@ -879,7 +879,7 @@ mod gpu {
         fn resize(&mut self, device: &wgpu::Device, render_extent: (u32, u32), scale: u32) {
             let scale = match scale {
                 1 | 2 | 4 | 8 => scale,
-                _ => 4,
+                _ => 2,
             };
             if self.render_extent == render_extent && self.scale == scale {
                 return;
@@ -1900,18 +1900,6 @@ fn phase_hg(cos_theta: f32, g: f32) -> f32 {
     return (1.0 - g * g) / (4.0 * 3.14159265 * d);
 }
 
-fn hash_noise(p: vec3<f32>) -> f32 {
-    // A restrained, world-anchored density modulation avoids turning each
-    // visibility-map edge into a high-contrast noisy fog patch. Two broad
-    // waves retain natural variation with fewer transcendental operations
-    // than the former five-sine field.
-    let broad = sin(p.x * 0.00075 + p.z * 0.00105);
-    let fine = sin(p.x * 0.0021 - p.z * 0.0017 + p.y * 0.0028);
-    // Preserve the previous mean multiplier (0.81) while reducing its range
-    // from 0.62..1.00 to a restrained 0.745..0.875.
-    return 0.81 + 0.045 * broad + 0.020 * fine;
-}
-
 fn map_uv(world: vec3<f32>, center: vec3<f32>, right: vec3<f32>, up: vec3<f32>) -> vec2<f32> {
     let rel = world - center;
     return vec2<f32>(
@@ -2446,7 +2434,7 @@ mod tests {
     }
 
     #[test]
-    fn fog_density_slider_maps_one_to_the_preferred_point_zero_zero_one() {
+    fn fog_density_slider_maps_one_to_the_visible_point_zero_zero_one_five() {
         assert_eq!(fog_extinction_coefficient(0.0), 0.0);
         assert!((fog_extinction_coefficient(1.0) - 0.0015).abs() < 1e-7);
         assert!((fog_extinction_coefficient(3.0) - 0.0045).abs() < 1e-7);
