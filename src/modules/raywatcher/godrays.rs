@@ -737,7 +737,7 @@ mod gpu {
                     settings.godrays_medium_density,
                     settings.godrays_medium_height,
                     -64.0,
-                    0.72,
+                    0.60,
                 ],
                 scattering: [
                     lunar_illumination,
@@ -1259,9 +1259,9 @@ fn godray_march(@builtin(global_invocation_id) id:vec3<u32>){
    let penumbra=max(static_data.z,dynamic_data.z);
    // Require real light-space contrast before adding a shaft. The broad
    // lobe is deliberately weak so filtered map fluctuations cannot become haze.
-   let sharp=vis*smoothstep(0.012,0.18,contrast);
-   let mid=vis*smoothstep(0.012,0.24,contrast);
-   let broad=vis*smoothstep(0.035,0.32,contrast);
+   let sharp=vis*smoothstep(0.04,0.22,contrast);
+   let mid=vis*smoothstep(0.035,0.28,contrast);
+   let broad=vis*smoothstep(0.07,0.42,contrast);
    let softening=clamp(max(distance_softening,penumbra),0.0,1.0);
    let primary_weight=mix(0.74,0.56,softening);
    let mid_weight=mix(0.24,0.38,softening);
@@ -1280,9 +1280,9 @@ fn godray_march(@builtin(global_invocation_id) id:vec3<u32>){
    let vis=static_data.x*dynamic_data.x;
    let contrast=max(static_data.y,dynamic_data.y);
    let penumbra=max(static_data.z,dynamic_data.z);
-   let sharp=vis*smoothstep(0.012,0.18,contrast);
-   let mid=vis*smoothstep(0.012,0.24,contrast);
-   let broad=vis*smoothstep(0.035,0.32,contrast);
+   let sharp=vis*smoothstep(0.04,0.22,contrast);
+   let mid=vis*smoothstep(0.035,0.28,contrast);
+   let broad=vis*smoothstep(0.07,0.42,contrast);
    let moon_softening=clamp(max(distance_softening,penumbra),0.0,1.0);
    let moon_primary_weight=mix(0.76,0.58,moon_softening);
    let moon_mid_weight=mix(0.23,0.36,moon_softening);
@@ -1490,7 +1490,7 @@ mod tests {
         assert!(gpu::MARCH_SHADER.contains(
             "return vec3<f32>(mix(average,nearest,edge*nearest_mix)*fade,(all_hi-all_lo)*fade,penumbra*fade)"
         ));
-        assert!(gpu::MARCH_SHADER.contains("smoothstep(0.012,0.18,contrast)"));
+        assert!(gpu::MARCH_SHADER.contains("smoothstep(0.04,0.22,contrast)"));
         assert!(gpu::MARCH_SHADER.contains("fn footprint_fade("));
         assert_eq!(
             gpu::MARCH_SHADER
