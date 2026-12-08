@@ -1837,14 +1837,13 @@ fn phase_hg(cos_theta: f32, g: f32) -> f32 {
     return (1.0 - g * g) / (4.0 * 3.14159265 * d);
 }
 
-fn hash_noise(p: vec3<f32>, frame_index: u32) -> f32 {
-    // Two world-space scales break up the old almost-uniform fog sheet while
-    // keeping the density field smooth enough to avoid noisy pixel-sized blobs.
-    let phase = f32(frame_index & 255u) * 0.006;
-    let fine = sin(p.x * 0.0021 + phase) * sin(p.z * 0.0017 - phase * 0.7)
-        * sin(p.y * 0.0028 + phase * 0.31);
-    let broad = sin(p.x * 0.00075 + phase * 0.31)
-        * sin(p.z * 0.00105 - phase * 0.23);
+fn hash_noise(p: vec3<f32>) -> f32 {
+    // Two stable world-space scales break up the old almost-uniform fog sheet
+    // while keeping the density field smooth enough to avoid pixel-sized blobs.
+    // Keeping this field time-independent avoids a visible phase discontinuity
+    // when the old 8-bit frame counter wrapped every 256 frames.
+    let fine = sin(p.x * 0.0021) * sin(p.z * 0.0017) * sin(p.y * 0.0028);
+    let broad = sin(p.x * 0.00075) * sin(p.z * 0.00105);
     let variation = clamp(fine * 0.65 + broad * 0.35, -1.0, 1.0);
     return 0.62 + 0.38 * (0.5 + 0.5 * variation);
 }
@@ -2017,7 +2016,7 @@ fn fog_march(@builtin(global_invocation_id) id: vec3<u32>) {
         let pocket_density = pocket_mask * fog.profiles.z * general_height;
         let density = fog.fog.x
             * (height_density + haze_density + pocket_density)
-            * hash_noise(world, fog.quality.x);
+            * hash_noise(world);
         if density <= 1e-6 { continue; }
         // Ambient/environment in-scattering is isotropic and always present.
         // Directional Sun/Moon terms add shafts but never gate the base fog.
@@ -2278,6 +2277,8 @@ mod tests {
         assert!(gpu::CANOPY_SHADER.contains("let lowland_band = smoothstep("));
         assert!(gpu::CANOPY_SHADER.contains("let haze_density = distance_fade * general_height * fog.profiles.y;"));
         assert!(gpu::CANOPY_SHADER.contains("let pocket_mask = smoothstep("));
+        assert!(gpu::CANOPY_SHADER.contains("fn hash_noise(p: vec3<f32>) -> f32"));
+        assert!(!gpu::CANOPY_SHADER.contains("frame_index & 255u"));
         assert!(gpu::CANOPY_SHADER.contains("fog.ambient_colour.rgb * 0.68"));
     }
 
