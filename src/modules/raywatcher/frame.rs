@@ -649,8 +649,9 @@ pub fn tracked_celestial_light(
     )
 }
 
-/// Independently tracked sun/moon directions for effects that need both shafts.
-/// The moon is suppressed whenever the sun is above its horizon threshold.
+/// Independently tracked directions to the native Sun/Moon billboard centres.
+/// These include each disc's recovered template hang, rather than pointing at
+/// the top-edge anchor used to emit the sky quad.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub struct CelestialShafts {
     pub sun_direction: Vec3,
@@ -717,7 +718,7 @@ pub struct FrameParams {
     /// resize.
     pub history_valid: u32,
     pub sun: Sun,
-    /// Actual ephemeris directions, not an inferred opposite-sun direction.
+    /// Native celestial billboard-centre directions, not inferred from the active light.
     pub celestial_shafts: CelestialShafts,
     /// Un-dimmed environment radiance for isotropic volumetric fog scattering.
     /// Surface ambient may be darkened independently for night-time GI/shading.
