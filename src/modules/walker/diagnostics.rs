@@ -608,7 +608,10 @@ fn pick_client_folders() -> Vec<PathBuf> {
         .collect()
 }
 
-fn build_report(folders: &[PathBuf]) -> DiagnosticReport {
+fn build_report(
+    folders: &[PathBuf],
+    mut report_progress: impl FnMut(usize, usize, f32, &str, &str),
+) -> DiagnosticReport {
     let mut out = String::new();
     let mut summaries = Vec::new();
     writeln!(out, "PERFECT WORLD EXPLORER — WALKER CLIENT DIAGNOSTICS").unwrap();
@@ -624,11 +627,26 @@ fn build_report(folders: &[PathBuf]) -> DiagnosticReport {
     )
     .unwrap();
 
+    let total_clients = folders.len().min(MAX_CLIENTS);
     for (index, selected) in folders.iter().take(MAX_CLIENTS).enumerate() {
+        let client_name = selected
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("Client")
+            .to_owned();
+        report_progress(index, total_clients, 0.02, &client_name, "Starting client scan");
         writeln!(out, "\n{}", "=".repeat(76)).unwrap();
         writeln!(out, "CLIENT {} — {}", index + 1, selected.display()).unwrap();
         writeln!(out, "{}", "=".repeat(76)).unwrap();
-        summaries.push(append_client_report(&mut out, selected));
+        let mut client_progress = |fraction, phase| {
+            report_progress(index, total_clients, fraction, &client_name, phase);
+        };
+        summaries.push(append_client_report(
+            &mut out,
+            selected,
+            &mut client_progress,
+        ));
+        report_progress(index, total_clients, 1.0, &client_name, "Client complete");
     }
     if folders.len() > MAX_CLIENTS {
         writeln!(
@@ -670,7 +688,12 @@ fn element_folder(selected: &Path, scan: &client_detect::Scan) -> PathBuf {
     }
 }
 
-fn append_client_report(out: &mut String, selected: &Path) -> String {
+fn append_client_report(
+    out: &mut String,
+    selected: &Path,
+    progress: &mut impl FnMut(f32, &str),
+) -> String {
+    progress(0.05, "Detecting executable and client data");
     let first_scan = client_detect::scan(selected);
     let element = element_folder(selected, &first_scan);
     let scan = if element == first_scan.element {
@@ -678,6 +701,7 @@ fn append_client_report(out: &mut String, selected: &Path) -> String {
     } else {
         client_detect::scan(&element)
     };
+    progress(0.20, "Reading client identity, data revisions and archive versions");
 
     writeln!(out, "Element folder: {}", element.display()).unwrap();
     writeln!(out, "\n[Client identity and data]").unwrap();
@@ -699,8 +723,10 @@ fn append_client_report(out: &mut String, selected: &Path) -> String {
     );
 
     writeln!(out, "\n[Walker catalogue]").unwrap();
+    progress(0.28, "Opening Walker archives and parsing the client catalogue");
     match Assets::open(&element) {
         Ok(mut assets) => {
+            progress(0.34, "Discovering model and character asset inventory");
             let (model_extensions, player_directories) = assets.models.diagnostic_inventory();
             let relevant_extensions = ["ecm", "ski", "bon", "smd", "stck", "dds", "tga"];
             let extension_summary = relevant_extensions
@@ -712,10 +738,10 @@ fn append_client_report(out: &mut String, selected: &Path) -> String {
                         .map(|(_, count)| format!(".{extension}={count}"))
                 })
                 .collect::<Vec<_>>();
-            writeln!(out, "\\n[Model archive discovery]").unwrap();
+            writeln!(out, "\n[Model archive discovery]").unwrap();
             writeln!(
                 out,
-                "models.pck indexed assets: {} total file(s); {}",
+                "Discovered model assets: {} total file(s); {}",
                 model_extensions.iter().map(|(_, count)| count).sum::<usize>(),
                 if extension_summary.is_empty() {
                     "no recognized model extensions found".to_owned()
@@ -742,7 +768,7 @@ fn append_client_report(out: &mut String, selected: &Path) -> String {
             }
             writeln!(
                 out,
-                "Inventory scope: indexed models.pck members only; loose-file fallbacks are checked by the rig tests below but are not recursively dumped."
+                "Inventory scope: models.pck members plus loose files under models/players (bounded scan); no asset contents are exported."
             )
             .unwrap();
 
@@ -826,16 +852,31 @@ fn append_client_report(out: &mut String, selected: &Path) -> String {
 
             writeln!(out, "\n[Walker character rig compatibility]").unwrap();
             let mut texture_cache = HashMap::<String, Result<(), String>>::new();
+            let total_rigs = Class::ALL
+                .iter()
+                .flat_map(|class| Gender::ALL.iter().map(move |gender| (*class, *gender)))
+                .filter(|(class, gender)| class.allows(*gender))
+                .count();
+            let mut completed_rigs = 0usize;
+            progress(0.38, "Checking available character rigs");
             for class in Class::ALL {
                 for gender in Gender::ALL {
                     if !class.allows(gender) {
                         continue;
                     }
                     append_character_rig(out, &mut assets, class, gender, &mut texture_cache);
+                    completed_rigs += 1;
+                    let fraction =
+                        0.38 + 0.60 * completed_rigs as f32 / total_rigs.max(1) as f32;
+                    progress(
+                        fraction,
+                        &format!("Checking {} {}", class.name(), gender.name()),
+                    );
                 }
             }
         }
         Err(error) => {
+            progress(0.96, "Walker archives unavailable; recording compatibility reason");
             writeln!(
                 out,
                 "Could not initialize the Walker asset readers: {}",
@@ -1278,7 +1319,7 @@ mod tests {
         let folders = (0..MAX_CLIENTS + 2)
             .map(|index| PathBuf::from(format!("client-{index}")))
             .collect::<Vec<_>>();
-        let report = build_report(&folders);
+        let report = build_report(&folders, |_, _, _, _, _| {});
         assert!(report.text.contains("CLIENT 1"));
         assert!(report.text.contains("CLIENT 12"));
         assert!(report
