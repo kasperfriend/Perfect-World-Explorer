@@ -1161,7 +1161,9 @@ fn hg(c:f32,g:f32)->f32{let gg=clamp(g,-0.95,0.95);let den=pow(max(1.0+gg*gg-2.0
 @compute @workgroup_size(8,8,1)
 fn godray_march(@builtin(global_invocation_id) id:vec3<u32>){
  let hw=p.extents.z;let hh=p.extents.w;if(id.x>=hw||id.y>=hh){return;}
- let pixel=min(id.xy*2u+vec2<u32>(1u),p.extents.xy-vec2<u32>(1u));
+ let pixel=min(
+  vec2<u32>((vec2<f32>(id.xy)+vec2<f32>(0.5))*vec2<f32>(p.extents.xy)/vec2<f32>(f32(hw),f32(hh))),
+  p.extents.xy-vec2<u32>(1u));
  let uv=(vec2<f32>(pixel)+vec2<f32>(0.5))/vec2<f32>(p.extents.xy);
  let ndc=vec2<f32>(uv.x*2.0-1.0,1.0-uv.y*2.0);
  let far_h=p.inv_view_projection*vec4<f32>(ndc,0.0001,1.0);
@@ -1176,7 +1178,7 @@ fn godray_march(@builtin(global_invocation_id) id:vec3<u32>){
   surface_world=world;
   let surface_distance=distance(world,p.eye.xyz);
   // Reserve a receiver gap large enough to cover depth reconstruction and
-  // half-resolution pixel reconstruction. A separate density fade removes its inner edge.
+  // quality-scaled pixel reconstruction. A separate density fade removes its inner edge.
   max_dist=min(max_dist,max(surface_distance-max(4.0,surface_distance*0.01),0.0));
  }
  if(max_dist<=1.0){textureStore(out_rays,vec2<i32>(id.xy),vec4<f32>(0.0));return;}
@@ -1239,7 +1241,7 @@ fn godray_march(@builtin(global_invocation_id) id:vec3<u32>){
    depth>0.0);
   let altitude_density=absolute_altitude_density*receiver_altitude_density;
   // Fade the final volume samples before opaque ground/building receivers.
-  // This prevents half-resolution jitter from depositing noisy radiance on
+  // This prevents quality-scaled pixel reconstruction from depositing noisy radiance on
   // the surface even when the reconstructed depth is slightly imperfect.
   let receiver_clearance=max(max_dist-t,0.0);
   let receiver_density=select(1.0,smoothstep(12.0,64.0,receiver_clearance),depth>0.0);
@@ -1312,7 +1314,9 @@ struct TemporalParams{previous_vp_times_current_inverse:mat4x4<f32>,extents:vec4
 @compute @workgroup_size(8,8,1)
 fn godray_temporal(@builtin(global_invocation_id) id:vec3<u32>){
  let hw=p.extents.z;let hh=p.extents.w;if(id.x>=hw||id.y>=hh){return;}
- let pixel=min(id.xy*2u+vec2<u32>(1u),p.extents.xy-vec2<u32>(1u));
+ let pixel=min(
+  vec2<u32>((vec2<f32>(id.xy)+vec2<f32>(0.5))*vec2<f32>(p.extents.xy)/vec2<f32>(f32(hw),f32(hh))),
+  p.extents.xy-vec2<u32>(1u));
  let center=vec2<f32>(pixel)+vec2<f32>(0.5);
  let z=textureLoad(scene_depth,vec2<i32>(pixel),0);
  let current=textureLoad(raw,vec2<i32>(id.xy),0);var result=current;
@@ -1324,7 +1328,7 @@ fn godray_temporal(@builtin(global_invocation_id) id:vec3<u32>){
   }else{
    let uv=center/vec2<f32>(p.extents.xy);let ndc=vec2<f32>(uv.x*2.0-1.0,1.0-uv.y*2.0);
    // Reproject sky directions with a finite far depth; sky history is then
-   // accepted only when the previous half-resolution depth is also sky.
+   // accepted only when the previous march-resolution depth is also sky.
    let reproject_depth=select(0.0001,z,z>0.0);
    let clip=p.previous_vp_times_current_inverse*vec4<f32>(ndc,reproject_depth,1.0);
    // A negative previous clip-W is behind the previous camera. Reject it,
