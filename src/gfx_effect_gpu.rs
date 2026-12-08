@@ -1637,10 +1637,26 @@ mod tests {
         light: Option<EffectLight>,
         read: &mut dyn FnMut(&str) -> Result<Vec<u8>, String>,
     ) -> [f32; 4] {
-        draw.update(
+        render_with_camera_and_meshes(
+            draw, harness, background, quads, &[], camera, light, read,
+        )
+    }
+
+    fn render_with_camera_and_meshes(
+        draw: &mut Draw,
+        harness: &Harness,
+        background: f64,
+        quads: &[EffectQuad],
+        meshes: &[EffectMesh],
+        camera: [f32; 4],
+        light: Option<EffectLight>,
+        read: &mut dyn FnMut(&str) -> Result<Vec<u8>, String>,
+    ) -> [f32; 4] {
+        draw.update_with_meshes(
             &harness.device,
             &harness.queue,
             quads,
+            meshes,
             glam::Mat4::IDENTITY.to_cols_array_2d(),
             [0.; 4],
             camera,
@@ -1712,6 +1728,28 @@ mod tests {
         drop(bytes);
         harness.readback.unmap();
         pixel
+    }
+
+    fn render_mesh(
+        draw: &mut Draw,
+        harness: &Harness,
+        background: f64,
+        quad_and_mesh: (EffectQuad, EffectMesh),
+        light: Option<EffectLight>,
+    ) -> [f32; 4] {
+        let (quad, mesh) = quad_and_mesh;
+        let png = grey_png();
+        let mut read = |_: &str| Ok(png.clone());
+        render_with_camera_and_meshes(
+            draw,
+            harness,
+            background,
+            &[quad],
+            &[mesh],
+            [0., 0., 0., 100.],
+            light,
+            &mut read,
+        )
     }
 
     /// The motion entry point is the only place the effect pass can tell the
@@ -2100,32 +2138,36 @@ mod tests {
             power: 1.,
         };
         // Grey 64/255 = 0.25 of texture times a full Lambert, over black.
-        let facing = render(
+        let facing = render_mesh(
             &mut draw,
             &harness,
             0.,
-            &[mesh_quad(material, [0., 0., 1.])],
+            mesh_quad(material, [0., 0., 1.]),
             Some(effect_light()),
         );
         assert!(
             (facing[0] - 0.25).abs() <= 0.02,
             "lit facet mismatch: {facing:?}"
         );
-        let away = render(
+        let away = render_mesh(
             &mut draw,
             &harness,
             0.,
-            &[mesh_quad(material, [0., 0., -1.])],
+            mesh_quad(material, [0., 0., -1.]),
             Some(effect_light()),
         );
         assert!(away[0] <= 0.02, "unlit facet must be black: {away:?}");
         // A mesh with no material keeps the flat element colour, and a quad is
         // never shaded: both still render the texture times that colour.
-        let mut flat = mesh_quad(material, [0., 0., -1.]);
-        if let Some(mesh) = &mut flat.mesh {
-            mesh.material = None;
-        }
-        let flat = render(&mut draw, &harness, 0., &[flat], Some(effect_light()));
+        let (flat, mut flat_mesh) = mesh_quad(material, [0., 0., -1.]);
+        flat_mesh.material = None;
+        let flat = render_mesh(
+            &mut draw,
+            &harness,
+            0.,
+            (flat, flat_mesh),
+            Some(effect_light()),
+        );
         assert!(
             (flat[0] - 0.25).abs() <= 0.02,
             "a material-less mesh keeps its flat colour: {flat:?}"
@@ -2163,11 +2205,11 @@ mod tests {
             specular: [0.; 4],
             power: 1.,
         };
-        let fogged = render(
+        let fogged = render_mesh(
             &mut draw,
             &harness,
             0.,
-            &[mesh_quad(material, [0., 0., 1.])],
+            mesh_quad(material, [0., 0., 1.]),
             Some(light),
         );
         assert!(
@@ -2268,11 +2310,17 @@ mod tests {
             specular: [0.; 4],
             power: 1.,
         };
-        let mut half = mesh_quad(material, [0., 0., 1.]);
+        let (mut half, half_mesh) = mesh_quad(material, [0., 0., 1.]);
         half.color = [1., 1., 1., 0.5];
         half.source_blend = 5;
         half.destination_blend = 6;
-        let half = render(&mut draw, &harness, 0., &[half], Some(effect_light()));
+        let half = render_mesh(
+            &mut draw,
+            &harness,
+            0.,
+            (half, half_mesh),
+            Some(effect_light()),
+        );
         // 0.25098 of texture times material diffuse 1, then SrcAlpha over black
         // with the element's 0.5 opacity.
         assert!(
@@ -2310,11 +2358,11 @@ mod tests {
         light.directional_specular = [1.; 4];
         // Direction and eye both along -Z: the half-vector is +Z, the facet's
         // normal, so the Blinn exponent is 1 and the coefficient is c9 itself.
-        let lit = render(
+        let lit = render_mesh(
             &mut draw,
             &harness,
             0.,
-            &[mesh_quad(material, [0., 0., 1.])],
+            mesh_quad(material, [0., 0., 1.]),
             Some(light),
         );
         assert!(
@@ -2323,11 +2371,11 @@ mod tests {
         );
         // The same material with no specular light keeps the diffuse-only value,
         // which is what the pass drew before this.
-        let plain = render(
+        let plain = render_mesh(
             &mut draw,
             &harness,
             0.,
-            &[mesh_quad(material, [0., 0., 1.])],
+            mesh_quad(material, [0., 0., 1.]),
             Some(effect_light()),
         );
         assert!(
