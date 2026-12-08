@@ -174,8 +174,7 @@ impl Diagnostics {
         if self.scanning {
             if let Some(progress) = &self.progress {
                 let total = progress.total_clients.max(1);
-                let overall = ((progress.client_index as f32
-                    + progress.fraction.clamp(0.0, 1.0))
+                let overall = ((progress.client_index as f32 + progress.fraction.clamp(0.0, 1.0))
                     / total as f32)
                     .clamp(0.0, 1.0);
                 ui.label(
@@ -368,15 +367,13 @@ impl Diagnostics {
                 let report = build_report(
                     &folders,
                     |client_index, total_clients, fraction, client_name, phase| {
-                        if let Err(error) =
-                            tx.send(DiagnosticsMessage::Progress(ScanProgress {
-                                client_index,
-                                total_clients,
-                                fraction,
-                                client_name: client_name.to_owned(),
-                                phase: phase.to_owned(),
-                            }))
-                        {
+                        if let Err(error) = tx.send(DiagnosticsMessage::Progress(ScanProgress {
+                            client_index,
+                            total_clients,
+                            fraction,
+                            client_name: client_name.to_owned(),
+                            phase: phase.to_owned(),
+                        })) {
                             eprintln!("Walker diagnostics progress receiver closed: {error}");
                         }
                     },
@@ -650,8 +647,8 @@ fn build_report(
         writeln!(out, "\n{}", "=".repeat(76)).unwrap();
         writeln!(out, "CLIENT {} — {}", index + 1, selected.display()).unwrap();
         writeln!(out, "{}", "=".repeat(76)).unwrap();
-        let mut client_progress = |fraction, phase| {
-            report_progress(index, total_clients, fraction, &client_name, phase);
+        let mut client_progress = |fraction: f32, phase: String| {
+            report_progress(index, total_clients, fraction, &client_name, &phase);
         };
         summaries.push(append_client_report(
             &mut out,
@@ -703,9 +700,9 @@ fn element_folder(selected: &Path, scan: &client_detect::Scan) -> PathBuf {
 fn append_client_report(
     out: &mut String,
     selected: &Path,
-    progress: &mut impl FnMut(f32, &str),
+    progress: &mut impl FnMut(f32, String),
 ) -> String {
-    progress(0.05, "Detecting executable and client data");
+    progress(0.05, "Detecting executable and client data".to_owned());
     let first_scan = client_detect::scan(selected);
     let element = element_folder(selected, &first_scan);
     let scan = if element == first_scan.element {
@@ -713,7 +710,7 @@ fn append_client_report(
     } else {
         client_detect::scan(&element)
     };
-    progress(0.20, "Reading client identity, data revisions and archive versions");
+    progress(0.20, "Reading client identity, data revisions and archive versions".to_owned());
 
     writeln!(out, "Element folder: {}", element.display()).unwrap();
     writeln!(out, "\n[Client identity and data]").unwrap();
@@ -735,10 +732,10 @@ fn append_client_report(
     );
 
     writeln!(out, "\n[Walker catalogue]").unwrap();
-    progress(0.28, "Opening Walker archives and parsing the client catalogue");
+    progress(0.28, "Opening Walker archives and parsing the client catalogue".to_owned());
     match Assets::open(&element) {
         Ok(mut assets) => {
-            progress(0.34, "Discovering model and character asset inventory");
+            progress(0.34, "Discovering model and character asset inventory".to_owned());
             let (model_extensions, player_directories) = assets.models.diagnostic_inventory();
             let relevant_extensions = ["ecm", "ski", "bon", "smd", "stck", "dds", "tga"];
             let extension_summary = relevant_extensions
@@ -870,7 +867,7 @@ fn append_client_report(
                 .filter(|(class, gender)| class.allows(*gender))
                 .count();
             let mut completed_rigs = 0usize;
-            progress(0.38, "Checking available character rigs");
+            progress(0.38, "Checking available character rigs".to_owned());
             for class in Class::ALL {
                 for gender in Gender::ALL {
                     if !class.allows(gender) {
@@ -882,13 +879,13 @@ fn append_client_report(
                         0.38 + 0.60 * completed_rigs as f32 / total_rigs.max(1) as f32;
                     progress(
                         fraction,
-                        &format!("Checking {} {}", class.name(), gender.name()),
+                        format!("Checking {} {}", class.name(), gender.name()),
                     );
                 }
             }
         }
         Err(error) => {
-            progress(0.96, "Walker archives unavailable; recording compatibility reason");
+            progress(0.96, "Walker archives unavailable; recording compatibility reason".to_owned());
             writeln!(
                 out,
                 "Could not initialize the Walker asset readers: {}",
