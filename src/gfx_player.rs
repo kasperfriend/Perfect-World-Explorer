@@ -14480,9 +14480,9 @@ mod tests {
             quads
                 .iter()
                 .find(|quad| {
-                    effect_texture_path(quad.texture_id)
-                        .is_some_and(|path| path.ends_with("气连续03.tga"))
-                })
+                effect_texture_path(quad.texture_id)
+                    .is_some_and(|path| path.ends_with("气连续03.tga"))
+            })
                 .map(|quad| quad.uv[0])
                 .unwrap_or_else(|| panic!("the smoke sheet is drawn: {quads:?}"))
         };
