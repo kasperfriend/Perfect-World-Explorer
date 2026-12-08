@@ -158,8 +158,7 @@ pub(crate) fn intern_effect_texture(path: &str) -> u32 {
     if let Some(id) = registry.by_path.get(path).copied() {
         return id;
     }
-    let id = u32::try_from(registry.paths.len())
-        .expect("effect texture ID space exhausted");
+    let id = u32::try_from(registry.paths.len()).expect("effect texture ID space exhausted");
     registry.paths.push(path.to_owned());
     registry.by_path.insert(path.to_owned(), id);
     id
@@ -5019,8 +5018,8 @@ fn emit_model(
         if placed.len() < 3 {
             continue;
         }
-        let mesh_index = u32::try_from(mesh_table.len())
-            .expect("effect frame mesh table exceeds u32 indexing");
+        let mesh_index =
+            u32::try_from(mesh_table.len()).expect("effect frame mesh table exceeds u32 indexing");
         mesh_table.push(EffectMesh {
             texture_id: mesh.texture_id,
             vertices: placed.into(),
@@ -8895,7 +8894,10 @@ mod tests {
         let meshes: Vec<&EffectMesh> = player
             .quads()
             .iter()
-            .filter_map(|quad| quad.mesh_index.and_then(|index| mesh_table.get(index as usize)))
+            .filter_map(|quad| {
+                quad.mesh_index
+                    .and_then(|index| mesh_table.get(index as usize))
+            })
             .collect();
         assert_eq!(meshes.len(), 1, "the element draws one mesh");
         assert_eq!(meshes[0].vertices.len(), 3, "a triangle list, not a quad");
@@ -8947,7 +8949,10 @@ mod tests {
             let meshes: Vec<&EffectMesh> = player
                 .quads()
                 .iter()
-                .filter_map(|quad| quad.mesh_index.and_then(|index| mesh_table.get(index as usize)))
+                .filter_map(|quad| {
+                    quad.mesh_index
+                        .and_then(|index| mesh_table.get(index as usize))
+                })
                 .collect();
             assert_eq!(meshes.len(), 1, "one mesh for one model element");
             let mut min = [f32::INFINITY; 3];
@@ -9183,7 +9188,9 @@ mod tests {
         for (want, got) in expected.iter().zip(actual) {
             assert_eq!(
                 want.texture.as_str(),
-                effect_texture_path(got.texture_id).as_deref().unwrap_or_default()
+                effect_texture_path(got.texture_id)
+                    .as_deref()
+                    .unwrap_or_default()
             );
             assert_eq!(want.source_blend, got.source_blend);
             assert_eq!(want.destination_blend, got.destination_blend);
@@ -14472,7 +14479,10 @@ mod tests {
         let at = |quads: &[EffectQuad]| -> [f32; 2] {
             quads
                 .iter()
-                .find(|quad| effect_texture_path(quad.texture_id).is_some_and(|path| path.ends_with("气连续03.tga")))
+                .find(|quad| {
+                    effect_texture_path(quad.texture_id)
+                        .is_some_and(|path| path.ends_with("气连续03.tga"))
+                })
                 .map(|quad| quad.uv[0])
                 .unwrap_or_else(|| panic!("the smoke sheet is drawn: {quads:?}"))
         };
@@ -14484,7 +14494,10 @@ mod tests {
         let window = player
             .quads()
             .iter()
-            .find(|quad| effect_texture_path(quad.texture_id).is_some_and(|path| path.ends_with("气连续03.tga")))
+            .find(|quad| {
+                    effect_texture_path(quad.texture_id)
+                        .is_some_and(|path| path.ends_with("气连续03.tga"))
+                })
             .map(|quad| [quad.uv[3][0] - quad.uv[0][0], quad.uv[3][1] - quad.uv[0][1]])
             .unwrap();
         assert!(
@@ -14506,7 +14519,8 @@ mod tests {
             !player
                 .quads()
                 .iter()
-                .any(|quad| effect_texture_path(quad.texture_id).is_some_and(|path| path.ends_with("gas.dds"))),
+                .any(|quad| effect_texture_path(quad.texture_id)
+                    .is_some_and(|path| path.ends_with("gas.dds"))),
             "the warp card is a distortion source, not a card"
         );
         assert_eq!(player.stats().warp, 1);
@@ -14952,7 +14966,8 @@ mod tests {
             !player
                 .quads()
                 .iter()
-                .any(|quad| effect_texture_path(quad.texture_id).is_some_and(|path| path.ends_with("gas.dds"))),
+                .any(|quad| effect_texture_path(quad.texture_id)
+                    .is_some_and(|path| path.ends_with("gas.dds"))),
             "the gate draws no card: {:?}",
             player.quads()
         );
