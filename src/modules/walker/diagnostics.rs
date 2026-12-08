@@ -360,13 +360,17 @@ impl Diagnostics {
                 let report = build_report(
                     &folders,
                     |client_index, total_clients, fraction, client_name, phase| {
-                        let _ = tx.send(DiagnosticsMessage::Progress(ScanProgress {
-                            client_index,
-                            total_clients,
-                            fraction,
-                            client_name: client_name.to_owned(),
-                            phase: phase.to_owned(),
-                        }));
+                        if let Err(error) =
+                            tx.send(DiagnosticsMessage::Progress(ScanProgress {
+                                client_index,
+                                total_clients,
+                                fraction,
+                                client_name: client_name.to_owned(),
+                                phase: phase.to_owned(),
+                            }))
+                        {
+                            eprintln!("Walker diagnostics progress receiver closed: {error}");
+                        }
                     },
                 );
                 if tx
