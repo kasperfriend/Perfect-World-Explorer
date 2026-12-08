@@ -534,14 +534,15 @@ mod tests {
     #[test]
     fn center_direction_matches_native_billboard_center_for_each_disc_size() {
         let noon = state(12.0);
-        for (kind, night_strength) in [
-            (DiscKind::Sun, 0.0),
-            (DiscKind::Sun, 1.0),
-            (DiscKind::Moon, 0.0),
+        let night = state(23.0);
+        for (kind, sky_state, night_strength) in [
+            (DiscKind::Sun, &noon, 0.0),
+            (DiscKind::Sun, &noon, 1.0),
+            (DiscKind::Moon, &night, 1.0),
         ] {
-            let rendered = disc(kind, &noon, 1.0, true, night_strength).unwrap();
+            let rendered = disc(kind, sky_state, 1.0, true, night_strength).unwrap();
             let expected = normalize(rendered.center).unwrap();
-            let actual = center_direction(kind, &noon, night_strength).unwrap();
+            let actual = center_direction(kind, sky_state, night_strength).unwrap();
             for axis in 0..3 {
                 assert!((actual[axis] - expected[axis]).abs() < 1e-6);
             }
@@ -552,10 +553,11 @@ mod tests {
     fn center_direction_accounts_for_native_sun_and_moon_template_hang() {
         let noon = state(12.0);
         let raw_sun = direction(noon.sun_elevation, noon.azimuth);
-        let raw_moon = direction(noon.moon_elevation, noon.azimuth);
+        let night = state(23.0);
+        let raw_moon = direction(night.moon_elevation, night.azimuth);
         let sun = center_direction(DiscKind::Sun, &noon, 0.0).unwrap();
         let swollen_sun = center_direction(DiscKind::Sun, &noon, 1.0).unwrap();
-        let moon = center_direction(DiscKind::Moon, &noon, 0.0).unwrap();
+        let moon = center_direction(DiscKind::Moon, &night, 1.0).unwrap();
         let angle = |a: [f32; 3], b: [f32; 3]| {
             let dot = a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
             dot.clamp(-1.0, 1.0).acos()
