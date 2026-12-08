@@ -1418,7 +1418,8 @@ mod tests {
         assert!(gpu::MARCH_SHADER.contains("let t1=pow(u1,1.45)*max_dist"));
         assert!(gpu::MARCH_SHADER.contains("let ds=max(t1-t0,0.0)"));
         assert!(gpu::MARCH_SHADER.contains("Interleaved-gradient noise"));
-        assert!(gpu::MARCH_SHADER.contains("hash_noise(id.xy+vec2<u32>(i*17u,i*131u),p.quality.x)"));
+        assert!(gpu::MARCH_SHADER
+            .contains("hash_noise(id.xy+vec2<u32>(i*17u,i*131u),p.quality.x)"));
         assert!(gpu::MARCH_SHADER.contains("let sun_phase_primary"));
         assert!(gpu::MARCH_SHADER.contains("let sun_phase_mid"));
         assert!(gpu::MARCH_SHADER.contains("let sun_phase_broad"));
@@ -1429,10 +1430,12 @@ mod tests {
         assert!(gpu::MARCH_SHADER.contains("lunar_illumination*("));
         assert!(gpu::MARCH_SHADER.contains("bitcast<u32>(i32(p.x))"));
         assert!(gpu::TEMPORAL_SHADER.contains("bitcast<f32>(p.flags.y)"));
-        assert!(gpu::TEMPORAL_SHADER.contains("let relative_change=length(current.rgb-old_unclamped.rgb)"));
+        assert!(gpu::TEMPORAL_SHADER
+            .contains("let relative_change=length(current.rgb-old_unclamped.rgb)"));
         assert!(gpu::TEMPORAL_SHADER.contains("if(clip.w>1e-5)"));
         assert!(gpu::TEMPORAL_SHADER.contains("if(n.z>=0.0&&n.z<=1.0)"));
-        assert!(gpu::TEMPORAL_SHADER.contains("let reactive_weight=base_weight*(1.0-0.85*reactive)"));
+        assert!(gpu::TEMPORAL_SHADER
+            .contains("let reactive_weight=base_weight*(1.0-0.85*reactive)"));
     }
 
     #[test]
