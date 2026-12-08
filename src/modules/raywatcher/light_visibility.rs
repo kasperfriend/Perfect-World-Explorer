@@ -47,19 +47,29 @@ pub(crate) fn light_map_transform(center: Vec3, direction: Vec3) -> LightMapTran
             Vec3::new(b, sign + direction.y * direction.y * a, -direction.y),
         )
     };
-    LightMapTransform { center, direction, right, up }
+    LightMapTransform {
+        center,
+        direction,
+        right,
+        up,
+    }
 }
 
 /// CPU reference for the shared visibility-map refresh cadence. The first
 /// frame, a forced refresh (camera relocation), or a wrapped frame delta at
 /// the interval refreshes.
-pub fn should_refresh_map(frame: u32, last_refresh: Option<u32>, force_refresh: bool, interval: u32) -> bool {
-    force_refresh || match last_refresh {
-        None => true,
-        Some(last) => frame.wrapping_sub(last) >= interval.max(1),
-    }
+pub fn should_refresh_map(
+    frame: u32,
+    last_refresh: Option<u32>,
+    force_refresh: bool,
+    interval: u32,
+) -> bool {
+    force_refresh
+        || match last_refresh {
+            None => true,
+            Some(last) => frame.wrapping_sub(last) >= interval.max(1),
+        }
 }
-
 
 /// Per-light cached projection and refresh cadence shared by every volumetric
 /// consumer. The owning GPU pass supplies the current eye/frame and updates
@@ -84,17 +94,16 @@ impl LightVisibilityState {
         // maps so (for example) an old daytime sun map cannot force a refresh
         // every frame during a moon-only night.
         (sun_active
-            && self.sun_transform.map_or(true, |map| map.center.distance(eye) > 192.0))
+            && self
+                .sun_transform
+                .map_or(true, |map| map.center.distance(eye) > 192.0))
             || (moon_active
-                && self.moon_transform.map_or(true, |map| map.center.distance(eye) > 192.0))
+                && self
+                    .moon_transform
+                    .map_or(true, |map| map.center.distance(eye) > 192.0))
     }
 
-    pub(crate) fn sun_requires_refresh(
-        &self,
-        frame: u32,
-        force: bool,
-        direction: Vec3,
-    ) -> bool {
+    pub(crate) fn sun_requires_refresh(&self, frame: u32, force: bool, direction: Vec3) -> bool {
         let direction_changed = self.sun_transform.map_or(true, |cached| {
             !direction.is_finite()
                 || cached.direction.distance_squared(direction)
@@ -110,12 +119,7 @@ impl LightVisibilityState {
             )
     }
 
-    pub(crate) fn moon_requires_refresh(
-        &self,
-        frame: u32,
-        force: bool,
-        direction: Vec3,
-    ) -> bool {
+    pub(crate) fn moon_requires_refresh(&self, frame: u32, force: bool, direction: Vec3) -> bool {
         let direction_changed = self.moon_transform.map_or(true, |cached| {
             !direction.is_finite()
                 || cached.direction.distance_squared(direction)
