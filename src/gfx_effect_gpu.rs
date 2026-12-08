@@ -64,6 +64,23 @@ struct QuadRecord {
     fog: [f32; 4],
 }
 
+impl From<&EffectQuad> for QuadRecord {
+    fn from(quad: &EffectQuad) -> Self {
+        let fog = if quad.destination_blend == 2 { 2. } else { 1. };
+        Self {
+            positions: quad
+                .positions
+                .map(|position| [position[0], position[1], position[2], 1.]),
+            uvs: quad.uv,
+            colors: std::array::from_fn(|corner| {
+                quad.vertex_colors
+                    .map_or(quad.color, |colors| colors[corner])
+            }),
+            fog: [fog, 0., 0., 0.],
+        }
+    }
+}
+
 /// The light an element-160 mesh is shaded with, in the client's own terms.
 ///
 /// `A3DGFXModel::UpdateModel` builds an `A3DSkinModel::LIGHTINFO` from
@@ -181,7 +198,13 @@ struct Bucket {
 }
 
 enum GroupSegment {
-    Quads(Vec<QuadRecord>),
+    /// Indices form a linked list in Draw::quad_next; records are written to
+    /// quad_upload only after the final group order is known.
+    Quads {
+        first: usize,
+        last: usize,
+        count: usize,
+    },
     Meshes(Vec<Vertex>),
 }
 
@@ -213,7 +236,8 @@ pub struct Draw {
     quad_binding: wgpu::BindGroup,
     quad_capacity: usize,
     quad_upload: Vec<QuadRecord>,
-    quad_scratch_pool: Vec<Vec<QuadRecord>>,
+    /// Reused next-index links for quads, grouped without per-bucket payload Vecs.
+    quad_next: Vec<usize>,
     mesh_buffer: crate::mem_stats::TrackedGpuBuffer,
     mesh_capacity: usize,
     mesh_upload: Vec<Vertex>,
@@ -543,7 +567,7 @@ impl Draw {
             quad_binding,
             quad_capacity,
             quad_upload: Vec::new(),
-            quad_scratch_pool: Vec::new(),
+            quad_next: Vec::new(),
             mesh_buffer,
             mesh_capacity,
             mesh_upload: Vec::new(),
@@ -745,13 +769,15 @@ impl Draw {
         groups.clear();
         self.quad_upload.clear();
         self.mesh_upload.clear();
+        self.quad_next.resize(quads.len(), usize::MAX);
+        self.quad_next[..quads.len()].fill(usize::MAX);
         self.scratch_index.clear();
 
         // Keep one logical bucket for every key the previous vertex path used.
         // When a mesh and a sprite share that state, store ordered runs instead
         // of merging them into one vertex array: their draw order stays exact,
         // while each run can use its optimal GPU representation.
-        for quad in quads {
+        for (quad_index, quad) in quads.iter().enumerate() {
             let texture_id = quad.texture_id;
             let texture_index = texture_id as usize;
             if self.texture_paths.len() <= texture_index {
@@ -824,30 +850,17 @@ impl Draw {
                     });
                 }
             } else {
-                let append_to_last = matches!(group.segments.last(), Some(GroupSegment::Quads(_)));
-                if !append_to_last {
-                    let mut compact = self.quad_scratch_pool.pop().unwrap_or_else(Vec::new);
-                    compact.clear();
-                    group.segments.push(GroupSegment::Quads(compact));
+                if let Some(GroupSegment::Quads { last, count, .. }) = group.segments.last_mut() {
+                    self.quad_next[*last] = quad_index;
+                    *last = quad_index;
+                    *count += 1;
+                } else {
+                    group.segments.push(GroupSegment::Quads {
+                        first: quad_index,
+                        last: quad_index,
+                        count: 1,
+                    });
                 }
-                let Some(GroupSegment::Quads(compact)) = group.segments.last_mut() else {
-                    unreachable!("quad segment was just created");
-                };
-                // The compact record retains four independent colours for grid
-                // elements. The vertex shader expands these with the exact
-                // client corner order [0, 1, 3, 0, 3, 2].
-                let fog = if quad.destination_blend == 2 { 2. } else { 1. };
-                compact.push(QuadRecord {
-                    positions: quad
-                        .positions
-                        .map(|position| [position[0], position[1], position[2], 1.]),
-                    uvs: quad.uv,
-                    colors: std::array::from_fn(|corner| {
-                        quad.vertex_colors
-                            .map_or(quad.color, |colors| colors[corner])
-                    }),
-                    fog: [fog, 0., 0., 0.],
-                });
             }
         }
 
@@ -982,10 +995,18 @@ impl Draw {
                 }
 
                 let (first, count) = match segment {
-                    GroupSegment::Quads(records) => {
-                        let first = self.quad_upload.len() as u32;
-                        self.quad_upload.extend_from_slice(records);
-                        (first, records.len() as u32)
+                    GroupSegment::Quads { first, count, .. } => {
+                        let first_upload = self.quad_upload.len() as u32;
+                        let mut quad_index = *first;
+                        for record_index in 0..*count {
+                            let quad = &quads[quad_index];
+                            self.quad_upload.push(QuadRecord::from(quad));
+                            if record_index + 1 < *count {
+                                quad_index = self.quad_next[quad_index];
+                                debug_assert_ne!(quad_index, usize::MAX);
+                            }
+                        }
+                        (first_upload, *count as u32)
                     }
                     GroupSegment::Meshes(vertices) => {
                         let first = self.mesh_upload.len() as u32;
@@ -1003,19 +1024,14 @@ impl Draw {
             }
         }
 
-        // Return CPU scratch allocations to their pools. The two GPU streams
-        // are each uploaded once, regardless of the number of texture groups.
+        // Return mesh vertex scratch allocations to their pools. Quad records
+        // were written directly into the final upload buffer in their sorted
+        // group positions, so there are no per-group quad payload vectors.
         for mut group in groups.drain(..) {
             for segment in group.segments.drain(..) {
-                match segment {
-                    GroupSegment::Quads(mut records) => {
-                        records.clear();
-                        self.quad_scratch_pool.push(records);
-                    }
-                    GroupSegment::Meshes(mut vertices) => {
-                        vertices.clear();
-                        self.scratch_pool.push(vertices);
-                    }
+                if let GroupSegment::Meshes(mut vertices) = segment {
+                    vertices.clear();
+                    self.scratch_pool.push(vertices);
                 }
             }
             // Keep each group's segment-vector capacity instead of discarding it
