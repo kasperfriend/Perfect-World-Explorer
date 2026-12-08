@@ -458,7 +458,7 @@ pub struct Manager {
     /// millions of identity comparisons every frame for flags that rarely change.
     /// The map is rebuilt whenever an owner is removed, so an index can never go
     /// stale; `set_*` still re-checks the identity it found.
-    index: std::collections::HashMap<u64, usize>,
+    index: ahash::AHashMap<u64, usize>,
     /// Text of the root the loader admitted most recently, so building that
     /// owner's animated half in the same update does not inflate, decode and
     /// parse the same archive member a second time. Holds one root, never the
@@ -635,7 +635,7 @@ impl Manager {
                 next: std::time::Instant::now() + CENSUS_INTERVAL,
             }),
             census_clocks: std::collections::HashMap::new(),
-            index: std::collections::HashMap::new(),
+            index: ahash::AHashMap::new(),
             last_root: None,
         }
     }
