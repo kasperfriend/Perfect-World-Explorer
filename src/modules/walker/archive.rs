@@ -111,7 +111,7 @@ impl Archive {
         let mut indexed_paths = std::collections::HashSet::<String>::new();
         for path in self.entries.keys() {
             indexed_paths.insert(path.clone());
-            record_diagnostic_path(path, &mut extensions, &mut player_directories);
+            Self::record_diagnostic_path(path, &mut extensions, &mut player_directories);
         }
 
         // Some regional clients unpack models beside (or instead of) models.pck.
@@ -135,7 +135,7 @@ impl Archive {
                         let Ok(relative) = path.strip_prefix(root) else { continue };
                         let normalized = ecmodel::normalize(&relative.to_string_lossy());
                         if indexed_paths.insert(normalized.clone()) {
-                            record_diagnostic_path(
+                            Self::record_diagnostic_path(
                                 &normalized,
                                 &mut extensions,
                                 &mut player_directories,
