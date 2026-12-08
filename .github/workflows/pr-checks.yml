@@ -26,6 +26,16 @@ jobs:
         with:
           components: rustfmt
       - uses: Swatinem/rust-cache@v2
+      - name: Resolve updated dependency lockfile
+        run: |
+          cargo update --workspace
+          if ! git diff --quiet -- Cargo.lock; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add Cargo.lock
+            git commit -m "chore(deps): refresh Cargo.lock"
+            git push
+          fi
       - name: Install Linux build dependencies
         run: |
           # The runner's package mirror fails intermittently: `apt-get` exits 100
