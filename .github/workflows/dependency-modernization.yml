@@ -1,6 +1,8 @@
 name: Dependency modernization - Windows test build
 
 on:
+  push:
+    branches: [chore/modernize-dependencies-2026]
   pull_request:
     branches: [main]
   workflow_dispatch:
