@@ -7715,6 +7715,27 @@ fn grow_bolt(
 }
 
 #[cfg(test)]
+mod effect_texture_id_tests {
+    use super::*;
+
+    #[test]
+    fn interned_texture_ids_are_stable_and_round_trip() {
+        let path = "gfx/textures/effect-id-regression.dds";
+        let first = intern_effect_texture(path);
+        let second = intern_effect_texture(path);
+        assert_eq!(first, second);
+        assert_eq!(effect_texture_id(path), Some(first));
+        assert_eq!(effect_texture_path(first).as_deref(), Some(path));
+    }
+
+    #[test]
+    fn effect_quads_are_copyable_hot_path_records() {
+        fn assert_copy<T: Copy>() {}
+        assert_copy::<EffectQuad>();
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::{gfx_decal, gfx_file};
