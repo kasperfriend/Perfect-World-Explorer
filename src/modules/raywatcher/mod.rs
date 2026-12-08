@@ -391,10 +391,10 @@ impl Raywatcher {
             )
         } else if plan.trace {
             let mut volumetric = Vec::new();
-            if self.settings.canopy_fog_enabled {
+            if self.settings.canopy_fog_active() {
                 volumetric.push("canopy fog");
             }
-            if self.settings.godrays_enabled {
+            if self.settings.godrays_active() {
                 volumetric.push("god rays");
             }
             let suffix = if volumetric.is_empty() {
