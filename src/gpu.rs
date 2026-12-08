@@ -954,6 +954,7 @@ impl FramePacingBudget {
         if !collect_diagnostics {
             return;
         }
+        crate::perf_timing::frame();
         let valid_interval = interval_ms.is_finite() && interval_ms > 0.0;
         let values = [
             if valid_interval { interval_ms } else { 0.0 },
@@ -1065,6 +1066,7 @@ impl FramePacingBudget {
         self.phase_max_ms = [0.0; 9];
         self.interval_samples.clear();
         self.total_samples.clear();
+        crate::perf_timing::report_interval();
         self.since = Some(Instant::now());
     }
 }
