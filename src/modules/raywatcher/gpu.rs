@@ -5468,7 +5468,7 @@ impl RaywatcherGpu {
         // A god-ray-only plan leaves the native raster scene intact and
         // skips the core path tracer entirely. It still prepares the shared
         // light-space visibility maps and records the independent volume pass.
-        if plan.effects.count() == 0 && (settings.canopy_fog_enabled || settings.godrays_enabled) {
+        if plan.effects.count() == 0 && settings.volumetrics_active() {
             if has_object_mv {
                 encoder.copy_texture_to_texture(
                     wgpu::ImageCopyTexture { texture: motion, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
@@ -5488,11 +5488,11 @@ impl RaywatcherGpu {
                 });
                 canopy.record(
                     device, queue, encoder, &self.scene, params, settings,
-                    settings.canopy_fog_enabled, has_object_mv, walker_rt_verts,
+                    settings.canopy_fog_active(), has_object_mv, walker_rt_verts,
                     &self.depth, &self.motion, &self.motion_coverage,
                     unjittered_vp, timestamp_queries,
                 );
-                if settings.godrays_enabled {
+                if settings.godrays_active() {
                     let visibility = canopy.visibility_views();
                     let godrays = self.godrays.get_or_insert_with(|| {
                         super::godrays::GodRaysGpu::new(device, render_extent)
@@ -5820,7 +5820,7 @@ impl RaywatcherGpu {
         // The shared visibility-map owner is lazy and exists whenever either
         // volumetric effect needs it. Fog may be disabled while god rays continue
         // to use the exact same static and current-frame dynamic occluder maps.
-        if settings.canopy_fog_enabled || settings.godrays_enabled {
+        if settings.volumetrics_active() {
             let render_extent = self.render_extent;
             let resolution_scale = settings.canopy_resolution_scale;
             let canopy = self.canopy.get_or_insert_with(|| {
@@ -5832,7 +5832,7 @@ impl RaywatcherGpu {
                 &self.depth, &self.motion, &self.motion_coverage,
                 unjittered_vp, timestamp_queries,
             );
-            if settings.godrays_enabled && self.scene.counts.nodes > 0 && self.scene.counts.triangles > 0 {
+            if settings.godrays_active() && self.scene.counts.nodes > 0 && self.scene.counts.triangles > 0 {
                 let visibility = canopy.visibility_views();
                 let godrays = self.godrays.get_or_insert_with(|| {
                     super::godrays::GodRaysGpu::new(device, self.render_extent)
