@@ -1379,6 +1379,7 @@ mod tests {
         assert!(gpu::MARCH_SHADER.contains("fn atmospheric_variation("));
         assert!(!gpu::MARCH_SHADER.contains("fn world_noise_2d("));
         assert!(gpu::MARCH_SHADER.contains("atmospheric_variation(world-wind_offset)"));
+        assert!(gpu::MARCH_SHADER.contains("let broad=world_noise(world*0.006);"));
         assert!(gpu::MARCH_SHADER.contains("return 0.92+0.16*broad;"));
         assert!(gpu::MARCH_SHADER.contains(
             "let wind_offset=vec3<f32>(f32(p.quality.x)*0.003,0.0,f32(p.quality.x)*0.0012)"
@@ -1425,8 +1426,10 @@ mod tests {
         assert!(gpu::MARCH_SHADER.contains("lunar_illumination*("));
         assert!(gpu::MARCH_SHADER.contains("bitcast<u32>(i32(p.x))"));
         assert!(gpu::TEMPORAL_SHADER.contains("bitcast<f32>(p.flags.y)"));
-        assert!(gpu::TEMPORAL_SHADER.contains("abs(old_z-expected)/max(expected,1e-5)<=0.008"));
-        assert!(gpu::COMPOSITE_SHADER.contains("relative_depth=abs(z-tap_z)/max(z,1e-5)"));
+        assert!(gpu::TEMPORAL_SHADER
+            .contains("abs(old_z-expected)/max(expected,1e-5)<=0.008"));
+        assert!(gpu::COMPOSITE_SHADER
+            .contains("relative_depth=abs(z-tap_z)/max(z,1e-5)"));
         assert!(gpu::COMPOSITE_SHADER.contains("relative_depth>0.008"));
         assert!(gpu::TEMPORAL_SHADER
             .contains("let relative_change=length(current.rgb-old_unclamped.rgb)"));
