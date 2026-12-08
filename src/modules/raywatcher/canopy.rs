@@ -1845,7 +1845,9 @@ fn hash_noise(p: vec3<f32>) -> f32 {
     // than the former five-sine field.
     let broad = sin(p.x * 0.00075 + p.z * 0.00105);
     let fine = sin(p.x * 0.0021 - p.z * 0.0017 + p.y * 0.0028);
-    return 1.0 + 0.055 * broad + 0.025 * fine;
+    // Preserve the previous mean multiplier (0.81) while reducing its range
+    // from 0.62..1.00 to a restrained 0.745..0.875.
+    return 0.81 + 0.045 * broad + 0.020 * fine;
 }
 
 fn map_uv(world: vec3<f32>, center: vec3<f32>, right: vec3<f32>, up: vec3<f32>) -> vec2<f32> {
@@ -2216,7 +2218,7 @@ fn fs(input: VOut) -> @location(0) vec4<f32> {
             let tap = clamp(base + vec2<i32>(dx, dy), vec2<i32>(0), fog_dim - vec2<i32>(1));
             let tap_depth = textureLoad(fog_depth, tap, 0).x;
             if (center_depth > 0.0 && tap_depth > 0.0) {
-                let dz = abs(center_depth - tap_depth) / max(center_depth, 1e-3);
+                let dz = abs(center_depth - tap_depth) / max(center_depth, 1e-5);
                 if dz > 0.008 { continue; }
             } else if (center_depth <= 0.0 && tap_depth > 0.0) {
                 continue;
@@ -2500,6 +2502,7 @@ mod tests {
         assert!(gpu::CANOPY_COMPOSITE_SHADER.contains("if all(full_dim == fog_dim)"));
         assert!(gpu::CANOPY_COMPOSITE_SHADER.contains("textureLoad(fog_layer, pixel, 0)"));
         assert!(gpu::CANOPY_COMPOSITE_SHADER.contains("if dz > 0.008 { continue; }"));
+        assert!(gpu::CANOPY_COMPOSITE_SHADER.contains("max(center_depth, 1e-5)"));
     }
 
     #[cfg(not(target_arch = "wasm32"))]
