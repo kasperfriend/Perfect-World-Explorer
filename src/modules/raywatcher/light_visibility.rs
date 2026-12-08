@@ -140,7 +140,6 @@ impl LightVisibilityState {
     }
 }
 
-
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) struct LightVisibilityViews<'a> {
     pub(crate) sun: &'a wgpu::TextureView,
