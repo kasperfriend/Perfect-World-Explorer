@@ -1134,9 +1134,7 @@ mod gpu {
             let fog_directional_active = run_fog
                 && settings.canopy_fog_density > 0.0
                 && settings.canopy_shaft_strength > 0.0;
-            let godrays_active = settings.godrays_enabled
-                && settings.godrays_intensity > 0.0
-                && settings.godrays_medium_density > 0.0;
+            let godrays_active = settings.godrays_active();
             let sun_source_visible = sun_term_enabled(frame.celestial_shafts.sun_visible)
                 && sun_dir.y > super::super::frame::SUN_SHAFT_MIN_DIRECTION_Y;
             // Shared map generation follows actual directional consumers, not
