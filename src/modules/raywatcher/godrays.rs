@@ -85,10 +85,38 @@ pub fn stop_before_surface(max_distance: f32, surface_distance: f32) -> f32 {
     if !surface_distance.is_finite() || surface_distance <= 0.0 {
         return max_distance.max(0.0);
     }
-    let clearance = (surface_distance * 0.002).max(0.5);
+    let clearance = (surface_distance * 0.01).max(4.0);
     max_distance
         .max(0.0)
         .min((surface_distance - clearance).max(0.0))
+}
+
+/// Smooth vertical medium profile: the lowest world-space band is deliberately
+/// clear, and the volume builds only as samples rise above the ground datum.
+pub fn medium_altitude_density(world_y: f32, floor_y: f32, medium_height: f32) -> f32 {
+    if !world_y.is_finite()
+        || !floor_y.is_finite()
+        || !medium_height.is_finite()
+        || medium_height <= 0.0
+    {
+        return 0.0;
+    }
+    let altitude = ((world_y - floor_y) / medium_height).clamp(0.0, 1.0);
+    smoothstep(0.08, 0.58, altitude)
+}
+
+/// Suppress volumetric samples immediately in front of opaque raster receivers.
+/// Sky rays do not use this fade because they have no surface endpoint.
+pub fn receiver_clearance_density(distance_to_receiver: f32) -> f32 {
+    if !distance_to_receiver.is_finite() {
+        return 0.0;
+    }
+    smoothstep(12.0, 64.0, distance_to_receiver.max(0.0))
+}
+
+fn smoothstep(edge0: f32, edge1: f32, value: f32) -> f32 {
+    let t = ((value - edge0) / (edge1 - edge0)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
 }
 
 /// CPU reference for the GPU's exponentially distributed segments. Jitter is
@@ -673,7 +701,7 @@ mod gpu {
                 medium: [
                     settings.godrays_medium_density,
                     settings.godrays_medium_height,
-                    -256.0,
+                    -64.0,
                     0.72,
                 ],
                 scattering: [
@@ -1094,29 +1122,6 @@ fn dynamic_visibility(tex:texture_depth_2d,uv:vec2<f32>,depth:f32,angular_radius
  let fade=footprint_fade(uv,dim);
  return vec3<f32>(mix(average,nearest,edge*nearest_mix)*fade,(all_hi-all_lo)*fade,penumbra*fade);
 }
-fn hash_cell(p:vec3<f32>)->f32{
- // Integer avalanche hash avoids a transcendental sin per lattice corner.
- var h=bitcast<u32>(i32(p.x))*0x8da6b343u
-      ^bitcast<u32>(i32(p.y))*0xd8163841u
-      ^bitcast<u32>(i32(p.z))*0xcb1ab31fu;
- h=h^(h>>16u);h=h*0x7feb352du;h=h^(h>>15u);
- h=h*0x846ca68bu;h=h^(h>>16u);
- return f32(h&0x00ffffffu)*(1.0/16777215.0);
-}
-fn world_noise(p:vec3<f32>)->f32{
- let cell=floor(p);let f=fract(p);let u=f*f*(vec3<f32>(3.0)-2.0*f);
- let a=mix(hash_cell(cell),hash_cell(cell+vec3<f32>(1.0,0.0,0.0)),u.x);
- let b=mix(hash_cell(cell+vec3<f32>(0.0,1.0,0.0)),hash_cell(cell+vec3<f32>(1.0,1.0,0.0)),u.x);
- let c=mix(hash_cell(cell+vec3<f32>(0.0,0.0,1.0)),hash_cell(cell+vec3<f32>(1.0,0.0,1.0)),u.x);
- let d=mix(hash_cell(cell+vec3<f32>(0.0,1.0,1.0)),hash_cell(cell+vec3<f32>(1.0,1.0,1.0)),u.x);
- return mix(mix(a,b,u.y),mix(c,d,u.y),u.z);
-}
-fn atmospheric_variation(world:vec3<f32>)->f32{
- // One low-frequency octave keeps the medium spatially natural without a
- // second lattice evaluation or high-frequency density noise near foliage.
- let broad=world_noise(world*0.006);
- return 0.90+0.16*broad;
-}
 fn hg(c:f32,g:f32)->f32{let gg=clamp(g,-0.95,0.95);let den=pow(max(1.0+gg*gg-2.0*gg*clamp(c,-1.0,1.0),1e-5),1.5);return (1.0-gg*gg)/(12.5663706*den);}
 fn hash_noise(pixel:vec2<u32>,frame:u32)->f32{
  // Interleaved-gradient noise has a flatter local spectrum than a basic hash.
@@ -1143,7 +1148,7 @@ fn godray_march(@builtin(global_invocation_id) id:vec3<u32>){
   // Keep the final integration segment in front of the raster receiver. Without
   // this clearance the last jittered sample can land on terrain and paint a
   // false bright shaft/contact halo directly onto the surface.
-  max_dist=min(max_dist,max(surface_distance-max(0.5,surface_distance*0.002),0.0));
+  max_dist=min(max_dist,max(surface_distance-max(4.0,surface_distance*0.01),0.0));
  }
  if(max_dist<=1.0){textureStore(out_rays,vec2<i32>(id.xy),vec4<f32>(0.0));return;}
  let steps=max(p.quality.y,16u);
@@ -1196,13 +1201,16 @@ fn godray_march(@builtin(global_invocation_id) id:vec3<u32>){
   if(ds<=0.0){continue;}
   let distance_softening=smoothstep(max_dist*0.15,max_dist*0.90,t)*clamp(p.scattering.y,0.0,1.0);
   let world=p.eye.xyz+ray*t;
-  let height=clamp((world.y-p.medium.z)/max(p.medium.y,1.0),0.0,1.0);
-  // Atmospheric density decreases with altitude rather than increasing above
-  // the horizon, avoiding an artificial bright high-altitude fog wash.
-  // A slow world-space wind advects the medium independently of the camera.
-  // The small per-frame displacement keeps motion subtle and temporally stable.
-  let wind_offset=vec3<f32>(f32(p.quality.x)*0.003,0.0,f32(p.quality.x)*0.0012);
-  let density=p.medium.x*mix(1.0,0.32,height)*atmospheric_variation(world-wind_offset);
+  let altitude=clamp((world.y-p.medium.z)/max(p.medium.y,1.0),0.0,1.0);
+  // Keep the ground-level band clear: god rays are shafts in the air, not a
+  // second terrain fog layer. The profile builds upward from the world datum.
+  let altitude_density=smoothstep(0.08,0.58,altitude);
+  // Fade the final volume samples before opaque ground/building receivers.
+  // This prevents half-resolution jitter from depositing noisy radiance on
+  // the surface even when the reconstructed depth is slightly imperfect.
+  let receiver_clearance=max(max_dist-t,0.0);
+  let receiver_density=select(1.0,smoothstep(12.0,64.0,receiver_clearance),depth>0.0);
+  let density=p.medium.x*altitude_density*receiver_density;
   let attenuation=exp(-density*ds);
   var source=vec3<f32>(0.0);
   if(p.quality.z!=0u){
@@ -1217,13 +1225,13 @@ fn godray_march(@builtin(global_invocation_id) id:vec3<u32>){
    // Gentle edge thresholds retain narrow foliage and soft architectural
    // transitions. The wider light-space contrast footprint above provides
    // beam definition without adding a uniform coloured haze layer.
-   let sharp=vis*smoothstep(0.008,0.16,contrast);
-   let mid=vis*smoothstep(0.004,0.24,contrast);
-   let broad=vis*smoothstep(0.002,0.36,contrast);
+   let sharp=vis*smoothstep(0.012,0.18,contrast);
+   let mid=vis*smoothstep(0.012,0.24,contrast);
+   let broad=vis*smoothstep(0.035,0.32,contrast);
    let softening=clamp(max(distance_softening,penumbra),0.0,1.0);
-   let primary_weight=mix(0.70,0.42,softening);
+   let primary_weight=mix(0.74,0.56,softening);
    let mid_weight=mix(0.24,0.38,softening);
-   let broad_weight=mix(0.06,0.20,softening);
+   let broad_weight=mix(0.02,0.08,softening);
    let sun_scattering=sun_phase_primary*sharp*primary_weight
        +sun_phase_mid*mid*mid_weight
        +sun_phase_broad*broad*broad_weight;
@@ -1238,13 +1246,13 @@ fn godray_march(@builtin(global_invocation_id) id:vec3<u32>){
    let vis=static_data.x*dynamic_data.x;
    let contrast=max(static_data.y,dynamic_data.y);
    let penumbra=max(static_data.z,dynamic_data.z);
-   let sharp=vis*smoothstep(0.008,0.16,contrast);
-   let mid=vis*smoothstep(0.004,0.24,contrast);
-   let broad=vis*smoothstep(0.002,0.36,contrast);
+   let sharp=vis*smoothstep(0.012,0.18,contrast);
+   let mid=vis*smoothstep(0.012,0.24,contrast);
+   let broad=vis*smoothstep(0.035,0.32,contrast);
    let moon_softening=clamp(max(distance_softening,penumbra),0.0,1.0);
-   let moon_primary_weight=mix(0.72,0.48,moon_softening);
+   let moon_primary_weight=mix(0.76,0.58,moon_softening);
    let moon_mid_weight=mix(0.23,0.36,moon_softening);
-   let moon_broad_weight=mix(0.05,0.16,moon_softening);
+   let moon_broad_weight=mix(0.02,0.07,moon_softening);
    let moon_scattering=lunar_illumination*(
        moon_phase_primary*sharp*moon_primary_weight*0.16
        +moon_phase_mid*mid*moon_mid_weight*0.16
@@ -1414,15 +1422,13 @@ mod tests {
         let production_source = rust_source.split("#[cfg(test)]").next().unwrap_or(rust_source);
         assert!(production_source
             .contains("flags: [u32::from(visibility.has_dynamic_occluders), 0, 0, 0]"));
-        assert!(gpu::MARCH_SHADER.contains("fn world_noise("));
-        assert!(gpu::MARCH_SHADER.contains("fn atmospheric_variation("));
-        assert!(!gpu::MARCH_SHADER.contains("fn world_noise_2d("));
-        assert!(gpu::MARCH_SHADER.contains("atmospheric_variation(world-wind_offset)"));
-        assert!(gpu::MARCH_SHADER.contains("let broad=world_noise(world*0.006);"));
-        assert!(gpu::MARCH_SHADER.contains("return 0.90+0.16*broad;"));
-        assert!(gpu::MARCH_SHADER.contains(
-            "let wind_offset=vec3<f32>(f32(p.quality.x)*0.003,0.0,f32(p.quality.x)*0.0012)"
-        ));
+        assert!(!gpu::MARCH_SHADER.contains("fn world_noise("));
+        assert!(!gpu::MARCH_SHADER.contains("fn atmospheric_variation("));
+        assert!(!gpu::MARCH_SHADER.contains("world_noise("));
+        assert!(!gpu::MARCH_SHADER.contains("wind_offset"));
+        assert!(gpu::MARCH_SHADER.contains("let altitude_density=smoothstep(0.08,0.58,altitude);"));
+        assert!(gpu::MARCH_SHADER.contains("let receiver_density=select(1.0,smoothstep(12.0,64.0,receiver_clearance),depth>0.0);"));
+        assert!(gpu::MARCH_SHADER.contains("let density=p.medium.x*altitude_density*receiver_density;"));
         assert!(gpu::MARCH_SHADER.contains(
             "let penumbra_texels=blocker_gap*angular_radius*f32(dim.x)/p.config.x"
         ));
@@ -1442,7 +1448,7 @@ mod tests {
         assert!(gpu::MARCH_SHADER.contains(
             "return vec3<f32>(mix(average,nearest,edge*nearest_mix)*fade,(all_hi-all_lo)*fade,penumbra*fade)"
         ));
-        assert!(gpu::MARCH_SHADER.contains("smoothstep(0.008,0.16,contrast)"));
+        assert!(gpu::MARCH_SHADER.contains("smoothstep(0.012,0.18,contrast)"));
         assert!(gpu::MARCH_SHADER.contains("fn footprint_fade("));
         assert_eq!(
             gpu::MARCH_SHADER
@@ -1451,6 +1457,8 @@ mod tests {
             2
         );
         assert!(gpu::MARCH_SHADER.contains("let t1=pow(u1,1.45)*max_dist"));
+        assert!(gpu::MARCH_SHADER.contains("surface_distance-max(4.0,surface_distance*0.01)"));
+        assert!(gpu::MARCH_SHADER.contains("let broad_weight=mix(0.02,0.08,softening)"));
         assert!(gpu::MARCH_SHADER.contains("var segment_start=0.0;"));
         assert!(gpu::MARCH_SHADER.contains("let t=mix(t0,t1,sample_jitter);"));
         assert!(gpu::MARCH_SHADER.contains("let ds=max(t1-t0,0.0)"));
@@ -1470,7 +1478,7 @@ mod tests {
         assert!(gpu::MARCH_SHADER.contains(
             "let distance_softening=smoothstep(max_dist*0.15,max_dist*0.90,t)"
         ));
-        assert!(gpu::MARCH_SHADER.contains("let primary_weight=mix(0.70,0.42,softening)"));
+        assert!(gpu::MARCH_SHADER.contains("let primary_weight=mix(0.74,0.56,softening)"));
         assert!(gpu::MARCH_SHADER.contains("lunar_illumination*("));
         assert!(gpu::MARCH_SHADER.contains("bitcast<u32>(i32(p.x))"));
         assert!(gpu::TEMPORAL_SHADER.contains("bitcast<f32>(p.flags.y)"));
@@ -1589,10 +1597,24 @@ mod tests {
 
     #[test]
     fn march_stops_before_solid_receivers() {
-        assert_eq!(stop_before_surface(2048.0, 1000.0), 998.0);
+        assert_eq!(stop_before_surface(2048.0, 1000.0), 990.0);
         assert_eq!(stop_before_surface(400.0, 1000.0), 400.0);
-        assert_eq!(stop_before_surface(100.0, 20.0), 19.5);
+        assert_eq!(stop_before_surface(100.0, 20.0), 16.0);
         assert_eq!(stop_before_surface(100.0, 0.0), 100.0);
         assert_eq!(stop_before_surface(100.0, f32::NAN), 100.0);
+    }
+
+    #[test]
+    fn godray_medium_is_clear_near_ground_and_fades_before_receivers() {
+        assert!(medium_altitude_density(0.0, -64.0, 768.0) < 0.001);
+        assert!((medium_altitude_density(200.0, -64.0, 768.0) - 0.54).abs() < 0.03);
+        assert_eq!(medium_altitude_density(500.0, -64.0, 768.0), 1.0);
+        assert_eq!(medium_altitude_density(f32::NAN, -64.0, 768.0), 0.0);
+        assert_eq!(medium_altitude_density(300.0, 0.0, 0.0), 0.0);
+
+        assert_eq!(receiver_clearance_density(0.0), 0.0);
+        assert!((receiver_clearance_density(38.0) - 0.5).abs() < 1e-6);
+        assert_eq!(receiver_clearance_density(64.0), 1.0);
+        assert_eq!(receiver_clearance_density(f32::NAN), 0.0);
     }
 }
