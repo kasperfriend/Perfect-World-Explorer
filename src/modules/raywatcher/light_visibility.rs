@@ -106,6 +106,9 @@ pub(crate) struct LightVisibilityViews<'a> {
     pub(crate) moon: &'a wgpu::TextureView,
     pub(crate) dynamic_sun_depth: &'a wgpu::TextureView,
     pub(crate) dynamic_moon_depth: &'a wgpu::TextureView,
+    /// False when the current frame contains no Walker/Populator occluder
+    /// triangles; consumers can skip all dynamic-depth texture fetches.
+    pub(crate) has_dynamic_occluders: bool,
     pub(crate) sun_transform: Option<LightMapTransform>,
     pub(crate) moon_transform: Option<LightMapTransform>,
 }
