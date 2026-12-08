@@ -2217,9 +2217,9 @@ fn fs(input: VOut) -> @location(0) vec4<f32> {
         for (var dx = -1; dx <= 1; dx = dx + 1) {
             let tap = clamp(base + vec2<i32>(dx, dy), vec2<i32>(0), fog_dim - vec2<i32>(1));
             let tap_depth = textureLoad(fog_depth, tap, 0).x;
+            let relative_depth = abs(center_depth - tap_depth) / max(center_depth, 1e-5);
             if (center_depth > 0.0 && tap_depth > 0.0) {
-                let dz = abs(center_depth - tap_depth) / max(center_depth, 1e-5);
-                if dz > 0.008 { continue; }
+                if relative_depth > 0.008 { continue; }
             } else if (center_depth <= 0.0 && tap_depth > 0.0) {
                 continue;
             } else if (center_depth > 0.0 && tap_depth <= 0.0) {
@@ -2227,7 +2227,6 @@ fn fs(input: VOut) -> @location(0) vec4<f32> {
             }
             let delta = vec2<f32>(tap) - fog_pos;
             let spatial = exp(-0.5 * dot(delta, delta));
-            let relative_depth = abs(center_depth - tap_depth) / max(center_depth, 1e-5);
             let depth_weight = select(1.0, exp(-relative_depth * 48.0), center_depth > 0.0);
             let weight = spatial * depth_weight;
             let value = textureLoad(fog_layer, tap, 0);
@@ -2291,6 +2290,7 @@ mod tests {
             .contains("let haze_density = distance_fade * general_height * fog.profiles.y;"));
         assert!(gpu::CANOPY_SHADER.contains("let pocket_mask = smoothstep("));
         assert!(gpu::CANOPY_SHADER.contains("fn hash_noise(p: vec3<f32>) -> f32"));
+        assert!(gpu::CANOPY_SHADER.contains("return 0.81 + 0.045 * broad + 0.020 * fine;"));
         assert!(!gpu::CANOPY_SHADER.contains("frame_index & 255u"));
         assert!(gpu::CANOPY_SHADER.contains("fog.ambient_colour.rgb * 0.68"));
     }
