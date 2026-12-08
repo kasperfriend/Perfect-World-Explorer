@@ -3200,10 +3200,10 @@ struct Renderer {
     /// Last timestamp `raywatcher-diag.log` was written (reset when checkbox is turned off).
     raywatcher_diag_last_write: Option<std::time::Instant>,
     /// Temporally smoothed world-effect point lights keyed by 8u world cells to stop particle flicker.
-    raywatcher_eff_light_cache: std::collections::HashMap<(i32, i32, i32), CachedEffectLight>,
+    raywatcher_eff_light_cache: ahash::AHashMap<(i32, i32, i32), CachedEffectLight>,
     /// Reusable per-frame effect-light clusters and membership set.
-    raywatcher_eff_light_clusters: std::collections::HashMap<(i32, i32, i32), EffectLightCluster>,
-    raywatcher_eff_light_seen: std::collections::HashSet<(i32, i32, i32)>,
+    raywatcher_eff_light_clusters: ahash::AHashMap<(i32, i32, i32), EffectLightCluster>,
+    raywatcher_eff_light_seen: ahash::AHashSet<(i32, i32, i32)>,
     /// Reusable Raywatcher visibility and point-light staging buffers.
     raywatcher_water_scratch: Vec<crate::modules::raywatcher::harvest::WaterSurface>,
     raywatcher_point_light_candidates: Vec<(f32, crate::modules::raywatcher::frame::PointLight)>,
@@ -4295,9 +4295,9 @@ impl Renderer {
             raywatcher_harvest: crate::modules::raywatcher::harvest::Harvester::new(),
             raywatcher_worst_frame_ms: 0.0,
             raywatcher_diag_last_write: None,
-            raywatcher_eff_light_cache: std::collections::HashMap::new(),
-            raywatcher_eff_light_clusters: std::collections::HashMap::with_capacity(64),
-            raywatcher_eff_light_seen: std::collections::HashSet::with_capacity(64),
+            raywatcher_eff_light_cache: ahash::AHashMap::new(),
+            raywatcher_eff_light_clusters: ahash::AHashMap::with_capacity(64),
+            raywatcher_eff_light_seen: ahash::AHashSet::with_capacity(64),
             raywatcher_water_scratch: Vec::with_capacity(16),
             raywatcher_point_light_candidates: Vec::with_capacity(64),
             raywatcher_effect_light_candidates: Vec::with_capacity(64),
