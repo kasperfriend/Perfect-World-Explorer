@@ -7743,11 +7743,7 @@ mod reflection_sampling_regression_tests {
 
     #[test]
     fn volumetrics_only_frames_are_marked_ready_for_the_host_compositor() {
-        let marker = [
-            "if plan.effects.count() == 0 && (settings.canopy_fog_enabled || ",
-            "settings.godrays_enabled)",
-        ]
-        .concat();
+        let marker = "if plan.effects.count() == 0 && settings.volumetrics_active() {";
         let branch = GPU_SOURCE
             .split(&marker)
             .nth(1)
