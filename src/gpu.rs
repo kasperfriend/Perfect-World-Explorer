@@ -1195,7 +1195,7 @@ impl GpuFrameProfiler {
                 use std::fmt::Write;
                 write!(
                     canopy_timing,
-                    "; canopy shaft maps {:.2} avg / {:.2} p95 / {:.2} max",
+                    "; celestial visibility maps {:.2} avg / {:.2} p95 / {:.2} max",
                     average(&self.canopy_shaft_samples_ms),
                     frame_percentile(&self.canopy_shaft_samples_ms, 0.95),
                     self.canopy_shaft_samples_ms
