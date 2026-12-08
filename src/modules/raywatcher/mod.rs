@@ -1361,7 +1361,7 @@ mod tests {
         let status = m.status((1920, 1080), false);
         assert!(status.active);
         assert!(status.summary.contains("canopy fog 480x270"));
-        assert!(status.summary.contains("god rays 960x540"));
+        assert!(status.summary.contains("god rays 1920x1080"));
     }
 
     #[test]
