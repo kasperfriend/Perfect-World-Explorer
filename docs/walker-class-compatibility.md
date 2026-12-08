@@ -146,9 +146,9 @@ The **Walker → Diagnostics** subtab can scan several installed clients in one
 run. Open **Select client folders…**, add the client folders to the selection,
 remove any unwanted entries, and confirm with **Use selected folders**. Up to
 12 unique folders are accepted. Press **Scan selected clients** to run the
-background scan. A progress bar tracks overall completion across the selected
-clients and shows the active client plus its current phase (including each
-class/gender rig check). Compact per-client summaries appear directly in the tab.
+background scan. Two progress bars track the active client's own completion and the overall
+batch completion. The active client label also shows its current phase,
+including each class/gender rig check. Compact per-client summaries appear directly in the tab.
 Scanning does not write a file automatically. Press **Export to text file** to
 create the single organized `Walker-Client-Diagnostics.txt` report beside the
 Explorer executable. In a development `target/debug` or `target/release` run,
