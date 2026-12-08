@@ -105,6 +105,16 @@ pub fn medium_altitude_density(world_y: f32, floor_y: f32, medium_height: f32) -
     smoothstep(0.08, 0.58, altitude)
 }
 
+/// Fade godray medium in above the actual visible receiver, not merely above
+/// a global world-Y datum. This keeps elevated terrain and building surfaces clear.
+pub fn receiver_relative_altitude_density(height_above_surface: f32, medium_height: f32) -> f32 {
+    if !height_above_surface.is_finite() || !medium_height.is_finite() || medium_height <= 0.0 {
+        return 0.0;
+    }
+    let normalized_height = height_above_surface.max(0.0) / medium_height;
+    smoothstep(0.01, 0.08, normalized_height)
+}
+
 /// Suppress volumetric samples immediately in front of opaque raster receivers.
 /// Sky rays do not use this fade because they have no surface endpoint.
 pub fn receiver_clearance_density(distance_to_receiver: f32) -> f32 {
@@ -1133,10 +1143,12 @@ fn godray_march(@builtin(global_invocation_id) id:vec3<u32>){
  let far_world=far_h.xyz/max(abs(far_h.w),1e-5)*sign(far_h.w);
  let ray=normalize(far_world-p.eye.xyz);
  let depth=textureLoad(scene_depth,vec2<i32>(pixel),0);
+ var surface_world=vec3<f32>(0.0);
  var max_dist=min(p.config.z,4096.0);
  if(depth>0.0){
   let h=p.inv_view_projection*vec4<f32>(ndc,depth,1.0);
   let world=h.xyz/max(abs(h.w),1e-5)*sign(h.w);
+  surface_world=world;
   let surface_distance=distance(world,p.eye.xyz);
   // Reserve a receiver gap large enough to cover depth reconstruction and
   // half-resolution sample jitter. A separate density fade removes its inner edge.
@@ -1192,9 +1204,15 @@ fn godray_march(@builtin(global_invocation_id) id:vec3<u32>){
   let distance_softening=smoothstep(max_dist*0.15,max_dist*0.90,t)*clamp(p.scattering.y,0.0,1.0);
   let world=p.eye.xyz+ray*t;
   let altitude=clamp((world.y-p.medium.z)/max(p.medium.y,1.0),0.0,1.0);
-  // Keep the ground-level band clear: god rays are shafts in the air, not a
-  // second terrain fog layer. The profile builds upward from the world datum.
-  let altitude_density=smoothstep(0.08,0.58,altitude);
+  // Keep the absolute low-altitude band clear, then also measure height above
+  // the actual raster receiver. A global datum alone leaves elevated terrain
+  // inside the medium and creates a fog-like layer directly on the ground.
+  let absolute_altitude_density=smoothstep(0.08,0.58,altitude);
+  let receiver_altitude_density=select(
+   1.0,
+   smoothstep(0.01,0.08,max(world.y-surface_world.y,0.0)/max(p.medium.y,1.0)),
+   depth>0.0);
+  let altitude_density=absolute_altitude_density*receiver_altitude_density;
   // Fade the final volume samples before opaque ground/building receivers.
   // This prevents half-resolution jitter from depositing noisy radiance on
   // the surface even when the reconstructed depth is slightly imperfect.
@@ -1415,7 +1433,10 @@ mod tests {
         assert!(!gpu::MARCH_SHADER.contains("fn atmospheric_variation("));
         assert!(!gpu::MARCH_SHADER.contains("world_noise("));
         assert!(!gpu::MARCH_SHADER.contains("wind_offset"));
-        assert!(gpu::MARCH_SHADER.contains("let altitude_density=smoothstep(0.08,0.58,altitude);"));
+        assert!(gpu::MARCH_SHADER.contains("let absolute_altitude_density=smoothstep(0.08,0.58,altitude);"));
+        assert!(gpu::MARCH_SHADER.contains("let receiver_altitude_density=select("));
+        assert!(gpu::MARCH_SHADER.contains("smoothstep(0.01,0.08,max(world.y-surface_world.y,0.0)/max(p.medium.y,1.0))"));
+        assert!(gpu::MARCH_SHADER.contains("let altitude_density=absolute_altitude_density*receiver_altitude_density;"));
         assert!(gpu::MARCH_SHADER.contains("let receiver_density=select(1.0,smoothstep(12.0,64.0,receiver_clearance),depth>0.0);"));
         assert!(gpu::MARCH_SHADER.contains("let density=p.medium.x*altitude_density*receiver_density;"));
         assert!(gpu::MARCH_SHADER.contains(
@@ -1605,5 +1626,11 @@ mod tests {
         assert!((receiver_clearance_density(38.0) - 0.5).abs() < 1e-6);
         assert_eq!(receiver_clearance_density(64.0), 1.0);
         assert_eq!(receiver_clearance_density(f32::NAN), 0.0);
+
+        assert_eq!(receiver_relative_altitude_density(0.0, 768.0), 0.0);
+        assert!((receiver_relative_altitude_density(34.56, 768.0) - 0.5).abs() < 1e-6);
+        assert_eq!(receiver_relative_altitude_density(61.44, 768.0), 1.0);
+        assert_eq!(receiver_relative_altitude_density(100.0, 0.0), 0.0);
+        assert_eq!(receiver_relative_altitude_density(f32::NAN, 768.0), 0.0);
     }
 }
