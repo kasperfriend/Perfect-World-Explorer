@@ -2003,7 +2003,7 @@ fn fog_march(@builtin(global_invocation_id) id: vec3<u32>) {
         // is already beyond 32% of the configured fog distance.
         let fade_start = start_distance + range * 0.015;
         let fade_end = start_distance + range * 0.32;
-        let distance_fade = smoothstep(fade_start, max(fade_start + 1.0, fade_end), t);
+        let distance_fade = smoothstep(fade_start, fade_end, t);
         let haze_density = distance_fade * general_height * fog.profiles.y;
         // Smooth, world-anchored density pockets make localized wisps. The
         // field is spatial, not screen-space, so it does not swim with camera motion.
