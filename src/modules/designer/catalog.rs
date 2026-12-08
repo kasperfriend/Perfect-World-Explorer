@@ -28,8 +28,8 @@ pub fn unsupported_layout(version: u32) -> String {
     }
     format!(
         "elements.data is v{number}, with no bundled Walker schema for this revision; \
-         bundled layouts cover selected revisions from v6 through v190, and unknown \
-         face/equipment table layouts are never guessed"
+         bundled layouts cover selected revisions from v6 through v190 plus validated \
+         later revisions v268, v402 and v585, and unknown face/equipment layouts are never guessed"
     )
 }
 
