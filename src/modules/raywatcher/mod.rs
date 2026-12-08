@@ -386,7 +386,7 @@ impl Raywatcher {
             }
             if self.settings.godrays_active() {
                 let (width, height) =
-                    super::godrays::resolution_extent(plan.render, self.settings.godrays_quality);
+                    godrays::resolution_extent(plan.render, self.settings.godrays_quality);
                 layers.push(format!("god rays {width}x{height}"));
             }
             format!("{} | {}", self.effective_mode().label(), layers.join(" + "))
