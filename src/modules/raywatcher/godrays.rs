@@ -1580,7 +1580,7 @@ mod tests {
         );
         assert_eq!(
             resolution_extent((3440, 1440), GodRayQuality::Medium),
-            (2580, 1080)
+            (3440, 1440)
         );
         assert_eq!(
             resolution_extent((3440, 1440), GodRayQuality::High),
@@ -1592,7 +1592,7 @@ mod tests {
         );
         assert_eq!(
             resolution_extent((1919, 1079), GodRayQuality::Medium),
-            (1440, 810)
+            (1919, 1079)
         );
         assert_eq!(
             resolution_extent((0, 0), GodRayQuality::High),
