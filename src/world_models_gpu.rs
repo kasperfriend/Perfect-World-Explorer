@@ -2933,6 +2933,7 @@ impl World {
         let quads = self
             .owners
             .effect_quads_with_ground(delta_ms, &view, sampler);
+        let meshes = self.owners.mesh_table();
         // Say once, on stderr, what the invisible pipeline is doing. Nothing in
         // the world told a user *which* stage was empty when no effect appeared:
         // the roots could be unloaded, out of radius, failed to parse, or drawing
@@ -3029,6 +3030,7 @@ impl World {
             device,
             queue,
             quads,
+            meshes,
             frame.matrix,
             frame.clip_plane,
             [view.position.x, view.position.y, view.position.z, 0.],
@@ -3121,6 +3123,11 @@ impl World {
     /// a root actually draws instead of trusting its authored numbers.
     pub fn effect_quads(&self) -> &[crate::gfx_player::EffectQuad] {
         self.owners.quads()
+    }
+
+    /// Shared model meshes referenced by the current frame's effect quads.
+    pub fn effect_meshes(&self) -> &[crate::gfx_player::EffectMesh] {
+        self.owners.mesh_table()
     }
 
     /// Cached dominant linear emissive RGB colour of a loaded effect texture.
