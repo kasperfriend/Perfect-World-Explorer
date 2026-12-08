@@ -6,6 +6,8 @@ mod app_paths;
 mod bmd;
 #[path = "../mem_stats.rs"]
 mod mem_stats;
+#[path = "../perf_timing.rs"]
+mod perf_timing;
 // The baked draw-state table is shared with the production scenery path.
 #[path = "../angelica_pck.rs"]
 #[allow(dead_code)]
