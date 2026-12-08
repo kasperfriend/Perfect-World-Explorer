@@ -167,7 +167,7 @@ pub fn temporal_history_weight(light_angle_radians: f32, relative_radiance_chang
         light_angle_radians,
     );
     let radiance = smoothstep(0.05, 0.35, relative_radiance_change.abs());
-    0.86 * (1.0 - 0.75 * angle).min(1.0 - 0.65 * radiance)
+    0.94 * (1.0 - 0.75 * angle).min(1.0 - 0.65 * radiance)
 }
 
 pub fn segment_scattering(extinction: f32, step_length: f32) -> f32 {
@@ -974,7 +974,7 @@ mod gpu {
         }
     }
 
-    pub(super) const MARCH_SHADER:&str=r#"
+    pub(super) const MARCH_SHADER: &str = r#"
 struct MarchParams {
  inv_view_projection:mat4x4<f32>, eye:vec4<f32>, sun_dir:vec4<f32>, moon_dir:vec4<f32>,
  sun_colour:vec4<f32>, moon_colour:vec4<f32>, sun_right:vec4<f32>, sun_up:vec4<f32>, sun_center:vec4<f32>,
@@ -1106,18 +1106,11 @@ fn world_noise(p:vec3<f32>)->f32{
  let d=mix(hash_cell(cell+vec3<f32>(0.0,1.0,1.0)),hash_cell(cell+vec3<f32>(1.0,1.0,1.0)),u.x);
  return mix(mix(a,b,u.y),mix(c,d,u.y),u.z);
 }
-fn world_noise_2d(p:vec2<f32>)->f32{
- let cell=floor(p);let f=fract(p);let u=f*f*(vec2<f32>(3.0)-2.0*f);
- let a=mix(hash_cell(vec3<f32>(cell.x,0.0,cell.y)),hash_cell(vec3<f32>(cell.x+1.0,0.0,cell.y)),u.x);
- let b=mix(hash_cell(vec3<f32>(cell.x,0.0,cell.y+1.0)),hash_cell(vec3<f32>(cell.x+1.0,0.0,cell.y+1.0)),u.x);
- return mix(a,b,u.y);
-}
 fn atmospheric_variation(world:vec3<f32>)->f32{
  // A broad 3D octave shapes billows; a cheaper horizontal fine octave breaks
  // up uniform bands without spending another full 3D lattice per march step.
  let broad=world_noise(world*0.012);
- let fine=world_noise_2d(world.xz*0.035);
- return clamp(0.78+0.30*broad+0.10*fine,0.65,1.18);
+ return 0.92+0.16*broad;
 }
 fn hg(c:f32,g:f32)->f32{let gg=clamp(g,-0.95,0.95);let den=pow(max(1.0+gg*gg-2.0*gg*clamp(c,-1.0,1.0),1e-5),1.5);return (1.0-gg*gg)/(12.5663706*den);}
 fn hash_noise(pixel:vec2<u32>,frame:u32)->f32{
@@ -1281,7 +1274,7 @@ fn godray_temporal(@builtin(global_invocation_id) id:vec3<u32>){
   if(valid&&in_bounds&&dot(delta,delta)<=2304.0){
    let old_coord=clamp(vec2<i32>(old_pixel/vec2<f32>(p.extents.xy)*vec2<f32>(p.extents.zw)),vec2<i32>(0),vec2<i32>(i32(hw)-1,i32(hh)-1));
    let old_z=textureLoad(history_depth,old_coord,0).x;
-   let depth_match=select(old_z<=0.0,old_z>0.0&&expected>0.0&&abs(old_z-expected)/max(expected,1e-3)<=0.02,z>0.0);
+   let depth_match=select(old_z<=0.0,old_z>0.0&&expected>0.0&&abs(old_z-expected)/max(expected,1e-5)<=0.008,z>0.0);
    if(depth_match){
     var lo=vec4<f32>(1e20);var hi=vec4<f32>(-1e20);
     for(var y=-1;y<=1;y=y+1){for(var x=-1;x<=1;x=x+1){
@@ -1325,8 +1318,9 @@ struct VOut{@builtin(position) pos:vec4<f32>};
  for(var y=-1;y<=1;y=y+1){for(var x=-1;x<=1;x=x+1){
   let tap=clamp(base+vec2<i32>(x,y),vec2<i32>(0),half-vec2<i32>(1));let tap_z=textureLoad(rays_depth,tap,0).x;
   if((z<=0.0)!=(tap_z<=0.0)){continue;}
-  if(z>0.0&&abs(z-tap_z)/max(z,1e-3)>0.035){continue;}
-  let spatial=exp(-0.5*f32(x*x+y*y));let depth_w=select(1.0,exp(-abs(z-tap_z)/max(z*0.02,1e-4)),z>0.0);
+  let relative_depth=abs(z-tap_z)/max(z,1e-5);
+  if(z>0.0&&relative_depth>0.008){continue;}
+  let spatial=exp(-0.5*f32(x*x+y*y));let depth_w=select(1.0,exp(-relative_depth*48.0),z>0.0);
   let w=spatial*depth_w;sum+=textureLoad(rays,tap,0).rgb*w;weight+=w;
  }}
  let rgb=select(vec3<f32>(0.0),sum/max(weight,1e-5),weight>1e-5);
@@ -1381,10 +1375,12 @@ mod tests {
     fn visibility_sampling_preserves_silhouettes_and_full_segment_integration() {
         assert!(gpu::MARCH_SHADER.contains("let edge=smoothstep(0.12,0.62,hi-lo)"));
         assert!(gpu::MARCH_SHADER.contains("let edge=smoothstep(0.12,0.62,all_hi-all_lo)"));
+        assert!(gpu::MARCH_SHADER.contains("abs(old_z-expected)/max(expected,1e-5)<=0.008") == false);
         assert!(gpu::MARCH_SHADER.contains("fn world_noise("));
         assert!(gpu::MARCH_SHADER.contains("fn atmospheric_variation("));
-        assert!(gpu::MARCH_SHADER.contains("fn world_noise_2d("));
+        assert!(!gpu::MARCH_SHADER.contains("fn world_noise_2d("));
         assert!(gpu::MARCH_SHADER.contains("atmospheric_variation(world-wind_offset)"));
+        assert!(gpu::MARCH_SHADER.contains("return 0.92+0.16*broad;"));
         assert!(gpu::MARCH_SHADER.contains(
             "let wind_offset=vec3<f32>(f32(p.quality.x)*0.003,0.0,f32(p.quality.x)*0.0012)"
         ));
@@ -1499,7 +1495,7 @@ mod tests {
         let small_change = temporal_history_weight(1.0_f32.to_radians(), 0.0);
         let large_change = temporal_history_weight(5.0_f32.to_radians(), 0.0);
         let radiance_change = temporal_history_weight(0.0, 0.2);
-        assert!((stable - 0.86).abs() < 1.0e-6);
+        assert!((stable - 0.94).abs() < 1.0e-6);
         assert!(small_change < stable && small_change > large_change);
         assert!(radiance_change < stable);
         assert_eq!(temporal_history_weight(f32::NAN, 0.0), 0.0);
