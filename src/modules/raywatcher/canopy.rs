@@ -2279,21 +2279,21 @@ fn fs(input: VOut) -> @location(0) vec4<f32> {
     // exp(-0.5*dx²) * exp(-0.5*dy²). Precompute three weights per axis so
     // the nine taps need six exponentials rather than nine.
     let center_delta = vec2<f32>(base) - fog_pos;
-    let dx0 = center_delta.x - 1.0;
-    let dx1 = center_delta.x;
-    let dx2 = center_delta.x + 1.0;
-    let dy0 = center_delta.y - 1.0;
-    let dy1 = center_delta.y;
-    let dy2 = center_delta.y + 1.0;
+    let x0 = f32(clamp(base.x - 1, 0, fog_dim.x - 1)) - fog_pos.x;
+    let x1 = f32(clamp(base.x, 0, fog_dim.x - 1)) - fog_pos.x;
+    let x2 = f32(clamp(base.x + 1, 0, fog_dim.x - 1)) - fog_pos.x;
+    let y0 = f32(clamp(base.y - 1, 0, fog_dim.y - 1)) - fog_pos.y;
+    let y1 = f32(clamp(base.y, 0, fog_dim.y - 1)) - fog_pos.y;
+    let y2 = f32(clamp(base.y + 1, 0, fog_dim.y - 1)) - fog_pos.y;
     let spatial_x = array<f32, 3>(
-        exp(-0.5 * dx0 * dx0),
-        exp(-0.5 * dx1 * dx1),
-        exp(-0.5 * dx2 * dx2),
+        exp(-0.5 * x0 * x0),
+        exp(-0.5 * x1 * x1),
+        exp(-0.5 * x2 * x2),
     );
     let spatial_y = array<f32, 3>(
-        exp(-0.5 * dy0 * dy0),
-        exp(-0.5 * dy1 * dy1),
-        exp(-0.5 * dy2 * dy2),
+        exp(-0.5 * y0 * y0),
+        exp(-0.5 * y1 * y1),
+        exp(-0.5 * y2 * y2),
     );
     var scatter = vec3<f32>(0.0);
     var transmittance = 0.0;
@@ -2595,6 +2595,8 @@ mod tests {
         assert!(gpu::CANOPY_COMPOSITE_SHADER.contains("max(center_depth, 1e-5)"));
         assert!(gpu::CANOPY_COMPOSITE_SHADER.contains("let spatial_x = array<f32, 3>("));
         assert!(gpu::CANOPY_COMPOSITE_SHADER.contains("let spatial_y = array<f32, 3>("));
+        assert!(gpu::CANOPY_COMPOSITE_SHADER.contains("clamp(base.x - 1, 0, fog_dim.x - 1)"));
+        assert!(gpu::CANOPY_COMPOSITE_SHADER.contains("clamp(base.y + 1, 0, fog_dim.y - 1)"));
         assert!(gpu::CANOPY_COMPOSITE_SHADER.contains("spatial_x[u32(dx + 1)] * spatial_y[u32(dy + 1)]"));
         assert!(!gpu::CANOPY_COMPOSITE_SHADER.contains("exp(-0.5 * dot(delta, delta))"));
     }
