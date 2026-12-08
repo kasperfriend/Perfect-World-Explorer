@@ -405,7 +405,7 @@ pub struct Settings {
     pub canopy_fog_pockets: f32,
     /// Exponent applied to shaft-map visibility; higher values sharpen occlusion.
     pub canopy_shaft_strength: f32,
-    /// Full-resolution pixels per fog texel (1 = full, 2 = half, 4 = quarter, 8 = eighth).
+    /// Full-resolution pixels per fog texel (1 = full, 2 = half, 4 = quarter, 8 = eighth); default is 2.
     pub canopy_resolution_scale: u32,
     /// Independent volumetric god rays, separate from canopy fog.
     pub godrays_enabled: bool,
