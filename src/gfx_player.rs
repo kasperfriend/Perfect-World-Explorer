@@ -165,6 +165,16 @@ pub(crate) fn intern_effect_texture(path: &str) -> u32 {
     id
 }
 
+/// Look up an interned ID for infrequent path-based diagnostics and lighting.
+pub(crate) fn effect_texture_id(path: &str) -> Option<u32> {
+    effect_texture_registry()
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .by_path
+        .get(path)
+        .copied()
+}
+
 /// Resolve an interned ID only for archive reads, diagnostics and UI.
 pub(crate) fn effect_texture_path(id: u32) -> Option<String> {
     effect_texture_registry()
