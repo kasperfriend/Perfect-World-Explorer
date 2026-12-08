@@ -1191,7 +1191,7 @@ fn godray_march(@builtin(global_invocation_id) id:vec3<u32>){
   // Stratify inside the actual world-distance interval. This is unbiased
   // for the segment integral and avoids a third nonlinear distance evaluation.
   let sample_jitter=fract(ray_jitter+f32(i)*0.618033989);
-  let t=mix(t0,t1,0.2+sample_jitter*0.6);
+  let t=mix(t0,t1,sample_jitter);
   let ds=max(t1-t0,0.0);
   if(ds<=0.0){continue;}
   let distance_softening=smoothstep(max_dist*0.15,max_dist*0.90,t)*clamp(p.scattering.y,0.0,1.0);
@@ -1448,7 +1448,7 @@ mod tests {
         );
         assert!(gpu::MARCH_SHADER.contains("let t1=pow(u1,1.45)*max_dist"));
         assert!(gpu::MARCH_SHADER.contains("var segment_start=0.0;"));
-        assert!(gpu::MARCH_SHADER.contains("let t=mix(t0,t1,0.2+sample_jitter*0.6);"));
+        assert!(gpu::MARCH_SHADER.contains("let t=mix(t0,t1,sample_jitter);"));
         assert!(gpu::MARCH_SHADER.contains("let ds=max(t1-t0,0.0)"));
         assert!(!gpu::MARCH_SHADER.contains("let t=pow(sample_u,1.45)*max_dist"));
         assert!(gpu::MARCH_SHADER.contains("Interleaved-gradient noise"));
