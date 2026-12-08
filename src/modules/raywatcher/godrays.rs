@@ -1110,7 +1110,7 @@ fn atmospheric_variation(world:vec3<f32>)->f32{
  // One low-frequency octave keeps the medium spatially natural without a
  // second lattice evaluation or high-frequency density noise near foliage.
  let broad=world_noise(world*0.006);
- return 0.92+0.16*broad;
+ return 0.90+0.16*broad;
 }
 fn hg(c:f32,g:f32)->f32{let gg=clamp(g,-0.95,0.95);let den=pow(max(1.0+gg*gg-2.0*gg*clamp(c,-1.0,1.0),1e-5),1.5);return (1.0-gg*gg)/(12.5663706*den);}
 fn hash_noise(pixel:vec2<u32>,frame:u32)->f32{
@@ -1380,7 +1380,7 @@ mod tests {
         assert!(!gpu::MARCH_SHADER.contains("fn world_noise_2d("));
         assert!(gpu::MARCH_SHADER.contains("atmospheric_variation(world-wind_offset)"));
         assert!(gpu::MARCH_SHADER.contains("let broad=world_noise(world*0.006);"));
-        assert!(gpu::MARCH_SHADER.contains("return 0.92+0.16*broad;"));
+        assert!(gpu::MARCH_SHADER.contains("return 0.90+0.16*broad;"));
         assert!(gpu::MARCH_SHADER.contains(
             "let wind_offset=vec3<f32>(f32(p.quality.x)*0.003,0.0,f32(p.quality.x)*0.0012)"
         ));
