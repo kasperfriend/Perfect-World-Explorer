@@ -45,8 +45,10 @@ fn main() {
             label: None,
             required_features: wgpu::Features::empty(),
             required_limits: wgpu::Limits::downlevel_defaults(),
+            experimental_features: wgpu::ExperimentalFeatures::disabled(),
+            memory_hints: wgpu::MemoryHints::Performance,
+            trace: wgpu::Trace::Off,
         },
-        None,
     ))
     .unwrap();
     for format in [
@@ -127,6 +129,7 @@ fn main() {
                     color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                         view: &view,
                         resolve_target: None,
+                        depth_slice: None,
                         ops: wgpu::Operations {
                             load: wgpu::LoadOp::Clear(wgpu::Color {
                                 r: 50. / 255.,
@@ -147,6 +150,7 @@ fn main() {
                     }),
                     timestamp_writes: None,
                     occlusion_query_set: None,
+                    multiview_mask: None,
                 });
             }
             simple.draw(&mut e, &view, &dv, &vb, &ib, 0, 6);
@@ -157,15 +161,15 @@ fn main() {
                 mapped_at_creation: false,
             });
             e.copy_texture_to_buffer(
-                wgpu::ImageCopyTexture {
+                wgpu::TexelCopyTextureInfo {
                     texture: &target,
                     mip_level: 0,
                     origin: wgpu::Origin3d::ZERO,
                     aspect: wgpu::TextureAspect::All,
                 },
-                wgpu::ImageCopyBuffer {
+                wgpu::TexelCopyBufferInfo {
                     buffer: &read,
-                    layout: wgpu::ImageDataLayout {
+                    layout: wgpu::TexelCopyBufferLayout {
                         offset: 0,
                         bytes_per_row: Some(256),
                         rows_per_image: Some(64),
@@ -181,9 +185,9 @@ fn main() {
             let sl = read.slice(..);
             let (tx, rx) = std::sync::mpsc::channel();
             sl.map_async(wgpu::MapMode::Read, move |r| tx.send(r).unwrap());
-            device.poll(wgpu::Maintain::Wait);
+            device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None });
             rx.recv().unwrap().unwrap();
-            let bytes = sl.get_mapped_range();
+            let bytes = sl.get_mapped_range().expect("mapped buffer range");
             let at = (32 * 64 + 32) * 4;
             let alpha = 224f32 / 255.;
             for k in 0..3 {

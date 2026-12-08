@@ -112,15 +112,15 @@ fn read_back(
     t: &Target,
 ) -> Vec<u8> {
     encoder.copy_texture_to_buffer(
-        wgpu::ImageCopyTexture {
+        wgpu::TexelCopyTextureInfo {
             texture: &t.texture,
             mip_level: 0,
             origin: wgpu::Origin3d::ZERO,
             aspect: wgpu::TextureAspect::All,
         },
-        wgpu::ImageCopyBuffer {
+        wgpu::TexelCopyBufferInfo {
             buffer: &t.read,
-            layout: wgpu::ImageDataLayout {
+            layout: wgpu::TexelCopyBufferLayout {
                 offset: 0,
                 bytes_per_row: Some(W * 4),
                 rows_per_image: Some(H),
@@ -136,7 +136,7 @@ fn read_back(
     let slice = t.read.slice(..);
     let (tx, rx) = std::sync::mpsc::channel();
     slice.map_async(wgpu::MapMode::Read, move |r| tx.send(r).unwrap());
-    device.poll(wgpu::Maintain::Wait);
+    device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None });
     rx.recv().unwrap().unwrap();
     let bytes = slice.get_mapped_range().to_vec();
     t.read.unmap();
@@ -226,6 +226,7 @@ fn render(
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                 view: &t.view,
                 resolve_target: None,
+                        depth_slice: None,
                 ops: wgpu::Operations {
                     load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
                     store: wgpu::StoreOp::Store,
@@ -234,6 +235,7 @@ fn render(
             depth_stencil_attachment: None,
             timestamp_writes: None,
             occlusion_query_set: None,
+                    multiview_mask: None,
         });
         pass.set_pipeline(pipeline);
         pass.set_bind_group(0, &bind, &[]);
@@ -253,8 +255,10 @@ fn main() {
             label: None,
             required_features: wgpu::Features::empty(),
             required_limits: wgpu::Limits::downlevel_defaults(),
+            experimental_features: wgpu::ExperimentalFeatures::disabled(),
+            memory_hints: wgpu::MemoryHints::Performance,
+            trace: wgpu::Trace::Off,
         },
-        None,
     ))
     .unwrap();
 
@@ -279,7 +283,7 @@ fn main() {
     });
     for layer in 0..LAYERS {
         queue.write_texture(
-            wgpu::ImageCopyTexture {
+            wgpu::TexelCopyTextureInfo {
                 texture: &sky,
                 mip_level: 0,
                 origin: wgpu::Origin3d {
@@ -290,7 +294,7 @@ fn main() {
                 aspect: wgpu::TextureAspect::All,
             },
             &layer_pixels(layer),
-            wgpu::ImageDataLayout {
+            wgpu::TexelCopyBufferLayout {
                 offset: 0,
                 bytes_per_row: Some(W * 4),
                 rows_per_image: Some(H),
@@ -379,20 +383,22 @@ fn main() {
     });
     let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
         label: Some("phase5 sky pipeline layout"),
-        bind_group_layouts: &[&layout],
-        push_constant_ranges: &[],
+        bind_group_layouts: &[Some(&layout)],
+        immediate_size: 0,
     });
     let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
         label: Some("phase5 sky"),
         layout: Some(&pipeline_layout),
         vertex: wgpu::VertexState {
             module: &module,
-            entry_point: "vs",
+            entry_point: Some("vs"),
+                compilation_options: Default::default(),
             buffers: &[],
         },
         fragment: Some(wgpu::FragmentState {
             module: &module,
-            entry_point: "fs",
+            entry_point: Some("fs"),
+                compilation_options: Default::default(),
             targets: &[Some(wgpu::ColorTargetState {
                 format: wgpu::TextureFormat::Rgba8Unorm,
                 blend: None,
@@ -402,7 +408,7 @@ fn main() {
         primitive: Default::default(),
         depth_stencil: None,
         multisample: Default::default(),
-        multiview: None,
+        multiview_mask: None,
     });
 
     // The production uniform layout: inv(16) time(4) celestial(4) celestial2(4)
@@ -418,11 +424,11 @@ fn main() {
     // eye against a cached tuple (0x79acbd..0x79acd4) but never lets it into a
     // ray direction, so any altitude difference in the output is a real defect.
     let sky_inverse = |eye: Vec3, reflected: bool| {
-        let view = Mat4::look_to_rh(eye, Vec3::new(0.2, 0.1, -1.).normalize(), Vec3::Y);
+        let view = glam::camera::rh::view::look_to_mat4(eye, Vec3::new(0.2, 0.1, -1.).normalize(), Vec3::Y);
         let mut rotation = view;
         rotation.w_axis = glam::Vec4::W;
         let projection = Mat4::from_scale(Vec3::new(-1., 1., 1.))
-            * Mat4::perspective_rh(70f32.to_radians(), W as f32 / H as f32, 1., 16000.);
+            * glam::camera::rh::proj::directx::perspective(70f32.to_radians(), W as f32 / H as f32, 1., 16000.);
         let inv = (projection * rotation).inverse();
         if reflected {
             Mat4::from_scale(Vec3::new(1., -1., 1.)) * inv
@@ -554,7 +560,7 @@ fn main() {
             _ => &black,
         };
         queue.write_texture(
-            wgpu::ImageCopyTexture {
+            wgpu::TexelCopyTextureInfo {
                 texture: &sky,
                 mip_level: 0,
                 origin: wgpu::Origin3d {
@@ -565,7 +571,7 @@ fn main() {
                 aspect: wgpu::TextureAspect::All,
             },
             image.as_raw(),
-            wgpu::ImageDataLayout {
+            wgpu::TexelCopyBufferLayout {
                 offset: 0,
                 bytes_per_row: Some(W * 4),
                 rows_per_image: Some(H),
@@ -597,9 +603,9 @@ fn main() {
             } else {
                 direction
             };
-            let view = Mat4::look_to_rh(Vec3::ZERO, direction, Vec3::Y);
+            let view = glam::camera::rh::view::look_to_mat4(Vec3::ZERO, direction, Vec3::Y);
             let projection = Mat4::from_scale(Vec3::new(-1., 1., 1.))
-                * Mat4::perspective_rh(60f32.to_radians(), 1., 1., 16000.);
+                * glam::camera::rh::proj::directx::perspective(60f32.to_radians(), 1., 1., 16000.);
             let inv = (projection * view).inverse();
             let inv = if mirrored {
                 Mat4::from_scale(Vec3::new(1., -1., 1.)) * inv

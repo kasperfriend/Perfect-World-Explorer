@@ -332,7 +332,7 @@ impl WaterNormalPool {
             for (mip_level, image) in levels.iter().enumerate() {
                 let (mip_width, mip_height) = image.dimensions();
                 queue.write_texture(
-                    wgpu::ImageCopyTexture {
+                    wgpu::TexelCopyTextureInfo {
                         texture: &texture,
                         mip_level: mip_level as u32,
                         origin: wgpu::Origin3d {
@@ -343,7 +343,7 @@ impl WaterNormalPool {
                         aspect: wgpu::TextureAspect::All,
                     },
                     image.as_raw(),
-                    wgpu::ImageDataLayout {
+                    wgpu::TexelCopyBufferLayout {
                         offset: 0,
                         bytes_per_row: Some(mip_width * 4),
                         rows_per_image: Some(mip_height),
@@ -683,8 +683,8 @@ impl WaterGpu {
             });
             let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some("water pipeline layout"),
-                bind_group_layouts: &[&layout],
-                push_constant_ranges: &[],
+                bind_group_layouts: &[Some(&layout)],
+                immediate_size: 0,
             });
             const ATTR: [wgpu::VertexAttribute; 5] = wgpu::vertex_attr_array![0=>Float32x3,1=>Float32x3,2=>Float32x2,3=>Float32x4,4=>Float32];
             let water_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -692,16 +692,18 @@ impl WaterGpu {
                 layout: Some(&pl),
                 vertex: wgpu::VertexState {
                     module: &shader,
-                    entry_point: "water_vs",
-                    buffers: &[wgpu::VertexBufferLayout {
+                    entry_point: Some("water_vs"),
+                compilation_options: Default::default(),
+                    buffers: &[Some(wgpu::VertexBufferLayout {
                         array_stride: std::mem::size_of::<crate::gpu::Vertex>() as u64,
                         step_mode: wgpu::VertexStepMode::Vertex,
                         attributes: &ATTR,
-                    }],
+                    })],
                 },
                 fragment: Some(wgpu::FragmentState {
                     module: &shader,
-                    entry_point: "water_fs",
+                    entry_point: Some("water_fs"),
+                compilation_options: Default::default(),
                     targets: &[Some(wgpu::ColorTargetState {
                         format,
                         blend: None,
@@ -714,25 +716,27 @@ impl WaterGpu {
                 },
                 depth_stencil: Some(wgpu::DepthStencilState {
                     format: wgpu::TextureFormat::Depth32Float,
-                    depth_write_enabled: true,
-                    depth_compare: wgpu::CompareFunction::GreaterEqual,
+                    depth_write_enabled: Some(true),
+                    depth_compare: Some(wgpu::CompareFunction::GreaterEqual),
                     stencil: Default::default(),
                     bias: Default::default(),
                 }),
                 multisample: Default::default(),
-                multiview: None,
+                multiview_mask: None,
             });
             let blit_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some("water background"),
                 layout: Some(&pl),
                 vertex: wgpu::VertexState {
                     module: &shader,
-                    entry_point: "blit_vs",
+                    entry_point: Some("blit_vs"),
+                compilation_options: Default::default(),
                     buffers: &[],
                 },
                 fragment: Some(wgpu::FragmentState {
                     module: &shader,
-                    entry_point: "blit_fs",
+                    entry_point: Some("blit_fs"),
+                compilation_options: Default::default(),
                     targets: &[Some(wgpu::ColorTargetState {
                         format,
                         blend: None,
@@ -742,7 +746,7 @@ impl WaterGpu {
                 primitive: Default::default(),
                 depth_stencil: None,
                 multisample: Default::default(),
-                multiview: None,
+                multiview_mask: None,
             });
             // The water edge alpha layout/pipelines are format-independent.
             let edge_layout = std::sync::Arc::new(device.create_bind_group_layout(
@@ -766,8 +770,8 @@ impl WaterGpu {
             });
             let edge_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some("water edge pipeline layout"),
-                bind_group_layouts: &[&edge_layout],
-                push_constant_ranges: &[],
+                bind_group_layouts: &[Some(&edge_layout)],
+                immediate_size: 0,
             });
             let make_edge = |stride, entry| {
                 device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -776,7 +780,7 @@ impl WaterGpu {
                     vertex: wgpu::VertexState {
                         module: &edge_shader,
                         entry_point: entry,
-                        buffers: &[wgpu::VertexBufferLayout {
+                        buffers: &[Some(wgpu::VertexBufferLayout {
                             array_stride: stride,
                             step_mode: wgpu::VertexStepMode::Vertex,
                             attributes: &[wgpu::VertexAttribute {
@@ -784,11 +788,12 @@ impl WaterGpu {
                                 offset: 0,
                                 shader_location: 0,
                             }],
-                        }],
+                        })],
                     },
                     fragment: Some(wgpu::FragmentState {
                         module: &edge_shader,
-                        entry_point: "fs",
+                        entry_point: Some("fs"),
+                compilation_options: Default::default(),
                         targets: &[Some(wgpu::ColorTargetState {
                             format,
                             blend: None,
@@ -801,13 +806,13 @@ impl WaterGpu {
                     },
                     depth_stencil: Some(wgpu::DepthStencilState {
                         format: wgpu::TextureFormat::Depth32Float,
-                        depth_write_enabled: false,
-                        depth_compare: wgpu::CompareFunction::GreaterEqual,
+                        depth_write_enabled: Some(false),
+                        depth_compare: Some(wgpu::CompareFunction::GreaterEqual),
                         stencil: Default::default(),
                         bias: Default::default(),
                     }),
                     multisample: Default::default(),
-                    multiview: None,
+                    multiview_mask: None,
                 })
             };
             let edge_near = make_edge(std::mem::size_of::<crate::gpu::Vertex>() as u64, "near_vs");
@@ -1165,13 +1170,13 @@ impl WaterGpu {
     }
     pub fn copy_scene_to_refraction(&self, e: &mut wgpu::CommandEncoder) {
         e.copy_texture_to_texture(
-            wgpu::ImageCopyTexture {
+            wgpu::TexelCopyTextureInfo {
                 texture: &self.targets.scene,
                 mip_level: 0,
                 origin: wgpu::Origin3d::ZERO,
                 aspect: wgpu::TextureAspect::All,
             },
-            wgpu::ImageCopyTexture {
+            wgpu::TexelCopyTextureInfo {
                 texture: &self.targets.refraction,
                 mip_level: 0,
                 origin: wgpu::Origin3d::ZERO,
@@ -1204,13 +1209,13 @@ impl WaterGpu {
     }
     pub fn copy_depth(&self, e: &mut wgpu::CommandEncoder, source: &wgpu::Texture) {
         e.copy_texture_to_texture(
-            wgpu::ImageCopyTexture {
+            wgpu::TexelCopyTextureInfo {
                 texture: source,
                 mip_level: 0,
                 origin: wgpu::Origin3d::ZERO,
                 aspect: wgpu::TextureAspect::DepthOnly,
             },
-            wgpu::ImageCopyTexture {
+            wgpu::TexelCopyTextureInfo {
                 texture: &self.targets.sample_depth,
                 mip_level: 0,
                 origin: wgpu::Origin3d::ZERO,
@@ -1225,13 +1230,13 @@ impl WaterGpu {
     }
     pub fn copy_terrain_depth(&self, e: &mut wgpu::CommandEncoder, source: &wgpu::Texture) {
         e.copy_texture_to_texture(
-            wgpu::ImageCopyTexture {
+            wgpu::TexelCopyTextureInfo {
                 texture: source,
                 mip_level: 0,
                 origin: wgpu::Origin3d::ZERO,
                 aspect: wgpu::TextureAspect::DepthOnly,
             },
-            wgpu::ImageCopyTexture {
+            wgpu::TexelCopyTextureInfo {
                 texture: &self.targets.terrain_depth,
                 mip_level: 0,
                 origin: wgpu::Origin3d::ZERO,
@@ -1251,6 +1256,7 @@ impl WaterGpu {
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view: target,
                     resolve_target: None,
+                        depth_slice: None,
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
                         store: wgpu::StoreOp::Store,
@@ -1259,6 +1265,7 @@ impl WaterGpu {
                 depth_stencil_attachment: None,
                 timestamp_writes: None,
                 occlusion_query_set: None,
+                    multiview_mask: None,
             });
             p.set_pipeline(&self.blit_pipeline);
             p.set_bind_group(0, &self.targets.bind, &[]);
@@ -1299,6 +1306,7 @@ impl WaterGpu {
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view: &target,
                     resolve_target: None,
+                        depth_slice: None,
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Load,
                         store: wgpu::StoreOp::Store,
@@ -1314,6 +1322,7 @@ impl WaterGpu {
                 }),
                 timestamp_writes: None,
                 occlusion_query_set: None,
+                    multiview_mask: None,
             });
             if let Some([x, y, width, height]) = scissor {
                 pass.set_scissor_rect(x, y, width, height);
@@ -1356,6 +1365,7 @@ impl WaterGpu {
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view: target,
                     resolve_target: None,
+                        depth_slice: None,
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Load,
                         store: wgpu::StoreOp::Store,
@@ -1371,6 +1381,7 @@ impl WaterGpu {
                 }),
                 timestamp_writes: None,
                 occlusion_query_set: None,
+                    multiview_mask: None,
             });
             p.set_pipeline(&self.water_pipeline);
             p.set_bind_group(0, &self.targets.bind, &[]);

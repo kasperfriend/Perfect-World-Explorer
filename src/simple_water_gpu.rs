@@ -97,7 +97,7 @@ impl SimpleWaterGpu {
                 for (level, img) in levels.iter().enumerate() {
                     let (w, h) = img.dimensions();
                     queue.write_texture(
-                        wgpu::ImageCopyTexture {
+                        wgpu::TexelCopyTextureInfo {
                             texture: &texture,
                             mip_level: level as u32,
                             origin: wgpu::Origin3d {
@@ -108,7 +108,7 @@ impl SimpleWaterGpu {
                             aspect: wgpu::TextureAspect::All,
                         },
                         img.as_raw(),
-                        wgpu::ImageDataLayout {
+                        wgpu::TexelCopyBufferLayout {
                             offset: 0,
                             bytes_per_row: Some(w * 4),
                             rows_per_image: Some(h),
@@ -221,16 +221,17 @@ impl SimpleWaterGpu {
         });
         let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: None,
-            bind_group_layouts: &[&layout],
-            push_constant_ranges: &[],
+            bind_group_layouts: &[Some(&layout)],
+            immediate_size: 0,
         });
         let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("simple water encoded blend"),
             layout: Some(&pl),
             vertex: wgpu::VertexState {
                 module: &shader,
-                entry_point: "vs",
-                buffers: &[wgpu::VertexBufferLayout {
+                entry_point: Some("vs"),
+                compilation_options: Default::default(),
+                buffers: &[Some(wgpu::VertexBufferLayout {
                     array_stride: std::mem::size_of::<crate::gpu::Vertex>() as u64,
                     step_mode: wgpu::VertexStepMode::Vertex,
                     attributes: &[
@@ -245,11 +246,12 @@ impl SimpleWaterGpu {
                             shader_location: 2,
                         },
                     ],
-                }],
+                })],
             },
             fragment: Some(wgpu::FragmentState {
                 module: &shader,
-                entry_point: "fs",
+                entry_point: Some("fs"),
+                compilation_options: Default::default(),
                 targets: &[Some(wgpu::ColorTargetState {
                     format: format.remove_srgb_suffix(),
                     blend: Some(wgpu::BlendState::ALPHA_BLENDING),
@@ -262,13 +264,13 @@ impl SimpleWaterGpu {
             },
             depth_stencil: Some(wgpu::DepthStencilState {
                 format: wgpu::TextureFormat::Depth32Float,
-                depth_write_enabled: false,
-                depth_compare: wgpu::CompareFunction::GreaterEqual,
+                depth_write_enabled: Some(false),
+                depth_compare: Some(wgpu::CompareFunction::GreaterEqual),
                 stencil: Default::default(),
                 bias: Default::default(),
             }),
             multisample: Default::default(),
-            multiview: None,
+            multiview_mask: None,
         });
         Self {
             pipeline,
@@ -318,6 +320,7 @@ impl SimpleWaterGpu {
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                 view: target,
                 resolve_target: None,
+                        depth_slice: None,
                 ops: wgpu::Operations {
                     load: wgpu::LoadOp::Load,
                     store: wgpu::StoreOp::Store,
@@ -333,6 +336,7 @@ impl SimpleWaterGpu {
             }),
             timestamp_writes: None,
             occlusion_query_set: None,
+                    multiview_mask: None,
         });
         p.set_pipeline(&self.pipeline);
         p.set_bind_group(0, &self.bind, &[]);
