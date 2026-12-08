@@ -87,8 +87,8 @@ impl Fsr1Gpu {
         });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("FSR 1 pipeline layout"),
-            bind_group_layouts: &[&layout],
-            push_constant_ranges: &[],
+            bind_group_layouts: &[Some(&layout)],
+            immediate_size: 0,
         });
         let pipeline = |entry_point| {
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -96,12 +96,15 @@ impl Fsr1Gpu {
                 layout: Some(&pipeline_layout),
                 vertex: wgpu::VertexState {
                     module: &shader,
-                    entry_point: "vs",
+                    entry_point: Some("vs"),
+                compilation_options: Default::default(),
                     buffers: &[],
+            cache: None,
                 },
                 fragment: Some(wgpu::FragmentState {
                     module: &shader,
                     entry_point,
+                compilation_options: Default::default(),
                     targets: &[Some(wgpu::ColorTargetState {
                         format,
                         blend: None,
@@ -111,7 +114,7 @@ impl Fsr1Gpu {
                 primitive: Default::default(),
                 depth_stencil: None,
                 multisample: Default::default(),
-                multiview: None,
+                multiview_mask: None,
             })
         };
         Self {
@@ -167,6 +170,7 @@ impl Fsr1Gpu {
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                 view: target,
                 resolve_target: None,
+                        depth_slice: None,
                 ops: wgpu::Operations {
                     load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
                     store: wgpu::StoreOp::Store,
@@ -175,6 +179,7 @@ impl Fsr1Gpu {
             depth_stencil_attachment: None,
             timestamp_writes: None,
             occlusion_query_set: None,
+                    multiview_mask: None,
         });
         pass.set_pipeline(pipeline);
         pass.set_bind_group(0, &group, &[]);
