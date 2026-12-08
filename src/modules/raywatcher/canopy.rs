@@ -1839,14 +1839,13 @@ fn phase_hg(cos_theta: f32, g: f32) -> f32 {
 }
 
 fn hash_noise(p: vec3<f32>) -> f32 {
-    // Two stable world-space scales break up the old almost-uniform fog sheet
-    // while keeping the density field smooth enough to avoid pixel-sized blobs.
-    // Keeping this field time-independent avoids a visible phase discontinuity
-    // when the old 8-bit frame counter wrapped every 256 frames.
-    let fine = sin(p.x * 0.0021) * sin(p.z * 0.0017) * sin(p.y * 0.0028);
-    let broad = sin(p.x * 0.00075) * sin(p.z * 0.00105);
-    let variation = clamp(fine * 0.65 + broad * 0.35, -1.0, 1.0);
-    return 0.62 + 0.38 * (0.5 + 0.5 * variation);
+    // A restrained, world-anchored density modulation avoids turning each
+    // visibility-map edge into a high-contrast noisy fog patch. Two broad
+    // waves retain natural variation with fewer transcendental operations
+    // than the former five-sine field.
+    let broad = sin(p.x * 0.00075 + p.z * 0.00105);
+    let fine = sin(p.x * 0.0021 - p.z * 0.0017 + p.y * 0.0028);
+    return 1.0 + 0.055 * broad + 0.025 * fine;
 }
 
 fn map_uv(world: vec3<f32>, center: vec3<f32>, right: vec3<f32>, up: vec3<f32>) -> vec2<f32> {
@@ -2124,10 +2123,10 @@ fn temporal_fog(@builtin(global_invocation_id) id: vec3<u32>) {
                 vec2<i32>(i32(fw) - 1, i32(fh) - 1)
             );
             let old_depth = textureLoad(history_depth, old_pixel, 0).x;
-            let relative_depth_error = abs(old_depth - expected_depth) / max(expected_depth, 1e-3);
+            let relative_depth_error = abs(old_depth - expected_depth) / max(expected_depth, 1e-5);
             let depth_matches = select(
                 old_depth <= 0.0,
-                old_depth > 0.0 && expected_depth > 0.0 && relative_depth_error <= 0.02,
+                old_depth > 0.0 && expected_depth > 0.0 && relative_depth_error <= 0.008,
                 current_depth > 0.0,
             );
             if depth_matches {
@@ -2153,7 +2152,7 @@ fn temporal_fog(@builtin(global_invocation_id) id: vec3<u32>) {
                     smoothstep(0.025, 0.12, transmittance_delta)
                 );
                 let clamped_old = clamp(old_value, lo - vec4<f32>(0.025), hi + vec4<f32>(0.025));
-                let history_weight = 0.80 * (1.0 - 0.85 * reactive);
+                let history_weight = 0.90 * (1.0 - 0.88 * reactive);
                 result = mix(current, clamped_old, history_weight);
             }
         }
@@ -2218,7 +2217,7 @@ fn fs(input: VOut) -> @location(0) vec4<f32> {
             let tap_depth = textureLoad(fog_depth, tap, 0).x;
             if (center_depth > 0.0 && tap_depth > 0.0) {
                 let dz = abs(center_depth - tap_depth) / max(center_depth, 1e-3);
-                if dz > 0.02 { continue; }
+                if dz > 0.008 { continue; }
             } else if (center_depth <= 0.0 && tap_depth > 0.0) {
                 continue;
             } else if (center_depth > 0.0 && tap_depth <= 0.0) {
@@ -2226,7 +2225,8 @@ fn fs(input: VOut) -> @location(0) vec4<f32> {
             }
             let delta = vec2<f32>(tap) - fog_pos;
             let spatial = exp(-0.5 * dot(delta, delta));
-            let depth_weight = select(1.0, exp(-abs(center_depth - tap_depth) * 80.0), center_depth > 0.0);
+            let relative_depth = abs(center_depth - tap_depth) / max(center_depth, 1e-5);
+            let depth_weight = select(1.0, exp(-relative_depth * 48.0), center_depth > 0.0);
             let weight = spatial * depth_weight;
             let value = textureLoad(fog_layer, tap, 0);
             scatter += value.rgb * weight;
@@ -2305,7 +2305,7 @@ mod tests {
     fn shared_celestial_visibility_maps_use_the_higher_768_square_resolution() {
         assert_eq!(super::SHAFT_MAP_SIZE, 768);
         assert!(gpu::CANOPY_SHADER.contains("id.x >= 768u || id.y >= 768u"));
-        assert!(gpu::CANOPY_SHADER.contains("let history_weight = 0.80 * (1.0 - 0.85 * reactive)"));
+        assert!(gpu::CANOPY_SHADER.contains("let history_weight = 0.90 * (1.0 - 0.88 * reactive)"));
         assert!(
             gpu::CANOPY_SHADER.contains("let transmittance_delta = abs(current.a - old_value.a)")
         );
@@ -2396,7 +2396,7 @@ mod tests {
         assert!(gpu::CANOPY_SHADER.contains("temporal.flags.w != 0u"));
         assert!(gpu::CANOPY_SHADER.contains("source_pixel = center - motion.xy"));
         assert!(gpu::CANOPY_SHADER.contains("previous_vp_times_current_inverse"));
-        assert!(gpu::CANOPY_SHADER.contains("relative_depth_error <= 0.02"));
+        assert!(gpu::CANOPY_SHADER.contains("relative_depth_error <= 0.008"));
         assert!(gpu::CANOPY_SHADER
             .contains("fn motion_reprojection_rejected(delta_x: f32, delta_y: f32) -> bool"));
         assert!(gpu::CANOPY_SHADER
@@ -2498,7 +2498,7 @@ mod tests {
     fn full_resolution_composite_uses_a_one_to_one_texel_mapping() {
         assert!(gpu::CANOPY_COMPOSITE_SHADER.contains("if all(full_dim == fog_dim)"));
         assert!(gpu::CANOPY_COMPOSITE_SHADER.contains("textureLoad(fog_layer, pixel, 0)"));
-        assert!(gpu::CANOPY_COMPOSITE_SHADER.contains("if dz > 0.02 { continue; }"));
+        assert!(gpu::CANOPY_COMPOSITE_SHADER.contains("if dz > 0.008 { continue; }"));
     }
 
     #[cfg(not(target_arch = "wasm32"))]
