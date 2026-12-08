@@ -130,57 +130,6 @@ pub fn moon_illumination(sun_direction: Vec3, moon_direction: Vec3) -> f32 {
     ((1.0 - sun.dot(moon).clamp(-1.0, 1.0)) * 0.5).clamp(0.0, 1.0)
 }
 
-/// Fraction of the solar disc that remains visible after overlap with the
-/// apparent lunar disc. Angular radii and separation use radians.
-pub fn solar_eclipse_visibility(
-    sun_direction: Vec3,
-    moon_direction: Vec3,
-    sun_angular_radius: f32,
-    moon_angular_radius: f32,
-) -> f32 {
-    let sun = sun_direction.normalize_or_zero();
-    let moon = moon_direction.normalize_or_zero();
-    let sun_radius = if sun_angular_radius.is_finite() {
-        sun_angular_radius.clamp(1.0e-5, 0.1)
-    } else {
-        0.00465
-    };
-    let moon_radius = if moon_angular_radius.is_finite() {
-        moon_angular_radius.clamp(1.0e-5, 0.1)
-    } else {
-        0.0045
-    };
-    if sun == Vec3::ZERO || moon == Vec3::ZERO {
-        return 1.0;
-    }
-    let separation = sun.dot(moon).clamp(-1.0, 1.0).acos();
-    if separation >= sun_radius + moon_radius {
-        return 1.0;
-    }
-    if moon_radius >= separation + sun_radius {
-        return 0.0;
-    }
-    if sun_radius >= separation + moon_radius {
-        return (1.0 - (moon_radius / sun_radius).powi(2)).clamp(0.0, 1.0);
-    }
-
-    let d2 = separation * separation;
-    let r2 = sun_radius * sun_radius;
-    let m2 = moon_radius * moon_radius;
-    let sun_angle = ((d2 + r2 - m2) / (2.0 * separation * sun_radius))
-        .clamp(-1.0, 1.0)
-        .acos();
-    let moon_angle = ((d2 + m2 - r2) / (2.0 * separation * moon_radius))
-        .clamp(-1.0, 1.0)
-        .acos();
-    let triangle = (-separation + sun_radius + moon_radius)
-        * (separation + sun_radius - moon_radius)
-        * (separation - sun_radius + moon_radius)
-        * (separation + sun_radius + moon_radius);
-    let overlap = r2 * sun_angle + m2 * moon_angle - 0.5 * triangle.max(0.0).sqrt();
-    (1.0 - overlap / (std::f32::consts::PI * r2)).clamp(0.0, 1.0)
-}
-
 /// Relative radiance delta with a shared floor, stable near black and
 /// responsive when either celestial source rises or sets.
 pub fn relative_radiance_change(old: Vec3, new: Vec3) -> f32 {
@@ -634,21 +583,8 @@ mod gpu {
                 0.00465
             };
             let moon_angular_radius = 0.0045;
-            // The moon can eclipse the sun even when moonlight shafts are
-            // disabled; source visibility is a celestial geometry concern,
-            // not a god-ray moon-toggle concern.
-            // The frame's moon_visible flag is intentionally suppressed while
-            // the sun is above the horizon (moon shafts are a night-only source).
-            // The moon disc can still cross the solar disc during daylight, so
-            // eclipse geometry must not depend on that shaft-visibility flag.
-            let eclipse_visibility = solar_eclipse_visibility(
-                sun_geometry_direction,
-                moon_geometry_direction,
-                sun_angular_radius,
-                moon_angular_radius,
-            );
             let sun_radiance = if sun_on {
-                frame.sun.colour * frame.sun.intensity * eclipse_visibility
+                frame.sun.colour * frame.sun.intensity
             } else {
                 Vec3::ZERO
             };
@@ -1235,19 +1171,6 @@ mod tests {
     #[test] fn exponential_steps_are_monotonic(){let d:Vec<_>=(0..32).map(|i|step_distance(i,0.5,32,2048.0)).collect();assert!(d.windows(2).all(|w|w[1]>w[0]));assert!(d[3]<204.8&&d[31]>1843.2);}
     #[test] fn phase_is_finite_and_positive(){for c in [-1.0,-0.5,0.0,0.5,1.0]{let v=phase_hg(c,0.65);assert!(v.is_finite()&&v>0.0);}}
     #[test] fn horizon_and_visibility_gate_sources(){assert!(source_enabled(true,0.2,false));assert!(!source_enabled(true,-0.2,false));assert!(!source_enabled(false,0.8,true));assert!(source_enabled(true,0.2,true));}
-    #[test]
-    fn lunar_disc_eclipses_solar_rays_by_angular_overlap() {
-        let sun = Vec3::Y;
-        let radius = 0.01;
-        assert!((solar_eclipse_visibility(sun, Vec3::Y, radius, radius)).abs() < 1.0e-6);
-        assert!((solar_eclipse_visibility(sun, Vec3::Y, radius, radius * 0.5) - 0.75).abs() < 1.0e-5);
-        assert_eq!(solar_eclipse_visibility(sun, Vec3::Y, radius, radius * 2.0), 0.0);
-        let separated = Vec3::new(radius * 3.0, 1.0, 0.0).normalize();
-        assert!((solar_eclipse_visibility(sun, separated, radius, radius) - 1.0).abs() < 1.0e-5);
-        assert_eq!(solar_eclipse_visibility(Vec3::ZERO, sun, radius, radius), 1.0);
-        assert_eq!(solar_eclipse_visibility(sun, sun, f32::NAN, radius), 0.0);
-    }
-
     #[test]
     fn lunar_illumination_tracks_new_quarter_and_full_moon_geometry() {
         let sun = Vec3::X;
