@@ -1187,25 +1187,20 @@ mod gpu {
                 celestial_sources_changed(self.previous_celestial_sources, celestial_sources);
 
             let quality = settings.canopy_sun_quality;
-            // The visibility maps are shared, but their refresh budget must not
-            // be owned by a disabled consumer. When both layers are active, use
-            // the faster cadence required by either one.
-            let sun_refresh_interval = match (fog_directional_active, godrays_active) {
-                (true, true) => quality
-                    .sun_refresh_frames()
-                    .min(settings.godrays_quality.sun_refresh_frames()),
-                (true, false) => quality.sun_refresh_frames(),
-                (false, true) => settings.godrays_quality.sun_refresh_frames(),
-                (false, false) => 1,
-            };
+            // Reuse the shared static maps for at most two frames when the
+            // light direction remains within half a map texel. Camera recentering
+            // and larger celestial changes still force an immediate rebuild.
             let sun_refresh = self.visibility.sun_requires_refresh(
                 frame.frame,
-                sun_refresh_interval,
+                LIGHT_MAP_MAX_AGE_FRAMES,
                 force_map_refresh,
+                sun_candidate.direction,
             );
-            let moon_refresh = self
-                .visibility
-                .moon_requires_refresh(frame.frame, force_map_refresh);
+            let moon_refresh = self.visibility.moon_requires_refresh(
+                frame.frame,
+                force_map_refresh,
+                moon_candidate.direction,
+            );
 
             let make_shaft_params = |transform: LightMapTransform| ShaftParams {
                 eye: transform.center.extend(1.0).to_array(),
