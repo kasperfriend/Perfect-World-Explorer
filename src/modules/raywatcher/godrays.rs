@@ -439,7 +439,11 @@ mod gpu {
     }
 
     impl GodRaysGpu {
-        pub(crate) fn new(device: &wgpu::Device, extent: (u32, u32), quality: GodRayQuality) -> Self {
+        pub(crate) fn new(
+            device: &wgpu::Device,
+            extent: (u32, u32),
+            quality: GodRayQuality,
+        ) -> Self {
             let march_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some("raywatcher independent volumetric god-ray march"),
                 source: wgpu::ShaderSource::Wgsl(MARCH_SHADER.into()),
