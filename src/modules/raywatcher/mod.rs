@@ -377,18 +377,21 @@ impl Raywatcher {
         let summary = if plan.trace && plan.effects.count() == 0 {
             let mut layers = Vec::new();
             if self.settings.canopy_fog_active() {
-                layers.push("canopy fog");
+                let scale = self.settings.canopy_resolution_scale.max(1);
+                layers.push(format!(
+                    "canopy fog {}x{}",
+                    plan.render.0.div_ceil(scale),
+                    plan.render.1.div_ceil(scale),
+                ));
             }
             if self.settings.godrays_active() {
-                layers.push("god rays");
+                layers.push(format!(
+                    "god rays {}x{}",
+                    plan.render.0.div_ceil(2),
+                    plan.render.1.div_ceil(2),
+                ));
             }
-            format!(
-                "{} | {} | {}x{} volume",
-                self.effective_mode().label(),
-                layers.join(" + "),
-                plan.render.0.div_ceil(2),
-                plan.render.1.div_ceil(2),
-            )
+            format!("{} | {}", self.effective_mode().label(), layers.join(" + "))
         } else if plan.trace {
             let mut volumetric = Vec::new();
             if self.settings.canopy_fog_active() {
