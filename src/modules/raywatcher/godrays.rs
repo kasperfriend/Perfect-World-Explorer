@@ -48,13 +48,13 @@ impl GodRayQuality {
             Self::High => 32,
         }
     }
-    /// Low uses half resolution, Medium uses 75% linear resolution, and High
-    /// uses full resolution to remove the visible 2x2 pixel blocks.
+    /// Low is a performance tier; Medium and High retain full pixel coverage
+    /// so shafts do not form visible blocks. High spends more work on the
+    /// integration itself (32 rather than 24 steps).
     pub const fn resolution_scale(self) -> f32 {
         match self {
             Self::Low => 0.5,
-            Self::Medium => 0.75,
-            Self::High => 1.0,
+            Self::Medium | Self::High => 1.0,
         }
     }
     /// Shared maps have a two-frame maximum age at every march quality;
@@ -1453,7 +1453,7 @@ mod tests {
         assert_eq!(GodRayQuality::Medium.steps(), 24);
         assert_eq!(GodRayQuality::High.steps(), 32);
         assert_eq!(GodRayQuality::Low.resolution_scale(), 0.5);
-        assert_eq!(GodRayQuality::Medium.resolution_scale(), 0.75);
+        assert_eq!(GodRayQuality::Medium.resolution_scale(), 1.0);
         assert_eq!(GodRayQuality::High.resolution_scale(), 1.0);
         assert_eq!(GodRayQuality::Low.sun_refresh_frames(), 2);
         assert_eq!(GodRayQuality::Medium.sun_refresh_frames(), 2);
