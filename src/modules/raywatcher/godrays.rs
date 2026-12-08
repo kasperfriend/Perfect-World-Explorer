@@ -1151,7 +1151,7 @@ fn godray_march(@builtin(global_invocation_id) id:vec3<u32>){
   surface_world=world;
   let surface_distance=distance(world,p.eye.xyz);
   // Reserve a receiver gap large enough to cover depth reconstruction and
-  // half-resolution sample jitter. A separate density fade removes its inner edge.
+  // half-resolution pixel reconstruction. A separate density fade removes its inner edge.
   max_dist=min(max_dist,max(surface_distance-max(4.0,surface_distance*0.01),0.0));
  }
  if(max_dist<=1.0){textureStore(out_rays,vec2<i32>(id.xy),vec4<f32>(0.0));return;}
