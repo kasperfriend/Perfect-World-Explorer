@@ -1137,17 +1137,12 @@ mod gpu {
                 settings.canopy_moon_shafts,
             ) && moon_dir.y
                 > super::super::frame::CELESTIAL_SHAFT_MIN_DIRECTION_Y;
-            let godray_moon_active = settings.godrays_enabled
-                && settings.godrays_moon_enabled
-                && frame.celestial_shafts.moon_visible
-                && moon_dir.y > super::super::frame::CELESTIAL_SHAFT_MIN_DIRECTION_Y;
             let moon_active = moon_visibility_needed(
                 frame.celestial_shafts.moon_visible,
                 settings.canopy_moon_shafts,
                 settings.godrays_enabled,
                 settings.godrays_moon_enabled,
             ) && moon_dir.y > super::super::frame::CELESTIAL_SHAFT_MIN_DIRECTION_Y;
-            debug_assert!(!godray_moon_active || moon_active);
             let force_map_refresh =
                 self.visibility
                     .camera_requires_refresh(eye, sun_active, moon_active);
