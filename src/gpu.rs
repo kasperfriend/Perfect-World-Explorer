@@ -4984,6 +4984,7 @@ impl Renderer {
         encoder: &mut wgpu::CommandEncoder,
         pass_kind: Pass,
         frustum: &[[f32; 4]; 6],
+        reflected: bool,
         hiz: Option<(&crate::hiz::Pyramid, [[f32; 4]; 4])>,
     ) {
         let slot = crate::world_objects::GpuPage::world_view_slot(pass_kind);
@@ -5001,6 +5002,7 @@ impl Renderer {
                 list,
                 frustum,
                 false,
+                reflected,
             );
             crate::world_objects::GpuPage::prepare_world_culled(
                 device, encoder, list, frustum, true, hiz,
@@ -5014,6 +5016,7 @@ impl Renderer {
                 list,
                 frustum,
                 true,
+                reflected,
             );
         } else {
             for page in local_pages {
@@ -5026,6 +5029,7 @@ impl Renderer {
                     pass_kind,
                     frustum,
                     false,
+                    reflected,
                 );
                 page.prepare_selected_culled(device, pass_kind, frustum, true);
                 page.prepare_selected_culled_bundles(
@@ -5036,6 +5040,7 @@ impl Renderer {
                     pass_kind,
                     frustum,
                     true,
+                    reflected,
                 );
             }
         }
@@ -5485,6 +5490,7 @@ impl Renderer {
                 Pass::Minimap
             },
             &frustum,
+            false,
             None,
         );
         self.draw_opaque(
@@ -7554,6 +7560,7 @@ impl Renderer {
             &mut e,
             main_pass,
             &frustum,
+            false,
             main_hiz,
         );
         self.draw_opaque(
@@ -7955,6 +7962,7 @@ impl Renderer {
                     &mut re,
                     Pass::Refraction,
                     &frustum,
+                    true,
                     None,
                 );
                 self.draw_opaque(
@@ -8034,6 +8042,7 @@ impl Renderer {
                     &mut re,
                     Pass::Refraction,
                     &frustum,
+                    true,
                     None,
                 );
                 self.draw_opaque(
@@ -8229,6 +8238,7 @@ impl Renderer {
                 &mut e,
                 Pass::Reflection,
                 &reflected_frustum,
+                true,
                 None,
             );
             self.draw_opaque(
