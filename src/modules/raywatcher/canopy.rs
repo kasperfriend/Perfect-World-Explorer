@@ -218,11 +218,14 @@ pub const fn moon_term_enabled(moon_visible: bool, moon_shafts: bool) -> bool {
 /// enabling moon god rays must not silently enable blue canopy fog shafts.
 pub const fn moon_visibility_needed(
     moon_visible: bool,
+    canopy_directional_active: bool,
     canopy_moon_shafts: bool,
-    godrays_enabled: bool,
+    godrays_active: bool,
     godrays_moon_enabled: bool,
 ) -> bool {
-    moon_visible && (canopy_moon_shafts || (godrays_enabled && godrays_moon_enabled))
+    moon_visible
+        && ((canopy_directional_active && canopy_moon_shafts)
+            || (godrays_active && godrays_moon_enabled))
 }
 
 pub use super::light_visibility::should_refresh_map;
@@ -1128,19 +1131,28 @@ mod gpu {
             let moon_dir = frame.celestial_shafts.moon_direction.normalize_or_zero();
             let sun_candidate = light_map_transform(eye, sun_dir);
             let moon_candidate = light_map_transform(eye, moon_dir);
-            let sun_active = sun_term_enabled(frame.celestial_shafts.sun_visible)
+            let fog_directional_active = run_fog
+                && settings.canopy_fog_density > 0.0
+                && settings.canopy_shaft_strength > 0.0;
+            let godrays_active = settings.godrays_enabled
+                && settings.godrays_intensity > 0.0
+                && settings.godrays_medium_density > 0.0;
+            let sun_source_visible = sun_term_enabled(frame.celestial_shafts.sun_visible)
                 && sun_dir.y > super::super::frame::SUN_SHAFT_MIN_DIRECTION_Y;
-            // The shared map is required if either consumer requests moonlight,
-            // but the fog shader must obey only the canopy-specific toggle.
-            let fog_moon_active = moon_term_enabled(
-                frame.celestial_shafts.moon_visible,
-                settings.canopy_moon_shafts,
-            ) && moon_dir.y
-                > super::super::frame::CELESTIAL_SHAFT_MIN_DIRECTION_Y;
+            // Shared map generation follows actual directional consumers, not
+            // merely their checkboxes. Ambient-only fog needs no celestial map.
+            let fog_sun_active = fog_directional_active && sun_source_visible;
+            let sun_active = (fog_directional_active || godrays_active) && sun_source_visible;
+            // The shared moon map is required if either effective consumer needs
+            // it, while the fog shader obeys only its own source toggle.
+            let fog_moon_active = fog_directional_active
+                && moon_term_enabled(frame.celestial_shafts.moon_visible, settings.canopy_moon_shafts)
+                && moon_dir.y > super::super::frame::CELESTIAL_SHAFT_MIN_DIRECTION_Y;
             let moon_active = moon_visibility_needed(
                 frame.celestial_shafts.moon_visible,
+                fog_directional_active,
                 settings.canopy_moon_shafts,
-                settings.godrays_enabled,
+                godrays_active,
                 settings.godrays_moon_enabled,
             ) && moon_dir.y > super::super::frame::CELESTIAL_SHAFT_MIN_DIRECTION_Y;
             let force_map_refresh =
@@ -1154,7 +1166,6 @@ mod gpu {
             // Canopy fog/shafts and volumetric god rays are independent layers.
             // Keep the canopy's own directional contribution when both are on;
             // the two layers are composited separately in the HDR destination.
-            let fog_sun_active = sun_active;
             let celestial_sources = (fog_sun_active, fog_moon_active);
             let celestial_changed =
                 celestial_sources_changed(self.previous_celestial_sources, celestial_sources);
@@ -1163,7 +1174,7 @@ mod gpu {
             // The visibility maps are shared, but their refresh budget must not
             // be owned by a disabled consumer. When both layers are active, use
             // the faster cadence required by either one.
-            let sun_refresh_interval = match (run_fog, settings.godrays_enabled) {
+            let sun_refresh_interval = match (fog_directional_active, godrays_active) {
                 (true, true) => quality
                     .sun_refresh_frames()
                     .min(settings.godrays_quality.sun_refresh_frames()),
@@ -2358,11 +2369,12 @@ mod tests {
 
     #[test]
     fn moon_map_is_shared_without_leaking_godrays_toggle_into_canopy() {
-        assert!(!moon_visibility_needed(true, false, false, true));
-        assert!(moon_visibility_needed(true, false, true, true));
-        assert!(!moon_visibility_needed(true, false, true, false));
-        assert!(moon_visibility_needed(true, true, false, false));
-        assert!(!moon_visibility_needed(false, true, true, true));
+        assert!(!moon_visibility_needed(true, false, false, false, true));
+        assert!(!moon_visibility_needed(true, false, false, true, false));
+        assert!(moon_visibility_needed(true, false, false, true, true));
+        assert!(!moon_visibility_needed(true, true, false, false, true));
+        assert!(moon_visibility_needed(true, true, true, false, false));
+        assert!(!moon_visibility_needed(false, true, true, true, true));
         assert!(!moon_term_enabled(true, false));
     }
 
