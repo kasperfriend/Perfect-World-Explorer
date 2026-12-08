@@ -5481,18 +5481,24 @@ impl RaywatcherGpu {
                     wgpu::Extent3d { width: rw.min(motion_coverage.width()), height: rh.min(motion_coverage.height()), depth_or_array_layers: 1 },
                 );
             }
-            if self.scene.counts.nodes > 0 && self.scene.counts.triangles > 0 {
+            let has_static_bvh =
+                self.scene.counts.nodes > 0 && self.scene.counts.triangles > 0;
+            let run_fog = settings.canopy_fog_active();
+            let run_godrays = has_static_bvh && settings.godrays_active();
+            if run_fog || run_godrays {
                 let render_extent = self.render_extent;
                 let canopy = self.canopy.get_or_insert_with(|| {
                     super::canopy::CanopyFogGpu::new(device, render_extent, settings.canopy_resolution_scale)
                 });
+                // Ambient fog is independent of the compute BVH. Canopy and
+                // godray directional shafts remain gated by static visibility.
                 canopy.record(
                     device, queue, encoder, &self.scene, params, settings,
-                    settings.canopy_fog_active(), has_object_mv, walker_rt_verts,
+                    run_fog, has_object_mv, walker_rt_verts,
                     &self.depth, &self.motion, &self.motion_coverage,
                     unjittered_vp, timestamp_queries,
                 );
-                if settings.godrays_active() {
+                if run_godrays {
                     let visibility = canopy.visibility_views();
                     let godrays = self.godrays.get_or_insert_with(|| {
                         super::godrays::GodRaysGpu::new(device, render_extent)
