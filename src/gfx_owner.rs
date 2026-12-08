@@ -1005,11 +1005,23 @@ impl Manager {
         view: &View,
         terrain: Option<crate::gfx_player::GroundHeightQuery<'_>>,
     ) -> &[EffectQuad] {
+        self.effect_geometry_with_ground(delta_ms, view, terrain).0
+    }
+
+    /// Advance owners once and return both frame-local geometry tables together.
+    /// Returning the two disjoint fields from this borrow avoids borrowing the
+    /// manager mutably for quads and then trying to borrow it again for meshes.
+    pub fn effect_geometry_with_ground(
+        &mut self,
+        delta_ms: u32,
+        view: &View,
+        terrain: Option<crate::gfx_player::GroundHeightQuery<'_>>,
+    ) -> (&[EffectQuad], &[crate::gfx_player::EffectMesh]) {
         self.frame_quads.clear();
         self.frame_meshes.clear();
         if !self.effects {
             crate::perf_timing::effect_quads(0);
-            return &self.frame_quads;
+            return (&self.frame_quads, &self.frame_meshes);
         }
         // Report only when one is due; the rows themselves allocate, so nothing
         // is collected on the frames between reports.
@@ -1184,7 +1196,7 @@ impl Manager {
         self.advance_scratch = advances;
         self.failure_scratch = failures;
         crate::perf_timing::effect_quads(self.frame_quads.len() as u64);
-        &self.frame_quads
+        (&self.frame_quads, &self.frame_meshes)
     }
 
     /// Current frame's already-advanced effect quads.
