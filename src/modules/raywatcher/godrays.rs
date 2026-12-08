@@ -1533,6 +1533,17 @@ mod tests {
         assert!(!source_direction_enabled(true, Vec3::ZERO, false));
         assert!(!source_direction_enabled(true, Vec3::splat(f32::NAN), true));
         assert!(source_direction_enabled(true, Vec3::Y, false));
+        assert!(source_direction_enabled(
+            true,
+            Vec3::new(1.0, super::frame::SUN_SHAFT_MIN_DIRECTION_Y + 0.001, 0.0)
+                .normalize(),
+            false,
+        ));
+        assert!(!source_direction_enabled(
+            true,
+            Vec3::new(1.0, 0.0, 0.0).normalize(),
+            false,
+        ));
         assert!(!source_direction_enabled(false, Vec3::Y, true));
     }
 
