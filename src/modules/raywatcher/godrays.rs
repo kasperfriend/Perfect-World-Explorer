@@ -10,29 +10,51 @@ use glam::{Mat4, Vec3};
 use std::time::Instant;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum GodRayQuality { Low, #[default] Medium, High }
+pub enum GodRayQuality {
+    Low,
+    #[default]
+    Medium,
+    High,
+}
 
 impl GodRayQuality {
     pub const ALL: [Self; 3] = [Self::Low, Self::Medium, Self::High];
     pub const fn label(self) -> &'static str {
-        match self { Self::Low => "Low", Self::Medium => "Medium", Self::High => "High" }
+        match self {
+            Self::Low => "Low",
+            Self::Medium => "Medium",
+            Self::High => "High",
+        }
     }
     pub const fn token(self) -> &'static str {
-        match self { Self::Low => "low", Self::Medium => "medium", Self::High => "high" }
+        match self {
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+        }
     }
     pub fn parse(value: &str) -> Option<Self> {
         match value.trim().to_ascii_lowercase().as_str() {
-            "low" => Some(Self::Low), "medium" | "med" => Some(Self::Medium),
-            "high" => Some(Self::High), _ => None,
+            "low" => Some(Self::Low),
+            "medium" | "med" => Some(Self::Medium),
+            "high" => Some(Self::High),
+            _ => None,
         }
     }
     pub const fn steps(self) -> u32 {
-        match self { Self::Low => 16, Self::Medium => 24, Self::High => 32 }
+        match self {
+            Self::Low => 16,
+            Self::Medium => 24,
+            Self::High => 32,
+        }
     }
     /// Shared light maps refresh at the cadence required by the active volume
     /// consumer; lower quality may reuse them for one additional frame.
     pub const fn sun_refresh_frames(self) -> u32 {
-        match self { Self::Low => 2, Self::Medium | Self::High => 1 }
+        match self {
+            Self::Low => 2,
+            Self::Medium | Self::High => 1,
+        }
     }
 }
 
