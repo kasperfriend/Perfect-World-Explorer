@@ -7755,17 +7755,16 @@ mod reflection_sampling_regression_tests {
 
     #[test]
     fn volumetrics_only_frames_are_marked_ready_for_the_host_compositor() {
-        let marker = "if plan.effects.count() == 0 && settings.volumetrics_active() {";
+        assert!(GPU_SOURCE.contains("let ambient_fog_fallback = self.dxr_failed"));
+        assert!(GPU_SOURCE.contains("&& settings.canopy_fog_active();"));
+        let marker = "if (plan.effects.count() == 0 || ambient_fog_fallback) && settings.volumetrics_active() {";
         let branch = GPU_SOURCE
             .split(&marker)
             .nth(1)
-            .expect("volumetrics-only record path")
+            .expect("volumetrics-only or DXR-fallback record path")
             .split("// Build the 1:1 depth-anchored G-buffer")
             .next()
             .expect("volumetrics-only branch body");
-        assert!(branch.contains("let ambient_fog_fallback = self.dxr_failed"));
-        assert!(branch.contains("&& settings.canopy_fog_active();"));
-        assert!(branch.contains("(plan.effects.count() == 0 || ambient_fog_fallback)"));
         assert!(branch.contains("let has_static_bvh ="));
         assert!(branch.contains("let run_fog = settings.canopy_fog_active();"));
         assert!(branch.contains("let run_godrays = has_static_bvh && settings.godrays_active();"));
