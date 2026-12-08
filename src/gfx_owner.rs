@@ -407,6 +407,8 @@ pub struct Manager {
     players_waiting: std::collections::VecDeque<u64>,
     /// Reused world-space quads published by the latest effect tick.
     frame_quads: Vec<EffectQuad>,
+    /// Shared per-frame model meshes referenced by quad mesh indices.
+    frame_meshes: Vec<crate::gfx_player::EffectMesh>,
     /// Reused owner work lists; their capacities follow the largest live world.
     advance_scratch: Vec<OwnerAdvance>,
     failure_scratch: Vec<Option<String>>,
@@ -542,7 +544,8 @@ fn census_row(path: &str, quads: &[EffectQuad], clock: f32) -> CensusRow {
             (corners[0][1] + corners[1][1] + corners[2][1] + corners[3][1]) / 4.,
             (corners[0][2] + corners[1][2] + corners[2][2] + corners[3][2]) / 4.,
         ];
-        row.texture = quad.texture.to_string();
+        row.texture = crate::gfx_player::effect_texture_path(quad.texture_id)
+            .unwrap_or_else(|| format!("<invalid texture id {}>", quad.texture_id));
         row.source = quad.source_blend;
         row.destination = quad.destination_blend;
         row.alpha = quad.color[3];
@@ -612,6 +615,7 @@ impl Manager {
             owners: Vec::new(),
             players_waiting: std::collections::VecDeque::new(),
             frame_quads: Vec::new(),
+            frame_meshes: Vec::new(),
             advance_scratch: Vec::new(),
             failure_scratch: Vec::new(),
             census_scratch: Vec::new(),
@@ -847,6 +851,7 @@ impl Manager {
         self.owners.clear();
         self.players_waiting.clear();
         self.frame_quads.clear();
+        self.frame_meshes.clear();
         self.index.clear();
     }
 
@@ -932,6 +937,7 @@ impl Manager {
         }
         self.players_waiting.clear();
         self.frame_quads.clear();
+        self.frame_meshes.clear();
         for owner in &mut self.owners {
             owner.player = None;
             owner.player_queued = false;
@@ -1000,6 +1006,7 @@ impl Manager {
         terrain: Option<crate::gfx_player::GroundHeightQuery<'_>>,
     ) -> &[EffectQuad] {
         self.frame_quads.clear();
+        self.frame_meshes.clear();
         if !self.effects {
             return &self.frame_quads;
         }
@@ -1143,7 +1150,18 @@ impl Manager {
                     if let Some(rows) = rows.as_mut() {
                         rows.push(census_row(&owner.request.path, quads, player.clock_ms()));
                     }
-                    self.frame_quads.extend_from_slice(quads);
+                    let mesh_base = u32::try_from(self.frame_meshes.len())
+                        .expect("world effect mesh table exceeds u32 indexing");
+                    self.frame_meshes.extend(player.mesh_table().iter().cloned());
+                    for source in quads {
+                        let mut quad = *source;
+                        if let Some(index) = quad.mesh_index.as_mut() {
+                            *index = mesh_base
+                                .checked_add(*index)
+                                .expect("world effect mesh index overflow");
+                        }
+                        self.frame_quads.push(quad);
+                    }
                 }
                 advance_cursor += 1;
             }
@@ -1169,9 +1187,15 @@ impl Manager {
         &self.frame_quads
     }
 
+    /// Shared model meshes referenced by the published frame's quad indices.
+    pub fn mesh_table(&self) -> &[crate::gfx_player::EffectMesh] {
+        &self.frame_meshes
+    }
+
     /// Discard the published frame when its view could not be reconstructed.
     pub fn clear_quads(&mut self) {
         self.frame_quads.clear();
+        self.frame_meshes.clear();
     }
 
     /// Build the animated root for one visible owner, at most one per call, and
