@@ -6294,15 +6294,27 @@ impl Renderer {
                         state.moon_elevation,
                     );
                 crate::modules::raywatcher::frame::CelestialShafts {
-                    sun_direction: Vec3::from_array(crate::sky_celestial::direction(
-                        state.sun_elevation,
-                        state.azimuth,
-                    ))
+                    sun_direction: Vec3::from_array(
+                        crate::sky_celestial::center_direction(
+                            crate::sky_celestial::DiscKind::Sun,
+                            &state,
+                            state.night_strength,
+                        )
+                        .unwrap_or_else(|_| {
+                            crate::sky_celestial::direction(state.sun_elevation, state.azimuth)
+                        }),
+                    )
                     .normalize_or_zero(),
-                    moon_direction: Vec3::from_array(crate::sky_celestial::direction(
-                        state.moon_elevation,
-                        state.azimuth,
-                    ))
+                    moon_direction: Vec3::from_array(
+                        crate::sky_celestial::center_direction(
+                            crate::sky_celestial::DiscKind::Moon,
+                            &state,
+                            state.night_strength,
+                        )
+                        .unwrap_or_else(|_| {
+                            crate::sky_celestial::direction(state.moon_elevation, state.azimuth)
+                        }),
+                    )
                     .normalize_or_zero(),
                     sun_visible,
                     moon_visible,
