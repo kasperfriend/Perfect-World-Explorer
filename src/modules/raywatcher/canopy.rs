@@ -2377,8 +2377,7 @@ mod tests {
         assert!(first < 0.01);
         assert!(second - first < last - middle);
         assert!(last < 1.0 && last > 0.8);
-        assert!(step_distribution(0, 0.0, steps)
-            < step_distribution(0, 1.0, steps));
+        assert!(step_distribution(0, 0.0, steps) < step_distribution(0, 1.0, steps));
         let first_segment_end = (1.0_f32 / steps as f32).powf(1.65);
         assert!((step_distribution(0, 1.0, steps) - first_segment_end).abs() < 1e-6);
     }
@@ -2407,17 +2406,21 @@ mod tests {
         );
         assert!(gpu::CANOPY_SHADER
             .contains("let base_density = (height_density + pocket_density) * distance_fade;"));
-        assert!(gpu::CANOPY_SHADER.contains("let general_height = smoothstep(0.0, 180.0, height_below_ceiling);"));
-        assert!(!gpu::CANOPY_SHADER.contains("exp(-max(height_below_ceiling - 180.0, 0.0) / 1800.0)"));
-        assert!(gpu::CANOPY_SHADER.contains("let lowland_band = smoothstep("));
         assert!(gpu::CANOPY_SHADER
-            .contains("let haze_density = distance_fade * fog.profiles.y;"));
+            .contains("let general_height = smoothstep(0.0, 180.0, height_below_ceiling);"));
+        assert!(
+            !gpu::CANOPY_SHADER.contains("exp(-max(height_below_ceiling - 180.0, 0.0) / 1800.0)")
+        );
+        assert!(gpu::CANOPY_SHADER.contains("let lowland_band = smoothstep("));
+        assert!(gpu::CANOPY_SHADER.contains("let haze_density = distance_fade * fog.profiles.y;"));
         assert!(!gpu::CANOPY_SHADER
             .contains("let haze_density = distance_fade * general_height * fog.profiles.y;"));
         assert!(gpu::CANOPY_SHADER.contains("let pocket_mask = smoothstep("));
         assert!(!gpu::CANOPY_SHADER.contains("fn hash_noise("));
         assert!(!gpu::CANOPY_SHADER.contains("hash_noise(world)"));
-        assert!(gpu::CANOPY_SHADER.contains("let density = fog.fog.x * (base_density + haze_density);"));
+        assert!(
+            gpu::CANOPY_SHADER.contains("let density = fog.fog.x * (base_density + haze_density);")
+        );
         assert!(!gpu::CANOPY_SHADER.contains("frame_index & 255u"));
         assert!(gpu::CANOPY_SHADER.contains("fog.ambient_colour.rgb * 0.72"));
         assert!(gpu::CANOPY_SHADER.contains("vec3<f32>(0.18, 0.21, 0.26)"));
@@ -2432,8 +2435,7 @@ mod tests {
         assert_eq!(fog_height_density(2400.0), 1.0);
         assert_eq!(fog_height_density(f32::NAN), 0.0);
 
-        let optical_depth =
-            fog_extinction_coefficient(1.0) * fog_height_density(2400.0) * 1200.0;
+        let optical_depth = fog_extinction_coefficient(1.0) * fog_height_density(2400.0) * 1200.0;
         let transmittance = (-optical_depth).exp();
         assert!((optical_depth - 1.8).abs() < 1e-6);
         assert!((transmittance - (-1.8_f32).exp()).abs() < 1e-6);
@@ -2698,10 +2700,12 @@ mod tests {
     fn foliage_mask_uses_fractional_bilinear_coverage() {
         assert!(gpu::CANOPY_SHADER.contains("fn alpha_mask_bit("));
         assert!(gpu::CANOPY_SHADER.contains("let inv_dir = safe_inv_dir(direction);"));
-        assert!(gpu::CANOPY_SHADER.contains("closest_hit(origin, direction, inv_dir, t_min, shaft.map.y)"));
+        assert!(gpu::CANOPY_SHADER
+            .contains("closest_hit(origin, direction, inv_dir, t_min, shaft.map.y)"));
         assert!(gpu::CANOPY_SHADER.contains("fn alpha_mask_coverage("));
         assert!(gpu::CANOPY_SHADER.contains("vec2<f32>(s, t) * 7.0 - vec2<f32>(0.5)"));
-        assert!(gpu::CANOPY_SHADER.contains("return clamp(mix(mix(a, b, f.x), mix(c, d, f.x), f.y), 0.0, 1.0);"));
+        assert!(gpu::CANOPY_SHADER
+            .contains("return clamp(mix(mix(a, b, f.x), mix(c, d, f.x), f.y), 0.0, 1.0);"));
         assert!(gpu::CANOPY_SHADER.contains("* mask_coverage;"));
         assert!(!gpu::CANOPY_SHADER.contains("fn alpha_mask_filled("));
     }
@@ -2800,7 +2804,9 @@ mod tests {
         assert!(loop_body[sun_branch..].contains("let sun_uv = sun_uv_origin + sun_uv_step * t;"));
         assert!(!loop_body[sun_branch..].contains("map_uv("));
         let moon_branch = loop_body.find("if moon_on {").expect("moon branch");
-        assert!(loop_body[moon_branch..].contains("let moon_uv = moon_uv_origin + moon_uv_step * t;"));
+        assert!(
+            loop_body[moon_branch..].contains("let moon_uv = moon_uv_origin + moon_uv_step * t;")
+        );
         assert!(!loop_body[moon_branch..].contains("map_uv("));
         assert!(
             before_loop.contains("let start_distance = clamp(fog.map_data.z, 0.0, max_distance)")
@@ -2808,16 +2814,17 @@ mod tests {
         assert!(before_loop.contains("if max_distance <= start_distance"));
         assert!(loop_body.contains("let t = 0.5 * (t0 + t1);"));
         assert!(loop_body.contains("pow("));
-        assert!(shader.contains("var visibility = map_visibility(sun_map, sun_uv, sun_sample_depth);"));
-        assert!(shader.contains("var visibility = map_visibility(moon_map, moon_uv, moon_sample_depth);"));
+        assert!(
+            shader.contains("var visibility = map_visibility(sun_map, sun_uv, sun_sample_depth);")
+        );
+        assert!(shader
+            .contains("var visibility = map_visibility(moon_map, moon_uv, moon_sample_depth);"));
         assert!(shader.contains("visibility = pow(visibility, max(fog.fog.z, 0.001));"));
         assert!(!shader.contains("* fog.fog.z"));
         assert!(shader.contains("let shaft_enabled = fog.fog.z > 0.0;"));
         assert!(shader.contains("fog.ambient_colour.rgb * 0.72"));
         assert!(rust_source.contains("ambient_colour: frame.fog_ambient"));
-        let ambient_source = shader
-            .find("fog.ambient_colour.rgb * 0.72")
-            .unwrap();
+        let ambient_source = shader.find("fog.ambient_colour.rgb * 0.72").unwrap();
         let sun_scatter = shader
             .find("source += fog.sun_colour.rgb * sun_phase * visibility;")
             .unwrap();
