@@ -1366,7 +1366,16 @@ mod tests {
             .unwrap_or_else(|error| panic!("{label} WGSL validation failed: {error:?}"));
         }
     }
-    #[test] fn quality_steps(){assert_eq!(GodRayQuality::Low.steps(),16);assert_eq!(GodRayQuality::Medium.steps(),24);assert_eq!(GodRayQuality::High.steps(),32);assert_eq!(GodRayQuality::Low.sun_refresh_frames(),2);assert_eq!(GodRayQuality::High.sun_refresh_frames(),1);}
+
+    #[test]
+    fn quality_steps() {
+        assert_eq!(GodRayQuality::Low.steps(), 16);
+        assert_eq!(GodRayQuality::Medium.steps(), 24);
+        assert_eq!(GodRayQuality::High.steps(), 32);
+        assert_eq!(GodRayQuality::Low.sun_refresh_frames(), 2);
+        assert_eq!(GodRayQuality::High.sun_refresh_frames(), 1);
+    }
+
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn visibility_sampling_preserves_silhouettes_and_full_segment_integration() {
@@ -1376,10 +1385,18 @@ mod tests {
         assert!(gpu::MARCH_SHADER.contains("fn atmospheric_variation("));
         assert!(gpu::MARCH_SHADER.contains("fn world_noise_2d("));
         assert!(gpu::MARCH_SHADER.contains("atmospheric_variation(world-wind_offset)"));
-        assert!(gpu::MARCH_SHADER.contains("let wind_offset=vec3<f32>(f32(p.quality.x)*0.003,0.0,f32(p.quality.x)*0.0012)"));
-        assert!(gpu::MARCH_SHADER.contains("let penumbra_texels=blocker_gap*angular_radius*f32(dim.x)/p.config.x"));
-        assert!(gpu::MARCH_SHADER.contains("let gap_a=select(max(a*p.config.y-depth,0.0),0.0,a>=1.0)"));
-        assert!(gpu::MARCH_SHADER.contains("let penumbra=mix(mix(pen_a,pen_b,f.x),mix(pen_c,pen_d,f.x),f.y)"));
+        assert!(gpu::MARCH_SHADER.contains(
+            "let wind_offset=vec3<f32>(f32(p.quality.x)*0.003,0.0,f32(p.quality.x)*0.0012)"
+        ));
+        assert!(gpu::MARCH_SHADER.contains(
+            "let penumbra_texels=blocker_gap*angular_radius*f32(dim.x)/p.config.x"
+        ));
+        assert!(gpu::MARCH_SHADER.contains(
+            "let gap_a=select(max(a*p.config.y-depth,0.0),0.0,a>=1.0)"
+        ));
+        assert!(gpu::MARCH_SHADER.contains(
+            "let penumbra=mix(mix(pen_a,pen_b,f.x),mix(pen_c,pen_d,f.x),f.y)"
+        ));
         assert!(gpu::MARCH_SHADER.contains("angular_radius:f32"));
         assert!(gpu::MARCH_SHADER.contains("p.scattering.z"));
         assert!(gpu::MARCH_SHADER.contains("p.scattering.w"));
@@ -1387,10 +1404,17 @@ mod tests {
         assert!(gpu::MARCH_SHADER.contains("let nearest_mix=mix(0.45,0.10,penumbra)"));
         assert!(gpu::MARCH_SHADER.contains("fn static_tap_visibility("));
         assert!(gpu::MARCH_SHADER.contains("let n0=textureLoad(tex,clamp(base+vec2<i32>(-2,0)"));
-        assert!(gpu::MARCH_SHADER.contains("return vec3<f32>(mix(average,nearest,edge*nearest_mix)*fade,(all_hi-all_lo)*fade,penumbra*fade)"));
+        assert!(gpu::MARCH_SHADER.contains(
+            "return vec3<f32>(mix(average,nearest,edge*nearest_mix)*fade,(all_hi-all_lo)*fade,penumbra*fade)"
+        ));
         assert!(gpu::MARCH_SHADER.contains("smoothstep(0.008,0.16,contrast)"));
         assert!(gpu::MARCH_SHADER.contains("fn footprint_fade("));
-        assert_eq!(gpu::MARCH_SHADER.matches("let fade=footprint_fade(uv,dim);").count(), 2);
+        assert_eq!(
+            gpu::MARCH_SHADER
+                .matches("let fade=footprint_fade(uv,dim);")
+                .count(),
+            2
+        );
         assert!(gpu::MARCH_SHADER.contains("let t1=pow(u1,1.45)*max_dist"));
         assert!(gpu::MARCH_SHADER.contains("let ds=max(t1-t0,0.0)"));
         assert!(gpu::MARCH_SHADER.contains("Interleaved-gradient noise"));
@@ -1398,7 +1422,9 @@ mod tests {
         assert!(gpu::MARCH_SHADER.contains("let sun_phase_primary"));
         assert!(gpu::MARCH_SHADER.contains("let sun_phase_mid"));
         assert!(gpu::MARCH_SHADER.contains("let sun_phase_broad"));
-        assert!(gpu::MARCH_SHADER.contains("let distance_softening=smoothstep(max_dist*0.15,max_dist*0.90,t)"));
+        assert!(gpu::MARCH_SHADER.contains(
+            "let distance_softening=smoothstep(max_dist*0.15,max_dist*0.90,t)"
+        ));
         assert!(gpu::MARCH_SHADER.contains("let primary_weight=mix(0.70,0.42,softening)"));
         assert!(gpu::MARCH_SHADER.contains("lunar_illumination*("));
         assert!(gpu::MARCH_SHADER.contains("bitcast<u32>(i32(p.x))"));
@@ -1418,9 +1444,31 @@ mod tests {
         assert!(old.dot(changed) < 0.99995);
     }
 
-    #[test] fn exponential_steps_are_monotonic(){let d:Vec<_>=(0..32).map(|i|step_distance(i,0.5,32,2048.0)).collect();assert!(d.windows(2).all(|w|w[1]>w[0]));assert!(d[3]<204.8&&d[31]>1843.2);}
-    #[test] fn phase_is_finite_and_positive(){for c in [-1.0,-0.5,0.0,0.5,1.0]{let v=phase_hg(c,0.65);assert!(v.is_finite()&&v>0.0);}}
-    #[test] fn horizon_and_visibility_gate_sources(){assert!(source_enabled(true,0.2,false));assert!(!source_enabled(true,-0.2,false));assert!(!source_enabled(false,0.8,true));assert!(source_enabled(true,0.2,true));}
+    #[test]
+    fn exponential_steps_are_monotonic() {
+        let distances: Vec<_> = (0..32)
+            .map(|i| step_distance(i, 0.5, 32, 2048.0))
+            .collect();
+        assert!(distances.windows(2).all(|window| window[1] > window[0]));
+        assert!(distances[3] < 204.8 && distances[31] > 1843.2);
+    }
+
+    #[test]
+    fn phase_is_finite_and_positive() {
+        for cosine in [-1.0, -0.5, 0.0, 0.5, 1.0] {
+            let value = phase_hg(cosine, 0.65);
+            assert!(value.is_finite() && value > 0.0);
+        }
+    }
+
+    #[test]
+    fn horizon_and_visibility_gate_sources() {
+        assert!(source_enabled(true, 0.2, false));
+        assert!(!source_enabled(true, -0.2, false));
+        assert!(!source_enabled(false, 0.8, true));
+        assert!(source_enabled(true, 0.2, true));
+    }
+
     #[test]
     fn invalid_celestial_directions_never_enable_a_light_source() {
         assert!(!source_direction_enabled(true, Vec3::ZERO, false));
@@ -1428,6 +1476,7 @@ mod tests {
         assert!(source_direction_enabled(true, Vec3::Y, false));
         assert!(!source_direction_enabled(false, Vec3::Y, true));
     }
+
     #[test]
     fn lunar_illumination_tracks_new_quarter_and_full_moon_geometry() {
         let sun = Vec3::X;
@@ -1453,13 +1502,27 @@ mod tests {
         assert_eq!(temporal_history_weight(f32::NAN, 0.0), 0.0);
     }
 
-    #[test] fn temporal_rejection_is_bounded(){assert!(reject_history(0.0,0.0,true,false));assert!(reject_history(0.0,0.0,false,true));assert!(reject_history(49.0,0.0,false,false));assert!(!reject_history(2.0,3.0,false,false));}
-    #[test] fn distance_is_sanitised(){assert_eq!(effective_distance(f32::NAN,5000.0),DEFAULT_DISTANCE);assert_eq!(effective_distance(100.0,5000.0),MIN_DISTANCE);assert_eq!(effective_distance(5000.0,1200.0),1200.0);}
-    #[test] fn march_stops_before_solid_receivers(){
-        assert_eq!(stop_before_surface(2048.0,1000.0),998.0);
-        assert_eq!(stop_before_surface(400.0,1000.0),400.0);
-        assert_eq!(stop_before_surface(100.0,20.0),19.5);
-        assert_eq!(stop_before_surface(100.0,0.0),100.0);
-        assert_eq!(stop_before_surface(100.0,f32::NAN),100.0);
+    #[test]
+    fn temporal_rejection_is_bounded() {
+        assert!(reject_history(0.0, 0.0, true, false));
+        assert!(reject_history(0.0, 0.0, false, true));
+        assert!(reject_history(49.0, 0.0, false, false));
+        assert!(!reject_history(2.0, 3.0, false, false));
+    }
+
+    #[test]
+    fn distance_is_sanitised() {
+        assert_eq!(effective_distance(f32::NAN, 5000.0), DEFAULT_DISTANCE);
+        assert_eq!(effective_distance(100.0, 5000.0), MIN_DISTANCE);
+        assert_eq!(effective_distance(5000.0, 1200.0), 1200.0);
+    }
+
+    #[test]
+    fn march_stops_before_solid_receivers() {
+        assert_eq!(stop_before_surface(2048.0, 1000.0), 998.0);
+        assert_eq!(stop_before_surface(400.0, 1000.0), 400.0);
+        assert_eq!(stop_before_surface(100.0, 20.0), 19.5);
+        assert_eq!(stop_before_surface(100.0, 0.0), 100.0);
+        assert_eq!(stop_before_surface(100.0, f32::NAN), 100.0);
     }
 }
