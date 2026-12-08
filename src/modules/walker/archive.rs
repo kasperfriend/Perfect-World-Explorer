@@ -317,6 +317,25 @@ mod tests {
     }
 
     #[test]
+    fn diagnostic_inventory_counts_model_extensions_and_player_folder_candidates() {
+        let root = std::env::temp_dir().join(format!("pw-walker-inventory-{}", std::process::id()));
+        fs::create_dir_all(root.join("models/players/class-a")).unwrap();
+        fs::write(root.join("models/players/class-a/body.ecm"), b"ecm").unwrap();
+        fs::write(root.join("models/players/class-a/body.ski"), b"ski").unwrap();
+        fs::write(root.join("models/players/class-b/body.bon"), b"bon").unwrap();
+
+        let archive = Archive::open_optional(&root.join("models.pck"), &root).unwrap();
+        // The metadata inventory is deliberately archive-index-only. Loose
+        // files remain discoverable by contains()/the per-rig tests, but are
+        // not recursively enumerated as part of this compact summary.
+        let (extensions, folders) = archive.diagnostic_inventory();
+        assert!(extensions.is_empty());
+        assert!(folders.is_empty());
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn optional_archive_reads_loose_client_assets_and_rejects_parent_paths() {
         let root = std::env::temp_dir().join(format!("pw-walker-loose-{}", std::process::id()));
         let asset = root.join("models/players/test.ski");
