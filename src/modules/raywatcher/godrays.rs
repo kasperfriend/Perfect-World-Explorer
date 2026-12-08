@@ -1348,7 +1348,11 @@ struct VOut{@builtin(position) pos:vec4<f32>};
   if((z<=0.0)!=(tap_z<=0.0)){continue;}
   let relative_depth=abs(z-tap_z)/max(z,1e-5);
   if(z>0.0&&relative_depth>0.008){continue;}
-  let spatial=exp(-0.5*f32(x*x+y*y));let depth_w=select(1.0,exp(-relative_depth*48.0),z>0.0);
+  // The 3x3 integer footprint has only three exact Gaussian weights.
+  // Use their constants instead of evaluating exp nine times per output pixel.
+  let radius_sq=f32(x*x+y*y);
+  let spatial=select(select(1.0,0.60653066,radius_sq>0.0),0.36787945,radius_sq>1.0);
+  let depth_w=select(1.0,exp(-relative_depth*48.0),z>0.0);
   let w=spatial*depth_w;sum+=textureLoad(rays,tap,0).rgb*w;weight+=w;
  }}
  let rgb=select(vec3<f32>(0.0),sum/max(weight,1e-5),weight>1e-5);
@@ -1475,6 +1479,9 @@ mod tests {
         assert!(gpu::COMPOSITE_SHADER
             .contains("relative_depth=abs(z-tap_z)/max(z,1e-5)"));
         assert!(gpu::COMPOSITE_SHADER.contains("relative_depth>0.008"));
+        assert!(gpu::COMPOSITE_SHADER.contains("0.60653066"));
+        assert!(gpu::COMPOSITE_SHADER.contains("0.36787945"));
+        assert!(!gpu::COMPOSITE_SHADER.contains("exp(-0.5*f32(x*x+y*y))"));
         assert!(gpu::TEMPORAL_SHADER
             .contains("let relative_change=length(current.rgb-old_unclamped.rgb)"));
         assert!(gpu::TEMPORAL_SHADER.contains("if(clip.w>1e-5)"));
