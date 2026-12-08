@@ -48,8 +48,6 @@ impl GodRayQuality {
             Self::High => 32,
         }
     }
-    /// Shared maps have a two-frame maximum age at every march quality;
-    /// sub-texel light-direction drift can reuse them, larger changes refresh.
     /// Low uses half resolution, Medium uses 75% linear resolution, and High
     /// uses full resolution to remove the visible 2x2 pixel blocks.
     pub const fn resolution_scale(self) -> f32 {
@@ -59,6 +57,8 @@ impl GodRayQuality {
             Self::High => 1.0,
         }
     }
+    /// Shared maps have a two-frame maximum age at every march quality;
+    /// sub-texel light-direction drift can reuse them, larger changes refresh.
     pub const fn sun_refresh_frames(self) -> u32 {
         2
     }
