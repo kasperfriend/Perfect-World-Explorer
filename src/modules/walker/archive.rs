@@ -104,14 +104,22 @@ impl Archive {
     /// archive directory index and performs a bounded walk of loose player
     /// files; it never reads or exports asset payloads. Player directories are
     /// candidates, not asserted class mappings (regional clients may differ).
-    pub fn diagnostic_inventory(&self) -> (Vec<(String, usize)>, Vec<String>) {
+    pub fn diagnostic_inventory(
+        &self,
+    ) -> (Vec<(String, usize)>, Vec<String>, Vec<String>) {
         const MAX_LOOSE_FILES: usize = 50_000;
         let mut extensions = std::collections::BTreeMap::<String, usize>::new();
         let mut player_directories = std::collections::BTreeSet::<String>::new();
+        let mut character_folders = std::collections::BTreeSet::<String>::new();
         let mut indexed_paths = std::collections::HashSet::<String>::new();
         for path in self.entries.keys() {
             indexed_paths.insert(path.clone());
-            Self::record_diagnostic_path(path, &mut extensions, &mut player_directories);
+            Self::record_diagnostic_path(
+                path,
+                &mut extensions,
+                &mut player_directories,
+                &mut character_folders,
+            );
         }
 
         // Some regional clients unpack models beside (or instead of) models.pck.
@@ -145,6 +153,7 @@ impl Archive {
                                 &normalized,
                                 &mut extensions,
                                 &mut player_directories,
+                                &mut character_folders,
                             );
                         }
                     }
@@ -158,6 +167,7 @@ impl Archive {
         (
             extensions.into_iter().collect(),
             player_directories.into_iter().collect(),
+            character_folders.into_iter().collect(),
         )
     }
 
@@ -165,6 +175,7 @@ impl Archive {
         path: &str,
         extensions: &mut std::collections::BTreeMap<String, usize>,
         player_directories: &mut std::collections::BTreeSet<String>,
+        character_folders: &mut std::collections::BTreeSet<String>,
     ) {
         if let Some(extension) = Path::new(path).extension().and_then(|value| value.to_str()) {
             *extensions
@@ -176,6 +187,13 @@ impl Archive {
             if let Some(directory) = parts.next() {
                 if !directory.is_empty() {
                     player_directories.insert(directory.to_owned());
+                }
+                if directory == "形象" {
+                    if let Some(character_folder) = parts.next() {
+                        if !character_folder.is_empty() {
+                            character_folders.insert(character_folder.to_owned());
+                        }
+                    }
                 }
             }
         }
@@ -363,17 +381,27 @@ mod tests {
         let root = std::env::temp_dir().join(format!("pw-walker-inventory-{}", std::process::id()));
         fs::create_dir_all(root.join("models/players/class-a")).unwrap();
         fs::create_dir_all(root.join("models/players/class-b")).unwrap();
+        fs::create_dir_all(root.join("models/players/形象/武侠男/躯干")).unwrap();
+        fs::write(
+            root.join("models/players/形象/武侠男/躯干/body.ecm"),
+            b"ecm",
+        )
+        .unwrap();
         fs::write(root.join("models/players/class-a/body.ecm"), b"ecm").unwrap();
         fs::write(root.join("models/players/class-a/body.ski"), b"ski").unwrap();
         fs::write(root.join("models/players/class-b/body.bon"), b"bon").unwrap();
 
         let archive = Archive::open_optional(&root.join("models.pck"), &root).unwrap();
-        let (extensions, folders) = archive.diagnostic_inventory();
+        let (extensions, folders, character_folders) = archive.diagnostic_inventory();
         assert_eq!(
             extensions,
-            vec![("bon".into(), 1), ("ecm".into(), 1), ("ski".into(), 1)]
+            vec![("bon".into(), 1), ("ecm".into(), 2), ("ski".into(), 1)]
         );
-        assert_eq!(folders, vec!["class-a".to_owned(), "class-b".to_owned()]);
+        assert_eq!(
+            folders,
+            vec!["class-a".to_owned(), "class-b".to_owned(), "形象".to_owned()]
+        );
+        assert_eq!(character_folders, vec!["武侠男".to_owned()]);
 
         fs::remove_dir_all(root).unwrap();
     }
