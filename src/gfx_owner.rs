@@ -306,38 +306,47 @@ struct OwnerAdvanceContext<'a> {
     owners: *mut Owner,
     advances: *const OwnerAdvance,
     advance_count: usize,
-    worker_count: usize,
+    next_chunk: *const std::sync::atomic::AtomicUsize,
     delta_ms: f32,
     view: View,
     terrain: Option<crate::gfx_player::GroundHeightQuery<'a>>,
     failures: *mut Option<String>,
 }
 
-unsafe fn advance_owner_chunk(context: usize, worker_index: usize) {
+unsafe fn advance_owner_chunk(context: usize, _worker_index: usize) {
     // SAFETY: effect_quads_with_ground runs the pool synchronously and keeps
     // this stack context and its arrays alive until every worker has joined.
-    // The chunk formula gives every worker disjoint advance indices, and each
-    // entry names a unique owner and failure slot.
+    // Atomic 8-owner claims keep the owner/failure indices disjoint while
+    // allowing expensive owners to be balanced across workers.
     let context = &*(context as *const OwnerAdvanceContext<'_>);
-    let chunk = context.advance_count.div_ceil(context.worker_count);
-    let start = worker_index * chunk;
-    let end = (start + chunk).min(context.advance_count);
-    for advance_index in start..end {
-        let advance = *context.advances.add(advance_index);
-        let owner = &mut *context.owners.add(advance.owner_index);
-        let Some(player) = owner.player.as_mut() else {
-            continue;
-        };
-        if let Err(error) = player.advance_with_terrain(
-            context.delta_ms,
-            &context.view,
-            advance.transform,
-            advance.scale,
-            advance.alpha,
-            None,
-            context.terrain,
-        ) {
-            *context.failures.add(advance.owner_index) = Some(error);
+    let next_chunk = &*context.next_chunk;
+    loop {
+        let start = next_chunk.fetch_add(
+            crate::world_models_gpu::PERSISTENT_WORK_CHUNK,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        if start >= context.advance_count {
+            break;
+        }
+        let end = (start + crate::world_models_gpu::PERSISTENT_WORK_CHUNK)
+            .min(context.advance_count);
+        for advance_index in start..end {
+            let advance = *context.advances.add(advance_index);
+            let owner = &mut *context.owners.add(advance.owner_index);
+            let Some(player) = owner.player.as_mut() else {
+                continue;
+            };
+            if let Err(error) = player.advance_with_terrain(
+                context.delta_ms,
+                &context.view,
+                advance.transform,
+                advance.scale,
+                advance.alpha,
+                None,
+                context.terrain,
+            ) {
+                *context.failures.add(advance.owner_index) = Some(error);
+            }
         }
     }
 }
@@ -1093,11 +1102,12 @@ impl Manager {
 
         if !advances.is_empty() {
             let worker_count = crate::world_models_gpu::persistent_worker_count(advances.len());
+            let next_chunk = std::sync::atomic::AtomicUsize::new(0);
             let context = OwnerAdvanceContext {
                 owners: self.owners.as_mut_ptr(),
                 advances: advances.as_ptr(),
                 advance_count: advances.len(),
-                worker_count,
+                next_chunk: &next_chunk,
                 delta_ms: delta_ms as f32,
                 view: *view,
                 terrain,
@@ -1601,19 +1611,20 @@ Rad_2D: 0\nCtrlMethodCount: 0\n";
 
     #[test]
     fn parallel_owner_simulation_matches_serial_fixed_seed_output() {
-        let mut serial = (1..=5).map(animated_test_owner).collect::<Vec<_>>();
-        let mut parallel = (1..=5).map(animated_test_owner).collect::<Vec<_>>();
+        let mut serial = (1..=64).map(animated_test_owner).collect::<Vec<_>>();
+        let mut parallel = (1..=64).map(animated_test_owner).collect::<Vec<_>>();
         let serial_advances = owner_advance_inputs(&serial);
         let parallel_advances = owner_advance_inputs(&parallel);
         let view = View::default();
         let mut serial_failures = std::iter::repeat_with(|| None)
             .take(serial.len())
             .collect::<Vec<Option<String>>>();
+        let serial_next_chunk = std::sync::atomic::AtomicUsize::new(0);
         let serial_context = OwnerAdvanceContext {
             owners: serial.as_mut_ptr(),
             advances: serial_advances.as_ptr(),
             advance_count: serial_advances.len(),
-            worker_count: 1,
+            next_chunk: &serial_next_chunk,
             delta_ms: 33.,
             view,
             terrain: None,
@@ -1631,11 +1642,12 @@ Rad_2D: 0\nCtrlMethodCount: 0\n";
             .collect::<Vec<Option<String>>>();
         let worker_count =
             crate::world_models_gpu::persistent_worker_count(parallel_advances.len());
+        let parallel_next_chunk = std::sync::atomic::AtomicUsize::new(0);
         let parallel_context = OwnerAdvanceContext {
             owners: parallel.as_mut_ptr(),
             advances: parallel_advances.as_ptr(),
             advance_count: parallel_advances.len(),
-            worker_count,
+            next_chunk: &parallel_next_chunk,
             delta_ms: 33.,
             view,
             terrain: None,
