@@ -397,9 +397,13 @@ mod gpu {
             // disabled; source visibility is a celestial geometry concern,
             // not a god-ray moon-toggle concern.
             let eclipse_visibility = if frame.celestial_shafts.moon_visible {
+                // Eclipse geometry uses this frame's apparent celestial
+                // directions, not cached light-map directions. The moon map can
+                // be stale when moon shafts are toggled off, and the sun map can
+                // be stale during moon-only nights.
                 solar_eclipse_visibility(
-                    sun_transform.direction,
-                    moon_transform.direction,
+                    sun_candidate.direction,
+                    moon_candidate.direction,
                     sun_angular_radius,
                     moon_angular_radius,
                 )
@@ -411,7 +415,7 @@ mod gpu {
             } else {
                 Vec3::ZERO
             };
-            let lunar_illumination=moon_illumination(sun_transform.direction,moon_transform.direction);
+            let lunar_illumination=moon_illumination(sun_candidate.direction,moon_candidate.direction);
             let moon_radiance=if moon_on {
                 Vec3::new(0.30,0.48,1.0)*lunar_illumination
             } else { Vec3::ZERO };
@@ -968,7 +972,7 @@ mod tests {
         assert!(gpu::MARCH_SHADER.contains("let sun_phase_mid"));
         assert!(gpu::MARCH_SHADER.contains("let sun_phase_broad"));
         assert!(gpu::MARCH_SHADER.contains("let distance_softening=smoothstep(max_dist*0.15,max_dist*0.90,t)"));
-        assert!(gpu::MARCH_SHADER.contains("let primary_weight=mix(0.70,0.42,distance_softening)"));
+        assert!(gpu::MARCH_SHADER.contains("let primary_weight=mix(0.70,0.42,softening)"));
         assert!(gpu::MARCH_SHADER.contains("lunar_illumination*("));
         assert!(gpu::MARCH_SHADER.contains("bitcast<u32>(i32(p.x))"));
         assert!(gpu::TEMPORAL_SHADER.contains("bitcast<f32>(p.flags.y)"));
