@@ -127,11 +127,59 @@ pub const MAX_SEGMENTS: usize = 512;
 /// quad instead of drawing an invisible one.
 const ALPHA_CUTOFF: f32 = 5. / 255.;
 
+/// Process-wide effect texture IDs. Paths are interned when a GFX root or
+/// model is loaded; frame geometry carries only the stable, copyable ID.
+#[derive(Default)]
+struct EffectTextureRegistry {
+    by_path: std::collections::HashMap<String, u32>,
+    paths: Vec<String>,
+}
+
+fn effect_texture_registry() -> &'static std::sync::RwLock<EffectTextureRegistry> {
+    static REGISTRY: std::sync::OnceLock<std::sync::RwLock<EffectTextureRegistry>> =
+        std::sync::OnceLock::new();
+    REGISTRY.get_or_init(|| std::sync::RwLock::new(EffectTextureRegistry::default()))
+}
+
+pub(crate) fn intern_effect_texture(path: &str) -> u32 {
+    let registry = effect_texture_registry();
+    if let Some(id) = registry
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .by_path
+        .get(path)
+        .copied()
+    {
+        return id;
+    }
+    let mut registry = registry
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(id) = registry.by_path.get(path).copied() {
+        return id;
+    }
+    let id = u32::try_from(registry.paths.len())
+        .expect("effect texture ID space exhausted");
+    registry.paths.push(path.to_owned());
+    registry.by_path.insert(path.to_owned(), id);
+    id
+}
+
+/// Resolve an interned ID only for archive reads, diagnostics and UI.
+pub(crate) fn effect_texture_path(id: u32) -> Option<String> {
+    effect_texture_registry()
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .paths
+        .get(id as usize)
+        .cloned()
+}
+
 /// One textured, blended quad in world space, ready for the effect pass.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct EffectQuad {
-    /// Interned archive path (`gfx/textures/...`), shared by every frame and owner.
-    pub texture: std::sync::Arc<str>,
+    /// Process-wide texture registry ID; frame copies never touch an Arc counter.
+    pub texture_id: u32,
     /// D3D8 `D3DBLEND` values, exactly as authored.
     pub source_blend: u32,
     pub destination_blend: u32,
@@ -166,9 +214,9 @@ pub struct EffectQuad {
     /// tint, so a foot that fades to transparent fades over the cell instead
     /// of switching off at a row boundary.
     pub vertex_colors: Option<[[f32; 4]; 4]>,
-    /// Set only for model elements: the mesh is a triangle list rather than the
-    /// four corners above, and `positions`/`uv` are left zero.
-    pub mesh: Option<EffectMesh>,
+    /// Index into the frame's shared mesh table. Model geometry is stored once
+    /// per mesh, not cloned into each quad.
+    pub mesh_index: Option<u32>,
 }
 
 /// One drawable piece of a model element, posed into world space.
@@ -181,8 +229,8 @@ pub struct EffectQuad {
 /// draws it with a triangle-list pipeline instead of the quad one.
 #[derive(Clone, Debug, PartialEq)]
 pub struct EffectMesh {
-    /// Interned archive path of the diffuse texture.
-    pub texture: std::sync::Arc<str>,
+    /// Process-wide texture registry ID.
+    pub texture_id: u32,
     /// World-space triangle soup: three consecutive vertices per triangle.
     pub vertices: std::sync::Arc<[EffectVertex]>,
     /// Element 160's `WriteZ`: whether this mesh writes depth as it draws.
@@ -271,7 +319,7 @@ pub struct ModelInstance {
 struct ModelMeshTopology {
     /// Index into `ModelAsset::meshes_from_pose`, which walks skins then meshes.
     piece: usize,
-    texture: String,
+    texture_id: u32,
     /// `(skin vertex index, uv)` in drawn triangle order.
     order: Vec<(u16, [f32; 2])>,
     material: Option<MeshMaterial>,
@@ -401,7 +449,7 @@ fn build_model_meshes(
             continue;
         }
         meshes.push(EffectMesh {
-            texture: std::sync::Arc::<str>::from(mesh.texture.as_ref()),
+            texture_id: mesh.texture_id,
             vertices: vertices.into(),
             write_depth: false,
             material: mesh.material,
@@ -1011,8 +1059,8 @@ struct ElementRuntime {
     index: usize,
     /// Slot in `Player::models`, assigned once while the root is built.
     model_slot: Option<usize>,
-    /// Interned diffuse path for this element, avoiding a path allocation per frame.
-    texture: Option<std::sync::Arc<str>>,
+    /// Load-time interned diffuse ID; absent only for elements with no texture.
+    texture_id: Option<u32>,
     /// The keypoint the controller state was seeded from; -1 reseeds.
     seeded: isize,
     /// Which play of the element's clock `state` belongs to. A controller
@@ -1048,8 +1096,8 @@ struct ElementRuntime {
 
 /// Everything one element needs to place and colour its geometry.
 struct ElementContext<'a> {
-    /// The root's interned texture path, when the element has one.
-    texture: Option<&'a std::sync::Arc<str>>,
+    /// The root's process-wide interned texture ID, when the element has one.
+    texture_id: Option<u32>,
     /// The element's authored id. The client branches on it everywhere: `0x723ab0`
     /// hands ids 120 to 125 six different emitter factories, and the surface
     /// samplers differ per class, so a divergence that applies to one class has to
@@ -1331,6 +1379,8 @@ pub struct Player {
     finished: bool,
     elements: Vec<ElementRuntime>,
     quads: Vec<EffectQuad>,
+    /// Frame-local mesh storage referenced by `EffectQuad::mesh_index`.
+    meshes: Vec<EffectMesh>,
     stats: Stats,
     rng: Rng,
     /// The camera shake's state and the offset it produced on the last frame.
@@ -1598,7 +1648,7 @@ impl Player {
         let mut warnings: Vec<String> = Vec::new();
         let mut elements = Vec::with_capacity(root.elements.len());
         let mut textures = Vec::new();
-        let mut texture_intern: std::collections::HashMap<String, std::sync::Arc<str>> =
+        let mut texture_intern: std::collections::HashMap<String, u32> =
             std::collections::HashMap::new();
         let mut next_model_slot = 0usize;
         for (index, element) in root.elements.iter().enumerate() {
@@ -1609,15 +1659,15 @@ impl Player {
             } else {
                 None
             };
-            let texture = if !element.common.texture.is_empty() {
+            let texture_id = if !element.common.texture.is_empty() {
                 let path = texture_path(&element.common.texture)?;
-                if let Some(interned) = texture_intern.get(&path) {
-                    Some(std::sync::Arc::clone(interned))
+                if let Some(id) = texture_intern.get(&path) {
+                    Some(*id)
                 } else {
                     textures.push(path.clone());
-                    let interned = std::sync::Arc::<str>::from(path.as_str());
-                    texture_intern.insert(path, std::sync::Arc::clone(&interned));
-                    Some(interned)
+                    let id = intern_effect_texture(&path);
+                    texture_intern.insert(path, id);
+                    Some(id)
                 }
             } else {
                 None
@@ -1697,7 +1747,7 @@ impl Player {
             elements.push(ElementRuntime {
                 index,
                 model_slot,
-                texture,
+                texture_id,
                 seeded: -1,
                 play: 0.,
                 state,
@@ -1728,6 +1778,7 @@ impl Player {
             finished: false,
             elements,
             quads: Vec::new(),
+            meshes: Vec::new(),
             stats: Stats::default(),
             rng,
             shake: ShakeState::default(),
@@ -1845,6 +1896,11 @@ impl Player {
 
     pub fn quads(&self) -> &[EffectQuad] {
         &self.quads
+    }
+
+    /// Shared mesh records referenced by this frame's quads.
+    pub fn mesh_table(&self) -> &[EffectMesh] {
+        &self.meshes
     }
 
     /// The camera offset this root's `ShakeCam` asks for on the frame `advance`
@@ -1997,6 +2053,7 @@ impl Player {
         rng.next_u32();
         let mut stats = Stats::default();
         self.quads.clear();
+        self.meshes.clear();
 
         // The parent basis is normalized exactly like the verified static decal
         // path, so a non-uniform placement cannot shear the billboards. A
@@ -2111,6 +2168,7 @@ impl Player {
                 [self.root.aabb_center, self.root.aabb_half],
                 &mut stats,
                 &mut self.quads,
+                &mut self.meshes,
                 model_instance,
                 drape,
                 root_name,
@@ -2276,6 +2334,7 @@ fn advance_element(
     span: [Vec3; 2],
     stats: &mut Stats,
     out: &mut Vec<EffectQuad>,
+    mesh_table: &mut Vec<EffectMesh>,
     // This element's model instance, when it is an element-160 record. It owns
     // the action clock `PlayActionByNameDC` starts, so the frame is posed here
     // rather than at load time.
@@ -2385,7 +2444,7 @@ fn advance_element(
         placement
     });
     let context = ElementContext {
-        texture: runtime.texture.as_ref(),
+        texture_id: runtime.texture_id,
         id: element.id,
         placement,
         shaft: shaft_mode(),
@@ -2468,7 +2527,7 @@ fn advance_element(
                 let frame = model_instance
                     .as_deref_mut()
                     .map_or(&[][..], |instance| instance.frame(dt_s * 1000.));
-                emit_model(frame, spec.write_z, &context, out);
+                emit_model(frame, spec.write_z, &context, out, mesh_table);
             }
         }
         Runtime::Particles(emitter) => {
@@ -2506,7 +2565,18 @@ fn advance_element(
                 child
                     .player
                     .advance(child_dt, view, placement, context.scale, child_alpha)?;
-                out.extend(child.player.quads.iter().cloned());
+                let mesh_base = u32::try_from(mesh_table.len())
+                    .expect("effect frame mesh table exceeds u32 indexing");
+                mesh_table.extend(child.player.meshes.iter().cloned());
+                for child_quad in &child.player.quads {
+                    let mut quad = *child_quad;
+                    if let Some(index) = quad.mesh_index.as_mut() {
+                        *index = mesh_base
+                            .checked_add(*index)
+                            .expect("nested effect mesh index overflow");
+                    }
+                    out.push(quad);
+                }
                 stats.merge(&child.player.stats);
             }
             stats.children += 1;
@@ -3776,17 +3846,15 @@ fn push_quad(
         );
         return;
     }
-    // Every card of every class passes through here, which is why both the card
-    // and the UV channel are wired at this one funnel instead of in each class.
+    // Every card texture was interned while its containing GFX root was
+    // loaded. A missing ID is a violated load-time invariant, never a reason
+    // to allocate an Arc/string in the per-quad hot path.
+    let texture_id = context
+        .texture_id
+        .expect("drawable effect element must have a load-time texture ID");
     log_card(context, texture, positions, uv, color, out.len());
     out.push(EffectQuad {
-        texture: context
-            .texture
-            .filter(|interned| interned.as_ref() == texture)
-            .map_or_else(
-                || std::sync::Arc::<str>::from(texture),
-                std::sync::Arc::clone,
-            ),
+        texture_id,
         source_blend: context.common.source_blend,
         destination_blend: context.common.destination_blend,
         depth_test: depth_test(context.common, context.version),
@@ -3797,7 +3865,7 @@ fn push_quad(
         uv,
         color,
         vertex_colors: None,
-        mesh: None,
+        mesh_index: None,
     });
 }
 
@@ -4852,13 +4920,16 @@ fn emit_model(
     write_depth: bool,
     context: &ElementContext,
     out: &mut Vec<EffectQuad>,
+    mesh_table: &mut Vec<EffectMesh>,
 ) {
     crate::diag_keyed!(
         EffectModels,
         format!(
             "{} {:?}",
             at(context),
-            meshes.first().map(|mesh| mesh.texture.as_ref())
+            meshes
+                .first()
+                .and_then(|mesh| effect_texture_path(mesh.texture_id))
         ),
         5000,
         "{} id={} meshes={} vertices={} textures={:?} at ({:.2},{:.2},{:.2}) scale={:.3}",
@@ -4868,7 +4939,7 @@ fn emit_model(
         meshes.iter().map(|mesh| mesh.vertices.len()).sum::<usize>(),
         meshes
             .iter()
-            .map(|mesh| mesh.texture.as_ref())
+            .filter_map(|mesh| effect_texture_path(mesh.texture_id))
             .take(4)
             .collect::<Vec<_>>(),
         context.placement.w_axis.x,
@@ -4892,7 +4963,7 @@ fn emit_model(
     // 66 of its 105 sampled frames while the mesh never turned.
     let matrix = context.element_matrix(Vec3::Z);
     for mesh in meshes {
-        if mesh.texture.is_empty() || mesh.vertices.len() < 3 {
+        if mesh.vertices.len() < 3 {
             continue;
         }
         let placed: Vec<EffectVertex> = mesh
@@ -4940,8 +5011,16 @@ fn emit_model(
         if placed.len() < 3 {
             continue;
         }
+        let mesh_index = u32::try_from(mesh_table.len())
+            .expect("effect frame mesh table exceeds u32 indexing");
+        mesh_table.push(EffectMesh {
+            texture_id: mesh.texture_id,
+            vertices: placed.into(),
+            write_depth,
+            material: mesh.material,
+        });
         out.push(EffectQuad {
-            texture: std::sync::Arc::clone(&mesh.texture),
+            texture_id: mesh.texture_id,
             source_blend: context.common.source_blend,
             destination_blend: context.common.destination_blend,
             depth_test: depth_test(context.common, context.version),
@@ -4954,12 +5033,7 @@ fn emit_model(
             uv: [[0.; 2]; 4],
             color,
             vertex_colors: None,
-            mesh: Some(EffectMesh {
-                texture: std::sync::Arc::clone(&mesh.texture),
-                vertices: placed.into(),
-                write_depth,
-                material: mesh.material,
-            }),
+            mesh_index: Some(mesh_index),
         });
     }
 }
@@ -5106,7 +5180,7 @@ fn posed_model_instance(
         if order.len() >= 3 {
             topology.push(ModelMeshTopology {
                 piece: piece_index,
-                texture: texture.clone(),
+                texture_id: intern_effect_texture(&texture),
                 order,
                 material,
             });
@@ -5135,7 +5209,7 @@ fn posed_model_instance(
             // skin and is fixed here: `A3DSkinModel` shades with the mesh's own
             // coefficients, scaled by the element diffuse at draw time.
             meshes.push(EffectMesh {
-                texture: std::sync::Arc::<str>::from(texture.as_str()),
+                texture_id: intern_effect_texture(&texture),
                 vertices: vertices.into(),
                 write_depth: false,
                 material,
@@ -8026,7 +8100,7 @@ mod tests {
         let mut context = spawn_context(&view, &common);
         context.rotation = std::f32::consts::FRAC_PI_2;
         let mesh = EffectMesh {
-            texture: "gfx/textures/模型/test.dds".into(),
+            texture_id: intern_effect_texture("gfx/textures/模型/test.dds"),
             vertices: vec![
                 EffectVertex {
                     position: [1., 0., 0.],
@@ -9579,7 +9653,7 @@ mod tests {
 
     fn spawn_context<'a>(view: &'a View, common: &'a Common) -> ElementContext<'a> {
         ElementContext {
-            texture: None,
+            texture_id: None,
             id: 123,
             placement: Mat4::IDENTITY,
             shaft: EffectShaft::Client,
