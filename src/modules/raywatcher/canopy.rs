@@ -1967,6 +1967,36 @@ fn fog_march(@builtin(global_invocation_id) id: vec3<u32>) {
     let shaft_enabled = fog.fog.z > 0.0;
     let sun_on = fog.celestial.x != 0u && shaft_enabled;
     let moon_on = fog.quality.z != 0u && fog.celestial.y != 0u && shaft_enabled;
+    // Each map projection is affine along the view ray. Compute its origin and
+    // per-unit-distance slope once, rather than repeating several dot products
+    // and reconstructing the light-plane origin at every fog step.
+    var sun_uv_origin = vec2<f32>(0.0);
+    var sun_uv_step = vec2<f32>(0.0);
+    var sun_depth_origin = 0.0;
+    var sun_depth_step = 0.0;
+    if sun_on {
+        sun_uv_origin = map_uv(fog.eye.xyz, fog.sun_map_center.xyz, fog.right.xyz, fog.up.xyz);
+        sun_uv_step = vec2<f32>(dot(ray_dir, fog.right.xyz), dot(ray_dir, fog.up.xyz))
+            / fog.map_data.x;
+        sun_depth_origin = dot(fog.eye.xyz - fog.sun_map_center.xyz, fog.sun_dir.xyz);
+        sun_depth_step = dot(ray_dir, fog.sun_dir.xyz);
+    }
+    var moon_uv_origin = vec2<f32>(0.0);
+    var moon_uv_step = vec2<f32>(0.0);
+    var moon_depth_origin = 0.0;
+    var moon_depth_step = 0.0;
+    if moon_on {
+        moon_uv_origin = map_uv(
+            fog.eye.xyz,
+            fog.moon_map_center.xyz,
+            fog.moon_right.xyz,
+            fog.moon_up.xyz,
+        );
+        moon_uv_step = vec2<f32>(dot(ray_dir, fog.moon_right.xyz), dot(ray_dir, fog.moon_up.xyz))
+            / fog.map_data.x;
+        moon_depth_origin = dot(fog.eye.xyz - fog.moon_map_center.xyz, fog.moon_dir.xyz);
+        moon_depth_step = dot(ray_dir, fog.moon_dir.xyz);
+    }
     // The view/light angles are constant for every sample on this pixel's ray.
     // Evaluate the HG phase once per pixel rather than repeating pow() per step.
     var sun_phase = 0.0;
@@ -2029,11 +2059,8 @@ fn fog_march(@builtin(global_invocation_id) id: vec3<u32>) {
         // stronger colour and depth cues instead of washing the whole frame.
         var source = fog.ambient_colour.rgb * 0.68;
         if sun_on {
-            let sun_uv = map_uv(world, fog.sun_map_center.xyz, fog.right.xyz, fog.up.xyz);
-            let sun_origin = fog.sun_map_center.xyz
-                + fog.right.xyz * ((sun_uv.x - 0.5) * fog.map_data.x)
-                + fog.up.xyz * ((sun_uv.y - 0.5) * fog.map_data.x);
-            let sun_sample_depth = dot(world - sun_origin, fog.sun_dir.xyz);
+            let sun_uv = sun_uv_origin + sun_uv_step * t;
+            let sun_sample_depth = sun_depth_origin + sun_depth_step * t;
             let visibility = pow(
                 map_visibility(sun_map, sun_uv, sun_sample_depth)
                     * dynamic_depth_visibility(dynamic_sun_map, sun_uv, sun_sample_depth),
@@ -2042,11 +2069,8 @@ fn fog_march(@builtin(global_invocation_id) id: vec3<u32>) {
             source += fog.sun_colour.rgb * sun_phase * visibility;
         }
         if moon_on {
-            let moon_uv = map_uv(world, fog.moon_map_center.xyz, fog.moon_right.xyz, fog.moon_up.xyz);
-            let moon_origin = fog.moon_map_center.xyz
-                + fog.moon_right.xyz * ((moon_uv.x - 0.5) * fog.map_data.x)
-                + fog.moon_up.xyz * ((moon_uv.y - 0.5) * fog.map_data.x);
-            let moon_sample_depth = dot(world - moon_origin, fog.moon_dir.xyz);
+            let moon_uv = moon_uv_origin + moon_uv_step * t;
+            let moon_sample_depth = moon_depth_origin + moon_depth_step * t;
             let visibility = pow(
                 map_visibility(moon_map, moon_uv, moon_sample_depth)
                     * dynamic_depth_visibility(dynamic_moon_map, moon_uv, moon_sample_depth),
@@ -2614,6 +2638,10 @@ mod tests {
         let before_loop = &shader[..loop_start];
         let loop_body = &shader[loop_start..];
         assert!(before_loop.contains("sun_phase = phase_hg("));
+        assert!(before_loop.contains("sun_uv_origin = map_uv(fog.eye.xyz"));
+        assert!(before_loop.contains("sun_uv_step = vec2<f32>(dot(ray_dir, fog.right.xyz)"));
+        assert!(loop_body.contains("let sun_uv = sun_uv_origin + sun_uv_step * t;"));
+        assert!(loop_body.contains("let moon_uv = moon_uv_origin + moon_uv_step * t;"));
         assert!(before_loop.contains("moon_phase = phase_hg("));
         assert!(
             !loop_body.contains("phase_hg("),
