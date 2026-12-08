@@ -1,1 +1,1 @@
-Temporary CI trigger marker. Remove before finalizing PR 84.
+Temporary dependency diagnostics trigger; remove before PR completion.
