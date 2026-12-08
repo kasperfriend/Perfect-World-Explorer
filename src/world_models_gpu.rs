@@ -3026,7 +3026,7 @@ impl World {
             directional_specular: frame.directional_specular,
             eye_direction: frame.eye_direction,
         };
-        if let Err(error) = draw.update(
+        if let Err(error) = draw.update_with_meshes(
             device,
             queue,
             quads,
