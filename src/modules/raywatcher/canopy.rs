@@ -273,6 +273,7 @@ mod gpu {
         moon_map_center: [f32; 4],
         map_data: [f32; 4], // coverage, max shaft distance, minimum camera fog distance, unused
         fog: [f32; 4],      // density, top height, visibility contrast, max view distance
+        profiles: [f32; 4], // lowland mist, distant haze, localized pockets, reserved
         extents: [u32; 4],  // render width/height, fog width/height
         quality: [u32; 4],  // frame, steps, moon enabled, scale
         celestial: [u32; 4], // sun visible, moon visible, reserved, reserved
@@ -1244,6 +1245,12 @@ mod gpu {
                     settings.canopy_shaft_strength,
                     effective_fog_distance(settings.canopy_fog_distance, frame.far),
                 ],
+                profiles: [
+                    settings.canopy_fog_lowland,
+                    settings.canopy_fog_haze,
+                    settings.canopy_fog_pockets,
+                    0.0,
+                ],
                 extents: [frame.extent.0, frame.extent.1, fw, fh],
                 quality: [
                     frame.frame,
@@ -1583,6 +1590,7 @@ struct FogParams {
     moon_map_center: vec4<f32>,
     map_data: vec4<f32>,
     fog: vec4<f32>,
+    profiles: vec4<f32>,
     extents: vec4<u32>,
     quality: vec4<u32>,
     celestial: vec4<u32>,
@@ -1954,16 +1962,33 @@ fn fog_march(@builtin(global_invocation_id) id: vec3<u32>) {
         let segment = max(t1 - t0, 0.0);
         let world = fog.eye.xyz + ray_dir * t;
         let height_below_ceiling = max(fog.fog.y - world.y, 0.0);
-        let height = smoothstep(0.0, 180.0, height_below_ceiling)
+        let general_height = smoothstep(0.0, 180.0, height_below_ceiling)
             * exp(-max(height_below_ceiling - 180.0, 0.0) / 1800.0);
-        // Build atmospheric perspective gradually with view distance. Nearby
-        // objects stay clear while distant terrain receives the fuller veil.
+        // A distinct lower-altitude band creates valley/lowland mist while the
+        // broad component remains available for ordinary atmospheric fog.
+        let lowland_band = smoothstep(96.0, 260.0, height_below_ceiling)
+            * (1.0 - smoothstep(560.0, 960.0, height_below_ceiling));
+        let height_density = general_height
+            + lowland_band * fog.profiles.x;
+        // Distant haze is a separate distance-only contribution. It does not
+        // inherit the lowland profile, so mountains and far terrain still fade
+        // naturally even when lowland mist is disabled.
         let distance_fade = smoothstep(
             max(start_distance + 1.0, fog.fog.w * 0.015),
             max(start_distance + 2.0, fog.fog.w * 0.32),
             t,
         );
-        let density = fog.fog.x * height * distance_fade * hash_noise(world, fog.quality.x);
+        let haze_density = distance_fade * fog.profiles.y;
+        // Smooth, world-anchored density pockets make localized wisps. The
+        // field is spatial, not screen-space, so it does not swim with camera motion.
+        let pocket_wave = sin(world.x * 0.0031 + world.y * 0.0013)
+            * sin(world.z * 0.0027 - world.x * 0.0011)
+            * sin(world.y * 0.0022 + world.z * 0.0009);
+        let pocket_mask = smoothstep(0.08, 0.72, 0.5 + 0.5 * pocket_wave);
+        let pocket_density = pocket_mask * fog.profiles.z * general_height;
+        let density = fog.fog.x
+            * (height_density + haze_density + pocket_density)
+            * hash_noise(world, fog.quality.x);
         if density <= 1e-6 { continue; }
         // Ambient/environment in-scattering is isotropic and always present.
         // Directional Sun/Moon terms add shafts but never gate the base fog.
@@ -2221,6 +2246,9 @@ mod tests {
         assert!(gpu::CANOPY_SHADER.contains("let segment = max(t1 - t0, 0.0)"));
         assert!(gpu::CANOPY_SHADER.contains("fract(jitter + f32(step) * 0.618033989)"));
         assert!(gpu::CANOPY_SHADER.contains("let distance_fade = smoothstep("));
+        assert!(gpu::CANOPY_SHADER.contains("let lowland_band = smoothstep("));
+        assert!(gpu::CANOPY_SHADER.contains("let haze_density = distance_fade * fog.profiles.y;"));
+        assert!(gpu::CANOPY_SHADER.contains("let pocket_mask = smoothstep("));
         assert!(gpu::CANOPY_SHADER.contains("fog.ambient_colour.rgb * 0.68"));
     }
 
@@ -2548,9 +2576,9 @@ mod tests {
         assert!(shader.contains("pow(\n                map_visibility(moon_map"));
         assert!(!shader.contains("* fog.fog.z"));
         assert!(shader.contains("let shaft_enabled = fog.fog.z > 0.0;"));
-        assert!(shader.contains("var source = fog.ambient_colour.rgb;"));
+        assert!(shader.contains("var source = fog.ambient_colour.rgb * 0.68;"));
         assert!(rust_source.contains("ambient_colour: frame.fog_ambient"));
-        let ambient_source = shader.find("var source = fog.ambient_colour.rgb;").unwrap();
+        let ambient_source = shader.find("var source = fog.ambient_colour.rgb * 0.68;").unwrap();
         let sun_scatter = shader
             .find("source += fog.sun_colour.rgb * sun_phase * visibility;")
             .unwrap();
