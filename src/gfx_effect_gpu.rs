@@ -591,6 +591,13 @@ impl Draw {
             .unwrap_or([1.0, 1.0, 1.0])
     }
 
+    pub fn texture_emissive_color_id(&self, texture_id: u32) -> [f32; 3] {
+        self.textures
+            .get(&texture_id)
+            .map(|entry| entry.emissive_color)
+            .unwrap_or([1.0, 1.0, 1.0])
+    }
+
     pub fn vertex_count(&self) -> usize {
         self.order
             .iter()
