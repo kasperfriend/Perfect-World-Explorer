@@ -58,3 +58,14 @@ When the existing `TimingFrame` diagnostics are enabled and the adapter supports
 - `src/gpu.rs` — main-view timestamp-query propagation and conditional BVH retention for the feature.
 - `tools/build-raywatcher.bat` — requested Windows build/test/check helper.
 - `Modules/Raywatcher/CANOPY_SHAFTS.md` — this implementation note.
+
+
+## Layered atmospheric fog
+
+The fog pass exposes three independent profile controls in Raywatcher's **Atmospheric layers** section:
+
+- **Lowland mist** adds a broad lower-altitude band beneath the configured fog ceiling. It can be disabled without removing distant haze.
+- **Distant atmospheric haze** builds with camera distance while remaining inside the general atmospheric height profile, so it does not fog the upper sky indiscriminately.
+- **Localized fog wisps** use a smooth world-anchored three-dimensional density field. The pattern remains fixed in the world as the camera moves, and the existing ambient/sun/moon in-scattering naturally illuminates the denser pockets.
+
+All three values are persisted in the Raywatcher settings section and sanitized to a finite 0–2 range. The default overall fog density is reduced to make the initial enabled look less opaque; existing saved density values are preserved.
