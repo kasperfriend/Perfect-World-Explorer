@@ -365,8 +365,10 @@ mod gpu {
             let encode_started = Instant::now();
             self.resize(device,frame.extent);self.active=false;
             if settings.godrays_intensity<=0.0 || settings.godrays_medium_density<=0.0 { self.invalidate_history();return; }
-            let sun_candidate=super::super::light_visibility::light_map_transform(frame.eye,frame.celestial_shafts.sun_direction);
-            let moon_candidate=super::super::light_visibility::light_map_transform(frame.eye,frame.celestial_shafts.moon_direction);
+            let sun_geometry_direction = frame.celestial_shafts.sun_direction.normalize_or_zero();
+            let moon_geometry_direction = frame.celestial_shafts.moon_direction.normalize_or_zero();
+            let sun_candidate=super::super::light_visibility::light_map_transform(frame.eye,sun_geometry_direction);
+            let moon_candidate=super::super::light_visibility::light_map_transform(frame.eye,moon_geometry_direction);
             let sun_on=source_enabled(frame.celestial_shafts.sun_visible,sun_candidate.direction.y,false);
             let moon_on=settings.godrays_moon_enabled&&source_enabled(frame.celestial_shafts.moon_visible,moon_candidate.direction.y,true);
             let sources=(sun_on,moon_on);
@@ -402,8 +404,8 @@ mod gpu {
                 // be stale when moon shafts are toggled off, and the sun map can
                 // be stale during moon-only nights.
                 solar_eclipse_visibility(
-                    sun_candidate.direction,
-                    moon_candidate.direction,
+                    sun_geometry_direction,
+                    moon_geometry_direction,
                     sun_angular_radius,
                     moon_angular_radius,
                 )
@@ -415,7 +417,7 @@ mod gpu {
             } else {
                 Vec3::ZERO
             };
-            let lunar_illumination=moon_illumination(sun_candidate.direction,moon_candidate.direction);
+            let lunar_illumination=moon_illumination(sun_geometry_direction,moon_geometry_direction);
             let moon_radiance=if moon_on {
                 Vec3::new(0.30,0.48,1.0)*lunar_illumination
             } else { Vec3::ZERO };
