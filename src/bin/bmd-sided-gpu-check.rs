@@ -88,6 +88,7 @@ fn main() {
             entry_point: Some("test_vs"),
                 compilation_options: Default::default(),
             buffers: &[],
+            cache: None,
         },
         fragment: Some(wgpu::FragmentState {
             module: &module,
@@ -96,6 +97,7 @@ fn main() {
             // an alpha-test cutout, not a SRCALPHA blend (see gpu.rs). A blend
             // here let transparent texels write depth and broke the water pass
             // and stacked canopies.
+                compilation_options: Default::default(),
             targets: &[Some(wgpu::ColorTargetState {
                 format: wgpu::TextureFormat::Rgba8Unorm,
                 blend: None,

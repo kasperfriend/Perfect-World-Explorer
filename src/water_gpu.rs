@@ -554,8 +554,8 @@ impl WaterGpu {
             std::sync::Arc::clone(&shared.screen_sampler)
         } else {
             std::sync::Arc::new(device.create_sampler(&wgpu::SamplerDescriptor {
-                mag_filter: wgpu::FilterMode::Linear,
-                min_filter: wgpu::FilterMode::Linear,
+                mag_filter: wgpu::MipmapFilterMode::Linear,
+                min_filter: wgpu::MipmapFilterMode::Linear,
                 ..Default::default()
             }))
         };
@@ -565,9 +565,9 @@ impl WaterGpu {
             std::sync::Arc::new(device.create_sampler(&wgpu::SamplerDescriptor {
                 address_mode_u: wgpu::AddressMode::Repeat,
                 address_mode_v: wgpu::AddressMode::Repeat,
-                mag_filter: wgpu::FilterMode::Linear,
-                min_filter: wgpu::FilterMode::Linear,
-                mipmap_filter: wgpu::FilterMode::Linear,
+                mag_filter: wgpu::MipmapFilterMode::Linear,
+                min_filter: wgpu::MipmapFilterMode::Linear,
+                mipmap_filter: wgpu::MipmapFilterMode::Linear,
                 ..Default::default()
             }))
         };
@@ -698,6 +698,7 @@ impl WaterGpu {
                         array_stride: std::mem::size_of::<crate::gpu::Vertex>() as u64,
                         step_mode: wgpu::VertexStepMode::Vertex,
                         attributes: &ATTR,
+            cache: None,
                     })],
                 },
                 fragment: Some(wgpu::FragmentState {
@@ -732,6 +733,7 @@ impl WaterGpu {
                     entry_point: Some("blit_vs"),
                 compilation_options: Default::default(),
                     buffers: &[],
+            cache: None,
                 },
                 fragment: Some(wgpu::FragmentState {
                     module: &shader,
@@ -779,7 +781,8 @@ impl WaterGpu {
                     layout: Some(&edge_pl),
                     vertex: wgpu::VertexState {
                         module: &edge_shader,
-                        entry_point: entry,
+                        entry_point: Some(entry),
+                compilation_options: Default::default(),
                         buffers: &[Some(wgpu::VertexBufferLayout {
                             array_stride: stride,
                             step_mode: wgpu::VertexStepMode::Vertex,
@@ -787,6 +790,7 @@ impl WaterGpu {
                                 format: wgpu::VertexFormat::Float32x3,
                                 offset: 0,
                                 shader_location: 0,
+            cache: None,
                             }],
                         })],
                     },

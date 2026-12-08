@@ -138,7 +138,7 @@ fn read_back(
     slice.map_async(wgpu::MapMode::Read, move |r| tx.send(r).unwrap());
     device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None });
     rx.recv().unwrap().unwrap();
-    let bytes = slice.get_mapped_range().to_vec();
+    let bytes = slice.get_mapped_range().expect("mapped buffer range").to_vec();
     t.read.unmap();
     bytes
 }
@@ -313,8 +313,8 @@ fn main() {
     });
     let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
         label: Some("phase5 sky sampler"),
-        mag_filter: wgpu::FilterMode::Linear,
-        min_filter: wgpu::FilterMode::Linear,
+        mag_filter: wgpu::MipmapFilterMode::Linear,
+        min_filter: wgpu::MipmapFilterMode::Linear,
         ..Default::default()
     });
     // The production shader's second sampler: the roof sheet is sampled past
@@ -324,8 +324,8 @@ fn main() {
         address_mode_u: wgpu::AddressMode::Repeat,
         address_mode_v: wgpu::AddressMode::Repeat,
         address_mode_w: wgpu::AddressMode::Repeat,
-        mag_filter: wgpu::FilterMode::Linear,
-        min_filter: wgpu::FilterMode::Linear,
+        mag_filter: wgpu::MipmapFilterMode::Linear,
+        min_filter: wgpu::MipmapFilterMode::Linear,
         ..Default::default()
     });
     let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -394,6 +394,7 @@ fn main() {
             entry_point: Some("vs"),
                 compilation_options: Default::default(),
             buffers: &[],
+            cache: None,
         },
         fragment: Some(wgpu::FragmentState {
             module: &module,
