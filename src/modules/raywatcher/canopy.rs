@@ -1142,25 +1142,26 @@ mod gpu {
         ) {
             self.resize(device, frame.extent, settings.canopy_resolution_scale);
             self.active = false;
-            if scene.counts.nodes == 0 || scene.counts.triangles == 0 {
-                self.invalidate_history();
-                eprintln!(
-                    "[Raywatcher][Canopy] skipped: compute BVH is unavailable for this scene"
-                );
-                return;
+            // Ambient fog is a view-ray integration and does not need the
+            // scene BVH. Only the optional Sun/Moon visibility terms require it.
+            let has_static_bvh = scene.counts.nodes > 0 && scene.counts.triangles > 0;
+            if !has_static_bvh {
+                self.visibility.reset();
             }
             let eye = frame.eye;
             let dynamic_vertex_count = (dynamic_vertices.len() / 3 * 3) as u32;
-            self.has_dynamic_occluders = dynamic_vertex_count > 0;
+            self.has_dynamic_occluders = has_static_bvh && dynamic_vertex_count > 0;
             let sun_dir = frame.celestial_shafts.sun_direction.normalize_or_zero();
             let moon_dir = frame.celestial_shafts.moon_direction.normalize_or_zero();
             let sun_candidate = light_map_transform(eye, sun_dir);
             let moon_candidate = light_map_transform(eye, moon_dir);
-            let fog_directional_active = run_fog
+            let fog_directional_active = has_static_bvh
+                && run_fog
                 && settings.canopy_fog_density > 0.0
                 && settings.canopy_shaft_strength > 0.0;
-            let godrays_active = settings.godrays_active();
-            let sun_source_visible = sun_term_enabled(frame.celestial_shafts.sun_visible)
+            let godrays_active = has_static_bvh && settings.godrays_active();
+            let sun_source_visible = has_static_bvh
+                && sun_term_enabled(frame.celestial_shafts.sun_visible)
                 && sun_dir.y > super::super::frame::SUN_SHAFT_MIN_DIRECTION_Y;
             // Shared map generation follows actual directional consumers, not
             // merely their checkboxes. Ambient-only fog needs no celestial map.
@@ -2105,7 +2106,10 @@ fn fog_march(@builtin(global_invocation_id) id: vec3<u32>) {
         let fade_start = start_distance + range * 0.005;
         let fade_end = start_distance + range * 0.12;
         let distance_fade = smoothstep(fade_start, fade_end, t);
-        let haze_density = distance_fade * general_height * fog.profiles.y;
+        // Distant haze is the always-available atmospheric baseline. Keep it
+        // independent of the absolute vertical ceiling so high-elevation scenes
+        // do not lose all fog when the camera is above that configurable bank.
+        let haze_density = distance_fade * fog.profiles.y;
         // Smooth, world-anchored density pockets make localized wisps. The
         // field is spatial, not screen-space, so it does not swim with camera motion.
         let pocket_wave = sin(world.x * 0.0031 + world.y * 0.0013)
@@ -2123,7 +2127,10 @@ fn fog_march(@builtin(global_invocation_id) id: vec3<u32>) {
         // Directional Sun/Moon terms add shafts but never gate the base fog.
         // Keep the ambient veil restrained; directional light supplies the
         // stronger colour and depth cues instead of washing the whole frame.
-        var source = fog.ambient_colour.rgb * 0.68;
+        // Keep the neutral medium from lifting the entire raster image. The
+        // denser path still attenuates the scene; a restrained ambient term
+        // supplies just enough in-scattering to keep the fog from going black.
+        var source = fog.ambient_colour.rgb * 0.42;
         if sun_on {
             let sun_uv = sun_uv_origin + sun_uv_step * t;
             let sun_sample_depth = sun_depth_origin + sun_depth_step * t;
@@ -2405,12 +2412,14 @@ mod tests {
         assert!(!gpu::CANOPY_SHADER.contains("exp(-max(height_below_ceiling - 180.0, 0.0) / 1800.0)"));
         assert!(gpu::CANOPY_SHADER.contains("let lowland_band = smoothstep("));
         assert!(gpu::CANOPY_SHADER
+            .contains("let haze_density = distance_fade * fog.profiles.y;"));
+        assert!(!gpu::CANOPY_SHADER
             .contains("let haze_density = distance_fade * general_height * fog.profiles.y;"));
         assert!(gpu::CANOPY_SHADER.contains("let pocket_mask = smoothstep("));
         assert!(gpu::CANOPY_SHADER.contains("fn hash_noise(p: vec3<f32>) -> f32"));
         assert!(gpu::CANOPY_SHADER.contains("return 0.81 + 0.045 * broad + 0.020 * fine;"));
         assert!(!gpu::CANOPY_SHADER.contains("frame_index & 255u"));
-        assert!(gpu::CANOPY_SHADER.contains("fog.ambient_colour.rgb * 0.68"));
+        assert!(gpu::CANOPY_SHADER.contains("fog.ambient_colour.rgb * 0.42"));
     }
 
     #[test]
