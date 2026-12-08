@@ -1782,19 +1782,37 @@ fn closest_hit(origin: vec3<f32>, direction: vec3<f32>, t_min: f32, t_max: f32) 
     return result;
 }
 
-fn alpha_mask_filled(index: u32, bary: vec2<f32>) -> bool {
+fn alpha_mask_bit(lo25: u32, hi24: u32, x: u32, y: u32) -> f32 {
+    let bit = y * 7u + x;
+    var value = 0u;
+    if bit < 25u {
+        value = (lo25 >> bit) & 1u;
+    } else {
+        value = (hi24 >> (bit - 25u)) & 1u;
+    }
+    return f32(value);
+}
+
+fn alpha_mask_coverage(index: u32, bary: vec2<f32>) -> f32 {
     let low = bitcast<u32>(tris[index].c.w);
     let high = bitcast<u32>(tris[index].n.w);
-    if (low | high) == 0u { return true; }
+    if (low | high) == 0u { return 1.0; }
     let lo25 = (low & 0x00ffffffu) | ((low >> 7u) & 0x01000000u);
     let hi24 = (high & 0x00ffffffu) | ((high >> 7u) & 0x01000000u);
     let s = clamp(bary.x, 0.0, 1.0);
     let t = clamp(bary.y / max(1.0 - s, 1e-4), 0.0, 1.0);
-    let x = min(u32(s * 7.0), 6u);
-    let y = min(u32(t * 7.0), 6u);
-    let bit = y * 7u + x;
-    let value = select((hi24 >> (bit - 25u)) & 1u, (lo25 >> bit) & 1u, bit < 25u);
-    return value != 0u;
+    // The packed source mask contains a 7x7 binary grid. Reconstruct its
+    // fractional coverage bilinearly so a ray near a leaf-mask boundary does
+    // not flicker between fully open and fully attenuated as map texels move.
+    let grid = clamp(vec2<f32>(s, t) * 7.0, vec2<f32>(0.0), vec2<f32>(6.9999));
+    let base = min(vec2<u32>(grid), vec2<u32>(6u));
+    let next = min(base + vec2<u32>(1u), vec2<u32>(6u));
+    let f = fract(grid);
+    let a = alpha_mask_bit(lo25, hi24, base.x, base.y);
+    let b = alpha_mask_bit(lo25, hi24, next.x, base.y);
+    let c = alpha_mask_bit(lo25, hi24, base.x, next.y);
+    let d = alpha_mask_bit(lo25, hi24, next.x, next.y);
+    return clamp(mix(mix(a, b, f.x), mix(c, d, f.x), f.y), 0.0, 1.0);
 }
 
 fn trace_shaft(origin: vec3<f32>) -> vec4<f32> {
@@ -1808,7 +1826,8 @@ fn trace_shaft(origin: vec3<f32>) -> vec4<f32> {
         let mask_low = bitcast<u32>(tris[hit.index].c.w);
         let mask_high = bitcast<u32>(tris[hit.index].n.w);
         let has_leaf_mask = (mask_low | mask_high) != 0u;
-        if has_leaf_mask && !alpha_mask_filled(hit.index, hit.bary) {
+        let mask_coverage = select(1.0, alpha_mask_coverage(hit.index, hit.bary), has_leaf_mask);
+        if mask_coverage <= 0.001 {
             t_min = hit.t + 0.06;
             continue;
         }
@@ -1818,7 +1837,9 @@ fn trace_shaft(origin: vec3<f32>) -> vec4<f32> {
             // Alpha-cutout geometry is the harvested foliage proxy. If its
             // source material did not preserve scalar alpha, use a conservative
             // 0.55 leaf opacity rather than treating it as a solid wall.
-            let opacity = select(0.55, material_opacity, material_opacity < 0.99);
+            // Fractional mask coverage antialiases the packed 7x7 leaf edge.
+            let opacity = select(0.55, material_opacity, material_opacity < 0.99)
+                * mask_coverage;
             transmission = transmission * (1.0 - opacity);
             t_min = hit.t + 0.08;
             if transmission <= 0.01 { transmission = 0.0; break; }
@@ -2577,6 +2598,16 @@ mod tests {
         assert!(host.contains("walker_rt_triangles"));
         assert!(host.contains("populator_rt_triangles"));
         assert!(host.contains("raywatcher_dyn_rt_verts"));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn foliage_mask_uses_fractional_bilinear_coverage() {
+        assert!(gpu::CANOPY_SHADER.contains("fn alpha_mask_bit("));
+        assert!(gpu::CANOPY_SHADER.contains("fn alpha_mask_coverage("));
+        assert!(gpu::CANOPY_SHADER.contains("return clamp(mix(mix(a, b, f.x), mix(c, d, f.x), f.y), 0.0, 1.0);"));
+        assert!(gpu::CANOPY_SHADER.contains("* mask_coverage;"));
+        assert!(!gpu::CANOPY_SHADER.contains("fn alpha_mask_filled("));
     }
 
     #[cfg(not(target_arch = "wasm32"))]
