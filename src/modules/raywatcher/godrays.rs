@@ -78,9 +78,9 @@ pub fn effective_distance(requested: f32, camera_far: f32) -> f32 {
     requested.min(camera_far).min(MAX_DISTANCE)
 }
 
-/// Stop the volume march just in front of the first raster surface. This avoids
-/// integrating the final sample through a terrain/building receiver and leaving
-/// a bright contact halo on the surface itself.
+/// Stop the volume march well before the first raster surface. The shader
+/// also fades density to zero in the final receiver-clearance band, preventing
+/// jittered samples from painting a bright or noisy contact halo on terrain.
 pub fn stop_before_surface(max_distance: f32, surface_distance: f32) -> f32 {
     if !surface_distance.is_finite() || surface_distance <= 0.0 {
         return max_distance.max(0.0);
@@ -1145,9 +1145,8 @@ fn godray_march(@builtin(global_invocation_id) id:vec3<u32>){
   let h=p.inv_view_projection*vec4<f32>(ndc,depth,1.0);
   let world=h.xyz/max(abs(h.w),1e-5)*sign(h.w);
   let surface_distance=distance(world,p.eye.xyz);
-  // Keep the final integration segment in front of the raster receiver. Without
-  // this clearance the last jittered sample can land on terrain and paint a
-  // false bright shaft/contact halo directly onto the surface.
+  // Reserve a receiver gap large enough to cover depth reconstruction and
+  // half-resolution sample jitter. A separate density fade removes its inner edge.
   max_dist=min(max_dist,max(surface_distance-max(4.0,surface_distance*0.01),0.0));
  }
  if(max_dist<=1.0){textureStore(out_rays,vec2<i32>(id.xy),vec4<f32>(0.0));return;}
@@ -1222,9 +1221,8 @@ fn godray_march(@builtin(global_invocation_id) id:vec3<u32>){
    let vis=static_data.x*dynamic_data.x;
    let contrast=max(static_data.y,dynamic_data.y);
    let penumbra=max(static_data.z,dynamic_data.z);
-   // Gentle edge thresholds retain narrow foliage and soft architectural
-   // transitions. The wider light-space contrast footprint above provides
-   // beam definition without adding a uniform coloured haze layer.
+   // Require real light-space contrast before adding a shaft. The broad
+   // lobe is deliberately weak so filtered map fluctuations cannot become haze.
    let sharp=vis*smoothstep(0.012,0.18,contrast);
    let mid=vis*smoothstep(0.012,0.24,contrast);
    let broad=vis*smoothstep(0.035,0.32,contrast);
@@ -1480,7 +1478,7 @@ mod tests {
         ));
         assert!(gpu::MARCH_SHADER.contains("let primary_weight=mix(0.74,0.56,softening)"));
         assert!(gpu::MARCH_SHADER.contains("lunar_illumination*("));
-        assert!(gpu::MARCH_SHADER.contains("bitcast<u32>(i32(p.x))"));
+        assert!(gpu::MARCH_SHADER.contains("fn hash_noise(pixel:vec2<u32>,frame:u32)->f32"));
         assert!(gpu::TEMPORAL_SHADER.contains("bitcast<f32>(p.flags.y)"));
         assert!(gpu::TEMPORAL_SHADER
             .contains("abs(old_z-expected)/max(expected,1e-5)<=0.008"));
