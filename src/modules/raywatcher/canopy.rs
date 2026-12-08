@@ -1978,7 +1978,7 @@ fn fog_march(@builtin(global_invocation_id) id: vec3<u32>) {
             max(start_distance + 2.0, fog.fog.w * 0.32),
             t,
         );
-        let haze_density = distance_fade * fog.profiles.y;
+        let haze_density = distance_fade * general_height * fog.profiles.y;
         // Smooth, world-anchored density pockets make localized wisps. The
         // field is spatial, not screen-space, so it does not swim with camera motion.
         let pocket_wave = sin(world.x * 0.0031 + world.y * 0.0013)
@@ -2247,7 +2247,7 @@ mod tests {
         assert!(gpu::CANOPY_SHADER.contains("fract(jitter + f32(step) * 0.618033989)"));
         assert!(gpu::CANOPY_SHADER.contains("let distance_fade = smoothstep("));
         assert!(gpu::CANOPY_SHADER.contains("let lowland_band = smoothstep("));
-        assert!(gpu::CANOPY_SHADER.contains("let haze_density = distance_fade * fog.profiles.y;"));
+        assert!(gpu::CANOPY_SHADER.contains("let haze_density = distance_fade * general_height * fog.profiles.y;"));
         assert!(gpu::CANOPY_SHADER.contains("let pocket_mask = smoothstep("));
         assert!(gpu::CANOPY_SHADER.contains("fog.ambient_colour.rgb * 0.68"));
     }
