@@ -293,7 +293,7 @@ mod gpu {
         profiles: [f32; 4], // lowland mist, distant haze, localized pockets, reserved
         extents: [u32; 4],  // render width/height, fog width/height
         quality: [u32; 4],  // frame, steps, moon enabled, scale
-        celestial: [u32; 4], // sun visible, moon visible, reserved, reserved
+        celestial: [u32; 4], // sun source, moon source, has dynamic occluders, reserved
     }
 
     /// Params for motion-vector reprojection, depth rejection and colour clamping.
@@ -1798,7 +1798,10 @@ fn alpha_mask_coverage(low: u32, high: u32, bary: vec2<f32>) -> f32 {
     // The packed source mask contains a 7x7 binary grid. Reconstruct its
     // fractional coverage bilinearly so a ray near a leaf-mask boundary does
     // not flicker between fully open and fully attenuated as map texels move.
-    let grid = clamp(vec2<f32>(s, t) * 7.0, vec2<f32>(0.0), vec2<f32>(6.9999));
+    // The seven mask values are cell-centred coverage samples, not values
+    // on triangle corners. Offset by half a cell so solid cell centres stay
+    // fully covered and interpolation is confined to their shared edges.
+    let grid = clamp(vec2<f32>(s, t) * 7.0 - vec2<f32>(0.5), vec2<f32>(0.0), vec2<f32>(6.0));
     let base = min(vec2<u32>(grid), vec2<u32>(6u));
     let next = min(base + vec2<u32>(1u), vec2<u32>(6u));
     let f = fract(grid);
@@ -2604,6 +2607,7 @@ mod tests {
     fn foliage_mask_uses_fractional_bilinear_coverage() {
         assert!(gpu::CANOPY_SHADER.contains("fn alpha_mask_bit("));
         assert!(gpu::CANOPY_SHADER.contains("fn alpha_mask_coverage("));
+        assert!(gpu::CANOPY_SHADER.contains("vec2<f32>(s, t) * 7.0 - vec2<f32>(0.5)"));
         assert!(gpu::CANOPY_SHADER.contains("return clamp(mix(mix(a, b, f.x), mix(c, d, f.x), f.y), 0.0, 1.0);"));
         assert!(gpu::CANOPY_SHADER.contains("* mask_coverage;"));
         assert!(!gpu::CANOPY_SHADER.contains("fn alpha_mask_filled("));
