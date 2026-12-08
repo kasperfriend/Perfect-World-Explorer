@@ -3177,6 +3177,7 @@ impl GpuPage {
             visible.bundles[slot] = Some(encoder.finish(&wgpu::RenderBundleDescriptor {
                 label: Some("whole-world scenery CPU-cull bundle"),
             }));
+            crate::perf_timing::scenery_bundle_record();
         }
     }
 
@@ -3389,6 +3390,7 @@ impl GpuPage {
             visible.bundles[slot] = Some(encoder.finish(&wgpu::RenderBundleDescriptor {
                 label: Some("local scenery visibility bundle"),
             }));
+            crate::perf_timing::scenery_bundle_record();
         }
     }
 
