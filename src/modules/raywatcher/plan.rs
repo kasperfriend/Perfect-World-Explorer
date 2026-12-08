@@ -551,7 +551,10 @@ impl Settings {
 
     /// Canopy fog needs non-zero extinction and a positive integration distance.
     pub fn canopy_fog_active(&self) -> bool {
-        self.canopy_fog_enabled && self.canopy_fog_density > 0.0 && self.canopy_fog_distance > 0.0
+        self.canopy_fog_enabled
+            && self.canopy_fog_density > 0.0
+            && self.canopy_fog_distance > 0.0
+            && self.canopy_fog_start_distance < self.canopy_fog_distance
     }
 
     /// God rays need both a non-zero medium and non-zero output intensity.
@@ -881,6 +884,9 @@ mod tests {
         s.canopy_fog_density = 1.0;
         assert!(!s.canopy_fog_active(), "zero fog distance cannot produce fog");
         s.canopy_fog_distance = 1024.0;
+        s.canopy_fog_start_distance = 1024.0;
+        assert!(!s.canopy_fog_active(), "fog start at the far limit leaves no integration range");
+        s.canopy_fog_start_distance = 0.0;
         assert!(s.canopy_fog_active());
         s.godrays_enabled = true;
         s.godrays_intensity = 1.0;
