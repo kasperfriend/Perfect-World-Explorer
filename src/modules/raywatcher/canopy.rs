@@ -2608,6 +2608,11 @@ mod tests {
         // Inspect production code only: this test contains the legacy patterns
         // in its own negative assertions, which must not self-match.
         let production_source = source.split("#[cfg(test)]").next().unwrap_or(source);
+        assert!(production_source.contains(
+            "let has_static_bvh = scene.counts.nodes > 0 && scene.counts.triangles > 0;"
+        ));
+        assert!(production_source.contains("let fog_directional_active = has_static_bvh"));
+        assert!(!production_source.contains("skipped: compute BVH is unavailable for this scene"));
         assert!(production_source
             .contains("let fog_sun_active = fog_directional_active && sun_source_visible;"));
         assert!(production_source.contains("let fog_moon_active = fog_directional_active"));
