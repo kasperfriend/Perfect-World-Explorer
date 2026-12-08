@@ -3928,8 +3928,7 @@ impl World {
             let compute_started = std::time::Instant::now();
             let dispatch_result =
                 dispatch_pending_model_skinning(slots, current_draw_indices, upload.encoder_mut());
-            timing.model_skin_compute_record_ms +=
-                compute_started.elapsed().as_secs_f64() * 1000.0;
+            timing.model_skin_compute_record_ms += compute_started.elapsed().as_secs_f64() * 1000.0;
             if let Err(error) = dispatch_result {
                 counters.draw_errors.fetch_add(1, Ordering::Relaxed);
                 reported.push(format!("batched model skinning: {error}"));
@@ -4760,8 +4759,7 @@ fn draw_one(
         draw.update_clustered_lighting(queue, cluster_bounds, &slot.cluster_lights)?;
         if slot.geometry_dirty || slot.vertex_fog != Some(f.vertex_fog) {
             if let Some(upload) = upload.as_deref_mut() {
-                *staged_upload_ms +=
-                    draw.prepare_posed_staged(upload, asset, &posed.meshes, f)?;
+                *staged_upload_ms += draw.prepare_posed_staged(upload, asset, &posed.meshes, f)?;
             } else {
                 draw.update_posed(queue, asset, &posed.meshes, f)?;
             }
@@ -4818,8 +4816,7 @@ fn draw_one(
     )?;
     created.update_clustered_lighting(queue, cluster_bounds, &slot.cluster_lights)?;
     if let Some(upload) = upload.as_deref_mut() {
-        *staged_upload_ms +=
-            created.prepare_posed_staged(upload, asset, &posed.meshes, f)?;
+        *staged_upload_ms += created.prepare_posed_staged(upload, asset, &posed.meshes, f)?;
     }
     slot.geometry_dirty = false;
     slot.vertex_fog = Some(f.vertex_fog);
