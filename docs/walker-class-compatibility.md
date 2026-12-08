@@ -155,7 +155,7 @@ the portable root resolves back to the project root.
 Each client section includes the detected client folder and release/build
 identity, executable fingerprint and PE version details, data-file revisions,
 available PCK inventory and version markers, plus any catalogue tables and
-class IDs the current parser could read. For each mapped class/gender, it checks
+class IDs the current parser could read. The model discovery subsection counts common model/rig/texture file extensions and lists candidate folders under `models/players/`. It combines indexed `models.pck` members with a bounded scan of loose player files (up to 50,000 files). These folder names are discovery clues only, not guessed class mappings. For each mapped class/gender, it checks
 the default character INI when present, enumerates body IDs from actual body
 SKI files, and checks separate head SKI and face BON/SKI capabilities
 independently. It parses the body ECM/SMD/BON and available face resources, and
