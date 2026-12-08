@@ -1429,7 +1429,15 @@ impl SkyGpu {
     }
     pub fn draw<'a>(&'a self, pass: &mut wgpu::RenderPass<'a>, reflected: bool) {
         pass.set_pipeline(&self.pipeline);
-        pass.set_bind_group(0, if reflected { &self.reflected } else { &self.normal }, &[]);
+        pass.set_bind_group(
+            0,
+            if reflected {
+                &self.reflected
+            } else {
+                &self.normal
+            },
+            &[],
+        );
         pass.draw(0..3, 0..1);
     }
     /// Update sky uniforms using a custom view and projection matrix (used by
