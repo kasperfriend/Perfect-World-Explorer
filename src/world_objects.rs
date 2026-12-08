@@ -3280,7 +3280,6 @@ impl GpuPage {
         view: Pass,
         frustum: &[[f32; 4]; 6],
         sdr_only: bool,
-        reflected: bool,
     ) {
         use wgpu::util::DeviceExt;
         let frustum = cached_culling_frustum(*frustum);
@@ -3356,6 +3355,7 @@ impl GpuPage {
         view: Pass,
         frustum: &[[f32; 4]; 6],
         sdr_only: bool,
+        reflected: bool,
     ) {
         let frustum = cached_culling_frustum(*frustum);
         let Some(visible) = self.visible_cache.iter_mut().rev().find(|entry| {
