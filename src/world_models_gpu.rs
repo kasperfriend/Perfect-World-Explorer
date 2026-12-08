@@ -2481,7 +2481,7 @@ impl World {
             // content pool as well as one for every path in this world's cache.
             // Count those cache-owned references separately: only references
             // beyond both caches indicate a live draw (or another live world).
-            let mut local_refs = HashMap::<usize, usize>::new();
+            let mut local_refs = ahash::AHashMap::<usize, usize>::new();
             for (texture, _) in self.textures.values() {
                 *local_refs
                     .entry(std::sync::Arc::as_ptr(texture) as usize)
