@@ -2302,12 +2302,15 @@ mod tests {
     #[test]
     fn canopy_scattering_remains_independent_when_godrays_are_enabled() {
         let source = include_str!("canopy.rs");
-        assert!(source.contains("let fog_sun_active = sun_active;"));
-        assert!(source.contains("let fog_moon_active = moon_active;"));
-        assert!(source.contains("u32::from(settings.canopy_moon_shafts),"));
-        assert!(!source.contains("sun_active && !settings.godrays_enabled"));
-        assert!(!source.contains("moon_active && !settings.godrays_enabled"));
-        assert!(!source.contains("settings.canopy_moon_shafts && !settings.godrays_enabled"));
+        // Inspect production code only: this test contains the legacy patterns
+        // in its own negative assertions, which must not self-match.
+        let production_source = source.split("#[cfg(test)]").next().unwrap_or(source);
+        assert!(production_source.contains("let fog_sun_active = sun_active;"));
+        assert!(production_source.contains("let fog_moon_active = moon_active;"));
+        assert!(production_source.contains("u32::from(settings.canopy_moon_shafts),"));
+        assert!(!production_source.contains("sun_active && !settings.godrays_enabled"));
+        assert!(!production_source.contains("moon_active && !settings.godrays_enabled"));
+        assert!(!production_source.contains("settings.canopy_moon_shafts && !settings.godrays_enabled"));
     }
 
     #[cfg(not(target_arch = "wasm32"))]
