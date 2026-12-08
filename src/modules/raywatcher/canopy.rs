@@ -78,7 +78,7 @@ pub fn shaft_visibility_with_strength(visibility: f32, strength: f32) -> f32 {
     visibility.clamp(0.0, 1.0).powf(strength.clamp(0.0, 8.0))
 }
 const HISTORY_DEPTH_RELATIVE_LIMIT: f32 = 0.02;
-const FOG_DENSITY_UNIT: f32 = 0.001;
+const FOG_DENSITY_UNIT: f32 = 0.0015;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ShaftQuality {
@@ -2020,9 +2020,8 @@ fn fog_march(@builtin(global_invocation_id) id: vec3<u32>) {
         return;
     }
     let steps = max(fog.quality.y, 1u);
-    // Interleaved-gradient (blue-noise-style) screen jitter, decorrelated each frame.
-    let phase = f32(fog.quality.x & 63u) * vec2<f32>(0.754877666, 0.569840296);
-    let jitter = fract(52.9829189 * fract(dot(vec2<f32>(id.xy) + phase, vec2<f32>(0.06711056, 0.00583715))));
+    // Deterministic midpoint quadrature keeps fog coverage stable across pixels
+    // and frames. Temporal reprojection handles camera motion, not fresh sample noise.
     var transmittance = 1.0;
     var scatter = vec3<f32>(0.0);
     // Strength zero produces no shaft radiance, so avoid all map work in that case.
@@ -2079,8 +2078,7 @@ fn fog_march(@builtin(global_invocation_id) id: vec3<u32>) {
         let t0 = segment_start;
         let t1 = start_distance + range * pow(u1, 1.65);
         segment_start = t1;
-        let sample_jitter = fract(jitter + f32(step) * 0.618033989);
-        let t = mix(t0, t1, sample_jitter);
+        let t = 0.5 * (t0 + t1);
         let segment = max(t1 - t0, 0.0);
         let world = fog.eye.xyz + ray_dir * t;
         let height_below_ceiling = max(fog.fog.y - world.y, 0.0);
@@ -2121,7 +2119,7 @@ fn fog_march(@builtin(global_invocation_id) id: vec3<u32>) {
         // pockets too; otherwise near fog appears at full density immediately
         // after Fog start distance instead of accumulating naturally.
         let base_density = (height_density + pocket_density) * distance_fade;
-        let density = fog.fog.x * (base_density + haze_density) * hash_noise(world);
+        let density = fog.fog.x * (base_density + haze_density);
         if density <= 1e-6 { continue; }
         // Ambient/environment in-scattering is isotropic and always present.
         // Directional Sun/Moon terms add shafts but never gate the base fog.
@@ -2130,7 +2128,10 @@ fn fog_march(@builtin(global_invocation_id) id: vec3<u32>) {
         // Keep the neutral medium from lifting the entire raster image. The
         // denser path still attenuates the scene; a restrained ambient term
         // supplies just enough in-scattering to keep the fog from going black.
-        var source = fog.ambient_colour.rgb * 0.42;
+        var source = max(
+            fog.ambient_colour.rgb * 0.72,
+            vec3<f32>(0.08, 0.10, 0.14),
+        );
         if sun_on {
             let sun_uv = sun_uv_origin + sun_uv_step * t;
             let sun_sample_depth = sun_depth_origin + sun_depth_step * t;
@@ -2397,9 +2398,11 @@ mod tests {
     fn fog_march_integrates_complete_jittered_segments_and_builds_distance() {
         assert!(gpu::CANOPY_SHADER.contains("let t1 = start_distance + range * pow(u1, 1.65)"));
         assert!(gpu::CANOPY_SHADER.contains("var segment_start = start_distance;"));
-        assert!(gpu::CANOPY_SHADER.contains("let t = mix(t0, t1, sample_jitter);"));
+        assert!(gpu::CANOPY_SHADER.contains("let t = 0.5 * (t0 + t1);"));
+        assert!(!gpu::CANOPY_SHADER.contains("sample_jitter"));
+        assert!(!gpu::CANOPY_SHADER.contains("let jitter = fract("));
         assert!(gpu::CANOPY_SHADER.contains("let segment = max(t1 - t0, 0.0)"));
-        assert!(gpu::CANOPY_SHADER.contains("fract(jitter + f32(step) * 0.618033989)"));
+        assert!(!gpu::CANOPY_SHADER.contains("jitter + f32(step)"));
         assert!(!gpu::CANOPY_SHADER.contains("pow(sample_u, 1.65)"));
         assert!(gpu::CANOPY_SHADER.contains("let fade_start = start_distance + range * 0.005;"));
         assert!(gpu::CANOPY_SHADER.contains("let fade_end = start_distance + range * 0.12;"));
@@ -2416,10 +2419,12 @@ mod tests {
         assert!(!gpu::CANOPY_SHADER
             .contains("let haze_density = distance_fade * general_height * fog.profiles.y;"));
         assert!(gpu::CANOPY_SHADER.contains("let pocket_mask = smoothstep("));
-        assert!(gpu::CANOPY_SHADER.contains("fn hash_noise(p: vec3<f32>) -> f32"));
-        assert!(gpu::CANOPY_SHADER.contains("return 0.81 + 0.045 * broad + 0.020 * fine;"));
+        assert!(!gpu::CANOPY_SHADER.contains("fn hash_noise("));
+        assert!(!gpu::CANOPY_SHADER.contains("hash_noise(world)"));
+        assert!(gpu::CANOPY_SHADER.contains("let density = fog.fog.x * (base_density + haze_density);"));
         assert!(!gpu::CANOPY_SHADER.contains("frame_index & 255u"));
-        assert!(gpu::CANOPY_SHADER.contains("fog.ambient_colour.rgb * 0.42"));
+        assert!(gpu::CANOPY_SHADER.contains("fog.ambient_colour.rgb * 0.72"));
+        assert!(gpu::CANOPY_SHADER.contains("vec3<f32>(0.08, 0.10, 0.14)"));
     }
 
     #[test]
@@ -2443,8 +2448,8 @@ mod tests {
     #[test]
     fn fog_density_slider_maps_one_to_the_preferred_point_zero_zero_one() {
         assert_eq!(fog_extinction_coefficient(0.0), 0.0);
-        assert!((fog_extinction_coefficient(1.0) - 0.001).abs() < 1e-7);
-        assert!((fog_extinction_coefficient(3.0) - 0.003).abs() < 1e-7);
+        assert!((fog_extinction_coefficient(1.0) - 0.0015).abs() < 1e-7);
+        assert!((fog_extinction_coefficient(3.0) - 0.0045).abs() < 1e-7);
         assert_eq!(fog_extinction_coefficient(-1.0), 0.0);
         assert!((fog_extinction_coefficient(9.0) - 0.003).abs() < 1e-7);
     }
