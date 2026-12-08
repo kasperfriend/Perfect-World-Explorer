@@ -1375,7 +1375,6 @@ mod tests {
     fn visibility_sampling_preserves_silhouettes_and_full_segment_integration() {
         assert!(gpu::MARCH_SHADER.contains("let edge=smoothstep(0.12,0.62,hi-lo)"));
         assert!(gpu::MARCH_SHADER.contains("let edge=smoothstep(0.12,0.62,all_hi-all_lo)"));
-        assert!(gpu::MARCH_SHADER.contains("abs(old_z-expected)/max(expected,1e-5)<=0.008") == false);
         assert!(gpu::MARCH_SHADER.contains("fn world_noise("));
         assert!(gpu::MARCH_SHADER.contains("fn atmospheric_variation("));
         assert!(!gpu::MARCH_SHADER.contains("fn world_noise_2d("));
@@ -1426,6 +1425,9 @@ mod tests {
         assert!(gpu::MARCH_SHADER.contains("lunar_illumination*("));
         assert!(gpu::MARCH_SHADER.contains("bitcast<u32>(i32(p.x))"));
         assert!(gpu::TEMPORAL_SHADER.contains("bitcast<f32>(p.flags.y)"));
+        assert!(gpu::TEMPORAL_SHADER.contains("abs(old_z-expected)/max(expected,1e-5)<=0.008"));
+        assert!(gpu::COMPOSITE_SHADER.contains("relative_depth=abs(z-tap_z)/max(z,1e-5)"));
+        assert!(gpu::COMPOSITE_SHADER.contains("relative_depth>0.008"));
         assert!(gpu::TEMPORAL_SHADER
             .contains("let relative_change=length(current.rgb-old_unclamped.rgb)"));
         assert!(gpu::TEMPORAL_SHADER.contains("if(clip.w>1e-5)"));
