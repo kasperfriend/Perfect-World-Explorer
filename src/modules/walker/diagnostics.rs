@@ -340,19 +340,46 @@ impl Diagnostics {
         let (tx, rx) = mpsc::channel();
         self.scanning = true;
         self.status = "Scanning selected clients…".into();
+        self.progress = Some(ScanProgress {
+            client_index: 0,
+            total_clients: folders.len().min(MAX_CLIENTS),
+            fraction: 0.0,
+            client_name: folders
+                .first()
+                .and_then(|path| path.file_name())
+                .and_then(|name| name.to_str())
+                .unwrap_or("Client")
+                .to_owned(),
+            phase: "Preparing scan".into(),
+        });
         self.result_rx = Some(rx);
 
         let spawn = thread::Builder::new()
             .name("walker-client-diagnostics".into())
             .spawn(move || {
-                let report = build_report(&folders);
-                if tx.send(Ok(report)).is_err() {
+                let report = build_report(
+                    &folders,
+                    |client_index, total_clients, fraction, client_name, phase| {
+                        let _ = tx.send(DiagnosticsMessage::Progress(ScanProgress {
+                            client_index,
+                            total_clients,
+                            fraction,
+                            client_name: client_name.to_owned(),
+                            phase: phase.to_owned(),
+                        }));
+                    },
+                );
+                if tx
+                    .send(DiagnosticsMessage::Complete(Ok(report)))
+                    .is_err()
+                {
                     eprintln!("Walker diagnostics result receiver closed before delivery");
                 }
             });
         if let Err(error) = spawn {
             self.scanning = false;
             self.result_rx = None;
+            self.progress = None;
             self.status = format!("Could not start diagnostics: {error}");
         }
     }
@@ -369,27 +396,39 @@ impl Diagnostics {
     }
 
     fn poll_result(&mut self) {
-        let result = self.result_rx.as_ref().map(Receiver::try_recv);
-        match result {
-            None | Some(Err(TryRecvError::Empty)) => {}
-            Some(Ok(Ok(report))) => {
-                self.scanning = false;
-                self.result_rx = None;
-                self.status = format!(
-                    "Scan complete: {} client(s). Review the summaries, then export when ready.",
-                    report.summaries.len()
-                );
-                self.report = Some(report);
-            }
-            Some(Ok(Err(error))) => {
-                self.scanning = false;
-                self.result_rx = None;
-                self.status = error;
-            }
-            Some(Err(TryRecvError::Disconnected)) => {
-                self.scanning = false;
-                self.result_rx = None;
-                self.status = "Diagnostics stopped unexpectedly; no report was written.".into();
+        loop {
+            let result = self.result_rx.as_ref().map(Receiver::try_recv);
+            match result {
+                None | Some(Err(TryRecvError::Empty)) => break,
+                Some(Ok(DiagnosticsMessage::Progress(progress))) => {
+                    self.progress = Some(progress);
+                }
+                Some(Ok(DiagnosticsMessage::Complete(Ok(report)))) => {
+                    self.scanning = false;
+                    self.result_rx = None;
+                    self.progress = None;
+                    self.status = format!(
+                        "Scan complete: {} client(s). Review the summaries, then export when ready.",
+                        report.summaries.len()
+                    );
+                    self.report = Some(report);
+                    break;
+                }
+                Some(Ok(DiagnosticsMessage::Complete(Err(error)))) => {
+                    self.scanning = false;
+                    self.result_rx = None;
+                    self.progress = None;
+                    self.status = error;
+                    break;
+                }
+                Some(Err(TryRecvError::Disconnected)) => {
+                    self.scanning = false;
+                    self.result_rx = None;
+                    self.progress = None;
+                    self.status =
+                        "Diagnostics stopped unexpectedly; no report was written.".into();
+                    break;
+                }
             }
         }
     }
