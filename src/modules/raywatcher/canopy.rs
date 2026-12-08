@@ -1977,18 +1977,18 @@ fn fog_march(@builtin(global_invocation_id) id: vec3<u32>) {
     if moon_on {
         moon_phase = phase_hg(dot(ray_dir, fog.moon_dir.xyz), 0.3) * 12.5663706;
     }
+    let range = max_distance - start_distance;
+    var segment_start = start_distance;
     for (var step = 0u; step < steps; step = step + 1u) {
-        // Jitter the sample inside a fixed integration interval, not the
-        // interval boundary. This integrates the near segment and final tail
-        // every frame instead of dropping/overweighting random ray sections.
-        let u0 = f32(step) / f32(steps);
+        // Stratify the sample inside the actual world-distance interval. The
+        // full near-to-far integral is preserved while only one nonlinear
+        // boundary evaluation is needed per step.
         let u1 = f32(step + 1u) / f32(steps);
-        let sample_jitter = fract(jitter + f32(step) * 0.618033989);
-        let sample_u = mix(u0, u1, sample_jitter);
-        let range = max_distance - start_distance;
-        let t0 = start_distance + range * pow(u0, 1.65);
+        let t0 = segment_start;
         let t1 = start_distance + range * pow(u1, 1.65);
-        let t = start_distance + range * pow(sample_u, 1.65);
+        segment_start = t1;
+        let sample_jitter = fract(jitter + f32(step) * 0.618033989);
+        let t = mix(t0, t1, sample_jitter);
         let segment = max(t1 - t0, 0.0);
         let world = fog.eye.xyz + ray_dir * t;
         let height_below_ceiling = max(fog.fog.y - world.y, 0.0);
@@ -2274,10 +2274,12 @@ mod tests {
 
     #[test]
     fn fog_march_integrates_complete_jittered_segments_and_builds_distance() {
-        assert!(gpu::CANOPY_SHADER.contains("let t0 = start_distance + range * pow(u0, 1.65)"));
         assert!(gpu::CANOPY_SHADER.contains("let t1 = start_distance + range * pow(u1, 1.65)"));
+        assert!(gpu::CANOPY_SHADER.contains("var segment_start = start_distance;"));
+        assert!(gpu::CANOPY_SHADER.contains("let t = mix(t0, t1, sample_jitter);"));
         assert!(gpu::CANOPY_SHADER.contains("let segment = max(t1 - t0, 0.0)"));
         assert!(gpu::CANOPY_SHADER.contains("fract(jitter + f32(step) * 0.618033989)"));
+        assert!(!gpu::CANOPY_SHADER.contains("pow(sample_u, 1.65)"));
         assert!(gpu::CANOPY_SHADER.contains("let fade_start = start_distance + range * 0.015;"));
         assert!(gpu::CANOPY_SHADER.contains("let fade_end = start_distance + range * 0.32;"));
         assert!(
