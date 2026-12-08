@@ -276,8 +276,10 @@ struct WorldVisibleRuns {
     sdr_only: bool,
     runs: Vec<(usize, u32, u32)>,
     indirect: Vec<WorldIndirectPage>,
-    /// Reusable opaque draws for the two uniform/bind-group variants.
-    bundles: [Option<wgpu::RenderBundle>; 2],
+    /// Shared opaque draws for the two uniform/bind-group variants. Entries
+    /// with an identical run signature can reuse the same recorded commands
+    /// across nearby frusta instead of recording again on every cache miss.
+    bundles: [Option<std::sync::Arc<wgpu::RenderBundle>>; 2],
     /// Consecutive preparations with an unchanged visible-run sequence.
     stable_frames: u8,
 }
@@ -290,7 +292,8 @@ struct PageVisibleRuns {
     runs: Vec<(u32, u32)>,
     indirect: Option<std::sync::Arc<wgpu::Buffer>>,
     /// False is the primary camera bind group; true is the reflected one.
-    bundles: [Option<wgpu::RenderBundle>; 2],
+    /// Identical visible runs share one bundle across frusta and view labels.
+    bundles: [Option<std::sync::Arc<wgpu::RenderBundle>>; 2],
     /// Consecutive preparations with an unchanged visible-run sequence.
     stable_frames: u8,
 }
@@ -3134,28 +3137,58 @@ impl GpuPage {
             return;
         }
         let frustum = cached_culling_frustum(*frustum);
-        let Some(visible) = list
+        let Some(index) = list
             .visible_cache
-            .iter_mut()
-            .rev()
-            .find(|entry| entry.frustum == frustum && entry.sdr_only == sdr_only)
+            .iter()
+            .rposition(|entry| entry.frustum == frustum && entry.sdr_only == sdr_only)
         else {
             return;
         };
-        // Keep one- and two-draw results on the direct path; bundling only pays
-        // when it replaces a meaningful sequence of individually issued draws.
-        // Avoid recording while the camera is still changing. The visible
-        // run sequence must be stable for three consecutive frame preparations.
-        if !visible.indirect.is_empty() || visible.runs.len() <= 2 || visible.stable_frames < 3 {
+        let slot = usize::from(reflected);
+        {
+            let visible = &list.visible_cache[index];
+            // A bundle is worthwhile only for a long direct-draw list that has
+            // survived several consecutive frame preparations. Keep the early
+            // changing-camera frames on the direct path.
+            if !visible.indirect.is_empty()
+                || visible.runs.len() <= 2
+                || visible.stable_frames < 3
+                || visible.bundles[slot].is_some()
+            {
+                return;
+            }
+        }
+
+        // Frustum keys are deliberately separate for culling correctness, but
+        // the recorded commands depend only on the actual ordered run list,
+        // pipeline variant and reflected bind groups. Reuse a previous bundle
+        // when camera movement changes the frustum without changing visibility.
+        let shared = {
+            let target = &list.visible_cache[index];
+            list.visible_cache
+                .iter()
+                .enumerate()
+                .rev()
+                .find(|(candidate, entry)| {
+                    *candidate != index
+                        && entry.sdr_only == target.sdr_only
+                        && entry.runs == target.runs
+                })
+                .and_then(|(_, entry)| entry.bundles[slot].as_ref())
+                .cloned()
+        };
+        if let Some(bundle) = shared {
+            list.visible_cache[index].bundles[slot] = Some(bundle);
             return;
         }
+
         let pipeline = if sdr_only {
             sdr_pipeline
         } else {
             regular_pipeline
         };
-        let slot = usize::from(reflected);
-        if visible.bundles[slot].is_none() {
+        let bundle = {
+            let visible = &list.visible_cache[index];
             let mut encoder =
                 scenery_bundle_encoder(device, format, "whole-world scenery CPU-cull bundle");
             encoder.set_pipeline(pipeline);
@@ -3174,11 +3207,12 @@ impl GpuPage {
                 }
                 encoder.draw_indexed(start..end, 0, 0..1);
             }
-            visible.bundles[slot] = Some(encoder.finish(&wgpu::RenderBundleDescriptor {
+            std::sync::Arc::new(encoder.finish(&wgpu::RenderBundleDescriptor {
                 label: Some("whole-world scenery CPU-cull bundle"),
-            }));
-            crate::perf_timing::scenery_bundle_record();
-        }
+            }))
+        };
+        list.visible_cache[index].bundles[slot] = Some(bundle);
+        crate::perf_timing::scenery_bundle_record();
     }
 
     pub fn draw_world_culled<'a>(
@@ -3231,7 +3265,7 @@ impl GpuPage {
             return;
         };
         if execute_bundle {
-            if let Some(bundle) = visible.bundles[usize::from(reflected)].as_ref() {
+            if let Some(bundle) = visible.bundles[usize::from(reflected)].as_deref() {
                 pass.execute_bundles(std::iter::once(bundle));
                 return;
             }
@@ -3359,21 +3393,53 @@ impl GpuPage {
         reflected: bool,
     ) {
         let frustum = cached_culling_frustum(*frustum);
-        let Some(visible) = self.visible_cache.iter_mut().rev().find(|entry| {
+        let Some(index) = self.visible_cache.iter().rposition(|entry| {
             entry.frustum == frustum && entry.view == view && entry.sdr_only == sdr_only
         }) else {
             return;
         };
-        if visible.runs.len() <= 2 || visible.indirect.is_some() || visible.stable_frames < 3 {
+        let slot = usize::from(reflected);
+        {
+            let visible = &self.visible_cache[index];
+            if visible.runs.len() <= 2
+                || visible.indirect.is_some()
+                || visible.stable_frames < 3
+                || visible.bundles[slot].is_some()
+            {
+                return;
+            }
+        }
+
+        // A local page owns the same vertex/index buffers and normal/reflected
+        // bind groups for every pass. If a moving camera yields an identical run
+        // list, reuse the existing bundle rather than re-recording it for a new
+        // frustum or view-cache key.
+        let shared = {
+            let target = &self.visible_cache[index];
+            self.visible_cache
+                .iter()
+                .enumerate()
+                .rev()
+                .find(|(candidate, entry)| {
+                    *candidate != index
+                        && entry.sdr_only == target.sdr_only
+                        && entry.runs == target.runs
+                })
+                .and_then(|(_, entry)| entry.bundles[slot].as_ref())
+                .cloned()
+        };
+        if let Some(bundle) = shared {
+            self.visible_cache[index].bundles[slot] = Some(bundle);
             return;
         }
+
         let pipeline = if sdr_only {
             sdr_pipeline
         } else {
             regular_pipeline
         };
-        let slot = usize::from(reflected);
-        if visible.bundles[slot].is_none() {
+        let bundle = {
+            let visible = &self.visible_cache[index];
             let mut encoder =
                 scenery_bundle_encoder(device, format, "local scenery visibility bundle");
             encoder.set_pipeline(pipeline);
@@ -3387,11 +3453,12 @@ impl GpuPage {
             for &(start, end) in &visible.runs {
                 encoder.draw_indexed(start..end, 0, 0..1);
             }
-            visible.bundles[slot] = Some(encoder.finish(&wgpu::RenderBundleDescriptor {
+            std::sync::Arc::new(encoder.finish(&wgpu::RenderBundleDescriptor {
                 label: Some("local scenery visibility bundle"),
-            }));
-            crate::perf_timing::scenery_bundle_record();
-        }
+            }))
+        };
+        self.visible_cache[index].bundles[slot] = Some(bundle);
+        crate::perf_timing::scenery_bundle_record();
     }
 
     pub fn draw_selected_culled<'a>(
@@ -3413,7 +3480,7 @@ impl GpuPage {
             return;
         }
         if execute_bundle {
-            if let Some(bundle) = visible.bundles[usize::from(reflected)].as_ref() {
+            if let Some(bundle) = visible.bundles[usize::from(reflected)].as_deref() {
                 pass.execute_bundles(std::iter::once(bundle));
                 return;
             }
