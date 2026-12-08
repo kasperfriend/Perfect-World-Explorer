@@ -119,7 +119,6 @@ fn main() {
             required_features: wgpu::Features::empty(),
             required_limits: wgpu::Limits::downlevel_defaults(),
         },
-        None,
     ))
     .unwrap();
     let instance_buffer = std::sync::Arc::new(mem_stats::TrackedGpuBuffer::new(
@@ -153,7 +152,7 @@ fn main() {
     queue.write_texture(
         image.as_image_copy(),
         &texel,
-        wgpu::ImageDataLayout {
+        wgpu::TexelCopyBufferLayout {
             offset: 0,
             bytes_per_row: Some(4),
             rows_per_image: Some(1),
@@ -166,6 +165,9 @@ fn main() {
         dimension: Some(wgpu::TextureViewDimension::D2Array),
         base_array_layer: 0,
         array_layer_count: Some(1),
+
+        usage: None,
+
         ..Default::default()
     });
     let sampler = device.create_sampler(&Default::default());
@@ -339,6 +341,7 @@ fn main() {
                                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                                     view: &target_view,
                                     resolve_target: None,
+                        depth_slice: None,
                                     ops: wgpu::Operations {
                                         load: wgpu::LoadOp::Clear(wgpu::Color {
                                             r: background[0] as f64 / 255.,
@@ -352,14 +355,15 @@ fn main() {
                                 depth_stencil_attachment: None,
                                 timestamp_writes: None,
                                 occlusion_query_set: None,
+                    multiview_mask: None,
                             });
                             receiver.draw(&mut pass, &mesh, &binding);
                         }
                         encoder.copy_texture_to_buffer(
                             target.as_image_copy(),
-                            wgpu::ImageCopyBuffer {
+                            wgpu::TexelCopyBufferInfo {
                                 buffer: &read,
-                                layout: wgpu::ImageDataLayout {
+                                layout: wgpu::TexelCopyBufferLayout {
                                     offset: 0,
                                     bytes_per_row: Some(256),
                                     rows_per_image: Some(1),
@@ -371,9 +375,9 @@ fn main() {
                         let slice = read.slice(..);
                         let (tx, rx) = std::sync::mpsc::channel();
                         slice.map_async(wgpu::MapMode::Read, move |r| tx.send(r).unwrap());
-                        device.poll(wgpu::Maintain::Wait);
+                        device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None }).unwrap();
                         rx.recv().unwrap().unwrap();
-                        let bytes = slice.get_mapped_range();
+                        let bytes = slice.get_mapped_range().expect("mapped buffer range");
                         let texture_alpha = if diffuse_alpha_only {
                             1.
                         } else {
@@ -428,7 +432,7 @@ fn main() {
     queue.write_texture(
         highlight.as_image_copy(),
         &highlight_texel,
-        wgpu::ImageDataLayout {
+        wgpu::TexelCopyBufferLayout {
             offset: 0,
             bytes_per_row: Some(4),
             rows_per_image: Some(1),
@@ -439,6 +443,9 @@ fn main() {
         dimension: Some(wgpu::TextureViewDimension::D2Array),
         base_array_layer: 0,
         array_layer_count: Some(1),
+
+        usage: None,
+
         ..Default::default()
     });
     let gloss = device.create_texture(&wgpu::TextureDescriptor {
@@ -455,7 +462,7 @@ fn main() {
     queue.write_texture(
         gloss.as_image_copy(),
         &gloss_texel,
-        wgpu::ImageDataLayout {
+        wgpu::TexelCopyBufferLayout {
             offset: 0,
             bytes_per_row: Some(4),
             rows_per_image: Some(1),
@@ -466,6 +473,9 @@ fn main() {
         dimension: Some(wgpu::TextureViewDimension::D2Array),
         base_array_layer: 0,
         array_layer_count: Some(1),
+
+        usage: None,
+
         ..Default::default()
     });
     let brow = [0.5, 0.25, 0.125, 1.];
@@ -522,6 +532,7 @@ fn main() {
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                 view: &target_view,
                 resolve_target: None,
+                        depth_slice: None,
                 ops: wgpu::Operations {
                     load: wgpu::LoadOp::Clear(wgpu::Color {
                         r: background[0] as f64 / 255.,
@@ -535,14 +546,15 @@ fn main() {
             depth_stencil_attachment: None,
             timestamp_writes: None,
             occlusion_query_set: None,
+                    multiview_mask: None,
         });
         receiver.draw(&mut pass, &mesh, &binding);
     }
     encoder.copy_texture_to_buffer(
         target.as_image_copy(),
-        wgpu::ImageCopyBuffer {
+        wgpu::TexelCopyBufferInfo {
             buffer: &read,
-            layout: wgpu::ImageDataLayout {
+            layout: wgpu::TexelCopyBufferLayout {
                 offset: 0,
                 bytes_per_row: Some(256),
                 rows_per_image: Some(1),
@@ -554,9 +566,9 @@ fn main() {
     let slice = read.slice(..);
     let (tx, rx) = std::sync::mpsc::channel();
     slice.map_async(wgpu::MapMode::Read, move |r| tx.send(r).unwrap());
-    device.poll(wgpu::Maintain::Wait);
+    device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None }).unwrap();
     rx.recv().unwrap().unwrap();
-    let bytes = slice.get_mapped_range();
+    let bytes = slice.get_mapped_range().expect("mapped buffer range");
     let opacity = ambient[3] * texel[3] as f32 / 255.;
     for c in 0..4 {
         let src = if c == 3 {
@@ -593,6 +605,7 @@ fn main() {
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                 view: &target_view,
                 resolve_target: None,
+                        depth_slice: None,
                 ops: wgpu::Operations {
                     load: wgpu::LoadOp::Clear(wgpu::Color {
                         r: background[0] as f64 / 255.,
@@ -606,14 +619,15 @@ fn main() {
             depth_stencil_attachment: None,
             timestamp_writes: None,
             occlusion_query_set: None,
+                    multiview_mask: None,
         });
         receiver.draw(&mut pass, &mesh, &binding);
     }
     encoder.copy_texture_to_buffer(
         target.as_image_copy(),
-        wgpu::ImageCopyBuffer {
+        wgpu::TexelCopyBufferInfo {
             buffer: &read,
-            layout: wgpu::ImageDataLayout {
+            layout: wgpu::TexelCopyBufferLayout {
                 offset: 0,
                 bytes_per_row: Some(256),
                 rows_per_image: Some(1),
@@ -625,9 +639,9 @@ fn main() {
     let slice = read.slice(..);
     let (tx, rx) = std::sync::mpsc::channel();
     slice.map_async(wgpu::MapMode::Read, move |r| tx.send(r).unwrap());
-    device.poll(wgpu::Maintain::Wait);
+    device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None }).unwrap();
     rx.recv().unwrap().unwrap();
-    let bytes = slice.get_mapped_range();
+    let bytes = slice.get_mapped_range().expect("mapped buffer range");
     let mask = texel[3] as f32 / 255.;
     let opacity = ambient[3];
     for c in 0..4 {
@@ -657,6 +671,7 @@ fn main() {
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view: &target_view,
                     resolve_target: None,
+                        depth_slice: None,
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Clear(wgpu::Color {
                             r: background[0] as f64 / 255.,
@@ -670,14 +685,15 @@ fn main() {
                 depth_stencil_attachment: None,
                 timestamp_writes: None,
                 occlusion_query_set: None,
+                    multiview_mask: None,
             });
             receiver.draw(&mut pass, &mesh, &binding);
         }
         encoder.copy_texture_to_buffer(
             target.as_image_copy(),
-            wgpu::ImageCopyBuffer {
+            wgpu::TexelCopyBufferInfo {
                 buffer: &read,
-                layout: wgpu::ImageDataLayout {
+                layout: wgpu::TexelCopyBufferLayout {
                     offset: 0,
                     bytes_per_row: Some(256),
                     rows_per_image: Some(1),
@@ -689,9 +705,9 @@ fn main() {
         let slice = read.slice(..);
         let (tx, rx) = std::sync::mpsc::channel();
         slice.map_async(wgpu::MapMode::Read, move |r| tx.send(r).unwrap());
-        device.poll(wgpu::Maintain::Wait);
+        device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None }).unwrap();
         rx.recv().unwrap().unwrap();
-        let bytes = slice.get_mapped_range();
+        let bytes = slice.get_mapped_range().expect("mapped buffer range");
         let pixel = [bytes[0], bytes[1], bytes[2], bytes[3]];
         drop(bytes);
         read.unmap();

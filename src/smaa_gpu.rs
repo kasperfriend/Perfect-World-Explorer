@@ -96,14 +96,14 @@ fn lookup_texture(
         ),
     );
     queue.write_texture(
-        wgpu::ImageCopyTexture {
+        wgpu::TexelCopyTextureInfo {
             texture: &texture,
             mip_level: 0,
             origin: wgpu::Origin3d::ZERO,
             aspect: wgpu::TextureAspect::All,
         },
         image.as_raw(),
-        wgpu::ImageDataLayout {
+        wgpu::TexelCopyBufferLayout {
             offset: 0,
             bytes_per_row: Some(width * 4),
             rows_per_image: Some(height),
@@ -196,12 +196,15 @@ fn pipeline(
         layout: Some(layout),
         vertex: wgpu::VertexState {
             module: &shader,
-            entry_point: "vertexMain",
+            entry_point: Some("vertexMain"),
+                compilation_options: Default::default(),
             buffers: &[],
+            cache: None,
         },
         fragment: Some(wgpu::FragmentState {
             module: &shader,
-            entry_point: "fragmentMain",
+            entry_point: Some("fragmentMain"),
+                compilation_options: Default::default(),
             targets: &[Some(wgpu::ColorTargetState {
                 format,
                 blend: None,
@@ -211,7 +214,7 @@ fn pipeline(
         primitive: Default::default(),
         depth_stencil: None,
         multisample: Default::default(),
-        multiview: None,
+        multiview_mask: None,
     })
 }
 
@@ -281,24 +284,24 @@ impl SmaaGpu {
         });
         let edge_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("SMAA edge-detection pipeline layout"),
-            bind_group_layouts: &[&edge_layout],
-            push_constant_ranges: &[],
+            bind_group_layouts: &[Some(&edge_layout)],
+            immediate_size: 0,
         });
         let weight_pipeline_layout =
             device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some("SMAA blending-weight pipeline layout"),
-                bind_group_layouts: &[&weight_layout],
-                push_constant_ranges: &[],
+                bind_group_layouts: &[Some(&weight_layout)],
+                immediate_size: 0,
             });
         let blend_pipeline_layout =
             device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some("SMAA neighborhood-blend pipeline layout"),
-                bind_group_layouts: &[&blend_layout],
-                push_constant_ranges: &[],
+                bind_group_layouts: &[Some(&blend_layout)],
+                immediate_size: 0,
             });
         // Capture backend-specific pipeline validation failures (including target-format
         // mismatches) instead of keeping an invalid pipeline that presents a black frame.
-        device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let validation_scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
         let edge_pipeline = pipeline(
             device,
             "SMAA reference luma edge detection",
@@ -333,8 +336,8 @@ impl SmaaGpu {
             label: Some("SMAA linear sampler"),
             address_mode_u: wgpu::AddressMode::ClampToEdge,
             address_mode_v: wgpu::AddressMode::ClampToEdge,
-            mag_filter: wgpu::FilterMode::Linear,
-            min_filter: wgpu::FilterMode::Linear,
+            mag_filter: wgpu::MipmapFilterMode::Linear,
+            min_filter: wgpu::MipmapFilterMode::Linear,
             mipmap_filter: wgpu::FilterMode::Nearest,
             ..Default::default()
         });
@@ -376,7 +379,7 @@ impl SmaaGpu {
             &search_view,
             &subsample_indices,
         );
-        if let Some(error) = pollster::block_on(device.pop_error_scope()) {
+        if let Some(error) = pollster::block_on(validation_scope.pop()) {
             return Err(format!("SMAA pipeline validation failed: {error}"));
         }
         Ok(Self {
@@ -508,6 +511,7 @@ impl SmaaGpu {
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view,
                     resolve_target: None,
+                        depth_slice: None,
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
                         store: wgpu::StoreOp::Store,
@@ -516,6 +520,7 @@ impl SmaaGpu {
                 depth_stencil_attachment: None,
                 timestamp_writes: None,
                 occlusion_query_set: None,
+                    multiview_mask: None,
             });
             pass.set_pipeline(pipeline);
             pass.set_bind_group(0, group, &[]);
@@ -583,7 +588,7 @@ mod tests {
     fn software_vulkan_device() -> (wgpu::Device, wgpu::Queue) {
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
             backends: wgpu::Backends::VULKAN,
-            ..Default::default()
+            ..wgpu::InstanceDescriptor::new_without_display_handle()
         });
         let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
             power_preference: wgpu::PowerPreference::LowPower,
@@ -597,7 +602,6 @@ mod tests {
                 required_features: wgpu::Features::empty(),
                 required_limits: wgpu::Limits::downlevel_defaults(),
             },
-            None,
         ))
         .expect("AA software-Vulkan device")
     }
@@ -631,15 +635,15 @@ mod tests {
             label: Some("AA software-Vulkan readback"),
         });
         encoder.copy_texture_to_buffer(
-            wgpu::ImageCopyTexture {
+            wgpu::TexelCopyTextureInfo {
                 texture,
                 mip_level: 0,
                 origin: wgpu::Origin3d::ZERO,
                 aspect: wgpu::TextureAspect::All,
             },
-            wgpu::ImageCopyBuffer {
+            wgpu::TexelCopyBufferInfo {
                 buffer: &buffer,
-                layout: wgpu::ImageDataLayout {
+                layout: wgpu::TexelCopyBufferLayout {
                     offset: 0,
                     bytes_per_row: Some(row_bytes),
                     rows_per_image: Some(height),
@@ -657,12 +661,12 @@ mod tests {
         slice.map_async(wgpu::MapMode::Read, move |result| {
             let _ = sender.send(result);
         });
-        device.poll(wgpu::Maintain::Wait);
+        device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None }).unwrap();
         receiver
             .recv()
             .expect("readback callback")
             .expect("readback map");
-        let bytes = slice.get_mapped_range().to_vec();
+        let bytes = slice.get_mapped_range().expect("mapped buffer range").to_vec();
         buffer.unmap();
         bytes
     }
@@ -713,14 +717,14 @@ mod tests {
         });
         let pixels = diagonal_rgba8(width, height);
         queue.write_texture(
-            wgpu::ImageCopyTexture {
+            wgpu::TexelCopyTextureInfo {
                 texture: &source,
                 mip_level: 0,
                 origin: wgpu::Origin3d::ZERO,
                 aspect: wgpu::TextureAspect::All,
             },
             &pixels,
-            wgpu::ImageDataLayout {
+            wgpu::TexelCopyBufferLayout {
                 offset: 0,
                 bytes_per_row: Some(width * 4),
                 rows_per_image: Some(height),
@@ -753,7 +757,7 @@ mod tests {
             &source.create_view(&Default::default()),
             &target.create_view(&Default::default()),
         );
-        device.poll(wgpu::Maintain::Wait);
+        device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None }).unwrap();
         let diagonal = read_rgba8(&device, &queue, &target, width, height);
         assert_nonblack_edge_result(&diagonal);
 
@@ -767,14 +771,14 @@ mod tests {
             }
         }
         queue.write_texture(
-            wgpu::ImageCopyTexture {
+            wgpu::TexelCopyTextureInfo {
                 texture: &source,
                 mip_level: 0,
                 origin: wgpu::Origin3d::ZERO,
                 aspect: wgpu::TextureAspect::All,
             },
             &border,
-            wgpu::ImageDataLayout {
+            wgpu::TexelCopyBufferLayout {
                 offset: 0,
                 bytes_per_row: Some(width * 4),
                 rows_per_image: Some(height),
@@ -791,7 +795,7 @@ mod tests {
             &source.create_view(&Default::default()),
             &target.create_view(&Default::default()),
         );
-        device.poll(wgpu::Maintain::Wait);
+        device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None }).unwrap();
         let border_result = read_rgba8(&device, &queue, &target, width, height);
         assert!(
             border_result
@@ -816,14 +820,14 @@ mod tests {
         let solid_pixel = [64u8, 128, 192, 255];
         let solid = solid_pixel.repeat((width * height) as usize);
         queue.write_texture(
-            wgpu::ImageCopyTexture {
+            wgpu::TexelCopyTextureInfo {
                 texture: &source,
                 mip_level: 0,
                 origin: wgpu::Origin3d::ZERO,
                 aspect: wgpu::TextureAspect::All,
             },
             &solid,
-            wgpu::ImageDataLayout {
+            wgpu::TexelCopyBufferLayout {
                 offset: 0,
                 bytes_per_row: Some(width * 4),
                 rows_per_image: Some(height),
@@ -840,7 +844,7 @@ mod tests {
             &source.create_view(&Default::default()),
             &target.create_view(&Default::default()),
         );
-        device.poll(wgpu::Maintain::Wait);
+        device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None }).unwrap();
         let solid_result = read_rgba8(&device, &queue, &target, width, height);
         for pixel in solid_result.chunks_exact(4) {
             for channel in 0..4 {
@@ -871,14 +875,14 @@ mod tests {
         });
         let resized_pixels = diagonal_rgba8(resized_width, resized_height);
         queue.write_texture(
-            wgpu::ImageCopyTexture {
+            wgpu::TexelCopyTextureInfo {
                 texture: &resized_source,
                 mip_level: 0,
                 origin: wgpu::Origin3d::ZERO,
                 aspect: wgpu::TextureAspect::All,
             },
             &resized_pixels,
-            wgpu::ImageDataLayout {
+            wgpu::TexelCopyBufferLayout {
                 offset: 0,
                 bytes_per_row: Some(resized_width * 4),
                 rows_per_image: Some(resized_height),
@@ -909,7 +913,7 @@ mod tests {
             &resized_source.create_view(&Default::default()),
             &resized_target.create_view(&Default::default()),
         );
-        device.poll(wgpu::Maintain::Wait);
+        device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None }).unwrap();
         assert_nonblack_edge_result(&read_rgba8(
             &device,
             &queue,
