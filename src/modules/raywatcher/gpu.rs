@@ -5507,7 +5507,11 @@ impl RaywatcherGpu {
                 if run_godrays {
                     let visibility = canopy.visibility_views();
                     let godrays = self.godrays.get_or_insert_with(|| {
-                        super::godrays::GodRaysGpu::new(device, render_extent, settings.godrays_quality)
+                        super::godrays::GodRaysGpu::new(
+                            device,
+                            render_extent,
+                            settings.godrays_quality,
+                        )
                     });
                     godrays.record(
                         device, queue, encoder, params, settings, timestamp_queries,
@@ -5847,7 +5851,11 @@ impl RaywatcherGpu {
             if settings.godrays_active() && self.scene.counts.nodes > 0 && self.scene.counts.triangles > 0 {
                 let visibility = canopy.visibility_views();
                 let godrays = self.godrays.get_or_insert_with(|| {
-                    super::godrays::GodRaysGpu::new(device, self.render_extent, settings.godrays_quality)
+                    super::godrays::GodRaysGpu::new(
+                        device,
+                        self.render_extent,
+                        settings.godrays_quality,
+                    )
                 });
                 godrays.record(
                     device, queue, encoder, params, settings, timestamp_queries,
