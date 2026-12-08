@@ -1472,7 +1472,6 @@ mod gpu {
                 self.active = false;
             }
             let fog_cpu_ms = fog_started.elapsed().as_secs_f64() * 1000.0;
-            self.visibility.finish_frame(eye);
             if frame.frame % 60 == 0 {
                 eprintln!(
                     "[Raywatcher][Canopy] frame={} fog_encode_cpu_ms={:.3} shaft_map_encode_cpu_ms={:.3} pipeline_compile_ms={:.3} (GPU pass durations are in TimingFrame telemetry when timestamp queries are available)",
