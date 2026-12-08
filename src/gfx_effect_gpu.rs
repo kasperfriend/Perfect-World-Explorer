@@ -949,7 +949,7 @@ impl Draw {
                 None => (&self.fallback, false),
             };
             for segment in &group.segments {
-                let pull = matches!(segment, GroupSegment::Quads(_));
+                let pull = matches!(segment, GroupSegment::Quads { .. });
                 let draw_key = BucketKey {
                     pipeline: PipelineKey {
                         pull,
