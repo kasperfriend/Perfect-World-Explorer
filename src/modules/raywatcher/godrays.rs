@@ -1107,9 +1107,9 @@ fn world_noise(p:vec3<f32>)->f32{
  return mix(mix(a,b,u.y),mix(c,d,u.y),u.z);
 }
 fn atmospheric_variation(world:vec3<f32>)->f32{
- // A broad 3D octave shapes billows; a cheaper horizontal fine octave breaks
- // up uniform bands without spending another full 3D lattice per march step.
- let broad=world_noise(world*0.012);
+ // One low-frequency octave keeps the medium spatially natural without a
+ // second lattice evaluation or high-frequency density noise near foliage.
+ let broad=world_noise(world*0.006);
  return 0.92+0.16*broad;
 }
 fn hg(c:f32,g:f32)->f32{let gg=clamp(g,-0.95,0.95);let den=pow(max(1.0+gg*gg-2.0*gg*clamp(c,-1.0,1.0),1e-5),1.5);return (1.0-gg*gg)/(12.5663706*den);}
