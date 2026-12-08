@@ -1330,6 +1330,31 @@ mod tests {
     }
 
     #[test]
+    fn report_progress_advances_for_each_client_and_reaches_completion() {
+        let folders = vec![
+            PathBuf::from("walker-progress-client-a"),
+            PathBuf::from("walker-progress-client-b"),
+        ];
+        let mut events = Vec::new();
+        let report = build_report(&folders, |index, total, fraction, name, phase| {
+            events.push((index, total, fraction, name.to_owned(), phase.to_owned()));
+        });
+
+        assert_eq!(report.summaries.len(), 2);
+        assert!(events.iter().any(|event| {
+            event.0 == 0 && event.1 == 2 && event.3 == "walker-progress-client-a"
+        }));
+        assert!(events.iter().any(|event| {
+            event.0 == 1 && event.1 == 2 && event.3 == "walker-progress-client-b"
+        }));
+        assert!(events.iter().any(|event| {
+            event.0 == 0 && event.2 >= 0.38 && event.4.starts_with("Checking ")
+        }));
+        assert_eq!(events.last().map(|event| event.2), Some(1.0));
+        assert_eq!(events.last().map(|event| event.4.as_str()), Some("Client complete"));
+    }
+
+    #[test]
     fn compact_report_text_is_single_line_and_bounded() {
         let value = compact("first line\nsecond line\nthird line", 24);
         assert!(!value.contains('\n'));
