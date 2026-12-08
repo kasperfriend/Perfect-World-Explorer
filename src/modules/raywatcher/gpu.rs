@@ -5283,8 +5283,12 @@ impl RaywatcherGpu {
     /// or its harvested scene is replaced. The GPU object can be retained while
     /// a detached DXR worker finishes, so this must not depend on dropping self.
     pub fn invalidate_canopy(&mut self) {
-        if let Some(canopy) = self.canopy.as_mut() { canopy.invalidate_history(); }
-        if let Some(godrays) = self.godrays.as_mut() { godrays.invalidate_history(); }
+        if let Some(canopy) = self.canopy.as_mut() {
+            canopy.invalidate_history();
+        }
+        if let Some(godrays) = self.godrays.as_mut() {
+            godrays.invalidate_history();
+        }
     }
 
     pub fn discard_completed_background_work(&mut self) -> bool {
@@ -5477,32 +5481,73 @@ impl RaywatcherGpu {
         if (plan.effects.count() == 0 || ambient_fog_fallback) && settings.volumetrics_active() {
             if has_object_mv {
                 encoder.copy_texture_to_texture(
-                    wgpu::ImageCopyTexture { texture: motion, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
-                    wgpu::ImageCopyTexture { texture: &self._motion_tex, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
-                    wgpu::Extent3d { width: rw.min(motion.width()), height: rh.min(motion.height()), depth_or_array_layers: 1 },
+                    wgpu::ImageCopyTexture {
+                        texture: motion,
+                        mip_level: 0,
+                        origin: wgpu::Origin3d::ZERO,
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    wgpu::ImageCopyTexture {
+                        texture: &self._motion_tex,
+                        mip_level: 0,
+                        origin: wgpu::Origin3d::ZERO,
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    wgpu::Extent3d {
+                        width: rw.min(motion.width()),
+                        height: rh.min(motion.height()),
+                        depth_or_array_layers: 1,
+                    },
                 );
                 encoder.copy_texture_to_texture(
-                    wgpu::ImageCopyTexture { texture: motion_coverage, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
-                    wgpu::ImageCopyTexture { texture: &self._motion_coverage_tex, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
-                    wgpu::Extent3d { width: rw.min(motion_coverage.width()), height: rh.min(motion_coverage.height()), depth_or_array_layers: 1 },
+                    wgpu::ImageCopyTexture {
+                        texture: motion_coverage,
+                        mip_level: 0,
+                        origin: wgpu::Origin3d::ZERO,
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    wgpu::ImageCopyTexture {
+                        texture: &self._motion_coverage_tex,
+                        mip_level: 0,
+                        origin: wgpu::Origin3d::ZERO,
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    wgpu::Extent3d {
+                        width: rw.min(motion_coverage.width()),
+                        height: rh.min(motion_coverage.height()),
+                        depth_or_array_layers: 1,
+                    },
                 );
             }
-            let has_static_bvh =
-                self.scene.counts.nodes > 0 && self.scene.counts.triangles > 0;
+            let has_static_bvh = self.scene.counts.nodes > 0 && self.scene.counts.triangles > 0;
             let run_fog = settings.canopy_fog_active();
             let run_godrays = has_static_bvh && settings.godrays_active();
             if run_fog || run_godrays {
                 let render_extent = self.render_extent;
                 let canopy = self.canopy.get_or_insert_with(|| {
-                    super::canopy::CanopyFogGpu::new(device, render_extent, settings.canopy_resolution_scale)
+                    super::canopy::CanopyFogGpu::new(
+                        device,
+                        render_extent,
+                        settings.canopy_resolution_scale,
+                    )
                 });
                 // Ambient fog is independent of the compute BVH. Canopy and
                 // godray directional shafts remain gated by static visibility.
                 canopy.record(
-                    device, queue, encoder, &self.scene, params, settings,
-                    run_fog, has_object_mv, walker_rt_verts,
-                    &self.depth, &self.motion, &self.motion_coverage,
-                    unjittered_vp, timestamp_queries,
+                    device,
+                    queue,
+                    encoder,
+                    &self.scene,
+                    params,
+                    settings,
+                    run_fog,
+                    has_object_mv,
+                    walker_rt_verts,
+                    &self.depth,
+                    &self.motion,
+                    &self.motion_coverage,
+                    unjittered_vp,
+                    timestamp_queries,
                 );
                 if run_godrays {
                     let visibility = canopy.visibility_views();
@@ -5514,16 +5559,29 @@ impl RaywatcherGpu {
                         )
                     });
                     godrays.record(
-                        device, queue, encoder, params, settings, timestamp_queries,
-                        &self.depth, &self.motion, &self.motion_coverage,
-                        has_object_mv, unjittered_vp, &visibility,
+                        device,
+                        queue,
+                        encoder,
+                        params,
+                        settings,
+                        timestamp_queries,
+                        &self.depth,
+                        &self.motion,
+                        &self.motion_coverage,
+                        has_object_mv,
+                        unjittered_vp,
+                        &visibility,
                     );
                 } else if let Some(godrays) = self.godrays.as_mut() {
                     godrays.invalidate_history();
                 }
             } else {
-                if let Some(canopy) = self.canopy.as_mut() { canopy.invalidate_history(); }
-                if let Some(godrays) = self.godrays.as_mut() { godrays.invalidate_history(); }
+                if let Some(canopy) = self.canopy.as_mut() {
+                    canopy.invalidate_history();
+                }
+                if let Some(godrays) = self.godrays.as_mut() {
+                    godrays.invalidate_history();
+                }
             }
             self.frames = 0;
             self.prev_view_projection = None;
@@ -5843,12 +5901,25 @@ impl RaywatcherGpu {
                 super::canopy::CanopyFogGpu::new(device, render_extent, resolution_scale)
             });
             canopy.record(
-                device, queue, encoder, &self.scene, params, settings,
-                settings.canopy_fog_active(), has_object_mv, walker_rt_verts,
-                &self.depth, &self.motion, &self.motion_coverage,
-                unjittered_vp, timestamp_queries,
+                device,
+                queue,
+                encoder,
+                &self.scene,
+                params,
+                settings,
+                settings.canopy_fog_active(),
+                has_object_mv,
+                walker_rt_verts,
+                &self.depth,
+                &self.motion,
+                &self.motion_coverage,
+                unjittered_vp,
+                timestamp_queries,
             );
-            if settings.godrays_active() && self.scene.counts.nodes > 0 && self.scene.counts.triangles > 0 {
+            if settings.godrays_active()
+                && self.scene.counts.nodes > 0
+                && self.scene.counts.triangles > 0
+            {
                 let visibility = canopy.visibility_views();
                 let godrays = self.godrays.get_or_insert_with(|| {
                     super::godrays::GodRaysGpu::new(
@@ -5858,16 +5929,29 @@ impl RaywatcherGpu {
                     )
                 });
                 godrays.record(
-                    device, queue, encoder, params, settings, timestamp_queries,
-                    &self.depth, &self.motion, &self.motion_coverage,
-                    has_object_mv, unjittered_vp, &visibility,
+                    device,
+                    queue,
+                    encoder,
+                    params,
+                    settings,
+                    timestamp_queries,
+                    &self.depth,
+                    &self.motion,
+                    &self.motion_coverage,
+                    has_object_mv,
+                    unjittered_vp,
+                    &visibility,
                 );
             } else if let Some(godrays) = self.godrays.as_mut() {
                 godrays.invalidate_history();
             }
         } else {
-            if let Some(canopy) = self.canopy.as_mut() { canopy.invalidate_history(); }
-            if let Some(godrays) = self.godrays.as_mut() { godrays.invalidate_history(); }
+            if let Some(canopy) = self.canopy.as_mut() {
+                canopy.invalidate_history();
+            }
+            if let Some(godrays) = self.godrays.as_mut() {
+                godrays.invalidate_history();
+            }
         }
 
         self.frames = self.frames.saturating_add(1);
@@ -6649,7 +6733,11 @@ impl RaywatcherGpu {
         }
 
         let target_format = destination.format();
-        if !self.blit_pipeline.iter().any(|(format, _)| *format == target_format) {
+        if !self
+            .blit_pipeline
+            .iter()
+            .any(|(format, _)| *format == target_format)
+        {
             let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some("raywatcher raster-copy blit"),
                 bind_group_layouts: &[&self.pipelines.blit_layout],
@@ -6679,7 +6767,11 @@ impl RaywatcherGpu {
             });
             self.blit_pipeline.push((target_format, pipeline));
         }
-        let Some((_, pipeline)) = self.blit_pipeline.iter().find(|(format, _)| *format == target_format) else {
+        let Some((_, pipeline)) = self
+            .blit_pipeline
+            .iter()
+            .find(|(format, _)| *format == target_format)
+        else {
             return;
         };
         let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
