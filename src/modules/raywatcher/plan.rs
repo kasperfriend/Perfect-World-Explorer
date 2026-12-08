@@ -469,7 +469,7 @@ impl Default for Settings {
             canopy_fog_enabled: false,
             canopy_sun_quality: super::canopy::ShaftQuality::Medium,
             canopy_moon_shafts: true,
-            canopy_fog_density: 1.0,
+            canopy_fog_density: 0.7,
             canopy_fog_top_height: 420.0,
             canopy_fog_distance: DEFAULT_CANOPY_FOG_DISTANCE,
             canopy_fog_start_distance: 0.0,
