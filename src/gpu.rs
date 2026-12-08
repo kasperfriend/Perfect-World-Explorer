@@ -5697,9 +5697,11 @@ impl Renderer {
         // Both canopy fog and independent god rays consume the shared
         // compute-BVH light-visibility maps, even when the main transport uses
         // DXR. Keep the CPU BVH whenever either volumetric consumer is enabled.
-        let needs_shared_visibility_bvh =
-            settings.volumetrics_active();
-        let skip_cpu_bvh = hardware_mode && !hardware_failed && !needs_shared_visibility_bvh;
+        let skip_cpu_bvh = crate::modules::raywatcher::plan::should_skip_cpu_bvh_for_hardware(
+            hardware_mode,
+            hardware_failed,
+            settings.volumetrics_active(),
+        );
         let content_hash = (active_pages_len << 16)
             ^ (self.water_batches.len() as u64)
             ^ (u64::from(skip_cpu_bvh) << 61)
