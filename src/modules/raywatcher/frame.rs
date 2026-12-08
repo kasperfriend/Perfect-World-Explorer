@@ -670,11 +670,12 @@ impl Default for CelestialShafts {
     }
 }
 
-/// Moon-source horizon threshold. Solar sources use the billboard-centre
-/// horizon in `sky_celestial`, derived from the native 10-unit top-edge hang.
+/// Moon-source anchor-elevation threshold. The final direction-Y checks
+/// below are applied to the corrected native billboard-centre vectors.
 pub const CELESTIAL_SHAFT_HORIZON_RADIANS: f32 = 0.03;
 pub const CELESTIAL_SHAFT_MIN_DIRECTION_Y: f32 = 0.029_995_5;
-pub const SUN_SHAFT_MIN_DIRECTION_Y: f32 = 0.099_503_72;
+/// Centre-direction gate after the native disc-template hang is applied.
+pub const SUN_SHAFT_MIN_DIRECTION_Y: f32 = 0.029_995_5;
 
 /// Resolve independently tracked shaft sources from their actual elevations.
 /// The solar term stops once the Sun's visible billboard centre has set.
