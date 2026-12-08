@@ -176,9 +176,23 @@ pub fn accumulate_transmittance(
 }
 
 /// Convert the Fog density slider (0..=3) into world-space extinction.
-/// A slider value of 1.0 is the user's preferred coefficient of 0.001.
+/// A slider value of 1.0 is the established coefficient of 0.001.
 pub fn fog_extinction_coefficient(slider_value: f32) -> f32 {
-    slider_value.clamp(0.0, 3.0) * FOG_DENSITY_UNIT
+    if slider_value.is_finite() {
+        slider_value.clamp(0.0, 3.0) * FOG_DENSITY_UNIT
+    } else {
+        0.0
+    }
+}
+
+/// Height envelope for the fog medium. Density ramps in below the configured
+/// world-space ceiling, then remains full-strength throughout lower terrain.
+pub fn fog_height_density(height_below_ceiling: f32) -> f32 {
+    if !height_below_ceiling.is_finite() {
+        return 0.0;
+    }
+    let t = (height_below_ceiling / 180.0).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
 }
 
 /// Dense-near / sparse-far normalized raymarch position.
@@ -2069,8 +2083,10 @@ fn fog_march(@builtin(global_invocation_id) id: vec3<u32>) {
         let segment = max(t1 - t0, 0.0);
         let world = fog.eye.xyz + ray_dir * t;
         let height_below_ceiling = max(fog.fog.y - world.y, 0.0);
-        let general_height = smoothstep(0.0, 180.0, height_below_ceiling)
-            * exp(-max(height_below_ceiling - 180.0, 0.0) / 1800.0);
+        // Match the original fog envelope: once below the soft ceiling,
+        // density remains present through valleys instead of disappearing at
+        // lower world heights.
+        let general_height = smoothstep(0.0, 180.0, height_below_ceiling);
         // A distinct lower-altitude band creates valley/lowland mist while the
         // broad component remains available for ordinary atmospheric fog.
         let lowland_band = smoothstep(96.0, 260.0, height_below_ceiling)
@@ -2083,8 +2099,11 @@ fn fog_march(@builtin(global_invocation_id) id: vec3<u32>) {
         // Fade over the remaining march range. Using absolute max distance
         // here collapses the transition to a one-unit step when start_distance
         // is already beyond 32% of the configured fog distance.
-        let fade_start = start_distance + range * 0.015;
-        let fade_end = start_distance + range * 0.32;
+        // Explicit Fog start distance already protects nearby objects;
+        // only use a short build-in ramp instead of delaying fog through a
+        // third of every visible ray.
+        let fade_start = start_distance + range * 0.005;
+        let fade_end = start_distance + range * 0.12;
         let distance_fade = smoothstep(fade_start, fade_end, t);
         let haze_density = distance_fade * general_height * fog.profiles.y;
         // Smooth, world-anchored density pockets make localized wisps. The
@@ -2375,13 +2394,15 @@ mod tests {
         assert!(gpu::CANOPY_SHADER.contains("let segment = max(t1 - t0, 0.0)"));
         assert!(gpu::CANOPY_SHADER.contains("fract(jitter + f32(step) * 0.618033989)"));
         assert!(!gpu::CANOPY_SHADER.contains("pow(sample_u, 1.65)"));
-        assert!(gpu::CANOPY_SHADER.contains("let fade_start = start_distance + range * 0.015;"));
-        assert!(gpu::CANOPY_SHADER.contains("let fade_end = start_distance + range * 0.32;"));
+        assert!(gpu::CANOPY_SHADER.contains("let fade_start = start_distance + range * 0.005;"));
+        assert!(gpu::CANOPY_SHADER.contains("let fade_end = start_distance + range * 0.12;"));
         assert!(
             gpu::CANOPY_SHADER.contains("let distance_fade = smoothstep(fade_start, fade_end, t);")
         );
         assert!(gpu::CANOPY_SHADER
             .contains("let base_density = (height_density + pocket_density) * distance_fade;"));
+        assert!(gpu::CANOPY_SHADER.contains("let general_height = smoothstep(0.0, 180.0, height_below_ceiling);"));
+        assert!(!gpu::CANOPY_SHADER.contains("exp(-max(height_below_ceiling - 180.0, 0.0) / 1800.0)"));
         assert!(gpu::CANOPY_SHADER.contains("let lowland_band = smoothstep("));
         assert!(gpu::CANOPY_SHADER
             .contains("let haze_density = distance_fade * general_height * fog.profiles.y;"));
@@ -2390,6 +2411,24 @@ mod tests {
         assert!(gpu::CANOPY_SHADER.contains("return 0.81 + 0.045 * broad + 0.020 * fine;"));
         assert!(!gpu::CANOPY_SHADER.contains("frame_index & 255u"));
         assert!(gpu::CANOPY_SHADER.contains("fog.ambient_colour.rgb * 0.68"));
+    }
+
+    #[test]
+    fn fog_height_density_remains_full_below_the_configured_ceiling() {
+        assert_eq!(fog_height_density(-1.0), 0.0);
+        assert!((fog_height_density(90.0) - 0.5).abs() < 1e-6);
+        assert_eq!(fog_height_density(180.0), 1.0);
+        assert_eq!(fog_height_density(420.0), 1.0);
+        assert_eq!(fog_height_density(2400.0), 1.0);
+        assert_eq!(fog_height_density(f32::NAN), 0.0);
+
+        let optical_depth =
+            fog_extinction_coefficient(1.0) * fog_height_density(2400.0) * 1200.0;
+        let transmittance = (-optical_depth).exp();
+        assert!(
+            transmittance < 0.31,
+            "1200 world units below the ceiling must produce visible extinction: T={transmittance}"
+        );
     }
 
     #[test]
