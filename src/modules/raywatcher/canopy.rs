@@ -2330,6 +2330,8 @@ mod tests {
         assert!(last < 1.0 && last > 0.8);
         assert!(step_distribution(0, 0.0, steps)
             < step_distribution(0, 1.0, steps));
+        let first_segment_end = (1.0_f32 / steps as f32).powf(1.65);
+        assert!((step_distribution(0, 1.0, steps) - first_segment_end).abs() < 1e-6);
     }
 
     #[test]
