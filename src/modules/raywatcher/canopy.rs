@@ -308,9 +308,7 @@ mod gpu {
         flags: [u32; 4],   // valid, scale, frame, has_object_motion
     }
 
-    use super::super::light_visibility::{
-        light_map_transform, LightMapTransform, LIGHT_MAP_MAX_AGE_FRAMES,
-    };
+    use super::super::light_visibility::{light_map_transform, LightMapTransform};
 
     struct Targets {
         sun: crate::mem_stats::TrackedGpuTexture,
@@ -1194,7 +1192,6 @@ mod gpu {
             // and larger celestial changes still force an immediate rebuild.
             let sun_refresh = self.visibility.sun_requires_refresh(
                 frame.frame,
-                LIGHT_MAP_MAX_AGE_FRAMES,
                 force_map_refresh,
                 sun_candidate.direction,
             );
