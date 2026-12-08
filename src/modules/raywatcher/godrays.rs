@@ -1159,17 +1159,17 @@ fn godray_march(@builtin(global_invocation_id) id:vec3<u32>){
  // Hash once per ray, then use a golden-ratio rotation to place a distinct
  // deterministic sample inside every stratum without re-hashing per step.
  let ray_jitter=hash_noise(id.xy,p.quality.x);
+ var segment_start=0.0;
  for(var i=0u;i<steps;i=i+1u){
-  let u0=f32(i)/f32(steps);let u1=f32(i+1u)/f32(steps);
-  let t0=pow(u0,1.45)*max_dist;let t1=pow(u1,1.45)*max_dist;
-  // Jitter only the evaluation point, not the interval boundaries: every
-  // segment is integrated and the final tail is no longer dropped.
-  // Decorrelate each stratum along the ray. Reusing one pixel jitter for
-  // every segment places all samples at the same relative interval position,
-  // which can form coherent bands in long, nearly uniform shafts.
+  let u1=f32(i+1u)/f32(steps);
+  let t0=segment_start;
+  let t1=pow(u1,1.45)*max_dist;
+  segment_start=t1;
+  // Stratify inside the actual world-distance interval. This is unbiased
+  // for the segment integral and avoids a third nonlinear distance evaluation.
   let sample_jitter=fract(ray_jitter+f32(i)*0.618033989);
-  let sample_u=mix(u0,u1,0.2+sample_jitter*0.6);
-  let t=pow(sample_u,1.45)*max_dist;let ds=max(t1-t0,0.0);
+  let t=mix(t0,t1,0.2+sample_jitter*0.6);
+  let ds=max(t1-t0,0.0);
   if(ds<=0.0){continue;}
   let distance_softening=smoothstep(max_dist*0.15,max_dist*0.90,t)*clamp(p.scattering.y,0.0,1.0);
   let world=p.eye.xyz+ray*t;
@@ -1415,7 +1415,10 @@ mod tests {
             2
         );
         assert!(gpu::MARCH_SHADER.contains("let t1=pow(u1,1.45)*max_dist"));
+        assert!(gpu::MARCH_SHADER.contains("var segment_start=0.0;"));
+        assert!(gpu::MARCH_SHADER.contains("let t=mix(t0,t1,0.2+sample_jitter*0.6);"));
         assert!(gpu::MARCH_SHADER.contains("let ds=max(t1-t0,0.0)"));
+        assert!(!gpu::MARCH_SHADER.contains("let t=pow(sample_u,1.45)*max_dist"));
         assert!(gpu::MARCH_SHADER.contains("Interleaved-gradient noise"));
         assert!(gpu::MARCH_SHADER.contains("let ray_jitter=hash_noise(id.xy,p.quality.x);"));
         assert!(gpu::MARCH_SHADER.contains("fract(ray_jitter+f32(i)*0.618033989)"));
