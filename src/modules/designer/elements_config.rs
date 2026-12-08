@@ -71,11 +71,7 @@ pub(crate) fn parse_tables(bytes: &[u8], version: u32) -> Result<ParsedTables, S
                 // but only the former decodes the catalogue fields Walker
                 // consumes. Prefer the candidate with the greatest explicit
                 // field coverage; equal-coverage disagreements stay errors.
-                let field_coverage = layout
-                    .tables
-                    .iter()
-                    .map(|table| table.fields.len())
-                    .sum();
+                let field_coverage = layout.tables.iter().map(|table| table.fields.len()).sum();
                 successes.push((field_coverage, layout.variant.clone(), parsed));
             }
             Err(error) => failures.push(format!("{}: {error}", layout.variant)),
@@ -106,9 +102,7 @@ pub(crate) fn parse_tables(bytes: &[u8], version: u32) -> Result<ParsedTables, S
                 } else {
                     Err(format!(
                         "ambiguous configured layouts for elements.data v{version}: {}",
-                        best
-                            .iter()
-                            .map(|(_, variant, _)| variant.as_str())
+                        best.iter().map(|(_, variant, _)| variant.as_str())
                             .collect::<Vec<_>>()
                             .join(", ")
                     ))
@@ -332,8 +326,8 @@ fn parse_fixed_table(
     context: &str,
     tables: &mut HashMap<String, Vec<Record>>,
 ) -> Result<usize, String> {
-    let count = read_u32(bytes, offset)
-        .map_err(|error| format!("{context} count: {error}"))? as usize;
+    let count =
+        read_u32(bytes, offset).map_err(|error| format!("{context} count: {error}"))? as usize;
     let start = offset.checked_add(4).ok_or("table offset overflow")?;
     if table.record_size == 0 {
         if count != 0 {
@@ -342,9 +336,8 @@ fn parse_fixed_table(
         return Ok(start);
     }
 
-    let end = advance(bytes, start, count, table.record_size).map_err(|error| {
-        format!("{context} has {count} records at offset {offset}: {error}")
-    })?;
+    let end = advance(bytes, start, count, table.record_size)
+        .map_err(|error| format!("{context} has {count} records at offset {offset}: {error}"))?;
     if !table.fields.is_empty() {
         let mut records = Vec::with_capacity(count);
         for index in 0..count {
@@ -736,16 +729,17 @@ mod tests {
             .unwrap()
             .into_iter()
             .max_by_key(|layout| {
-                layout.tables.iter().map(|table| table.fields.len()).sum::<usize>()
+                layout
+                    .tables
+                    .iter()
+                    .map(|table| table.fields.len())
+                    .sum::<usize>()
             })
             .expect("v70 layout");
         let skill_tome = synthetic_record(70, &layout.variant, "FLYSWORD_ESSENCE", &[])
             .expect("v70 flight record");
-        let bytes = synthetic_file_for_layout(
-            &layout,
-            &[("FLYSWORD_ESSENCE", vec![skill_tome])],
-        )
-        .expect("v70 fixture");
+        let bytes = synthetic_file_for_layout(&layout, &[("FLYSWORD_ESSENCE", vec![skill_tome])])
+            .expect("v70 fixture");
         let parsed = parse_tables(&bytes, 70).expect("choose a usable v70 layout");
         assert_eq!(parsed.get("FLYSWORD_ESSENCE").len(), 1);
     }
