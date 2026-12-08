@@ -3217,7 +3217,11 @@ impl GpuPage {
                     let page = &pages[page_index];
                     encoder.set_bind_group(
                         0,
-                        if reflected { &page.reflected } else { &page.normal },
+                        if reflected {
+                            &page.reflected
+                        } else {
+                            &page.normal
+                        },
                         &[],
                     );
                     encoder.set_vertex_buffer(0, page.vertex.slice(..));
@@ -3469,7 +3473,11 @@ impl GpuPage {
             encoder.set_pipeline(pipeline);
             encoder.set_bind_group(
                 0,
-                if reflected { &self.reflected } else { &self.normal },
+                if reflected {
+                    &self.reflected
+                } else {
+                    &self.normal
+                },
                 &[],
             );
             encoder.set_vertex_buffer(0, self.vertex.slice(..));
