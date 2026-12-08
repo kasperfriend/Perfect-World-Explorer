@@ -5773,7 +5773,7 @@ impl RaywatcherGpu {
                 unjittered_vp,
                 has_object_mv,
             );
-        } else if (settings.canopy_fog_enabled || settings.godrays_enabled) && has_object_mv {
+        } else if settings.volumetrics_active() && has_object_mv {
             // DLSS RR bypasses the in-house denoiser (and its motion-copy step).
             // Both volumetric consumers still need current-frame object vectors.
             let (rw, rh) = self.render_extent;
@@ -5828,7 +5828,7 @@ impl RaywatcherGpu {
             });
             canopy.record(
                 device, queue, encoder, &self.scene, params, settings,
-                settings.canopy_fog_enabled, has_object_mv, walker_rt_verts,
+                settings.canopy_fog_active(), has_object_mv, walker_rt_verts,
                 &self.depth, &self.motion, &self.motion_coverage,
                 unjittered_vp, timestamp_queries,
             );
