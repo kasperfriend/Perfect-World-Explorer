@@ -24,7 +24,7 @@ Move the application to the newest mutually compatible stable dependency stack, 
 
 ### 2. Graphics/UI stack migration (one compatibility unit)
 - Upgrade `wgpu`, `wgpu-hal`, `naga`, `egui`, `egui-winit`, `egui-wgpu`, and `winit` together.
-- Prefer the newest stable egui-wgpu release whose declared wgpu version matches the selected wgpu release. Do not combine independently latest but incompatible versions.
+- Current upstream compatibility evidence (egui 0.38.0): the official egui workspace pins `wgpu = 30.0`; egui 0.38.0 uses edition 2024 and Rust 1.95. Therefore the first full-stack candidate is egui/egui-winit/egui-wgpu 0.38.0 with wgpu/wgpu-hal/naga 30.0.x (lock the newest compatible patch), and winit 0.30.x. The newer wgpu 31.0.1 must not be mixed into this stack unless egui-wgpu is upgraded to a release that explicitly supports it or the renderer integration is maintained as a tested fork. Do not combine independently latest but incompatible versions.
 - Replace or rebase the local `vendor/egui-wgpu` fork against the matching upstream release, then reapply only project-required patches with documented reasons.
 - Migrate renderer construction, texture/buffer APIs, surface configuration, device/adapter requests, egui input/output, and event-loop APIs.
 - Validate WGSL parsing/validation and SPIR-V import/export paths against the selected Naga version.
@@ -53,7 +53,7 @@ Move the application to the newest mutually compatible stable dependency stack, 
 - The repository has a local `vendor/egui-wgpu` fork pinned to egui/epaint 0.27.2 and wgpu 0.19.1. It cannot be version-bumped independently.
 - Windows code directly depends on `wgpu-hal` and `d3d12` and uses native D3D12 handles. This is a compatibility boundary, not an ordinary Cargo update.
 - The lockfile already resolves many non-graphics dependencies to recent patch releases. A lockfile-only update would not address the main modernization gap.
-- The project targets Rust edition 2021. A toolchain/MSRV change must be driven by the selected dependency stack and CI, not assumed.
+- The project targets Rust edition 2021. egui 0.38.0 itself requires Rust 1.95 and edition 2024, so the candidate toolchain must be pinned to at least Rust 1.95 while the application can remain edition 2021 initially. This MSRV increase is a deliberate compatibility cost and must be reflected in build documentation and CI.
 
 ## Acceptance criteria
 
