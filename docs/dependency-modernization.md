@@ -71,6 +71,8 @@ Move the application to the newest mutually compatible stable dependency stack, 
 | `image` | 0.25.10 | 0.25.x latest | Stay within current major; preserve DDS/BMP/TGA/PNG/JPEG features. |
 | `png` | 0.17.16 | 0.18.x | Breaking API candidate; migrate only after checking direct decoder/encoder usage. |
 
+The renderer-facing stack (`wgpu`, `naga`, `wgpu-hal`, `egui`, `egui-winit`, `egui-wgpu`, `winit`, and Windows `rodio`/`d3d12`) remains on the current API generation because the application uses those APIs throughout the renderer and tools. A coordinated migration of that stack is a separate code project, not a manifest-only upgrade. The lockfile is regenerated from the final manifest and CI remains locked.
+
 These are candidate targets, not claims of compatibility. The final selection is the newest release that passes the repository's actual platform and behavior tests. Any crate whose latest major cannot be validated in this migration must be explicitly documented rather than silently left behind.
 
 ## Acceptance criteria
