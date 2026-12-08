@@ -41,24 +41,44 @@ reader fails on it. `elements.data`/`tasks.data` rows are the revisions declared
 in their headers. For `elements.data`, the displayed version is the low 16-bit
 revision (for example, v27); the full header word also carries a separate family
 marker. Walker's Character Designer reads the native v27 layout, dedicated
-v7/v156/v159 layouts, and schema-driven layouts bundled for the DataTranslator
-revision set (selected revisions from v6 through v190). The Librarian's own
-record-table reader remains v27-only. Every bundled Character Designer layout
-is exercised against an exact-length synthetic fixture. The Walker diagnostic
-corpus now includes real client files for v10/v12/v13/v70/v85/v127, v159 and
-v268-v585. The supplied v12 and v70 raw binaries now pass a full table walk to
-exact EOF after the reader consumes both serialized arrays that follow the
-special table prefixes: 68-byte `SKILLTOME_SUB_TYPE` rows and 148-byte
-`NPC_WAR_TOWERBUILD_SERVICE` rows. v70 has two structural candidates for the
-same numeric revision; the names-only candidate has no explicit field
-mappings, so the parser selects the field-rich candidate and continues to
-reject disagreements between equally informative candidates. The selected
-`ParsedTables` are then converted through `Catalog::from_parsed_tables`, just
-like the dedicated versioned readers. v159 remains a
-previously verified complete catalogue. v10/v13/v85/v127 still need raw-file
-validation. The bounded TALK_PROC reader remains a separate structural
-correction, not the cause of the old pre-TALK_PROC offsets. Revisions without
-a bundled schema remain reported by version and refused rather than guessed.
+v7/v156/v159 layouts, and schema-driven layouts for selected revisions through
+v190. The Librarian's own record-table reader remains v27-only. Every bundled
+Character Designer layout is exercised against a synthetic fixture. The
+Walker diagnostic corpus now includes real client files for v10/v12/v13/v70/
+v85/v127, v159 and v268-v585.
+
+Three new raw binaries validate additional list encodings and catalogue fields:
+
+- **v268:** all 337 sections, including TALK_PROC, consumed to exact EOF. This
+  client uses size-prefixed uncompressed lists; each list's serialized record
+  stride is read from the file rather than assumed from the schema. The sample
+  check covers the first, middle and last IDs in Walker's weapon, armor,
+  fashion, face, flight, mount, NPC, monster and class tables.
+- **v402:** all 403 fixed tables plus TALK_PROC consumed to exact EOF. The file
+  uses MPPC-compressed record lists after two exporter control segments. The
+  first, middle and last entries in each of Walker's catalogue tables were
+  decoded, and each decoded ID matched the six-byte compressed-list index
+  (688 sampled records).
+- **v585:** all 437 fixed list blocks plus TALK_PROC consumed to exact EOF.
+  This is also MPPC, but its exporter control payload differs from v402. Walker
+  decodes only the catalogue tables whose field layouts were checked against
+  this raw file; the remaining lists are skipped using their compressed index
+  sizes and payload lengths, not guessed record strides. The key-table sample
+  verifies the decoded IDs against the indexes (723 sampled records). This
+  is a verified Walker catalogue subset, not a claim that the entire v585
+  DataTranslator schema is bundled.
+
+The older v12 and v70 raw binaries also pass full walks to exact EOF. They
+contain two serialized arrays after special blocks: 68-byte
+`SKILLTOME_SUB_TYPE` rows and 148-byte `NPC_WAR_TOWERBUILD_SERVICE` rows.
+v70 has two structural candidates for the same numeric revision; the names-only
+candidate has no explicit field mappings, so the parser selects the field-rich
+candidate and continues to reject disagreements between equally informative
+candidates. v159 remains a previously verified complete catalogue.
+v10/v13/v85/v127 still need raw-file validation. The bounded TALK_PROC reader
+remains a separate structural correction, not the cause of the old
+pre-TALK_PROC offsets. Revisions without a bundled schema remain reported by
+version and refused rather than guessed.
 
 ### Package revisions
 
