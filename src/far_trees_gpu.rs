@@ -631,9 +631,9 @@ pub struct FarTrees {
     /// `multi_draw_indexed_indirect` + `first_instance` are optional device
     /// features; when they are present the whole batch list is one call.
     multi_draw: bool,
-    /// Static draw commands replayed for the main and reflected view bindings.
-    bundle: wgpu::RenderBundle,
-    reflected_bundle: wgpu::RenderBundle,
+    /// Per-batch fallback only; the supported multi-draw path stays direct.
+    bundle: Option<wgpu::RenderBundle>,
+    reflected_bundle: Option<wgpu::RenderBundle>,
 }
 const SHADER: &str = r#"
 struct Camera {matrix:mat4x4<f32>,direction:vec4<f32>,clip:vec4<f32>,bounds:vec4<f32>,tree_bounds:vec4<f32>,sun:vec4<f32>,light:vec4<f32>,region_ambient:vec4<f32>,region_diffuse:vec4<f32>,region_direction:vec4<f32>,grass_eye:vec4<f32>,grass_wind:vec4<f32>,grass_history:array<vec4<f32>,80>,fog_range:vec4<f32>,fog_color:vec4<f32>,lod:vec4<f32>};
@@ -1686,36 +1686,23 @@ impl FarTrees {
                 },
             ],
         });
-        // The indirect argument buffer is rewritten by the LOD compute pass,
-        // but its handle, batch layout, pipeline and bind groups are stable until
-        // the tree residency object is rebuilt. Record one indexed-indirect draw
-        // per batch (the wgpu 0.19 render-bundle encoder has no multi-draw method).
-        let bundle = Self::record_bundle(
-            device,
-            format,
-            &pipeline,
-            &bind,
-            &vertices,
-            &indices,
-            &instances,
-            &batches,
-            &lod_args,
-            one_call,
-            "far trees",
-        );
-        let reflected_bundle = Self::record_bundle(
-            device,
-            format,
-            &pipeline,
-            &reflected_bind,
-            &vertices,
-            &indices,
-            &instances,
-            &batches,
-            &lod_args,
-            one_call,
-            "far trees reflected",
-        );
+        // Keep one native multi-draw call when the adapter supports it.
+        // wgpu 0.19's bundle encoder cannot express multi-draw, so bundles are
+        // retained only for the !multi_draw compatibility path.
+        let (bundle, reflected_bundle) = if one_call {
+            (None, None)
+        } else {
+            (
+                Some(Self::record_bundle(
+                    device, format, &pipeline, &bind, &vertices, &indices, &instances,
+                    &batches, &lod_args, false, "far trees fallback",
+                )),
+                Some(Self::record_bundle(
+                    device, format, &pipeline, &reflected_bind, &vertices, &indices, &instances,
+                    &batches, &lod_args, false, "far trees reflected fallback",
+                )),
+            )
+        };
         eprintln!(
             "Uploaded {} tree placements in {} GPU LOD batches ({} textures, {}px atlas{} with foliage mips, {})",
             instance_count,
@@ -2204,11 +2191,23 @@ impl FarTrees {
         if self.batches.is_empty() {
             return;
         }
-        p.execute_bundles(std::iter::once(if reflected {
-            &self.reflected_bundle
+        if self.multi_draw {
+            p.set_pipeline(&self.pipeline);
+            p.set_bind_group(0, if reflected { &self.reflected_bind } else { &self.bind }, &[]);
+            p.set_vertex_buffer(0, self.vertices.slice(..));
+            p.set_index_buffer(self.indices.slice(..), wgpu::IndexFormat::Uint32);
+            p.set_vertex_buffer(1, self.instances.slice(..));
+            p.multi_draw_indexed_indirect(&self.lod_args, 0, self.batches.len() as u32);
         } else {
-            &self.bundle
-        }));
+            let bundle = if reflected {
+                self.reflected_bundle.as_ref()
+            } else {
+                self.bundle.as_ref()
+            };
+            if let Some(bundle) = bundle {
+                p.execute_bundles(std::iter::once(bundle));
+            }
+        }
     }
 }
 
