@@ -1144,8 +1144,12 @@ mod gpu {
             // The shared moon map is required if either effective consumer needs
             // it, while the fog shader obeys only its own source toggle.
             let fog_moon_active = fog_directional_active
-                && moon_term_enabled(frame.celestial_shafts.moon_visible, settings.canopy_moon_shafts)
-                && moon_dir.y > super::super::frame::CELESTIAL_SHAFT_MIN_DIRECTION_Y;
+                && moon_term_enabled(
+                    frame.celestial_shafts.moon_visible,
+                    settings.canopy_moon_shafts,
+                )
+                && moon_dir.y
+                    > super::super::frame::CELESTIAL_SHAFT_MIN_DIRECTION_Y;
             let moon_active = moon_visibility_needed(
                 frame.celestial_shafts.moon_visible,
                 fog_directional_active,
@@ -2275,8 +2279,11 @@ mod tests {
         assert!(gpu::CANOPY_SHADER.contains("fract(jitter + f32(step) * 0.618033989)"));
         assert!(gpu::CANOPY_SHADER.contains("let fade_start = start_distance + range * 0.015;"));
         assert!(gpu::CANOPY_SHADER.contains("let fade_end = start_distance + range * 0.32;"));
-        assert!(gpu::CANOPY_SHADER.contains("let distance_fade = smoothstep(fade_start, fade_end, t);"));
-        assert!(gpu::CANOPY_SHADER.contains("let base_density = (height_density + pocket_density) * distance_fade;"));
+        assert!(
+            gpu::CANOPY_SHADER.contains("let distance_fade = smoothstep(fade_start, fade_end, t);")
+        );
+        assert!(gpu::CANOPY_SHADER
+            .contains("let base_density = (height_density + pocket_density) * distance_fade;"));
         assert!(gpu::CANOPY_SHADER.contains("let lowland_band = smoothstep("));
         assert!(gpu::CANOPY_SHADER.contains("let haze_density = distance_fade * general_height * fog.profiles.y;"));
         assert!(gpu::CANOPY_SHADER.contains("let pocket_mask = smoothstep("));
@@ -2453,9 +2460,8 @@ mod tests {
         // Inspect production code only: this test contains the legacy patterns
         // in its own negative assertions, which must not self-match.
         let production_source = source.split("#[cfg(test)]").next().unwrap_or(source);
-        assert!(production_source.contains(
-            "let fog_sun_active = fog_directional_active && sun_source_visible;"
-        ));
+        assert!(production_source
+            .contains("let fog_sun_active = fog_directional_active && sun_source_visible;"));
         assert!(production_source.contains("let fog_moon_active = fog_directional_active"));
         assert!(production_source.contains("let moon_active = moon_visibility_needed("));
         assert!(!production_source.contains("let fog_moon_active = moon_active;"));
@@ -2627,7 +2633,9 @@ mod tests {
         assert!(shader.contains("let shaft_enabled = fog.fog.z > 0.0;"));
         assert!(shader.contains("var source = fog.ambient_colour.rgb * 0.68;"));
         assert!(rust_source.contains("ambient_colour: frame.fog_ambient"));
-        let ambient_source = shader.find("var source = fog.ambient_colour.rgb * 0.68;").unwrap();
+        let ambient_source = shader
+            .find("var source = fog.ambient_colour.rgb * 0.68;")
+            .unwrap();
         let sun_scatter = shader
             .find("source += fog.sun_colour.rgb * sun_phase * visibility;")
             .unwrap();
