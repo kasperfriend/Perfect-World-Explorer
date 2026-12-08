@@ -104,9 +104,7 @@ impl Archive {
     /// archive directory index and performs a bounded walk of loose player
     /// files; it never reads or exports asset payloads. Player directories are
     /// candidates, not asserted class mappings (regional clients may differ).
-    pub fn diagnostic_inventory(
-        &self,
-    ) -> (Vec<(String, usize)>, Vec<String>, Vec<String>) {
+    pub fn diagnostic_inventory(&self) -> (Vec<(String, usize)>, Vec<String>, Vec<String>) {
         const MAX_LOOSE_FILES: usize = 50_000;
         let mut extensions = std::collections::BTreeMap::<String, usize>::new();
         let mut player_directories = std::collections::BTreeSet::<String>::new();
@@ -399,7 +397,11 @@ mod tests {
         );
         assert_eq!(
             folders,
-            vec!["class-a".to_owned(), "class-b".to_owned(), "形象".to_owned()]
+            vec![
+                "class-a".to_owned(),
+                "class-b".to_owned(),
+                "形象".to_owned(),
+            ]
         );
         assert_eq!(character_folders, vec!["武侠男".to_owned()]);
 
