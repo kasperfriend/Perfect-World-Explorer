@@ -2001,11 +2001,12 @@ fn fog_march(@builtin(global_invocation_id) id: vec3<u32>) {
         // Distant haze is a separate distance-only contribution. It does not
         // inherit the lowland profile, so mountains and far terrain still fade
         // naturally even when lowland mist is disabled.
-        let distance_fade = smoothstep(
-            max(start_distance + 1.0, fog.fog.w * 0.015),
-            max(start_distance + 2.0, fog.fog.w * 0.32),
-            t,
-        );
+        // Fade over the remaining march range. Using absolute max distance
+        // here collapses the transition to a one-unit step when start_distance
+        // is already beyond 32% of the configured fog distance.
+        let fade_start = start_distance + range * 0.015;
+        let fade_end = start_distance + range * 0.32;
+        let distance_fade = smoothstep(fade_start, max(fade_start + 1.0, fade_end), t);
         let haze_density = distance_fade * general_height * fog.profiles.y;
         // Smooth, world-anchored density pockets make localized wisps. The
         // field is spatial, not screen-space, so it does not swim with camera motion.
@@ -2014,9 +2015,11 @@ fn fog_march(@builtin(global_invocation_id) id: vec3<u32>) {
             * sin(world.y * 0.0022 + world.z * 0.0009);
         let pocket_mask = smoothstep(0.08, 0.72, 0.5 + 0.5 * pocket_wave);
         let pocket_density = pocket_mask * fog.profiles.z * general_height;
-        let density = fog.fog.x
-            * (height_density + haze_density + pocket_density)
-            * hash_noise(world);
+        // Apply the gradual distance build to the base medium and localized
+        // pockets too; otherwise near fog appears at full density immediately
+        // after Fog start distance instead of accumulating naturally.
+        let base_density = (height_density + pocket_density) * distance_fade;
+        let density = fog.fog.x * (base_density + haze_density) * hash_noise(world);
         if density <= 1e-6 { continue; }
         // Ambient/environment in-scattering is isotropic and always present.
         // Directional Sun/Moon terms add shafts but never gate the base fog.
@@ -2273,7 +2276,9 @@ mod tests {
         assert!(gpu::CANOPY_SHADER.contains("let t1 = start_distance + range * pow(u1, 1.65)"));
         assert!(gpu::CANOPY_SHADER.contains("let segment = max(t1 - t0, 0.0)"));
         assert!(gpu::CANOPY_SHADER.contains("fract(jitter + f32(step) * 0.618033989)"));
-        assert!(gpu::CANOPY_SHADER.contains("let distance_fade = smoothstep("));
+        assert!(gpu::CANOPY_SHADER.contains("let fade_start = start_distance + range * 0.015;"));
+        assert!(gpu::CANOPY_SHADER.contains("let fade_end = start_distance + range * 0.32;"));
+        assert!(gpu::CANOPY_SHADER.contains("let base_density = (height_density + pocket_density) * distance_fade;"));
         assert!(gpu::CANOPY_SHADER.contains("let lowland_band = smoothstep("));
         assert!(gpu::CANOPY_SHADER.contains("let haze_density = distance_fade * general_height * fog.profiles.y;"));
         assert!(gpu::CANOPY_SHADER.contains("let pocket_mask = smoothstep("));
