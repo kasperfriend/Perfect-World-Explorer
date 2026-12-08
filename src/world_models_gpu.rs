@@ -53,9 +53,10 @@ struct Producer {
     /// Current distance fade, 0..1, ramped toward the target at 1/3000 per ms.
     fade: f32,
 }
-/// Keep small pose batches on the render thread. Larger batches are split
-/// across workers that remain alive for the lifetime of the process.
-const POSE_MODELS_PER_WORKER: usize = 256;
+/// Small workloads are cheaper on the caller than waking render workers.
+const MIN_PARALLEL_WORK_ITEMS: usize = 64;
+/// Dynamic scheduling keeps uneven GFX/pose costs from stranding one worker.
+const PERSISTENT_WORK_CHUNK: usize = 8;
 const MAX_POSE_WORKERS: usize = 16;
 
 pub(crate) type PersistentTask = unsafe fn(usize, usize);
@@ -67,8 +68,17 @@ struct PersistentJob {
     completed: std::sync::mpsc::SyncSender<Result<(), Box<dyn std::any::Any + Send + 'static>>>,
 }
 
+struct CompletionChannel {
+    sender: std::sync::mpsc::SyncSender<Result<(), Box<dyn std::any::Any + Send + 'static>>>,
+    receiver: std::sync::mpsc::Receiver<Result<(), Box<dyn std::any::Any + Send + 'static>>>,
+}
+
 struct PersistentWorkerPool {
     senders: Vec<std::sync::mpsc::Sender<PersistentJob>>,
+    /// One bounded acknowledgement channel reused across sequential frame jobs.
+    /// The lock covers dispatch and receive so concurrent callers cannot mix
+    /// completion messages belonging to different stack-backed contexts.
+    completion: std::sync::Mutex<CompletionChannel>,
 }
 
 impl PersistentWorkerPool {
@@ -100,7 +110,15 @@ impl PersistentWorkerPool {
                     senders.push(sender);
                 }
             }
-            PersistentWorkerPool { senders }
+            let (completed_tx, completed_rx) =
+                std::sync::mpsc::sync_channel(MAX_POSE_WORKERS);
+            PersistentWorkerPool {
+                senders,
+                completion: std::sync::Mutex::new(CompletionChannel {
+                    sender: completed_tx,
+                    receiver: completed_rx,
+                }),
+            }
         })
     }
 }
@@ -108,19 +126,33 @@ impl PersistentWorkerPool {
 /// Run disjoint work on persistent process-lifetime workers. The caller-owned
 /// context remains alive until every worker acknowledges completion.
 pub(crate) fn persistent_worker_count(work_items: usize) -> usize {
+    if work_items < MIN_PARALLEL_WORK_ITEMS {
+        return 1;
+    }
+    let pool_size = PersistentWorkerPool::shared().senders.len();
     work_items
-        .min(PersistentWorkerPool::shared().senders.len())
+        .div_ceil(PERSISTENT_WORK_CHUNK)
+        .min(pool_size)
         .max(1)
 }
 
 pub(crate) fn run_persistent_tasks(context: usize, task: PersistentTask, workers: usize) {
     let pool = PersistentWorkerPool::shared();
     let workers = workers.min(pool.senders.len());
-    if workers == 0 {
-        unsafe { task(context, 0) };
+    if workers <= 1 {
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+            task(context, 0)
+        }));
+        if let Err(payload) = result {
+            std::panic::resume_unwind(payload);
+        }
         return;
     }
-    let (completed_tx, completed_rx) = std::sync::mpsc::sync_channel(workers);
+
+    let mut completion = pool
+        .completion
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let mut submitted = 0usize;
     let mut panic_payload = None;
     for worker_index in 0..workers {
@@ -128,7 +160,7 @@ pub(crate) fn run_persistent_tasks(context: usize, task: PersistentTask, workers
             context,
             worker_index,
             task,
-            completed: completed_tx.clone(),
+            completed: completion.sender.clone(),
         };
         if pool.senders[worker_index].send(job).is_ok() {
             submitted += 1;
@@ -145,15 +177,15 @@ pub(crate) fn run_persistent_tasks(context: usize, task: PersistentTask, workers
             }
         }
     }
-    drop(completed_tx);
     for _ in 0..submitted {
-        match completed_rx.recv() {
+        match completion.receiver.recv() {
             Ok(Ok(())) => {}
             Ok(Err(payload)) if panic_payload.is_none() => panic_payload = Some(payload),
             Ok(Err(_)) => {}
             Err(_) => panic!("persistent render worker did not acknowledge its task"),
         }
     }
+    drop(completion);
     if let Some(payload) = panic_payload {
         std::panic::resume_unwind(payload);
     }
@@ -195,10 +227,13 @@ where
 }
 
 fn pose_worker_count_for(models: usize, available: usize) -> usize {
-    available
-        .max(1)
+    if models < MIN_PARALLEL_WORK_ITEMS || available == 0 {
+        return 1;
+    }
+    models
+        .div_ceil(PERSISTENT_WORK_CHUNK)
+        .min(available)
         .min(MAX_POSE_WORKERS)
-        .min(models.saturating_add(POSE_MODELS_PER_WORKER - 1) / POSE_MODELS_PER_WORKER)
         .max(1)
 }
 
@@ -248,6 +283,20 @@ mod hook_pose_culling_tests {
 
 fn pose_worker_count(models: usize) -> usize {
     pose_worker_count_for(models, PersistentWorkerPool::shared().senders.len())
+}
+
+#[cfg(test)]
+mod persistent_worker_count_tests {
+    use super::*;
+
+    #[test]
+    fn tiny_batches_stay_on_the_calling_thread_and_large_batches_use_eight_item_chunks() {
+        assert_eq!(pose_worker_count_for(0, 16), 1);
+        assert_eq!(pose_worker_count_for(63, 16), 1);
+        assert_eq!(pose_worker_count_for(64, 16), 8);
+        assert_eq!(pose_worker_count_for(128, 4), 4);
+        assert_eq!(pose_worker_count_for(129, 16), 17.min(16));
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1177,7 +1226,7 @@ struct PoseBatchContext {
     hooked_pose_slots: *const bool,
     indices: *const usize,
     index_count: usize,
-    worker_count: usize,
+    next_chunk: *const AtomicUsize,
     bounds: Option<[f32; 4]>,
     eye: [f32; 3],
     fixed_steps: u32,
@@ -1188,27 +1237,32 @@ struct PoseBatchContext {
 
 unsafe fn run_pose_batch_worker(context: usize, worker_index: usize) {
     let batch = *(context as *const PoseBatchContext);
-    let chunk_size = batch.index_count.saturating_add(batch.worker_count - 1) / batch.worker_count;
-    let start = worker_index * chunk_size;
-    let end = (start + chunk_size).min(batch.index_count);
+    let next_chunk = &*batch.next_chunk;
     let mut stats = PoseUpdateStats::default();
-    for position in start..end {
-        let index = *batch.indices.add(position);
-        let instance = &mut *batch.instances.add(index);
-        let slot = &mut *batch.slots.add(index);
-        let hooked_parent = *batch.hooked_pose_slots.add(index);
-        let asset = &*batch.assets.add(instance.asset);
-        stats.accumulate(advance_pose_index(
-            instance,
-            slot,
-            asset.as_ref(),
-            hooked_parent,
-            batch.bounds,
-            batch.eye,
-            batch.fixed_steps,
-            batch.interpolation,
-            batch.defer_non_hook_poses,
-        ));
+    loop {
+        let start = next_chunk.fetch_add(PERSISTENT_WORK_CHUNK, Ordering::Relaxed);
+        if start >= batch.index_count {
+            break;
+        }
+        let end = (start + PERSISTENT_WORK_CHUNK).min(batch.index_count);
+        for position in start..end {
+            let index = *batch.indices.add(position);
+            let instance = &mut *batch.instances.add(index);
+            let slot = &mut *batch.slots.add(index);
+            let hooked_parent = *batch.hooked_pose_slots.add(index);
+            let asset = &*batch.assets.add(instance.asset);
+            stats.accumulate(advance_pose_index(
+                instance,
+                slot,
+                asset.as_ref(),
+                hooked_parent,
+                batch.bounds,
+                batch.eye,
+                batch.fixed_steps,
+                batch.interpolation,
+                batch.defer_non_hook_poses,
+            ));
+        }
     }
     *batch.stats.add(worker_index) = stats;
 }
@@ -3114,14 +3168,11 @@ impl World {
         // a copied snapshot on every frame.
         let animated = pose_update_indices.len();
         let mut total = PoseUpdateStats::default();
-        let workers = if animated > POSE_MODELS_PER_WORKER {
-            pose_worker_count(animated)
-        } else {
-            1
-        };
+        let workers = pose_worker_count(animated);
 
         if workers > 1 {
             let mut worker_stats = [PoseUpdateStats::default(); MAX_POSE_WORKERS];
+            let next_chunk = AtomicUsize::new(0);
             let batch = PoseBatchContext {
                 instances: assets.instances.as_mut_ptr(),
                 slots: slots.as_mut_ptr(),
@@ -3129,7 +3180,7 @@ impl World {
                 hooked_pose_slots: hooked_pose_slots.as_ptr(),
                 indices: pose_update_indices.as_ptr(),
                 index_count: animated,
-                worker_count: workers,
+                next_chunk: &next_chunk,
                 bounds,
                 eye,
                 fixed_steps,
