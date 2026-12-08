@@ -1156,6 +1156,9 @@ fn godray_march(@builtin(global_invocation_id) id:vec3<u32>){
  let sun_horizon=smoothstep(0.10,0.24,p.sun_dir.y);
  let moon_horizon=smoothstep(0.03,0.13,p.moon_dir.y);
  var trans=1.0;var radiance=vec3<f32>(0.0);
+ // Hash once per ray, then use a golden-ratio rotation to place a distinct
+ // deterministic sample inside every stratum without re-hashing per step.
+ let ray_jitter=hash_noise(id.xy,p.quality.x);
  for(var i=0u;i<steps;i=i+1u){
   let u0=f32(i)/f32(steps);let u1=f32(i+1u)/f32(steps);
   let t0=pow(u0,1.45)*max_dist;let t1=pow(u1,1.45)*max_dist;
@@ -1164,7 +1167,7 @@ fn godray_march(@builtin(global_invocation_id) id:vec3<u32>){
   // Decorrelate each stratum along the ray. Reusing one pixel jitter for
   // every segment places all samples at the same relative interval position,
   // which can form coherent bands in long, nearly uniform shafts.
-  let sample_jitter=hash_noise(id.xy+vec2<u32>(i*17u,i*131u),p.quality.x);
+  let sample_jitter=fract(ray_jitter+f32(i)*0.618033989);
   let sample_u=mix(u0,u1,0.2+sample_jitter*0.6);
   let t=pow(sample_u,1.45)*max_dist;let ds=max(t1-t0,0.0);
   if(ds<=0.0){continue;}
@@ -1414,7 +1417,9 @@ mod tests {
         assert!(gpu::MARCH_SHADER.contains("let t1=pow(u1,1.45)*max_dist"));
         assert!(gpu::MARCH_SHADER.contains("let ds=max(t1-t0,0.0)"));
         assert!(gpu::MARCH_SHADER.contains("Interleaved-gradient noise"));
-        assert!(gpu::MARCH_SHADER
+        assert!(gpu::MARCH_SHADER.contains("let ray_jitter=hash_noise(id.xy,p.quality.x);"));
+        assert!(gpu::MARCH_SHADER.contains("fract(ray_jitter+f32(i)*0.618033989)"));
+        assert!(!gpu::MARCH_SHADER
             .contains("hash_noise(id.xy+vec2<u32>(i*17u,i*131u),p.quality.x)"));
         assert!(gpu::MARCH_SHADER.contains("let sun_phase_primary"));
         assert!(gpu::MARCH_SHADER.contains("let sun_phase_mid"));
