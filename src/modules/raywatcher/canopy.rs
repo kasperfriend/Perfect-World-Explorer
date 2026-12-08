@@ -2278,7 +2278,6 @@ fn fs(input: VOut) -> @location(0) vec4<f32> {
     // The bilateral footprint is separable: exp(-0.5*(dx²+dy²)) equals
     // exp(-0.5*dx²) * exp(-0.5*dy²). Precompute three weights per axis so
     // the nine taps need six exponentials rather than nine.
-    let center_delta = vec2<f32>(base) - fog_pos;
     let x0 = f32(clamp(base.x - 1, 0, fog_dim.x - 1)) - fog_pos.x;
     let x1 = f32(clamp(base.x, 0, fog_dim.x - 1)) - fog_pos.x;
     let x2 = f32(clamp(base.x + 1, 0, fog_dim.x - 1)) - fog_pos.x;
