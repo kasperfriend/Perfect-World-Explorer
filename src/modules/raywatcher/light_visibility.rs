@@ -23,9 +23,25 @@ pub(crate) fn light_map_transform(center: Vec3, direction: Vec3) -> LightMapTran
     } else {
         Vec3::Y
     };
-    let axis = if direction.y.abs() > 0.95 { Vec3::X } else { Vec3::Y };
-    let right = direction.cross(axis).normalize_or_zero();
-    let up = right.cross(direction).normalize_or_zero();
+    // Frisvad's branch-light orthonormal basis avoids the abrupt 90-degree
+    // roll caused by switching reference axes near vertical light directions.
+    // Celestial sources used by the volume passes are above the horizon, so
+    // the south-pole fallback is only needed for defensive/general callers.
+    let (right, up) = if direction.z < -0.999_999_9 {
+        (Vec3::new(0.0, -1.0, 0.0), Vec3::new(-1.0, 0.0, 0.0))
+    } else {
+        let sign = if direction.z >= 0.0 { 1.0 } else { -1.0 };
+        let a = -1.0 / (sign + direction.z);
+        let b = direction.x * direction.y * a;
+        (
+            Vec3::new(
+                1.0 + sign * direction.x * direction.x * a,
+                sign * b,
+                -sign * direction.x,
+            ),
+            Vec3::new(b, sign + direction.y * direction.y * a, -direction.y),
+        )
+    };
     LightMapTransform { center, direction, right, up }
 }
 
@@ -107,6 +123,14 @@ mod tests {
             assert!(t.direction.dot(t.right).abs() < 1.0e-5);
             assert!(t.direction.dot(t.up).abs() < 1.0e-5);
         }
+    }
+
+    #[test]
+    fn light_basis_does_not_roll_at_the_old_vertical_axis_switch() {
+        let below = light_map_transform(Vec3::ZERO, Vec3::new(0.30, 0.949, 0.08));
+        let above = light_map_transform(Vec3::ZERO, Vec3::new(0.30, 0.951, 0.08));
+        assert!(below.right.dot(above.right) > 0.999);
+        assert!(below.up.dot(above.up) > 0.999);
     }
 
     #[test]
