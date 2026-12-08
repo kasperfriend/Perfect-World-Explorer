@@ -145,6 +145,7 @@ mod pck;
 mod post_gpu;
 #[cfg(test)]
 mod post_reference;
+mod perf_timing;
 mod present_encode;
 mod render_scale;
 #[allow(dead_code)]
