@@ -100,6 +100,34 @@ impl Archive {
         Some(root.join(relative))
     }
 
+    /// Compact, metadata-only inventory for Walker diagnostics. This reuses the
+    /// archive directory index already built at open time; it never reads or
+    /// exports asset payloads. Player directories are reported as candidates,
+    /// not asserted to be class mappings (regional clients may use new layouts).
+    pub fn diagnostic_inventory(&self) -> (Vec<(String, usize)>, Vec<String>) {
+        let mut extensions = std::collections::BTreeMap::<String, usize>::new();
+        let mut player_directories = std::collections::BTreeSet::<String>::new();
+        for path in self.entries.keys() {
+            if let Some(extension) = Path::new(path).extension().and_then(|value| value.to_str()) {
+                *extensions
+                    .entry(extension.to_ascii_lowercase())
+                    .or_default() += 1;
+            }
+            let mut parts = path.split('/');
+            if parts.next() == Some("models") && parts.next() == Some("players") {
+                if let Some(directory) = parts.next() {
+                    if !directory.is_empty() {
+                        player_directories.insert(directory.to_owned());
+                    }
+                }
+            }
+        }
+        (
+            extensions.into_iter().collect(),
+            player_directories.into_iter().collect(),
+        )
+    }
+
     pub fn contains(&self, path: &str) -> bool {
         let normalized = ecmodel::normalize(path);
         self.entries.contains_key(&normalized)
