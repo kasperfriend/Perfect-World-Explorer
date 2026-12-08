@@ -385,11 +385,9 @@ impl Raywatcher {
                 ));
             }
             if self.settings.godrays_active() {
-                layers.push(format!(
-                    "god rays {}x{}",
-                    plan.render.0.div_ceil(2),
-                    plan.render.1.div_ceil(2),
-                ));
+                let (width, height) =
+                    super::godrays::resolution_extent(plan.render, self.settings.godrays_quality);
+                layers.push(format!("god rays {width}x{height}"));
             }
             format!("{} | {}", self.effective_mode().label(), layers.join(" + "))
         } else if plan.trace {
@@ -1568,7 +1566,7 @@ mod tests {
         assert_eq!(s.canopy_fog_distance, plan::DEFAULT_CANOPY_FOG_DISTANCE);
         assert_eq!(s.canopy_fog_start_distance, 0.0);
         assert_eq!(s.canopy_shaft_strength, 0.0);
-        assert_eq!(s.canopy_resolution_scale, 4);
+        assert_eq!(s.canopy_resolution_scale, 2);
         assert!(!s.canopy_fog_enabled, "optional fog stays off by default");
     }
 
