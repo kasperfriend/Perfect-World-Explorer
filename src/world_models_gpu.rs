@@ -1666,7 +1666,8 @@ pub struct World {
     keep_unbounded: bool,
     slots: Vec<Slot>,
     read: Box<dyn FnMut(&str) -> Result<Vec<u8>, String> + Send>,
-    textures: HashMap<
+    /// Per-frame model texture lookup; Fx-style hashing keeps hot path probes cheap.
+    textures: ahash::AHashMap<
         String,
         (
             std::sync::Arc<crate::model_texture_gpu::TrackedTexture>,
@@ -1981,7 +1982,7 @@ impl World {
             keep_unbounded: false,
             slots,
             read: Box::new(read),
-            textures: HashMap::new(),
+            textures: ahash::AHashMap::new(),
             content_textures,
             receivers: Default::default(),
             sampler,
@@ -4551,7 +4552,7 @@ fn draw_one(
     sampler: &wgpu::Sampler,
     format: wgpu::TextureFormat,
     read: &mut Box<dyn FnMut(&str) -> Result<Vec<u8>, String> + Send>,
-    textures: &mut HashMap<
+    textures: &mut ahash::AHashMap<
         String,
         (
             std::sync::Arc<crate::model_texture_gpu::TrackedTexture>,
