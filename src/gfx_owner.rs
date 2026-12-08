@@ -328,8 +328,8 @@ unsafe fn advance_owner_chunk(context: usize, _worker_index: usize) {
         if start >= context.advance_count {
             break;
         }
-        let end = (start + crate::world_models_gpu::PERSISTENT_WORK_CHUNK)
-            .min(context.advance_count);
+        let end =
+            (start + crate::world_models_gpu::PERSISTENT_WORK_CHUNK).min(context.advance_count);
         for advance_index in start..end {
             let advance = *context.advances.add(advance_index);
             let owner = &mut *context.owners.add(advance.owner_index);
@@ -1168,7 +1168,8 @@ impl Manager {
                     }
                     let mesh_base = u32::try_from(self.frame_meshes.len())
                         .expect("world effect mesh table exceeds u32 indexing");
-                    self.frame_meshes.extend(player.mesh_table().iter().cloned());
+                    self.frame_meshes
+                        .extend(player.mesh_table().iter().cloned());
                     for source in quads {
                         let mut quad = *source;
                         if let Some(index) = quad.mesh_index.as_mut() {
