@@ -64,6 +64,16 @@ impl GodRayQuality {
     }
 }
 
+/// Resolution actually allocated for the selected quality tier. Rounding up
+/// preserves the final row/column for odd-sized render targets.
+pub fn resolution_extent(full: (u32, u32), quality: GodRayQuality) -> (u32, u32) {
+    let scale = quality.resolution_scale();
+    (
+        ((full.0 as f32 * scale).ceil() as u32).max(1),
+        ((full.1 as f32 * scale).ceil() as u32).max(1),
+    )
+}
+
 pub const MIN_DISTANCE: f32 = 256.0;
 pub const MAX_DISTANCE: f32 = 4096.0;
 pub const DEFAULT_DISTANCE: f32 = 2048.0;
@@ -307,11 +317,7 @@ mod gpu {
         full: (u32, u32),
         quality: GodRayQuality,
     ) -> (Targets, (u32, u32)) {
-        let scale = quality.resolution_scale();
-        let march_extent = (
-            ((full.0 as f32 * scale).ceil() as u32).max(1),
-            ((full.1 as f32 * scale).ceil() as u32).max(1),
-        );
+        let march_extent = resolution_extent(full, quality);
         let raw = colour_texture(
             device,
             "raywatcher godrays raw quality scaled",
@@ -1564,6 +1570,34 @@ mod tests {
             < step_distance(0, 1.0, 32, 2048.0));
         let first_segment_end = (1.0_f32 / 32.0).powf(1.45) * 2048.0;
         assert!((step_distance(0, 1.0, 32, 2048.0) - first_segment_end).abs() < 1e-4);
+    }
+
+    #[test]
+    fn quality_resolution_matches_the_allocated_render_extent() {
+        assert_eq!(
+            resolution_extent((3440, 1440), GodRayQuality::Low),
+            (1720, 720)
+        );
+        assert_eq!(
+            resolution_extent((3440, 1440), GodRayQuality::Medium),
+            (2580, 1080)
+        );
+        assert_eq!(
+            resolution_extent((3440, 1440), GodRayQuality::High),
+            (3440, 1440)
+        );
+        assert_eq!(
+            resolution_extent((1919, 1079), GodRayQuality::Low),
+            (960, 540)
+        );
+        assert_eq!(
+            resolution_extent((1919, 1079), GodRayQuality::Medium),
+            (1440, 810)
+        );
+        assert_eq!(
+            resolution_extent((0, 0), GodRayQuality::High),
+            (1, 1)
+        );
     }
 
     #[test]
