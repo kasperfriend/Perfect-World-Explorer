@@ -1148,15 +1148,15 @@ mod gpu {
                     frame.celestial_shafts.moon_visible,
                     settings.canopy_moon_shafts,
                 )
-                && moon_dir.y
-                    > super::super::frame::CELESTIAL_SHAFT_MIN_DIRECTION_Y;
+                && moon_dir.y > super::super::frame::CELESTIAL_SHAFT_MIN_DIRECTION_Y;
             let moon_active = moon_visibility_needed(
                 frame.celestial_shafts.moon_visible,
                 fog_directional_active,
                 settings.canopy_moon_shafts,
                 godrays_active,
                 settings.godrays_moon_enabled,
-            ) && moon_dir.y > super::super::frame::CELESTIAL_SHAFT_MIN_DIRECTION_Y;
+            ) && moon_dir.y
+                > super::super::frame::CELESTIAL_SHAFT_MIN_DIRECTION_Y;
             let force_map_refresh =
                 self.visibility
                     .camera_requires_refresh(eye, sun_active, moon_active);
@@ -2285,7 +2285,8 @@ mod tests {
         assert!(gpu::CANOPY_SHADER
             .contains("let base_density = (height_density + pocket_density) * distance_fade;"));
         assert!(gpu::CANOPY_SHADER.contains("let lowland_band = smoothstep("));
-        assert!(gpu::CANOPY_SHADER.contains("let haze_density = distance_fade * general_height * fog.profiles.y;"));
+        assert!(gpu::CANOPY_SHADER
+            .contains("let haze_density = distance_fade * general_height * fog.profiles.y;"));
         assert!(gpu::CANOPY_SHADER.contains("let pocket_mask = smoothstep("));
         assert!(gpu::CANOPY_SHADER.contains("fn hash_noise(p: vec3<f32>) -> f32"));
         assert!(!gpu::CANOPY_SHADER.contains("frame_index & 255u"));
