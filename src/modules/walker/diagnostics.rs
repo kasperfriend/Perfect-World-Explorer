@@ -33,7 +33,8 @@ pub(super) struct Diagnostics {
     path_input: String,
     status: String,
     scanning: bool,
-    result_rx: Option<Receiver<Result<DiagnosticReport, String>>>,
+    result_rx: Option<Receiver<DiagnosticsMessage>>,
+    progress: Option<ScanProgress>,
     selecting: bool,
     pending_folders: Vec<PathBuf>,
     report: Option<DiagnosticReport>,
@@ -42,6 +43,20 @@ pub(super) struct Diagnostics {
 struct DiagnosticReport {
     text: String,
     summaries: Vec<String>,
+}
+
+#[derive(Clone)]
+struct ScanProgress {
+    client_index: usize,
+    total_clients: usize,
+    fraction: f32,
+    client_name: String,
+    phase: String,
+}
+
+enum DiagnosticsMessage {
+    Progress(ScanProgress),
+    Complete(Result<DiagnosticReport, String>),
 }
 
 impl Diagnostics {
@@ -157,10 +172,38 @@ impl Diagnostics {
 
         ui.separator();
         if self.scanning {
-            ui.horizontal(|ui| {
-                ui.spinner();
-                ui.label("Scanning selected clients and validating Walker assets…");
-            });
+            if let Some(progress) = &self.progress {
+                let total = progress.total_clients.max(1);
+                let overall = ((progress.client_index as f32
+                    + progress.fraction.clamp(0.0, 1.0))
+                    / total as f32)
+                    .clamp(0.0, 1.0);
+                ui.add(
+                    egui::ProgressBar::new(overall)
+                        .desired_width(ui.available_width())
+                        .text(format!(
+                            "Client {} / {} · {:.0}%",
+                            progress.client_index + 1,
+                            total,
+                            overall * 100.0
+                        )),
+                );
+                ui.label(
+                    egui::RichText::new(format!(
+                        "{} · {}",
+                        progress.client_name, progress.phase
+                    ))
+                    .small()
+                    .weak(),
+                );
+            } else {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label("Preparing Walker client scan…");
+                });
+            }
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(100));
         }
         if !self.status.is_empty() {
             ui.label(&self.status);
