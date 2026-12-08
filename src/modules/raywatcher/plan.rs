@@ -397,6 +397,12 @@ pub struct Settings {
     pub canopy_fog_distance: f32,
     /// Minimum camera-to-sample distance before volumetric fog begins.
     pub canopy_fog_start_distance: f32,
+    /// Strength of the low-altitude mist band, independently from general fog.
+    pub canopy_fog_lowland: f32,
+    /// Strength of distance-only atmospheric perspective haze.
+    pub canopy_fog_haze: f32,
+    /// Strength of spatially localized, sunlit fog pockets.
+    pub canopy_fog_pockets: f32,
     /// Exponent applied to shaft-map visibility; higher values sharpen occlusion.
     pub canopy_shaft_strength: f32,
     /// Full-resolution pixels per fog texel (1 = full, 2 = half, 4 = quarter, 8 = eighth).
@@ -467,6 +473,9 @@ impl Default for Settings {
             canopy_fog_top_height: 420.0,
             canopy_fog_distance: DEFAULT_CANOPY_FOG_DISTANCE,
             canopy_fog_start_distance: 0.0,
+            canopy_fog_lowland: 0.65,
+            canopy_fog_haze: 0.55,
+            canopy_fog_pockets: 0.35,
             canopy_shaft_strength: 1.0,
             canopy_resolution_scale: 4,
             godrays_enabled: false,
@@ -526,6 +535,9 @@ impl Settings {
             CANOPY_FOG_START_DISTANCE_RANGE.0,
             CANOPY_FOG_START_DISTANCE_RANGE.1,
         );
+        self.canopy_fog_lowland = finite_or(self.canopy_fog_lowland, 0.65).clamp(0.0, 2.0);
+        self.canopy_fog_haze = finite_or(self.canopy_fog_haze, 0.55).clamp(0.0, 2.0);
+        self.canopy_fog_pockets = finite_or(self.canopy_fog_pockets, 0.35).clamp(0.0, 2.0);
         self.canopy_shaft_strength = finite_or(self.canopy_shaft_strength, 1.0).clamp(0.0, 8.0);
         if !matches!(self.canopy_resolution_scale, 1 | 2 | 4 | 8) {
             self.canopy_resolution_scale = 4;
