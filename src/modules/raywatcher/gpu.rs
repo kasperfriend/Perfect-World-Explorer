@@ -7757,6 +7757,11 @@ mod reflection_sampling_regression_tests {
             .split("// Build the 1:1 depth-anchored G-buffer")
             .next()
             .expect("volumetrics-only branch body");
+        assert!(branch.contains("let has_static_bvh ="));
+        assert!(branch.contains("let run_fog = settings.canopy_fog_active();"));
+        assert!(branch.contains("let run_godrays = has_static_bvh && settings.godrays_active();"));
+        assert!(branch.contains("if run_fog || run_godrays {"));
+        assert!(branch.contains("run_fog, has_object_mv, walker_rt_verts,"));
         assert!(branch.contains("self.volumetrics_only_last_frame = true;"));
         assert!(branch.contains("self.traced_last_frame = true;"));
         assert!(branch.contains("return;"));
