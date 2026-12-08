@@ -2275,6 +2275,7 @@ mod tests {
         assert!(gpu::CANOPY_SHADER.contains("fract(jitter + f32(step) * 0.618033989)"));
         assert!(gpu::CANOPY_SHADER.contains("let fade_start = start_distance + range * 0.015;"));
         assert!(gpu::CANOPY_SHADER.contains("let fade_end = start_distance + range * 0.32;"));
+        assert!(gpu::CANOPY_SHADER.contains("let distance_fade = smoothstep(fade_start, fade_end, t);"));
         assert!(gpu::CANOPY_SHADER.contains("let base_density = (height_density + pocket_density) * distance_fade;"));
         assert!(gpu::CANOPY_SHADER.contains("let lowland_band = smoothstep("));
         assert!(gpu::CANOPY_SHADER.contains("let haze_density = distance_fade * general_height * fog.profiles.y;"));
