@@ -94,10 +94,16 @@ pub fn stop_before_surface(max_distance: f32, surface_distance: f32) -> f32 {
         .min((surface_distance - clearance).max(0.0))
 }
 
+/// CPU reference for the GPU's exponentially distributed segments. Jitter is
+/// applied in world-distance space inside the already-computed segment.
 pub fn step_distance(step: u32, jitter: f32, steps: u32, max_distance: f32) -> f32 {
     let count = steps.max(1) as f32;
-    let u = ((step as f32 + jitter.clamp(0.0, 0.999_999)) / count).clamp(0.0, 1.0);
-    u.powf(1.45) * max_distance.max(0.0)
+    let u0 = (step as f32 / count).clamp(0.0, 1.0);
+    let u1 = ((step + 1) as f32 / count).clamp(0.0, 1.0);
+    let distance = max_distance.max(0.0);
+    let start = u0.powf(1.45) * distance;
+    let end = u1.powf(1.45) * distance;
+    start + (end - start) * jitter.clamp(0.0, 1.0)
 }
 
 pub fn phase_hg(cos_theta: f32, anisotropy: f32) -> f32 {
@@ -1495,6 +1501,8 @@ mod tests {
             .collect();
         assert!(distances.windows(2).all(|window| window[1] > window[0]));
         assert!(distances[3] < 204.8 && distances[31] > 1843.2);
+        assert!(step_distance(0, 0.0, 32, 2048.0)
+            < step_distance(0, 1.0, 32, 2048.0));
     }
 
     #[test]
