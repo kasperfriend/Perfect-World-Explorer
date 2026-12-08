@@ -957,7 +957,12 @@ fn diagnostic_rig_targets(class_ids: &[u32]) -> Vec<(Class, Gender)> {
     Class::ALL
         .iter()
         .copied()
-        .flat_map(|class| Gender::ALL.iter().copied().map(move |gender| (class, gender)))
+        .flat_map(|class| {
+            Gender::ALL
+                .iter()
+                .copied()
+                .map(move |gender| (class, gender))
+        })
         .filter(|(class, gender)| {
             class.allows(*gender)
                 && (class_ids.is_empty() || class_ids.contains(&(class.index() as u32)))
