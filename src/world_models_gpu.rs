@@ -3393,6 +3393,15 @@ impl World {
         advance: bool,
         mut encoder: Option<&mut wgpu::CommandEncoder>,
     ) {
+        let gpu_uploads = encoder.is_some();
+        let mut upload_belt = wgpu::util::StagingBelt::new(256 * 1024);
+        let mut upload = encoder
+            .as_deref_mut()
+            .map(|encoder| crate::model_receiver_gpu::UploadContext::new(
+                device,
+                encoder,
+                &mut upload_belt,
+            ));
         let visibility_key = DrawVisibilityKey {
             bounds: self.resident_bounds,
             frustum: self.frustum.map(cached_visibility_frustum),
@@ -3726,7 +3735,7 @@ impl World {
                     textures,
                     content_textures.as_ref(),
                     receivers,
-                    encoder.as_deref_mut(),
+                    upload.as_mut(),
                 );
                 if slots[representative].draw_generation != previous_generation {
                     alpha_changed = true;
@@ -3770,9 +3779,8 @@ impl World {
                     // Animated poses and placements without authored/conservative
                     // world bounds retain the original direct/instanced path.
                     if batch_key.1.is_none() {
-                        if let (Some(planes), Some(view_encoder)) =
-                            (frustum, encoder.as_deref_mut())
-                        {
+                        if let (Some(planes), Some(upload)) = (frustum, upload.as_mut()) {
+                            let view_encoder = upload.encoder_mut();
                             instance_cull_bounds_scratch.clear();
                             let mut complete_bounds = true;
                             for &(_, _, _, index) in batch {
@@ -3870,7 +3878,7 @@ impl World {
                 textures,
                 content_textures.as_ref(),
                 receivers,
-                encoder.as_deref_mut(),
+                upload.as_mut(),
             );
             if slot.draw_generation != previous_generation {
                 alpha_changed = true;
@@ -3891,6 +3899,23 @@ impl World {
                     set_slot_visible(slot, false, &mut alpha_changed);
                 }
             }
+        }
+        if let Some(upload) = upload.as_mut() {
+            if let Err(error) =
+                dispatch_pending_model_skinning(slots, current_draw_indices, upload.encoder_mut())
+            {
+                counters.draw_errors.fetch_add(1, Ordering::Relaxed);
+                reported.push(format!("batched model skinning: {error}"));
+                for &index in current_draw_indices.iter() {
+                    if let Some(draw) = slots.get_mut(index).and_then(|slot| slot.draw.as_mut()) {
+                        draw.clear_pending_gpu_skin();
+                    }
+                }
+            }
+        }
+        drop(upload);
+        if gpu_uploads {
+            upload_belt.finish();
         }
         if alpha_changed {
             *alpha_revision = alpha_revision.wrapping_add(1);
@@ -4618,11 +4643,11 @@ fn draw_one(
     >,
     content_textures: &TexturePool,
     receivers: &mut crate::model_draw_gpu::ReceiverCache,
-    mut encoder: Option<&mut wgpu::CommandEncoder>,
+    mut upload: Option<&mut crate::model_receiver_gpu::UploadContext<'_>>,
 ) -> Result<(), String> {
     debug_assert!(slot.light_cache_valid);
     let point = slot.light_cache;
-    let needs_cpu_pose = encoder.is_none()
+    let needs_cpu_pose = upload.is_none()
         && matches!(&slot.posed, Some(Ok(posed)) if !posed.pose.has_cpu_composed_matrices());
     if slot.pose_stale || slot.posed.is_none() || needs_cpu_pose {
         let (mut pose, mut meshes) = match slot.posed.take() {
@@ -4632,7 +4657,7 @@ fn draw_one(
         meshes.clear();
         let refreshed = (|| -> Result<SlotPose, String> {
             let transform = *slot.transform.as_ref().map_err(Clone::clone)?;
-            match (sample, encoder.is_some()) {
+            match (sample, upload.is_some()) {
                 (Some((action, time)), true) => {
                     asset.gpu_action_pose_into(action, time, transform, &mut pose)?
                 }
@@ -4655,7 +4680,7 @@ fn draw_one(
     }
     if let Some(Ok(posed)) = slot.posed.as_mut() {
         if !posed.meshes_ready {
-            if encoder.is_some() {
+            if upload.is_some() {
                 asset.gpu_meshes_from_pose_into(&posed.pose, &mut posed.meshes)?;
             } else {
                 posed.meshes = asset.meshes_from_pose(&posed.pose)?;
@@ -4706,13 +4731,15 @@ fn draw_one(
     if let Some(draw) = &mut slot.draw {
         draw.update_clustered_lighting(queue, cluster_bounds, &slot.cluster_lights)?;
         if slot.geometry_dirty || slot.vertex_fog != Some(f.vertex_fog) {
-            if let Some(encoder) = encoder.as_deref_mut() {
-                draw.update_posed_gpu(queue, encoder, asset, &posed.meshes, f)?;
+            if let Some(upload) = upload.as_deref_mut() {
+                draw.prepare_posed_staged(upload, asset, &posed.meshes, f)?;
             } else {
                 draw.update_posed(queue, asset, &posed.meshes, f)?;
             }
             slot.geometry_dirty = false;
             slot.vertex_fog = Some(f.vertex_fog);
+        } else if let Some(upload) = upload.as_deref_mut() {
+            draw.update_constants_staged(upload, asset, f)?;
         } else {
             draw.update_constants(queue, asset, f)?;
         }
@@ -4759,13 +4786,106 @@ fn draw_one(
         },
     )?;
     created.update_clustered_lighting(queue, cluster_bounds, &slot.cluster_lights)?;
-    if let Some(encoder) = encoder {
-        created.update_posed_gpu(queue, encoder, asset, &posed.meshes, f)?;
+    if let Some(upload) = upload.as_deref_mut() {
+        created.prepare_posed_staged(upload, asset, &posed.meshes, f)?;
     }
     slot.geometry_dirty = false;
     slot.vertex_fog = Some(f.vertex_fog);
     slot.draw = Some(created);
     slot.draw_generation = slot.draw_generation.wrapping_add(1);
+    Ok(())
+}
+
+/// Dispatch all pending GPU-skinned model meshes in view-wide stage passes.
+/// Every Draw for one world view uses the same cached receiver, so its compute
+/// pipeline and bind-group layouts are compatible across the model set.
+fn dispatch_pending_model_skinning(
+    slots: &mut [Slot],
+    draw_indices: &[usize],
+    encoder: &mut wgpu::CommandEncoder,
+) -> Result<(), String> {
+    let first_index = draw_indices.iter().copied().find(|&index| {
+        slots
+            .get(index)
+            .and_then(|slot| slot.draw.as_ref())
+            .is_some_and(Draw::has_pending_gpu_skin)
+    });
+    let Some(first_index) = first_index else {
+        return Ok(());
+    };
+    let receiver_id = slots[first_index]
+        .draw
+        .as_ref()
+        .expect("pending skinning draw disappeared")
+        .skin_receiver_id();
+    let compatible = draw_indices.iter().copied().all(|index| {
+        slots
+            .get(index)
+            .and_then(|slot| slot.draw.as_ref())
+            .filter(|draw| draw.has_pending_gpu_skin())
+            .is_none_or(|draw| draw.skin_receiver_id() == receiver_id)
+    });
+
+    if !compatible {
+        // Defensive path for a future receiver variant. The common world path
+        // has one receiver key, so this does not split its three frame passes.
+        for &index in draw_indices {
+            if let Some(draw) = slots.get_mut(index).and_then(|slot| slot.draw.as_mut()) {
+                if draw.has_pending_gpu_skin() {
+                    draw.dispatch_pending_gpu_skin(encoder)?;
+                }
+            }
+        }
+        return Ok(());
+    }
+
+    {
+        let first = slots[first_index]
+            .draw
+            .as_ref()
+            .expect("pending skinning draw disappeared");
+        let mut pass = first.begin_animation_batch(encoder);
+        for &index in draw_indices {
+            if let Some(draw) = slots.get(index).and_then(|slot| slot.draw.as_ref()) {
+                if draw.has_pending_gpu_skin() {
+                    draw.dispatch_animation_batch(&mut pass)?;
+                }
+            }
+        }
+    }
+    {
+        let first = slots[first_index]
+            .draw
+            .as_ref()
+            .expect("pending skinning draw disappeared");
+        let mut pass = first.begin_pose_batch(encoder);
+        for &index in draw_indices {
+            if let Some(draw) = slots.get(index).and_then(|slot| slot.draw.as_ref()) {
+                if draw.has_pending_gpu_skin() {
+                    draw.dispatch_pose_batch(&mut pass)?;
+                }
+            }
+        }
+    }
+    {
+        let first = slots[first_index]
+            .draw
+            .as_ref()
+            .expect("pending skinning draw disappeared");
+        let mut pass = first.begin_skin_batch(encoder);
+        for &index in draw_indices {
+            if let Some(draw) = slots.get(index).and_then(|slot| slot.draw.as_ref()) {
+                if draw.has_pending_gpu_skin() {
+                    draw.dispatch_skin_batch(&mut pass)?;
+                }
+            }
+        }
+    }
+    for &index in draw_indices {
+        if let Some(draw) = slots.get_mut(index).and_then(|slot| slot.draw.as_mut()) {
+            draw.clear_pending_gpu_skin();
+        }
+    }
     Ok(())
 }
 
