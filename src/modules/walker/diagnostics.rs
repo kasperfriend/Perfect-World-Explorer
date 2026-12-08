@@ -378,10 +378,7 @@ impl Diagnostics {
                         }
                     },
                 );
-                if tx
-                    .send(DiagnosticsMessage::Complete(Ok(report)))
-                    .is_err()
-                {
+                if tx.send(DiagnosticsMessage::Complete(Ok(report))).is_err() {
                     eprintln!("Walker diagnostics result receiver closed before delivery");
                 }
             });
@@ -434,8 +431,7 @@ impl Diagnostics {
                     self.scanning = false;
                     self.result_rx = None;
                     self.progress = None;
-                    self.status =
-                        "Diagnostics stopped unexpectedly; no report was written.".into();
+                    self.status = "Diagnostics stopped unexpectedly; no report was written.".into();
                     break;
                 }
             }
@@ -643,7 +639,13 @@ fn build_report(
             .and_then(|name| name.to_str())
             .unwrap_or("Client")
             .to_owned();
-        report_progress(index, total_clients, 0.02, &client_name, "Starting client scan");
+        report_progress(
+            index,
+            total_clients,
+            0.02,
+            &client_name,
+            "Starting client scan",
+        );
         writeln!(out, "\n{}", "=".repeat(76)).unwrap();
         writeln!(out, "CLIENT {} — {}", index + 1, selected.display()).unwrap();
         writeln!(out, "{}", "=".repeat(76)).unwrap();
@@ -710,7 +712,10 @@ fn append_client_report(
     } else {
         client_detect::scan(&element)
     };
-    progress(0.20, "Reading client identity, data revisions and archive versions".to_owned());
+    progress(
+        0.20,
+        "Reading client identity, data revisions and archive versions".to_owned(),
+    );
 
     writeln!(out, "Element folder: {}", element.display()).unwrap();
     writeln!(out, "\n[Client identity and data]").unwrap();
@@ -732,11 +737,18 @@ fn append_client_report(
     );
 
     writeln!(out, "\n[Walker catalogue]").unwrap();
-    progress(0.28, "Opening Walker archives and parsing the client catalogue".to_owned());
+    progress(
+        0.28,
+        "Opening Walker archives and parsing the client catalogue".to_owned(),
+    );
     match Assets::open(&element) {
         Ok(mut assets) => {
-            progress(0.34, "Discovering model and character asset inventory".to_owned());
-            let (model_extensions, player_directories) = assets.models.diagnostic_inventory();
+            progress(
+                0.34,
+                "Discovering model and character asset inventory".to_owned(),
+            );
+            let (model_extensions, player_directories, character_folders) =
+                assets.models.diagnostic_inventory();
             let relevant_extensions = ["ecm", "ski", "bon", "smd", "stck", "dds", "tga"];
             let extension_summary = relevant_extensions
                 .iter()
@@ -751,7 +763,10 @@ fn append_client_report(
             writeln!(
                 out,
                 "Discovered model assets: {} total file(s); {}",
-                model_extensions.iter().map(|(_, count)| count).sum::<usize>(),
+                model_extensions
+                    .iter()
+                    .map(|(_, count)| count)
+                    .sum::<usize>(),
                 if extension_summary.is_empty() {
                     "no recognized model extensions found".to_owned()
                 } else {
@@ -760,15 +775,49 @@ fn append_client_report(
             )
             .unwrap();
             if player_directories.is_empty() {
-                writeln!(out, "Player model folders: none found under models/players/").unwrap();
+                writeln!(
+                    out,
+                    "Player model folders: none found under models/players/"
+                )
+                .unwrap();
             } else {
                 writeln!(
                     out,
                     "Player model folder candidates ({}): {}{}",
                     player_directories.len(),
-                    player_directories.iter().take(32).cloned().collect::<Vec<_>>().join(", "),
+                    player_directories
+                        .iter()
+                        .take(32)
+                        .cloned()
+                        .collect::<Vec<_>>()
+                        .join(", "),
                     if player_directories.len() > 32 {
                         format!(" … {} more", player_directories.len() - 32)
+                    } else {
+                        String::new()
+                    }
+                )
+                .unwrap();
+            }
+            if character_folders.is_empty() {
+                writeln!(
+                    out,
+                    "Character-model folders under models/players/形象: none discovered"
+                )
+                .unwrap();
+            } else {
+                writeln!(
+                    out,
+                    "Character-model folder candidates under models/players/形象 ({}): {}{}",
+                    character_folders.len(),
+                    character_folders
+                        .iter()
+                        .take(48)
+                        .cloned()
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                    if character_folders.len() > 48 {
+                        format!(" … {} more", character_folders.len() - 48)
                     } else {
                         String::new()
                     }
@@ -861,31 +910,25 @@ fn append_client_report(
 
             writeln!(out, "\n[Walker character rig compatibility]").unwrap();
             let mut texture_cache = HashMap::<String, Result<(), String>>::new();
-            let total_rigs = Class::ALL
-                .iter()
-                .flat_map(|class| Gender::ALL.iter().map(move |gender| (*class, *gender)))
-                .filter(|(class, gender)| class.allows(*gender))
-                .count();
+            let rig_targets = diagnostic_rig_targets(&class_ids);
+            let total_rigs = rig_targets.len();
             let mut completed_rigs = 0usize;
             progress(0.38, "Checking available character rigs".to_owned());
-            for class in Class::ALL {
-                for gender in Gender::ALL {
-                    if !class.allows(gender) {
-                        continue;
-                    }
-                    append_character_rig(out, &mut assets, class, gender, &mut texture_cache);
-                    completed_rigs += 1;
-                    let fraction =
-                        0.38 + 0.60 * completed_rigs as f32 / total_rigs.max(1) as f32;
-                    progress(
-                        fraction,
-                        format!("Checking {} {}", class.name(), gender.name()),
-                    );
-                }
+            for (class, gender) in rig_targets {
+                append_character_rig(out, &mut assets, class, gender, &mut texture_cache);
+                completed_rigs += 1;
+                let fraction = 0.38 + 0.60 * completed_rigs as f32 / total_rigs.max(1) as f32;
+                progress(
+                    fraction,
+                    format!("Checking {} {}", class.name(), gender.name()),
+                );
             }
         }
         Err(error) => {
-            progress(0.96, "Walker archives unavailable; recording compatibility reason".to_owned());
+            progress(
+                0.96,
+                "Walker archives unavailable; recording compatibility reason".to_owned(),
+            );
             writeln!(
                 out,
                 "Could not initialize the Walker asset readers: {}",
@@ -904,6 +947,22 @@ fn append_client_report(
         }
     }
     summary
+}
+
+/// Return the mapped legacy rigs that the selected client actually declares.
+/// An empty class table means its elements.data revision is not understood, so
+/// probe the known legacy rigs without claiming that they are the client's full
+/// class list.
+fn diagnostic_rig_targets(class_ids: &[u32]) -> Vec<(Class, Gender)> {
+    Class::ALL
+        .iter()
+        .copied()
+        .flat_map(|class| Gender::ALL.iter().copied().map(move |gender| (class, gender)))
+        .filter(|(class, gender)| {
+            class.allows(*gender)
+                && (class_ids.is_empty() || class_ids.contains(&(class.index() as u32)))
+        })
+        .collect()
 }
 
 fn append_character_rig(
@@ -1310,6 +1369,28 @@ mod tests {
     use super::*;
 
     #[test]
+    fn diagnostics_only_probe_client_declared_classes_when_table_is_readable() {
+        let early = (0..8).collect::<Vec<u32>>();
+        let middle = (0..10).collect::<Vec<u32>>();
+        let current = (0..12).collect::<Vec<u32>>();
+
+        let early_targets = diagnostic_rig_targets(&early);
+        assert_eq!(early_targets.len(), 14);
+        assert!(early_targets.iter().all(|(class, _)| class.index() < 8));
+
+        let middle_targets = diagnostic_rig_targets(&middle);
+        assert_eq!(middle_targets.len(), 18);
+        assert!(middle_targets.iter().all(|(class, _)| class.index() < 10));
+
+        assert_eq!(diagnostic_rig_targets(&current).len(), 22);
+    }
+
+    #[test]
+    fn diagnostics_probe_mapped_legacy_classes_when_table_is_unavailable() {
+        assert_eq!(diagnostic_rig_targets(&[]).len(), 22);
+    }
+
+    #[test]
     fn nested_element_folder_is_found_when_world_maps_are_absent() {
         let root =
             std::env::temp_dir().join(format!("pwe-walker-diagnostics-{}", std::process::id()));
@@ -1359,11 +1440,14 @@ mod tests {
         assert!(events.iter().any(|event| {
             event.0 == 0 && event.2 >= 0.96 && event.4.starts_with("Walker archives unavailable")
         }));
-        assert!(events.iter().any(|event| {
-            event.0 == 1 && event.4 == "Detecting executable and client data"
-        }));
+        assert!(events
+            .iter()
+            .any(|event| { event.0 == 1 && event.4 == "Detecting executable and client data" }));
         assert_eq!(events.last().map(|event| event.2), Some(1.0));
-        assert_eq!(events.last().map(|event| event.4.as_str()), Some("Client complete"));
+        assert_eq!(
+            events.last().map(|event| event.4.as_str()),
+            Some("Client complete")
+        );
     }
 
     #[test]
