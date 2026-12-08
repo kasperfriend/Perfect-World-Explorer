@@ -1728,13 +1728,18 @@ fn triangle_hit(tri: Tri, origin: vec3<f32>, dir: vec3<f32>, t_min: f32, t_max: 
 
 struct Hit { t: f32, index: u32, bary: vec2<f32>, };
 
-fn closest_hit(origin: vec3<f32>, direction: vec3<f32>, t_min: f32, t_max: f32) -> Hit {
+fn closest_hit(
+    origin: vec3<f32>,
+    direction: vec3<f32>,
+    inv_dir: vec3<f32>,
+    t_min: f32,
+    t_max: f32,
+) -> Hit {
     var result: Hit;
     result.t = t_max;
     result.index = 0xffffffffu;
     result.bary = vec2<f32>(0.0);
     if shaft.map.w < 1.0 { return result; }
-    let inv_dir = safe_inv_dir(direction);
     if box_hit(nodes[0].bounds_min.xyz, nodes[0].bounds_max.xyz, origin, inv_dir, t_min, t_max) < 0.0 {
         return result;
     }
@@ -1814,11 +1819,14 @@ fn alpha_mask_coverage(low: u32, high: u32, bary: vec2<f32>) -> f32 {
 
 fn trace_shaft(origin: vec3<f32>) -> vec4<f32> {
     let direction = normalize(shaft.light_dir.xyz);
+    // Every alpha layer is searched along the same light ray. Compute its safe
+    // inverse once instead of repeating the reciprocal setup per BVH traversal.
+    let inv_dir = safe_inv_dir(direction);
     var transmission = 1.0;
     var first_solid = shaft.map.y;
     var t_min = 0.04;
     for (var layer = 0u; layer < 12u; layer = layer + 1u) {
-        let hit = closest_hit(origin, direction, t_min, shaft.map.y);
+        let hit = closest_hit(origin, direction, inv_dir, t_min, shaft.map.y);
         if hit.index == 0xffffffffu { break; }
         let mask_low = bitcast<u32>(tris[hit.index].c.w);
         let mask_high = bitcast<u32>(tris[hit.index].n.w);
@@ -2632,6 +2640,8 @@ mod tests {
     #[test]
     fn foliage_mask_uses_fractional_bilinear_coverage() {
         assert!(gpu::CANOPY_SHADER.contains("fn alpha_mask_bit("));
+        assert!(gpu::CANOPY_SHADER.contains("let inv_dir = safe_inv_dir(direction);"));
+        assert!(gpu::CANOPY_SHADER.contains("closest_hit(origin, direction, inv_dir, t_min, shaft.map.y)"));
         assert!(gpu::CANOPY_SHADER.contains("fn alpha_mask_coverage("));
         assert!(gpu::CANOPY_SHADER.contains("vec2<f32>(s, t) * 7.0 - vec2<f32>(0.5)"));
         assert!(gpu::CANOPY_SHADER.contains("return clamp(mix(mix(a, b, f.x), mix(c, d, f.x), f.y), 0.0, 1.0);"));
