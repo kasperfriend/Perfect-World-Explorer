@@ -671,12 +671,12 @@ impl Default for CelestialShafts {
     }
 }
 
-/// Moon-source anchor-elevation threshold. The final direction-Y checks
-/// below are applied to the corrected native billboard-centre vectors.
+/// Moon-source anchor-elevation threshold from the tracked sky clock.
 pub const CELESTIAL_SHAFT_HORIZON_RADIANS: f32 = 0.03;
-pub const CELESTIAL_SHAFT_MIN_DIRECTION_Y: f32 = 0.029_995_5;
-/// Centre-direction gate after the native disc-template hang is applied.
-pub const SUN_SHAFT_MIN_DIRECTION_Y: f32 = 0.029_995_5;
+/// Centre-direction numerical horizon epsilon after the native disc hang.
+pub const CELESTIAL_SHAFT_MIN_DIRECTION_Y: f32 = 0.001;
+/// Centre-direction numerical horizon epsilon after the native sun-disc hang.
+pub const SUN_SHAFT_MIN_DIRECTION_Y: f32 = 0.001;
 
 /// Resolve independently tracked shaft sources from their actual elevations.
 /// The solar term stops once the Sun's visible billboard centre has set.
