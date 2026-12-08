@@ -19,6 +19,10 @@ mod diag_stub;
 mod diagnostics {
     pub use crate::diag_stub::diagnostics::*;
 }
+#[path = "../hiz.rs"]
+mod hiz;
+#[path = "../indirect_args.rs"]
+mod indirect_args;
 #[path = "../lod_policy.rs"]
 mod lod_policy;
 #[path = "../objects.rs"]
@@ -35,10 +39,6 @@ mod scenery_visibility;
 mod texture_atlas;
 #[path = "../texture_resolution.rs"]
 mod texture_resolution;
-#[path = "../hiz.rs"]
-mod hiz;
-#[path = "../indirect_args.rs"]
-mod indirect_args;
 #[path = "../world_objects.rs"]
 mod world_objects;
 #[path = "../world_page_cache.rs"]
