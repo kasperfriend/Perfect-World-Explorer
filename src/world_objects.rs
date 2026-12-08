@@ -3103,12 +3103,21 @@ impl GpuPage {
         if list.visible_cache.len() == WORLD_VISIBLE_CACHE_LIMIT {
             list.visible_cache.remove(0);
         }
+        // Compare with the most recently prepared frame for this pipeline
+        // variant, not any older cache entry with the same signature. A -> B ->
+        // A must restart the three-frame warm-up rather than inheriting A's age.
         let stable_frames = list
             .visible_cache
             .iter()
             .rev()
-            .find(|entry| entry.sdr_only == sdr_only && entry.runs == runs)
-            .map_or(1, |entry| entry.stable_frames.saturating_add(1).min(3));
+            .find(|entry| entry.sdr_only == sdr_only)
+            .map_or(1, |entry| {
+                if entry.runs == runs {
+                    entry.stable_frames.saturating_add(1).min(3)
+                } else {
+                    1
+                }
+            });
         list.visible_cache.push(WorldVisibleRuns {
             frustum,
             sdr_only,
@@ -3362,12 +3371,21 @@ impl GpuPage {
         if self.visible_cache.len() == PAGE_VISIBLE_CACHE_LIMIT {
             self.visible_cache.remove(0);
         }
+        // Only the most recently prepared signature for this view/variant
+        // contributes to stability. Returning to an older run list after an
+        // intervening change must complete a fresh warm-up.
         let stable_frames = self
             .visible_cache
             .iter()
             .rev()
-            .find(|entry| entry.view == view && entry.sdr_only == sdr_only && entry.runs == runs)
-            .map_or(1, |entry| entry.stable_frames.saturating_add(1).min(3));
+            .find(|entry| entry.view == view && entry.sdr_only == sdr_only)
+            .map_or(1, |entry| {
+                if entry.runs == runs {
+                    entry.stable_frames.saturating_add(1).min(3)
+                } else {
+                    1
+                }
+            });
         self.visible_cache.push(PageVisibleRuns {
             frustum,
             view,
