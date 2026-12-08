@@ -612,12 +612,7 @@ mod gpu {
             }
         }
 
-        fn resize(
-            &mut self,
-            device: &wgpu::Device,
-            extent: (u32, u32),
-            quality: GodRayQuality,
-        ) {
+        fn resize(&mut self, device: &wgpu::Device, extent: (u32, u32), quality: GodRayQuality) {
             if self.extent == extent && self.resolution_quality == quality {
                 return;
             }
@@ -1310,7 +1305,7 @@ fn godray_march(@builtin(global_invocation_id) id:vec3<u32>){
 }
 "#;
 
-    pub(super) const TEMPORAL_SHADER:&str=r#"
+    pub(super) const TEMPORAL_SHADER: &str = r#"
 struct TemporalParams{previous_vp_times_current_inverse:mat4x4<f32>,extents:vec4<u32>,flags:vec4<u32>};
 @group(0) @binding(0) var<uniform> p:TemporalParams;
 @group(0) @binding(1) var scene_depth:texture_depth_2d;
@@ -1383,7 +1378,7 @@ fn godray_temporal(@builtin(global_invocation_id) id:vec3<u32>){
 }
 "#;
 
-    pub(super) const COMPOSITE_SHADER:&str=r#"
+    pub(super) const COMPOSITE_SHADER: &str = r#"
 @group(0) @binding(0) var rays:texture_2d<f32>;
 @group(0) @binding(1) var rays_depth:texture_2d<f32>;
 @group(0) @binding(2) var scene_depth:texture_depth_2d;
@@ -1436,7 +1431,10 @@ mod tests {
             ("god-ray bilateral composite", gpu::COMPOSITE_SHADER),
         ] {
             let module = naga::front::wgsl::parse_str(source).unwrap_or_else(|error| {
-                panic!("{label} WGSL parse failed: {}", error.emit_to_string(source))
+                panic!(
+                    "{label} WGSL parse failed: {}",
+                    error.emit_to_string(source)
+                )
             });
             naga::valid::Validator::new(
                 naga::valid::ValidationFlags::all(),
@@ -1465,31 +1463,42 @@ mod tests {
     fn visibility_sampling_preserves_silhouettes_and_full_segment_integration() {
         assert!(gpu::MARCH_SHADER.contains("let edge=smoothstep(0.12,0.62,hi-lo)"));
         assert!(gpu::MARCH_SHADER.contains("let edge=smoothstep(0.12,0.62,all_hi-all_lo)"));
-        assert!(gpu::MARCH_SHADER.contains("if(p.flags.x!=0u){dynamic_data=dynamic_visibility(dynamic_sun"));
-        assert!(gpu::MARCH_SHADER.contains("if(p.flags.x!=0u){dynamic_data=dynamic_visibility(dynamic_moon"));
+        assert!(gpu::MARCH_SHADER
+            .contains("if(p.flags.x!=0u){dynamic_data=dynamic_visibility(dynamic_sun"));
+        assert!(gpu::MARCH_SHADER
+            .contains("if(p.flags.x!=0u){dynamic_data=dynamic_visibility(dynamic_moon"));
         let rust_source = include_str!("godrays.rs");
-        let production_source = rust_source.split("#[cfg(test)]").next().unwrap_or(rust_source);
+        let production_source = rust_source
+            .split("#[cfg(test)]")
+            .next()
+            .unwrap_or(rust_source);
         assert!(production_source
             .contains("flags: [u32::from(visibility.has_dynamic_occluders), 0, 0, 0]"));
         assert!(!gpu::MARCH_SHADER.contains("fn world_noise("));
         assert!(!gpu::MARCH_SHADER.contains("fn atmospheric_variation("));
         assert!(!gpu::MARCH_SHADER.contains("world_noise("));
         assert!(!gpu::MARCH_SHADER.contains("wind_offset"));
-        assert!(gpu::MARCH_SHADER.contains("let absolute_altitude_density=smoothstep(0.08,0.58,altitude);"));
+        assert!(gpu::MARCH_SHADER
+            .contains("let absolute_altitude_density=smoothstep(0.08,0.58,altitude);"));
         assert!(gpu::MARCH_SHADER.contains("let receiver_altitude_density=select("));
-        assert!(gpu::MARCH_SHADER.contains("smoothstep(0.01,0.08,max(world.y-surface_world.y,0.0)/max(p.medium.y,1.0))"));
-        assert!(gpu::MARCH_SHADER.contains("let altitude_density=absolute_altitude_density*receiver_altitude_density;"));
-        assert!(gpu::MARCH_SHADER.contains("let receiver_density=select(1.0,smoothstep(12.0,64.0,receiver_clearance),depth>0.0);"));
-        assert!(gpu::MARCH_SHADER.contains("let density=p.medium.x*altitude_density*receiver_density;"));
         assert!(gpu::MARCH_SHADER.contains(
-            "let penumbra_texels=blocker_gap*angular_radius*f32(dim.x)/p.config.x"
+            "smoothstep(0.01,0.08,max(world.y-surface_world.y,0.0)/max(p.medium.y,1.0))"
         ));
+        assert!(gpu::MARCH_SHADER
+            .contains("let altitude_density=absolute_altitude_density*receiver_altitude_density;"));
         assert!(gpu::MARCH_SHADER.contains(
-            "let gap_a=select(max(a*p.config.y-depth,0.0),0.0,a>=1.0)"
+            "let receiver_density=select(1.0,smoothstep(12.0,64.0,receiver_clearance),depth>0.0);"
         ));
-        assert!(gpu::MARCH_SHADER.contains(
-            "let penumbra=mix(mix(pen_a,pen_b,f.x),mix(pen_c,pen_d,f.x),f.y)"
-        ));
+        assert!(
+            gpu::MARCH_SHADER.contains("let density=p.medium.x*altitude_density*receiver_density;")
+        );
+        assert!(gpu::MARCH_SHADER
+            .contains("let penumbra_texels=blocker_gap*angular_radius*f32(dim.x)/p.config.x"));
+        assert!(
+            gpu::MARCH_SHADER.contains("let gap_a=select(max(a*p.config.y-depth,0.0),0.0,a>=1.0)")
+        );
+        assert!(gpu::MARCH_SHADER
+            .contains("let penumbra=mix(mix(pen_a,pen_b,f.x),mix(pen_c,pen_d,f.x),f.y)"));
         assert!(gpu::MARCH_SHADER.contains("angular_radius:f32"));
         assert!(gpu::MARCH_SHADER.contains("p.scattering.z"));
         assert!(gpu::MARCH_SHADER.contains("p.scattering.w"));
@@ -1519,25 +1528,25 @@ mod tests {
         assert!(!gpu::MARCH_SHADER.contains("hash_noise("));
         assert!(gpu::MARCH_SHADER.contains("let t=0.5*(t0+t1);"));
         assert!(gpu::MARCH_SHADER.contains("sun_uv_origin=map_uv(p.eye.xyz"));
-        assert!(gpu::MARCH_SHADER.contains("sun_uv_step=vec2<f32>(dot(ray,p.sun_right.xyz),dot(ray,p.sun_up.xyz))/p.config.x;"));
+        assert!(gpu::MARCH_SHADER.contains(
+            "sun_uv_step=vec2<f32>(dot(ray,p.sun_right.xyz),dot(ray,p.sun_up.xyz))/p.config.x;"
+        ));
         assert!(gpu::MARCH_SHADER.contains("let suv=sun_uv_origin+sun_uv_step*t;"));
         assert!(gpu::MARCH_SHADER.contains("let muv=moon_uv_origin+moon_uv_step*t;"));
         assert!(!gpu::MARCH_SHADER.contains("ray_jitter"));
         assert!(!gpu::MARCH_SHADER.contains("sample_jitter"));
-        assert!(gpu::MARCH_SHADER.contains("let sun_phase_primary=min(hg(sun_cos,p.medium.w)*12.5663706,3.0);"));
+        assert!(gpu::MARCH_SHADER
+            .contains("let sun_phase_primary=min(hg(sun_cos,p.medium.w)*12.5663706,3.0);"));
         assert!(gpu::MARCH_SHADER.contains("let sun_phase_mid"));
         assert!(gpu::MARCH_SHADER.contains("let sun_phase_broad"));
-        assert!(gpu::MARCH_SHADER.contains(
-            "let distance_softening=smoothstep(max_dist*0.15,max_dist*0.90,t)"
-        ));
+        assert!(gpu::MARCH_SHADER
+            .contains("let distance_softening=smoothstep(max_dist*0.15,max_dist*0.90,t)"));
         assert!(gpu::MARCH_SHADER.contains("let primary_weight=mix(0.74,0.56,softening)"));
         assert!(gpu::MARCH_SHADER.contains("lunar_illumination*("));
 
         assert!(gpu::TEMPORAL_SHADER.contains("bitcast<f32>(p.flags.y)"));
-        assert!(gpu::TEMPORAL_SHADER
-            .contains("abs(old_z-expected)/max(expected,1e-5)<=0.008"));
-        assert!(gpu::COMPOSITE_SHADER
-            .contains("relative_depth=abs(z-tap_z)/max(z,1e-5)"));
+        assert!(gpu::TEMPORAL_SHADER.contains("abs(old_z-expected)/max(expected,1e-5)<=0.008"));
+        assert!(gpu::COMPOSITE_SHADER.contains("relative_depth=abs(z-tap_z)/max(z,1e-5)"));
         assert!(gpu::COMPOSITE_SHADER.contains("relative_depth>0.008"));
         assert!(gpu::COMPOSITE_SHADER.contains("0.60653066"));
         assert!(gpu::COMPOSITE_SHADER.contains("0.36787945"));
@@ -1546,8 +1555,9 @@ mod tests {
             .contains("let relative_change=length(current.rgb-old_unclamped.rgb)"));
         assert!(gpu::TEMPORAL_SHADER.contains("if(clip.w>1e-5)"));
         assert!(gpu::TEMPORAL_SHADER.contains("if(n.z>=0.0&&n.z<=1.0)"));
-        assert!(gpu::TEMPORAL_SHADER
-            .contains("let reactive_weight=base_weight*(1.0-0.85*reactive)"));
+        assert!(
+            gpu::TEMPORAL_SHADER.contains("let reactive_weight=base_weight*(1.0-0.85*reactive)")
+        );
     }
 
     #[test]
@@ -1561,13 +1571,10 @@ mod tests {
 
     #[test]
     fn exponential_steps_are_monotonic() {
-        let distances: Vec<_> = (0..32)
-            .map(|i| step_distance(i, 0.5, 32, 2048.0))
-            .collect();
+        let distances: Vec<_> = (0..32).map(|i| step_distance(i, 0.5, 32, 2048.0)).collect();
         assert!(distances.windows(2).all(|window| window[1] > window[0]));
         assert!(distances[3] < 204.8 && distances[31] > 1843.2);
-        assert!(step_distance(0, 0.0, 32, 2048.0)
-            < step_distance(0, 1.0, 32, 2048.0));
+        assert!(step_distance(0, 0.0, 32, 2048.0) < step_distance(0, 1.0, 32, 2048.0));
         let first_segment_end = (1.0_f32 / 32.0).powf(1.45) * 2048.0;
         assert!((step_distance(0, 1.0, 32, 2048.0) - first_segment_end).abs() < 1e-4);
     }
@@ -1594,10 +1601,7 @@ mod tests {
             resolution_extent((1919, 1079), GodRayQuality::Medium),
             (1919, 1079)
         );
-        assert_eq!(
-            resolution_extent((0, 0), GodRayQuality::High),
-            (1, 1)
-        );
+        assert_eq!(resolution_extent((0, 0), GodRayQuality::High), (1, 1));
     }
 
     #[test]
@@ -1623,8 +1627,7 @@ mod tests {
         assert!(source_direction_enabled(true, Vec3::Y, false));
         assert!(source_direction_enabled(
             true,
-            Vec3::new(1.0, SUN_HORIZON_MIN_Y + 0.001, 0.0)
-                .normalize(),
+            Vec3::new(1.0, SUN_HORIZON_MIN_Y + 0.001, 0.0).normalize(),
             false,
         ));
         assert!(!source_direction_enabled(
