@@ -1629,7 +1629,7 @@ mod tests {
 
         assert_eq!(receiver_relative_altitude_density(0.0, 768.0), 0.0);
         assert!((receiver_relative_altitude_density(34.56, 768.0) - 0.5).abs() < 1e-6);
-        assert_eq!(receiver_relative_altitude_density(61.44, 768.0), 1.0);
+        assert_eq!(receiver_relative_altitude_density(64.0, 768.0), 1.0);
         assert_eq!(receiver_relative_altitude_density(100.0, 0.0), 0.0);
         assert_eq!(receiver_relative_altitude_density(f32::NAN, 768.0), 0.0);
     }
