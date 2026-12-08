@@ -2808,8 +2808,9 @@ mod tests {
         assert!(before_loop.contains("if max_distance <= start_distance"));
         assert!(loop_body.contains("let t = 0.5 * (t0 + t1);"));
         assert!(loop_body.contains("pow("));
-        assert!(shader.contains("pow(\n                map_visibility(sun_map"));
-        assert!(shader.contains("pow(\n                map_visibility(moon_map"));
+        assert!(shader.contains("var visibility = map_visibility(sun_map, sun_uv, sun_sample_depth);"));
+        assert!(shader.contains("var visibility = map_visibility(moon_map, moon_uv, moon_sample_depth);"));
+        assert!(shader.contains("visibility = pow(visibility, max(fog.fog.z, 0.001));"));
         assert!(!shader.contains("* fog.fog.z"));
         assert!(shader.contains("let shaft_enabled = fog.fog.z > 0.0;"));
         assert!(shader.contains("fog.ambient_colour.rgb * 0.72"));
