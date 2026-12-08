@@ -27,6 +27,7 @@ egui-wgpu = { version = "0.38", default-features = false }
 mimalloc = "0.1.48"
 
 [target.'cfg(windows)'.dependencies]
+# Preserve the existing MP3, Vorbis and WAV decoders while updating Rodio.
 rodio = { version = "0.23", default-features = false, features = ["mp3", "vorbis", "wav"] }
 # Direct FFI surface for AMD FidelityFX and native DXR integrations.
 d3d12 = "22"
