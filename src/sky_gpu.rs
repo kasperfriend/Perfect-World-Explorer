@@ -185,9 +185,6 @@ pub struct SkyGpu {
     pipeline: wgpu::RenderPipeline,
     normal: wgpu::BindGroup,
     reflected: wgpu::BindGroup,
-    color_format: wgpu::TextureFormat,
-    normal_bundle: wgpu::RenderBundle,
-    reflected_bundle: wgpu::RenderBundle,
     normal_buf: crate::mem_stats::TrackedGpuBuffer,
     reflected_buf: crate::mem_stats::TrackedGpuBuffer,
     layout: wgpu::BindGroupLayout,
@@ -830,32 +827,6 @@ fn flare_anchor(projected: [f32; 2], half: f32, night: f32) -> [f32; 2] {
 }
 
 impl SkyGpu {
-    fn record_bundle(
-        device: &wgpu::Device,
-        format: wgpu::TextureFormat,
-        pipeline: &wgpu::RenderPipeline,
-        bind: &wgpu::BindGroup,
-        label: &'static str,
-    ) -> wgpu::RenderBundle {
-        let color_formats = [Some(format)];
-        let mut encoder =
-            device.create_render_bundle_encoder(&wgpu::RenderBundleEncoderDescriptor {
-                label: Some(label),
-                color_formats: &color_formats,
-                depth_stencil: Some(wgpu::RenderBundleDepthStencil {
-                    format: wgpu::TextureFormat::Depth32Float,
-                    depth_read_only: false,
-                    stencil_read_only: true,
-                }),
-                sample_count: 1,
-                multiview: None,
-            });
-        encoder.set_pipeline(pipeline);
-        encoder.set_bind_group(0, bind, &[]);
-        encoder.draw(0..3, 0..1);
-        encoder.finish(&wgpu::RenderBundleDescriptor { label: Some(label) })
-    }
-
     pub fn new(
         device: &wgpu::Device,
         queue: &wgpu::Queue,
@@ -1285,18 +1256,12 @@ impl SkyGpu {
             multisample: Default::default(),
             multiview: None,
         });
-        let normal_bundle = Self::record_bundle(device, format, &pipeline, &normal, "sky normal");
-        let reflected_bundle =
-            Self::record_bundle(device, format, &pipeline, &reflected, "sky reflected");
         Ok(Self {
             glow_center,
             moon_halo_offset,
             pipeline,
             normal,
             reflected,
-            color_format: format,
-            normal_bundle,
-            reflected_bundle,
             normal_buf,
             reflected_buf,
             layout,
@@ -1461,30 +1426,11 @@ impl SkyGpu {
         };
         self.normal = bind(&self.normal_buf);
         self.reflected = bind(&self.reflected_buf);
-        // The bind groups are embedded in the bundles, so re-record only when
-        // the scene depth view changes (the caller invokes this on resize or
-        // target recreation, not in the steady-state frame loop).
-        self.normal_bundle = Self::record_bundle(
-            device,
-            self.color_format,
-            &self.pipeline,
-            &self.normal,
-            "sky normal",
-        );
-        self.reflected_bundle = Self::record_bundle(
-            device,
-            self.color_format,
-            &self.pipeline,
-            &self.reflected,
-            "sky reflected",
-        );
     }
     pub fn draw<'a>(&'a self, pass: &mut wgpu::RenderPass<'a>, reflected: bool) {
-        pass.execute_bundles(std::iter::once(if reflected {
-            &self.reflected_bundle
-        } else {
-            &self.normal_bundle
-        }));
+        pass.set_pipeline(&self.pipeline);
+        pass.set_bind_group(0, if reflected { &self.reflected } else { &self.normal }, &[]);
+        pass.draw(0..3, 0..1);
     }
     /// Update sky uniforms using a custom view and projection matrix (used by
     /// Raywatcher to render a 90-degree cubemap face of the real sky + clouds).
