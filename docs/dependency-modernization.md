@@ -1,0 +1,64 @@
+# Dependency modernization plan
+
+Target branch: `chore/modernize-dependencies-2026`
+Base: `main`
+Policy: compatibility-first; no changes to `main`, no merges, and no dependency major bump without a compile-and-runtime validation path.
+
+## Goals
+
+Move the application to the newest mutually compatible stable dependency stack, not merely the newest individually published versions. Preserve the supported client formats, world rendering, editor/modules, Windows-native upscalers, and Linux CI coverage.
+
+## Migration sequence
+
+### 0. Establish a reproducible baseline
+- Record the exact baseline commit and lockfile.
+- Run the existing PR workflow unchanged on the branch.
+- Preserve all current CI gates and build scripts.
+- Treat warnings, skipped tests, and missing Windows coverage as findings, not proof of success.
+
+### 1. Low-risk dependency refresh
+- Refresh all dependencies within their current semver requirements.
+- Remove duplicate versions where Cargo can unify them safely.
+- Review Rust MSRV and platform feature changes before raising the toolchain.
+- Keep `Cargo.lock` committed and use `--locked` for validation.
+
+### 2. Graphics/UI stack migration (one compatibility unit)
+- Upgrade `wgpu`, `wgpu-hal`, `naga`, `egui`, `egui-winit`, `egui-wgpu`, and `winit` together.
+- Prefer the newest stable egui-wgpu release whose declared wgpu version matches the selected wgpu release. Do not combine independently latest but incompatible versions.
+- Replace or rebase the local `vendor/egui-wgpu` fork against the matching upstream release, then reapply only project-required patches with documented reasons.
+- Migrate renderer construction, texture/buffer APIs, surface configuration, device/adapter requests, egui input/output, and event-loop APIs.
+- Validate WGSL parsing/validation and SPIR-V import/export paths against the selected Naga version.
+
+### 3. Windows native graphics integrations
+- Upgrade `d3d12`, `wgpu-hal`, `winapi`, and raw-window-handle as a coordinated ABI/API change.
+- Audit every `as_hal()`, native D3D12 device/queue/resource access, DXR path, FSR path, and external SDK FFI boundary.
+- Keep optional vendor SDK loading and fallback paths intact. Never make a native upscaler mandatory for startup.
+- Validate Windows x64 release and debug builds, plus feature initialization/fallback diagnostics.
+
+### 4. Remaining ecosystem
+- Review `minifb`, `rodio`, `image`, `png`, `flate2`, `zstd`, `glam`, `goblin`, `bytemuck`, `ahash`, `sha2`, `encoding_rs`, and `mimalloc`.
+- Upgrade each to the newest compatible stable release; check changed defaults, feature names, MSRV, licensing, and unsafe/FFI changes.
+- Avoid unnecessary major upgrades when the project has no measurable benefit or migration/test coverage.
+
+### 5. Verification and release safety
+- Run formatting, all-target checks, unit tests, shader validation, archive/client-matrix tests, and repository-specific audits.
+- Run the existing Linux workflow and Windows build workflow on the exact candidate commit.
+- Compare startup, world loading, terrain/water/foliage/effects, UI/editor modules, audio, window resize/fullscreen, and native upscaler fallback behavior.
+- Inspect the final dependency tree for duplicate major versions, yanked crates, advisories, and unused direct dependencies.
+- Publish a PR with a dependency inventory, migration notes, CI results, and any explicitly deferred incompatibilities.
+
+## Current findings (baseline)
+
+- `wgpu 0.19.4`, `wgpu-hal 0.19.5`, `naga 0.19.2`, `egui 0.27.2`, `egui-winit 0.27.2`, `egui-wgpu 0.27.2`, and `winit 0.29.15` form the current graphics/UI generation.
+- The repository has a local `vendor/egui-wgpu` fork pinned to egui/epaint 0.27.2 and wgpu 0.19.1. It cannot be version-bumped independently.
+- Windows code directly depends on `wgpu-hal` and `d3d12` and uses native D3D12 handles. This is a compatibility boundary, not an ordinary Cargo update.
+- The lockfile already resolves many non-graphics dependencies to recent patch releases. A lockfile-only update would not address the main modernization gap.
+- The project targets Rust edition 2021. A toolchain/MSRV change must be driven by the selected dependency stack and CI, not assumed.
+
+## Acceptance criteria
+
+- All changes remain on this branch until reviewed.
+- No silent fallback or skipped test is counted as a passing validation.
+- Linux checks and Windows build both pass on the final commit.
+- No renderer, shader, archive, or client-format regressions are knowingly accepted.
+- The PR remains unmerged.
