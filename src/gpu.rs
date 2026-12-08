@@ -5392,7 +5392,6 @@ impl Renderer {
                 delta,
                 advance,
             );
-            let draw_encode_started = Instant::now();
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("world receiving-model pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -5418,8 +5417,6 @@ impl Renderer {
             models.draw(&mut pass);
             update_timing.model_render_pass_encode_ms =
                 model_render_started.elapsed().as_secs_f64() * 1000.0;
-            let model_draw_encode_ms = update_timing.model_draw_encode_ms
-                + draw_encode_started.elapsed().as_secs_f64() * 1000.0;
             crate::diag!(
                 TimingFrame,
                 "models {:?}: pose advance {:.3} ms ({} owners, {} workers); effect simulation {:.3} ms ({} owners, {} workers, {} quads); effect upload {:.3} ms; per-model prep {:.3} ms; staged uploads {:.3} ms; skin compute record {:.3} ms; model render encode {:.3} ms; model update/visibility encode {:.3} ms",
@@ -5436,7 +5433,7 @@ impl Renderer {
                 update_timing.model_staged_upload_ms,
                 update_timing.model_skin_compute_record_ms,
                 update_timing.model_render_pass_encode_ms,
-                model_draw_encode_ms
+                update_timing.model_draw_encode_ms
             );
         }
         // The sheets' own motion, in a pass of its own: their vector goes into the
