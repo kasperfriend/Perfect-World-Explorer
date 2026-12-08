@@ -125,13 +125,10 @@ impl ShaftQuality {
         }
     }
 
-    /// Sun map cadence. Refreshes were doubled: Low=2, Medium/High=1 frame.
+    /// Shared visibility maps have a two-frame maximum age at every quality;
+    /// larger celestial drift or camera recentering refreshes them immediately.
     pub const fn sun_refresh_frames(self) -> u32 {
-        match self {
-            Self::Low => 2,
-            Self::Medium => 1,
-            Self::High => 1,
-        }
+        2
     }
 }
 
@@ -2392,8 +2389,8 @@ mod tests {
         assert_eq!(ShaftQuality::Medium.fog_steps(), 12);
         assert_eq!(ShaftQuality::High.fog_steps(), 16);
         assert_eq!(ShaftQuality::Low.sun_refresh_frames(), 2);
-        assert_eq!(ShaftQuality::Medium.sun_refresh_frames(), 1);
-        assert_eq!(ShaftQuality::High.sun_refresh_frames(), 1);
+        assert_eq!(ShaftQuality::Medium.sun_refresh_frames(), 2);
+        assert_eq!(ShaftQuality::High.sun_refresh_frames(), 2);
         assert_eq!(ShaftQuality::parse("HIGH"), Some(ShaftQuality::High));
         assert_eq!(ShaftQuality::parse("unknown"), None);
     }
