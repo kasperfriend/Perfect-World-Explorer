@@ -877,6 +877,12 @@ mod tests {
         assert!(!s.volumetrics_active());
         assert!(!s.replaces_effects());
         assert_eq!(Plan::decide(&s, (1920, 1080), false, |_| true), Plan::OFF);
+        s.godrays_enabled = false;
+        s.canopy_fog_density = 1.0;
+        assert!(!s.canopy_fog_active(), "zero fog distance cannot produce fog");
+        s.canopy_fog_distance = 1024.0;
+        assert!(s.canopy_fog_active());
+        s.godrays_enabled = true;
         s.godrays_intensity = 1.0;
         assert!(s.godrays_active());
         assert!(s.volumetrics_active());
