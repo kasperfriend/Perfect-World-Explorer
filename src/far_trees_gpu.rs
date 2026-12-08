@@ -1694,12 +1694,30 @@ impl FarTrees {
         } else {
             (
                 Some(Self::record_bundle(
-                    device, format, &pipeline, &bind, &vertices, &indices, &instances,
-                    &batches, &lod_args, false, "far trees fallback",
+                    device,
+                    format,
+                    &pipeline,
+                    &bind,
+                    &vertices,
+                    &indices,
+                    &instances,
+                    &batches,
+                    &lod_args,
+                    false,
+                    "far trees fallback",
                 )),
                 Some(Self::record_bundle(
-                    device, format, &pipeline, &reflected_bind, &vertices, &indices, &instances,
-                    &batches, &lod_args, false, "far trees reflected fallback",
+                    device,
+                    format,
+                    &pipeline,
+                    &reflected_bind,
+                    &vertices,
+                    &indices,
+                    &instances,
+                    &batches,
+                    &lod_args,
+                    false,
+                    "far trees reflected fallback",
                 )),
             )
         };
@@ -2193,7 +2211,15 @@ impl FarTrees {
         }
         if self.multi_draw {
             p.set_pipeline(&self.pipeline);
-            p.set_bind_group(0, if reflected { &self.reflected_bind } else { &self.bind }, &[]);
+            p.set_bind_group(
+                0,
+                if reflected {
+                    &self.reflected_bind
+                } else {
+                    &self.bind
+                },
+                &[],
+            );
             p.set_vertex_buffer(0, self.vertices.slice(..));
             p.set_index_buffer(self.indices.slice(..), wgpu::IndexFormat::Uint32);
             p.set_vertex_buffer(1, self.instances.slice(..));
