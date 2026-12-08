@@ -619,6 +619,51 @@ fn append_client_report(out: &mut String, selected: &Path) -> String {
     writeln!(out, "\n[Walker catalogue]").unwrap();
     match Assets::open(&element) {
         Ok(mut assets) => {
+            let (model_extensions, player_directories) = assets.models.diagnostic_inventory();
+            let relevant_extensions = ["ecm", "ski", "bon", "smd", "stck", "dds", "tga"];
+            let extension_summary = relevant_extensions
+                .iter()
+                .filter_map(|extension| {
+                    model_extensions
+                        .iter()
+                        .find(|(found, _)| found == extension)
+                        .map(|(_, count)| format!(".{extension}={count}"))
+                })
+                .collect::<Vec<_>>();
+            writeln!(out, "\\n[Model archive discovery]").unwrap();
+            writeln!(
+                out,
+                "models.pck indexed assets: {} total file(s); {}",
+                model_extensions.iter().map(|(_, count)| count).sum::<usize>(),
+                if extension_summary.is_empty() {
+                    "no recognized model extensions found".to_owned()
+                } else {
+                    extension_summary.join(", ")
+                }
+            )
+            .unwrap();
+            if player_directories.is_empty() {
+                writeln!(out, "Player model folders: none found under models/players/").unwrap();
+            } else {
+                writeln!(
+                    out,
+                    "Player model folder candidates ({}): {}{}",
+                    player_directories.len(),
+                    player_directories.iter().take(32).cloned().collect::<Vec<_>>().join(", "),
+                    if player_directories.len() > 32 {
+                        format!(" … {} more", player_directories.len() - 32)
+                    } else {
+                        String::new()
+                    }
+                )
+                .unwrap();
+            }
+            writeln!(
+                out,
+                "Inventory scope: indexed models.pck members only; loose-file fallbacks are checked by the rig tests below but are not recursively dumped."
+            )
+            .unwrap();
+
             let catalogue = &assets.catalog;
             let class_ids = catalogue.class_ids();
             let (elements_version, _) = scan.data_versions();
