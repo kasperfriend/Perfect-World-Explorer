@@ -1454,6 +1454,9 @@ mod tests {
         s.canopy_fog_top_height = 730.0;
         s.canopy_fog_distance = 1536.0;
         s.canopy_fog_start_distance = 96.0;
+        s.canopy_fog_lowland = 1.1;
+        s.canopy_fog_haze = 0.8;
+        s.canopy_fog_pockets = 0.6;
         s.canopy_shaft_strength = 2.5;
         s.canopy_resolution_scale = 8;
         s.sun_radius_degrees = 1.5;
