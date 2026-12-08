@@ -273,6 +273,15 @@ extern "system" {
 pub(crate) struct FramePacer {
     period: Option<Duration>,
     next_deadline: Option<Instant>,
+    /// EWMA of lateness after a high-resolution timer wake, in microseconds.
+    /// The next wake is armed this much plus a 50 us guard before its deadline.
+    timer_overshoot_avg_us: f64,
+    timer_overshoot_samples: u64,
+    timer_overshoot_max_us: f64,
+    /// Timing-channel samples are retained only while the user has enabled
+    /// TimingFrame diagnostics.
+    timer_overshoot_samples_us: Vec<f64>,
+    timer_report_since: Option<Instant>,
     #[cfg(windows)]
     high_resolution_timer: Option<HighResolutionWaitTimer>,
 }
@@ -324,13 +333,34 @@ impl FramePacer {
                 if self.high_resolution_timer.is_none() {
                     self.high_resolution_timer = HighResolutionWaitTimer::new();
                 }
+                // Windows timer wakeups can be several hundred microseconds
+                // late. Start with a 450 us margin, then adapt to observed
+                // overshoot instead of leaving only 75 us for the final spin.
+                const MIN_EARLY_WAKE_US: u64 = 450;
+                const OVERSHOOT_GUARD_US: f64 = 50.0;
+                const MAX_EARLY_WAKE_US: f64 = 2_000.0;
+                let margin_us = (self.timer_overshoot_avg_us + OVERSHOOT_GUARD_US)
+                    .max(MIN_EARLY_WAKE_US as f64)
+                    .min(MAX_EARLY_WAKE_US) as u64;
                 let wake_deadline = deadline
-                    .checked_sub(Duration::from_micros(75))
+                    .checked_sub(Duration::from_micros(margin_us))
                     .unwrap_or(deadline);
                 if let Some(timer) = self.high_resolution_timer.as_ref() {
                     timer_waited = timer.wait_until(wake_deadline);
                 }
-                if !timer_waited {
+                if timer_waited {
+                    let woke_at = Instant::now();
+                    let overshoot_us =
+                        woke_at.saturating_duration_since(wake_deadline).as_secs_f64() * 1_000_000.0;
+                    self.timer_overshoot_avg_us = if self.timer_overshoot_samples == 0 {
+                        overshoot_us
+                    } else {
+                        self.timer_overshoot_avg_us * 0.8 + overshoot_us * 0.2
+                    };
+                    self.timer_overshoot_samples = self.timer_overshoot_samples.saturating_add(1);
+                    self.timer_overshoot_max_us = self.timer_overshoot_max_us.max(overshoot_us);
+                    self.report_timer_overshoot(overshoot_us, margin_us as f64);
+                } else {
                     // A timer can fail to arm even after creation (for example,
                     // when the OS rejects the high-resolution flag at runtime).
                     // Drop it and retain the known-good scheduler fallback.
@@ -355,6 +385,42 @@ impl FramePacer {
         // add a full interval after a single slow frame and shift the phase.
         self.next_deadline = Some(next_deadline_after(deadline, finished, period));
         finished.duration_since(now).as_secs_f64() * 1000.0
+    }
+
+    #[cfg(windows)]
+    fn report_timer_overshoot(&mut self, overshoot_us: f64, margin_us: f64) {
+        if !crate::diagnostics::enabled(crate::diagnostics::Channel::TimingFrame) {
+            return;
+        }
+        let now = Instant::now();
+        self.timer_overshoot_samples_us.push(overshoot_us);
+        let since = *self.timer_report_since.get_or_insert(now);
+        if now.duration_since(since).as_secs_f64() < 1.0 {
+            return;
+        }
+        self.timer_overshoot_samples_us.sort_by(f64::total_cmp);
+        let n = self.timer_overshoot_samples_us.len().max(1) as f64;
+        let average = self.timer_overshoot_samples_us.iter().sum::<f64>() / n;
+        let percentile = |p: f64| {
+            if self.timer_overshoot_samples_us.is_empty() {
+                0.0
+            } else {
+                let index = ((self.timer_overshoot_samples_us.len() - 1) as f64 * p).ceil() as usize;
+                self.timer_overshoot_samples_us[index]
+            }
+        };
+        crate::diag!(
+            TimingFrame,
+            "Frame-pacing timer wake overshoot: {:.0} us avg / {:.0} p95 / {:.0} p99 / {:.0} max; next early-wake margin {:.0} us",
+            average,
+            percentile(0.95),
+            percentile(0.99),
+            self.timer_overshoot_max_us,
+            margin_us
+        );
+        self.timer_overshoot_samples_us.clear();
+        self.timer_overshoot_max_us = 0.0;
+        self.timer_report_since = Some(now);
     }
 }
 
