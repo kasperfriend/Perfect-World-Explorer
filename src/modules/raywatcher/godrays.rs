@@ -119,8 +119,8 @@ fn smoothstep(edge0: f32, edge1: f32, value: f32) -> f32 {
     t * t * (3.0 - 2.0 * t)
 }
 
-/// CPU reference for the GPU's exponentially distributed segments. Jitter is
-/// applied in world-distance space inside the already-computed segment.
+/// CPU reference for the GPU's exponentially distributed segments. The second
+/// argument is the normalized sample position inside the selected segment.
 pub fn step_distance(step: u32, jitter: f32, steps: u32, max_distance: f32) -> f32 {
     let count = steps.max(1) as f32;
     let u0 = (step as f32 / count).clamp(0.0, 1.0);
@@ -1123,13 +1123,6 @@ fn dynamic_visibility(tex:texture_depth_2d,uv:vec2<f32>,depth:f32,angular_radius
  return vec3<f32>(mix(average,nearest,edge*nearest_mix)*fade,(all_hi-all_lo)*fade,penumbra*fade);
 }
 fn hg(c:f32,g:f32)->f32{let gg=clamp(g,-0.95,0.95);let den=pow(max(1.0+gg*gg-2.0*gg*clamp(c,-1.0,1.0),1e-5),1.5);return (1.0-gg*gg)/(12.5663706*den);}
-fn hash_noise(pixel:vec2<u32>,frame:u32)->f32{
- // Interleaved-gradient noise has a flatter local spectrum than a basic hash.
- // Golden-ratio frame rotation prevents static bands and visible repetition.
- let p=vec2<f32>(pixel);
- let spatial=fract(52.9829189*fract(dot(p,vec2<f32>(0.06711056,0.00583715))));
- return fract(spatial+f32(frame&255u)*0.618033989);
-}
 @compute @workgroup_size(8,8,1)
 fn godray_march(@builtin(global_invocation_id) id:vec3<u32>){
  let hw=p.extents.z;let hh=p.extents.w;if(id.x>=hw||id.y>=hh){return;}
@@ -1183,19 +1176,17 @@ fn godray_march(@builtin(global_invocation_id) id:vec3<u32>){
   moon_depth_step=dot(ray,p.moon_dir.xyz);
  }
  var trans=1.0;var radiance=vec3<f32>(0.0);
- // Hash once per ray, then use a golden-ratio rotation to place a distinct
- // deterministic sample inside every stratum without re-hashing per step.
- let ray_jitter=hash_noise(id.xy,p.quality.x);
+ // Deterministic midpoint quadrature avoids frame-varying ray noise. The
+ // exponential segment boundaries still concentrate samples near the camera.
  var segment_start=0.0;
  for(var i=0u;i<steps;i=i+1u){
   let u1=f32(i+1u)/f32(steps);
   let t0=segment_start;
   let t1=pow(u1,1.45)*max_dist;
   segment_start=t1;
-  // Stratify inside the actual world-distance interval. This is unbiased
-  // for the segment integral and avoids a third nonlinear distance evaluation.
-  let sample_jitter=fract(ray_jitter+f32(i)*0.618033989);
-  let t=mix(t0,t1,sample_jitter);
+  // Use the midpoint of each exact exponential interval. This removes
+  // stochastic pixel/frame grain while preserving the complete ray integral.
+  let t=0.5*(t0+t1);
   let ds=max(t1-t0,0.0);
   if(ds<=0.0){continue;}
   let distance_softening=smoothstep(max_dist*0.15,max_dist*0.90,t)*clamp(p.scattering.y,0.0,1.0);
@@ -1461,15 +1452,15 @@ mod tests {
         assert!(gpu::MARCH_SHADER.contains("let t=mix(t0,t1,sample_jitter);"));
         assert!(gpu::MARCH_SHADER.contains("let ds=max(t1-t0,0.0)"));
         assert!(!gpu::MARCH_SHADER.contains("let t=pow(sample_u,1.45)*max_dist"));
-        assert!(gpu::MARCH_SHADER.contains("Interleaved-gradient noise"));
-        assert!(gpu::MARCH_SHADER.contains("let ray_jitter=hash_noise(id.xy,p.quality.x);"));
+        assert!(!gpu::MARCH_SHADER.contains("fn hash_noise("));
+        assert!(!gpu::MARCH_SHADER.contains("hash_noise("));
+        assert!(gpu::MARCH_SHADER.contains("let t=0.5*(t0+t1);"));
         assert!(gpu::MARCH_SHADER.contains("sun_uv_origin=map_uv(p.eye.xyz"));
         assert!(gpu::MARCH_SHADER.contains("sun_uv_step=vec2<f32>(dot(ray,p.sun_right.xyz),dot(ray,p.sun_up.xyz))/p.config.x;"));
         assert!(gpu::MARCH_SHADER.contains("let suv=sun_uv_origin+sun_uv_step*t;"));
         assert!(gpu::MARCH_SHADER.contains("let muv=moon_uv_origin+moon_uv_step*t;"));
-        assert!(gpu::MARCH_SHADER.contains("fract(ray_jitter+f32(i)*0.618033989)"));
-        assert!(!gpu::MARCH_SHADER
-            .contains("hash_noise(id.xy+vec2<u32>(i*17u,i*131u),p.quality.x)"));
+        assert!(!gpu::MARCH_SHADER.contains("ray_jitter"));
+        assert!(!gpu::MARCH_SHADER.contains("sample_jitter"));
         assert!(gpu::MARCH_SHADER.contains("let sun_phase_primary"));
         assert!(gpu::MARCH_SHADER.contains("let sun_phase_mid"));
         assert!(gpu::MARCH_SHADER.contains("let sun_phase_broad"));
