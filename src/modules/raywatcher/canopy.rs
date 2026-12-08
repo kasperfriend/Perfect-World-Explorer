@@ -2275,6 +2275,26 @@ fn fs(input: VOut) -> @location(0) vec4<f32> {
     }
     let fog_pos = (vec2<f32>(pixel) + vec2<f32>(0.5)) / vec2<f32>(full_dim) * vec2<f32>(fog_dim) - vec2<f32>(0.5);
     let base = vec2<i32>(round(fog_pos));
+    // The bilateral footprint is separable: exp(-0.5*(dx²+dy²)) equals
+    // exp(-0.5*dx²) * exp(-0.5*dy²). Precompute three weights per axis so
+    // the nine taps need six exponentials rather than nine.
+    let center_delta = vec2<f32>(base) - fog_pos;
+    let dx0 = center_delta.x - 1.0;
+    let dx1 = center_delta.x;
+    let dx2 = center_delta.x + 1.0;
+    let dy0 = center_delta.y - 1.0;
+    let dy1 = center_delta.y;
+    let dy2 = center_delta.y + 1.0;
+    let spatial_x = array<f32, 3>(
+        exp(-0.5 * dx0 * dx0),
+        exp(-0.5 * dx1 * dx1),
+        exp(-0.5 * dx2 * dx2),
+    );
+    let spatial_y = array<f32, 3>(
+        exp(-0.5 * dy0 * dy0),
+        exp(-0.5 * dy1 * dy1),
+        exp(-0.5 * dy2 * dy2),
+    );
     var scatter = vec3<f32>(0.0);
     var transmittance = 0.0;
     var weight_sum = 0.0;
@@ -2290,8 +2310,7 @@ fn fs(input: VOut) -> @location(0) vec4<f32> {
             } else if (center_depth > 0.0 && tap_depth <= 0.0) {
                 continue;
             }
-            let delta = vec2<f32>(tap) - fog_pos;
-            let spatial = exp(-0.5 * dot(delta, delta));
+            let spatial = spatial_x[u32(dx + 1)] * spatial_y[u32(dy + 1)];
             let depth_weight = select(1.0, exp(-relative_depth * 48.0), center_depth > 0.0);
             let weight = spatial * depth_weight;
             let value = textureLoad(fog_layer, tap, 0);
@@ -2574,6 +2593,10 @@ mod tests {
         assert!(gpu::CANOPY_COMPOSITE_SHADER.contains("textureLoad(fog_layer, pixel, 0)"));
         assert!(gpu::CANOPY_COMPOSITE_SHADER.contains("if relative_depth > 0.008 { continue; }"));
         assert!(gpu::CANOPY_COMPOSITE_SHADER.contains("max(center_depth, 1e-5)"));
+        assert!(gpu::CANOPY_COMPOSITE_SHADER.contains("let spatial_x = array<f32, 3>("));
+        assert!(gpu::CANOPY_COMPOSITE_SHADER.contains("let spatial_y = array<f32, 3>("));
+        assert!(gpu::CANOPY_COMPOSITE_SHADER.contains("spatial_x[u32(dx + 1)] * spatial_y[u32(dy + 1)]"));
+        assert!(!gpu::CANOPY_COMPOSITE_SHADER.contains("exp(-0.5 * dot(delta, delta))"));
     }
 
     #[cfg(not(target_arch = "wasm32"))]
