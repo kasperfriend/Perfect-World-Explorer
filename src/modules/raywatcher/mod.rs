@@ -364,7 +364,7 @@ impl Raywatcher {
             None
         } else if !plan.trace {
             Some(
-                "Raywatcher is on but no effect is enabled, so the raster world is drawn unchanged."
+                "Raywatcher is on but no effect can produce output, so the raster world is drawn unchanged."
                     .to_string(),
             )
         } else if self.scene_building {
@@ -376,10 +376,10 @@ impl Raywatcher {
         };
         let summary = if plan.trace && plan.effects.count() == 0 {
             let mut layers = Vec::new();
-            if self.settings.canopy_fog_enabled {
+            if self.settings.canopy_fog_active() {
                 layers.push("canopy fog");
             }
-            if self.settings.godrays_enabled {
+            if self.settings.godrays_active() {
                 layers.push("god rays");
             }
             format!(
