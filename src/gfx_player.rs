@@ -4935,11 +4935,9 @@ fn emit_model(
     crate::diag_keyed!(
         EffectModels,
         format!(
-            "{} {:?}",
+            "{} texture-id {:?}",
             at(context),
-            meshes
-                .first()
-                .and_then(|mesh| effect_texture_path(mesh.texture_id))
+            meshes.first().map(|mesh| mesh.texture_id)
         ),
         5000,
         "{} id={} meshes={} vertices={} textures={:?} at ({:.2},{:.2},{:.2}) scale={:.3}",
@@ -4949,7 +4947,7 @@ fn emit_model(
         meshes.iter().map(|mesh| mesh.vertices.len()).sum::<usize>(),
         meshes
             .iter()
-            .filter_map(|mesh| effect_texture_path(mesh.texture_id))
+            .map(|mesh| mesh.texture_id)
             .take(4)
             .collect::<Vec<_>>(),
         context.placement.w_axis.x,
