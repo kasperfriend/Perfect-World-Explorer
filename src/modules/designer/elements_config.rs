@@ -312,7 +312,14 @@ fn parse_with_layout(bytes: &[u8], layout: &Layout) -> Result<ParsedTables, Stri
             TableKind::HeaderControl => {
                 offset = skip_header_control(bytes, offset, layout.read_mode)
                     .map_err(|error| format!("{context}: {error}"))?;
-                offset = parse_list(bytes, offset, table, &context, layout.read_mode, &mut tables)?;
+                offset = parse_list(
+                    bytes,
+                    offset,
+                    table,
+                    &context,
+                    layout.read_mode,
+                    &mut tables,
+                )?;
             }
             TableKind::Conversation => {
                 offset =
@@ -321,15 +328,36 @@ fn parse_with_layout(bytes: &[u8], layout: &Layout) -> Result<ParsedTables, Stri
             TableKind::Special20 => {
                 offset = skip_variable_block(bytes, offset, true)
                     .map_err(|error| format!("{context}: {error}"))?;
-                offset = parse_list(bytes, offset, table, &context, layout.read_mode, &mut tables)?;
+                offset = parse_list(
+                    bytes,
+                    offset,
+                    table,
+                    &context,
+                    layout.read_mode,
+                    &mut tables,
+                )?;
             }
             TableKind::Special100 => {
                 offset = skip_variable_block(bytes, offset, false)
                     .map_err(|error| format!("{context}: {error}"))?;
-                offset = parse_list(bytes, offset, table, &context, layout.read_mode, &mut tables)?;
+                offset = parse_list(
+                    bytes,
+                    offset,
+                    table,
+                    &context,
+                    layout.read_mode,
+                    &mut tables,
+                )?;
             }
             TableKind::Fixed => {
-                offset = parse_list(bytes, offset, table, &context, layout.read_mode, &mut tables)?;
+                offset = parse_list(
+                    bytes,
+                    offset,
+                    table,
+                    &context,
+                    layout.read_mode,
+                    &mut tables,
+                )?;
             }
         }
     }
@@ -380,7 +408,15 @@ fn parse_count_only_table(
         }
         return Ok(start);
     }
-    parse_plain_rows(bytes, start, count, table.record_size, table, context, tables)
+    parse_plain_rows(
+        bytes,
+        start,
+        count,
+        table.record_size,
+        table,
+        context,
+        tables,
+    )
 }
 
 fn parse_sized_table(
@@ -432,10 +468,7 @@ fn parse_plain_rows(
         let mut records = Vec::with_capacity(count);
         for index in 0..count {
             let begin = start + index * record_size;
-            records.push(decode_record(
-                &bytes[begin..begin + record_size],
-                table,
-            )?);
+            records.push(decode_record(&bytes[begin..begin + record_size], table)?);
         }
         tables.insert(table.name.clone(), records);
     }
@@ -491,7 +524,9 @@ fn parse_mppc_table(
                 .map_err(|_| format!("{context} has a truncated MPPC index"))?,
         ) as usize;
         if packed_size == 0 {
-            return Err(format!("{context} MPPC row {row} has a zero compressed size"));
+            return Err(format!(
+                "{context} MPPC row {row} has a zero compressed size"
+            ));
         }
         let row_end = sum
             .checked_add(packed_size)
@@ -548,14 +583,12 @@ fn validate_field_bounds(table: &Table, record_size: usize, context: &str) -> Re
     Ok(())
 }
 
-fn skip_header_control(
-    bytes: &[u8],
-    offset: usize,
-    mode: ReadMode,
-) -> Result<usize, String> {
+fn skip_header_control(bytes: &[u8], offset: usize, mode: ReadMode) -> Result<usize, String> {
     // The first AUTO section is timestamp + byte length + opaque header data.
-    let length = read_u32(bytes, offset.checked_add(4).ok_or("header control overflow")?)?
-        as usize;
+    let length = read_u32(
+        bytes,
+        offset.checked_add(4).ok_or("header control overflow")?,
+    )? as usize;
     let mut end = advance(bytes, offset, 1, 8)?;
     end = advance(bytes, end, length, 1)?;
     if mode == ReadMode::MppcLists {
@@ -575,8 +608,10 @@ fn skip_exporter_segments(bytes: &[u8], mut offset: usize) -> Result<usize, Stri
         if tag != 0xab76_89dd && tag != 0xee35_679f {
             break;
         }
-        let length = read_u32(bytes, offset.checked_add(4).ok_or("exporter segment overflow")?)?
-            as usize;
+        let length = read_u32(
+            bytes,
+            offset.checked_add(4).ok_or("exporter segment overflow")?,
+        )? as usize;
         let mut end = advance(bytes, offset, 1, 8)?;
         end = advance(bytes, end, length, 1)?;
         if tag == 0xab76_89dd {
@@ -715,8 +750,7 @@ impl<'a> MppcBits<'a> {
         }
         let mut value = 0u32;
         for _ in 0..count {
-            value = (value << 1)
-                | u32::from((self.bytes[self.bit / 8] >> (7 - self.bit % 8)) & 1);
+            value = (value << 1) | u32::from((self.bytes[self.bit / 8] >> (7 - self.bit % 8)) & 1);
             self.bit += 1;
         }
         Ok(value)
@@ -1026,7 +1060,11 @@ fn append_synthetic_list(
         ReadMode::SizedLists => {
             bytes.extend_from_slice(&0u32.to_le_bytes());
             bytes.extend_from_slice(&(rows.len() as u32).to_le_bytes());
-            let size = if rows.is_empty() { 0 } else { table.record_size };
+            let size = if rows.is_empty() {
+                0
+            } else {
+                table.record_size
+            };
             bytes.extend_from_slice(&(size as u32).to_le_bytes());
             for record in rows {
                 if record.len() != table.record_size {
@@ -1042,7 +1080,9 @@ fn append_synthetic_list(
                 let mut total = 0usize;
                 for record in rows {
                     let packed = encode_mppc_literals(record);
-                    total = total.checked_add(packed.len()).ok_or("synthetic MPPC size overflow")?;
+                    total = total
+                        .checked_add(packed.len())
+                        .ok_or("synthetic MPPC size overflow")?;
                     if packed.len() > u16::MAX as usize {
                         return Err("synthetic MPPC row exceeds index size".into());
                     }
@@ -1325,13 +1365,10 @@ mod tests {
             .find(|table| table.name == "WEAPON_ESSENCE")
             .unwrap();
         let record = vec![0x5a; table.record_size];
-        let bytes = synthetic_file_for_layout(
-            &layout,
-            &[("WEAPON_ESSENCE", vec![record.clone(), record])],
-        )
-        .unwrap();
+        let bytes =
+            synthetic_file_for_layout(&layout, &[("WEAPON_ESSENCE", vec![record.clone(), record])])
+                .unwrap();
         let parsed = parse_tables(&bytes, 268).unwrap();
         assert_eq!(parsed.get("WEAPON_ESSENCE").len(), 2);
     }
-
 }
