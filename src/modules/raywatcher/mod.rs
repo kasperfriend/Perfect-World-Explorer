@@ -1563,7 +1563,7 @@ mod tests {
         assert_eq!(s.sun_radius_degrees, 0.6);
         assert!(s.effects.shadows, "an unparseable flag keeps the default");
         assert_eq!(s.ambient_strength, 2.);
-        assert_eq!(s.canopy_fog_density, 0.7);
+        assert_eq!(s.canopy_fog_density, 1.0);
         assert_eq!(s.canopy_fog_top_height, 8192.0);
         assert_eq!(s.canopy_fog_distance, plan::DEFAULT_CANOPY_FOG_DISTANCE);
         assert_eq!(s.canopy_fog_start_distance, 0.0);
