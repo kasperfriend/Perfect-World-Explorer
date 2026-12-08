@@ -18,7 +18,10 @@
 //! for; within a layer, depth-tested quads go first so the additive ones blend
 //! against settled geometry.
 
-use crate::{gfx_player::EffectQuad, model_queue, model_texture_gpu};
+use crate::{
+    gfx_player::{effect_texture_id, effect_texture_path, EffectMesh, EffectQuad},
+    model_queue, model_texture_gpu,
+};
 use std::collections::HashMap;
 use wgpu::util::DeviceExt;
 
@@ -218,9 +221,8 @@ pub struct Draw {
     shader: wgpu::ShaderModule,
     pipelines: HashMap<PipelineKey, wgpu::RenderPipeline>,
     textures: HashMap<u32, TextureEntry>,
-    /// Per-draw integer IDs; paths are interned once and IDs are stable for this draw.
-    texture_ids: HashMap<std::sync::Arc<str>, u32>,
-    texture_paths: Vec<std::sync::Arc<str>>,
+    /// Paths are resolved only once per process-wide texture ID, never per quad.
+    texture_paths: Vec<String>,
     buckets: HashMap<BucketKey, Bucket>,
     uniform: crate::mem_stats::TrackedGpuBuffer,
     sampler_repeat: wgpu::Sampler,
@@ -549,7 +551,6 @@ impl Draw {
             shader,
             pipelines: HashMap::new(),
             textures: HashMap::new(),
-            texture_ids: HashMap::new(),
             texture_paths: Vec::new(),
             buckets: HashMap::new(),
             uniform,
@@ -584,9 +585,8 @@ impl Draw {
 
     /// Cached dominant linear emissive RGB colour of a loaded effect texture.
     pub fn texture_emissive_color(&self, texture: &str) -> [f32; 3] {
-        self.texture_ids
-            .get(texture)
-            .and_then(|id| self.textures.get(id))
+        effect_texture_id(texture)
+            .and_then(|id| self.textures.get(&id))
             .map(|e| e.emissive_color)
             .unwrap_or([1.0, 1.0, 1.0])
     }
@@ -691,13 +691,31 @@ impl Draw {
         Ok(())
     }
 
-    /// Refill every group from this frame's quads. `read` resolves an archive
-    /// path to bytes and is only called for textures the pass has not seen.
+    /// Compatibility path for frames containing only card quads.
     pub fn update(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         quads: &[EffectQuad],
+        matrix: [[f32; 4]; 4],
+        clip_plane: [f32; 4],
+        camera: [f32; 4],
+        light: Option<EffectLight>,
+        read: &mut dyn FnMut(&str) -> Result<Vec<u8>, String>,
+    ) -> Result<(), String> {
+        self.update_with_meshes(
+            device, queue, quads, &[], matrix, clip_plane, camera, light, read,
+        )
+    }
+
+    /// Refill every group from this frame's quads and shared mesh table. Texture
+    /// IDs are resolved to paths at most once, when an ID is first observed.
+    pub fn update_with_meshes(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        quads: &[EffectQuad],
+        meshes: &[EffectMesh],
         matrix: [[f32; 4]; 4],
         clip_plane: [f32; 4],
         camera: [f32; 4],
@@ -727,14 +745,22 @@ impl Draw {
         // of merging them into one vertex array: their draw order stays exact,
         // while each run can use its optimal GPU representation.
         for quad in quads {
-            let texture_id = match self.texture_ids.get(quad.texture.as_ref()) {
-                Some(id) => *id,
-                None => {
-                    let id = self.texture_paths.len() as u32;
-                    self.texture_paths.push(quad.texture.clone());
-                    self.texture_ids.insert(quad.texture.clone(), id);
-                    id
-                }
+            let texture_id = quad.texture_id;
+            let texture_index = texture_id as usize;
+            if self.texture_paths.len() <= texture_index {
+                self.texture_paths.resize_with(texture_index + 1, String::new);
+            }
+            if self.texture_paths[texture_index].is_empty() {
+                self.texture_paths[texture_index] = effect_texture_path(texture_id)
+                    .ok_or_else(|| format!("effect quad references unknown texture ID {texture_id}"))?;
+            }
+            let mesh = match quad.mesh_index {
+                Some(index) => Some(
+                    meshes
+                        .get(index as usize)
+                        .ok_or_else(|| format!("effect quad references missing mesh index {index}"))?,
+                ),
+                None => None,
             };
             let key = BucketKey {
                 layer: quad.layer,
@@ -742,7 +768,7 @@ impl Draw {
                     source: quad.source_blend,
                     destination: quad.destination_blend,
                     depth_test: quad.depth_test,
-                    write_depth: quad.mesh.as_ref().is_some_and(|mesh| mesh.write_depth),
+                    write_depth: mesh.is_some_and(|mesh| mesh.write_depth),
                     motion: false,
                     pull: false,
                 },
@@ -768,7 +794,7 @@ impl Draw {
                 }
             };
             let group = &mut groups[position];
-            if let Some(mesh) = &quad.mesh {
+            if let Some(mesh) = mesh {
                 let append_to_last = matches!(group.segments.last(), Some(GroupSegment::Meshes(_)));
                 if !append_to_last {
                     let mut vertices = self.scratch_pool.pop().unwrap_or_else(Vec::new);
@@ -865,7 +891,12 @@ impl Draw {
 
         for group in &groups {
             let key = &group.key;
-            let texture_path = self.texture_paths[key.texture as usize].clone();
+            let texture_path = self
+                .texture_paths
+                .get(key.texture as usize)
+                .filter(|path| !path.is_empty())
+                .cloned()
+                .ok_or_else(|| format!("effect bucket has unknown texture ID {}", key.texture))?;
             if !self.textures.contains_key(&key.texture) {
                 match read(&texture_path) {
                     Ok(bytes) => match model_texture_gpu::upload(
@@ -1398,7 +1429,7 @@ mod tests {
         color: [f32; 4],
     ) -> EffectQuad {
         EffectQuad {
-            texture: texture.into(),
+            texture_id: crate::gfx_player::intern_effect_texture(texture),
             source_blend: source,
             destination_blend: destination,
             depth_test,
@@ -1409,20 +1440,35 @@ mod tests {
             uv: [[0., 0.], [1., 0.], [0., 1.], [1., 1.]],
             color,
             vertex_colors: None,
-            mesh: None,
+            mesh_index: None,
         }
     }
 
     /// A single screen-covering triangle of an element-160 mesh, shaded with
     /// `material` and the given world normal.
-    fn mesh_quad(material: crate::gfx_player::MeshMaterial, normal: [f32; 3]) -> EffectQuad {
+    fn mesh_quad(
+        material: crate::gfx_player::MeshMaterial,
+        normal: [f32; 3],
+    ) -> (EffectQuad, EffectMesh) {
         let vertex = |position: [f32; 3]| crate::gfx_player::EffectVertex {
             position,
             uv: [0., 0.],
             normal,
         };
-        EffectQuad {
-            texture: "a.png".into(),
+        let texture_id = crate::gfx_player::intern_effect_texture("a.png");
+        let mesh = EffectMesh {
+            texture_id,
+            vertices: vec![
+                vertex([-1., -1., 0.]),
+                vertex([3., -1., 0.]),
+                vertex([-1., 3., 0.]),
+            ]
+            .into(),
+            write_depth: false,
+            material: Some(material),
+        };
+        let quad = EffectQuad {
+            texture_id,
             source_blend: 5,
             destination_blend: 2,
             depth_test: false,
@@ -1433,18 +1479,9 @@ mod tests {
             uv: [[0.; 2]; 4],
             color: [1.; 4],
             vertex_colors: None,
-            mesh: Some(crate::gfx_player::EffectMesh {
-                texture: "a.png".into(),
-                vertices: vec![
-                    vertex([-1., -1., 0.]),
-                    vertex([3., -1., 0.]),
-                    vertex([-1., 3., 0.]),
-                ]
-                .into(),
-                write_depth: false,
-                material: Some(material),
-            }),
-        }
+            mesh_index: Some(0),
+        };
+        (quad, mesh)
     }
 
     /// The source's own lighting, plus point-light colours that must be ignored:
