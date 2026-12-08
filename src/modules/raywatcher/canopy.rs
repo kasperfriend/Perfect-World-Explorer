@@ -558,6 +558,9 @@ mod gpu {
         previous_celestial_sources: Option<(bool, bool)>,
         pipeline_compile_ms: f64,
         active: bool,
+        /// Current-frame dynamic character/Populator triangles; stale depth maps
+        /// are ignored whenever this is false.
+        has_dynamic_occluders: bool,
     }
 
     impl CanopyFogGpu {
@@ -853,6 +856,7 @@ mod gpu {
                 previous_celestial_sources: None,
                 pipeline_compile_ms,
                 active: false,
+                has_dynamic_occluders: false,
             }
         }
 
@@ -874,6 +878,7 @@ mod gpu {
             self.visibility.reset();
             self.previous_celestial_sources = None;
             self.active = false;
+            self.has_dynamic_occluders = false;
         }
 
         /// Read-only view of the shared static and dynamic celestial visibility
@@ -887,6 +892,7 @@ mod gpu {
                 moon: &self.targets.moon_view,
                 dynamic_sun_depth: &self.targets.dynamic_sun_depth_view,
                 dynamic_moon_depth: &self.targets.dynamic_moon_depth_view,
+                has_dynamic_occluders: self.has_dynamic_occluders,
                 sun_transform: self.visibility.sun_transform,
                 moon_transform: self.visibility.moon_transform,
             }
@@ -901,6 +907,7 @@ mod gpu {
             self.history_index = 0;
             self.visibility.reset();
             self.previous_celestial_sources = None;
+            self.has_dynamic_occluders = false;
         }
 
         fn shaft_bind_group(
@@ -1127,6 +1134,8 @@ mod gpu {
                 return;
             }
             let eye = frame.eye;
+            let dynamic_vertex_count = (dynamic_vertices.len() / 3 * 3) as u32;
+            self.has_dynamic_occluders = dynamic_vertex_count > 0;
             let sun_dir = frame.celestial_shafts.sun_direction.normalize_or_zero();
             let moon_dir = frame.celestial_shafts.moon_direction.normalize_or_zero();
             let sun_candidate = light_map_transform(eye, sun_dir);
@@ -1289,7 +1298,12 @@ mod gpu {
                     u32::from(settings.canopy_moon_shafts),
                     scale,
                 ],
-                celestial: [u32::from(fog_sun_active), u32::from(fog_moon_active), 0, 0],
+                celestial: [
+                    u32::from(fog_sun_active),
+                    u32::from(fog_moon_active),
+                    u32::from(self.has_dynamic_occluders),
+                    0,
+                ],
             };
             queue.write_buffer(&self.fog_params, 0, bytemuck::bytes_of(&fog_params));
 
@@ -1319,7 +1333,6 @@ mod gpu {
                 bytemuck::bytes_of(&temporal_params),
             );
 
-            let dynamic_vertex_count = (dynamic_vertices.len() / 3 * 3) as u32;
             let required_vertex_bytes =
                 (dynamic_vertex_count as u64) * std::mem::size_of::<[f32; 3]>() as u64;
             if required_vertex_bytes > self.dynamic_vertex_capacity {
@@ -1405,25 +1418,30 @@ mod gpu {
                 self.visibility.last_moon_refresh = Some(frame.frame);
             }
             let dynamic_started = Instant::now();
-            if sun_active {
-                self.draw_dynamic_occluder_map(
-                    device,
-                    encoder,
-                    &self.shaft_sun_params,
-                    &self.targets.dynamic_sun_depth_view,
-                    dynamic_vertex_count,
-                    "raywatcher canopy dynamic sun occluder depth map",
-                );
-            }
-            if moon_active {
-                self.draw_dynamic_occluder_map(
-                    device,
-                    encoder,
-                    &self.shaft_moon_params,
-                    &self.targets.dynamic_moon_depth_view,
-                    dynamic_vertex_count,
-                    "raywatcher canopy dynamic moon occluder depth map",
-                );
+            // When no moving geometry exists, leave the previous depth maps
+            // untouched and make consumers skip them entirely. The next frame
+            // with actors clears before drawing, so stale blockers never leak.
+            if dynamic_vertex_count > 0 {
+                if sun_active {
+                    self.draw_dynamic_occluder_map(
+                        device,
+                        encoder,
+                        &self.shaft_sun_params,
+                        &self.targets.dynamic_sun_depth_view,
+                        dynamic_vertex_count,
+                        "raywatcher canopy dynamic sun occluder depth map",
+                    );
+                }
+                if moon_active {
+                    self.draw_dynamic_occluder_map(
+                        device,
+                        encoder,
+                        &self.shaft_moon_params,
+                        &self.targets.dynamic_moon_depth_view,
+                        dynamic_vertex_count,
+                        "raywatcher canopy dynamic moon occluder depth map",
+                    );
+                }
             }
             shaft_cpu_ms += dynamic_started.elapsed().as_secs_f64() * 1000.0;
             if let Some(queries) = timestamp_queries {
@@ -2550,6 +2568,8 @@ mod tests {
         let host = include_str!("../../gpu.rs");
         assert!(integration.contains("walker_rt_verts,"));
         assert!(canopy.contains("fn draw_dynamic_occluder_map("));
+        assert!(canopy.contains("if dynamic_vertex_count > 0 {"));
+        assert!(canopy.contains("has_dynamic_occluders: self.has_dynamic_occluders"));
         assert!(canopy.contains("dynamic_sun_depth_view"));
         assert!(canopy.contains("dynamic_moon_depth_view"));
         assert!(host.contains("walker_rt_triangles"));
