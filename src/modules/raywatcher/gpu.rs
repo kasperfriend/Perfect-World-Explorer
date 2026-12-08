@@ -5775,7 +5775,7 @@ impl RaywatcherGpu {
             );
         } else if (settings.canopy_fog_enabled || settings.godrays_enabled) && has_object_mv {
             // DLSS RR bypasses the in-house denoiser (and its motion-copy step).
-            // Canopy fog still needs the same current-frame object vectors.
+            // Both volumetric consumers still need current-frame object vectors.
             let (rw, rh) = self.render_extent;
             encoder.copy_texture_to_texture(
                 wgpu::ImageCopyTexture {
@@ -6610,16 +6610,9 @@ impl RaywatcherGpu {
         copy_pass.dispatch_workgroups(ext.0.div_ceil(8), ext.1.div_ceil(8), 1);
     }
 
-    /// Composite Raywatcher's denoised lighting layer on top of the untouched
-    /// raster world render (`layered && !dlss_rr_ran`), or blit `self.output`
-    /// directly when DLSS RR already produced the composited image or when the
-    /// user explicitly opted into `replace_raster`.
-    /// Copy the preserved native raster image into the destination for a
-    /// volumetrics-only frame. This is deliberately separate from blit_to(),
-    /// which copies the core ray-traced output.
-    /// Copy the preserved native raster image into the destination for a
-    /// volumetrics-only frame. This is deliberately separate from blit_to(),
-    /// which copies the core ray-traced output.
+    /// Composite the Raywatcher output, or preserve the native raster image
+    /// for a volumetrics-only frame. The latter deliberately bypasses the core
+    /// ray-traced output and applies only the independent volumetric layers.
     fn blit_raster_copy_to(
         &mut self,
         device: &wgpu::Device,
