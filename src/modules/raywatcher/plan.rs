@@ -551,7 +551,7 @@ impl Settings {
 
     /// Canopy fog is effective only with a non-zero extinction coefficient.
     pub fn canopy_fog_active(&self) -> bool {
-        self.canopy_fog_enabled && self.canopy_fog_density > 0.0
+        self.canopy_fog_enabled && self.canopy_fog_density > 0.0 && self.canopy_fog_distance > 0.0
     }
 
     /// God rays need both a non-zero medium and non-zero output intensity.
@@ -871,6 +871,7 @@ mod tests {
         s.effects = Effects::NONE;
         s.canopy_fog_enabled = true;
         s.canopy_fog_density = 0.0;
+        s.canopy_fog_distance = 0.0;
         s.godrays_enabled = true;
         s.godrays_intensity = 0.0;
         assert!(!s.volumetrics_active());
