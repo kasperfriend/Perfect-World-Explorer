@@ -3138,6 +3138,13 @@ impl World {
         }
     }
 
+    pub fn effect_texture_emissive_id(&self, texture_id: u32) -> [f32; 3] {
+        match &self.effects {
+            Some(draw) => draw.texture_emissive_color_id(texture_id),
+            None => [1.0, 1.0, 1.0],
+        }
+    }
+
     /// Roots whose animated graph would not build, as `origin: error`. Their
     /// lights still run, so these are kept apart from [`Self::gfx_failures`].
     pub fn effect_failures(&self) -> Vec<String> {
