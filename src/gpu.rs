@@ -369,22 +369,29 @@ fn water_scissor_ndc_rect(extent: (u32, u32), scissor: Option<[u32; 4]>) -> Opti
     ])
 }
 
-/// Crop a view frustum to the NDC rectangle that the water surface can sample.
-/// The crop is applied in clip space before plane extraction, matching the
-/// raster scissor while preserving its existing margin.
-fn scissor_frustum(matrix: Mat4, ndc_rect: [f32; 4]) -> [[f32; 4]; 6] {
+/// Clip-space transform that maps a water scissor's NDC sub-rectangle to the
+/// full [-1, 1] viewport. Use the same crop for CPU planes and terrain compute.
+fn scissor_crop_matrix(ndc_rect: [f32; 4]) -> Mat4 {
     let [x0, x1, y0, y1] = ndc_rect;
     let cx = (x0 + x1) * 0.5;
     let cy = (y0 + y1) * 0.5;
     let hx = ((x1 - x0) * 0.5).max(1.0e-6);
     let hy = ((y1 - y0) * 0.5).max(1.0e-6);
-    let crop = Mat4::from_cols(
+    Mat4::from_cols(
         Vec4::new(1.0 / hx, 0.0, 0.0, 0.0),
         Vec4::new(0.0, 1.0 / hy, 0.0, 0.0),
         Vec4::Z,
         Vec4::new(-cx / hx, -cy / hy, 0.0, 1.0),
-    );
-    crate::world_objects::frustum_planes_from_matrix((crop * matrix).to_cols_array())
+    )
+}
+
+/// Crop a view frustum to the NDC rectangle that the water surface can sample.
+/// The crop is applied in clip space before plane extraction, matching the
+/// raster scissor while preserving its existing margin.
+fn scissor_frustum(matrix: Mat4, ndc_rect: [f32; 4]) -> [[f32; 4]; 6] {
+    crate::world_objects::frustum_planes_from_matrix(
+        (scissor_crop_matrix(ndc_rect) * matrix).to_cols_array(),
+    )
 }
 
 fn scale_water_scissor(
@@ -5774,18 +5781,37 @@ impl Renderer {
     /// Culls both terrain meshes for the water reflection's mirrored view
     /// (`matrix * flip`) and queues those records. The symmetry plane is the
     /// water height, so this runs once per reflected submit.
-    fn queue_reflected_runs(&mut self, matrix: Mat4, encoder: &mut wgpu::CommandEncoder) {
+    fn queue_reflected_runs(
+        &mut self,
+        matrix: Mat4,
+        extent: (u32, u32),
+        scissor: Option<[u32; 4]>,
+        encoder: &mut wgpu::CommandEncoder,
+    ) {
+        let rect = water_scissor_ndc_rect(extent, scissor);
+        let culling_matrix = rect
+            .map(|rect| scissor_crop_matrix(rect) * matrix)
+            .unwrap_or(matrix);
         let gpu_culling = self.terrain_gpu.gpu_culling_enabled();
         if !gpu_culling {
-            crate::terrain_residency::visible_block_runs_into(
-                &self.spans,
-                matrix,
-                &mut self.reflected_terrain_runs,
-            );
-        }
-        if !gpu_culling {
-            self.terrain_gpu
-                .visible_far_runs_into(matrix, &mut self.reflected_far_runs);
+            if let Some(rect) = rect {
+                crate::terrain_residency::visible_block_runs_rect_into(
+                    &self.spans,
+                    matrix,
+                    rect,
+                    &mut self.reflected_terrain_runs,
+                );
+                self.terrain_gpu
+                    .visible_far_runs_rect_into(matrix, rect, &mut self.reflected_far_runs);
+            } else {
+                crate::terrain_residency::visible_block_runs_into(
+                    &self.spans,
+                    matrix,
+                    &mut self.reflected_terrain_runs,
+                );
+                self.terrain_gpu
+                    .visible_far_runs_into(matrix, &mut self.reflected_far_runs);
+            }
         } else {
             self.reflected_far_runs.clear();
         }
@@ -5795,10 +5821,14 @@ impl Renderer {
             (!gpu_culling).then_some(self.reflected_terrain_runs.as_slice()),
             (!gpu_culling).then_some(self.reflected_far_runs.as_slice()),
         );
+        self.terrain_gpu.prepare_gpu_culled_near(
+            &self.queue,
+            encoder,
+            &self.spans,
+            culling_matrix,
+        );
         self.terrain_gpu
-            .prepare_gpu_culled_near(&self.queue, encoder, &self.spans, matrix);
-        self.terrain_gpu
-            .prepare_gpu_culled_far(&self.queue, encoder, matrix);
+            .prepare_gpu_culled_far(&self.queue, encoder, culling_matrix);
     }
     /// Compile Raywatcher's device-specific pipelines off the render thread as
     /// soon as the viewer starts rendering, not when the user first enables the
@@ -8352,7 +8382,12 @@ impl Renderer {
                     .map(|rect| scissor_frustum(matrix * flip, rect))
                     .unwrap_or(reflected_frustum);
             let mut e = self.device.create_command_encoder(&Default::default());
-            self.queue_reflected_runs(matrix * flip, &mut e);
+            self.queue_reflected_runs(
+                matrix * flip,
+                reflection_extent,
+                reflection_scissor,
+                &mut e,
+            );
             // Reflections are a lower-detail view: mirror the camera across the
             // water plane and advance tree LOD boundaries sooner to avoid
             // spending main-view geometry on half-resolution targets.
