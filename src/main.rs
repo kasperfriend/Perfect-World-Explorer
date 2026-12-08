@@ -1,5 +1,11 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
+// Keep the allocator scoped to the shipped viewer binary; test-only counting
+// allocators and standalone verification binaries retain their own allocators.
+#[cfg(not(test))]
+#[global_allocator]
+static GLOBAL_ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 use flate2::read::ZlibDecoder;
 use std::{
     env, fs,
@@ -136,6 +142,7 @@ mod music;
 mod navigation;
 mod objects;
 mod pck;
+mod perf_timing;
 mod post_gpu;
 #[cfg(test)]
 mod post_reference;

@@ -18,8 +18,11 @@
 //! for; within a layer, depth-tested quads go first so the additive ones blend
 //! against settled geometry.
 
-use crate::{gfx_player::EffectQuad, model_queue, model_texture_gpu};
-use std::collections::HashMap;
+use crate::{
+    gfx_player::{effect_texture_id, effect_texture_path, EffectMesh, EffectQuad},
+    model_queue, model_texture_gpu,
+};
+type FastMap<K, V> = ahash::AHashMap<K, V>;
 use wgpu::util::DeviceExt;
 
 #[repr(C)]
@@ -48,6 +51,34 @@ struct Vertex {
     /// (`DestBlend == A3DBLEND_ONE`) to `ZERO`, so an added glow dims into black
     /// with distance while every other sheet dims into the region's fog.
     fog: f32,
+}
+
+/// One compact storage record per sprite quad. The shader pulls the six
+/// vertices in the client's exact [0, 1, 3, 0, 3, 2] order.
+#[repr(C, align(16))]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct QuadRecord {
+    positions: [[f32; 4]; 4],
+    uvs: [[f32; 2]; 4],
+    colors: [[f32; 4]; 4],
+    fog: [f32; 4],
+}
+
+impl From<&EffectQuad> for QuadRecord {
+    fn from(quad: &EffectQuad) -> Self {
+        let fog = if quad.destination_blend == 2 { 2. } else { 1. };
+        Self {
+            positions: quad
+                .positions
+                .map(|position| [position[0], position[1], position[2], 1.]),
+            uvs: quad.uv,
+            colors: std::array::from_fn(|corner| {
+                quad.vertex_colors
+                    .map_or(quad.color, |colors| colors[corner])
+            }),
+            fog: [fog, 0., 0., 0.],
+        }
+    }
 }
 
 /// The light an element-160 mesh is shaded with, in the client's own terms.
@@ -117,6 +148,8 @@ struct PipelineKey {
     /// of the shipped 447 models author `1`, 131 author `0`, 201 predate the key.
     /// Without it a crystal cannot occlude the sheet drawn after it.
     write_depth: bool,
+    /// Sprite quads use storage-buffer vertex pulling; meshes retain the vertex-buffer path.
+    pull: bool,
     /// The motion twin used by the sheet-motion pass, not by the colour pass.
     ///
     /// A blended sheet may not write depth while it is being coloured — the next
@@ -143,7 +176,7 @@ struct BucketKey {
     /// so a tile group binds the WRAP sampler and every other group CLAMPs.
     tile: bool,
     pipeline: PipelineKey,
-    texture: String,
+    texture: u32,
 }
 
 struct TextureEntry {
@@ -156,15 +189,42 @@ struct TextureEntry {
 }
 
 struct Bucket {
-    pipeline: PipelineKey,
     binding: wgpu::BindGroup,
-    buffer: crate::mem_stats::TrackedGpuBuffer,
-    /// Vertices the buffer holds; the CPU side is refilled every frame.
-    capacity: usize,
     /// Whether `binding` points at the placeholder rather than the real
     /// texture. A bucket built while the texture was missing must rebind
     /// once it loads — the cache key matches, so nothing else would.
     bound_fallback: bool,
+}
+
+enum GroupSegment {
+    /// Indices form a linked list in Draw::quad_next; records are written to
+    /// quad_upload only after the final group order is known.
+    Quads {
+        first: usize,
+        last: usize,
+        count: usize,
+    },
+    Meshes(Vec<Vertex>),
+}
+
+struct EffectGroup {
+    /// The original grouping/sort key; `pull` is false here so meshes and quads
+    /// with otherwise identical state remain one ordered group.
+    key: BucketKey,
+    /// Runs of quad and mesh data in their original per-owner order.
+    segments: Vec<GroupSegment>,
+}
+
+#[derive(Clone, Copy)]
+struct DrawOrder {
+    bucket_index: usize,
+    pipeline_index: usize,
+    motion_pipeline_index: Option<usize>,
+    pipeline_key: PipelineKey,
+    pull: bool,
+    write_depth: bool,
+    first: u32,
+    count: u32,
 }
 
 /// How many distinct (layer, state, texture) groups are cached before the pass
@@ -175,11 +235,26 @@ pub struct Draw {
     device_format: wgpu::TextureFormat,
     depth: Option<(wgpu::TextureFormat, wgpu::CompareFunction)>,
     binding_layout: wgpu::BindGroupLayout,
+    quad_layout: wgpu::BindGroupLayout,
+    quad_buffer: crate::mem_stats::TrackedGpuBuffer,
+    quad_binding: wgpu::BindGroup,
+    quad_capacity: usize,
+    quad_upload: Vec<QuadRecord>,
+    /// Reused next-index links for quads, grouped without per-bucket payload Vecs.
+    quad_next: Vec<usize>,
+    mesh_buffer: crate::mem_stats::TrackedGpuBuffer,
+    mesh_capacity: usize,
+    mesh_upload: Vec<Vertex>,
     pipeline_layout: wgpu::PipelineLayout,
     shader: wgpu::ShaderModule,
-    pipelines: HashMap<PipelineKey, wgpu::RenderPipeline>,
-    textures: HashMap<String, TextureEntry>,
-    buckets: HashMap<BucketKey, Bucket>,
+    /// Draw records cache indices so the render pass performs no hash lookups.
+    pipelines: Vec<(PipelineKey, wgpu::RenderPipeline)>,
+    pipeline_indices: FastMap<PipelineKey, usize>,
+    textures: FastMap<u32, TextureEntry>,
+    /// Paths are resolved only once per process-wide texture ID, never per quad.
+    texture_paths: Vec<String>,
+    buckets: Vec<(BucketKey, Bucket)>,
+    bucket_indices: FastMap<BucketKey, usize>,
     uniform: crate::mem_stats::TrackedGpuBuffer,
     sampler_repeat: wgpu::Sampler,
     sampler_clamp: wgpu::Sampler,
@@ -198,10 +273,15 @@ pub struct Draw {
     last_params: Option<Params>,
     /// The view-projection the previous sheet-motion pass used.
     prev_motion_vp: Option<[[f32; 4]; 4]>,
-    /// This frame's groups in draw order, with their vertex counts.
-    order: Vec<(BucketKey, u32)>,
-    scratch_index: HashMap<BucketKey, usize>,
+    /// Group order is cached separately from the draw records (mesh/quad runs).
+    group_order_keys: Vec<BucketKey>,
+    /// Reused hash index for grouping new frame quads before final draw order.
+    order: Vec<DrawOrder>,
+    scratch_index: FastMap<BucketKey, usize>,
     scratch_pool: Vec<Vec<Vertex>>,
+    /// Reuse the per-frame grouping and segment containers as well as payload buffers.
+    group_scratch: Vec<EffectGroup>,
+    segment_scratch_pool: Vec<Vec<GroupSegment>>,
     failed: Vec<String>,
 }
 
@@ -372,9 +452,50 @@ impl Draw {
                 },
             ],
         });
+        let quad_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("GFX effect quad storage layout"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::VERTEX,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Storage { read_only: true },
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            }],
+        });
+        let quad_capacity = 1usize;
+        let quad_buffer = crate::mem_stats::TrackedGpuBuffer::new(
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("GFX effect compact quad records"),
+                size: (quad_capacity * std::mem::size_of::<QuadRecord>()) as u64,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }),
+            crate::mem_stats::Category::Other,
+        );
+        let quad_binding = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("GFX effect compact quad records binding"),
+            layout: &quad_layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: quad_buffer.as_entire_binding(),
+            }],
+        });
+        let mesh_capacity = 1usize;
+        let mesh_buffer = crate::mem_stats::TrackedGpuBuffer::new(
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("GFX effect mesh vertex stream"),
+                size: (mesh_capacity * std::mem::size_of::<Vertex>()) as u64,
+                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }),
+            crate::mem_stats::Category::Other,
+        );
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("GFX effect pipeline layout"),
-            bind_group_layouts: &[&binding_layout],
+            bind_group_layouts: &[&binding_layout, &quad_layout],
             push_constant_ranges: &[],
         });
         // `model_light::WGSL` is the ported skin-model vertex lighting
@@ -447,20 +568,35 @@ impl Draw {
             device_format: format,
             depth,
             binding_layout,
+            quad_layout,
+            quad_buffer,
+            quad_binding,
+            quad_capacity,
+            quad_upload: Vec::new(),
+            quad_next: Vec::new(),
+            mesh_buffer,
+            mesh_capacity,
+            mesh_upload: Vec::new(),
             pipeline_layout,
             shader,
-            pipelines: HashMap::new(),
-            textures: HashMap::new(),
-            buckets: HashMap::new(),
+            pipelines: Vec::new(),
+            pipeline_indices: FastMap::default(),
+            textures: FastMap::default(),
+            texture_paths: Vec::new(),
+            buckets: Vec::new(),
+            bucket_indices: FastMap::default(),
             uniform,
             last_params: None,
             prev_motion_vp: None,
             sampler_repeat,
             sampler_clamp,
             fallback,
+            group_order_keys: Vec::new(),
             order: Vec::new(),
-            scratch_index: HashMap::new(),
+            scratch_index: FastMap::default(),
             scratch_pool: Vec::new(),
+            group_scratch: Vec::new(),
+            segment_scratch_pool: Vec::new(),
             failed: Vec::new(),
         })
     }
@@ -480,14 +616,30 @@ impl Draw {
 
     /// Cached dominant linear emissive RGB colour of a loaded effect texture.
     pub fn texture_emissive_color(&self, texture: &str) -> [f32; 3] {
-        self.textures
-            .get(texture)
+        effect_texture_id(texture)
+            .and_then(|id| self.textures.get(&id))
             .map(|e| e.emissive_color)
             .unwrap_or([1.0, 1.0, 1.0])
     }
 
+    pub fn texture_emissive_color_id(&self, texture_id: u32) -> [f32; 3] {
+        self.textures
+            .get(&texture_id)
+            .map(|entry| entry.emissive_color)
+            .unwrap_or([1.0, 1.0, 1.0])
+    }
+
     pub fn vertex_count(&self) -> usize {
-        self.order.iter().map(|(_, count)| *count as usize).sum()
+        self.order
+            .iter()
+            .map(|draw| {
+                if draw.pull {
+                    draw.count as usize * 6
+                } else {
+                    draw.count as usize
+                }
+            })
+            .sum()
     }
 
     /// Update only view-dependent constants. Secondary views call this instead
@@ -573,13 +725,39 @@ impl Draw {
         Ok(())
     }
 
-    /// Refill every group from this frame's quads. `read` resolves an archive
-    /// path to bytes and is only called for textures the pass has not seen.
+    /// Compatibility path for frames containing only card quads.
     pub fn update(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         quads: &[EffectQuad],
+        matrix: [[f32; 4]; 4],
+        clip_plane: [f32; 4],
+        camera: [f32; 4],
+        light: Option<EffectLight>,
+        read: &mut dyn FnMut(&str) -> Result<Vec<u8>, String>,
+    ) -> Result<(), String> {
+        self.update_with_meshes(
+            device,
+            queue,
+            quads,
+            &[],
+            matrix,
+            clip_plane,
+            camera,
+            light,
+            read,
+        )
+    }
+
+    /// Refill every group from this frame's quads and shared mesh table. Texture
+    /// IDs are resolved to paths at most once, when an ID is first observed.
+    pub fn update_with_meshes(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        quads: &[EffectQuad],
+        meshes: &[EffectMesh],
         matrix: [[f32; 4]; 4],
         clip_plane: [f32; 4],
         camera: [f32; 4],
@@ -597,55 +775,83 @@ impl Draw {
         }
         // Group and order: `RenderLayer` first, then depth-tested quads, then
         // the blend pair and the texture so a group reuses one pipeline.
-        let mut groups: Vec<(BucketKey, Vec<Vertex>)> = Vec::new();
+        let mut groups = std::mem::take(&mut self.group_scratch);
+        // The previous update returns only empty groups to this scratch vector.
+        groups.clear();
+        self.quad_upload.clear();
+        self.mesh_upload.clear();
+        self.quad_next.resize(quads.len(), usize::MAX);
+        self.quad_next[..quads.len()].fill(usize::MAX);
         self.scratch_index.clear();
-        for quad in quads {
-            let pipeline = PipelineKey {
-                source: quad.source_blend,
-                destination: quad.destination_blend,
-                depth_test: quad.depth_test,
-                write_depth: quad.mesh.as_ref().is_some_and(|mesh| mesh.write_depth),
-                motion: false,
+
+        // Keep one logical bucket for every key the previous vertex path used.
+        // When a mesh and a sprite share that state, store ordered runs instead
+        // of merging them into one vertex array: their draw order stays exact,
+        // while each run can use its optimal GPU representation.
+        for (quad_index, quad) in quads.iter().enumerate() {
+            let texture_id = quad.texture_id;
+            let texture_index = texture_id as usize;
+            if self.texture_paths.len() <= texture_index {
+                self.texture_paths
+                    .resize_with(texture_index + 1, String::new);
+            }
+            if self.texture_paths[texture_index].is_empty() {
+                self.texture_paths[texture_index] =
+                    effect_texture_path(texture_id).ok_or_else(|| {
+                        format!("effect quad references unknown texture ID {texture_id}")
+                    })?;
+            }
+            let mesh =
+                match quad.mesh_index {
+                    Some(index) => Some(meshes.get(index as usize).ok_or_else(|| {
+                        format!("effect quad references missing mesh index {index}")
+                    })?),
+                    None => None,
+                };
+            let key = BucketKey {
+                layer: quad.layer,
+                pipeline: PipelineKey {
+                    source: quad.source_blend,
+                    destination: quad.destination_blend,
+                    depth_test: quad.depth_test,
+                    write_depth: mesh.is_some_and(|mesh| mesh.write_depth),
+                    motion: false,
+                    pull: false,
+                },
+                priority: quad.priority,
+                tile: quad.tile,
+                texture: texture_id,
             };
-            let position = if groups.last_mut().is_some_and(|(last_key, _)| {
-                last_key.layer == quad.layer
-                    && last_key.pipeline == pipeline
-                    && last_key.priority == quad.priority
-                    && last_key.tile == quad.tile
-                    && last_key.texture == quad.texture.as_str()
-            }) {
+            let position = if groups.last().is_some_and(|group| group.key == key) {
                 groups.len() - 1
             } else {
-                let key = BucketKey {
-                    layer: quad.layer,
-                    pipeline,
-                    priority: quad.priority,
-                    tile: quad.tile,
-                    texture: quad.texture.clone(),
-                };
                 match self.scratch_index.get(&key) {
                     Some(position) => *position,
                     None => {
-                        // An empty scratch pool is an allocation miss, not a failed
-                        // load. State that fallback explicitly rather than using
-                        // Default to hide any other value loss.
-                        let mut verts = match self.scratch_pool.pop() {
-                            Some(verts) => verts,
+                        self.scratch_index.insert(key.clone(), groups.len());
+                        let mut segments = match self.segment_scratch_pool.pop() {
+                            Some(segments) => segments,
                             None => Vec::new(),
                         };
-                        verts.clear();
-                        self.scratch_index.insert(key.clone(), groups.len());
-                        groups.push((key, verts));
+                        segments.clear();
+                        groups.push(EffectGroup { key, segments });
                         groups.len() - 1
                     }
                 }
             };
-            let vertices = &mut groups[position].1;
-            if let Some(mesh) = &quad.mesh {
-                // A model element arrives as a triangle soup already in world
-                // space, so it needs no corner expansion and no winding order.
+            let group = &mut groups[position];
+            if let Some(mesh) = mesh {
+                let append_to_last = matches!(group.segments.last(), Some(GroupSegment::Meshes(_)));
+                if !append_to_last {
+                    let mut vertices = self.scratch_pool.pop().unwrap_or_else(Vec::new);
+                    vertices.clear();
+                    group.segments.push(GroupSegment::Meshes(vertices));
+                }
+                let Some(GroupSegment::Meshes(vertices)) = group.segments.last_mut() else {
+                    unreachable!("mesh segment was just created");
+                };
                 let (lit, directional, specular) = shade(mesh, quad.color, light);
-                for vertex in &mesh.vertices {
+                for vertex in mesh.vertices.iter() {
                     vertices.push(Vertex {
                         position: vertex.position,
                         uv: vertex.uv,
@@ -656,170 +862,268 @@ impl Draw {
                         fog: 1.,
                     });
                 }
-                continue;
-            }
-            // Two triangles per quad, in the client's corner order. A quad is
-            // not lit: `A3DGFXRenderSlot` draws it with lighting off, exactly as
-            // the element's colour says.
-            //
-            // Its fog colour is the slot's, not a choice of whether to fog:
-            // `m_enumFogFlag` is `GFX_FOG_ZERO` only for `DestBlend ==
-            // A3DBLEND_ONE` (code 2 in `model_queue::blend_factor`), which is the
-            // client's additive slot.
-            let fog = if quad.destination_blend == 2 { 2. } else { 1. };
-            for slot in [0usize, 1, 3, 0, 3, 2] {
-                vertices.push(Vertex {
-                    position: quad.positions[slot],
-                    uv: quad.uv[slot],
-                    // A grid carries one authored colour per corner and the
-                    // pipeline interpolates it across the cell; every other
-                    // class paints the whole quad with `color`.
-                    lit: quad.vertex_colors.map_or(quad.color, |colors| colors[slot]),
-                    directional: [0.; 4],
-                    normal: [0.; 3],
-                    specular: [0.; 4],
-                    fog,
-                });
+            } else {
+                if let Some(GroupSegment::Quads { last, count, .. }) = group.segments.last_mut() {
+                    self.quad_next[*last] = quad_index;
+                    *last = quad_index;
+                    *count += 1;
+                } else {
+                    group.segments.push(GroupSegment::Quads {
+                        first: quad_index,
+                        last: quad_index,
+                        count: 1,
+                    });
+                }
             }
         }
-        groups.sort_by(|(a, _), (b, _)| {
-            a.layer
-                .cmp(&b.layer)
-                // Depth writers establish the buffer the blended sheets are
-                // tested against, so within a layer they go first whatever the
-                // authored `Priority` says: a model drawn after the sheet it
-                // stands in front of would otherwise be painted over.
-                .then_with(|| b.pipeline.write_depth.cmp(&a.pipeline.write_depth))
-                // `Priority` orders the elements inside one `RenderLayer`: the
-                // client authors it 1..5 on every element (7,820 are a 4 and
-                // 5,586 a 2) and nothing read it, so a background dust sheet
-                // and the flash over it landed in whatever order the texture
-                // bucket happened to produce.
-                .then_with(|| a.priority.cmp(&b.priority))
-                .then_with(|| a.pipeline.depth_test.cmp(&b.pipeline.depth_test).reverse())
-                .then_with(|| a.pipeline.source.cmp(&b.pipeline.source))
-                .then_with(|| a.pipeline.destination.cmp(&b.pipeline.destination))
-                .then_with(|| a.texture.cmp(&b.texture))
-                .then_with(|| a.tile.cmp(&b.tile))
-        });
 
-        if self.buckets.len() + groups.len() > BUCKET_CACHE_LIMIT {
+        // The group keys deliberately exclude the pulled/mesh representation,
+        // so this comparison is the same stable grouping identity as before.
+        let order_is_unchanged = groups.len() == self.group_order_keys.len()
+            && groups
+                .iter()
+                .zip(&self.group_order_keys)
+                .all(|(group, previous)| group.key == *previous);
+        if !order_is_unchanged {
+            groups.sort_by(|a, b| {
+                let a = &a.key;
+                let b = &b.key;
+                a.layer
+                    .cmp(&b.layer)
+                    // Depth writers establish the buffer the blended sheets are
+                    // tested against, so within a layer they go first whatever the
+                    // authored Priority says.
+                    .then_with(|| b.pipeline.write_depth.cmp(&a.pipeline.write_depth))
+                    .then_with(|| a.priority.cmp(&b.priority))
+                    .then_with(|| a.pipeline.depth_test.cmp(&b.pipeline.depth_test).reverse())
+                    .then_with(|| a.pipeline.source.cmp(&b.pipeline.source))
+                    .then_with(|| a.pipeline.destination.cmp(&b.pipeline.destination))
+                    .then_with(|| {
+                        self.texture_paths[a.texture as usize]
+                            .cmp(&self.texture_paths[b.texture as usize])
+                    })
+                    .then_with(|| a.tile.cmp(&b.tile))
+            });
+        }
+        self.group_order_keys.clear();
+        self.group_order_keys.reserve(groups.len());
+        self.group_order_keys
+            .extend(groups.iter().map(|group| group.key.clone()));
+
+        let segment_count = groups
+            .iter()
+            .map(|group| group.segments.len())
+            .sum::<usize>();
+        if self.buckets.len() + segment_count > BUCKET_CACHE_LIMIT {
             self.buckets.clear();
+            self.bucket_indices.clear();
         }
         self.order.clear();
-        self.order.reserve(groups.len());
-        for (key, vertices) in &groups {
-            if vertices.is_empty() {
-                continue;
-            }
+        self.order.reserve(segment_count);
+
+        for group in &groups {
+            let key = &group.key;
+            let texture_path = self
+                .texture_paths
+                .get(key.texture as usize)
+                .filter(|path| !path.is_empty())
+                .cloned()
+                .ok_or_else(|| format!("effect bucket has unknown texture ID {}", key.texture))?;
             if !self.textures.contains_key(&key.texture) {
-                match read(&key.texture) {
-                    Ok(bytes) => {
-                        match model_texture_gpu::upload(
-                            device,
-                            queue,
-                            &bytes,
-                            model_texture_gpu::UploadMode::Auto,
-                        ) {
-                            Ok(texture) => {
-                                let view = texture.create_view(&Default::default());
-                                let emissive_color = model_texture_gpu::sample_emissive_rgb(&bytes);
-                                self.textures.insert(
-                                    key.texture.clone(),
-                                    TextureEntry {
-                                        texture,
-                                        view,
-                                        emissive_color,
-                                    },
-                                );
-                            }
-                            Err(error) => self.note_failure(&key.texture, &error),
+                match read(&texture_path) {
+                    Ok(bytes) => match model_texture_gpu::upload(
+                        device,
+                        queue,
+                        &bytes,
+                        model_texture_gpu::UploadMode::Auto,
+                    ) {
+                        Ok(texture) => {
+                            let view = texture.create_view(&Default::default());
+                            let emissive_color = model_texture_gpu::sample_emissive_rgb(&bytes);
+                            self.textures.insert(
+                                key.texture,
+                                TextureEntry {
+                                    texture,
+                                    view,
+                                    emissive_color,
+                                },
+                            );
                         }
-                    }
-                    // The element still draws, with the white stand-in: the
-                    // quads and their authored colour survive (the NOTEX
-                    // vertex-colour law), only the map is lost. Returning here
-                    // instead would delete the bucket and the element with it.
-                    Err(error) => self.note_failure(&key.texture, &error),
+                        Err(error) => self.note_failure(&texture_path, &error),
+                    },
+                    // Missing textures retain the original draw and bind the white
+                    // stand-in, rather than deleting the whole element.
+                    Err(error) => self.note_failure(&texture_path, &error),
                 }
             }
             let (entry, loaded) = match self.textures.get(&key.texture) {
-                Some(e) => (e, true),
+                Some(entry) => (entry, true),
                 None => (&self.fallback, false),
             };
-            if !self.pipelines.contains_key(&key.pipeline) {
-                let pipeline = self.pipeline(device, key.pipeline)?;
-                self.pipelines.insert(key.pipeline, pipeline);
-            }
-            // The motion twin, for a sheet that may not write depth while it is
-            // being coloured and must not write it afterwards either.
-            if !key.pipeline.write_depth {
-                let motion = PipelineKey {
-                    motion: true,
-                    ..key.pipeline
-                };
-                if !self.pipelines.contains_key(&motion) {
-                    let pipeline = self.pipeline(device, motion)?;
-                    self.pipelines.insert(motion, pipeline);
-                }
-            }
-            let was_fallback = self.buckets.get(key).is_some_and(|b| b.bound_fallback);
-            if !self.buckets.contains_key(key) {
-                let binding = self.binding_for(device, entry, key.tile);
-                let capacity = vertices.len().next_power_of_two();
-                let buffer = crate::mem_stats::TrackedGpuBuffer::new(
-                    device.create_buffer(&wgpu::BufferDescriptor {
-                        label: Some("GFX effect quad batch"),
-                        size: (capacity * std::mem::size_of::<Vertex>()) as u64,
-                        usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-                        mapped_at_creation: false,
-                    }),
-                    crate::mem_stats::Category::Other,
-                );
-                self.buckets.insert(
-                    key.clone(),
-                    Bucket {
-                        pipeline: key.pipeline,
-                        binding,
-                        buffer,
-                        capacity,
-                        bound_fallback: !loaded,
+            for segment in &group.segments {
+                let pull = matches!(segment, GroupSegment::Quads { .. });
+                let draw_key = BucketKey {
+                    pipeline: PipelineKey {
+                        pull,
+                        ..key.pipeline
                     },
-                );
-            } else if loaded && was_fallback {
-                // Fail-then-succeed: the first frames bound the placeholder
-                // because the texture would not load, and now it has. The
-                // bucket survives (same key), so its binding must be rebuilt
-                // against the real view or the element draws the placeholder
-                // for the rest of the session.
-                let binding = self.binding_for(device, entry, key.tile);
-                if let Some(bucket) = self.buckets.get_mut(key) {
-                    bucket.binding = binding;
-                    bucket.bound_fallback = false;
+                    ..key.clone()
+                };
+                let pipeline_index = match self.pipeline_indices.get(&draw_key.pipeline) {
+                    Some(index) => *index,
+                    None => {
+                        let pipeline = self.pipeline(device, draw_key.pipeline)?;
+                        let index = self.pipelines.len();
+                        self.pipelines.push((draw_key.pipeline, pipeline));
+                        self.pipeline_indices.insert(draw_key.pipeline, index);
+                        index
+                    }
+                };
+                let motion_pipeline_index = if draw_key.pipeline.write_depth {
+                    None
+                } else {
+                    let motion = PipelineKey {
+                        motion: true,
+                        ..draw_key.pipeline
+                    };
+                    Some(match self.pipeline_indices.get(&motion) {
+                        Some(index) => *index,
+                        None => {
+                            let pipeline = self.pipeline(device, motion)?;
+                            let index = self.pipelines.len();
+                            self.pipelines.push((motion, pipeline));
+                            self.pipeline_indices.insert(motion, index);
+                            index
+                        }
+                    })
+                };
+                let bucket_index = match self.bucket_indices.get(&draw_key) {
+                    Some(index) => {
+                        let index = *index;
+                        if loaded && self.buckets[index].1.bound_fallback {
+                            let binding = self.binding_for(device, entry, draw_key.tile);
+                            let bucket = &mut self.buckets[index].1;
+                            bucket.binding = binding;
+                            bucket.bound_fallback = false;
+                        }
+                        index
+                    }
+                    None => {
+                        let binding = self.binding_for(device, entry, draw_key.tile);
+                        let index = self.buckets.len();
+                        self.buckets.push((
+                            draw_key.clone(),
+                            Bucket {
+                                binding,
+                                bound_fallback: !loaded,
+                            },
+                        ));
+                        self.bucket_indices.insert(draw_key.clone(), index);
+                        index
+                    }
+                };
+
+                let (first, count) = match segment {
+                    GroupSegment::Quads { first, count, .. } => {
+                        let first_upload = self.quad_upload.len() as u32;
+                        let mut quad_index = *first;
+                        for record_index in 0..*count {
+                            let quad = &quads[quad_index];
+                            self.quad_upload.push(QuadRecord::from(quad));
+                            if record_index + 1 < *count {
+                                quad_index = self.quad_next[quad_index];
+                                debug_assert_ne!(quad_index, usize::MAX);
+                            }
+                        }
+                        (first_upload, *count as u32)
+                    }
+                    GroupSegment::Meshes(vertices) => {
+                        let first = self.mesh_upload.len() as u32;
+                        self.mesh_upload.extend_from_slice(vertices);
+                        (first, vertices.len() as u32)
+                    }
+                };
+                self.order.push(DrawOrder {
+                    bucket_index,
+                    pipeline_index,
+                    motion_pipeline_index,
+                    pipeline_key: draw_key.pipeline,
+                    pull,
+                    write_depth: draw_key.pipeline.write_depth,
+                    first,
+                    count,
+                });
+            }
+        }
+
+        // Return mesh vertex scratch allocations to their pools. Quad records
+        // were written directly into the final upload buffer in their sorted
+        // group positions, so there are no per-group quad payload vectors.
+        for mut group in groups.drain(..) {
+            for segment in group.segments.drain(..) {
+                if let GroupSegment::Meshes(mut vertices) = segment {
+                    vertices.clear();
+                    self.scratch_pool.push(vertices);
                 }
             }
-            let bucket = match self.buckets.get_mut(key) {
-                Some(bucket) => bucket,
-                None => continue,
-            };
-            if vertices.len() > bucket.capacity {
-                bucket.capacity = vertices.len().next_power_of_two();
-                bucket.buffer = crate::mem_stats::TrackedGpuBuffer::new(
-                    device.create_buffer(&wgpu::BufferDescriptor {
-                        label: Some("GFX effect quad batch"),
-                        size: (bucket.capacity * std::mem::size_of::<Vertex>()) as u64,
-                        usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-                        mapped_at_creation: false,
-                    }),
-                    crate::mem_stats::Category::Other,
-                );
+            // Keep each group's segment-vector capacity instead of discarding it
+            // at the end of the frame. The largest authored group layout becomes
+            // a reusable high-water mark just like the vertex/quad payload pools.
+            group.segments.clear();
+            if self.segment_scratch_pool.len() < BUCKET_CACHE_LIMIT {
+                self.segment_scratch_pool.push(group.segments);
             }
-            queue.write_buffer(&bucket.buffer, 0, bytemuck::cast_slice(vertices));
-            self.order.push((key.clone(), vertices.len() as u32));
         }
-        for (_, mut verts) in groups {
-            verts.clear();
-            self.scratch_pool.push(verts);
+        self.group_scratch = groups;
+
+        let required_quads = self.quad_upload.len().max(1);
+        if required_quads > self.quad_capacity {
+            self.quad_capacity = required_quads.next_power_of_two();
+            self.quad_buffer = crate::mem_stats::TrackedGpuBuffer::new(
+                device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("GFX effect compact quad records"),
+                    size: (self.quad_capacity * std::mem::size_of::<QuadRecord>()) as u64,
+                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                }),
+                crate::mem_stats::Category::Other,
+            );
+            self.quad_binding = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("GFX effect compact quad records binding"),
+                layout: &self.quad_layout,
+                entries: &[wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: self.quad_buffer.as_entire_binding(),
+                }],
+            });
+        }
+        if !self.quad_upload.is_empty() {
+            queue.write_buffer(
+                &self.quad_buffer,
+                0,
+                bytemuck::cast_slice(&self.quad_upload),
+            );
+        }
+
+        let required_meshes = self.mesh_upload.len().max(1);
+        if required_meshes > self.mesh_capacity {
+            self.mesh_capacity = required_meshes.next_power_of_two();
+            self.mesh_buffer = crate::mem_stats::TrackedGpuBuffer::new(
+                device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("GFX effect mesh vertex stream"),
+                    size: (self.mesh_capacity * std::mem::size_of::<Vertex>()) as u64,
+                    usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                }),
+                crate::mem_stats::Category::Other,
+            );
+        }
+        if !self.mesh_upload.is_empty() {
+            queue.write_buffer(
+                &self.mesh_buffer,
+                0,
+                bytemuck::cast_slice(&self.mesh_upload),
+            );
         }
         Ok(())
     }
@@ -833,51 +1137,29 @@ impl Draw {
 
     pub fn draw<'a>(&'a self, pass: &mut wgpu::RenderPass<'a>) {
         let mut last_pipeline = None;
-        for (key, count) in &self.order {
-            let (Some(bucket), Some(pipeline)) =
-                (self.buckets.get(key), self.pipelines.get(&key.pipeline))
-            else {
-                eprintln!(
-                    "[GFX effects] missing cached draw bucket or pipeline; skipping stale draw entry"
-                );
+        for draw in &self.order {
+            let Some((_, bucket)) = self.buckets.get(draw.bucket_index) else {
                 continue;
             };
-            if last_pipeline != Some(key.pipeline) {
+            let Some((_, pipeline)) = self.pipelines.get(draw.pipeline_index) else {
+                continue;
+            };
+            if last_pipeline != Some(draw.pipeline_key) {
                 pass.set_pipeline(pipeline);
-                last_pipeline = Some(key.pipeline);
+                last_pipeline = Some(draw.pipeline_key);
             }
             pass.set_bind_group(0, &bucket.binding, &[]);
-            pass.set_vertex_buffer(0, bucket.buffer.slice(..));
-            pass.draw(0..*count, 0..1);
+            if draw.pull {
+                pass.set_bind_group(1, &self.quad_binding, &[]);
+                pass.draw(0..6, draw.first..draw.first + draw.count);
+            } else {
+                pass.set_vertex_buffer(0, self.mesh_buffer.slice(..));
+                pass.draw(draw.first..draw.first + draw.count, 0..1);
+            }
         }
     }
 
-    /// Publish where this frame's blended sheets are, as motion, into the
-    /// object-motion attachment.
-    ///
-    /// The colour pass draws the sheets with `depth_write_enabled: false` — a
-    /// quad slot has no Z-write in the client either — so the depth buffer keeps
-    /// whatever opaque surface lies behind them. The shared motion-vector pass
-    /// rebuilds motion from that buffer alone, so a torch glow, a portal sheet or
-    /// a waterfall in front of a distant wall was reprojected at the *wall's*
-    /// distance: the sheet slid against the world whenever the camera
-    /// translated, and frame generation, which interpolates with those vectors,
-    /// doubled it.
-    ///
-    /// The first fix gave the sheets a depth of their own and let the shared pass
-    /// read the vector off it. That occluded everything drawn later — the sheets
-    /// are the nearest blended content in the scene, so the water surface and the
-    /// player behind a flame lost the pixels the flame covered. This publishes
-    /// the vector instead: sheets are static in world space (they animate their
-    /// UVs, not their position), so their motion is a pure camera reprojection of
-    /// their own interpolated world position, which the vertex stage already
-    /// carries. No depth write, nothing occluded, and the vector is the sheet's
-    /// own rather than the wall's — for everything but the element-160 meshes,
-    /// which write depth through `WriteZ` and are skipped here.
-    ///
-    /// Runs in its own pass immediately after `draw`, so the frame block and the
-    /// bucket order still describe this view, and so the attachment is written
-    /// once per pixel in the same order the sheets were blended.
+    /// Publish the blended sheets' own motion vectors into the object-motion attachment.
     pub fn draw_motion<'a>(
         &'a mut self,
         queue: &wgpu::Queue,
@@ -885,14 +1167,9 @@ impl Draw {
         current_vp: [[f32; 4]; 4],
         extent: (u32, u32),
     ) {
-        // The frame block written by the main view's `update`, which is the last
-        // one written before this pass runs.
         let Some(params) = self.last_params else {
             return;
         };
-        // A packet cut, a load or a first frame has no history: reprojecting
-        // against itself publishes the zero motion of a still sheet instead of a
-        // jump the length of the teleport.
         let previous = self.prev_motion_vp.unwrap_or(current_vp);
         self.prev_motion_vp = Some(current_vp);
         queue.write_buffer(
@@ -906,29 +1183,28 @@ impl Draw {
             }),
         );
         let mut last = None;
-        for (key, count) in &self.order {
-            if key.pipeline.write_depth {
-                continue;
-            }
-            let motion = PipelineKey {
-                motion: true,
-                ..key.pipeline
-            };
-            let (Some(bucket), Some(pipeline)) =
-                (self.buckets.get(key), self.pipelines.get(&motion))
-            else {
-                eprintln!(
-                    "[GFX effects] missing cached motion bucket or pipeline; skipping stale motion entry"
-                );
+        for draw in &self.order {
+            let Some(motion_pipeline_index) = draw.motion_pipeline_index else {
                 continue;
             };
-            if last != Some(key.pipeline) {
+            let Some((_, bucket)) = self.buckets.get(draw.bucket_index) else {
+                continue;
+            };
+            let Some((_, pipeline)) = self.pipelines.get(motion_pipeline_index) else {
+                continue;
+            };
+            if last != Some(draw.pipeline_key) {
                 pass.set_pipeline(pipeline);
-                last = Some(key.pipeline);
+                last = Some(draw.pipeline_key);
             }
             pass.set_bind_group(0, &bucket.binding, &[]);
-            pass.set_vertex_buffer(0, bucket.buffer.slice(..));
-            pass.draw(0..*count, 0..1);
+            if draw.pull {
+                pass.set_bind_group(1, &self.quad_binding, &[]);
+                pass.draw(0..6, draw.first..draw.first + draw.count);
+            } else {
+                pass.set_vertex_buffer(0, self.mesh_buffer.slice(..));
+                pass.draw(draw.first..draw.first + draw.count, 0..1);
+            }
         }
     }
 
@@ -1005,18 +1281,22 @@ impl Draw {
                 write_mask: wgpu::ColorWrites::ALL,
             })]
         };
-        let buffers = [wgpu::VertexBufferLayout {
-            array_stride: std::mem::size_of::<Vertex>() as u64,
-            step_mode: wgpu::VertexStepMode::Vertex,
-            attributes: &attributes,
-        }];
+        let buffers = if key.pull {
+            Vec::new()
+        } else {
+            vec![wgpu::VertexBufferLayout {
+                array_stride: std::mem::size_of::<Vertex>() as u64,
+                step_mode: wgpu::VertexStepMode::Vertex,
+                attributes: &attributes,
+            }]
+        };
         Ok(
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some("native GFX effect receiver"),
                 layout: Some(&self.pipeline_layout),
                 vertex: wgpu::VertexState {
                     module: &self.shader,
-                    entry_point: "vs",
+                    entry_point: if key.pull { "vs_quad" } else { "vs" },
                     buffers: &buffers,
                 },
                 fragment: Some(wgpu::FragmentState {
@@ -1058,6 +1338,12 @@ struct Params { matrix:mat4x4<f32>, clip_plane:vec4<f32>, camera:vec4<f32>, ligh
 @group(0) @binding(0) var<uniform> p:Params;
 @group(0) @binding(1) var image:texture_2d<f32>;
 @group(0) @binding(2) var image_sampler:sampler;
+// Keep the storage binding flat. Naga/wgpu 0.19 requires dynamic indices
+// to address the runtime-sized storage array itself; dynamically indexing a
+// fixed-size array nested inside a storage struct is rejected by validation.
+// Each CPU QuadRecord is exactly eleven vec4 words: four positions, two packed
+// UV pairs, four colours and one fog word.
+@group(1) @binding(0) var<storage,read> quad_words:array<vec4<f32>>;
 struct Input {
  @location(0) position:vec3<f32>,
  @location(1) uv:vec2<f32>,
@@ -1093,6 +1379,35 @@ struct Output {
  // evaluated; a quad's `specular` is zero and its normal is zero, which the
  // function rejects with a zero result.
  o.specular=model_directional_specular(v.normal,p.light.xyz,p.eye.xyz,v.specular.w,v.specular.rgb);
+ return o;
+}
+fn quad_corner(vertex_index:u32)->u32 {
+ switch vertex_index {
+  case 0u: { return 0u; }
+  case 1u: { return 1u; }
+  case 2u: { return 3u; }
+  case 3u: { return 0u; }
+  case 4u: { return 3u; }
+  default: { return 2u; }
+ }
+}
+@vertex fn vs_quad(@builtin(vertex_index) vertex_index:u32,@builtin(instance_index) instance_index:u32)->Output {
+ let corner=quad_corner(vertex_index);
+ let base=instance_index*11u;
+ let position=quad_words[base+corner].xyz;
+ let uv_pair=quad_words[base+4u+(corner/2u)];
+ let uv=select(uv_pair.xy,uv_pair.zw,(corner%2u)==1u);
+ let colour=quad_words[base+6u+corner];
+ let fog=quad_words[base+10u].x;
+ var o:Output;
+ o.position=p.matrix*vec4<f32>(position,1.);
+ o.world=position;
+ o.uv=uv;
+ o.fog=fog;
+ // This is the same unlit quad path as `vs`: zero normal and directional
+ // constants leave the authored per-corner colour unchanged.
+ o.color=model_specular_variant_diffuse(position,vec3<f32>(0.),p.light.xyz,vec3<f32>(0.),vec3<f32>(1.,0.,0.),colour,vec4<f32>(0.),vec4<f32>(0.),vec4<f32>(0.),0.);
+ o.specular=model_directional_specular(vec3<f32>(0.),p.light.xyz,p.eye.xyz,0.,vec3<f32>(0.));
  return o;
 }
 @fragment fn fs(v:Output)->@location(0) vec4<f32> {
@@ -1159,7 +1474,7 @@ mod tests {
         color: [f32; 4],
     ) -> EffectQuad {
         EffectQuad {
-            texture: texture.into(),
+            texture_id: crate::gfx_player::intern_effect_texture(texture),
             source_blend: source,
             destination_blend: destination,
             depth_test,
@@ -1170,20 +1485,35 @@ mod tests {
             uv: [[0., 0.], [1., 0.], [0., 1.], [1., 1.]],
             color,
             vertex_colors: None,
-            mesh: None,
+            mesh_index: None,
         }
     }
 
     /// A single screen-covering triangle of an element-160 mesh, shaded with
     /// `material` and the given world normal.
-    fn mesh_quad(material: crate::gfx_player::MeshMaterial, normal: [f32; 3]) -> EffectQuad {
+    fn mesh_quad(
+        material: crate::gfx_player::MeshMaterial,
+        normal: [f32; 3],
+    ) -> (EffectQuad, EffectMesh) {
         let vertex = |position: [f32; 3]| crate::gfx_player::EffectVertex {
             position,
             uv: [0., 0.],
             normal,
         };
-        EffectQuad {
-            texture: "a.png".into(),
+        let texture_id = crate::gfx_player::intern_effect_texture("a.png");
+        let mesh = EffectMesh {
+            texture_id,
+            vertices: vec![
+                vertex([-1., -1., 0.]),
+                vertex([3., -1., 0.]),
+                vertex([-1., 3., 0.]),
+            ]
+            .into(),
+            write_depth: false,
+            material: Some(material),
+        };
+        let quad = EffectQuad {
+            texture_id,
             source_blend: 5,
             destination_blend: 2,
             depth_test: false,
@@ -1194,17 +1524,9 @@ mod tests {
             uv: [[0.; 2]; 4],
             color: [1.; 4],
             vertex_colors: None,
-            mesh: Some(crate::gfx_player::EffectMesh {
-                texture: "a.png".into(),
-                vertices: vec![
-                    vertex([-1., -1., 0.]),
-                    vertex([3., -1., 0.]),
-                    vertex([-1., 3., 0.]),
-                ],
-                write_depth: false,
-                material: Some(material),
-            }),
-        }
+            mesh_index: Some(0),
+        };
+        (quad, mesh)
     }
 
     /// The source's own lighting, plus point-light colours that must be ignored:
@@ -1353,10 +1675,24 @@ mod tests {
         light: Option<EffectLight>,
         read: &mut dyn FnMut(&str) -> Result<Vec<u8>, String>,
     ) -> [f32; 4] {
-        draw.update(
+        render_with_camera_and_meshes(draw, harness, background, quads, &[], camera, light, read)
+    }
+
+    fn render_with_camera_and_meshes(
+        draw: &mut Draw,
+        harness: &Harness,
+        background: f64,
+        quads: &[EffectQuad],
+        meshes: &[EffectMesh],
+        camera: [f32; 4],
+        light: Option<EffectLight>,
+        read: &mut dyn FnMut(&str) -> Result<Vec<u8>, String>,
+    ) -> [f32; 4] {
+        draw.update_with_meshes(
             &harness.device,
             &harness.queue,
             quads,
+            meshes,
             glam::Mat4::IDENTITY.to_cols_array_2d(),
             [0.; 4],
             camera,
@@ -1428,6 +1764,28 @@ mod tests {
         drop(bytes);
         harness.readback.unmap();
         pixel
+    }
+
+    fn render_mesh(
+        draw: &mut Draw,
+        harness: &Harness,
+        background: f64,
+        quad_and_mesh: (EffectQuad, EffectMesh),
+        light: Option<EffectLight>,
+    ) -> [f32; 4] {
+        let (quad, mesh) = quad_and_mesh;
+        let png = grey_png();
+        let mut read = |_: &str| Ok(png.clone());
+        render_with_camera_and_meshes(
+            draw,
+            harness,
+            background,
+            &[quad],
+            &[mesh],
+            [0., 0., 0., 100.],
+            light,
+            &mut read,
+        )
     }
 
     /// The motion entry point is the only place the effect pass can tell the
@@ -1764,17 +2122,23 @@ mod tests {
         assert_eq!(draw.texture_count(), 2);
         assert_eq!(draw.order.len(), 3, "four quads collapse into three groups");
         assert_eq!(draw.vertex_count(), 24);
-        assert_eq!(draw.order[0].0.layer, 0);
-        assert!(draw.order[0].0.pipeline.depth_test, "depth-tested first");
-        assert_eq!(draw.order[2].0.layer, 1);
-        assert_eq!(draw.order[2].1, 12);
+        assert_eq!(draw.buckets[draw.order[0].bucket_index].0.layer, 0);
+        assert!(draw.order[0].pipeline_key.depth_test, "depth-tested first");
+        assert_eq!(draw.buckets[draw.order[2].bucket_index].0.layer, 1);
+        assert_eq!(draw.order[2].count, 2);
         // The second frame reused the cached buffers: every group's buffer can
         // still hold its own draw (a 6-vertex group only needs 8), and the pair
         // that grew to twelve vertices kept a buffer at least that large.
-        assert!(draw.order.iter().all(|(key, count)| draw
-            .buckets
-            .get(key)
-            .is_some_and(|bucket| bucket.capacity >= *count as usize)));
+        assert!(draw.order.iter().all(|record| {
+            draw.buckets.get(record.bucket_index).is_some()
+                && draw.pipelines.get(record.pipeline_index).is_some()
+                && record.motion_pipeline_index.is_some() == !record.write_depth
+                && if record.pull {
+                    record.first + record.count <= draw.quad_upload.len() as u32
+                } else {
+                    record.first + record.count <= draw.mesh_upload.len() as u32
+                }
+        }));
     }
 
     /// Element 160 draws through `A3DSkinModel`, so its vertex colour is the
@@ -1806,32 +2170,36 @@ mod tests {
             power: 1.,
         };
         // Grey 64/255 = 0.25 of texture times a full Lambert, over black.
-        let facing = render(
+        let facing = render_mesh(
             &mut draw,
             &harness,
             0.,
-            &[mesh_quad(material, [0., 0., 1.])],
+            mesh_quad(material, [0., 0., 1.]),
             Some(effect_light()),
         );
         assert!(
             (facing[0] - 0.25).abs() <= 0.02,
             "lit facet mismatch: {facing:?}"
         );
-        let away = render(
+        let away = render_mesh(
             &mut draw,
             &harness,
             0.,
-            &[mesh_quad(material, [0., 0., -1.])],
+            mesh_quad(material, [0., 0., -1.]),
             Some(effect_light()),
         );
         assert!(away[0] <= 0.02, "unlit facet must be black: {away:?}");
         // A mesh with no material keeps the flat element colour, and a quad is
         // never shaded: both still render the texture times that colour.
-        let mut flat = mesh_quad(material, [0., 0., -1.]);
-        if let Some(mesh) = &mut flat.mesh {
-            mesh.material = None;
-        }
-        let flat = render(&mut draw, &harness, 0., &[flat], Some(effect_light()));
+        let (flat, mut flat_mesh) = mesh_quad(material, [0., 0., -1.]);
+        flat_mesh.material = None;
+        let flat = render_mesh(
+            &mut draw,
+            &harness,
+            0.,
+            (flat, flat_mesh),
+            Some(effect_light()),
+        );
         assert!(
             (flat[0] - 0.25).abs() <= 0.02,
             "a material-less mesh keeps its flat colour: {flat:?}"
@@ -1869,11 +2237,11 @@ mod tests {
             specular: [0.; 4],
             power: 1.,
         };
-        let fogged = render(
+        let fogged = render_mesh(
             &mut draw,
             &harness,
             0.,
-            &[mesh_quad(material, [0., 0., 1.])],
+            mesh_quad(material, [0., 0., 1.]),
             Some(light),
         );
         assert!(
@@ -1974,11 +2342,17 @@ mod tests {
             specular: [0.; 4],
             power: 1.,
         };
-        let mut half = mesh_quad(material, [0., 0., 1.]);
+        let (mut half, half_mesh) = mesh_quad(material, [0., 0., 1.]);
         half.color = [1., 1., 1., 0.5];
         half.source_blend = 5;
         half.destination_blend = 6;
-        let half = render(&mut draw, &harness, 0., &[half], Some(effect_light()));
+        let half = render_mesh(
+            &mut draw,
+            &harness,
+            0.,
+            (half, half_mesh),
+            Some(effect_light()),
+        );
         // 0.25098 of texture times material diffuse 1, then SrcAlpha over black
         // with the element's 0.5 opacity.
         assert!(
@@ -2016,11 +2390,11 @@ mod tests {
         light.directional_specular = [1.; 4];
         // Direction and eye both along -Z: the half-vector is +Z, the facet's
         // normal, so the Blinn exponent is 1 and the coefficient is c9 itself.
-        let lit = render(
+        let lit = render_mesh(
             &mut draw,
             &harness,
             0.,
-            &[mesh_quad(material, [0., 0., 1.])],
+            mesh_quad(material, [0., 0., 1.]),
             Some(light),
         );
         assert!(
@@ -2029,11 +2403,11 @@ mod tests {
         );
         // The same material with no specular light keeps the diffuse-only value,
         // which is what the pass drew before this.
-        let plain = render(
+        let plain = render_mesh(
             &mut draw,
             &harness,
             0.,
-            &[mesh_quad(material, [0., 0., 1.])],
+            mesh_quad(material, [0., 0., 1.]),
             Some(effect_light()),
         );
         assert!(
@@ -2219,7 +2593,7 @@ mod tests {
         )
         .unwrap();
         assert!(
-            draw.buckets.values().next().unwrap().bound_fallback,
+            draw.buckets.first().unwrap().1.bound_fallback,
             "the first frame must bind the placeholder"
         );
         // The archive answers on the next frame: a 1x1 uncompressed TGA.
@@ -2245,7 +2619,7 @@ mod tests {
         )
         .unwrap();
         assert!(
-            !draw.buckets.values().next().unwrap().bound_fallback,
+            !draw.buckets.first().unwrap().1.bound_fallback,
             "a texture that loads after failing must replace the placeholder binding"
         );
     }
@@ -2277,7 +2651,7 @@ mod tests {
             &mut read,
         )
         .unwrap();
-        let small = draw.buckets.values().next().unwrap().capacity;
+        let small = draw.quad_capacity;
         let burst: Vec<EffectQuad> = (0..200)
             .map(|_| quad("a.png", 5, 2, 0, false, [1.; 4]))
             .collect();
@@ -2292,8 +2666,8 @@ mod tests {
             &mut read,
         )
         .unwrap();
-        let large = draw.buckets.values().next().unwrap().capacity;
-        assert!(large >= 200 * 6, "{small} -> {large}");
+        let large = draw.quad_capacity;
+        assert!(large >= 200, "{small} -> {large}");
         assert_eq!(draw.vertex_count(), 200 * 6);
         // Emptying the frame keeps the group but draws nothing.
         draw.update(
@@ -2320,27 +2694,28 @@ mod tests {
             depth_test,
             write_depth: false,
             motion: false,
+            pull: false,
         };
         let mut sorted = vec![
             BucketKey {
                 layer: 1,
                 priority: 0,
                 pipeline: pipeline(5, 2, false),
-                texture: "b".into(),
+                texture: 1,
                 tile: false,
             },
             BucketKey {
                 layer: 0,
                 priority: 0,
                 pipeline: pipeline(5, 6, true),
-                texture: "a".into(),
+                texture: 0,
                 tile: false,
             },
             BucketKey {
                 layer: 0,
                 priority: 0,
                 pipeline: pipeline(5, 2, false),
-                texture: "a".into(),
+                texture: 2,
                 tile: false,
             },
         ];
@@ -2383,27 +2758,28 @@ mod tests {
             depth_test,
             write_depth: false,
             motion: false,
+            pull: false,
         };
         let mut sorted = vec![
             BucketKey {
                 layer: 0,
                 priority: 4,
                 pipeline: pipeline(5, 2, true),
-                texture: "flash".into(),
+                texture: 1,
                 tile: false,
             },
             BucketKey {
                 layer: 0,
                 priority: 1,
                 pipeline: pipeline(5, 2, true),
-                texture: "dust".into(),
+                texture: 0,
                 tile: false,
             },
             BucketKey {
                 layer: 1,
                 priority: 1,
                 pipeline: pipeline(5, 2, true),
-                texture: "later-layer".into(),
+                texture: 2,
                 tile: false,
             },
         ];
@@ -2423,12 +2799,12 @@ mod tests {
                 .then_with(|| a.tile.cmp(&b.tile))
         });
         assert_eq!(
-            sorted[0].texture, "dust",
+            sorted[0].texture, 0,
             "priority 1 inside layer 0 draws before priority 4"
         );
-        assert_eq!(sorted[1].texture, "flash");
+        assert_eq!(sorted[1].texture, 1);
         // Layer still dominates: a priority-1 element in layer 1 comes last.
-        assert_eq!(sorted[2].texture, "later-layer");
+        assert_eq!(sorted[2].texture, 2);
     }
 
     /// A model slot is a skin draw, not a quad slot, so element 160's `WriteZ`
@@ -2445,6 +2821,7 @@ mod tests {
             depth_test: true,
             write_depth: true,
             motion: false,
+            pull: false,
         };
         let sheet = PipelineKey {
             source: 5,
@@ -2452,27 +2829,28 @@ mod tests {
             depth_test: true,
             write_depth: false,
             motion: false,
+            pull: false,
         };
         let mut sorted = vec![
             BucketKey {
                 layer: 0,
                 priority: 1,
                 pipeline: sheet,
-                texture: "sheet".into(),
+                texture: 0,
                 tile: false,
             },
             BucketKey {
                 layer: 0,
                 priority: 4,
                 pipeline: model,
-                texture: "model".into(),
+                texture: 1,
                 tile: false,
             },
             BucketKey {
                 layer: 1,
                 priority: 1,
                 pipeline: model,
-                texture: "later-layer-model".into(),
+                texture: 2,
                 tile: false,
             },
         ];
@@ -2488,11 +2866,11 @@ mod tests {
                 .then_with(|| a.tile.cmp(&b.tile))
         });
         assert_eq!(
-            sorted[0].texture, "model",
+            sorted[0].texture, 1,
             "the depth writer goes first even at priority 4"
         );
-        assert_eq!(sorted[1].texture, "sheet");
-        assert_eq!(sorted[2].texture, "later-layer-model");
+        assert_eq!(sorted[1].texture, 0);
+        assert_eq!(sorted[2].texture, 2);
         // A writer and a non-writer must not share a pipeline: the state differs.
         assert_ne!(sorted[0].pipeline, sorted[1].pipeline);
     }

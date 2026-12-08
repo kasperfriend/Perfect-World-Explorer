@@ -198,10 +198,92 @@ pub(crate) use nvidia_vrr::NvidiaVrrDetector;
 /// QueryPerformanceCounter; the final sub-millisecond wait is a short spin to
 /// avoid coarse scheduler wakeups. It is disabled whenever frame generation
 /// is not actually running.
+#[cfg(windows)]
+#[derive(Debug)]
+struct HighResolutionWaitTimer {
+    handle: *mut std::ffi::c_void,
+}
+
+#[cfg(windows)]
+impl HighResolutionWaitTimer {
+    fn new() -> Option<Self> {
+        // CREATE_WAITABLE_TIMER_HIGH_RESOLUTION is 0x2 and is available on
+        // Windows 10 1803+. Older Windows builds reject it; the caller then
+        // uses the original sleep-and-spin pacing path.
+        const CREATE_WAITABLE_TIMER_HIGH_RESOLUTION: u32 = 0x0000_0002;
+        const TIMER_ALL_ACCESS: u32 = 0x001F_0003;
+        let handle = unsafe {
+            CreateWaitableTimerExW(
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                TIMER_ALL_ACCESS,
+            )
+        };
+        (!handle.is_null()).then_some(Self { handle })
+    }
+
+    fn wait_until(&self, deadline: Instant) -> bool {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let ticks = remaining.as_nanos().saturating_add(99) / 100;
+        let ticks = ticks.min(i64::MAX as u128) as i64;
+        let due_time = -ticks.max(1);
+        let armed =
+            unsafe { SetWaitableTimer(self.handle, &due_time, 0, None, std::ptr::null_mut(), 0) };
+        if armed == 0 {
+            return false;
+        }
+        unsafe { WaitForSingleObject(self.handle, u32::MAX) == 0 }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for HighResolutionWaitTimer {
+    fn drop(&mut self) {
+        unsafe {
+            CancelWaitableTimer(self.handle);
+            CloseHandle(self.handle);
+        }
+    }
+}
+
+#[cfg(windows)]
+#[link(name = "kernel32")]
+extern "system" {
+    fn CreateWaitableTimerExW(
+        attributes: *mut std::ffi::c_void,
+        name: *const u16,
+        flags: u32,
+        access: u32,
+    ) -> *mut std::ffi::c_void;
+    fn SetWaitableTimer(
+        timer: *mut std::ffi::c_void,
+        due_time: *const i64,
+        period_ms: i32,
+        completion: Option<unsafe extern "system" fn(*mut std::ffi::c_void, u32, u32)>,
+        argument: *mut std::ffi::c_void,
+        resume: i32,
+    ) -> i32;
+    fn WaitForSingleObject(handle: *mut std::ffi::c_void, milliseconds: u32) -> u32;
+    fn CancelWaitableTimer(timer: *mut std::ffi::c_void) -> i32;
+    fn CloseHandle(handle: *mut std::ffi::c_void) -> i32;
+}
+
 #[derive(Debug, Default)]
 pub(crate) struct FramePacer {
     period: Option<Duration>,
     next_deadline: Option<Instant>,
+    /// EWMA of lateness after a high-resolution timer wake, in microseconds.
+    /// The next wake is armed this much plus a 50 us guard before its deadline.
+    timer_overshoot_avg_us: f64,
+    timer_overshoot_samples: u64,
+    timer_overshoot_max_us: f64,
+    /// Timing-channel samples are retained only while the user has enabled
+    /// TimingFrame diagnostics.
+    timer_overshoot_samples_us: Vec<f64>,
+    timer_report_since: Option<Instant>,
+    #[cfg(windows)]
+    high_resolution_timer: Option<HighResolutionWaitTimer>,
 }
 
 fn next_deadline_after(deadline: Instant, now: Instant, period: Duration) -> Instant {
@@ -245,11 +327,55 @@ impl FramePacer {
         let now = Instant::now();
         let deadline = self.next_deadline.unwrap_or(now);
         if deadline > now {
-            let coarse_deadline = deadline
-                .checked_sub(Duration::from_micros(750))
-                .unwrap_or(deadline);
-            if coarse_deadline > now {
-                std::thread::sleep(coarse_deadline - now);
+            let mut timer_waited = false;
+            #[cfg(windows)]
+            {
+                if self.high_resolution_timer.is_none() {
+                    self.high_resolution_timer = HighResolutionWaitTimer::new();
+                }
+                // Windows timer wakeups can be several hundred microseconds
+                // late. Start with a 450 us margin, then adapt to observed
+                // overshoot instead of leaving only 75 us for the final spin.
+                const MIN_EARLY_WAKE_US: u64 = 450;
+                const OVERSHOOT_GUARD_US: f64 = 50.0;
+                const MAX_EARLY_WAKE_US: f64 = 2_000.0;
+                let margin_us = (self.timer_overshoot_avg_us + OVERSHOOT_GUARD_US)
+                    .max(MIN_EARLY_WAKE_US as f64)
+                    .min(MAX_EARLY_WAKE_US) as u64;
+                let wake_deadline = deadline
+                    .checked_sub(Duration::from_micros(margin_us))
+                    .unwrap_or(deadline);
+                if let Some(timer) = self.high_resolution_timer.as_ref() {
+                    timer_waited = timer.wait_until(wake_deadline);
+                }
+                if timer_waited {
+                    let woke_at = Instant::now();
+                    let overshoot_us = woke_at
+                        .saturating_duration_since(wake_deadline)
+                        .as_secs_f64()
+                        * 1_000_000.0;
+                    self.timer_overshoot_avg_us = if self.timer_overshoot_samples == 0 {
+                        overshoot_us
+                    } else {
+                        self.timer_overshoot_avg_us * 0.8 + overshoot_us * 0.2
+                    };
+                    self.timer_overshoot_samples = self.timer_overshoot_samples.saturating_add(1);
+                    self.timer_overshoot_max_us = self.timer_overshoot_max_us.max(overshoot_us);
+                    self.report_timer_overshoot(overshoot_us, margin_us as f64);
+                } else {
+                    // A timer can fail to arm even after creation (for example,
+                    // when the OS rejects the high-resolution flag at runtime).
+                    // Drop it and retain the known-good scheduler fallback.
+                    self.high_resolution_timer = None;
+                }
+            }
+            if !timer_waited {
+                let coarse_deadline = deadline
+                    .checked_sub(Duration::from_micros(750))
+                    .unwrap_or(deadline);
+                if coarse_deadline > Instant::now() {
+                    std::thread::sleep(coarse_deadline - Instant::now());
+                }
             }
             while Instant::now() < deadline {
                 std::hint::spin_loop();
@@ -261,6 +387,43 @@ impl FramePacer {
         // add a full interval after a single slow frame and shift the phase.
         self.next_deadline = Some(next_deadline_after(deadline, finished, period));
         finished.duration_since(now).as_secs_f64() * 1000.0
+    }
+
+    #[cfg(windows)]
+    fn report_timer_overshoot(&mut self, overshoot_us: f64, margin_us: f64) {
+        if !crate::diagnostics::enabled(crate::diagnostics::Channel::TimingFrame) {
+            return;
+        }
+        let now = Instant::now();
+        self.timer_overshoot_samples_us.push(overshoot_us);
+        let since = *self.timer_report_since.get_or_insert(now);
+        if now.duration_since(since).as_secs_f64() < 1.0 {
+            return;
+        }
+        self.timer_overshoot_samples_us.sort_by(f64::total_cmp);
+        let n = self.timer_overshoot_samples_us.len().max(1) as f64;
+        let average = self.timer_overshoot_samples_us.iter().sum::<f64>() / n;
+        let percentile = |p: f64| {
+            if self.timer_overshoot_samples_us.is_empty() {
+                0.0
+            } else {
+                let index =
+                    ((self.timer_overshoot_samples_us.len() - 1) as f64 * p).ceil() as usize;
+                self.timer_overshoot_samples_us[index]
+            }
+        };
+        crate::diag!(
+            TimingFrame,
+            "Frame-pacing timer wake overshoot: {:.0} us avg / {:.0} p95 / {:.0} p99 / {:.0} max; next early-wake margin {:.0} us",
+            average,
+            percentile(0.95),
+            percentile(0.99),
+            self.timer_overshoot_max_us,
+            margin_us
+        );
+        self.timer_overshoot_samples_us.clear();
+        self.timer_overshoot_max_us = 0.0;
+        self.timer_report_since = Some(now);
     }
 }
 

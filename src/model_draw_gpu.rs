@@ -227,7 +227,11 @@ pub struct Draw {
     alpha_receiver: Option<std::sync::Arc<raster::Receiver>>,
     cluster_lighting: std::sync::Arc<raster::ClusterLightingBuffers>,
     alpha_cluster_lighting: Option<std::sync::Arc<raster::ClusterLightingBuffers>>,
-    cluster_lighting_hash: std::cell::Cell<Option<u64>>,
+    /// Exact cached inputs avoid rebuilding one-model light clusters on static frames.
+    cluster_lighting_bounds: std::cell::Cell<Option<[[u32; 3]; 2]>>,
+    cluster_lighting_candidates: std::cell::RefCell<Vec<crate::model_frame_gpu::ClusterLight>>,
+    cluster_lighting_selected_scratch:
+        std::cell::RefCell<Vec<crate::model_frame_gpu::ClusterLight>>,
     /// Indexed by prepared-mesh position; `None` is a hidden queue mesh.
     meshes: Vec<Option<Mesh>>,
     /// Pose index each retained mesh was built from, in the same order as
@@ -273,6 +277,8 @@ pub struct Draw {
     scratch_vertices: std::cell::RefCell<Vec<raster::Vertex>>,
     /// Palette identities already uploaded during the current pose update.
     palette_upload_scratch: Vec<(usize, usize)>,
+    /// GPU-skinned mesh indices awaiting the frame-wide skinning pass.
+    gpu_skin_mesh_scratch: Vec<usize>,
     /// Per-mesh compute constants share one aligned allocation and one upload.
     skin_params_buffer: std::sync::Arc<crate::mem_stats::TrackedGpuBuffer>,
     skin_params_stride: u64,
@@ -960,7 +966,11 @@ impl Draw {
             alpha_receiver,
             cluster_lighting,
             alpha_cluster_lighting,
-            cluster_lighting_hash: std::cell::Cell::new(None),
+            cluster_lighting_bounds: std::cell::Cell::new(None),
+            cluster_lighting_candidates: std::cell::RefCell::new(Vec::with_capacity(16)),
+            cluster_lighting_selected_scratch: std::cell::RefCell::new(Vec::with_capacity(
+                crate::model_frame_gpu::MAX_CLUSTER_LIGHTS,
+            )),
             meshes,
             pose_of,
             alpha_meshes,
@@ -995,6 +1005,7 @@ impl Draw {
                     .unwrap_or(0),
             )),
             palette_upload_scratch: Vec::with_capacity(shared_skin_palettes.len()),
+            gpu_skin_mesh_scratch: Vec::with_capacity(prepared.len()),
             skin_params_buffer,
             skin_params_stride,
             skin_params_upload_scratch: std::cell::RefCell::new(vec![
@@ -1044,33 +1055,46 @@ impl Draw {
         bounds: crate::model_frame_gpu::ClusterBounds,
         candidates: &[crate::model_frame_gpu::ClusterLight],
     ) -> Result<(), String> {
-        let (headers, indices) = crate::model_frame_gpu::ClusteredLightData::build(
+        // Bounds and candidates are compared exactly (including float bit
+        // patterns), so a cache hit cannot hide a light-selection change.
+        let bounds_key = [bounds.min.map(f32::to_bits), bounds.max.map(f32::to_bits)];
+        {
+            let cached = self.cluster_lighting_candidates.borrow();
+            let same_candidates = cached.len() == candidates.len()
+                && cached
+                    .iter()
+                    .zip(candidates)
+                    .all(|(left, right)| bytemuck::bytes_of(left) == bytemuck::bytes_of(right));
+            if self.cluster_lighting_bounds.get() == Some(bounds_key) && same_candidates {
+                return Ok(());
+            }
+        }
+
+        let (_headers, indices) = crate::model_frame_gpu::ClusteredLightData::build(
             &[bounds],
             candidates,
             crate::model_frame_gpu::MAX_CLUSTER_LIGHTS,
         )?;
-        let selected: Vec<_> = indices
-            .iter()
-            .map(|&index| {
+        let mut selected = self.cluster_lighting_selected_scratch.borrow_mut();
+        selected.clear();
+        selected.reserve(indices.len());
+        for &index in &indices {
+            selected.push(
                 candidates
                     .get(index as usize)
                     .copied()
-                    .ok_or("cluster builder returned an invalid light index")
-            })
-            .collect::<Result<_, _>>()?;
-        let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        use std::hash::Hasher;
-        hasher.write(bytemuck::cast_slice(&headers));
-        hasher.write(bytemuck::cast_slice(&selected));
-        let hash = hasher.finish();
-        if self.cluster_lighting_hash.get() == Some(hash) {
-            return Ok(());
+                    .ok_or("cluster builder returned an invalid light index")?,
+            );
         }
         self.cluster_lighting.update(queue, &selected)?;
         if let Some(alpha) = self.alpha_cluster_lighting.as_ref() {
             alpha.update(queue, &selected)?;
         }
-        self.cluster_lighting_hash.set(Some(hash));
+
+        let mut cached = self.cluster_lighting_candidates.borrow_mut();
+        cached.clear();
+        cached.extend_from_slice(candidates);
+        self.cluster_lighting_bounds.set(Some(bounds_key));
         Ok(())
     }
 
@@ -1409,21 +1433,39 @@ impl Draw {
         poses: &[PosedMesh],
         frame: Frame,
     ) -> Result<(), String> {
+        self.prepare_posed_staged(upload, asset, poses, frame)?;
+        self.dispatch_pending_gpu_skin(upload.encoder_mut())
+    }
+
+    /// Prepare all per-draw uploads but leave compute dispatches queued for the
+    /// world-level batch. This lets every model share one pass per skinning stage.
+    pub(crate) fn prepare_posed_staged(
+        &mut self,
+        upload: &mut raster::UploadContext<'_>,
+        asset: &ModelAsset,
+        poses: &[PosedMesh],
+        frame: Frame,
+    ) -> Result<f64, String> {
         if frame.blend_enabled != self.blend_enabled {
             return Err("model pass blending changed; rebuild its pipeline".into());
         }
         let slot = frame.uniform_slot();
         self.active_uniform_slot
             .store(slot as u32, Ordering::Relaxed);
+        let constants_dirty = self.last_frames.borrow()[slot] != Some(frame);
         let original = asset.descriptor.render_settings().original_color;
 
-        // Validate every retained pose and cache all material parameters before
-        // the first GPU write. Constant scratch is reused across camera turns.
+        // Validate every pose before the first upload. Camera/material constants
+        // are rebuilt only when this view's exact Frame key has changed.
         let mut constants = self.constant_scratch.borrow_mut();
         constants.clear();
+        self.palette_upload_scratch.clear();
+        self.gpu_skin_mesh_scratch.clear();
         for (index, gpu) in self.meshes.iter().enumerate() {
             let Some(gpu) = gpu else {
-                constants.push(raster::Params::zeroed());
+                if constants_dirty {
+                    constants.push(raster::Params::zeroed());
+                }
                 continue;
             };
             let pose = self
@@ -1437,105 +1479,176 @@ impl Draw {
             {
                 return Err("model pose no longer matches the retained draw".into());
             }
-            let skin = asset.skins.get(pose.skin).ok_or("missing retained skin")?;
-            let source = skin
-                .data
-                .meshes
-                .get(pose.mesh)
-                .ok_or("missing retained mesh")?;
-            let material = usize::try_from(source.material)
-                .ok()
-                .and_then(|i| skin.data.materials.get(i))
-                .ok_or("missing retained material")?;
-            let color = if gpu.face_shader.is_some() {
-                u32::MAX
-            } else {
-                asset.mesh_color(pose.skin, pose.mesh, original)
-            };
-            constants.push(frame.params(
-                material,
-                color,
-                gpu.diffuse_alpha_only,
-                gpu.face_shader.as_ref(),
-            )?);
-        }
-
-        // Queue writes copy their bytes before returning, so one vertex staging
-        // Vec can serve every mesh without allocating a Vec per submesh.
-        let scratch = self.scratch_vertices.get_mut();
-        let mut has_gpu_skin = false;
-        {
-            let uploaded_palettes = &mut self.palette_upload_scratch;
-            uploaded_palettes.clear();
-            for (index, gpu) in self.meshes.iter().enumerate() {
-                let Some(gpu) = gpu else {
-                    continue;
-                };
-                let pose = &poses[self.pose_of[index]];
-                if let Some(gpu_skin) = &pose.gpu_skin {
-                    let palette_key = std::sync::Arc::as_ptr(&gpu_skin.remap) as usize;
-                    if !uploaded_palettes.iter().any(|(key, _)| *key == palette_key) {
-                        self.receiver
-                            .update_skin_palette_staged(upload, &gpu.mesh, gpu_skin)?;
-                        uploaded_palettes.push((palette_key, index));
-                    }
-                    has_gpu_skin = true;
+            if constants_dirty {
+                let skin = asset.skins.get(pose.skin).ok_or("missing retained skin")?;
+                let source = skin
+                    .data
+                    .meshes
+                    .get(pose.mesh)
+                    .ok_or("missing retained mesh")?;
+                let material = usize::try_from(source.material)
+                    .ok()
+                    .and_then(|i| skin.data.materials.get(i))
+                    .ok_or("missing retained material")?;
+                let color = if gpu.face_shader.is_some() {
+                    u32::MAX
                 } else {
-                    let source = &asset.skins[pose.skin].data.meshes[pose.mesh];
-                    scratch.clear();
-                    scratch.extend(source.vertices.iter().zip(&pose.vertices).map(
-                        |(source, posed)| raster::Vertex {
-                            position: posed.position,
-                            normal: posed.normal,
-                            uv: source.uv,
-                            fog: frame.vertex_fog,
-                        },
-                    ));
-                    gpu.mesh.update_staged(upload, scratch)?;
-                }
+                    asset.mesh_color(pose.skin, pose.mesh, original)
+                };
+                constants.push(frame.params(
+                    material,
+                    color,
+                    gpu.diffuse_alpha_only,
+                    gpu.face_shader.as_ref(),
+                )?);
             }
         }
-        self.write_uniforms_staged(upload, slot, &constants)?;
+
+        // Validation and material-constant construction above are model prep.
+        // Measure vertex/palette/uniform staging work independently.
+        let staged_upload_started = std::time::Instant::now();
+        if constants_dirty {
+            self.write_uniforms_staged(upload, slot, &constants)?;
+        }
+
+        // All model uploads share the caller's StagingBelt. Palette and skin
+        // parameters stay per resource, but no per-model queue.write_buffer is
+        // needed on the production path.
+        let scratch = self.scratch_vertices.get_mut();
+        let uploaded_palettes = &mut self.palette_upload_scratch;
+        let mut has_gpu_skin = false;
+        for (index, gpu) in self.meshes.iter().enumerate() {
+            let Some(gpu) = gpu else {
+                continue;
+            };
+            let pose = &poses[self.pose_of[index]];
+            if let Some(gpu_skin) = &pose.gpu_skin {
+                let palette_key = std::sync::Arc::as_ptr(&gpu_skin.remap) as usize;
+                if !uploaded_palettes.iter().any(|(key, _)| *key == palette_key) {
+                    self.receiver
+                        .update_skin_palette_staged(upload, &gpu.mesh, gpu_skin)?;
+                    uploaded_palettes.push((palette_key, index));
+                }
+                self.gpu_skin_mesh_scratch.push(index);
+                has_gpu_skin = true;
+            } else {
+                let source = &asset.skins[pose.skin].data.meshes[pose.mesh];
+                scratch.clear();
+                scratch.extend(source.vertices.iter().zip(&pose.vertices).map(
+                    |(source, posed)| raster::Vertex {
+                        position: posed.position,
+                        normal: posed.normal,
+                        uv: source.uv,
+                        fog: frame.vertex_fog,
+                    },
+                ));
+                gpu.mesh.update_staged(upload, scratch)?;
+            }
+        }
         if has_gpu_skin {
             self.write_skin_params_batch_staged(upload, poses, frame.vertex_fog)?;
         }
-        if has_gpu_skin {
-            let mut animation_pass = self
-                .receiver
-                .begin_animation_compute_pass(upload.encoder_mut());
-            for &(_, index) in self.palette_upload_scratch.iter() {
-                let gpu = self.meshes[index]
-                    .as_ref()
-                    .ok_or("GPU animation batch lost its retained mesh")?;
-                self.receiver
-                    .dispatch_animation(&mut animation_pass, &gpu.mesh)?;
-            }
-        }
-        if has_gpu_skin {
-            let mut pose_pass = self.receiver.begin_pose_compute_pass(upload.encoder_mut());
-            for &(_, index) in self.palette_upload_scratch.iter() {
-                let gpu = self.meshes[index]
-                    .as_ref()
-                    .ok_or("GPU hierarchy batch lost its retained mesh")?;
-                self.receiver
-                    .dispatch_pose_hierarchy(&mut pose_pass, &gpu.mesh)?;
-            }
-        }
-        if has_gpu_skin {
-            let mut pass = self.receiver.begin_skin_compute_pass(upload.encoder_mut());
-            for (index, gpu) in self.meshes.iter().enumerate() {
-                let Some(gpu) = gpu else {
-                    continue;
-                };
-                let pose = &poses[self.pose_of[index]];
-                if pose.gpu_skin.is_some() {
-                    self.receiver.dispatch_skin(&mut pass, &gpu.mesh)?;
-                }
-            }
-        }
         self.last_frames.borrow_mut()[slot] = Some(frame);
+        Ok(staged_upload_started.elapsed().as_secs_f64() * 1000.0)
+    }
+
+    pub(crate) fn has_pending_gpu_skin(&self) -> bool {
+        !self.gpu_skin_mesh_scratch.is_empty()
+    }
+
+    pub(crate) fn skin_receiver_id(&self) -> usize {
+        std::sync::Arc::as_ptr(&self.receiver) as usize
+    }
+
+    pub(crate) fn begin_animation_batch<'a>(
+        &'a self,
+        encoder: &'a mut wgpu::CommandEncoder,
+    ) -> wgpu::ComputePass<'a> {
+        self.receiver.begin_animation_compute_pass(encoder)
+    }
+
+    pub(crate) fn dispatch_animation_batch<'a>(
+        &'a self,
+        pass: &mut wgpu::ComputePass<'a>,
+    ) -> Result<(), String> {
+        for &(_, index) in &self.palette_upload_scratch {
+            let gpu = self.meshes[index]
+                .as_ref()
+                .ok_or("GPU animation batch lost its retained mesh")?;
+            self.receiver.dispatch_animation(pass, &gpu.mesh)?;
+        }
         Ok(())
     }
+
+    pub(crate) fn begin_pose_batch<'a>(
+        &'a self,
+        encoder: &'a mut wgpu::CommandEncoder,
+    ) -> wgpu::ComputePass<'a> {
+        self.receiver.begin_pose_compute_pass(encoder)
+    }
+
+    pub(crate) fn dispatch_pose_batch<'a>(
+        &'a self,
+        pass: &mut wgpu::ComputePass<'a>,
+    ) -> Result<(), String> {
+        for &(_, index) in &self.palette_upload_scratch {
+            let gpu = self.meshes[index]
+                .as_ref()
+                .ok_or("GPU hierarchy batch lost its retained mesh")?;
+            self.receiver.dispatch_pose_hierarchy(pass, &gpu.mesh)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn begin_skin_batch<'a>(
+        &'a self,
+        encoder: &'a mut wgpu::CommandEncoder,
+    ) -> wgpu::ComputePass<'a> {
+        self.receiver.begin_skin_compute_pass(encoder)
+    }
+
+    pub(crate) fn dispatch_skin_batch<'a>(
+        &'a self,
+        pass: &mut wgpu::ComputePass<'a>,
+    ) -> Result<(), String> {
+        for &index in &self.gpu_skin_mesh_scratch {
+            let gpu = self.meshes[index]
+                .as_ref()
+                .ok_or("GPU skin batch lost its retained mesh")?;
+            self.receiver.dispatch_skin(pass, &gpu.mesh)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn clear_pending_gpu_skin(&mut self) {
+        self.palette_upload_scratch.clear();
+        self.gpu_skin_mesh_scratch.clear();
+    }
+
+    pub(crate) fn dispatch_pending_gpu_skin(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+    ) -> Result<(), String> {
+        if !self.has_pending_gpu_skin() {
+            self.clear_pending_gpu_skin();
+            return Ok(());
+        }
+        {
+            let mut pass = self.begin_animation_batch(encoder);
+            self.dispatch_animation_batch(&mut pass)?;
+        }
+        {
+            let mut pass = self.begin_pose_batch(encoder);
+            self.dispatch_pose_batch(&mut pass)?;
+        }
+        {
+            let mut pass = self.begin_skin_batch(encoder);
+            self.dispatch_skin_batch(&mut pass)?;
+        }
+        self.clear_pending_gpu_skin();
+        Ok(())
+    }
+
     pub fn update_posed_gpu(
         &mut self,
         queue: &wgpu::Queue,
@@ -1550,6 +1663,7 @@ impl Draw {
         let slot = frame.uniform_slot();
         self.active_uniform_slot
             .store(slot as u32, Ordering::Relaxed);
+        let constants_dirty = self.last_frames.borrow()[slot] != Some(frame);
         let original = asset.descriptor.render_settings().original_color;
 
         // Validate every retained pose and cache all material parameters before
@@ -1558,7 +1672,9 @@ impl Draw {
         constants.clear();
         for (index, gpu) in self.meshes.iter().enumerate() {
             let Some(gpu) = gpu else {
-                constants.push(raster::Params::zeroed());
+                if constants_dirty {
+                    constants.push(raster::Params::zeroed());
+                }
                 continue;
             };
             let pose = self
@@ -1572,27 +1688,29 @@ impl Draw {
             {
                 return Err("model pose no longer matches the retained draw".into());
             }
-            let skin = asset.skins.get(pose.skin).ok_or("missing retained skin")?;
-            let source = skin
-                .data
-                .meshes
-                .get(pose.mesh)
-                .ok_or("missing retained mesh")?;
-            let material = usize::try_from(source.material)
-                .ok()
-                .and_then(|i| skin.data.materials.get(i))
-                .ok_or("missing retained material")?;
-            let color = if gpu.face_shader.is_some() {
-                u32::MAX
-            } else {
-                asset.mesh_color(pose.skin, pose.mesh, original)
-            };
-            constants.push(frame.params(
-                material,
-                color,
-                gpu.diffuse_alpha_only,
-                gpu.face_shader.as_ref(),
-            )?);
+            if constants_dirty {
+                let skin = asset.skins.get(pose.skin).ok_or("missing retained skin")?;
+                let source = skin
+                    .data
+                    .meshes
+                    .get(pose.mesh)
+                    .ok_or("missing retained mesh")?;
+                let material = usize::try_from(source.material)
+                    .ok()
+                    .and_then(|i| skin.data.materials.get(i))
+                    .ok_or("missing retained material")?;
+                let color = if gpu.face_shader.is_some() {
+                    u32::MAX
+                } else {
+                    asset.mesh_color(pose.skin, pose.mesh, original)
+                };
+                constants.push(frame.params(
+                    material,
+                    color,
+                    gpu.diffuse_alpha_only,
+                    gpu.face_shader.as_ref(),
+                )?);
+            }
         }
 
         // Queue writes copy their bytes before returning, so one vertex staging
@@ -1628,7 +1746,9 @@ impl Draw {
                 gpu.mesh.update(queue, scratch)?;
             }
         }
-        self.write_uniforms(queue, slot, &constants)?;
+        if constants_dirty {
+            self.write_uniforms(queue, slot, &constants)?;
+        }
         if has_gpu_skin {
             self.write_skin_params_batch(queue, poses, frame.vertex_fog)?;
         }

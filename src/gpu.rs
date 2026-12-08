@@ -220,6 +220,116 @@ impl FrameSnapshot {
         crate::scenery_visibility::secondary_view(pass, self.elapsed)
     }
 }
+/// Cache egui's CPU tessellation when an immediate-mode frame produces
+/// exactly the same clipped shapes. The UI still runs every frame (so input,
+/// animation and game-state changes are observed), but static menus and HUD
+/// geometry do not need to be tessellated repeatedly.
+const EGUI_MISS_BYPASS_AFTER: u8 = 30;
+const EGUI_MISS_BYPASS_FRAMES: u8 = 60;
+
+#[derive(Default)]
+struct EguiTessellationCache {
+    shapes: Option<Vec<egui::epaint::ClippedShape>>,
+    jobs: Vec<egui::epaint::ClippedPrimitive>,
+    pixels_per_point_bits: u32,
+    size_in_pixels: [u32; 2],
+    consecutive_misses: u8,
+    bypass_frames_left: u8,
+    hits: u64,
+    misses: u64,
+    bypass_frames: u64,
+    report_since: Option<Instant>,
+}
+
+impl EguiTessellationCache {
+    fn get_or_tessellate<'a>(
+        &'a mut self,
+        context: &egui::Context,
+        shapes: Vec<egui::epaint::ClippedShape>,
+        pixels_per_point: f32,
+        size_in_pixels: [u32; 2],
+        force_refresh: bool,
+    ) -> &'a [egui::epaint::ClippedPrimitive] {
+        let pixels_per_point_bits = pixels_per_point.to_bits();
+        let bypass_compare = self.bypass_frames_left > 0;
+        if bypass_compare {
+            self.bypass_frames_left -= 1;
+            self.bypass_frames += 1;
+        }
+        let unchanged = !force_refresh
+            && !bypass_compare
+            && self.pixels_per_point_bits == pixels_per_point_bits
+            && self.size_in_pixels == size_in_pixels
+            && self
+                .shapes
+                .as_deref()
+                .is_some_and(|cached| cached == shapes.as_slice());
+        if unchanged {
+            self.hits = self.hits.saturating_add(1);
+            self.consecutive_misses = 0;
+            self.report_if_due();
+            return &self.jobs;
+        }
+
+        self.misses = self.misses.saturating_add(1);
+        if !force_refresh && !bypass_compare {
+            self.consecutive_misses = self.consecutive_misses.saturating_add(1);
+            if self.consecutive_misses >= EGUI_MISS_BYPASS_AFTER {
+                self.bypass_frames_left = EGUI_MISS_BYPASS_FRAMES;
+                self.consecutive_misses = 0;
+            }
+        } else if !bypass_compare {
+            self.consecutive_misses = 0;
+        }
+
+        if bypass_compare {
+            // Dynamic HUDs commonly change a few glyphs every frame. During
+            // bypass, skip both the O(shape-tree) equality walk and the retained
+            // deep clone; the next cache window starts with a fresh comparison.
+            self.jobs = context.tessellate(shapes, pixels_per_point);
+            self.shapes = None;
+        } else {
+            // Clone only when retaining a comparison key for the next frame.
+            self.jobs = context.tessellate(shapes.clone(), pixels_per_point);
+            self.shapes = Some(shapes);
+        }
+        self.pixels_per_point_bits = pixels_per_point_bits;
+        self.size_in_pixels = size_in_pixels;
+        self.report_if_due();
+        &self.jobs
+    }
+
+    fn report_if_due(&mut self) {
+        if !crate::diagnostics::enabled(crate::diagnostics::Channel::TimingFrame) {
+            return;
+        }
+        let now = Instant::now();
+        let since = *self.report_since.get_or_insert(now);
+        if now.duration_since(since).as_secs_f64() < 1.0 {
+            return;
+        }
+        let total = self.hits.saturating_add(self.misses);
+        let hit_rate = if total == 0 {
+            0.0
+        } else {
+            self.hits as f64 * 100.0 / total as f64
+        };
+        crate::diag!(
+            TimingFrame,
+            "egui tessellation cache: {} hits, {} misses ({:.1}% hit rate), {} compare/clone bypass frames; {} bypass frames remain",
+            self.hits,
+            self.misses,
+            hit_rate,
+            self.bypass_frames,
+            self.bypass_frames_left
+        );
+        self.hits = 0;
+        self.misses = 0;
+        self.bypass_frames = 0;
+        self.report_since = Some(now);
+    }
+}
+
 fn minimap_matrix(x: f32, z: f32, range: f32) -> Mat4 {
     let eye = Vec3::new(x, 10000., z);
     // Game world +Z is north. Flip horizontal clip space because the
@@ -257,6 +367,31 @@ fn water_scissor_ndc_rect(extent: (u32, u32), scissor: Option<[u32; 4]>) -> Opti
         1. - 2. * (y + height) as f32 / h,
         1. - 2. * y as f32 / h,
     ])
+}
+
+/// Clip-space transform that maps a water scissor's NDC sub-rectangle to the
+/// full [-1, 1] viewport. Use the same crop for CPU planes and terrain compute.
+fn scissor_crop_matrix(ndc_rect: [f32; 4]) -> Mat4 {
+    let [x0, x1, y0, y1] = ndc_rect;
+    let cx = (x0 + x1) * 0.5;
+    let cy = (y0 + y1) * 0.5;
+    let hx = ((x1 - x0) * 0.5).max(1.0e-6);
+    let hy = ((y1 - y0) * 0.5).max(1.0e-6);
+    Mat4::from_cols(
+        Vec4::new(1.0 / hx, 0.0, 0.0, 0.0),
+        Vec4::new(0.0, 1.0 / hy, 0.0, 0.0),
+        Vec4::Z,
+        Vec4::new(-cx / hx, -cy / hy, 0.0, 1.0),
+    )
+}
+
+/// Crop a view frustum to the NDC rectangle that the water surface can sample.
+/// The crop is applied in clip space before plane extraction, matching the
+/// raster scissor while preserving its existing margin.
+fn scissor_frustum(matrix: Mat4, ndc_rect: [f32; 4]) -> [[f32; 4]; 6] {
+    crate::world_objects::frustum_planes_from_matrix(
+        (scissor_crop_matrix(ndc_rect) * matrix).to_cols_array(),
+    )
 }
 
 fn scale_water_scissor(
@@ -844,6 +979,7 @@ impl FramePacingBudget {
         if !collect_diagnostics {
             return;
         }
+        crate::perf_timing::frame();
         let valid_interval = interval_ms.is_finite() && interval_ms > 0.0;
         let values = [
             if valid_interval { interval_ms } else { 0.0 },
@@ -955,6 +1091,7 @@ impl FramePacingBudget {
         self.phase_max_ms = [0.0; 9];
         self.interval_samples.clear();
         self.total_samples.clear();
+        crate::perf_timing::report_interval();
         self.since = Some(Instant::now());
     }
 }
@@ -3090,10 +3227,10 @@ struct Renderer {
     /// Last timestamp `raywatcher-diag.log` was written (reset when checkbox is turned off).
     raywatcher_diag_last_write: Option<std::time::Instant>,
     /// Temporally smoothed world-effect point lights keyed by 8u world cells to stop particle flicker.
-    raywatcher_eff_light_cache: std::collections::HashMap<(i32, i32, i32), CachedEffectLight>,
+    raywatcher_eff_light_cache: ahash::AHashMap<(i32, i32, i32), CachedEffectLight>,
     /// Reusable per-frame effect-light clusters and membership set.
-    raywatcher_eff_light_clusters: std::collections::HashMap<(i32, i32, i32), EffectLightCluster>,
-    raywatcher_eff_light_seen: std::collections::HashSet<(i32, i32, i32)>,
+    raywatcher_eff_light_clusters: ahash::AHashMap<(i32, i32, i32), EffectLightCluster>,
+    raywatcher_eff_light_seen: ahash::AHashSet<(i32, i32, i32)>,
     /// Reusable Raywatcher visibility and point-light staging buffers.
     raywatcher_water_scratch: Vec<crate::modules::raywatcher::harvest::WaterSurface>,
     raywatcher_point_light_candidates: Vec<(f32, crate::modules::raywatcher::frame::PointLight)>,
@@ -4185,9 +4322,9 @@ impl Renderer {
             raywatcher_harvest: crate::modules::raywatcher::harvest::Harvester::new(),
             raywatcher_worst_frame_ms: 0.0,
             raywatcher_diag_last_write: None,
-            raywatcher_eff_light_cache: std::collections::HashMap::new(),
-            raywatcher_eff_light_clusters: std::collections::HashMap::with_capacity(64),
-            raywatcher_eff_light_seen: std::collections::HashSet::with_capacity(64),
+            raywatcher_eff_light_cache: ahash::AHashMap::new(),
+            raywatcher_eff_light_clusters: ahash::AHashMap::with_capacity(64),
+            raywatcher_eff_light_seen: ahash::AHashSet::with_capacity(64),
             raywatcher_water_scratch: Vec::with_capacity(16),
             raywatcher_point_light_candidates: Vec::with_capacity(64),
             raywatcher_effect_light_candidates: Vec::with_capacity(64),
@@ -4932,6 +5069,11 @@ impl Renderer {
     }
     fn prepare_opaque_culling(
         device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        format: wgpu::TextureFormat,
+        regular_pipeline: &wgpu::RenderPipeline,
+        sdr_pipeline: &wgpu::RenderPipeline,
+        world_pages: &[crate::world_objects::GpuPage],
         world_done: bool,
         world_draw_cmds: &mut [crate::world_objects::WorldDrawList;
                  crate::world_objects::WORLD_VIEWS],
@@ -4939,21 +5081,69 @@ impl Renderer {
         encoder: &mut wgpu::CommandEncoder,
         pass_kind: Pass,
         frustum: &[[f32; 4]; 6],
+        cull_slot: usize,
+        reflected: bool,
         hiz: Option<(&crate::hiz::Pyramid, [[f32; 4]; 4])>,
     ) {
         let slot = crate::world_objects::GpuPage::world_view_slot(pass_kind);
         if world_done {
             let list = &mut world_draw_cmds[slot];
             crate::world_objects::GpuPage::prepare_world_culled(
-                device, encoder, list, frustum, false, hiz,
+                device, queue, encoder, list, frustum, false, cull_slot, hiz,
             );
-            crate::world_objects::GpuPage::prepare_world_culled(
-                device, encoder, list, frustum, true, hiz,
+            crate::world_objects::GpuPage::prepare_world_culled_bundles(
+                device,
+                format,
+                regular_pipeline,
+                sdr_pipeline,
+                world_pages,
+                list,
+                frustum,
+                false,
+                reflected,
             );
+            // No SDR commands means no SDR output preparation, bind group or
+            // compute dispatch; the draw path has the same early-out.
+            if list.any_sdr {
+                crate::world_objects::GpuPage::prepare_world_culled(
+                    device, queue, encoder, list, frustum, true, cull_slot, hiz,
+                );
+                crate::world_objects::GpuPage::prepare_world_culled_bundles(
+                    device,
+                    format,
+                    regular_pipeline,
+                    sdr_pipeline,
+                    world_pages,
+                    list,
+                    frustum,
+                    true,
+                    reflected,
+                );
+            }
         } else {
             for page in local_pages {
                 page.prepare_selected_culled(device, pass_kind, frustum, false);
+                page.prepare_selected_culled_bundles(
+                    device,
+                    format,
+                    regular_pipeline,
+                    sdr_pipeline,
+                    pass_kind,
+                    frustum,
+                    false,
+                    reflected,
+                );
                 page.prepare_selected_culled(device, pass_kind, frustum, true);
+                page.prepare_selected_culled_bundles(
+                    device,
+                    format,
+                    regular_pipeline,
+                    sdr_pipeline,
+                    pass_kind,
+                    frustum,
+                    true,
+                    reflected,
+                );
             }
         }
     }
@@ -5082,7 +5272,7 @@ impl Renderer {
         p.draw_indexed(self.terrain_end..local_end, 0, 0..1);
         if !self.world_done {
             for page in &self.local_pages {
-                page.draw_selected_culled(&mut p, reflected, pass_kind, frustum, false);
+                page.draw_selected_culled(&mut p, reflected, pass_kind, frustum, false, true);
             }
         }
         // Do not submit world pages on top of the same locally streamed
@@ -5100,6 +5290,7 @@ impl Renderer {
                 reflected,
                 frustum,
                 false,
+                true,
             );
         }
         // The `.sdr.` water/lava curtains draw in their own blended pass over
@@ -5116,7 +5307,7 @@ impl Renderer {
         p.draw_indexed(self.terrain_end..local_end, 0, 0..1);
         if !self.world_done {
             for page in &self.local_pages {
-                page.draw_selected_culled(&mut p, reflected, pass_kind, frustum, true);
+                page.draw_selected_culled(&mut p, reflected, pass_kind, frustum, true, true);
             }
         }
         if self.world_done {
@@ -5127,6 +5318,7 @@ impl Renderer {
                 &mut p,
                 reflected,
                 frustum,
+                true,
                 true,
             );
         }
@@ -5189,7 +5381,7 @@ impl Renderer {
             // mirror/refraction frustum. Hook parents remain exempt in World.
             models.set_pose_culling(true);
             models.set_keep_unbounded(crate::objects::unbounded_textures());
-            models.update_pass_gpu(
+            let mut update_timing = models.update_pass_gpu(
                 &self.device,
                 &self.queue,
                 encoder,
@@ -5221,7 +5413,28 @@ impl Renderer {
                 timestamp_writes: None,
                 occlusion_query_set: None,
             });
+            let model_render_started = Instant::now();
             models.draw(&mut pass);
+            update_timing.model_render_pass_encode_ms =
+                model_render_started.elapsed().as_secs_f64() * 1000.0;
+            crate::diag!(
+                TimingFrame,
+                "models {:?}: pose advance {:.3} ms ({} owners, {} workers); effect simulation {:.3} ms ({} owners, {} workers, {} quads); effect upload {:.3} ms; per-model prep {:.3} ms; staged uploads {:.3} ms; skin compute record {:.3} ms; model render encode {:.3} ms; model update/visibility encode {:.3} ms",
+                view,
+                update_timing.pose_advance_ms,
+                update_timing.pose_owners_visited,
+                update_timing.pose_workers_used,
+                update_timing.effect_simulation_ms,
+                update_timing.effect_owners_advanced,
+                update_timing.effect_workers_used,
+                update_timing.effect_quads_produced,
+                update_timing.effect_upload_ms,
+                update_timing.model_prepare_ms,
+                update_timing.model_staged_upload_ms,
+                update_timing.model_skin_compute_record_ms,
+                update_timing.model_render_pass_encode_ms,
+                update_timing.model_draw_encode_ms
+            );
         }
         // The sheets' own motion, in a pass of its own: their vector goes into the
         // object-motion attachment, which the shared pass substitutes where a
@@ -5386,6 +5599,11 @@ impl Renderer {
             .update_resident_frustum(&self.queue, &mut e, frustum);
         Self::prepare_opaque_culling(
             &self.device,
+            &self.queue,
+            self.shared.format,
+            &self.shared.scenery_pipeline,
+            &self.shared.sdr_blend_pipeline,
+            &self.world_pages,
             self.world_done,
             &mut self.world_draw_cmds,
             &mut self.local_pages,
@@ -5396,6 +5614,8 @@ impl Renderer {
                 Pass::Minimap
             },
             &frustum,
+            1,
+            false,
             None,
         );
         self.draw_opaque(
@@ -5565,18 +5785,40 @@ impl Renderer {
     /// Culls both terrain meshes for the water reflection's mirrored view
     /// (`matrix * flip`) and queues those records. The symmetry plane is the
     /// water height, so this runs once per reflected submit.
-    fn queue_reflected_runs(&mut self, matrix: Mat4, encoder: &mut wgpu::CommandEncoder) {
+    fn queue_reflected_runs(
+        &mut self,
+        matrix: Mat4,
+        extent: (u32, u32),
+        scissor: Option<[u32; 4]>,
+        encoder: &mut wgpu::CommandEncoder,
+    ) {
+        let rect = water_scissor_ndc_rect(extent, scissor);
+        let culling_matrix = rect
+            .map(|rect| scissor_crop_matrix(rect) * matrix)
+            .unwrap_or(matrix);
         let gpu_culling = self.terrain_gpu.gpu_culling_enabled();
         if !gpu_culling {
-            crate::terrain_residency::visible_block_runs_into(
-                &self.spans,
-                matrix,
-                &mut self.reflected_terrain_runs,
-            );
-        }
-        if !gpu_culling {
-            self.terrain_gpu
-                .visible_far_runs_into(matrix, &mut self.reflected_far_runs);
+            if let Some(rect) = rect {
+                crate::terrain_residency::visible_block_runs_rect_into(
+                    &self.spans,
+                    matrix,
+                    rect,
+                    &mut self.reflected_terrain_runs,
+                );
+                self.terrain_gpu.visible_far_runs_rect_into(
+                    matrix,
+                    rect,
+                    &mut self.reflected_far_runs,
+                );
+            } else {
+                crate::terrain_residency::visible_block_runs_into(
+                    &self.spans,
+                    matrix,
+                    &mut self.reflected_terrain_runs,
+                );
+                self.terrain_gpu
+                    .visible_far_runs_into(matrix, &mut self.reflected_far_runs);
+            }
         } else {
             self.reflected_far_runs.clear();
         }
@@ -5587,9 +5829,9 @@ impl Renderer {
             (!gpu_culling).then_some(self.reflected_far_runs.as_slice()),
         );
         self.terrain_gpu
-            .prepare_gpu_culled_near(&self.queue, encoder, &self.spans, matrix);
+            .prepare_gpu_culled_near(&self.queue, encoder, &self.spans, culling_matrix);
         self.terrain_gpu
-            .prepare_gpu_culled_far(&self.queue, encoder, matrix);
+            .prepare_gpu_culled_far(&self.queue, encoder, culling_matrix);
     }
     /// Compile Raywatcher's device-specific pipelines off the render thread as
     /// soon as the viewer starts rendering, not when the user first enables the
@@ -5854,6 +6096,7 @@ impl Renderer {
         encoder: &mut wgpu::CommandEncoder,
         render_extent: (u32, u32),
         matrix: Mat4,
+        inverse_matrix: Mat4,
         unjittered_vp: Mat4,
         jitter: (f32, f32),
         reset_history: bool,
@@ -6541,7 +6784,7 @@ impl Renderer {
         };
         let params = FrameParams {
             eye: camera.pos,
-            inv_view_projection: matrix.inverse(),
+            inv_view_projection: inverse_matrix,
             view_projection: matrix,
             extent: render_extent,
             grid: plan.grid,
@@ -6757,6 +7000,7 @@ impl Renderer {
                     seen_cells.clear();
                     let max_eff_d = params.far + 64.0;
                     let max_eff_d_sq = max_eff_d * max_eff_d;
+                    let effect_meshes = models.effect_meshes();
                     for q in models.effect_quads() {
                         // Accept additive (dest=2/4, src=2), alpha-blended glowing orbs/flares (dest=6),
                         // and opaque/self-lit lamp effects (dest=1/3/7/9, e.g. City of Raging Tides lamps).
@@ -6765,61 +7009,67 @@ impl Renderer {
                             || q.destination_blend == 4;
                         let is_alpha_emissive = !is_additive;
 
-                        let (center, extent, vert_rgba, tex_name, mat_emissive) =
-                            if let Some(ref mesh) = q.mesh {
-                                if mesh.vertices.is_empty() {
-                                    continue;
-                                }
-                                let mut vmin = glam::Vec3::splat(f32::INFINITY);
-                                let mut vmax = glam::Vec3::splat(f32::NEG_INFINITY);
-                                // Stride large meshes so centroid/bounds stay O(1).
-                                let step = (mesh.vertices.len() / 24).max(1);
-                                let mut idx = 0usize;
-                                while idx < mesh.vertices.len() {
-                                    let p = glam::Vec3::from_array(mesh.vertices[idx].position);
-                                    vmin = vmin.min(p);
-                                    vmax = vmax.max(p);
-                                    idx += step;
-                                }
-                                let c = (vmin + vmax) * 0.5;
-                                let ext = (vmax - vmin).length().clamp(1.0, 28.0);
-                                let em = mesh
-                                    .material
-                                    .map(|m| {
-                                        glam::Vec3::new(
-                                            m.emissive[0].max(0.0),
-                                            m.emissive[1].max(0.0),
-                                            m.emissive[2].max(0.0),
-                                        )
-                                    })
-                                    .unwrap_or(glam::Vec3::ZERO);
-                                (c, ext, q.color, mesh.texture.as_str(), em)
+                        let mesh = match q.mesh_index {
+                            Some(index) => match effect_meshes.get(index as usize) {
+                                Some(mesh) => Some(mesh),
+                                None => continue,
+                            },
+                            None => None,
+                        };
+                        let (center, extent, vert_rgba, mat_emissive) = if let Some(mesh) = mesh {
+                            if mesh.vertices.is_empty() {
+                                continue;
+                            }
+                            let mut vmin = glam::Vec3::splat(f32::INFINITY);
+                            let mut vmax = glam::Vec3::splat(f32::NEG_INFINITY);
+                            // Stride large meshes so centroid/bounds stay O(1).
+                            let step = (mesh.vertices.len() / 24).max(1);
+                            let mut idx = 0usize;
+                            while idx < mesh.vertices.len() {
+                                let p = glam::Vec3::from_array(mesh.vertices[idx].position);
+                                vmin = vmin.min(p);
+                                vmax = vmax.max(p);
+                                idx += step;
+                            }
+                            let c = (vmin + vmax) * 0.5;
+                            let ext = (vmax - vmin).length().clamp(1.0, 28.0);
+                            let em = mesh
+                                .material
+                                .map(|m| {
+                                    glam::Vec3::new(
+                                        m.emissive[0].max(0.0),
+                                        m.emissive[1].max(0.0),
+                                        m.emissive[2].max(0.0),
+                                    )
+                                })
+                                .unwrap_or(glam::Vec3::ZERO);
+                            (c, ext, q.color, em)
+                        } else {
+                            let p0 = glam::Vec3::from_array(q.positions[0]);
+                            if (p0.x - camera.pos.x).abs() > max_eff_d
+                                || (p0.z - camera.pos.z).abs() > max_eff_d
+                            {
+                                continue;
+                            }
+                            let p1 = glam::Vec3::from_array(q.positions[1]);
+                            let p2 = glam::Vec3::from_array(q.positions[2]);
+                            let p3 = glam::Vec3::from_array(q.positions[3]);
+                            let c = (p0 + p1 + p2 + p3) * 0.25;
+                            let ext = p0.distance(p3).max(p1.distance(p2)).clamp(0.6, 24.0);
+                            // Read per-corner vertex_colors when present (A3DGridDecalEx
+                            // beams, rings, curtains, dungeon entry circles).
+                            let rgba = if let Some(vc) = q.vertex_colors {
+                                [
+                                    (vc[0][0] + vc[1][0] + vc[2][0] + vc[3][0]) * 0.25,
+                                    (vc[0][1] + vc[1][1] + vc[2][1] + vc[3][1]) * 0.25,
+                                    (vc[0][2] + vc[1][2] + vc[2][2] + vc[3][2]) * 0.25,
+                                    (vc[0][3] + vc[1][3] + vc[2][3] + vc[3][3]) * 0.25,
+                                ]
                             } else {
-                                let p0 = glam::Vec3::from_array(q.positions[0]);
-                                if (p0.x - camera.pos.x).abs() > max_eff_d
-                                    || (p0.z - camera.pos.z).abs() > max_eff_d
-                                {
-                                    continue;
-                                }
-                                let p1 = glam::Vec3::from_array(q.positions[1]);
-                                let p2 = glam::Vec3::from_array(q.positions[2]);
-                                let p3 = glam::Vec3::from_array(q.positions[3]);
-                                let c = (p0 + p1 + p2 + p3) * 0.25;
-                                let ext = p0.distance(p3).max(p1.distance(p2)).clamp(0.6, 24.0);
-                                // Read per-corner vertex_colors when present (A3DGridDecalEx
-                                // beams, rings, curtains, dungeon entry circles).
-                                let rgba = if let Some(vc) = q.vertex_colors {
-                                    [
-                                        (vc[0][0] + vc[1][0] + vc[2][0] + vc[3][0]) * 0.25,
-                                        (vc[0][1] + vc[1][1] + vc[2][1] + vc[3][1]) * 0.25,
-                                        (vc[0][2] + vc[1][2] + vc[2][2] + vc[3][2]) * 0.25,
-                                        (vc[0][3] + vc[1][3] + vc[2][3] + vc[3][3]) * 0.25,
-                                    ]
-                                } else {
-                                    q.color
-                                };
-                                (c, ext, rgba, q.texture.as_str(), glam::Vec3::ZERO)
+                                q.color
                             };
+                            (c, ext, rgba, glam::Vec3::ZERO)
+                        };
 
                         if !center.is_finite() {
                             continue;
@@ -6827,7 +7077,7 @@ impl Renderer {
                         if center.distance_squared(camera.pos) > max_eff_d_sq {
                             continue;
                         }
-                        let is_mesh = q.mesh.is_some();
+                        let is_mesh = q.mesh_index.is_some();
                         let a = if is_mesh {
                             vert_rgba[3].clamp(0.45, 1.0)
                         } else {
@@ -6837,7 +7087,7 @@ impl Renderer {
                             continue;
                         }
                         let raw_tex =
-                            glam::Vec3::from_array(models.effect_texture_emissive(tex_name));
+                            glam::Vec3::from_array(models.effect_texture_emissive_id(q.texture_id));
                         let tex_rgb = if raw_tex.x.max(raw_tex.y).max(raw_tex.z) < 0.05 {
                             glam::Vec3::ONE
                         } else {
@@ -7123,6 +7373,7 @@ impl Renderer {
         target: &wgpu::TextureView,
         target_raw: &wgpu::TextureView,
         matrix: Mat4,
+        inverse_matrix: Mat4,
         camera: &Camera,
         w: u32,
         h: u32,
@@ -7138,6 +7389,7 @@ impl Renderer {
         let mut stage_ms = [0f64; STAGE_COUNT];
         let mut lap_at = crate::diagnostics::enabled(crate::diagnostics::Channel::TimingFrame)
             .then(Instant::now);
+        let mut frame_commands = Vec::with_capacity(8);
         let mut e = self.device.create_command_encoder(&Default::default());
         self.scene_passes = 1;
         self.water_scissored = 0;
@@ -7316,7 +7568,7 @@ impl Renderer {
             &self.queue,
             &crate::water_gpu::WaterUniform {
                 matrix: matrix.to_cols_array_2d(),
-                inverse_matrix: matrix.inverse().to_cols_array_2d(),
+                inverse_matrix: inverse_matrix.to_cols_array_2d(),
                 eye_time: [camera.pos.x, camera.pos.y, camera.pos.z, frame.elapsed],
                 size: [
                     w as f32,
@@ -7416,6 +7668,11 @@ impl Renderer {
                 .cloned(),
         );
         let has_visible_complex_water = visible.iter().any(|b| !b.simple);
+        // When there is no mirrored scene view, camera uniforms are stable for
+        // every command buffer in this frame. Collect the main scene, water
+        // surfaces, shoreline and post chain and submit them together.
+        let defer_frame_submit =
+            ui_test() || !camera.water_reflections || visible.iter().all(|batch| batch.simple);
 
         // The main depth is copied into the water's `terrain_depth` for the edge
         // reconstruction, which only the water surface reads (and only when it is
@@ -7447,12 +7704,19 @@ impl Renderer {
         };
         Self::prepare_opaque_culling(
             &self.device,
+            &self.queue,
+            self.shared.format,
+            &self.shared.scenery_pipeline,
+            &self.shared.sdr_blend_pipeline,
+            &self.world_pages,
             self.world_done,
             &mut self.world_draw_cmds,
             &mut self.local_pages,
             &mut e,
             main_pass,
             &frustum,
+            0,
+            false,
             main_hiz,
         );
         self.draw_opaque(
@@ -7583,12 +7847,16 @@ impl Renderer {
         if let Some(queries) = gpu_timestamps {
             e.write_timestamp(queries, GPU_QUERY_SCENE_END);
         }
-        self.queue.submit(Some(e.finish()));
+        if defer_frame_submit {
+            frame_commands.push(e.finish());
+        } else {
+            self.queue.submit(Some(e.finish()));
+        }
         lap(STAGE_ATMOSPHERE, &mut stage_ms, &mut lap_at);
         // Diagnostic mode for exercising window/input UI on memory-limited software GPUs.
         if ui_test() {
             if use_post {
-                self.post.render(
+                if let Some(command) = self.post.render(
                     &self.device,
                     &self.queue,
                     target,
@@ -7606,7 +7874,12 @@ impl Renderer {
                     glow_parameters,
                     camera.client_gamma,
                     camera.gamma_setting,
-                );
+                ) {
+                    frame_commands.push(command);
+                }
+            }
+            if !frame_commands.is_empty() {
+                self.queue.submit(frame_commands.drain(..));
             }
             self.visible_water_batches = visible;
             self.end_frame(stage_ms, lap_at);
@@ -7653,10 +7926,10 @@ impl Renderer {
                     batch.end,
                 );
             }
-            self.queue.submit(Some(e.finish()));
+            frame_commands.push(e.finish());
             lap(STAGE_EXTRA_VIEWS, &mut stage_ms, &mut lap_at);
             if let Some(shore) = &self.shore {
-                shore.draw(
+                frame_commands.push(shore.draw(
                     &self.device,
                     &self.queue,
                     scene_target_raw,
@@ -7668,10 +7941,10 @@ impl Renderer {
                     self.resident_bounds(),
                     frame.fog_range,
                     frame.fog_color,
-                );
+                ));
             }
             if use_post {
-                self.post.render(
+                if let Some(command) = self.post.render(
                     &self.device,
                     &self.queue,
                     target,
@@ -7689,7 +7962,12 @@ impl Renderer {
                     glow_parameters,
                     camera.client_gamma,
                     camera.gamma_setting,
-                );
+                ) {
+                    frame_commands.push(command);
+                }
+            }
+            if !frame_commands.is_empty() {
+                self.queue.submit(frame_commands.drain(..));
             }
             self.visible_water_batches = visible;
             lap(STAGE_POST, &mut stage_ms, &mut lap_at);
@@ -7768,6 +8046,9 @@ impl Renderer {
             // read by nobody.
             let refraction_scissor =
                 water_view_scissor(matrix, w, h, batch.bounds, plane, water_margin);
+            let refraction_frustum = water_scissor_ndc_rect((w, h), refraction_scissor)
+                .map(|rect| scissor_frustum(matrix, rect))
+                .unwrap_or(frustum);
             if let Some([_, _, sw, sh]) = refraction_scissor {
                 self.water_scissored += 1;
                 self.water_scissor_cover += (sw as f32 * sh as f32) / (w as f32 * h as f32);
@@ -7826,16 +8107,23 @@ impl Renderer {
                     self.detail.tree_lod_scale
                         * lod_scale(self.detail.scenery_quality, Class::Trees),
                     resident_bounds,
-                    frustum,
+                    refraction_frustum,
                 );
                 Self::prepare_opaque_culling(
                     &self.device,
+                    &self.queue,
+                    self.shared.format,
+                    &self.shared.scenery_pipeline,
+                    &self.shared.sdr_blend_pipeline,
+                    &self.world_pages,
                     self.world_done,
                     &mut self.world_draw_cmds,
                     &mut self.local_pages,
                     &mut re,
                     Pass::Refraction,
-                    &frustum,
+                    &refraction_frustum,
+                    batch_idx + 1,
+                    true,
                     None,
                 );
                 self.draw_opaque(
@@ -7857,7 +8145,7 @@ impl Renderer {
                         b: linear(fog[2]),
                         a: 1.,
                     }),
-                    &frustum,
+                    &refraction_frustum,
                     refraction_scissor,
                 );
                 let model_view = self.water.refraction_raw();
@@ -7902,15 +8190,22 @@ impl Renderer {
                     .write_buffer(&self.reflected_uniform, 0, bytemuck::bytes_of(&above));
                 let mut re = self.device.create_command_encoder(&Default::default());
                 self.far_trees
-                    .update_resident_frustum(&self.queue, &mut re, frustum);
+                    .update_resident_frustum(&self.queue, &mut re, refraction_frustum);
                 Self::prepare_opaque_culling(
                     &self.device,
+                    &self.queue,
+                    self.shared.format,
+                    &self.shared.scenery_pipeline,
+                    &self.shared.sdr_blend_pipeline,
+                    &self.world_pages,
                     self.world_done,
                     &mut self.world_draw_cmds,
                     &mut self.local_pages,
                     &mut re,
                     Pass::Refraction,
-                    &frustum,
+                    &refraction_frustum,
+                    batch_idx + 1,
+                    true,
                     None,
                 );
                 self.draw_opaque(
@@ -7926,7 +8221,7 @@ impl Renderer {
                     ViewRuns::Water,
                     None,
                     None,
-                    &frustum,
+                    &refraction_frustum,
                     refraction_scissor,
                 );
                 if let Some(cloud) = &self.cloud {
@@ -7980,7 +8275,7 @@ impl Renderer {
                         camera,
                         Pass::Refraction,
                         false,
-                        &crate::world_objects::frustum_planes_from_matrix(matrix.to_cols_array()),
+                        &refraction_frustum,
                         unjittered_vp,
                     );
                 }
@@ -8078,8 +8373,16 @@ impl Renderer {
             self.queue
                 .write_buffer(&self.reflected_uniform, 0, bytemuck::bytes_of(&reflected));
             let reflection_extent = self.water.reflection_extent();
+            let reflection_scissor = scale_water_scissor(
+                water_view_scissor(matrix * flip, w, h, batch.bounds, plane, water_margin),
+                (w, h),
+                reflection_extent,
+            );
+            let reflection_frustum = water_scissor_ndc_rect(reflection_extent, reflection_scissor)
+                .map(|rect| scissor_frustum(matrix * flip, rect))
+                .unwrap_or(reflected_frustum);
             let mut e = self.device.create_command_encoder(&Default::default());
-            self.queue_reflected_runs(matrix * flip, &mut e);
+            self.queue_reflected_runs(matrix * flip, reflection_extent, reflection_scissor, &mut e);
             // Reflections are a lower-detail view: mirror the camera across the
             // water plane and advance tree LOD boundaries sooner to avoid
             // spending main-view geometry on half-resolution targets.
@@ -8092,16 +8395,23 @@ impl Renderer {
                     * lod_scale(self.detail.scenery_quality, Class::Trees)
                     * 0.7,
                 resident_bounds,
-                reflected_frustum,
+                reflection_frustum,
             );
             Self::prepare_opaque_culling(
                 &self.device,
+                &self.queue,
+                self.shared.format,
+                &self.shared.scenery_pipeline,
+                &self.shared.sdr_blend_pipeline,
+                &self.world_pages,
                 self.world_done,
                 &mut self.world_draw_cmds,
                 &mut self.local_pages,
                 &mut e,
                 Pass::Reflection,
-                &reflected_frustum,
+                &reflection_frustum,
+                batch_idx + 1,
+                true,
                 None,
             );
             self.draw_opaque(
@@ -8118,14 +8428,10 @@ impl Renderer {
                 ViewRuns::Reflected,
                 None,
                 None,
-                &reflected_frustum,
+                &reflection_frustum,
                 // The mirror is read at `screen ± 0.25` by the same surface, so
                 // the same rectangle applies through the mirrored matrix.
-                scale_water_scissor(
-                    water_view_scissor(matrix * flip, w, h, batch.bounds, plane, water_margin),
-                    (w, h),
-                    reflection_extent,
-                ),
+                reflection_scissor,
             );
             if let Some(cloud) = &self.cloud {
                 cloud.draw(
@@ -8173,7 +8479,7 @@ impl Renderer {
                 camera,
                 Pass::Reflection,
                 false,
-                &crate::world_objects::frustum_planes_from_matrix((matrix * flip).to_cols_array()),
+                &reflection_frustum,
                 unjittered_vp,
             );
             self.draw_addons(
@@ -8200,12 +8506,12 @@ impl Renderer {
             self.queue.submit(Some(e.finish()));
         }
         if let Some(e) = simple_encoder {
-            self.queue.submit(Some(e.finish()));
+            frame_commands.push(e.finish());
         }
         self.visible_water_batches = visible;
         lap(STAGE_EXTRA_VIEWS, &mut stage_ms, &mut lap_at);
         if let Some(shore) = &self.shore {
-            shore.draw(
+            frame_commands.push(shore.draw(
                 &self.device,
                 &self.queue,
                 scene_target_raw,
@@ -8217,10 +8523,10 @@ impl Renderer {
                 self.resident_bounds(),
                 frame.fog_range,
                 frame.fog_color,
-            );
+            ));
         }
         if use_post {
-            self.post.render(
+            if let Some(command) = self.post.render(
                 &self.device,
                 &self.queue,
                 target,
@@ -8238,7 +8544,12 @@ impl Renderer {
                 glow_parameters,
                 camera.client_gamma,
                 camera.gamma_setting,
-            );
+            ) {
+                frame_commands.push(command);
+            }
+        }
+        if !frame_commands.is_empty() {
+            self.queue.submit(frame_commands.drain(..));
         }
         lap(STAGE_POST, &mut stage_ms, &mut lap_at);
         self.end_frame(stage_ms, lap_at);
@@ -9996,6 +10307,7 @@ pub fn run(
     let mut element_dir = t.element.clone();
     let (mut request_tx, mut result_rx) = start_world_streamer(t, vegetation_authored_mips)?;
     let egui_ctx = egui::Context::default();
+    let mut egui_tessellation_cache = EguiTessellationCache::default();
     // The interface is drawn with egui's built-in Latin faces, and a zone name,
     // an item name or a message straight out of the client is Chinese. Without
     // the client's own font each such glyph is a tofu box: `Entering` over a
@@ -11818,6 +12130,7 @@ pub fn run(
                                     },
                                 },
                             };
+                            let inverse_world_matrix = world_matrix.inverse();
                             // Milliseconds per rendered frame, as the vendors want
                             // it: NGX scales how much it denoises / anti-aliases by
                             // how far content moves per frame
@@ -11858,6 +12171,7 @@ pub fn run(
                                 &world_view,
                                 &world_raw_view,
                                 world_matrix,
+                                inverse_world_matrix,
                                 &camera,
                                 world_extent.0,
                                 world_extent.1,
@@ -11894,6 +12208,7 @@ pub fn run(
                                     &mut ray_encoder,
                                     world_extent,
                                     world_matrix,
+                                    inverse_world_matrix,
                                     unjittered_vp,
                                     frame_jitter,
                                     camera_jumped,
@@ -12817,7 +13132,7 @@ if settings.upscaling!=crate::UpscaleMethod::Off || settings.frame_generation!=c
                                     if settings.show_zone_entry {if let Some((name,started))=&zone_banner {let elapsed=started.elapsed().as_secs_f32();if elapsed<4. {let alpha=(elapsed.min(4.-elapsed)*2.).clamp(0.,1.);egui::Area::new(egui::Id::new("zone-entry")).anchor(egui::Align2::CENTER_TOP,egui::vec2(0.,65.)).interactable(false).show(ctx,|ui|{ui.label(egui::RichText::new(format!("Entering {name}")).size(24.).color(egui::Color32::from_white_alpha((alpha*255.) as u8)));});}}}
                                 });
                                 egui_state.handle_platform_output(&window,output.platform_output);
-                                let jobs=egui_ctx.tessellate(output.shapes,output.pixels_per_point);
+                                let jobs=egui_tessellation_cache.get_or_tessellate(&egui_ctx,output.shapes,output.pixels_per_point,[config.width,config.height],!output.textures_delta.set.is_empty() || !output.textures_delta.free.is_empty());
                                 let screen=egui_wgpu::ScreenDescriptor{size_in_pixels:[config.width,config.height],pixels_per_point:output.pixels_per_point};
                                 for (id,delta) in &output.textures_delta.set {egui_renderer.update_texture(&renderer.device,&renderer.queue,*id,delta);}
                                 let mut encoder=renderer.device.create_command_encoder(&Default::default());
@@ -13875,10 +14190,12 @@ pub fn preview(
                 format: Some(fmt.remove_srgb_suffix()),
                 ..Default::default()
             });
+            let matrix = cam.matrix(width, height, cam.far);
             r.render(
                 &view,
                 &raw,
-                cam.matrix(width, height, cam.far),
+                matrix,
+                matrix.inverse(),
                 cam,
                 width,
                 height,
@@ -13923,13 +14240,15 @@ pub fn preview(
             on.len() / 4
         );
     }
+    let matrix = cam.matrix(width, height, cam.far);
     renderer.render(
         &target.create_view(&Default::default()),
         &target.create_view(&wgpu::TextureViewDescriptor {
             format: Some(fmt.remove_srgb_suffix()),
             ..Default::default()
         }),
-        cam.matrix(width, height, cam.far),
+        matrix,
+        matrix.inverse(),
         &cam,
         width,
         height,

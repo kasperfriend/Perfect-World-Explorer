@@ -15,6 +15,8 @@ mod mem_stats;
 mod diagnostics;
 #[path = "../ecmodel.rs"]
 mod ecmodel;
+#[path = "../perf_timing.rs"]
+mod perf_timing;
 // `world_models_gpu` counts its roots through `crate::effect_census`, so this
 // target needs that module too -- the same way it needs `diagnostics` above.
 // Without it the binary stops compiling the moment the census is called, which

@@ -15,9 +15,39 @@ use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     fs::File,
     path::Path,
-    sync::atomic::{AtomicU32, AtomicUsize, Ordering},
+    sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering},
 };
 static ANISOTROPY: AtomicU32 = AtomicU32::new(16);
+
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct UpdatePassTiming {
+    pub(crate) pose_advance_ms: f64,
+    pub(crate) effect_simulation_ms: f64,
+    pub(crate) effect_upload_ms: f64,
+    pub(crate) model_draw_encode_ms: f64,
+    /// Per-model CPU preparation, excluding time spent assembling staged uploads.
+    pub(crate) model_prepare_ms: f64,
+    /// CPU time assembling and recording staged buffer uploads.
+    pub(crate) model_staged_upload_ms: f64,
+    /// CPU time recording the view-wide animation, hierarchy and skin compute passes.
+    pub(crate) model_skin_compute_record_ms: f64,
+    /// CPU time recording model and effect draws inside the render pass.
+    pub(crate) model_render_pass_encode_ms: f64,
+    pub(crate) pose_owners_visited: usize,
+    pub(crate) pose_workers_used: usize,
+    pub(crate) effect_owners_advanced: usize,
+    pub(crate) effect_workers_used: usize,
+    pub(crate) effect_quads_produced: usize,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct EffectUpdateTiming {
+    simulation_ms: f64,
+    upload_ms: f64,
+    owners_advanced: usize,
+    workers_used: usize,
+    quads_produced: usize,
+}
 pub(crate) fn set_anisotropy(level: u8) {
     let value = if [1, 2, 4, 8, 16].contains(&level) {
         level
@@ -53,12 +83,13 @@ struct Producer {
     /// Current distance fade, 0..1, ramped toward the target at 1/3000 per ms.
     fade: f32,
 }
-/// Keep small pose batches on the render thread. Larger batches are split
-/// across workers that remain alive for the lifetime of the process.
-const POSE_MODELS_PER_WORKER: usize = 256;
+/// Small workloads are cheaper on the caller than waking render workers.
+const MIN_PARALLEL_WORK_ITEMS: usize = 64;
+/// Dynamic scheduling keeps uneven GFX/pose costs from stranding one worker.
+pub(crate) const PERSISTENT_WORK_CHUNK: usize = 8;
 const MAX_POSE_WORKERS: usize = 16;
 
-type PersistentTask = unsafe fn(usize, usize);
+pub(crate) type PersistentTask = unsafe fn(usize, usize);
 
 struct PersistentJob {
     context: usize,
@@ -67,8 +98,17 @@ struct PersistentJob {
     completed: std::sync::mpsc::SyncSender<Result<(), Box<dyn std::any::Any + Send + 'static>>>,
 }
 
+struct CompletionChannel {
+    sender: std::sync::mpsc::SyncSender<Result<(), Box<dyn std::any::Any + Send + 'static>>>,
+    receiver: std::sync::mpsc::Receiver<Result<(), Box<dyn std::any::Any + Send + 'static>>>,
+}
+
 struct PersistentWorkerPool {
     senders: Vec<std::sync::mpsc::Sender<PersistentJob>>,
+    /// One bounded acknowledgement channel reused across sequential frame jobs.
+    /// The lock covers dispatch and receive so concurrent callers cannot mix
+    /// completion messages belonging to different stack-backed contexts.
+    completion: std::sync::Mutex<CompletionChannel>,
 }
 
 impl PersistentWorkerPool {
@@ -100,21 +140,47 @@ impl PersistentWorkerPool {
                     senders.push(sender);
                 }
             }
-            PersistentWorkerPool { senders }
+            let (completed_tx, completed_rx) = std::sync::mpsc::sync_channel(MAX_POSE_WORKERS);
+            PersistentWorkerPool {
+                senders,
+                completion: std::sync::Mutex::new(CompletionChannel {
+                    sender: completed_tx,
+                    receiver: completed_rx,
+                }),
+            }
         })
     }
 }
 
 /// Run disjoint work on persistent process-lifetime workers. The caller-owned
 /// context remains alive until every worker acknowledges completion.
-fn run_persistent_tasks(context: usize, task: PersistentTask, workers: usize) {
+pub(crate) fn persistent_worker_count(work_items: usize) -> usize {
+    if work_items < MIN_PARALLEL_WORK_ITEMS {
+        return 1;
+    }
+    let pool_size = PersistentWorkerPool::shared().senders.len();
+    work_items
+        .div_ceil(PERSISTENT_WORK_CHUNK)
+        .min(pool_size)
+        .max(1)
+}
+
+pub(crate) fn run_persistent_tasks(context: usize, task: PersistentTask, workers: usize) {
     let pool = PersistentWorkerPool::shared();
     let workers = workers.min(pool.senders.len());
-    if workers == 0 {
-        unsafe { task(context, 0) };
+    if workers <= 1 {
+        let result =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe { task(context, 0) }));
+        if let Err(payload) = result {
+            std::panic::resume_unwind(payload);
+        }
         return;
     }
-    let (completed_tx, completed_rx) = std::sync::mpsc::sync_channel(workers);
+
+    let mut completion = pool
+        .completion
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let mut submitted = 0usize;
     let mut panic_payload = None;
     for worker_index in 0..workers {
@@ -122,7 +188,7 @@ fn run_persistent_tasks(context: usize, task: PersistentTask, workers: usize) {
             context,
             worker_index,
             task,
-            completed: completed_tx.clone(),
+            completed: completion.sender.clone(),
         };
         if pool.senders[worker_index].send(job).is_ok() {
             submitted += 1;
@@ -139,15 +205,15 @@ fn run_persistent_tasks(context: usize, task: PersistentTask, workers: usize) {
             }
         }
     }
-    drop(completed_tx);
     for _ in 0..submitted {
-        match completed_rx.recv() {
+        match completion.receiver.recv() {
             Ok(Ok(())) => {}
             Ok(Err(payload)) if panic_payload.is_none() => panic_payload = Some(payload),
             Ok(Err(_)) => {}
             Err(_) => panic!("persistent render worker did not acknowledge its task"),
         }
     }
+    drop(completion);
     if let Some(payload) = panic_payload {
         std::panic::resume_unwind(payload);
     }
@@ -189,10 +255,13 @@ where
 }
 
 fn pose_worker_count_for(models: usize, available: usize) -> usize {
-    available
-        .max(1)
+    if models < MIN_PARALLEL_WORK_ITEMS || available == 0 {
+        return 1;
+    }
+    models
+        .div_ceil(PERSISTENT_WORK_CHUNK)
+        .min(available)
         .min(MAX_POSE_WORKERS)
-        .min(models.saturating_add(POSE_MODELS_PER_WORKER - 1) / POSE_MODELS_PER_WORKER)
         .max(1)
 }
 
@@ -202,8 +271,10 @@ fn mark_hooked_pose_slot(slots: &mut [bool], slot_index: usize) {
     }
 }
 
-fn insert_pose_update_index(indices: &mut BTreeSet<usize>, index: usize) {
-    indices.insert(index);
+fn insert_pose_update_index(indices: &mut Vec<usize>, index: usize) {
+    if let Err(position) = indices.binary_search(&index) {
+        indices.insert(position, index);
+    }
 }
 
 /// Advance per-pass slot markers without clearing arrays proportional to the
@@ -240,6 +311,20 @@ mod hook_pose_culling_tests {
 
 fn pose_worker_count(models: usize) -> usize {
     pose_worker_count_for(models, PersistentWorkerPool::shared().senders.len())
+}
+
+#[cfg(test)]
+mod persistent_worker_count_tests {
+    use super::*;
+
+    #[test]
+    fn tiny_batches_stay_on_the_calling_thread_and_large_batches_use_eight_item_chunks() {
+        assert_eq!(pose_worker_count_for(0, 16), 1);
+        assert_eq!(pose_worker_count_for(63, 16), 1);
+        assert_eq!(pose_worker_count_for(64, 16), 8);
+        assert_eq!(pose_worker_count_for(128, 4), 4);
+        assert_eq!(pose_worker_count_for(129, 16), 17.min(16));
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -788,21 +873,21 @@ mod draw_visibility_cache_tests {
 
     #[test]
     fn pose_update_indices_remain_sorted_and_unique() {
-        let mut indices = BTreeSet::from([1, 4, 9]);
+        let mut indices = vec![1, 4, 9];
         insert_pose_update_index(&mut indices, 4);
         insert_pose_update_index(&mut indices, 7);
         insert_pose_update_index(&mut indices, 0);
-        assert_eq!(indices.into_iter().collect::<Vec<_>>(), vec![0, 1, 4, 7, 9]);
+        assert_eq!(indices, vec![0, 1, 4, 7, 9]);
     }
 
     #[test]
-    fn pose_workers_are_bounded_by_batch_size_and_cached_parallelism() {
+    fn pose_workers_are_bounded_by_small_workload_threshold_and_dynamic_chunk_size() {
         assert_eq!(pose_worker_count_for(0, 16), 1);
-        assert_eq!(pose_worker_count_for(127, 16), 1);
-        assert_eq!(pose_worker_count_for(255, 16), 1);
-        assert_eq!(pose_worker_count_for(256, 16), 1);
-        assert_eq!(pose_worker_count_for(257, 16), 2);
-        assert_eq!(pose_worker_count_for(1024, 16), 4);
+        assert_eq!(pose_worker_count_for(63, 16), 1);
+        assert_eq!(pose_worker_count_for(64, 16), 8);
+        assert_eq!(pose_worker_count_for(255, 16), 16);
+        assert_eq!(pose_worker_count_for(256, 16), 16);
+        assert_eq!(pose_worker_count_for(1024, 4), 4);
         assert_eq!(pose_worker_count_for(4096, 64), MAX_POSE_WORKERS);
         assert_eq!(pose_worker_count_for(4096, 0), 1);
     }
@@ -1169,7 +1254,7 @@ struct PoseBatchContext {
     hooked_pose_slots: *const bool,
     indices: *const usize,
     index_count: usize,
-    worker_count: usize,
+    next_chunk: *const AtomicUsize,
     bounds: Option<[f32; 4]>,
     eye: [f32; 3],
     fixed_steps: u32,
@@ -1180,27 +1265,32 @@ struct PoseBatchContext {
 
 unsafe fn run_pose_batch_worker(context: usize, worker_index: usize) {
     let batch = *(context as *const PoseBatchContext);
-    let chunk_size = batch.index_count.saturating_add(batch.worker_count - 1) / batch.worker_count;
-    let start = worker_index * chunk_size;
-    let end = (start + chunk_size).min(batch.index_count);
+    let next_chunk = &*batch.next_chunk;
     let mut stats = PoseUpdateStats::default();
-    for position in start..end {
-        let index = *batch.indices.add(position);
-        let instance = &mut *batch.instances.add(index);
-        let slot = &mut *batch.slots.add(index);
-        let hooked_parent = *batch.hooked_pose_slots.add(index);
-        let asset = &*batch.assets.add(instance.asset);
-        stats.accumulate(advance_pose_index(
-            instance,
-            slot,
-            asset.as_ref(),
-            hooked_parent,
-            batch.bounds,
-            batch.eye,
-            batch.fixed_steps,
-            batch.interpolation,
-            batch.defer_non_hook_poses,
-        ));
+    loop {
+        let start = next_chunk.fetch_add(PERSISTENT_WORK_CHUNK, Ordering::Relaxed);
+        if start >= batch.index_count {
+            break;
+        }
+        let end = (start + PERSISTENT_WORK_CHUNK).min(batch.index_count);
+        for position in start..end {
+            let index = *batch.indices.add(position);
+            let instance = &mut *batch.instances.add(index);
+            let slot = &mut *batch.slots.add(index);
+            let hooked_parent = *batch.hooked_pose_slots.add(index);
+            let asset = &*batch.assets.add(instance.asset);
+            stats.accumulate(advance_pose_index(
+                instance,
+                slot,
+                asset.as_ref(),
+                hooked_parent,
+                batch.bounds,
+                batch.eye,
+                batch.fixed_steps,
+                batch.interpolation,
+                batch.defer_non_hook_poses,
+            ));
+        }
     }
     *batch.stats.add(worker_index) = stats;
 }
@@ -1604,7 +1694,8 @@ pub struct World {
     keep_unbounded: bool,
     slots: Vec<Slot>,
     read: Box<dyn FnMut(&str) -> Result<Vec<u8>, String> + Send>,
-    textures: HashMap<
+    /// Per-frame model texture lookup; Fx-style hashing keeps hot path probes cheap.
+    textures: ahash::AHashMap<
         String,
         (
             std::sync::Arc<crate::model_texture_gpu::TrackedTexture>,
@@ -1615,6 +1706,8 @@ pub struct World {
     /// maps share an identical GPU texture without unbounded residency.
     content_textures: std::sync::Arc<TexturePool>,
     receivers: crate::model_draw_gpu::ReceiverCache,
+    /// Reused across main/reflection/refraction model submissions.
+    upload_belt: wgpu::util::StagingBelt,
     sampler: wgpu::Sampler,
     format: wgpu::TextureFormat,
     grid: StaticGrid,
@@ -1629,7 +1722,7 @@ pub struct World {
     /// this module is also compiled into binaries whose crate root has no
     /// `navigation` (the shipped survey tools), and the query is all the effect
     /// pass needs anyway.
-    terrain: Option<Box<dyn Fn(f32, f32) -> Option<f32> + Send>>,
+    terrain: Option<Box<dyn Fn(f32, f32) -> Option<f32> + Send + Sync>>,
     producers: Vec<Producer>,
     /// Model-event hooks can move producer positions after every pose update.
     /// Hook-free scene placements keep their activation result until the view,
@@ -1640,9 +1733,7 @@ pub struct World {
     /// Only these parent models need off-screen poses for hook-attached effects.
     hooked_pose_slots: Vec<bool>,
     /// Ordered set of models whose playback clock or effect hook needs per-frame work.
-    pose_update_indices: BTreeSet<usize>,
-    /// Reusable sorted index snapshot shared with persistent pose workers.
-    pose_update_scratch: Vec<usize>,
+    pose_update_indices: Vec<usize>,
     producer_activation_key: Option<ProducerActivationKey>,
     /// Only scene effects currently carry attenuation; model-event producers
     /// keep authored alpha. Indices avoid scanning every non-attenuating event.
@@ -1654,8 +1745,6 @@ pub struct World {
     effects: Option<gfx_effect_gpu::Draw>,
     /// The one-line effect trace has been printed for this world.
     effect_trace_printed: bool,
-    /// Quads the installed roots drew this frame, uploaded to [`Self::effects`].
-    effect_quads: Vec<crate::gfx_player::EffectQuad>,
     /// Every `.gfx` member of the attached archive, grouped by its authored name
     /// so a module can ask for "a waterfall" instead of a path.
     catalog: crate::gfx_catalog::Catalog,
@@ -1923,9 +2012,10 @@ impl World {
             keep_unbounded: false,
             slots,
             read: Box::new(read),
-            textures: HashMap::new(),
+            textures: ahash::AHashMap::new(),
             content_textures,
             receivers: Default::default(),
+            upload_belt: wgpu::util::StagingBelt::new(256 * 1024),
             sampler,
             format: format.remove_srgb_suffix(),
             grid: StaticGrid::default(),
@@ -1937,14 +2027,13 @@ impl World {
             hooked_producer_indices: Vec::new(),
             hooked_pose_slots,
             pose_update_indices,
-            pose_update_scratch: Vec::new(),
+
             producer_activation_key: None,
             attenuating_producers: Vec::new(),
             attenuation_key: None,
             attenuation_settled: false,
             effects: None,
             effect_trace_printed: false,
-            effect_quads: Vec::new(),
             catalog: crate::gfx_catalog::Catalog::default(),
             catalog_spawns: 0,
             view: None,
@@ -2423,7 +2512,7 @@ impl World {
             // content pool as well as one for every path in this world's cache.
             // Count those cache-owned references separately: only references
             // beyond both caches indicate a live draw (or another live world).
-            let mut local_refs = HashMap::<usize, usize>::new();
+            let mut local_refs = ahash::AHashMap::<usize, usize>::new();
             for (texture, _) in self.textures.values() {
                 *local_refs
                     .entry(std::sync::Arc::as_ptr(texture) as usize)
@@ -2464,7 +2553,7 @@ impl World {
     /// poses and emitted effect sheets invalidate temporal occlusion history.
     pub fn has_dynamic_occluders(&self) -> bool {
         !self.pose_update_indices.is_empty()
-            || !self.effect_quads.is_empty()
+            || !self.owners.quads().is_empty()
             || self.effects.is_some()
     }
     /// Radius of the client's effect distance fade, in world units.
@@ -2719,7 +2808,7 @@ impl World {
         night: f32,
         delta_ms: u32,
         advance: bool,
-    ) {
+    ) -> UpdatePassTiming {
         self.update_pass_inner(
             device,
             queue,
@@ -2730,7 +2819,7 @@ impl World {
             delta_ms,
             advance,
             Some(encoder),
-        );
+        )
     }
 
     fn update_pass_inner(
@@ -2744,20 +2833,31 @@ impl World {
         delta_ms: u32,
         advance: bool,
         encoder: Option<&mut wgpu::CommandEncoder>,
-    ) {
+    ) -> UpdatePassTiming {
+        let mut timing = UpdatePassTiming::default();
         if advance {
             // Determine attachment work once; a hook-free world can skip both
             // the extra pose-culling scan and the attachment-resolution walk.
             let has_hooked_producers = self.has_hooked_producers;
             // 1. Playback advances once per frame and each model is posed once.
-            self.advance_poses(delta_ms, center);
+            let pose_started = std::time::Instant::now();
+            let (pose_owners, pose_workers) = self.advance_poses(delta_ms, center);
+            timing.pose_advance_ms = pose_started.elapsed().as_secs_f64() * 1000.0;
+            timing.pose_owners_visited = pose_owners;
+            timing.pose_workers_used = pose_workers;
             // 2. Hook-attached producers resolve their parent from those poses
             //    (0x7b2520), then publish before the grid consumes, so a light
             //    created or moved on this tick already lights this frame.
             self.resolve_attachments(has_hooked_producers);
             self.apply_activation(night, delta_ms, center);
             self.owners.update(delta_ms, &mut self.publications);
-            self.update_effects(device, queue, frame, delta_ms);
+            let inverse_matrix = glam::Mat4::from_cols_array_2d(&frame.matrix).inverse();
+            let effect_timing = self.update_effects(device, queue, frame, inverse_matrix, delta_ms);
+            timing.effect_simulation_ms = effect_timing.simulation_ms;
+            timing.effect_upload_ms = effect_timing.upload_ms;
+            timing.effect_owners_advanced = effect_timing.owners_advanced;
+            timing.effect_workers_used = effect_timing.workers_used;
+            timing.effect_quads_produced = effect_timing.quads_produced;
             self.grid.update(lights, center);
             self.publications.consume_into(&mut self.grid);
         } else {
@@ -2765,10 +2865,13 @@ impl World {
             // but must bind this view's matrix, clip and water-absorption state.
             self.update_effect_frame(queue, frame);
         }
-        self.draw_models(device, queue, frame, night, advance, encoder);
+        let model_draw_started = std::time::Instant::now();
+        self.draw_models(device, queue, frame, night, advance, encoder, &mut timing);
+        timing.model_draw_encode_ms = model_draw_started.elapsed().as_secs_f64() * 1000.0;
         // Alpha sorting is view-dependent too: reflection/refraction must use
         // their own visible candidate set and eye, not the main-view queue.
         self.rebuild_alpha_order(center);
+        timing
     }
     /// Install the surface query the effect pass needs to drape a
     /// ground-matched decal over the terrain.
@@ -2789,18 +2892,18 @@ impl World {
     /// the first frame.
     pub fn set_terrain<F>(&mut self, height: F)
     where
-        F: Fn(f32, f32) -> Option<f32> + Send + 'static,
+        F: Fn(f32, f32) -> Option<f32> + Send + Sync + 'static,
     {
-        let broken = std::cell::Cell::new(false);
+        let broken = AtomicBool::new(false);
         self.terrain = Some(Box::new(move |x: f32, z: f32| {
-            if broken.get() {
+            if broken.load(Ordering::Acquire) {
                 return None;
             }
             let read = || height(x, z);
             match std::panic::catch_unwind(std::panic::AssertUnwindSafe(read)) {
                 Ok(value) => value,
                 Err(_) => {
-                    broken.set(true);
+                    broken.store(true, Ordering::Release);
                     None
                 }
             }
@@ -2820,11 +2923,11 @@ impl World {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         frame: Frame,
+        inverse_matrix: glam::Mat4,
         delta_ms: u32,
-    ) {
+    ) -> EffectUpdateTiming {
         if !self.owners.effects_enabled() {
-            self.effect_quads.clear();
-            return;
+            return EffectUpdateTiming::default();
         }
         // The billboards need a camera basis and `Frame` carries only the
         // view-projection, so the eye comes back out of its inverse. A frame
@@ -2832,9 +2935,7 @@ impl World {
         // default view: the default puts the eye at the world origin, which
         // turns every billboard away from a player standing in a waterfall and
         // looks exactly like "the map has no effects".
-        let view = match crate::gfx_player::View::try_from_inverse_view_projection(
-            glam::Mat4::from_cols_array_2d(&frame.matrix).inverse(),
-        ) {
+        let view = match crate::gfx_player::View::try_from_inverse_view_projection(inverse_matrix) {
             Ok(view) => view,
             Err(error) => {
                 self.counters
@@ -2843,23 +2944,49 @@ impl World {
                 if !self.reported.contains(&error) {
                     self.reported.push(error);
                 }
-                self.effect_quads.clear();
-                return;
+                self.owners.clear_quads();
+                return EffectUpdateTiming::default();
             }
+        };
+        // Capture diagnostic metadata before borrowing the reusable frame slice
+        // from the owner manager. The slice remains borrowed through GPU upload.
+        let trace = if !self.effect_trace_printed {
+            let status = self.owners.status();
+            let warning_count = self.owners.effect_warnings().len();
+            let load_failures = self
+                .owners
+                .failures()
+                .iter()
+                .take(3)
+                .cloned()
+                .collect::<Vec<_>>();
+            let graph_failures = self
+                .owners
+                .effect_failures()
+                .iter()
+                .take(3)
+                .cloned()
+                .collect::<Vec<_>>();
+            self.effect_trace_printed = true;
+            Some((status, warning_count, load_failures, graph_failures))
+        } else {
+            None
         };
         // The field and the owner manager are separate places, so the sampler
         // borrows one and the pass advances the other.
         let sampler: Option<crate::gfx_player::GroundHeightQuery<'_>> = self.terrain.as_deref();
-        let quads = self
+        let simulation_started = std::time::Instant::now();
+        let (quads, meshes, (owners_advanced, workers_used)) = self
             .owners
-            .effect_quads_with_ground(delta_ms, &view, sampler);
+            .effect_geometry_with_ground(delta_ms, &view, sampler);
+        let simulation_ms = simulation_started.elapsed().as_secs_f64() * 1000.0;
+        let quads_produced = quads.len();
         // Say once, on stderr, what the invisible pipeline is doing. Nothing in
         // the world told a user *which* stage was empty when no effect appeared:
         // the roots could be unloaded, out of radius, failed to parse, or drawing
         // off screen, and all four look identical from the outside. This costs
         // one line per run.
-        if !self.effect_trace_printed {
-            let status = self.owners.status();
+        if let Some((status, warning_count, load_failures, graph_failures)) = trace {
             eprintln!(
                 "World effects: {} installed, {} loaded, {} pending, {} playing, \
                  {} frames ticked, {} quads this frame, eye ({:.0},{:.0},{:.0}); \
@@ -2875,26 +3002,24 @@ impl World {
                 view.position.z,
                 status.failures,
                 status.player_failures,
-                self.owners.effect_warnings().len(),
+                warning_count,
             );
-            for line in self.owners.failures().iter().take(3) {
+            for line in load_failures {
                 eprintln!("World effects: load failure: {line}");
             }
-            for line in self.owners.effect_failures().iter().take(3) {
+            for line in graph_failures {
                 eprintln!("World effects: graph failure: {line}");
             }
-            self.effect_trace_printed = true;
         }
         let Self {
             effects,
-            effect_quads,
             read,
             format,
             reported,
             counters,
             ..
         } = self;
-        *effect_quads = quads;
+        let upload_started = std::time::Instant::now();
         if effects.is_none() {
             // The same reverse-Z depth buffer the world's models use, so an
             // effect in front of a wall is occluded by nothing and one behind it
@@ -2926,12 +3051,24 @@ impl World {
                         .effect_runtime_errors
                         .fetch_add(1, Ordering::Relaxed);
                     reported.push(format!("world effects: {error}"));
-                    return;
+                    return EffectUpdateTiming {
+                        simulation_ms,
+                        upload_ms: upload_started.elapsed().as_secs_f64() * 1000.0,
+                        owners_advanced,
+                        workers_used,
+                        quads_produced,
+                    };
                 }
             }
         }
         let Some(draw) = effects.as_mut() else {
-            return;
+            return EffectUpdateTiming {
+                simulation_ms,
+                upload_ms: upload_started.elapsed().as_secs_f64() * 1000.0,
+                owners_advanced,
+                workers_used,
+                quads_produced,
+            };
         };
         // Element 160 is the same `A3DSkinModel` a scenery model is, so it takes
         // the same `LIGHTINFO`: this frame's ambient and directional colour, and
@@ -2949,10 +3086,11 @@ impl World {
             directional_specular: frame.directional_specular,
             eye_direction: frame.eye_direction,
         };
-        if let Err(error) = draw.update(
+        if let Err(error) = draw.update_with_meshes(
             device,
             queue,
-            effect_quads,
+            quads,
+            meshes,
             frame.matrix,
             frame.clip_plane,
             [view.position.x, view.position.y, view.position.z, 0.],
@@ -2963,6 +3101,13 @@ impl World {
                 .effect_runtime_errors
                 .fetch_add(1, Ordering::Relaxed);
             reported.push(format!("world effects: {error}"));
+        }
+        EffectUpdateTiming {
+            simulation_ms,
+            upload_ms: upload_started.elapsed().as_secs_f64() * 1000.0,
+            owners_advanced,
+            workers_used,
+            quads_produced,
         }
     }
 
@@ -3005,7 +3150,7 @@ impl World {
     pub fn set_effects_enabled(&mut self, enabled: bool) {
         self.owners.set_effects_enabled(enabled);
         if !enabled {
-            self.effect_quads.clear();
+            self.owners.clear_quads();
         }
     }
 
@@ -3027,7 +3172,7 @@ impl World {
         self.grid.dynamic_lights()
     }
     pub fn effect_quad_count(&self) -> usize {
-        self.effect_quads.len()
+        self.owners.quads().len()
     }
 
     /// Textures the effect pass could not decode, newest first. A bucket whose
@@ -3044,13 +3189,25 @@ impl World {
     /// `effect_preview` frames its shot from these, and a test can measure what
     /// a root actually draws instead of trusting its authored numbers.
     pub fn effect_quads(&self) -> &[crate::gfx_player::EffectQuad] {
-        &self.effect_quads
+        self.owners.quads()
+    }
+
+    /// Shared model meshes referenced by the current frame's effect quads.
+    pub fn effect_meshes(&self) -> &[crate::gfx_player::EffectMesh] {
+        self.owners.mesh_table()
     }
 
     /// Cached dominant linear emissive RGB colour of a loaded effect texture.
     pub fn effect_texture_emissive(&self, texture: &str) -> [f32; 3] {
         match &self.effects {
             Some(draw) => draw.texture_emissive_color(texture),
+            None => [1.0, 1.0, 1.0],
+        }
+    }
+
+    pub fn effect_texture_emissive_id(&self, texture_id: u32) -> [f32; 3] {
+        match &self.effects {
+            Some(draw) => draw.texture_emissive_color_id(texture_id),
             None => [1.0, 1.0, 1.0],
         }
     }
@@ -3070,13 +3227,12 @@ impl World {
 
     /// Advance fixed-rate clocks. Hook parents are posed immediately for effect
     /// attachments; other poses are deferred until a view actually submits them.
-    fn advance_poses(&mut self, delta_ms: u32, eye: [f32; 3]) {
+    fn advance_poses(&mut self, delta_ms: u32, eye: [f32; 3]) -> (usize, usize) {
         let Self {
             assets,
             slots,
             hooked_pose_slots,
             pose_update_indices,
-            pose_update_scratch,
             simulation_clock,
             resident_bounds,
             pose_culling,
@@ -3088,28 +3244,24 @@ impl World {
         let bounds = *resident_bounds;
         let defer_non_hook_poses = *pose_culling;
 
-        // Static slots never enter this list. The ordered-set snapshot is reused
-        // between frames so the persistent workers touch animated instances only.
-        pose_update_scratch.clear();
-        pose_update_scratch.extend(pose_update_indices.iter().copied());
-        let animated = pose_update_scratch.len();
+        // Static slots never enter this sorted vector. Its order is maintained
+        // only when an animated/hooked model is inserted, avoiding a tree walk and
+        // a copied snapshot on every frame.
+        let animated = pose_update_indices.len();
         let mut total = PoseUpdateStats::default();
-        let workers = if animated > POSE_MODELS_PER_WORKER {
-            pose_worker_count(animated)
-        } else {
-            1
-        };
+        let workers = pose_worker_count(animated);
 
         if workers > 1 {
             let mut worker_stats = [PoseUpdateStats::default(); MAX_POSE_WORKERS];
+            let next_chunk = AtomicUsize::new(0);
             let batch = PoseBatchContext {
                 instances: assets.instances.as_mut_ptr(),
                 slots: slots.as_mut_ptr(),
                 assets: assets.assets.as_ptr(),
                 hooked_pose_slots: hooked_pose_slots.as_ptr(),
-                indices: pose_update_scratch.as_ptr(),
+                indices: pose_update_indices.as_ptr(),
                 index_count: animated,
-                worker_count: workers,
+                next_chunk: &next_chunk,
                 bounds,
                 eye,
                 fixed_steps,
@@ -3126,7 +3278,7 @@ impl World {
                 total.accumulate(*stats);
             }
         } else {
-            for &index in pose_update_scratch.iter() {
+            for &index in pose_update_indices.iter() {
                 let asset_index = assets.instances[index].asset;
                 total.accumulate(advance_pose_index(
                     &mut assets.instances[index],
@@ -3154,6 +3306,7 @@ impl World {
         counters
             .pose_unchanged_skips
             .fetch_add(total.unchanged, Ordering::Relaxed);
+        (animated, workers)
     }
     /// Resolve every hook-attached producer against its parent's posed hook.
     /// A model that failed to pose, a model that does not own the named hook and
@@ -3249,7 +3402,14 @@ impl World {
         night: f32,
         advance: bool,
         mut encoder: Option<&mut wgpu::CommandEncoder>,
+        timing: &mut UpdatePassTiming,
     ) {
+        let gpu_uploads = encoder.is_some();
+        if gpu_uploads {
+            // The previous view has submitted its encoder before this World is
+            // updated again, so recalling here is safely past the submit boundary.
+            self.upload_belt.recall();
+        }
         let visibility_key = DrawVisibilityKey {
             bounds: self.resident_bounds,
             frustum: self.frustum.map(cached_visibility_frustum),
@@ -3268,6 +3428,7 @@ impl World {
             textures,
             content_textures,
             receivers,
+            upload_belt,
             sampler,
             format,
             grid,
@@ -3288,6 +3449,9 @@ impl World {
             alpha_revision,
             ..
         } = self;
+        let mut upload = encoder.as_deref_mut().map(|encoder| {
+            crate::model_receiver_gpu::UploadContext::new(device, encoder, upload_belt)
+        });
         let frustum = *frustum;
         let mut alpha_changed = false;
 
@@ -3569,6 +3733,8 @@ impl World {
                 let sample = slots[representative]
                     .interpolated_sample
                     .map(|(action, time)| (action, f32::from_bits(time)));
+                let staged_before = timing.model_staged_upload_ms;
+                let prepare_started = std::time::Instant::now();
                 let outcome = draw_one(
                     device,
                     queue,
@@ -3583,8 +3749,12 @@ impl World {
                     textures,
                     content_textures.as_ref(),
                     receivers,
-                    encoder.as_deref_mut(),
+                    upload.as_mut(),
+                    &mut timing.model_staged_upload_ms,
                 );
+                let elapsed_ms = prepare_started.elapsed().as_secs_f64() * 1000.0;
+                let staged_ms = timing.model_staged_upload_ms - staged_before;
+                timing.model_prepare_ms += (elapsed_ms - staged_ms).max(0.0);
                 if slots[representative].draw_generation != previous_generation {
                     alpha_changed = true;
                 }
@@ -3627,9 +3797,8 @@ impl World {
                     // Animated poses and placements without authored/conservative
                     // world bounds retain the original direct/instanced path.
                     if batch_key.1.is_none() {
-                        if let (Some(planes), Some(view_encoder)) =
-                            (frustum, encoder.as_deref_mut())
-                        {
+                        if let (Some(planes), Some(upload)) = (frustum, upload.as_mut()) {
+                            let view_encoder = upload.encoder_mut();
                             instance_cull_bounds_scratch.clear();
                             let mut complete_bounds = true;
                             for &(_, _, _, index) in batch {
@@ -3713,6 +3882,8 @@ impl World {
             let sample = slot
                 .interpolated_sample
                 .map(|(action, time)| (action, f32::from_bits(time)));
+            let staged_before = timing.model_staged_upload_ms;
+            let prepare_started = std::time::Instant::now();
             let outcome = draw_one(
                 device,
                 queue,
@@ -3727,8 +3898,12 @@ impl World {
                 textures,
                 content_textures.as_ref(),
                 receivers,
-                encoder.as_deref_mut(),
+                upload.as_mut(),
+                &mut timing.model_staged_upload_ms,
             );
+            let elapsed_ms = prepare_started.elapsed().as_secs_f64() * 1000.0;
+            let staged_ms = timing.model_staged_upload_ms - staged_before;
+            timing.model_prepare_ms += (elapsed_ms - staged_ms).max(0.0);
             if slot.draw_generation != previous_generation {
                 alpha_changed = true;
             }
@@ -3748,6 +3923,25 @@ impl World {
                     set_slot_visible(slot, false, &mut alpha_changed);
                 }
             }
+        }
+        if let Some(upload) = upload.as_mut() {
+            let compute_started = std::time::Instant::now();
+            let dispatch_result =
+                dispatch_pending_model_skinning(slots, current_draw_indices, upload.encoder_mut());
+            timing.model_skin_compute_record_ms += compute_started.elapsed().as_secs_f64() * 1000.0;
+            if let Err(error) = dispatch_result {
+                counters.draw_errors.fetch_add(1, Ordering::Relaxed);
+                reported.push(format!("batched model skinning: {error}"));
+                for &index in current_draw_indices.iter() {
+                    if let Some(draw) = slots.get_mut(index).and_then(|slot| slot.draw.as_mut()) {
+                        draw.clear_pending_gpu_skin();
+                    }
+                }
+            }
+        }
+        drop(upload);
+        if gpu_uploads {
+            upload_belt.finish();
         }
         if alpha_changed {
             *alpha_revision = alpha_revision.wrapping_add(1);
@@ -4466,7 +4660,7 @@ fn draw_one(
     sampler: &wgpu::Sampler,
     format: wgpu::TextureFormat,
     read: &mut Box<dyn FnMut(&str) -> Result<Vec<u8>, String> + Send>,
-    textures: &mut HashMap<
+    textures: &mut ahash::AHashMap<
         String,
         (
             std::sync::Arc<crate::model_texture_gpu::TrackedTexture>,
@@ -4475,11 +4669,12 @@ fn draw_one(
     >,
     content_textures: &TexturePool,
     receivers: &mut crate::model_draw_gpu::ReceiverCache,
-    mut encoder: Option<&mut wgpu::CommandEncoder>,
+    mut upload: Option<&mut crate::model_receiver_gpu::UploadContext<'_>>,
+    staged_upload_ms: &mut f64,
 ) -> Result<(), String> {
     debug_assert!(slot.light_cache_valid);
     let point = slot.light_cache;
-    let needs_cpu_pose = encoder.is_none()
+    let needs_cpu_pose = upload.is_none()
         && matches!(&slot.posed, Some(Ok(posed)) if !posed.pose.has_cpu_composed_matrices());
     if slot.pose_stale || slot.posed.is_none() || needs_cpu_pose {
         let (mut pose, mut meshes) = match slot.posed.take() {
@@ -4489,7 +4684,7 @@ fn draw_one(
         meshes.clear();
         let refreshed = (|| -> Result<SlotPose, String> {
             let transform = *slot.transform.as_ref().map_err(Clone::clone)?;
-            match (sample, encoder.is_some()) {
+            match (sample, upload.is_some()) {
                 (Some((action, time)), true) => {
                     asset.gpu_action_pose_into(action, time, transform, &mut pose)?
                 }
@@ -4512,7 +4707,7 @@ fn draw_one(
     }
     if let Some(Ok(posed)) = slot.posed.as_mut() {
         if !posed.meshes_ready {
-            if encoder.is_some() {
+            if upload.is_some() {
                 asset.gpu_meshes_from_pose_into(&posed.pose, &mut posed.meshes)?;
             } else {
                 posed.meshes = asset.meshes_from_pose(&posed.pose)?;
@@ -4563,13 +4758,17 @@ fn draw_one(
     if let Some(draw) = &mut slot.draw {
         draw.update_clustered_lighting(queue, cluster_bounds, &slot.cluster_lights)?;
         if slot.geometry_dirty || slot.vertex_fog != Some(f.vertex_fog) {
-            if let Some(encoder) = encoder.as_deref_mut() {
-                draw.update_posed_gpu(queue, encoder, asset, &posed.meshes, f)?;
+            if let Some(upload) = upload.as_deref_mut() {
+                *staged_upload_ms += draw.prepare_posed_staged(upload, asset, &posed.meshes, f)?;
             } else {
                 draw.update_posed(queue, asset, &posed.meshes, f)?;
             }
             slot.geometry_dirty = false;
             slot.vertex_fog = Some(f.vertex_fog);
+        } else if let Some(upload) = upload.as_deref_mut() {
+            let upload_started = std::time::Instant::now();
+            draw.update_constants_staged(upload, asset, f)?;
+            *staged_upload_ms += upload_started.elapsed().as_secs_f64() * 1000.0;
         } else {
             draw.update_constants(queue, asset, f)?;
         }
@@ -4616,13 +4815,106 @@ fn draw_one(
         },
     )?;
     created.update_clustered_lighting(queue, cluster_bounds, &slot.cluster_lights)?;
-    if let Some(encoder) = encoder {
-        created.update_posed_gpu(queue, encoder, asset, &posed.meshes, f)?;
+    if let Some(upload) = upload.as_deref_mut() {
+        *staged_upload_ms += created.prepare_posed_staged(upload, asset, &posed.meshes, f)?;
     }
     slot.geometry_dirty = false;
     slot.vertex_fog = Some(f.vertex_fog);
     slot.draw = Some(created);
     slot.draw_generation = slot.draw_generation.wrapping_add(1);
+    Ok(())
+}
+
+/// Dispatch all pending GPU-skinned model meshes in view-wide stage passes.
+/// Every Draw for one world view uses the same cached receiver, so its compute
+/// pipeline and bind-group layouts are compatible across the model set.
+fn dispatch_pending_model_skinning(
+    slots: &mut [Slot],
+    draw_indices: &[usize],
+    encoder: &mut wgpu::CommandEncoder,
+) -> Result<(), String> {
+    let first_index = draw_indices.iter().copied().find(|&index| {
+        slots
+            .get(index)
+            .and_then(|slot| slot.draw.as_ref())
+            .is_some_and(Draw::has_pending_gpu_skin)
+    });
+    let Some(first_index) = first_index else {
+        return Ok(());
+    };
+    let receiver_id = slots[first_index]
+        .draw
+        .as_ref()
+        .expect("pending skinning draw disappeared")
+        .skin_receiver_id();
+    let compatible = draw_indices.iter().copied().all(|index| {
+        slots
+            .get(index)
+            .and_then(|slot| slot.draw.as_ref())
+            .filter(|draw| draw.has_pending_gpu_skin())
+            .is_none_or(|draw| draw.skin_receiver_id() == receiver_id)
+    });
+
+    if !compatible {
+        // Defensive path for a future receiver variant. The common world path
+        // has one receiver key, so this does not split its three frame passes.
+        for &index in draw_indices {
+            if let Some(draw) = slots.get_mut(index).and_then(|slot| slot.draw.as_mut()) {
+                if draw.has_pending_gpu_skin() {
+                    draw.dispatch_pending_gpu_skin(encoder)?;
+                }
+            }
+        }
+        return Ok(());
+    }
+
+    {
+        let first = slots[first_index]
+            .draw
+            .as_ref()
+            .expect("pending skinning draw disappeared");
+        let mut pass = first.begin_animation_batch(encoder);
+        for &index in draw_indices {
+            if let Some(draw) = slots.get(index).and_then(|slot| slot.draw.as_ref()) {
+                if draw.has_pending_gpu_skin() {
+                    draw.dispatch_animation_batch(&mut pass)?;
+                }
+            }
+        }
+    }
+    {
+        let first = slots[first_index]
+            .draw
+            .as_ref()
+            .expect("pending skinning draw disappeared");
+        let mut pass = first.begin_pose_batch(encoder);
+        for &index in draw_indices {
+            if let Some(draw) = slots.get(index).and_then(|slot| slot.draw.as_ref()) {
+                if draw.has_pending_gpu_skin() {
+                    draw.dispatch_pose_batch(&mut pass)?;
+                }
+            }
+        }
+    }
+    {
+        let first = slots[first_index]
+            .draw
+            .as_ref()
+            .expect("pending skinning draw disappeared");
+        let mut pass = first.begin_skin_batch(encoder);
+        for &index in draw_indices {
+            if let Some(draw) = slots.get(index).and_then(|slot| slot.draw.as_ref()) {
+                if draw.has_pending_gpu_skin() {
+                    draw.dispatch_skin_batch(&mut pass)?;
+                }
+            }
+        }
+    }
+    for &index in draw_indices {
+        if let Some(draw) = slots.get_mut(index).and_then(|slot| slot.draw.as_mut()) {
+            draw.clear_pending_gpu_skin();
+        }
+    }
     Ok(())
 }
 

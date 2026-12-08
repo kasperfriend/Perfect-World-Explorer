@@ -276,6 +276,8 @@ struct Owner {
     /// owner keeps publishing its lights, which is what it did before the graph
     /// was implemented at all.
     player_failed: bool,
+    /// Whether this owner already has an entry in the lazy player-build queue.
+    player_queued: bool,
     /// Distance fade, 0..1, multiplied into the root alpha every tick.
     ///
     /// The client fades a placed effect rather than popping it:
@@ -288,7 +290,66 @@ struct Owner {
     /// time-of-day branch — so this is an alpha ramp, not activation.
     attenuation: f32,
 }
+/// One owner's immutable frame inputs, prepared before parallel simulation.
+#[derive(Clone, Copy)]
+struct OwnerAdvance {
+    owner_index: usize,
+    transform: Mat4,
+    scale: f32,
+    alpha: f32,
+}
 
+/// Stack-backed context for disjoint owner simulation. The caller keeps every
+/// pointer target alive until the persistent worker pool acknowledges all jobs.
+/// Each task writes only the Player and failure slot for its unique owner index.
+struct OwnerAdvanceContext<'a> {
+    owners: *mut Owner,
+    advances: *const OwnerAdvance,
+    advance_count: usize,
+    next_chunk: *const std::sync::atomic::AtomicUsize,
+    delta_ms: f32,
+    view: View,
+    terrain: Option<crate::gfx_player::GroundHeightQuery<'a>>,
+    failures: *mut Option<String>,
+}
+
+unsafe fn advance_owner_chunk(context: usize, _worker_index: usize) {
+    // SAFETY: effect_quads_with_ground runs the pool synchronously and keeps
+    // this stack context and its arrays alive until every worker has joined.
+    // Atomic 8-owner claims keep the owner/failure indices disjoint while
+    // allowing expensive owners to be balanced across workers.
+    let context = &*(context as *const OwnerAdvanceContext<'_>);
+    let next_chunk = &*context.next_chunk;
+    loop {
+        let start = next_chunk.fetch_add(
+            crate::world_models_gpu::PERSISTENT_WORK_CHUNK,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        if start >= context.advance_count {
+            break;
+        }
+        let end =
+            (start + crate::world_models_gpu::PERSISTENT_WORK_CHUNK).min(context.advance_count);
+        for advance_index in start..end {
+            let advance = *context.advances.add(advance_index);
+            let owner = &mut *context.owners.add(advance.owner_index);
+            let Some(player) = owner.player.as_mut() else {
+                continue;
+            };
+            if let Err(error) = player.advance_with_terrain(
+                context.delta_ms,
+                &context.view,
+                advance.transform,
+                advance.scale,
+                advance.alpha,
+                None,
+                context.terrain,
+            ) {
+                *context.failures.add(advance.owner_index) = Some(error);
+            }
+        }
+    }
+}
 /// Publication identity: owner serial in the high half, element index in the
 /// low half. Two owners can never collide, and destruction removes exactly the
 /// elements that owner published.
@@ -342,6 +403,20 @@ pub struct Status {
 
 pub struct Manager {
     owners: Vec<Owner>,
+    /// Ready owners, queued by stable identity so removals cannot stale an index.
+    players_waiting: std::collections::VecDeque<u64>,
+    /// Reused world-space quads published by the latest effect tick.
+    frame_quads: Vec<EffectQuad>,
+    /// Shared per-frame model meshes referenced by quad mesh indices.
+    frame_meshes: Vec<crate::gfx_player::EffectMesh>,
+    /// Workload from the latest effect geometry update, for frame diagnostics.
+    last_advance_count: usize,
+    last_worker_count: usize,
+    /// Reused owner work lists; their capacities follow the largest live world.
+    advance_scratch: Vec<OwnerAdvance>,
+    failure_scratch: Vec<Option<String>>,
+    /// Census rows are diagnostic-only, but retain capacity between reports.
+    census_scratch: Vec<CensusRow>,
     /// Manager light-priority limit (native `[[0x9b3eec]+0x28]+0x134`). An
     /// element whose authored `Priority` exceeds this value is skipped by the
     /// publication gate at `0x70ba3c..0x70ba44` while still advancing. The
@@ -386,7 +461,7 @@ pub struct Manager {
     /// millions of identity comparisons every frame for flags that rarely change.
     /// The map is rebuilt whenever an owner is removed, so an index can never go
     /// stale; `set_*` still re-checks the identity it found.
-    index: std::collections::HashMap<u64, usize>,
+    index: ahash::AHashMap<u64, usize>,
     /// Text of the root the loader admitted most recently, so building that
     /// owner's animated half in the same update does not inflate, decode and
     /// parse the same archive member a second time. Holds one root, never the
@@ -472,7 +547,8 @@ fn census_row(path: &str, quads: &[EffectQuad], clock: f32) -> CensusRow {
             (corners[0][1] + corners[1][1] + corners[2][1] + corners[3][1]) / 4.,
             (corners[0][2] + corners[1][2] + corners[2][2] + corners[3][2]) / 4.,
         ];
-        row.texture = quad.texture.clone();
+        row.texture = crate::gfx_player::effect_texture_path(quad.texture_id)
+            .unwrap_or_else(|| format!("<invalid texture id {}>", quad.texture_id));
         row.source = quad.source_blend;
         row.destination = quad.destination_blend;
         row.alpha = quad.color[3];
@@ -540,6 +616,14 @@ impl Manager {
     pub fn new() -> Self {
         Self {
             owners: Vec::new(),
+            players_waiting: std::collections::VecDeque::new(),
+            frame_quads: Vec::new(),
+            frame_meshes: Vec::new(),
+            last_advance_count: 0,
+            last_worker_count: 1,
+            advance_scratch: Vec::new(),
+            failure_scratch: Vec::new(),
+            census_scratch: Vec::new(),
             priority_limit: i32::MAX,
             failures: Vec::new(),
             unsupported: Vec::new(),
@@ -556,7 +640,7 @@ impl Manager {
                 next: std::time::Instant::now() + CENSUS_INTERVAL,
             }),
             census_clocks: std::collections::HashMap::new(),
-            index: std::collections::HashMap::new(),
+            index: ahash::AHashMap::new(),
             last_root: None,
         }
     }
@@ -649,6 +733,7 @@ impl Manager {
             state: State::Pending,
             player: None,
             player_failed: false,
+            player_queued: false,
             attenuation: 1.,
         });
         self.index.insert(identity, index);
@@ -700,6 +785,7 @@ impl Manager {
             return false;
         };
         self.owners[index].request.active = active;
+        self.enqueue_player(index);
         true
     }
 
@@ -768,6 +854,9 @@ impl Manager {
         }
         self.removed += self.owners.len();
         self.owners.clear();
+        self.players_waiting.clear();
+        self.frame_quads.clear();
+        self.frame_meshes.clear();
         self.index.clear();
     }
 
@@ -798,6 +887,16 @@ impl Manager {
                 Ok(true) => {}
                 Ok(false) => finished.push(owner.request.identity),
                 Err(e) => failed.push((owner.request.identity, e)),
+            }
+            if self.effects
+                && owner.player.is_none()
+                && !owner.player_failed
+                && owner.request.active
+                && owner.elapsed >= owner.request.start_ms
+                && !owner.player_queued
+            {
+                owner.player_queued = true;
+                self.players_waiting.push_back(owner.request.identity);
             }
         }
         for identity in finished {
@@ -841,8 +940,12 @@ impl Manager {
         if enabled {
             return;
         }
+        self.players_waiting.clear();
+        self.frame_quads.clear();
+        self.frame_meshes.clear();
         for owner in &mut self.owners {
             owner.player = None;
+            owner.player_queued = false;
         }
     }
 
@@ -889,7 +992,7 @@ impl Manager {
     /// query, so this entry point leaves `MatchGrnd` and `GroundHeight` inert;
     /// [`Self::effect_quads_with_ground`] is the one that can.
     pub fn effect_quads(&mut self, delta_ms: u32, view: &View) -> Vec<EffectQuad> {
-        self.effect_quads_with_ground(delta_ms, view, None)
+        self.effect_quads_with_ground(delta_ms, view, None).to_vec()
     }
 
     /// The same pass with the world's terrain in hand, so a ground-matched decal
@@ -906,22 +1009,60 @@ impl Manager {
         delta_ms: u32,
         view: &View,
         terrain: Option<crate::gfx_player::GroundHeightQuery<'_>>,
-    ) -> Vec<EffectQuad> {
-        let mut out = Vec::new();
+    ) -> &[EffectQuad] {
+        self.effect_geometry_with_ground(delta_ms, view, terrain).0
+    }
+
+    /// Advance owners once and return both frame-local geometry tables together.
+    /// Returning the two disjoint fields from this borrow avoids borrowing the
+    /// manager mutably for quads and then trying to borrow it again for meshes.
+    pub fn effect_geometry_with_ground(
+        &mut self,
+        delta_ms: u32,
+        view: &View,
+        terrain: Option<crate::gfx_player::GroundHeightQuery<'_>>,
+    ) -> (
+        &[EffectQuad],
+        &[crate::gfx_player::EffectMesh],
+        (usize, usize),
+    ) {
+        self.frame_quads.clear();
+        self.frame_meshes.clear();
+        self.last_advance_count = 0;
+        self.last_worker_count = 1;
         if !self.effects {
-            return out;
+            crate::perf_timing::effect_quads(0);
+            return (
+                &self.frame_quads,
+                &self.frame_meshes,
+                (self.last_advance_count, self.last_worker_count),
+            );
         }
         // Report only when one is due; the rows themselves allocate, so nothing
         // is collected on the frames between reports.
         let mut rows = match self.census.as_mut() {
             Some(census) if std::time::Instant::now() >= census.next => {
                 census.next = std::time::Instant::now() + CENSUS_INTERVAL;
-                Some(Vec::with_capacity(self.owners.len()))
+                let mut rows = std::mem::take(&mut self.census_scratch);
+                rows.clear();
+                Some(rows)
             }
             _ => None,
         };
-        let mut failures = Vec::new();
-        for owner in &mut self.owners {
+
+        // Reuse the previous frame's work-list allocations. Owner count can grow
+        // while streaming, so resize only when the scene actually needs more slots.
+        let mut advances = std::mem::take(&mut self.advance_scratch);
+        advances.clear();
+        let mut failures = std::mem::take(&mut self.failure_scratch);
+        failures.clear();
+        failures.resize_with(self.owners.len(), || None);
+
+        // Prepare independent owner updates in their original manager order.
+        // Workers only mutate each owner's private Player; publication, census
+        // rows and errors are merged below in that same stable order.
+
+        for (owner_index, owner) in self.owners.iter_mut().enumerate() {
             if !matches!(owner.state, State::Live { .. }) {
                 continue;
             }
@@ -936,10 +1077,6 @@ impl Manager {
                         owner.request.start_ms
                     );
                 }
-                // Culling is the channel that filled a report with one repeated
-                // line per root per frame. Keyed by root, so every root says
-                // once why it is not drawn, and says it again only every ten
-                // seconds while that stays true.
                 crate::diag_keyed!(
                     EffectCulling,
                     format!("{} skipped", owner.request.path),
@@ -952,30 +1089,16 @@ impl Manager {
                 );
                 continue;
             }
-            // The record's alpha is the *target* of the client's distance fade,
-            // not a second factor beside it: `FadeGFX` ramps the root to
-            // `max_alpha * fAlpha` and then holds it there, so the drawn alpha is
-            // `fAlpha * fade`. An owner with no `outer` colour draws at the
-            // fade alone (full alpha when nothing attenuates it).
             let alpha = owner.request.outer.map_or(1., |outer| outer[3]) * owner.attenuation;
             let world = match owner.request.world_transform() {
                 Ok(columns) => columns,
                 Err(error) => {
-                    failures.push((owner.request.origin.clone(), error));
+                    failures[owner_index] = Some(error);
                     owner.player = None;
                     continue;
                 }
             };
             let transform = Mat4::from_cols_array(&world);
-            // `0x5b3700` bakes the record's scale into the placement, but
-            // `Player::advance` normalizes that basis before it fans anything
-            // out — the client does the same in `A3DGFXEx::SetParentTM`
-            // (A3DGFXEx.cpp:1589-1595) and carries the scale separately, as
-            // `SetScale(record scale)` right after the placement
-            // (EC_ManOrnament.cpp:950-952). So the scale has to be handed over
-            // on its own or it is lost. Measured against the 9 November census:
-            // the roof bagua is authored 0.304 and came out 44.8 units wide
-            // instead of 13.6, and `水门_瀑布` is authored 2.736.
             let authored_scale = placement_scale(&world);
             crate::diag_keyed!(
                 EffectCulling,
@@ -1002,56 +1125,116 @@ impl Manager {
                 world[9],
                 world[10]
             );
-            let stepped = {
-                let Some(player) = owner.player.as_mut() else {
-                    continue;
-                };
-                // The player carries the placement's speed itself
-                // (`A3DGFXEx::SetPlaySpeed` is handed the record's `fSpeed`), so
-                // it is advanced by the *frame* delta. `scaled` above is for the
-                // owner clock, the lifetime window and the light emitters, all of
-                // which are in the record's own time base.
-                player
-                    .advance_with_terrain(
-                        delta_ms as f32,
-                        view,
-                        transform,
-                        authored_scale,
-                        alpha,
-                        None,
-                        terrain,
-                    )
-                    .map(|()| (player.quads().to_vec(), player.clock_ms()))
-            };
-            match stepped {
-                Ok((quads, clock)) => {
-                    if let Some(rows) = rows.as_mut() {
-                        rows.push(census_row(&owner.request.path, &quads, clock));
-                    }
-                    out.extend(quads);
-                }
-                Err(error) => {
-                    failures.push((owner.request.origin.clone(), error));
-                    owner.player = None;
-                }
+            if owner.player.is_some() {
+                advances.push(OwnerAdvance {
+                    owner_index,
+                    transform,
+                    scale: authored_scale,
+                    alpha,
+                });
             }
         }
-        for (origin, error) in failures {
-            self.effect_failures.push(format!("{origin}: {error}"));
+
+        self.last_advance_count = advances.len();
+        if !advances.is_empty() {
+            let worker_count = crate::world_models_gpu::persistent_worker_count(advances.len());
+            self.last_worker_count = worker_count;
+            if worker_count > 1 {
+                crate::perf_timing::owner_dispatch(advances.len() as u64);
+            }
+            let next_chunk = std::sync::atomic::AtomicUsize::new(0);
+            let context = OwnerAdvanceContext {
+                owners: self.owners.as_mut_ptr(),
+                advances: advances.as_ptr(),
+                advance_count: advances.len(),
+                next_chunk: &next_chunk,
+                delta_ms: delta_ms as f32,
+                view: *view,
+                terrain,
+                failures: failures.as_mut_ptr(),
+            };
+            crate::world_models_gpu::run_persistent_tasks(
+                &context as *const OwnerAdvanceContext<'_> as usize,
+                advance_owner_chunk,
+                worker_count,
+            );
+        }
+
+        // Workers write one failure slot per owner and never publish quads.
+        // Merge in owner order so both effect-failure text and quad ordering are
+        // deterministic regardless of worker completion order.
+        let mut advance_cursor = 0usize;
+        for owner_index in 0..self.owners.len() {
+            if let Some(error) = failures[owner_index].take() {
+                self.effect_failures.push(format!(
+                    "{}: {error}",
+                    self.owners[owner_index].request.origin
+                ));
+                self.owners[owner_index].player = None;
+                continue;
+            }
+            if advances
+                .get(advance_cursor)
+                .is_some_and(|advance| advance.owner_index == owner_index)
+            {
+                let owner = &self.owners[owner_index];
+                if let Some(player) = owner.player.as_ref() {
+                    let quads = player.quads();
+                    if let Some(rows) = rows.as_mut() {
+                        rows.push(census_row(&owner.request.path, quads, player.clock_ms()));
+                    }
+                    let mesh_base = u32::try_from(self.frame_meshes.len())
+                        .expect("world effect mesh table exceeds u32 indexing");
+                    self.frame_meshes
+                        .extend(player.mesh_table().iter().cloned());
+                    for source in quads {
+                        let mut quad = *source;
+                        if let Some(index) = quad.mesh_index.as_mut() {
+                            *index = mesh_base
+                                .checked_add(*index)
+                                .expect("world effect mesh index overflow");
+                        }
+                        self.frame_quads.push(quad);
+                    }
+                }
+                advance_cursor += 1;
+            }
         }
         if let Some(mut rows) = rows {
-            // A file, not stderr: the shipped Windows build has no console, so a
-            // report a user is asked to paste has to land somewhere they can
-            // open. Overwritten every interval, so the newest view wins.
-            let report = census_report(&mut rows, out.len(), &mut self.census_clocks);
+            let report = census_report(&mut rows, self.frame_quads.len(), &mut self.census_clocks);
             eprint!("{report}");
             crate::diag!(RenderEffects, "{}", report.trim_end());
             if let Err(error) = std::fs::write("effect-census.txt", &report) {
                 self.effect_warnings
                     .push(format!("effect census not written: {error}"));
             }
+            rows.clear();
+            self.census_scratch = rows;
         }
-        out
+        self.advance_scratch = advances;
+        self.failure_scratch = failures;
+        crate::perf_timing::effect_quads(self.frame_quads.len() as u64);
+        (
+            &self.frame_quads,
+            &self.frame_meshes,
+            (self.last_advance_count, self.last_worker_count),
+        )
+    }
+
+    /// Current frame's already-advanced effect quads.
+    pub fn quads(&self) -> &[EffectQuad] {
+        &self.frame_quads
+    }
+
+    /// Shared model meshes referenced by the published frame's quad indices.
+    pub fn mesh_table(&self) -> &[crate::gfx_player::EffectMesh] {
+        &self.frame_meshes
+    }
+
+    /// Discard the published frame when its view could not be reconstructed.
+    pub fn clear_quads(&mut self) {
+        self.frame_quads.clear();
+        self.frame_meshes.clear();
     }
 
     /// Build the animated root for one visible owner, at most one per call, and
@@ -1060,14 +1243,23 @@ impl Manager {
         if !self.effects {
             return;
         }
-        let Some(index) = self.owners.iter().position(|owner| {
-            matches!(owner.state, State::Live { .. })
+        let index = loop {
+            let Some(identity) = self.players_waiting.pop_front() else {
+                return;
+            };
+            let Some(index) = self.position_of(identity) else {
+                continue;
+            };
+            let owner = &mut self.owners[index];
+            owner.player_queued = false;
+            if matches!(owner.state, State::Live { .. })
                 && owner.player.is_none()
                 && !owner.player_failed
                 && owner.request.active
                 && owner.elapsed >= owner.request.start_ms
-        }) else {
-            return;
+            {
+                break index;
+            }
         };
         let path = self.owners[index].request.path.clone();
         let origin = self.owners[index].request.origin.clone();
@@ -1278,6 +1470,24 @@ impl Manager {
             lights,
             light_error,
         };
+        self.enqueue_player(index);
+    }
+
+    fn enqueue_player(&mut self, index: usize) {
+        let Some(owner) = self.owners.get_mut(index) else {
+            return;
+        };
+        if self.effects
+            && matches!(owner.state, State::Live { .. })
+            && owner.player.is_none()
+            && !owner.player_failed
+            && owner.request.active
+            && owner.elapsed >= owner.request.start_ms
+            && !owner.player_queued
+        {
+            owner.player_queued = true;
+            self.players_waiting.push_back(owner.request.identity);
+        }
     }
 
     fn decode(text: &str) -> Result<Vec<Emitter>, String> {
@@ -1414,6 +1624,123 @@ mod tests {
         let mut grid = StaticGrid::default();
         grid.update(&crate::scene_lights::SceneLights::default(), [0.; 3]);
         grid
+    }
+
+    fn animated_test_owner(identity: u64) -> Owner {
+        const SPRITE_ROOT: &str = "MOXTVersion: 37\nDedaultScale: 2\nPlaySpeed: 1\nDefaultAlpha: 0.5\nRaytrace: 0\nFadeByDist: 0\nFadeStart: 0\nFadeEnd: 0\nVec: 0, 0, 0\nVec: 1, 1, 1\nShakeCam: 0\nGFXELEMENTCOUNT: 1\n\
+GFXELEMENTID: 100\nName: glow\nSrcBlend: 5\nDestBlend: 2\nRepeatCount: 1\nRepeatDelay: 0\n\
+TexFile: particles\\\\glow.dds\nBindEle: \nZEnable: 0\nMatchGrnd: 0\nTexRow: 1\nTexCol: 1\n\
+TexInterval: 50\nPriority: 2\nIsDummy: 0\nDummyEle: \nWarp: 0\nWidth: 0.25\nHeight: 0.5\n\
+RotFromView: 0\nGrndNormOnly: 0\nStartTime: 0\nKEYPOINTCOUNT: 1\nInterpolateMode: 0\n\
+TimeSpan: -1\nPosition: 1, 2, 3\nColor: -1\nScale: 2\nDirection: 0, 0, 0, 1\n\
+Rad_2D: 0\nCtrlMethodCount: 0\n";
+        let path = format!("gfx/test/sprite_{identity}.gfx");
+        let mut no_children = |_: &str| Err("unexpected test child".to_string());
+        let player = Manager::player(SPRITE_ROOT, &path, &mut no_children).unwrap();
+        let mut req = request(identity, true);
+        req.path = path;
+        req.transform =
+            placement_transform([identity as f32, 0., 0.], [0., 0., 1.], [0., 1., 0.], 1.).unwrap();
+        Owner {
+            serial: identity,
+            request: req,
+            elapsed: 0,
+            state: State::Live {
+                lights: Vec::new(),
+                light_error: None,
+            },
+            player: Some(player),
+            player_failed: false,
+            player_queued: false,
+            attenuation: 1.,
+        }
+    }
+
+    fn owner_advance_inputs(owners: &[Owner]) -> Vec<OwnerAdvance> {
+        owners
+            .iter()
+            .enumerate()
+            .map(|(owner_index, owner)| {
+                let world = owner.request.world_transform().unwrap();
+                OwnerAdvance {
+                    owner_index,
+                    transform: Mat4::from_cols_array(&world),
+                    scale: placement_scale(&world),
+                    alpha: 1.,
+                }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn parallel_owner_simulation_matches_serial_fixed_seed_output() {
+        let mut serial = (1..=64).map(animated_test_owner).collect::<Vec<_>>();
+        let mut parallel = (1..=64).map(animated_test_owner).collect::<Vec<_>>();
+        let serial_advances = owner_advance_inputs(&serial);
+        let parallel_advances = owner_advance_inputs(&parallel);
+        let view = View::default();
+        let mut serial_failures = std::iter::repeat_with(|| None)
+            .take(serial.len())
+            .collect::<Vec<Option<String>>>();
+        let serial_next_chunk = std::sync::atomic::AtomicUsize::new(0);
+        let serial_context = OwnerAdvanceContext {
+            owners: serial.as_mut_ptr(),
+            advances: serial_advances.as_ptr(),
+            advance_count: serial_advances.len(),
+            next_chunk: &serial_next_chunk,
+            delta_ms: 33.,
+            view,
+            terrain: None,
+            failures: serial_failures.as_mut_ptr(),
+        };
+        unsafe {
+            advance_owner_chunk(
+                &serial_context as *const OwnerAdvanceContext<'_> as usize,
+                0,
+            );
+        }
+
+        let mut parallel_failures = std::iter::repeat_with(|| None)
+            .take(parallel.len())
+            .collect::<Vec<Option<String>>>();
+        let worker_count =
+            crate::world_models_gpu::persistent_worker_count(parallel_advances.len());
+        let parallel_next_chunk = std::sync::atomic::AtomicUsize::new(0);
+        let parallel_context = OwnerAdvanceContext {
+            owners: parallel.as_mut_ptr(),
+            advances: parallel_advances.as_ptr(),
+            advance_count: parallel_advances.len(),
+            next_chunk: &parallel_next_chunk,
+            delta_ms: 33.,
+            view,
+            terrain: None,
+            failures: parallel_failures.as_mut_ptr(),
+        };
+        crate::world_models_gpu::run_persistent_tasks(
+            &parallel_context as *const OwnerAdvanceContext<'_> as usize,
+            advance_owner_chunk,
+            worker_count,
+        );
+
+        assert_eq!(serial_failures, parallel_failures);
+        let serial_output = serial
+            .iter()
+            .map(|owner| {
+                let player = owner.player.as_ref().unwrap();
+                (player.quads().to_vec(), player.mesh_table().to_vec())
+            })
+            .collect::<Vec<_>>();
+        let parallel_output = parallel
+            .iter()
+            .map(|owner| {
+                let player = owner.player.as_ref().unwrap();
+                (player.quads().to_vec(), player.mesh_table().to_vec())
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            serial_output, parallel_output,
+            "parallel output must match serial quad IDs, mesh indices and mesh payloads"
+        );
     }
 
     #[test]
