@@ -103,9 +103,14 @@ independently authenticated executable versions.
   v10/v13/v85/v127 still need raw-file validation. The TALK_PROC correction is
   a separate structural fix, and these two uploaded binaries do not validate
   every client that reports the same revision.
-  Revisions v268/v340/v402/v531/v585 have no bundled schema and remain
-  catalogue-limited until their layouts are validated. This does not mean
-  those clients lack the in-game items.
+  The v268, v402 and v585 uploads now have bounded, version-specific
+  catalogue support. v268's 337 size-prefixed sections and v402's 403 MPPC
+  sections reach exact EOF; catalogue record IDs were sampled across the
+  field-bearing tables. v585's 437 MPPC sections and TALK_PROC also reach exact
+  EOF; its Walker catalogue fields are decoded only for tables whose layouts
+  were checked against the uploaded binary, while other lists remain opaque.
+  v340 and v531 still have no bundled Walker schema. This does not mean those
+  clients lack the in-game items.
 - **Classes 12-17:** their names/races/gender restrictions remain metadata
   only in this Explorer. None of the supplied diagnostic sections reports a
   mapped body ECM/SKI for those IDs, so they are not exposed as spawnable
@@ -127,16 +132,19 @@ are not inferred by modulo arithmetic or guessed bit shifts.
 
 The uploaded clients report `elements.data` revisions v10, v12, v13, v70,
 v85, v127, v159, v268, v340, v402, v531 and v585; `tasks.data` revisions
-move independently. Full catalogue walks to exact EOF are now verified against
-the supplied v12 and v70 raw binaries, in addition to the previously parsed
-v159 client. v12 and v70 both contain the 68-byte skill-tome subtype array
-after table 20's variable block and the 148-byte NPC tower-build service array
-after table 100's control block. The v70 duplicate-revision candidates are
-disambiguated in favor of the layout with explicit field mappings. v10, v13,
-v85 and v127 still need raw-file validation; the structural TALK_PROC reader
-remains a separate correctness fix. Revisions v268 and newer have no bundled
-Walker schema and remain explicitly unparsed until their layouts are
-validated. Body discovery does not depend on these tables: Walker checks the
+move independently. Full raw-binary walks to exact EOF are now verified for
+v12, v70, v268, v402 and v585, in addition to the previously parsed v159
+client. v268 uses size-prefixed lists and carries its actual stride in each
+list header. v402 and v585 use MPPC-compressed record indexes and separate
+exporter control segments. For v402, and for the Walker-consumed catalogue
+tables in v585, first/middle/last decoded IDs match the serialized indexes.
+The v585 schema deliberately leaves unrelated tables opaque rather than
+assigning them unverified record strides. v12 and v70 both contain the 68-byte
+skill-tome subtype array after table 20's variable block and the 148-byte NPC
+tower-build service array after table 100's control block. The v70
+duplicate-revision candidates are disambiguated in favor of the layout with
+explicit field mappings. v10, v13, v85 and v127 still need raw-file
+validation. Body discovery does not depend on these tables: Walker checks the
 selected client's body ECM/SKI paths directly.
 
 
