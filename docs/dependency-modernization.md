@@ -55,6 +55,24 @@ Move the application to the newest mutually compatible stable dependency stack, 
 - The lockfile already resolves many non-graphics dependencies to recent patch releases. A lockfile-only update would not address the main modernization gap.
 - The project targets Rust edition 2021. egui 0.38.0 itself requires Rust 1.95 and edition 2024, so the candidate toolchain must be pinned to at least Rust 1.95 while the application can remain edition 2021 initially. This MSRV increase is a deliberate compatibility cost and must be reflected in build documentation and CI.
 
+
+## Candidate release targets (to be confirmed by CI)
+
+| Crate | Current lock | Candidate | Migration note |
+|---|---:|---:|---|
+| `wgpu` / `wgpu-hal` / `naga` | 0.19.x | 30.0.2 | Match egui-wgpu 0.38's declared wgpu 30.x dependency; don't force wgpu 31.x into this stack. |
+| `egui` / `egui-winit` / `egui-wgpu` | 0.27.2 | 0.38.0 | Coordinated API migration; upstream egui-wgpu is preferable to a stale fork, subject to auditing the local fork's custom patches. |
+| `winit` | 0.29.15 | 0.30.x | Event-loop/window API migration. |
+| `pollster` | 0.3.0 | 0.4.x | Low-risk async-blocking helper update. |
+| `glam` | 0.27.0 | 0.34.2 | Audit changed math APIs and numerical behavior in world transforms. |
+| `minifb` | 0.27.0 | 0.29.0 | Audit X11 feature and window/input behavior. |
+| `rodio` | 0.17.3 | 0.23.0 | Breaking audio API and cpal 0.18 update; preserve MP3/Vorbis/WAV decoding and Windows output. |
+| `d3d12` | 0.19.0 | 22.0.0 | Major wrapper version jump; inspect API and ABI before changing native FFI calls. |
+| `image` | 0.25.10 | 0.25.x latest | Stay within current major; preserve DDS/BMP/TGA/PNG/JPEG features. |
+| `png` | 0.17.16 | 0.18.x | Breaking API candidate; migrate only after checking direct decoder/encoder usage. |
+
+These are candidate targets, not claims of compatibility. The final selection is the newest release that passes the repository's actual platform and behavior tests. Any crate whose latest major cannot be validated in this migration must be explicitly documented rather than silently left behind.
+
 ## Acceptance criteria
 
 - All changes remain on this branch until reviewed.
