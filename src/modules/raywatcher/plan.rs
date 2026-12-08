@@ -549,11 +549,24 @@ impl Settings {
             finite_or(self.godrays_max_distance, 2048.0).clamp(256.0, 4096.0);
     }
 
-    /// True when this configuration enables core ray effects or either
-    /// independent volumetric effect (canopy fog or god rays).
+    /// Canopy fog is effective only with a non-zero extinction coefficient.
+    pub fn canopy_fog_active(&self) -> bool {
+        self.canopy_fog_enabled && self.canopy_fog_density > 0.0
+    }
+
+    /// God rays need both a non-zero medium and non-zero output intensity.
+    pub fn godrays_active(&self) -> bool {
+        self.godrays_enabled && self.godrays_intensity > 0.0 && self.godrays_medium_density > 0.0
+    }
+
+    pub fn volumetrics_active(&self) -> bool {
+        self.canopy_fog_active() || self.godrays_active()
+    }
+
+    /// True when this configuration enables core ray effects or an effective
+    /// independent volumetric effect.
     pub fn replaces_effects(&self) -> bool {
-        self.mode.enabled()
-            && (self.effects.count() > 0 || self.canopy_fog_enabled || self.godrays_enabled)
+        self.mode.enabled() && (self.effects.count() > 0 || self.volumetrics_active())
     }
 }
 
@@ -655,7 +668,7 @@ impl Plan {
         }
         let core_effects = settings.effects;
         let has_core_effects = core_effects.count() > 0;
-        let has_volumetrics = settings.canopy_fog_enabled || settings.godrays_enabled;
+        let has_volumetrics = settings.volumetrics_active();
         if !has_core_effects && !has_volumetrics {
             return Plan::OFF;
         }
@@ -849,6 +862,23 @@ mod tests {
             assert!(plan.trace);
             assert_eq!(plan.effects.count(), 1);
         }
+    }
+
+    #[test]
+    fn zero_strength_volumetrics_do_not_schedule_empty_work() {
+        let mut s = settings();
+        s.mode = RayTracingMode::Software;
+        s.effects = Effects::NONE;
+        s.canopy_fog_enabled = true;
+        s.canopy_fog_density = 0.0;
+        s.godrays_enabled = true;
+        s.godrays_intensity = 0.0;
+        assert!(!s.volumetrics_active());
+        assert!(!s.replaces_effects());
+        assert_eq!(Plan::decide(&s, (1920, 1080), false, |_| true), Plan::OFF);
+        s.godrays_intensity = 1.0;
+        assert!(s.godrays_active());
+        assert!(s.volumetrics_active());
     }
 
     #[test]
