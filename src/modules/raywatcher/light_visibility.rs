@@ -45,7 +45,6 @@ pub fn should_refresh_map(frame: u32, last_refresh: Option<u32>, force_refresh: 
 /// this state only after recording a successful map dispatch.
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct LightVisibilityState {
-    pub(crate) previous_eye: Option<Vec3>,
     pub(crate) last_sun_refresh: Option<u32>,
     pub(crate) last_moon_refresh: Option<u32>,
     pub(crate) sun_transform: Option<LightMapTransform>,
@@ -82,10 +81,6 @@ impl LightVisibilityState {
     pub(crate) fn reset(&mut self) {
         *self = Self::default();
     }
-
-    pub(crate) fn finish_frame(&mut self, eye: Vec3) {
-        self.previous_eye = Some(eye);
-    }
 }
 
 
@@ -119,7 +114,6 @@ mod tests {
         let mut state = LightVisibilityState::default();
         state.sun_transform = Some(light_map_transform(Vec3::ZERO, Vec3::Y));
         state.moon_transform = Some(light_map_transform(Vec3::new(-500.0, 0.0, 0.0), Vec3::Y));
-        state.previous_eye = Some(Vec3::new(190.0, 0.0, 0.0));
         assert!(state.camera_requires_refresh(Vec3::new(200.0, 0.0, 0.0), true, false));
         assert!(!state.camera_requires_refresh(Vec3::new(150.0, 0.0, 0.0), true, false));
         assert!(!state.camera_requires_refresh(Vec3::ZERO, true, false));
