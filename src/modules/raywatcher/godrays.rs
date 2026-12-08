@@ -1501,6 +1501,8 @@ mod tests {
         assert!(distances[3] < 204.8 && distances[31] > 1843.2);
         assert!(step_distance(0, 0.0, 32, 2048.0)
             < step_distance(0, 1.0, 32, 2048.0));
+        let first_segment_end = (1.0_f32 / 32.0).powf(1.45) * 2048.0;
+        assert!((step_distance(0, 1.0, 32, 2048.0) - first_segment_end).abs() < 1e-4);
     }
 
     #[test]
