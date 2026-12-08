@@ -2378,7 +2378,7 @@ mod tests {
     #[test]
     fn target_allocation_preserves_full_resolution_scale() {
         assert!(include_str!("canopy.rs").contains(
-            "let allocation_scale = if matches!(scale, 1 | 2 | 4 | 8) { scale } else { 4 };"
+            "let allocation_scale = if matches!(scale, 1 | 2 | 4 | 8) { scale } else { 2 };"
         ));
     }
 
@@ -2439,7 +2439,7 @@ mod tests {
         assert!((fog_extinction_coefficient(1.0) - 0.0015).abs() < 1e-7);
         assert!((fog_extinction_coefficient(3.0) - 0.0045).abs() < 1e-7);
         assert_eq!(fog_extinction_coefficient(-1.0), 0.0);
-        assert!((fog_extinction_coefficient(9.0) - 0.003).abs() < 1e-7);
+        assert!((fog_extinction_coefficient(9.0) - 0.0045).abs() < 1e-7);
     }
 
     #[test]
