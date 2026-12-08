@@ -841,10 +841,14 @@ fn godray_temporal(@builtin(global_invocation_id) id:vec3<u32>){
    // accepted only when the previous half-resolution depth is also sky.
    let reproject_depth=select(0.0001,z,z>0.0);
    let clip=p.previous_vp_times_current_inverse*vec4<f32>(ndc,reproject_depth,1.0);
-   if(abs(clip.w)>1e-5){
+   // A negative previous clip-W is behind the previous camera. Reject it,
+   // and reject points outside the previous reversed-Z clip-depth interval.
+   if(clip.w>1e-5){
     let n=clip.xyz/clip.w;
-    old_pixel=vec2<f32>((n.x*0.5+0.5)*f32(p.extents.x),(0.5-n.y*0.5)*f32(p.extents.y));
-    expected=n.z;
+    if(n.z>=0.0&&n.z<=1.0){
+     old_pixel=vec2<f32>((n.x*0.5+0.5)*f32(p.extents.x),(0.5-n.y*0.5)*f32(p.extents.y));
+     expected=n.z;
+    }else{valid=false;}
    }else{valid=false;}
   }
   let delta=old_pixel-center;
@@ -975,6 +979,8 @@ mod tests {
         assert!(gpu::MARCH_SHADER.contains("bitcast<u32>(i32(p.x))"));
         assert!(gpu::TEMPORAL_SHADER.contains("bitcast<f32>(p.flags.y)"));
         assert!(gpu::TEMPORAL_SHADER.contains("let relative_change=length(current.rgb-old_unclamped.rgb)"));
+        assert!(gpu::TEMPORAL_SHADER.contains("if(clip.w>1e-5)"));
+        assert!(gpu::TEMPORAL_SHADER.contains("if(n.z>=0.0&&n.z<=1.0)"));
         assert!(gpu::TEMPORAL_SHADER.contains("let reactive_weight=base_weight*(1.0-0.85*reactive)"));
     }
 
