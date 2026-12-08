@@ -64,7 +64,7 @@ Three new raw binaries validate additional list encodings and catalogue fields:
   decodes only the catalogue tables whose field layouts were checked against
   this raw file; the remaining lists are skipped using their compressed index
   sizes and payload lengths, not guessed record strides. The key-table sample
-  verifies the decoded IDs against the indexes (723 sampled records). This
+  verifies the decoded IDs in the 18 selected catalogue tables (54 sampled records). This
   is a verified Walker catalogue subset, not a claim that the entire v585
   DataTranslator schema is bundled.
 
