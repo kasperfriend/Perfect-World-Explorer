@@ -56,7 +56,7 @@ struct Producer {
 /// Small workloads are cheaper on the caller than waking render workers.
 const MIN_PARALLEL_WORK_ITEMS: usize = 64;
 /// Dynamic scheduling keeps uneven GFX/pose costs from stranding one worker.
-const PERSISTENT_WORK_CHUNK: usize = 8;
+pub(crate) const PERSISTENT_WORK_CHUNK: usize = 8;
 const MAX_POSE_WORKERS: usize = 16;
 
 pub(crate) type PersistentTask = unsafe fn(usize, usize);
