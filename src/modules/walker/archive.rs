@@ -121,10 +121,14 @@ impl Archive {
             let mut pending = vec![players];
             let mut visited_files = 0usize;
             while let Some(directory) = pending.pop() {
-                let Ok(entries) = fs::read_dir(&directory) else { continue };
+                let Ok(entries) = fs::read_dir(&directory) else {
+                    continue;
+                };
                 for entry in entries.flatten() {
                     let path = entry.path();
-                    let Ok(kind) = entry.file_type() else { continue };
+                    let Ok(kind) = entry.file_type() else {
+                        continue;
+                    };
                     if kind.is_dir() {
                         pending.push(path);
                     } else if kind.is_file() {
@@ -132,7 +136,9 @@ impl Archive {
                         if visited_files > MAX_LOOSE_FILES {
                             break;
                         }
-                        let Ok(relative) = path.strip_prefix(root) else { continue };
+                        let Ok(relative) = path.strip_prefix(root) else {
+                            continue;
+                        };
                         let normalized = ecmodel::normalize(&relative.to_string_lossy());
                         if indexed_paths.insert(normalized.clone()) {
                             Self::record_diagnostic_path(
@@ -143,7 +149,9 @@ impl Archive {
                         }
                     }
                 }
-                if visited_files > MAX_LOOSE_FILES { break; }
+                if visited_files > MAX_LOOSE_FILES {
+                    break;
+                }
             }
         }
 
@@ -159,7 +167,9 @@ impl Archive {
         player_directories: &mut std::collections::BTreeSet<String>,
     ) {
         if let Some(extension) = Path::new(path).extension().and_then(|value| value.to_str()) {
-            *extensions.entry(extension.to_ascii_lowercase()).or_default() += 1;
+            *extensions
+                .entry(extension.to_ascii_lowercase())
+                .or_default() += 1;
         }
         let mut parts = path.split('/');
         if parts.next() == Some("models") && parts.next() == Some("players") {
@@ -300,18 +310,13 @@ fn index_track_name(index: &mut HashMap<String, Option<String>>, path: &str) {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        index_track_name, index_track_suffix, track_name_key, track_suffix_key, Archive,
-    };
+    use super::{index_track_name, index_track_suffix, track_name_key, track_suffix_key, Archive};
     use std::fs;
 
     #[test]
     fn stck_suffix_index_requires_a_unique_directory_and_filename_pair() {
         let mut index = std::collections::HashMap::new();
-        index_track_suffix(
-            &mut index,
-            "models/players/class-a/tcks_class-a/ex_ok.stck",
-        );
+        index_track_suffix(&mut index, "models/players/class-a/tcks_class-a/ex_ok.stck");
         assert_eq!(
             index.get("tcks_class-a/ex_ok.stck"),
             Some(&Some(
@@ -336,10 +341,7 @@ mod tests {
     #[test]
     fn stck_basename_fallback_requires_one_archive_match() {
         let mut index = std::collections::HashMap::new();
-        index_track_name(
-            &mut index,
-            "models/players/class-a/tcks_class-a/ex_ok.stck",
-        );
+        index_track_name(&mut index, "models/players/class-a/tcks_class-a/ex_ok.stck");
         assert_eq!(
             index.get("ex_ok.stck"),
             Some(&Some(
@@ -351,10 +353,7 @@ mod tests {
             Some("ex_ok.stck")
         );
 
-        index_track_name(
-            &mut index,
-            "models/players/class-b/tcks_class-b/ex_ok.stck",
-        );
+        index_track_name(&mut index, "models/players/class-b/tcks_class-b/ex_ok.stck");
         assert_eq!(index.get("ex_ok.stck"), Some(&None));
         assert!(track_name_key("models/players/class-a/body.smd").is_none());
     }
@@ -370,7 +369,10 @@ mod tests {
 
         let archive = Archive::open_optional(&root.join("models.pck"), &root).unwrap();
         let (extensions, folders) = archive.diagnostic_inventory();
-        assert_eq!(extensions, vec![("bon".into(), 1), ("ecm".into(), 1), ("ski".into(), 1)]);
+        assert_eq!(
+            extensions,
+            vec![("bon".into(), 1), ("ecm".into(), 1), ("ski".into(), 1)]
+        );
         assert_eq!(folders, vec!["class-a".to_owned(), "class-b".to_owned()]);
 
         fs::remove_dir_all(root).unwrap();
