@@ -48,13 +48,10 @@ impl GodRayQuality {
             Self::High => 32,
         }
     }
-    /// Shared light maps refresh at the cadence required by the active volume
-    /// consumer; lower quality may reuse them for one additional frame.
+    /// Shared maps have a two-frame maximum age at every march quality;
+    /// sub-texel light-direction drift can reuse them, larger changes refresh.
     pub const fn sun_refresh_frames(self) -> u32 {
-        match self {
-            Self::Low => 2,
-            Self::Medium | Self::High => 1,
-        }
+        2
     }
 }
 
@@ -1398,7 +1395,8 @@ mod tests {
         assert_eq!(GodRayQuality::Medium.steps(), 24);
         assert_eq!(GodRayQuality::High.steps(), 32);
         assert_eq!(GodRayQuality::Low.sun_refresh_frames(), 2);
-        assert_eq!(GodRayQuality::High.sun_refresh_frames(), 1);
+        assert_eq!(GodRayQuality::Medium.sun_refresh_frames(), 2);
+        assert_eq!(GodRayQuality::High.sun_refresh_frames(), 2);
     }
 
     #[cfg(not(target_arch = "wasm32"))]
