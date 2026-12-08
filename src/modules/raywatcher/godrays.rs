@@ -1155,6 +1155,24 @@ fn godray_march(@builtin(global_invocation_id) id:vec3<u32>){
  let lunar_illumination=p.scattering.x;
  let sun_horizon=smoothstep(0.10,0.24,p.sun_dir.y);
  let moon_horizon=smoothstep(0.03,0.13,p.moon_dir.y);
+ // Light-space coordinates and receiver depth vary linearly along this view
+ // ray. Project the ray once instead of repeating basis dot products per step.
+ var sun_uv_origin=vec2<f32>(0.0);var sun_uv_step=vec2<f32>(0.0);
+ var sun_depth_origin=0.0;var sun_depth_step=0.0;
+ if(p.quality.z!=0u){
+  sun_uv_origin=map_uv(p.eye.xyz,p.sun_center.xyz,p.sun_right.xyz,p.sun_up.xyz);
+  sun_uv_step=vec2<f32>(dot(ray,p.sun_right.xyz),dot(ray,p.sun_up.xyz))/p.config.x;
+  sun_depth_origin=dot(p.eye.xyz-p.sun_center.xyz,p.sun_dir.xyz);
+  sun_depth_step=dot(ray,p.sun_dir.xyz);
+ }
+ var moon_uv_origin=vec2<f32>(0.0);var moon_uv_step=vec2<f32>(0.0);
+ var moon_depth_origin=0.0;var moon_depth_step=0.0;
+ if(p.quality.w!=0u){
+  moon_uv_origin=map_uv(p.eye.xyz,p.moon_center.xyz,p.moon_right.xyz,p.moon_up.xyz);
+  moon_uv_step=vec2<f32>(dot(ray,p.moon_right.xyz),dot(ray,p.moon_up.xyz))/p.config.x;
+  moon_depth_origin=dot(p.eye.xyz-p.moon_center.xyz,p.moon_dir.xyz);
+  moon_depth_step=dot(ray,p.moon_dir.xyz);
+ }
  var trans=1.0;var radiance=vec3<f32>(0.0);
  // Hash once per ray, then use a golden-ratio rotation to place a distinct
  // deterministic sample inside every stratum without re-hashing per step.
@@ -1183,8 +1201,8 @@ fn godray_march(@builtin(global_invocation_id) id:vec3<u32>){
   let attenuation=exp(-density*ds);
   var source=vec3<f32>(0.0);
   if(p.quality.z!=0u){
-   let suv=map_uv(world,p.sun_center.xyz,p.sun_right.xyz,p.sun_up.xyz);
-   let rel=world-p.sun_center.xyz;let d=dot(rel,p.sun_dir.xyz);
+   let suv=sun_uv_origin+sun_uv_step*t;
+   let d=sun_depth_origin+sun_depth_step*t;
    let static_data=static_visibility(sun_map,suv,d,p.scattering.z);
    let dynamic_data=dynamic_visibility(dynamic_sun,suv,d,p.scattering.z);
    let vis=static_data.x*dynamic_data.x;
@@ -1206,8 +1224,8 @@ fn godray_march(@builtin(global_invocation_id) id:vec3<u32>){
    source+=p.sun_colour.rgb*sun_horizon*sun_scattering;
   }
   if(p.quality.w!=0u){
-   let muv=map_uv(world,p.moon_center.xyz,p.moon_right.xyz,p.moon_up.xyz);
-   let rel=world-p.moon_center.xyz;let d=dot(rel,p.moon_dir.xyz);
+   let muv=moon_uv_origin+moon_uv_step*t;
+   let d=moon_depth_origin+moon_depth_step*t;
    let static_data=static_visibility(moon_map,muv,d,p.scattering.w);
    let dynamic_data=dynamic_visibility(dynamic_moon,muv,d,p.scattering.w);
    let vis=static_data.x*dynamic_data.x;
@@ -1421,6 +1439,10 @@ mod tests {
         assert!(!gpu::MARCH_SHADER.contains("let t=pow(sample_u,1.45)*max_dist"));
         assert!(gpu::MARCH_SHADER.contains("Interleaved-gradient noise"));
         assert!(gpu::MARCH_SHADER.contains("let ray_jitter=hash_noise(id.xy,p.quality.x);"));
+        assert!(gpu::MARCH_SHADER.contains("sun_uv_origin=map_uv(p.eye.xyz"));
+        assert!(gpu::MARCH_SHADER.contains("sun_uv_step=vec2<f32>(dot(ray,p.sun_right.xyz),dot(ray,p.sun_up.xyz))/p.config.x;"));
+        assert!(gpu::MARCH_SHADER.contains("let suv=sun_uv_origin+sun_uv_step*t;"));
+        assert!(gpu::MARCH_SHADER.contains("let muv=moon_uv_origin+moon_uv_step*t;"));
         assert!(gpu::MARCH_SHADER.contains("fract(ray_jitter+f32(i)*0.618033989)"));
         assert!(!gpu::MARCH_SHADER
             .contains("hash_noise(id.xy+vec2<u32>(i*17u,i*131u),p.quality.x)"));
