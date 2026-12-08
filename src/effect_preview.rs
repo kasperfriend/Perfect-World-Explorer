@@ -293,7 +293,10 @@ impl Stats {
     }
 }
 
-fn quad_bounds(quads: &[crate::gfx_player::EffectQuad]) -> Option<([f32; 3], [f32; 3])> {
+fn quad_bounds(
+    quads: &[crate::gfx_player::EffectQuad],
+    meshes: &[crate::gfx_player::EffectMesh],
+) -> Option<([f32; 3], [f32; 3])> {
     let mut min = [f32::INFINITY; 3];
     let mut max = [f32::NEG_INFINITY; 3];
     let mut any = false;
@@ -314,16 +317,16 @@ fn quad_bounds(quads: &[crate::gfx_player::EffectQuad]) -> Option<([f32; 3], [f3
         // the placement: `蓝蘑菇2`, a two-unit mushroom, reported
         // `size=2594.18x216.54x3399.64` and was shot at 12.8 m per pixel, so the
         // published frame showed a speck.
-        match &quad.mesh {
-            Some(mesh) => {
-                for vertex in mesh.vertices.iter() {
-                    add(&vertex.position);
-                }
+        if let Some(mesh_index) = quad.mesh_index {
+            let Some(mesh) = meshes.get(mesh_index as usize) else {
+                continue;
+            };
+            for vertex in mesh.vertices.iter() {
+                add(&vertex.position);
             }
-            None => {
-                for corner in &quad.positions {
-                    add(corner);
-                }
+        } else {
+            for corner in &quad.positions {
+                add(corner);
             }
         }
     }
@@ -649,7 +652,7 @@ fn capture(
     path: &Path,
 ) -> Result<Stats, String> {
     let mut stats = Stats::default();
-    if let Some((min, max)) = quad_bounds(world.effect_quads()) {
+    if let Some((min, max)) = quad_bounds(world.effect_quads(), world.effect_meshes()) {
         stats.min = min;
         stats.max = max;
     }
@@ -803,7 +806,7 @@ fn quad_edges(quads: &[crate::gfx_player::EffectQuad]) -> (f32, f32) {
     // folded together, and the shaft is the thing a size report is about.
     let mut best = (0f32, 0f32);
     for quad in quads {
-        if quad.mesh.is_some() {
+        if quad.mesh_index.is_some() {
             // A model element is a triangle soup; it has no four corners.
             continue;
         }
@@ -852,7 +855,7 @@ struct Card {
 
 impl Card {
     fn of(quad: &crate::gfx_player::EffectQuad) -> Option<Self> {
-        if quad.mesh.is_some() {
+        if quad.mesh_index.is_some() {
             return None;
         }
         let corners = quad.positions;
@@ -885,7 +888,8 @@ impl Card {
             long: width.max(height),
             centre,
             axis,
-            texture: quad.texture.to_string(),
+            texture: crate::gfx_player::effect_texture_path(quad.texture_id)
+                .unwrap_or_else(|| format!("<invalid texture id {}>", quad.texture_id)),
             source: quad.source_blend,
             destination: quad.destination_blend,
             depth: quad.depth_test,
@@ -898,7 +902,11 @@ impl Card {
 /// Per-quad lines, largest card first. The biggest card is what a size report is
 /// about: a shaft next to a hundred sparks is line 90 of the raw order and line
 /// 1 of this one.
-fn dump_quads(quads: &[crate::gfx_player::EffectQuad], limit: usize) -> Vec<String> {
+fn dump_quads(
+    quads: &[crate::gfx_player::EffectQuad],
+    meshes: &[crate::gfx_player::EffectMesh],
+    limit: usize,
+) -> Vec<String> {
     // A mesh element comes first: `Card::of` skips it because a triangle soup
     // has no four corners, and its *world* extent is the number a size report
     // about a model element is actually about. Two meshes in one root are
@@ -906,7 +914,8 @@ fn dump_quads(quads: &[crate::gfx_player::EffectQuad], limit: usize) -> Vec<Stri
     // five times too big cannot hide inside a union box.
     let mut lines: Vec<String> = Vec::new();
     for quad in quads {
-        let Some(mesh) = &quad.mesh else { continue };
+        let Some(mesh_index) = quad.mesh_index else { continue };
+        let Some(mesh) = meshes.get(mesh_index as usize) else { continue };
         let mut min = [f32::INFINITY; 3];
         let mut max = [f32::NEG_INFINITY; 3];
         let mut any = false;
@@ -926,7 +935,8 @@ fn dump_quads(quads: &[crate::gfx_player::EffectQuad], limit: usize) -> Vec<Stri
         lines.push(format!(
             "- mesh {} verts={} extent {:.2} x {:.2} x {:.2} at ({:.1}, {:.1}, {:.1}) \
              blend {}/{} depth {}",
-            mesh.texture,
+            crate::gfx_player::effect_texture_path(mesh.texture_id)
+                .unwrap_or_else(|| format!("<invalid texture id {}>", mesh.texture_id)),
             mesh.vertices.len(),
             max[0] - min[0],
             max[1] - min[1],
@@ -1133,8 +1143,19 @@ mod tests {
             uv,
             normal: [0., 1., 0.],
         };
+        let mesh = crate::gfx_player::EffectMesh {
+            texture_id: crate::gfx_player::intern_effect_texture("a.png"),
+            vertices: vec![
+                vertex([100., 0., -50.], [0., 0.]),
+                vertex([102., 4., -50.], [1., 0.]),
+                vertex([100., 4., -48.], [0., 1.]),
+            ]
+            .into(),
+            write_depth: false,
+            material: None,
+        };
         let quad = crate::gfx_player::EffectQuad {
-            texture: "a.png".into(),
+            texture_id: crate::gfx_player::intern_effect_texture("a.png"),
             source_blend: 5,
             destination_blend: 2,
             depth_test: false,
@@ -1145,19 +1166,10 @@ mod tests {
             uv: [[0.; 2]; 4],
             color: [1.; 4],
             vertex_colors: None,
-            mesh: Some(crate::gfx_player::EffectMesh {
-                texture: "a.png".into(),
-                vertices: vec![
-                    vertex([100., 0., -50.], [0., 0.]),
-                    vertex([102., 4., -50.], [1., 0.]),
-                    vertex([100., 4., -48.], [0., 1.]),
-                ]
-                .into(),
-                write_depth: false,
-                material: None,
-            }),
+            mesh_index: Some(0),
         };
-        let (min, max) = quad_bounds(&[quad]).expect("a mesh has bounds");
+        let (min, max) = quad_bounds(&[quad], std::slice::from_ref(&mesh))
+            .expect("a mesh has bounds");
         assert_eq!(
             (min, max),
             ([100., 0., -50.], [102., 4., -48.]),
@@ -1472,7 +1484,7 @@ mod tests {
                                     // quads from every zoom would be a wall of
                                     // identical lines.
                                     if env_u32("PWE_PREVIEW_QUADS", 0) != 0 && *zoom == zooms[0] {
-                                        for quad in dump_quads(world.effect_quads(), 24) {
+                                        for quad in dump_quads(world.effect_quads(), world.effect_meshes(), 24) {
                                             report.push_str(&quad);
                                             report.push('\n');
                                             eprintln!("preview: {quad}");
