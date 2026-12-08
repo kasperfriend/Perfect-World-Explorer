@@ -649,12 +649,12 @@ fn decode_mppc_packet(packed: &[u8], expected_size: usize) -> Result<Vec<u8>, St
             output.push((0x80 | bits.read(7)?) as u8);
             continue;
         }
-        let distance = if bits.read(1)? == 0 {
-            320 + bits.read(13)?
+        let distance: usize = if bits.read(1)? == 0 {
+            320 + bits.read(13)? as usize
         } else if bits.read(1)? == 0 {
-            64 + bits.read(8)?
+            64 + bits.read(8)? as usize
         } else {
-            bits.read(6)?
+            bits.read(6)? as usize
         };
         if distance == 0 {
             bits.align()?;
@@ -671,7 +671,7 @@ fn decode_mppc_packet(packed: &[u8], expected_size: usize) -> Result<Vec<u8>, St
         let length = if ones == 0 {
             3
         } else {
-            (1usize << (ones + 1)) + bits.read(ones + 1)?
+            (1usize << (ones + 1)) + bits.read(ones + 1)? as usize
         };
         if distance > 8191
             || distance > output.len().saturating_sub(history_start)
@@ -745,19 +745,6 @@ impl<'a> MppcBits<'a> {
         }
         Ok(true)
     }
-}
-
-fn skip_variable_block(bytes: &[u8], offset: usize, has_tail: bool) -> Result<usize, String> {
-    let length = read_u32(
-        bytes,
-        offset.checked_add(4).ok_or("variable block overflow")?,
-    )? as usize;
-    let mut end = advance(bytes, offset, 1, 8)?;
-    end = advance(bytes, end, length, 1)?;
-    if has_tail {
-        end = advance(bytes, end, 1, 4)?;
-    }
-    Ok(end)
 }
 
 fn decode_record(bytes: &[u8], table: &Table) -> Result<Record, String> {
