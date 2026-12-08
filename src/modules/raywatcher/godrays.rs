@@ -398,20 +398,16 @@ mod gpu {
             // The moon can eclipse the sun even when moonlight shafts are
             // disabled; source visibility is a celestial geometry concern,
             // not a god-ray moon-toggle concern.
-            let eclipse_visibility = if frame.celestial_shafts.moon_visible {
-                // Eclipse geometry uses this frame's apparent celestial
-                // directions, not cached light-map directions. The moon map can
-                // be stale when moon shafts are toggled off, and the sun map can
-                // be stale during moon-only nights.
-                solar_eclipse_visibility(
-                    sun_geometry_direction,
-                    moon_geometry_direction,
-                    sun_angular_radius,
-                    moon_angular_radius,
-                )
-            } else {
-                1.0
-            };
+            // The frame's moon_visible flag is intentionally suppressed while
+            // the sun is above the horizon (moon shafts are a night-only source).
+            // The moon disc can still cross the solar disc during daylight, so
+            // eclipse geometry must not depend on that shaft-visibility flag.
+            let eclipse_visibility = solar_eclipse_visibility(
+                sun_geometry_direction,
+                moon_geometry_direction,
+                sun_angular_radius,
+                moon_angular_radius,
+            );
             let sun_radiance = if sun_on {
                 frame.sun.colour * frame.sun.intensity * eclipse_visibility
             } else {
