@@ -183,7 +183,7 @@ pub struct Gpu {
     /// One indirect record per batch, so the whole grass field is one call.
     args: crate::mem_stats::TrackedGpuBuffer,
     args_capacity: u64,
-    /// Set when the adapter has `MULTI_DRAW_INDIRECT` + `INDIRECT_FIRST_INSTANCE`.
+    /// Set when the adapter has core multi-draw indirect + `INDIRECT_FIRST_INSTANCE`.
     multi_draw: bool,
 }
 impl Gpu {
@@ -287,7 +287,7 @@ impl Gpu {
         let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("instanced grass layout"),
             bind_group_layouts: &layouts,
-            push_constant_ranges: &[],
+            immediate_size: 0,
         });
         const ATTR: [wgpu::VertexAttribute; 8] = wgpu::vertex_attr_array![0=>Float32x3,1=>Float32x3,2=>Float32x2,3=>Float32x4,4=>Float32,5=>Uint32,7=>Uint32,10=>Float32];
         const INSTANCE: [wgpu::VertexAttribute; 3] =
@@ -297,23 +297,26 @@ impl Gpu {
             layout: Some(&pl),
             vertex: wgpu::VertexState {
                 module: &module,
-                entry_point: "vs",
+                entry_point: Some("vs"),
+                compilation_options: Default::default(),
                 buffers: &[
-                    wgpu::VertexBufferLayout {
+                    Some(wgpu::VertexBufferLayout {
                         array_stride: std::mem::size_of::<GrassVertex>() as u64,
                         step_mode: wgpu::VertexStepMode::Vertex,
                         attributes: &ATTR,
-                    },
-                    wgpu::VertexBufferLayout {
+            cache: None,
+                    }),
+                    Some(wgpu::VertexBufferLayout {
                         array_stride: 48,
                         step_mode: wgpu::VertexStepMode::Instance,
                         attributes: &INSTANCE,
-                    },
+                    }),
                 ],
             },
             fragment: Some(wgpu::FragmentState {
                 module: &module,
-                entry_point: "fs",
+                entry_point: Some("fs"),
+                compilation_options: Default::default(),
                 targets: &[Some(wgpu::ColorTargetState {
                     format,
                     blend: None,
@@ -326,13 +329,13 @@ impl Gpu {
             },
             depth_stencil: Some(wgpu::DepthStencilState {
                 format: wgpu::TextureFormat::Depth32Float,
-                depth_write_enabled: true,
-                depth_compare: wgpu::CompareFunction::Greater,
+                depth_write_enabled: Some(true),
+                depth_compare: Some(wgpu::CompareFunction::Greater),
                 stencil: Default::default(),
                 bias: Default::default(),
             }),
             multisample: Default::default(),
-            multiview: None,
+            multiview_mask: None,
         });
         let (vertices, indices, instances, args, batches) = Self::buffers(device, data);
         Self {

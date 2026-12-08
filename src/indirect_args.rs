@@ -7,10 +7,7 @@
 //! picks the slice of the instance buffer, so the buffers are bound once and
 //! `multi_draw_indexed_indirect` walks the whole list in one call.
 //!
-//! Both pieces of that are optional device features
-//! (`MULTI_DRAW_INDIRECT` for the call, `INDIRECT_FIRST_INSTANCE` for a
-//! non-zero `first_instance` inside an indirect record). Callers keep a
-//! fallback — one draw per batch — for adapters that do not offer them.
+//! Multi-draw indirect is core whenever indirect draws are supported. The only optional capability needed for non-zero `first_instance` values is `INDIRECT_FIRST_INSTANCE`; callers keep a fallback for adapters that do not offer it.
 use bytemuck::{Pod, Zeroable};
 
 /// `DrawIndexedIndirectArgs`. The layout is fixed by Vulkan and WebGPU: five
@@ -29,10 +26,8 @@ pub(crate) struct DrawIndexedArgs {
 pub(crate) const DRAW_ARGS: u64 = std::mem::size_of::<DrawIndexedArgs>() as u64;
 
 /// Can this device walk a whole record list in one call?
-pub(crate) fn multi_draw(device: &wgpu::Device) -> bool {
-    device
-        .features()
-        .contains(wgpu::Features::MULTI_DRAW_INDIRECT)
+pub(crate) fn multi_draw(_device: &wgpu::Device) -> bool {
+    true
 }
 
 /// Can a record carry a non-zero base instance? Needed by any list whose
