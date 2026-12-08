@@ -469,7 +469,7 @@ impl Default for Settings {
             canopy_fog_enabled: false,
             canopy_sun_quality: super::canopy::ShaftQuality::Medium,
             canopy_moon_shafts: true,
-            canopy_fog_density: 0.7,
+            canopy_fog_density: 1.0,
             canopy_fog_top_height: 420.0,
             canopy_fog_distance: DEFAULT_CANOPY_FOG_DISTANCE,
             canopy_fog_start_distance: 0.0,
@@ -526,7 +526,7 @@ impl Settings {
             finite_or(self.reflection_roughness_cutoff, 0.4).clamp(0., 1.);
         self.camera_light_intensity = finite_or(self.camera_light_intensity, 5.0).clamp(0.5, 100.0);
         self.camera_light_warmness = finite_or(self.camera_light_warmness, 0.0).clamp(-1.0, 1.0);
-        self.canopy_fog_density = finite_or(self.canopy_fog_density, 0.7).clamp(0.0, 3.0);
+        self.canopy_fog_density = finite_or(self.canopy_fog_density, 1.0).clamp(0.0, 3.0);
         self.canopy_fog_top_height =
             finite_or(self.canopy_fog_top_height, 420.0).clamp(-4096.0, 8192.0);
         self.canopy_fog_distance = finite_or(self.canopy_fog_distance, DEFAULT_CANOPY_FOG_DISTANCE)
