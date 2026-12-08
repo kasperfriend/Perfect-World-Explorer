@@ -118,6 +118,15 @@ pub fn source_enabled(visible: bool, direction_y: f32, moon: bool) -> bool {
             }
 }
 
+/// Reject missing/non-finite celestial vectors before the light-map helper's
+/// safe-up fallback can turn an invalid source into an artificial overhead light.
+pub fn source_direction_enabled(visible: bool, direction: Vec3, moon: bool) -> bool {
+    visible
+        && direction.is_finite()
+        && direction.length_squared() > 0.5
+        && source_enabled(visible, direction.y, moon)
+}
+
 /// Approximate the illuminated lunar fraction from the apparent directions
 /// to the sun and moon. Opposite directions produce a full moon; aligned
 /// directions produce a new moon, with a quarter phase at one-half illumination.
@@ -557,8 +566,8 @@ mod gpu {
             let moon_geometry_direction = frame.celestial_shafts.moon_direction.normalize_or_zero();
             let sun_candidate=super::super::light_visibility::light_map_transform(frame.eye,sun_geometry_direction);
             let moon_candidate=super::super::light_visibility::light_map_transform(frame.eye,moon_geometry_direction);
-            let sun_on=source_enabled(frame.celestial_shafts.sun_visible,sun_candidate.direction.y,false);
-            let moon_on=settings.godrays_moon_enabled&&source_enabled(frame.celestial_shafts.moon_visible,moon_candidate.direction.y,true);
+            let sun_on=source_direction_enabled(frame.celestial_shafts.sun_visible,sun_geometry_direction,false);
+            let moon_on=settings.godrays_moon_enabled&&source_direction_enabled(frame.celestial_shafts.moon_visible,moon_geometry_direction,true);
             let sources=(sun_on,moon_on);
             if !sun_on&&!moon_on {
                 self.previous_view_projection=None;
@@ -1171,6 +1180,13 @@ mod tests {
     #[test] fn exponential_steps_are_monotonic(){let d:Vec<_>=(0..32).map(|i|step_distance(i,0.5,32,2048.0)).collect();assert!(d.windows(2).all(|w|w[1]>w[0]));assert!(d[3]<204.8&&d[31]>1843.2);}
     #[test] fn phase_is_finite_and_positive(){for c in [-1.0,-0.5,0.0,0.5,1.0]{let v=phase_hg(c,0.65);assert!(v.is_finite()&&v>0.0);}}
     #[test] fn horizon_and_visibility_gate_sources(){assert!(source_enabled(true,0.2,false));assert!(!source_enabled(true,-0.2,false));assert!(!source_enabled(false,0.8,true));assert!(source_enabled(true,0.2,true));}
+    #[test]
+    fn invalid_celestial_directions_never_enable_a_light_source() {
+        assert!(!source_direction_enabled(true, Vec3::ZERO, false));
+        assert!(!source_direction_enabled(true, Vec3::splat(f32::NAN), true));
+        assert!(source_direction_enabled(true, Vec3::Y, false));
+        assert!(!source_direction_enabled(false, Vec3::Y, true));
+    }
     #[test]
     fn lunar_illumination_tracks_new_quarter_and_full_moon_geometry() {
         let sun = Vec3::X;
