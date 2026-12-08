@@ -1,1 +1,1 @@
-Temporary trigger marker for dependency migration CI; remove before finalizing PR 84.
+Temporary CI trigger marker. Remove before finalizing PR 84.
