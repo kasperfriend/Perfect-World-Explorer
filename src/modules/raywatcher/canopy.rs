@@ -2656,11 +2656,12 @@ mod tests {
         assert!(gpu::CANOPY_COMPOSITE_SHADER.contains("textureLoad(fog_layer, pixel, 0)"));
         assert!(gpu::CANOPY_COMPOSITE_SHADER.contains("if relative_depth > 0.008 { continue; }"));
         assert!(gpu::CANOPY_COMPOSITE_SHADER.contains("max(center_depth, 1e-5)"));
-        assert!(gpu::CANOPY_COMPOSITE_SHADER.contains("let spatial_x = array<f32, 3>("));
-        assert!(gpu::CANOPY_COMPOSITE_SHADER.contains("let spatial_y = array<f32, 3>("));
+        assert!(gpu::CANOPY_COMPOSITE_SHADER.contains("let spatial_x0 = exp(-0.5 * x0 * x0);"));
+        assert!(gpu::CANOPY_COMPOSITE_SHADER.contains("let spatial_y2 = exp(-0.5 * y2 * y2);"));
         assert!(gpu::CANOPY_COMPOSITE_SHADER.contains("clamp(base.x - 1, 0, fog_dim.x - 1)"));
         assert!(gpu::CANOPY_COMPOSITE_SHADER.contains("clamp(base.y + 1, 0, fog_dim.y - 1)"));
-        assert!(gpu::CANOPY_COMPOSITE_SHADER.contains("spatial_x[u32(dx + 1)] * spatial_y[u32(dy + 1)]"));
+        assert!(gpu::CANOPY_COMPOSITE_SHADER.contains("let spatial = spatial_x * spatial_y;"));
+        assert!(!gpu::CANOPY_COMPOSITE_SHADER.contains("spatial_x[u32(dx + 1)]"));
         assert!(!gpu::CANOPY_COMPOSITE_SHADER.contains("exp(-0.5 * dot(delta, delta))"));
     }
 
