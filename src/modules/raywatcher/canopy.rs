@@ -1945,7 +1945,8 @@ fn fog_march(@builtin(global_invocation_id) id: vec3<u32>) {
         // every frame instead of dropping/overweighting random ray sections.
         let u0 = f32(step) / f32(steps);
         let u1 = f32(step + 1u) / f32(steps);
-        let sample_u = mix(u0, u1, jitter);
+        let sample_jitter = fract(jitter + f32(step) * 0.618033989);
+        let sample_u = mix(u0, u1, sample_jitter);
         let range = max_distance - start_distance;
         let t0 = start_distance + range * pow(u0, 1.65);
         let t1 = start_distance + range * pow(u1, 1.65);
@@ -2218,6 +2219,7 @@ mod tests {
         assert!(gpu::CANOPY_SHADER.contains("let t0 = start_distance + range * pow(u0, 1.65)"));
         assert!(gpu::CANOPY_SHADER.contains("let t1 = start_distance + range * pow(u1, 1.65)"));
         assert!(gpu::CANOPY_SHADER.contains("let segment = max(t1 - t0, 0.0)"));
+        assert!(gpu::CANOPY_SHADER.contains("fract(jitter + f32(step) * 0.618033989)"));
         assert!(gpu::CANOPY_SHADER.contains("let distance_fade = smoothstep("));
         assert!(gpu::CANOPY_SHADER.contains("fog.ambient_colour.rgb * 0.68"));
     }
