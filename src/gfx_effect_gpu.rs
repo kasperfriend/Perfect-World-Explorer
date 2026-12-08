@@ -2114,22 +2114,22 @@ mod tests {
         assert_eq!(draw.texture_count(), 2);
         assert_eq!(draw.order.len(), 3, "four quads collapse into three groups");
         assert_eq!(draw.vertex_count(), 24);
-        assert_eq!(draw.order_keys[draw.order[0].key_index].layer, 0);
+        assert_eq!(draw.order[0].layer, 0);
         assert!(
-            draw.order_keys[draw.order[0].key_index].pipeline.depth_test,
+            draw.order[0].pipeline_key.depth_test,
             "depth-tested first"
         );
-        assert_eq!(draw.order_keys[draw.order[2].key_index].layer, 1);
+        assert_eq!(draw.order[2].layer, 1);
         assert_eq!(draw.order[2].count, 2);
         // The second frame reused the cached buffers: every group's buffer can
         // still hold its own draw (a 6-vertex group only needs 8), and the pair
         // that grew to twelve vertices kept a buffer at least that large.
         assert!(draw.order.iter().all(|record| {
-            let Some(key) = draw.order_keys.get(record.key_index) else {
-                return false;
-            };
-            draw.buckets.contains_key(key)
-                && if key.pipeline.pull {
+            draw.buckets.get(record.bucket_index).is_some()
+                && draw.pipelines.get(record.pipeline_index).is_some()
+                && record.motion_pipeline_index.is_some()
+                    == !record.write_depth
+                && if record.pull {
                     record.first + record.count <= draw.quad_upload.len() as u32
                 } else {
                     record.first + record.count <= draw.mesh_upload.len() as u32
@@ -2589,7 +2589,7 @@ mod tests {
         )
         .unwrap();
         assert!(
-            draw.buckets.values().next().unwrap().bound_fallback,
+            draw.buckets.first().unwrap().1.bound_fallback,
             "the first frame must bind the placeholder"
         );
         // The archive answers on the next frame: a 1x1 uncompressed TGA.
@@ -2615,7 +2615,7 @@ mod tests {
         )
         .unwrap();
         assert!(
-            !draw.buckets.values().next().unwrap().bound_fallback,
+            !draw.buckets.first().unwrap().1.bound_fallback,
             "a texture that loads after failing must replace the placeholder binding"
         );
     }
