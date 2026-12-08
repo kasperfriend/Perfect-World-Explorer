@@ -2079,21 +2079,23 @@ fn fog_march(@builtin(global_invocation_id) id: vec3<u32>) {
         if sun_on {
             let sun_uv = sun_uv_origin + sun_uv_step * t;
             let sun_sample_depth = sun_depth_origin + sun_depth_step * t;
-            let visibility = pow(
-                map_visibility(sun_map, sun_uv, sun_sample_depth)
-                    * dynamic_depth_visibility(dynamic_sun_map, sun_uv, sun_sample_depth),
-                max(fog.fog.z, 0.001),
-            );
+            var visibility = map_visibility(sun_map, sun_uv, sun_sample_depth);
+            if fog.celestial.z != 0u {
+                visibility *=
+                    dynamic_depth_visibility(dynamic_sun_map, sun_uv, sun_sample_depth);
+            }
+            visibility = pow(visibility, max(fog.fog.z, 0.001));
             source += fog.sun_colour.rgb * sun_phase * visibility;
         }
         if moon_on {
             let moon_uv = moon_uv_origin + moon_uv_step * t;
             let moon_sample_depth = moon_depth_origin + moon_depth_step * t;
-            let visibility = pow(
-                map_visibility(moon_map, moon_uv, moon_sample_depth)
-                    * dynamic_depth_visibility(dynamic_moon_map, moon_uv, moon_sample_depth),
-                max(fog.fog.z, 0.001),
-            );
+            var visibility = map_visibility(moon_map, moon_uv, moon_sample_depth);
+            if fog.celestial.z != 0u {
+                visibility *=
+                    dynamic_depth_visibility(dynamic_moon_map, moon_uv, moon_sample_depth);
+            }
+            visibility = pow(visibility, max(fog.fog.z, 0.001));
             source += vec3<f32>(0.30, 0.48, 1.0) * (0.12 * moon_phase * visibility);
         }
         let attenuation = exp(-density * segment);
@@ -2702,7 +2704,9 @@ mod tests {
         assert!(shader.contains(
             "let moon_on = fog.quality.z != 0u && fog.celestial.y != 0u && shaft_enabled;"
         ));
+        assert!(shader.contains("if fog.celestial.z != 0u {"));
         assert!(shader.contains("dynamic_depth_visibility(dynamic_sun_map"));
+        assert!(shader.contains("dynamic_depth_visibility(dynamic_moon_map"));
         assert!(shader.contains("dynamic_depth_visibility(dynamic_moon_map"));
         assert!(shader.contains("fn dynamic_occluder_vs("));
         assert!(shader.contains("let ndc_y = -dot(relative, shaft.up.xyz)"));
