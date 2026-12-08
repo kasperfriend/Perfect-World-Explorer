@@ -2114,12 +2114,12 @@ mod tests {
         assert_eq!(draw.texture_count(), 2);
         assert_eq!(draw.order.len(), 3, "four quads collapse into three groups");
         assert_eq!(draw.vertex_count(), 24);
-        assert_eq!(draw.order[0].layer, 0);
+        assert_eq!(draw.buckets[draw.order[0].bucket_index].0.layer, 0);
         assert!(
             draw.order[0].pipeline_key.depth_test,
             "depth-tested first"
         );
-        assert_eq!(draw.order[2].layer, 1);
+        assert_eq!(draw.buckets[draw.order[2].bucket_index].0.layer, 1);
         assert_eq!(draw.order[2].count, 2);
         // The second frame reused the cached buffers: every group's buffer can
         // still hold its own draw (a 6-vertex group only needs 8), and the pair
