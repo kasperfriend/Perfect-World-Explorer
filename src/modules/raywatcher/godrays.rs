@@ -1,4 +1,4 @@
-//! Independent half-resolution volumetric celestial light scattering.
+//! Independent quality-scaled volumetric celestial light scattering.
 //!
 //! The visibility maps are generated once by Raywatcher's shared light-visibility
 //! pass (currently hosted by the canopy GPU owner) and sampled here. This pass
@@ -50,6 +50,15 @@ impl GodRayQuality {
     }
     /// Shared maps have a two-frame maximum age at every march quality;
     /// sub-texel light-direction drift can reuse them, larger changes refresh.
+    /// Low uses half resolution, Medium uses 75% linear resolution, and High
+    /// uses full resolution to remove the visible 2x2 pixel blocks.
+    pub const fn resolution_scale(self) -> f32 {
+        match self {
+            Self::Low => 0.5,
+            Self::Medium => 0.75,
+            Self::High => 1.0,
+        }
+    }
     pub const fn sun_refresh_frames(self) -> u32 {
         2
     }
@@ -293,25 +302,33 @@ mod gpu {
         )
     }
 
-    fn make_targets(device: &wgpu::Device, full: (u32, u32)) -> (Targets, (u32, u32)) {
-        let half = (full.0.div_ceil(2).max(1), full.1.div_ceil(2).max(1));
+    fn make_targets(
+        device: &wgpu::Device,
+        full: (u32, u32),
+        quality: GodRayQuality,
+    ) -> (Targets, (u32, u32)) {
+        let scale = quality.resolution_scale();
+        let march_extent = (
+            ((full.0 as f32 * scale).ceil() as u32).max(1),
+            ((full.1 as f32 * scale).ceil() as u32).max(1),
+        );
         let raw = colour_texture(
             device,
-            "raywatcher godrays raw half resolution",
-            half,
+            "raywatcher godrays raw quality scaled",
+            march_extent,
             wgpu::TextureFormat::Rgba16Float,
         );
         let history = [
             colour_texture(
                 device,
                 "raywatcher godrays history A",
-                half,
+                march_extent,
                 wgpu::TextureFormat::Rgba16Float,
             ),
             colour_texture(
                 device,
                 "raywatcher godrays history B",
-                half,
+                march_extent,
                 wgpu::TextureFormat::Rgba16Float,
             ),
         ];
@@ -319,13 +336,13 @@ mod gpu {
             colour_texture(
                 device,
                 "raywatcher godrays history depth A",
-                half,
+                march_extent,
                 wgpu::TextureFormat::R32Float,
             ),
             colour_texture(
                 device,
                 "raywatcher godrays history depth B",
-                half,
+                march_extent,
                 wgpu::TextureFormat::R32Float,
             ),
         ];
@@ -343,7 +360,7 @@ mod gpu {
             history,
             history_depth,
         };
-        (targets, half)
+        (targets, march_extent)
     }
 
     fn texture_entry(
@@ -407,13 +424,14 @@ mod gpu {
         temporal_params: wgpu::Buffer,
         targets: Targets,
         extent: (u32, u32),
-        half_extent: (u32, u32),
+        march_extent: (u32, u32),
         history_index: usize,
         previous_view_projection: Option<Mat4>,
         previous_sources: Option<(bool, bool)>,
         previous_light_directions: Option<(Vec3, Vec3)>,
         previous_map_centers: Option<(Vec3, Vec3)>,
         previous_source_radiance: Option<(Vec3, Vec3)>,
+        resolution_quality: GodRayQuality,
         active: bool,
         composite_module: wgpu::ShaderModule,
         composite_layout: wgpu::BindGroupLayout,
@@ -421,7 +439,7 @@ mod gpu {
     }
 
     impl GodRaysGpu {
-        pub(crate) fn new(device: &wgpu::Device, extent: (u32, u32)) -> Self {
+        pub(crate) fn new(device: &wgpu::Device, extent: (u32, u32), quality: GodRayQuality) -> Self {
             let march_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some("raywatcher independent volumetric god-ray march"),
                 source: wgpu::ShaderSource::Wgsl(MARCH_SHADER.into()),
@@ -465,7 +483,7 @@ mod gpu {
                     push_constant_ranges: &[],
                 });
             let march_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                label: Some("raywatcher half-resolution god-ray march"),
+                label: Some("raywatcher quality-scaled god-ray march"),
                 layout: Some(&march_pipeline_layout),
                 module: &march_module,
                 entry_point: "godray_march",
@@ -553,7 +571,7 @@ mod gpu {
                 label: Some("raywatcher god-ray additive HDR composite"),
                 source: wgpu::ShaderSource::Wgsl(COMPOSITE_SHADER.into()),
             });
-            let (targets, half_extent) = make_targets(device, extent);
+            let (targets, march_extent) = make_targets(device, extent, quality);
             Self {
                 march_layout,
                 temporal_layout,
@@ -569,13 +587,14 @@ mod gpu {
                 ),
                 targets,
                 extent,
-                half_extent,
+                march_extent,
                 history_index: 0,
                 previous_view_projection: None,
                 previous_sources: None,
                 previous_light_directions: None,
                 previous_map_centers: None,
                 previous_source_radiance: None,
+                resolution_quality: quality,
                 active: false,
                 composite_module,
                 composite_layout,
@@ -583,14 +602,20 @@ mod gpu {
             }
         }
 
-        fn resize(&mut self, device: &wgpu::Device, extent: (u32, u32)) {
-            if self.extent == extent {
+        fn resize(
+            &mut self,
+            device: &wgpu::Device,
+            extent: (u32, u32),
+            quality: GodRayQuality,
+        ) {
+            if self.extent == extent && self.resolution_quality == quality {
                 return;
             }
-            let (targets, half) = make_targets(device, extent);
+            let (targets, march_extent) = make_targets(device, extent, quality);
             self.targets = targets;
             self.extent = extent;
-            self.half_extent = half;
+            self.march_extent = march_extent;
+            self.resolution_quality = quality;
             self.history_index = 0;
             self.previous_view_projection = None;
             self.previous_sources = None;
@@ -626,7 +651,7 @@ mod gpu {
             visibility: &super::super::light_visibility::LightVisibilityViews<'_>,
         ) {
             let encode_started = Instant::now();
-            self.resize(device, frame.extent);
+            self.resize(device, frame.extent, settings.godrays_quality);
             self.active = false;
             if settings.godrays_intensity <= 0.0 || settings.godrays_medium_density <= 0.0 {
                 self.invalidate_history();
@@ -670,7 +695,7 @@ mod gpu {
             }
             let sun_transform = visibility.sun_transform.unwrap_or(sun_candidate);
             let moon_transform = visibility.moon_transform.unwrap_or(moon_candidate);
-            let (hw, hh) = self.half_extent;
+            let (hw, hh) = self.march_extent;
             let sun_angular_radius = if frame.sun.angular_radius.is_finite() {
                 frame.sun.angular_radius.clamp(0.001, 0.02)
             } else {
@@ -906,7 +931,7 @@ mod gpu {
             if frame.frame % 60 == 0 {
                 crate::diag!(
                     TimingFrame,
-                    "[Raywatcher][GodRays] frame={} encode_cpu_ms={:.3} march=exponential steps={} half_extent={}x{} distance={:.0} intensity={:.2}",
+                    "[Raywatcher][GodRays] frame={} encode_cpu_ms={:.3} march=exponential steps={} resolution={}x{} distance={:.0} intensity={:.2}",
                     frame.frame,
                     encode_started.elapsed().as_secs_f64() * 1000.0,
                     settings.godrays_quality.steps(),
@@ -1084,7 +1109,7 @@ fn static_visibility(map_tex:texture_2d<f32>,uv:vec2<f32>,depth:f32,angular_radi
  // Nearby blockers retain a crisp silhouette; distant blockers receive a
  // wider, source-angular-radius penumbra through more bilinear reconstruction.
  let penumbra_factor=select(0.0,penumbra/max(wsum,1e-5),wsum>0.0);
- let nearest_mix=mix(0.55,0.12,penumbra_factor);
+ let nearest_mix=mix(0.18,0.04,penumbra_factor);
  let fade=footprint_fade(uv,dim);
  return vec3<f32>(mix(average,nearest,edge*nearest_mix)*fade,(hi-lo)*fade,penumbra_factor*fade);
 }
@@ -1128,7 +1153,7 @@ fn dynamic_visibility(tex:texture_depth_2d,uv:vec2<f32>,depth:f32,angular_radius
  let nearest=select(select(va,vb,f.x>=0.5),select(vc,vd,f.x>=0.5),f.y>=0.5);
  let edge=smoothstep(0.12,0.62,all_hi-all_lo);
  // Moving blockers use the same angular-size penumbra as static geometry.
- let nearest_mix=mix(0.45,0.10,penumbra);
+ let nearest_mix=mix(0.16,0.04,penumbra);
  let fade=footprint_fade(uv,dim);
  return vec3<f32>(mix(average,nearest,edge*nearest_mix)*fade,(all_hi-all_lo)*fade,penumbra*fade);
 }
@@ -1160,12 +1185,12 @@ fn godray_march(@builtin(global_invocation_id) id:vec3<u32>){
  // Three phase lobes provide a defined hierarchy: crisp forward shafts,
  // medium penumbrae, and a restrained broad halo. Their mix broadens with
  // camera-to-sample distance while view transmittance attenuates distant light.
- let sun_phase_primary=hg(sun_cos,p.medium.w)*12.5663706;
- let sun_phase_mid=hg(sun_cos,0.48)*12.5663706;
- let sun_phase_broad=hg(sun_cos,0.18)*12.5663706;
- let moon_phase_primary=hg(moon_cos,0.48)*12.5663706;
- let moon_phase_mid=hg(moon_cos,0.30)*12.5663706;
- let moon_phase_broad=hg(moon_cos,0.12)*12.5663706;
+ let sun_phase_primary=min(hg(sun_cos,p.medium.w)*12.5663706,3.0);
+ let sun_phase_mid=min(hg(sun_cos,0.48)*12.5663706,2.0);
+ let sun_phase_broad=min(hg(sun_cos,0.18)*12.5663706,1.25);
+ let moon_phase_primary=min(hg(moon_cos,0.48)*12.5663706,3.0);
+ let moon_phase_mid=min(hg(moon_cos,0.30)*12.5663706,2.0);
+ let moon_phase_broad=min(hg(moon_cos,0.12)*12.5663706,1.25);
  let lunar_illumination=p.scattering.x;
  let sun_horizon=smoothstep(0.10,0.24,p.sun_dir.y);
  let moon_horizon=smoothstep(0.03,0.13,p.moon_dir.y);
@@ -1242,7 +1267,7 @@ fn godray_march(@builtin(global_invocation_id) id:vec3<u32>){
    let sun_scattering=sun_phase_primary*sharp*primary_weight
        +sun_phase_mid*mid*mid_weight
        +sun_phase_broad*broad*broad_weight;
-   source+=p.sun_colour.rgb*sun_horizon*sun_scattering;
+   source+=p.sun_colour.rgb*sun_horizon*sun_scattering*0.22;
   }
   if(p.quality.w!=0u){
    let muv=moon_uv_origin+moon_uv_step*t;
@@ -1413,6 +1438,9 @@ mod tests {
         assert_eq!(GodRayQuality::Low.steps(), 16);
         assert_eq!(GodRayQuality::Medium.steps(), 24);
         assert_eq!(GodRayQuality::High.steps(), 32);
+        assert_eq!(GodRayQuality::Low.resolution_scale(), 0.5);
+        assert_eq!(GodRayQuality::Medium.resolution_scale(), 0.75);
+        assert_eq!(GodRayQuality::High.resolution_scale(), 1.0);
         assert_eq!(GodRayQuality::Low.sun_refresh_frames(), 2);
         assert_eq!(GodRayQuality::Medium.sun_refresh_frames(), 2);
         assert_eq!(GodRayQuality::High.sun_refresh_frames(), 2);
@@ -1451,8 +1479,8 @@ mod tests {
         assert!(gpu::MARCH_SHADER.contains("angular_radius:f32"));
         assert!(gpu::MARCH_SHADER.contains("p.scattering.z"));
         assert!(gpu::MARCH_SHADER.contains("p.scattering.w"));
-        assert!(gpu::MARCH_SHADER.contains("let nearest_mix=mix(0.55,0.12,penumbra_factor)"));
-        assert!(gpu::MARCH_SHADER.contains("let nearest_mix=mix(0.45,0.10,penumbra)"));
+        assert!(gpu::MARCH_SHADER.contains("let nearest_mix=mix(0.18,0.04,penumbra_factor)"));
+        assert!(gpu::MARCH_SHADER.contains("let nearest_mix=mix(0.16,0.04,penumbra)"));
         assert!(gpu::MARCH_SHADER.contains("fn static_tap_visibility("));
         assert!(gpu::MARCH_SHADER.contains("let n0=textureLoad(tex,clamp(base+vec2<i32>(-2,0)"));
         assert!(gpu::MARCH_SHADER.contains(
@@ -1482,7 +1510,7 @@ mod tests {
         assert!(gpu::MARCH_SHADER.contains("let muv=moon_uv_origin+moon_uv_step*t;"));
         assert!(!gpu::MARCH_SHADER.contains("ray_jitter"));
         assert!(!gpu::MARCH_SHADER.contains("sample_jitter"));
-        assert!(gpu::MARCH_SHADER.contains("let sun_phase_primary"));
+        assert!(gpu::MARCH_SHADER.contains("let sun_phase_primary=min(hg(sun_cos,p.medium.w)*12.5663706,3.0);"));
         assert!(gpu::MARCH_SHADER.contains("let sun_phase_mid"));
         assert!(gpu::MARCH_SHADER.contains("let sun_phase_broad"));
         assert!(gpu::MARCH_SHADER.contains(
