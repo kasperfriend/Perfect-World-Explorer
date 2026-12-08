@@ -875,7 +875,6 @@ fn godray_temporal(@builtin(global_invocation_id) id:vec3<u32>){
  textureStore(out_history,vec2<i32>(id.xy),result);
  textureStore(out_depth,vec2<i32>(id.xy),vec4<f32>(z,0.0,0.0,0.0));
 }
-}
 "#;
 
     pub(super) const COMPOSITE_SHADER:&str=r#"
@@ -940,7 +939,8 @@ mod tests {
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn visibility_sampling_preserves_silhouettes_and_full_segment_integration() {
-        assert!(gpu::MARCH_SHADER.contains("let edge=smoothstep(0.18,0.72,hi-lo)"));
+        assert!(gpu::MARCH_SHADER.contains("let edge=smoothstep(0.12,0.62,hi-lo)"));
+        assert!(gpu::MARCH_SHADER.contains("let edge=smoothstep(0.12,0.62,all_hi-all_lo)"));
         assert!(gpu::MARCH_SHADER.contains("fn world_noise("));
         assert!(gpu::MARCH_SHADER.contains("fn atmospheric_variation("));
         assert!(gpu::MARCH_SHADER.contains("fn world_noise_2d("));
