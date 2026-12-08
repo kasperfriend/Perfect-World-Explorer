@@ -185,10 +185,15 @@ pub fn fog_extinction_coefficient(slider_value: f32) -> f32 {
 }
 
 /// Dense-near / sparse-far normalized raymarch position.
+/// CPU reference for the GPU's near-dense segment distribution. Jitter is
+/// applied uniformly inside the computed world-distance interval.
 pub fn step_distribution(step: u32, jitter: f32, steps: u32) -> f32 {
     let count = steps.max(1) as f32;
-    let u = ((step as f32 + jitter.clamp(0.0, 0.999_999)) / count).clamp(0.0, 1.0);
-    u.powf(1.65)
+    let u0 = (step as f32 / count).clamp(0.0, 1.0);
+    let u1 = ((step + 1) as f32 / count).clamp(0.0, 1.0);
+    let start = u0.powf(1.65);
+    let end = u1.powf(1.65);
+    start + (end - start) * jitter.clamp(0.0, 1.0)
 }
 
 /// Normalized Henyey-Greenstein phase function (integrates to one over 4π).
@@ -2329,6 +2334,8 @@ mod tests {
         assert!(first < 0.01);
         assert!(second - first < last - middle);
         assert!(last < 1.0 && last > 0.8);
+        assert!(step_distribution(0, 0.0, steps)
+            < step_distribution(0, 1.0, steps));
     }
 
     #[test]
