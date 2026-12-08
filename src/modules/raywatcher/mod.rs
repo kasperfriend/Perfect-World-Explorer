@@ -1346,6 +1346,25 @@ mod tests {
     }
 
     #[test]
+    fn volumetrics_only_status_reports_each_actual_layer_resolution() {
+        let mut m = module();
+        m.configure(false, (false, false));
+        let mut s = m.settings().clone();
+        s.mode = RayTracingMode::Software;
+        s.effects = plan::Effects::NONE;
+        s.canopy_fog_enabled = true;
+        s.canopy_fog_density = 0.7;
+        s.canopy_fog_distance = 2048.0;
+        s.canopy_resolution_scale = 4;
+        s.godrays_enabled = true;
+        m.set_settings(s);
+        let status = m.status((1920, 1080), false);
+        assert!(status.active);
+        assert!(status.summary.contains("canopy fog 480x270"));
+        assert!(status.summary.contains("god rays 960x540"));
+    }
+
+    #[test]
     fn hardware_degrades_to_software_without_ray_queries_and_says_why() {
         let mut m = module();
         // The mode is only downgraded by `configure`, which runs when the
