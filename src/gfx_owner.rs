@@ -409,6 +409,9 @@ pub struct Manager {
     frame_quads: Vec<EffectQuad>,
     /// Shared per-frame model meshes referenced by quad mesh indices.
     frame_meshes: Vec<crate::gfx_player::EffectMesh>,
+    /// Workload from the latest effect geometry update, for frame diagnostics.
+    last_advance_count: usize,
+    last_worker_count: usize,
     /// Reused owner work lists; their capacities follow the largest live world.
     advance_scratch: Vec<OwnerAdvance>,
     failure_scratch: Vec<Option<String>>,
@@ -616,6 +619,8 @@ impl Manager {
             players_waiting: std::collections::VecDeque::new(),
             frame_quads: Vec::new(),
             frame_meshes: Vec::new(),
+            last_advance_count: 0,
+            last_worker_count: 1,
             advance_scratch: Vec::new(),
             failure_scratch: Vec::new(),
             census_scratch: Vec::new(),
@@ -1019,6 +1024,8 @@ impl Manager {
     ) -> (&[EffectQuad], &[crate::gfx_player::EffectMesh]) {
         self.frame_quads.clear();
         self.frame_meshes.clear();
+        self.last_advance_count = 0;
+        self.last_worker_count = 1;
         if !self.effects {
             crate::perf_timing::effect_quads(0);
             return (&self.frame_quads, &self.frame_meshes);
@@ -1120,8 +1127,10 @@ impl Manager {
             }
         }
 
+        self.last_advance_count = advances.len();
         if !advances.is_empty() {
             let worker_count = crate::world_models_gpu::persistent_worker_count(advances.len());
+            self.last_worker_count = worker_count;
             if worker_count > 1 {
                 crate::perf_timing::owner_dispatch(advances.len() as u64);
             }
@@ -1475,6 +1484,12 @@ impl Manager {
         }
         let definitions = crate::gfx_light::parse(text)?;
         Ok(definitions.into_iter().map(Emitter::new).collect())
+    }
+
+    /// Number of effect owners advanced and workers used by the latest
+    /// `effect_geometry_with_ground` call. A worker count of one is the serial path.
+    pub fn last_workload(&self) -> (usize, usize) {
+        (self.last_advance_count, self.last_worker_count)
     }
 
     pub fn status(&self) -> Status {

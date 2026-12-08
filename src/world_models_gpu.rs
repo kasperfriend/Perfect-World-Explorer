@@ -18,6 +18,28 @@ use std::{
     sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering},
 };
 static ANISOTROPY: AtomicU32 = AtomicU32::new(16);
+
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct UpdatePassTiming {
+    pub(crate) pose_advance_ms: f64,
+    pub(crate) effect_simulation_ms: f64,
+    pub(crate) effect_upload_ms: f64,
+    pub(crate) model_draw_encode_ms: f64,
+    pub(crate) pose_owners_visited: usize,
+    pub(crate) pose_workers_used: usize,
+    pub(crate) effect_owners_advanced: usize,
+    pub(crate) effect_workers_used: usize,
+    pub(crate) effect_quads_produced: usize,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct EffectUpdateTiming {
+    simulation_ms: f64,
+    upload_ms: f64,
+    owners_advanced: usize,
+    workers_used: usize,
+    quads_produced: usize,
+}
 pub(crate) fn set_anisotropy(level: u8) {
     let value = if [1, 2, 4, 8, 16].contains(&level) {
         level
@@ -2775,7 +2797,7 @@ impl World {
         night: f32,
         delta_ms: u32,
         advance: bool,
-    ) {
+    ) -> UpdatePassTiming {
         self.update_pass_inner(
             device,
             queue,
@@ -2786,7 +2808,7 @@ impl World {
             delta_ms,
             advance,
             Some(encoder),
-        );
+        )
     }
 
     fn update_pass_inner(
@@ -2800,13 +2822,18 @@ impl World {
         delta_ms: u32,
         advance: bool,
         encoder: Option<&mut wgpu::CommandEncoder>,
-    ) {
+    ) -> UpdatePassTiming {
+        let mut timing = UpdatePassTiming::default();
         if advance {
             // Determine attachment work once; a hook-free world can skip both
             // the extra pose-culling scan and the attachment-resolution walk.
             let has_hooked_producers = self.has_hooked_producers;
             // 1. Playback advances once per frame and each model is posed once.
-            self.advance_poses(delta_ms, center);
+            let pose_started = std::time::Instant::now();
+            let (pose_owners, pose_workers) = self.advance_poses(delta_ms, center);
+            timing.pose_advance_ms = pose_started.elapsed().as_secs_f64() * 1000.0;
+            timing.pose_owners_visited = pose_owners;
+            timing.pose_workers_used = pose_workers;
             // 2. Hook-attached producers resolve their parent from those poses
             //    (0x7b2520), then publish before the grid consumes, so a light
             //    created or moved on this tick already lights this frame.
@@ -2814,7 +2841,12 @@ impl World {
             self.apply_activation(night, delta_ms, center);
             self.owners.update(delta_ms, &mut self.publications);
             let inverse_matrix = glam::Mat4::from_cols_array_2d(&frame.matrix).inverse();
-            self.update_effects(device, queue, frame, inverse_matrix, delta_ms);
+            let effect_timing = self.update_effects(device, queue, frame, inverse_matrix, delta_ms);
+            timing.effect_simulation_ms = effect_timing.simulation_ms;
+            timing.effect_upload_ms = effect_timing.upload_ms;
+            timing.effect_owners_advanced = effect_timing.owners_advanced;
+            timing.effect_workers_used = effect_timing.workers_used;
+            timing.effect_quads_produced = effect_timing.quads_produced;
             self.grid.update(lights, center);
             self.publications.consume_into(&mut self.grid);
         } else {
@@ -2822,10 +2854,14 @@ impl World {
             // but must bind this view's matrix, clip and water-absorption state.
             self.update_effect_frame(queue, frame);
         }
+        let model_draw_started = std::time::Instant::now();
         self.draw_models(device, queue, frame, night, advance, encoder);
+        timing.model_draw_encode_ms =
+            model_draw_started.elapsed().as_secs_f64() * 1000.0;
         // Alpha sorting is view-dependent too: reflection/refraction must use
         // their own visible candidate set and eye, not the main-view queue.
         self.rebuild_alpha_order(center);
+        timing
     }
     /// Install the surface query the effect pass needs to drape a
     /// ground-matched decal over the terrain.
@@ -2879,9 +2915,9 @@ impl World {
         frame: Frame,
         inverse_matrix: glam::Mat4,
         delta_ms: u32,
-    ) {
+    ) -> EffectUpdateTiming {
         if !self.owners.effects_enabled() {
-            return;
+            return EffectUpdateTiming::default();
         }
         // The billboards need a camera basis and `Frame` carries only the
         // view-projection, so the eye comes back out of its inverse. A frame
@@ -2899,7 +2935,7 @@ impl World {
                     self.reported.push(error);
                 }
                 self.owners.clear_quads();
-                return;
+                return EffectUpdateTiming::default();
             }
         };
         // Capture diagnostic metadata before borrowing the reusable frame slice
@@ -2929,9 +2965,13 @@ impl World {
         // The field and the owner manager are separate places, so the sampler
         // borrows one and the pass advances the other.
         let sampler: Option<crate::gfx_player::GroundHeightQuery<'_>> = self.terrain.as_deref();
+        let simulation_started = std::time::Instant::now();
         let (quads, meshes) = self
             .owners
             .effect_geometry_with_ground(delta_ms, &view, sampler);
+        let simulation_ms = simulation_started.elapsed().as_secs_f64() * 1000.0;
+        let (owners_advanced, workers_used) = self.owners.last_workload();
+        let quads_produced = quads.len();
         // Say once, on stderr, what the invisible pipeline is doing. Nothing in
         // the world told a user *which* stage was empty when no effect appeared:
         // the roots could be unloaded, out of radius, failed to parse, or drawing
@@ -2970,6 +3010,7 @@ impl World {
             counters,
             ..
         } = self;
+        let upload_started = std::time::Instant::now();
         if effects.is_none() {
             // The same reverse-Z depth buffer the world's models use, so an
             // effect in front of a wall is occluded by nothing and one behind it
@@ -3001,12 +3042,24 @@ impl World {
                         .effect_runtime_errors
                         .fetch_add(1, Ordering::Relaxed);
                     reported.push(format!("world effects: {error}"));
-                    return;
+                    return EffectUpdateTiming {
+                        simulation_ms,
+                        upload_ms: upload_started.elapsed().as_secs_f64() * 1000.0,
+                        owners_advanced,
+                        workers_used,
+                        quads_produced,
+                    };
                 }
             }
         }
         let Some(draw) = effects.as_mut() else {
-            return;
+            return EffectUpdateTiming {
+                simulation_ms,
+                upload_ms: upload_started.elapsed().as_secs_f64() * 1000.0,
+                owners_advanced,
+                workers_used,
+                quads_produced,
+            };
         };
         // Element 160 is the same `A3DSkinModel` a scenery model is, so it takes
         // the same `LIGHTINFO`: this frame's ambient and directional colour, and
@@ -3039,6 +3092,13 @@ impl World {
                 .effect_runtime_errors
                 .fetch_add(1, Ordering::Relaxed);
             reported.push(format!("world effects: {error}"));
+        }
+        EffectUpdateTiming {
+            simulation_ms,
+            upload_ms: upload_started.elapsed().as_secs_f64() * 1000.0,
+            owners_advanced,
+            workers_used,
+            quads_produced,
         }
     }
 
@@ -3158,7 +3218,7 @@ impl World {
 
     /// Advance fixed-rate clocks. Hook parents are posed immediately for effect
     /// attachments; other poses are deferred until a view actually submits them.
-    fn advance_poses(&mut self, delta_ms: u32, eye: [f32; 3]) {
+    fn advance_poses(&mut self, delta_ms: u32, eye: [f32; 3]) -> (usize, usize) {
         let Self {
             assets,
             slots,
@@ -3237,6 +3297,7 @@ impl World {
         counters
             .pose_unchanged_skips
             .fetch_add(total.unchanged, Ordering::Relaxed);
+        (animated, workers)
     }
     /// Resolve every hook-attached producer against its parent's posed hook.
     /// A model that failed to pose, a model that does not own the named hook and

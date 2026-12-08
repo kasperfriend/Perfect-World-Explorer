@@ -5,7 +5,10 @@
 //! so holes propagate and remain visible to the conservative occlusion test.
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Vec3};
+use std::sync::atomic::{AtomicU64, Ordering};
 use wgpu::util::DeviceExt;
+
+static NEXT_HIZ_VIEW_ID: AtomicU64 = AtomicU64::new(1);
 
 const MAX_LEVELS: usize = 16;
 const WORKGROUP: u32 = 8;
@@ -126,6 +129,8 @@ pub struct LevelInfo {
 }
 
 pub struct Pyramid {
+    /// Monotonic identity changes whenever a replacement pyramid owns a new view.
+    view_id: u64,
     /// Base mip extent. Production uses half the source depth resolution.
     extent: (u32, u32),
     source_extent: (u32, u32),
@@ -386,6 +391,7 @@ impl Pyramid {
             params.push(uniform);
         }
         Ok(Self {
+            view_id: NEXT_HIZ_VIEW_ID.fetch_add(1, Ordering::Relaxed).max(1),
             extent: (width, height),
             source_extent: (source_width, source_height),
             downsample_depth,
@@ -413,6 +419,9 @@ impl Pyramid {
     }
     pub fn view(&self) -> &wgpu::TextureView {
         &self.view
+    }
+    pub fn view_id(&self) -> u64 {
+        self.view_id
     }
     pub fn texture(&self) -> &wgpu::Texture {
         &self.texture

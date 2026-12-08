@@ -222,6 +222,18 @@ pub struct WorldDrawChunk {
     pub end: usize,
 }
 
+/// Consecutive whole-world commands that share one GPU page binding. Bounds
+/// conservatively contain every command in the group, and order remains authored.
+#[derive(Clone, Copy, Debug)]
+struct WorldDrawGroup {
+    page: usize,
+    first_cmd: usize,
+    count: u32,
+    min: [f32; 3],
+    max: [f32; 3],
+    has_sdr: bool,
+}
+
 const WORLD_VISIBLE_CACHE_LIMIT: usize = 8;
 const PAGE_VISIBLE_CACHE_LIMIT: usize = 12;
 
@@ -333,6 +345,12 @@ struct WorldCullParams {
 /// is retained for every authored command, so the GPU can reject commands
 /// without a CPU readback or an atomic compaction pass. Consecutive records for
 /// one page are submitted as one multi-draw call, preserving authored order.
+struct WorldCullBindingSlot {
+    params: wgpu::Buffer,
+    bind_group: Option<wgpu::BindGroup>,
+    hiz_view_id: u64,
+}
+
 struct WorldGpuCull {
     pipeline: wgpu::ComputePipeline,
     // Retained because the bind groups reference the immutable input data.
@@ -341,6 +359,8 @@ struct WorldGpuCull {
     outputs: [wgpu::Buffer; 2],
     _dummy_hiz_texture: wgpu::Texture,
     dummy_hiz_view: wgpu::TextureView,
+    /// Each water plane and SDR variant owns stable parameters until its submit.
+    slots: Vec<[Option<WorldCullBindingSlot>; 2]>,
     prepared: [bool; 2],
 }
 
@@ -613,6 +633,7 @@ impl WorldGpuCull {
             outputs,
             _dummy_hiz_texture: dummy_hiz_texture,
             dummy_hiz_view,
+            slots: Vec::new(),
             prepared: [false, false],
         })
     }
@@ -620,72 +641,97 @@ impl WorldGpuCull {
     fn prepare(
         &mut self,
         device: &wgpu::Device,
+        queue: &wgpu::Queue,
         encoder: &mut wgpu::CommandEncoder,
         frustum: [[f32; 4]; 6],
         sdr_only: bool,
         count: usize,
+        cull_slot: usize,
         hiz: Option<(&crate::hiz::Pyramid, [[f32; 4]; 4])>,
     ) {
-        use wgpu::util::DeviceExt;
         let variant = usize::from(sdr_only);
         self.prepared[variant] = false;
-        let (view_projection, hiz_info, hiz_view) = if let Some((pyramid, matrix)) = hiz {
-            let (width, height) = pyramid.extent();
-            (
-                matrix,
-                [width, height, pyramid.levels().len() as u32, 1],
-                pyramid.view(),
-            )
-        } else {
-            (
-                glam::Mat4::IDENTITY.to_cols_array_2d(),
-                [1, 1, 1, 0],
-                &self.dummy_hiz_view,
-            )
-        };
+        let (view_projection, hiz_info, hiz_view, hiz_view_id) =
+            if let Some((pyramid, matrix)) = hiz {
+                let (width, height) = pyramid.extent();
+                (
+                    matrix,
+                    [width, height, pyramid.levels().len() as u32, 1],
+                    pyramid.view(),
+                    pyramid.view_id(),
+                )
+            } else {
+                (
+                    glam::Mat4::IDENTITY.to_cols_array_2d(),
+                    [1, 1, 1, 0],
+                    &self.dummy_hiz_view,
+                    0,
+                )
+            };
         let params = WorldCullParams {
             planes: frustum,
             view_projection,
             hiz_info,
             counts: [count as u32, u32::from(sdr_only), 0, 0],
         };
-        // Every view recorded in a frame encoder gets its own immutable
-        // parameter allocation. Queue::write_buffer batches writes ahead of
-        // the next submit, so reusing one uniform here would make earlier
-        // reflection dispatches observe the last water plane's frustum.
-        let params_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("world scenery culling view parameters"),
-            contents: bytemuck::bytes_of(&params),
-            usage: wgpu::BufferUsages::UNIFORM,
-        });
-        let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("world scenery culling view resources"),
-            layout: &self.layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: self._input.as_entire_binding(),
+
+        if self.slots.len() <= cull_slot {
+            self.slots
+                .resize_with(cull_slot + 1, || std::array::from_fn(|_| None));
+        }
+        if self.slots[cull_slot][variant].is_none() {
+            self.slots[cull_slot][variant] = Some(WorldCullBindingSlot {
+                params: device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("persistent world scenery culling parameters"),
+                    size: std::mem::size_of::<WorldCullParams>() as u64,
+                    usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                }),
+                bind_group: None,
+                hiz_view_id: u64::MAX,
+            });
+        }
+        let binding_slot = self.slots[cull_slot][variant]
+            .as_mut()
+            .expect("world culling slot was just initialized");
+        if binding_slot.hiz_view_id != hiz_view_id {
+            binding_slot.bind_group = Some(device.create_bind_group(
+                &wgpu::BindGroupDescriptor {
+                    label: Some("cached world scenery culling view resources"),
+                    layout: &self.layout,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: self._input.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: binding_slot.params.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 2,
+                            resource: self.outputs[variant].as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 3,
+                            resource: wgpu::BindingResource::TextureView(hiz_view),
+                        },
+                    ],
                 },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: params_buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: self.outputs[variant].as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: wgpu::BindingResource::TextureView(hiz_view),
-                },
-            ],
-        });
+            ));
+            binding_slot.hiz_view_id = hiz_view_id;
+        }
+        queue.write_buffer(&binding_slot.params, 0, bytemuck::bytes_of(&params));
+        let bind = binding_slot
+            .bind_group
+            .as_ref()
+            .expect("world culling bind group was just initialized");
         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: Some("compute-cull static world scenery placements"),
             timestamp_writes: None,
         });
         pass.set_pipeline(&self.pipeline);
-        pass.set_bind_group(0, &bind, &[]);
+        pass.set_bind_group(0, bind, &[]);
         pass.dispatch_workgroups((count as u32).div_ceil(64), 1, 1);
         drop(pass);
         self.prepared[variant] = true;
@@ -815,6 +861,9 @@ fn world_visible_runs(
 pub struct WorldDrawList {
     pub cmds: Vec<WorldDrawCmd>,
     pub chunks: Vec<WorldDrawChunk>,
+    groups: Vec<WorldDrawGroup>,
+    /// True when any command in this view can contribute to the SDR curtain pass.
+    pub any_sdr: bool,
     /// GPU frustum culling of static scenery; initialized on the first capable view.
     gpu_cull: Option<WorldGpuCull>,
     /// CPU fallback visibility for adapters without multi-draw indirect support.
@@ -3052,19 +3101,33 @@ impl GpuPage {
 
     pub fn prepare_world_culled(
         device: &wgpu::Device,
+        queue: &wgpu::Queue,
         encoder: &mut wgpu::CommandEncoder,
         list: &mut WorldDrawList,
         frustum: &[[f32; 4]; 6],
         sdr_only: bool,
+        cull_slot: usize,
         hiz: Option<(&crate::hiz::Pyramid, [[f32; 4]; 4])>,
     ) {
+        if sdr_only && !list.any_sdr {
+            return;
+        }
         let frustum = cached_culling_frustum(*frustum);
         if crate::indirect_args::multi_draw(device) {
             if list.gpu_cull.is_none() {
                 list.gpu_cull = WorldGpuCull::new(device, &list.cmds);
             }
             if let Some(cull) = list.gpu_cull.as_mut() {
-                cull.prepare(device, encoder, frustum, sdr_only, list.cmds.len(), hiz);
+                cull.prepare(
+                    device,
+                    queue,
+                    encoder,
+                    frustum,
+                    sdr_only,
+                    list.cmds.len(),
+                    cull_slot,
+                    hiz,
+                );
                 return;
             }
         }
@@ -3152,7 +3215,7 @@ impl GpuPage {
         sdr_only: bool,
         reflected: bool,
     ) {
-        if list.gpu_cull.is_some() {
+        if (sdr_only && !list.any_sdr) || list.gpu_cull.is_some() {
             return;
         }
         let frustum = cached_culling_frustum(*frustum);
@@ -3247,18 +3310,22 @@ impl GpuPage {
         sdr_only: bool,
         execute_bundle: bool,
     ) {
+        if sdr_only && !list.any_sdr {
+            // Do not fall through to the CPU visible-cache path: no SDR geometry
+            // exists in this view, even if the regular cull variant is prepared.
+            return;
+        }
         let frustum = cached_culling_frustum(*frustum);
         let variant = usize::from(sdr_only);
         if let Some(cull) = list.gpu_cull.as_ref() {
             if cull.prepared[variant] {
-                let mut cursor = 0usize;
-                while cursor < list.cmds.len() {
-                    let page_index = list.cmds[cursor].page;
-                    let start = cursor;
-                    while cursor < list.cmds.len() && list.cmds[cursor].page == page_index {
-                        cursor += 1;
+                for group in &list.groups {
+                    if (sdr_only && !group.has_sdr)
+                        || !aabb_in_frustum(&frustum, group.min, group.max)
+                    {
+                        continue;
                     }
-                    let page = &pages[page_index];
+                    let page = &pages[group.page];
                     pass.set_bind_group(
                         0,
                         if reflected {
@@ -3272,8 +3339,8 @@ impl GpuPage {
                     pass.set_index_buffer(page.index.slice(..), page.index_format);
                     pass.multi_draw_indexed_indirect(
                         &cull.outputs[variant],
-                        start as u64 * crate::indirect_args::DRAW_ARGS,
-                        (cursor - start) as u32,
+                        group.first_cmd as u64 * crate::indirect_args::DRAW_ARGS,
+                        group.count,
                     );
                 }
                 return;
@@ -3636,6 +3703,35 @@ fn world_culled_commands_from_meta(pages: &[WorldPageMeta]) -> [WorldDrawList; W
                 has_sdr: bound.has_sdr,
             });
         }
+        let mut groups = Vec::with_capacity(out.len());
+        let mut cursor = 0usize;
+        while cursor < out.len() {
+            let first_cmd = cursor;
+            let page = out[cursor].page;
+            let mut min = out[cursor].min;
+            let mut max = out[cursor].max;
+            let mut has_sdr = out[cursor].has_sdr;
+            cursor += 1;
+            while cursor < out.len() && out[cursor].page == page {
+                let command = &out[cursor];
+                for axis in 0..3 {
+                    min[axis] = min[axis].min(command.min[axis]);
+                    max[axis] = max[axis].max(command.max[axis]);
+                }
+                has_sdr |= command.has_sdr;
+                cursor += 1;
+            }
+            groups.push(WorldDrawGroup {
+                page,
+                first_cmd,
+                count: (cursor - first_cmd) as u32,
+                min,
+                max,
+                has_sdr,
+            });
+        }
+        let any_sdr = groups.iter().any(|group| group.has_sdr);
+
         let mut chunks = Vec::with_capacity(out.len().div_ceil(32));
         for (i, group) in out.chunks(32).enumerate() {
             let start = i * 32;
@@ -3661,6 +3757,8 @@ fn world_culled_commands_from_meta(pages: &[WorldPageMeta]) -> [WorldDrawList; W
         WorldDrawList {
             cmds: out,
             chunks,
+            groups,
+            any_sdr,
             gpu_cull: None,
             visible_cache: Vec::new(),
         }

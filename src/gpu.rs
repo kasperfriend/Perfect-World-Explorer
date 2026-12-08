@@ -369,6 +369,24 @@ fn water_scissor_ndc_rect(extent: (u32, u32), scissor: Option<[u32; 4]>) -> Opti
     ])
 }
 
+/// Crop a view frustum to the NDC rectangle that the water surface can sample.
+/// The crop is applied in clip space before plane extraction, matching the
+/// raster scissor while preserving its existing margin.
+fn scissor_frustum(matrix: Mat4, ndc_rect: [f32; 4]) -> [[f32; 4]; 6] {
+    let [x0, x1, y0, y1] = ndc_rect;
+    let cx = (x0 + x1) * 0.5;
+    let cy = (y0 + y1) * 0.5;
+    let hx = ((x1 - x0) * 0.5).max(1.0e-6);
+    let hy = ((y1 - y0) * 0.5).max(1.0e-6);
+    let crop = Mat4::from_cols(
+        Vec4::new(1.0 / hx, 0.0, 0.0, 0.0),
+        Vec4::new(0.0, 1.0 / hy, 0.0, 0.0),
+        Vec4::Z,
+        Vec4::new(-cx / hx, -cy / hy, 0.0, 1.0),
+    );
+    crate::world_objects::frustum_planes_from_matrix((crop * matrix).to_cols_array())
+}
+
 fn scale_water_scissor(
     scissor: Option<[u32; 4]>,
     source: (u32, u32),
@@ -5044,6 +5062,7 @@ impl Renderer {
     }
     fn prepare_opaque_culling(
         device: &wgpu::Device,
+        queue: &wgpu::Queue,
         format: wgpu::TextureFormat,
         regular_pipeline: &wgpu::RenderPipeline,
         sdr_pipeline: &wgpu::RenderPipeline,
@@ -5055,6 +5074,7 @@ impl Renderer {
         encoder: &mut wgpu::CommandEncoder,
         pass_kind: Pass,
         frustum: &[[f32; 4]; 6],
+        cull_slot: usize,
         reflected: bool,
         hiz: Option<(&crate::hiz::Pyramid, [[f32; 4]; 4])>,
     ) {
@@ -5062,7 +5082,7 @@ impl Renderer {
         if world_done {
             let list = &mut world_draw_cmds[slot];
             crate::world_objects::GpuPage::prepare_world_culled(
-                device, encoder, list, frustum, false, hiz,
+                device, queue, encoder, list, frustum, false, cull_slot, hiz,
             );
             crate::world_objects::GpuPage::prepare_world_culled_bundles(
                 device,
@@ -5075,20 +5095,24 @@ impl Renderer {
                 false,
                 reflected,
             );
-            crate::world_objects::GpuPage::prepare_world_culled(
-                device, encoder, list, frustum, true, hiz,
-            );
-            crate::world_objects::GpuPage::prepare_world_culled_bundles(
-                device,
-                format,
-                regular_pipeline,
-                sdr_pipeline,
-                world_pages,
-                list,
-                frustum,
-                true,
-                reflected,
-            );
+            // No SDR commands means no SDR output preparation, bind group or
+            // compute dispatch; the draw path has the same early-out.
+            if list.any_sdr {
+                crate::world_objects::GpuPage::prepare_world_culled(
+                    device, queue, encoder, list, frustum, true, cull_slot, hiz,
+                );
+                crate::world_objects::GpuPage::prepare_world_culled_bundles(
+                    device,
+                    format,
+                    regular_pipeline,
+                    sdr_pipeline,
+                    world_pages,
+                    list,
+                    frustum,
+                    true,
+                    reflected,
+                );
+            }
         } else {
             for page in local_pages {
                 page.prepare_selected_culled(device, pass_kind, frustum, false);
@@ -5350,7 +5374,7 @@ impl Renderer {
             // mirror/refraction frustum. Hook parents remain exempt in World.
             models.set_pose_culling(true);
             models.set_keep_unbounded(crate::objects::unbounded_textures());
-            models.update_pass_gpu(
+            let update_timing = models.update_pass_gpu(
                 &self.device,
                 &self.queue,
                 encoder,
@@ -5361,6 +5385,7 @@ impl Renderer {
                 delta,
                 advance,
             );
+            let draw_encode_started = Instant::now();
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("world receiving-model pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -5383,6 +5408,22 @@ impl Renderer {
                 occlusion_query_set: None,
             });
             models.draw(&mut pass);
+            let model_draw_encode_ms = update_timing.model_draw_encode_ms
+                + draw_encode_started.elapsed().as_secs_f64() * 1000.0;
+            crate::diag!(
+                TimingFrame,
+                "models {:?}: pose advance {:.3} ms ({} owners, {} workers); effect simulation {:.3} ms ({} owners, {} workers, {} quads); effect upload {:.3} ms; model draw encode {:.3} ms",
+                view,
+                update_timing.pose_advance_ms,
+                update_timing.pose_owners_visited,
+                update_timing.pose_workers_used,
+                update_timing.effect_simulation_ms,
+                update_timing.effect_owners_advanced,
+                update_timing.effect_workers_used,
+                update_timing.effect_quads_produced,
+                update_timing.effect_upload_ms,
+                model_draw_encode_ms
+            );
         }
         // The sheets' own motion, in a pass of its own: their vector goes into the
         // object-motion attachment, which the shared pass substitutes where a
@@ -5547,6 +5588,7 @@ impl Renderer {
             .update_resident_frustum(&self.queue, &mut e, frustum);
         Self::prepare_opaque_culling(
             &self.device,
+            &self.queue,
             self.shared.format,
             &self.shared.scenery_pipeline,
             &self.shared.sdr_blend_pipeline,
@@ -5561,6 +5603,7 @@ impl Renderer {
                 Pass::Minimap
             },
             &frustum,
+            1,
             false,
             None,
         );
@@ -7630,6 +7673,7 @@ impl Renderer {
         };
         Self::prepare_opaque_culling(
             &self.device,
+            &self.queue,
             self.shared.format,
             &self.shared.scenery_pipeline,
             &self.shared.sdr_blend_pipeline,
@@ -7640,6 +7684,7 @@ impl Renderer {
             &mut e,
             main_pass,
             &frustum,
+            0,
             false,
             main_hiz,
         );
@@ -7970,6 +8015,9 @@ impl Renderer {
             // read by nobody.
             let refraction_scissor =
                 water_view_scissor(matrix, w, h, batch.bounds, plane, water_margin);
+            let refraction_frustum = water_scissor_ndc_rect((w, h), refraction_scissor)
+                .map(|rect| scissor_frustum(matrix, rect))
+                .unwrap_or(frustum);
             if let Some([_, _, sw, sh]) = refraction_scissor {
                 self.water_scissored += 1;
                 self.water_scissor_cover += (sw as f32 * sh as f32) / (w as f32 * h as f32);
@@ -8028,10 +8076,11 @@ impl Renderer {
                     self.detail.tree_lod_scale
                         * lod_scale(self.detail.scenery_quality, Class::Trees),
                     resident_bounds,
-                    frustum,
+                    refraction_frustum,
                 );
                 Self::prepare_opaque_culling(
                     &self.device,
+                    &self.queue,
                     self.shared.format,
                     &self.shared.scenery_pipeline,
                     &self.shared.sdr_blend_pipeline,
@@ -8041,7 +8090,8 @@ impl Renderer {
                     &mut self.local_pages,
                     &mut re,
                     Pass::Refraction,
-                    &frustum,
+                    &refraction_frustum,
+                    batch_idx + 1,
                     true,
                     None,
                 );
@@ -8064,7 +8114,7 @@ impl Renderer {
                         b: linear(fog[2]),
                         a: 1.,
                     }),
-                    &frustum,
+                    &refraction_frustum,
                     refraction_scissor,
                 );
                 let model_view = self.water.refraction_raw();
@@ -8109,9 +8159,10 @@ impl Renderer {
                     .write_buffer(&self.reflected_uniform, 0, bytemuck::bytes_of(&above));
                 let mut re = self.device.create_command_encoder(&Default::default());
                 self.far_trees
-                    .update_resident_frustum(&self.queue, &mut re, frustum);
+                    .update_resident_frustum(&self.queue, &mut re, refraction_frustum);
                 Self::prepare_opaque_culling(
                     &self.device,
+                    &self.queue,
                     self.shared.format,
                     &self.shared.scenery_pipeline,
                     &self.shared.sdr_blend_pipeline,
@@ -8121,7 +8172,8 @@ impl Renderer {
                     &mut self.local_pages,
                     &mut re,
                     Pass::Refraction,
-                    &frustum,
+                    &refraction_frustum,
+                    batch_idx + 1,
                     true,
                     None,
                 );
@@ -8138,7 +8190,7 @@ impl Renderer {
                     ViewRuns::Water,
                     None,
                     None,
-                    &frustum,
+                    &refraction_frustum,
                     refraction_scissor,
                 );
                 if let Some(cloud) = &self.cloud {
@@ -8192,7 +8244,7 @@ impl Renderer {
                         camera,
                         Pass::Refraction,
                         false,
-                        &crate::world_objects::frustum_planes_from_matrix(matrix.to_cols_array()),
+                        &refraction_frustum,
                         unjittered_vp,
                     );
                 }
@@ -8290,6 +8342,15 @@ impl Renderer {
             self.queue
                 .write_buffer(&self.reflected_uniform, 0, bytemuck::bytes_of(&reflected));
             let reflection_extent = self.water.reflection_extent();
+            let reflection_scissor = scale_water_scissor(
+                water_view_scissor(matrix * flip, w, h, batch.bounds, plane, water_margin),
+                (w, h),
+                reflection_extent,
+            );
+            let reflection_frustum =
+                water_scissor_ndc_rect(reflection_extent, reflection_scissor)
+                    .map(|rect| scissor_frustum(matrix * flip, rect))
+                    .unwrap_or(reflected_frustum);
             let mut e = self.device.create_command_encoder(&Default::default());
             self.queue_reflected_runs(matrix * flip, &mut e);
             // Reflections are a lower-detail view: mirror the camera across the
@@ -8304,10 +8365,11 @@ impl Renderer {
                     * lod_scale(self.detail.scenery_quality, Class::Trees)
                     * 0.7,
                 resident_bounds,
-                reflected_frustum,
+                reflection_frustum,
             );
             Self::prepare_opaque_culling(
                 &self.device,
+                &self.queue,
                 self.shared.format,
                 &self.shared.scenery_pipeline,
                 &self.shared.sdr_blend_pipeline,
@@ -8317,7 +8379,8 @@ impl Renderer {
                 &mut self.local_pages,
                 &mut e,
                 Pass::Reflection,
-                &reflected_frustum,
+                &reflection_frustum,
+                batch_idx + 1,
                 true,
                 None,
             );
@@ -8335,14 +8398,10 @@ impl Renderer {
                 ViewRuns::Reflected,
                 None,
                 None,
-                &reflected_frustum,
+                &reflection_frustum,
                 // The mirror is read at `screen ± 0.25` by the same surface, so
                 // the same rectangle applies through the mirrored matrix.
-                scale_water_scissor(
-                    water_view_scissor(matrix * flip, w, h, batch.bounds, plane, water_margin),
-                    (w, h),
-                    reflection_extent,
-                ),
+                reflection_scissor,
             );
             if let Some(cloud) = &self.cloud {
                 cloud.draw(
@@ -8390,7 +8449,7 @@ impl Renderer {
                 camera,
                 Pass::Reflection,
                 false,
-                &crate::world_objects::frustum_planes_from_matrix((matrix * flip).to_cols_array()),
+                &reflection_frustum,
                 unjittered_vp,
             );
             self.draw_addons(
