@@ -1535,7 +1535,7 @@ mod tests {
         assert!(source_direction_enabled(true, Vec3::Y, false));
         assert!(source_direction_enabled(
             true,
-            Vec3::new(1.0, super::frame::SUN_SHAFT_MIN_DIRECTION_Y + 0.001, 0.0)
+            Vec3::new(1.0, SUN_HORIZON_MIN_Y + 0.001, 0.0)
                 .normalize(),
             false,
         ));
