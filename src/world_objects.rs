@@ -695,30 +695,28 @@ impl WorldGpuCull {
             .as_mut()
             .expect("world culling slot was just initialized");
         if binding_slot.hiz_view_id != hiz_view_id {
-            binding_slot.bind_group = Some(device.create_bind_group(
-                &wgpu::BindGroupDescriptor {
-                    label: Some("cached world scenery culling view resources"),
-                    layout: &self.layout,
-                    entries: &[
-                        wgpu::BindGroupEntry {
-                            binding: 0,
-                            resource: self._input.as_entire_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 1,
-                            resource: binding_slot.params.as_entire_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 2,
-                            resource: self.outputs[variant].as_entire_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 3,
-                            resource: wgpu::BindingResource::TextureView(hiz_view),
-                        },
-                    ],
-                },
-            ));
+            binding_slot.bind_group = Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("cached world scenery culling view resources"),
+                layout: &self.layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: self._input.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: binding_slot.params.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: self.outputs[variant].as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: wgpu::BindingResource::TextureView(hiz_view),
+                    },
+                ],
+            }));
             binding_slot.hiz_view_id = hiz_view_id;
         }
         queue.write_buffer(&binding_slot.params, 0, bytemuck::bytes_of(&params));

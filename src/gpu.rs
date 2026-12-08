@@ -5801,8 +5801,11 @@ impl Renderer {
                     rect,
                     &mut self.reflected_terrain_runs,
                 );
-                self.terrain_gpu
-                    .visible_far_runs_rect_into(matrix, rect, &mut self.reflected_far_runs);
+                self.terrain_gpu.visible_far_runs_rect_into(
+                    matrix,
+                    rect,
+                    &mut self.reflected_far_runs,
+                );
             } else {
                 crate::terrain_residency::visible_block_runs_into(
                     &self.spans,
@@ -5821,12 +5824,8 @@ impl Renderer {
             (!gpu_culling).then_some(self.reflected_terrain_runs.as_slice()),
             (!gpu_culling).then_some(self.reflected_far_runs.as_slice()),
         );
-        self.terrain_gpu.prepare_gpu_culled_near(
-            &self.queue,
-            encoder,
-            &self.spans,
-            culling_matrix,
-        );
+        self.terrain_gpu
+            .prepare_gpu_culled_near(&self.queue, encoder, &self.spans, culling_matrix);
         self.terrain_gpu
             .prepare_gpu_culled_far(&self.queue, encoder, culling_matrix);
     }
@@ -7013,61 +7012,60 @@ impl Renderer {
                             },
                             None => None,
                         };
-                        let (center, extent, vert_rgba, mat_emissive) =
-                            if let Some(mesh) = mesh {
-                                if mesh.vertices.is_empty() {
-                                    continue;
-                                }
-                                let mut vmin = glam::Vec3::splat(f32::INFINITY);
-                                let mut vmax = glam::Vec3::splat(f32::NEG_INFINITY);
-                                // Stride large meshes so centroid/bounds stay O(1).
-                                let step = (mesh.vertices.len() / 24).max(1);
-                                let mut idx = 0usize;
-                                while idx < mesh.vertices.len() {
-                                    let p = glam::Vec3::from_array(mesh.vertices[idx].position);
-                                    vmin = vmin.min(p);
-                                    vmax = vmax.max(p);
-                                    idx += step;
-                                }
-                                let c = (vmin + vmax) * 0.5;
-                                let ext = (vmax - vmin).length().clamp(1.0, 28.0);
-                                let em = mesh
-                                    .material
-                                    .map(|m| {
-                                        glam::Vec3::new(
-                                            m.emissive[0].max(0.0),
-                                            m.emissive[1].max(0.0),
-                                            m.emissive[2].max(0.0),
-                                        )
-                                    })
-                                    .unwrap_or(glam::Vec3::ZERO);
-                                (c, ext, q.color, em)
+                        let (center, extent, vert_rgba, mat_emissive) = if let Some(mesh) = mesh {
+                            if mesh.vertices.is_empty() {
+                                continue;
+                            }
+                            let mut vmin = glam::Vec3::splat(f32::INFINITY);
+                            let mut vmax = glam::Vec3::splat(f32::NEG_INFINITY);
+                            // Stride large meshes so centroid/bounds stay O(1).
+                            let step = (mesh.vertices.len() / 24).max(1);
+                            let mut idx = 0usize;
+                            while idx < mesh.vertices.len() {
+                                let p = glam::Vec3::from_array(mesh.vertices[idx].position);
+                                vmin = vmin.min(p);
+                                vmax = vmax.max(p);
+                                idx += step;
+                            }
+                            let c = (vmin + vmax) * 0.5;
+                            let ext = (vmax - vmin).length().clamp(1.0, 28.0);
+                            let em = mesh
+                                .material
+                                .map(|m| {
+                                    glam::Vec3::new(
+                                        m.emissive[0].max(0.0),
+                                        m.emissive[1].max(0.0),
+                                        m.emissive[2].max(0.0),
+                                    )
+                                })
+                                .unwrap_or(glam::Vec3::ZERO);
+                            (c, ext, q.color, em)
+                        } else {
+                            let p0 = glam::Vec3::from_array(q.positions[0]);
+                            if (p0.x - camera.pos.x).abs() > max_eff_d
+                                || (p0.z - camera.pos.z).abs() > max_eff_d
+                            {
+                                continue;
+                            }
+                            let p1 = glam::Vec3::from_array(q.positions[1]);
+                            let p2 = glam::Vec3::from_array(q.positions[2]);
+                            let p3 = glam::Vec3::from_array(q.positions[3]);
+                            let c = (p0 + p1 + p2 + p3) * 0.25;
+                            let ext = p0.distance(p3).max(p1.distance(p2)).clamp(0.6, 24.0);
+                            // Read per-corner vertex_colors when present (A3DGridDecalEx
+                            // beams, rings, curtains, dungeon entry circles).
+                            let rgba = if let Some(vc) = q.vertex_colors {
+                                [
+                                    (vc[0][0] + vc[1][0] + vc[2][0] + vc[3][0]) * 0.25,
+                                    (vc[0][1] + vc[1][1] + vc[2][1] + vc[3][1]) * 0.25,
+                                    (vc[0][2] + vc[1][2] + vc[2][2] + vc[3][2]) * 0.25,
+                                    (vc[0][3] + vc[1][3] + vc[2][3] + vc[3][3]) * 0.25,
+                                ]
                             } else {
-                                let p0 = glam::Vec3::from_array(q.positions[0]);
-                                if (p0.x - camera.pos.x).abs() > max_eff_d
-                                    || (p0.z - camera.pos.z).abs() > max_eff_d
-                                {
-                                    continue;
-                                }
-                                let p1 = glam::Vec3::from_array(q.positions[1]);
-                                let p2 = glam::Vec3::from_array(q.positions[2]);
-                                let p3 = glam::Vec3::from_array(q.positions[3]);
-                                let c = (p0 + p1 + p2 + p3) * 0.25;
-                                let ext = p0.distance(p3).max(p1.distance(p2)).clamp(0.6, 24.0);
-                                // Read per-corner vertex_colors when present (A3DGridDecalEx
-                                // beams, rings, curtains, dungeon entry circles).
-                                let rgba = if let Some(vc) = q.vertex_colors {
-                                    [
-                                        (vc[0][0] + vc[1][0] + vc[2][0] + vc[3][0]) * 0.25,
-                                        (vc[0][1] + vc[1][1] + vc[2][1] + vc[3][1]) * 0.25,
-                                        (vc[0][2] + vc[1][2] + vc[2][2] + vc[3][2]) * 0.25,
-                                        (vc[0][3] + vc[1][3] + vc[2][3] + vc[3][3]) * 0.25,
-                                    ]
-                                } else {
-                                    q.color
-                                };
-                                (c, ext, rgba, glam::Vec3::ZERO)
+                                q.color
                             };
+                            (c, ext, rgba, glam::Vec3::ZERO)
+                        };
 
                         if !center.is_finite() {
                             continue;
@@ -7084,9 +7082,8 @@ impl Renderer {
                         if !is_mesh && a < (if is_additive { 0.02 } else { 0.03 }) {
                             continue;
                         }
-                        let raw_tex = glam::Vec3::from_array(
-                            models.effect_texture_emissive_id(q.texture_id),
-                        );
+                        let raw_tex =
+                            glam::Vec3::from_array(models.effect_texture_emissive_id(q.texture_id));
                         let tex_rgb = if raw_tex.x.max(raw_tex.y).max(raw_tex.z) < 0.05 {
                             glam::Vec3::ONE
                         } else {
@@ -8377,17 +8374,11 @@ impl Renderer {
                 (w, h),
                 reflection_extent,
             );
-            let reflection_frustum =
-                water_scissor_ndc_rect(reflection_extent, reflection_scissor)
-                    .map(|rect| scissor_frustum(matrix * flip, rect))
-                    .unwrap_or(reflected_frustum);
+            let reflection_frustum = water_scissor_ndc_rect(reflection_extent, reflection_scissor)
+                .map(|rect| scissor_frustum(matrix * flip, rect))
+                .unwrap_or(reflected_frustum);
             let mut e = self.device.create_command_encoder(&Default::default());
-            self.queue_reflected_runs(
-                matrix * flip,
-                reflection_extent,
-                reflection_scissor,
-                &mut e,
-            );
+            self.queue_reflected_runs(matrix * flip, reflection_extent, reflection_scissor, &mut e);
             // Reflections are a lower-detail view: mirror the camera across the
             // water plane and advance tree LOD boundaries sooner to avoid
             // spending main-view geometry on half-resolution targets.

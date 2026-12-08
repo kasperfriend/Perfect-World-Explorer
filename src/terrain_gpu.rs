@@ -2119,7 +2119,7 @@ impl TerrainGpu {
                         Some(runs) => {
                             if can_multi_draw(self.multi_draw, self.far_records, runs) {
                                 draw_calls += 1;
-                    p.multi_draw_indexed_indirect(&self.far_args, 0, self.far_records);
+                                p.multi_draw_indexed_indirect(&self.far_args, 0, self.far_records);
                             } else {
                                 for &(start, count) in runs {
                                     draw_calls += 1;

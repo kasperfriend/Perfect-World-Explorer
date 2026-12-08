@@ -2856,8 +2856,7 @@ impl World {
         }
         let model_draw_started = std::time::Instant::now();
         self.draw_models(device, queue, frame, night, advance, encoder);
-        timing.model_draw_encode_ms =
-            model_draw_started.elapsed().as_secs_f64() * 1000.0;
+        timing.model_draw_encode_ms = model_draw_started.elapsed().as_secs_f64() * 1000.0;
         // Alpha sorting is view-dependent too: reflection/refraction must use
         // their own visible candidate set and eye, not the main-view queue.
         self.rebuild_alpha_order(center);
@@ -3395,13 +3394,9 @@ impl World {
     ) {
         let gpu_uploads = encoder.is_some();
         let mut upload_belt = wgpu::util::StagingBelt::new(256 * 1024);
-        let mut upload = encoder
-            .as_deref_mut()
-            .map(|encoder| crate::model_receiver_gpu::UploadContext::new(
-                device,
-                encoder,
-                &mut upload_belt,
-            ));
+        let mut upload = encoder.as_deref_mut().map(|encoder| {
+            crate::model_receiver_gpu::UploadContext::new(device, encoder, &mut upload_belt)
+        });
         let visibility_key = DrawVisibilityKey {
             bounds: self.resident_bounds,
             frustum: self.frustum.map(cached_visibility_frustum),

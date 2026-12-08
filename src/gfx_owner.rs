@@ -1021,7 +1021,11 @@ impl Manager {
         delta_ms: u32,
         view: &View,
         terrain: Option<crate::gfx_player::GroundHeightQuery<'_>>,
-    ) -> (&[EffectQuad], &[crate::gfx_player::EffectMesh], (usize, usize)) {
+    ) -> (
+        &[EffectQuad],
+        &[crate::gfx_player::EffectMesh],
+        (usize, usize),
+    ) {
         self.frame_quads.clear();
         self.frame_meshes.clear();
         self.last_advance_count = 0;

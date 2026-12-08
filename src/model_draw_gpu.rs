@@ -229,8 +229,7 @@ pub struct Draw {
     alpha_cluster_lighting: Option<std::sync::Arc<raster::ClusterLightingBuffers>>,
     /// Exact cached inputs avoid rebuilding one-model light clusters on static frames.
     cluster_lighting_bounds: std::cell::Cell<Option<[[u32; 3]; 2]>>,
-    cluster_lighting_candidates:
-        std::cell::RefCell<Vec<crate::model_frame_gpu::ClusterLight>>,
+    cluster_lighting_candidates: std::cell::RefCell<Vec<crate::model_frame_gpu::ClusterLight>>,
     cluster_lighting_selected_scratch:
         std::cell::RefCell<Vec<crate::model_frame_gpu::ClusterLight>>,
     /// Indexed by prepared-mesh position; `None` is a hidden queue mesh.
@@ -1062,9 +1061,10 @@ impl Draw {
         {
             let cached = self.cluster_lighting_candidates.borrow();
             let same_candidates = cached.len() == candidates.len()
-                && cached.iter().zip(candidates).all(|(left, right)| {
-                    bytemuck::bytes_of(left) == bytemuck::bytes_of(right)
-                });
+                && cached
+                    .iter()
+                    .zip(candidates)
+                    .all(|(left, right)| bytemuck::bytes_of(left) == bytemuck::bytes_of(right));
             if self.cluster_lighting_bounds.get() == Some(bounds_key) && same_candidates {
                 return Ok(());
             }
@@ -1707,7 +1707,8 @@ impl Draw {
                     gpu.diffuse_alpha_only,
                     gpu.face_shader.as_ref(),
                 )?);
-            }        }
+            }
+        }
 
         // Queue writes copy their bytes before returning, so one vertex staging
         // Vec can serve every mesh without allocating a Vec per submesh.
