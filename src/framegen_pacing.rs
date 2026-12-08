@@ -350,8 +350,10 @@ impl FramePacer {
                 }
                 if timer_waited {
                     let woke_at = Instant::now();
-                    let overshoot_us =
-                        woke_at.saturating_duration_since(wake_deadline).as_secs_f64() * 1_000_000.0;
+                    let overshoot_us = woke_at
+                        .saturating_duration_since(wake_deadline)
+                        .as_secs_f64()
+                        * 1_000_000.0;
                     self.timer_overshoot_avg_us = if self.timer_overshoot_samples == 0 {
                         overshoot_us
                     } else {
@@ -405,7 +407,8 @@ impl FramePacer {
             if self.timer_overshoot_samples_us.is_empty() {
                 0.0
             } else {
-                let index = ((self.timer_overshoot_samples_us.len() - 1) as f64 * p).ceil() as usize;
+                let index =
+                    ((self.timer_overshoot_samples_us.len() - 1) as f64 * p).ceil() as usize;
                 self.timer_overshoot_samples_us[index]
             }
         };
