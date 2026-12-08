@@ -549,7 +549,7 @@ impl Settings {
             finite_or(self.godrays_max_distance, 2048.0).clamp(256.0, 4096.0);
     }
 
-    /// Canopy fog is effective only with a non-zero extinction coefficient.
+    /// Canopy fog needs non-zero extinction and a positive integration distance.
     pub fn canopy_fog_active(&self) -> bool {
         self.canopy_fog_enabled && self.canopy_fog_density > 0.0 && self.canopy_fog_distance > 0.0
     }
