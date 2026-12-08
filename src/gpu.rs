@@ -1224,7 +1224,9 @@ impl GpuFrameProfiler {
                     "; god rays march+temporal {:.2} avg / {:.2} p95 / {:.2} max",
                     average(&self.godrays_samples_ms),
                     frame_percentile(&self.godrays_samples_ms, 0.95),
-                    self.godrays_samples_ms.last().expect("non-empty after branch check"),
+                    self.godrays_samples_ms
+                        .last()
+                        .expect("non-empty after branch check"),
                 )
                 .expect("writing god-ray timing diagnostic is infallible");
             }
