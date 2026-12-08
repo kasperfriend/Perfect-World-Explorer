@@ -5698,7 +5698,7 @@ impl Renderer {
         // compute-BVH light-visibility maps, even when the main transport uses
         // DXR. Keep the CPU BVH whenever either volumetric consumer is enabled.
         let needs_shared_visibility_bvh =
-            settings.canopy_fog_enabled || settings.godrays_enabled;
+            settings.volumetrics_active();
         let skip_cpu_bvh = hardware_mode && !hardware_failed && !needs_shared_visibility_bvh;
         let content_hash = (active_pages_len << 16)
             ^ (self.water_batches.len() as u64)
