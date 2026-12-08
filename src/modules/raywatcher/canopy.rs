@@ -2307,8 +2307,8 @@ mod tests {
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn temporal_reprojection_rejects_points_behind_the_previous_camera() {
-        assert!(CANOPY_SHADER.contains("if previous_clip.w > 1e-5"));
-        assert!(CANOPY_SHADER.contains("previous_ndc.z >= 0.0 && previous_ndc.z <= 1.0"));
+        assert!(gpu::CANOPY_SHADER.contains("if previous_clip.w > 1e-5"));
+        assert!(gpu::CANOPY_SHADER.contains("previous_ndc.z >= 0.0 && previous_ndc.z <= 1.0"));
     }
 
     #[cfg(not(target_arch = "wasm32"))]
