@@ -2427,8 +2427,10 @@ mod tests {
         let optical_depth =
             fog_extinction_coefficient(1.0) * fog_height_density(2400.0) * 1200.0;
         let transmittance = (-optical_depth).exp();
+        assert!((optical_depth - 1.8).abs() < 1e-6);
+        assert!((transmittance - (-1.8_f32).exp()).abs() < 1e-6);
         assert!(
-            transmittance < 0.31,
+            transmittance < 0.17,
             "1200 world units below the ceiling must produce visible extinction: T={transmittance}"
         );
     }
