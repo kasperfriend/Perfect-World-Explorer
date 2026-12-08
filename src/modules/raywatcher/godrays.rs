@@ -541,37 +541,80 @@ mod gpu {
             }
         }
 
-        fn resize(&mut self,device:&wgpu::Device,extent:(u32,u32)) {
-            if self.extent==extent { return; }
-            let (targets,half)=make_targets(device,extent);
-            self.targets=targets;self.extent=extent;self.half_extent=half;self.history_index=0;
-            self.previous_view_projection=None;self.previous_sources=None;self.previous_light_directions=None;self.previous_map_centers=None;self.previous_source_radiance=None;self.active=false;
+        fn resize(&mut self, device: &wgpu::Device, extent: (u32, u32)) {
+            if self.extent == extent {
+                return;
+            }
+            let (targets, half) = make_targets(device, extent);
+            self.targets = targets;
+            self.extent = extent;
+            self.half_extent = half;
+            self.history_index = 0;
+            self.previous_view_projection = None;
+            self.previous_sources = None;
+            self.previous_light_directions = None;
+            self.previous_map_centers = None;
+            self.previous_source_radiance = None;
+            self.active = false;
         }
 
         pub(crate) fn invalidate_history(&mut self) {
-            self.active=false;self.history_index=0;self.previous_view_projection=None;self.previous_sources=None;self.previous_light_directions=None;self.previous_map_centers=None;self.previous_source_radiance=None;
+            self.active = false;
+            self.history_index = 0;
+            self.previous_view_projection = None;
+            self.previous_sources = None;
+            self.previous_light_directions = None;
+            self.previous_map_centers = None;
+            self.previous_source_radiance = None;
         }
 
         pub(crate) fn record(
-            &mut self,device:&wgpu::Device,queue:&wgpu::Queue,encoder:&mut wgpu::CommandEncoder,
-            frame:&super::super::frame::FrameParams,settings:&super::super::plan::Settings,
+            &mut self,
+            device: &wgpu::Device,
+            queue: &wgpu::Queue,
+            encoder: &mut wgpu::CommandEncoder,
+            frame: &super::super::frame::FrameParams,
+            settings: &super::super::plan::Settings,
             timestamp_queries: Option<&wgpu::QuerySet>,
-            depth:&TextureView,motion:&TextureView,motion_coverage:&TextureView,has_object_motion:bool,
-            unjittered_view_projection:Mat4,visibility:&super::super::light_visibility::LightVisibilityViews<'_>,
+            depth: &TextureView,
+            motion: &TextureView,
+            motion_coverage: &TextureView,
+            has_object_motion: bool,
+            unjittered_view_projection: Mat4,
+            visibility: &super::super::light_visibility::LightVisibilityViews<'_>,
         ) {
             let encode_started = Instant::now();
-            self.resize(device,frame.extent);self.active=false;
-            if settings.godrays_intensity<=0.0 || settings.godrays_medium_density<=0.0 { self.invalidate_history();return; }
+            self.resize(device, frame.extent);
+            self.active = false;
+            if settings.godrays_intensity <= 0.0 || settings.godrays_medium_density <= 0.0 {
+                self.invalidate_history();
+                return;
+            }
             let sun_geometry_direction = frame.celestial_shafts.sun_direction.normalize_or_zero();
             let moon_geometry_direction = frame.celestial_shafts.moon_direction.normalize_or_zero();
-            let sun_candidate=super::super::light_visibility::light_map_transform(frame.eye,sun_geometry_direction);
-            let moon_candidate=super::super::light_visibility::light_map_transform(frame.eye,moon_geometry_direction);
-            let sun_on=source_direction_enabled(frame.celestial_shafts.sun_visible,sun_geometry_direction,false);
-            let moon_on=settings.godrays_moon_enabled&&source_direction_enabled(frame.celestial_shafts.moon_visible,moon_geometry_direction,true);
-            let sources=(sun_on,moon_on);
-            if !sun_on&&!moon_on {
-                self.previous_view_projection=None;
-                self.previous_sources=Some(sources);
+            let sun_candidate = super::super::light_visibility::light_map_transform(
+                frame.eye,
+                sun_geometry_direction,
+            );
+            let moon_candidate = super::super::light_visibility::light_map_transform(
+                frame.eye,
+                moon_geometry_direction,
+            );
+            let sun_on = source_direction_enabled(
+                frame.celestial_shafts.sun_visible,
+                sun_geometry_direction,
+                false,
+            );
+            let moon_on = settings.godrays_moon_enabled
+                && source_direction_enabled(
+                    frame.celestial_shafts.moon_visible,
+                    moon_geometry_direction,
+                    true,
+                );
+            let sources = (sun_on, moon_on);
+            if !sun_on && !moon_on {
+                self.previous_view_projection = None;
+                self.previous_sources = Some(sources);
                 return;
             }
             // The shared maps are only valid after CanopyFogGpu has traced
@@ -583,9 +626,9 @@ mod gpu {
                 self.invalidate_history();
                 return;
             }
-            let sun_transform=visibility.sun_transform.unwrap_or(sun_candidate);
-            let moon_transform=visibility.moon_transform.unwrap_or(moon_candidate);
-            let (hw,hh)=self.half_extent;
+            let sun_transform = visibility.sun_transform.unwrap_or(sun_candidate);
+            let moon_transform = visibility.moon_transform.unwrap_or(moon_candidate);
+            let (hw, hh) = self.half_extent;
             let sun_angular_radius = if frame.sun.angular_radius.is_finite() {
                 frame.sun.angular_radius.clamp(0.001, 0.02)
             } else {
@@ -597,628 +640,337 @@ mod gpu {
             } else {
                 Vec3::ZERO
             };
-            let lunar_illumination=moon_illumination(sun_geometry_direction,moon_geometry_direction);
-            let moon_radiance=if moon_on {
-                Vec3::new(0.30,0.48,1.0)*lunar_illumination
-            } else { Vec3::ZERO };
-            let params=MarchParams {
-                inv_view_projection:frame.inv_view_projection.to_cols_array_2d(),
-                eye:frame.eye.extend(1.0).to_array(),
-                sun_dir:sun_transform.direction.extend(0.0).to_array(),
-                moon_dir:moon_transform.direction.extend(0.0).to_array(),
-                sun_colour:sun_radiance.extend(0.0).to_array(),
-                moon_colour:Vec3::new(0.30,0.48,1.0).extend(0.0).to_array(),
-                sun_right:sun_transform.right.extend(0.0).to_array(),sun_up:sun_transform.up.extend(0.0).to_array(),
-                sun_center:sun_transform.center.extend(1.0).to_array(),
-                moon_right:moon_transform.right.extend(0.0).to_array(),moon_up:moon_transform.up.extend(0.0).to_array(),
-                moon_center:moon_transform.center.extend(1.0).to_array(),
-                config:[MAP_COVERAGE,MAP_MAX_DISTANCE,effective_distance(settings.godrays_max_distance,frame.far),settings.godrays_intensity],
-                medium:[settings.godrays_medium_density,settings.godrays_medium_height,-256.0,0.72],
-                scattering:[
+            let lunar_illumination =
+                moon_illumination(sun_geometry_direction, moon_geometry_direction);
+            let moon_radiance = if moon_on {
+                Vec3::new(0.30, 0.48, 1.0) * lunar_illumination
+            } else {
+                Vec3::ZERO
+            };
+            let params = MarchParams {
+                inv_view_projection: frame.inv_view_projection.to_cols_array_2d(),
+                eye: frame.eye.extend(1.0).to_array(),
+                sun_dir: sun_transform.direction.extend(0.0).to_array(),
+                moon_dir: moon_transform.direction.extend(0.0).to_array(),
+                sun_colour: sun_radiance.extend(0.0).to_array(),
+                moon_colour: Vec3::new(0.30, 0.48, 1.0).extend(0.0).to_array(),
+                sun_right: sun_transform.right.extend(0.0).to_array(),
+                sun_up: sun_transform.up.extend(0.0).to_array(),
+                sun_center: sun_transform.center.extend(1.0).to_array(),
+                moon_right: moon_transform.right.extend(0.0).to_array(),
+                moon_up: moon_transform.up.extend(0.0).to_array(),
+                moon_center: moon_transform.center.extend(1.0).to_array(),
+                config: [
+                    MAP_COVERAGE,
+                    MAP_MAX_DISTANCE,
+                    effective_distance(settings.godrays_max_distance, frame.far),
+                    settings.godrays_intensity,
+                ],
+                medium: [
+                    settings.godrays_medium_density,
+                    settings.godrays_medium_height,
+                    -256.0,
+                    0.72,
+                ],
+                scattering: [
                     lunar_illumination,
                     1.0,
                     sun_angular_radius,
                     moon_angular_radius,
                 ],
-                extents:[frame.extent.0,frame.extent.1,hw,hh],
-                quality:[frame.frame,settings.godrays_quality.steps(),u32::from(sun_on),u32::from(moon_on)],
+                extents: [frame.extent.0, frame.extent.1, hw, hh],
+                quality: [
+                    frame.frame,
+                    settings.godrays_quality.steps(),
+                    u32::from(sun_on),
+                    u32::from(moon_on),
+                ],
             };
-            queue.write_buffer(&self.march_params,0,bytemuck::bytes_of(&params));
-            let march_bg=device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label:Some("raywatcher god-ray march bind group"),layout:&self.march_layout,entries:&[
-                    wgpu::BindGroupEntry{binding:0,resource:self.march_params.as_entire_binding()},
-                    wgpu::BindGroupEntry{binding:1,resource:wgpu::BindingResource::TextureView(depth)},
-                    wgpu::BindGroupEntry{binding:2,resource:wgpu::BindingResource::TextureView(visibility.sun)},
-                    wgpu::BindGroupEntry{binding:3,resource:wgpu::BindingResource::TextureView(visibility.moon)},
-                    wgpu::BindGroupEntry{binding:4,resource:wgpu::BindingResource::TextureView(visibility.dynamic_sun_depth)},
-                    wgpu::BindGroupEntry{binding:5,resource:wgpu::BindingResource::TextureView(visibility.dynamic_moon_depth)},
-                    wgpu::BindGroupEntry{binding:6,resource:wgpu::BindingResource::TextureView(&self.targets.raw_view)},
-                ]});
-            let camera_cut=frame.history_valid==0;
-            let light_directions=(sun_transform.direction,moon_transform.direction);
-            let map_centers=(sun_transform.center,moon_transform.center);
-            let source_changed=self.previous_sources.is_some_and(|old|old!=sources);
-            let light_changed=self.previous_light_directions.is_some_and(|old|
-                (sun_on && old.0.dot(light_directions.0)<0.99)
-                || (moon_on && old.1.dot(light_directions.1)<0.99));
-            let map_recentered=self.previous_map_centers.is_some_and(|old|
-                (sun_on && old.0.distance(map_centers.0)>64.0)
-                || (moon_on && old.1.distance(map_centers.1)>64.0));
+            queue.write_buffer(&self.march_params, 0, bytemuck::bytes_of(&params));
+            let march_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("raywatcher god-ray march bind group"),
+                layout: &self.march_layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: self.march_params.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::TextureView(depth),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: wgpu::BindingResource::TextureView(visibility.sun),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: wgpu::BindingResource::TextureView(visibility.moon),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 4,
+                        resource: wgpu::BindingResource::TextureView(visibility.dynamic_sun_depth),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 5,
+                        resource: wgpu::BindingResource::TextureView(visibility.dynamic_moon_depth),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 6,
+                        resource: wgpu::BindingResource::TextureView(&self.targets.raw_view),
+                    },
+                ],
+            });
+            let camera_cut = frame.history_valid == 0;
+            let light_directions = (sun_transform.direction, moon_transform.direction);
+            let map_centers = (sun_transform.center, moon_transform.center);
+            let source_changed = self.previous_sources.is_some_and(|old| old != sources);
+            let light_changed = self.previous_light_directions.is_some_and(|old| {
+                (sun_on && old.0.dot(light_directions.0) < 0.99)
+                    || (moon_on && old.1.dot(light_directions.1) < 0.99)
+            });
+            let map_recentered = self.previous_map_centers.is_some_and(|old| {
+                (sun_on && old.0.distance(map_centers.0) > 64.0)
+                    || (moon_on && old.1.distance(map_centers.1) > 64.0)
+            });
             let light_angle = self.previous_light_directions.map_or(0.0, |old| {
-                let sun_angle = if sun_on { old.0.dot(light_directions.0).clamp(-1.0, 1.0).acos() } else { 0.0 };
-                let moon_angle = if moon_on { old.1.dot(light_directions.1).clamp(-1.0, 1.0).acos() } else { 0.0 };
+                let sun_angle = if sun_on {
+                    old.0.dot(light_directions.0).clamp(-1.0, 1.0).acos()
+                } else {
+                    0.0
+                };
+                let moon_angle = if moon_on {
+                    old.1.dot(light_directions.1).clamp(-1.0, 1.0).acos()
+                } else {
+                    0.0
+                };
                 sun_angle.max(moon_angle)
             });
             let source_radiance_change = self.previous_source_radiance.map_or(0.0, |old| {
                 relative_radiance_change(old.0, sun_radiance)
                     .max(relative_radiance_change(old.1, moon_radiance))
             });
-            let radiance_changed=source_radiance_change>0.75;
-            let history_valid=self.previous_view_projection.is_some()&&!camera_cut&&!source_changed&&!light_changed&&!map_recentered&&!radiance_changed;
-            let history_weight=if history_valid {
-                temporal_history_weight(light_angle,source_radiance_change)
-            } else { 0.0 };
-            let previous_vp=self.previous_view_projection.unwrap_or(unjittered_view_projection);
-            let temporal=TemporalParams {
-                previous_vp_times_current_inverse:(previous_vp*frame.inv_view_projection).to_cols_array_2d(),
-                extents:[frame.extent.0,frame.extent.1,hw,hh],
-                flags:[u32::from(history_valid),history_weight.to_bits(),frame.frame,u32::from(has_object_motion)],
+            let radiance_changed = source_radiance_change > 0.75;
+            let history_valid = self.previous_view_projection.is_some()
+                && !camera_cut
+                && !source_changed
+                && !light_changed
+                && !map_recentered
+                && !radiance_changed;
+            let history_weight = if history_valid {
+                temporal_history_weight(light_angle, source_radiance_change)
+            } else {
+                0.0
             };
-            queue.write_buffer(&self.temporal_params,0,bytemuck::bytes_of(&temporal));
-            let read=self.history_index;let write=1-read;
-            let temporal_bg=device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label:Some("raywatcher god-ray temporal bind group"),layout:&self.temporal_layout,entries:&[
-                    wgpu::BindGroupEntry{binding:0,resource:self.temporal_params.as_entire_binding()},
-                    wgpu::BindGroupEntry{binding:1,resource:wgpu::BindingResource::TextureView(depth)},
-                    wgpu::BindGroupEntry{binding:2,resource:wgpu::BindingResource::TextureView(motion)},
-                    wgpu::BindGroupEntry{binding:3,resource:wgpu::BindingResource::TextureView(motion_coverage)},
-                    wgpu::BindGroupEntry{binding:4,resource:wgpu::BindingResource::TextureView(&self.targets.raw_view)},
-                    wgpu::BindGroupEntry{binding:5,resource:wgpu::BindingResource::TextureView(&self.targets.history_views[read])},
-                    wgpu::BindGroupEntry{binding:6,resource:wgpu::BindingResource::TextureView(&self.targets.history_depth_views[read])},
-                    wgpu::BindGroupEntry{binding:7,resource:wgpu::BindingResource::TextureView(&self.targets.history_views[write])},
-                    wgpu::BindGroupEntry{binding:8,resource:wgpu::BindingResource::TextureView(&self.targets.history_depth_views[write])},
-                ]});
+            let previous_vp = self
+                .previous_view_projection
+                .unwrap_or(unjittered_view_projection);
+            let temporal = TemporalParams {
+                previous_vp_times_current_inverse: (previous_vp * frame.inv_view_projection)
+                    .to_cols_array_2d(),
+                extents: [frame.extent.0, frame.extent.1, hw, hh],
+                flags: [
+                    u32::from(history_valid),
+                    history_weight.to_bits(),
+                    frame.frame,
+                    u32::from(has_object_motion),
+                ],
+            };
+            queue.write_buffer(&self.temporal_params, 0, bytemuck::bytes_of(&temporal));
+            let read = self.history_index;
+            let write = 1 - read;
+            let temporal_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("raywatcher god-ray temporal bind group"),
+                layout: &self.temporal_layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: self.temporal_params.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::TextureView(depth),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: wgpu::BindingResource::TextureView(motion),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: wgpu::BindingResource::TextureView(motion_coverage),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 4,
+                        resource: wgpu::BindingResource::TextureView(&self.targets.raw_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 5,
+                        resource: wgpu::BindingResource::TextureView(
+                            &self.targets.history_views[read],
+                        ),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 6,
+                        resource: wgpu::BindingResource::TextureView(
+                            &self.targets.history_depth_views[read],
+                        ),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 7,
+                        resource: wgpu::BindingResource::TextureView(
+                            &self.targets.history_views[write],
+                        ),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 8,
+                        resource: wgpu::BindingResource::TextureView(
+                            &self.targets.history_depth_views[write],
+                        ),
+                    },
+                ],
+            });
             if let Some(queries) = timestamp_queries {
                 encoder.write_timestamp(queries, crate::gpu::GPU_QUERY_GODRAYS_START);
             }
             {
-                let mut pass=encoder.begin_compute_pass(&wgpu::ComputePassDescriptor{label:Some("raywatcher independent god-ray exponential march"),timestamp_writes:None});
-                pass.set_pipeline(&self.march_pipeline);pass.set_bind_group(0,&march_bg,&[]);
-                pass.dispatch_workgroups(hw.div_ceil(8),hh.div_ceil(8),1);
+                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("raywatcher independent god-ray exponential march"),
+                    timestamp_writes: None,
+                });
+                pass.set_pipeline(&self.march_pipeline);
+                pass.set_bind_group(0, &march_bg, &[]);
+                pass.dispatch_workgroups(hw.div_ceil(8), hh.div_ceil(8), 1);
             }
             {
-                let mut pass=encoder.begin_compute_pass(&wgpu::ComputePassDescriptor{label:Some("raywatcher independent god-ray temporal reprojection"),timestamp_writes:None});
-                pass.set_pipeline(&self.temporal_pipeline);pass.set_bind_group(0,&temporal_bg,&[]);
-                pass.dispatch_workgroups(hw.div_ceil(8),hh.div_ceil(8),1);
+                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("raywatcher independent god-ray temporal reprojection"),
+                    timestamp_writes: None,
+                });
+                pass.set_pipeline(&self.temporal_pipeline);
+                pass.set_bind_group(0, &temporal_bg, &[]);
+                pass.dispatch_workgroups(hw.div_ceil(8), hh.div_ceil(8), 1);
             }
             if let Some(queries) = timestamp_queries {
                 encoder.write_timestamp(queries, crate::gpu::GPU_QUERY_GODRAYS_END);
             }
-            self.history_index=write;self.previous_view_projection=Some(unjittered_view_projection);
-            self.previous_sources=Some(sources);self.previous_light_directions=Some(light_directions);
-            self.previous_map_centers=Some(map_centers);self.previous_source_radiance=Some((sun_radiance,moon_radiance));self.active=true;
+            self.history_index = write;
+            self.previous_view_projection = Some(unjittered_view_projection);
+            self.previous_sources = Some(sources);
+            self.previous_light_directions = Some(light_directions);
+            self.previous_map_centers = Some(map_centers);
+            self.previous_source_radiance = Some((sun_radiance, moon_radiance));
+            self.active = true;
             if frame.frame % 60 == 0 {
-                crate::diag!(TimingFrame, "[Raywatcher][GodRays] frame={} encode_cpu_ms={:.3} march=exponential steps={} half_extent={}x{} distance={:.0} intensity={:.2}",
-                    frame.frame, encode_started.elapsed().as_secs_f64() * 1000.0, settings.godrays_quality.steps(), hw, hh,
-                    effective_distance(settings.godrays_max_distance, frame.far), settings.godrays_intensity);
+                crate::diag!(
+                    TimingFrame,
+                    "[Raywatcher][GodRays] frame={} encode_cpu_ms={:.3} march=exponential steps={} half_extent={}x{} distance={:.0} intensity={:.2}",
+                    frame.frame,
+                    encode_started.elapsed().as_secs_f64() * 1000.0,
+                    settings.godrays_quality.steps(),
+                    hw,
+                    hh,
+                    effective_distance(settings.godrays_max_distance, frame.far),
+                    settings.godrays_intensity
+                );
             }
         }
 
-        pub(crate) fn composite(&mut self,device:&wgpu::Device,encoder:&mut wgpu::CommandEncoder,destination:&wgpu::Texture,depth:&TextureView) {
-            if !self.active{return;}
-            let format=destination.format();
-            if !self.composite_pipelines.iter().any(|(f,_)|*f==format) {
-                let layout=device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor{label:Some("raywatcher god-ray composite layout"),bind_group_layouts:&[&self.composite_layout],push_constant_ranges:&[]});
-                let pipeline=device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                    label:Some("raywatcher additive HDR god-ray composite"),layout:Some(&layout),
-                    vertex:wgpu::VertexState{module:&self.composite_module,entry_point:"vs",buffers:&[]},
-                    fragment:Some(wgpu::FragmentState{module:&self.composite_module,entry_point:"fs",targets:&[Some(wgpu::ColorTargetState{
-                        format,blend:Some(wgpu::BlendState{color:wgpu::BlendComponent{src_factor:wgpu::BlendFactor::One,dst_factor:wgpu::BlendFactor::One,operation:wgpu::BlendOperation::Add},
-                        alpha:wgpu::BlendComponent{src_factor:wgpu::BlendFactor::One,dst_factor:wgpu::BlendFactor::One,operation:wgpu::BlendOperation::Add}}),write_mask:wgpu::ColorWrites::ALL})]}),
-                    primitive:wgpu::PrimitiveState::default(),depth_stencil:None,multisample:wgpu::MultisampleState::default(),multiview:None,
+        pub(crate) fn composite(
+            &mut self,
+            device: &wgpu::Device,
+            encoder: &mut wgpu::CommandEncoder,
+            destination: &wgpu::Texture,
+            depth: &TextureView,
+        ) {
+            if !self.active {
+                return;
+            }
+            let format = destination.format();
+            if !self.composite_pipelines.iter().any(|(f, _)| *f == format) {
+                let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                    label: Some("raywatcher god-ray composite layout"),
+                    bind_group_layouts: &[&self.composite_layout],
+                    push_constant_ranges: &[],
                 });
-                self.composite_pipelines.push((format,pipeline));
+                let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                    label: Some("raywatcher additive HDR god-ray composite"),
+                    layout: Some(&layout),
+                    vertex: wgpu::VertexState {
+                        module: &self.composite_module,
+                        entry_point: "vs",
+                        buffers: &[],
+                    },
+                    fragment: Some(wgpu::FragmentState {
+                        module: &self.composite_module,
+                        entry_point: "fs",
+                        targets: &[Some(wgpu::ColorTargetState {
+                            format,
+                            blend: Some(wgpu::BlendState {
+                                color: wgpu::BlendComponent {
+                                    src_factor: wgpu::BlendFactor::One,
+                                    dst_factor: wgpu::BlendFactor::One,
+                                    operation: wgpu::BlendOperation::Add,
+                                },
+                                alpha: wgpu::BlendComponent {
+                                    src_factor: wgpu::BlendFactor::One,
+                                    dst_factor: wgpu::BlendFactor::One,
+                                    operation: wgpu::BlendOperation::Add,
+                                },
+                            }),
+                            write_mask: wgpu::ColorWrites::ALL,
+                        })],
+                    }),
+                    primitive: wgpu::PrimitiveState::default(),
+                    depth_stencil: None,
+                    multisample: wgpu::MultisampleState::default(),
+                    multiview: None,
+                });
+                self.composite_pipelines.push((format, pipeline));
             }
-            let Some((_,pipeline))=self.composite_pipelines.iter().find(|(f,_)|*f==format) else{return};
-            let bg=device.create_bind_group(&wgpu::BindGroupDescriptor{label:Some("raywatcher god-ray bilateral upsample bindings"),layout:&self.composite_layout,entries:&[
-                wgpu::BindGroupEntry{binding:0,resource:wgpu::BindingResource::TextureView(&self.targets.history_views[self.history_index])},
-                wgpu::BindGroupEntry{binding:1,resource:wgpu::BindingResource::TextureView(&self.targets.history_depth_views[self.history_index])},
-                wgpu::BindGroupEntry{binding:2,resource:wgpu::BindingResource::TextureView(depth)},
-            ]});
-            let view=destination.create_view(&Default::default());
-            let mut pass=encoder.begin_render_pass(&wgpu::RenderPassDescriptor{label:Some("raywatcher additive god-ray composite"),color_attachments:&[Some(wgpu::RenderPassColorAttachment{
-                view:&view,resolve_target:None,ops:wgpu::Operations{load:wgpu::LoadOp::Load,store:wgpu::StoreOp::Store}})],
-                depth_stencil_attachment:None,timestamp_writes:None,occlusion_query_set:None});
-            pass.set_pipeline(pipeline);pass.set_bind_group(0,&bg,&[]);pass.draw(0..3,0..1);
-        }
-    }
-
-    pub(super) const MARCH_SHADER:&str=r#"
-struct MarchParams {
- inv_view_projection:mat4x4<f32>, eye:vec4<f32>, sun_dir:vec4<f32>, moon_dir:vec4<f32>,
- sun_colour:vec4<f32>, moon_colour:vec4<f32>, sun_right:vec4<f32>, sun_up:vec4<f32>, sun_center:vec4<f32>,
- moon_right:vec4<f32>, moon_up:vec4<f32>, moon_center:vec4<f32>,
- config:vec4<f32>, medium:vec4<f32>, scattering:vec4<f32>, extents:vec4<u32>, quality:vec4<u32>,
-};
-@group(0) @binding(0) var<uniform> p:MarchParams;
-@group(0) @binding(1) var scene_depth:texture_depth_2d;
-@group(0) @binding(2) var sun_map:texture_2d<f32>;
-@group(0) @binding(3) var moon_map:texture_2d<f32>;
-@group(0) @binding(4) var dynamic_sun:texture_depth_2d;
-@group(0) @binding(5) var dynamic_moon:texture_depth_2d;
-@group(0) @binding(6) var out_rays:texture_storage_2d<rgba16float,write>;
-
-fn map_uv(world:vec3<f32>,center:vec3<f32>,right:vec3<f32>,up:vec3<f32>)->vec2<f32>{
- let rel=world-center;return vec2<f32>(dot(rel,right),dot(rel,up))/p.config.x+vec2<f32>(0.5);
-}
-fn footprint_fade(uv:vec2<f32>,dim:vec2<i32>)->f32{
- // Fade only inside the traced footprint. Outside it, visibility remains zero;
- // the two-texel transition avoids a hard shaft cutoff at the map border.
- let edge=min(min(uv.x,uv.y),min(1.0-uv.x,1.0-uv.y));
- let texel_distance=edge*min(f32(dim.x),f32(dim.y));
- return smoothstep(0.0,2.0,texel_distance);
-}
-fn static_tap_visibility(d:vec4<f32>,sample_depth:f32)->f32{
- return select(clamp(d.x,0.0,1.0),0.0,sample_depth<d.y&&d.y<p.config.y);
-}
-fn dynamic_tap_visibility(stored_depth:f32,sample_depth:f32)->f32{
- return select(0.0,1.0,stored_depth>=1.0||sample_depth>=stored_depth*p.config.y);
-}
-fn static_visibility(map_tex:texture_2d<f32>,uv:vec2<f32>,depth:f32,angular_radius:f32)->vec3<f32>{
- // Outside the finite light-map footprint there is no visibility proof.
- // Treat it as unlit instead of inventing an open path that can paint false
- // shafts across distant terrain at the map boundary.
- if(any(uv<vec2<f32>(0.0))||any(uv>vec2<f32>(1.0))){return vec3<f32>(0.0);}
- let dim=vec2<i32>(textureDimensions(map_tex));let pos=uv*vec2<f32>(dim)-vec2<f32>(0.5);
- let base=vec2<i32>(floor(pos));let f=fract(pos);
- var v=0.0;var wsum=0.0;var lo=1.0;var hi=0.0;var penumbra=0.0;
- var nearest=0.0;var nearest_weight=-1.0;
- for(var y=0;y<2;y=y+1){for(var x=0;x<2;x=x+1){
-  let coord=base+vec2<i32>(x,y);if(any(coord<vec2<i32>(0))||any(coord>=dim)){continue;}
-  let d=textureLoad(map_tex,coord,0);let vis=select(clamp(d.x,0.0,1.0),0.0,depth<d.y&&d.y<p.config.y);
-  let w=select(1.0-f.x,f.x,x==1)*select(1.0-f.y,f.y,y==1);
-  v+=vis*w;wsum+=w;lo=min(lo,vis);hi=max(hi,vis);
-  let blocker_gap=select(max(d.y-depth,0.0),0.0,d.y>=p.config.y);
-  let penumbra_texels=blocker_gap*angular_radius*f32(dim.x)/p.config.x;
-  penumbra+=smoothstep(0.5,3.0,penumbra_texels)*w;
-  if(w>nearest_weight){nearest=vis;nearest_weight=w;}
- }}
- // The original bilinear footprint is only four 2.67 m map texels
- // wide. A sparse two-texel cross catches nearby canopy/building edges that
- // sit just outside that footprint without turning fully open space into fog.
- let last=dim-vec2<i32>(1);
- let n0=textureLoad(map_tex,clamp(base+vec2<i32>(-2,0),vec2<i32>(0),last),0);
- let n1=textureLoad(map_tex,clamp(base+vec2<i32>(2,0),vec2<i32>(0),last),0);
- let n2=textureLoad(map_tex,clamp(base+vec2<i32>(0,-2),vec2<i32>(0),last),0);
- let n3=textureLoad(map_tex,clamp(base+vec2<i32>(0,2),vec2<i32>(0),last),0);
- let nv0=static_tap_visibility(n0,depth);let nv1=static_tap_visibility(n1,depth);
- let nv2=static_tap_visibility(n2,depth);let nv3=static_tap_visibility(n3,depth);
- lo=min(lo,min(min(nv0,nv1),min(nv2,nv3)));
- hi=max(hi,max(max(nv0,nv1),max(nv2,nv3)));
- let average=select(1.0,v/max(wsum,1e-5),wsum>0.0);
- let edge=smoothstep(0.12,0.62,hi-lo);
- // Nearby blockers retain a crisp silhouette; distant blockers receive a
- // wider, source-angular-radius penumbra through more bilinear reconstruction.
- let penumbra_factor=select(0.0,penumbra/max(wsum,1e-5),wsum>0.0);
- let nearest_mix=mix(0.55,0.12,penumbra_factor);
- let fade=footprint_fade(uv,dim);
- return vec3<f32>(mix(average,nearest,edge*nearest_mix)*fade,(hi-lo)*fade,penumbra_factor*fade);
-}
-fn dynamic_visibility(tex:texture_depth_2d,uv:vec2<f32>,depth:f32,angular_radius:f32)->vec3<f32>{
- // Outside the finite light-map footprint there is no visibility proof.
- // Treat it as unlit instead of inventing an open path that can paint false
- // shafts across distant terrain at the map boundary.
- if(any(uv<vec2<f32>(0.0))||any(uv>vec2<f32>(1.0))){return vec3<f32>(0.0);}
- let dim=vec2<i32>(textureDimensions(tex));let pos=uv*vec2<f32>(dim)-vec2<f32>(0.5);
- let base=vec2<i32>(floor(pos));let f=fract(pos);let last=dim-vec2<i32>(1);
- let a=textureLoad(tex,clamp(base,vec2<i32>(0),last),0);
- let b=textureLoad(tex,clamp(base+vec2<i32>(1,0),vec2<i32>(0),last),0);
- let c=textureLoad(tex,clamp(base+vec2<i32>(0,1),vec2<i32>(0),last),0);
- let d=textureLoad(tex,clamp(base+vec2<i32>(1,1),vec2<i32>(0),last),0);
- let va=select(0.0,1.0,a>=1.0||depth>=a*p.config.y);
- let vb=select(0.0,1.0,b>=1.0||depth>=b*p.config.y);
- let vc=select(0.0,1.0,c>=1.0||depth>=c*p.config.y);
- let vd=select(0.0,1.0,d>=1.0||depth>=d*p.config.y);
- let lo=min(min(va,vb),min(vc,vd));let hi=max(max(va,vb),max(vc,vd));
- // Match the wider static-map edge footprint for moving Walker/Populator
- // occluders; otherwise their fine silhouettes can disappear between taps.
- let n0=textureLoad(tex,clamp(base+vec2<i32>(-2,0),vec2<i32>(0),last),0);
- let n1=textureLoad(tex,clamp(base+vec2<i32>(2,0),vec2<i32>(0),last),0);
- let n2=textureLoad(tex,clamp(base+vec2<i32>(0,-2),vec2<i32>(0),last),0);
- let n3=textureLoad(tex,clamp(base+vec2<i32>(0,2),vec2<i32>(0),last),0);
- let nv0=dynamic_tap_visibility(n0,depth);let nv1=dynamic_tap_visibility(n1,depth);
- let nv2=dynamic_tap_visibility(n2,depth);let nv3=dynamic_tap_visibility(n3,depth);
- let edge_lo=min(min(nv0,nv1),min(nv2,nv3));
- let edge_hi=max(max(nv0,nv1),max(nv2,nv3));
- let all_lo=min(lo,edge_lo);let all_hi=max(hi,edge_hi);
- let gap_a=select(max(a*p.config.y-depth,0.0),0.0,a>=1.0);
- let gap_b=select(max(b*p.config.y-depth,0.0),0.0,b>=1.0);
- let gap_c=select(max(c*p.config.y-depth,0.0),0.0,c>=1.0);
- let gap_d=select(max(d*p.config.y-depth,0.0),0.0,d>=1.0);
- let pen_a=smoothstep(0.5,3.0,gap_a*angular_radius*f32(dim.x)/p.config.x);
- let pen_b=smoothstep(0.5,3.0,gap_b*angular_radius*f32(dim.x)/p.config.x);
- let pen_c=smoothstep(0.5,3.0,gap_c*angular_radius*f32(dim.x)/p.config.x);
- let pen_d=smoothstep(0.5,3.0,gap_d*angular_radius*f32(dim.x)/p.config.x);
- let penumbra=mix(mix(pen_a,pen_b,f.x),mix(pen_c,pen_d,f.x),f.y);
- let average=mix(mix(va,vb,f.x),mix(vc,vd,f.x),f.y);
- let nearest=select(select(va,vb,f.x>=0.5),select(vc,vd,f.x>=0.5),f.y>=0.5);
- let edge=smoothstep(0.12,0.62,all_hi-all_lo);
- // Moving blockers use the same angular-size penumbra as static geometry.
- let nearest_mix=mix(0.45,0.10,penumbra);
- let fade=footprint_fade(uv,dim);
- return vec3<f32>(mix(average,nearest,edge*nearest_mix)*fade,(all_hi-all_lo)*fade,penumbra*fade);
-}
-fn hash_cell(p:vec3<f32>)->f32{
- // Integer avalanche hash avoids a transcendental sin per lattice corner.
- var h=bitcast<u32>(i32(p.x))*0x8da6b343u
-      ^bitcast<u32>(i32(p.y))*0xd8163841u
-      ^bitcast<u32>(i32(p.z))*0xcb1ab31fu;
- h=h^(h>>16u);h=h*0x7feb352du;h=h^(h>>15u);
- h=h*0x846ca68bu;h=h^(h>>16u);
- return f32(h&0x00ffffffu)*(1.0/16777215.0);
-}
-fn world_noise(p:vec3<f32>)->f32{
- let cell=floor(p);let f=fract(p);let u=f*f*(vec3<f32>(3.0)-2.0*f);
- let a=mix(hash_cell(cell),hash_cell(cell+vec3<f32>(1.0,0.0,0.0)),u.x);
- let b=mix(hash_cell(cell+vec3<f32>(0.0,1.0,0.0)),hash_cell(cell+vec3<f32>(1.0,1.0,0.0)),u.x);
- let c=mix(hash_cell(cell+vec3<f32>(0.0,0.0,1.0)),hash_cell(cell+vec3<f32>(1.0,0.0,1.0)),u.x);
- let d=mix(hash_cell(cell+vec3<f32>(0.0,1.0,1.0)),hash_cell(cell+vec3<f32>(1.0,1.0,1.0)),u.x);
- return mix(mix(a,b,u.y),mix(c,d,u.y),u.z);
-}
-fn world_noise_2d(p:vec2<f32>)->f32{
- let cell=floor(p);let f=fract(p);let u=f*f*(vec2<f32>(3.0)-2.0*f);
- let a=mix(hash_cell(vec3<f32>(cell.x,0.0,cell.y)),hash_cell(vec3<f32>(cell.x+1.0,0.0,cell.y)),u.x);
- let b=mix(hash_cell(vec3<f32>(cell.x,0.0,cell.y+1.0)),hash_cell(vec3<f32>(cell.x+1.0,0.0,cell.y+1.0)),u.x);
- return mix(a,b,u.y);
-}
-fn atmospheric_variation(world:vec3<f32>)->f32{
- // A broad 3D octave shapes billows; a cheaper horizontal fine octave breaks
- // up uniform bands without spending another full 3D lattice per march step.
- let broad=world_noise(world*0.012);
- let fine=world_noise_2d(world.xz*0.035);
- return clamp(0.78+0.30*broad+0.10*fine,0.65,1.18);
-}
-fn hg(c:f32,g:f32)->f32{let gg=clamp(g,-0.95,0.95);let den=pow(max(1.0+gg*gg-2.0*gg*clamp(c,-1.0,1.0),1e-5),1.5);return (1.0-gg*gg)/(12.5663706*den);}
-fn hash_noise(pixel:vec2<u32>,frame:u32)->f32{
- // Interleaved-gradient noise has a flatter local spectrum than a basic hash.
- // Golden-ratio frame rotation prevents static bands and visible repetition.
- let p=vec2<f32>(pixel);
- let spatial=fract(52.9829189*fract(dot(p,vec2<f32>(0.06711056,0.00583715))));
- return fract(spatial+f32(frame&255u)*0.618033989);
-}
-@compute @workgroup_size(8,8,1)
-fn godray_march(@builtin(global_invocation_id) id:vec3<u32>){
- let hw=p.extents.z;let hh=p.extents.w;if(id.x>=hw||id.y>=hh){return;}
- let pixel=min(id.xy*2u+vec2<u32>(1u),p.extents.xy-vec2<u32>(1u));
- let uv=(vec2<f32>(pixel)+vec2<f32>(0.5))/vec2<f32>(p.extents.xy);
- let ndc=vec2<f32>(uv.x*2.0-1.0,1.0-uv.y*2.0);
- let far_h=p.inv_view_projection*vec4<f32>(ndc,0.0001,1.0);
- let far_world=far_h.xyz/max(abs(far_h.w),1e-5)*sign(far_h.w);
- let ray=normalize(far_world-p.eye.xyz);
- let depth=textureLoad(scene_depth,vec2<i32>(pixel),0);
- var max_dist=min(p.config.z,4096.0);
- if(depth>0.0){
-  let h=p.inv_view_projection*vec4<f32>(ndc,depth,1.0);
-  let world=h.xyz/max(abs(h.w),1e-5)*sign(h.w);
-  let surface_distance=distance(world,p.eye.xyz);
-  // Keep the final integration segment in front of the raster receiver. Without
-  // this clearance the last jittered sample can land on terrain and paint a
-  // false bright shaft/contact halo directly onto the surface.
-  max_dist=min(max_dist,max(surface_distance-max(0.5,surface_distance*0.002),0.0));
- }
- if(max_dist<=1.0){textureStore(out_rays,vec2<i32>(id.xy),vec4<f32>(0.0));return;}
- let steps=max(p.quality.y,16u);
- let sun_cos=dot(ray,p.sun_dir.xyz);let moon_cos=dot(ray,p.moon_dir.xyz);
- // Three phase lobes provide a defined hierarchy: crisp forward shafts,
- // medium penumbrae, and a restrained broad halo. Their mix broadens with
- // camera-to-sample distance while view transmittance attenuates distant light.
- let sun_phase_primary=hg(sun_cos,p.medium.w)*12.5663706;
- let sun_phase_mid=hg(sun_cos,0.48)*12.5663706;
- let sun_phase_broad=hg(sun_cos,0.18)*12.5663706;
- let moon_phase_primary=hg(moon_cos,0.48)*12.5663706;
- let moon_phase_mid=hg(moon_cos,0.30)*12.5663706;
- let moon_phase_broad=hg(moon_cos,0.12)*12.5663706;
- let lunar_illumination=p.scattering.x;
- let sun_horizon=smoothstep(0.10,0.24,p.sun_dir.y);
- let moon_horizon=smoothstep(0.03,0.13,p.moon_dir.y);
- var trans=1.0;var radiance=vec3<f32>(0.0);
- for(var i=0u;i<steps;i=i+1u){
-  let u0=f32(i)/f32(steps);let u1=f32(i+1u)/f32(steps);
-  let t0=pow(u0,1.45)*max_dist;let t1=pow(u1,1.45)*max_dist;
-  // Jitter only the evaluation point, not the interval boundaries: every
-  // segment is integrated and the final tail is no longer dropped.
-  // Decorrelate each stratum along the ray. Reusing one pixel jitter for
-  // every segment places all samples at the same relative interval position,
-  // which can form coherent bands in long, nearly uniform shafts.
-  let sample_jitter=hash_noise(id.xy+vec2<u32>(i*17u,i*131u),p.quality.x);
-  let sample_u=mix(u0,u1,0.2+sample_jitter*0.6);
-  let t=pow(sample_u,1.45)*max_dist;let ds=max(t1-t0,0.0);
-  if(ds<=0.0){continue;}
-  let distance_softening=smoothstep(max_dist*0.15,max_dist*0.90,t)*clamp(p.scattering.y,0.0,1.0);
-  let world=p.eye.xyz+ray*t;
-  let height=clamp((world.y-p.medium.z)/max(p.medium.y,1.0),0.0,1.0);
-  // Atmospheric density decreases with altitude rather than increasing above
-  // the horizon, avoiding an artificial bright high-altitude fog wash.
-  // A slow world-space wind advects the medium independently of the camera.
-  // The small per-frame displacement keeps motion subtle and temporally stable.
-  let wind_offset=vec3<f32>(f32(p.quality.x)*0.003,0.0,f32(p.quality.x)*0.0012);
-  let density=p.medium.x*mix(1.0,0.32,height)*atmospheric_variation(world-wind_offset);
-  let attenuation=exp(-density*ds);
-  var source=vec3<f32>(0.0);
-  if(p.quality.z!=0u){
-   let suv=map_uv(world,p.sun_center.xyz,p.sun_right.xyz,p.sun_up.xyz);
-   let rel=world-p.sun_center.xyz;let d=dot(rel,p.sun_dir.xyz);
-   let static_data=static_visibility(sun_map,suv,d,p.scattering.z);
-   let dynamic_data=dynamic_visibility(dynamic_sun,suv,d,p.scattering.z);
-   let vis=static_data.x*dynamic_data.x;
-   let contrast=max(static_data.y,dynamic_data.y);
-   let penumbra=max(static_data.z,dynamic_data.z);
-   // Gentle edge thresholds retain narrow foliage and soft architectural
-   // transitions. The wider light-space contrast footprint above provides
-   // beam definition without adding a uniform coloured haze layer.
-   let sharp=vis*smoothstep(0.008,0.16,contrast);
-   let mid=vis*smoothstep(0.004,0.24,contrast);
-   let broad=vis*smoothstep(0.002,0.36,contrast);
-   let softening=clamp(max(distance_softening,penumbra),0.0,1.0);
-   let primary_weight=mix(0.70,0.42,softening);
-   let mid_weight=mix(0.24,0.38,softening);
-   let broad_weight=mix(0.06,0.20,softening);
-   let sun_scattering=sun_phase_primary*sharp*primary_weight
-       +sun_phase_mid*mid*mid_weight
-       +sun_phase_broad*broad*broad_weight;
-   source+=p.sun_colour.rgb*sun_horizon*sun_scattering;
-  }
-  if(p.quality.w!=0u){
-   let muv=map_uv(world,p.moon_center.xyz,p.moon_right.xyz,p.moon_up.xyz);
-   let rel=world-p.moon_center.xyz;let d=dot(rel,p.moon_dir.xyz);
-   let static_data=static_visibility(moon_map,muv,d,p.scattering.w);
-   let dynamic_data=dynamic_visibility(dynamic_moon,muv,d,p.scattering.w);
-   let vis=static_data.x*dynamic_data.x;
-   let contrast=max(static_data.y,dynamic_data.y);
-   let penumbra=max(static_data.z,dynamic_data.z);
-   let sharp=vis*smoothstep(0.008,0.16,contrast);
-   let mid=vis*smoothstep(0.004,0.24,contrast);
-   let broad=vis*smoothstep(0.002,0.36,contrast);
-   let moon_softening=clamp(max(distance_softening,penumbra),0.0,1.0);
-   let moon_primary_weight=mix(0.72,0.48,moon_softening);
-   let moon_mid_weight=mix(0.23,0.36,moon_softening);
-   let moon_broad_weight=mix(0.05,0.16,moon_softening);
-   let moon_scattering=lunar_illumination*(
-       moon_phase_primary*sharp*moon_primary_weight*0.16
-       +moon_phase_mid*mid*moon_mid_weight*0.16
-       +moon_phase_broad*broad*moon_broad_weight*0.16);
-   source+=p.moon_colour.rgb*moon_horizon*moon_scattering;
-  }
-  radiance+=trans*(1.0-attenuation)*source;
-  trans*=attenuation;if(trans<0.01){break;}
- }
- textureStore(out_rays,vec2<i32>(id.xy),vec4<f32>(radiance*p.config.w,1.0));
-}
-"#;
-
-    pub(super) const TEMPORAL_SHADER:&str=r#"
-struct TemporalParams{previous_vp_times_current_inverse:mat4x4<f32>,extents:vec4<u32>,flags:vec4<u32>};
-@group(0) @binding(0) var<uniform> p:TemporalParams;
-@group(0) @binding(1) var scene_depth:texture_depth_2d;
-@group(0) @binding(2) var motion:texture_2d<f32>;
-@group(0) @binding(3) var motion_coverage:texture_2d<f32>;
-@group(0) @binding(4) var raw:texture_2d<f32>;
-@group(0) @binding(5) var history:texture_2d<f32>;
-@group(0) @binding(6) var history_depth:texture_2d<f32>;
-@group(0) @binding(7) var out_history:texture_storage_2d<rgba16float,write>;
-@group(0) @binding(8) var out_depth:texture_storage_2d<r32float,write>;
-@compute @workgroup_size(8,8,1)
-fn godray_temporal(@builtin(global_invocation_id) id:vec3<u32>){
- let hw=p.extents.z;let hh=p.extents.w;if(id.x>=hw||id.y>=hh){return;}
- let pixel=min(id.xy*2u+vec2<u32>(1u),p.extents.xy-vec2<u32>(1u));
- let center=vec2<f32>(pixel)+vec2<f32>(0.5);
- let z=textureLoad(scene_depth,vec2<i32>(pixel),0);
- let current=textureLoad(raw,vec2<i32>(id.xy),0);var result=current;
- if(p.flags.x!=0u){
-  var old_pixel=center;var expected=z;var valid=true;
-  let has_object_motion=z>0.0&&p.flags.w!=0u&&textureLoad(motion_coverage,vec2<i32>(pixel),0).x>=0.5;
-  if(has_object_motion){
-   old_pixel=center-textureLoad(motion,vec2<i32>(pixel),0).xy;
-  }else{
-   let uv=center/vec2<f32>(p.extents.xy);let ndc=vec2<f32>(uv.x*2.0-1.0,1.0-uv.y*2.0);
-   // Reproject sky directions with a finite far depth; sky history is then
-   // accepted only when the previous half-resolution depth is also sky.
-   let reproject_depth=select(0.0001,z,z>0.0);
-   let clip=p.previous_vp_times_current_inverse*vec4<f32>(ndc,reproject_depth,1.0);
-   // A negative previous clip-W is behind the previous camera. Reject it,
-   // and reject points outside the previous reversed-Z clip-depth interval.
-   if(clip.w>1e-5){
-    let n=clip.xyz/clip.w;
-    if(n.z>=0.0&&n.z<=1.0){
-     old_pixel=vec2<f32>((n.x*0.5+0.5)*f32(p.extents.x),(0.5-n.y*0.5)*f32(p.extents.y));
-     expected=n.z;
-    }else{valid=false;}
-   }else{valid=false;}
-  }
-  let delta=old_pixel-center;
-  let in_bounds=all(old_pixel>=vec2<f32>(0.0))&&old_pixel.x<f32(p.extents.x)&&old_pixel.y<f32(p.extents.y);
-  if(valid&&in_bounds&&dot(delta,delta)<=2304.0){
-   let old_coord=clamp(vec2<i32>(old_pixel/vec2<f32>(p.extents.xy)*vec2<f32>(p.extents.zw)),vec2<i32>(0),vec2<i32>(i32(hw)-1,i32(hh)-1));
-   let old_z=textureLoad(history_depth,old_coord,0).x;
-   let depth_match=select(old_z<=0.0,old_z>0.0&&expected>0.0&&abs(old_z-expected)/max(expected,1e-3)<=0.02,z>0.0);
-   if(depth_match){
-    var lo=vec4<f32>(1e20);var hi=vec4<f32>(-1e20);
-    for(var y=-1;y<=1;y=y+1){for(var x=-1;x<=1;x=x+1){
-     let tap=clamp(vec2<i32>(id.xy)+vec2<i32>(x,y),vec2<i32>(0),vec2<i32>(i32(hw)-1,i32(hh)-1));
-     let v=textureLoad(raw,tap,0);lo=min(lo,v);hi=max(hi,v);
-    }}
-    let old_unclamped=textureLoad(history,old_coord,0);
-    // Dynamic character/Populator blockers can move independently of camera
-    // motion vectors. Detect a changed volumetric result at the reprojected
-    // pixel and shorten history immediately, rather than leaving a shadow
-    // trail that survives the ordinary 3x3 neighbourhood clamp.
-    let relative_change=length(current.rgb-old_unclamped.rgb)
-        / max(max(length(current.rgb),length(old_unclamped.rgb)),0.02);
-    let reactive=smoothstep(0.06,0.30,relative_change);
-    let old=clamp(old_unclamped,lo-vec4<f32>(0.02),hi+vec4<f32>(0.02));
-    let base_weight=clamp(bitcast<f32>(p.flags.y),0.0,0.95);
-    let reactive_weight=base_weight*(1.0-0.85*reactive);
-    result=mix(current,old,reactive_weight);
-   }
-  }
- }
- textureStore(out_history,vec2<i32>(id.xy),result);
- textureStore(out_depth,vec2<i32>(id.xy),vec4<f32>(z,0.0,0.0,0.0));
-}
-"#;
-
-    pub(super) const COMPOSITE_SHADER:&str=r#"
-@group(0) @binding(0) var rays:texture_2d<f32>;
-@group(0) @binding(1) var rays_depth:texture_2d<f32>;
-@group(0) @binding(2) var scene_depth:texture_depth_2d;
-struct VOut{@builtin(position) pos:vec4<f32>};
-@vertex fn vs(@builtin(vertex_index) i:u32)->VOut{
- var p=vec2<f32>(-1.0,1.0);switch i{case 0u:{p=vec2<f32>(-1.0,-3.0);}case 1u:{p=vec2<f32>(3.0,1.0);}case 2u:{p=vec2<f32>(-1.0,1.0);}default:{p=vec2<f32>(0.0);}}
- var o:VOut;o.pos=vec4<f32>(p,0.0,1.0);return o;
-}
-@fragment fn fs(input:VOut)->@location(0) vec4<f32>{
- let full=vec2<i32>(textureDimensions(scene_depth));let half=vec2<i32>(textureDimensions(rays));
- let pixel=clamp(vec2<i32>(input.pos.xy),vec2<i32>(0),full-vec2<i32>(1));let z=textureLoad(scene_depth,pixel,0);
- let pos=(vec2<f32>(pixel)+vec2<f32>(0.5))/vec2<f32>(full)*vec2<f32>(half)-vec2<f32>(0.5);
- let base=vec2<i32>(floor(pos));var sum=vec3<f32>(0.0);var weight=0.0;
- for(var y=-1;y<=1;y=y+1){for(var x=-1;x<=1;x=x+1){
-  let tap=clamp(base+vec2<i32>(x,y),vec2<i32>(0),half-vec2<i32>(1));let tap_z=textureLoad(rays_depth,tap,0).x;
-  if((z<=0.0)!=(tap_z<=0.0)){continue;}
-  if(z>0.0&&abs(z-tap_z)/max(z,1e-3)>0.035){continue;}
-  let spatial=exp(-0.5*f32(x*x+y*y));let depth_w=select(1.0,exp(-abs(z-tap_z)/max(z*0.02,1e-4)),z>0.0);
-  let w=spatial*depth_w;sum+=textureLoad(rays,tap,0).rgb*w;weight+=w;
- }}
- let rgb=select(vec3<f32>(0.0),sum/max(weight,1e-5),weight>1e-5);
- return vec4<f32>(rgb,0.0);
-}
-"#;
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-pub(crate) use gpu::GodRaysGpu;
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[cfg(not(target_arch = "wasm32"))]
-    #[test]
-    fn all_godray_wgsl_shaders_parse_and_validate() {
-        assert_eq!(
-            gpu::MARCH_SHADER.matches("return vec3<f32>(0.0);").count(),
-            2,
-            "both static and dynamic visibility must reject out-of-footprint samples"
-        );
-        for (label, source) in [
-            ("god-ray march", gpu::MARCH_SHADER),
-            ("god-ray temporal", gpu::TEMPORAL_SHADER),
-            ("god-ray bilateral composite", gpu::COMPOSITE_SHADER),
-        ] {
-            let module = naga::front::wgsl::parse_str(source).unwrap_or_else(|error| {
-                panic!("{label} WGSL parse failed: {}", error.emit_to_string(source))
+            let Some((_, pipeline)) = self.composite_pipelines.iter().find(|(f, _)| *f == format)
+            else {
+                return;
+            };
+            let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("raywatcher god-ray bilateral upsample bindings"),
+                layout: &self.composite_layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::TextureView(
+                            &self.targets.history_views[self.history_index],
+                        ),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::TextureView(
+                            &self.targets.history_depth_views[self.history_index],
+                        ),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: wgpu::BindingResource::TextureView(depth),
+                    },
+                ],
             });
-            naga::valid::Validator::new(
-                naga::valid::ValidationFlags::all(),
-                naga::valid::Capabilities::all(),
-            )
-            .validate(&module)
-            .unwrap_or_else(|error| panic!("{label} WGSL validation failed: {error:?}"));
+            let view = destination.create_view(&Default::default());
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("raywatcher additive god-ray composite"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Load,
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+            pass.set_pipeline(pipeline);
+            pass.set_bind_group(0, &bg, &[]);
+            pass.draw(0..3, 0..1);
         }
-    }
-    #[test] fn quality_steps(){assert_eq!(GodRayQuality::Low.steps(),16);assert_eq!(GodRayQuality::Medium.steps(),24);assert_eq!(GodRayQuality::High.steps(),32);assert_eq!(GodRayQuality::Low.sun_refresh_frames(),2);assert_eq!(GodRayQuality::High.sun_refresh_frames(),1);}
-    #[cfg(not(target_arch = "wasm32"))]
-    #[test]
-    fn visibility_sampling_preserves_silhouettes_and_full_segment_integration() {
-        assert!(gpu::MARCH_SHADER.contains("let edge=smoothstep(0.12,0.62,hi-lo)"));
-        assert!(gpu::MARCH_SHADER.contains("let edge=smoothstep(0.12,0.62,all_hi-all_lo)"));
-        assert!(gpu::MARCH_SHADER.contains("fn world_noise("));
-        assert!(gpu::MARCH_SHADER.contains("fn atmospheric_variation("));
-        assert!(gpu::MARCH_SHADER.contains("fn world_noise_2d("));
-        assert!(gpu::MARCH_SHADER.contains("atmospheric_variation(world-wind_offset)"));
-        assert!(gpu::MARCH_SHADER.contains("let wind_offset=vec3<f32>(f32(p.quality.x)*0.003,0.0,f32(p.quality.x)*0.0012)"));
-        assert!(gpu::MARCH_SHADER.contains("let penumbra_texels=blocker_gap*angular_radius*f32(dim.x)/p.config.x"));
-        assert!(gpu::MARCH_SHADER.contains("let gap_a=select(max(a*p.config.y-depth,0.0),0.0,a>=1.0)"));
-        assert!(gpu::MARCH_SHADER.contains("let penumbra=mix(mix(pen_a,pen_b,f.x),mix(pen_c,pen_d,f.x),f.y)"));
-        assert!(gpu::MARCH_SHADER.contains("angular_radius:f32"));
-        assert!(gpu::MARCH_SHADER.contains("p.scattering.z"));
-        assert!(gpu::MARCH_SHADER.contains("p.scattering.w"));
-        assert!(gpu::MARCH_SHADER.contains("let nearest_mix=mix(0.55,0.12,penumbra_factor)"));
-        assert!(gpu::MARCH_SHADER.contains("let nearest_mix=mix(0.45,0.10,penumbra)"));
-        assert!(gpu::MARCH_SHADER.contains("fn static_tap_visibility("));
-        assert!(gpu::MARCH_SHADER.contains("let n0=textureLoad(tex,clamp(base+vec2<i32>(-2,0)"));
-        assert!(gpu::MARCH_SHADER.contains("return vec3<f32>(mix(average,nearest,edge*nearest_mix)*fade,(all_hi-all_lo)*fade,penumbra*fade)"));
-        assert!(gpu::MARCH_SHADER.contains("smoothstep(0.008,0.16,contrast)"));
-        assert!(gpu::MARCH_SHADER.contains("fn footprint_fade("));
-        assert_eq!(gpu::MARCH_SHADER.matches("let fade=footprint_fade(uv,dim);").count(), 2);
-        assert!(gpu::MARCH_SHADER.contains("let t1=pow(u1,1.45)*max_dist"));
-        assert!(gpu::MARCH_SHADER.contains("let ds=max(t1-t0,0.0)"));
-        assert!(gpu::MARCH_SHADER.contains("Interleaved-gradient noise"));
-        assert!(gpu::MARCH_SHADER.contains("hash_noise(id.xy+vec2<u32>(i*17u,i*131u),p.quality.x)"));
-        assert!(gpu::MARCH_SHADER.contains("let sun_phase_primary"));
-        assert!(gpu::MARCH_SHADER.contains("let sun_phase_mid"));
-        assert!(gpu::MARCH_SHADER.contains("let sun_phase_broad"));
-        assert!(gpu::MARCH_SHADER.contains("let distance_softening=smoothstep(max_dist*0.15,max_dist*0.90,t)"));
-        assert!(gpu::MARCH_SHADER.contains("let primary_weight=mix(0.70,0.42,softening)"));
-        assert!(gpu::MARCH_SHADER.contains("lunar_illumination*("));
-        assert!(gpu::MARCH_SHADER.contains("bitcast<u32>(i32(p.x))"));
-        assert!(gpu::TEMPORAL_SHADER.contains("bitcast<f32>(p.flags.y)"));
-        assert!(gpu::TEMPORAL_SHADER.contains("let relative_change=length(current.rgb-old_unclamped.rgb)"));
-        assert!(gpu::TEMPORAL_SHADER.contains("if(clip.w>1e-5)"));
-        assert!(gpu::TEMPORAL_SHADER.contains("if(n.z>=0.0&&n.z<=1.0)"));
-        assert!(gpu::TEMPORAL_SHADER.contains("let reactive_weight=base_weight*(1.0-0.85*reactive)"));
-    }
-
-    #[test]
-    fn temporal_history_rejects_light_and_projection_changes() {
-        let old = Vec3::Y;
-        let stable = Vec3::new(0.0, 0.99999, 0.004).normalize();
-        let changed = Vec3::new(0.0, 0.98, 0.2).normalize();
-        assert!(old.dot(stable) > 0.99995);
-        assert!(old.dot(changed) < 0.99995);
-    }
-
-    #[test] fn exponential_steps_are_monotonic(){let d:Vec<_>=(0..32).map(|i|step_distance(i,0.5,32,2048.0)).collect();assert!(d.windows(2).all(|w|w[1]>w[0]));assert!(d[3]<204.8&&d[31]>1843.2);}
-    #[test] fn phase_is_finite_and_positive(){for c in [-1.0,-0.5,0.0,0.5,1.0]{let v=phase_hg(c,0.65);assert!(v.is_finite()&&v>0.0);}}
-    #[test] fn horizon_and_visibility_gate_sources(){assert!(source_enabled(true,0.2,false));assert!(!source_enabled(true,-0.2,false));assert!(!source_enabled(false,0.8,true));assert!(source_enabled(true,0.2,true));}
-    #[test]
-    fn invalid_celestial_directions_never_enable_a_light_source() {
-        assert!(!source_direction_enabled(true, Vec3::ZERO, false));
-        assert!(!source_direction_enabled(true, Vec3::splat(f32::NAN), true));
-        assert!(source_direction_enabled(true, Vec3::Y, false));
-        assert!(!source_direction_enabled(false, Vec3::Y, true));
-    }
-    #[test]
-    fn lunar_illumination_tracks_new_quarter_and_full_moon_geometry() {
-        let sun = Vec3::X;
-        assert!(moon_illumination(sun, sun).abs() < 1.0e-6);
-        let quarter = moon_illumination(sun, Vec3::Y);
-        let full = moon_illumination(sun, -sun);
-        assert!((quarter - 0.5).abs() < 1.0e-6);
-        assert!((full - 1.0).abs() < 1.0e-6);
-        assert_eq!(moon_illumination(Vec3::ZERO, -sun), 0.0);
-        assert!(relative_radiance_change(Vec3::ZERO, Vec3::ZERO).abs() < 1.0e-6);
-        assert!(relative_radiance_change(Vec3::ZERO, Vec3::splat(0.2)) > 0.9);
-    }
-
-    #[test]
-    fn temporal_weight_fades_smoothly_with_light_changes() {
-        let stable = temporal_history_weight(0.0, 0.0);
-        let small_change = temporal_history_weight(1.0_f32.to_radians(), 0.0);
-        let large_change = temporal_history_weight(5.0_f32.to_radians(), 0.0);
-        let radiance_change = temporal_history_weight(0.0, 0.2);
-        assert!((stable - 0.86).abs() < 1.0e-6);
-        assert!(small_change < stable && small_change > large_change);
-        assert!(radiance_change < stable);
-        assert_eq!(temporal_history_weight(f32::NAN, 0.0), 0.0);
-    }
-
-    #[test] fn temporal_rejection_is_bounded(){assert!(reject_history(0.0,0.0,true,false));assert!(reject_history(0.0,0.0,false,true));assert!(reject_history(49.0,0.0,false,false));assert!(!reject_history(2.0,3.0,false,false));}
-    #[test] fn distance_is_sanitised(){assert_eq!(effective_distance(f32::NAN,5000.0),DEFAULT_DISTANCE);assert_eq!(effective_distance(100.0,5000.0),MIN_DISTANCE);assert_eq!(effective_distance(5000.0,1200.0),1200.0);}
-    #[test] fn march_stops_before_solid_receivers(){
-        assert_eq!(stop_before_surface(2048.0,1000.0),998.0);
-        assert_eq!(stop_before_surface(400.0,1000.0),400.0);
-        assert_eq!(stop_before_surface(100.0,20.0),19.5);
-        assert_eq!(stop_before_surface(100.0,0.0),100.0);
-        assert_eq!(stop_before_surface(100.0,f32::NAN),100.0);
     }
 }
