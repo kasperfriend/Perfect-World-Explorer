@@ -16,6 +16,9 @@ mod angelica_pck;
 mod bmd_baked;
 #[path = "support/diag_stub.rs"]
 mod diag_stub;
+mod diagnostics {
+    pub use crate::diag_stub::diagnostics::*;
+}
 #[path = "../lod_policy.rs"]
 mod lod_policy;
 #[path = "../objects.rs"]
@@ -32,7 +35,6 @@ mod scenery_visibility;
 mod texture_atlas;
 #[path = "../texture_resolution.rs"]
 mod texture_resolution;
-pub use diag_stub::diagnostics;
 #[path = "../hiz.rs"]
 mod hiz;
 #[path = "../indirect_args.rs"]
