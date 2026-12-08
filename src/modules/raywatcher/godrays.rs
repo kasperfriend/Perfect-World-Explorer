@@ -1402,7 +1402,10 @@ mod tests {
         assert!(gpu::MARCH_SHADER.contains("let edge=smoothstep(0.12,0.62,all_hi-all_lo)"));
         assert!(gpu::MARCH_SHADER.contains("if(p.flags.x!=0u){dynamic_data=dynamic_visibility(dynamic_sun"));
         assert!(gpu::MARCH_SHADER.contains("if(p.flags.x!=0u){dynamic_data=dynamic_visibility(dynamic_moon"));
-        assert!(gpu::MARCH_SHADER.contains("flags: [u32::from(visibility.has_dynamic_occluders), 0, 0, 0]"));
+        let rust_source = include_str!("godrays.rs");
+        let production_source = rust_source.split("#[cfg(test)]").next().unwrap_or(rust_source);
+        assert!(production_source
+            .contains("flags: [u32::from(visibility.has_dynamic_occluders), 0, 0, 0]"));
         assert!(gpu::MARCH_SHADER.contains("fn world_noise("));
         assert!(gpu::MARCH_SHADER.contains("fn atmospheric_variation("));
         assert!(!gpu::MARCH_SHADER.contains("fn world_noise_2d("));
