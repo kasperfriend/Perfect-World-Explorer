@@ -1793,9 +1793,7 @@ fn alpha_mask_bit(lo25: u32, hi24: u32, x: u32, y: u32) -> f32 {
     return f32(value);
 }
 
-fn alpha_mask_coverage(index: u32, bary: vec2<f32>) -> f32 {
-    let low = bitcast<u32>(tris[index].c.w);
-    let high = bitcast<u32>(tris[index].n.w);
+fn alpha_mask_coverage(low: u32, high: u32, bary: vec2<f32>) -> f32 {
     if (low | high) == 0u { return 1.0; }
     let lo25 = (low & 0x00ffffffu) | ((low >> 7u) & 0x01000000u);
     let hi24 = (high & 0x00ffffffu) | ((high >> 7u) & 0x01000000u);
@@ -1826,7 +1824,10 @@ fn trace_shaft(origin: vec3<f32>) -> vec4<f32> {
         let mask_low = bitcast<u32>(tris[hit.index].c.w);
         let mask_high = bitcast<u32>(tris[hit.index].n.w);
         let has_leaf_mask = (mask_low | mask_high) != 0u;
-        let mask_coverage = select(1.0, alpha_mask_coverage(hit.index, hit.bary), has_leaf_mask);
+        var mask_coverage = 1.0;
+        if has_leaf_mask {
+            mask_coverage = alpha_mask_coverage(mask_low, mask_high, hit.bary);
+        }
         if mask_coverage <= 0.001 {
             t_min = hit.t + 0.06;
             continue;
