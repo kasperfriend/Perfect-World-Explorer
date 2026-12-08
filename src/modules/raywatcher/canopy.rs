@@ -1990,13 +1990,19 @@ fn temporal_fog(@builtin(global_invocation_id) id: vec3<u32>) {
             let ndc = vec2<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
             let previous_clip = temporal.previous_vp_times_current_inverse
                 * vec4<f32>(ndc, select(0.0001, current_depth, current_depth > 0.0), 1.0);
-            if abs(previous_clip.w) > 1e-5 {
+            // Reject points behind the previous camera and points outside
+            // its reversed-Z clip-depth interval before accepting history.
+            if previous_clip.w > 1e-5 {
                 let previous_ndc = previous_clip.xyz / previous_clip.w;
-                source_pixel = vec2<f32>(
-                    (previous_ndc.x * 0.5 + 0.5) * f32(rw),
-                    (0.5 - previous_ndc.y * 0.5) * f32(rh)
-                );
-                expected_depth = select(0.0, previous_ndc.z, current_depth > 0.0);
+                if previous_ndc.z >= 0.0 && previous_ndc.z <= 1.0 {
+                    source_pixel = vec2<f32>(
+                        (previous_ndc.x * 0.5 + 0.5) * f32(rw),
+                        (0.5 - previous_ndc.y * 0.5) * f32(rh)
+                    );
+                    expected_depth = select(0.0, previous_ndc.z, current_depth > 0.0);
+                } else {
+                    source_pixel = vec2<f32>(-1.0);
+                }
             } else {
                 source_pixel = vec2<f32>(-1.0);
             }
@@ -2296,6 +2302,13 @@ mod tests {
         assert!(fog_layout.contains("storage_entry(17"));
         assert!(!fog_layout.contains("storage_entry(15"));
         assert!(!fog_layout.contains("storage_entry(16"));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn temporal_reprojection_rejects_points_behind_the_previous_camera() {
+        assert!(CANOPY_SHADER.contains("if previous_clip.w > 1e-5"));
+        assert!(CANOPY_SHADER.contains("previous_ndc.z >= 0.0 && previous_ndc.z <= 1.0"));
     }
 
     #[cfg(not(target_arch = "wasm32"))]
