@@ -5694,9 +5694,12 @@ impl Renderer {
             .raywatcher_gpu
             .as_ref()
             .is_some_and(|gpu| gpu.hardware_failed());
-        // Canopy shafts still need the compute BVH for their fixed light-space
-        // transmittance maps when the main transport uses DXR.
-        let skip_cpu_bvh = hardware_mode && !hardware_failed && !settings.canopy_fog_enabled;
+        // Both canopy fog and independent god rays consume the shared
+        // compute-BVH light-visibility maps, even when the main transport uses
+        // DXR. Keep the CPU BVH whenever either volumetric consumer is enabled.
+        let needs_shared_visibility_bvh =
+            settings.canopy_fog_enabled || settings.godrays_enabled;
+        let skip_cpu_bvh = hardware_mode && !hardware_failed && !needs_shared_visibility_bvh;
         let content_hash = (active_pages_len << 16)
             ^ (self.water_batches.len() as u64)
             ^ (u64::from(skip_cpu_bvh) << 61)
