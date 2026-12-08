@@ -224,12 +224,21 @@ impl FrameSnapshot {
 /// exactly the same clipped shapes. The UI still runs every frame (so input,
 /// animation and game-state changes are observed), but static menus and HUD
 /// geometry do not need to be tessellated repeatedly.
+const EGUI_MISS_BYPASS_AFTER: u8 = 30;
+const EGUI_MISS_BYPASS_FRAMES: u8 = 60;
+
 #[derive(Default)]
 struct EguiTessellationCache {
     shapes: Option<Vec<egui::epaint::ClippedShape>>,
     jobs: Vec<egui::epaint::ClippedPrimitive>,
     pixels_per_point_bits: u32,
     size_in_pixels: [u32; 2],
+    consecutive_misses: u8,
+    bypass_frames_left: u8,
+    hits: u64,
+    misses: u64,
+    bypass_frames: u64,
+    report_since: Option<Instant>,
 }
 
 impl EguiTessellationCache {
@@ -242,22 +251,82 @@ impl EguiTessellationCache {
         force_refresh: bool,
     ) -> &'a [egui::epaint::ClippedPrimitive] {
         let pixels_per_point_bits = pixels_per_point.to_bits();
+        let bypass_compare = self.bypass_frames_left > 0;
+        if bypass_compare {
+            self.bypass_frames_left -= 1;
+            self.bypass_frames += 1;
+        }
         let unchanged = !force_refresh
+            && !bypass_compare
             && self.pixels_per_point_bits == pixels_per_point_bits
             && self.size_in_pixels == size_in_pixels
             && self
                 .shapes
                 .as_deref()
                 .is_some_and(|cached| cached == shapes.as_slice());
-        if !unchanged {
-            // Clone only on a cache miss: tessellate consumes the shape list,
-            // while the retained copy is the equality key for the next frame.
+        if unchanged {
+            self.hits = self.hits.saturating_add(1);
+            self.consecutive_misses = 0;
+            self.report_if_due();
+            return &self.jobs;
+        }
+
+        self.misses = self.misses.saturating_add(1);
+        if !force_refresh && !bypass_compare {
+            self.consecutive_misses = self.consecutive_misses.saturating_add(1);
+            if self.consecutive_misses >= EGUI_MISS_BYPASS_AFTER {
+                self.bypass_frames_left = EGUI_MISS_BYPASS_FRAMES;
+                self.consecutive_misses = 0;
+            }
+        } else if !bypass_compare {
+            self.consecutive_misses = 0;
+        }
+
+        if bypass_compare {
+            // Dynamic HUDs commonly change a few glyphs every frame. During
+            // bypass, skip both the O(shape-tree) equality walk and the retained
+            // deep clone; the next cache window starts with a fresh comparison.
+            self.jobs = context.tessellate(shapes, pixels_per_point);
+            self.shapes = None;
+        } else {
+            // Clone only when retaining a comparison key for the next frame.
             self.jobs = context.tessellate(shapes.clone(), pixels_per_point);
             self.shapes = Some(shapes);
-            self.pixels_per_point_bits = pixels_per_point_bits;
-            self.size_in_pixels = size_in_pixels;
         }
+        self.pixels_per_point_bits = pixels_per_point_bits;
+        self.size_in_pixels = size_in_pixels;
+        self.report_if_due();
         &self.jobs
+    }
+
+    fn report_if_due(&mut self) {
+        if !crate::diagnostics::enabled(crate::diagnostics::Channel::TimingFrame) {
+            return;
+        }
+        let now = Instant::now();
+        let since = *self.report_since.get_or_insert(now);
+        if now.duration_since(since).as_secs_f64() < 1.0 {
+            return;
+        }
+        let total = self.hits.saturating_add(self.misses);
+        let hit_rate = if total == 0 {
+            0.0
+        } else {
+            self.hits as f64 * 100.0 / total as f64
+        };
+        crate::diag!(
+            TimingFrame,
+            "egui tessellation cache: {} hits, {} misses ({:.1}% hit rate), {} compare/clone bypass frames; {} bypass frames remain",
+            self.hits,
+            self.misses,
+            hit_rate,
+            self.bypass_frames,
+            self.bypass_frames_left
+        );
+        self.hits = 0;
+        self.misses = 0;
+        self.bypass_frames = 0;
+        self.report_since = Some(now);
     }
 }
 
