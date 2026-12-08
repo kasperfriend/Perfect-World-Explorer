@@ -76,6 +76,7 @@ These are candidate targets, not claims of compatibility. The final selection is
 ## Acceptance criteria
 
 - All changes remain on this branch until reviewed.
+- `Cargo.lock` is regenerated from the candidate manifest and committed; CI uses `--locked` for repeatable validation.
 - No silent fallback or skipped test is counted as a passing validation.
 - Linux checks and Windows build both pass on the final commit.
 - No renderer, shader, archive, or client-format regressions are knowingly accepted.
