@@ -977,43 +977,137 @@ fn synthetic_file_for_layout(
     for table in &layout.tables {
         bytes.resize(bytes.len() + table.skip_bytes, 0);
         match table.kind {
+            TableKind::HeaderControl => {
+                bytes.extend_from_slice(&0u32.to_le_bytes());
+                bytes.extend_from_slice(&0u32.to_le_bytes());
+                if layout.read_mode == ReadMode::MppcLists {
+                    append_synthetic_exporter_segments(&mut bytes);
+                }
+                append_synthetic_list(&mut bytes, table, records, layout.read_mode)?;
+            }
             TableKind::Conversation => bytes.extend_from_slice(&0u32.to_le_bytes()),
             TableKind::Special20 => {
+                bytes.extend_from_slice(&0xab76_89ddu32.to_le_bytes());
                 bytes.extend_from_slice(&0u32.to_le_bytes());
                 bytes.extend_from_slice(&0u32.to_le_bytes());
-                bytes.extend_from_slice(&0u32.to_le_bytes());
-                append_synthetic_fixed_rows(&mut bytes, table, records)?;
+                append_synthetic_list(&mut bytes, table, records, layout.read_mode)?;
             }
             TableKind::Special100 => {
                 bytes.extend_from_slice(&0xee35_679fu32.to_le_bytes());
                 bytes.extend_from_slice(&0u32.to_le_bytes());
-                append_synthetic_fixed_rows(&mut bytes, table, records)?;
+                append_synthetic_list(&mut bytes, table, records, layout.read_mode)?;
             }
-            TableKind::Fixed => append_synthetic_fixed_rows(&mut bytes, table, records)?,
+            TableKind::Fixed => {
+                append_synthetic_list(&mut bytes, table, records, layout.read_mode)?
+            }
         }
     }
     Ok(bytes)
 }
 
 #[cfg(test)]
-fn append_synthetic_fixed_rows(
+fn append_synthetic_exporter_segments(bytes: &mut Vec<u8>) {
+    bytes.extend_from_slice(&0xab76_89ddu32.to_le_bytes());
+    bytes.extend_from_slice(&0u32.to_le_bytes());
+    bytes.extend_from_slice(&0u32.to_le_bytes());
+    bytes.extend_from_slice(&0xee35_679fu32.to_le_bytes());
+    bytes.extend_from_slice(&0u32.to_le_bytes());
+}
+
+#[cfg(test)]
+fn append_synthetic_list(
     bytes: &mut Vec<u8>,
     table: &Table,
     records: &[(&str, Vec<Vec<u8>>)],
+    mode: ReadMode,
 ) -> Result<(), String> {
     let rows = records
         .iter()
         .find(|(name, _)| *name == table.name)
         .map(|(_, rows)| rows.as_slice())
         .unwrap_or(&[]);
-    bytes.extend_from_slice(&(rows.len() as u32).to_le_bytes());
-    for record in rows {
-        if record.len() != table.record_size {
-            return Err(format!("wrong synthetic record size for {}", table.name));
+    match mode {
+        ReadMode::CountOnly => {
+            bytes.extend_from_slice(&(rows.len() as u32).to_le_bytes());
+            for record in rows {
+                if record.len() != table.record_size {
+                    return Err(format!("wrong synthetic record size for {}", table.name));
+                }
+                bytes.extend_from_slice(record);
+            }
         }
-        bytes.extend_from_slice(record);
+        ReadMode::SizedLists => {
+            bytes.extend_from_slice(&0u32.to_le_bytes());
+            bytes.extend_from_slice(&(rows.len() as u32).to_le_bytes());
+            let size = if rows.is_empty() { 0 } else { table.record_size };
+            bytes.extend_from_slice(&(size as u32).to_le_bytes());
+            for record in rows {
+                if record.len() != table.record_size {
+                    return Err(format!("wrong synthetic record size for {}", table.name));
+                }
+                bytes.extend_from_slice(record);
+            }
+        }
+        ReadMode::MppcLists => {
+            bytes.extend_from_slice(&(rows.len() as u32).to_le_bytes());
+            if !rows.is_empty() {
+                let mut packed_rows = Vec::with_capacity(rows.len());
+                let mut total = 0usize;
+                for record in rows {
+                    let packed = encode_mppc_literals(record);
+                    total = total.checked_add(packed.len()).ok_or("synthetic MPPC size overflow")?;
+                    if packed.len() > u16::MAX as usize {
+                        return Err("synthetic MPPC row exceeds index size".into());
+                    }
+                    packed_rows.push(packed);
+                }
+                for (row, packed) in rows.iter().zip(&packed_rows) {
+                    let id = row
+                        .get(..4)
+                        .map(|value| u32::from_le_bytes(value.try_into().unwrap()))
+                        .unwrap_or(0);
+                    bytes.extend_from_slice(&id.to_le_bytes());
+                    bytes.extend_from_slice(&(packed.len() as u16).to_le_bytes());
+                }
+                bytes.extend_from_slice(&(total as u32).to_le_bytes());
+                for packed in packed_rows {
+                    bytes.extend_from_slice(&packed);
+                }
+            }
+        }
     }
     Ok(())
+}
+
+#[cfg(test)]
+fn encode_mppc_literals(source: &[u8]) -> Vec<u8> {
+    let mut bits = Vec::<bool>::new();
+    for byte in source {
+        if byte & 0x80 == 0 {
+            bits.push(false);
+            for shift in (0..7).rev() {
+                bits.push((byte >> shift) & 1 != 0);
+            }
+        } else {
+            bits.push(true);
+            bits.push(false);
+            for shift in (0..7).rev() {
+                bits.push((byte >> shift) & 1 != 0);
+            }
+        }
+    }
+    pack_test_bits(&bits)
+}
+
+#[cfg(test)]
+fn pack_test_bits(bits: &[bool]) -> Vec<u8> {
+    let mut packed = vec![0u8; (bits.len() + 7) / 8];
+    for (index, bit) in bits.iter().enumerate() {
+        if *bit {
+            packed[index / 8] |= 1 << (7 - index % 8);
+        }
+    }
+    packed
 }
 
 #[cfg(test)]
@@ -1024,6 +1118,14 @@ fn synthetic_file_with_conversation(layout: &Layout) -> Vec<u8> {
     for table in &layout.tables {
         bytes.resize(bytes.len() + table.skip_bytes, 0);
         match table.kind {
+            TableKind::HeaderControl => {
+                bytes.extend_from_slice(&0u32.to_le_bytes());
+                bytes.extend_from_slice(&0u32.to_le_bytes());
+                if layout.read_mode == ReadMode::MppcLists {
+                    append_synthetic_exporter_segments(&mut bytes);
+                }
+                append_synthetic_list(&mut bytes, table, &[], layout.read_mode).unwrap();
+            }
             TableKind::Conversation => {
                 // A path-looking byte sequence inside an opaque conversation
                 // option must not be mistaken for the next table's boundary.
@@ -1034,26 +1136,28 @@ fn synthetic_file_with_conversation(layout: &Layout) -> Vec<u8> {
                     conversation[start..start + 2].copy_from_slice(&unit.to_le_bytes());
                 }
                 bytes.extend_from_slice(&conversation);
-                bytes.extend_from_slice(&1u32.to_le_bytes()); // one window
-                bytes.extend_from_slice(&[0u8; 8]); // window ID and parent ID
-                bytes.extend_from_slice(&0u32.to_le_bytes()); // empty window text
-                bytes.extend_from_slice(&1u32.to_le_bytes()); // one option
+                bytes.extend_from_slice(&1u32.to_le_bytes());
+                bytes.extend_from_slice(&[0u8; 8]);
+                bytes.extend_from_slice(&0u32.to_le_bytes());
+                bytes.extend_from_slice(&1u32.to_le_bytes());
                 let mut option = vec![0u8; 136];
                 option[32..41].copy_from_slice(b"facedata\\");
                 bytes.extend_from_slice(&option);
             }
             TableKind::Special20 => {
+                bytes.extend_from_slice(&0xab76_89ddu32.to_le_bytes());
                 bytes.extend_from_slice(&0u32.to_le_bytes());
                 bytes.extend_from_slice(&0u32.to_le_bytes());
-                bytes.extend_from_slice(&0u32.to_le_bytes());
-                bytes.extend_from_slice(&0u32.to_le_bytes());
+                append_synthetic_list(&mut bytes, table, &[], layout.read_mode).unwrap();
             }
             TableKind::Special100 => {
                 bytes.extend_from_slice(&0xee35_679fu32.to_le_bytes());
                 bytes.extend_from_slice(&0u32.to_le_bytes());
-                bytes.extend_from_slice(&0u32.to_le_bytes());
+                append_synthetic_list(&mut bytes, table, &[], layout.read_mode).unwrap();
             }
-            TableKind::Fixed => bytes.extend_from_slice(&0u32.to_le_bytes()),
+            TableKind::Fixed => {
+                append_synthetic_list(&mut bytes, table, &[], layout.read_mode).unwrap()
+            }
         }
     }
     bytes
@@ -1154,13 +1258,13 @@ mod tests {
 
     #[test]
     fn reports_the_real_bundled_schema_coverage() {
-        for version in [10, 12, 13, 70, 85, 127, 159] {
+        for version in [7, 10, 12, 13, 27, 70, 85, 127, 156, 159, 268, 402, 585] {
             assert!(
                 has_bundled_layout(version),
                 "expected bundled schema for v{version}"
             );
         }
-        for version in [268, 340, 402, 531, 585, 999] {
+        for version in [340, 531, 999] {
             assert!(
                 !has_bundled_layout(version),
                 "unexpected bundled schema for v{version}"
@@ -1172,4 +1276,75 @@ mod tests {
     fn rejects_unknown_config_version() {
         assert!(layouts_for(999).unwrap().is_empty());
     }
+
+    #[test]
+    fn mppc_decoder_handles_literal_runs_and_backreferences() {
+        let mut bits = Vec::new();
+        for byte in b"ABC" {
+            bits.push(false);
+            for shift in (0..7).rev() {
+                bits.push((byte >> shift) & 1 != 0);
+            }
+        }
+        // Match token: copy three bytes from distance three.
+        bits.extend([true, true, true, true]);
+        for shift in (0..6).rev() {
+            bits.push((3u8 >> shift) & 1 != 0);
+        }
+        bits.push(false);
+        let packed = pack_test_bits(&bits);
+        assert_eq!(decode_mppc_packet(&packed, 6).unwrap(), b"ABCABC");
+    }
+
+    #[test]
+    fn mppc_table_uses_its_index_and_verifies_the_decoded_id() {
+        let record = 42u32.to_le_bytes();
+        let packed = encode_mppc_literals(&record);
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&1u32.to_le_bytes());
+        bytes.extend_from_slice(&42u32.to_le_bytes());
+        bytes.extend_from_slice(&(packed.len() as u16).to_le_bytes());
+        bytes.extend_from_slice(&(packed.len() as u32).to_le_bytes());
+        bytes.extend_from_slice(&packed);
+
+        let table = Table {
+            index: 0,
+            name: "TEST".into(),
+            skip_bytes: 0,
+            record_size: 4,
+            kind: TableKind::Fixed,
+            fields: vec![Field {
+                name: "ID".into(),
+                offset: 0,
+                size: 4,
+                kind: FieldKind::Int,
+            }],
+        };
+        let mut parsed = HashMap::new();
+        let end = parse_mppc_table(&bytes, 0, &table, "TEST", &mut parsed).unwrap();
+        assert_eq!(end, bytes.len());
+        assert!(matches!(
+            parsed.get("TEST").unwrap()[0].get("ID"),
+            Some(FieldValue::Int(42))
+        ));
+    }
+
+    #[test]
+    fn sized_lists_use_the_serialized_record_stride() {
+        let layout = layouts_for(268).unwrap().remove(0);
+        let table = layout
+            .tables
+            .iter()
+            .find(|table| table.name == "WEAPON_ESSENCE")
+            .unwrap();
+        let record = vec![0x5a; table.record_size];
+        let bytes = synthetic_file_for_layout(
+            &layout,
+            &[("WEAPON_ESSENCE", vec![record.clone(), record])],
+        )
+        .unwrap();
+        let parsed = parse_tables(&bytes, 268).unwrap();
+        assert_eq!(parsed.get("WEAPON_ESSENCE").len(), 2);
+    }
+
 }
