@@ -68,8 +68,16 @@ pub const SUN_HORIZON_MIN_Y: f32 = super::frame::SUN_SHAFT_MIN_DIRECTION_Y;
 pub const MOON_HORIZON_MIN_Y: f32 = super::frame::CELESTIAL_SHAFT_MIN_DIRECTION_Y;
 
 pub fn effective_distance(requested: f32, camera_far: f32) -> f32 {
-    let requested = if requested.is_finite() { requested.clamp(MIN_DISTANCE, MAX_DISTANCE) } else { DEFAULT_DISTANCE };
-    let camera_far = if camera_far.is_finite() { camera_far.max(0.0) } else { MAX_DISTANCE };
+    let requested = if requested.is_finite() {
+        requested.clamp(MIN_DISTANCE, MAX_DISTANCE)
+    } else {
+        DEFAULT_DISTANCE
+    };
+    let camera_far = if camera_far.is_finite() {
+        camera_far.max(0.0)
+    } else {
+        MAX_DISTANCE
+    };
     requested.min(camera_far).min(MAX_DISTANCE)
 }
 
@@ -81,7 +89,9 @@ pub fn stop_before_surface(max_distance: f32, surface_distance: f32) -> f32 {
         return max_distance.max(0.0);
     }
     let clearance = (surface_distance * 0.002).max(0.5);
-    max_distance.max(0.0).min((surface_distance - clearance).max(0.0))
+    max_distance
+        .max(0.0)
+        .min((surface_distance - clearance).max(0.0))
 }
 
 pub fn step_distance(step: u32, jitter: f32, steps: u32, max_distance: f32) -> f32 {
@@ -93,13 +103,19 @@ pub fn step_distance(step: u32, jitter: f32, steps: u32, max_distance: f32) -> f
 pub fn phase_hg(cos_theta: f32, anisotropy: f32) -> f32 {
     let g = anisotropy.clamp(-0.95, 0.95);
     let c = cos_theta.clamp(-1.0, 1.0);
-    let denominator = (1.0 + g*g - 2.0*g*c).max(1.0e-5).powf(1.5);
+    let denominator = (1.0 + g * g - 2.0 * g * c).max(1.0e-5).powf(1.5);
     (1.0 - g*g) / (4.0 * std::f32::consts::PI * denominator)
 }
 
 pub fn source_enabled(visible: bool, direction_y: f32, moon: bool) -> bool {
-    visible && direction_y.is_finite()
-        && direction_y > if moon { MOON_HORIZON_MIN_Y } else { SUN_HORIZON_MIN_Y }
+    visible
+        && direction_y.is_finite()
+        && direction_y
+            > if moon {
+                MOON_HORIZON_MIN_Y
+            } else {
+                SUN_HORIZON_MIN_Y
+            }
 }
 
 /// Approximate the illuminated lunar fraction from the apparent directions
@@ -172,8 +188,11 @@ pub fn relative_radiance_change(old: Vec3, new: Vec3) -> f32 {
 }
 
 pub fn reject_history(dx: f32, dy: f32, camera_cut: bool, source_changed: bool) -> bool {
-    camera_cut || source_changed || !dx.is_finite() || !dy.is_finite()
-        || dx*dx + dy*dy > MAX_HISTORY_MOTION_PIXELS * MAX_HISTORY_MOTION_PIXELS
+    camera_cut
+        || source_changed
+        || !dx.is_finite()
+        || !dy.is_finite()
+        || dx * dx + dy * dy > MAX_HISTORY_MOTION_PIXELS * MAX_HISTORY_MOTION_PIXELS
 }
 
 pub fn temporal_history_weight(light_angle_radians: f32, relative_radiance_change: f32) -> f32 {
@@ -184,13 +203,23 @@ pub fn temporal_history_weight(light_angle_radians: f32, relative_radiance_chang
     if !light_angle_radians.is_finite() || !relative_radiance_change.is_finite() {
         return 0.0;
     }
-    let angle = smoothstep(0.5_f32.to_radians(), 4.0_f32.to_radians(), light_angle_radians);
+    let angle = smoothstep(
+        0.5_f32.to_radians(),
+        4.0_f32.to_radians(),
+        light_angle_radians,
+    );
     let radiance = smoothstep(0.05, 0.35, relative_radiance_change.abs());
     0.86 * (1.0 - 0.75 * angle).min(1.0 - 0.65 * radiance)
 }
 
 pub fn segment_scattering(extinction: f32, step_length: f32) -> f32 {
-    if !extinction.is_finite() || !step_length.is_finite() || extinction <= 0.0 || step_length <= 0.0 { return 0.0; }
+    if !extinction.is_finite()
+        || !step_length.is_finite()
+        || extinction <= 0.0
+        || step_length <= 0.0
+    {
+        return 0.0;
+    }
     1.0 - (-(extinction * step_length).clamp(0.0, 80.0)).exp()
 }
 
@@ -218,8 +247,8 @@ mod gpu {
         config: [f32; 4], // map coverage, map depth range, max distance, intensity
         medium: [f32; 4], // extinction, vertical scale, base altitude, sun anisotropy
         scattering: [f32; 4], // moon illumination, distance softening, sun angular radius, moon angular radius
-        extents: [u32; 4], // full width/height, half width/height
-        quality: [u32; 4], // frame, steps, sun enabled, moon enabled
+        extents: [u32; 4],    // full width/height, half width/height
+        quality: [u32; 4],    // frame, steps, sun enabled, moon enabled
     }
 
     #[repr(C)]
@@ -239,32 +268,80 @@ mod gpu {
         history_depth_views: [TextureView; 2],
     }
 
-    fn colour_texture(device: &wgpu::Device, label: &str, extent: (u32,u32), format: wgpu::TextureFormat) -> TrackedGpuTexture {
-        TrackedGpuTexture::estimated(device.create_texture(&wgpu::TextureDescriptor {
-            label: Some(label),
-            size: wgpu::Extent3d { width: extent.0.max(1), height: extent.1.max(1), depth_or_array_layers: 1 },
-            mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2, format,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::STORAGE_BINDING,
-            view_formats: &[],
-        }), Category::RenderTarget)
+    fn colour_texture(
+        device: &wgpu::Device,
+        label: &str,
+        extent: (u32, u32),
+        format: wgpu::TextureFormat,
+    ) -> TrackedGpuTexture {
+        TrackedGpuTexture::estimated(
+            device.create_texture(&wgpu::TextureDescriptor {
+                label: Some(label),
+                size: wgpu::Extent3d {
+                    width: extent.0.max(1),
+                    height: extent.1.max(1),
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::STORAGE_BINDING,
+                view_formats: &[],
+            }),
+            Category::RenderTarget,
+        )
     }
 
-    fn make_targets(device: &wgpu::Device, full: (u32,u32)) -> (Targets,(u32,u32)) {
+    fn make_targets(device: &wgpu::Device, full: (u32, u32)) -> (Targets, (u32, u32)) {
         let half = (full.0.div_ceil(2).max(1), full.1.div_ceil(2).max(1));
-        let raw = colour_texture(device,"raywatcher godrays raw half resolution",half,wgpu::TextureFormat::Rgba16Float);
+        let raw = colour_texture(
+            device,
+            "raywatcher godrays raw half resolution",
+            half,
+            wgpu::TextureFormat::Rgba16Float,
+        );
         let history = [
-            colour_texture(device,"raywatcher godrays history A",half,wgpu::TextureFormat::Rgba16Float),
-            colour_texture(device,"raywatcher godrays history B",half,wgpu::TextureFormat::Rgba16Float),
+            colour_texture(
+                device,
+                "raywatcher godrays history A",
+                half,
+                wgpu::TextureFormat::Rgba16Float,
+            ),
+            colour_texture(
+                device,
+                "raywatcher godrays history B",
+                half,
+                wgpu::TextureFormat::Rgba16Float,
+            ),
         ];
         let history_depth = [
-            colour_texture(device,"raywatcher godrays history depth A",half,wgpu::TextureFormat::R32Float),
-            colour_texture(device,"raywatcher godrays history depth B",half,wgpu::TextureFormat::R32Float),
+            colour_texture(
+                device,
+                "raywatcher godrays history depth A",
+                half,
+                wgpu::TextureFormat::R32Float,
+            ),
+            colour_texture(
+                device,
+                "raywatcher godrays history depth B",
+                half,
+                wgpu::TextureFormat::R32Float,
+            ),
         ];
         let targets = Targets {
             raw_view: raw.create_view(&Default::default()),
-            history_views: [history[0].create_view(&Default::default()),history[1].create_view(&Default::default())],
-            history_depth_views: [history_depth[0].create_view(&Default::default()),history_depth[1].create_view(&Default::default())],
-            raw, history, history_depth,
+            history_views: [
+                history[0].create_view(&Default::default()),
+                history[1].create_view(&Default::default()),
+            ],
+            history_depth_views: [
+                history_depth[0].create_view(&Default::default()),
+                history_depth[1].create_view(&Default::default()),
+            ],
+            raw,
+            history,
+            history_depth,
         };
         (targets,half)
     }
