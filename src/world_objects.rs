@@ -298,6 +298,20 @@ struct PageVisibleRuns {
     stable_frames: u8,
 }
 
+/// A bundle is only worth recording after the same ordered draw list has been
+/// selected in three consecutive preparations for that view/pipeline variant.
+fn next_stable_visibility<T: PartialEq>(
+    previous_runs: &[T],
+    current_runs: &[T],
+    previous_frames: u8,
+) -> u8 {
+    if previous_runs == current_runs {
+        previous_frames.saturating_add(1).min(3)
+    } else {
+        1
+    }
+}
+
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 #[repr(C)]
 struct WorldCullInput {
@@ -3103,20 +3117,16 @@ impl GpuPage {
         if list.visible_cache.len() == WORLD_VISIBLE_CACHE_LIMIT {
             list.visible_cache.remove(0);
         }
-        // Compare with the most recently prepared frame for this pipeline
-        // variant, not any older cache entry with the same signature. A -> B ->
-        // A must restart the three-frame warm-up rather than inheriting A's age.
+        // Compare only with the most recent preparation for this pipeline
+        // variant. Returning A -> B -> A restarts the warm-up rather than
+        // inheriting A's older stability count.
         let stable_frames = list
             .visible_cache
             .iter()
             .rev()
             .find(|entry| entry.sdr_only == sdr_only)
             .map_or(1, |entry| {
-                if entry.runs == runs {
-                    entry.stable_frames.saturating_add(1).min(3)
-                } else {
-                    1
-                }
+                next_stable_visibility(&entry.runs, &runs, entry.stable_frames)
             });
         list.visible_cache.push(WorldVisibleRuns {
             frustum,
@@ -3372,19 +3382,15 @@ impl GpuPage {
             self.visible_cache.remove(0);
         }
         // Only the most recently prepared signature for this view/variant
-        // contributes to stability. Returning to an older run list after an
-        // intervening change must complete a fresh warm-up.
+        // contributes to stability; older cached entries cannot satisfy the
+        // consecutive-frame warm-up after an intervening visibility change.
         let stable_frames = self
             .visible_cache
             .iter()
             .rev()
             .find(|entry| entry.view == view && entry.sdr_only == sdr_only)
             .map_or(1, |entry| {
-                if entry.runs == runs {
-                    entry.stable_frames.saturating_add(1).min(3)
-                } else {
-                    1
-                }
+                next_stable_visibility(&entry.runs, &runs, entry.stable_frames)
             });
         self.visible_cache.push(PageVisibleRuns {
             frustum,
@@ -3672,6 +3678,22 @@ mod page_tests {
         )
         .validate(&module)
         .expect("world scenery culling WGSL must validate");
+    }
+
+    #[test]
+    fn bundle_warmup_requires_three_consecutive_identical_visible_run_lists() {
+        let a = [(0usize, 0u32, 30u32), (1, 0, 12)];
+        let b = [(0usize, 0u32, 30u32), (1, 0, 13)];
+
+        assert_eq!(next_stable_visibility(&[], &a, 0), 1);
+        assert_eq!(next_stable_visibility(&a, &a, 1), 2);
+        assert_eq!(next_stable_visibility(&a, &a, 2), 3);
+        assert_eq!(next_stable_visibility(&a, &a, 3), 3);
+
+        // A -> B -> A is a new run of stability, not a continuation of A.
+        assert_eq!(next_stable_visibility(&a, &b, 3), 1);
+        assert_eq!(next_stable_visibility(&b, &a, 1), 1);
+        assert_eq!(next_stable_visibility(&a, &a, 1), 2);
     }
 
     #[test]
