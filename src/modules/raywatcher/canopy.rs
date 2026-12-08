@@ -308,7 +308,9 @@ mod gpu {
         flags: [u32; 4],   // valid, scale, frame, has_object_motion
     }
 
-    use super::super::light_visibility::{light_map_transform, LightMapTransform};
+    use super::super::light_visibility::{
+        light_map_transform, LightMapTransform, LIGHT_MAP_MAX_AGE_FRAMES,
+    };
 
     struct Targets {
         sun: crate::mem_stats::TrackedGpuTexture,
