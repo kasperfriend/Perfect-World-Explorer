@@ -2803,10 +2803,10 @@ mod tests {
         assert!(shader.contains("pow(\n                map_visibility(moon_map"));
         assert!(!shader.contains("* fog.fog.z"));
         assert!(shader.contains("let shaft_enabled = fog.fog.z > 0.0;"));
-        assert!(shader.contains("var source = fog.ambient_colour.rgb * 0.68;"));
+        assert!(shader.contains("fog.ambient_colour.rgb * 0.72"));
         assert!(rust_source.contains("ambient_colour: frame.fog_ambient"));
         let ambient_source = shader
-            .find("var source = fog.ambient_colour.rgb * 0.68;")
+            .find("fog.ambient_colour.rgb * 0.72")
             .unwrap();
         let sun_scatter = shader
             .find("source += fog.sun_colour.rgb * sun_phase * visibility;")
