@@ -8133,8 +8133,15 @@ mod tests {
             material: None,
         };
         let mut out = Vec::new();
-        emit_model(std::slice::from_ref(&mesh), false, &context, &mut out);
-        let placed = &out[0].mesh.as_ref().expect("a model emits a mesh").vertices;
+        let mut mesh_table = Vec::new();
+        emit_model(
+            std::slice::from_ref(&mesh),
+            false,
+            &context,
+            &mut out,
+            &mut mesh_table,
+        );
+        let placed = &mesh_table[out[0].mesh_index.unwrap() as usize].vertices;
         assert!(
             (Vec3::from_array(placed[0].position) - Vec3::Y).length() < 1e-5,
             "a quarter turn about Z sends the mesh's +X to +Y: {:?}",
@@ -8153,8 +8160,15 @@ mod tests {
         // Without a spin the mesh is the placement's own image.
         context.rotation = 0.;
         out.clear();
-        emit_model(std::slice::from_ref(&mesh), false, &context, &mut out);
-        let placed = &out[0].mesh.as_ref().expect("a model emits a mesh").vertices;
+        mesh_table.clear();
+        emit_model(
+            std::slice::from_ref(&mesh),
+            false,
+            &context,
+            &mut out,
+            &mut mesh_table,
+        );
+        let placed = &mesh_table[out[0].mesh_index.unwrap() as usize].vertices;
         assert!(
             (Vec3::from_array(placed[0].position) - Vec3::X).length() < 1e-5,
             "an unspun model is unchanged: {:?}",
@@ -8858,15 +8872,16 @@ mod tests {
         assert!(player.warnings().is_empty(), "{:?}", player.warnings());
         assert_eq!(player.models().len(), 1, "one mesh for one model element");
         step(&mut player, 16.);
+        let mesh_table = player.mesh_table();
         let meshes: Vec<&EffectMesh> = player
             .quads()
             .iter()
-            .filter_map(|quad| quad.mesh.as_ref())
+            .filter_map(|quad| quad.mesh_index.and_then(|index| mesh_table.get(index as usize)))
             .collect();
         assert_eq!(meshes.len(), 1, "the element draws one mesh");
         assert_eq!(meshes[0].vertices.len(), 3, "a triangle list, not a quad");
         assert!(
-            player.quads().iter().any(|quad| quad.mesh.is_some()),
+            player.quads().iter().any(|quad| quad.mesh_index.is_some()),
             "and the quad array carries it"
         );
     }
@@ -8909,10 +8924,11 @@ mod tests {
             };
             player.load_models("gfx/测试.gfx", &mut read).unwrap();
             step(&mut player, 16.);
+            let mesh_table = player.mesh_table();
             let meshes: Vec<&EffectMesh> = player
                 .quads()
                 .iter()
-                .filter_map(|quad| quad.mesh.as_ref())
+                .filter_map(|quad| quad.mesh_index.and_then(|index| mesh_table.get(index as usize)))
                 .collect();
             assert_eq!(meshes.len(), 1, "one mesh for one model element");
             let mut min = [f32::INFINITY; 3];
@@ -9146,7 +9162,10 @@ mod tests {
         assert_eq!(expected.len(), 1);
         assert_eq!(actual.len(), expected.len());
         for (want, got) in expected.iter().zip(actual) {
-            assert_eq!(want.texture.as_str(), got.texture.as_ref());
+            assert_eq!(
+                want.texture.as_str(),
+                effect_texture_path(got.texture_id).as_deref().unwrap_or_default()
+            );
             assert_eq!(want.source_blend, got.source_blend);
             assert_eq!(want.destination_blend, got.destination_blend);
             assert_eq!(want.depth_test, got.depth_test);
@@ -10572,7 +10591,7 @@ mod tests {
                 player
                     .quads()
                     .iter()
-                    .any(|q| q.texture.as_ref() == wanted.as_str()),
+                    .any(|q| effect_texture_path(q.texture_id).as_deref() == Some(wanted.as_str())),
                 "curve texture {wanted} never reached the quad list"
             );
         }
@@ -14090,7 +14109,7 @@ mod tests {
         let textures: Vec<&str> = models
             .iter()
             .flat_map(|element| element.meshes())
-            .map(|mesh| mesh.texture.as_ref())
+            .map(|mesh| effect_texture_path(mesh.texture_id).unwrap_or_default())
             .collect();
         assert_eq!(
             textures.first().copied(),
@@ -14324,7 +14343,7 @@ mod tests {
             for _ in 0..40 {
                 step(&mut player, 33.);
                 for quad in player.quads() {
-                    if quad.mesh.is_some() {
+                    if quad.mesh_index.is_some() {
                         continue;
                     }
                     drawn += 1;
@@ -14434,7 +14453,7 @@ mod tests {
         let at = |quads: &[EffectQuad]| -> [f32; 2] {
             quads
                 .iter()
-                .find(|quad| quad.texture.ends_with("气连续03.tga"))
+                .find(|quad| effect_texture_path(quad.texture_id).is_some_and(|path| path.ends_with("气连续03.tga")))
                 .map(|quad| quad.uv[0])
                 .unwrap_or_else(|| panic!("the smoke sheet is drawn: {quads:?}"))
         };
@@ -14446,7 +14465,7 @@ mod tests {
         let window = player
             .quads()
             .iter()
-            .find(|quad| quad.texture.ends_with("气连续03.tga"))
+            .find(|quad| effect_texture_path(quad.texture_id).is_some_and(|path| path.ends_with("气连续03.tga")))
             .map(|quad| [quad.uv[3][0] - quad.uv[0][0], quad.uv[3][1] - quad.uv[0][1]])
             .unwrap();
         assert!(
@@ -14468,7 +14487,7 @@ mod tests {
             !player
                 .quads()
                 .iter()
-                .any(|quad| quad.texture.ends_with("gas.dds")),
+                .any(|quad| effect_texture_path(quad.texture_id).is_some_and(|path| path.ends_with("gas.dds"))),
             "the warp card is a distortion source, not a card"
         );
         assert_eq!(player.stats().warp, 1);
@@ -14537,7 +14556,9 @@ mod tests {
         let windows = |player: &Player| -> Vec<(String, f32)> {
             let mut seen: Vec<(String, f32)> = Vec::new();
             for quad in player.quads() {
-                let full = quad.texture.replace('\\', "/");
+                let full = effect_texture_path(quad.texture_id)
+                    .unwrap_or_default()
+                    .replace('\\', "/");
                 let base = full.rsplit('/').next().unwrap_or_default().to_string();
                 let u0 = quad.uv[0][0];
                 if !seen.contains(&(base.clone(), u0)) {
@@ -14657,7 +14678,9 @@ mod tests {
             .quads()
             .iter()
             .filter(|quad| {
-                let full = quad.texture.replace('\\', "/");
+                let full = effect_texture_path(quad.texture_id)
+                    .unwrap_or_default()
+                    .replace('\\', "/");
                 let base = full.rsplit('/').next().unwrap_or_default();
                 base.starts_with("lightning")
             })
@@ -14910,7 +14933,7 @@ mod tests {
             !player
                 .quads()
                 .iter()
-                .any(|quad| quad.texture.ends_with("gas.dds")),
+                .any(|quad| effect_texture_path(quad.texture_id).is_some_and(|path| path.ends_with("gas.dds"))),
             "the gate draws no card: {:?}",
             player.quads()
         );
