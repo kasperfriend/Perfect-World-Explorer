@@ -863,7 +863,9 @@ mod gpu {
         /// Read-only view of the shared static and dynamic celestial visibility
         /// maps. Independent volumetric consumers bind these same maps rather
         /// than generating duplicate scene visibility passes.
-        pub(crate) fn visibility_views(&self) -> super::super::light_visibility::LightVisibilityViews<'_> {
+        pub(crate) fn visibility_views(
+            &self,
+        ) -> super::super::light_visibility::LightVisibilityViews<'_> {
             super::super::light_visibility::LightVisibilityViews {
                 sun: &self.targets.sun_view,
                 moon: &self.targets.moon_view,
@@ -1117,14 +1119,13 @@ mod gpu {
                 && sun_dir.y > super::super::frame::SUN_SHAFT_MIN_DIRECTION_Y;
             let moon_active = moon_term_enabled(
                 frame.celestial_shafts.moon_visible,
-                settings.canopy_moon_shafts || (settings.godrays_enabled && settings.godrays_moon_enabled),
+                settings.canopy_moon_shafts
+                    || (settings.godrays_enabled && settings.godrays_moon_enabled),
             ) && moon_dir.y
                 > super::super::frame::CELESTIAL_SHAFT_MIN_DIRECTION_Y;
-            let force_map_refresh = self.visibility.camera_requires_refresh(
-                eye,
-                sun_active,
-                moon_active,
-            );
+            let force_map_refresh =
+                self.visibility
+                    .camera_requires_refresh(eye, sun_active, moon_active);
             // A map recenter changes the projection used by every volume sample;
             // discard temporal history on that same frame. With no celestial
             // source there is no visibility-map anchor to refresh, and ambient
@@ -1144,13 +1145,21 @@ mod gpu {
             // be owned by a disabled consumer. When both layers are active, use
             // the faster cadence required by either one.
             let sun_refresh_interval = match (run_fog, settings.godrays_enabled) {
-                (true, true) => quality.sun_refresh_frames().min(settings.godrays_quality.sun_refresh_frames()),
+                (true, true) => quality
+                    .sun_refresh_frames()
+                    .min(settings.godrays_quality.sun_refresh_frames()),
                 (true, false) => quality.sun_refresh_frames(),
                 (false, true) => settings.godrays_quality.sun_refresh_frames(),
                 (false, false) => 1,
             };
-            let sun_refresh = self.visibility.sun_requires_refresh(frame.frame, sun_refresh_interval, force_map_refresh);
-            let moon_refresh = self.visibility.moon_requires_refresh(frame.frame, force_map_refresh);
+            let sun_refresh = self.visibility.sun_requires_refresh(
+                frame.frame,
+                sun_refresh_interval,
+                force_map_refresh,
+            );
+            let moon_refresh = self
+                .visibility
+                .moon_requires_refresh(frame.frame, force_map_refresh);
 
             let make_shaft_params = |transform: LightMapTransform| ShaftParams {
                 eye: transform.center.extend(1.0).to_array(),
@@ -1292,9 +1301,16 @@ mod gpu {
                 );
             }
             let bind_fog = run_fog.then(|| self.fog_bind_group(device, depth));
-            let bind_temporal = run_fog.then(|| self.temporal_bind_group(
-                device, depth, motion, motion_coverage, history_read, history_write,
-            ));
+            let bind_temporal = run_fog.then(|| {
+                self.temporal_bind_group(
+                    device,
+                    depth,
+                    motion,
+                    motion_coverage,
+                    history_read,
+                    history_write,
+                )
+            });
 
             let mut shaft_cpu_ms = 0.0;
             if let Some(queries) = timestamp_queries {
@@ -1386,7 +1402,13 @@ mod gpu {
                     timestamp_writes: None,
                 });
                 pass.set_pipeline(&self.fog_pipeline);
-                pass.set_bind_group(0, bind_fog.as_ref().expect("fog bindings created when enabled"), &[]);
+                pass.set_bind_group(
+                    0,
+                    bind_fog
+                        .as_ref()
+                        .expect("fog bindings created when enabled"),
+                    &[],
+                );
                 pass.dispatch_workgroups(fw.div_ceil(8), fh.div_ceil(8), 1);
                 drop(pass);
                 if let Some(queries) = timestamp_queries {
@@ -1397,7 +1419,13 @@ mod gpu {
                     timestamp_writes: None,
                 });
                 pass.set_pipeline(&self.temporal_pipeline);
-                pass.set_bind_group(0, bind_temporal.as_ref().expect("temporal bindings created when enabled"), &[]);
+                pass.set_bind_group(
+                    0,
+                    bind_temporal
+                        .as_ref()
+                        .expect("temporal bindings created when enabled"),
+                    &[],
+                );
                 pass.dispatch_workgroups(fw.div_ceil(8), fh.div_ceil(8), 1);
                 drop(pass);
                 self.history_index = history_write;
@@ -2178,7 +2206,9 @@ mod tests {
         assert_eq!(super::SHAFT_MAP_SIZE, 768);
         assert!(gpu::CANOPY_SHADER.contains("id.x >= 768u || id.y >= 768u"));
         assert!(gpu::CANOPY_SHADER.contains("let history_weight = 0.80 * (1.0 - 0.85 * reactive)"));
-        assert!(gpu::CANOPY_SHADER.contains("let transmittance_delta = abs(current.a - old_value.a)"));
+        assert!(
+            gpu::CANOPY_SHADER.contains("let transmittance_delta = abs(current.a - old_value.a)")
+        );
         assert!(gpu::CANOPY_SHADER.contains("select(0.0001, current_depth, current_depth > 0.0)"));
         assert!(gpu::CANOPY_SHADER.contains("old_depth <= 0.0"));
         assert!(gpu::CANOPY_SHADER.contains("/ 768.0"));
@@ -2323,7 +2353,9 @@ mod tests {
         assert!(production_source.contains("u32::from(settings.canopy_moon_shafts),"));
         assert!(!production_source.contains("sun_active && !settings.godrays_enabled"));
         assert!(!production_source.contains("moon_active && !settings.godrays_enabled"));
-        assert!(!production_source.contains("settings.canopy_moon_shafts && !settings.godrays_enabled"));
+        assert!(
+            !production_source.contains("settings.canopy_moon_shafts && !settings.godrays_enabled")
+        );
     }
 
     #[cfg(not(target_arch = "wasm32"))]
