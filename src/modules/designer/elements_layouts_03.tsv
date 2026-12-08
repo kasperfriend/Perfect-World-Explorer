@@ -168,6 +168,7 @@ T|268|PW_1.6.6_v268|67|RECIPE_SUB_TYPE|0|68|F
 T|268|PW_1.6.6_v268|68|RECIPE_ESSENCE|0|440|F
 T|268|PW_1.6.6_v268|69|ENEMY_FACTION_CONFIG|0|196|F
 T|268|PW_1.6.6_v268|70|CHARRACTER_CLASS_CONFIG|0|208|F
+F|268|PW_1.6.6_v268|70|ID|0|4|I
 F|268|PW_1.6.6_v268|70|character_class_id|68|4|I
 F|268|PW_1.6.6_v268|70|walk_speed|96|4|F
 F|268|PW_1.6.6_v268|70|run_speed|100|4|F
@@ -635,6 +636,7 @@ T|402|PW_1.7.8-seledit_v402|67|RECIPE_SUB_TYPE|0|68|F
 T|402|PW_1.7.8-seledit_v402|68|RECIPE_ESSENCE|0|468|F
 T|402|PW_1.7.8-seledit_v402|69|ENEMY_FACTION_CONFIG|0|196|F
 T|402|PW_1.7.8-seledit_v402|70|CHARRACTER_CLASS_CONFIG|0|208|F
+F|402|PW_1.7.8-seledit_v402|70|ID|0|4|I
 F|402|PW_1.7.8-seledit_v402|70|character_class_id|68|4|I
 F|402|PW_1.7.8-seledit_v402|70|walk_speed|96|4|F
 F|402|PW_1.7.8-seledit_v402|70|run_speed|100|4|F
@@ -1169,6 +1171,7 @@ T|585|PW_1.8.4_v585_verified-catalogue-prefix|67|RECIPE_SUB_TYPE|0|0|F
 T|585|PW_1.8.4_v585_verified-catalogue-prefix|68|RECIPE_ESSENCE|0|0|F
 T|585|PW_1.8.4_v585_verified-catalogue-prefix|69|ENEMY_FACTION_CONFIG|0|0|F
 T|585|PW_1.8.4_v585_verified-catalogue-prefix|70|CHARRACTER_CLASS_CONFIG|0|208|F
+F|585|PW_1.8.4_v585_verified-catalogue-prefix|70|ID|0|4|I
 F|585|PW_1.8.4_v585_verified-catalogue-prefix|70|character_class_id|68|4|I
 F|585|PW_1.8.4_v585_verified-catalogue-prefix|70|walk_speed|96|4|F
 F|585|PW_1.8.4_v585_verified-catalogue-prefix|70|run_speed|100|4|F
