@@ -181,6 +181,9 @@ impl Raywatcher {
             || settings.canopy_fog_top_height != self.settings.canopy_fog_top_height
             || settings.canopy_fog_distance != self.settings.canopy_fog_distance
             || settings.canopy_fog_start_distance != self.settings.canopy_fog_start_distance
+            || settings.canopy_fog_lowland != self.settings.canopy_fog_lowland
+            || settings.canopy_fog_haze != self.settings.canopy_fog_haze
+            || settings.canopy_fog_pockets != self.settings.canopy_fog_pockets
             || settings.canopy_shaft_strength != self.settings.canopy_shaft_strength
             || settings.godrays_enabled != self.settings.godrays_enabled
             || settings.godrays_intensity != self.settings.godrays_intensity
@@ -608,6 +611,14 @@ impl Raywatcher {
         .on_hover_text(
             "Minimum distance from the camera before fog begins. Increase it to keep nearby objects and the immediate camera space clear; it is capped by the fog max distance.",
         );
+        ui.collapsing("Atmospheric layers", |ui| {
+            ui.add(egui::Slider::new(&mut settings.canopy_fog_lowland, 0.0..=2.0).text("Lowland mist").step_by(0.05))
+                .on_hover_text("Adds a soft lower-altitude mist band. Set to zero to disable it.");
+            ui.add(egui::Slider::new(&mut settings.canopy_fog_haze, 0.0..=2.0).text("Distant atmospheric haze").step_by(0.05))
+                .on_hover_text("Adds distance-based atmospheric perspective independently of lowland mist.");
+            ui.add(egui::Slider::new(&mut settings.canopy_fog_pockets, 0.0..=2.0).text("Localized fog wisps").step_by(0.05))
+                .on_hover_text("Adds smooth world-anchored density pockets that catch existing sunlight/moonlight. Set to zero for uniform fog.");
+        });
         ui.add(
             egui::Slider::new(&mut settings.canopy_shaft_strength, 0.0..=8.0)
                 .text("Ray strength / occlusion contrast"),
@@ -900,6 +911,12 @@ impl Raywatcher {
             self.settings.canopy_fog_start_distance
         )
         .expect("writing Raywatcher settings into String is infallible");
+        writeln!(out, "canopy_fog_lowland={}", self.settings.canopy_fog_lowland)
+            .expect("writing Raywatcher settings into String is infallible");
+        writeln!(out, "canopy_fog_haze={}", self.settings.canopy_fog_haze)
+            .expect("writing Raywatcher settings into String is infallible");
+        writeln!(out, "canopy_fog_pockets={}", self.settings.canopy_fog_pockets)
+            .expect("writing Raywatcher settings into String is infallible");
         writeln!(
             out,
             "canopy_shaft_strength={}",
@@ -1039,6 +1056,9 @@ impl Raywatcher {
         if let Some(v) = get("canopy_fog_start_distance").and_then(|v| v.parse().ok()) {
             s.canopy_fog_start_distance = v;
         }
+        if let Some(v) = get("canopy_fog_lowland").and_then(|v| v.parse().ok()) { s.canopy_fog_lowland = v; }
+        if let Some(v) = get("canopy_fog_haze").and_then(|v| v.parse().ok()) { s.canopy_fog_haze = v; }
+        if let Some(v) = get("canopy_fog_pockets").and_then(|v| v.parse().ok()) { s.canopy_fog_pockets = v; }
         if let Some(v) = get("canopy_shaft_strength")
             .or_else(|| get("canopy_shaft_intensity"))
             .and_then(|v| v.parse().ok())
@@ -1094,6 +1114,9 @@ impl Raywatcher {
             || s.canopy_fog_top_height != self.settings.canopy_fog_top_height
             || s.canopy_fog_distance != self.settings.canopy_fog_distance
             || s.canopy_fog_start_distance != self.settings.canopy_fog_start_distance
+            || s.canopy_fog_lowland != self.settings.canopy_fog_lowland
+            || s.canopy_fog_haze != self.settings.canopy_fog_haze
+            || s.canopy_fog_pockets != self.settings.canopy_fog_pockets
             || s.canopy_shaft_strength != self.settings.canopy_shaft_strength
             || s.godrays_enabled != self.settings.godrays_enabled
             || s.godrays_intensity != self.settings.godrays_intensity
