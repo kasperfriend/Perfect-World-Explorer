@@ -2096,6 +2096,7 @@ impl TerrainGpu {
         runs: Option<&[(u32, u32)]>,
         far_runs: Option<&[(u32, u32)]>,
     ) {
+        let mut draw_calls = 0u64;
         let bind = if reflected {
             &self.reflect_bind
         } else {
@@ -2111,19 +2112,25 @@ impl TerrainGpu {
                 p.set_vertex_buffer(0, far.vertex.slice(..));
                 p.set_index_buffer(far.index.slice(..), wgpu::IndexFormat::Uint32);
                 if self.gpu_culled_far {
+                    draw_calls += 1;
                     p.multi_draw_indexed_indirect(&self.far_args, 0, self.far_records);
                 } else {
                     match far_runs {
                         Some(runs) => {
                             if can_multi_draw(self.multi_draw, self.far_records, runs) {
-                                p.multi_draw_indexed_indirect(&self.far_args, 0, self.far_records);
+                                draw_calls += 1;
+                    p.multi_draw_indexed_indirect(&self.far_args, 0, self.far_records);
                             } else {
                                 for &(start, count) in runs {
+                                    draw_calls += 1;
                                     p.draw_indexed(start..start + count, 0, 0..1);
                                 }
                             }
                         }
-                        None => p.draw_indexed(0..far.count, 0, 0..1),
+                        None => {
+                            draw_calls += 1;
+                            p.draw_indexed(0..far.count, 0, 0..1);
+                        }
                     }
                 }
             }
@@ -2136,13 +2143,16 @@ impl TerrainGpu {
             match runs {
                 Some(runs) => {
                     if self.gpu_culled_near && self.multi_draw {
+                        draw_calls += 1;
                         p.multi_draw_indexed_indirect(&self.near_args, 0, self.near_records);
                     } else if can_multi_draw(self.multi_draw, self.near_records, runs) {
+                        draw_calls += 1;
                         p.multi_draw_indexed_indirect(&self.near_args, 0, self.near_records);
                     } else {
                         for &(start, count) in runs {
                             let base_vertex =
                                 terrain_base_vertex(start, TERRAIN_BLOCK_VERTEX_CAPACITY);
+                            draw_calls += 1;
                             p.draw_indexed(start..start + count, base_vertex, 0..1);
                         }
                     }
@@ -2151,6 +2161,7 @@ impl TerrainGpu {
                 None => {}
             }
         }
+        crate::perf_timing::terrain_draw_calls(draw_calls);
     }
 }
 
