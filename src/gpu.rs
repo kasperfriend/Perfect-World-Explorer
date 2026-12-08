@@ -6922,6 +6922,7 @@ impl Renderer {
                     seen_cells.clear();
                     let max_eff_d = params.far + 64.0;
                     let max_eff_d_sq = max_eff_d * max_eff_d;
+                    let effect_meshes = models.effect_meshes();
                     for q in models.effect_quads() {
                         // Accept additive (dest=2/4, src=2), alpha-blended glowing orbs/flares (dest=6),
                         // and opaque/self-lit lamp effects (dest=1/3/7/9, e.g. City of Raging Tides lamps).
@@ -6930,8 +6931,15 @@ impl Renderer {
                             || q.destination_blend == 4;
                         let is_alpha_emissive = !is_additive;
 
-                        let (center, extent, vert_rgba, tex_name, mat_emissive) =
-                            if let Some(ref mesh) = q.mesh {
+                        let mesh = match q.mesh_index {
+                            Some(index) => match effect_meshes.get(index as usize) {
+                                Some(mesh) => Some(mesh),
+                                None => continue,
+                            },
+                            None => None,
+                        };
+                        let (center, extent, vert_rgba, mat_emissive) =
+                            if let Some(mesh) = mesh {
                                 if mesh.vertices.is_empty() {
                                     continue;
                                 }
@@ -6958,7 +6966,7 @@ impl Renderer {
                                         )
                                     })
                                     .unwrap_or(glam::Vec3::ZERO);
-                                (c, ext, q.color, mesh.texture.as_ref(), em)
+                                (c, ext, q.color, em)
                             } else {
                                 let p0 = glam::Vec3::from_array(q.positions[0]);
                                 if (p0.x - camera.pos.x).abs() > max_eff_d
@@ -6983,7 +6991,7 @@ impl Renderer {
                                 } else {
                                     q.color
                                 };
-                                (c, ext, rgba, q.texture.as_ref(), glam::Vec3::ZERO)
+                                (c, ext, rgba, glam::Vec3::ZERO)
                             };
 
                         if !center.is_finite() {
@@ -6992,7 +7000,7 @@ impl Renderer {
                         if center.distance_squared(camera.pos) > max_eff_d_sq {
                             continue;
                         }
-                        let is_mesh = q.mesh.is_some();
+                        let is_mesh = q.mesh_index.is_some();
                         let a = if is_mesh {
                             vert_rgba[3].clamp(0.45, 1.0)
                         } else {
@@ -7001,8 +7009,9 @@ impl Renderer {
                         if !is_mesh && a < (if is_additive { 0.02 } else { 0.03 }) {
                             continue;
                         }
-                        let raw_tex =
-                            glam::Vec3::from_array(models.effect_texture_emissive(tex_name));
+                        let raw_tex = glam::Vec3::from_array(
+                            models.effect_texture_emissive_id(q.texture_id),
+                        );
                         let tex_rgb = if raw_tex.x.max(raw_tex.y).max(raw_tex.z) < 0.05 {
                             glam::Vec3::ONE
                         } else {
