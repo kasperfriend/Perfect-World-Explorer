@@ -543,18 +543,38 @@ impl Raywatcher {
         ui.heading("Volumetric god rays");
         ui.checkbox(&mut settings.godrays_enabled, "Enable independent volumetric god rays")
             .on_hover_text("Separate celestial scattering from canopy fog. Uses shared light visibility; its distance and intensity do not affect fog.");
-        ui.add(egui::Slider::new(&mut settings.godrays_intensity, 0.0..=4.0).text("God-ray intensity"));
-        ui.add(egui::Slider::new(&mut settings.godrays_medium_density, 0.0..=0.002).text("God-ray medium density").step_by(0.00002));
-        ui.add(egui::Slider::new(&mut settings.godrays_medium_height, 128.0..=2048.0).text("God-ray medium height").step_by(32.0));
-        ui.add(egui::Slider::new(&mut settings.godrays_max_distance, godrays::MIN_DISTANCE..=godrays::MAX_DISTANCE)
-            .text("God-ray max distance (world units)").step_by(64.0));
+        ui.add(
+            egui::Slider::new(&mut settings.godrays_intensity, 0.0..=4.0).text("God-ray intensity"),
+        );
+        ui.add(
+            egui::Slider::new(&mut settings.godrays_medium_density, 0.0..=0.002)
+                .text("God-ray medium density")
+                .step_by(0.00002),
+        );
+        ui.add(
+            egui::Slider::new(&mut settings.godrays_medium_height, 128.0..=2048.0)
+                .text("God-ray medium height")
+                .step_by(32.0),
+        );
+        ui.add(
+            egui::Slider::new(
+                &mut settings.godrays_max_distance,
+                godrays::MIN_DISTANCE..=godrays::MAX_DISTANCE,
+            )
+            .text("God-ray max distance (world units)")
+            .step_by(64.0),
+        );
         ui.horizontal(|ui| {
             ui.label("God-ray quality");
             egui::ComboBox::from_id_source("raywatcher_godrays_quality")
                 .selected_text(settings.godrays_quality.label())
                 .show_ui(ui, |ui| {
                     for quality in godrays::GodRayQuality::ALL {
-                        ui.selectable_value(&mut settings.godrays_quality, quality, quality.label());
+                        ui.selectable_value(
+                            &mut settings.godrays_quality,
+                            quality,
+                            quality.label(),
+                        );
                     }
                 });
         });
@@ -854,20 +874,44 @@ impl Raywatcher {
         .expect("writing Raywatcher settings into String is infallible");
         writeln!(out, "debug_view={}", self.settings.debug_view.token())
             .expect("writing Raywatcher settings into String is infallible");
-        writeln!(out, "godrays_enabled={}", u8::from(self.settings.godrays_enabled))
-            .expect("writing Raywatcher settings into String is infallible");
+        writeln!(
+            out,
+            "godrays_enabled={}",
+            u8::from(self.settings.godrays_enabled)
+        )
+        .expect("writing Raywatcher settings into String is infallible");
         writeln!(out, "godrays_intensity={}", self.settings.godrays_intensity)
             .expect("writing Raywatcher settings into String is infallible");
-        writeln!(out, "godrays_medium_density={}", self.settings.godrays_medium_density)
-            .expect("writing Raywatcher settings into String is infallible");
-        writeln!(out, "godrays_medium_height={}", self.settings.godrays_medium_height)
-            .expect("writing Raywatcher settings into String is infallible");
-        writeln!(out, "godrays_max_distance={}", self.settings.godrays_max_distance)
-            .expect("writing Raywatcher settings into String is infallible");
-        writeln!(out, "godrays_quality={}", self.settings.godrays_quality.token())
-            .expect("writing Raywatcher settings into String is infallible");
-        writeln!(out, "godrays_moon_enabled={}", u8::from(self.settings.godrays_moon_enabled))
-            .expect("writing Raywatcher settings into String is infallible");
+        writeln!(
+            out,
+            "godrays_medium_density={}",
+            self.settings.godrays_medium_density
+        )
+        .expect("writing Raywatcher settings into String is infallible");
+        writeln!(
+            out,
+            "godrays_medium_height={}",
+            self.settings.godrays_medium_height
+        )
+        .expect("writing Raywatcher settings into String is infallible");
+        writeln!(
+            out,
+            "godrays_max_distance={}",
+            self.settings.godrays_max_distance
+        )
+        .expect("writing Raywatcher settings into String is infallible");
+        writeln!(
+            out,
+            "godrays_quality={}",
+            self.settings.godrays_quality.token()
+        )
+        .expect("writing Raywatcher settings into String is infallible");
+        writeln!(
+            out,
+            "godrays_moon_enabled={}",
+            u8::from(self.settings.godrays_moon_enabled)
+        )
+        .expect("writing Raywatcher settings into String is infallible");
         writeln!(
             out,
             "canopy_fog_enabled={}",
@@ -912,12 +956,20 @@ impl Raywatcher {
             self.settings.canopy_fog_start_distance
         )
         .expect("writing Raywatcher settings into String is infallible");
-        writeln!(out, "canopy_fog_lowland={}", self.settings.canopy_fog_lowland)
-            .expect("writing Raywatcher settings into String is infallible");
+        writeln!(
+            out,
+            "canopy_fog_lowland={}",
+            self.settings.canopy_fog_lowland
+        )
+        .expect("writing Raywatcher settings into String is infallible");
         writeln!(out, "canopy_fog_haze={}", self.settings.canopy_fog_haze)
             .expect("writing Raywatcher settings into String is infallible");
-        writeln!(out, "canopy_fog_pockets={}", self.settings.canopy_fog_pockets)
-            .expect("writing Raywatcher settings into String is infallible");
+        writeln!(
+            out,
+            "canopy_fog_pockets={}",
+            self.settings.canopy_fog_pockets
+        )
+        .expect("writing Raywatcher settings into String is infallible");
         writeln!(
             out,
             "canopy_shaft_strength={}",
@@ -1016,13 +1068,27 @@ impl Raywatcher {
         if let Some(v) = get("debug_view").and_then(|v| DebugView::parse(&v)) {
             s.debug_view = v;
         }
-        if let Some(v) = get("godrays_enabled").and_then(parse_flag) { s.godrays_enabled = v; }
-        if let Some(v) = get("godrays_intensity").and_then(|v| v.parse::<f32>().ok()) { s.godrays_intensity = v; }
-        if let Some(v) = get("godrays_medium_density").and_then(|v| v.parse::<f32>().ok()) { s.godrays_medium_density = v; }
-        if let Some(v) = get("godrays_medium_height").and_then(|v| v.parse::<f32>().ok()) { s.godrays_medium_height = v; }
-        if let Some(v) = get("godrays_max_distance").and_then(|v| v.parse::<f32>().ok()) { s.godrays_max_distance = v; }
-        if let Some(v) = get("godrays_quality").and_then(|v| godrays::GodRayQuality::parse(&v)) { s.godrays_quality = v; }
-        if let Some(v) = get("godrays_moon_enabled").and_then(parse_flag) { s.godrays_moon_enabled = v; }
+        if let Some(v) = get("godrays_enabled").and_then(parse_flag) {
+            s.godrays_enabled = v;
+        }
+        if let Some(v) = get("godrays_intensity").and_then(|v| v.parse::<f32>().ok()) {
+            s.godrays_intensity = v;
+        }
+        if let Some(v) = get("godrays_medium_density").and_then(|v| v.parse::<f32>().ok()) {
+            s.godrays_medium_density = v;
+        }
+        if let Some(v) = get("godrays_medium_height").and_then(|v| v.parse::<f32>().ok()) {
+            s.godrays_medium_height = v;
+        }
+        if let Some(v) = get("godrays_max_distance").and_then(|v| v.parse::<f32>().ok()) {
+            s.godrays_max_distance = v;
+        }
+        if let Some(v) = get("godrays_quality").and_then(|v| godrays::GodRayQuality::parse(&v)) {
+            s.godrays_quality = v;
+        }
+        if let Some(v) = get("godrays_moon_enabled").and_then(parse_flag) {
+            s.godrays_moon_enabled = v;
+        }
         if let Some(v) = get("canopy_fog_enabled").and_then(parse_flag) {
             s.canopy_fog_enabled = v;
         }
@@ -1057,9 +1123,15 @@ impl Raywatcher {
         if let Some(v) = get("canopy_fog_start_distance").and_then(|v| v.parse().ok()) {
             s.canopy_fog_start_distance = v;
         }
-        if let Some(v) = get("canopy_fog_lowland").and_then(|v| v.parse().ok()) { s.canopy_fog_lowland = v; }
-        if let Some(v) = get("canopy_fog_haze").and_then(|v| v.parse().ok()) { s.canopy_fog_haze = v; }
-        if let Some(v) = get("canopy_fog_pockets").and_then(|v| v.parse().ok()) { s.canopy_fog_pockets = v; }
+        if let Some(v) = get("canopy_fog_lowland").and_then(|v| v.parse().ok()) {
+            s.canopy_fog_lowland = v;
+        }
+        if let Some(v) = get("canopy_fog_haze").and_then(|v| v.parse().ok()) {
+            s.canopy_fog_haze = v;
+        }
+        if let Some(v) = get("canopy_fog_pockets").and_then(|v| v.parse().ok()) {
+            s.canopy_fog_pockets = v;
+        }
         if let Some(v) = get("canopy_shaft_strength")
             .or_else(|| get("canopy_shaft_intensity"))
             .and_then(|v| v.parse().ok())
