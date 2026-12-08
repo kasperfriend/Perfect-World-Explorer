@@ -2307,16 +2307,14 @@ fn fs(input: VOut) -> @location(0) vec4<f32> {
     let y0 = f32(clamp(base.y - 1, 0, fog_dim.y - 1)) - fog_pos.y;
     let y1 = f32(clamp(base.y, 0, fog_dim.y - 1)) - fog_pos.y;
     let y2 = f32(clamp(base.y + 1, 0, fog_dim.y - 1)) - fog_pos.y;
-    let spatial_x = array<f32, 3>(
-        exp(-0.5 * x0 * x0),
-        exp(-0.5 * x1 * x1),
-        exp(-0.5 * x2 * x2),
-    );
-    let spatial_y = array<f32, 3>(
-        exp(-0.5 * y0 * y0),
-        exp(-0.5 * y1 * y1),
-        exp(-0.5 * y2 * y2),
-    );
+    // Select the three axis taps without dynamically indexing a local
+    // WGSL array. This remains valid on the Naga version used by wgpu 0.19.
+    let spatial_x0 = exp(-0.5 * x0 * x0);
+    let spatial_x1 = exp(-0.5 * x1 * x1);
+    let spatial_x2 = exp(-0.5 * x2 * x2);
+    let spatial_y0 = exp(-0.5 * y0 * y0);
+    let spatial_y1 = exp(-0.5 * y1 * y1);
+    let spatial_y2 = exp(-0.5 * y2 * y2);
     var scatter = vec3<f32>(0.0);
     var transmittance = 0.0;
     var weight_sum = 0.0;
@@ -2332,7 +2330,17 @@ fn fs(input: VOut) -> @location(0) vec4<f32> {
             } else if (center_depth > 0.0 && tap_depth <= 0.0) {
                 continue;
             }
-            let spatial = spatial_x[u32(dx + 1)] * spatial_y[u32(dy + 1)];
+            let spatial_x = select(
+                select(spatial_x0, spatial_x1, dx == 0),
+                spatial_x2,
+                dx == 1,
+            );
+            let spatial_y = select(
+                select(spatial_y0, spatial_y1, dy == 0),
+                spatial_y2,
+                dy == 1,
+            );
+            let spatial = spatial_x * spatial_y;
             let depth_weight = select(1.0, exp(-relative_depth * 48.0), center_depth > 0.0);
             let weight = spatial * depth_weight;
             let value = textureLoad(fog_layer, tap, 0);
@@ -2788,13 +2796,11 @@ mod tests {
             "HG phase is constant per pixel ray"
         );
         let sun_branch = loop_body.find("if sun_on {").expect("sun branch");
-        assert!(loop_body[sun_branch..]
-            .find("let sun_uv = map_uv(")
-            .is_some());
+        assert!(loop_body[sun_branch..].contains("let sun_uv = sun_uv_origin + sun_uv_step * t;"));
+        assert!(!loop_body[sun_branch..].contains("map_uv("));
         let moon_branch = loop_body.find("if moon_on {").expect("moon branch");
-        assert!(loop_body[moon_branch..]
-            .find("let moon_uv = map_uv(")
-            .is_some());
+        assert!(loop_body[moon_branch..].contains("let moon_uv = moon_uv_origin + moon_uv_step * t;"));
+        assert!(!loop_body[moon_branch..].contains("map_uv("));
         assert!(
             before_loop.contains("let start_distance = clamp(fog.map_data.z, 0.0, max_distance)")
         );
