@@ -14125,13 +14125,13 @@ mod tests {
             .flat_map(|element| element.meshes())
             .map(|mesh| mesh.vertices.len())
             .sum();
-        let textures: Vec<&str> = models
+        let textures: Vec<String> = models
             .iter()
             .flat_map(|element| element.meshes())
             .map(|mesh| effect_texture_path(mesh.texture_id).unwrap_or_default())
             .collect();
         assert_eq!(
-            textures.first().copied(),
+            textures.first().map(String::as_str),
             Some("gfx/models/盆景/textures/邢盆景水晶.dds"),
             "the skin's one map lives under `textures/`, not `tex_<stem>/`: {textures:?}"
         );
