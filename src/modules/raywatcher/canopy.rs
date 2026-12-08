@@ -2383,7 +2383,7 @@ mod tests {
     }
 
     #[test]
-    fn fog_march_integrates_complete_jittered_segments_and_builds_distance() {
+    fn fog_march_integrates_deterministic_segments_and_builds_distance() {
         assert!(gpu::CANOPY_SHADER.contains("let t1 = start_distance + range * pow(u1, 1.65)"));
         assert!(gpu::CANOPY_SHADER.contains("var segment_start = start_distance;"));
         assert!(gpu::CANOPY_SHADER.contains("let t = 0.5 * (t0 + t1);"));
