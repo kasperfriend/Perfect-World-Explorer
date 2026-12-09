@@ -207,6 +207,11 @@ def migrate_text(source: str) -> str:
         r"\1\2",
         source,
     )
+    source = re.sub(
+        r"(\.request_device\s*\(\s*&?[A-Za-z_]\w*)\s*,\s*None(\s*\))",
+        r"\1\2",
+        source,
+    )
     source = map_structs(
         source,
         "InstanceDescriptor",
