@@ -334,8 +334,8 @@ fn minimap_matrix(x: f32, z: f32, range: f32) -> Mat4 {
     let eye = Vec3::new(x, 10000., z);
     // Game world +Z is north. Flip horizontal clip space because the
     // right-handed top-down view otherwise puts west on the right.
-    Mat4::orthographic_rh(range, -range, -range, range, 20000., 1.)
-        * Mat4::look_to_rh(eye, Vec3::NEG_Y, Vec3::Z)
+    glam::camera::rh::proj::directx::orthographic(range, -range, -range, range, 20000., 1.)
+        * glam::camera::rh::view::look_to_mat4(eye, Vec3::NEG_Y, Vec3::Z)
 }
 /// Screen-space rectangle a water plane's reflection or refraction render has to
 /// cover: the plane's own screen rectangle, grown by the largest distance the
@@ -1256,13 +1256,13 @@ impl GpuFrameProfiler {
 
     /// Process completed asynchronous mappings without waiting for the GPU.
     fn poll(&mut self, device: &wgpu::Device) {
-        device.poll(wgpu::Maintain::Poll);
+        device.poll(wgpu::PollType::Poll);
         while let Ok((index, success)) = self.completed_rx.try_recv() {
             let Some(slot) = self.slots.get_mut(index) else {
                 continue;
             };
             if success {
-                let mapped = slot.readback.slice(..).get_mapped_range();
+                let mapped = slot.readback.slice(..).get_mapped_range().expect("mapped buffer range");
                 let timestamps = std::array::from_fn(|query| {
                     let start = query * 8;
                     u64::from_ne_bytes(mapped[start..start + 8].try_into().unwrap())
@@ -3733,7 +3733,7 @@ impl Renderer {
             let sampler = std::sync::Arc::new(device.create_sampler(&wgpu::SamplerDescriptor {
                 mag_filter: wgpu::FilterMode::Linear,
                 min_filter: wgpu::FilterMode::Linear,
-                mipmap_filter: wgpu::FilterMode::Linear,
+                mipmap_filter: wgpu::MipmapFilterMode::Linear,
                 anisotropy_clamp: 16,
                 ..Default::default()
             }));
@@ -3923,7 +3923,7 @@ impl Renderer {
         t.materials.release_gpu_source();
         t.heights.trim();
         queue.submit(std::iter::empty());
-        device.poll(wgpu::Maintain::Wait);
+        device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None }).unwrap();
         let (pipeline, scenery_pipeline, sdr_blend_pipeline) = if let Some(resources) =
             shared.as_ref()
         {
@@ -3939,8 +3939,8 @@ impl Renderer {
             });
             let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: None,
-                bind_group_layouts: &[&layout],
-                push_constant_ranges: &[],
+                bind_group_layouts: &[Some(&layout)],
+                immediate_size: 0,
             });
             const ATTR: [wgpu::VertexAttribute; 7] = wgpu::vertex_attr_array![0=>Float32x3,1=>Float32x3,2=>Float32x2,3=>Float32x4,4=>Float32,5=>Uint32,7=>Uint32];
             let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -3948,16 +3948,19 @@ impl Renderer {
                 layout: Some(&pl),
                 vertex: wgpu::VertexState {
                     module: &shader,
-                    entry_point: "vs",
-                    buffers: &[wgpu::VertexBufferLayout {
+                    entry_point: Some("vs"),
+                compilation_options: Default::default(),
+                    buffers: &[Some(wgpu::VertexBufferLayout {
                         array_stride: std::mem::size_of::<Vertex>() as u64,
                         step_mode: wgpu::VertexStepMode::Vertex,
                         attributes: &ATTR,
-                    }],
+            cache: None,
+                    })],
                 },
                 fragment: Some(wgpu::FragmentState {
                     module: &shader,
-                    entry_point: "fs",
+                    entry_point: Some("fs"),
+                compilation_options: Default::default(),
                     targets: &[Some(wgpu::ColorTargetState {
                         format,
                         blend: None,
@@ -3970,13 +3973,13 @@ impl Renderer {
                 },
                 depth_stencil: Some(wgpu::DepthStencilState {
                     format: wgpu::TextureFormat::Depth32Float,
-                    depth_write_enabled: true,
-                    depth_compare: wgpu::CompareFunction::Greater,
+                    depth_write_enabled: Some(true),
+                    depth_compare: Some(wgpu::CompareFunction::Greater),
                     stencil: Default::default(),
                     bias: Default::default(),
                 }),
                 multisample: Default::default(),
-                multiview: None,
+                multiview_mask: None,
             });
             // Static scenery shares the client's single depth buffer with the
             // terrain, which is submitted first (`terrain_end..local_end`). Under
@@ -3992,16 +3995,19 @@ impl Renderer {
                 layout: Some(&pl),
                 vertex: wgpu::VertexState {
                     module: &shader,
-                    entry_point: "vs",
-                    buffers: &[wgpu::VertexBufferLayout {
+                    entry_point: Some("vs"),
+                compilation_options: Default::default(),
+                    buffers: &[Some(wgpu::VertexBufferLayout {
                         array_stride: std::mem::size_of::<Vertex>() as u64,
                         step_mode: wgpu::VertexStepMode::Vertex,
                         attributes: &ATTR,
-                    }],
+            cache: None,
+                    })],
                 },
                 fragment: Some(wgpu::FragmentState {
                     module: &shader,
-                    entry_point: "fs",
+                    entry_point: Some("fs"),
+                compilation_options: Default::default(),
                     targets: &[Some(wgpu::ColorTargetState {
                         format,
                         // Baked scenery is an alpha-test cutout, not a blend. The
@@ -4029,13 +4035,13 @@ impl Renderer {
                 },
                 depth_stencil: Some(wgpu::DepthStencilState {
                     format: wgpu::TextureFormat::Depth32Float,
-                    depth_write_enabled: true,
-                    depth_compare: wgpu::CompareFunction::GreaterEqual,
+                    depth_write_enabled: Some(true),
+                    depth_compare: Some(wgpu::CompareFunction::GreaterEqual),
                     stencil: Default::default(),
                     bias: Default::default(),
                 }),
                 multisample: Default::default(),
-                multiview: None,
+                multiview_mask: None,
             });
             // The client's baked-water law, for the one band the cutout above
             // renders wrong. The `.sdr.` water/lava curtains (the downward-scroll
@@ -4059,16 +4065,19 @@ impl Renderer {
                     layout: Some(&pl),
                     vertex: wgpu::VertexState {
                         module: &shader,
-                        entry_point: "vs",
-                        buffers: &[wgpu::VertexBufferLayout {
+                        entry_point: Some("vs"),
+                compilation_options: Default::default(),
+                        buffers: &[Some(wgpu::VertexBufferLayout {
                             array_stride: std::mem::size_of::<Vertex>() as u64,
                             step_mode: wgpu::VertexStepMode::Vertex,
                             attributes: &ATTR,
-                        }],
+            cache: None,
+                        })],
                     },
                     fragment: Some(wgpu::FragmentState {
                         module: &shader,
-                        entry_point: "fs_sdr",
+                        entry_point: Some("fs_sdr"),
+                compilation_options: Default::default(),
                         targets: &[Some(wgpu::ColorTargetState {
                             format,
                             blend: Some(wgpu::BlendState {
@@ -4092,13 +4101,13 @@ impl Renderer {
                     },
                     depth_stencil: Some(wgpu::DepthStencilState {
                         format: wgpu::TextureFormat::Depth32Float,
-                        depth_write_enabled: false,
-                        depth_compare: wgpu::CompareFunction::GreaterEqual,
+                        depth_write_enabled: Some(false),
+                        depth_compare: Some(wgpu::CompareFunction::GreaterEqual),
                         stencil: Default::default(),
                         bias: Default::default(),
                     }),
                     multisample: Default::default(),
-                    multiview: None,
+                    multiview_mask: None,
                 });
             (
                 std::sync::Arc::new(pipeline),
@@ -5177,6 +5186,8 @@ impl Renderer {
                         g: 0.32,
                         b: 0.48,
                         a: 1.,
+                        depth_slice: None,
+                    multiview_mask: None,
                     })),
                     store: wgpu::StoreOp::Store,
                 },
@@ -5239,6 +5250,8 @@ impl Renderer {
                 ops: wgpu::Operations {
                     load: wgpu::LoadOp::Load,
                     store: wgpu::StoreOp::Store,
+                        depth_slice: None,
+                    multiview_mask: None,
                 },
             })],
             depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
@@ -5400,6 +5413,8 @@ impl Renderer {
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Load,
                         store: wgpu::StoreOp::Store,
+                        depth_slice: None,
+                    multiview_mask: None,
                     },
                 })],
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
@@ -5453,6 +5468,8 @@ impl Renderer {
                         ops: wgpu::Operations {
                             load: wgpu::LoadOp::Load,
                             store: wgpu::StoreOp::Store,
+                        depth_slice: None,
+                    multiview_mask: None,
                         },
                     }),
                     Some(wgpu::RenderPassColorAttachment {
@@ -5461,6 +5478,7 @@ impl Renderer {
                         ops: wgpu::Operations {
                             load: wgpu::LoadOp::Load,
                             store: wgpu::StoreOp::Store,
+                        depth_slice: None,
                         },
                     }),
                 ],
@@ -5558,8 +5576,8 @@ impl Renderer {
         let matrix = if full_world {
             let w = self.world_width as f32 * self.world_spacing;
             let h = self.world_height as f32 * self.world_spacing;
-            Mat4::orthographic_rh(w * 0.5, -w * 0.5, -h * 0.5, h * 0.5, 20000., 1.)
-                * Mat4::look_to_rh(Vec3::new(0., 10000., 0.), Vec3::NEG_Y, Vec3::Z)
+            glam::camera::rh::proj::directx::orthographic(w * 0.5, -w * 0.5, -h * 0.5, h * 0.5, 20000., 1.)
+                * glam::camera::rh::view::look_to_mat4(Vec3::new(0., 10000., 0.), Vec3::NEG_Y, Vec3::Z)
         } else {
             minimap_matrix(camera.pos.x, camera.pos.z, range)
         };
@@ -5647,6 +5665,8 @@ impl Renderer {
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Load,
                         store: wgpu::StoreOp::Store,
+                        depth_slice: None,
+                    multiview_mask: None,
                     },
                 })],
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
@@ -6477,7 +6497,7 @@ impl Renderer {
                                 worker_output_format,
                                 std::sync::Arc::clone(&worker_pipelines),
                             );
-                            worker_device.poll(wgpu::Maintain::Wait);
+                            worker_device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None }).unwrap();
                             if let Some(error) =
                                 pollster::block_on(worker_device.pop_error_scope())
                             {
@@ -6500,7 +6520,7 @@ impl Renderer {
                                     worker_output_format,
                                     fallback_pipelines,
                                 );
-                                worker_device.poll(wgpu::Maintain::Wait);
+                                worker_device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None }).unwrap();
                                 if let Some(fallback_error) =
                                     pollster::block_on(worker_device.pop_error_scope())
                                 {
@@ -6674,6 +6694,8 @@ impl Renderer {
                         ops: wgpu::Operations {
                             load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
                             store: wgpu::StoreOp::Store,
+                        depth_slice: None,
+                    multiview_mask: None,
                         },
                     })],
                     depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
@@ -7636,6 +7658,8 @@ impl Renderer {
                         ops: wgpu::Operations {
                             load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
                             store: wgpu::StoreOp::Store,
+                        depth_slice: None,
+                    multiview_mask: None,
                         },
                     }),
                     Some(wgpu::RenderPassColorAttachment {
@@ -7644,6 +7668,7 @@ impl Renderer {
                         ops: wgpu::Operations {
                             load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
                             store: wgpu::StoreOp::Store,
+                        depth_slice: None,
                         },
                     }),
                 ],
@@ -8783,7 +8808,7 @@ impl Camera {
         Vec3::new(s * cp, sp, -c * cp)
     }
     fn view_matrix(&self) -> Mat4 {
-        Mat4::look_to_rh(self.pos, self.direction(), Vec3::Y)
+        glam::camera::rh::view::look_to_mat4(self.pos, self.direction(), Vec3::Y)
     }
     fn projection_matrix(&self, w: u32, h: u32, far: f32) -> Mat4 {
         // Client world is left-handed; a right-handed view must reverse screen X.
@@ -8793,7 +8818,7 @@ impl Camera {
         // uses. Every upscaler is told the same three numbers through
         // `CameraLens`, so their depth linearisation matches this matrix.
         Mat4::from_scale(Vec3::new(-1., 1., 1.))
-            * Mat4::perspective_rh(
+            * glam::camera::rh::proj::directx::perspective(
                 CAMERA_FOV_Y_RADIANS,
                 w as f32 / h.max(1) as f32,
                 far,
@@ -9751,7 +9776,7 @@ async fn adapter(
                 // indirect draw per batch when it does not.
                 required_features: a.features()
                     & (wgpu::Features::TEXTURE_COMPRESSION_BC
-                        | wgpu::Features::MULTI_DRAW_INDIRECT
+                        | wgpu::Features::empty()
                         | wgpu::Features::INDIRECT_FIRST_INSTANCE
                         | wgpu::Features::TIMESTAMP_QUERY),
                 required_limits,
@@ -13200,6 +13225,8 @@ if settings.upscaling!=crate::UpscaleMethod::Off || settings.frame_generation!=c
                                                 ops: wgpu::Operations {
                                                     load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
                                                     store: wgpu::StoreOp::Store,
+                        depth_slice: None,
+                    multiview_mask: None,
                                                 },
                                             })],
                                             depth_stencil_attachment: None,
@@ -13399,7 +13426,7 @@ if settings.upscaling!=crate::UpscaleMethod::Off || settings.frame_generation!=c
                             if let Some(profiler) = gpu_frame_profiler.as_mut() {
                                 profiler.report();
                             }
-                            if software_adapter { renderer.device.poll(wgpu::Maintain::Wait); }
+                            if software_adapter { renderer.device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None }).unwrap(); }
                         }
                 }
                 _ => {}
@@ -13498,7 +13525,7 @@ if settings.upscaling!=crate::UpscaleMethod::Off || settings.frame_generation!=c
                             // detached texture arrays to the device-scoped pool.
                             // Poll without waiting so completed backend references
                             // can retire before a later map asks to reuse them.
-                            renderer.device.poll(wgpu::Maintain::Poll);
+                            renderer.device.poll(wgpu::PollType::Poll);
                             {
                                     // Stop any whole-world object preload tied to
                                     // the old map before replacing its scene.
@@ -13911,15 +13938,15 @@ fn read_target_pixels(
     );
     let mut e = renderer.device.create_command_encoder(&Default::default());
     e.copy_texture_to_buffer(
-        wgpu::ImageCopyTexture {
+        wgpu::TexelCopyTextureInfo {
             texture: target,
             mip_level: 0,
             origin: wgpu::Origin3d::ZERO,
             aspect: wgpu::TextureAspect::All,
         },
-        wgpu::ImageCopyBuffer {
+        wgpu::TexelCopyBufferInfo {
             buffer: &buffer,
-            layout: wgpu::ImageDataLayout {
+            layout: wgpu::TexelCopyBufferLayout {
                 offset: 0,
                 bytes_per_row: Some(row),
                 rows_per_image: Some(height),
@@ -13938,11 +13965,11 @@ fn read_target_pixels(
             eprintln!("[GPU] readback result receiver disconnected before mapping completed");
         }
     });
-    renderer.device.poll(wgpu::Maintain::Wait);
+    renderer.device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None }).unwrap();
     rx.recv()
         .map_err(|e| e.to_string())?
         .map_err(|e| e.to_string())?;
-    let bytes = buffer.slice(..).get_mapped_range().to_vec();
+    let bytes = buffer.slice(..).get_mapped_range().expect("mapped buffer range").to_vec();
     Ok(bytes)
 }
 
@@ -14188,6 +14215,9 @@ pub fn preview(
             let view = target.create_view(&Default::default());
             let raw = target.create_view(&wgpu::TextureViewDescriptor {
                 format: Some(fmt.remove_srgb_suffix()),
+
+                usage: None,
+
                 ..Default::default()
             });
             let matrix = cam.matrix(width, height, cam.far);
@@ -14245,6 +14275,9 @@ pub fn preview(
         &target.create_view(&Default::default()),
         &target.create_view(&wgpu::TextureViewDescriptor {
             format: Some(fmt.remove_srgb_suffix()),
+
+            usage: None,
+
             ..Default::default()
         }),
         matrix,
@@ -14277,15 +14310,15 @@ pub fn preview(
     );
     let mut e = renderer.device.create_command_encoder(&Default::default());
     e.copy_texture_to_buffer(
-        wgpu::ImageCopyTexture {
+        wgpu::TexelCopyTextureInfo {
             texture: &target,
             mip_level: 0,
             origin: wgpu::Origin3d::ZERO,
             aspect: wgpu::TextureAspect::All,
         },
-        wgpu::ImageCopyBuffer {
+        wgpu::TexelCopyBufferInfo {
             buffer: &buffer,
-            layout: wgpu::ImageDataLayout {
+            layout: wgpu::TexelCopyBufferLayout {
                 offset: 0,
                 bytes_per_row: Some(row),
                 rows_per_image: Some(height),
@@ -14304,11 +14337,11 @@ pub fn preview(
             eprintln!("[GPU] readback result receiver disconnected before mapping completed");
         }
     });
-    renderer.device.poll(wgpu::Maintain::Wait);
+    renderer.device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None }).unwrap();
     rx.recv()
         .map_err(|e| e.to_string())?
         .map_err(|e| e.to_string())?;
-    let bytes = buffer.slice(..).get_mapped_range();
+    let bytes = buffer.slice(..).get_mapped_range().expect("mapped buffer range");
     let file = std::fs::File::create(path).map_err(|e| e.to_string())?;
     let mut encoder = png::Encoder::new(std::io::BufWriter::new(file), width, height);
     encoder.set_color(png::ColorType::Rgba);
@@ -14414,8 +14447,8 @@ mod water_batch_tests {
         let direction = |yaw: f32| Vec3::new(yaw.sin(), 0., -yaw.cos());
         let matrix = |yaw: f32| {
             Mat4::from_scale(Vec3::new(-1., 1., 1.))
-                * Mat4::perspective_rh(70f32.to_radians(), 1., 32000., 1.)
-                * Mat4::look_to_rh(pos, direction(yaw), Vec3::Y)
+                * glam::camera::rh::proj::directx::perspective(70f32.to_radians(), 1., 32000., 1.)
+                * glam::camera::rh::view::look_to_mat4(pos, direction(yaw), Vec3::Y)
         };
         let north = pos + Vec3::Z * 100.;
         let east = north + Vec3::X * 30.;
@@ -14442,7 +14475,7 @@ mod water_batch_tests {
     }
     #[test]
     fn projection_mirroring_preserves_reversed_depth() {
-        let normal = Mat4::perspective_rh(70f32.to_radians(), 1., 32000., 1.);
+        let normal = glam::camera::rh::proj::directx::perspective(70f32.to_radians(), 1., 32000., 1.);
         let mirrored = Mat4::from_scale(Vec3::new(-1., 1., 1.)) * normal;
         for p in [Vec3::new(1., 2., -20.), Vec3::new(-3., 0., -1000.)] {
             let a = normal.project_point3(p);
@@ -14465,14 +14498,14 @@ mod water_batch_tests {
     fn full_map_projection_agrees_with_client_tile_coordinates() {
         let width = 8192.;
         let height = 11264.;
-        let m = Mat4::orthographic_rh(
+        let m = glam::camera::rh::proj::directx::orthographic(
             width * 0.5,
             -width * 0.5,
             -height * 0.5,
             height * 0.5,
             20000.,
             1.,
-        ) * Mat4::look_to_rh(Vec3::new(0., 10000., 0.), Vec3::NEG_Y, Vec3::Z);
+        ) * glam::camera::rh::view::look_to_mat4(Vec3::new(0., 10000., 0.), Vec3::NEG_Y, Vec3::Z);
         let nav = crate::navigation::MapSpace {
             width: 4096,
             height: 5632,
@@ -14492,12 +14525,12 @@ mod water_batch_tests {
     }
     #[test]
     fn reversed_depth_keeps_far_surface_precision() {
-        let projection = Mat4::perspective_rh(70f32.to_radians(), 1., 32000., 1.);
+        let projection = glam::camera::rh::proj::directx::perspective(70f32.to_radians(), 1., 32000., 1.);
         let depth = |z: f32| projection.project_point3(Vec3::new(0., 0., -z)).z;
         assert!((depth(1.) - 1.).abs() < 1e-6);
         assert!(depth(32000.).abs() < 1e-6);
         assert!(depth(5000.) > depth(5000.01));
-        let forward = Mat4::perspective_rh(70f32.to_radians(), 1., 1., 32000.);
+        let forward = glam::camera::rh::proj::directx::perspective(70f32.to_radians(), 1., 1., 32000.);
         let d = |z: f32| forward.project_point3(Vec3::new(0., 0., -z)).z;
         assert!(
             (0..1000).any(|i| {
@@ -14509,8 +14542,8 @@ mod water_batch_tests {
     }
     #[test]
     fn conservative_water_frustum() {
-        let m = Mat4::perspective_rh(70f32.to_radians(), 1., 1., 100.)
-            * Mat4::look_to_rh(
+        let m = glam::camera::rh::proj::directx::perspective(70f32.to_radians(), 1., 1., 100.)
+            * glam::camera::rh::view::look_to_mat4(
                 Vec3::new(0., 10., 0.),
                 Vec3::new(0., -0.3, -1.).normalize(),
                 Vec3::Y,
@@ -14552,8 +14585,8 @@ mod frame_snapshot_tests {
     fn fog_depth_probe_reports_camera_space_window_depth_and_fog_factor() {
         let eye = Vec3::new(0., 100., 0.);
         let matrix = Mat4::from_scale(Vec3::new(-1., 1., 1.))
-            * Mat4::perspective_rh(CAMERA_FOV_Y_RADIANS, 16. / 9., 16000., CAMERA_NEAR)
-            * Mat4::look_to_rh(eye, Vec3::NEG_Z, Vec3::Y);
+            * glam::camera::rh::proj::directx::perspective(CAMERA_FOV_Y_RADIANS, 16. / 9., 16000., CAMERA_NEAR)
+            * glam::camera::rh::view::look_to_mat4(eye, Vec3::NEG_Z, Vec3::Y);
         let probe = fog_depth_probe(
             matrix,
             [-100., 100., -100., -500.],
@@ -14929,8 +14962,8 @@ mod water_scissor_tests {
 
     /// A camera at `eye` looking along `direction`, with the frame's aspect.
     fn camera(eye: Vec3, direction: Vec3) -> Mat4 {
-        Mat4::perspective_rh(60f32.to_radians(), W as f32 / H as f32, 0.1, 20000.)
-            * Mat4::look_to_rh(eye, direction, Vec3::Y)
+        glam::camera::rh::proj::directx::perspective(60f32.to_radians(), W as f32 / H as f32, 0.1, 20000.)
+            * glam::camera::rh::view::look_to_mat4(eye, direction, Vec3::Y)
     }
 
     /// The plane's four corners in pixels, without any margin.

@@ -3329,7 +3329,7 @@ impl Pipelines {
         // retry the original WGSL route before giving up on the renderer.
         device.push_error_scope(wgpu::ErrorFilter::Validation);
         let cached = Self::build(device, true);
-        device.poll(wgpu::Maintain::Wait);
+        device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None }).unwrap();
         if let Some(error) = pollster::block_on(device.pop_error_scope()) {
             eprintln!(
                 "[Raywatcher] cached SPIR-V pipeline path rejected ({error}); retrying with WGSL"
@@ -3338,7 +3338,7 @@ impl Pipelines {
 
             device.push_error_scope(wgpu::ErrorFilter::Validation);
             let fallback = Self::build(device, false);
-            device.poll(wgpu::Maintain::Wait);
+            device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None }).unwrap();
             if let Some(fallback_error) = pollster::block_on(device.pop_error_scope()) {
                 panic!("Raywatcher WGSL pipeline fallback failed: {fallback_error}");
             }
@@ -3386,14 +3386,15 @@ impl Pipelines {
         });
         let gbuf_prep_pipeline = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("raywatcher gbuf prep"),
-            bind_group_layouts: &[&gbuf_prep_layout],
-            push_constant_ranges: &[],
+            bind_group_layouts: &[Some(&gbuf_prep_layout)],
+            immediate_size: 0,
         });
         let gbuf_prep = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
             label: Some("raywatcher gbuf prep"),
             layout: Some(&gbuf_prep_pipeline),
             module: &gbuf_prep_module,
-            entry_point: "gbuf_prep",
+        compilation_options: Default::default(),
+            entry_point: Some("gbuf_prep"),
         });
         let trace_module = create_shader_module("raywatcher trace", RAY_SHADER);
         let denoise_module = create_shader_module("raywatcher denoise", DENOISE_SHADER);
@@ -3505,14 +3506,15 @@ impl Pipelines {
         let screen_raster_copy_pipeline_layout =
             device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some("raywatcher full-resolution raster copy"),
-                bind_group_layouts: &[&screen_raster_copy_layout],
-                push_constant_ranges: &[],
+                bind_group_layouts: &[Some(&screen_raster_copy_layout)],
+                immediate_size: 0,
             });
         let screen_raster_copy = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
             label: Some("raywatcher full-resolution raster copy"),
             layout: Some(&screen_raster_copy_pipeline_layout),
             module: &screen_raster_copy_module,
-            entry_point: "copy_fullres",
+        compilation_options: Default::default(),
+            entry_point: Some("copy_fullres"),
         });
         let denoise_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("raywatcher denoise"),
@@ -3542,31 +3544,34 @@ impl Pipelines {
         });
         let trace_pipeline = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("raywatcher trace"),
-            bind_group_layouts: &[&trace_layout, &screen_raster_layout],
-            push_constant_ranges: &[],
+            bind_group_layouts: &[Some(&trace_layout), Some(&screen_raster_layout)],
+            immediate_size: 0,
         });
         let denoise_pipeline = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("raywatcher denoise"),
-            bind_group_layouts: &[&denoise_layout],
-            push_constant_ranges: &[],
+            bind_group_layouts: &[Some(&denoise_layout)],
+            immediate_size: 0,
         });
         let trace = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
             label: Some("raywatcher trace"),
             layout: Some(&trace_pipeline),
             module: &trace_module,
-            entry_point: "trace_pass",
+        compilation_options: Default::default(),
+            entry_point: Some("trace_pass"),
         });
         let temporal = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
             label: Some("raywatcher temporal"),
             layout: Some(&denoise_pipeline),
             module: &denoise_module,
-            entry_point: "temporal_pass",
+        compilation_options: Default::default(),
+            entry_point: Some("temporal_pass"),
         });
         let atrous = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
             label: Some("raywatcher atrous"),
             layout: Some(&denoise_pipeline),
             module: &denoise_module,
-            entry_point: "atrous_pass",
+        compilation_options: Default::default(),
+            entry_point: Some("atrous_pass"),
         });
         Self {
             gbuf_prep,
@@ -3940,6 +3945,9 @@ fn depth_plane(
     );
     let view = texture.create_view(&wgpu::TextureViewDescriptor {
         aspect: wgpu::TextureAspect::DepthOnly,
+
+        usage: None,
+
         ..Default::default()
     });
     (texture, view)
@@ -4173,20 +4181,23 @@ impl RaywatcherGpu {
         // pays pipeline compilation on its first visible frame.
         let blit_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("raywatcher blit"),
-            bind_group_layouts: &[&pipelines.blit_layout],
-            push_constant_ranges: &[],
+            bind_group_layouts: &[Some(&pipelines).blit_layout],
+            immediate_size: 0,
         });
         let blit_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("raywatcher blit"),
             layout: Some(&blit_pipeline_layout),
             vertex: wgpu::VertexState {
                 module: &pipelines.blit_module,
-                entry_point: "vs",
+                entry_point: Some("vs"),
+                compilation_options: Default::default(),
                 buffers: &[],
+            cache: None,
             },
             fragment: Some(wgpu::FragmentState {
                 module: &pipelines.blit_module,
-                entry_point: "fs",
+                entry_point: Some("fs"),
+                compilation_options: Default::default(),
                 targets: &[Some(wgpu::ColorTargetState {
                     format: COLOUR_FORMAT,
                     blend: None,
@@ -4196,7 +4207,7 @@ impl RaywatcherGpu {
             primitive: wgpu::PrimitiveState::default(),
             depth_stencil: None,
             multisample: wgpu::MultisampleState::default(),
-            multiview: None,
+            multiview_mask: None,
         });
         // RenderScale's destination can use the adapter's surface format
         // (commonly BGRA8 sRGB), not Raywatcher's internal RGBA16F format.
@@ -4208,12 +4219,15 @@ impl RaywatcherGpu {
                 layout: Some(&blit_pipeline_layout),
                 vertex: wgpu::VertexState {
                     module: &pipelines.blit_module,
-                    entry_point: "vs",
+                    entry_point: Some("vs"),
+                compilation_options: Default::default(),
                     buffers: &[],
+            cache: None,
                 },
                 fragment: Some(wgpu::FragmentState {
                     module: &pipelines.blit_module,
-                    entry_point: "fs",
+                    entry_point: Some("fs"),
+                compilation_options: Default::default(),
                     targets: &[Some(wgpu::ColorTargetState {
                         format: output_format,
                         blend: None,
@@ -4223,7 +4237,7 @@ impl RaywatcherGpu {
                 primitive: wgpu::PrimitiveState::default(),
                 depth_stencil: None,
                 multisample: wgpu::MultisampleState::default(),
-                multiview: None,
+                multiview_mask: None,
             })
         });
         // The normal RT composite target uses COLOUR_FORMAT too. Compile its
@@ -4232,20 +4246,23 @@ impl RaywatcherGpu {
         let composite_pipeline_layout =
             device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some("raywatcher composite"),
-                bind_group_layouts: &[&pipelines.composite_layout],
-                push_constant_ranges: &[],
+                bind_group_layouts: &[Some(&pipelines).composite_layout],
+                immediate_size: 0,
             });
         let composite_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("raywatcher composite"),
             layout: Some(&composite_pipeline_layout),
             vertex: wgpu::VertexState {
                 module: &pipelines.composite_module,
-                entry_point: "vs",
+                entry_point: Some("vs"),
+                compilation_options: Default::default(),
                 buffers: &[],
+            cache: None,
             },
             fragment: Some(wgpu::FragmentState {
                 module: &pipelines.composite_module,
-                entry_point: "fs",
+                entry_point: Some("fs"),
+                compilation_options: Default::default(),
                 targets: &[Some(wgpu::ColorTargetState {
                     format: COLOUR_FORMAT,
                     blend: None,
@@ -4255,7 +4272,7 @@ impl RaywatcherGpu {
             primitive: wgpu::PrimitiveState::default(),
             depth_stencil: None,
             multisample: wgpu::MultisampleState::default(),
-            multiview: None,
+            multiview_mask: None,
         });
         let composite_output_pipeline = (output_format != COLOUR_FORMAT).then(|| {
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -4263,12 +4280,15 @@ impl RaywatcherGpu {
                 layout: Some(&composite_pipeline_layout),
                 vertex: wgpu::VertexState {
                     module: &pipelines.composite_module,
-                    entry_point: "vs",
+                    entry_point: Some("vs"),
+                compilation_options: Default::default(),
                     buffers: &[],
+            cache: None,
                 },
                 fragment: Some(wgpu::FragmentState {
                     module: &pipelines.composite_module,
-                    entry_point: "fs",
+                    entry_point: Some("fs"),
+                compilation_options: Default::default(),
                     targets: &[Some(wgpu::ColorTargetState {
                         format: output_format,
                         blend: None,
@@ -4278,7 +4298,7 @@ impl RaywatcherGpu {
                 primitive: wgpu::PrimitiveState::default(),
                 depth_stencil: None,
                 multisample: wgpu::MultisampleState::default(),
-                multiview: None,
+                multiview_mask: None,
             })
         });
         let gbuf_prep_uniforms = crate::mem_stats::TrackedGpuBuffer::new(
@@ -5448,13 +5468,13 @@ impl RaywatcherGpu {
         }
         let (rw, rh) = self.render_extent;
         encoder.copy_texture_to_texture(
-            wgpu::ImageCopyTexture {
+            wgpu::TexelCopyTextureInfo {
                 texture: depth,
                 mip_level: 0,
                 origin: wgpu::Origin3d::ZERO,
                 aspect: wgpu::TextureAspect::DepthOnly,
             },
-            wgpu::ImageCopyTexture {
+            wgpu::TexelCopyTextureInfo {
                 texture: &self._depth_tex,
                 mip_level: 0,
                 origin: wgpu::Origin3d::ZERO,
@@ -5725,13 +5745,13 @@ impl RaywatcherGpu {
             // Canopy fog still needs the same current-frame object vectors.
             let (rw, rh) = self.render_extent;
             encoder.copy_texture_to_texture(
-                wgpu::ImageCopyTexture {
+                wgpu::TexelCopyTextureInfo {
                     texture: motion,
                     mip_level: 0,
                     origin: wgpu::Origin3d::ZERO,
                     aspect: wgpu::TextureAspect::All,
                 },
-                wgpu::ImageCopyTexture {
+                wgpu::TexelCopyTextureInfo {
                     texture: &self._motion_tex,
                     mip_level: 0,
                     origin: wgpu::Origin3d::ZERO,
@@ -5744,13 +5764,13 @@ impl RaywatcherGpu {
                 },
             );
             encoder.copy_texture_to_texture(
-                wgpu::ImageCopyTexture {
+                wgpu::TexelCopyTextureInfo {
                     texture: motion_coverage,
                     mip_level: 0,
                     origin: wgpu::Origin3d::ZERO,
                     aspect: wgpu::TextureAspect::All,
                 },
-                wgpu::ImageCopyTexture {
+                wgpu::TexelCopyTextureInfo {
                     texture: &self._motion_coverage_tex,
                     mip_level: 0,
                     origin: wgpu::Origin3d::ZERO,
@@ -5813,13 +5833,13 @@ impl RaywatcherGpu {
         // Opt #15: Skip full-resolution RGBA16F motion-vector texture copy when no weather/object MVs exist.
         if has_object_mv {
             encoder.copy_texture_to_texture(
-                wgpu::ImageCopyTexture {
+                wgpu::TexelCopyTextureInfo {
                     texture: motion,
                     mip_level: 0,
                     origin: wgpu::Origin3d::ZERO,
                     aspect: wgpu::TextureAspect::All,
                 },
-                wgpu::ImageCopyTexture {
+                wgpu::TexelCopyTextureInfo {
                     texture: &self._motion_tex,
                     mip_level: 0,
                     origin: wgpu::Origin3d::ZERO,
@@ -5832,13 +5852,13 @@ impl RaywatcherGpu {
                 },
             );
             encoder.copy_texture_to_texture(
-                wgpu::ImageCopyTexture {
+                wgpu::TexelCopyTextureInfo {
                     texture: motion_coverage,
                     mip_level: 0,
                     origin: wgpu::Origin3d::ZERO,
                     aspect: wgpu::TextureAspect::All,
                 },
-                wgpu::ImageCopyTexture {
+                wgpu::TexelCopyTextureInfo {
                     texture: &self._motion_coverage_tex,
                     mip_level: 0,
                     origin: wgpu::Origin3d::ZERO,
@@ -5901,13 +5921,13 @@ impl RaywatcherGpu {
             // iteration can overwrite ping-pong plane A.
             if iteration == 0 {
                 encoder.copy_texture_to_texture(
-                    wgpu::ImageCopyTexture {
+                    wgpu::TexelCopyTextureInfo {
                         texture: &self.filter_colour_tex[0],
                         mip_level: 0,
                         origin: wgpu::Origin3d::ZERO,
                         aspect: wgpu::TextureAspect::All,
                     },
-                    wgpu::ImageCopyTexture {
+                    wgpu::TexelCopyTextureInfo {
                         texture: &self._history_colour_tex,
                         mip_level: 0,
                         origin: wgpu::Origin3d::ZERO,
@@ -5920,13 +5940,13 @@ impl RaywatcherGpu {
                     },
                 );
                 encoder.copy_texture_to_texture(
-                    wgpu::ImageCopyTexture {
+                    wgpu::TexelCopyTextureInfo {
                         texture: &self.filter_moments_tex[0],
                         mip_level: 0,
                         origin: wgpu::Origin3d::ZERO,
                         aspect: wgpu::TextureAspect::All,
                     },
-                    wgpu::ImageCopyTexture {
+                    wgpu::TexelCopyTextureInfo {
                         texture: &self._history_moments_tex,
                         mip_level: 0,
                         origin: wgpu::Origin3d::ZERO,
@@ -5944,13 +5964,13 @@ impl RaywatcherGpu {
         // Opt #16: Replace full-screen compose_pass compute shader (4 loads + 2 stores + barrier)
         // with a direct hardware DMA copy from the final à-trous plane to `self.output`.
         encoder.copy_texture_to_texture(
-            wgpu::ImageCopyTexture {
+            wgpu::TexelCopyTextureInfo {
                 texture: &self.filter_colour_tex[final_plane],
                 mip_level: 0,
                 origin: wgpu::Origin3d::ZERO,
                 aspect: wgpu::TextureAspect::All,
             },
-            wgpu::ImageCopyTexture {
+            wgpu::TexelCopyTextureInfo {
                 texture: &self.output,
                 mip_level: 0,
                 origin: wgpu::Origin3d::ZERO,
@@ -6181,6 +6201,8 @@ impl RaywatcherGpu {
                 ops: wgpu::Operations {
                     load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
                     store: wgpu::StoreOp::Store,
+                        depth_slice: None,
+                    multiview_mask: None,
                 },
             })],
             depth_stencil_attachment: None,
@@ -6254,6 +6276,9 @@ impl RaywatcherGpu {
             );
             let scratch_depth_view = scratch_depth.create_view(&wgpu::TextureViewDescriptor {
                 aspect: wgpu::TextureAspect::DepthOnly,
+
+                usage: None,
+
                 ..Default::default()
             });
             let blit_bg = Self::blit_binding(device, &self.pipelines, &scratch_view);
@@ -6315,13 +6340,13 @@ impl RaywatcherGpu {
 
         let multi_face = faces_to_render.len() > 1;
         let sky_proj = glam::Mat4::from_scale(glam::Vec3::new(-1.0, 1.0, 1.0))
-            * glam::Mat4::perspective_rh(90.0f32.to_radians(), 1.0, 1.0, 16000.0);
+            * glam::glam::camera::rh::proj::directx::perspective(90.0f32.to_radians(), 1.0, 1.0, 16000.0);
         let cloud_proj =
             glam::Mat4::perspective_infinite_reverse_rh(90.0f32.to_radians(), 1.0, 0.5);
 
         for &face in faces_to_render {
             let (dir, up, yaw, pitch) = FACES[face as usize];
-            let view = glam::Mat4::look_to_rh(glam::Vec3::ZERO, dir, up);
+            let view = glam::glam::camera::rh::view::look_to_mat4(glam::Vec3::ZERO, dir, up);
             sky.update_custom(queue, view, sky_proj, SKY_ENV_FACE, sky_frame, sky_sets);
 
             let mut local_enc = if multi_face {
@@ -6359,6 +6384,8 @@ impl RaywatcherGpu {
                         ops: wgpu::Operations {
                             load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
                             store: wgpu::StoreOp::Store,
+                        depth_slice: None,
+                    multiview_mask: None,
                         },
                     })],
                     depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
@@ -6375,7 +6402,7 @@ impl RaywatcherGpu {
                 sky.draw(&mut pass, false);
             }
             if let Some(cloud) = cloud {
-                let cloud_view = glam::Mat4::look_to_rh(camera_pos, dir, up);
+                let cloud_view = glam::glam::camera::rh::view::look_to_mat4(camera_pos, dir, up);
                 let cloud_mat = cloud_proj * cloud_view;
                 cloud.draw(
                     queue,
@@ -6402,6 +6429,8 @@ impl RaywatcherGpu {
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Load,
                         store: wgpu::StoreOp::Store,
+                        depth_slice: None,
+                    multiview_mask: None,
                     },
                 })],
                 depth_stencil_attachment: None,
@@ -6504,13 +6533,13 @@ impl RaywatcherGpu {
         }
         if let Some((_, _, ref tex, _, _)) = self.raster_copy {
             encoder.copy_texture_to_texture(
-                wgpu::ImageCopyTexture {
+                wgpu::TexelCopyTextureInfo {
                     texture: source,
                     mip_level: 0,
                     origin: wgpu::Origin3d::ZERO,
                     aspect: wgpu::TextureAspect::All,
                 },
-                wgpu::ImageCopyTexture {
+                wgpu::TexelCopyTextureInfo {
                     texture: tex,
                     mip_level: 0,
                     origin: wgpu::Origin3d::ZERO,
@@ -6595,20 +6624,23 @@ impl RaywatcherGpu {
         {
             let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some("raywatcher composite"),
-                bind_group_layouts: &[&self.pipelines.composite_layout],
-                push_constant_ranges: &[],
+                bind_group_layouts: &[Some(&self).pipelines.composite_layout],
+                immediate_size: 0,
             });
             let pipe = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some("raywatcher composite"),
                 layout: Some(&pl),
                 vertex: wgpu::VertexState {
                     module: &self.pipelines.composite_module,
-                    entry_point: "vs",
+                    entry_point: Some("vs"),
+                compilation_options: Default::default(),
                     buffers: &[],
+            cache: None,
                 },
                 fragment: Some(wgpu::FragmentState {
                     module: &self.pipelines.composite_module,
-                    entry_point: "fs",
+                    entry_point: Some("fs"),
+                compilation_options: Default::default(),
                     targets: &[Some(wgpu::ColorTargetState {
                         format: target_format,
                         blend: None,
@@ -6618,7 +6650,7 @@ impl RaywatcherGpu {
                 primitive: wgpu::PrimitiveState::default(),
                 depth_stencil: None,
                 multisample: wgpu::MultisampleState::default(),
-                multiview: None,
+                multiview_mask: None,
             });
             self.composite_pipeline.push((target_format, pipe));
         }
@@ -6641,6 +6673,8 @@ impl RaywatcherGpu {
                 ops: wgpu::Operations {
                     load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
                     store: wgpu::StoreOp::Store,
+                        depth_slice: None,
+                    multiview_mask: None,
                 },
             })],
             depth_stencil_attachment: None,
@@ -6674,13 +6708,13 @@ impl RaywatcherGpu {
         }
         if destination.format() == COLOUR_FORMAT {
             encoder.copy_texture_to_texture(
-                wgpu::ImageCopyTexture {
+                wgpu::TexelCopyTextureInfo {
                     texture: &self.output,
                     mip_level: 0,
                     origin: wgpu::Origin3d::ZERO,
                     aspect: wgpu::TextureAspect::All,
                 },
-                wgpu::ImageCopyTexture {
+                wgpu::TexelCopyTextureInfo {
                     texture: destination,
                     mip_level: 0,
                     origin: wgpu::Origin3d::ZERO,
@@ -6702,20 +6736,23 @@ impl RaywatcherGpu {
         {
             let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some("raywatcher blit"),
-                bind_group_layouts: &[&self.pipelines.blit_layout],
-                push_constant_ranges: &[],
+                bind_group_layouts: &[Some(&self).pipelines.blit_layout],
+                immediate_size: 0,
             });
             let pipe = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some("raywatcher blit"),
                 layout: Some(&pl),
                 vertex: wgpu::VertexState {
                     module: &self.pipelines.blit_module,
-                    entry_point: "vs",
+                    entry_point: Some("vs"),
+                compilation_options: Default::default(),
                     buffers: &[],
+            cache: None,
                 },
                 fragment: Some(wgpu::FragmentState {
                     module: &self.pipelines.blit_module,
-                    entry_point: "fs",
+                    entry_point: Some("fs"),
+                compilation_options: Default::default(),
                     targets: &[Some(wgpu::ColorTargetState {
                         format: target_format,
                         blend: None,
@@ -6725,7 +6762,7 @@ impl RaywatcherGpu {
                 primitive: wgpu::PrimitiveState::default(),
                 depth_stencil: None,
                 multisample: wgpu::MultisampleState::default(),
-                multiview: None,
+                multiview_mask: None,
             });
             self.blit_pipeline.push((target_format, pipe));
         }
@@ -6745,6 +6782,8 @@ impl RaywatcherGpu {
                 ops: wgpu::Operations {
                     load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
                     store: wgpu::StoreOp::Store,
+                        depth_slice: None,
+                    multiview_mask: None,
                 },
             })],
             depth_stencil_attachment: None,
