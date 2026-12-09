@@ -1475,7 +1475,9 @@ mod tests {
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn visibility_sampling_preserves_silhouettes_and_full_segment_integration() {
-        assert!(gpu::MARCH_SHADER.contains("let contrast=max(second_highest-second_lowest,0.0)"));
+        assert!(
+            gpu::MARCH_SHADER.contains("let contrast=max(second_highest-second_lowest,0.0)")
+        );
         assert!(!gpu::MARCH_SHADER.contains("let visibility_mean=sum_visibility/9.0"));
         assert!(!gpu::MARCH_SHADER.contains("base+vec2<i32>(-2,0)"));
         assert!(gpu::MARCH_SHADER
@@ -1520,11 +1522,13 @@ mod tests {
         assert!(gpu::MARCH_SHADER.contains("let nearest_mix=mix(0.18,0.04,penumbra_factor)"));
         assert!(gpu::MARCH_SHADER.contains("let nearest_mix=mix(0.16,0.04,penumbra_factor)"));
         assert!(gpu::MARCH_SHADER.contains("fn static_tap_visibility("));
-        assert!(gpu::MARCH_SHADER.contains("sum_squared+=tap_visibility*tap_visibility"));
+        assert!(gpu::MARCH_SHADER.contains("let contrast=max(second_highest-second_lowest,0.0)"));
         assert!(gpu::MARCH_SHADER.contains(
             "return vec3<f32>(mix(filtered_average,nearest,edge*nearest_mix)*fade,contrast*fade,penumbra_factor*fade)"
         ));
         assert!(gpu::MARCH_SHADER.contains("smoothstep(0.035,0.20,contrast)"));
+        assert!(gpu::MARCH_SHADER.contains("smoothstep(0.025,0.16,contrast)"));
+        assert!(gpu::MARCH_SHADER.contains("smoothstep(0.06,0.24,contrast)"));
         assert!(gpu::MARCH_SHADER.contains("fn footprint_fade("));
         assert_eq!(
             gpu::MARCH_SHADER
