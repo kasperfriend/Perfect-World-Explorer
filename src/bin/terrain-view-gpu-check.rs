@@ -355,10 +355,10 @@ fn main() {
         ],
     });
 
-    // The production terrain vertex layouts, identical to the viewer's.
+    // The production terrain vertex layouts, including the packed Snorm8x4 far normal.
     const NEAR: [wgpu::VertexAttribute; 5] =
         wgpu::vertex_attr_array![0=>Float32x3,1=>Float32x3,2=>Float32x2,3=>Float32x4,4=>Float32];
-    const FAR: [wgpu::VertexAttribute; 2] = wgpu::vertex_attr_array![0=>Float32x3,1=>Float32x4];
+    const FAR: [wgpu::VertexAttribute; 2] = wgpu::vertex_attr_array![0=>Float32x3,1=>Snorm8x4];
     let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
         label: None,
         bind_group_layouts: &[Some(&layout)],
@@ -372,7 +372,7 @@ fn main() {
                 module: &terrain,
                 entry_point: Some(entry),
                 buffers: &[Some(wgpu::VertexBufferLayout {
-                    array_stride: if far { 28 } else { 60 },
+                    array_stride: if far { 16 } else { 60 },
                     step_mode: wgpu::VertexStepMode::Vertex,
                     attributes: if far { &FAR } else { &NEAR },
                 })],
