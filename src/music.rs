@@ -1012,7 +1012,7 @@ fn send_status(status: &std::sync::mpsc::Sender<String>, message: String) -> boo
 
 #[cfg(windows)]
 fn audio_worker(rx: std::sync::mpsc::Receiver<Request>, status: std::sync::mpsc::Sender<String>) {
-    use rodio::{Decoder, OutputStream, Sink, Source};
+    use rodio::{Decoder, DeviceSinkBuilder, Player as Sink, Source};
     use std::{
         io::{BufReader, Cursor},
         time::Duration,
@@ -1063,7 +1063,7 @@ fn audio_worker(rx: std::sync::mpsc::Receiver<Request>, status: std::sync::mpsc:
             continue;
         }
         if output.is_none() {
-            match OutputStream::try_default() {
+            match DeviceSinkBuilder::open_default_sink() {
                 Ok(o) => output = Some(o),
                 Err(e) => {
                     if !send_status(&status, format!("Audio output unavailable: {e}")) {
@@ -1127,7 +1127,7 @@ fn audio_worker(rx: std::sync::mpsc::Receiver<Request>, status: std::sync::mpsc:
             }
             match track {
                 Ok(source) => {
-                    let s = match Sink::try_new(&output.as_ref().unwrap().1) {
+                    let s = match Sink::connect_new(output.as_ref().unwrap().mixer()) {
                         Ok(s) => s,
                         Err(e) => {
                             if !send_status(&status, format!("Audio output error: {e}")) {
