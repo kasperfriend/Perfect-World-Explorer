@@ -22,7 +22,7 @@ use winit::{
     event::{DeviceEvent, ElementState, Event, MouseButton, MouseScrollDelta, WindowEvent},
     event_loop::EventLoop,
     keyboard::{KeyCode, PhysicalKey},
-    window::WindowBuilder,
+    window::Window,
 };
 const TILE: usize = 32;
 use crate::view_settings::{
@@ -6509,7 +6509,7 @@ impl Renderer {
                             // the output-format render pipelines created after
                             // Pipelines::new. If any cached SPIR-V module is rejected,
                             // rebuild every Raywatcher resource from the original WGSL.
-                            worker_device.push_error_scope(wgpu::ErrorFilter::Validation);
+                            let worker_scope = worker_device.push_error_scope(wgpu::ErrorFilter::Validation);
                             let mut gpu = crate::modules::raywatcher::gpu::RaywatcherGpu::new_with_pipelines(
                                 std::sync::Arc::clone(&worker_device),
                                 worker_scene.clone(),
@@ -6520,7 +6520,7 @@ impl Renderer {
                             );
                             worker_device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None }).unwrap();
                             if let Some(error) =
-                                pollster::block_on(worker_device.pop_error_scope())
+                                pollster::block_on(fallback_scope.pop())
                             {
                                 eprintln!(
                                     "[Raywatcher] complete cached GPU setup rejected ({error}); rebuilding with WGSL"
@@ -9177,7 +9177,7 @@ fn camera_cut_detected(
 }
 
 fn close_old_window_after_handoff_ready<T: 'static>(
-    target: &winit::event_loop::EventLoopWindowTarget<T>,
+    target: &winit::event_loop::ActiveEventLoop,
     window: &winit::window::Window,
 ) {
     let plan = handoff_ready_exit_plan();
@@ -9749,6 +9749,7 @@ async fn adapter(
         let query = name.to_lowercase();
         instance
             .enumerate_adapters(wgpu::Backends::all())
+            .await
             .into_iter()
             .find(|a| {
                 a.get_info().name.to_lowercase().contains(&query)
@@ -9765,7 +9766,7 @@ async fn adapter(
                 apply_limit_buckets: false,
             })
             .await
-            .ok_or("No compatible GPU adapter")?
+            .map_err(|_| "No compatible GPU adapter")?
     };
     eprintln!("GPU adapter: {:?}", a.get_info());
     let adapter_limits = a.limits();
@@ -9880,7 +9881,7 @@ pub fn run(
     #[cfg(windows)]
     crate::windows_setup::loading_progress("Preparing GPU world and textures...".into());
     let event_loop = EventLoop::new().map_err(|e| e.to_string())?;
-    let builder = WindowBuilder::new()
+    let builder = Window::default_attributes()
         .with_title("Perfect World Explorer — WASD fly, E/Q altitude, arrows look, Shift speed")
         .with_visible(false);
     #[cfg(windows)]
@@ -9898,7 +9899,7 @@ pub fn run(
     };
     #[cfg(not(windows))]
     let builder = builder.with_maximized(true);
-    let window = Arc::new(builder.build(&event_loop).map_err(|e| e.to_string())?);
+    let window = Arc::new(event_loop.create_window(builder).map_err(|e| e.to_string())?);
     let mut instance = make_instance();
     let mut surface = instance
         .create_surface(window.clone())
@@ -12013,19 +12014,10 @@ pub fn run(
                         None
                     } else if let Some(active_surface) = surface.as_ref() {
                         match active_surface.get_current_texture() {
-                            Ok(frame) => Some(frame),
-                            Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => {
-                                active_surface.configure(&renderer.device, &config);
-                                None
-                            }
-                            Err(wgpu::SurfaceError::OutOfMemory) => {
-                                target.exit();
-                                None
-                            }
-                            Err(e) => {
-                                eprintln!("surface: {e}");
-                                None
-                            }
+                            wgpu::CurrentSurfaceTexture::Success(frame) => Some(frame),
+                            wgpu::CurrentSurfaceTexture::Suboptimal(frame) => { active_surface.configure(&renderer.device, &config); Some(frame) }
+                            wgpu::CurrentSurfaceTexture::Lost | wgpu::CurrentSurfaceTexture::Outdated => { active_surface.configure(&renderer.device, &config); None }
+                            wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded | wgpu::CurrentSurfaceTexture::Validation => None,
                         }
                     } else {
                         eprintln!("surface: presentation unavailable (no swapchain)");
@@ -12738,7 +12730,7 @@ pub fn run(
                                                     egui::Frame::NONE
                                                         .fill(egui::Color32::from_black_alpha(225))
                                                         .inner_margin(18.)
-                                                        .rounding(8.)
+                                                        .corner_radius(8.)
                                                         .show(ui, |ui| {
                                                             ui.set_min_width(360.);
                                                             ui.heading("Changing world…");
