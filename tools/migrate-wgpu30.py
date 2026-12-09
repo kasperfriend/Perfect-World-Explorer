@@ -132,7 +132,7 @@ def migrate_text(source: str) -> str:
     source = source.replace("wgpu::Maintain::Poll", "wgpu::PollType::Poll")
     source = re.sub(r"(\.poll\(wgpu::PollType::Wait\s*\{[^}]+\}\))\s*;", r"\1.unwrap();", source)
     source = re.sub(
-        r"\.get_mapped_range(_mut)?\(\)(?!\.expect)",
+        r"\.get_mapped_range(_mut)?\(\)(?!\s*\.expect)",
         r'.get_mapped_range\1().expect("mapped buffer range")',
         source,
     )
@@ -257,6 +257,18 @@ changed = []
 for file in ROOT.rglob("*.rs"):
     original = file.read_text(encoding="utf-8")
     migrated = migrate_text(original)
+    # These two readback paths are already mapped views in wgpu 30 and return
+    # BufferView directly, unlike the other mapped-range APIs in this tree.
+    if file.as_posix() in {
+        "src/far_trees_gpu.rs",
+        "src/bin/tree-lod-gpu-check.rs",
+    }:
+        migrated = re.sub(
+            r'(\.get_mapped_range\(\))(?:\s*\.expect\("mapped buffer range"\))+',
+            r"\1",
+            migrated,
+        )
+
     if migrated != original:
         file.write_text(migrated, encoding="utf-8")
         changed.append(str(file))
