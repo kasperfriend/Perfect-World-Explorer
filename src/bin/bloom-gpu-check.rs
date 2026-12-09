@@ -36,6 +36,9 @@ fn main() {
             label: None,
             required_features: wgpu::Features::empty(),
             required_limits: wgpu::Limits::downlevel_defaults(),
+            experimental_features: wgpu::ExperimentalFeatures::disabled(),
+            memory_hints: wgpu::MemoryHints::Performance,
+            trace: wgpu::Trace::Off,
         },
     ))
     .unwrap();
@@ -85,6 +88,7 @@ fn main() {
             depth_stencil: None,
             multisample: Default::default(),
             multiview_mask: None,
+            cache: None,
         });
         for (w, h) in [(64u32, 64u32), (23, 19), (67, 61)] {
             let size = wgpu::Extent3d {

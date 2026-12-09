@@ -14,6 +14,9 @@ fn main() {
             label: None,
             required_features: wgpu::Features::empty(),
             required_limits: wgpu::Limits::downlevel_defaults(),
+            experimental_features: wgpu::ExperimentalFeatures::disabled(),
+            memory_hints: wgpu::MemoryHints::Performance,
+            trace: wgpu::Trace::Off,
         },
     ))
     .unwrap();
@@ -58,6 +61,7 @@ fn main() {
         module: &sh,
         compilation_options: Default::default(),
         entry_point: Some("main"),
+        cache: None,
     });
     let bind = dev.create_bind_group(&wgpu::BindGroupDescriptor {
         label: None,
