@@ -801,7 +801,7 @@ impl RenderScale {
                 entry_point: Some("vs"),
                 compilation_options: Default::default(),
                 buffers: &[],
-            cache: None,
+                cache: None,
             },
             fragment: Some(wgpu::FragmentState {
                 module: &shader,
@@ -830,7 +830,7 @@ impl RenderScale {
                 entry_point: Some("vs"),
                 compilation_options: Default::default(),
                 buffers: &[],
-            cache: None,
+                cache: None,
             },
             fragment: Some(wgpu::FragmentState {
                 module: &fxaa_shader,
@@ -859,7 +859,7 @@ impl RenderScale {
                 entry_point: Some("vs"),
                 compilation_options: Default::default(),
                 buffers: &[],
-            cache: None,
+                cache: None,
             },
             fragment: Some(wgpu::FragmentState {
                 module: &lanczos_shader,
@@ -888,7 +888,7 @@ impl RenderScale {
                 entry_point: Some("vs"),
                 compilation_options: Default::default(),
                 buffers: &[],
-            cache: None,
+                cache: None,
             },
             fragment: Some(wgpu::FragmentState {
                 module: &mitchell_shader,
@@ -917,7 +917,7 @@ impl RenderScale {
                 entry_point: Some("vs"),
                 compilation_options: Default::default(),
                 buffers: &[],
-            cache: None,
+                cache: None,
             },
             fragment: Some(wgpu::FragmentState {
                 module: &mlaa_edge_shader,
@@ -977,7 +977,7 @@ impl RenderScale {
                 entry_point: Some("vs"),
                 compilation_options: Default::default(),
                 buffers: &[],
-            cache: None,
+                cache: None,
             },
             fragment: Some(wgpu::FragmentState {
                 module: &mlaa_blend_shader,
@@ -1092,7 +1092,7 @@ impl RenderScale {
                 entry_point: Some("vs"),
                 compilation_options: Default::default(),
                 buffers: &[],
-            cache: None,
+                cache: None,
             },
             fragment: Some(wgpu::FragmentState {
                 module: &taa_shader,
@@ -1418,7 +1418,7 @@ impl RenderScale {
                 depth_stencil_attachment: None,
                 timestamp_writes: None,
                 occlusion_query_set: None,
-                    multiview_mask: None,
+                multiview_mask: None,
             });
             pass.set_pipeline(&self.taa_pipeline);
             pass.set_bind_group(0, &resolve_group, &[]);
@@ -1430,7 +1430,7 @@ impl RenderScale {
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view: smaa_output_view.as_ref().unwrap_or(target),
                     resolve_target: None,
-                        depth_slice: None,
+                    depth_slice: None,
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
                         store: wgpu::StoreOp::Store,
@@ -1439,7 +1439,7 @@ impl RenderScale {
                 depth_stencil_attachment: None,
                 timestamp_writes: None,
                 occlusion_query_set: None,
-                    multiview_mask: None,
+                multiview_mask: None,
             });
             pass.set_pipeline(if self.taa_extent == self.output_extent {
                 &self.pipeline
@@ -1508,7 +1508,7 @@ impl RenderScale {
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view: target,
                     resolve_target: None,
-                        depth_slice: None,
+                    depth_slice: None,
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
                         store: wgpu::StoreOp::Store,
@@ -1517,7 +1517,7 @@ impl RenderScale {
                 depth_stencil_attachment: None,
                 timestamp_writes: None,
                 occlusion_query_set: None,
-                    multiview_mask: None,
+                multiview_mask: None,
             });
             pass.set_pipeline(&self.fxaa_pipeline);
             pass.set_bind_group(0, &group, &[]);
@@ -1575,7 +1575,7 @@ impl RenderScale {
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view: &edge_view,
                     resolve_target: None,
-                        depth_slice: None,
+                    depth_slice: None,
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
                         store: wgpu::StoreOp::Store,
@@ -1584,7 +1584,7 @@ impl RenderScale {
                 depth_stencil_attachment: None,
                 timestamp_writes: None,
                 occlusion_query_set: None,
-                    multiview_mask: None,
+                multiview_mask: None,
             });
             pass.set_pipeline(&self.mlaa_edge_pipeline);
             pass.set_bind_group(0, &edge_source, &[]);
@@ -1596,7 +1596,7 @@ impl RenderScale {
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view: target,
                     resolve_target: None,
-                        depth_slice: None,
+                    depth_slice: None,
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
                         store: wgpu::StoreOp::Store,
@@ -1605,7 +1605,7 @@ impl RenderScale {
                 depth_stencil_attachment: None,
                 timestamp_writes: None,
                 occlusion_query_set: None,
-                    multiview_mask: None,
+                multiview_mask: None,
             });
             pass.set_pipeline(&self.mlaa_blend_pipeline);
             pass.set_bind_group(0, &blend_source, &[]);
@@ -1770,7 +1770,7 @@ impl RenderScale {
                         color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                             view: &scaled_view,
                             resolve_target: None,
-                        depth_slice: None,
+                            depth_slice: None,
                             ops: wgpu::Operations {
                                 load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
                                 store: wgpu::StoreOp::Store,
@@ -1779,7 +1779,7 @@ impl RenderScale {
                         depth_stencil_attachment: None,
                         timestamp_writes: None,
                         occlusion_query_set: None,
-                    multiview_mask: None,
+                        multiview_mask: None,
                     });
                     pass.set_pipeline(&self.pipeline);
                     pass.set_bind_group(0, &group, &[]);
@@ -1823,7 +1823,7 @@ impl RenderScale {
                         color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                             view: target,
                             resolve_target: None,
-                        depth_slice: None,
+                            depth_slice: None,
                             ops: wgpu::Operations {
                                 load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
                                 store: wgpu::StoreOp::Store,
@@ -1832,7 +1832,7 @@ impl RenderScale {
                         depth_stencil_attachment: None,
                         timestamp_writes: None,
                         occlusion_query_set: None,
-                    multiview_mask: None,
+                        multiview_mask: None,
                     });
                     pass.set_pipeline(&self.pipeline);
                     pass.set_bind_group(0, &fallback, &[]);
@@ -1890,7 +1890,7 @@ impl RenderScale {
                         color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                             view: &mlaa_view,
                             resolve_target: None,
-                        depth_slice: None,
+                            depth_slice: None,
                             ops: wgpu::Operations {
                                 load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
                                 store: wgpu::StoreOp::Store,
@@ -1899,7 +1899,7 @@ impl RenderScale {
                         depth_stencil_attachment: None,
                         timestamp_writes: None,
                         occlusion_query_set: None,
-                    multiview_mask: None,
+                        multiview_mask: None,
                     });
                     pass.set_pipeline(&self.pipeline);
                     pass.set_bind_group(0, &group, &[]);
@@ -1971,7 +1971,7 @@ impl RenderScale {
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view: target,
                     resolve_target: None,
-                        depth_slice: None,
+                    depth_slice: None,
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
                         store: wgpu::StoreOp::Store,
@@ -1980,7 +1980,7 @@ impl RenderScale {
                 depth_stencil_attachment: None,
                 timestamp_writes: None,
                 occlusion_query_set: None,
-                    multiview_mask: None,
+                multiview_mask: None,
             });
             pass.set_pipeline(
                 if antialiasing == crate::view_settings::Antialiasing::Fxaa {

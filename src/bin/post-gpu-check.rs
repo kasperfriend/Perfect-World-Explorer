@@ -16,16 +16,14 @@ mod post_gpu;
 fn main() {
     let inst = wgpu::Instance::default();
     let adapter = pollster::block_on(inst.request_adapter(&Default::default())).unwrap();
-    let (device, queue) = pollster::block_on(adapter.request_device(
-        &wgpu::DeviceDescriptor {
-            label: None,
-            required_features: wgpu::Features::empty(),
-            required_limits: wgpu::Limits::downlevel_defaults(),
-            experimental_features: wgpu::ExperimentalFeatures::disabled(),
-            memory_hints: wgpu::MemoryHints::Performance,
-            trace: wgpu::Trace::Off,
-        },
-    ))
+    let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+        label: None,
+        required_features: wgpu::Features::empty(),
+        required_limits: wgpu::Limits::downlevel_defaults(),
+        experimental_features: wgpu::ExperimentalFeatures::disabled(),
+        memory_hints: wgpu::MemoryHints::Performance,
+        trace: wgpu::Trace::Off,
+    }))
     .unwrap();
     let fmt = wgpu::TextureFormat::Rgba8UnormSrgb;
     let post = post_gpu::PostGpu::new(&device, fmt, 64, 64);
@@ -79,7 +77,7 @@ fn main() {
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view: &scene,
                     resolve_target: None,
-                        depth_slice: None,
+                    depth_slice: None,
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Clear(wgpu::Color {
                             r: 0.2140411405,
@@ -100,7 +98,7 @@ fn main() {
                 }),
                 timestamp_writes: None,
                 occlusion_query_set: None,
-                    multiview_mask: None,
+                multiview_mask: None,
             });
         }
         queue.submit(Some(e.finish()));
@@ -157,7 +155,12 @@ fn main() {
         let sl = buf.slice(..);
         let (tx, rx) = std::sync::mpsc::channel();
         sl.map_async(wgpu::MapMode::Read, move |r| tx.send(r).unwrap());
-        device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None }).unwrap();
+        device
+            .poll(wgpu::PollType::Wait {
+                submission_index: None,
+                timeout: None,
+            })
+            .unwrap();
         rx.recv().unwrap().unwrap();
         let data = sl.get_mapped_range().expect("mapped buffer range");
         let start = (32 * 64 + 32) * 4;
@@ -213,13 +216,13 @@ struct O {@builtin(position) p:vec4<f32>,@location(0) uv:vec2<f32>};
         vertex: wgpu::VertexState {
             module: &shader,
             entry_point: Some("vs"),
-                compilation_options: Default::default(),
+            compilation_options: Default::default(),
             buffers: &[],
         },
         fragment: Some(wgpu::FragmentState {
             module: &shader,
             entry_point: Some("fs"),
-                compilation_options: Default::default(),
+            compilation_options: Default::default(),
             targets: &[Some(wgpu::ColorTargetState {
                 format: fmt.remove_srgb_suffix(),
                 blend: None,
@@ -239,7 +242,7 @@ struct O {@builtin(position) p:vec4<f32>,@location(0) uv:vec2<f32>};
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                 view: &raw,
                 resolve_target: None,
-                        depth_slice: None,
+                depth_slice: None,
                 ops: wgpu::Operations {
                     load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
                     store: wgpu::StoreOp::Store,
@@ -248,7 +251,7 @@ struct O {@builtin(position) p:vec4<f32>,@location(0) uv:vec2<f32>};
             depth_stencil_attachment: None,
             timestamp_writes: None,
             occlusion_query_set: None,
-                    multiview_mask: None,
+            multiview_mask: None,
         });
         p.set_pipeline(&pipeline);
         p.draw(0..3, 0..1);
@@ -293,7 +296,12 @@ struct O {@builtin(position) p:vec4<f32>,@location(0) uv:vec2<f32>};
     let sl = buffer.slice(..);
     let (tx, rx) = std::sync::mpsc::channel();
     sl.map_async(wgpu::MapMode::Read, move |r| tx.send(r).unwrap());
-    device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None }).unwrap();
+    device
+        .poll(wgpu::PollType::Wait {
+            submission_index: None,
+            timeout: None,
+        })
+        .unwrap();
     rx.recv().unwrap().unwrap();
     let bytes = sl.get_mapped_range().expect("mapped buffer range");
     let uv = [32.5f32 / 64., 32.5 / 64.];

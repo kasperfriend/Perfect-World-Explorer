@@ -136,9 +136,15 @@ fn read_back(
     let slice = t.read.slice(..);
     let (tx, rx) = std::sync::mpsc::channel();
     slice.map_async(wgpu::MapMode::Read, move |r| tx.send(r).unwrap());
-    device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None });
+    device.poll(wgpu::PollType::Wait {
+        submission_index: None,
+        timeout: None,
+    });
     rx.recv().unwrap().unwrap();
-    let bytes = slice.get_mapped_range().expect("mapped buffer range").to_vec();
+    let bytes = slice
+        .get_mapped_range()
+        .expect("mapped buffer range")
+        .to_vec();
     t.read.unmap();
     bytes
 }
@@ -226,7 +232,7 @@ fn render(
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                 view: &t.view,
                 resolve_target: None,
-                        depth_slice: None,
+                depth_slice: None,
                 ops: wgpu::Operations {
                     load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
                     store: wgpu::StoreOp::Store,
@@ -235,7 +241,7 @@ fn render(
             depth_stencil_attachment: None,
             timestamp_writes: None,
             occlusion_query_set: None,
-                    multiview_mask: None,
+            multiview_mask: None,
         });
         pass.set_pipeline(pipeline);
         pass.set_bind_group(0, &bind, &[]);
@@ -250,16 +256,14 @@ fn main() {
     }));
     let instance = wgpu::Instance::default();
     let adapter = pollster::block_on(instance.request_adapter(&Default::default())).unwrap();
-    let (device, queue) = pollster::block_on(adapter.request_device(
-        &wgpu::DeviceDescriptor {
-            label: None,
-            required_features: wgpu::Features::empty(),
-            required_limits: wgpu::Limits::downlevel_defaults(),
-            experimental_features: wgpu::ExperimentalFeatures::disabled(),
-            memory_hints: wgpu::MemoryHints::Performance,
-            trace: wgpu::Trace::Off,
-        },
-    ))
+    let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+        label: None,
+        required_features: wgpu::Features::empty(),
+        required_limits: wgpu::Limits::downlevel_defaults(),
+        experimental_features: wgpu::ExperimentalFeatures::disabled(),
+        memory_hints: wgpu::MemoryHints::Performance,
+        trace: wgpu::Trace::Off,
+    }))
     .unwrap();
 
     // (1) The production shader, unchanged, must compile on this adapter.
@@ -392,14 +396,14 @@ fn main() {
         vertex: wgpu::VertexState {
             module: &module,
             entry_point: Some("vs"),
-                compilation_options: Default::default(),
+            compilation_options: Default::default(),
             buffers: &[],
             cache: None,
         },
         fragment: Some(wgpu::FragmentState {
             module: &module,
             entry_point: Some("fs"),
-                compilation_options: Default::default(),
+            compilation_options: Default::default(),
             targets: &[Some(wgpu::ColorTargetState {
                 format: wgpu::TextureFormat::Rgba8Unorm,
                 blend: None,
@@ -425,11 +429,20 @@ fn main() {
     // eye against a cached tuple (0x79acbd..0x79acd4) but never lets it into a
     // ray direction, so any altitude difference in the output is a real defect.
     let sky_inverse = |eye: Vec3, reflected: bool| {
-        let view = glam::camera::rh::view::look_to_mat4(eye, Vec3::new(0.2, 0.1, -1.).normalize(), Vec3::Y);
+        let view = glam::camera::rh::view::look_to_mat4(
+            eye,
+            Vec3::new(0.2, 0.1, -1.).normalize(),
+            Vec3::Y,
+        );
         let mut rotation = view;
         rotation.w_axis = glam::Vec4::W;
         let projection = Mat4::from_scale(Vec3::new(-1., 1., 1.))
-            * glam::camera::rh::proj::directx::perspective(70f32.to_radians(), W as f32 / H as f32, 1., 16000.);
+            * glam::camera::rh::proj::directx::perspective(
+                70f32.to_radians(),
+                W as f32 / H as f32,
+                1.,
+                16000.,
+            );
         let inv = (projection * rotation).inverse();
         if reflected {
             Mat4::from_scale(Vec3::new(1., -1., 1.)) * inv

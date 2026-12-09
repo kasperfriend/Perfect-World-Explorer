@@ -115,7 +115,7 @@ impl PresentEncode {
                 entry_point: Some("vs"),
                 compilation_options: Default::default(),
                 buffers: &[],
-            cache: None,
+                cache: None,
             },
             fragment: Some(wgpu::FragmentState {
                 module: &shader,
@@ -219,7 +219,7 @@ impl PresentEncode {
                         load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
                         store: wgpu::StoreOp::Store,
                         depth_slice: None,
-                    multiview_mask: None,
+                        multiview_mask: None,
                     },
                 })],
                 depth_stencil_attachment: None,

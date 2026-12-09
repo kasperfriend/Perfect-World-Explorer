@@ -264,7 +264,7 @@ impl Pyramid {
                     mip_level_count: Some(1),
                     base_array_layer: 0,
                     array_layer_count: Some(1),
-            usage: None,
+                    usage: None,
                 })
             })
             .collect();
@@ -851,7 +851,8 @@ mod tests {
 
     #[test]
     fn projection_keeps_near_plane_intersections_visible() {
-        let projection = glam::camera::rh::proj::directx::perspective(70f32.to_radians(), 1.0, 1000.0, 1.0);
+        let projection =
+            glam::camera::rh::proj::directx::perspective(70f32.to_radians(), 1.0, 1000.0, 1.0);
         let vp = projection * glam::camera::rh::view::look_to_mat4(Vec3::ZERO, -Vec3::Z, Vec3::Y);
         assert!(project_aabb(vp, [0.0, 0.0, -10.0], 1.0, (320, 240), 1.0).is_some());
         assert!(project_aabb(vp, [0.0, 0.0, -1.5], 1.0, (320, 240), 1.0).is_none());
@@ -859,7 +860,8 @@ mod tests {
 
     #[test]
     fn degenerate_or_offscreen_projection_is_not_occlusion_evidence() {
-        let projection = glam::camera::rh::proj::directx::perspective(70f32.to_radians(), 1.0, 1000.0, 1.0);
+        let projection =
+            glam::camera::rh::proj::directx::perspective(70f32.to_radians(), 1.0, 1000.0, 1.0);
         let vp = projection * glam::camera::rh::view::look_to_mat4(Vec3::ZERO, -Vec3::Z, Vec3::Y);
         assert!(project_aabb(vp, [0.0, 0.0, -10.0], 0.0, (0, 240), 1.0).is_none());
         assert!(project_aabb(vp, [10000.0, 0.0, -10.0], 1.0, (320, 240), 1.0).is_none());

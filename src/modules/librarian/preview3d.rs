@@ -299,9 +299,17 @@ impl Target {
         slice.map_async(wgpu::MapMode::Read, move |result| {
             tx.send(result).unwrap();
         });
-        device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None }).unwrap();
+        device
+            .poll(wgpu::PollType::Wait {
+                submission_index: None,
+                timeout: None,
+            })
+            .unwrap();
         rx.recv().unwrap().expect("map preview");
-        let data = slice.get_mapped_range().expect("mapped buffer range").to_vec();
+        let data = slice
+            .get_mapped_range()
+            .expect("mapped buffer range")
+            .to_vec();
         data
     }
     pub fn new(device: &wgpu::Device, renderer: &mut egui_wgpu::Renderer) -> Self {
@@ -374,7 +382,7 @@ impl Target {
                         b: 0.25,
                         a: 1.,
                         depth_slice: None,
-                    multiview_mask: None,
+                        multiview_mask: None,
                     }),
                     store: wgpu::StoreOp::Store,
                 },
@@ -764,7 +772,8 @@ pub(super) fn camera_matrix(target: Vec3, radius: f32, zoom: f32, yaw: f32, pitc
         ) * distance;
     let near = (distance * 0.01).max(0.001);
     let far = distance + radius * 10.;
-    glam::camera::rh::proj::directx::perspective(45f32.to_radians(), 1., far, near) * glam::camera::rh::view::look_at_mat4(eye, target, Vec3::Y)
+    glam::camera::rh::proj::directx::perspective(45f32.to_radians(), 1., far, near)
+        * glam::camera::rh::view::look_at_mat4(eye, target, Vec3::Y)
 }
 
 #[cfg(test)]
@@ -938,13 +947,11 @@ mod tests {
         }
         let instance = wgpu::Instance::default();
         let adapter = pollster::block_on(instance.request_adapter(&Default::default())).unwrap();
-        let (device, queue) = pollster::block_on(adapter.request_device(
-            &wgpu::DeviceDescriptor {
-                label: Some("Librarian sRGB preview regression"),
-                required_features: wgpu::Features::empty(),
-                required_limits: wgpu::Limits::downlevel_defaults(),
-            },
-        ))
+        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            label: Some("Librarian sRGB preview regression"),
+            required_features: wgpu::Features::empty(),
+            required_limits: wgpu::Limits::downlevel_defaults(),
+        }))
         .unwrap();
         let mut renderer =
             egui_wgpu::Renderer::new(&device, wgpu::TextureFormat::Bgra8UnormSrgb, None, 1);
@@ -1004,7 +1011,7 @@ mod tests {
                         load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
                         store: wgpu::StoreOp::Store,
                         depth_slice: None,
-                    multiview_mask: None,
+                        multiview_mask: None,
                     },
                 })],
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
@@ -1021,7 +1028,12 @@ mod tests {
             draw.draw(&mut pass);
         }
         queue.submit(Some(encoder.finish()));
-        device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None }).unwrap();
+        device
+            .poll(wgpu::PollType::Wait {
+                submission_index: None,
+                timeout: None,
+            })
+            .unwrap();
     }
 
     #[test]
@@ -1036,13 +1048,11 @@ mod tests {
         let instance = wgpu::Instance::default();
         let adapter = pollster::block_on(instance.request_adapter(&Default::default()))
             .expect("headless GPU adapter");
-        let (device, queue) = pollster::block_on(adapter.request_device(
-            &wgpu::DeviceDescriptor {
-                label: Some("Librarian client preview test"),
-                required_features: wgpu::Features::empty(),
-                required_limits: wgpu::Limits::downlevel_defaults(),
-            },
-        ))
+        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            label: Some("Librarian client preview test"),
+            required_features: wgpu::Features::empty(),
+            required_limits: wgpu::Limits::downlevel_defaults(),
+        }))
         .expect("device");
         let format = wgpu::TextureFormat::Bgra8UnormSrgb;
         let mut renderer = egui_wgpu::Renderer::new(&device, format, None, 1);

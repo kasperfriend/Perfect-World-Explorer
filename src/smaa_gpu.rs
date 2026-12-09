@@ -197,14 +197,14 @@ fn pipeline(
         vertex: wgpu::VertexState {
             module: &shader,
             entry_point: Some("vertexMain"),
-                compilation_options: Default::default(),
+            compilation_options: Default::default(),
             buffers: &[],
             cache: None,
         },
         fragment: Some(wgpu::FragmentState {
             module: &shader,
             entry_point: Some("fragmentMain"),
-                compilation_options: Default::default(),
+            compilation_options: Default::default(),
             targets: &[Some(wgpu::ColorTargetState {
                 format,
                 blend: None,
@@ -511,7 +511,7 @@ impl SmaaGpu {
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view,
                     resolve_target: None,
-                        depth_slice: None,
+                    depth_slice: None,
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
                         store: wgpu::StoreOp::Store,
@@ -520,7 +520,7 @@ impl SmaaGpu {
                 depth_stencil_attachment: None,
                 timestamp_writes: None,
                 occlusion_query_set: None,
-                    multiview_mask: None,
+                multiview_mask: None,
             });
             pass.set_pipeline(pipeline);
             pass.set_bind_group(0, group, &[]);
@@ -596,13 +596,11 @@ mod tests {
             force_fallback_adapter: true,
         }))
         .expect("software Vulkan adapter (lavapipe)");
-        pollster::block_on(adapter.request_device(
-            &wgpu::DeviceDescriptor {
-                label: Some("AA software-Vulkan regression device"),
-                required_features: wgpu::Features::empty(),
-                required_limits: wgpu::Limits::downlevel_defaults(),
-            },
-        ))
+        pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            label: Some("AA software-Vulkan regression device"),
+            required_features: wgpu::Features::empty(),
+            required_limits: wgpu::Limits::downlevel_defaults(),
+        }))
         .expect("AA software-Vulkan device")
     }
 
@@ -661,12 +659,20 @@ mod tests {
         slice.map_async(wgpu::MapMode::Read, move |result| {
             let _ = sender.send(result);
         });
-        device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None }).unwrap();
+        device
+            .poll(wgpu::PollType::Wait {
+                submission_index: None,
+                timeout: None,
+            })
+            .unwrap();
         receiver
             .recv()
             .expect("readback callback")
             .expect("readback map");
-        let bytes = slice.get_mapped_range().expect("mapped buffer range").to_vec();
+        let bytes = slice
+            .get_mapped_range()
+            .expect("mapped buffer range")
+            .to_vec();
         buffer.unmap();
         bytes
     }
@@ -757,7 +763,12 @@ mod tests {
             &source.create_view(&Default::default()),
             &target.create_view(&Default::default()),
         );
-        device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None }).unwrap();
+        device
+            .poll(wgpu::PollType::Wait {
+                submission_index: None,
+                timeout: None,
+            })
+            .unwrap();
         let diagonal = read_rgba8(&device, &queue, &target, width, height);
         assert_nonblack_edge_result(&diagonal);
 
@@ -795,7 +806,12 @@ mod tests {
             &source.create_view(&Default::default()),
             &target.create_view(&Default::default()),
         );
-        device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None }).unwrap();
+        device
+            .poll(wgpu::PollType::Wait {
+                submission_index: None,
+                timeout: None,
+            })
+            .unwrap();
         let border_result = read_rgba8(&device, &queue, &target, width, height);
         assert!(
             border_result
@@ -844,7 +860,12 @@ mod tests {
             &source.create_view(&Default::default()),
             &target.create_view(&Default::default()),
         );
-        device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None }).unwrap();
+        device
+            .poll(wgpu::PollType::Wait {
+                submission_index: None,
+                timeout: None,
+            })
+            .unwrap();
         let solid_result = read_rgba8(&device, &queue, &target, width, height);
         for pixel in solid_result.chunks_exact(4) {
             for channel in 0..4 {
@@ -913,7 +934,12 @@ mod tests {
             &resized_source.create_view(&Default::default()),
             &resized_target.create_view(&Default::default()),
         );
-        device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None }).unwrap();
+        device
+            .poll(wgpu::PollType::Wait {
+                submission_index: None,
+                timeout: None,
+            })
+            .unwrap();
         assert_nonblack_edge_result(&read_rgba8(
             &device,
             &queue,

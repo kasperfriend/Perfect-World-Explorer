@@ -91,16 +91,14 @@ fn main() {
     }));
     let instance = wgpu::Instance::default();
     let adapter = pollster::block_on(instance.request_adapter(&Default::default())).unwrap();
-    let (device, queue) = pollster::block_on(adapter.request_device(
-        &wgpu::DeviceDescriptor {
-            label: None,
-            required_features: adapter.features() & wgpu::Features::TEXTURE_COMPRESSION_BC,
-            required_limits: wgpu::Limits::downlevel_defaults(),
-            experimental_features: wgpu::ExperimentalFeatures::disabled(),
-            memory_hints: wgpu::MemoryHints::Performance,
-            trace: wgpu::Trace::Off,
-        },
-    ))
+    let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+        label: None,
+        required_features: adapter.features() & wgpu::Features::TEXTURE_COMPRESSION_BC,
+        required_limits: wgpu::Limits::downlevel_defaults(),
+        experimental_features: wgpu::ExperimentalFeatures::disabled(),
+        memory_hints: wgpu::MemoryHints::Performance,
+        trace: wgpu::Trace::Off,
+    }))
     .unwrap();
 
     check_compressed_upload(&device, &queue);
@@ -447,7 +445,7 @@ fn main() {
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view: &target.view,
                     resolve_target: None,
-                        depth_slice: None,
+                    depth_slice: None,
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
                         store: wgpu::StoreOp::Store,
@@ -456,7 +454,7 @@ fn main() {
                 depth_stencil_attachment: None,
                 timestamp_writes: None,
                 occlusion_query_set: None,
-                    multiview_mask: None,
+                multiview_mask: None,
             });
             p.set_bind_group(0, &bind, &[]);
             if far_mesh {
@@ -786,9 +784,17 @@ fn read_back(device: &wgpu::Device, queue: &wgpu::Queue, source: &wgpu::Buffer) 
     let slice = staging.slice(..);
     let (tx, rx) = std::sync::mpsc::channel();
     slice.map_async(wgpu::MapMode::Read, move |r| tx.send(r).unwrap());
-    device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None }).unwrap();
+    device
+        .poll(wgpu::PollType::Wait {
+            submission_index: None,
+            timeout: None,
+        })
+        .unwrap();
     rx.recv().unwrap().unwrap();
-    let bytes = slice.get_mapped_range().expect("mapped buffer range").to_vec();
+    let bytes = slice
+        .get_mapped_range()
+        .expect("mapped buffer range")
+        .to_vec();
     drop(slice);
     staging.unmap();
     bytes
@@ -833,9 +839,17 @@ fn read_target(device: &wgpu::Device, target: &Target) -> Vec<u8> {
     let slice = target.read.slice(..);
     let (tx, rx) = std::sync::mpsc::channel();
     slice.map_async(wgpu::MapMode::Read, move |r| tx.send(r).unwrap());
-    device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None }).unwrap();
+    device
+        .poll(wgpu::PollType::Wait {
+            submission_index: None,
+            timeout: None,
+        })
+        .unwrap();
     rx.recv().unwrap().unwrap();
-    let bytes = slice.get_mapped_range().expect("mapped buffer range").to_vec();
+    let bytes = slice
+        .get_mapped_range()
+        .expect("mapped buffer range")
+        .to_vec();
     drop(slice);
     target.read.unmap();
     bytes
@@ -986,7 +1000,12 @@ fn check_compressed_upload(device: &wgpu::Device, queue: &wgpu::Queue) {
         let slice = buffer.slice(..);
         let (tx, rx) = std::sync::mpsc::channel();
         slice.map_async(wgpu::MapMode::Read, move |r| tx.send(r).unwrap());
-        device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None }).unwrap();
+        device
+            .poll(wgpu::PollType::Wait {
+                submission_index: None,
+                timeout: None,
+            })
+            .unwrap();
         rx.recv().unwrap().unwrap();
         let bytes = slice.get_mapped_range().expect("mapped buffer range");
         for (i, value) in [7u8, 8, 9].into_iter().enumerate() {
@@ -1067,13 +1086,13 @@ fn check_color_wrap(device: &wgpu::Device, queue: &wgpu::Queue) {
         vertex: wgpu::VertexState {
             module: &shader,
             entry_point: Some("vs"),
-                compilation_options: Default::default(),
+            compilation_options: Default::default(),
             buffers: &[],
         },
         fragment: Some(wgpu::FragmentState {
             module: &shader,
             entry_point: Some("fs"),
-                compilation_options: Default::default(),
+            compilation_options: Default::default(),
             targets: &[Some(wgpu::ColorTargetState {
                 format: wgpu::TextureFormat::Rgba8Unorm,
                 blend: None,
@@ -1108,7 +1127,7 @@ fn check_color_wrap(device: &wgpu::Device, queue: &wgpu::Queue) {
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                 view: &target.view,
                 resolve_target: None,
-                        depth_slice: None,
+                depth_slice: None,
                 ops: wgpu::Operations {
                     load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
                     store: wgpu::StoreOp::Store,
@@ -1117,7 +1136,7 @@ fn check_color_wrap(device: &wgpu::Device, queue: &wgpu::Queue) {
             depth_stencil_attachment: None,
             timestamp_writes: None,
             occlusion_query_set: None,
-                    multiview_mask: None,
+            multiview_mask: None,
             cache: None,
         });
         pass.set_pipeline(&pipeline);

@@ -663,11 +663,11 @@ impl GpuAnimationSampler {
             label: Some("GPU keyframe interpolation pipeline"),
             layout: Some(&pipeline_layout),
             module: &shader,
-        compilation_options: Default::default(),
+            compilation_options: Default::default(),
             entry_point: Some("sample"),
             cache: None,
-        compilation_options: Default::default(),
-        cache: None,
+            compilation_options: Default::default(),
+            cache: None,
         });
         Self {
             pipeline,

@@ -46,13 +46,11 @@ fn main() {
     }))
     .expect("no fallback GPU adapter");
     println!("Hi-Z GPU check adapter: {:?}", adapter.get_info());
-    let (device, queue) = pollster::block_on(adapter.request_device(
-        &wgpu::DeviceDescriptor {
-            label: Some("Hi-Z regression device"),
-            required_features: wgpu::Features::empty(),
-            required_limits: wgpu::Limits::downlevel_defaults(),
-        },
-    ))
+    let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+        label: Some("Hi-Z regression device"),
+        required_features: wgpu::Features::empty(),
+        required_limits: wgpu::Limits::downlevel_defaults(),
+    }))
     .expect("failed to create Hi-Z regression device");
 
     let depth = device.create_texture(&wgpu::TextureDescriptor {
@@ -80,13 +78,13 @@ fn main() {
         vertex: wgpu::VertexState {
             module: &module,
             entry_point: Some("vs"),
-                compilation_options: Default::default(),
+            compilation_options: Default::default(),
             buffers: &[],
         },
         fragment: Some(wgpu::FragmentState {
             module: &module,
             entry_point: Some("fs"),
-                compilation_options: Default::default(),
+            compilation_options: Default::default(),
             targets: &[],
         }),
         primitive: wgpu::PrimitiveState::default(),
@@ -127,7 +125,7 @@ fn main() {
             }),
             timestamp_writes: None,
             occlusion_query_set: None,
-                    multiview_mask: None,
+            multiview_mask: None,
         });
         pass.set_pipeline(&pipeline);
         pass.draw(0..3, 0..1);
@@ -179,7 +177,12 @@ fn main() {
     slice.map_async(wgpu::MapMode::Read, move |result| {
         let _ = tx.send(result);
     });
-    device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None }).unwrap();
+    device
+        .poll(wgpu::PollType::Wait {
+            submission_index: None,
+            timeout: None,
+        })
+        .unwrap();
     rx.recv()
         .expect("readback callback dropped")
         .expect("Hi-Z readback mapping failed");
@@ -271,7 +274,12 @@ fn main() {
     half_slice.map_async(wgpu::MapMode::Read, move |result| {
         let _ = half_tx.send(result);
     });
-    device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None }).unwrap();
+    device
+        .poll(wgpu::PollType::Wait {
+            submission_index: None,
+            timeout: None,
+        })
+        .unwrap();
     half_rx
         .recv()
         .expect("half-resolution readback callback dropped")

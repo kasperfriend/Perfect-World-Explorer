@@ -41,19 +41,16 @@ fn main() {
     let instance = wgpu::Instance::default();
     let adapter = pollster::block_on(instance.request_adapter(&Default::default())).unwrap();
     println!("GPU {:?}", adapter.get_info());
-    let (device, queue) = pollster::block_on(adapter.request_device(
-        &wgpu::DeviceDescriptor {
-            label: None,
-            // Ask for the single-call draw path; the frame loop below renders
-            // both paths and compares them.
-            required_features: adapter.features()
-                & (wgpu::Features::INDIRECT_FIRST_INSTANCE),
-            required_limits: wgpu::Limits::downlevel_defaults().using_resolution(adapter.limits()),
-            experimental_features: wgpu::ExperimentalFeatures::disabled(),
-            memory_hints: wgpu::MemoryHints::Performance,
-            trace: wgpu::Trace::Off,
-        },
-    ))
+    let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+        label: None,
+        // Ask for the single-call draw path; the frame loop below renders
+        // both paths and compares them.
+        required_features: adapter.features() & (wgpu::Features::INDIRECT_FIRST_INSTANCE),
+        required_limits: wgpu::Limits::downlevel_defaults().using_resolution(adapter.limits()),
+        experimental_features: wgpu::ExperimentalFeatures::disabled(),
+        memory_hints: wgpu::MemoryHints::Performance,
+        trace: wgpu::Trace::Off,
+    }))
     .unwrap();
     let code = include_str!("../gpu.rs");
     let shader = code
@@ -378,7 +375,7 @@ fn main() {
         vertex: wgpu::VertexState {
             module: &module,
             entry_point: Some("vs"),
-                compilation_options: Default::default(),
+            compilation_options: Default::default(),
             buffers: &[Some(wgpu::VertexBufferLayout {
                 array_stride: std::mem::size_of::<gpu::Vertex>() as u64,
                 step_mode: wgpu::VertexStepMode::Vertex,
@@ -388,7 +385,7 @@ fn main() {
         fragment: Some(wgpu::FragmentState {
             module: &module,
             entry_point: Some("fs"),
-                compilation_options: Default::default(),
+            compilation_options: Default::default(),
             targets: &[Some(wgpu::ColorTargetState {
                 format: wgpu::TextureFormat::Rgba8Unorm,
                 blend: None,
@@ -553,9 +550,19 @@ fn main() {
             let slice = buf.slice(..);
             let (tx, rx) = std::sync::mpsc::channel();
             slice.map_async(wgpu::MapMode::Read, move |r| tx.send(r).unwrap());
-            device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None }).unwrap();
+            device
+                .poll(wgpu::PollType::Wait {
+                    submission_index: None,
+                    timeout: None,
+                })
+                .unwrap();
             rx.recv().unwrap().unwrap();
-            frames.push(slice.get_mapped_range().expect("mapped buffer range").to_vec());
+            frames.push(
+                slice
+                    .get_mapped_range()
+                    .expect("mapped buffer range")
+                    .to_vec(),
+            );
             buf.unmap();
         }
         let n = frames[0].chunks_exact(4).filter(|p| p[1] > 0).count();
@@ -642,7 +649,7 @@ fn main() {
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view: &view,
                     resolve_target: None,
-                        depth_slice: None,
+                    depth_slice: None,
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
                         store: wgpu::StoreOp::Store,
@@ -658,7 +665,7 @@ fn main() {
                 }),
                 timestamp_writes: None,
                 occlusion_query_set: None,
-                    multiview_mask: None,
+                multiview_mask: None,
             });
             if bmd {
                 p.set_pipeline(&refpipe);
@@ -691,7 +698,12 @@ fn main() {
         let slice = read.slice(..);
         let (tx, rx) = std::sync::mpsc::channel();
         slice.map_async(wgpu::MapMode::Read, move |r| tx.send(r).unwrap());
-        device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None }).unwrap();
+        device
+            .poll(wgpu::PollType::Wait {
+                submission_index: None,
+                timeout: None,
+            })
+            .unwrap();
         rx.recv().unwrap().unwrap();
         let bytes = slice.get_mapped_range().expect("mapped buffer range");
         let (px, py) = (32usize, 73usize);
@@ -812,7 +824,7 @@ fn main() {
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view: &view,
                     resolve_target: None,
-                        depth_slice: None,
+                    depth_slice: None,
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
                         store: wgpu::StoreOp::Store,
@@ -828,7 +840,7 @@ fn main() {
                 }),
                 timestamp_writes: None,
                 occlusion_query_set: None,
-                    multiview_mask: None,
+                multiview_mask: None,
             });
             if case == 5 {
                 light_grass.draw(&mut p, &bind, Some(&light_bind));
@@ -857,9 +869,19 @@ fn main() {
         let slice = buf.slice(..);
         let (tx, rx) = std::sync::mpsc::channel();
         slice.map_async(wgpu::MapMode::Read, move |r| tx.send(r).unwrap());
-        device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None }).unwrap();
+        device
+            .poll(wgpu::PollType::Wait {
+                submission_index: None,
+                timeout: None,
+            })
+            .unwrap();
         rx.recv().unwrap().unwrap();
-        fade_frames.push(slice.get_mapped_range().expect("mapped buffer range").to_vec());
+        fade_frames.push(
+            slice
+                .get_mapped_range()
+                .expect("mapped buffer range")
+                .to_vec(),
+        );
         buf.unmap();
     }
     let count = |b: &Vec<u8>| b.chunks_exact(4).filter(|p| p[1] > 0).count();
@@ -1047,7 +1069,7 @@ fn main() {
                         color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                             view: &view,
                             resolve_target: None,
-                        depth_slice: None,
+                            depth_slice: None,
                             ops: wgpu::Operations {
                                 load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
                                 store: wgpu::StoreOp::Store,
@@ -1063,7 +1085,7 @@ fn main() {
                         }),
                         timestamp_writes: None,
                         occlusion_query_set: None,
-                    multiview_mask: None,
+                        multiview_mask: None,
                     });
                     edge_grass.draw(&mut p, &bind, Some(&edge_bind));
                 }
@@ -1088,7 +1110,12 @@ fn main() {
                 let slice = read.slice(..);
                 let (tx, rx) = std::sync::mpsc::channel();
                 slice.map_async(wgpu::MapMode::Read, move |r| tx.send(r).unwrap());
-                device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None }).unwrap();
+                device
+                    .poll(wgpu::PollType::Wait {
+                        submission_index: None,
+                        timeout: None,
+                    })
+                    .unwrap();
                 rx.recv().unwrap().unwrap();
                 let bytes = slice.get_mapped_range().expect("mapped buffer range");
                 let green = bytes[(73 * 128 + 32) * 4 + 1];
@@ -1166,7 +1193,7 @@ fn main() {
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view: &view,
                     resolve_target: None,
-                        depth_slice: None,
+                    depth_slice: None,
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
                         store: wgpu::StoreOp::Store,
@@ -1182,7 +1209,7 @@ fn main() {
                 }),
                 timestamp_writes: None,
                 occlusion_query_set: None,
-                    multiview_mask: None,
+                multiview_mask: None,
             });
             light_grass.draw(&mut p, &bind, Some(&light_bind));
         }
@@ -1207,7 +1234,12 @@ fn main() {
         let slice = buf.slice(..);
         let (tx, rx) = std::sync::mpsc::channel();
         slice.map_async(wgpu::MapMode::Read, move |r| tx.send(r).unwrap());
-        device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None }).unwrap();
+        device
+            .poll(wgpu::PollType::Wait {
+                submission_index: None,
+                timeout: None,
+            })
+            .unwrap();
         rx.recv().unwrap().unwrap();
         let pixels = slice.get_mapped_range().expect("mapped buffer range");
         let g = pixels.chunks_exact(4).map(|p| p[1]).max().unwrap();
@@ -1303,7 +1335,7 @@ fn main() {
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view: &view,
                     resolve_target: None,
-                        depth_slice: None,
+                    depth_slice: None,
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
                         store: wgpu::StoreOp::Store,
@@ -1319,7 +1351,7 @@ fn main() {
                 }),
                 timestamp_writes: None,
                 occlusion_query_set: None,
-                    multiview_mask: None,
+                multiview_mask: None,
             });
             p.set_pipeline(&refpipe);
             p.set_bind_group(0, &bind, &[]);
@@ -1348,7 +1380,12 @@ fn main() {
         let slice = buf.slice(..);
         let (tx, rx) = std::sync::mpsc::channel();
         slice.map_async(wgpu::MapMode::Read, move |r| tx.send(r).unwrap());
-        device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None }).unwrap();
+        device
+            .poll(wgpu::PollType::Wait {
+                submission_index: None,
+                timeout: None,
+            })
+            .unwrap();
         rx.recv().unwrap().unwrap();
         let pixels = slice.get_mapped_range().expect("mapped buffer range");
         let mut rgb = [0u8; 3];
@@ -1442,7 +1479,7 @@ fn main() {
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                 view: &view,
                 resolve_target: None,
-                        depth_slice: None,
+                depth_slice: None,
                 ops: wgpu::Operations {
                     load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
                     store: wgpu::StoreOp::Store,
@@ -1458,7 +1495,7 @@ fn main() {
             }),
             timestamp_writes: None,
             occlusion_query_set: None,
-                    multiview_mask: None,
+            multiview_mask: None,
         });
         p.set_pipeline(&refpipe);
         p.set_bind_group(0, &bind, &[]);
@@ -1487,7 +1524,12 @@ fn main() {
     let slice = buf.slice(..);
     let (tx, rx) = std::sync::mpsc::channel();
     slice.map_async(wgpu::MapMode::Read, move |r| tx.send(r).unwrap());
-    device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None }).unwrap();
+    device
+        .poll(wgpu::PollType::Wait {
+            submission_index: None,
+            timeout: None,
+        })
+        .unwrap();
     rx.recv().unwrap().unwrap();
     let pixels = slice.get_mapped_range().expect("mapped buffer range");
     let value = pixels.chunks_exact(4).map(|p| p[0]).max().unwrap();
@@ -1559,7 +1601,7 @@ fn main() {
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view: &view,
                     resolve_target: None,
-                        depth_slice: None,
+                    depth_slice: None,
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
                         store: wgpu::StoreOp::Store,
@@ -1575,7 +1617,7 @@ fn main() {
                 }),
                 timestamp_writes: None,
                 occlusion_query_set: None,
-                    multiview_mask: None,
+                multiview_mask: None,
             });
             p.set_pipeline(&refpipe);
             p.set_bind_group(0, &bind, &[]);
@@ -1611,7 +1653,12 @@ fn main() {
         let slice = buf.slice(..);
         let (tx, rx) = std::sync::mpsc::channel();
         slice.map_async(wgpu::MapMode::Read, move |r| tx.send(r).unwrap());
-        device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None }).unwrap();
+        device
+            .poll(wgpu::PollType::Wait {
+                submission_index: None,
+                timeout: None,
+            })
+            .unwrap();
         rx.recv().unwrap().unwrap();
         let data = slice.get_mapped_range().expect("mapped buffer range");
         let visible = data.chunks_exact(4).any(|p| p[1] > 0);
@@ -1677,7 +1724,7 @@ fn main() {
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view: &view,
                     resolve_target: None,
-                        depth_slice: None,
+                    depth_slice: None,
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
                         store: wgpu::StoreOp::Store,
@@ -1693,7 +1740,7 @@ fn main() {
                 }),
                 timestamp_writes: None,
                 occlusion_query_set: None,
-                    multiview_mask: None,
+                multiview_mask: None,
             });
             grass.draw(&mut pass, &bind, None);
         }
@@ -1718,9 +1765,19 @@ fn main() {
         let slice = buf.slice(..);
         let (tx, rx) = std::sync::mpsc::channel();
         slice.map_async(wgpu::MapMode::Read, move |r| tx.send(r).unwrap());
-        device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None }).unwrap();
+        device
+            .poll(wgpu::PollType::Wait {
+                submission_index: None,
+                timeout: None,
+            })
+            .unwrap();
         rx.recv().unwrap().unwrap();
-        wind_frames.push(slice.get_mapped_range().expect("mapped buffer range").to_vec());
+        wind_frames.push(
+            slice
+                .get_mapped_range()
+                .expect("mapped buffer range")
+                .to_vec(),
+        );
         buf.unmap();
     }
     assert_eq!(

@@ -491,7 +491,7 @@ impl CloudGpu {
                 entry_point: Some("vs"),
                 compilation_options: Default::default(),
                 buffers: &[],
-            cache: None,
+                cache: None,
             },
             fragment: Some(wgpu::FragmentState {
                 module: &module,
@@ -529,7 +529,7 @@ impl CloudGpu {
                 entry_point: Some("vs"),
                 compilation_options: Default::default(),
                 buffers: &[],
-            cache: None,
+                cache: None,
             },
             fragment: Some(wgpu::FragmentState {
                 module: &module,
@@ -796,7 +796,7 @@ impl CloudGpu {
                 ops: wgpu::Operations {
                     load: wgpu::LoadOp::Load,
                     store: wgpu::StoreOp::Store,
-                        depth_slice: None,
+                    depth_slice: None,
                     multiview_mask: None,
                 },
             })],
@@ -841,7 +841,7 @@ impl CloudGpu {
                 ops: wgpu::Operations {
                     load: wgpu::LoadOp::Load,
                     store: wgpu::StoreOp::Store,
-                        depth_slice: None,
+                    depth_slice: None,
                     multiview_mask: None,
                 },
             })],

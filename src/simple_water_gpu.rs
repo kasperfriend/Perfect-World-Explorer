@@ -321,7 +321,7 @@ impl SimpleWaterGpu {
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                 view: target,
                 resolve_target: None,
-                        depth_slice: None,
+                depth_slice: None,
                 ops: wgpu::Operations {
                     load: wgpu::LoadOp::Load,
                     store: wgpu::StoreOp::Store,
@@ -337,7 +337,7 @@ impl SimpleWaterGpu {
             }),
             timestamp_writes: None,
             occlusion_query_set: None,
-                    multiview_mask: None,
+            multiview_mask: None,
         });
         p.set_pipeline(&self.pipeline);
         p.set_bind_group(0, &self.bind, &[]);

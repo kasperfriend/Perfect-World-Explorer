@@ -334,7 +334,7 @@ fn pipeline(
                 entry_point: Some("vs"),
                 compilation_options: Default::default(),
                 buffers: &buffers,
-            cache: None,
+                cache: None,
             },
             fragment: Some(wgpu::FragmentState {
                 module: shader,
@@ -412,14 +412,11 @@ mod tests {
             eprintln!("static decal raster test skipped: no WGPU adapter");
             return;
         };
-        let (device, queue) = pollster::block_on(adapter.request_device(
-            &wgpu::DeviceDescriptor {
-                label: None,
-                required_features: wgpu::Features::empty(),
-                required_limits:
-                    wgpu::Limits::downlevel_defaults().using_resolution(adapter.limits()),
-            },
-        ))
+        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            label: None,
+            required_features: wgpu::Features::empty(),
+            required_limits: wgpu::Limits::downlevel_defaults().using_resolution(adapter.limits()),
+        }))
         .unwrap();
         let vertex = |position, uv| gfx_decal::Vertex {
             position,
@@ -492,8 +489,8 @@ mod tests {
                             g: 0.4,
                             b: 0.6,
                             a: 1.,
-                        depth_slice: None,
-                    multiview_mask: None,
+                            depth_slice: None,
+                            multiview_mask: None,
                         }),
                         store: wgpu::StoreOp::Store,
                     },
@@ -533,7 +530,12 @@ mod tests {
         slice.map_async(wgpu::MapMode::Read, move |result| {
             sender.send(result).unwrap();
         });
-        device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None }).unwrap();
+        device
+            .poll(wgpu::PollType::Wait {
+                submission_index: None,
+                timeout: None,
+            })
+            .unwrap();
         receiver.recv().unwrap().unwrap();
         let bytes = slice.get_mapped_range().expect("mapped buffer range");
         let source: [f32; 4] = [

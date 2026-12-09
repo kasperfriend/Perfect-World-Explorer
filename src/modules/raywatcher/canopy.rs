@@ -741,7 +741,7 @@ mod gpu {
                     label: Some("raywatcher canopy sun shaft map"),
                     layout: Some(&shaft_sun_pipeline_layout),
                     module: &shader,
-        compilation_options: Default::default(),
+                    compilation_options: Default::default(),
                     entry_point: Some("shaft_map_sun"),
                 });
             let shaft_moon_pipeline =
@@ -749,7 +749,7 @@ mod gpu {
                     label: Some("raywatcher canopy moon shaft map"),
                     layout: Some(&shaft_moon_pipeline_layout),
                     module: &shader,
-        compilation_options: Default::default(),
+                    compilation_options: Default::default(),
                     entry_point: Some("shaft_map_moon"),
                 });
             let dynamic_pipeline_layout =
@@ -764,12 +764,12 @@ mod gpu {
                 vertex: wgpu::VertexState {
                     module: &shader,
                     entry_point: Some("dynamic_occluder_vs"),
-                compilation_options: Default::default(),
+                    compilation_options: Default::default(),
                     buffers: &[Some(wgpu::VertexBufferLayout {
                         array_stride: std::mem::size_of::<[f32; 3]>() as u64,
                         step_mode: wgpu::VertexStepMode::Vertex,
                         attributes: &wgpu::vertex_attr_array![0 => Float32x3],
-            cache: None,
+                        cache: None,
                     })],
                 },
                 fragment: None,
@@ -799,7 +799,7 @@ mod gpu {
                 label: Some("raywatcher canopy quarter-resolution fog march"),
                 layout: Some(&fog_pipeline_layout),
                 module: &shader,
-        compilation_options: Default::default(),
+                compilation_options: Default::default(),
                 entry_point: Some("fog_march"),
             });
             let temporal_pipeline =
@@ -807,7 +807,7 @@ mod gpu {
                     label: Some("raywatcher canopy temporal reprojection"),
                     layout: Some(&temporal_pipeline_layout),
                     module: &shader,
-        compilation_options: Default::default(),
+                    compilation_options: Default::default(),
                     entry_point: Some("temporal_fog"),
                 });
 
@@ -1054,7 +1054,7 @@ mod gpu {
                     depth_ops: Some(wgpu::Operations {
                         load: wgpu::LoadOp::Clear(1.0),
                         store: wgpu::StoreOp::Store,
-                    multiview_mask: None,
+                        multiview_mask: None,
                     }),
                     stencil_ops: None,
                 }),
@@ -1494,14 +1494,14 @@ mod gpu {
                     vertex: wgpu::VertexState {
                         module: &self.composite_module,
                         entry_point: Some("vs"),
-                compilation_options: Default::default(),
+                        compilation_options: Default::default(),
                         buffers: &[],
-            cache: None,
+                        cache: None,
                     },
                     fragment: Some(wgpu::FragmentState {
                         module: &self.composite_module,
                         entry_point: Some("fs"),
-                compilation_options: Default::default(),
+                        compilation_options: Default::default(),
                         targets: &[Some(wgpu::ColorTargetState {
                             format,
                             blend: Some(blend),
@@ -1559,7 +1559,7 @@ mod gpu {
                         load: wgpu::LoadOp::Load,
                         store: wgpu::StoreOp::Store,
                         depth_slice: None,
-                    multiview_mask: None,
+                        multiview_mask: None,
                     },
                 })],
                 depth_stencil_attachment: None,

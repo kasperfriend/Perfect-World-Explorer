@@ -23,7 +23,12 @@ fn validate(device: &wgpu::Device, label: &str, source: String) {
         label: Some(label),
         source: wgpu::ShaderSource::Wgsl(source.into()),
     });
-    device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None }).unwrap();
+    device
+        .poll(wgpu::PollType::Wait {
+            submission_index: None,
+            timeout: None,
+        })
+        .unwrap();
     if let Some(error) = pollster::block_on(validation_scope.pop()) {
         panic!("{label}: {error}");
     }
@@ -38,16 +43,14 @@ fn main() {
     let instance = wgpu::Instance::new(&instance_descriptor);
     let adapter = pollster::block_on(instance.request_adapter(&Default::default()))
         .expect("no GPU adapter available for WGSL validation");
-    let (device, _queue) = pollster::block_on(adapter.request_device(
-        &wgpu::DeviceDescriptor {
-            label: Some("Phase 5 cloud/weather WGSL validation"),
-            required_features: wgpu::Features::empty(),
-            required_limits: wgpu::Limits::downlevel_defaults().using_resolution(adapter.limits()),
-            experimental_features: wgpu::ExperimentalFeatures::disabled(),
-            memory_hints: wgpu::MemoryHints::Performance,
-            trace: wgpu::Trace::Off,
-        },
-    ))
+    let (device, _queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+        label: Some("Phase 5 cloud/weather WGSL validation"),
+        required_features: wgpu::Features::empty(),
+        required_limits: wgpu::Limits::downlevel_defaults().using_resolution(adapter.limits()),
+        experimental_features: wgpu::ExperimentalFeatures::disabled(),
+        memory_hints: wgpu::MemoryHints::Performance,
+        trace: wgpu::Trace::Off,
+    }))
     .expect("request WGSL validation device");
     validate(
         &device,

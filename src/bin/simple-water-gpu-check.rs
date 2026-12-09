@@ -40,16 +40,14 @@ use wgpu::util::DeviceExt;
 fn main() {
     let inst = wgpu::Instance::default();
     let adapter = pollster::block_on(inst.request_adapter(&Default::default())).unwrap();
-    let (device, queue) = pollster::block_on(adapter.request_device(
-        &wgpu::DeviceDescriptor {
-            label: None,
-            required_features: wgpu::Features::empty(),
-            required_limits: wgpu::Limits::downlevel_defaults(),
-            experimental_features: wgpu::ExperimentalFeatures::disabled(),
-            memory_hints: wgpu::MemoryHints::Performance,
-            trace: wgpu::Trace::Off,
-        },
-    ))
+    let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+        label: None,
+        required_features: wgpu::Features::empty(),
+        required_limits: wgpu::Limits::downlevel_defaults(),
+        experimental_features: wgpu::ExperimentalFeatures::disabled(),
+        memory_hints: wgpu::MemoryHints::Performance,
+        trace: wgpu::Trace::Off,
+    }))
     .unwrap();
     for format in [
         wgpu::TextureFormat::Rgba8Unorm,
@@ -185,7 +183,10 @@ fn main() {
             let sl = read.slice(..);
             let (tx, rx) = std::sync::mpsc::channel();
             sl.map_async(wgpu::MapMode::Read, move |r| tx.send(r).unwrap());
-            device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None });
+            device.poll(wgpu::PollType::Wait {
+                submission_index: None,
+                timeout: None,
+            });
             rx.recv().unwrap().unwrap();
             let bytes = sl.get_mapped_range().expect("mapped buffer range");
             let at = (32 * 64 + 32) * 4;

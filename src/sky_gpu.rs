@@ -1236,7 +1236,6 @@ impl SkyGpu {
                 entry_point: Some("vs"),
                 compilation_options: Default::default(),
                 buffers: &[],
-
             },
             fragment: Some(wgpu::FragmentState {
                 module: &module,
@@ -1258,7 +1257,7 @@ impl SkyGpu {
             }),
             multisample: Default::default(),
             multiview_mask: None,
-                    cache: None,
+            cache: None,
         });
         Ok(Self {
             glow_center,
@@ -1303,7 +1302,12 @@ impl SkyGpu {
         let sun_half = sun_ndc_half(FOV_DEGREES);
         let view = glam::camera::rh::view::look_to_mat4(Vec3::ZERO, direction, Vec3::Y);
         let projection = Mat4::from_scale(Vec3::new(-1., 1., 1.))
-            * glam::camera::rh::proj::directx::perspective(FOV_DEGREES.to_radians(), aspect, 1., 16000.);
+            * glam::camera::rh::proj::directx::perspective(
+                FOV_DEGREES.to_radians(),
+                aspect,
+                1.,
+                16000.,
+            );
         // Reflect every world-space camera ray about the water plane. Mirroring
         // only the forward vector loses the inverted vertical screen basis.
         let inv = sky_inverse(projection, view, reflected);
@@ -1791,7 +1795,8 @@ mod reflection_tests {
     }
     #[test]
     fn reflection_mirrors_entire_ray_basis() {
-        let projection = glam::camera::rh::proj::directx::perspective(70f32.to_radians(), 1.5, 1., 100.);
+        let projection =
+            glam::camera::rh::proj::directx::perspective(70f32.to_radians(), 1.5, 1., 100.);
         let direction = Vec3::new(0.3, 0.2, -1.).normalize();
         let view = glam::camera::rh::view::look_to_mat4(Vec3::ZERO, direction, Vec3::Y);
         for (x, y) in [(-0.4, -0.7), (0.8, 0.3), (0., 0.)] {
@@ -1849,7 +1854,12 @@ mod reflection_tests {
         // camera in X/Z/Y but its ray directions cannot depend on altitude
         // (P5.08). Dropping the view translation makes that structural.
         let projection = Mat4::from_scale(Vec3::new(-1., 1., 1.))
-            * glam::camera::rh::proj::directx::perspective(70f32.to_radians(), 16. / 9., 1., 16000.);
+            * glam::camera::rh::proj::directx::perspective(
+                70f32.to_radians(),
+                16. / 9.,
+                1.,
+                16000.,
+            );
         let direction = Vec3::new(0.2, 0.35, -1.).normalize();
         for clip in [
             glam::Vec2::new(0., 0.),
@@ -1858,14 +1868,22 @@ mod reflection_tests {
         ] {
             let reference = ray(
                 projection,
-                glam::camera::rh::view::look_to_mat4(Vec3::new(512., 0., -2048.), direction, Vec3::Y),
+                glam::camera::rh::view::look_to_mat4(
+                    Vec3::new(512., 0., -2048.),
+                    direction,
+                    Vec3::Y,
+                ),
                 clip,
                 false,
             );
             for altitude in [-2048., -12., 0., 160., 4096., 20_000.] {
                 let lifted = ray(
                     projection,
-                    glam::camera::rh::view::look_to_mat4(Vec3::new(512., altitude, -2048.), direction, Vec3::Y),
+                    glam::camera::rh::view::look_to_mat4(
+                        Vec3::new(512., altitude, -2048.),
+                        direction,
+                        Vec3::Y,
+                    ),
                     clip,
                     false,
                 );
@@ -1877,7 +1895,11 @@ mod reflection_tests {
             // Horizontal movement must not move it either: only rotation matters.
             let moved = ray(
                 projection,
-                glam::camera::rh::view::look_to_mat4(Vec3::new(-900., 0., 1200.), direction, Vec3::Y),
+                glam::camera::rh::view::look_to_mat4(
+                    Vec3::new(-900., 0., 1200.),
+                    direction,
+                    Vec3::Y,
+                ),
                 clip,
                 false,
             );
@@ -1887,7 +1909,12 @@ mod reflection_tests {
     #[test]
     fn the_flare_chain_hangs_where_the_sun_projects() {
         let projection = Mat4::from_scale(Vec3::new(-1., 1., 1.))
-            * glam::camera::rh::proj::directx::perspective(70f32.to_radians(), 16. / 9., 1., 16000.);
+            * glam::camera::rh::proj::directx::perspective(
+                70f32.to_radians(),
+                16. / 9.,
+                1.,
+                16000.,
+            );
         let (el, az) = (0.4f32, -0.5f32);
         let sun_dir = Vec3::new(az.cos() * el.cos(), el.sin(), az.sin() * el.cos());
         let view = glam::camera::rh::view::look_to_mat4(Vec3::ZERO, sun_dir, Vec3::Y);
@@ -1960,7 +1987,12 @@ mod reflection_tests {
         // so the chain hangs one half extent *below* the middle — inside the
         // disc, not on its top edge.
         let projection = Mat4::from_scale(Vec3::new(-1., 1., 1.))
-            * glam::camera::rh::proj::directx::perspective(70f32.to_radians(), 16. / 9., 1., 16000.);
+            * glam::camera::rh::proj::directx::perspective(
+                70f32.to_radians(),
+                16. / 9.,
+                1.,
+                16000.,
+            );
         let (el, az) = (0.4f32, -0.5f32);
         let sun_dir = Vec3::new(az.cos() * el.cos(), el.sin(), az.sin() * el.cos());
         let view = glam::camera::rh::view::look_to_mat4(Vec3::ZERO, sun_dir, Vec3::Y);

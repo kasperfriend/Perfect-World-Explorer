@@ -1662,8 +1662,8 @@ impl FarTrees {
             ),
             module: &lod_module,
             entry_point: Some("main"),
-        compilation_options: Default::default(),
-        cache: None,
+            compilation_options: Default::default(),
+            cache: None,
         });
         let lod_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("tree lod"),
@@ -2204,9 +2204,17 @@ impl FarTrees {
         slice.map_async(wgpu::MapMode::Read, move |result| {
             tx.send(result).unwrap();
         });
-        device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None }).unwrap();
+        device
+            .poll(wgpu::PollType::Wait {
+                submission_index: None,
+                timeout: None,
+            })
+            .unwrap();
         rx.recv().unwrap().unwrap();
-        let bytes = slice.get_mapped_range().expect("mapped buffer range").to_vec();
+        let bytes = slice
+            .get_mapped_range()
+            .expect("mapped buffer range")
+            .to_vec();
         read.unmap();
         bytes
     }

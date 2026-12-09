@@ -593,7 +593,7 @@ impl WeatherGpu {
                 entry_point: Some("vs"),
                 compilation_options: Default::default(),
                 buffers: &[],
-            cache: None,
+                cache: None,
             },
             fragment: Some(wgpu::FragmentState {
                 module: &module,
@@ -639,7 +639,7 @@ impl WeatherGpu {
                 entry_point: Some("vs"),
                 compilation_options: Default::default(),
                 buffers: &[],
-            cache: None,
+                cache: None,
             },
             fragment: Some(wgpu::FragmentState {
                 module: &module,
@@ -801,7 +801,7 @@ impl WeatherGpu {
                 ops: wgpu::Operations {
                     load: wgpu::LoadOp::Load,
                     store: wgpu::StoreOp::Store,
-                        depth_slice: None,
+                    depth_slice: None,
                     multiview_mask: None,
                 },
             })],
@@ -836,7 +836,7 @@ impl WeatherGpu {
                         load: wgpu::LoadOp::Load,
                         store: wgpu::StoreOp::Store,
                         depth_slice: None,
-                    multiview_mask: None,
+                        multiview_mask: None,
                     },
                 }),
                 Some(wgpu::RenderPassColorAttachment {

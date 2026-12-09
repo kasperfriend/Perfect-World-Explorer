@@ -469,16 +469,14 @@ fn main() {
     // shrinking the test would stop it covering the size that matters.
     let limits = wgpu::Limits::downlevel_defaults().using_resolution(adapter.limits());
     let max_texture = limits.max_texture_dimension_2d;
-    let (device, queue) = pollster::block_on(adapter.request_device(
-        &wgpu::DeviceDescriptor {
-            label: Some("loading screen check"),
-            required_features: wgpu::Features::empty(),
-            required_limits: limits,
-            experimental_features: wgpu::ExperimentalFeatures::disabled(),
-            memory_hints: wgpu::MemoryHints::Performance,
-            trace: wgpu::Trace::Off,
-        },
-    ))
+    let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+        label: Some("loading screen check"),
+        required_features: wgpu::Features::empty(),
+        required_limits: limits,
+        experimental_features: wgpu::ExperimentalFeatures::disabled(),
+        memory_hints: wgpu::MemoryHints::Performance,
+        trace: wgpu::Trace::Off,
+    }))
     .expect("a device for the readback check");
     let mut uploaded = 0usize;
     for (width, height, bgra) in &surfaces {
@@ -543,7 +541,12 @@ fn main() {
         slice.map_async(wgpu::MapMode::Read, move |result| {
             let _ = tx.send(result);
         });
-        device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None }).unwrap();
+        device
+            .poll(wgpu::PollType::Wait {
+                submission_index: None,
+                timeout: None,
+            })
+            .unwrap();
         rx.recv().expect("the mapping callback runs").unwrap();
         let view = slice.get_mapped_range().expect("mapped buffer range");
         let row = (*width * 4) as usize;

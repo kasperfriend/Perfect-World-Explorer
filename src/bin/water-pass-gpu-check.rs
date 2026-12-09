@@ -39,16 +39,14 @@ fn main() {
     let instance = wgpu::Instance::default();
     let adapter = pollster::block_on(instance.request_adapter(&Default::default())).unwrap();
     println!("GPU {:?}", adapter.get_info());
-    let (device, queue) = pollster::block_on(adapter.request_device(
-        &wgpu::DeviceDescriptor {
-            label: None,
-            required_features: wgpu::Features::empty(),
-            required_limits: wgpu::Limits::downlevel_defaults().using_resolution(adapter.limits()),
-            experimental_features: wgpu::ExperimentalFeatures::disabled(),
-            memory_hints: wgpu::MemoryHints::Performance,
-            trace: wgpu::Trace::Off,
-        },
-    ))
+    let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+        label: None,
+        required_features: wgpu::Features::empty(),
+        required_limits: wgpu::Limits::downlevel_defaults().using_resolution(adapter.limits()),
+        experimental_features: wgpu::ExperimentalFeatures::disabled(),
+        memory_hints: wgpu::MemoryHints::Performance,
+        trace: wgpu::Trace::Off,
+    }))
     .unwrap();
     for format in [
         wgpu::TextureFormat::Rgba8Unorm,
@@ -316,7 +314,12 @@ fn main() {
             let slice = buffer.slice(..);
             let (tx, rx) = std::sync::mpsc::channel();
             slice.map_async(wgpu::MapMode::Read, move |r| tx.send(r).unwrap());
-            device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None }).unwrap();
+            device
+                .poll(wgpu::PollType::Wait {
+                    submission_index: None,
+                    timeout: None,
+                })
+                .unwrap();
             rx.recv().unwrap().unwrap();
             let bytes = slice.get_mapped_range().expect("mapped buffer range");
             let at = (32 * 64 + 32) * 4;
@@ -326,7 +329,12 @@ fn main() {
             let cs = color_buffer.slice(..);
             let (tx, rx) = std::sync::mpsc::channel();
             cs.map_async(wgpu::MapMode::Read, move |r| tx.send(r).unwrap());
-            device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None }).unwrap();
+            device
+                .poll(wgpu::PollType::Wait {
+                    submission_index: None,
+                    timeout: None,
+                })
+                .unwrap();
             rx.recv().unwrap().unwrap();
             let c = cs.get_mapped_range().expect("mapped buffer range");
             let encode = |x: f32| {
@@ -406,7 +414,7 @@ fn main() {
                         color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                             view: &edge_target,
                             resolve_target: None,
-                        depth_slice: None,
+                            depth_slice: None,
                             ops: wgpu::Operations {
                                 load: wgpu::LoadOp::Clear(wgpu::Color {
                                     r: 0.2,
@@ -427,7 +435,7 @@ fn main() {
                         }),
                         timestamp_writes: None,
                         occlusion_query_set: None,
-                    multiview_mask: None,
+                        multiview_mask: None,
                     });
                 }
                 queue.submit(Some(e.finish()));
@@ -479,7 +487,12 @@ fn main() {
                 let slice = read.slice(..);
                 let (tx, rx) = std::sync::mpsc::channel();
                 slice.map_async(wgpu::MapMode::Read, move |r| tx.send(r).unwrap());
-                device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None }).unwrap();
+                device
+                    .poll(wgpu::PollType::Wait {
+                        submission_index: None,
+                        timeout: None,
+                    })
+                    .unwrap();
                 rx.recv().unwrap().unwrap();
                 let mapped = slice.get_mapped_range().expect("mapped buffer range");
                 let at = (32 * 64 + 32) * 4;

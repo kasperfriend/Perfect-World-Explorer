@@ -1262,7 +1262,11 @@ impl GpuFrameProfiler {
                 continue;
             };
             if success {
-                let mapped = slot.readback.slice(..).get_mapped_range().expect("mapped buffer range");
+                let mapped = slot
+                    .readback
+                    .slice(..)
+                    .get_mapped_range()
+                    .expect("mapped buffer range");
                 let timestamps = std::array::from_fn(|query| {
                     let start = query * 8;
                     u64::from_ne_bytes(mapped[start..start + 8].try_into().unwrap())
@@ -3923,7 +3927,12 @@ impl Renderer {
         t.materials.release_gpu_source();
         t.heights.trim();
         queue.submit(std::iter::empty());
-        device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None }).unwrap();
+        device
+            .poll(wgpu::PollType::Wait {
+                submission_index: None,
+                timeout: None,
+            })
+            .unwrap();
         let (pipeline, scenery_pipeline, sdr_blend_pipeline) = if let Some(resources) =
             shared.as_ref()
         {
@@ -3949,18 +3958,18 @@ impl Renderer {
                 vertex: wgpu::VertexState {
                     module: &shader,
                     entry_point: Some("vs"),
-                compilation_options: Default::default(),
+                    compilation_options: Default::default(),
                     buffers: &[Some(wgpu::VertexBufferLayout {
                         array_stride: std::mem::size_of::<Vertex>() as u64,
                         step_mode: wgpu::VertexStepMode::Vertex,
                         attributes: &ATTR,
-            cache: None,
+                        cache: None,
                     })],
                 },
                 fragment: Some(wgpu::FragmentState {
                     module: &shader,
                     entry_point: Some("fs"),
-                compilation_options: Default::default(),
+                    compilation_options: Default::default(),
                     targets: &[Some(wgpu::ColorTargetState {
                         format,
                         blend: None,
@@ -3996,18 +4005,18 @@ impl Renderer {
                 vertex: wgpu::VertexState {
                     module: &shader,
                     entry_point: Some("vs"),
-                compilation_options: Default::default(),
+                    compilation_options: Default::default(),
                     buffers: &[Some(wgpu::VertexBufferLayout {
                         array_stride: std::mem::size_of::<Vertex>() as u64,
                         step_mode: wgpu::VertexStepMode::Vertex,
                         attributes: &ATTR,
-            cache: None,
+                        cache: None,
                     })],
                 },
                 fragment: Some(wgpu::FragmentState {
                     module: &shader,
                     entry_point: Some("fs"),
-                compilation_options: Default::default(),
+                    compilation_options: Default::default(),
                     targets: &[Some(wgpu::ColorTargetState {
                         format,
                         // Baked scenery is an alpha-test cutout, not a blend. The
@@ -4066,18 +4075,18 @@ impl Renderer {
                     vertex: wgpu::VertexState {
                         module: &shader,
                         entry_point: Some("vs"),
-                compilation_options: Default::default(),
+                        compilation_options: Default::default(),
                         buffers: &[Some(wgpu::VertexBufferLayout {
                             array_stride: std::mem::size_of::<Vertex>() as u64,
                             step_mode: wgpu::VertexStepMode::Vertex,
                             attributes: &ATTR,
-            cache: None,
+                            cache: None,
                         })],
                     },
                     fragment: Some(wgpu::FragmentState {
                         module: &shader,
                         entry_point: Some("fs_sdr"),
-                compilation_options: Default::default(),
+                        compilation_options: Default::default(),
                         targets: &[Some(wgpu::ColorTargetState {
                             format,
                             blend: Some(wgpu::BlendState {
@@ -5187,7 +5196,7 @@ impl Renderer {
                         b: 0.48,
                         a: 1.,
                         depth_slice: None,
-                    multiview_mask: None,
+                        multiview_mask: None,
                     })),
                     store: wgpu::StoreOp::Store,
                 },
@@ -5250,7 +5259,7 @@ impl Renderer {
                 ops: wgpu::Operations {
                     load: wgpu::LoadOp::Load,
                     store: wgpu::StoreOp::Store,
-                        depth_slice: None,
+                    depth_slice: None,
                     multiview_mask: None,
                 },
             })],
@@ -5414,7 +5423,7 @@ impl Renderer {
                         load: wgpu::LoadOp::Load,
                         store: wgpu::StoreOp::Store,
                         depth_slice: None,
-                    multiview_mask: None,
+                        multiview_mask: None,
                     },
                 })],
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
@@ -5468,8 +5477,8 @@ impl Renderer {
                         ops: wgpu::Operations {
                             load: wgpu::LoadOp::Load,
                             store: wgpu::StoreOp::Store,
-                        depth_slice: None,
-                    multiview_mask: None,
+                            depth_slice: None,
+                            multiview_mask: None,
                         },
                     }),
                     Some(wgpu::RenderPassColorAttachment {
@@ -5478,7 +5487,7 @@ impl Renderer {
                         ops: wgpu::Operations {
                             load: wgpu::LoadOp::Load,
                             store: wgpu::StoreOp::Store,
-                        depth_slice: None,
+                            depth_slice: None,
                         },
                     }),
                 ],
@@ -5576,8 +5585,18 @@ impl Renderer {
         let matrix = if full_world {
             let w = self.world_width as f32 * self.world_spacing;
             let h = self.world_height as f32 * self.world_spacing;
-            glam::camera::rh::proj::directx::orthographic(w * 0.5, -w * 0.5, -h * 0.5, h * 0.5, 20000., 1.)
-                * glam::camera::rh::view::look_to_mat4(Vec3::new(0., 10000., 0.), Vec3::NEG_Y, Vec3::Z)
+            glam::camera::rh::proj::directx::orthographic(
+                w * 0.5,
+                -w * 0.5,
+                -h * 0.5,
+                h * 0.5,
+                20000.,
+                1.,
+            ) * glam::camera::rh::view::look_to_mat4(
+                Vec3::new(0., 10000., 0.),
+                Vec3::NEG_Y,
+                Vec3::Z,
+            )
         } else {
             minimap_matrix(camera.pos.x, camera.pos.z, range)
         };
@@ -5666,7 +5685,7 @@ impl Renderer {
                         load: wgpu::LoadOp::Load,
                         store: wgpu::StoreOp::Store,
                         depth_slice: None,
-                    multiview_mask: None,
+                        multiview_mask: None,
                     },
                 })],
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
@@ -6694,8 +6713,8 @@ impl Renderer {
                         ops: wgpu::Operations {
                             load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
                             store: wgpu::StoreOp::Store,
-                        depth_slice: None,
-                    multiview_mask: None,
+                            depth_slice: None,
+                            multiview_mask: None,
                         },
                     })],
                     depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
@@ -7658,8 +7677,8 @@ impl Renderer {
                         ops: wgpu::Operations {
                             load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
                             store: wgpu::StoreOp::Store,
-                        depth_slice: None,
-                    multiview_mask: None,
+                            depth_slice: None,
+                            multiview_mask: None,
                         },
                     }),
                     Some(wgpu::RenderPassColorAttachment {
@@ -7668,7 +7687,7 @@ impl Renderer {
                         ops: wgpu::Operations {
                             load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
                             store: wgpu::StoreOp::Store,
-                        depth_slice: None,
+                            depth_slice: None,
                         },
                     }),
                 ],
@@ -13965,11 +13984,21 @@ fn read_target_pixels(
             eprintln!("[GPU] readback result receiver disconnected before mapping completed");
         }
     });
-    renderer.device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None }).unwrap();
+    renderer
+        .device
+        .poll(wgpu::PollType::Wait {
+            submission_index: None,
+            timeout: None,
+        })
+        .unwrap();
     rx.recv()
         .map_err(|e| e.to_string())?
         .map_err(|e| e.to_string())?;
-    let bytes = buffer.slice(..).get_mapped_range().expect("mapped buffer range").to_vec();
+    let bytes = buffer
+        .slice(..)
+        .get_mapped_range()
+        .expect("mapped buffer range")
+        .to_vec();
     Ok(bytes)
 }
 
@@ -14337,11 +14366,20 @@ pub fn preview(
             eprintln!("[GPU] readback result receiver disconnected before mapping completed");
         }
     });
-    renderer.device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None }).unwrap();
+    renderer
+        .device
+        .poll(wgpu::PollType::Wait {
+            submission_index: None,
+            timeout: None,
+        })
+        .unwrap();
     rx.recv()
         .map_err(|e| e.to_string())?
         .map_err(|e| e.to_string())?;
-    let bytes = buffer.slice(..).get_mapped_range().expect("mapped buffer range");
+    let bytes = buffer
+        .slice(..)
+        .get_mapped_range()
+        .expect("mapped buffer range");
     let file = std::fs::File::create(path).map_err(|e| e.to_string())?;
     let mut encoder = png::Encoder::new(std::io::BufWriter::new(file), width, height);
     encoder.set_color(png::ColorType::Rgba);
@@ -14475,7 +14513,8 @@ mod water_batch_tests {
     }
     #[test]
     fn projection_mirroring_preserves_reversed_depth() {
-        let normal = glam::camera::rh::proj::directx::perspective(70f32.to_radians(), 1., 32000., 1.);
+        let normal =
+            glam::camera::rh::proj::directx::perspective(70f32.to_radians(), 1., 32000., 1.);
         let mirrored = Mat4::from_scale(Vec3::new(-1., 1., 1.)) * normal;
         for p in [Vec3::new(1., 2., -20.), Vec3::new(-3., 0., -1000.)] {
             let a = normal.project_point3(p);
@@ -14505,7 +14544,11 @@ mod water_batch_tests {
             height * 0.5,
             20000.,
             1.,
-        ) * glam::camera::rh::view::look_to_mat4(Vec3::new(0., 10000., 0.), Vec3::NEG_Y, Vec3::Z);
+        ) * glam::camera::rh::view::look_to_mat4(
+            Vec3::new(0., 10000., 0.),
+            Vec3::NEG_Y,
+            Vec3::Z,
+        );
         let nav = crate::navigation::MapSpace {
             width: 4096,
             height: 5632,
@@ -14525,12 +14568,14 @@ mod water_batch_tests {
     }
     #[test]
     fn reversed_depth_keeps_far_surface_precision() {
-        let projection = glam::camera::rh::proj::directx::perspective(70f32.to_radians(), 1., 32000., 1.);
+        let projection =
+            glam::camera::rh::proj::directx::perspective(70f32.to_radians(), 1., 32000., 1.);
         let depth = |z: f32| projection.project_point3(Vec3::new(0., 0., -z)).z;
         assert!((depth(1.) - 1.).abs() < 1e-6);
         assert!(depth(32000.).abs() < 1e-6);
         assert!(depth(5000.) > depth(5000.01));
-        let forward = glam::camera::rh::proj::directx::perspective(70f32.to_radians(), 1., 1., 32000.);
+        let forward =
+            glam::camera::rh::proj::directx::perspective(70f32.to_radians(), 1., 1., 32000.);
         let d = |z: f32| forward.project_point3(Vec3::new(0., 0., -z)).z;
         assert!(
             (0..1000).any(|i| {
@@ -14585,7 +14630,12 @@ mod frame_snapshot_tests {
     fn fog_depth_probe_reports_camera_space_window_depth_and_fog_factor() {
         let eye = Vec3::new(0., 100., 0.);
         let matrix = Mat4::from_scale(Vec3::new(-1., 1., 1.))
-            * glam::camera::rh::proj::directx::perspective(CAMERA_FOV_Y_RADIANS, 16. / 9., 16000., CAMERA_NEAR)
+            * glam::camera::rh::proj::directx::perspective(
+                CAMERA_FOV_Y_RADIANS,
+                16. / 9.,
+                16000.,
+                CAMERA_NEAR,
+            )
             * glam::camera::rh::view::look_to_mat4(eye, Vec3::NEG_Z, Vec3::Y);
         let probe = fog_depth_probe(
             matrix,
@@ -14962,8 +15012,12 @@ mod water_scissor_tests {
 
     /// A camera at `eye` looking along `direction`, with the frame's aspect.
     fn camera(eye: Vec3, direction: Vec3) -> Mat4 {
-        glam::camera::rh::proj::directx::perspective(60f32.to_radians(), W as f32 / H as f32, 0.1, 20000.)
-            * glam::camera::rh::view::look_to_mat4(eye, direction, Vec3::Y)
+        glam::camera::rh::proj::directx::perspective(
+            60f32.to_radians(),
+            W as f32 / H as f32,
+            0.1,
+            20000.,
+        ) * glam::camera::rh::view::look_to_mat4(eye, direction, Vec3::Y)
     }
 
     /// The plane's four corners in pixels, without any margin.

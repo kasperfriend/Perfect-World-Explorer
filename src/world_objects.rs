@@ -3083,7 +3083,15 @@ impl GpuPage {
         for cmd in cmds {
             let p = &pages[cmd.page];
             if bound != Some(cmd.page) {
-                pass.set_bind_group(0, if reflected { p.reflected.as_ref() } else { p.normal.as_ref() }, &[]);
+                pass.set_bind_group(
+                    0,
+                    if reflected {
+                        p.reflected.as_ref()
+                    } else {
+                        p.normal.as_ref()
+                    },
+                    &[],
+                );
                 pass.set_vertex_buffer(0, p.vertex.slice(..));
                 pass.set_index_buffer(p.index.slice(..), p.index_format);
                 bound = Some(cmd.page);

@@ -1594,17 +1594,14 @@ mod tests {
     fn harness() -> Option<Harness> {
         let instance = wgpu::Instance::default();
         let adapter = pollster::block_on(instance.request_adapter(&Default::default()))?;
-        let (device, queue) = pollster::block_on(adapter.request_device(
-            &wgpu::DeviceDescriptor {
-                label: None,
-                required_features: wgpu::Features::empty(),
-                required_limits:
-                    wgpu::Limits::downlevel_defaults().using_resolution(adapter.limits()),
+        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            label: None,
+            required_features: wgpu::Features::empty(),
+            required_limits: wgpu::Limits::downlevel_defaults().using_resolution(adapter.limits()),
             experimental_features: wgpu::ExperimentalFeatures::disabled(),
             memory_hints: wgpu::MemoryHints::Performance,
             trace: wgpu::Trace::Off,
-            },
-        ))
+        }))
         .ok()?;
         let size = wgpu::Extent3d {
             width: 4,
@@ -1712,7 +1709,7 @@ mod tests {
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view: &view,
                     resolve_target: None,
-                        depth_slice: None,
+                    depth_slice: None,
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Clear(wgpu::Color {
                             r: background,
@@ -1726,7 +1723,7 @@ mod tests {
                 depth_stencil_attachment: None,
                 timestamp_writes: None,
                 occlusion_query_set: None,
-                    multiview_mask: None,
+                multiview_mask: None,
             });
             draw.draw(&mut pass);
         }
@@ -1758,7 +1755,13 @@ mod tests {
         slice.map_async(wgpu::MapMode::Read, move |result| {
             sender.send(result).unwrap();
         });
-        harness.device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None }).unwrap();
+        harness
+            .device
+            .poll(wgpu::PollType::Wait {
+                submission_index: None,
+                timeout: None,
+            })
+            .unwrap();
         receiver.recv().unwrap().unwrap();
         let bytes = slice.get_mapped_range().expect("mapped buffer range");
         let pixel = [
@@ -1906,7 +1909,7 @@ mod tests {
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view: &colour,
                     resolve_target: None,
-                        depth_slice: None,
+                    depth_slice: None,
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
                         store: wgpu::StoreOp::Store,
@@ -1922,7 +1925,7 @@ mod tests {
                 }),
                 timestamp_writes: None,
                 occlusion_query_set: None,
-                    multiview_mask: None,
+                multiview_mask: None,
             });
             draw.draw(&mut pass);
         }
@@ -1959,7 +1962,7 @@ mod tests {
                 }),
                 timestamp_writes: None,
                 occlusion_query_set: None,
-                    multiview_mask: None,
+                multiview_mask: None,
             });
             draw.draw_motion(&harness.queue, &mut pass, current_vp, (4, 4));
         }
@@ -1993,9 +1996,18 @@ mod tests {
             slice.map_async(wgpu::MapMode::Read, move |result| {
                 sender.send(result).unwrap();
             });
-            harness.device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None }).unwrap();
+            harness
+                .device
+                .poll(wgpu::PollType::Wait {
+                    submission_index: None,
+                    timeout: None,
+                })
+                .unwrap();
             receiver.recv().unwrap().unwrap();
-            let bytes = slice.get_mapped_range().expect("mapped buffer range").to_vec();
+            let bytes = slice
+                .get_mapped_range()
+                .expect("mapped buffer range")
+                .to_vec();
             buffer.unmap();
             bytes
         };

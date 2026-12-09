@@ -1407,18 +1407,18 @@ impl TerrainGpu {
                 vertex: wgpu::VertexState {
                     module: &shader,
                     entry_point: Some("vs"),
-                compilation_options: Default::default(),
+                    compilation_options: Default::default(),
                     buffers: &[Some(wgpu::VertexBufferLayout {
                         array_stride: std::mem::size_of::<Vertex>() as u64,
                         step_mode: wgpu::VertexStepMode::Vertex,
                         attributes: &ATTR,
-            cache: None,
+                        cache: None,
                     })],
                 },
                 fragment: Some(wgpu::FragmentState {
                     module: &shader,
                     entry_point: Some("fs"),
-                compilation_options: Default::default(),
+                    compilation_options: Default::default(),
                     targets: &targets,
                 }),
                 primitive: primitive_state(),
@@ -1435,18 +1435,18 @@ impl TerrainGpu {
                 vertex: wgpu::VertexState {
                     module: &shader,
                     entry_point: Some("vs_far"),
-                compilation_options: Default::default(),
+                    compilation_options: Default::default(),
                     buffers: &[Some(wgpu::VertexBufferLayout {
                         array_stride: std::mem::size_of::<FarVertex>() as u64,
                         step_mode: wgpu::VertexStepMode::Vertex,
                         attributes: &FAR_ATTR,
-            cache: None,
+                        cache: None,
                     })],
                 },
                 fragment: Some(wgpu::FragmentState {
                     module: &shader,
                     entry_point: Some("fs"),
-                compilation_options: Default::default(),
+                    compilation_options: Default::default(),
                     targets: &far_targets,
                 }),
                 primitive: primitive_state(),
@@ -1517,7 +1517,7 @@ impl TerrainGpu {
                     label: Some("clear terrain indirect command buffer"),
                     layout: Some(&cull_pipeline_layout),
                     module: &cull_shader,
-        compilation_options: Default::default(),
+                    compilation_options: Default::default(),
                     entry_point: Some("clear"),
                 },
             ));
@@ -1526,7 +1526,7 @@ impl TerrainGpu {
                     label: Some("compact visible terrain block commands"),
                     layout: Some(&cull_pipeline_layout),
                     module: &cull_shader,
-        compilation_options: Default::default(),
+                    compilation_options: Default::default(),
                     entry_point: Some("cull"),
                 },
             ));
@@ -3109,13 +3109,13 @@ mod tests {
             eprintln!("skipping GPU-backed terrain test: no headless adapter is available");
             return;
         };
-        let Ok((device, _queue)) = pollster::block_on(adapter.request_device(
-            &wgpu::DeviceDescriptor {
+        let Ok((device, _queue)) =
+            pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
                 label: Some("terrain texture array pool test"),
                 required_features: wgpu::Features::empty(),
                 required_limits: wgpu::Limits::default(),
-            },
-        )) else {
+            }))
+        else {
             eprintln!("skipping GPU-backed terrain test: adapter could not create a device");
             return;
         };
@@ -3191,13 +3191,13 @@ mod tests {
             eprintln!("skipping GPU-backed terrain test: no headless adapter is available");
             return;
         };
-        let Ok((device, queue)) = pollster::block_on(adapter.request_device(
-            &wgpu::DeviceDescriptor {
+        let Ok((device, queue)) =
+            pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
                 label: Some("terrain culling parity test"),
                 required_features: wgpu::Features::empty(),
                 required_limits: wgpu::Limits::default(),
-            },
-        )) else {
+            }))
+        else {
             eprintln!("skipping GPU-backed terrain test: adapter could not create a device");
             return;
         };
@@ -3330,14 +3330,14 @@ mod tests {
             label: Some("terrain culling parity clear"),
             layout: Some(&pipeline_layout),
             module: &shader,
-        compilation_options: Default::default(),
+            compilation_options: Default::default(),
             entry_point: Some("clear"),
         });
         let cull = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
             label: Some("terrain culling parity compact"),
             layout: Some(&pipeline_layout),
             module: &shader,
-        compilation_options: Default::default(),
+            compilation_options: Default::default(),
             entry_point: Some("cull"),
         });
         let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -3399,9 +3399,18 @@ mod tests {
             .map_async(wgpu::MapMode::Read, move |result| {
                 let _ = tx.send(result);
             });
-        device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None }).unwrap();
+        device
+            .poll(wgpu::PollType::Wait {
+                submission_index: None,
+                timeout: None,
+            })
+            .unwrap();
         rx.recv().unwrap().unwrap();
-        let bytes = readback.slice(..).get_mapped_range().expect("mapped buffer range").to_vec();
+        let bytes = readback
+            .slice(..)
+            .get_mapped_range()
+            .expect("mapped buffer range")
+            .to_vec();
         readback.unmap();
         let gpu_records: &[crate::indirect_args::DrawIndexedArgs] = bytemuck::cast_slice(&bytes);
         let mut actual: Vec<_> = gpu_records
@@ -3571,13 +3580,11 @@ mod tests {
         let instance = wgpu::Instance::default();
         let adapter = pollster::block_on(instance.request_adapter(&Default::default()))
             .expect("headless adapter");
-        let (device, queue) = pollster::block_on(adapter.request_device(
-            &wgpu::DeviceDescriptor {
-                label: Some("cutoff residency test"),
-                required_features: wgpu::Features::empty(),
-                required_limits: wgpu::Limits::default(),
-            },
-        ))
+        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            label: Some("cutoff residency test"),
+            required_features: wgpu::Features::empty(),
+            required_limits: wgpu::Limits::default(),
+        }))
         .unwrap();
         device.push_error_scope(wgpu::ErrorFilter::Validation);
         let mut stager = crate::terrain_upload::TextureStager::new(&device);
@@ -3617,9 +3624,18 @@ mod tests {
             let (tx, rx) = std::sync::mpsc::channel();
             out.slice(..)
                 .map_async(wgpu::MapMode::Read, move |r| tx.send(r).unwrap());
-            device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None }).unwrap();
+            device
+                .poll(wgpu::PollType::Wait {
+                    submission_index: None,
+                    timeout: None,
+                })
+                .unwrap();
             rx.recv().unwrap().unwrap();
-            let bytes = out.slice(..).get_mapped_range().expect("mapped buffer range").to_vec();
+            let bytes = out
+                .slice(..)
+                .get_mapped_range()
+                .expect("mapped buffer range")
+                .to_vec();
             out.unmap();
             bytes
         }
@@ -3663,7 +3679,12 @@ mod tests {
         let empty_gpu = upload_masks(&device, &queue, &mut stager, &empty, &[0]).unwrap();
         stager.flush(&device, &queue);
         assert!(empty_gpu.layer_buffer.size() >= std::mem::size_of::<Layer>() as u64);
-        device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None }).unwrap();
+        device
+            .poll(wgpu::PollType::Wait {
+                submission_index: None,
+                timeout: None,
+            })
+            .unwrap();
         assert!(pollster::block_on(device.pop_error_scope()).is_none());
     }
 }

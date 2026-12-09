@@ -429,7 +429,7 @@ impl ShoreGpu {
                     array_stride: std::mem::size_of::<Vertex>() as u64,
                     step_mode: wgpu::VertexStepMode::Vertex,
                     attributes: &ATTR,
-            cache: None,
+                    cache: None,
                 })],
             },
             fragment: Some(wgpu::FragmentState {
@@ -529,7 +529,7 @@ impl ShoreGpu {
                         load: wgpu::LoadOp::Load,
                         store: wgpu::StoreOp::Store,
                         depth_slice: None,
-                    multiview_mask: None,
+                        multiview_mask: None,
                     },
                 })],
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
@@ -636,14 +636,11 @@ mod tests {
         else {
             return;
         };
-        let (dev, q) = pollster::block_on(adapter.request_device(
-            &wgpu::DeviceDescriptor {
-                label: None,
-                required_features: wgpu::Features::empty(),
-                required_limits:
-                    wgpu::Limits::downlevel_defaults().using_resolution(adapter.limits()),
-            },
-        ))
+        let (dev, q) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            label: None,
+            required_features: wgpu::Features::empty(),
+            required_limits: wgpu::Limits::downlevel_defaults().using_resolution(adapter.limits()),
+        }))
         .unwrap();
         for case in 0..3 {
             for format in [
@@ -694,8 +691,8 @@ mod tests {
                             ops: wgpu::Operations {
                                 load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
                                 store: wgpu::StoreOp::Store,
-                        depth_slice: None,
-                    multiview_mask: None,
+                                depth_slice: None,
+                                multiview_mask: None,
                             },
                         })],
                         depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
@@ -771,7 +768,11 @@ mod tests {
                 let slice = buf.slice(..);
                 let (tx, rx) = std::sync::mpsc::channel();
                 slice.map_async(wgpu::MapMode::Read, move |r| tx.send(r).unwrap());
-                dev.poll(wgpu::PollType::Wait { submission_index: None, timeout: None }).unwrap();
+                dev.poll(wgpu::PollType::Wait {
+                    submission_index: None,
+                    timeout: None,
+                })
+                .unwrap();
                 rx.recv().unwrap().unwrap();
                 let data = slice.get_mapped_range().expect("mapped buffer range");
                 assert!(

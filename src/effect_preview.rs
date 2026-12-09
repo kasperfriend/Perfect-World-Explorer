@@ -141,7 +141,12 @@ struct Shot {
 impl Shot {
     fn matrix(self) -> [[f32; 4]; 4] {
         let aspect = self.width as f32 / self.height.max(1) as f32;
-        let projection = glam::glam::camera::rh::proj::directx::perspective(45f32.to_radians(), aspect, 0.05, 20_000.);
+        let projection = glam::glam::camera::rh::proj::directx::perspective(
+            45f32.to_radians(),
+            aspect,
+            0.05,
+            20_000.,
+        );
         let eye = glam::Vec3::from_array(self.eye);
         let target = glam::Vec3::from_array(self.target);
         let view = glam::glam::camera::rh::view::look_at_mat4(eye, target, glam::Vec3::Y);
@@ -588,18 +593,18 @@ fn ruler(device: &wgpu::Device, queue: &wgpu::Queue, shot: Shot, stats: &Stats) 
         vertex: wgpu::VertexState {
             module: &module,
             entry_point: Some("vs"),
-                compilation_options: Default::default(),
+            compilation_options: Default::default(),
             buffers: &[Some(wgpu::VertexBufferLayout {
                 array_stride: std::mem::size_of::<LineVertex>() as u64,
                 step_mode: wgpu::VertexStepMode::Vertex,
                 attributes: &attributes,
-            cache: None,
+                cache: None,
             })],
         },
         fragment: Some(wgpu::FragmentState {
             module: &module,
             entry_point: Some("fs"),
-                compilation_options: Default::default(),
+            compilation_options: Default::default(),
             targets: &[Some(wgpu::ColorTargetState {
                 format: PREVIEW_FORMAT,
                 blend: Some(wgpu::BlendState::REPLACE),
@@ -706,7 +711,7 @@ fn capture(
         ops: wgpu::Operations {
             load: wgpu::LoadOp::Clear(clear_color()),
             store: wgpu::StoreOp::Store,
-                        depth_slice: None,
+            depth_slice: None,
         },
     };
     let depth_attachment = wgpu::RenderPassDepthStencilAttachment {
@@ -772,7 +777,12 @@ fn capture(
             eprintln!("[EffectPreview] readback receiver disconnected before mapping completed");
         }
     });
-    device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None }).unwrap();
+    device
+        .poll(wgpu::PollType::Wait {
+            submission_index: None,
+            timeout: None,
+        })
+        .unwrap();
     let mapped = receiver.recv().map_err(|error| error.to_string())?;
     mapped.map_err(|error| format!("preview readback failed: {error}"))?;
     let bytes = slice.get_mapped_range().expect("mapped buffer range");

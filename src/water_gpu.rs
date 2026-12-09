@@ -693,18 +693,17 @@ impl WaterGpu {
                 vertex: wgpu::VertexState {
                     module: &shader,
                     entry_point: Some("water_vs"),
-                compilation_options: Default::default(),
+                    compilation_options: Default::default(),
                     buffers: &[Some(wgpu::VertexBufferLayout {
                         array_stride: std::mem::size_of::<crate::gpu::Vertex>() as u64,
                         step_mode: wgpu::VertexStepMode::Vertex,
                         attributes: &ATTR,
-
                     })],
                 },
                 fragment: Some(wgpu::FragmentState {
                     module: &shader,
                     entry_point: Some("water_fs"),
-                compilation_options: Default::default(),
+                    compilation_options: Default::default(),
                     targets: &[Some(wgpu::ColorTargetState {
                         format,
                         blend: None,
@@ -724,7 +723,7 @@ impl WaterGpu {
                 }),
                 multisample: Default::default(),
                 multiview_mask: None,
-                    cache: None,
+                cache: None,
             });
             let blit_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some("water background"),
@@ -732,14 +731,13 @@ impl WaterGpu {
                 vertex: wgpu::VertexState {
                     module: &shader,
                     entry_point: Some("blit_vs"),
-                compilation_options: Default::default(),
+                    compilation_options: Default::default(),
                     buffers: &[],
-
                 },
                 fragment: Some(wgpu::FragmentState {
                     module: &shader,
                     entry_point: Some("blit_fs"),
-                compilation_options: Default::default(),
+                    compilation_options: Default::default(),
                     targets: &[Some(wgpu::ColorTargetState {
                         format,
                         blend: None,
@@ -750,7 +748,7 @@ impl WaterGpu {
                 depth_stencil: None,
                 multisample: Default::default(),
                 multiview_mask: None,
-                    cache: None,
+                cache: None,
             });
             // The water edge alpha layout/pipelines are format-independent.
             let edge_layout = std::sync::Arc::new(device.create_bind_group_layout(
@@ -784,7 +782,7 @@ impl WaterGpu {
                     vertex: wgpu::VertexState {
                         module: &edge_shader,
                         entry_point: Some(entry),
-                compilation_options: Default::default(),
+                        compilation_options: Default::default(),
                         buffers: &[Some(wgpu::VertexBufferLayout {
                             array_stride: stride,
                             step_mode: wgpu::VertexStepMode::Vertex,
@@ -792,14 +790,13 @@ impl WaterGpu {
                                 format: wgpu::VertexFormat::Float32x3,
                                 offset: 0,
                                 shader_location: 0,
-
                             }],
                         })],
                     },
                     fragment: Some(wgpu::FragmentState {
                         module: &edge_shader,
                         entry_point: Some("fs"),
-                compilation_options: Default::default(),
+                        compilation_options: Default::default(),
                         targets: &[Some(wgpu::ColorTargetState {
                             format,
                             blend: None,
@@ -1263,7 +1260,7 @@ impl WaterGpu {
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view: target,
                     resolve_target: None,
-                        depth_slice: None,
+                    depth_slice: None,
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
                         store: wgpu::StoreOp::Store,
@@ -1272,7 +1269,7 @@ impl WaterGpu {
                 depth_stencil_attachment: None,
                 timestamp_writes: None,
                 occlusion_query_set: None,
-                    multiview_mask: None,
+                multiview_mask: None,
             });
             p.set_pipeline(&self.blit_pipeline);
             p.set_bind_group(0, &self.targets.bind, &[]);
@@ -1313,7 +1310,7 @@ impl WaterGpu {
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view: &target,
                     resolve_target: None,
-                        depth_slice: None,
+                    depth_slice: None,
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Load,
                         store: wgpu::StoreOp::Store,
@@ -1329,7 +1326,7 @@ impl WaterGpu {
                 }),
                 timestamp_writes: None,
                 occlusion_query_set: None,
-                    multiview_mask: None,
+                multiview_mask: None,
             });
             if let Some([x, y, width, height]) = scissor {
                 pass.set_scissor_rect(x, y, width, height);
@@ -1372,7 +1369,7 @@ impl WaterGpu {
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view: target,
                     resolve_target: None,
-                        depth_slice: None,
+                    depth_slice: None,
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Load,
                         store: wgpu::StoreOp::Store,
@@ -1388,7 +1385,7 @@ impl WaterGpu {
                 }),
                 timestamp_writes: None,
                 occlusion_query_set: None,
-                    multiview_mask: None,
+                multiview_mask: None,
             });
             p.set_pipeline(&self.water_pipeline);
             p.set_bind_group(0, &self.targets.bind, &[]);

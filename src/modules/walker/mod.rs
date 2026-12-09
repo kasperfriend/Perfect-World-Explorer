@@ -1460,7 +1460,7 @@ impl Walker {
                 ops: wgpu::Operations {
                     load: wgpu::LoadOp::Load,
                     store: wgpu::StoreOp::Store,
-                        depth_slice: None,
+                    depth_slice: None,
                     multiview_mask: None,
                 },
             })],

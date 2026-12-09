@@ -169,7 +169,12 @@ impl TextureStager {
     /// the final batch, never between those batches.
     pub fn finish(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
         self.flush(device, queue);
-        device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None }).unwrap();
+        device
+            .poll(wgpu::PollType::Wait {
+                submission_index: None,
+                timeout: None,
+            })
+            .unwrap();
     }
 }
 
