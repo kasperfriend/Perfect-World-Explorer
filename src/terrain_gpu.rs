@@ -3406,8 +3406,6 @@ mod tests {
             .slice(..)
             .get_mapped_range()
             .expect("mapped buffer range")
-            .expect("mapped buffer range")
-            .expect("mapped buffer range")
             .to_vec();
         readback.unmap();
         let gpu_records: &[crate::indirect_args::DrawIndexedArgs] = bytemuck::cast_slice(&bytes);
@@ -3635,8 +3633,6 @@ mod tests {
             let bytes = out
                 .slice(..)
                 .get_mapped_range()
-                .expect("mapped buffer range")
-                .expect("mapped buffer range")
                 .expect("mapped buffer range")
                 .to_vec();
             out.unmap();
