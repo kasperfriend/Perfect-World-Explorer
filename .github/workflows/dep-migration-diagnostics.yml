@@ -1,6 +1,9 @@
 name: Temporary dependency migration diagnostics
 
 on:
+  pull_request:
+    branches:
+      - main
   push:
     branches:
       - chore/modernize-dependencies-2026
@@ -11,7 +14,7 @@ permissions:
 
 concurrency:
   group: dependency-migration-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 jobs:
   migrate:
