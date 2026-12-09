@@ -933,10 +933,12 @@ impl Catalog {
                 id: record_u32(record, "ID")?,
                 name: record_text(record, "Name")?,
                 path: record_path(record, "file_moustache_skin")?,
-                class_mask: record_u32(record, "character_combo_id")?,
-                gender: record_u32(record, "gender_id")?,
-                visualize: record_u32(record, "visualize_id")?,
-                facepill_only: record_u32(record, "facepill_only")?,
+                // Some clients store only the skin payload in this legacy table.
+                // Missing class metadata must not invalidate the whole catalogue.
+                class_mask: record_u32_or(record, "character_combo_id", 0),
+                gender: record_u32_or(record, "gender_id", 0),
+                visualize: record_u32_or(record, "visualize_id", 0),
+                facepill_only: record_u32_or(record, "facepill_only", 0),
             });
         }
         for record in tables.get("FACE_FALING_ESSENCE") {
@@ -944,13 +946,10 @@ impl Catalog {
                 id: record_u32(record, "ID")?,
                 name: record_text(record, "Name")?,
                 path: record_path(record, "file_faling_skin")?,
-                // Some newer clients shorten this legacy table and omit its
-                // class/gender metadata. Keep the skin entry, but do not invent
-                // compatibility values when those fields are absent.
-                class_mask: record_u32_or(record, "character_combo_id", 0),
-                gender: record_u32_or(record, "gender_id", 0),
-                visualize: record_u32_or(record, "visualize_id", 0),
-                facepill_only: record_u32_or(record, "facepill_only", 0),
+                class_mask: record_u32(record, "character_combo_id")?,
+                gender: record_u32(record, "gender_id")?,
+                visualize: record_u32(record, "visualize_id")?,
+                facepill_only: record_u32(record, "facepill_only")?,
             });
         }
         for record in tables.get("CUSTOMIZEDATA_ESSENCE") {
