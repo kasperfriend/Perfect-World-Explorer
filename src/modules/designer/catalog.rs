@@ -944,19 +944,28 @@ impl Catalog {
                 id: record_u32(record, "ID")?,
                 name: record_text(record, "Name")?,
                 path: record_path(record, "file_faling_skin")?,
-                class_mask: record_u32(record, "character_combo_id")?,
-                gender: record_u32(record, "gender_id")?,
-                visualize: record_u32(record, "visualize_id")?,
-                facepill_only: record_u32(record, "facepill_only")?,
+                // Some newer clients shorten this legacy table and omit its
+                // class/gender metadata. Keep the skin entry, but do not invent
+                // compatibility values when those fields are absent.
+                class_mask: record_u32_or(record, "character_combo_id", 0),
+                gender: record_u32_or(record, "gender_id", 0),
+                visualize: record_u32_or(record, "visualize_id", 0),
+                facepill_only: record_u32_or(record, "facepill_only", 0),
             });
         }
         for record in tables.get("CUSTOMIZEDATA_ESSENCE") {
+            // v340's client table contains only ID + Name; the actual preset
+            // payload is absent. Skip it instead of failing the whole catalogue.
+            let path = record_path_or(record, "file_data", "");
+            if path.is_empty() {
+                continue;
+            }
             catalog.presets.push(Preset {
                 id: record_u32(record, "ID")?,
                 name: record_text(record, "Name")?,
-                path: record_path(record, "file_data")?,
-                class_mask: record_u32(record, "character_combo_id")?,
-                gender: record_u32(record, "gender_id")?,
+                path,
+                class_mask: record_u32_or(record, "character_combo_id", 0),
+                gender: record_u32_or(record, "gender_id", 0),
             });
         }
         for record in tables.get("CHARRACTER_CLASS_CONFIG") {
