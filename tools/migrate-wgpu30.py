@@ -106,9 +106,14 @@ def add_field(body: str, field: str, value: str) -> str:
         if match:
             indent = match.group(1)
             break
+    default_match = re.search(r"(?m)^(\\s*)\\.\\.Default::default\\(\\)", body)
+    if default_match:
+        insertion = default_match.start()
+        default_indent = default_match.group(1)
+        return body[:insertion] + default_indent + field + ": " + value + ",\\n" + body[insertion:]
     trimmed = body.rstrip()
     suffix = body[len(trimmed):]
-    return trimmed + "\n" + indent + field + ": " + value + "," + suffix
+    return trimmed + "\\n" + indent + field + ": " + value + "," + suffix
 
 
 def migrate_text(source: str) -> str:
