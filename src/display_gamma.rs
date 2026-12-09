@@ -114,20 +114,23 @@ impl DisplayGamma {
         });
         let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("display gamma pipeline"),
-            bind_group_layouts: &[&layout],
-            push_constant_ranges: &[],
+            bind_group_layouts: &[Some(&layout)],
+            immediate_size: 0,
         });
         let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("fullscreen gamma composite"),
             layout: Some(&pl),
             vertex: wgpu::VertexState {
                 module: &shader,
-                entry_point: "vs",
+                entry_point: Some("vs"),
+                compilation_options: Default::default(),
                 buffers: &[],
+            cache: None,
             },
             fragment: Some(wgpu::FragmentState {
                 module: &shader,
-                entry_point: "fs",
+                entry_point: Some("fs"),
+                compilation_options: Default::default(),
                 targets: &[Some(wgpu::ColorTargetState {
                     format,
                     blend: None,
@@ -137,7 +140,7 @@ impl DisplayGamma {
             primitive: Default::default(),
             depth_stencil: None,
             multisample: Default::default(),
-            multiview: None,
+            multiview_mask: None,
         });
         Self {
             format,
@@ -156,6 +159,9 @@ impl DisplayGamma {
     pub fn raw_view(&self) -> wgpu::TextureView {
         self.frame.create_view(&wgpu::TextureViewDescriptor {
             format: Some(self.format.remove_srgb_suffix()),
+
+            usage: None,
+
             ..Default::default()
         })
     }
@@ -178,6 +184,9 @@ impl DisplayGamma {
         );
         let raw = self.frame.create_view(&wgpu::TextureViewDescriptor {
             format: Some(self.format.remove_srgb_suffix()),
+
+            usage: None,
+
             ..Default::default()
         });
         let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -204,6 +213,8 @@ impl DisplayGamma {
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
                         store: wgpu::StoreOp::Store,
+                        depth_slice: None,
+                    multiview_mask: None,
                     },
                 })],
                 depth_stencil_attachment: None,

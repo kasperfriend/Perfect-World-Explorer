@@ -141,10 +141,10 @@ struct Shot {
 impl Shot {
     fn matrix(self) -> [[f32; 4]; 4] {
         let aspect = self.width as f32 / self.height.max(1) as f32;
-        let projection = glam::Mat4::perspective_rh(45f32.to_radians(), aspect, 0.05, 20_000.);
+        let projection = glam::glam::camera::rh::proj::directx::perspective(45f32.to_radians(), aspect, 0.05, 20_000.);
         let eye = glam::Vec3::from_array(self.eye);
         let target = glam::Vec3::from_array(self.target);
-        let view = glam::Mat4::look_at_rh(eye, target, glam::Vec3::Y);
+        let view = glam::glam::camera::rh::view::look_at_mat4(eye, target, glam::Vec3::Y);
         (projection * view).to_cols_array_2d()
     }
 }
@@ -567,8 +567,8 @@ fn ruler(device: &wgpu::Device, queue: &wgpu::Queue, shot: Shot, stats: &Stats) 
     });
     let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
         label: Some("effect preview ruler pipeline layout"),
-        bind_group_layouts: &[&layout],
-        push_constant_ranges: &[],
+        bind_group_layouts: &[Some(&layout)],
+        immediate_size: 0,
     });
     let attributes = [
         wgpu::VertexAttribute {
@@ -587,16 +587,19 @@ fn ruler(device: &wgpu::Device, queue: &wgpu::Queue, shot: Shot, stats: &Stats) 
         layout: Some(&pipeline_layout),
         vertex: wgpu::VertexState {
             module: &module,
-            entry_point: "vs",
-            buffers: &[wgpu::VertexBufferLayout {
+            entry_point: Some("vs"),
+                compilation_options: Default::default(),
+            buffers: &[Some(wgpu::VertexBufferLayout {
                 array_stride: std::mem::size_of::<LineVertex>() as u64,
                 step_mode: wgpu::VertexStepMode::Vertex,
                 attributes: &attributes,
-            }],
+            cache: None,
+            })],
         },
         fragment: Some(wgpu::FragmentState {
             module: &module,
-            entry_point: "fs",
+            entry_point: Some("fs"),
+                compilation_options: Default::default(),
             targets: &[Some(wgpu::ColorTargetState {
                 format: PREVIEW_FORMAT,
                 blend: Some(wgpu::BlendState::REPLACE),
@@ -613,13 +616,13 @@ fn ruler(device: &wgpu::Device, queue: &wgpu::Queue, shot: Shot, stats: &Stats) 
         // punching one-pixel holes in a sheet.
         depth_stencil: Some(wgpu::DepthStencilState {
             format: wgpu::TextureFormat::Depth32Float,
-            depth_write_enabled: false,
-            depth_compare: wgpu::CompareFunction::Always,
+            depth_write_enabled: Some(false),
+            depth_compare: Some(wgpu::CompareFunction::Always),
             stencil: Default::default(),
             bias: Default::default(),
         }),
         multisample: Default::default(),
-        multiview: None,
+        multiview_mask: None,
     };
     let pipeline = device.create_render_pipeline(&pipeline_descriptor);
     let buffer = crate::mem_stats::TrackedGpuBuffer::new(
@@ -703,6 +706,7 @@ fn capture(
         ops: wgpu::Operations {
             load: wgpu::LoadOp::Clear(clear_color()),
             store: wgpu::StoreOp::Store,
+                        depth_slice: None,
         },
     };
     let depth_attachment = wgpu::RenderPassDepthStencilAttachment {
@@ -745,15 +749,15 @@ fn capture(
         device.create_buffer(&readback_descriptor),
         crate::mem_stats::Category::Other,
     );
-    let source = wgpu::ImageCopyTexture {
+    let source = wgpu::TexelCopyTextureInfo {
         texture: &color,
         mip_level: 0,
         origin: wgpu::Origin3d::ZERO,
         aspect: wgpu::TextureAspect::All,
     };
-    let destination = wgpu::ImageCopyBuffer {
+    let destination = wgpu::TexelCopyBufferInfo {
         buffer: &readback,
-        layout: wgpu::ImageDataLayout {
+        layout: wgpu::TexelCopyBufferLayout {
             offset: 0,
             bytes_per_row: Some(padded),
             rows_per_image: Some(shot.height),
@@ -768,10 +772,10 @@ fn capture(
             eprintln!("[EffectPreview] readback receiver disconnected before mapping completed");
         }
     });
-    device.poll(wgpu::Maintain::Wait);
+    device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None }).unwrap();
     let mapped = receiver.recv().map_err(|error| error.to_string())?;
     mapped.map_err(|error| format!("preview readback failed: {error}"))?;
-    let bytes = slice.get_mapped_range();
+    let bytes = slice.get_mapped_range().expect("mapped buffer range");
     let row_bytes = (shot.width * 4) as usize;
     let mut pixels = Vec::with_capacity(row_bytes * shot.height as usize);
     for row in 0..shot.height as usize {

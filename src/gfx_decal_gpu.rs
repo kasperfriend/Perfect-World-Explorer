@@ -94,7 +94,7 @@ impl Draw {
             address_mode_v: wgpu::AddressMode::ClampToEdge,
             mag_filter: wgpu::FilterMode::Linear,
             min_filter: wgpu::FilterMode::Linear,
-            mipmap_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Linear,
             ..Default::default()
         });
         let uniform = crate::mem_stats::TrackedGpuBuffer::new(
@@ -149,8 +149,8 @@ impl Draw {
         });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("static GFX decal pipeline layout"),
-            bind_group_layouts: &[&binding_layout],
-            push_constant_ranges: &[],
+            bind_group_layouts: &[Some(&binding_layout)],
+            immediate_size: 0,
         });
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("native static GFX decal shader"),
@@ -320,23 +320,26 @@ fn pipeline(
         operation: wgpu::BlendOperation::Add,
     };
     let attributes = wgpu::vertex_attr_array![0=>Float32x3,1=>Float32x2,2=>Float32x4];
-    let buffers = [wgpu::VertexBufferLayout {
+    let buffers = [Some(wgpu::VertexBufferLayout {
         array_stride: std::mem::size_of::<Vertex>() as u64,
         step_mode: wgpu::VertexStepMode::Vertex,
         attributes: &attributes,
-    }];
+    })];
     Ok(
         device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("native static GFX decal receiver"),
             layout: Some(layout),
             vertex: wgpu::VertexState {
                 module: shader,
-                entry_point: "vs",
+                entry_point: Some("vs"),
+                compilation_options: Default::default(),
                 buffers: &buffers,
+            cache: None,
             },
             fragment: Some(wgpu::FragmentState {
                 module: shader,
-                entry_point: "fs",
+                entry_point: Some("fs"),
+                compilation_options: Default::default(),
                 targets: &[Some(wgpu::ColorTargetState {
                     format,
                     blend: Some(wgpu::BlendState {
@@ -352,7 +355,7 @@ fn pipeline(
             },
             depth_stencil: depth.map(|(format, compare)| wgpu::DepthStencilState {
                 format,
-                depth_write_enabled: false,
+                depth_write_enabled: Some(false),
                 depth_compare: if key.depth_test {
                     compare
                 } else {
@@ -362,7 +365,7 @@ fn pipeline(
                 bias: Default::default(),
             }),
             multisample: Default::default(),
-            multiview: None,
+            multiview_mask: None,
         }),
     )
 }
@@ -416,7 +419,6 @@ mod tests {
                 required_limits:
                     wgpu::Limits::downlevel_defaults().using_resolution(adapter.limits()),
             },
-            None,
         ))
         .unwrap();
         let vertex = |position, uv| gfx_decal::Vertex {
@@ -490,6 +492,8 @@ mod tests {
                             g: 0.4,
                             b: 0.6,
                             a: 1.,
+                        depth_slice: None,
+                    multiview_mask: None,
                         }),
                         store: wgpu::StoreOp::Store,
                     },
@@ -507,15 +511,15 @@ mod tests {
             mapped_at_creation: false,
         });
         encoder.copy_texture_to_buffer(
-            wgpu::ImageCopyTexture {
+            wgpu::TexelCopyTextureInfo {
                 texture: &target,
                 mip_level: 0,
                 origin: wgpu::Origin3d::ZERO,
                 aspect: wgpu::TextureAspect::All,
             },
-            wgpu::ImageCopyBuffer {
+            wgpu::TexelCopyBufferInfo {
                 buffer: &readback,
-                layout: wgpu::ImageDataLayout {
+                layout: wgpu::TexelCopyBufferLayout {
                     offset: 0,
                     bytes_per_row: Some(256),
                     rows_per_image: Some(4),
@@ -529,9 +533,9 @@ mod tests {
         slice.map_async(wgpu::MapMode::Read, move |result| {
             sender.send(result).unwrap();
         });
-        device.poll(wgpu::Maintain::Wait);
+        device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None }).unwrap();
         receiver.recv().unwrap().unwrap();
-        let bytes = slice.get_mapped_range();
+        let bytes = slice.get_mapped_range().expect("mapped buffer range");
         let source: [f32; 4] = [
             128. / 255. * 0.5,
             64. / 255.,
