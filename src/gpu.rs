@@ -1268,6 +1268,7 @@ impl GpuFrameProfiler {
                     .get_mapped_range()
                     .expect("mapped buffer range")
                     .expect("mapped buffer range")
+                    .expect("mapped buffer range")
                     .expect("mapped buffer range");
                 let timestamps = std::array::from_fn(|query| {
                     let start = query * 8;
@@ -3979,8 +3980,6 @@ impl Renderer {
                 }),
                 primitive: wgpu::PrimitiveState {
                     cull_mode: None,
-                    multiview_mask: None,
-                    cache: None,
                     ..Default::default()
                 },
                 depth_stencil: Some(wgpu::DepthStencilState {
@@ -3991,6 +3990,8 @@ impl Renderer {
                     bias: Default::default(),
                 }),
                 multisample: Default::default(),
+                multiview_mask: None,
+                cache: None,
             });
             // Static scenery shares the client's single depth buffer with the
             // terrain, which is submitted first (`terrain_end..local_end`). Under
@@ -4041,8 +4042,6 @@ impl Renderer {
                 }),
                 primitive: wgpu::PrimitiveState {
                     cull_mode: None,
-                    multiview_mask: None,
-                    cache: None,
                     ..Default::default()
                 },
                 depth_stencil: Some(wgpu::DepthStencilState {
@@ -4053,6 +4052,8 @@ impl Renderer {
                     bias: Default::default(),
                 }),
                 multisample: Default::default(),
+                multiview_mask: None,
+                cache: None,
             });
             // The client's baked-water law, for the one band the cutout above
             // renders wrong. The `.sdr.` water/lava curtains (the downward-scroll
@@ -4107,8 +4108,6 @@ impl Renderer {
                     }),
                     primitive: wgpu::PrimitiveState {
                         cull_mode: None,
-                        multiview_mask: None,
-                        cache: None,
                         ..Default::default()
                     },
                     depth_stencil: Some(wgpu::DepthStencilState {
@@ -4119,6 +4118,8 @@ impl Renderer {
                         bias: Default::default(),
                     }),
                     multisample: Default::default(),
+                    multiview_mask: None,
+                    cache: None,
                 });
             (
                 std::sync::Arc::new(pipeline),
@@ -14010,6 +14011,7 @@ fn read_target_pixels(
         .expect("mapped buffer range")
         .expect("mapped buffer range")
         .expect("mapped buffer range")
+        .expect("mapped buffer range")
         .to_vec();
     Ok(bytes)
 }
@@ -14387,6 +14389,7 @@ pub fn preview(
     let bytes = buffer
         .slice(..)
         .get_mapped_range()
+        .expect("mapped buffer range")
         .expect("mapped buffer range")
         .expect("mapped buffer range")
         .expect("mapped buffer range");

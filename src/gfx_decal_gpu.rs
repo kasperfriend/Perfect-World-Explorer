@@ -350,8 +350,6 @@ fn pipeline(
             }),
             primitive: wgpu::PrimitiveState {
                 cull_mode: None,
-                multiview_mask: None,
-                cache: None,
                 ..Default::default()
             },
             depth_stencil: depth.map(|(format, compare)| wgpu::DepthStencilState {
@@ -366,6 +364,8 @@ fn pipeline(
                 bias: Default::default(),
             }),
             multisample: Default::default(),
+            multiview_mask: None,
+            cache: None,
         }),
     )
 }

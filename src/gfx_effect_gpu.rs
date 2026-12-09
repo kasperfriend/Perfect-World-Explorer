@@ -1309,8 +1309,6 @@ impl Draw {
                 primitive: wgpu::PrimitiveState {
                     topology: wgpu::PrimitiveTopology::TriangleList,
                     cull_mode: None,
-                    multiview_mask: None,
-                    cache: None,
                     ..Default::default()
                 },
                 depth_stencil: self.depth.map(|(format, compare)| wgpu::DepthStencilState {
@@ -1331,6 +1329,8 @@ impl Draw {
                     bias: Default::default(),
                 }),
                 multisample: Default::default(),
+                multiview_mask: None,
+                cache: None,
             }),
         )
     }
@@ -2007,6 +2007,7 @@ mod tests {
             receiver.recv().unwrap().unwrap();
             let bytes = slice
                 .get_mapped_range()
+                .expect("mapped buffer range")
                 .expect("mapped buffer range")
                 .expect("mapped buffer range")
                 .expect("mapped buffer range")

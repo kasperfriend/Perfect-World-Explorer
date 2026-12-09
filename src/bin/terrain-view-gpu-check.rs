@@ -390,12 +390,12 @@ fn main() {
             }),
             primitive: wgpu::PrimitiveState {
                 cull_mode: None,
-                multiview_mask: None,
-                cache: None,
                 ..Default::default()
             },
             depth_stencil: None,
             multisample: Default::default(),
+            multiview_mask: None,
+            cache: None,
         })
     };
     let near_pipe = pipeline("vs", false);
@@ -792,6 +792,7 @@ fn read_back(device: &wgpu::Device, queue: &wgpu::Queue, source: &wgpu::Buffer) 
         .expect("mapped buffer range")
         .expect("mapped buffer range")
         .expect("mapped buffer range")
+        .expect("mapped buffer range")
         .to_vec();
     drop(slice);
     staging.unmap();
@@ -846,6 +847,7 @@ fn read_target(device: &wgpu::Device, target: &Target) -> Vec<u8> {
     rx.recv().unwrap().unwrap();
     let bytes = slice
         .get_mapped_range()
+        .expect("mapped buffer range")
         .expect("mapped buffer range")
         .expect("mapped buffer range")
         .expect("mapped buffer range")

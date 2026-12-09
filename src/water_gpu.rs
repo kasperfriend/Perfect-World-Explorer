@@ -712,8 +712,6 @@ impl WaterGpu {
                 }),
                 primitive: wgpu::PrimitiveState {
                     cull_mode: None,
-                    multiview_mask: None,
-                    cache: None,
                     ..Default::default()
                 },
                 depth_stencil: Some(wgpu::DepthStencilState {
@@ -724,6 +722,8 @@ impl WaterGpu {
                     bias: Default::default(),
                 }),
                 multisample: Default::default(),
+                multiview_mask: None,
+                cache: None,
             });
             let blit_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some("water background"),
@@ -805,8 +805,6 @@ impl WaterGpu {
                     }),
                     primitive: wgpu::PrimitiveState {
                         cull_mode: None,
-                        multiview_mask: None,
-                        cache: None,
                         ..Default::default()
                     },
                     depth_stencil: Some(wgpu::DepthStencilState {
@@ -817,6 +815,8 @@ impl WaterGpu {
                         bias: Default::default(),
                     }),
                     multisample: Default::default(),
+                    multiview_mask: None,
+                    cache: None,
                 })
             };
             let edge_near = make_edge(std::mem::size_of::<crate::gpu::Vertex>() as u64, "near_vs");

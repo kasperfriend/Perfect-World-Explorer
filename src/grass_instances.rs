@@ -324,8 +324,6 @@ impl Gpu {
             }),
             primitive: wgpu::PrimitiveState {
                 cull_mode: None,
-                multiview_mask: None,
-                cache: None,
                 ..Default::default()
             },
             depth_stencil: Some(wgpu::DepthStencilState {
@@ -336,6 +334,8 @@ impl Gpu {
                 bias: Default::default(),
             }),
             multisample: Default::default(),
+            multiview_mask: None,
+            cache: None,
         });
         let (vertices, indices, instances, args, batches) = Self::buffers(device, data);
         Self {

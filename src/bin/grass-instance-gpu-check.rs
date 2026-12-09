@@ -392,8 +392,6 @@ fn main() {
         }),
         primitive: wgpu::PrimitiveState {
             cull_mode: None,
-            multiview_mask: None,
-            cache: None,
             ..Default::default()
         },
         depth_stencil: Some(wgpu::DepthStencilState {
@@ -404,6 +402,8 @@ fn main() {
             bias: Default::default(),
         }),
         multisample: Default::default(),
+        multiview_mask: None,
+        cache: None,
     });
     let mut expanded = Vec::new();
     let mut expanded_ix = Vec::new();
@@ -558,6 +558,7 @@ fn main() {
             frames.push(
                 slice
                     .get_mapped_range()
+                    .expect("mapped buffer range")
                     .expect("mapped buffer range")
                     .expect("mapped buffer range")
                     .expect("mapped buffer range")
@@ -879,6 +880,7 @@ fn main() {
         fade_frames.push(
             slice
                 .get_mapped_range()
+                .expect("mapped buffer range")
                 .expect("mapped buffer range")
                 .expect("mapped buffer range")
                 .expect("mapped buffer range")
@@ -1775,6 +1777,7 @@ fn main() {
         wind_frames.push(
             slice
                 .get_mapped_range()
+                .expect("mapped buffer range")
                 .expect("mapped buffer range")
                 .expect("mapped buffer range")
                 .expect("mapped buffer range")

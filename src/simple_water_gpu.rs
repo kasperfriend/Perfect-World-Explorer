@@ -261,8 +261,6 @@ impl SimpleWaterGpu {
             }),
             primitive: wgpu::PrimitiveState {
                 cull_mode: None,
-                multiview_mask: None,
-                cache: None,
                 ..Default::default()
             },
             depth_stencil: Some(wgpu::DepthStencilState {
@@ -273,6 +271,8 @@ impl SimpleWaterGpu {
                 bias: Default::default(),
             }),
             multisample: Default::default(),
+            multiview_mask: None,
+            cache: None,
         });
         Self {
             pipeline,

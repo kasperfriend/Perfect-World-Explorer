@@ -76,7 +76,7 @@ fn preview_device() -> Option<(wgpu::Device, wgpu::Queue)> {
         memory_hints: wgpu::MemoryHints::Performance,
         trace: wgpu::Trace::Off,
     };
-    pollster::block_on(adapter.request_device(&descriptor, None)).ok()
+    pollster::block_on(adapter.request_device(&descriptor)).ok()
 }
 
 fn empty_scene() -> Scene {
@@ -616,8 +616,6 @@ fn ruler(device: &wgpu::Device, queue: &wgpu::Queue, shot: Shot, stats: &Stats) 
         primitive: wgpu::PrimitiveState {
             topology: wgpu::PrimitiveTopology::LineList,
             cull_mode: None,
-            multiview_mask: None,
-            cache: None,
             ..Default::default()
         },
         // The pass owns a depth attachment, so the ruler must declare one; it
@@ -631,6 +629,8 @@ fn ruler(device: &wgpu::Device, queue: &wgpu::Queue, shot: Shot, stats: &Stats) 
             bias: Default::default(),
         }),
         multisample: Default::default(),
+        multiview_mask: None,
+        cache: None,
     };
     let pipeline = device.create_render_pipeline(&pipeline_descriptor);
     let buffer = crate::mem_stats::TrackedGpuBuffer::new(

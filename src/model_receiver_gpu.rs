@@ -1600,12 +1600,12 @@ impl Receiver {
             }),
             primitive: wgpu::PrimitiveState {
                 cull_mode: None,
-                multiview_mask: None,
-                cache: None,
                 ..Default::default()
             },
             depth_stencil,
             multisample: Default::default(),
+            multiview_mask: None,
+            cache: None,
         });
         let skin_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("GPU model skinning bind group layout"),

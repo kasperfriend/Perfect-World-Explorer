@@ -413,6 +413,7 @@ pub fn run(authored_mips: bool) {
                 .get_mapped_range()
                 .expect("mapped buffer range")
                 .expect("mapped buffer range")
+                .expect("mapped buffer range")
                 .to_vec();
             buffer.unmap();
             if pass_index == 0 {

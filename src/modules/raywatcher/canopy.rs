@@ -777,8 +777,6 @@ mod gpu {
                 primitive: wgpu::PrimitiveState {
                     topology: wgpu::PrimitiveTopology::TriangleList,
                     cull_mode: None,
-                    multiview_mask: None,
-                    cache: None,
                     ..Default::default()
                 },
                 depth_stencil: Some(wgpu::DepthStencilState {
@@ -789,6 +787,8 @@ mod gpu {
                     bias: wgpu::DepthBiasState::default(),
                 }),
                 multisample: wgpu::MultisampleState::default(),
+                multiview_mask: None,
+                cache: None,
             });
             let dynamic_vertex_capacity = std::mem::size_of::<[f32; 3]>() as u64;
             let dynamic_vertex_buffer = device.create_buffer(&wgpu::BufferDescriptor {

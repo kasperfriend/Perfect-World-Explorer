@@ -1453,8 +1453,6 @@ impl FarTrees {
             }),
             primitive: wgpu::PrimitiveState {
                 cull_mode: None,
-                multiview_mask: None,
-                cache: None,
                 ..Default::default()
             },
             depth_stencil: Some(wgpu::DepthStencilState {
@@ -1465,6 +1463,8 @@ impl FarTrees {
                 bias: Default::default(),
             }),
             multisample: Default::default(),
+            multiview_mask: None,
+            cache: None,
         });
         let vertices = crate::mem_stats::TrackedGpuBuffer::new(
             device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -2212,6 +2212,7 @@ impl FarTrees {
         rx.recv().unwrap().unwrap();
         let bytes = slice
             .get_mapped_range()
+            .expect("mapped buffer range")
             .expect("mapped buffer range")
             .expect("mapped buffer range")
             .expect("mapped buffer range")

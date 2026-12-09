@@ -605,8 +605,6 @@ impl WeatherGpu {
             primitive: wgpu::PrimitiveState {
                 topology: wgpu::PrimitiveTopology::TriangleList,
                 cull_mode: None,
-                multiview_mask: None,
-                cache: None,
                 ..Default::default()
             },
             depth_stencil: Some(wgpu::DepthStencilState {
@@ -620,6 +618,8 @@ impl WeatherGpu {
                 bias: Default::default(),
             }),
             multisample: Default::default(),
+            multiview_mask: None,
+            cache: None,
         });
         // The same particles again, into the object-motion attachment.
         //
@@ -658,8 +658,6 @@ impl WeatherGpu {
             primitive: wgpu::PrimitiveState {
                 topology: wgpu::PrimitiveTopology::TriangleList,
                 cull_mode: None,
-                multiview_mask: None,
-                cache: None,
                 ..Default::default()
             },
             depth_stencil: Some(wgpu::DepthStencilState {
@@ -672,6 +670,8 @@ impl WeatherGpu {
                 bias: Default::default(),
             }),
             multisample: Default::default(),
+            multiview_mask: None,
+            cache: None,
         });
         Self {
             pipeline,
