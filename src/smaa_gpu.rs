@@ -673,7 +673,7 @@ mod tests {
             .recv()
             .expect("readback callback")
             .expect("readback map");
-        let bytes = slice.get_mapped_range().to_vec();
+        let bytes = slice.get_mapped_range().expect("mapped buffer range").to_vec();
         buffer.unmap();
         bytes
     }

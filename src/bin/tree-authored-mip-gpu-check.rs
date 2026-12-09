@@ -302,7 +302,7 @@ fn main() {
             })
             .unwrap();
         rx.recv().unwrap().unwrap();
-        frames.push(slice.get_mapped_range().to_vec());
+        frames.push(slice.get_mapped_range().expect("mapped buffer range").to_vec());
         buffer.unmap();
     }
     let lit = frames[0].chunks_exact(4).filter(|p| p[0] > 0).count();

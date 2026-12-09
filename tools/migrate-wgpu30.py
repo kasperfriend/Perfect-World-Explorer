@@ -264,19 +264,7 @@ for file in ROOT.rglob("*.rs"):
         migrated,
     )
 
-    # These confirmed readback probes expose BufferView directly rather than a
-    # fallible mapped-range result.
-    if file.as_posix() in {
-        "src/bin/hiz-gpu-check.rs",
-        "src/bin/tree-authored-mip-gpu-check.rs",
-        "src/smaa_gpu.rs",
-        "src/gfx_effect_gpu.rs",
-    }:
-        migrated = re.sub(
-            r'(\.get_mapped_range(?:_mut)?\(\))(?:\s*\.expect\("mapped buffer range"\))+',
-            r"\1",
-            migrated,
-        )
+    # wgpu 30 mapped-range readbacks are fallible on the supported build targets.
 
     if migrated != original:
         file.write_text(migrated, encoding="utf-8")
