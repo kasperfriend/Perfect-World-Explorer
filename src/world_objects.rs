@@ -627,6 +627,7 @@ impl WorldGpuCull {
             mip_level_count: Some(1),
             base_array_layer: 0,
             array_layer_count: Some(1),
+            usage: None,
         });
         Some(Self {
             pipeline,
@@ -888,7 +889,7 @@ fn scenery_bundle_encoder<'a>(
             stencil_read_only: false,
         }),
         sample_count: 1,
-        multiview_mask: None,
+        multiview: None,
     })
 }
 

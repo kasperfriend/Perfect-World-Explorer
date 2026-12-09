@@ -96,6 +96,9 @@ fn main() {
             label: None,
             required_features: adapter.features() & wgpu::Features::TEXTURE_COMPRESSION_BC,
             required_limits: wgpu::Limits::downlevel_defaults(),
+            experimental_features: wgpu::ExperimentalFeatures::disabled(),
+            memory_hints: wgpu::MemoryHints::Performance,
+            trace: wgpu::Trace::Off,
         },
     ))
     .unwrap();
@@ -379,7 +382,6 @@ fn main() {
                     array_stride: if far { 16 } else { 60 },
                     step_mode: wgpu::VertexStepMode::Vertex,
                     attributes: if far { &FAR } else { &NEAR },
-            cache: None,
                 })],
             },
             fragment: Some(wgpu::FragmentState {
@@ -1115,6 +1117,7 @@ fn check_color_wrap(device: &wgpu::Device, queue: &wgpu::Queue) {
             timestamp_writes: None,
             occlusion_query_set: None,
                     multiview_mask: None,
+            cache: None,
         });
         pass.set_pipeline(&pipeline);
         pass.set_bind_group(0, &bind, &[]);
