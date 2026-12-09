@@ -26,6 +26,7 @@ use crate::{
 const REPORT_NAME: &str = "Walker-Client-Diagnostics.txt";
 const MAX_CLIENTS: usize = 12;
 const MAX_TRACK_EXAMPLES: usize = 8;
+const MAX_CHARACTER_FOLDER_EXAMPLES: usize = 128;
 
 #[derive(Default)]
 pub(super) struct Diagnostics {
@@ -812,12 +813,15 @@ fn append_client_report(
                     character_folders.len(),
                     character_folders
                         .iter()
-                        .take(48)
+                        .take(MAX_CHARACTER_FOLDER_EXAMPLES)
                         .cloned()
                         .collect::<Vec<_>>()
                         .join(", "),
-                    if character_folders.len() > 48 {
-                        format!(" … {} more", character_folders.len() - 48)
+                    if character_folders.len() > MAX_CHARACTER_FOLDER_EXAMPLES {
+                        format!(
+                            " … {} more",
+                            character_folders.len() - MAX_CHARACTER_FOLDER_EXAMPLES
+                        )
                     } else {
                         String::new()
                     }
