@@ -3327,7 +3327,7 @@ impl Pipelines {
         // otherwise valid SPIR-V modules or their generated pipelines. Keep
         // the whole cache-backed construction inside a validation scope and
         // retry the original WGSL route before giving up on the renderer.
-        let cached_scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let cached_scope = let cached_scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
         let cached = Self::build(device, true);
         device
             .poll(wgpu::PollType::Wait {
@@ -3349,7 +3349,7 @@ impl Pipelines {
                     timeout: None,
                 })
                 .unwrap();
-            if let Some(fallback_error) = pollster::block_on(device.pop_error_scope()) {
+            if let Some(fallback_error) = pollster::block_on(cached_scope.pop()) {
                 panic!("Raywatcher WGSL pipeline fallback failed: {fallback_error}");
             }
             fallback
