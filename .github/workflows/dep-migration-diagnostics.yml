@@ -9,6 +9,10 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: dependency-migration-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   migrate:
     name: Apply mechanical API migration
@@ -36,6 +40,8 @@ jobs:
           git add src tools/migrate-wgpu30.py
           if ! git diff --cached --quiet; then
             git commit -m "fix: apply mechanical wgpu 30 API migration"
+            git fetch origin chore/modernize-dependencies-2026
+            git rebase origin/chore/modernize-dependencies-2026
             git push origin HEAD:chore/modernize-dependencies-2026
           fi
 
