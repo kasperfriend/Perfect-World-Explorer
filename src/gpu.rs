@@ -13213,7 +13213,7 @@ if settings.upscaling!=crate::UpscaleMethod::Off || settings.frame_generation!=c
                                     {
                                         let mut pass=encoder.begin_render_pass(&wgpu::RenderPassDescriptor{label:Some("settings menu"),color_attachments:&[Some(wgpu::RenderPassColorAttachment{view:egui_target,resolve_target:None,ops:wgpu::Operations{load:egui_load,store:wgpu::StoreOp::Store},
     depth_slice: None,})],depth_stencil_attachment:None,timestamp_writes:None,occlusion_query_set:None,
-    multiview_mask: None,});
+    multiview_mask: None,}).forget_lifetime();
                                         egui_renderer.render(&mut pass,&jobs,&screen);
                                     }
                                     if let Some(ui_only)=ui_only_view.as_ref(){
@@ -13222,7 +13222,7 @@ if settings.upscaling!=crate::UpscaleMethod::Off || settings.frame_generation!=c
                                         // NGX recomposites onto generated frames.
                                         let mut ui_pass=encoder.begin_render_pass(&wgpu::RenderPassDescriptor{label:Some("frame generation ui only"),color_attachments:&[Some(wgpu::RenderPassColorAttachment{view:ui_only,resolve_target:None,ops:wgpu::Operations{load:wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),store:wgpu::StoreOp::Store},
     depth_slice: None,})],depth_stencil_attachment:None,timestamp_writes:None,occlusion_query_set:None,
-    multiview_mask: None,});
+    multiview_mask: None,}).forget_lifetime();
                                         egui_renderer.render(&mut ui_pass,&jobs,&screen);
                                     }
                                     ui_visible = true;
