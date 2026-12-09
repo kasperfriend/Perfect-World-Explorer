@@ -131,22 +131,23 @@ def migrate_text(source: str) -> str:
     source = source.replace("wgpu::Maintain::Wait", "wgpu::PollType::Wait { submission_index: None, timeout: None }")
     source = source.replace("wgpu::Maintain::Poll", "wgpu::PollType::Poll")
     source = re.sub(r"(\.poll\(wgpu::PollType::Wait\s*\{[^}]+\}\))\s*;", r"\1.unwrap();", source)
-    source = re.sub(r"\.get_mapped_range\(\)(?!\s*\.expect)", '.get_mapped_range().expect("mapped buffer range")', source)
-    source = re.sub(r'(\.get_mapped_range\(\)\s*\.expect\("mapped buffer range"\))\s*\.expect\("mapped buffer range"\)', r"\1", source)
+    source = re.sub(r'\.get_mapped_range\(\)\s*\.expect\("mapped buffer range"\)', ".get_mapped_range()", source)
     source = source.replace("wgpu::Features::MULTI_DRAW_INDIRECT", "wgpu::Features::empty()")
     source = source.replace("wgpu::FilterMode::LinearLinear", "wgpu::FilterMode::Linear")
 
-    source = source.replace("Mat4::look_to_rh(", "glam::camera::rh::view::look_to_mat4(")
-    source = source.replace("Mat4::look_at_rh(", "glam::camera::rh::view::look_at_mat4(")
-    source = source.replace("Mat4::perspective_rh(", "glam::camera::rh::proj::directx::perspective(")
-    source = source.replace("Mat4::orthographic_rh(", "glam::camera::rh::proj::directx::orthographic(")
+    source = source.replace("Mat4::look_to_rh(", "::glam::camera::rh::view::look_to_mat4(")
+    source = source.replace("Mat4::look_at_rh(", "::glam::camera::rh::view::look_at_mat4(")
+    source = source.replace("Mat4::perspective_rh(", "::glam::camera::rh::proj::directx::perspective(")
+    source = source.replace("Mat4::orthographic_rh(", "::glam::camera::rh::proj::directx::orthographic(")
+    source = source.replace("Mat4::perspective_infinite_reverse_rh(", "::glam::camera::rh::proj::directx::perspective_infinite_reverse(")
+    source = re.sub(r"(?<!:)glam::camera::", "::glam::camera::", source)
 
     source = re.sub(r"(mag_filter|min_filter):\s*wgpu::MipmapFilterMode::", r"\1: wgpu::FilterMode::", source)
     source = re.sub(r"(mipmap_filter:\s*)wgpu::FilterMode::", r"\1wgpu::MipmapFilterMode::", source)
     source = re.sub(r'entry_point:\s*"([^"]+)"', r'entry_point: Some("\1")', source)
     source = re.sub(r"entry_point:\s*([A-Za-z_]\w*)\s*,", r"entry_point: Some(\1),", source)
-    source = re.sub(r"depth_write_enabled:\s*(true|false)\s*,", r"depth_write_enabled: Some(\1),", source)
-    source = re.sub(r"depth_compare:\s*(wgpu::CompareFunction::\w+)\s*,", r"depth_compare: Some(\1),", source)
+    source = re.sub(r"depth_write_enabled:\s*(true|false|[A-Za-z_]\\w*(?:\\.[A-Za-z_]\\w*)*)\s*,", r"depth_write_enabled: Some(\1),", source)
+    source = re.sub(r"depth_compare:\s*(wgpu::CompareFunction::\w+|[A-Za-z_]\\w*(?:\\.[A-Za-z_]\\w*)*)\s*,", r"depth_compare: Some(\1),", source)
 
     # Remove earlier misplaced copies of default fields. Re-add them only
     # inside their correct owning structs below.
@@ -169,14 +170,14 @@ def migrate_text(source: str) -> str:
         body = body.replace("push_constant_ranges: &[],", "immediate_size: 0,")
         body = re.sub(
             r"bind_group_layouts:\s*&\[([^\]]*)\]",
-            lambda m: "bind_group_layouts: &[" + re.sub(r"(?<!Some\()&([A-Za-z_]\w*)", r"Some(&\1)", m.group(1)) + "]",
+            lambda m: "bind_group_layouts: &[" + re.sub(r"(?<!Some\()&([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*)", r"Some(&\1)", m.group(1)) + "]",
             body,
         )
         return body
 
     source = map_structs(source, "PipelineLayoutDescriptor", pipeline_layout)
-    source = map_structs(source, "VertexState", lambda b: add_field(b, "compilation_options", "Default::default()"))
-    source = map_structs(source, "FragmentState", lambda b: add_field(b, "compilation_options", "Default::default()"))
+    source = map_structs(source, "VertexState", lambda b: re.sub(r"(?m)^(\\s*)entry_point,\\s*$", r"\\1entry_point: Some(entry_point),", add_field(b, "compilation_options", "Default::default()")))
+    source = map_structs(source, "FragmentState", lambda b: re.sub(r"(?m)^(\\s*)entry_point,\\s*$", r"\\1entry_point: Some(entry_point),", add_field(b, "compilation_options", "Default::default()")))
 
     def compute_pipeline(body):
         body = add_field(body, "compilation_options", "Default::default()")
@@ -214,6 +215,8 @@ def migrate_text(source: str) -> str:
         r"\1\2",
         source,
     )
+    source = re.sub(r"let Some\((\w+)\) = (pollster::block_on\([^\n]*request_adapter\([^\n]*\)\))", r"let Ok(\1) = \2", source)
+    source = re.sub(r"Some\((&[A-Za-z_]\w*)\)\.([A-Za-z_]\w*)", r"Some(\1.\2)", source)
     source = map_structs(
         source,
         "InstanceDescriptor",
