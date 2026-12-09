@@ -1372,5 +1372,4 @@ mod tests {
         assert_eq!(parsed.get("WEAPON_ESSENCE").len(), 2);
     }
 
-
 }
