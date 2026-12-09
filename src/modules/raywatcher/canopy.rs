@@ -714,26 +714,26 @@ mod gpu {
             let shaft_sun_pipeline_layout =
                 device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                     label: Some("raywatcher canopy sun shaft pipeline layout"),
-                    bind_group_layouts: &[&shaft_sun_layout],
-                    push_constant_ranges: &[],
+                    bind_group_layouts: &[Some(&shaft_sun_layout)],
+                    immediate_size: 0,
                 });
             let shaft_moon_pipeline_layout =
                 device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                     label: Some("raywatcher canopy moon shaft pipeline layout"),
-                    bind_group_layouts: &[&shaft_moon_layout],
-                    push_constant_ranges: &[],
+                    bind_group_layouts: &[Some(&shaft_moon_layout)],
+                    immediate_size: 0,
                 });
             let fog_pipeline_layout =
                 device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                     label: Some("raywatcher canopy fog pipeline layout"),
-                    bind_group_layouts: &[&fog_layout],
-                    push_constant_ranges: &[],
+                    bind_group_layouts: &[Some(&fog_layout)],
+                    immediate_size: 0,
                 });
             let temporal_pipeline_layout =
                 device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                     label: Some("raywatcher canopy temporal pipeline layout"),
-                    bind_group_layouts: &[&temporal_layout],
-                    push_constant_ranges: &[],
+                    bind_group_layouts: &[Some(&temporal_layout)],
+                    immediate_size: 0,
                 });
 
             let shaft_sun_pipeline =
@@ -741,32 +741,36 @@ mod gpu {
                     label: Some("raywatcher canopy sun shaft map"),
                     layout: Some(&shaft_sun_pipeline_layout),
                     module: &shader,
-                    entry_point: "shaft_map_sun",
+        compilation_options: Default::default(),
+                    entry_point: Some("shaft_map_sun"),
                 });
             let shaft_moon_pipeline =
                 device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
                     label: Some("raywatcher canopy moon shaft map"),
                     layout: Some(&shaft_moon_pipeline_layout),
                     module: &shader,
-                    entry_point: "shaft_map_moon",
+        compilation_options: Default::default(),
+                    entry_point: Some("shaft_map_moon"),
                 });
             let dynamic_pipeline_layout =
                 device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                     label: Some("raywatcher canopy dynamic occluder pipeline layout"),
-                    bind_group_layouts: &[&dynamic_layout],
-                    push_constant_ranges: &[],
+                    bind_group_layouts: &[Some(&dynamic_layout)],
+                    immediate_size: 0,
                 });
             let dynamic_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some("raywatcher canopy dynamic occluder depth pass"),
                 layout: Some(&dynamic_pipeline_layout),
                 vertex: wgpu::VertexState {
                     module: &shader,
-                    entry_point: "dynamic_occluder_vs",
-                    buffers: &[wgpu::VertexBufferLayout {
+                    entry_point: Some("dynamic_occluder_vs"),
+                compilation_options: Default::default(),
+                    buffers: &[Some(wgpu::VertexBufferLayout {
                         array_stride: std::mem::size_of::<[f32; 3]>() as u64,
                         step_mode: wgpu::VertexStepMode::Vertex,
                         attributes: &wgpu::vertex_attr_array![0 => Float32x3],
-                    }],
+            cache: None,
+                    })],
                 },
                 fragment: None,
                 primitive: wgpu::PrimitiveState {
@@ -776,13 +780,13 @@ mod gpu {
                 },
                 depth_stencil: Some(wgpu::DepthStencilState {
                     format: wgpu::TextureFormat::Depth32Float,
-                    depth_write_enabled: true,
-                    depth_compare: wgpu::CompareFunction::LessEqual,
+                    depth_write_enabled: Some(true),
+                    depth_compare: Some(wgpu::CompareFunction::LessEqual),
                     stencil: wgpu::StencilState::default(),
                     bias: wgpu::DepthBiasState::default(),
                 }),
                 multisample: wgpu::MultisampleState::default(),
-                multiview: None,
+                multiview_mask: None,
             });
             let dynamic_vertex_capacity = std::mem::size_of::<[f32; 3]>() as u64;
             let dynamic_vertex_buffer = device.create_buffer(&wgpu::BufferDescriptor {
@@ -795,14 +799,16 @@ mod gpu {
                 label: Some("raywatcher canopy quarter-resolution fog march"),
                 layout: Some(&fog_pipeline_layout),
                 module: &shader,
-                entry_point: "fog_march",
+        compilation_options: Default::default(),
+                entry_point: Some("fog_march"),
             });
             let temporal_pipeline =
                 device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
                     label: Some("raywatcher canopy temporal reprojection"),
                     layout: Some(&temporal_pipeline_layout),
                     module: &shader,
-                    entry_point: "temporal_fog",
+        compilation_options: Default::default(),
+                    entry_point: Some("temporal_fog"),
                 });
 
             let composite_layout =
@@ -1048,6 +1054,7 @@ mod gpu {
                     depth_ops: Some(wgpu::Operations {
                         load: wgpu::LoadOp::Clear(1.0),
                         store: wgpu::StoreOp::Store,
+                    multiview_mask: None,
                     }),
                     stencil_ops: None,
                 }),
@@ -1466,8 +1473,8 @@ mod gpu {
                 let pipeline_started = Instant::now();
                 let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                     label: Some("raywatcher canopy composite layout"),
-                    bind_group_layouts: &[&self.composite_layout],
-                    push_constant_ranges: &[],
+                    bind_group_layouts: &[Some(&self).composite_layout],
+                    immediate_size: 0,
                 });
                 let blend = wgpu::BlendState {
                     color: wgpu::BlendComponent {
@@ -1486,12 +1493,15 @@ mod gpu {
                     layout: Some(&layout),
                     vertex: wgpu::VertexState {
                         module: &self.composite_module,
-                        entry_point: "vs",
+                        entry_point: Some("vs"),
+                compilation_options: Default::default(),
                         buffers: &[],
+            cache: None,
                     },
                     fragment: Some(wgpu::FragmentState {
                         module: &self.composite_module,
-                        entry_point: "fs",
+                        entry_point: Some("fs"),
+                compilation_options: Default::default(),
                         targets: &[Some(wgpu::ColorTargetState {
                             format,
                             blend: Some(blend),
@@ -1501,7 +1511,7 @@ mod gpu {
                     primitive: wgpu::PrimitiveState::default(),
                     depth_stencil: None,
                     multisample: wgpu::MultisampleState::default(),
-                    multiview: None,
+                    multiview_mask: None,
                 });
                 self.composite_pipelines.push((format, pipeline));
                 self.pipeline_compile_ms += pipeline_started.elapsed().as_secs_f64() * 1000.0;
@@ -1548,6 +1558,8 @@ mod gpu {
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Load,
                         store: wgpu::StoreOp::Store,
+                        depth_slice: None,
+                    multiview_mask: None,
                     },
                 })],
                 depth_stencil_attachment: None,

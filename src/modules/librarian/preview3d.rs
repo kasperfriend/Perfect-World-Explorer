@@ -273,15 +273,15 @@ impl Target {
         });
         let mut encoder = device.create_command_encoder(&Default::default());
         encoder.copy_texture_to_buffer(
-            wgpu::ImageCopyTexture {
+            wgpu::TexelCopyTextureInfo {
                 texture: &self.color,
                 mip_level: 0,
                 origin: wgpu::Origin3d::ZERO,
                 aspect: wgpu::TextureAspect::All,
             },
-            wgpu::ImageCopyBuffer {
+            wgpu::TexelCopyBufferInfo {
                 buffer: &buffer,
-                layout: wgpu::ImageDataLayout {
+                layout: wgpu::TexelCopyBufferLayout {
                     offset: 0,
                     bytes_per_row: Some(512 * 4),
                     rows_per_image: Some(512),
@@ -299,9 +299,9 @@ impl Target {
         slice.map_async(wgpu::MapMode::Read, move |result| {
             tx.send(result).unwrap();
         });
-        device.poll(wgpu::Maintain::Wait);
+        device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None }).unwrap();
         rx.recv().unwrap().expect("map preview");
-        let data = slice.get_mapped_range().to_vec();
+        let data = slice.get_mapped_range().expect("mapped buffer range").to_vec();
         data
     }
     pub fn new(device: &wgpu::Device, renderer: &mut egui_wgpu::Renderer) -> Self {
@@ -346,6 +346,9 @@ impl Target {
             // sRGB-sampling view and performs its own display conversion.
             &color.create_view(&wgpu::TextureViewDescriptor {
                 format: Some(wgpu::TextureFormat::Rgba8UnormSrgb),
+
+                usage: None,
+
                 ..Default::default()
             }),
             wgpu::FilterMode::Linear,
@@ -370,6 +373,8 @@ impl Target {
                         g: 0.21,
                         b: 0.25,
                         a: 1.,
+                        depth_slice: None,
+                    multiview_mask: None,
                     }),
                     store: wgpu::StoreOp::Store,
                 },
@@ -537,7 +542,7 @@ impl Preview {
                         address_mode_v: wgpu::AddressMode::Repeat,
                         mag_filter: wgpu::FilterMode::Linear,
                         min_filter: wgpu::FilterMode::Linear,
-                        mipmap_filter: wgpu::FilterMode::Linear,
+                        mipmap_filter: wgpu::MipmapFilterMode::Linear,
                         ..Default::default()
                     });
                     let draw = Draw::new(
@@ -759,7 +764,7 @@ pub(super) fn camera_matrix(target: Vec3, radius: f32, zoom: f32, yaw: f32, pitc
         ) * distance;
     let near = (distance * 0.01).max(0.001);
     let far = distance + radius * 10.;
-    Mat4::perspective_rh(45f32.to_radians(), 1., far, near) * Mat4::look_at_rh(eye, target, Vec3::Y)
+    glam::camera::rh::proj::directx::perspective(45f32.to_radians(), 1., far, near) * glam::camera::rh::view::look_at_mat4(eye, target, Vec3::Y)
 }
 
 #[cfg(test)]
@@ -939,7 +944,6 @@ mod tests {
                 required_features: wgpu::Features::empty(),
                 required_limits: wgpu::Limits::downlevel_defaults(),
             },
-            None,
         ))
         .unwrap();
         let mut renderer =
@@ -999,6 +1003,8 @@ mod tests {
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
                         store: wgpu::StoreOp::Store,
+                        depth_slice: None,
+                    multiview_mask: None,
                     },
                 })],
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
@@ -1015,7 +1021,7 @@ mod tests {
             draw.draw(&mut pass);
         }
         queue.submit(Some(encoder.finish()));
-        device.poll(wgpu::Maintain::Wait);
+        device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None }).unwrap();
     }
 
     #[test]
@@ -1036,7 +1042,6 @@ mod tests {
                 required_features: wgpu::Features::empty(),
                 required_limits: wgpu::Limits::downlevel_defaults(),
             },
-            None,
         ))
         .expect("device");
         let format = wgpu::TextureFormat::Bgra8UnormSrgb;
