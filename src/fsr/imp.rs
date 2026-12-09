@@ -764,30 +764,26 @@ impl NativeTexture2D {
         // ComPtr is transparent over the raw pointer; adopt the reference
         // CreateCommittedResource handed us instead of AddRef-ing a second.
         let resource: d3d12::Resource = std::mem::transmute(resource_ptr);
-        let hal_texture = device
-            .as_hal::<wgpu_hal::dx12::Api, _, _>(|maybe| {
-                maybe.map(|_hal_device| {
-                    let size3 = wgpu::Extent3d {
-                        width: size.0,
-                        height: size.1,
-                        depth_or_array_layers: 1,
-                    };
-                    // Associated function (not a method): creates the hal
-                    // Texture wrapper around the committed resource.
-                    unsafe {
-                        wgpu_hal::dx12::Device::texture_from_raw(
-                            resource.clone(),
-                            format,
-                            wgpu::TextureDimension::D2,
-                            size3,
-                            1,
-                            1,
-                        )
-                    }
-                })
-            })
-            .ok_or_else(|| format!("the wgpu device is not a DX12 device ({label})"))?
+        let hal_device = unsafe { device.as_hal::<wgpu_hal::dx12::Api>() }
             .ok_or_else(|| format!("the wgpu device is not a DX12 device ({label})"))?;
+        let size3 = wgpu::Extent3d {
+            width: size.0,
+            height: size.1,
+            depth_or_array_layers: 1,
+        };
+        // SAFETY: this resource was created on this exact DX12 device with
+        // the descriptor dimensions and format supplied below.
+        let hal_texture = unsafe {
+            hal_device.texture_from_raw(
+                resource.clone(),
+                format,
+                wgpu::TextureDimension::D2,
+                size3,
+                1,
+                1,
+                None,
+            )
+        };
         let import_desc = wgpu::TextureDescriptor {
             label: Some(label),
             size: wgpu::Extent3d {
@@ -803,7 +799,7 @@ impl NativeTexture2D {
             view_formats: &[],
         };
         let texture = unsafe {
-            device.create_texture_from_hal::<wgpu_hal::dx12::Api>(hal_texture, &import_desc)
+            device.create_texture_from_hal::<wgpu_hal::dx12::Api>(hal_texture, &import_desc, wgpu::TextureUses::UNINITIALIZED, false)
         };
         let allocation_bytes =
             crate::mem_stats::texture_allocation_bytes(format, size.0, size.1, 1, 1, 1);
@@ -2129,22 +2125,10 @@ impl FsrUpscaler {
 pub(crate) fn raw_dx12(
     device: &wgpu::Device,
 ) -> Result<(d3d12::Device, d3d12::CommandQueue), String> {
-    let raw_device = unsafe {
-        device
-            .as_hal::<wgpu_hal::dx12::Api, _, _>(|maybe| {
-                maybe.map(|hal_device| hal_device.raw_device().clone())
-            })
-            .ok_or_else(|| "the wgpu device is not a DX12 device".to_string())?
-            .ok_or_else(|| "the wgpu device is not a DX12 device".to_string())?
-    };
-    let raw_queue = unsafe {
-        device
-            .as_hal::<wgpu_hal::dx12::Api, _, _>(|maybe| {
-                maybe.map(|hal_device| hal_device.raw_queue().clone())
-            })
-            .ok_or_else(|| "the wgpu device is not a DX12 device".to_string())?
-            .ok_or_else(|| "the wgpu device is not a DX12 device".to_string())?
-    };
+    let hal_device = unsafe { device.as_hal::<wgpu_hal::dx12::Api>() }
+        .ok_or_else(|| "the wgpu device is not a DX12 device".to_string())?;
+    let raw_device = hal_device.raw_device().clone();
+    let raw_queue = hal_device.raw_queue().clone();
     Ok((raw_device, raw_queue))
 }
 
