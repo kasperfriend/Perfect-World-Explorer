@@ -818,11 +818,8 @@ mod imp {
             );
         }
         let raw_device = unsafe {
-            device.as_hal::<wgpu_hal::dx12::Api, _, _>(|hal_device| {
-                hal_device.map(|hal_device| hal_device.raw_device().clone())
-            })
-        }
-        .flatten();
+            device.as_hal::<wgpu_hal::dx12::Api>().map(|hal_device| hal_device.raw_device().clone())
+        };
         let Some(raw_device) = raw_device else {
             return (
                 false,
@@ -1310,16 +1307,8 @@ mod imp {
             // Acquire the exact D3D12 device/queue wgpu created for this device.
             // wgpu 0.19 exposes HAL handles through its callback-based as_hal API.
             let (raw_device, raw_queue) = unsafe {
-                device.as_hal::<wgpu_hal::dx12::Api, _, _>(|hal_device| {
-                    hal_device.map(|hal_device| {
-                        (
-                            hal_device.raw_device().clone(),
-                            hal_device.raw_queue().clone(),
-                        )
-                    })
-                })
+                device.as_hal::<wgpu_hal::dx12::Api>().map(|hal_device| (hal_device.raw_device().clone(), hal_device.raw_queue().clone()))
             }
-            .flatten()
             .ok_or_else(|| "DXR requires a wgpu DX12 device".to_string())?;
             let dev_ptr = raw_device.as_mut_ptr();
             let device5_guard = ComGuard(unsafe {
