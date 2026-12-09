@@ -340,7 +340,7 @@ impl Pyramid {
         });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("Hi-Z reduction pipeline layout"),
-            bind_group_layouts: &[Some(&bind_layout)],
+            bind_group_layouts: &[Some(Some(&bind_layout))],
             immediate_size: 0,
         });
         let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
@@ -349,6 +349,8 @@ impl Pyramid {
             module: &module,
         compilation_options: Default::default(),
             entry_point: Some("main"),
+        compilation_options: Default::default(),
+        cache: None,
         });
 
         let mut params = Vec::with_capacity(levels.len());
@@ -850,8 +852,8 @@ mod tests {
 
     #[test]
     fn projection_keeps_near_plane_intersections_visible() {
-        let projection = Mat4::perspective_rh(70f32.to_radians(), 1.0, 1000.0, 1.0);
-        let vp = projection * Mat4::look_to_rh(Vec3::ZERO, -Vec3::Z, Vec3::Y);
+        let projection = glam::camera::rh::proj::directx::perspective(70f32.to_radians(), 1.0, 1000.0, 1.0);
+        let vp = projection * glam::camera::rh::view::look_to_mat4(Vec3::ZERO, -Vec3::Z, Vec3::Y);
         assert!(project_aabb(vp, [0.0, 0.0, -10.0], 1.0, (320, 240), 1.0).is_some());
         assert!(project_aabb(vp, [0.0, 0.0, -1.5], 1.0, (320, 240), 1.0).is_none());
     }

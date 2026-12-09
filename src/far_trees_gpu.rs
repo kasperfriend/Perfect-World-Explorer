@@ -1190,14 +1190,14 @@ impl FarTrees {
             crate::mem_stats::Category::Other,
         );
         queue.write_texture(
-            wgpu::ImageCopyTexture {
+            wgpu::TexelCopyTextureInfo {
                 texture: &image,
                 mip_level: 0,
                 origin: wgpu::Origin3d::ZERO,
                 aspect: wgpu::TextureAspect::All,
             },
             &atlas,
-            wgpu::ImageDataLayout {
+            wgpu::TexelCopyBufferLayout {
                 offset: 0,
                 bytes_per_row: Some((side * 4) as u32),
                 rows_per_image: Some(side as u32),
@@ -1216,7 +1216,7 @@ impl FarTrees {
                 for (index, img) in chain.iter().enumerate() {
                     let level = index as u32 + 1;
                     queue.write_texture(
-                        wgpu::ImageCopyTexture {
+                        wgpu::TexelCopyTextureInfo {
                             texture: &image,
                             mip_level: level,
                             origin: wgpu::Origin3d {
@@ -1227,7 +1227,7 @@ impl FarTrees {
                             aspect: wgpu::TextureAspect::All,
                         },
                         img.as_raw(),
-                        wgpu::ImageDataLayout {
+                        wgpu::TexelCopyBufferLayout {
                             offset: 0,
                             bytes_per_row: Some(img.width() * 4),
                             rows_per_image: Some(img.height()),
@@ -1258,7 +1258,7 @@ impl FarTrees {
                     raw.clone()
                 };
                 queue.write_texture(
-                    wgpu::ImageCopyTexture {
+                    wgpu::TexelCopyTextureInfo {
                         texture: &image,
                         mip_level: level,
                         origin: wgpu::Origin3d {
@@ -1269,7 +1269,7 @@ impl FarTrees {
                         aspect: wgpu::TextureAspect::All,
                     },
                     &corrected,
-                    wgpu::ImageDataLayout {
+                    wgpu::TexelCopyBufferLayout {
                         offset: 0,
                         bytes_per_row: Some((mw * 4) as u32),
                         rows_per_image: Some(mh as u32),
@@ -1290,7 +1290,7 @@ impl FarTrees {
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             mag_filter: wgpu::FilterMode::Linear,
             min_filter: wgpu::FilterMode::Linear,
-            mipmap_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Linear,
             anisotropy_clamp,
             ..Default::default()
         });
@@ -1403,8 +1403,8 @@ impl FarTrees {
         });
         let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("far trees"),
-            bind_group_layouts: &[&layout],
-            push_constant_ranges: &[],
+            bind_group_layouts: &[Some(&layout)],
+            immediate_size: 0,
         });
         const ATTR: [wgpu::VertexAttribute; 7] = wgpu::vertex_attr_array![0=>Float32x3,1=>Float32x3,2=>Float32x2,3=>Float32x4,4=>Float32,7=>Uint32,8=>Uint32];
         // `Instance` is two `vec4`s (see its doc): position at 0, transition
@@ -1426,14 +1426,15 @@ impl FarTrees {
             layout: Some(&pl),
             vertex: wgpu::VertexState {
                 module: &shader,
-                entry_point: "vs",
+                entry_point: Some("vs"),
+                compilation_options: Default::default(),
                 buffers: &[
-                    wgpu::VertexBufferLayout {
+                    Some(wgpu::VertexBufferLayout {
                         array_stride: std::mem::size_of::<Vertex>() as u64,
                         step_mode: wgpu::VertexStepMode::Vertex,
                         attributes: &ATTR,
-                    },
-                    wgpu::VertexBufferLayout {
+                    }),
+                    Some(wgpu::VertexBufferLayout {
                         array_stride: std::mem::size_of::<Instance>() as u64,
                         step_mode: wgpu::VertexStepMode::Instance,
                         attributes: &INST,
@@ -1442,7 +1443,8 @@ impl FarTrees {
             },
             fragment: Some(wgpu::FragmentState {
                 module: &shader,
-                entry_point: "fs",
+                entry_point: Some("fs"),
+                compilation_options: Default::default(),
                 targets: &[Some(wgpu::ColorTargetState {
                     format,
                     blend: None,
@@ -1455,13 +1457,14 @@ impl FarTrees {
             },
             depth_stencil: Some(wgpu::DepthStencilState {
                 format: wgpu::TextureFormat::Depth32Float,
-                depth_write_enabled: true,
-                depth_compare: wgpu::CompareFunction::Greater,
+                depth_write_enabled: Some(true),
+                depth_compare: Some(wgpu::CompareFunction::Greater),
                 stencil: Default::default(),
                 bias: Default::default(),
             }),
             multisample: Default::default(),
-            multiview: None,
+            multiview_mask: None,
+            cache: None,
         });
         let vertices = crate::mem_stats::TrackedGpuBuffer::new(
             device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -1653,12 +1656,14 @@ impl FarTrees {
             layout: Some(
                 &device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                     label: Some("tree lod"),
-                    bind_group_layouts: &[&lod_layout],
-                    push_constant_ranges: &[],
+                    bind_group_layouts: &[Some(&lod_layout)],
+                    immediate_size: 0,
                 }),
             ),
             module: &lod_module,
-            entry_point: "main",
+            entry_point: Some("main"),
+        compilation_options: Default::default(),
+        cache: None,
         });
         let lod_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("tree lod"),
@@ -1788,7 +1793,7 @@ impl FarTrees {
                     stencil_read_only: true,
                 }),
                 sample_count: 1,
-                multiview: None,
+                multiview_mask: None,
             });
         encoder.set_pipeline(pipeline);
         encoder.set_bind_group(0, bind, &[]);
@@ -2199,9 +2204,9 @@ impl FarTrees {
         slice.map_async(wgpu::MapMode::Read, move |result| {
             tx.send(result).unwrap();
         });
-        device.poll(wgpu::Maintain::Wait);
+        device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None }).unwrap();
         rx.recv().unwrap().unwrap();
-        let bytes = slice.get_mapped_range().to_vec();
+        let bytes = slice.get_mapped_range().expect("mapped buffer range").to_vec();
         read.unmap();
         bytes
     }
