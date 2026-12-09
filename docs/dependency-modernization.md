@@ -71,9 +71,15 @@ Move the application to the newest mutually compatible stable dependency stack, 
 | `image` | 0.25.10 | 0.25.x latest | Stay within current major; preserve DDS/BMP/TGA/PNG/JPEG features. |
 | `png` | 0.17.16 | 0.18.x | Breaking API candidate; migrate only after checking direct decoder/encoder usage. |
 
-The renderer-facing stack (`wgpu`, `naga`, `wgpu-hal`, `egui`, `egui-winit`, `egui-wgpu`, `winit`, and Windows `rodio`/`d3d12`) remains on the current API generation because the application uses those APIs throughout the renderer and tools. A coordinated migration of that stack is a separate code project, not a manifest-only upgrade. The lockfile is regenerated from the final manifest and CI remains locked.
+## Implemented migration
 
-These are candidate targets, not claims of compatibility. The final selection is the newest release that passes the repository's actual platform and behavior tests. Any crate whose latest major cannot be validated in this migration must be explicitly documented rather than silently left behind.
+The branch now contains the coordinated API migration rather than a candidate manifest-only update. `Cargo.toml` targets `wgpu`/`wgpu-hal`/`naga` 30.x, `egui`/`egui-winit`/`egui-wgpu` 0.38.x, `winit` 0.30.x, `rodio` 0.23.x, and the listed current ecosystem versions. Renderer, window lifecycle, audio, native D3D12, shader and GPU regression sources were migrated together. The old `vendor/egui-wgpu` patch was removed in favor of the matching upstream crate. `Cargo.lock` is committed and CI uses locked resolution.
+
+These versions are selected as one compatible stack, not as independently newest releases. In particular, the egui 0.38 integration is aligned with wgpu 30.x; do not upgrade only one member of that graphics stack without re-running the complete cross-platform validation.
+
+## Verification status
+
+The standard Windows x64 job has successfully compiled the standalone viewer and uploaded the `Perfect-World-Explorer-Windows-x64` artifact on commit `5d8a1698a7c4d0b656dc7fdeebb84d1d4d1f47fe`. The Linux unit suite reported 1,911 passed, 0 failed, and 3 ignored on that commit. The terrain GPU regression exposed a mismatch in the test fixture's far-vertex format; the fixture was corrected to the production `Float32x3 + Snorm8x4` 16-byte layout. The full workflow is being rerun on the corrected head; this document must not be read as claiming that run has passed until both jobs finish successfully.
 
 ## Acceptance criteria
 
