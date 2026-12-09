@@ -106,7 +106,7 @@ def add_field(body: str, field: str, value: str) -> str:
         if match:
             indent = match.group(1)
             break
-    default_match = re.search(r"(?m)^(\s*)\.\.Default::default\(\)", body)
+    default_match = re.search(r"(?m)^([ \t]*)\.\.Default::default\(\)", body)
     if default_match:
         insertion = default_match.start()
         default_indent = default_match.group(1)
