@@ -1480,7 +1480,8 @@ mod tests {
     #[test]
     fn visibility_sampling_preserves_silhouettes_and_full_segment_integration() {
         assert!(
-            gpu::MARCH_SHADER.contains("let contrast=max(second_highest-second_lowest,(highest-lowest)*0.10)")
+            gpu::MARCH_SHADER
+                .contains("let contrast=max(second_highest-second_lowest,(highest-lowest)*0.10)")
         );
         assert!(!gpu::MARCH_SHADER.contains("let visibility_mean=sum_visibility/9.0"));
         assert!(!gpu::MARCH_SHADER.contains("base+vec2<i32>(-2,0)"));
@@ -1526,7 +1527,10 @@ mod tests {
         assert!(gpu::MARCH_SHADER.contains("let nearest_mix=mix(0.18,0.04,penumbra_factor)"));
         assert!(gpu::MARCH_SHADER.contains("let nearest_mix=mix(0.16,0.04,penumbra_factor)"));
         assert!(gpu::MARCH_SHADER.contains("fn static_tap_visibility("));
-        assert!(gpu::MARCH_SHADER.contains("let contrast=max(second_highest-second_lowest,(highest-lowest)*0.10)"));
+        assert!(
+            gpu::MARCH_SHADER
+                .contains("let contrast=max(second_highest-second_lowest,(highest-lowest)*0.10)")
+        );
         assert!(gpu::MARCH_SHADER.contains(
             "return vec3<f32>(mix(filtered_average,nearest,edge*nearest_mix)*fade,contrast*fade,penumbra_factor*fade)"
         ));
