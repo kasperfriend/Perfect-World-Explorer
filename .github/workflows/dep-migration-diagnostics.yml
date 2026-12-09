@@ -10,29 +10,57 @@ permissions:
   contents: write
 
 jobs:
+  migrate:
+    name: Apply mechanical API migration
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out migration branch
+        uses: actions/checkout@v4
+        with:
+          ref: chore/modernize-dependencies-2026
+
+      - name: Install stable Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Apply wgpu 30 migration pass
+        run: python tools/migrate-wgpu30.py
+
+      - name: Format Rust sources
+        run: cargo fmt --all
+
+      - name: Commit migration changes
+        shell: bash
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add src tools/migrate-wgpu30.py
+          if ! git diff --cached --quiet; then
+            git commit -m "fix: apply mechanical wgpu 30 API migration"
+            git push origin HEAD:chore/modernize-dependencies-2026
+          fi
+
   compile:
     name: Compile all targets (${{ matrix.os }})
+    needs: migrate
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
-      - name: Check out source
+      - name: Check out latest migration branch
         uses: actions/checkout@v4
+        with:
+          ref: chore/modernize-dependencies-2026
 
       - name: Install stable Rust
         uses: dtolnay/rust-toolchain@stable
-
-      - name: Initialize MSVC environment
-        if: runner.os == 'Windows'
-        uses: ilammy/msvc-dev-cmd@v1
 
       - name: Configure MSVC linker
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          $linker = Join-Path $env:VCToolsInstallDir 'bin\\Hostx64\\x64\\link.exe'
+          $linker = Join-Path $env:VCToolsInstallDir 'bin\Hostx64\x64\link.exe'
           if (!(Test-Path $linker)) { throw "MSVC linker not found: $linker" }
           "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=$linker" >> $env:GITHUB_ENV
 
