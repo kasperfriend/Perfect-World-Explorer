@@ -2261,7 +2261,7 @@ fn build(
         {
             continue;
         }
-        if let Some(model) = t.grass.models.get(area.type_id) {
+        if let Some(Some(model)) = t.grass.models.get(area.type_id) {
             // CELGrassType initialization overrides the serialized value.
             let alpha = 84u8;
             for mesh in &model.meshes {
@@ -2303,7 +2303,7 @@ fn build(
         {
             continue;
         }
-        let Some(model) = t.grass.models.get(area.type_id) else {
+        let Some(Some(model)) = t.grass.models.get(area.type_id) else {
             continue;
         };
         let typ = &t.grass.types[area.type_id];

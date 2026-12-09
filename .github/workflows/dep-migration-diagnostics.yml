@@ -4,9 +4,6 @@ on:
   pull_request:
     branches:
       - main
-  push:
-    branches:
-      - chore/modernize-dependencies-2026
   workflow_dispatch:
 
 permissions:

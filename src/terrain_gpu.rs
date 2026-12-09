@@ -2044,7 +2044,7 @@ impl TerrainGpu {
                 timestamp_writes: None,
             });
             pass.set_pipeline(&self.shared.cull_pipeline);
-            pass.set_bind_group(0, Some(&bind), &[]);
+            pass.set_bind_group(0, Some(bind), &[]);
             pass.dispatch_workgroups(workgroups, 1, 1);
         }
         self.near_records = count as u32;

@@ -165,7 +165,6 @@ def migrate_text(source: str) -> str:
     ]
     for field_pattern in removable:
         source = re.sub(r"(?m)^[ \t]*" + field_pattern + r",[ \t]*\n", "", source)
-    source = re.sub(r"Some\(Some\(([^()\n]+)\)\)", r"Some(\1)", source)
 
     def pipeline_layout(body):
         body = body.replace("push_constant_ranges: &[],", "immediate_size: 0,")
