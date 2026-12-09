@@ -555,12 +555,7 @@ fn main() {
                 })
                 .unwrap();
             rx.recv().unwrap().unwrap();
-            frames.push(
-                slice
-                    .get_mapped_range()
-                    .expect("mapped buffer range")
-                    .to_vec(),
-            );
+            frames.push(slice.get_mapped_range().to_vec());
             buf.unmap();
         }
         let n = frames[0].chunks_exact(4).filter(|p| p[1] > 0).count();
@@ -874,12 +869,7 @@ fn main() {
             })
             .unwrap();
         rx.recv().unwrap().unwrap();
-        fade_frames.push(
-            slice
-                .get_mapped_range()
-                .expect("mapped buffer range")
-                .to_vec(),
-        );
+        fade_frames.push(slice.get_mapped_range().to_vec());
         buf.unmap();
     }
     let count = |b: &Vec<u8>| b.chunks_exact(4).filter(|p| p[1] > 0).count();
@@ -1768,12 +1758,7 @@ fn main() {
             })
             .unwrap();
         rx.recv().unwrap().unwrap();
-        wind_frames.push(
-            slice
-                .get_mapped_range()
-                .expect("mapped buffer range")
-                .to_vec(),
-        );
+        wind_frames.push(slice.get_mapped_range().to_vec());
         buf.unmap();
     }
     assert_eq!(
