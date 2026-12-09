@@ -24,7 +24,7 @@ struct VOut { @builtin(position) pos: vec4<f32>, @location(0) color: vec4<f32> }
 fn main() {
     let production = include_str!("../gpu.rs");
     assert!(
-        production.contains("depth_compare: wgpu::CompareFunction::GreaterEqual"),
+        production.contains("depth_compare: Some(wgpu::CompareFunction::GreaterEqual)"),
         "production scenery pipeline must keep reversed-depth GREATER_EQUAL"
     );
     assert_eq!(
