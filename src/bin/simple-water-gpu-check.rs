@@ -101,6 +101,7 @@ fn main() {
         });
         let view = target.create_view(&wgpu::TextureViewDescriptor {
             format: Some(raw),
+            usage: None,
             ..Default::default()
         });
         let depth = gpu::depth(&device, 64, 64);
@@ -127,7 +128,6 @@ fn main() {
                     color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                         view: &view,
                         resolve_target: None,
-                        depth_slice: None,
                         ops: wgpu::Operations {
                             load: wgpu::LoadOp::Clear(wgpu::Color {
                                 r: 50. / 255.,
@@ -137,6 +137,7 @@ fn main() {
                             }),
                             store: wgpu::StoreOp::Store,
                         },
+                        depth_slice: None,
                     })],
                     depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                         view: &dv,
@@ -183,10 +184,12 @@ fn main() {
             let sl = read.slice(..);
             let (tx, rx) = std::sync::mpsc::channel();
             sl.map_async(wgpu::MapMode::Read, move |r| tx.send(r).unwrap());
-            device.poll(wgpu::PollType::Wait {
-                submission_index: None,
-                timeout: None,
-            });
+            device
+                .poll(wgpu::PollType::Wait {
+                    submission_index: None,
+                    timeout: None,
+                })
+                .unwrap();
             rx.recv().unwrap().unwrap();
             let bytes = sl.get_mapped_range().expect("mapped buffer range");
             let at = (32 * 64 + 32) * 4;

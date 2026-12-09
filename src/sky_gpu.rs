@@ -1046,6 +1046,7 @@ impl SkyGpu {
         }
         let view = texture.create_view(&wgpu::TextureViewDescriptor {
             dimension: Some(wgpu::TextureViewDimension::D2Array),
+            usage: None,
             ..Default::default()
         });
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
@@ -1234,18 +1235,18 @@ impl SkyGpu {
             vertex: wgpu::VertexState {
                 module: &module,
                 entry_point: Some("vs"),
-                compilation_options: Default::default(),
                 buffers: &[],
+                compilation_options: Default::default(),
             },
             fragment: Some(wgpu::FragmentState {
                 module: &module,
                 entry_point: Some("fs"),
-                compilation_options: Default::default(),
                 targets: &[Some(wgpu::ColorTargetState {
                     format,
                     blend: None,
                     write_mask: wgpu::ColorWrites::ALL,
                 })],
+                compilation_options: Default::default(),
             }),
             primitive: Default::default(),
             depth_stencil: Some(wgpu::DepthStencilState {

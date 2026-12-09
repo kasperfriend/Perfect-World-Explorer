@@ -113,24 +113,24 @@ impl PresentEncode {
             vertex: wgpu::VertexState {
                 module: &shader,
                 entry_point: Some("vs"),
-                compilation_options: Default::default(),
                 buffers: &[],
-                cache: None,
+                compilation_options: Default::default(),
             },
             fragment: Some(wgpu::FragmentState {
                 module: &shader,
                 entry_point: Some("fs"),
-                compilation_options: Default::default(),
                 targets: &[Some(wgpu::ColorTargetState {
                     format: surface_format,
                     blend: None,
                     write_mask: wgpu::ColorWrites::ALL,
                 })],
+                compilation_options: Default::default(),
             }),
             primitive: Default::default(),
             depth_stencil: None,
             multisample: Default::default(),
             multiview_mask: None,
+            cache: None,
         });
         let bind_group = Self::create_bind_group(device, &layout, &frame);
         Self {
@@ -176,9 +176,7 @@ impl PresentEncode {
     pub fn raw_view(&self) -> wgpu::TextureView {
         self.frame.create_view(&wgpu::TextureViewDescriptor {
             format: Some(INTERMEDIATE.remove_srgb_suffix()),
-
             usage: None,
-
             ..Default::default()
         })
     }
@@ -190,9 +188,7 @@ impl PresentEncode {
     ) -> wgpu::BindGroup {
         let source = frame.create_view(&wgpu::TextureViewDescriptor {
             format: Some(INTERMEDIATE.remove_srgb_suffix()),
-
             usage: None,
-
             ..Default::default()
         });
         device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -218,13 +214,13 @@ impl PresentEncode {
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
                         store: wgpu::StoreOp::Store,
-                        depth_slice: None,
-                        multiview_mask: None,
                     },
+                    depth_slice: None,
                 })],
                 depth_stencil_attachment: None,
                 timestamp_writes: None,
                 occlusion_query_set: None,
+                multiview_mask: None,
             });
             pass.set_pipeline(&self.pipeline);
             pass.set_bind_group(0, &self.bind_group, &[]);

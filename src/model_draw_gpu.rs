@@ -1865,7 +1865,7 @@ impl Draw {
         if let Some(receiver) = &self.alpha_receiver {
             let mut pipeline_set = false;
             for &index in &self.alpha_meshes {
-                let Some(Some(mesh)) = self.meshes.get(index) else {
+                let Some(mesh) = self.meshes.get(index) else {
                     continue;
                 };
                 if !visible(mesh.key) {
@@ -2100,8 +2100,7 @@ impl Draw {
         index: usize,
         set_pipeline: bool,
     ) {
-        let (Some(receiver), Some(Some(mesh))) = (&self.alpha_receiver, self.meshes.get(index))
-        else {
+        let (Some(receiver), Some(mesh)) = (&self.alpha_receiver, self.meshes.get(index)) else {
             return;
         };
         let slot = self.active_uniform_slot.load(Ordering::Relaxed) as usize;

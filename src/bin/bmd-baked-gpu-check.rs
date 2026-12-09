@@ -8,6 +8,9 @@ fn main() {
             label: None,
             required_features: wgpu::Features::empty(),
             required_limits: wgpu::Limits::downlevel_defaults(),
+            experimental_features: wgpu::ExperimentalFeatures::disabled(),
+            memory_hints: wgpu::MemoryHints::Performance,
+            trace: wgpu::Trace::Off,
         },
         None,
     ))
@@ -50,7 +53,9 @@ fn main() {
         label: None,
         layout: None,
         module: &module,
-        entry_point: "check",
+        entry_point: Some("check"),
+        compilation_options: Default::default(),
+        cache: None,
     });
     let output = device.create_buffer(&wgpu::BufferDescriptor {
         label: None,
@@ -87,9 +92,14 @@ fn main() {
     let slice = read.slice(..);
     let (tx, rx) = std::sync::mpsc::channel();
     slice.map_async(wgpu::MapMode::Read, move |r| tx.send(r).unwrap());
-    device.poll(wgpu::Maintain::Wait);
+    device
+        .poll(wgpu::PollType::Wait {
+            submission_index: None,
+            timeout: None,
+        })
+        .unwrap();
     rx.recv().unwrap().unwrap();
-    let data = slice.get_mapped_range();
+    let data = slice.get_mapped_range().expect("mapped buffer range");
     let colors: &[(u32, u32)] = &[
         (0xffffffff, 0xff000000),
         (0xff000000, 0xffffffff),

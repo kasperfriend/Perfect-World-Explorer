@@ -77,7 +77,6 @@ fn main() {
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view: &scene,
                     resolve_target: None,
-                    depth_slice: None,
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Clear(wgpu::Color {
                             r: 0.2140411405,
@@ -87,6 +86,7 @@ fn main() {
                         }),
                         store: wgpu::StoreOp::Store,
                     },
+                    depth_slice: None,
                 })],
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                     view: &dv,
@@ -216,18 +216,18 @@ struct O {@builtin(position) p:vec4<f32>,@location(0) uv:vec2<f32>};
         vertex: wgpu::VertexState {
             module: &shader,
             entry_point: Some("vs"),
-            compilation_options: Default::default(),
             buffers: &[],
+            compilation_options: Default::default(),
         },
         fragment: Some(wgpu::FragmentState {
             module: &shader,
             entry_point: Some("fs"),
-            compilation_options: Default::default(),
             targets: &[Some(wgpu::ColorTargetState {
                 format: fmt.remove_srgb_suffix(),
                 blend: None,
                 write_mask: wgpu::ColorWrites::ALL,
             })],
+            compilation_options: Default::default(),
         }),
         primitive: Default::default(),
         depth_stencil: None,
@@ -242,11 +242,11 @@ struct O {@builtin(position) p:vec4<f32>,@location(0) uv:vec2<f32>};
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                 view: &raw,
                 resolve_target: None,
-                depth_slice: None,
                 ops: wgpu::Operations {
                     load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
                     store: wgpu::StoreOp::Store,
                 },
+                depth_slice: None,
             })],
             depth_stencil_attachment: None,
             timestamp_writes: None,

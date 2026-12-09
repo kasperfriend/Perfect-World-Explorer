@@ -1123,8 +1123,13 @@ mod tests {
         let eye = Vec3::new(120.0, 45.0, -310.0);
         let target = eye + Vec3::new(0.4, -0.15, 0.9).normalize() * 50.0;
         // Match the viewer's reversed-Z right-handed projection (z=1 near, z=0 far).
-        let view = Mat4::look_at_rh(eye, target, Vec3::Y);
-        let proj = Mat4::perspective_rh(60.0_f32.to_radians(), 16.0 / 9.0, 2000.0, 0.5);
+        let view = glam::camera::rh::view::look_at_mat4(eye, target, Vec3::Y);
+        let proj = glam::camera::rh::proj::directx::perspective(
+            60.0_f32.to_radians(),
+            16.0 / 9.0,
+            2000.0,
+            0.5,
+        );
         let vp = proj * view;
         let inv_vp = vp.inverse();
 

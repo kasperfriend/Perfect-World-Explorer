@@ -87,8 +87,8 @@ fn main() {
         label: None,
         layout: None,
         module: &module,
-        compilation_options: Default::default(),
         entry_point: Some("main"),
+        compilation_options: Default::default(),
         cache: None,
     });
     let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {

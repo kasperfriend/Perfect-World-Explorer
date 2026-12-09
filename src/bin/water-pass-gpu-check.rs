@@ -210,11 +210,11 @@ fn main() {
                     color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                         view: color,
                         resolve_target: None,
-                        depth_slice: None,
                         ops: wgpu::Operations {
                             load: wgpu::LoadOp::Clear(clr),
                             store: wgpu::StoreOp::Store,
                         },
+                        depth_slice: None,
                     })],
                     depth_stencil_attachment: None,
                     timestamp_writes: None,
@@ -414,7 +414,6 @@ fn main() {
                         color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                             view: &edge_target,
                             resolve_target: None,
-                            depth_slice: None,
                             ops: wgpu::Operations {
                                 load: wgpu::LoadOp::Clear(wgpu::Color {
                                     r: 0.2,
@@ -424,6 +423,7 @@ fn main() {
                                 }),
                                 store: wgpu::StoreOp::Store,
                             },
+                            depth_slice: None,
                         })],
                         depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                             view: &dv,

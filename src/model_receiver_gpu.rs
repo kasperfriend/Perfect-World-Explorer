@@ -1589,23 +1589,23 @@ impl Receiver {
             vertex: wgpu::VertexState {
                 module: &shader,
                 entry_point: Some("vs"),
-                compilation_options: Default::default(),
                 buffers: &buffers,
+                compilation_options: Default::default(),
             },
             fragment: Some(wgpu::FragmentState {
                 module: &shader,
                 entry_point: Some("fs"),
-                compilation_options: Default::default(),
                 targets: &targets,
+                compilation_options: Default::default(),
             }),
             primitive: wgpu::PrimitiveState {
                 cull_mode: None,
+                multiview_mask: None,
+                cache: None,
                 ..Default::default()
             },
             depth_stencil,
             multisample: Default::default(),
-            multiview_mask: None,
-            cache: None,
         });
         let skin_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("GPU model skinning bind group layout"),
@@ -1675,8 +1675,8 @@ impl Receiver {
             label: Some("production model skinning compute pipeline"),
             layout: Some(&skin_pipeline_layout),
             module: &skin_shader,
-            compilation_options: Default::default(),
             entry_point: Some("skin"),
+            compilation_options: Default::default(),
             cache: None,
         });
         let pose_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -1747,8 +1747,8 @@ impl Receiver {
             label: Some("GPU skeleton hierarchy compute pipeline"),
             layout: Some(&pose_pipeline_layout),
             module: &pose_shader,
-            compilation_options: Default::default(),
             entry_point: Some("pose"),
+            compilation_options: Default::default(),
             cache: None,
         });
         let animation_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -1810,8 +1810,8 @@ impl Receiver {
             label: Some("GPU animation pose sampling pipeline"),
             layout: Some(&animation_pipeline_layout),
             module: &animation_shader,
-            compilation_options: Default::default(),
             entry_point: Some("sample_pose"),
+            compilation_options: Default::default(),
             cache: None,
         });
         let instance_cull_layout =
@@ -1885,8 +1885,8 @@ impl Receiver {
                 label: Some("static model instance frustum culling"),
                 layout: Some(&instance_cull_pipeline_layout),
                 module: &instance_cull_shader,
-                compilation_options: Default::default(),
                 entry_point: Some("cull"),
+                compilation_options: Default::default(),
                 cache: None,
             });
         Ok(Self {

@@ -1427,7 +1427,6 @@ impl FarTrees {
             vertex: wgpu::VertexState {
                 module: &shader,
                 entry_point: Some("vs"),
-                compilation_options: Default::default(),
                 buffers: &[
                     Some(wgpu::VertexBufferLayout {
                         array_stride: std::mem::size_of::<Vertex>() as u64,
@@ -1440,19 +1439,22 @@ impl FarTrees {
                         attributes: &INST,
                     }),
                 ],
+                compilation_options: Default::default(),
             },
             fragment: Some(wgpu::FragmentState {
                 module: &shader,
                 entry_point: Some("fs"),
-                compilation_options: Default::default(),
                 targets: &[Some(wgpu::ColorTargetState {
                     format,
                     blend: None,
                     write_mask: wgpu::ColorWrites::ALL,
                 })],
+                compilation_options: Default::default(),
             }),
             primitive: wgpu::PrimitiveState {
                 cull_mode: None,
+                multiview_mask: None,
+                cache: None,
                 ..Default::default()
             },
             depth_stencil: Some(wgpu::DepthStencilState {
@@ -1463,8 +1465,6 @@ impl FarTrees {
                 bias: Default::default(),
             }),
             multisample: Default::default(),
-            multiview_mask: None,
-            cache: None,
         });
         let vertices = crate::mem_stats::TrackedGpuBuffer::new(
             device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -1793,7 +1793,6 @@ impl FarTrees {
                     stencil_read_only: true,
                 }),
                 sample_count: 1,
-                multiview_mask: None,
             });
         encoder.set_pipeline(pipeline);
         encoder.set_bind_group(0, bind, &[]);
@@ -2213,6 +2212,7 @@ impl FarTrees {
         rx.recv().unwrap().unwrap();
         let bytes = slice
             .get_mapped_range()
+            .expect("mapped buffer range")
             .expect("mapped buffer range")
             .to_vec();
         read.unmap();

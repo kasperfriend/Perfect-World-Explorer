@@ -281,7 +281,7 @@ impl Browser {
                 .text_style_height(&egui::TextStyle::Body)
                 .max(cols[0].spacing().interact_size.y);
             egui::ScrollArea::both()
-                .id_source("librarian_effect_list")
+                .id_salt("librarian_effect_list")
                 .show_rows(&mut cols[0], height, self.matches.len(), |ui, rows| {
                     ui.style_mut().wrap = Some(false);
                     for row in rows {
@@ -315,7 +315,7 @@ impl Browser {
                     }
                 });
             egui::ScrollArea::vertical()
-                .id_source("librarian_effect_details")
+                .id_salt("librarian_effect_details")
                 .show(&mut cols[1], |ui| {
                     let Some(i) = self.selected else {
                         ui.label("Select an effect to preview its animation.");

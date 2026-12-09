@@ -1266,6 +1266,7 @@ impl GpuFrameProfiler {
                     .readback
                     .slice(..)
                     .get_mapped_range()
+                    .expect("mapped buffer range")
                     .expect("mapped buffer range");
                 let timestamps = std::array::from_fn(|query| {
                     let start = query * 8;
@@ -2265,7 +2266,7 @@ fn build(
         {
             continue;
         }
-        if let Some(Some(model)) = t.grass.models.get(area.type_id) {
+        if let Some(model) = t.grass.models.get(area.type_id) {
             // CELGrassType initialization overrides the serialized value.
             let alpha = 84u8;
             for mesh in &model.meshes {
@@ -2307,7 +2308,7 @@ fn build(
         {
             continue;
         }
-        let Some(Some(model)) = t.grass.models.get(area.type_id) else {
+        let Some(model) = t.grass.models.get(area.type_id) else {
             continue;
         };
         let typ = &t.grass.types[area.type_id];
@@ -3958,26 +3959,27 @@ impl Renderer {
                 vertex: wgpu::VertexState {
                     module: &shader,
                     entry_point: Some("vs"),
-                    compilation_options: Default::default(),
                     buffers: &[Some(wgpu::VertexBufferLayout {
                         array_stride: std::mem::size_of::<Vertex>() as u64,
                         step_mode: wgpu::VertexStepMode::Vertex,
                         attributes: &ATTR,
-                        cache: None,
                     })],
+                    compilation_options: Default::default(),
                 },
                 fragment: Some(wgpu::FragmentState {
                     module: &shader,
                     entry_point: Some("fs"),
-                    compilation_options: Default::default(),
                     targets: &[Some(wgpu::ColorTargetState {
                         format,
                         blend: None,
                         write_mask: wgpu::ColorWrites::ALL,
                     })],
+                    compilation_options: Default::default(),
                 }),
                 primitive: wgpu::PrimitiveState {
                     cull_mode: None,
+                    multiview_mask: None,
+                    cache: None,
                     ..Default::default()
                 },
                 depth_stencil: Some(wgpu::DepthStencilState {
@@ -3988,7 +3990,6 @@ impl Renderer {
                     bias: Default::default(),
                 }),
                 multisample: Default::default(),
-                multiview_mask: None,
             });
             // Static scenery shares the client's single depth buffer with the
             // terrain, which is submitted first (`terrain_end..local_end`). Under
@@ -4005,18 +4006,16 @@ impl Renderer {
                 vertex: wgpu::VertexState {
                     module: &shader,
                     entry_point: Some("vs"),
-                    compilation_options: Default::default(),
                     buffers: &[Some(wgpu::VertexBufferLayout {
                         array_stride: std::mem::size_of::<Vertex>() as u64,
                         step_mode: wgpu::VertexStepMode::Vertex,
                         attributes: &ATTR,
-                        cache: None,
                     })],
+                    compilation_options: Default::default(),
                 },
                 fragment: Some(wgpu::FragmentState {
                     module: &shader,
                     entry_point: Some("fs"),
-                    compilation_options: Default::default(),
                     targets: &[Some(wgpu::ColorTargetState {
                         format,
                         // Baked scenery is an alpha-test cutout, not a blend. The
@@ -4037,9 +4036,12 @@ impl Renderer {
                         blend: None,
                         write_mask: wgpu::ColorWrites::ALL,
                     })],
+                    compilation_options: Default::default(),
                 }),
                 primitive: wgpu::PrimitiveState {
                     cull_mode: None,
+                    multiview_mask: None,
+                    cache: None,
                     ..Default::default()
                 },
                 depth_stencil: Some(wgpu::DepthStencilState {
@@ -4050,7 +4052,6 @@ impl Renderer {
                     bias: Default::default(),
                 }),
                 multisample: Default::default(),
-                multiview_mask: None,
             });
             // The client's baked-water law, for the one band the cutout above
             // renders wrong. The `.sdr.` water/lava curtains (the downward-scroll
@@ -4075,18 +4076,16 @@ impl Renderer {
                     vertex: wgpu::VertexState {
                         module: &shader,
                         entry_point: Some("vs"),
-                        compilation_options: Default::default(),
                         buffers: &[Some(wgpu::VertexBufferLayout {
                             array_stride: std::mem::size_of::<Vertex>() as u64,
                             step_mode: wgpu::VertexStepMode::Vertex,
                             attributes: &ATTR,
-                            cache: None,
                         })],
+                        compilation_options: Default::default(),
                     },
                     fragment: Some(wgpu::FragmentState {
                         module: &shader,
                         entry_point: Some("fs_sdr"),
-                        compilation_options: Default::default(),
                         targets: &[Some(wgpu::ColorTargetState {
                             format,
                             blend: Some(wgpu::BlendState {
@@ -4103,9 +4102,12 @@ impl Renderer {
                             }),
                             write_mask: wgpu::ColorWrites::ALL,
                         })],
+                        compilation_options: Default::default(),
                     }),
                     primitive: wgpu::PrimitiveState {
                         cull_mode: None,
+                        multiview_mask: None,
+                        cache: None,
                         ..Default::default()
                     },
                     depth_stencil: Some(wgpu::DepthStencilState {
@@ -4116,7 +4118,6 @@ impl Renderer {
                         bias: Default::default(),
                     }),
                     multisample: Default::default(),
-                    multiview_mask: None,
                 });
             (
                 std::sync::Arc::new(pipeline),
@@ -5195,11 +5196,10 @@ impl Renderer {
                         g: 0.32,
                         b: 0.48,
                         a: 1.,
-                        depth_slice: None,
-                        multiview_mask: None,
                     })),
                     store: wgpu::StoreOp::Store,
                 },
+                depth_slice: None,
             })],
             depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                 view: depth,
@@ -5211,6 +5211,7 @@ impl Renderer {
             }),
             timestamp_writes: None,
             occlusion_query_set: None,
+            multiview_mask: None,
         });
         if clear_color.is_none() && sky_reflected {
             // The water shader samples the reflected background at displaced
@@ -5259,9 +5260,8 @@ impl Renderer {
                 ops: wgpu::Operations {
                     load: wgpu::LoadOp::Load,
                     store: wgpu::StoreOp::Store,
-                    depth_slice: None,
-                    multiview_mask: None,
                 },
+                depth_slice: None,
             })],
             depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                 view: depth,
@@ -5273,6 +5273,7 @@ impl Renderer {
             }),
             timestamp_writes: None,
             occlusion_query_set: None,
+            multiview_mask: None,
         });
         if let Some([x, y, w, h]) = scissor {
             p.set_scissor_rect(x, y, w, h);
@@ -5422,9 +5423,8 @@ impl Renderer {
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Load,
                         store: wgpu::StoreOp::Store,
-                        depth_slice: None,
-                        multiview_mask: None,
                     },
+                    depth_slice: None,
                 })],
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                     view: depth,
@@ -5436,6 +5436,7 @@ impl Renderer {
                 }),
                 timestamp_writes: None,
                 occlusion_query_set: None,
+                multiview_mask: None,
             });
             let model_render_started = Instant::now();
             models.draw(&mut pass);
@@ -5477,9 +5478,8 @@ impl Renderer {
                         ops: wgpu::Operations {
                             load: wgpu::LoadOp::Load,
                             store: wgpu::StoreOp::Store,
-                            depth_slice: None,
-                            multiview_mask: None,
                         },
+                        depth_slice: None,
                     }),
                     Some(wgpu::RenderPassColorAttachment {
                         view: &self.object_coverage_view,
@@ -5487,8 +5487,8 @@ impl Renderer {
                         ops: wgpu::Operations {
                             load: wgpu::LoadOp::Load,
                             store: wgpu::StoreOp::Store,
-                            depth_slice: None,
                         },
+                        depth_slice: None,
                     }),
                 ],
                 // Tested, never written: a sheet behind a wall claims nothing.
@@ -5502,6 +5502,7 @@ impl Renderer {
                 }),
                 timestamp_writes: None,
                 occlusion_query_set: None,
+                multiview_mask: None,
             });
             models.draw_effect_motion(
                 &self.queue,
@@ -5684,9 +5685,8 @@ impl Renderer {
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Load,
                         store: wgpu::StoreOp::Store,
-                        depth_slice: None,
-                        multiview_mask: None,
                     },
+                    depth_slice: None,
                 })],
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                     view: map_depth,
@@ -5698,6 +5698,7 @@ impl Renderer {
                 }),
                 timestamp_writes: None,
                 occlusion_query_set: None,
+                multiview_mask: None,
             });
             pass.set_pipeline(&self.shared.pipeline);
             pass.set_bind_group(0, &self.bind, &[]);
@@ -6713,9 +6714,8 @@ impl Renderer {
                         ops: wgpu::Operations {
                             load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
                             store: wgpu::StoreOp::Store,
-                            depth_slice: None,
-                            multiview_mask: None,
                         },
+                        depth_slice: None,
                     })],
                     depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                         view: dview,
@@ -6727,6 +6727,7 @@ impl Renderer {
                     }),
                     timestamp_writes: None,
                     occlusion_query_set: None,
+                    multiview_mask: None,
                 });
                 self.terrain_gpu.draw(
                     &mut rp,
@@ -7677,9 +7678,8 @@ impl Renderer {
                         ops: wgpu::Operations {
                             load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
                             store: wgpu::StoreOp::Store,
-                            depth_slice: None,
-                            multiview_mask: None,
                         },
+                        depth_slice: None,
                     }),
                     Some(wgpu::RenderPassColorAttachment {
                         view: &self.object_coverage_view,
@@ -7687,13 +7687,14 @@ impl Renderer {
                         ops: wgpu::Operations {
                             load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
                             store: wgpu::StoreOp::Store,
-                            depth_slice: None,
                         },
+                        depth_slice: None,
                     }),
                 ],
                 depth_stencil_attachment: None,
                 timestamp_writes: None,
                 occlusion_query_set: None,
+                multiview_mask: None,
             });
         }
         // One frustum for the whole frame: the main scene, its models and both
@@ -9720,7 +9721,7 @@ fn receiving_model_frame(
 /// caller falls back to `Backends::all()` with a printed warning. `WGPU_BACKEND`
 /// always wins, which is what the CI GPU checks use.
 fn preferred_backends() -> wgpu::Backends {
-    wgpu::util::backend_bits_from_env().unwrap_or({
+    wgpu::Backends::from_env().unwrap_or({
         #[cfg(windows)]
         {
             wgpu::Backends::DX12
@@ -9735,7 +9736,7 @@ fn preferred_backends() -> wgpu::Backends {
 fn make_instance() -> wgpu::Instance {
     wgpu::Instance::new(wgpu::InstanceDescriptor {
         backends: preferred_backends(),
-        ..Default::default()
+        ..wgpu::InstanceDescriptor::new_without_display_handle()
     })
 }
 
@@ -9756,10 +9757,11 @@ async fn adapter(
     } else {
         instance
             .request_adapter(&wgpu::RequestAdapterOptions {
-                power_preference: wgpu::util::power_preference_from_env()
+                power_preference: wgpu::PowerPreference::from_env()
                     .unwrap_or(wgpu::PowerPreference::HighPerformance),
                 compatible_surface: surface,
                 force_fallback_adapter: false,
+                apply_limit_buckets: false,
             })
             .await
             .ok_or("No compatible GPU adapter")?
@@ -9799,6 +9801,9 @@ async fn adapter(
                         | wgpu::Features::INDIRECT_FIRST_INSTANCE
                         | wgpu::Features::TIMESTAMP_QUERY),
                 required_limits,
+                experimental_features: wgpu::ExperimentalFeatures::disabled(),
+                memory_hints: wgpu::MemoryHints::Performance,
+                trace: wgpu::Trace::Off,
             },
             None,
         )
@@ -9908,7 +9913,7 @@ pub fn run(
             );
             let fallback = wgpu::Instance::new(wgpu::InstanceDescriptor {
                 backends: wgpu::Backends::all(),
-                ..Default::default()
+                ..wgpu::InstanceDescriptor::new_without_display_handle()
             });
             surface = fallback
                 .create_surface(window.clone())
@@ -12732,7 +12737,7 @@ pub fn run(
                                                 .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0., 0.))
                                                 .interactable(false)
                                                 .show(ctx, |ui| {
-                                                    egui::Frame::none()
+                                                    egui::Frame::NONE
                                                         .fill(egui::Color32::from_black_alpha(225))
                                                         .inner_margin(18.)
                                                         .rounding(8.)
@@ -13012,7 +13017,7 @@ if settings.upscaling!=crate::UpscaleMethod::Off || settings.frame_generation!=c
                                             if let Some(warning) = &catalog.warning {
                                                 ui.colored_label(egui::Color32::YELLOW, warning);
                                             }
-                                            egui::ComboBox::from_id_source("selected-world")
+                                            egui::ComboBox::from_id_salt("selected-world")
                                                 .selected_text(format!("{} [{}]", selected_map_label(&catalog, &selected_world_ui), selected_world_ui))
                                                 .width(280.)
                                                 .show_ui(ui, |ui| {
@@ -13136,7 +13141,7 @@ if settings.upscaling!=crate::UpscaleMethod::Off || settings.frame_generation!=c
                                             let mut zoom_anchor=None;
                                             let scroll=egui::ScrollArea::both().max_height(remaining).auto_shrink([false,false]).show(ui,|ui|{
                                                 if let Some(id)=texture {let response=ui.add(egui::Image::new((id,image_size)).sense(egui::Sense::click()));let rect=response.rect;
-                                                    if response.hovered() {let delta=ui.input(|i|i.raw_scroll_delta.y);if delta!=0. {if let Some(pointer)=ui.input(|i|i.pointer.hover_pos()){let next=(map_zoom*(delta*0.005).exp()).clamp(1.,4.);zoom_anchor=Some((pointer,rect,next/map_zoom));map_zoom=next;}}ui.input_mut(|i|{i.raw_scroll_delta=egui::Vec2::ZERO;i.smooth_scroll_delta=egui::Vec2::ZERO;});}
+                                                    if response.hovered() {let delta=ui.input(|i|i.smooth_scroll_delta.y);if delta!=0. {if let Some(pointer)=ui.input(|i|i.pointer.hover_pos()){let next=(map_zoom*(delta*0.005).exp()).clamp(1.,4.);zoom_anchor=Some((pointer,rect,next/map_zoom));map_zoom=next;}}ui.input_mut(|i|{i.smooth_scroll_delta=egui::Vec2::ZERO;i.smooth_scroll_delta=egui::Vec2::ZERO;});}
                                                     let uv=map_space.to_uv(camera.pos.x,camera.pos.z);if (0.0..=1.0).contains(&uv[0])&&(0.0..=1.0).contains(&uv[1]) {let p=rect.left_top()+egui::vec2(uv[0]*rect.width(),uv[1]*rect.height());ui.painter().circle_filled(p,5.,egui::Color32::from_rgb(255,210,60));ui.painter().circle_stroke(p,7.,egui::Stroke::new(2.0f32,egui::Color32::BLACK));}
                                                     if map_click_teleport && response.clicked(){if let Some(pos)=response.interact_pointer_pos(){let uv=(pos-rect.left_top())/rect.size();let [x,z]=map_space.from_uv(uv.x,uv.y);let surface=water_areas.iter().filter(|a|a.contains_xz(x,z)).fold(map_space.ground(x,z),|h,a|h.max(a.height));camera.pos=Vec3::new(x,surface+30.,z);menu_page=MenuPage::Closed;keys.clear();}}
                                                 }else {if let Some(e)=&original_map_error{ui.colored_label(egui::Color32::LIGHT_RED,format!("Original map unavailable: {e}"));}else{ui.label("Loading original client map tiles...");}ui.allocate_space(egui::vec2(80.,80.));}
@@ -13145,7 +13150,7 @@ if settings.upscaling!=crate::UpscaleMethod::Off || settings.frame_generation!=c
                                             ui.separator();ui.horizontal_wrapped(|ui|{if ui.button("◀ Back (RMB)").clicked(){menu_page=MenuPage::Closed;}ui.checkbox(&mut map_click_teleport,"Click to teleport");marked_slider(ui,egui::Slider::new(&mut map_zoom,1.0..=4.0),"Zoom",1.,1.,4.,false,true);ui.label(egui::RichText::new(format!("{} style — change in Settings ▸ Interface",settings.world_map_style.label())).small().weak());});
                                         });
                                     }
-                                    if settings.show_minimap {egui::Area::new(egui::Id::new("minimap-hud")).anchor(egui::Align2::RIGHT_TOP,egui::vec2(-16.,16.)).interactable(false).show(ctx,|ui|{egui::Frame::none().fill(egui::Color32::from_black_alpha(175)).inner_margin(5.).rounding(match settings.minimap_shape { MinimapShape::Circular => 256.*0.5+5., MinimapShape::Square => 0.0 }).show(ui,|ui|{
+                                    if settings.show_minimap {egui::Area::new(egui::Id::new("minimap-hud")).anchor(egui::Align2::RIGHT_TOP,egui::vec2(-16.,16.)).interactable(false).show(ctx,|ui|{egui::Frame::NONE.fill(egui::Color32::from_black_alpha(175)).inner_margin(5.).rounding(match settings.minimap_shape { MinimapShape::Circular => 256.*0.5+5., MinimapShape::Square => 0.0 }).show(ui,|ui|{
                                         // Original: crop the client's own minimap around the camera.
                                         // The crop keeps a fixed scale and slides inside the image at the
                                         // world edge, so the artwork never stretches.
@@ -13161,7 +13166,7 @@ if settings.upscaling!=crate::UpscaleMethod::Off || settings.frame_generation!=c
                                             }
                                         } else { ui.add(egui::Image::new((map_id,egui::vec2(MINIMAP_HUD,MINIMAP_HUD))).rounding(round)) };
                                         let center=image.rect.center();let dir=egui::vec2(camera.yaw.sin(),camera.yaw.cos());let side=egui::vec2(-dir.y,dir.x);let points=vec![center+dir*10.,center-dir*7.+side*5.,center-dir*7.-side*5.];ui.painter().add(egui::Shape::convex_polygon(points,egui::Color32::from_rgb(255,225,130),egui::Stroke::new(1.0f32,egui::Color32::BLACK)));ui.painter().text(image.rect.left_top()+egui::vec2(5.,5.),egui::Align2::LEFT_TOP,"N",egui::FontId::proportional(14.),egui::Color32::WHITE);});});}
-                                    if show_status_badge {egui::Area::new(egui::Id::new("fsr-status-hud")).anchor(egui::Align2::LEFT_TOP,egui::vec2(16.,16.)).interactable(false).show(ctx,|ui|{egui::Frame::none().fill(egui::Color32::from_black_alpha(175)).inner_margin(5.0).show(ui,|ui|{if let Some(label)=&fsr_badge {ui.label(egui::RichText::new(label).small().color(egui::Color32::from_rgb(150,210,255)));}if let Some(label)=&xess_badge {ui.label(egui::RichText::new(label).small().color(egui::Color32::from_rgb(150,210,255)));}if let Some(label)=&dlss_badge {ui.label(egui::RichText::new(label).small().color(egui::Color32::from_rgb(150,255,150)));}if let Some(label)=&fg_badge {ui.label(egui::RichText::new(label).small().color(egui::Color32::from_rgb(150,255,170)));}if let Some(label)=&xess_fg_badge {ui.label(egui::RichText::new(label).small().color(egui::Color32::from_rgb(150,255,170)));}if let Some(label)=&dlss_fg_badge {ui.label(egui::RichText::new(label).small().color(egui::Color32::from_rgb(150,255,170)));}if let Some(label)=&latency_badge {ui.label(egui::RichText::new(label).small().color(egui::Color32::from_rgb(190,255,140)));}if latency_failed_note {ui.label(egui::RichText::new("XeLL failed -> VSync pacing").small().color(egui::Color32::LIGHT_RED));}if fsr_failed_note {ui.label(egui::RichText::new("FSR failed -> native render, no upscaling").small().color(egui::Color32::LIGHT_RED));}if xess_failed_note {ui.label(egui::RichText::new("XeSS failed -> native render, no upscaling").small().color(egui::Color32::LIGHT_RED));}if dlss_failed_note {ui.label(egui::RichText::new("DLSS failed -> native render, no upscaling").small().color(egui::Color32::LIGHT_RED));}if fsr_failed_note {if let Some(reason)=&fsr_fail_reason {let mut short=reason.clone();if short.chars().count()>140 {short=short.chars().take(140).collect::<String>()+"…";}ui.label(egui::RichText::new(short).small().color(egui::Color32::LIGHT_RED));}}if fg_failed {ui.label(egui::RichText::new("FG failed -> standard present").small().color(egui::Color32::LIGHT_RED));}if let Some(reason)=&fg_fail_reason {let mut short=reason.clone();if short.chars().count()>140 {short=short.chars().take(140).collect::<String>()+"…";}ui.label(egui::RichText::new(short).small().color(egui::Color32::LIGHT_RED));}if xess_fg_failed {ui.label(egui::RichText::new("XeSS FG failed -> standard present").small().color(egui::Color32::LIGHT_RED));}if dlss_fg_failed {ui.label(egui::RichText::new("DLSS FG failed -> standard present").small().color(egui::Color32::LIGHT_RED));}if let Some(reason)=&dlss_fg_fail_reason {let mut short=reason.clone();if short.chars().count()>140 {short=short.chars().take(140).collect::<String>()+"\u{2026}";}ui.label(egui::RichText::new(short).small().color(egui::Color32::LIGHT_RED));}if let Some(reason)=&xess_fg_fail_reason {let mut short=reason.clone();if short.chars().count()>140 {short=short.chars().take(140).collect::<String>()+"…";}ui.label(egui::RichText::new(short).small().color(egui::Color32::LIGHT_RED));}if xess_failed_note {if let Some(reason)=&xess_fail_reason {let mut short=reason.clone();if short.chars().count()>140 {short=short.chars().take(140).collect::<String>()+"…";}ui.label(egui::RichText::new(short).small().color(egui::Color32::LIGHT_RED));}}if dlss_failed_note {if let Some(reason)=&dlss_fail_reason {let mut short=reason.clone();if short.chars().count()>140 {short=short.chars().take(140).collect::<String>()+"…";}ui.label(egui::RichText::new(short).small().color(egui::Color32::LIGHT_RED));}}if let Some(reason)=&latency_fail_reason {let mut short=reason.clone();if short.chars().count()>140 {short=short.chars().take(140).collect::<String>()+"…";}ui.label(egui::RichText::new(short).small().color(egui::Color32::LIGHT_RED));}});});}
+                                    if show_status_badge {egui::Area::new(egui::Id::new("fsr-status-hud")).anchor(egui::Align2::LEFT_TOP,egui::vec2(16.,16.)).interactable(false).show(ctx,|ui|{egui::Frame::NONE.fill(egui::Color32::from_black_alpha(175)).inner_margin(5.0).show(ui,|ui|{if let Some(label)=&fsr_badge {ui.label(egui::RichText::new(label).small().color(egui::Color32::from_rgb(150,210,255)));}if let Some(label)=&xess_badge {ui.label(egui::RichText::new(label).small().color(egui::Color32::from_rgb(150,210,255)));}if let Some(label)=&dlss_badge {ui.label(egui::RichText::new(label).small().color(egui::Color32::from_rgb(150,255,150)));}if let Some(label)=&fg_badge {ui.label(egui::RichText::new(label).small().color(egui::Color32::from_rgb(150,255,170)));}if let Some(label)=&xess_fg_badge {ui.label(egui::RichText::new(label).small().color(egui::Color32::from_rgb(150,255,170)));}if let Some(label)=&dlss_fg_badge {ui.label(egui::RichText::new(label).small().color(egui::Color32::from_rgb(150,255,170)));}if let Some(label)=&latency_badge {ui.label(egui::RichText::new(label).small().color(egui::Color32::from_rgb(190,255,140)));}if latency_failed_note {ui.label(egui::RichText::new("XeLL failed -> VSync pacing").small().color(egui::Color32::LIGHT_RED));}if fsr_failed_note {ui.label(egui::RichText::new("FSR failed -> native render, no upscaling").small().color(egui::Color32::LIGHT_RED));}if xess_failed_note {ui.label(egui::RichText::new("XeSS failed -> native render, no upscaling").small().color(egui::Color32::LIGHT_RED));}if dlss_failed_note {ui.label(egui::RichText::new("DLSS failed -> native render, no upscaling").small().color(egui::Color32::LIGHT_RED));}if fsr_failed_note {if let Some(reason)=&fsr_fail_reason {let mut short=reason.clone();if short.chars().count()>140 {short=short.chars().take(140).collect::<String>()+"…";}ui.label(egui::RichText::new(short).small().color(egui::Color32::LIGHT_RED));}}if fg_failed {ui.label(egui::RichText::new("FG failed -> standard present").small().color(egui::Color32::LIGHT_RED));}if let Some(reason)=&fg_fail_reason {let mut short=reason.clone();if short.chars().count()>140 {short=short.chars().take(140).collect::<String>()+"…";}ui.label(egui::RichText::new(short).small().color(egui::Color32::LIGHT_RED));}if xess_fg_failed {ui.label(egui::RichText::new("XeSS FG failed -> standard present").small().color(egui::Color32::LIGHT_RED));}if dlss_fg_failed {ui.label(egui::RichText::new("DLSS FG failed -> standard present").small().color(egui::Color32::LIGHT_RED));}if let Some(reason)=&dlss_fg_fail_reason {let mut short=reason.clone();if short.chars().count()>140 {short=short.chars().take(140).collect::<String>()+"\u{2026}";}ui.label(egui::RichText::new(short).small().color(egui::Color32::LIGHT_RED));}if let Some(reason)=&xess_fg_fail_reason {let mut short=reason.clone();if short.chars().count()>140 {short=short.chars().take(140).collect::<String>()+"…";}ui.label(egui::RichText::new(short).small().color(egui::Color32::LIGHT_RED));}if xess_failed_note {if let Some(reason)=&xess_fail_reason {let mut short=reason.clone();if short.chars().count()>140 {short=short.chars().take(140).collect::<String>()+"…";}ui.label(egui::RichText::new(short).small().color(egui::Color32::LIGHT_RED));}}if dlss_failed_note {if let Some(reason)=&dlss_fail_reason {let mut short=reason.clone();if short.chars().count()>140 {short=short.chars().take(140).collect::<String>()+"…";}ui.label(egui::RichText::new(short).small().color(egui::Color32::LIGHT_RED));}}if let Some(reason)=&latency_fail_reason {let mut short=reason.clone();if short.chars().count()>140 {short=short.chars().take(140).collect::<String>()+"…";}ui.label(egui::RichText::new(short).small().color(egui::Color32::LIGHT_RED));}});});}
                                     if menu_page.is_open(){renderer.modules.settings_panel(ctx,config.width as f32/window.scale_factor() as f32);}
                                     if renderer.modules.overlay_active() {
                                         // Overhead names: the same view-projection the world
@@ -13209,14 +13214,18 @@ if settings.upscaling!=crate::UpscaleMethod::Off || settings.frame_generation!=c
                                         None => (scene_view, wgpu::LoadOp::Load),
                                     };
                                     {
-                                        let mut pass=encoder.begin_render_pass(&wgpu::RenderPassDescriptor{label:Some("settings menu"),color_attachments:&[Some(wgpu::RenderPassColorAttachment{view:egui_target,resolve_target:None,ops:wgpu::Operations{load:egui_load,store:wgpu::StoreOp::Store}})],depth_stencil_attachment:None,timestamp_writes:None,occlusion_query_set:None});
+                                        let mut pass=encoder.begin_render_pass(&wgpu::RenderPassDescriptor{label:Some("settings menu"),color_attachments:&[Some(wgpu::RenderPassColorAttachment{view:egui_target,resolve_target:None,ops:wgpu::Operations{load:egui_load,store:wgpu::StoreOp::Store},
+    depth_slice: None,})],depth_stencil_attachment:None,timestamp_writes:None,occlusion_query_set:None,
+    multiview_mask: None,});
                                         egui_renderer.render(&mut pass,&jobs,&screen);
                                     }
                                     if let Some(ui_only)=ui_only_view.as_ref(){
                                         // The same draw calls into a transparent
                                         // surface: that is `DLSSG.UI`, the copy
                                         // NGX recomposites onto generated frames.
-                                        let mut ui_pass=encoder.begin_render_pass(&wgpu::RenderPassDescriptor{label:Some("frame generation ui only"),color_attachments:&[Some(wgpu::RenderPassColorAttachment{view:ui_only,resolve_target:None,ops:wgpu::Operations{load:wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),store:wgpu::StoreOp::Store}})],depth_stencil_attachment:None,timestamp_writes:None,occlusion_query_set:None});
+                                        let mut ui_pass=encoder.begin_render_pass(&wgpu::RenderPassDescriptor{label:Some("frame generation ui only"),color_attachments:&[Some(wgpu::RenderPassColorAttachment{view:ui_only,resolve_target:None,ops:wgpu::Operations{load:wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),store:wgpu::StoreOp::Store},
+    depth_slice: None,})],depth_stencil_attachment:None,timestamp_writes:None,occlusion_query_set:None,
+    multiview_mask: None,});
                                         egui_renderer.render(&mut ui_pass,&jobs,&screen);
                                     }
                                     ui_visible = true;
@@ -13244,13 +13253,13 @@ if settings.upscaling!=crate::UpscaleMethod::Off || settings.frame_generation!=c
                                                 ops: wgpu::Operations {
                                                     load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
                                                     store: wgpu::StoreOp::Store,
-                        depth_slice: None,
-                    multiview_mask: None,
                                                 },
+                                                depth_slice: None,
                                             })],
                                             depth_stencil_attachment: None,
                                             timestamp_writes: None,
                                             occlusion_query_set: None,
+                                            multiview_mask: None,
                                         });
                                         drop(pass);
                                     }
@@ -13998,6 +14007,7 @@ fn read_target_pixels(
         .slice(..)
         .get_mapped_range()
         .expect("mapped buffer range")
+        .expect("mapped buffer range")
         .to_vec();
     Ok(bytes)
 }
@@ -14016,7 +14026,7 @@ pub fn preview(
             );
             instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
                 backends: wgpu::Backends::all(),
-                ..Default::default()
+                ..wgpu::InstanceDescriptor::new_without_display_handle()
             });
             adapter_result = pollster::block_on(adapter(&instance, None));
         }
@@ -14244,9 +14254,7 @@ pub fn preview(
             let view = target.create_view(&Default::default());
             let raw = target.create_view(&wgpu::TextureViewDescriptor {
                 format: Some(fmt.remove_srgb_suffix()),
-
                 usage: None,
-
                 ..Default::default()
             });
             let matrix = cam.matrix(width, height, cam.far);
@@ -14304,9 +14312,7 @@ pub fn preview(
         &target.create_view(&Default::default()),
         &target.create_view(&wgpu::TextureViewDescriptor {
             format: Some(fmt.remove_srgb_suffix()),
-
             usage: None,
-
             ..Default::default()
         }),
         matrix,
@@ -14379,6 +14385,7 @@ pub fn preview(
     let bytes = buffer
         .slice(..)
         .get_mapped_range()
+        .expect("mapped buffer range")
         .expect("mapped buffer range");
     let file = std::fs::File::create(path).map_err(|e| e.to_string())?;
     let mut encoder = png::Encoder::new(std::io::BufWriter::new(file), width, height);

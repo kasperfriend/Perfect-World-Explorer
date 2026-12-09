@@ -45,27 +45,28 @@ fn main() {
             vertex: wgpu::VertexState {
                 module: &vertex,
                 entry_point: Some(if far { "vs_far" } else { "vs" }),
-                compilation_options: Default::default(),
                 buffers: &[Some(wgpu::VertexBufferLayout {
                     array_stride: if far { 16 } else { 60 },
                     step_mode: wgpu::VertexStepMode::Vertex,
                     attributes: if far { &FAR } else { &NEAR },
                 })],
+                compilation_options: Default::default(),
             },
             fragment: Some(wgpu::FragmentState {
                 module: &fragment,
                 entry_point: Some("fs"),
-                compilation_options: Default::default(),
                 targets: &[Some(wgpu::ColorTargetState {
                     format: wgpu::TextureFormat::Rgba8Unorm,
                     blend: None,
                     write_mask: wgpu::ColorWrites::ALL,
                 })],
+                compilation_options: Default::default(),
             }),
             primitive: Default::default(),
             depth_stencil: None,
             multisample: Default::default(),
             multiview_mask: None,
+            cache: None,
         })
     };
     println!("terrain-lod: vertex module and pipelines created");
@@ -151,11 +152,11 @@ fn main() {
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view: &view,
                     resolve_target: None,
-                    depth_slice: None,
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
                         store: wgpu::StoreOp::Store,
                     },
+                    depth_slice: None,
                 })],
                 depth_stencil_attachment: None,
                 timestamp_writes: None,

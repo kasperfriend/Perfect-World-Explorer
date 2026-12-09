@@ -72,6 +72,9 @@ fn preview_device() -> Option<(wgpu::Device, wgpu::Queue)> {
         label: Some("effect preview"),
         required_features: wgpu::Features::empty(),
         required_limits: adapter.limits(),
+        experimental_features: wgpu::ExperimentalFeatures::disabled(),
+        memory_hints: wgpu::MemoryHints::Performance,
+        trace: wgpu::Trace::Off,
     };
     pollster::block_on(adapter.request_device(&descriptor, None)).ok()
 }
@@ -593,27 +596,28 @@ fn ruler(device: &wgpu::Device, queue: &wgpu::Queue, shot: Shot, stats: &Stats) 
         vertex: wgpu::VertexState {
             module: &module,
             entry_point: Some("vs"),
-            compilation_options: Default::default(),
             buffers: &[Some(wgpu::VertexBufferLayout {
                 array_stride: std::mem::size_of::<LineVertex>() as u64,
                 step_mode: wgpu::VertexStepMode::Vertex,
                 attributes: &attributes,
-                cache: None,
             })],
+            compilation_options: Default::default(),
         },
         fragment: Some(wgpu::FragmentState {
             module: &module,
             entry_point: Some("fs"),
-            compilation_options: Default::default(),
             targets: &[Some(wgpu::ColorTargetState {
                 format: PREVIEW_FORMAT,
                 blend: Some(wgpu::BlendState::REPLACE),
                 write_mask: wgpu::ColorWrites::ALL,
             })],
+            compilation_options: Default::default(),
         }),
         primitive: wgpu::PrimitiveState {
             topology: wgpu::PrimitiveTopology::LineList,
             cull_mode: None,
+            multiview_mask: None,
+            cache: None,
             ..Default::default()
         },
         // The pass owns a depth attachment, so the ruler must declare one; it
@@ -627,7 +631,6 @@ fn ruler(device: &wgpu::Device, queue: &wgpu::Queue, shot: Shot, stats: &Stats) 
             bias: Default::default(),
         }),
         multisample: Default::default(),
-        multiview_mask: None,
     };
     let pipeline = device.create_render_pipeline(&pipeline_descriptor);
     let buffer = crate::mem_stats::TrackedGpuBuffer::new(
@@ -711,8 +714,8 @@ fn capture(
         ops: wgpu::Operations {
             load: wgpu::LoadOp::Clear(clear_color()),
             store: wgpu::StoreOp::Store,
-            depth_slice: None,
         },
+        depth_slice: None,
     };
     let depth_attachment = wgpu::RenderPassDepthStencilAttachment {
         view: &depth_view,
@@ -728,6 +731,7 @@ fn capture(
         depth_stencil_attachment: Some(depth_attachment),
         occlusion_query_set: None,
         timestamp_writes: None,
+        multiview_mask: None,
     };
     // The yardstick is built from the measured box, so it frames exactly what
     // was submitted rather than a guess at the root's size.

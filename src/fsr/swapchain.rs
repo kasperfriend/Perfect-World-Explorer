@@ -342,7 +342,12 @@ pub(crate) fn prepare(
     // The frames that were queued before the surface was dropped are still
     // holding their backbuffer textures — and with them the old swapchain.
     // Drain them before asking DXGI for the window.
-    device.poll(wgpu::Maintain::Wait);
+    device
+        .poll(wgpu::PollType::Wait {
+            submission_index: None,
+            timeout: None,
+        })
+        .unwrap();
 
     let mut factories: Vec<(&'static str, *mut IDXGIFactory2)> = Vec::new();
     if let Some(factory) = unsafe { adapter_factory(device_ptr) } {
@@ -396,7 +401,12 @@ pub(crate) fn prepare(
                     // The probe's own release has to be over before the SDK
                     // asks for its swapchain, or the SDK loses the same race
                     // the probe just won.
-                    device.poll(wgpu::Maintain::Wait);
+                    device
+                        .poll(wgpu::PollType::Wait {
+                            submission_index: None,
+                            timeout: None,
+                        })
+                        .unwrap();
                     std::thread::sleep(Duration::from_millis(2));
                     let winner = candidate.desc;
                     // Release every factory but the one handed over.
@@ -426,7 +436,12 @@ pub(crate) fn prepare(
         }
         // Nothing worked yet. Let the GPU retire the frames that still hold
         // the old swapchain and give the runtime a moment before retrying.
-        device.poll(wgpu::Maintain::Wait);
+        device
+            .poll(wgpu::PollType::Wait {
+                submission_index: None,
+                timeout: None,
+            })
+            .unwrap();
         std::thread::sleep(Duration::from_millis(2 + u64::from(round) * 2));
     }
 

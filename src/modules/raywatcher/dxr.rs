@@ -2574,13 +2574,13 @@ mod imp {
                     depth_or_array_layers: 1,
                 };
                 encoder.copy_texture_to_texture(
-                    wgpu::ImageCopyTexture {
+                    wgpu::TexelCopyTextureInfo {
                         texture: src,
                         mip_level: 0,
                         origin: wgpu::Origin3d::ZERO,
                         aspect: wgpu::TextureAspect::All,
                     },
-                    wgpu::ImageCopyTexture {
+                    wgpu::TexelCopyTextureInfo {
                         texture: dst,
                         mip_level: 0,
                         origin: wgpu::Origin3d::ZERO,
@@ -3188,13 +3188,13 @@ mod imp {
                 let Some(dst) = dst_opt else { continue };
                 self.targets.wgpu_tracked_copy_src[idx] = true;
                 encoder.copy_texture_to_texture(
-                    wgpu::ImageCopyTexture {
+                    wgpu::TexelCopyTextureInfo {
                         texture: src,
                         mip_level: 0,
                         origin: wgpu::Origin3d::ZERO,
                         aspect: wgpu::TextureAspect::All,
                     },
-                    wgpu::ImageCopyTexture {
+                    wgpu::TexelCopyTextureInfo {
                         texture: dst,
                         mip_level: 0,
                         origin: wgpu::Origin3d::ZERO,

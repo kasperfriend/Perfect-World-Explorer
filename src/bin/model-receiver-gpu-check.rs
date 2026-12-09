@@ -117,6 +117,9 @@ fn main() {
         label: None,
         required_features: wgpu::Features::empty(),
         required_limits: wgpu::Limits::downlevel_defaults(),
+        experimental_features: wgpu::ExperimentalFeatures::disabled(),
+        memory_hints: wgpu::MemoryHints::Performance,
+        trace: wgpu::Trace::Off,
     }))
     .unwrap();
     let instance_buffer = std::sync::Arc::new(mem_stats::TrackedGpuBuffer::new(
@@ -163,9 +166,7 @@ fn main() {
         dimension: Some(wgpu::TextureViewDimension::D2Array),
         base_array_layer: 0,
         array_layer_count: Some(1),
-
         usage: None,
-
         ..Default::default()
     });
     let sampler = device.create_sampler(&Default::default());
@@ -339,7 +340,6 @@ fn main() {
                                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                                     view: &target_view,
                                     resolve_target: None,
-                                    depth_slice: None,
                                     ops: wgpu::Operations {
                                         load: wgpu::LoadOp::Clear(wgpu::Color {
                                             r: background[0] as f64 / 255.,
@@ -349,6 +349,7 @@ fn main() {
                                         }),
                                         store: wgpu::StoreOp::Store,
                                     },
+                                    depth_slice: None,
                                 })],
                                 depth_stencil_attachment: None,
                                 timestamp_writes: None,
@@ -446,9 +447,7 @@ fn main() {
         dimension: Some(wgpu::TextureViewDimension::D2Array),
         base_array_layer: 0,
         array_layer_count: Some(1),
-
         usage: None,
-
         ..Default::default()
     });
     let gloss = device.create_texture(&wgpu::TextureDescriptor {
@@ -476,9 +475,7 @@ fn main() {
         dimension: Some(wgpu::TextureViewDimension::D2Array),
         base_array_layer: 0,
         array_layer_count: Some(1),
-
         usage: None,
-
         ..Default::default()
     });
     let brow = [0.5, 0.25, 0.125, 1.];
@@ -535,7 +532,6 @@ fn main() {
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                 view: &target_view,
                 resolve_target: None,
-                depth_slice: None,
                 ops: wgpu::Operations {
                     load: wgpu::LoadOp::Clear(wgpu::Color {
                         r: background[0] as f64 / 255.,
@@ -545,6 +541,7 @@ fn main() {
                     }),
                     store: wgpu::StoreOp::Store,
                 },
+                depth_slice: None,
             })],
             depth_stencil_attachment: None,
             timestamp_writes: None,
@@ -613,7 +610,6 @@ fn main() {
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                 view: &target_view,
                 resolve_target: None,
-                depth_slice: None,
                 ops: wgpu::Operations {
                     load: wgpu::LoadOp::Clear(wgpu::Color {
                         r: background[0] as f64 / 255.,
@@ -623,6 +619,7 @@ fn main() {
                     }),
                     store: wgpu::StoreOp::Store,
                 },
+                depth_slice: None,
             })],
             depth_stencil_attachment: None,
             timestamp_writes: None,
@@ -684,7 +681,6 @@ fn main() {
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view: &target_view,
                     resolve_target: None,
-                    depth_slice: None,
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Clear(wgpu::Color {
                             r: background[0] as f64 / 255.,
@@ -694,6 +690,7 @@ fn main() {
                         }),
                         store: wgpu::StoreOp::Store,
                     },
+                    depth_slice: None,
                 })],
                 depth_stencil_attachment: None,
                 timestamp_writes: None,

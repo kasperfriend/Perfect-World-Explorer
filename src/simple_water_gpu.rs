@@ -143,6 +143,7 @@ impl SimpleWaterGpu {
         };
         let view = texture.create_view(&wgpu::TextureViewDescriptor {
             dimension: Some(wgpu::TextureViewDimension::D2Array),
+            usage: None,
             ..Default::default()
         });
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
@@ -230,7 +231,6 @@ impl SimpleWaterGpu {
             vertex: wgpu::VertexState {
                 module: &shader,
                 entry_point: Some("vs"),
-                compilation_options: Default::default(),
                 buffers: &[Some(wgpu::VertexBufferLayout {
                     array_stride: std::mem::size_of::<crate::gpu::Vertex>() as u64,
                     step_mode: wgpu::VertexStepMode::Vertex,
@@ -247,19 +247,22 @@ impl SimpleWaterGpu {
                         },
                     ],
                 })],
+                compilation_options: Default::default(),
             },
             fragment: Some(wgpu::FragmentState {
                 module: &shader,
                 entry_point: Some("fs"),
-                compilation_options: Default::default(),
                 targets: &[Some(wgpu::ColorTargetState {
                     format: format.remove_srgb_suffix(),
                     blend: Some(wgpu::BlendState::ALPHA_BLENDING),
                     write_mask: wgpu::ColorWrites::ALL,
                 })],
+                compilation_options: Default::default(),
             }),
             primitive: wgpu::PrimitiveState {
                 cull_mode: None,
+                multiview_mask: None,
+                cache: None,
                 ..Default::default()
             },
             depth_stencil: Some(wgpu::DepthStencilState {
@@ -270,8 +273,6 @@ impl SimpleWaterGpu {
                 bias: Default::default(),
             }),
             multisample: Default::default(),
-            multiview_mask: None,
-            cache: None,
         });
         Self {
             pipeline,
@@ -321,11 +322,11 @@ impl SimpleWaterGpu {
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                 view: target,
                 resolve_target: None,
-                depth_slice: None,
                 ops: wgpu::Operations {
                     load: wgpu::LoadOp::Load,
                     store: wgpu::StoreOp::Store,
                 },
+                depth_slice: None,
             })],
             depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                 view: depth,

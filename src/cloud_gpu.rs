@@ -489,23 +489,24 @@ impl CloudGpu {
             vertex: wgpu::VertexState {
                 module: &module,
                 entry_point: Some("vs"),
-                compilation_options: Default::default(),
                 buffers: &[],
-                cache: None,
+                compilation_options: Default::default(),
             },
             fragment: Some(wgpu::FragmentState {
                 module: &module,
                 entry_point: Some("fs"),
-                compilation_options: Default::default(),
                 targets: &[Some(wgpu::ColorTargetState {
                     format,
                     blend: Some(wgpu::BlendState::ALPHA_BLENDING),
                     write_mask: wgpu::ColorWrites::ALL,
                 })],
+                compilation_options: Default::default(),
             }),
             primitive: wgpu::PrimitiveState {
                 topology: wgpu::PrimitiveTopology::TriangleList,
                 cull_mode: None,
+                multiview_mask: None,
+                cache: None,
                 ..Default::default()
             },
             depth_stencil: Some(wgpu::DepthStencilState {
@@ -516,7 +517,6 @@ impl CloudGpu {
                 bias: Default::default(),
             }),
             multisample: Default::default(),
-            multiview_mask: None,
         });
         // The same billboards again, writing depth and nothing else. The colour
         // target stays bound with an empty write mask so the fragment stage has
@@ -527,23 +527,24 @@ impl CloudGpu {
             vertex: wgpu::VertexState {
                 module: &module,
                 entry_point: Some("vs"),
-                compilation_options: Default::default(),
                 buffers: &[],
-                cache: None,
+                compilation_options: Default::default(),
             },
             fragment: Some(wgpu::FragmentState {
                 module: &module,
                 entry_point: Some("cover"),
-                compilation_options: Default::default(),
                 targets: &[Some(wgpu::ColorTargetState {
                     format,
                     blend: None,
                     write_mask: wgpu::ColorWrites::empty(),
                 })],
+                compilation_options: Default::default(),
             }),
             primitive: wgpu::PrimitiveState {
                 topology: wgpu::PrimitiveTopology::TriangleList,
                 cull_mode: None,
+                multiview_mask: None,
+                cache: None,
                 ..Default::default()
             },
             depth_stencil: Some(wgpu::DepthStencilState {
@@ -556,7 +557,6 @@ impl CloudGpu {
                 bias: Default::default(),
             }),
             multisample: Default::default(),
-            multiview_mask: None,
         });
         // Indexed triangle path: native MOXB vertices + `0x646450` DrawIndexed.
         // Re-uses the same uniform/texture; vertex buffer carries world pos
@@ -665,27 +665,28 @@ impl CloudGpu {
             vertex: wgpu::VertexState {
                 module: &tri_module,
                 entry_point: Some("vs"),
-                compilation_options: Default::default(),
                 buffers: &[Some(wgpu::VertexBufferLayout {
                     array_stride: std::mem::size_of::<TriVertex>() as u64,
                     step_mode: wgpu::VertexStepMode::Vertex,
                     attributes: &wgpu::vertex_attr_array![0=>Float32x3, 1=>Float32x2, 2=>Float32x4, 3=>Float32x4],
-            cache: None,
                 })],
+                compilation_options: Default::default(),
             },
             fragment: Some(wgpu::FragmentState {
                 module: &tri_module,
                 entry_point: Some("fs"),
-                compilation_options: Default::default(),
                 targets: &[Some(wgpu::ColorTargetState {
                     format,
                     blend: Some(wgpu::BlendState::ALPHA_BLENDING),
                     write_mask: wgpu::ColorWrites::ALL,
                 })],
+                compilation_options: Default::default(),
             }),
             primitive: wgpu::PrimitiveState {
                 topology: wgpu::PrimitiveTopology::TriangleList,
                 cull_mode: None,
+                multiview_mask: None,
+                cache: None,
                 ..Default::default()
             },
             depth_stencil: Some(wgpu::DepthStencilState {
@@ -696,7 +697,6 @@ impl CloudGpu {
                 bias: Default::default(),
             }),
             multisample: Default::default(),
-            multiview_mask: None,
         });
         let tri_cover_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("native cloud triangle coverage"),
@@ -704,27 +704,28 @@ impl CloudGpu {
             vertex: wgpu::VertexState {
                 module: &tri_module,
                 entry_point: Some("vs"),
-                compilation_options: Default::default(),
                 buffers: &[Some(wgpu::VertexBufferLayout {
                     array_stride: std::mem::size_of::<TriVertex>() as u64,
                     step_mode: wgpu::VertexStepMode::Vertex,
                     attributes: &wgpu::vertex_attr_array![0=>Float32x3, 1=>Float32x2, 2=>Float32x4, 3=>Float32x4],
-            cache: None,
                 })],
+                compilation_options: Default::default(),
             },
             fragment: Some(wgpu::FragmentState {
                 module: &tri_module,
                 entry_point: Some("cover"),
-                compilation_options: Default::default(),
                 targets: &[Some(wgpu::ColorTargetState {
                     format,
                     blend: None,
                     write_mask: wgpu::ColorWrites::empty(),
                 })],
+                compilation_options: Default::default(),
             }),
             primitive: wgpu::PrimitiveState {
                 topology: wgpu::PrimitiveTopology::TriangleList,
                 cull_mode: None,
+                multiview_mask: None,
+                cache: None,
                 ..Default::default()
             },
             depth_stencil: Some(wgpu::DepthStencilState {
@@ -735,7 +736,6 @@ impl CloudGpu {
                 bias: Default::default(),
             }),
             multisample: Default::default(),
-            multiview_mask: None,
         });
         Ok(Self {
             pipeline,
@@ -796,9 +796,8 @@ impl CloudGpu {
                 ops: wgpu::Operations {
                     load: wgpu::LoadOp::Load,
                     store: wgpu::StoreOp::Store,
-                    depth_slice: None,
-                    multiview_mask: None,
                 },
+                depth_slice: None,
             })],
             depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                 view: depth,
@@ -810,6 +809,7 @@ impl CloudGpu {
             }),
             timestamp_writes: None,
             occlusion_query_set: None,
+            multiview_mask: None,
         });
         if self.tri_count > 0 {
             // Native indexed triangle lists (`0x646450`): world-space
@@ -841,9 +841,8 @@ impl CloudGpu {
                 ops: wgpu::Operations {
                     load: wgpu::LoadOp::Load,
                     store: wgpu::StoreOp::Store,
-                    depth_slice: None,
-                    multiview_mask: None,
                 },
+                depth_slice: None,
             })],
             depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                 view: depth,
@@ -855,6 +854,7 @@ impl CloudGpu {
             }),
             timestamp_writes: None,
             occlusion_query_set: None,
+            multiview_mask: None,
         });
         if self.tri_count > 0 {
             pass.set_pipeline(&self.tri_cover_pipeline);

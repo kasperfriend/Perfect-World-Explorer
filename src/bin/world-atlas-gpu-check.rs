@@ -176,10 +176,12 @@ fn render(
                     load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
                     store: wgpu::StoreOp::Store,
                 },
+                depth_slice: None,
             })],
             depth_stencil_attachment: None,
             timestamp_writes: None,
             occlusion_query_set: None,
+            multiview_mask: None,
         });
         pass.set_pipeline(pipeline);
         let order = GpuPage::draw_order(pages);
@@ -193,9 +195,9 @@ fn render(
     }
     e.copy_texture_to_buffer(
         target.as_image_copy(),
-        wgpu::ImageCopyBuffer {
+        wgpu::TexelCopyBufferInfo {
             buffer: &read,
-            layout: wgpu::ImageDataLayout {
+            layout: wgpu::TexelCopyBufferLayout {
                 offset: 0,
                 bytes_per_row: Some(256),
                 rows_per_image: Some(16),
@@ -211,9 +213,13 @@ fn render(
     let slice = read.slice(..);
     let (tx, rx) = std::sync::mpsc::channel();
     slice.map_async(wgpu::MapMode::Read, move |r| tx.send(r).unwrap());
-    d.poll(wgpu::Maintain::Wait);
+    d.poll(wgpu::PollType::Wait {
+        submission_index: None,
+        timeout: None,
+    })
+    .unwrap();
     rx.recv().unwrap().unwrap();
-    let map = slice.get_mapped_range();
+    let map = slice.get_mapped_range().expect("mapped buffer range");
     let pixels = map
         .chunks(256)
         .flat_map(|row| row[..64].iter().copied())
@@ -232,6 +238,9 @@ fn main() {
             label: None,
             required_features: bc_features,
             required_limits: wgpu::Limits::default(),
+            experimental_features: wgpu::ExperimentalFeatures::disabled(),
+            memory_hints: wgpu::MemoryHints::Performance,
+            trace: wgpu::Trace::Off,
         },
         None,
     ))
@@ -279,7 +288,7 @@ fn main() {
     let sampler = d.create_sampler(&wgpu::SamplerDescriptor {
         mag_filter: wgpu::FilterMode::Linear,
         min_filter: wgpu::FilterMode::Linear,
-        mipmap_filter: wgpu::FilterMode::Linear,
+        mipmap_filter: wgpu::MipmapFilterMode::Linear,
         ..Default::default()
     });
     let mut shared_source = page(false, false);
@@ -387,16 +396,16 @@ struct Out { @builtin(position) pos:vec4<f32>, @location(0) uv:vec2<f32>, @locat
     });
     let pl = d.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
         label: None,
-        bind_group_layouts: &[&layout],
-        push_constant_ranges: &[],
+        bind_group_layouts: &[Some(&layout)],
+        immediate_size: 0,
     });
     let pipeline = d.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
         label: None,
         layout: Some(&pl),
         vertex: wgpu::VertexState {
             module: &shader,
-            entry_point: "vs",
-            buffers: &[wgpu::VertexBufferLayout {
+            entry_point: Some("vs"),
+            buffers: &[Some(wgpu::VertexBufferLayout {
                 array_stride: std::mem::size_of::<gpu::Vertex>() as u64,
                 step_mode: wgpu::VertexStepMode::Vertex,
                 attributes: &[
@@ -416,21 +425,24 @@ struct Out { @builtin(position) pos:vec4<f32>, @location(0) uv:vec2<f32>, @locat
                         shader_location: 1,
                     },
                 ],
-            }],
+            })],
+            compilation_options: Default::default(),
         },
         fragment: Some(wgpu::FragmentState {
             module: &shader,
-            entry_point: "fs",
+            entry_point: Some("fs"),
             targets: &[Some(wgpu::ColorTargetState {
                 format: wgpu::TextureFormat::Rgba8Unorm,
                 blend: None,
                 write_mask: wgpu::ColorWrites::ALL,
             })],
+            compilation_options: Default::default(),
         }),
         primitive: Default::default(),
         depth_stencil: None,
         multisample: Default::default(),
-        multiview: None,
+        multiview_mask: None,
+        cache: None,
     });
     for level in [0f32, 3., 7.] {
         q.write_buffer(&normal, 0, bytemuck::cast_slice(&[level, 1f32, 0., 0.]));

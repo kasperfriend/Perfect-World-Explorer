@@ -741,16 +741,18 @@ mod gpu {
                     label: Some("raywatcher canopy sun shaft map"),
                     layout: Some(&shaft_sun_pipeline_layout),
                     module: &shader,
-                    compilation_options: Default::default(),
                     entry_point: Some("shaft_map_sun"),
+                    compilation_options: Default::default(),
+                    cache: None,
                 });
             let shaft_moon_pipeline =
                 device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
                     label: Some("raywatcher canopy moon shaft map"),
                     layout: Some(&shaft_moon_pipeline_layout),
                     module: &shader,
-                    compilation_options: Default::default(),
                     entry_point: Some("shaft_map_moon"),
+                    compilation_options: Default::default(),
+                    cache: None,
                 });
             let dynamic_pipeline_layout =
                 device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -764,18 +766,19 @@ mod gpu {
                 vertex: wgpu::VertexState {
                     module: &shader,
                     entry_point: Some("dynamic_occluder_vs"),
-                    compilation_options: Default::default(),
                     buffers: &[Some(wgpu::VertexBufferLayout {
                         array_stride: std::mem::size_of::<[f32; 3]>() as u64,
                         step_mode: wgpu::VertexStepMode::Vertex,
                         attributes: &wgpu::vertex_attr_array![0 => Float32x3],
-                        cache: None,
                     })],
+                    compilation_options: Default::default(),
                 },
                 fragment: None,
                 primitive: wgpu::PrimitiveState {
                     topology: wgpu::PrimitiveTopology::TriangleList,
                     cull_mode: None,
+                    multiview_mask: None,
+                    cache: None,
                     ..Default::default()
                 },
                 depth_stencil: Some(wgpu::DepthStencilState {
@@ -786,7 +789,6 @@ mod gpu {
                     bias: wgpu::DepthBiasState::default(),
                 }),
                 multisample: wgpu::MultisampleState::default(),
-                multiview_mask: None,
             });
             let dynamic_vertex_capacity = std::mem::size_of::<[f32; 3]>() as u64;
             let dynamic_vertex_buffer = device.create_buffer(&wgpu::BufferDescriptor {
@@ -799,16 +801,18 @@ mod gpu {
                 label: Some("raywatcher canopy quarter-resolution fog march"),
                 layout: Some(&fog_pipeline_layout),
                 module: &shader,
-                compilation_options: Default::default(),
                 entry_point: Some("fog_march"),
+                compilation_options: Default::default(),
+                cache: None,
             });
             let temporal_pipeline =
                 device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
                     label: Some("raywatcher canopy temporal reprojection"),
                     layout: Some(&temporal_pipeline_layout),
                     module: &shader,
-                    compilation_options: Default::default(),
                     entry_point: Some("temporal_fog"),
+                    compilation_options: Default::default(),
+                    cache: None,
                 });
 
             let composite_layout =
@@ -1054,12 +1058,12 @@ mod gpu {
                     depth_ops: Some(wgpu::Operations {
                         load: wgpu::LoadOp::Clear(1.0),
                         store: wgpu::StoreOp::Store,
-                        multiview_mask: None,
                     }),
                     stencil_ops: None,
                 }),
                 timestamp_writes: None,
                 occlusion_query_set: None,
+                multiview_mask: None,
             });
             if vertex_count > 0 {
                 pass.set_pipeline(&self.dynamic_pipeline);
@@ -1494,24 +1498,24 @@ mod gpu {
                     vertex: wgpu::VertexState {
                         module: &self.composite_module,
                         entry_point: Some("vs"),
-                        compilation_options: Default::default(),
                         buffers: &[],
-                        cache: None,
+                        compilation_options: Default::default(),
                     },
                     fragment: Some(wgpu::FragmentState {
                         module: &self.composite_module,
                         entry_point: Some("fs"),
-                        compilation_options: Default::default(),
                         targets: &[Some(wgpu::ColorTargetState {
                             format,
                             blend: Some(blend),
                             write_mask: wgpu::ColorWrites::ALL,
                         })],
+                        compilation_options: Default::default(),
                     }),
                     primitive: wgpu::PrimitiveState::default(),
                     depth_stencil: None,
                     multisample: wgpu::MultisampleState::default(),
                     multiview_mask: None,
+                    cache: None,
                 });
                 self.composite_pipelines.push((format, pipeline));
                 self.pipeline_compile_ms += pipeline_started.elapsed().as_secs_f64() * 1000.0;
@@ -1558,13 +1562,13 @@ mod gpu {
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Load,
                         store: wgpu::StoreOp::Store,
-                        depth_slice: None,
-                        multiview_mask: None,
                     },
+                    depth_slice: None,
                 })],
                 depth_stencil_attachment: None,
                 timestamp_writes: None,
                 occlusion_query_set: None,
+                multiview_mask: None,
             });
             pass.set_pipeline(pipeline);
             pass.set_bind_group(0, &bind_group, &[]);

@@ -66,6 +66,9 @@ fn main() {
             label: None,
             required_features: wgpu::Features::empty(),
             required_limits: limits,
+            experimental_features: wgpu::ExperimentalFeatures::disabled(),
+            memory_hints: wgpu::MemoryHints::Performance,
+            trace: wgpu::Trace::Off,
         },
         None,
     ))
@@ -74,8 +77,9 @@ fn main() {
     let direction = (glam::Vec3::from_array(trees.placements[0].position) + glam::Vec3::Y * 7.
         - eye)
         .normalize();
-    let matrix = glam::Mat4::perspective_rh(60f32.to_radians(), 1., 1000., 0.1)
-        * glam::Mat4::look_to_rh(eye, direction, glam::Vec3::Y);
+    let matrix =
+        glam::glam::camera::rh::proj::directx::perspective(60f32.to_radians(), 1., 1000., 0.1)
+            * glam::glam::camera::rh::view::look_to_mat4(eye, direction, glam::Vec3::Y);
     let mut uni = Vec::<f32>::from(matrix.to_cols_array());
     uni.extend_from_slice(&[
         direction.x,
@@ -172,6 +176,7 @@ fn main() {
                         load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
                         store: wgpu::StoreOp::Store,
                     },
+                    depth_slice: None,
                 })],
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                     view: &depth,
@@ -183,19 +188,20 @@ fn main() {
                 }),
                 timestamp_writes: None,
                 occlusion_query_set: None,
+                multiview_mask: None,
             });
             renderer.draw(&mut pass, false);
         }
         encoder.copy_texture_to_buffer(
-            wgpu::ImageCopyTexture {
+            wgpu::TexelCopyTextureInfo {
                 texture: &target,
                 mip_level: 0,
                 origin: wgpu::Origin3d::ZERO,
                 aspect: wgpu::TextureAspect::All,
             },
-            wgpu::ImageCopyBuffer {
+            wgpu::TexelCopyBufferInfo {
                 buffer: &buffer,
-                layout: wgpu::ImageDataLayout {
+                layout: wgpu::TexelCopyBufferLayout {
                     offset: 0,
                     bytes_per_row: Some(1024),
                     rows_per_image: Some(256),
@@ -207,9 +213,17 @@ fn main() {
         let slice = buffer.slice(..);
         let (tx, rx) = std::sync::mpsc::channel();
         slice.map_async(wgpu::MapMode::Read, move |r| tx.send(r).unwrap());
-        device.poll(wgpu::Maintain::Wait);
+        device
+            .poll(wgpu::PollType::Wait {
+                submission_index: None,
+                timeout: None,
+            })
+            .unwrap();
         rx.recv().unwrap().unwrap();
-        let pixels = slice.get_mapped_range().to_vec();
+        let pixels = slice
+            .get_mapped_range()
+            .expect("mapped buffer range")
+            .to_vec();
         buffer.unmap();
         frames.push(pixels);
     }

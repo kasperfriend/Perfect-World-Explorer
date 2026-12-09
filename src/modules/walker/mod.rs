@@ -1460,9 +1460,8 @@ impl Walker {
                 ops: wgpu::Operations {
                     load: wgpu::LoadOp::Load,
                     store: wgpu::StoreOp::Store,
-                    depth_slice: None,
-                    multiview_mask: None,
                 },
+                depth_slice: None,
             })],
             depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                 view: depth,
@@ -1474,6 +1473,7 @@ impl Walker {
             }),
             timestamp_writes: None,
             occlusion_query_set: None,
+            multiview_mask: None,
         });
         if let Some(gpu) = &self.gpu {
             let soulsphere_hidden = self

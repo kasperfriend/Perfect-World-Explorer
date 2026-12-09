@@ -136,13 +136,16 @@ fn read_back(
     let slice = t.read.slice(..);
     let (tx, rx) = std::sync::mpsc::channel();
     slice.map_async(wgpu::MapMode::Read, move |r| tx.send(r).unwrap());
-    device.poll(wgpu::PollType::Wait {
-        submission_index: None,
-        timeout: None,
-    });
+    device
+        .poll(wgpu::PollType::Wait {
+            submission_index: None,
+            timeout: None,
+        })
+        .unwrap();
     rx.recv().unwrap().unwrap();
     let bytes = slice
         .get_mapped_range()
+        .expect("mapped buffer range")
         .expect("mapped buffer range")
         .to_vec();
     t.read.unmap();
@@ -232,11 +235,11 @@ fn render(
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                 view: &t.view,
                 resolve_target: None,
-                depth_slice: None,
                 ops: wgpu::Operations {
                     load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
                     store: wgpu::StoreOp::Store,
                 },
+                depth_slice: None,
             })],
             depth_stencil_attachment: None,
             timestamp_writes: None,
@@ -313,12 +316,13 @@ fn main() {
     let sky_view = sky.create_view(&wgpu::TextureViewDescriptor {
         label: Some("phase5 sky array view"),
         dimension: Some(wgpu::TextureViewDimension::D2Array),
+        usage: None,
         ..Default::default()
     });
     let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
         label: Some("phase5 sky sampler"),
-        mag_filter: wgpu::MipmapFilterMode::Linear,
-        min_filter: wgpu::MipmapFilterMode::Linear,
+        mag_filter: wgpu::FilterMode::Linear,
+        min_filter: wgpu::FilterMode::Linear,
         ..Default::default()
     });
     // The production shader's second sampler: the roof sheet is sampled past
@@ -328,8 +332,8 @@ fn main() {
         address_mode_u: wgpu::AddressMode::Repeat,
         address_mode_v: wgpu::AddressMode::Repeat,
         address_mode_w: wgpu::AddressMode::Repeat,
-        mag_filter: wgpu::MipmapFilterMode::Linear,
-        min_filter: wgpu::MipmapFilterMode::Linear,
+        mag_filter: wgpu::FilterMode::Linear,
+        min_filter: wgpu::FilterMode::Linear,
         ..Default::default()
     });
     let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -396,24 +400,24 @@ fn main() {
         vertex: wgpu::VertexState {
             module: &module,
             entry_point: Some("vs"),
-            compilation_options: Default::default(),
             buffers: &[],
-            cache: None,
+            compilation_options: Default::default(),
         },
         fragment: Some(wgpu::FragmentState {
             module: &module,
             entry_point: Some("fs"),
-            compilation_options: Default::default(),
             targets: &[Some(wgpu::ColorTargetState {
                 format: wgpu::TextureFormat::Rgba8Unorm,
                 blend: None,
                 write_mask: wgpu::ColorWrites::ALL,
             })],
+            compilation_options: Default::default(),
         }),
         primitive: Default::default(),
         depth_stencil: None,
         multisample: Default::default(),
         multiview_mask: None,
+        cache: None,
     });
 
     // The production uniform layout: inv(16) time(4) celestial(4) celestial2(4)

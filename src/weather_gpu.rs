@@ -460,9 +460,7 @@ impl WeatherGpu {
         let view = texture.create_view(&wgpu::TextureViewDescriptor {
             label: Some("client rain and snow texture array"),
             dimension: Some(wgpu::TextureViewDimension::D2Array),
-
             usage: None,
-
             ..Default::default()
         });
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
@@ -591,23 +589,24 @@ impl WeatherGpu {
             vertex: wgpu::VertexState {
                 module: &module,
                 entry_point: Some("vs"),
-                compilation_options: Default::default(),
                 buffers: &[],
-                cache: None,
+                compilation_options: Default::default(),
             },
             fragment: Some(wgpu::FragmentState {
                 module: &module,
                 entry_point: Some("fs"),
-                compilation_options: Default::default(),
                 targets: &[Some(wgpu::ColorTargetState {
                     format,
                     blend: Some(wgpu::BlendState::ALPHA_BLENDING),
                     write_mask: wgpu::ColorWrites::ALL,
                 })],
+                compilation_options: Default::default(),
             }),
             primitive: wgpu::PrimitiveState {
                 topology: wgpu::PrimitiveTopology::TriangleList,
                 cull_mode: None,
+                multiview_mask: None,
+                cache: None,
                 ..Default::default()
             },
             depth_stencil: Some(wgpu::DepthStencilState {
@@ -621,7 +620,6 @@ impl WeatherGpu {
                 bias: Default::default(),
             }),
             multisample: Default::default(),
-            multiview_mask: None,
         });
         // The same particles again, into the object-motion attachment.
         //
@@ -637,14 +635,12 @@ impl WeatherGpu {
             vertex: wgpu::VertexState {
                 module: &module,
                 entry_point: Some("vs"),
-                compilation_options: Default::default(),
                 buffers: &[],
-                cache: None,
+                compilation_options: Default::default(),
             },
             fragment: Some(wgpu::FragmentState {
                 module: &module,
                 entry_point: Some("cover"),
-                compilation_options: Default::default(),
                 targets: &[
                     Some(wgpu::ColorTargetState {
                         format: wgpu::TextureFormat::Rg16Float,
@@ -657,10 +653,13 @@ impl WeatherGpu {
                         write_mask: wgpu::ColorWrites::ALL,
                     }),
                 ],
+                compilation_options: Default::default(),
             }),
             primitive: wgpu::PrimitiveState {
                 topology: wgpu::PrimitiveTopology::TriangleList,
                 cull_mode: None,
+                multiview_mask: None,
+                cache: None,
                 ..Default::default()
             },
             depth_stencil: Some(wgpu::DepthStencilState {
@@ -673,7 +672,6 @@ impl WeatherGpu {
                 bias: Default::default(),
             }),
             multisample: Default::default(),
-            multiview_mask: None,
         });
         Self {
             pipeline,
@@ -801,9 +799,8 @@ impl WeatherGpu {
                 ops: wgpu::Operations {
                     load: wgpu::LoadOp::Load,
                     store: wgpu::StoreOp::Store,
-                    depth_slice: None,
-                    multiview_mask: None,
                 },
+                depth_slice: None,
             })],
             depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                 view: depth,
@@ -815,6 +812,7 @@ impl WeatherGpu {
             }),
             timestamp_writes: None,
             occlusion_query_set: None,
+            multiview_mask: None,
         });
         pass.set_pipeline(&self.pipeline);
         pass.set_bind_group(0, &self.bind, &[]);
@@ -835,9 +833,8 @@ impl WeatherGpu {
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Load,
                         store: wgpu::StoreOp::Store,
-                        depth_slice: None,
-                        multiview_mask: None,
                     },
+                    depth_slice: None,
                 }),
                 Some(wgpu::RenderPassColorAttachment {
                     view: object_coverage,
@@ -845,8 +842,8 @@ impl WeatherGpu {
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Load,
                         store: wgpu::StoreOp::Store,
-                        depth_slice: None,
                     },
+                    depth_slice: None,
                 }),
             ],
             depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
@@ -859,6 +856,7 @@ impl WeatherGpu {
             }),
             timestamp_writes: None,
             occlusion_query_set: None,
+            multiview_mask: None,
         });
         pass.set_pipeline(&self.motion_pipeline);
         pass.set_bind_group(0, &self.bind, &[]);

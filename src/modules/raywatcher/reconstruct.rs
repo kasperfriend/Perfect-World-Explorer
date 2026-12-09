@@ -488,8 +488,8 @@ mod dlss_rr {
             });
             let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some("raywatcher dlss-rr prep"),
-                bind_group_layouts: &[&layout],
-                push_constant_ranges: &[],
+                bind_group_layouts: &[Some(&layout)],
+                immediate_size: 0,
             });
             let target = |fmt: wgpu::TextureFormat| {
                 Some(wgpu::ColorTargetState {
@@ -503,12 +503,13 @@ mod dlss_rr {
                 layout: Some(&pl),
                 vertex: wgpu::VertexState {
                     module: &module,
-                    entry_point: "vs",
+                    entry_point: Some("vs"),
                     buffers: &[],
+                    compilation_options: Default::default(),
                 },
                 fragment: Some(wgpu::FragmentState {
                     module: &module,
-                    entry_point: "fs",
+                    entry_point: Some("fs"),
                     targets: &[
                         target(wgpu::TextureFormat::Rgba16Float),
                         target(wgpu::TextureFormat::R32Float),
@@ -518,11 +519,13 @@ mod dlss_rr {
                         target(wgpu::TextureFormat::R32Float),
                         target(wgpu::TextureFormat::Rgba16Float),
                     ],
+                    compilation_options: Default::default(),
                 }),
                 primitive: wgpu::PrimitiveState::default(),
                 depth_stencil: None,
                 multisample: wgpu::MultisampleState::default(),
-                multiview: None,
+                multiview_mask: None,
+                cache: None,
             });
             let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
                 label: Some("raywatcher dlss-rr linear"),
@@ -869,6 +872,7 @@ mod dlss_rr {
                         load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
                         store: wgpu::StoreOp::Store,
                     },
+                    depth_slice: None,
                 })
             }
             {
@@ -886,6 +890,7 @@ mod dlss_rr {
                     depth_stencil_attachment: None,
                     timestamp_writes: None,
                     occlusion_query_set: None,
+                    multiview_mask: None,
                 });
                 rp.set_pipeline(&self.prep.pipeline);
                 rp.set_bind_group(0, bg, &[]);
@@ -1076,13 +1081,13 @@ mod dlss_rr {
             // 3. Record the output copy into the caller's post-RR encoder so it
             // batches with the final blit in a single queue submission.
             post_encoder.copy_texture_to_texture(
-                wgpu::ImageCopyTexture {
+                wgpu::TexelCopyTextureInfo {
                     texture: &self.natives.output.texture,
                     mip_level: 0,
                     origin: wgpu::Origin3d::ZERO,
                     aspect: wgpu::TextureAspect::All,
                 },
-                wgpu::ImageCopyTexture {
+                wgpu::TexelCopyTextureInfo {
                     texture: dst_output,
                     mip_level: 0,
                     origin: wgpu::Origin3d::ZERO,

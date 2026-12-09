@@ -1197,6 +1197,7 @@ impl FrameGeneration {
         if self.mv_bind_group.is_none() {
             let depth_view = depth.create_view(&wgpu::TextureViewDescriptor {
                 aspect: wgpu::TextureAspect::All,
+                usage: None,
                 ..Default::default()
             });
             self.mv_bind_group = Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -1238,6 +1239,7 @@ impl FrameGeneration {
                             load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
                             store: wgpu::StoreOp::Store,
                         },
+                        depth_slice: None,
                     }),
                     Some(wgpu::RenderPassColorAttachment {
                         view: &depth_out_view,
@@ -1246,11 +1248,13 @@ impl FrameGeneration {
                             load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
                             store: wgpu::StoreOp::Store,
                         },
+                        depth_slice: None,
                     }),
                 ],
                 depth_stencil_attachment: None,
                 timestamp_writes: None,
                 occlusion_query_set: None,
+                multiview_mask: None,
             });
             pass.set_pipeline(self.mv_pass.pipeline());
             pass.set_bind_group(0, bind_group, &[]);

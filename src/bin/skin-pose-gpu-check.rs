@@ -57,8 +57,8 @@ fn main() {
         label: None,
         layout: None,
         module: &sh,
-        compilation_options: Default::default(),
         entry_point: Some("main"),
+        compilation_options: Default::default(),
         cache: None,
     });
     let bind = dev.create_bind_group(&wgpu::BindGroupDescriptor {

@@ -693,25 +693,27 @@ impl WaterGpu {
                 vertex: wgpu::VertexState {
                     module: &shader,
                     entry_point: Some("water_vs"),
-                    compilation_options: Default::default(),
                     buffers: &[Some(wgpu::VertexBufferLayout {
                         array_stride: std::mem::size_of::<crate::gpu::Vertex>() as u64,
                         step_mode: wgpu::VertexStepMode::Vertex,
                         attributes: &ATTR,
                     })],
+                    compilation_options: Default::default(),
                 },
                 fragment: Some(wgpu::FragmentState {
                     module: &shader,
                     entry_point: Some("water_fs"),
-                    compilation_options: Default::default(),
                     targets: &[Some(wgpu::ColorTargetState {
                         format,
                         blend: None,
                         write_mask: wgpu::ColorWrites::ALL,
                     })],
+                    compilation_options: Default::default(),
                 }),
                 primitive: wgpu::PrimitiveState {
                     cull_mode: None,
+                    multiview_mask: None,
+                    cache: None,
                     ..Default::default()
                 },
                 depth_stencil: Some(wgpu::DepthStencilState {
@@ -722,8 +724,6 @@ impl WaterGpu {
                     bias: Default::default(),
                 }),
                 multisample: Default::default(),
-                multiview_mask: None,
-                cache: None,
             });
             let blit_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some("water background"),
@@ -731,18 +731,18 @@ impl WaterGpu {
                 vertex: wgpu::VertexState {
                     module: &shader,
                     entry_point: Some("blit_vs"),
-                    compilation_options: Default::default(),
                     buffers: &[],
+                    compilation_options: Default::default(),
                 },
                 fragment: Some(wgpu::FragmentState {
                     module: &shader,
                     entry_point: Some("blit_fs"),
-                    compilation_options: Default::default(),
                     targets: &[Some(wgpu::ColorTargetState {
                         format,
                         blend: None,
                         write_mask: wgpu::ColorWrites::ALL,
                     })],
+                    compilation_options: Default::default(),
                 }),
                 primitive: Default::default(),
                 depth_stencil: None,
@@ -782,7 +782,6 @@ impl WaterGpu {
                     vertex: wgpu::VertexState {
                         module: &edge_shader,
                         entry_point: Some(entry),
-                        compilation_options: Default::default(),
                         buffers: &[Some(wgpu::VertexBufferLayout {
                             array_stride: stride,
                             step_mode: wgpu::VertexStepMode::Vertex,
@@ -792,19 +791,22 @@ impl WaterGpu {
                                 shader_location: 0,
                             }],
                         })],
+                        compilation_options: Default::default(),
                     },
                     fragment: Some(wgpu::FragmentState {
                         module: &edge_shader,
                         entry_point: Some("fs"),
-                        compilation_options: Default::default(),
                         targets: &[Some(wgpu::ColorTargetState {
                             format,
                             blend: None,
                             write_mask: wgpu::ColorWrites::ALPHA,
                         })],
+                        compilation_options: Default::default(),
                     }),
                     primitive: wgpu::PrimitiveState {
                         cull_mode: None,
+                        multiview_mask: None,
+                        cache: None,
                         ..Default::default()
                     },
                     depth_stencil: Some(wgpu::DepthStencilState {
@@ -815,8 +817,6 @@ impl WaterGpu {
                         bias: Default::default(),
                     }),
                     multisample: Default::default(),
-                    multiview_mask: None,
-                    cache: None,
                 })
             };
             let edge_near = make_edge(std::mem::size_of::<crate::gpu::Vertex>() as u64, "near_vs");
@@ -964,12 +964,14 @@ impl WaterGpu {
         let sample_depth_view = sample_depth.create_view(&Default::default());
         let normal_view = normal.create_view(&wgpu::TextureViewDescriptor {
             dimension: Some(wgpu::TextureViewDimension::D2Array),
+            usage: None,
             ..Default::default()
         });
         // Retail water PS filters and combines encoded A8R8G8B8 colors.
         // Reinterpret the rendered sRGB targets as UNORM for those operations.
         let raw_view = wgpu::TextureViewDescriptor {
             format: Some(format.remove_srgb_suffix()),
+            usage: None,
             ..Default::default()
         };
         let reflect_view = reflection.create_view(&raw_view);
@@ -1067,6 +1069,7 @@ impl WaterGpu {
         );
         let raw_view = wgpu::TextureViewDescriptor {
             format: Some(self.format.remove_srgb_suffix()),
+            usage: None,
             ..Default::default()
         };
         let reflect_view = self.targets.reflection.create_view(&raw_view);
@@ -1074,6 +1077,7 @@ impl WaterGpu {
         let scene_view = self.targets.scene.create_view(&raw_view);
         let normal_view = self.normal.create_view(&wgpu::TextureViewDescriptor {
             dimension: Some(wgpu::TextureViewDimension::D2Array),
+            usage: None,
             ..Default::default()
         });
         let sample_depth_view = self.targets.sample_depth.create_view(&Default::default());
@@ -1153,6 +1157,7 @@ impl WaterGpu {
             .reflection
             .create_view(&wgpu::TextureViewDescriptor {
                 format: Some(self.format.remove_srgb_suffix()),
+                usage: None,
                 ..Default::default()
             })
     }
@@ -1161,6 +1166,7 @@ impl WaterGpu {
             .refraction
             .create_view(&wgpu::TextureViewDescriptor {
                 format: Some(self.format.remove_srgb_suffix()),
+                usage: None,
                 ..Default::default()
             })
     }
@@ -1169,6 +1175,7 @@ impl WaterGpu {
             .scene
             .create_view(&wgpu::TextureViewDescriptor {
                 format: Some(self.format.remove_srgb_suffix()),
+                usage: None,
                 ..Default::default()
             })
     }
@@ -1260,11 +1267,11 @@ impl WaterGpu {
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view: target,
                     resolve_target: None,
-                    depth_slice: None,
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
                         store: wgpu::StoreOp::Store,
                     },
+                    depth_slice: None,
                 })],
                 depth_stencil_attachment: None,
                 timestamp_writes: None,
@@ -1310,11 +1317,11 @@ impl WaterGpu {
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view: &target,
                     resolve_target: None,
-                    depth_slice: None,
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Load,
                         store: wgpu::StoreOp::Store,
                     },
+                    depth_slice: None,
                 })],
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                     view: depth,
@@ -1369,11 +1376,11 @@ impl WaterGpu {
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view: target,
                     resolve_target: None,
-                    depth_slice: None,
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Load,
                         store: wgpu::StoreOp::Store,
                     },
+                    depth_slice: None,
                 })],
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                     view: depth,

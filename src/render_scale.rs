@@ -799,24 +799,24 @@ impl RenderScale {
             vertex: wgpu::VertexState {
                 module: &shader,
                 entry_point: Some("vs"),
-                compilation_options: Default::default(),
                 buffers: &[],
-                cache: None,
+                compilation_options: Default::default(),
             },
             fragment: Some(wgpu::FragmentState {
                 module: &shader,
                 entry_point: Some("fs"),
-                compilation_options: Default::default(),
                 targets: &[Some(wgpu::ColorTargetState {
                     format,
                     blend: None,
                     write_mask: wgpu::ColorWrites::ALL,
                 })],
+                compilation_options: Default::default(),
             }),
             primitive: Default::default(),
             depth_stencil: None,
             multisample: Default::default(),
             multiview_mask: None,
+            cache: None,
         });
         let fxaa_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("FXAA spatial antialiasing WGSL"),
@@ -828,24 +828,24 @@ impl RenderScale {
             vertex: wgpu::VertexState {
                 module: &fxaa_shader,
                 entry_point: Some("vs"),
-                compilation_options: Default::default(),
                 buffers: &[],
-                cache: None,
+                compilation_options: Default::default(),
             },
             fragment: Some(wgpu::FragmentState {
                 module: &fxaa_shader,
                 entry_point: Some("fs"),
-                compilation_options: Default::default(),
                 targets: &[Some(wgpu::ColorTargetState {
                     format,
                     blend: None,
                     write_mask: wgpu::ColorWrites::ALL,
                 })],
+                compilation_options: Default::default(),
             }),
             primitive: Default::default(),
             depth_stencil: None,
             multisample: Default::default(),
             multiview_mask: None,
+            cache: None,
         });
         let lanczos_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("Lanczos-2 SSAA resolve WGSL"),
@@ -857,24 +857,24 @@ impl RenderScale {
             vertex: wgpu::VertexState {
                 module: &lanczos_shader,
                 entry_point: Some("vs"),
-                compilation_options: Default::default(),
                 buffers: &[],
-                cache: None,
+                compilation_options: Default::default(),
             },
             fragment: Some(wgpu::FragmentState {
                 module: &lanczos_shader,
                 entry_point: Some("fs"),
-                compilation_options: Default::default(),
                 targets: &[Some(wgpu::ColorTargetState {
                     format,
                     blend: None,
                     write_mask: wgpu::ColorWrites::ALL,
                 })],
+                compilation_options: Default::default(),
             }),
             primitive: Default::default(),
             depth_stencil: None,
             multisample: Default::default(),
             multiview_mask: None,
+            cache: None,
         });
         let mitchell_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("Mitchell-Netravali temporal history resolve WGSL"),
@@ -886,24 +886,24 @@ impl RenderScale {
             vertex: wgpu::VertexState {
                 module: &mitchell_shader,
                 entry_point: Some("vs"),
-                compilation_options: Default::default(),
                 buffers: &[],
-                cache: None,
+                compilation_options: Default::default(),
             },
             fragment: Some(wgpu::FragmentState {
                 module: &mitchell_shader,
                 entry_point: Some("fs"),
-                compilation_options: Default::default(),
                 targets: &[Some(wgpu::ColorTargetState {
                     format,
                     blend: None,
                     write_mask: wgpu::ColorWrites::ALL,
                 })],
+                compilation_options: Default::default(),
             }),
             primitive: Default::default(),
             depth_stencil: None,
             multisample: Default::default(),
             multiview_mask: None,
+            cache: None,
         });
         let mlaa_edge_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("MLAA edge detection WGSL"),
@@ -915,24 +915,24 @@ impl RenderScale {
             vertex: wgpu::VertexState {
                 module: &mlaa_edge_shader,
                 entry_point: Some("vs"),
-                compilation_options: Default::default(),
                 buffers: &[],
-                cache: None,
+                compilation_options: Default::default(),
             },
             fragment: Some(wgpu::FragmentState {
                 module: &mlaa_edge_shader,
                 entry_point: Some("fs"),
-                compilation_options: Default::default(),
                 targets: &[Some(wgpu::ColorTargetState {
                     format: wgpu::TextureFormat::Rgba8Unorm,
                     blend: None,
                     write_mask: wgpu::ColorWrites::ALL,
                 })],
+                compilation_options: Default::default(),
             }),
             primitive: Default::default(),
             depth_stencil: None,
             multisample: Default::default(),
             multiview_mask: None,
+            cache: None,
         });
         let mlaa_blend_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("MLAA blend layout"),
@@ -975,24 +975,24 @@ impl RenderScale {
             vertex: wgpu::VertexState {
                 module: &mlaa_blend_shader,
                 entry_point: Some("vs"),
-                compilation_options: Default::default(),
                 buffers: &[],
-                cache: None,
+                compilation_options: Default::default(),
             },
             fragment: Some(wgpu::FragmentState {
                 module: &mlaa_blend_shader,
                 entry_point: Some("fs"),
-                compilation_options: Default::default(),
                 targets: &[Some(wgpu::ColorTargetState {
                     format,
                     blend: None,
                     write_mask: wgpu::ColorWrites::ALL,
                 })],
+                compilation_options: Default::default(),
             }),
             primitive: Default::default(),
             depth_stencil: None,
             multisample: Default::default(),
             multiview_mask: None,
+            cache: None,
         });
         let taa_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("TAA temporal resolve layout"),
@@ -1090,14 +1090,12 @@ impl RenderScale {
             vertex: wgpu::VertexState {
                 module: &taa_shader,
                 entry_point: Some("vs"),
-                compilation_options: Default::default(),
                 buffers: &[],
-                cache: None,
+                compilation_options: Default::default(),
             },
             fragment: Some(wgpu::FragmentState {
                 module: &taa_shader,
                 entry_point: Some("fs"),
-                compilation_options: Default::default(),
                 targets: &[
                     Some(wgpu::ColorTargetState {
                         format,
@@ -1110,11 +1108,13 @@ impl RenderScale {
                         write_mask: wgpu::ColorWrites::ALL,
                     }),
                 ],
+                compilation_options: Default::default(),
             }),
             primitive: Default::default(),
             depth_stencil: None,
             multisample: Default::default(),
             multiview_mask: None,
+            cache: None,
         });
         let taa_params = crate::mem_stats::TrackedGpuBuffer::new(
             device.create_buffer(&wgpu::BufferDescriptor {
@@ -1317,6 +1317,7 @@ impl RenderScale {
         let current_view = &source_view;
         let depth_view = depth.create_view(&wgpu::TextureViewDescriptor {
             aspect: wgpu::TextureAspect::All,
+            usage: None,
             ..Default::default()
         });
         let previous_color_view = self.taa_history_color[self.taa_history_index]
@@ -1399,20 +1400,20 @@ impl RenderScale {
                     Some(wgpu::RenderPassColorAttachment {
                         view: &resolved_color_view,
                         resolve_target: None,
-                        depth_slice: None,
                         ops: wgpu::Operations {
                             load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
                             store: wgpu::StoreOp::Store,
                         },
+                        depth_slice: None,
                     }),
                     Some(wgpu::RenderPassColorAttachment {
                         view: &resolved_depth_view,
                         resolve_target: None,
-                        depth_slice: None,
                         ops: wgpu::Operations {
                             load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
                             store: wgpu::StoreOp::Store,
                         },
+                        depth_slice: None,
                     }),
                 ],
                 depth_stencil_attachment: None,
@@ -1430,11 +1431,11 @@ impl RenderScale {
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view: smaa_output_view.as_ref().unwrap_or(target),
                     resolve_target: None,
-                    depth_slice: None,
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
                         store: wgpu::StoreOp::Store,
                     },
+                    depth_slice: None,
                 })],
                 depth_stencil_attachment: None,
                 timestamp_writes: None,
@@ -1508,11 +1509,11 @@ impl RenderScale {
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view: target,
                     resolve_target: None,
-                    depth_slice: None,
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
                         store: wgpu::StoreOp::Store,
                     },
+                    depth_slice: None,
                 })],
                 depth_stencil_attachment: None,
                 timestamp_writes: None,
@@ -1575,11 +1576,11 @@ impl RenderScale {
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view: &edge_view,
                     resolve_target: None,
-                    depth_slice: None,
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
                         store: wgpu::StoreOp::Store,
                     },
+                    depth_slice: None,
                 })],
                 depth_stencil_attachment: None,
                 timestamp_writes: None,
@@ -1596,11 +1597,11 @@ impl RenderScale {
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view: target,
                     resolve_target: None,
-                    depth_slice: None,
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
                         store: wgpu::StoreOp::Store,
                     },
+                    depth_slice: None,
                 })],
                 depth_stencil_attachment: None,
                 timestamp_writes: None,
@@ -1661,6 +1662,7 @@ impl RenderScale {
     pub fn raw_view(&self) -> wgpu::TextureView {
         self.texture().create_view(&wgpu::TextureViewDescriptor {
             format: Some(self.format.remove_srgb_suffix()),
+            usage: None,
             ..Default::default()
         })
     }
@@ -1704,11 +1706,11 @@ impl RenderScale {
                     color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                         view: target,
                         resolve_target: None,
-                        depth_slice: None,
                         ops: wgpu::Operations {
                             load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
                             store: wgpu::StoreOp::Store,
                         },
+                        depth_slice: None,
                     })],
                     depth_stencil_attachment: None,
                     timestamp_writes: None,
@@ -1770,11 +1772,11 @@ impl RenderScale {
                         color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                             view: &scaled_view,
                             resolve_target: None,
-                            depth_slice: None,
                             ops: wgpu::Operations {
                                 load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
                                 store: wgpu::StoreOp::Store,
                             },
+                            depth_slice: None,
                         })],
                         depth_stencil_attachment: None,
                         timestamp_writes: None,
@@ -1823,11 +1825,11 @@ impl RenderScale {
                         color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                             view: target,
                             resolve_target: None,
-                            depth_slice: None,
                             ops: wgpu::Operations {
                                 load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
                                 store: wgpu::StoreOp::Store,
                             },
+                            depth_slice: None,
                         })],
                         depth_stencil_attachment: None,
                         timestamp_writes: None,
@@ -1890,11 +1892,11 @@ impl RenderScale {
                         color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                             view: &mlaa_view,
                             resolve_target: None,
-                            depth_slice: None,
                             ops: wgpu::Operations {
                                 load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
                                 store: wgpu::StoreOp::Store,
                             },
+                            depth_slice: None,
                         })],
                         depth_stencil_attachment: None,
                         timestamp_writes: None,
@@ -1971,11 +1973,11 @@ impl RenderScale {
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view: target,
                     resolve_target: None,
-                    depth_slice: None,
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
                         store: wgpu::StoreOp::Store,
                     },
+                    depth_slice: None,
                 })],
                 depth_stencil_attachment: None,
                 timestamp_writes: None,

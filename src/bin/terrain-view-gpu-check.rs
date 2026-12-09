@@ -221,9 +221,7 @@ fn main() {
     let color_array = array(&device, &queue, 64, 1);
     let color_view = color_array.create_view(&wgpu::TextureViewDescriptor {
         dimension: Some(wgpu::TextureViewDimension::D2Array),
-
         usage: None,
-
         ..Default::default()
     });
     eprintln!("terrain-view: uploading mask page");
@@ -268,9 +266,7 @@ fn main() {
     // the view must be a D2Array even though the page has one layer.
     let mask_view = mask_tex.create_view(&wgpu::TextureViewDescriptor {
         dimension: Some(wgpu::TextureViewDimension::D2Array),
-
         usage: None,
-
         ..Default::default()
     });
 
@@ -375,31 +371,31 @@ fn main() {
             vertex: wgpu::VertexState {
                 module: &terrain,
                 entry_point: Some(entry),
-                compilation_options: Default::default(),
                 buffers: &[Some(wgpu::VertexBufferLayout {
                     array_stride: if far { 16 } else { 60 },
                     step_mode: wgpu::VertexStepMode::Vertex,
                     attributes: if far { &FAR } else { &NEAR },
                 })],
+                compilation_options: Default::default(),
             },
             fragment: Some(wgpu::FragmentState {
                 module: &terrain,
                 entry_point: Some("fs"),
-                compilation_options: Default::default(),
                 targets: &[Some(wgpu::ColorTargetState {
                     format: wgpu::TextureFormat::Rgba8Unorm,
                     blend: None,
                     write_mask: wgpu::ColorWrites::ALL,
                 })],
+                compilation_options: Default::default(),
             }),
             primitive: wgpu::PrimitiveState {
                 cull_mode: None,
+                multiview_mask: None,
+                cache: None,
                 ..Default::default()
             },
             depth_stencil: None,
             multisample: Default::default(),
-            multiview_mask: None,
-            cache: None,
         })
     };
     let near_pipe = pipeline("vs", false);
@@ -445,11 +441,11 @@ fn main() {
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view: &target.view,
                     resolve_target: None,
-                    depth_slice: None,
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
                         store: wgpu::StoreOp::Store,
                     },
+                    depth_slice: None,
                 })],
                 depth_stencil_attachment: None,
                 timestamp_writes: None,
@@ -794,6 +790,7 @@ fn read_back(device: &wgpu::Device, queue: &wgpu::Queue, source: &wgpu::Buffer) 
     let bytes = slice
         .get_mapped_range()
         .expect("mapped buffer range")
+        .expect("mapped buffer range")
         .to_vec();
     drop(slice);
     staging.unmap();
@@ -848,6 +845,7 @@ fn read_target(device: &wgpu::Device, target: &Target) -> Vec<u8> {
     rx.recv().unwrap().unwrap();
     let bytes = slice
         .get_mapped_range()
+        .expect("mapped buffer range")
         .expect("mapped buffer range")
         .to_vec();
     drop(slice);
@@ -1086,18 +1084,18 @@ fn check_color_wrap(device: &wgpu::Device, queue: &wgpu::Queue) {
         vertex: wgpu::VertexState {
             module: &shader,
             entry_point: Some("vs"),
-            compilation_options: Default::default(),
             buffers: &[],
+            compilation_options: Default::default(),
         },
         fragment: Some(wgpu::FragmentState {
             module: &shader,
             entry_point: Some("fs"),
-            compilation_options: Default::default(),
             targets: &[Some(wgpu::ColorTargetState {
                 format: wgpu::TextureFormat::Rgba8Unorm,
                 blend: None,
                 write_mask: wgpu::ColorWrites::ALL,
             })],
+            compilation_options: Default::default(),
         }),
         primitive: Default::default(),
         depth_stencil: None,
@@ -1127,17 +1125,16 @@ fn check_color_wrap(device: &wgpu::Device, queue: &wgpu::Queue) {
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                 view: &target.view,
                 resolve_target: None,
-                depth_slice: None,
                 ops: wgpu::Operations {
                     load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
                     store: wgpu::StoreOp::Store,
                 },
+                depth_slice: None,
             })],
             depth_stencil_attachment: None,
             timestamp_writes: None,
             occlusion_query_set: None,
             multiview_mask: None,
-            cache: None,
         });
         pass.set_pipeline(&pipeline);
         pass.set_bind_group(0, &bind, &[]);

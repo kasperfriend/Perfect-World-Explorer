@@ -443,9 +443,7 @@ impl TrackedTexture {
             dimension: Some(wgpu::TextureViewDimension::D2Array),
             base_array_layer: 0,
             array_layer_count: Some(1),
-
             usage: None,
-
             ..Default::default()
         })
     }

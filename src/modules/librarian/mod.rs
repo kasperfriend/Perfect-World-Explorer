@@ -98,7 +98,7 @@ fn npc_comparison_grid(
     let mut remove = None;
     let mut jump = None;
     egui::ScrollArea::both()
-        .id_source("librarian_npc_compare")
+        .id_salt("librarian_npc_compare")
         .show(ui, |ui| {
             egui::Grid::new("librarian_npc_comparison_grid")
                 .striped(true)
@@ -690,7 +690,7 @@ impl State {
         ui.label(format!("{} matching items", indices.len()));
         ui.columns(2, |columns| {
             egui::ScrollArea::vertical()
-                .id_source("librarian_items")
+                .id_salt("librarian_items")
                 .show_rows(&mut columns[0], 23., indices.len(), |ui, range| {
                     for row in range {
                         let index = indices[row];
@@ -719,7 +719,7 @@ impl State {
                     }
                 });
             egui::ScrollArea::vertical()
-                .id_source("librarian_details")
+                .id_salt("librarian_details")
                 .show(&mut columns[1], |ui| {
                     if let Some(index) = self.selected {
                         let item = &self.database.items[index];
@@ -1071,7 +1071,7 @@ impl State {
         ui.label(format!("{} matching templates", indices.len()));
         ui.columns(2, |columns| {
             egui::ScrollArea::vertical()
-                .id_source("librarian_npcs")
+                .id_salt("librarian_npcs")
                 .show_rows(&mut columns[0], 23., indices.len(), |ui, range| {
                     for row in range {
                         let index = indices[row];
@@ -1092,7 +1092,7 @@ impl State {
                     }
                 });
             egui::ScrollArea::vertical()
-                .id_source("librarian_npc_details")
+                .id_salt("librarian_npc_details")
                 .show(&mut columns[1], |ui| self.npc_details_ui(ui));
         });
     }
@@ -1336,7 +1336,7 @@ impl State {
         let mut jump = None;
         let mut swap = None;
         egui::ScrollArea::both()
-            .id_source("librarian_compare")
+            .id_salt("librarian_compare")
             .show(ui, |ui| {
                 for category in Category::ALL {
                     let columns =

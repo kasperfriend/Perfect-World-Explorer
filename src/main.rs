@@ -4618,6 +4618,7 @@ fn diagnose_adapter() -> Option<GpuFacts> {
         power_preference: wgpu::PowerPreference::HighPerformance,
         compatible_surface: None,
         force_fallback_adapter: false,
+        apply_limit_buckets: false,
     }))?;
     let info = adapter.get_info();
     Some(GpuFacts::from_parts(

@@ -1162,23 +1162,17 @@ impl TerrainGpu {
         );
         let tv = tex.create_view(&wgpu::TextureViewDescriptor {
             dimension: Some(wgpu::TextureViewDimension::D2Array),
-
             usage: None,
-
             ..Default::default()
         });
         let small_view = small_tex.create_view(&wgpu::TextureViewDescriptor {
             dimension: Some(wgpu::TextureViewDimension::D2Array),
-
             usage: None,
-
             ..Default::default()
         });
         let full_view = full_tex.create_view(&wgpu::TextureViewDescriptor {
             dimension: Some(wgpu::TextureViewDimension::D2Array),
-
             usage: None,
-
             ..Default::default()
         });
         let native_views: Vec<_> = native_textures
@@ -1186,18 +1180,14 @@ impl TerrainGpu {
             .map(|t| {
                 t.create_view(&wgpu::TextureViewDescriptor {
                     dimension: Some(wgpu::TextureViewDimension::D2Array),
-
                     usage: None,
-
                     ..Default::default()
                 })
             })
             .collect();
         let light_view = lighttex.create_view(&wgpu::TextureViewDescriptor {
             dimension: Some(wgpu::TextureViewDimension::D2Array),
-
             usage: None,
-
             ..Default::default()
         });
         // These are repeating colour-layer UVs, not mask-stage coordinates.
@@ -1407,24 +1397,24 @@ impl TerrainGpu {
                 vertex: wgpu::VertexState {
                     module: &shader,
                     entry_point: Some("vs"),
-                    compilation_options: Default::default(),
                     buffers: &[Some(wgpu::VertexBufferLayout {
                         array_stride: std::mem::size_of::<Vertex>() as u64,
                         step_mode: wgpu::VertexStepMode::Vertex,
                         attributes: &ATTR,
-                        cache: None,
                     })],
+                    compilation_options: Default::default(),
                 },
                 fragment: Some(wgpu::FragmentState {
                     module: &shader,
                     entry_point: Some("fs"),
-                    compilation_options: Default::default(),
                     targets: &targets,
+                    compilation_options: Default::default(),
                 }),
                 primitive: primitive_state(),
                 depth_stencil: Some(depth_state()),
                 multisample: Default::default(),
                 multiview_mask: None,
+                cache: None,
             });
             const FAR_ATTR: [wgpu::VertexAttribute; 2] =
                 wgpu::vertex_attr_array![0=>Float32x3,1=>Snorm8x4];
@@ -1435,24 +1425,24 @@ impl TerrainGpu {
                 vertex: wgpu::VertexState {
                     module: &shader,
                     entry_point: Some("vs_far"),
-                    compilation_options: Default::default(),
                     buffers: &[Some(wgpu::VertexBufferLayout {
                         array_stride: std::mem::size_of::<FarVertex>() as u64,
                         step_mode: wgpu::VertexStepMode::Vertex,
                         attributes: &FAR_ATTR,
-                        cache: None,
                     })],
+                    compilation_options: Default::default(),
                 },
                 fragment: Some(wgpu::FragmentState {
                     module: &shader,
                     entry_point: Some("fs"),
-                    compilation_options: Default::default(),
                     targets: &far_targets,
+                    compilation_options: Default::default(),
                 }),
                 primitive: primitive_state(),
                 depth_stencil: Some(depth_state()),
                 multisample: Default::default(),
                 multiview_mask: None,
+                cache: None,
             });
 
             let cull_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -1517,8 +1507,9 @@ impl TerrainGpu {
                     label: Some("clear terrain indirect command buffer"),
                     layout: Some(&cull_pipeline_layout),
                     module: &cull_shader,
-                    compilation_options: Default::default(),
                     entry_point: Some("clear"),
+                    compilation_options: Default::default(),
+                    cache: None,
                 },
             ));
             let cull_pipeline = std::sync::Arc::new(device.create_compute_pipeline(
@@ -1526,8 +1517,9 @@ impl TerrainGpu {
                     label: Some("compact visible terrain block commands"),
                     layout: Some(&cull_pipeline_layout),
                     module: &cull_shader,
-                    compilation_options: Default::default(),
                     entry_point: Some("cull"),
+                    compilation_options: Default::default(),
+                    cache: None,
                 },
             ));
             std::sync::Arc::new(TerrainGpuShared {
@@ -2651,9 +2643,7 @@ fn upload_masks(
     );
     let mv = masktex.create_view(&wgpu::TextureViewDescriptor {
         dimension: Some(wgpu::TextureViewDimension::D2Array),
-
         usage: None,
-
         ..Default::default()
     });
     let metadata_bytes = info_data.len() * std::mem::size_of::<MaskInfoGpu>()
@@ -3114,6 +3104,9 @@ mod tests {
                 label: Some("terrain texture array pool test"),
                 required_features: wgpu::Features::empty(),
                 required_limits: wgpu::Limits::default(),
+                experimental_features: wgpu::ExperimentalFeatures::disabled(),
+                memory_hints: wgpu::MemoryHints::Performance,
+                trace: wgpu::Trace::Off,
             }))
         else {
             eprintln!("skipping GPU-backed terrain test: adapter could not create a device");
@@ -3196,6 +3189,9 @@ mod tests {
                 label: Some("terrain culling parity test"),
                 required_features: wgpu::Features::empty(),
                 required_limits: wgpu::Limits::default(),
+                experimental_features: wgpu::ExperimentalFeatures::disabled(),
+                memory_hints: wgpu::MemoryHints::Performance,
+                trace: wgpu::Trace::Off,
             }))
         else {
             eprintln!("skipping GPU-backed terrain test: adapter could not create a device");
@@ -3330,15 +3326,17 @@ mod tests {
             label: Some("terrain culling parity clear"),
             layout: Some(&pipeline_layout),
             module: &shader,
-            compilation_options: Default::default(),
             entry_point: Some("clear"),
+            compilation_options: Default::default(),
+            cache: None,
         });
         let cull = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
             label: Some("terrain culling parity compact"),
             layout: Some(&pipeline_layout),
             module: &shader,
-            compilation_options: Default::default(),
             entry_point: Some("cull"),
+            compilation_options: Default::default(),
+            cache: None,
         });
         let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("terrain culling parity resources"),
@@ -3409,6 +3407,7 @@ mod tests {
         let bytes = readback
             .slice(..)
             .get_mapped_range()
+            .expect("mapped buffer range")
             .expect("mapped buffer range")
             .to_vec();
         readback.unmap();
@@ -3584,6 +3583,9 @@ mod tests {
             label: Some("cutoff residency test"),
             required_features: wgpu::Features::empty(),
             required_limits: wgpu::Limits::default(),
+            experimental_features: wgpu::ExperimentalFeatures::disabled(),
+            memory_hints: wgpu::MemoryHints::Performance,
+            trace: wgpu::Trace::Off,
         }))
         .unwrap();
         device.push_error_scope(wgpu::ErrorFilter::Validation);
@@ -3634,6 +3636,7 @@ mod tests {
             let bytes = out
                 .slice(..)
                 .get_mapped_range()
+                .expect("mapped buffer range")
                 .expect("mapped buffer range")
                 .to_vec();
             out.unmap();

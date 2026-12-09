@@ -509,7 +509,7 @@ impl Raywatcher {
         );
         ui.horizontal(|ui| {
             ui.label("Sun shaft quality");
-            egui::ComboBox::from_id_source("raywatcher_canopy_quality")
+            egui::ComboBox::from_id_salt("raywatcher_canopy_quality")
                 .selected_text(settings.canopy_sun_quality.label())
                 .show_ui(ui, |ui| {
                     for quality in canopy::ShaftQuality::ALL {
@@ -561,7 +561,7 @@ impl Raywatcher {
         );
         ui.horizontal(|ui| {
             ui.label("Fog resolution");
-            egui::ComboBox::from_id_source("raywatcher_canopy_resolution")
+            egui::ComboBox::from_id_salt("raywatcher_canopy_resolution")
                 .selected_text(match settings.canopy_resolution_scale {
                     1 => "Full (1:1)",
                     2 => "Half (1/2)",

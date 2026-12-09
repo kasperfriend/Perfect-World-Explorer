@@ -43,6 +43,7 @@ fn main() {
         power_preference: wgpu::PowerPreference::LowPower,
         force_fallback_adapter: true,
         compatible_surface: None,
+        apply_limit_buckets: false,
     }))
     .expect("no fallback GPU adapter");
     println!("Hi-Z GPU check adapter: {:?}", adapter.get_info());
@@ -50,6 +51,9 @@ fn main() {
         label: Some("Hi-Z regression device"),
         required_features: wgpu::Features::empty(),
         required_limits: wgpu::Limits::downlevel_defaults(),
+        experimental_features: wgpu::ExperimentalFeatures::disabled(),
+        memory_hints: wgpu::MemoryHints::Performance,
+        trace: wgpu::Trace::Off,
     }))
     .expect("failed to create Hi-Z regression device");
 
@@ -78,14 +82,14 @@ fn main() {
         vertex: wgpu::VertexState {
             module: &module,
             entry_point: Some("vs"),
-            compilation_options: Default::default(),
             buffers: &[],
+            compilation_options: Default::default(),
         },
         fragment: Some(wgpu::FragmentState {
             module: &module,
             entry_point: Some("fs"),
-            compilation_options: Default::default(),
             targets: &[],
+            compilation_options: Default::default(),
         }),
         primitive: wgpu::PrimitiveState::default(),
         depth_stencil: Some(wgpu::DepthStencilState {
@@ -97,6 +101,7 @@ fn main() {
         }),
         multisample: Default::default(),
         multiview_mask: None,
+        cache: None,
     });
 
     let pyramid = hiz::Pyramid::new(&device, WIDTH, HEIGHT).expect("Hi-Z allocation failed");
@@ -186,7 +191,10 @@ fn main() {
     rx.recv()
         .expect("readback callback dropped")
         .expect("Hi-Z readback mapping failed");
-    let bytes = slice.get_mapped_range().to_vec();
+    let bytes = slice
+        .get_mapped_range()
+        .expect("mapped buffer range")
+        .to_vec();
     let expected = [(13u32, 7u32), (6, 3), (3, 1), (1, 1)];
     assert_eq!(pyramid.levels().len(), expected.len());
     for (index, (level, (width, height))) in pyramid.levels().iter().zip(expected).enumerate() {
@@ -284,7 +292,10 @@ fn main() {
         .recv()
         .expect("half-resolution readback callback dropped")
         .expect("half-resolution Hi-Z mapping failed");
-    let half_bytes = half_slice.get_mapped_range().to_vec();
+    let half_bytes = half_slice
+        .get_mapped_range()
+        .expect("mapped buffer range")
+        .to_vec();
     for (index, (level, (width, height))) in half.levels().iter().zip(half_expected).enumerate() {
         assert_eq!(
             (level.width, level.height),

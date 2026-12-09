@@ -1297,18 +1297,20 @@ impl Draw {
                 vertex: wgpu::VertexState {
                     module: &self.shader,
                     entry_point: Some(if key.pull { "vs_quad" } else { "vs" }),
-                    compilation_options: Default::default(),
                     buffers: &buffers,
+                    compilation_options: Default::default(),
                 },
                 fragment: Some(wgpu::FragmentState {
                     module: &self.shader,
                     entry_point: Some(if key.motion { "cover" } else { "fs" }),
-                    compilation_options: Default::default(),
                     targets: &targets,
+                    compilation_options: Default::default(),
                 }),
                 primitive: wgpu::PrimitiveState {
                     topology: wgpu::PrimitiveTopology::TriangleList,
                     cull_mode: None,
+                    multiview_mask: None,
+                    cache: None,
                     ..Default::default()
                 },
                 depth_stencil: self.depth.map(|(format, compare)| wgpu::DepthStencilState {
@@ -1329,7 +1331,6 @@ impl Draw {
                     bias: Default::default(),
                 }),
                 multisample: Default::default(),
-                multiview_mask: None,
             }),
         )
     }
@@ -1709,7 +1710,6 @@ mod tests {
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view: &view,
                     resolve_target: None,
-                    depth_slice: None,
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Clear(wgpu::Color {
                             r: background,
@@ -1719,6 +1719,7 @@ mod tests {
                         }),
                         store: wgpu::StoreOp::Store,
                     },
+                    depth_slice: None,
                 })],
                 depth_stencil_attachment: None,
                 timestamp_writes: None,
@@ -1909,11 +1910,11 @@ mod tests {
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view: &colour,
                     resolve_target: None,
-                    depth_slice: None,
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
                         store: wgpu::StoreOp::Store,
                     },
+                    depth_slice: None,
                 })],
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                     view: &depth_view,
@@ -1936,20 +1937,20 @@ mod tests {
                     Some(wgpu::RenderPassColorAttachment {
                         view: &motion_view,
                         resolve_target: None,
-                        depth_slice: None,
                         ops: wgpu::Operations {
                             load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
                             store: wgpu::StoreOp::Store,
                         },
+                        depth_slice: None,
                     }),
                     Some(wgpu::RenderPassColorAttachment {
                         view: &coverage_view,
                         resolve_target: None,
-                        depth_slice: None,
                         ops: wgpu::Operations {
                             load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
                             store: wgpu::StoreOp::Store,
                         },
+                        depth_slice: None,
                     }),
                 ],
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
@@ -2006,6 +2007,7 @@ mod tests {
             receiver.recv().unwrap().unwrap();
             let bytes = slice
                 .get_mapped_range()
+                .expect("mapped buffer range")
                 .expect("mapped buffer range")
                 .to_vec();
             buffer.unmap();

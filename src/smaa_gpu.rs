@@ -197,24 +197,24 @@ fn pipeline(
         vertex: wgpu::VertexState {
             module: &shader,
             entry_point: Some("vertexMain"),
-            compilation_options: Default::default(),
             buffers: &[],
-            cache: None,
+            compilation_options: Default::default(),
         },
         fragment: Some(wgpu::FragmentState {
             module: &shader,
             entry_point: Some("fragmentMain"),
-            compilation_options: Default::default(),
             targets: &[Some(wgpu::ColorTargetState {
                 format,
                 blend: None,
                 write_mask: wgpu::ColorWrites::ALL,
             })],
+            compilation_options: Default::default(),
         }),
         primitive: Default::default(),
         depth_stencil: None,
         multisample: Default::default(),
         multiview_mask: None,
+        cache: None,
     })
 }
 
@@ -329,16 +329,16 @@ impl SmaaGpu {
             address_mode_v: wgpu::AddressMode::ClampToEdge,
             mag_filter: wgpu::FilterMode::Nearest,
             min_filter: wgpu::FilterMode::Nearest,
-            mipmap_filter: wgpu::FilterMode::Nearest,
+            mipmap_filter: wgpu::MipmapFilterMode::Nearest,
             ..Default::default()
         });
         let linear_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("SMAA linear sampler"),
             address_mode_u: wgpu::AddressMode::ClampToEdge,
             address_mode_v: wgpu::AddressMode::ClampToEdge,
-            mag_filter: wgpu::MipmapFilterMode::Linear,
-            min_filter: wgpu::MipmapFilterMode::Linear,
-            mipmap_filter: wgpu::FilterMode::Nearest,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Nearest,
             ..Default::default()
         });
         let area_texture = lookup_texture(device, queue, AREA_B64, "SMAA reference area lookup")?;
@@ -511,11 +511,11 @@ impl SmaaGpu {
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view,
                     resolve_target: None,
-                    depth_slice: None,
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
                         store: wgpu::StoreOp::Store,
                     },
+                    depth_slice: None,
                 })],
                 depth_stencil_attachment: None,
                 timestamp_writes: None,
@@ -594,12 +594,16 @@ mod tests {
             power_preference: wgpu::PowerPreference::LowPower,
             compatible_surface: None,
             force_fallback_adapter: true,
+            apply_limit_buckets: false,
         }))
         .expect("software Vulkan adapter (lavapipe)");
         pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("AA software-Vulkan regression device"),
             required_features: wgpu::Features::empty(),
             required_limits: wgpu::Limits::downlevel_defaults(),
+            experimental_features: wgpu::ExperimentalFeatures::disabled(),
+            memory_hints: wgpu::MemoryHints::Performance,
+            trace: wgpu::Trace::Off,
         }))
         .expect("AA software-Vulkan device")
     }
@@ -671,6 +675,7 @@ mod tests {
             .expect("readback map");
         let bytes = slice
             .get_mapped_range()
+            .expect("mapped buffer range")
             .expect("mapped buffer range")
             .to_vec();
         buffer.unmap();

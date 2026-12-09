@@ -234,7 +234,7 @@ impl Modules {
                 ui.heading("Installed modules");
                 ui.separator();
                 egui::ScrollArea::vertical()
-                    .id_source("installed_module_list")
+                    .id_salt("installed_module_list")
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         for (index, installed) in self.packages.packages.iter().enumerate() {
@@ -281,7 +281,7 @@ impl Modules {
             .show_inside(ui, |ui| {
                 let width = ui.available_width();
                 egui::ScrollArea::vertical()
-                    .id_source("selected_module_description")
+                    .id_salt("selected_module_description")
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         // Cap the content at the pane's existing width. Long

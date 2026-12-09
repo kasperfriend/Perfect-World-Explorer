@@ -332,14 +332,12 @@ fn pipeline(
             vertex: wgpu::VertexState {
                 module: shader,
                 entry_point: Some("vs"),
-                compilation_options: Default::default(),
                 buffers: &buffers,
-                cache: None,
+                compilation_options: Default::default(),
             },
             fragment: Some(wgpu::FragmentState {
                 module: shader,
                 entry_point: Some("fs"),
-                compilation_options: Default::default(),
                 targets: &[Some(wgpu::ColorTargetState {
                     format,
                     blend: Some(wgpu::BlendState {
@@ -348,9 +346,12 @@ fn pipeline(
                     }),
                     write_mask: wgpu::ColorWrites::ALL,
                 })],
+                compilation_options: Default::default(),
             }),
             primitive: wgpu::PrimitiveState {
                 cull_mode: None,
+                multiview_mask: None,
+                cache: None,
                 ..Default::default()
             },
             depth_stencil: depth.map(|(format, compare)| wgpu::DepthStencilState {
@@ -365,7 +366,6 @@ fn pipeline(
                 bias: Default::default(),
             }),
             multisample: Default::default(),
-            multiview_mask: None,
         }),
     )
 }
@@ -416,6 +416,9 @@ mod tests {
             label: None,
             required_features: wgpu::Features::empty(),
             required_limits: wgpu::Limits::downlevel_defaults().using_resolution(adapter.limits()),
+            experimental_features: wgpu::ExperimentalFeatures::disabled(),
+            memory_hints: wgpu::MemoryHints::Performance,
+            trace: wgpu::Trace::Off,
         }))
         .unwrap();
         let vertex = |position, uv| gfx_decal::Vertex {
@@ -489,15 +492,15 @@ mod tests {
                             g: 0.4,
                             b: 0.6,
                             a: 1.,
-                            depth_slice: None,
-                            multiview_mask: None,
                         }),
                         store: wgpu::StoreOp::Store,
                     },
+                    depth_slice: None,
                 })],
                 depth_stencil_attachment: None,
                 timestamp_writes: None,
                 occlusion_query_set: None,
+                multiview_mask: None,
             });
             draw.draw_quads(&mut pass);
         }

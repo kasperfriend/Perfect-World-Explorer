@@ -309,6 +309,7 @@ impl Target {
         let data = slice
             .get_mapped_range()
             .expect("mapped buffer range")
+            .expect("mapped buffer range")
             .to_vec();
         data
     }
@@ -354,9 +355,7 @@ impl Target {
             // sRGB-sampling view and performs its own display conversion.
             &color.create_view(&wgpu::TextureViewDescriptor {
                 format: Some(wgpu::TextureFormat::Rgba8UnormSrgb),
-
                 usage: None,
-
                 ..Default::default()
             }),
             wgpu::FilterMode::Linear,
@@ -381,11 +380,10 @@ impl Target {
                         g: 0.21,
                         b: 0.25,
                         a: 1.,
-                        depth_slice: None,
-                        multiview_mask: None,
                     }),
                     store: wgpu::StoreOp::Store,
                 },
+                depth_slice: None,
             })],
             depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                 view: &self.depth_view,
@@ -397,6 +395,7 @@ impl Target {
             }),
             timestamp_writes: None,
             occlusion_query_set: None,
+            multiview_mask: None,
         })
     }
 }
@@ -951,6 +950,9 @@ mod tests {
             label: Some("Librarian sRGB preview regression"),
             required_features: wgpu::Features::empty(),
             required_limits: wgpu::Limits::downlevel_defaults(),
+            experimental_features: wgpu::ExperimentalFeatures::disabled(),
+            memory_hints: wgpu::MemoryHints::Performance,
+            trace: wgpu::Trace::Off,
         }))
         .unwrap();
         let mut renderer =
@@ -1010,9 +1012,8 @@ mod tests {
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
                         store: wgpu::StoreOp::Store,
-                        depth_slice: None,
-                        multiview_mask: None,
                     },
+                    depth_slice: None,
                 })],
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                     view: &depth,
@@ -1024,6 +1025,7 @@ mod tests {
                 }),
                 timestamp_writes: None,
                 occlusion_query_set: None,
+                multiview_mask: None,
             });
             draw.draw(&mut pass);
         }
@@ -1052,6 +1054,9 @@ mod tests {
             label: Some("Librarian client preview test"),
             required_features: wgpu::Features::empty(),
             required_limits: wgpu::Limits::downlevel_defaults(),
+            experimental_features: wgpu::ExperimentalFeatures::disabled(),
+            memory_hints: wgpu::MemoryHints::Performance,
+            trace: wgpu::Trace::Off,
         }))
         .expect("device");
         let format = wgpu::TextureFormat::Bgra8UnormSrgb;

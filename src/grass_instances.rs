@@ -298,7 +298,6 @@ impl Gpu {
             vertex: wgpu::VertexState {
                 module: &module,
                 entry_point: Some("vs"),
-                compilation_options: Default::default(),
                 buffers: &[
                     Some(wgpu::VertexBufferLayout {
                         array_stride: std::mem::size_of::<GrassVertex>() as u64,
@@ -311,19 +310,22 @@ impl Gpu {
                         attributes: &INSTANCE,
                     }),
                 ],
+                compilation_options: Default::default(),
             },
             fragment: Some(wgpu::FragmentState {
                 module: &module,
                 entry_point: Some("fs"),
-                compilation_options: Default::default(),
                 targets: &[Some(wgpu::ColorTargetState {
                     format,
                     blend: None,
                     write_mask: wgpu::ColorWrites::ALL,
                 })],
+                compilation_options: Default::default(),
             }),
             primitive: wgpu::PrimitiveState {
                 cull_mode: None,
+                multiview_mask: None,
+                cache: None,
                 ..Default::default()
             },
             depth_stencil: Some(wgpu::DepthStencilState {
@@ -334,8 +336,6 @@ impl Gpu {
                 bias: Default::default(),
             }),
             multisample: Default::default(),
-            multiview_mask: None,
-            cache: None,
         });
         let (vertices, indices, instances, args, batches) = Self::buffers(device, data);
         Self {

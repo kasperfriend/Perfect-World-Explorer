@@ -183,11 +183,11 @@ fn check(device: &wgpu::Device, queue: &wgpu::Queue, draw: &dyn TestDraw, expect
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                 view: &view,
                 resolve_target: None,
-                depth_slice: None,
                 ops: wgpu::Operations {
                     load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
                     store: wgpu::StoreOp::Store,
                 },
+                depth_slice: None,
             })],
             depth_stencil_attachment: depth_view.as_ref().map(|view| {
                 wgpu::RenderPassDepthStencilAttachment {

@@ -1896,7 +1896,7 @@ Rad_2D: 0\nCtrlMethodCount: 0\n";
         assert!(grid.query([1., 2., 3.], 1.).is_none());
         // The attachment survives region suppression and is dropped with the
         // owner, so a destroyed parent cannot keep a light alive.
-        assert_eq!(manager.attachment(1), Some(Some(moved)));
+        assert_eq!(manager.attachment(1), Some(moved));
         assert!(manager.remove(1, &mut publications));
         assert_eq!(manager.attachment(1), None);
         assert!(!manager.set_attachment(1, Some(translation(0., 0., 0.))));

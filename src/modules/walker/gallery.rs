@@ -276,7 +276,7 @@ impl Gallery {
         let chosen: Vec<String> = self.matches.clone();
         if !chosen.is_empty() {
             egui::ScrollArea::vertical()
-                .id_source("gallery_matches")
+                .id_salt("gallery_matches")
                 .max_height(180.)
                 .show(ui, |ui| {
                     for path in chosen {

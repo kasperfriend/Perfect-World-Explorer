@@ -84,8 +84,8 @@ fn main() {
         vertex: wgpu::VertexState {
             module: &module,
             entry_point: Some("test_vs"),
-            compilation_options: Default::default(),
             buffers: &[],
+            compilation_options: Default::default(),
         },
         fragment: Some(wgpu::FragmentState {
             module: &module,
@@ -94,12 +94,12 @@ fn main() {
             // an alpha-test cutout, not a SRCALPHA blend (see gpu.rs). A blend
             // here let transparent texels write depth and broke the water pass
             // and stacked canopies.
-            compilation_options: Default::default(),
             targets: &[Some(wgpu::ColorTargetState {
                 format: wgpu::TextureFormat::Rgba8Unorm,
                 blend: None,
                 write_mask: wgpu::ColorWrites::ALL,
             })],
+            compilation_options: Default::default(),
         }),
         primitive: Default::default(),
         depth_stencil: None,
@@ -197,11 +197,11 @@ fn main() {
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view: &view,
                     resolve_target: None,
-                    depth_slice: None,
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
                         store: wgpu::StoreOp::Store,
                     },
+                    depth_slice: None,
                 })],
                 depth_stencil_attachment: None,
                 timestamp_writes: None,
@@ -231,7 +231,8 @@ fn main() {
         d.poll(wgpu::PollType::Wait {
             submission_index: None,
             timeout: None,
-        });
+        })
+        .unwrap();
         rx.recv().unwrap().unwrap();
         let bytes = slice.get_mapped_range().expect("mapped buffer range");
         let reds: Vec<u8> = (0..6).map(|i| bytes[(8 * 128 + i * 16 + 8) * 4]).collect();

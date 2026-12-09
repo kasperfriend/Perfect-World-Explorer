@@ -287,9 +287,7 @@ impl ModelTextureArray {
             dimension: Some(wgpu::TextureViewDimension::D2Array),
             base_array_layer: 0,
             array_layer_count: Some(layers),
-
             usage: None,
-
             ..Default::default()
         });
         Ok(Self {
@@ -656,16 +654,14 @@ impl GpuAnimationSampler {
         });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("GPU keyframe interpolation pipeline layout"),
-            bind_group_layouts: &[Some(Some(&layout))],
+            bind_group_layouts: &[Some(&layout)],
             immediate_size: 0,
         });
         let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
             label: Some("GPU keyframe interpolation pipeline"),
             layout: Some(&pipeline_layout),
             module: &shader,
-            compilation_options: Default::default(),
             entry_point: Some("sample"),
-            cache: None,
             compilation_options: Default::default(),
             cache: None,
         });
