@@ -2100,7 +2100,10 @@ impl Draw {
         index: usize,
         set_pipeline: bool,
     ) {
-        let (Some(receiver), Some(mesh)) = (&self.alpha_receiver, self.meshes.get(index).and_then(Option::as_ref)) else {
+        let (Some(receiver), Some(mesh)) = (
+            &self.alpha_receiver,
+            self.meshes.get(index).and_then(Option::as_ref),
+        ) else {
             return;
         };
         let slot = self.active_uniform_slot.load(Ordering::Relaxed) as usize;

@@ -644,7 +644,8 @@ impl Raywatcher {
                 let available = self.availability.get(provider);
                 let response = ui.add_enabled(
                     available || provider == RayReconstruction::Off,
-                    egui::Button::new(provider.label(),).selected(settings.reconstruction == provider),
+                    egui::Button::new(provider.label())
+                        .selected(settings.reconstruction == provider),
                 );
                 if response.clicked() {
                     settings.reconstruction = provider;

@@ -118,9 +118,9 @@ fn decode_dxr_pso_cache(key: u64, bytes: &[u8]) -> Option<&[u8]> {
     Some(&bytes[DXR_PSO_CACHE_HEADER_BYTES..])
 }
 
+use std::sync::Arc;
 #[cfg(not(windows))]
 use windows::core::Interface as _;
-use std::sync::Arc;
 
 #[cfg(not(windows))]
 use super::bvh::SceneGeometry;
@@ -217,12 +217,12 @@ impl DxrTracer {
 
 #[cfg(windows)]
 mod imp {
-    use windows::core::Interface as _;
     use std::ffi::c_void;
     use std::io::Write;
     use std::mem::{size_of, zeroed};
     use std::ptr::{null, null_mut};
     use std::sync::Arc;
+    use windows::core::Interface as _;
 
     use winapi::shared::dxgiformat::{
         DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R32G32B32A32_FLOAT,
@@ -820,7 +820,9 @@ mod imp {
             );
         }
         let raw_device = unsafe {
-            device.as_hal::<wgpu_hal::dx12::Api>().map(|hal_device| hal_device.raw_device().clone())
+            device
+                .as_hal::<wgpu_hal::dx12::Api>()
+                .map(|hal_device| hal_device.raw_device().clone())
         };
         let Some(raw_device) = raw_device else {
             return (
@@ -855,9 +857,7 @@ mod imp {
                 )),
             );
         }
-        match unsafe {
-            com_query_interface(raw_device.as_raw(), &IID_ID3D12_DEVICE5)
-        } {
+        match unsafe { com_query_interface(raw_device.as_raw(), &IID_ID3D12_DEVICE5) } {
             Ok(dev5) => {
                 unsafe { com_release(dev5) };
                 (true, None)
@@ -1309,7 +1309,18 @@ mod imp {
             // Acquire the exact D3D12 device/queue wgpu created for this device.
             // wgpu 0.19 exposes HAL handles through its callback-based as_hal API.
             let (raw_device, raw_queue) = unsafe {
-                device.as_hal::<wgpu_hal::dx12::Api>().map(|hal_device| unsafe { (d3d12::Device::from_raw(hal_device.raw_device().as_raw() as *mut d12::ID3D12Device), d3d12::CommandQueue::from_raw(hal_device.raw_queue().as_raw() as *mut d12::ID3D12CommandQueue)) })
+                device
+                    .as_hal::<wgpu_hal::dx12::Api>()
+                    .map(|hal_device| unsafe {
+                        (
+                            d3d12::Device::from_raw(
+                                hal_device.raw_device().as_raw() as *mut d12::ID3D12Device
+                            ),
+                            d3d12::CommandQueue::from_raw(
+                                hal_device.raw_queue().as_raw() as *mut d12::ID3D12CommandQueue
+                            ),
+                        )
+                    })
             }
             .ok_or_else(|| "DXR requires a wgpu DX12 device".to_string())?;
             let dev_ptr = raw_device.as_mut_ptr() as *mut c_void;

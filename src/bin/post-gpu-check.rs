@@ -162,7 +162,7 @@ fn main() {
             })
             .unwrap();
         rx.recv().unwrap().unwrap();
-        let data = sl.get_mapped_range().expect("mapped buffer range");
+        let data = sl.get_mapped_range();
         let start = (32 * 64 + 32) * 4;
         let pixel = [data[start], data[start + 1], data[start + 2]];
         drop(data);
@@ -303,7 +303,7 @@ struct O {@builtin(position) p:vec4<f32>,@location(0) uv:vec2<f32>};
         })
         .unwrap();
     rx.recv().unwrap().unwrap();
-    let bytes = sl.get_mapped_range().expect("mapped buffer range");
+    let bytes = sl.get_mapped_range();
     let uv = [32.5f32 / 64., 32.5 / 64.];
     let bump_uv = [uv[0] * 3., uv[1] * 3. + time * 0.5];
     let p = [

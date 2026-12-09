@@ -136,8 +136,8 @@ fn main() {
         trace: wgpu::Trace::Off,
     }))
     .unwrap();
-    let matrix = glam::glam::camera::rh::proj::directx::orthographic(-6., 6., -1., 7., 100., 0.1)
-        * glam::glam::camera::rh::view::look_at_mat4(
+    let matrix = ::glam::camera::rh::proj::directx::orthographic(-6., 6., -1., 7., 100., 0.1)
+        * ::glam::camera::rh::view::look_at_mat4(
             glam::Vec3::new(0., 2.5, 20.),
             glam::Vec3::new(0., 2.5, 0.),
             glam::Vec3::Y,
@@ -305,7 +305,6 @@ fn main() {
         frames.push(
             slice
                 .get_mapped_range()
-                .expect("mapped buffer range")
                 .expect("mapped buffer range")
                 .expect("mapped buffer range")
                 .to_vec(),

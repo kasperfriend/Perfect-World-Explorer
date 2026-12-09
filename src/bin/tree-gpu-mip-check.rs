@@ -74,9 +74,8 @@ fn main() {
     let direction = (glam::Vec3::from_array(trees.placements[0].position) + glam::Vec3::Y * 7.
         - eye)
         .normalize();
-    let matrix =
-        glam::glam::camera::rh::proj::directx::perspective(60f32.to_radians(), 1., 1000., 0.1)
-            * glam::glam::camera::rh::view::look_to_mat4(eye, direction, glam::Vec3::Y);
+    let matrix = ::glam::camera::rh::proj::directx::perspective(60f32.to_radians(), 1., 1000., 0.1)
+        * ::glam::camera::rh::view::look_to_mat4(eye, direction, glam::Vec3::Y);
     let mut uni = Vec::<f32>::from(matrix.to_cols_array());
     uni.extend_from_slice(&[
         direction.x,
@@ -219,7 +218,6 @@ fn main() {
         rx.recv().unwrap().unwrap();
         let pixels = slice
             .get_mapped_range()
-            .expect("mapped buffer range")
             .expect("mapped buffer range")
             .to_vec();
         buffer.unmap();

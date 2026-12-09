@@ -125,7 +125,7 @@ fn main() {
             })
             .unwrap();
         rx.recv().unwrap().unwrap();
-        let bytes = slice.get_mapped_range().expect("mapped buffer range");
+        let bytes = slice.get_mapped_range();
         for level in 1..8 {
             let off = (level - 1) * 512;
             let right = off + (128 >> level) * 4;
@@ -208,7 +208,7 @@ fn main() {
         })
         .unwrap();
     rx.recv().unwrap().unwrap();
-    let bytes = slice.get_mapped_range().expect("mapped buffer range");
+    let bytes = slice.get_mapped_range();
     let expected = authored[6].get_pixel(0, 0).0;
     for channel in 0..4 {
         assert_eq!(bytes[channel], expected[channel]);
@@ -281,7 +281,7 @@ fn main() {
         })
         .unwrap();
     rx.recv().unwrap().unwrap();
-    let bytes = slice.get_mapped_range().expect("mapped buffer range");
+    let bytes = slice.get_mapped_range();
     let expected = rectangular[6].as_raw();
     assert_eq!(&bytes[..4], expected.as_slice());
     drop(bytes);

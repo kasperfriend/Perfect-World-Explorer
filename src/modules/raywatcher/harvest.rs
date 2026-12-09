@@ -2085,8 +2085,12 @@ mod tests {
         let mut harvester = Harvester::new();
         let eye = Vec3::new(0.0, 25.0, 0.0);
         let forward = Vec3::new(0.0, -0.05, 1.0).normalize();
-        let view = glam::camera::rh::view::look_to_mat4(eye, forward, Vec3::Y);
-        let proj = Mat4::perspective_infinite_reverse_rh(60.0f32.to_radians(), 16.0 / 9.0, 0.5);
+        let view = ::glam::camera::rh::view::look_to_mat4(eye, forward, Vec3::Y);
+        let proj = ::glam::camera::rh::proj::directx::perspective_infinite_reverse(
+            60.0f32.to_radians(),
+            16.0 / 9.0,
+            0.5,
+        );
         let vp = proj * view;
         let view_distance = 1200.0;
         let ground = |_x: f32, _z: f32| 0.0f32;
@@ -2179,8 +2183,12 @@ mod tests {
         let mut harvester = Harvester::new();
         let eye = Vec3::new(0.0, 10.0, 0.0);
         let forward = Vec3::Z;
-        let view = glam::camera::rh::view::look_to_mat4(eye, forward, Vec3::Y);
-        let proj = Mat4::perspective_infinite_reverse_rh(60.0f32.to_radians(), 16.0 / 9.0, 0.5);
+        let view = ::glam::camera::rh::view::look_to_mat4(eye, forward, Vec3::Y);
+        let proj = ::glam::camera::rh::proj::directx::perspective_infinite_reverse(
+            60.0f32.to_radians(),
+            16.0 / 9.0,
+            0.5,
+        );
         let vp = proj * view;
 
         // Place 6 instances in chunk (0, 0) and 6 instances in chunk (0, 2)
@@ -2238,12 +2246,12 @@ mod tests {
         let mut harvester = Harvester::new();
         let config = HarvestConfig::default();
         let eye = Vec3::new(10.0, 20.0, 10.0);
-        let vp_north = glam::camera::rh::proj::directx::perspective(
+        let vp_north = ::glam::camera::rh::proj::directx::perspective(
             60f32.to_radians(),
             16.0 / 9.0,
             1000.0,
             0.5,
-        ) * glam::camera::rh::view::look_to_mat4(eye, Vec3::NEG_Z, Vec3::Y);
+        ) * ::glam::camera::rh::view::look_to_mat4(eye, Vec3::NEG_Z, Vec3::Y);
         let ground = |_: f32, _: f32| 0.0f32;
         let first = harvester.scene_frustum(
             config,
@@ -2272,8 +2280,12 @@ mod tests {
         let mut harvester = Harvester::new();
         let eye = Vec3::new(0.0, 10.0, 0.0);
         let forward = Vec3::Z;
-        let view = glam::camera::rh::view::look_to_mat4(eye, forward, Vec3::Y);
-        let proj = Mat4::perspective_infinite_reverse_rh(60.0f32.to_radians(), 16.0 / 9.0, 0.5);
+        let view = ::glam::camera::rh::view::look_to_mat4(eye, forward, Vec3::Y);
+        let proj = ::glam::camera::rh::proj::directx::perspective_infinite_reverse(
+            60.0f32.to_radians(),
+            16.0 / 9.0,
+            0.5,
+        );
         let vp = proj * view;
 
         let mesh = MeshTriangle {
@@ -2345,8 +2357,11 @@ mod tests {
             }
         };
         let eye = Vec3::new(10.0, 20.0, 10.0);
-        let vp = Mat4::perspective_infinite_reverse_rh(60.0f32.to_radians(), 16.0 / 9.0, 0.5)
-            * glam::camera::rh::view::look_to_mat4(eye, Vec3::Z, Vec3::Y);
+        let vp = ::glam::camera::rh::proj::directx::perspective_infinite_reverse(
+            60.0f32.to_radians(),
+            16.0 / 9.0,
+            0.5,
+        ) * ::glam::camera::rh::view::look_to_mat4(eye, Vec3::Z, Vec3::Y);
         let frustum = Frustum::from_view_projection(vp);
         let mut tris = Vec::new();
         let mut mats = Vec::new();
@@ -2382,8 +2397,11 @@ mod tests {
         let mut harvester = Harvester::new();
         let eye = Vec3::new(0.0, 20.0, -40.0);
         let forward = Vec3::Z;
-        let vp = Mat4::perspective_infinite_reverse_rh(60.0f32.to_radians(), 16.0 / 9.0, 0.5)
-            * glam::camera::rh::view::look_to_mat4(eye, forward, Vec3::Y);
+        let vp = ::glam::camera::rh::proj::directx::perspective_infinite_reverse(
+            60.0f32.to_radians(),
+            16.0 / 9.0,
+            0.5,
+        ) * ::glam::camera::rh::view::look_to_mat4(eye, forward, Vec3::Y);
         let water = [WaterSurface {
             bounds: [-32.0, 32.0, -32.0, 32.0],
             height: 5.0,
@@ -2421,8 +2439,11 @@ mod tests {
             height: 5.0,
         };
         let eye = Vec3::new(0.0, 20.0, -40.0);
-        let vp = Mat4::perspective_infinite_reverse_rh(60.0f32.to_radians(), 16.0 / 9.0, 0.5)
-            * glam::camera::rh::view::look_to_mat4(eye, Vec3::Z, Vec3::Y);
+        let vp = ::glam::camera::rh::proj::directx::perspective_infinite_reverse(
+            60.0f32.to_radians(),
+            16.0 / 9.0,
+            0.5,
+        ) * ::glam::camera::rh::view::look_to_mat4(eye, Vec3::Z, Vec3::Y);
         let frustum = Frustum::from_view_projection(vp);
         let mut triangles = Vec::new();
         let mut materials = Vec::new();
@@ -2456,8 +2477,11 @@ mod tests {
             -4.0 * (-r2 / 36.0).exp()
         };
         let eye = Vec3::new(0.0, 12.0, -24.0);
-        let vp = Mat4::perspective_infinite_reverse_rh(60.0f32.to_radians(), 16.0 / 9.0, 0.5)
-            * glam::camera::rh::view::look_to_mat4(eye, Vec3::Z, Vec3::Y);
+        let vp = ::glam::camera::rh::proj::directx::perspective_infinite_reverse(
+            60.0f32.to_radians(),
+            16.0 / 9.0,
+            0.5,
+        ) * ::glam::camera::rh::view::look_to_mat4(eye, Vec3::Z, Vec3::Y);
         let frustum = Frustum::from_view_projection(vp);
         let mut triangles = Vec::new();
         let mut materials = Vec::new();
@@ -2487,8 +2511,11 @@ mod tests {
         let mut harvester = Harvester::new();
         let eye0 = Vec3::new(0.0, 10.0, 0.0);
         let forward = Vec3::Z;
-        let vp = Mat4::perspective_infinite_reverse_rh(60.0f32.to_radians(), 16.0 / 9.0, 0.5)
-            * glam::camera::rh::view::look_to_mat4(eye0, forward, Vec3::Y);
+        let vp = ::glam::camera::rh::proj::directx::perspective_infinite_reverse(
+            60.0f32.to_radians(),
+            16.0 / 9.0,
+            0.5,
+        ) * ::glam::camera::rh::view::look_to_mat4(eye0, forward, Vec3::Y);
         let ground = |_x: f32, _z: f32| 0.0;
         let view_distance = 1200.0; // threshold = max(256, 300) = 300.0
         assert!((rebuild_distance_threshold(view_distance) - 300.0).abs() < 1e-3);
@@ -2552,8 +2579,11 @@ mod tests {
         let mut harvester = Harvester::new();
         let eye = Vec3::new(0.0, 10.0, 0.0);
         let forward = Vec3::Z;
-        let vp = Mat4::perspective_infinite_reverse_rh(60.0f32.to_radians(), 16.0 / 9.0, 0.5)
-            * glam::camera::rh::view::look_to_mat4(eye, forward, Vec3::Y);
+        let vp = ::glam::camera::rh::proj::directx::perspective_infinite_reverse(
+            60.0f32.to_radians(),
+            16.0 / 9.0,
+            0.5,
+        ) * ::glam::camera::rh::view::look_to_mat4(eye, forward, Vec3::Y);
         let ground = |_x: f32, _z: f32| 0.0;
         let config = HarvestConfig::default();
         let _ = harvester.scene_frustum(

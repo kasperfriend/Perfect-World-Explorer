@@ -310,7 +310,6 @@ impl Target {
             .get_mapped_range()
             .expect("mapped buffer range")
             .expect("mapped buffer range")
-            .expect("mapped buffer range")
             .to_vec();
         data
     }
@@ -772,8 +771,8 @@ pub(super) fn camera_matrix(target: Vec3, radius: f32, zoom: f32, yaw: f32, pitc
         ) * distance;
     let near = (distance * 0.01).max(0.001);
     let far = distance + radius * 10.;
-    glam::camera::rh::proj::directx::perspective(45f32.to_radians(), 1., far, near)
-        * glam::camera::rh::view::look_at_mat4(eye, target, Vec3::Y)
+    ::glam::camera::rh::proj::directx::perspective(45f32.to_radians(), 1., far, near)
+        * ::glam::camera::rh::view::look_at_mat4(eye, target, Vec3::Y)
 }
 
 #[cfg(test)]

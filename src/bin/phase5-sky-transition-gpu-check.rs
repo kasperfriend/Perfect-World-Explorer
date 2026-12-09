@@ -147,7 +147,6 @@ fn read_back(
         .get_mapped_range()
         .expect("mapped buffer range")
         .expect("mapped buffer range")
-        .expect("mapped buffer range")
         .to_vec();
     t.read.unmap();
     bytes
@@ -434,7 +433,7 @@ fn main() {
     // eye against a cached tuple (0x79acbd..0x79acd4) but never lets it into a
     // ray direction, so any altitude difference in the output is a real defect.
     let sky_inverse = |eye: Vec3, reflected: bool| {
-        let view = glam::camera::rh::view::look_to_mat4(
+        let view = ::glam::camera::rh::view::look_to_mat4(
             eye,
             Vec3::new(0.2, 0.1, -1.).normalize(),
             Vec3::Y,
@@ -442,7 +441,7 @@ fn main() {
         let mut rotation = view;
         rotation.w_axis = glam::Vec4::W;
         let projection = Mat4::from_scale(Vec3::new(-1., 1., 1.))
-            * glam::camera::rh::proj::directx::perspective(
+            * ::glam::camera::rh::proj::directx::perspective(
                 70f32.to_radians(),
                 W as f32 / H as f32,
                 1.,
@@ -622,9 +621,14 @@ fn main() {
             } else {
                 direction
             };
-            let view = glam::camera::rh::view::look_to_mat4(Vec3::ZERO, direction, Vec3::Y);
+            let view = ::glam::camera::rh::view::look_to_mat4(Vec3::ZERO, direction, Vec3::Y);
             let projection = Mat4::from_scale(Vec3::new(-1., 1., 1.))
-                * glam::camera::rh::proj::directx::perspective(60f32.to_radians(), 1., 1., 16000.);
+                * ::glam::camera::rh::proj::directx::perspective(
+                    60f32.to_radians(),
+                    1.,
+                    1.,
+                    16000.,
+                );
             let inv = (projection * view).inverse();
             let inv = if mirrored {
                 Mat4::from_scale(Vec3::new(1., -1., 1.)) * inv

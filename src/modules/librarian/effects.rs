@@ -288,7 +288,10 @@ impl Browser {
                         let i = self.matches[row];
                         let e = &catalog.entries()[i];
                         if ui
-                            .add(egui::Button::new(self.labels[i].text.as_str(),).selected(self.selected == Some(i)))
+                            .add(
+                                egui::Button::new(self.labels[i].text.as_str())
+                                    .selected(self.selected == Some(i)),
+                            )
                             .on_hover_text(format!("{}\n{}", self.labels[i].text, e.path))
                             .clicked()
                         {

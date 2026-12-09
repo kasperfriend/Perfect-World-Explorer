@@ -160,7 +160,7 @@ fn main() {
             })
             .unwrap();
         rx.recv().unwrap().unwrap();
-        let bytes = slice.get_mapped_range().expect("mapped buffer range");
+        let bytes = slice.get_mapped_range();
         let p = &bytes[(32 * 64 + 32) * 4..][..3];
         let expected = [19, 61, 49];
         assert!(

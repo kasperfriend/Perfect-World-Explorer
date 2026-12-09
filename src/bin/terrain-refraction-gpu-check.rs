@@ -169,7 +169,7 @@ fn main() {
             })
             .unwrap();
         rx.recv().unwrap().unwrap();
-        let bytes = slice.get_mapped_range().expect("mapped buffer range");
+        let bytes = slice.get_mapped_range();
         let p = &bytes[(48 * 64 + 16) * 4..][..3];
         let (transmittance, darkness) = if clip < 0. {
             let y = 1. - (48.5f32 / 32.);

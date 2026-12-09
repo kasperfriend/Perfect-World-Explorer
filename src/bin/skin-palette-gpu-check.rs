@@ -128,7 +128,7 @@ struct Case {m:array<mat4x4<f32>,4>,position:vec4<f32>,normal:vec4<f32>,weights:
         })
         .unwrap();
     rx.recv().unwrap().unwrap();
-    let bytes = slice.get_mapped_range().expect("mapped buffer range");
+    let bytes = slice.get_mapped_range();
     let values: &[f32] = bytemuck::cast_slice(&bytes);
     for (i, expected) in expected.iter().enumerate() {
         for (channel, want) in expected

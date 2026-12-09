@@ -77,7 +77,7 @@ fn main() {
             depth_stencil: Some(wgpu::DepthStencilState {
                 format: wgpu::TextureFormat::Depth32Float,
                 depth_write_enabled: Some(true),
-                depth_compare: compare,
+                depth_compare: Some(compare),
                 stencil: Default::default(),
                 bias: Default::default(),
             }),
@@ -201,7 +201,7 @@ fn main() {
         })
         .unwrap();
         rx.recv().unwrap().unwrap();
-        let bytes = slice.get_mapped_range().expect("mapped buffer range");
+        let bytes = slice.get_mapped_range();
         let pixel = &bytes[(32 * 4)..(32 * 4 + 4)];
         assert_eq!(pixel, expected, "{label}: {pixel:?}");
         println!("{label}: {:?}", pixel);

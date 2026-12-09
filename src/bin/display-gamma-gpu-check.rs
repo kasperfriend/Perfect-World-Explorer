@@ -203,7 +203,7 @@ fn main() {
                 })
                 .unwrap();
             rx.recv().unwrap().unwrap();
-            let bytes = slice.get_mapped_range().expect("mapped buffer range");
+            let bytes = slice.get_mapped_range();
             for x in 0..256usize {
                 // Left 32 columns are the overlay layer above the world ramp.
                 let rgb = if x < 32 {
@@ -385,7 +385,7 @@ fn main() {
             })
             .unwrap();
         rx.recv().unwrap().unwrap();
-        let bytes = slice.get_mapped_range().expect("mapped buffer range");
+        let bytes = slice.get_mapped_range();
         let bgra = matches!(
             surface_format,
             wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Bgra8UnormSrgb

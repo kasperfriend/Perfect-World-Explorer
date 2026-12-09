@@ -3094,8 +3094,7 @@ mod tests {
     #[test]
     fn terrain_texture_array_pool_reuses_only_exact_unshared_arrays() {
         let instance = wgpu::Instance::default();
-        let Some(adapter) = pollster::block_on(instance.request_adapter(&Default::default()))
-        else {
+        let Ok(adapter) = pollster::block_on(instance.request_adapter(&Default::default())) else {
             eprintln!("skipping GPU-backed terrain test: no headless adapter is available");
             return;
         };
@@ -3179,8 +3178,7 @@ mod tests {
     #[test]
     fn gpu_block_culling_matches_cpu_visibility_and_base_vertices() {
         let instance = wgpu::Instance::default();
-        let Some(adapter) = pollster::block_on(instance.request_adapter(&Default::default()))
-        else {
+        let Ok(adapter) = pollster::block_on(instance.request_adapter(&Default::default())) else {
             eprintln!("skipping GPU-backed terrain test: no headless adapter is available");
             return;
         };
@@ -3407,7 +3405,6 @@ mod tests {
         let bytes = readback
             .slice(..)
             .get_mapped_range()
-            .expect("mapped buffer range")
             .expect("mapped buffer range")
             .expect("mapped buffer range")
             .to_vec();
@@ -3637,7 +3634,6 @@ mod tests {
             let bytes = out
                 .slice(..)
                 .get_mapped_range()
-                .expect("mapped buffer range")
                 .expect("mapped buffer range")
                 .expect("mapped buffer range")
                 .to_vec();

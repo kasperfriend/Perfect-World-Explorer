@@ -734,9 +734,12 @@ fn worker(
                             }
                             active.insert(
                                 (play.channel, play.event),
-                                Playing { sink, gain: play.gain },
+                                Playing {
+                                    sink,
+                                    gain: play.gain,
+                                },
                             );
-                        },
+                        }
                         Err(error) => {
                             had_error = true;
                             failed.insert(play.label.clone());

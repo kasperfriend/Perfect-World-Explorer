@@ -332,7 +332,7 @@ fn worker(
         let Some(stream) = output.as_ref() else {
             continue;
         };
-        
+
         for voice in &req.voices {
             if failed.contains_key(&voice.index) {
                 continue;
@@ -343,8 +343,16 @@ fn worker(
                 // SpatialSink's distance law is bypassed with a unit-distance emitter;
                 // authored distances are applied separately as an approximate gain.
                 {
-                    let sink = SpatialPlayer::connect_new(stream.mixer(), [0., 0., -1.], [0.2, 0., 0.], [-0.2, 0., 0.]);
-                    active.entry(voice.index).or_insert(Playing { sink, replay_at: None })
+                    let sink = SpatialPlayer::connect_new(
+                        stream.mixer(),
+                        [0., 0., -1.],
+                        [0.2, 0., 0.],
+                        [-0.2, 0., 0.],
+                    );
+                    active.entry(voice.index).or_insert(Playing {
+                        sink,
+                        replay_at: None,
+                    })
                 }
             };
             let pan = voice.pan;

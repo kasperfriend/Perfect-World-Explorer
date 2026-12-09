@@ -197,7 +197,7 @@ fn main() {
             })
             .unwrap();
         rx.recv().unwrap().unwrap();
-        frames.push(sl.get_mapped_range().expect("mapped buffer range").to_vec());
+        frames.push(sl.get_mapped_range().to_vec());
         buf.unmap();
     }
     println!("terrain-lod: both frames read back");

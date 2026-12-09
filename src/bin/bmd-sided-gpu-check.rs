@@ -234,7 +234,7 @@ fn main() {
         })
         .unwrap();
         rx.recv().unwrap().unwrap();
-        let bytes = slice.get_mapped_range().expect("mapped buffer range");
+        let bytes = slice.get_mapped_range();
         let reds: Vec<u8> = (0..6).map(|i| bytes[(8 * 128 + i * 16 + 8) * 4]).collect();
         let pixels: Vec<bool> = reds.iter().map(|&red| red > 200).collect();
         if alpha == 255 {

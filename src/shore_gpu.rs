@@ -632,8 +632,7 @@ mod tests {
     #[test]
     fn gpu_shoreline_shader_draws() {
         let instance = wgpu::Instance::default();
-        let Some(adapter) = pollster::block_on(instance.request_adapter(&Default::default()))
-        else {
+        let Ok(adapter) = pollster::block_on(instance.request_adapter(&Default::default())) else {
             return;
         };
         let (dev, q) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
@@ -775,7 +774,7 @@ mod tests {
                 })
                 .unwrap();
                 rx.recv().unwrap().unwrap();
-                let data = slice.get_mapped_range().expect("mapped buffer range");
+                let data = slice.get_mapped_range();
                 assert!(
                     ((data[16 * 256 + 16 * 4] as i32)
                         - (match case {

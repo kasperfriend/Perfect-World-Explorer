@@ -548,7 +548,7 @@ fn main() {
             })
             .unwrap();
         rx.recv().expect("the mapping callback runs").unwrap();
-        let view = slice.get_mapped_range().expect("mapped buffer range");
+        let view = slice.get_mapped_range();
         let row = (*width * 4) as usize;
         let mut mismatches = 0usize;
         for y in 0..*height as usize {

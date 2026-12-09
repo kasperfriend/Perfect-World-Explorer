@@ -791,7 +791,6 @@ fn read_back(device: &wgpu::Device, queue: &wgpu::Queue, source: &wgpu::Buffer) 
         .get_mapped_range()
         .expect("mapped buffer range")
         .expect("mapped buffer range")
-        .expect("mapped buffer range")
         .to_vec();
     drop(slice);
     staging.unmap();
@@ -846,7 +845,6 @@ fn read_target(device: &wgpu::Device, target: &Target) -> Vec<u8> {
     rx.recv().unwrap().unwrap();
     let bytes = slice
         .get_mapped_range()
-        .expect("mapped buffer range")
         .expect("mapped buffer range")
         .expect("mapped buffer range")
         .to_vec();
@@ -1007,7 +1005,7 @@ fn check_compressed_upload(device: &wgpu::Device, queue: &wgpu::Queue) {
             })
             .unwrap();
         rx.recv().unwrap().unwrap();
-        let bytes = slice.get_mapped_range().expect("mapped buffer range");
+        let bytes = slice.get_mapped_range();
         for (i, value) in [7u8, 8, 9].into_iter().enumerate() {
             let expected = [0xff, 0xff, 0, 0, value, value, value, value];
             assert_eq!(

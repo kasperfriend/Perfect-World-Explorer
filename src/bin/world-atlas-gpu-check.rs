@@ -219,7 +219,7 @@ fn render(
     })
     .unwrap();
     rx.recv().unwrap().unwrap();
-    let map = slice.get_mapped_range().expect("mapped buffer range");
+    let map = slice.get_mapped_range();
     let pixels = map
         .chunks(256)
         .flat_map(|row| row[..64].iter().copied())

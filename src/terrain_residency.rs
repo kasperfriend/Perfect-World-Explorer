@@ -1425,7 +1425,7 @@ mod tests {
         ];
         // 10 degrees of vertical field at 25 units is +-2.19 around `y = 10`.
         let matrix =
-            glam::camera::rh::proj::directx::perspective(10f32.to_radians(), 1., 0.1, 200.)
+            ::glam::camera::rh::proj::directx::perspective(10f32.to_radians(), 1., 0.1, 200.)
                 * Mat4::from_translation(Vec3::new(0., -10., 0.));
         // The lake surface is the `y = 0` plane, so the mirror is a plain flip.
         let flip = Mat4::from_scale(Vec3::new(1., -1., 1.));
@@ -1456,8 +1456,8 @@ mod tests {
         };
         let spans = [span(0, 0.), span(6, 5000.)];
         let map =
-            glam::camera::rh::proj::directx::orthographic(256., -256., -256., 256., 20000., 1.)
-                * glam::camera::rh::view::look_to_mat4(
+            ::glam::camera::rh::proj::directx::orthographic(256., -256., -256., 256., 20000., 1.)
+                * ::glam::camera::rh::view::look_to_mat4(
                     Vec3::new(0., 10000., 0.),
                     Vec3::NEG_Y,
                     Vec3::Z,

@@ -153,9 +153,12 @@ impl NameFont {
             let mut family = Vec::new();
             for (index, file) in self.files.iter().enumerate() {
                 let key = format!("{FAMILY}-{index}");
-                fonts
-                    .font_data
-                    .insert(key.clone(), std::sync::Arc::new(std::sync::Arc::new(egui::FontData::from_owned(file.bytes.clone()))));
+                fonts.font_data.insert(
+                    key.clone(),
+                    std::sync::Arc::new(std::sync::Arc::new(egui::FontData::from_owned(
+                        file.bytes.clone(),
+                    ))),
+                );
                 family.push(key);
             }
             if let Some(defaults) = fonts.families.get(&egui::FontFamily::Proportional) {
@@ -333,9 +336,10 @@ pub fn install_client_cjk(ctx: &egui::Context, element: &Path) {
         if fonts.font_data.contains_key(KEY) {
             return;
         }
-        fonts
-            .font_data
-            .insert(KEY.into(), std::sync::Arc::new(egui::FontData::from_owned(file.bytes)));
+        fonts.font_data.insert(
+            KEY.into(),
+            std::sync::Arc::new(egui::FontData::from_owned(file.bytes)),
+        );
         for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
             fonts.families.entry(family).or_default().push(KEY.into());
         }

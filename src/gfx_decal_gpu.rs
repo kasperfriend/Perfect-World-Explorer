@@ -355,7 +355,11 @@ fn pipeline(
             depth_stencil: depth.map(|(format, compare)| wgpu::DepthStencilState {
                 format,
                 depth_write_enabled: Some(false),
-                depth_compare: Some(if key.depth_test { compare } else { wgpu::CompareFunction::Always }),
+                depth_compare: Some(if key.depth_test {
+                    compare
+                } else {
+                    wgpu::CompareFunction::Always
+                }),
                 stencil: Default::default(),
                 bias: Default::default(),
             }),
@@ -403,8 +407,7 @@ mod tests {
     #[test]
     fn gpu_static_decals_modulate_and_blend_on_encoded_unorm() {
         let instance = wgpu::Instance::default();
-        let Some(adapter) = pollster::block_on(instance.request_adapter(&Default::default()))
-        else {
+        let Ok(adapter) = pollster::block_on(instance.request_adapter(&Default::default())) else {
             eprintln!("static decal raster test skipped: no WGPU adapter");
             return;
         };

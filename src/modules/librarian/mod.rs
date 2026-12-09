@@ -393,9 +393,10 @@ impl Librarian {
                 if let Ok(bytes) = std::fs::read(path) {
                     if !bytes.is_empty() && bytes.len() <= 16 * 1024 * 1024 {
                         super::extend_fonts(ctx, |fonts| {
-                            fonts
-                                .font_data
-                                .insert("pw-client-cjk".into(), std::sync::Arc::new(egui::FontData::from_owned(bytes)));
+                            fonts.font_data.insert(
+                                "pw-client-cjk".into(),
+                                std::sync::Arc::new(egui::FontData::from_owned(bytes)),
+                            );
                             for family in
                                 [egui::FontFamily::Proportional, egui::FontFamily::Monospace]
                             {

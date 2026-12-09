@@ -90,7 +90,7 @@ fn main() {
     })
     .unwrap();
     rx.recv().unwrap().unwrap();
-    let bytes = s.get_mapped_range().expect("mapped buffer range");
+    let bytes = s.get_mapped_range();
     let vals: &[f32] = bytemuck::cast_slice(&bytes);
     let matrices = [
         Mat4::from_translation(Vec3::new(4., 0., 0.)),

@@ -381,7 +381,7 @@ fn main() {
                             })
                             .unwrap();
                         rx.recv().unwrap().unwrap();
-                        let bytes = slice.get_mapped_range().expect("mapped buffer range");
+                        let bytes = slice.get_mapped_range();
                         let texture_alpha = if diffuse_alpha_only {
                             1.
                         } else {
@@ -573,7 +573,7 @@ fn main() {
         })
         .unwrap();
     rx.recv().unwrap().unwrap();
-    let bytes = slice.get_mapped_range().expect("mapped buffer range");
+    let bytes = slice.get_mapped_range();
     let opacity = ambient[3] * texel[3] as f32 / 255.;
     for c in 0..4 {
         let src = if c == 3 {
@@ -651,7 +651,7 @@ fn main() {
         })
         .unwrap();
     rx.recv().unwrap().unwrap();
-    let bytes = slice.get_mapped_range().expect("mapped buffer range");
+    let bytes = slice.get_mapped_range();
     let mask = texel[3] as f32 / 255.;
     let opacity = ambient[3];
     for c in 0..4 {
@@ -722,7 +722,7 @@ fn main() {
             })
             .unwrap();
         rx.recv().unwrap().unwrap();
-        let bytes = slice.get_mapped_range().expect("mapped buffer range");
+        let bytes = slice.get_mapped_range();
         let pixel = [bytes[0], bytes[1], bytes[2], bytes[3]];
         drop(bytes);
         read.unmap();
