@@ -3585,7 +3585,7 @@ mod tests {
             trace: wgpu::Trace::Off,
         }))
         .unwrap();
-        device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let validation_scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
         let mut stager = crate::terrain_upload::TextureStager::new(&device);
         let mut m = crate::material::cutoff_mask_fixture();
         let full = upload_masks(&device, &queue, &mut stager, &m, &[0]).unwrap();
@@ -3684,7 +3684,7 @@ mod tests {
                 timeout: None,
             })
             .unwrap();
-        assert!(pollster::block_on(device.pop_error_scope()).is_none());
+        assert!(pollster::block_on(validation_scope.pop()).is_none());
     }
 }
 

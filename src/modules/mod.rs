@@ -648,7 +648,7 @@ mod tests {
         let mut modules = Modules::default();
         let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280., 1000.));
         let mut frame = |events| {
-            let _ = context.run(
+            let _ = context.run_pass(
                 egui::RawInput {
                     screen_rect: Some(screen),
                     events,
