@@ -146,8 +146,8 @@ def migrate_text(source: str) -> str:
     source = re.sub(r"(mipmap_filter:\s*)wgpu::FilterMode::", r"\1wgpu::MipmapFilterMode::", source)
     source = re.sub(r'entry_point:\s*"([^"]+)"', r'entry_point: Some("\1")', source)
     source = re.sub(r"entry_point:\s*([A-Za-z_]\w*)\s*,", r"entry_point: Some(\1),", source)
-    source = re.sub(r"depth_write_enabled:\s*(true|false|[A-Za-z_]\\w*(?:\\.[A-Za-z_]\\w*)*)\s*,", r"depth_write_enabled: Some(\1),", source)
-    source = re.sub(r"depth_compare:\s*(wgpu::CompareFunction::\w+|[A-Za-z_]\\w*(?:\\.[A-Za-z_]\\w*)*)\s*,", r"depth_compare: Some(\1),", source)
+    source = re.sub(r"depth_write_enabled:\s*(true|false|[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*)\s*,", r"depth_write_enabled: Some(\1),", source)
+    source = re.sub(r"depth_compare:\s*(wgpu::CompareFunction::\w+|[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*)\s*,", r"depth_compare: Some(\1),", source)
 
     # Remove earlier misplaced copies of default fields. Re-add them only
     # inside their correct owning structs below.
@@ -176,8 +176,8 @@ def migrate_text(source: str) -> str:
         return body
 
     source = map_structs(source, "PipelineLayoutDescriptor", pipeline_layout)
-    source = map_structs(source, "VertexState", lambda b: re.sub(r"(?m)^(\\s*)entry_point,\\s*$", r"\\1entry_point: Some(entry_point),", add_field(b, "compilation_options", "Default::default()")))
-    source = map_structs(source, "FragmentState", lambda b: re.sub(r"(?m)^(\\s*)entry_point,\\s*$", r"\\1entry_point: Some(entry_point),", add_field(b, "compilation_options", "Default::default()")))
+    source = map_structs(source, "VertexState", lambda b: re.sub(r"(?m)^(\s*)entry_point,\s*$", r"\1entry_point: Some(entry_point),", add_field(b, "compilation_options", "Default::default()")))
+    source = map_structs(source, "FragmentState", lambda b: re.sub(r"(?m)^(\s*)entry_point,\s*$", r"\1entry_point: Some(entry_point),", add_field(b, "compilation_options", "Default::default()")))
 
     def compute_pipeline(body):
         body = add_field(body, "compilation_options", "Default::default()")
