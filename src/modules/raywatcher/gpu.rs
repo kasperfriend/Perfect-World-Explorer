@@ -3335,7 +3335,7 @@ impl Pipelines {
                 timeout: None,
             })
             .unwrap();
-        if let Some(error) = pollster::block_on(device.pop_error_scope()) {
+        if let Some(error) = pollster::block_on(cached_scope.pop()) {
             eprintln!(
                 "[Raywatcher] cached SPIR-V pipeline path rejected ({error}); retrying with WGSL"
             );
