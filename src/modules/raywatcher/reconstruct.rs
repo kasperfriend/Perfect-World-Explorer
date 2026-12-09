@@ -893,7 +893,7 @@ mod dlss_rr {
                     multiview_mask: None,
                 });
                 rp.set_pipeline(&self.prep.pipeline);
-                rp.set_bind_group(0, Some(bg), &[]);
+                rp.set_bind_group(0, Some(&*bg), &[]);
                 rp.draw(0..3, 0..1);
             }
 

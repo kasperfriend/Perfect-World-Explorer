@@ -12780,7 +12780,7 @@ pub fn run(
                                             });
                                     }
                                     if menu_page.is_open()
-                                        && !ctx.input(|i| i.wants_keyboard_input())
+                                        && !ctx.egui_wants_keyboard_input()
                                         && ctx.input(|i| i.pointer.secondary_clicked())
                                     {
                                         menu_page = menu_page.escape();
