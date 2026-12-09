@@ -24,6 +24,15 @@ const PIPELINE_LIBRARY_VERSION: u32 = 1;
 const PIPELINE_LIBRARY_HEADER_BYTES: usize = 36;
 const PIPELINE_LIBRARY_MAX_BYTES: usize = 256 * 1024 * 1024;
 
+/// Whether an imported DXR input needs a wgpu copy before native D3D12 use.
+/// The first call must initialize every input even when its optional effect
+/// is disabled, because the native trace path transitions the entire input
+/// set from COPY_DEST after this function marks the shared state as tracked.
+#[inline]
+fn should_copy_dxr_input(wgpu_tracked_copy_dst: bool, requested: bool) -> bool {
+    !wgpu_tracked_copy_dst || requested
+}
+
 fn encode_pipeline_library(
     adapter_luid: [u8; 8],
     driver_version: u64,
@@ -2543,9 +2552,12 @@ mod imp {
             // copy on the first call just like the sky and terrain inputs;
             // otherwise trace() would incorrectly transition this COMMON
             // resource from COPY_DEST even when reflections and GI start off.
-            let force_screen = !self.targets.wgpu_tracked_copy_dst || copy_screen_raster;
-            let force_sky = !self.targets.wgpu_tracked_copy_dst || copy_sky_env;
-            let force_terrain = !self.targets.wgpu_tracked_copy_dst || copy_terrain_map;
+            let force_screen =
+                should_copy_dxr_input(self.targets.wgpu_tracked_copy_dst, copy_screen_raster);
+            let force_sky =
+                should_copy_dxr_input(self.targets.wgpu_tracked_copy_dst, copy_sky_env);
+            let force_terrain =
+                should_copy_dxr_input(self.targets.wgpu_tracked_copy_dst, copy_terrain_map);
             let pairs = [
                 (src_pos, &self.targets.in_pos.texture, tw, th, true),
                 (src_norm, &self.targets.in_norm.texture, tw, th, true),
@@ -3213,6 +3225,25 @@ mod imp {
             }
             Ok(())
         }
+    }
+}
+
+#[cfg(test)]
+mod input_state_tracking_tests {
+    use super::should_copy_dxr_input;
+
+    #[test]
+    fn every_imported_input_is_initialized_before_shared_copy_state_is_set() {
+        // Screen raster can be unused on the first frame when both reflections
+        // and GI are disabled, but trace() still transitions all six inputs.
+        assert!(should_copy_dxr_input(false, false));
+        assert!(should_copy_dxr_input(false, true));
+    }
+
+    #[test]
+    fn optional_input_copy_can_be_skipped_after_it_has_a_tracked_state() {
+        assert!(!should_copy_dxr_input(true, false));
+        assert!(should_copy_dxr_input(true, true));
     }
 }
 
