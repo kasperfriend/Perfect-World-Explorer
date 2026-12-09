@@ -216,7 +216,10 @@ fn main() {
             })
             .unwrap();
         rx.recv().unwrap().unwrap();
-        let pixels = slice.get_mapped_range().expect("mapped buffer range").to_vec();
+        let pixels = slice
+            .get_mapped_range()
+            .expect("mapped buffer range")
+            .to_vec();
         buffer.unmap();
         frames.push(pixels);
     }
