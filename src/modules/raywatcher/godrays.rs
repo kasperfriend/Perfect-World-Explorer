@@ -230,6 +230,16 @@ pub fn temporal_history_weight(light_angle_radians: f32, relative_radiance_chang
     0.94 * (1.0 - 0.75 * angle).min(1.0 - 0.65 * radiance)
 }
 
+/// Standard deviation of a 3x3 light-visibility neighborhood.
+pub fn neighborhood_visibility_contrast(samples: [f32; 9]) -> f32 {
+    let mean = samples.iter().map(|v| v.clamp(0.0, 1.0)).sum::<f32>() / 9.0;
+    let mean_square = samples.iter().map(|v| {
+        let value = v.clamp(0.0, 1.0);
+        value * value
+    }).sum::<f32>() / 9.0;
+    (mean_square - mean * mean).max(0.0).sqrt()
+}
+
 pub fn segment_scattering(extinction: f32, step_length: f32) -> f32 {
     if !extinction.is_finite()
         || !step_length.is_finite()
@@ -1079,88 +1089,73 @@ fn dynamic_tap_visibility(stored_depth:f32,sample_depth:f32)->f32{
  return select(0.0,1.0,stored_depth>=1.0||sample_depth>=stored_depth*p.config.y);
 }
 fn static_visibility(map_tex:texture_2d<f32>,uv:vec2<f32>,depth:f32,angular_radius:f32)->vec3<f32>{
- // Outside the finite light-map footprint there is no visibility proof.
- // Treat it as unlit instead of inventing an open path that can paint false
- // shafts across distant terrain at the map boundary.
- if(any(uv<vec2<f32>(0.0))||any(uv>vec2<f32>(1.0))){return vec3<f32>(0.0);}
- let dim=vec2<i32>(textureDimensions(map_tex));let pos=uv*vec2<f32>(dim)-vec2<f32>(0.5);
- let base=vec2<i32>(floor(pos));let f=fract(pos);
- var v=0.0;var wsum=0.0;var lo=1.0;var hi=0.0;var penumbra=0.0;
- var nearest=0.0;var nearest_weight=-1.0;
- for(var y=0;y<2;y=y+1){for(var x=0;x<2;x=x+1){
-  let coord=base+vec2<i32>(x,y);if(any(coord<vec2<i32>(0))||any(coord>=dim)){continue;}
-  let d=textureLoad(map_tex,coord,0);let vis=select(clamp(d.x,0.0,1.0),0.0,depth<d.y&&d.y<p.config.y);
-  let w=select(1.0-f.x,f.x,x==1)*select(1.0-f.y,f.y,y==1);
-  v+=vis*w;wsum+=w;lo=min(lo,vis);hi=max(hi,vis);
-  let blocker_gap=select(max(d.y-depth,0.0),0.0,d.y>=p.config.y);
-  let penumbra_texels=blocker_gap*angular_radius*f32(dim.x)/p.config.x;
-  penumbra+=smoothstep(0.5,3.0,penumbra_texels)*w;
-  if(w>nearest_weight){nearest=vis;nearest_weight=w;}
- }}
- // The original bilinear footprint is only four 2.67 m map texels
- // wide. A sparse two-texel cross catches nearby canopy/building edges that
- // sit just outside that footprint without turning fully open space into fog.
- let last=dim-vec2<i32>(1);
- let n0=textureLoad(map_tex,clamp(base+vec2<i32>(-2,0),vec2<i32>(0),last),0);
- let n1=textureLoad(map_tex,clamp(base+vec2<i32>(2,0),vec2<i32>(0),last),0);
- let n2=textureLoad(map_tex,clamp(base+vec2<i32>(0,-2),vec2<i32>(0),last),0);
- let n3=textureLoad(map_tex,clamp(base+vec2<i32>(0,2),vec2<i32>(0),last),0);
- let nv0=static_tap_visibility(n0,depth);let nv1=static_tap_visibility(n1,depth);
- let nv2=static_tap_visibility(n2,depth);let nv3=static_tap_visibility(n3,depth);
- lo=min(lo,min(min(nv0,nv1),min(nv2,nv3)));
- hi=max(hi,max(max(nv0,nv1),max(nv2,nv3)));
- let average=select(1.0,v/max(wsum,1e-5),wsum>0.0);
- let edge=smoothstep(0.12,0.62,hi-lo);
- // Nearby blockers retain a crisp silhouette; distant blockers receive a
- // wider, source-angular-radius penumbra through more bilinear reconstruction.
- let penumbra_factor=select(0.0,penumbra/max(wsum,1e-5),wsum>0.0);
- let nearest_mix=mix(0.18,0.04,penumbra_factor);
- let fade=footprint_fade(uv,dim);
- return vec3<f32>(mix(average,nearest,edge*nearest_mix)*fade,(hi-lo)*fade,penumbra_factor*fade);
+  if(any(uv<vec2<f32>(0.0))||any(uv>vec2<f32>(1.0))){return vec3<f32>(0.0);}
+  let dim=vec2<i32>(textureDimensions(map_tex));
+  let pos=uv*vec2<f32>(dim)-vec2<f32>(0.5);
+  let base=vec2<i32>(floor(pos));let f=fract(pos);let last=dim-vec2<i32>(1);
+  var average=0.0;var weight_sum=0.0;var penumbra=0.0;
+  var nearest=0.0;var nearest_weight=-1.0;
+  for(var y=0;y<2;y=y+1){for(var x=0;x<2;x=x+1){
+   let coord=base+vec2<i32>(x,y);if(any(coord<vec2<i32>(0))||any(coord>=dim)){continue;}
+   let d=textureLoad(map_tex,coord,0);let vis=static_tap_visibility(d,depth);
+   let w=select(1.0-f.x,f.x,x==1)*select(1.0-f.y,f.y,y==1);
+   average+=vis*w;weight_sum+=w;
+   let blocker_gap=select(max(d.y-depth,0.0),0.0,d.y>=p.config.y);
+   let penumbra_texels=blocker_gap*angular_radius*f32(dim.x)/p.config.x;
+   penumbra+=smoothstep(0.5,3.0,penumbra_texels)*w;
+   if(w>nearest_weight){nearest=vis;nearest_weight=w;}
+  }}
+  // Neighborhood variance rejects isolated BVH/alpha-mask texels that would
+  // otherwise turn into full-strength, round shaft blobs.
+  var sum_visibility=0.0;var sum_squared=0.0;
+  for(var y=-1;y<=1;y=y+1){for(var x=-1;x<=1;x=x+1){
+   let coord=clamp(base+vec2<i32>(x,y),vec2<i32>(0),last);
+   let tap_visibility=static_tap_visibility(textureLoad(map_tex,coord,0),depth);
+   sum_visibility+=tap_visibility;sum_squared+=tap_visibility*tap_visibility;
+  }}
+  let visibility_mean=sum_visibility/9.0;
+  let contrast=sqrt(max(sum_squared/9.0-visibility_mean*visibility_mean,0.0));
+  let edge=smoothstep(0.34,0.54,contrast);
+  let filtered_average=select(1.0,average/max(weight_sum,1e-5),weight_sum>0.0);
+  let penumbra_factor=select(0.0,penumbra/max(weight_sum,1e-5),weight_sum>0.0);
+  let nearest_mix=mix(0.18,0.04,penumbra_factor);
+  let fade=footprint_fade(uv,dim);
+  return vec3<f32>(mix(filtered_average,nearest,edge*nearest_mix)*fade,contrast*fade,penumbra_factor*fade);
 }
 fn dynamic_visibility(tex:texture_depth_2d,uv:vec2<f32>,depth:f32,angular_radius:f32)->vec3<f32>{
- // Outside the finite light-map footprint there is no visibility proof.
- // Treat it as unlit instead of inventing an open path that can paint false
- // shafts across distant terrain at the map boundary.
- if(any(uv<vec2<f32>(0.0))||any(uv>vec2<f32>(1.0))){return vec3<f32>(0.0);}
- let dim=vec2<i32>(textureDimensions(tex));let pos=uv*vec2<f32>(dim)-vec2<f32>(0.5);
- let base=vec2<i32>(floor(pos));let f=fract(pos);let last=dim-vec2<i32>(1);
- let a=textureLoad(tex,clamp(base,vec2<i32>(0),last),0);
- let b=textureLoad(tex,clamp(base+vec2<i32>(1,0),vec2<i32>(0),last),0);
- let c=textureLoad(tex,clamp(base+vec2<i32>(0,1),vec2<i32>(0),last),0);
- let d=textureLoad(tex,clamp(base+vec2<i32>(1,1),vec2<i32>(0),last),0);
- let va=select(0.0,1.0,a>=1.0||depth>=a*p.config.y);
- let vb=select(0.0,1.0,b>=1.0||depth>=b*p.config.y);
- let vc=select(0.0,1.0,c>=1.0||depth>=c*p.config.y);
- let vd=select(0.0,1.0,d>=1.0||depth>=d*p.config.y);
- let lo=min(min(va,vb),min(vc,vd));let hi=max(max(va,vb),max(vc,vd));
- // Match the wider static-map edge footprint for moving Walker/Populator
- // occluders; otherwise their fine silhouettes can disappear between taps.
- let n0=textureLoad(tex,clamp(base+vec2<i32>(-2,0),vec2<i32>(0),last),0);
- let n1=textureLoad(tex,clamp(base+vec2<i32>(2,0),vec2<i32>(0),last),0);
- let n2=textureLoad(tex,clamp(base+vec2<i32>(0,-2),vec2<i32>(0),last),0);
- let n3=textureLoad(tex,clamp(base+vec2<i32>(0,2),vec2<i32>(0),last),0);
- let nv0=dynamic_tap_visibility(n0,depth);let nv1=dynamic_tap_visibility(n1,depth);
- let nv2=dynamic_tap_visibility(n2,depth);let nv3=dynamic_tap_visibility(n3,depth);
- let edge_lo=min(min(nv0,nv1),min(nv2,nv3));
- let edge_hi=max(max(nv0,nv1),max(nv2,nv3));
- let all_lo=min(lo,edge_lo);let all_hi=max(hi,edge_hi);
- let gap_a=select(max(a*p.config.y-depth,0.0),0.0,a>=1.0);
- let gap_b=select(max(b*p.config.y-depth,0.0),0.0,b>=1.0);
- let gap_c=select(max(c*p.config.y-depth,0.0),0.0,c>=1.0);
- let gap_d=select(max(d*p.config.y-depth,0.0),0.0,d>=1.0);
- let pen_a=smoothstep(0.5,3.0,gap_a*angular_radius*f32(dim.x)/p.config.x);
- let pen_b=smoothstep(0.5,3.0,gap_b*angular_radius*f32(dim.x)/p.config.x);
- let pen_c=smoothstep(0.5,3.0,gap_c*angular_radius*f32(dim.x)/p.config.x);
- let pen_d=smoothstep(0.5,3.0,gap_d*angular_radius*f32(dim.x)/p.config.x);
- let penumbra=mix(mix(pen_a,pen_b,f.x),mix(pen_c,pen_d,f.x),f.y);
- let average=mix(mix(va,vb,f.x),mix(vc,vd,f.x),f.y);
- let nearest=select(select(va,vb,f.x>=0.5),select(vc,vd,f.x>=0.5),f.y>=0.5);
- let edge=smoothstep(0.12,0.62,all_hi-all_lo);
- // Moving blockers use the same angular-size penumbra as static geometry.
- let nearest_mix=mix(0.16,0.04,penumbra);
- let fade=footprint_fade(uv,dim);
- return vec3<f32>(mix(average,nearest,edge*nearest_mix)*fade,(all_hi-all_lo)*fade,penumbra*fade);
+  if(any(uv<vec2<f32>(0.0))||any(uv>vec2<f32>(1.0))){return vec3<f32>(0.0);}
+  let dim=vec2<i32>(textureDimensions(tex));let pos=uv*vec2<f32>(dim)-vec2<f32>(0.5);
+  let base=vec2<i32>(floor(pos));let f=fract(pos);let last=dim-vec2<i32>(1);
+  let a=textureLoad(tex,clamp(base,vec2<i32>(0),last),0);
+  let b=textureLoad(tex,clamp(base+vec2<i32>(1,0),vec2<i32>(0),last),0);
+  let c=textureLoad(tex,clamp(base+vec2<i32>(0,1),vec2<i32>(0),last),0);
+  let d=textureLoad(tex,clamp(base+vec2<i32>(1,1),vec2<i32>(0),last),0);
+  let va=dynamic_tap_visibility(a,depth);let vb=dynamic_tap_visibility(b,depth);
+  let vc=dynamic_tap_visibility(c,depth);let vd=dynamic_tap_visibility(d,depth);
+  let gap_a=select(max(a*p.config.y-depth,0.0),0.0,a>=1.0);
+  let gap_b=select(max(b*p.config.y-depth,0.0),0.0,b>=1.0);
+  let gap_c=select(max(c*p.config.y-depth,0.0),0.0,c>=1.0);
+  let gap_d=select(max(d*p.config.y-depth,0.0),0.0,d>=1.0);
+  let pen_a=smoothstep(0.5,3.0,gap_a*angular_radius*f32(dim.x)/p.config.x);
+  let pen_b=smoothstep(0.5,3.0,gap_b*angular_radius*f32(dim.x)/p.config.x);
+  let pen_c=smoothstep(0.5,3.0,gap_c*angular_radius*f32(dim.x)/p.config.x);
+  let pen_d=smoothstep(0.5,3.0,gap_d*angular_radius*f32(dim.x)/p.config.x);
+  let penumbra=mix(mix(pen_a,pen_b,f.x),mix(pen_c,pen_d,f.x),f.y);
+  let average=mix(mix(va,vb,f.x),mix(vc,vd,f.x),f.y);
+  let nearest=select(select(va,vb,f.x>=0.5),select(vc,vd,f.x>=0.5),f.y>=0.5);
+  // Match static-map neighborhood consensus for moving character occluders.
+  var sum_visibility=0.0;var sum_squared=0.0;
+  for(var y=-1;y<=1;y=y+1){for(var x=-1;x<=1;x=x+1){
+   let coord=clamp(base+vec2<i32>(x,y),vec2<i32>(0),last);
+   let tap_visibility=dynamic_tap_visibility(textureLoad(tex,coord,0),depth);
+   sum_visibility+=tap_visibility;sum_squared+=tap_visibility*tap_visibility;
+  }}
+  let visibility_mean=sum_visibility/9.0;
+  let contrast=sqrt(max(sum_squared/9.0-visibility_mean*visibility_mean,0.0));
+  let edge=smoothstep(0.34,0.54,contrast);
+  let nearest_mix=mix(0.16,0.04,penumbra);
+  let fade=footprint_fade(uv,dim);
+  return vec3<f32>(mix(average,nearest,edge*nearest_mix)*fade,contrast*fade,penumbra*fade);
 }
 fn hg(c:f32,g:f32)->f32{let gg=clamp(g,-0.95,0.95);let den=pow(max(1.0+gg*gg-2.0*gg*clamp(c,-1.0,1.0),1e-5),1.5);return (1.0-gg*gg)/(12.5663706*den);}
 @compute @workgroup_size(8,8,1)
@@ -1264,9 +1259,9 @@ fn godray_march(@builtin(global_invocation_id) id:vec3<u32>){
    let penumbra=max(static_data.z,dynamic_data.z);
    // Require real light-space contrast before adding a shaft. The broad
    // lobe is deliberately weak so filtered map fluctuations cannot become haze.
-   let sharp=vis*smoothstep(0.04,0.22,contrast);
-   let mid=vis*smoothstep(0.035,0.28,contrast);
-   let broad=vis*smoothstep(0.07,0.42,contrast);
+   let sharp=vis*smoothstep(0.34,0.54,contrast);
+   let mid=vis*smoothstep(0.30,0.50,contrast);
+   let broad=vis*smoothstep(0.38,0.60,contrast);
    let softening=clamp(max(distance_softening,penumbra),0.0,1.0);
    let primary_weight=mix(0.74,0.56,softening);
    let mid_weight=mix(0.24,0.38,softening);
@@ -1285,9 +1280,9 @@ fn godray_march(@builtin(global_invocation_id) id:vec3<u32>){
    let vis=static_data.x*dynamic_data.x;
    let contrast=max(static_data.y,dynamic_data.y);
    let penumbra=max(static_data.z,dynamic_data.z);
-   let sharp=vis*smoothstep(0.04,0.22,contrast);
-   let mid=vis*smoothstep(0.035,0.28,contrast);
-   let broad=vis*smoothstep(0.07,0.42,contrast);
+   let sharp=vis*smoothstep(0.34,0.54,contrast);
+   let mid=vis*smoothstep(0.30,0.50,contrast);
+   let broad=vis*smoothstep(0.38,0.60,contrast);
    let moon_softening=clamp(max(distance_softening,penumbra),0.0,1.0);
    let moon_primary_weight=mix(0.76,0.58,moon_softening);
    let moon_mid_weight=mix(0.23,0.36,moon_softening);
@@ -1390,6 +1385,8 @@ struct VOut{@builtin(position) pos:vec4<f32>};
 @fragment fn fs(input:VOut)->@location(0) vec4<f32>{
  let full=vec2<i32>(textureDimensions(scene_depth));let half=vec2<i32>(textureDimensions(rays));
  let pixel=clamp(vec2<i32>(input.pos.xy),vec2<i32>(0),full-vec2<i32>(1));let z=textureLoad(scene_depth,pixel,0);
+ // Full-resolution rays are already reconstructed; do not blur them.
+ if(all(full==half)){return vec4<f32>(textureLoad(rays,pixel,0).rgb,0.0);}
  let pos=(vec2<f32>(pixel)+vec2<f32>(0.5))/vec2<f32>(full)*vec2<f32>(half)-vec2<f32>(0.5);
  let base=vec2<i32>(floor(pos));var sum=vec3<f32>(0.0);var weight=0.0;
  for(var y=-1;y<=1;y=y+1){for(var x=-1;x<=1;x=x+1){
@@ -1461,8 +1458,8 @@ mod tests {
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn visibility_sampling_preserves_silhouettes_and_full_segment_integration() {
-        assert!(gpu::MARCH_SHADER.contains("let edge=smoothstep(0.12,0.62,hi-lo)"));
-        assert!(gpu::MARCH_SHADER.contains("let edge=smoothstep(0.12,0.62,all_hi-all_lo)"));
+        assert!(gpu::MARCH_SHADER.contains("let visibility_mean=sum_visibility/9.0"));
+        assert!(gpu::MARCH_SHADER.contains("let contrast=sqrt(max(sum_squared/9.0-visibility_mean*visibility_mean,0.0))"));
         assert!(gpu::MARCH_SHADER
             .contains("if(p.flags.x!=0u){dynamic_data=dynamic_visibility(dynamic_sun"));
         assert!(gpu::MARCH_SHADER
@@ -1505,11 +1502,11 @@ mod tests {
         assert!(gpu::MARCH_SHADER.contains("let nearest_mix=mix(0.18,0.04,penumbra_factor)"));
         assert!(gpu::MARCH_SHADER.contains("let nearest_mix=mix(0.16,0.04,penumbra)"));
         assert!(gpu::MARCH_SHADER.contains("fn static_tap_visibility("));
-        assert!(gpu::MARCH_SHADER.contains("let n0=textureLoad(tex,clamp(base+vec2<i32>(-2,0)"));
+        assert!(gpu::MARCH_SHADER.contains("sum_squared+=tap_visibility*tap_visibility"));
         assert!(gpu::MARCH_SHADER.contains(
-            "return vec3<f32>(mix(average,nearest,edge*nearest_mix)*fade,(all_hi-all_lo)*fade,penumbra*fade)"
+            "return vec3<f32>(mix(average,nearest,edge*nearest_mix)*fade,contrast*fade,penumbra*fade)"
         ));
-        assert!(gpu::MARCH_SHADER.contains("smoothstep(0.04,0.22,contrast)"));
+        assert!(gpu::MARCH_SHADER.contains("smoothstep(0.34,0.54,contrast)"));
         assert!(gpu::MARCH_SHADER.contains("fn footprint_fade("));
         assert_eq!(
             gpu::MARCH_SHADER
@@ -1548,6 +1545,7 @@ mod tests {
         assert!(gpu::TEMPORAL_SHADER.contains("abs(old_z-expected)/max(expected,1e-5)<=0.008"));
         assert!(gpu::COMPOSITE_SHADER.contains("relative_depth=abs(z-tap_z)/max(z,1e-5)"));
         assert!(gpu::COMPOSITE_SHADER.contains("relative_depth>0.008"));
+        assert!(gpu::COMPOSITE_SHADER.contains("if(all(full==half)){return vec4<f32>(textureLoad(rays,pixel,0).rgb,0.0);}"));
         assert!(gpu::COMPOSITE_SHADER.contains("0.60653066"));
         assert!(gpu::COMPOSITE_SHADER.contains("0.36787945"));
         assert!(!gpu::COMPOSITE_SHADER.contains("exp(-0.5*f32(x*x+y*y))"));
@@ -1558,6 +1556,16 @@ mod tests {
         assert!(
             gpu::TEMPORAL_SHADER.contains("let reactive_weight=base_weight*(1.0-0.85*reactive)")
         );
+    }
+
+    #[test]
+    fn neighborhood_consensus_rejects_isolated_visibility_outliers() {
+        let isolated = [0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0];
+        let coherent_edge = [0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0];
+        let isolated_contrast = neighborhood_visibility_contrast(isolated);
+        let edge_contrast = neighborhood_visibility_contrast(coherent_edge);
+        assert!(isolated_contrast < 0.34, "isolated texel contrast={isolated_contrast}");
+        assert!(edge_contrast > 0.48, "coherent edge contrast={edge_contrast}");
     }
 
     #[test]
