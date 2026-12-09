@@ -1395,12 +1395,23 @@ mod tests {
             ],
         )
         .unwrap();
-        let bytes = synthetic_file_for_layout(&layout, &[("WEAPON_ESSENCE", vec![weapon])]).unwrap();
+        let bytes = synthetic_file_for_layout(
+            &layout,
+            &[("WEAPON_ESSENCE", vec![weapon])],
+        )
+        .unwrap();
         let parsed = parse_tables(&bytes, 340).unwrap();
         let weapons = parsed.get("WEAPON_ESSENCE");
         assert_eq!(weapons.len(), 1);
         assert_eq!(weapons[0].get("ID"), Some(&FieldValue::Int(4242)));
-        assert_eq!(weapons[0].get("Name"), Some(&FieldValue::Text("V340 test blade".into())));
-        assert_eq!(weapons[0].get("character_combo_id"), Some(&FieldValue::Int(1)));
+        assert_eq!(
+            weapons[0].get("Name"),
+            Some(&FieldValue::Text("V340 test blade".into()))
+        );
+        assert_eq!(
+            weapons[0].get("character_combo_id"),
+            Some(&FieldValue::Int(1))
+        );
+        assert!(parsed.get("CHARRACTER_CLASS_CONFIG").is_empty());
     }
 }
