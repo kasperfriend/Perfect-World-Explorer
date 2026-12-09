@@ -306,7 +306,6 @@ fn main() {
             slice
                 .get_mapped_range()
                 .expect("mapped buffer range")
-                .expect("mapped buffer range")
                 .to_vec(),
         );
         buffer.unmap();

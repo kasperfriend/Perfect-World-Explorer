@@ -790,7 +790,6 @@ fn read_back(device: &wgpu::Device, queue: &wgpu::Queue, source: &wgpu::Buffer) 
     let bytes = slice
         .get_mapped_range()
         .expect("mapped buffer range")
-        .expect("mapped buffer range")
         .to_vec();
     drop(slice);
     staging.unmap();
@@ -845,7 +844,6 @@ fn read_target(device: &wgpu::Device, target: &Target) -> Vec<u8> {
     rx.recv().unwrap().unwrap();
     let bytes = slice
         .get_mapped_range()
-        .expect("mapped buffer range")
         .expect("mapped buffer range")
         .to_vec();
     drop(slice);
