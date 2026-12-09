@@ -230,25 +230,6 @@ pub fn temporal_history_weight(light_angle_radians: f32, relative_radiance_chang
     0.94 * (1.0 - 0.75 * angle).min(1.0 - 0.65 * radiance)
 }
 
-/// Standard deviation of a 3x3 light-visibility neighborhood.
-#[cfg(test)]
-fn neighborhood_visibility_contrast(samples: [f32; 9]) -> f32 {
-    let mean = samples
-        .iter()
-        .map(|value| value.clamp(0.0, 1.0))
-        .sum::<f32>()
-        / 9.0;
-    let mean_square = samples
-        .iter()
-        .map(|value| {
-            let value = value.clamp(0.0, 1.0);
-            value * value
-        })
-        .sum::<f32>()
-        / 9.0;
-    (mean_square - mean * mean).max(0.0).sqrt()
-}
-
 pub fn segment_scattering(extinction: f32, step_length: f32) -> f32 {
     if !extinction.is_finite()
         || !step_length.is_finite()
@@ -1103,12 +1084,21 @@ fn static_visibility(map_tex:texture_2d<f32>,uv:vec2<f32>,depth:f32,angular_radi
   let pos=uv*vec2<f32>(dim)-vec2<f32>(0.5);
   let base=vec2<i32>(floor(pos));let f=fract(pos);let last=dim-vec2<i32>(1);
   var average=0.0;var weight_sum=0.0;var penumbra=0.0;
-  var nearest=0.0;var nearest_weight=-1.0;var sum_visibility=0.0;var sum_squared=0.0;
-  // One 3x3 fetch footprint supplies both consensus and bilinear reconstruction.
+  var nearest=0.0;var nearest_weight=-1.0;
+  // Track the second-lowest and second-highest visibility. This trimmed range
+  // rejects one isolated bad texel, while retaining weak but spatially real
+  // foliage boundaries that a variance threshold would erase.
+  var lowest=1.0;var second_lowest=1.0;
+  var highest=0.0;var second_highest=0.0;
   for(var y=-1;y<=1;y=y+1){for(var x=-1;x<=1;x=x+1){
-   let raw_coord=base+vec2<i32>(x,y);let coord=clamp(raw_coord,vec2<i32>(0),last);
-   let d=textureLoad(map_tex,coord,0);let vis=static_tap_visibility(d,depth);
-   sum_visibility+=vis;sum_squared+=vis*vis;
+   let raw_coord=base+vec2<i32>(x,y);
+   let coord=clamp(raw_coord,vec2<i32>(0),last);
+   let d=textureLoad(map_tex,coord,0);
+   let vis=static_tap_visibility(d,depth);
+   if(vis<lowest){second_lowest=lowest;lowest=vis;}
+   else if(vis<second_lowest){second_lowest=vis;}
+   if(vis>highest){second_highest=highest;highest=vis;}
+   else if(vis>second_highest){second_highest=vis;}
    if(x>=0&&x<=1&&y>=0&&y<=1&&all(raw_coord>=vec2<i32>(0))&&all(raw_coord<dim)){
     let w=select(1.0-f.x,f.x,x==1)*select(1.0-f.y,f.y,y==1);
     average+=vis*w;weight_sum+=w;
@@ -1118,10 +1108,9 @@ fn static_visibility(map_tex:texture_2d<f32>,uv:vec2<f32>,depth:f32,angular_radi
     if(w>nearest_weight){nearest=vis;nearest_weight=w;}
    }
   }}
-  // A single stray texel has too little neighborhood energy to form a shaft.
-  let visibility_mean=sum_visibility/9.0;
-  let contrast=sqrt(max(sum_squared/9.0-visibility_mean*visibility_mean,0.0));
-  let edge=smoothstep(0.34,0.54,contrast);
+  // Ignoring one high and one low outlier prevents isolated circular specks.
+  let contrast=max(second_highest-second_lowest,0.0);
+  let edge=smoothstep(0.08,0.30,contrast);
   let filtered_average=select(1.0,average/max(weight_sum,1e-5),weight_sum>0.0);
   let penumbra_factor=select(0.0,penumbra/max(weight_sum,1e-5),weight_sum>0.0);
   let nearest_mix=mix(0.18,0.04,penumbra_factor);
@@ -1133,13 +1122,18 @@ fn dynamic_visibility(tex:texture_depth_2d,uv:vec2<f32>,depth:f32,angular_radius
   let dim=vec2<i32>(textureDimensions(tex));let pos=uv*vec2<f32>(dim)-vec2<f32>(0.5);
   let base=vec2<i32>(floor(pos));let f=fract(pos);let last=dim-vec2<i32>(1);
   var average=0.0;var weight_sum=0.0;var penumbra=0.0;
-  var nearest=0.0;var nearest_weight=-1.0;var sum_visibility=0.0;var sum_squared=0.0;
-  // Reuse the 3x3 depth taps for bilinear visibility and angular penumbrae.
+  var nearest=0.0;var nearest_weight=-1.0;
+  var lowest=1.0;var second_lowest=1.0;
+  var highest=0.0;var second_highest=0.0;
   for(var y=-1;y<=1;y=y+1){for(var x=-1;x<=1;x=x+1){
-   let raw_coord=base+vec2<i32>(x,y);let coord=clamp(raw_coord,vec2<i32>(0),last);
+   let raw_coord=base+vec2<i32>(x,y);
+   let coord=clamp(raw_coord,vec2<i32>(0),last);
    let stored_depth=textureLoad(tex,coord,0);
    let vis=dynamic_tap_visibility(stored_depth,depth);
-   sum_visibility+=vis;sum_squared+=vis*vis;
+   if(vis<lowest){second_lowest=lowest;lowest=vis;}
+   else if(vis<second_lowest){second_lowest=vis;}
+   if(vis>highest){second_highest=highest;highest=vis;}
+   else if(vis>second_highest){second_highest=vis;}
    if(x>=0&&x<=1&&y>=0&&y<=1&&all(raw_coord>=vec2<i32>(0))&&all(raw_coord<dim)){
     let w=select(1.0-f.x,f.x,x==1)*select(1.0-f.y,f.y,y==1);
     average+=vis*w;weight_sum+=w;
@@ -1149,9 +1143,8 @@ fn dynamic_visibility(tex:texture_depth_2d,uv:vec2<f32>,depth:f32,angular_radius
     if(w>nearest_weight){nearest=vis;nearest_weight=w;}
    }
   }}
-  let visibility_mean=sum_visibility/9.0;
-  let contrast=sqrt(max(sum_squared/9.0-visibility_mean*visibility_mean,0.0));
-  let edge=smoothstep(0.34,0.54,contrast);
+  let contrast=max(second_highest-second_lowest,0.0);
+  let edge=smoothstep(0.08,0.30,contrast);
   let penumbra_factor=select(0.0,penumbra/max(weight_sum,1e-5),weight_sum>0.0);
   let nearest_mix=mix(0.16,0.04,penumbra_factor);
   let fade=footprint_fade(uv,dim);
@@ -1260,9 +1253,9 @@ fn godray_march(@builtin(global_invocation_id) id:vec3<u32>){
    let penumbra=max(static_data.z,dynamic_data.z);
    // Require real light-space contrast before adding a shaft. The broad
    // lobe is deliberately weak so filtered map fluctuations cannot become haze.
-   let sharp=vis*smoothstep(0.34,0.54,contrast);
-   let mid=vis*smoothstep(0.30,0.50,contrast);
-   let broad=vis*smoothstep(0.38,0.60,contrast);
+   let sharp=vis*smoothstep(0.035,0.20,contrast);
+   let mid=vis*smoothstep(0.025,0.16,contrast);
+   let broad=vis*smoothstep(0.06,0.24,contrast);
    let softening=clamp(max(distance_softening,penumbra),0.0,1.0);
    let primary_weight=mix(0.74,0.56,softening);
    let mid_weight=mix(0.24,0.38,softening);
@@ -1281,9 +1274,9 @@ fn godray_march(@builtin(global_invocation_id) id:vec3<u32>){
    let vis=static_data.x*dynamic_data.x;
    let contrast=max(static_data.y,dynamic_data.y);
    let penumbra=max(static_data.z,dynamic_data.z);
-   let sharp=vis*smoothstep(0.34,0.54,contrast);
-   let mid=vis*smoothstep(0.30,0.50,contrast);
-   let broad=vis*smoothstep(0.38,0.60,contrast);
+   let sharp=vis*smoothstep(0.035,0.20,contrast);
+   let mid=vis*smoothstep(0.025,0.16,contrast);
+   let broad=vis*smoothstep(0.06,0.24,contrast);
    let moon_softening=clamp(max(distance_softening,penumbra),0.0,1.0);
    let moon_primary_weight=mix(0.76,0.58,moon_softening);
    let moon_mid_weight=mix(0.23,0.36,moon_softening);
@@ -1415,6 +1408,29 @@ pub(crate) use gpu::GodRaysGpu;
 mod tests {
     use super::*;
 
+    fn trimmed_neighborhood_contrast(samples: [f32; 9]) -> f32 {
+        let mut lowest = 1.0_f32;
+        let mut second_lowest = 1.0_f32;
+        let mut highest = 0.0_f32;
+        let mut second_highest = 0.0_f32;
+        for sample in samples {
+            let value = sample.clamp(0.0, 1.0);
+            if value < lowest {
+                second_lowest = lowest;
+                lowest = value;
+            } else if value < second_lowest {
+                second_lowest = value;
+            }
+            if value > highest {
+                second_highest = highest;
+                highest = value;
+            } else if value > second_highest {
+                second_highest = value;
+            }
+        }
+        (second_highest - second_lowest).max(0.0)
+    }
+
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn all_godray_wgsl_shaders_parse_and_validate() {
@@ -1459,12 +1475,9 @@ mod tests {
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn visibility_sampling_preserves_silhouettes_and_full_segment_integration() {
-        assert!(gpu::MARCH_SHADER.contains("let visibility_mean=sum_visibility/9.0"));
+        assert!(gpu::MARCH_SHADER.contains("let contrast=max(second_highest-second_lowest,0.0)"));
+        assert!(!gpu::MARCH_SHADER.contains("let visibility_mean=sum_visibility/9.0"));
         assert!(!gpu::MARCH_SHADER.contains("base+vec2<i32>(-2,0)"));
-        assert!(
-            gpu::MARCH_SHADER
-                .contains("let contrast=sqrt(max(sum_squared/9.0-visibility_mean*visibility_mean,0.0))")
-        );
         assert!(gpu::MARCH_SHADER
             .contains("if(p.flags.x!=0u){dynamic_data=dynamic_visibility(dynamic_sun"));
         assert!(gpu::MARCH_SHADER
@@ -1511,7 +1524,7 @@ mod tests {
         assert!(gpu::MARCH_SHADER.contains(
             "return vec3<f32>(mix(filtered_average,nearest,edge*nearest_mix)*fade,contrast*fade,penumbra_factor*fade)"
         ));
-        assert!(gpu::MARCH_SHADER.contains("smoothstep(0.34,0.54,contrast)"));
+        assert!(gpu::MARCH_SHADER.contains("smoothstep(0.035,0.20,contrast)"));
         assert!(gpu::MARCH_SHADER.contains("fn footprint_fade("));
         assert_eq!(
             gpu::MARCH_SHADER
@@ -1567,13 +1580,13 @@ mod tests {
     }
 
     #[test]
-    fn neighborhood_consensus_rejects_isolated_visibility_outliers() {
+    fn neighborhood_contrast_rejects_single_outliers_but_keeps_soft_edges() {
         let isolated = [0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0];
-        let coherent_edge = [0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0];
-        let isolated_contrast = neighborhood_visibility_contrast(isolated);
-        let edge_contrast = neighborhood_visibility_contrast(coherent_edge);
-        assert!(isolated_contrast < 0.34, "isolated texel contrast={isolated_contrast}");
-        assert!(edge_contrast > 0.48, "coherent edge contrast={edge_contrast}");
+        let coherent_edge = [0.0, 1.0, 1.0, 0.0, 1.0, 1.0, 0.0, 1.0, 1.0];
+        let soft_edge = [0.0, 0.15, 0.15, 0.0, 0.15, 0.15, 0.0, 0.15, 0.15];
+        assert_eq!(trimmed_neighborhood_contrast(isolated), 0.0);
+        assert_eq!(trimmed_neighborhood_contrast(coherent_edge), 1.0);
+        assert!((trimmed_neighborhood_contrast(soft_edge) - 0.15).abs() < 1e-6);
     }
 
     #[test]
