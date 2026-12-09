@@ -933,12 +933,10 @@ impl Catalog {
                 id: record_u32(record, "ID")?,
                 name: record_text(record, "Name")?,
                 path: record_path(record, "file_moustache_skin")?,
-                // Some clients store only the skin payload in this legacy table.
-                // Missing class metadata must not invalidate the whole catalogue.
-                class_mask: record_u32_or(record, "character_combo_id", 0),
-                gender: record_u32_or(record, "gender_id", 0),
-                visualize: record_u32_or(record, "visualize_id", 0),
-                facepill_only: record_u32_or(record, "facepill_only", 0),
+                class_mask: record_u32(record, "character_combo_id")?,
+                gender: record_u32(record, "gender_id")?,
+                visualize: record_u32(record, "visualize_id")?,
+                facepill_only: record_u32(record, "facepill_only")?,
             });
         }
         for record in tables.get("FACE_FALING_ESSENCE") {
@@ -953,18 +951,12 @@ impl Catalog {
             });
         }
         for record in tables.get("CUSTOMIZEDATA_ESSENCE") {
-            // v340's client table contains only ID + Name; the actual preset
-            // payload is absent. Skip it instead of failing the whole catalogue.
-            let path = record_path_or(record, "file_data", "");
-            if path.is_empty() {
-                continue;
-            }
             catalog.presets.push(Preset {
                 id: record_u32(record, "ID")?,
                 name: record_text(record, "Name")?,
-                path,
-                class_mask: record_u32_or(record, "character_combo_id", 0),
-                gender: record_u32_or(record, "gender_id", 0),
+                path: record_path(record, "file_data")?,
+                class_mask: record_u32(record, "character_combo_id")?,
+                gender: record_u32(record, "gender_id")?,
             });
         }
         for record in tables.get("CHARRACTER_CLASS_CONFIG") {
@@ -2307,28 +2299,5 @@ mod tests {
         assert!(!class_mask_allows_id(u32::MAX, 32));
     }
 
-    #[test]
-    fn shortened_v340_customization_tables_do_not_reject_the_catalogue() {
-        let moustache = Record::from([
-            ("ID".to_owned(), FieldValue::Int(1)),
-            ("Name".to_owned(), FieldValue::Text("Legacy moustache".into())),
-            (
-                "file_moustache_skin".to_owned(),
-                FieldValue::Text("models/moustache.ski".into()),
-            ),
-        ]);
-        let customizedata = Record::from([
-            ("ID".to_owned(), FieldValue::Int(2)),
-            ("Name".to_owned(), FieldValue::Text("Preset without payload".into())),
-        ]);
-        let parsed = ParsedTables::new(HashMap::from([
-            ("FACE_MOUSTACHE_ESSENCE".to_owned(), vec![moustache]),
-            ("CUSTOMIZEDATA_ESSENCE".to_owned(), vec![customizedata]),
-        ]));
 
-        let catalog = Catalog::from_parsed_tables(parsed).unwrap();
-        assert_eq!(catalog.moustache.len(), 1);
-        assert_eq!(catalog.moustache[0].class_mask, 0);
-        assert!(catalog.presets.is_empty());
-    }
 }
