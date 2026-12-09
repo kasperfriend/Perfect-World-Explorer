@@ -234,8 +234,8 @@ impl PostGpu {
             crate::mem_stats::Category::Other,
         );
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-            mag_filter: wgpu::MipmapFilterMode::Linear,
-            min_filter: wgpu::MipmapFilterMode::Linear,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
             ..Default::default()
         });
         let tex = |binding| wgpu::BindGroupLayoutEntry {
@@ -619,6 +619,7 @@ impl PostGpu {
                 timestamp_writes: None,
                 occlusion_query_set: None,
                     multiview_mask: None,
+                cache: None,
             });
             pass.set_pipeline(&self.fog_pipeline);
             pass.set_bind_group(0, &group, &[]);

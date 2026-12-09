@@ -1438,7 +1438,7 @@ impl FarTrees {
                         array_stride: std::mem::size_of::<Instance>() as u64,
                         step_mode: wgpu::VertexStepMode::Instance,
                         attributes: &INST,
-                    },
+                    }),
                 ],
             },
             fragment: Some(wgpu::FragmentState {

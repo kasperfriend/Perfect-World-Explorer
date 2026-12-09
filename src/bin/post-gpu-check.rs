@@ -21,8 +21,10 @@ fn main() {
             label: None,
             required_features: wgpu::Features::empty(),
             required_limits: wgpu::Limits::downlevel_defaults(),
+            experimental_features: wgpu::ExperimentalFeatures::disabled(),
+            memory_hints: wgpu::MemoryHints::Performance,
+            trace: wgpu::Trace::Off,
         },
-        None,
     ))
     .unwrap();
     let fmt = wgpu::TextureFormat::Rgba8UnormSrgb;
@@ -77,6 +79,7 @@ fn main() {
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view: &scene,
                     resolve_target: None,
+                        depth_slice: None,
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Clear(wgpu::Color {
                             r: 0.2140411405,
@@ -97,6 +100,7 @@ fn main() {
                 }),
                 timestamp_writes: None,
                 occlusion_query_set: None,
+                    multiview_mask: None,
             });
         }
         queue.submit(Some(e.finish()));
@@ -129,15 +133,15 @@ fn main() {
         });
         let mut e = device.create_command_encoder(&Default::default());
         e.copy_texture_to_buffer(
-            wgpu::ImageCopyTexture {
+            wgpu::TexelCopyTextureInfo {
                 texture: &target,
                 mip_level: 0,
                 origin: wgpu::Origin3d::ZERO,
                 aspect: wgpu::TextureAspect::All,
             },
-            wgpu::ImageCopyBuffer {
+            wgpu::TexelCopyBufferInfo {
                 buffer: &buf,
-                layout: wgpu::ImageDataLayout {
+                layout: wgpu::TexelCopyBufferLayout {
                     offset: 0,
                     bytes_per_row: Some(256),
                     rows_per_image: Some(64),
@@ -153,9 +157,9 @@ fn main() {
         let sl = buf.slice(..);
         let (tx, rx) = std::sync::mpsc::channel();
         sl.map_async(wgpu::MapMode::Read, move |r| tx.send(r).unwrap());
-        device.poll(wgpu::Maintain::Wait);
+        device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None }).unwrap();
         rx.recv().unwrap().unwrap();
-        let data = sl.get_mapped_range();
+        let data = sl.get_mapped_range().expect("mapped buffer range");
         let start = (32 * 64 + 32) * 4;
         let pixel = [data[start], data[start + 1], data[start + 2]];
         drop(data);
@@ -208,12 +212,14 @@ struct O {@builtin(position) p:vec4<f32>,@location(0) uv:vec2<f32>};
         layout: None,
         vertex: wgpu::VertexState {
             module: &shader,
-            entry_point: "vs",
+            entry_point: Some("vs"),
+                compilation_options: Default::default(),
             buffers: &[],
         },
         fragment: Some(wgpu::FragmentState {
             module: &shader,
-            entry_point: "fs",
+            entry_point: Some("fs"),
+                compilation_options: Default::default(),
             targets: &[Some(wgpu::ColorTargetState {
                 format: fmt.remove_srgb_suffix(),
                 blend: None,
@@ -223,7 +229,8 @@ struct O {@builtin(position) p:vec4<f32>,@location(0) uv:vec2<f32>};
         primitive: Default::default(),
         depth_stencil: None,
         multisample: Default::default(),
-        multiview: None,
+        multiview_mask: None,
+        cache: None,
     });
     let mut e = device.create_command_encoder(&Default::default());
     {
@@ -232,6 +239,7 @@ struct O {@builtin(position) p:vec4<f32>,@location(0) uv:vec2<f32>};
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                 view: &raw,
                 resolve_target: None,
+                        depth_slice: None,
                 ops: wgpu::Operations {
                     load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
                     store: wgpu::StoreOp::Store,
@@ -240,6 +248,7 @@ struct O {@builtin(position) p:vec4<f32>,@location(0) uv:vec2<f32>};
             depth_stencil_attachment: None,
             timestamp_writes: None,
             occlusion_query_set: None,
+                    multiview_mask: None,
         });
         p.set_pipeline(&pipeline);
         p.draw(0..3, 0..1);
@@ -260,15 +269,15 @@ struct O {@builtin(position) p:vec4<f32>,@location(0) uv:vec2<f32>};
     });
     let mut e = device.create_command_encoder(&Default::default());
     e.copy_texture_to_buffer(
-        wgpu::ImageCopyTexture {
+        wgpu::TexelCopyTextureInfo {
             texture: &target,
             mip_level: 0,
             origin: wgpu::Origin3d::ZERO,
             aspect: wgpu::TextureAspect::All,
         },
-        wgpu::ImageCopyBuffer {
+        wgpu::TexelCopyBufferInfo {
             buffer: &buffer,
-            layout: wgpu::ImageDataLayout {
+            layout: wgpu::TexelCopyBufferLayout {
                 offset: 0,
                 bytes_per_row: Some(256),
                 rows_per_image: Some(64),
@@ -284,9 +293,9 @@ struct O {@builtin(position) p:vec4<f32>,@location(0) uv:vec2<f32>};
     let sl = buffer.slice(..);
     let (tx, rx) = std::sync::mpsc::channel();
     sl.map_async(wgpu::MapMode::Read, move |r| tx.send(r).unwrap());
-    device.poll(wgpu::Maintain::Wait);
+    device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None }).unwrap();
     rx.recv().unwrap().unwrap();
-    let bytes = sl.get_mapped_range();
+    let bytes = sl.get_mapped_range().expect("mapped buffer range");
     let uv = [32.5f32 / 64., 32.5 / 64.];
     let bump_uv = [uv[0] * 3., uv[1] * 3. + time * 0.5];
     let p = [
