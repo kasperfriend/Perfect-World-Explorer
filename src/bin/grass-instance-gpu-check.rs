@@ -49,6 +49,9 @@ fn main() {
             required_features: adapter.features()
                 & (wgpu::Features::INDIRECT_FIRST_INSTANCE),
             required_limits: wgpu::Limits::downlevel_defaults().using_resolution(adapter.limits()),
+            experimental_features: wgpu::ExperimentalFeatures::disabled(),
+            memory_hints: wgpu::MemoryHints::Performance,
+            trace: wgpu::Trace::Off,
         },
     ))
     .unwrap();
@@ -132,8 +135,8 @@ fn main() {
     );
     let tv = texture.create_view(&Default::default());
     let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-        mag_filter: wgpu::MipmapFilterMode::Linear,
-        min_filter: wgpu::MipmapFilterMode::Linear,
+        mag_filter: wgpu::FilterMode::Linear,
+        min_filter: wgpu::FilterMode::Linear,
         ..Default::default()
     });
     let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -380,7 +383,6 @@ fn main() {
                 array_stride: std::mem::size_of::<gpu::Vertex>() as u64,
                 step_mode: wgpu::VertexStepMode::Vertex,
                 attributes: &ATTR,
-            cache: None,
             })],
         },
         fragment: Some(wgpu::FragmentState {
@@ -406,6 +408,7 @@ fn main() {
         }),
         multisample: Default::default(),
         multiview_mask: None,
+        cache: None,
     });
     let mut expanded = Vec::new();
     let mut expanded_ix = Vec::new();

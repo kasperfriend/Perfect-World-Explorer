@@ -88,7 +88,6 @@ fn main() {
             entry_point: Some("test_vs"),
                 compilation_options: Default::default(),
             buffers: &[],
-            cache: None,
         },
         fragment: Some(wgpu::FragmentState {
             module: &module,
@@ -108,6 +107,7 @@ fn main() {
         depth_stencil: None,
         multisample: Default::default(),
         multiview_mask: None,
+        cache: None,
     });
     let atlas = d.create_texture(&wgpu::TextureDescriptor {
         label: None,

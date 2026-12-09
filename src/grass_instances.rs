@@ -280,9 +280,9 @@ impl Gpu {
             label: Some("instanced client grass shader"),
             source: wgpu::ShaderSource::Wgsl(source.into()),
         });
-        let mut layouts = vec![layout];
+        let mut layouts = vec![Some(layout)];
         if let Some(l) = light_layout {
-            layouts.push(l);
+            layouts.push(Some(l));
         }
         let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("instanced grass layout"),
@@ -304,7 +304,6 @@ impl Gpu {
                         array_stride: std::mem::size_of::<GrassVertex>() as u64,
                         step_mode: wgpu::VertexStepMode::Vertex,
                         attributes: &ATTR,
-            cache: None,
                     }),
                     Some(wgpu::VertexBufferLayout {
                         array_stride: 48,
@@ -336,6 +335,7 @@ impl Gpu {
             }),
             multisample: Default::default(),
             multiview_mask: None,
+            cache: None,
         });
         let (vertices, indices, instances, args, batches) = Self::buffers(device, data);
         Self {
