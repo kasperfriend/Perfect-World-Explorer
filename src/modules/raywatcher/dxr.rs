@@ -1323,7 +1323,7 @@ mod imp {
                     })
             }
             .ok_or_else(|| "DXR requires a wgpu DX12 device".to_string())?;
-            let dev_ptr = raw_device.as_mut_ptr() as *mut c_void;
+            let dev_ptr = raw_device.as_mut_ptr() as *mut d12::ID3D12Device;
             let device5_guard = ComGuard(unsafe {
                 com_query_interface(dev_ptr as *mut c_void, &IID_ID3D12_DEVICE5)
                     .map_err(|hr| format!("ID3D12Device5 QueryInterface failed (0x{hr:08x})"))?
@@ -2366,7 +2366,7 @@ mod imp {
                     shader4_component_mapping: 0x0000_1688,
                     u: [active_tlas_va, 0, 0],
                 };
-                (*self.raw_device.as_raw()).CreateShaderResourceView(
+                (*(self.raw_device.as_raw() as *mut d12::ID3D12Device)).CreateShaderResourceView(
                     null_mut(),
                     &tlas_srv as *const RawSrvDesc as *const d12::D3D12_SHADER_RESOURCE_VIEW_DESC,
                     self.cpu_handle(0),
@@ -2377,7 +2377,7 @@ mod imp {
         fn write_scene_descriptors(&self) {
             self.write_tlas_descriptor();
             unsafe {
-                let dev = self.raw_device.as_raw();
+                let dev = self.raw_device.as_raw() as *mut d12::ID3D12Device;
                 // Slot 1: tris StructuredBuffer SRV.
                 let mut tri_srv: d12::D3D12_SHADER_RESOURCE_VIEW_DESC = zeroed();
                 tri_srv.Format = DXGI_FORMAT_UNKNOWN;
@@ -2638,7 +2638,7 @@ mod imp {
             self.gc_retired();
             let prev_fence = self.ring.current_fence();
             let (new_scene, staging, build_fence, compacted_source) = Self::build_scene(
-                self.raw_device.as_raw(),
+                self.raw_device.as_raw() as *mut d12::ID3D12Device,
                 self.device5,
                 &mut self.ring,
                 &self.raw_queue,
