@@ -2306,4 +2306,29 @@ mod tests {
         assert!(!class_mask_allows_id(1 << 11, 10));
         assert!(!class_mask_allows_id(u32::MAX, 32));
     }
+
+    #[test]
+    fn shortened_v340_customization_tables_do_not_reject_the_catalogue() {
+        let moustache = Record::from([
+            ("ID".to_owned(), FieldValue::Int(1)),
+            ("Name".to_owned(), FieldValue::Text("Legacy moustache".into())),
+            (
+                "file_moustache_skin".to_owned(),
+                FieldValue::Text("models/moustache.ski".into()),
+            ),
+        ]);
+        let customizedata = Record::from([
+            ("ID".to_owned(), FieldValue::Int(2)),
+            ("Name".to_owned(), FieldValue::Text("Preset without payload".into())),
+        ]);
+        let parsed = ParsedTables::new(HashMap::from([
+            ("FACE_MOUSTACHE_ESSENCE".to_owned(), vec![moustache]),
+            ("CUSTOMIZEDATA_ESSENCE".to_owned(), vec![customizedata]),
+        ]));
+
+        let catalog = Catalog::from_parsed_tables(parsed).unwrap();
+        assert_eq!(catalog.moustache.len(), 1);
+        assert_eq!(catalog.moustache[0].class_mask, 0);
+        assert!(catalog.presets.is_empty());
+    }
 }
