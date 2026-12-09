@@ -92,6 +92,28 @@ reader remains a separate structural correction, not the cause of the old
 pre-TALK_PROC offsets. Revisions without a bundled schema remain reported by
 version and refused rather than guessed.
 
+
+### Walker catalogue results from the 12-client diagnostics
+
+These are the records actually exposed by Walker's Character Designer in the supplied diagnostic corpus. They compare catalogue growth but do not replace raw-binary validation of table layouts. The executable identities are mostly unverified; the `elements.data` revision is the reliable data label.
+
+| `elements.data` | Weapons | Armor | Fashion | Face textures | Face shapes | Hair | Flights | Mounts | Class IDs read |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| v10 | 1,544 | 1,124 | 163 | 117 | 78 | 138 | 247 | 45 | 0–7 |
+| v12 | 1,622 | 1,292 | 207 | 117 | 78 | 138 | 297 | 50 | 0–7 |
+| v13 | 1,622 | 1,292 | 207 | 117 | 78 | 138 | 297 | 50 | 0–7 |
+| v70 | 2,321 | 2,160 | 1,958 | 358 | 78 | 340 | 574 | 108 | 0–9 |
+| v85 | 2,327 | 2,196 | 2,074 | 364 | 78 | 348 | 624 | 111 | 0–9 |
+| v127 | 2,611 | 2,509 | 2,474 | 426 | 157 | 402 | 1,010 | 132 | 0–11 |
+| v159 | 2,742 | 2,532 | 2,714 | 458 | 157 | 435 | 1,114 | 175 | 0–11 |
+| v268 | 2,888 | 2,661 | 3,473 | 573 | 157 | 567 | 1,400 | 268 | 0–13 |
+| v340 | — | — | — | — | — | — | — | — | no readable class table |
+| v402 | 3,028 | 2,723 | 4,056 | 687 | 157 | 685 | 1,923 | 381 | 0–14 |
+| v531 | — | — | — | — | — | — | — | — | no readable class table |
+| v585 | 3,114 | 2,812 | 4,338 | 789 | 162 | 773 | 1,989 | 397 | 0–16 |
+
+A dash means that the Character Designer could not extract a catalogue for that revision, not that the client contains zero such assets. v340 and v531 have no bundled Walker schema; their model diagnostics independently confirm that the 22 mapped legacy body combinations can still spawn. Class IDs above 11 are catalogue metadata only and do not establish working player rigs.
+
 ### Package revisions
 
 All three container revisions the client dispatches on are read:
