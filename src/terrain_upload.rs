@@ -128,9 +128,9 @@ impl TextureStager {
             })
         });
         encoder.copy_buffer_to_texture(
-            wgpu::ImageCopyBuffer {
+            wgpu::TexelCopyBufferInfo {
                 buffer: &self.buffer,
-                layout: wgpu::ImageDataLayout {
+                layout: wgpu::TexelCopyBufferLayout {
                     offset,
                     bytes_per_row: Some(
                         u32::try_from(padded_row)
@@ -142,7 +142,7 @@ impl TextureStager {
                     ),
                 },
             },
-            wgpu::ImageCopyTexture {
+            wgpu::TexelCopyTextureInfo {
                 texture,
                 mip_level,
                 origin,
@@ -169,7 +169,7 @@ impl TextureStager {
     /// the final batch, never between those batches.
     pub fn finish(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
         self.flush(device, queue);
-        device.poll(wgpu::Maintain::Wait);
+        device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None }).unwrap();
     }
 }
 
@@ -179,9 +179,9 @@ pub fn color_sampler(device: &wgpu::Device) -> wgpu::Sampler {
     device.create_sampler(&wgpu::SamplerDescriptor {
         address_mode_u: wgpu::AddressMode::Repeat,
         address_mode_v: wgpu::AddressMode::Repeat,
-        mag_filter: wgpu::FilterMode::Linear,
-        min_filter: wgpu::FilterMode::Linear,
-        mipmap_filter: wgpu::FilterMode::Linear,
+        mag_filter: wgpu::MipmapFilterMode::Linear,
+        min_filter: wgpu::MipmapFilterMode::Linear,
+        mipmap_filter: wgpu::MipmapFilterMode::Linear,
         anisotropy_clamp: anisotropy(),
         ..Default::default()
     })

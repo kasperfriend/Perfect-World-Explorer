@@ -198,7 +198,6 @@ fn main() {
             required_features: wgpu::Features::empty(),
             required_limits: wgpu::Limits::downlevel_defaults(),
         },
-        None,
     ))
     .unwrap();
     let module = d.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -210,8 +209,9 @@ fn main() {
         layout: None,
         vertex: wgpu::VertexState {
             module: &module,
-            entry_point: "vs",
-            buffers: &[wgpu::VertexBufferLayout {
+            entry_point: Some("vs"),
+                compilation_options: Default::default(),
+            buffers: &[Some(wgpu::VertexBufferLayout {
                 array_stride: std::mem::size_of::<Vertex>() as u64,
                 step_mode: wgpu::VertexStepMode::Vertex,
                 attributes: &[
@@ -219,6 +219,7 @@ fn main() {
                         offset: 0,
                         shader_location: 0,
                         format: wgpu::VertexFormat::Float32x2,
+            cache: None,
                     },
                     wgpu::VertexAttribute {
                         offset: 8,
@@ -226,11 +227,12 @@ fn main() {
                         format: wgpu::VertexFormat::Float32x4,
                     },
                 ],
-            }],
+            })],
         },
         fragment: Some(wgpu::FragmentState {
             module: &module,
-            entry_point: "fs",
+            entry_point: Some("fs"),
+                compilation_options: Default::default(),
             targets: &[Some(wgpu::ColorTargetState {
                 format: wgpu::TextureFormat::Rgba8Unorm,
                 blend: None,
@@ -240,7 +242,7 @@ fn main() {
         primitive: Default::default(),
         depth_stencil: None,
         multisample: Default::default(),
-        multiview: None,
+        multiview_mask: None,
     });
 
     let colors = [[1.0f32, 0., 0., 1.], [0., 1., 0., 1.], [0., 0., 1., 1.]];
@@ -306,6 +308,7 @@ fn main() {
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view: &view,
                     resolve_target: None,
+                        depth_slice: None,
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
                         store: wgpu::StoreOp::Store,
@@ -314,6 +317,7 @@ fn main() {
                 depth_stencil_attachment: None,
                 timestamp_writes: None,
                 occlusion_query_set: None,
+                    multiview_mask: None,
             });
             rp.set_pipeline(&pipeline);
             rp.set_vertex_buffer(0, vertex.slice(..));
@@ -326,9 +330,9 @@ fn main() {
         }
         enc.copy_texture_to_buffer(
             target.as_image_copy(),
-            wgpu::ImageCopyBuffer {
+            wgpu::TexelCopyBufferInfo {
                 buffer: &read,
-                layout: wgpu::ImageDataLayout {
+                layout: wgpu::TexelCopyBufferLayout {
                     offset: 0,
                     bytes_per_row: Some(512),
                     rows_per_image: Some(16),
@@ -340,9 +344,9 @@ fn main() {
         let slice = read.slice(..);
         let (tx, rx) = std::sync::mpsc::channel();
         slice.map_async(wgpu::MapMode::Read, move |r| tx.send(r).unwrap());
-        d.poll(wgpu::Maintain::Wait);
+        d.poll(wgpu::PollType::Wait { submission_index: None, timeout: None }).unwrap();
         rx.recv().unwrap().unwrap();
-        let bytes = slice.get_mapped_range();
+        let bytes = slice.get_mapped_range().expect("mapped buffer range");
         let got: [[u8; 4]; 3] = (0..3)
             .map(|i| {
                 let x = 8 + i * 32;

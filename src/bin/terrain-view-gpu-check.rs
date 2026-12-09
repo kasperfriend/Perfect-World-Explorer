@@ -97,7 +97,6 @@ fn main() {
             required_features: adapter.features() & wgpu::Features::TEXTURE_COMPRESSION_BC,
             required_limits: wgpu::Limits::downlevel_defaults(),
         },
-        None,
     ))
     .unwrap();
 
@@ -221,6 +220,9 @@ fn main() {
     let color_array = array(&device, &queue, 64, 1);
     let color_view = color_array.create_view(&wgpu::TextureViewDescriptor {
         dimension: Some(wgpu::TextureViewDimension::D2Array),
+
+        usage: None,
+
         ..Default::default()
     });
     eprintln!("terrain-view: uploading mask page");
@@ -243,14 +245,14 @@ fn main() {
     // One active byte at weight 220, so the composite is deterministic.
     let mask_px = vec![220u8; 512 * 512];
     queue.write_texture(
-        wgpu::ImageCopyTexture {
+        wgpu::TexelCopyTextureInfo {
             texture: &mask_tex,
             mip_level: 0,
             origin: wgpu::Origin3d::ZERO,
             aspect: wgpu::TextureAspect::All,
         },
         &mask_px,
-        wgpu::ImageDataLayout {
+        wgpu::TexelCopyBufferLayout {
             offset: 0,
             bytes_per_row: Some(512),
             rows_per_image: Some(512),
@@ -265,6 +267,9 @@ fn main() {
     // the view must be a D2Array even though the page has one layer.
     let mask_view = mask_tex.create_view(&wgpu::TextureViewDescriptor {
         dimension: Some(wgpu::TextureViewDimension::D2Array),
+
+        usage: None,
+
         ..Default::default()
     });
 
@@ -359,8 +364,8 @@ fn main() {
     const FAR: [wgpu::VertexAttribute; 2] = wgpu::vertex_attr_array![0=>Float32x3,1=>Float32x4];
     let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
         label: None,
-        bind_group_layouts: &[&layout],
-        push_constant_ranges: &[],
+        bind_group_layouts: &[Some(&layout)],
+        immediate_size: 0,
     });
     let pipeline = |entry: &'static str, far: bool| {
         device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -368,16 +373,19 @@ fn main() {
             layout: Some(&pipeline_layout),
             vertex: wgpu::VertexState {
                 module: &terrain,
-                entry_point: entry,
-                buffers: &[wgpu::VertexBufferLayout {
+                entry_point: Some(entry),
+                compilation_options: Default::default(),
+                buffers: &[Some(wgpu::VertexBufferLayout {
                     array_stride: if far { 16 } else { 60 },
                     step_mode: wgpu::VertexStepMode::Vertex,
                     attributes: if far { &FAR } else { &NEAR },
-                }],
+            cache: None,
+                })],
             },
             fragment: Some(wgpu::FragmentState {
                 module: &terrain,
-                entry_point: "fs",
+                entry_point: Some("fs"),
+                compilation_options: Default::default(),
                 targets: &[Some(wgpu::ColorTargetState {
                     format: wgpu::TextureFormat::Rgba8Unorm,
                     blend: None,
@@ -390,7 +398,7 @@ fn main() {
             },
             depth_stencil: None,
             multisample: Default::default(),
-            multiview: None,
+            multiview_mask: None,
         })
     };
     let near_pipe = pipeline("vs", false);
@@ -436,6 +444,7 @@ fn main() {
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view: &target.view,
                     resolve_target: None,
+                        depth_slice: None,
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
                         store: wgpu::StoreOp::Store,
@@ -444,6 +453,7 @@ fn main() {
                 depth_stencil_attachment: None,
                 timestamp_writes: None,
                 occlusion_query_set: None,
+                    multiview_mask: None,
             });
             p.set_bind_group(0, &bind, &[]);
             if far_mesh {
@@ -457,15 +467,15 @@ fn main() {
             }
         }
         encoder.copy_texture_to_buffer(
-            wgpu::ImageCopyTexture {
+            wgpu::TexelCopyTextureInfo {
                 texture: &target.texture,
                 mip_level: 0,
                 origin: wgpu::Origin3d::ZERO,
                 aspect: wgpu::TextureAspect::All,
             },
-            wgpu::ImageCopyBuffer {
+            wgpu::TexelCopyBufferInfo {
                 buffer: &target.read,
-                layout: wgpu::ImageDataLayout {
+                layout: wgpu::TexelCopyBufferLayout {
                     offset: 0,
                     bytes_per_row: Some(PADDED_ROW),
                     rows_per_image: Some(target.size),
@@ -582,14 +592,14 @@ fn array(device: &wgpu::Device, queue: &wgpu::Queue, side: u32, layers: u32) -> 
     let mut s = side;
     for mip in 0..=side.ilog2() {
         queue.write_texture(
-            wgpu::ImageCopyTexture {
+            wgpu::TexelCopyTextureInfo {
                 texture: &texture,
                 mip_level: mip,
                 origin: wgpu::Origin3d::ZERO,
                 aspect: wgpu::TextureAspect::All,
             },
             &level,
-            wgpu::ImageDataLayout {
+            wgpu::TexelCopyBufferLayout {
                 offset: 0,
                 bytes_per_row: Some(s * 4),
                 rows_per_image: Some(s),
@@ -773,9 +783,9 @@ fn read_back(device: &wgpu::Device, queue: &wgpu::Queue, source: &wgpu::Buffer) 
     let slice = staging.slice(..);
     let (tx, rx) = std::sync::mpsc::channel();
     slice.map_async(wgpu::MapMode::Read, move |r| tx.send(r).unwrap());
-    device.poll(wgpu::Maintain::Wait);
+    device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None }).unwrap();
     rx.recv().unwrap().unwrap();
-    let bytes = slice.get_mapped_range().to_vec();
+    let bytes = slice.get_mapped_range().expect("mapped buffer range").to_vec();
     drop(slice);
     staging.unmap();
     bytes
@@ -820,9 +830,9 @@ fn read_target(device: &wgpu::Device, target: &Target) -> Vec<u8> {
     let slice = target.read.slice(..);
     let (tx, rx) = std::sync::mpsc::channel();
     slice.map_async(wgpu::MapMode::Read, move |r| tx.send(r).unwrap());
-    device.poll(wgpu::Maintain::Wait);
+    device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None }).unwrap();
     rx.recv().unwrap().unwrap();
-    let bytes = slice.get_mapped_range().to_vec();
+    let bytes = slice.get_mapped_range().expect("mapped buffer range").to_vec();
     drop(slice);
     target.read.unmap();
     bytes
@@ -948,15 +958,15 @@ fn check_compressed_upload(device: &wgpu::Device, queue: &wgpu::Queue) {
         let mut encoder = device.create_command_encoder(&Default::default());
         for (i, mip) in [6u32, 7, 8].into_iter().enumerate() {
             encoder.copy_texture_to_buffer(
-                wgpu::ImageCopyTexture {
+                wgpu::TexelCopyTextureInfo {
                     texture: &texture,
                     mip_level: mip,
                     origin: wgpu::Origin3d::ZERO,
                     aspect: wgpu::TextureAspect::All,
                 },
-                wgpu::ImageCopyBuffer {
+                wgpu::TexelCopyBufferInfo {
                     buffer: &buffer,
-                    layout: wgpu::ImageDataLayout {
+                    layout: wgpu::TexelCopyBufferLayout {
                         offset: i as u64 * 256,
                         bytes_per_row: Some(256),
                         rows_per_image: Some(1),
@@ -973,9 +983,9 @@ fn check_compressed_upload(device: &wgpu::Device, queue: &wgpu::Queue) {
         let slice = buffer.slice(..);
         let (tx, rx) = std::sync::mpsc::channel();
         slice.map_async(wgpu::MapMode::Read, move |r| tx.send(r).unwrap());
-        device.poll(wgpu::Maintain::Wait);
+        device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None }).unwrap();
         rx.recv().unwrap().unwrap();
-        let bytes = slice.get_mapped_range();
+        let bytes = slice.get_mapped_range().expect("mapped buffer range");
         for (i, value) in [7u8, 8, 9].into_iter().enumerate() {
             let expected = [0xff, 0xff, 0, 0, value, value, value, value];
             assert_eq!(
@@ -1015,7 +1025,7 @@ fn check_color_wrap(device: &wgpu::Device, queue: &wgpu::Queue) {
     queue.write_texture(
         source.as_image_copy(),
         &pixels,
-        wgpu::ImageDataLayout {
+        wgpu::TexelCopyBufferLayout {
             offset: 0,
             bytes_per_row: Some(16),
             rows_per_image: Some(4),
@@ -1053,12 +1063,15 @@ fn check_color_wrap(device: &wgpu::Device, queue: &wgpu::Queue) {
         layout: None,
         vertex: wgpu::VertexState {
             module: &shader,
-            entry_point: "vs",
+            entry_point: Some("vs"),
+                compilation_options: Default::default(),
             buffers: &[],
+            cache: None,
         },
         fragment: Some(wgpu::FragmentState {
             module: &shader,
-            entry_point: "fs",
+            entry_point: Some("fs"),
+                compilation_options: Default::default(),
             targets: &[Some(wgpu::ColorTargetState {
                 format: wgpu::TextureFormat::Rgba8Unorm,
                 blend: None,
@@ -1068,7 +1081,7 @@ fn check_color_wrap(device: &wgpu::Device, queue: &wgpu::Queue) {
         primitive: Default::default(),
         depth_stencil: None,
         multisample: Default::default(),
-        multiview: None,
+        multiview_mask: None,
     });
     let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: None,
@@ -1092,6 +1105,7 @@ fn check_color_wrap(device: &wgpu::Device, queue: &wgpu::Queue) {
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                 view: &target.view,
                 resolve_target: None,
+                        depth_slice: None,
                 ops: wgpu::Operations {
                     load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
                     store: wgpu::StoreOp::Store,
@@ -1100,6 +1114,7 @@ fn check_color_wrap(device: &wgpu::Device, queue: &wgpu::Queue) {
             depth_stencil_attachment: None,
             timestamp_writes: None,
             occlusion_query_set: None,
+                    multiview_mask: None,
         });
         pass.set_pipeline(&pipeline);
         pass.set_bind_group(0, &bind, &[]);
@@ -1107,9 +1122,9 @@ fn check_color_wrap(device: &wgpu::Device, queue: &wgpu::Queue) {
     }
     encoder.copy_texture_to_buffer(
         target.texture.as_image_copy(),
-        wgpu::ImageCopyBuffer {
+        wgpu::TexelCopyBufferInfo {
             buffer: &target.read,
-            layout: wgpu::ImageDataLayout {
+            layout: wgpu::TexelCopyBufferLayout {
                 offset: 0,
                 bytes_per_row: Some(PADDED_ROW),
                 rows_per_image: Some(target.size),
