@@ -1504,15 +1504,18 @@ mod tests {
         };
         let ctx = egui::Context::default();
         let run = |state: &mut State| {
-            let _ = ctx.run_ui(egui::RawInput {
-                screen_rect: Some(egui::Rect::from_min_size(
-                    egui::Pos2::ZERO,
-                    egui::vec2(1200., 800.),
-                )),
-                ..Default::default()
-            }, |ui| {
-                egui::CentralPanel::default().show(ui, |ui| state.ui(ui));
-            });
+            let _ = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1200., 800.),
+                    )),
+                    ..Default::default()
+                },
+                |ui| {
+                    egui::CentralPanel::default().show(ui, |ui| state.ui(ui));
+                },
+            );
         };
         run(&mut state);
         state.tab = Tab::Comparison;

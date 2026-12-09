@@ -5475,7 +5475,8 @@ mod ram_export_tests {
             std::env::temp_dir().join(format!("pw-streamed-export-{}.png", std::process::id()));
         let heights = vec![0.; 12].into();
         super::export_height_png(4, 3, &heights, &path).unwrap();
-        let decoder = png::Decoder::new(std::io::BufReader::new(std::fs::File::open(&path).unwrap()));
+        let decoder =
+            png::Decoder::new(std::io::BufReader::new(std::fs::File::open(&path).unwrap()));
         let mut reader = decoder.read_info().unwrap();
         let mut pixels = vec![0; reader.output_buffer_size()];
         let frame = reader.next_frame(&mut pixels).unwrap();
