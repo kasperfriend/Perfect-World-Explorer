@@ -127,7 +127,6 @@ const DATASETS: &[&str] = &[
     include_str!("elements_layouts_01.tsv"),
     include_str!("elements_layouts_02.tsv"),
     include_str!("elements_layouts_03.tsv"),
-    include_str!("elements_layouts_04.tsv"),
 ];
 
 fn layouts_for(version: u32) -> Result<Vec<Layout>, String> {
@@ -1373,45 +1372,5 @@ mod tests {
         assert_eq!(parsed.get("WEAPON_ESSENCE").len(), 2);
     }
 
-    #[test]
-    fn v340_sized_schema_decodes_walker_catalogue_fields_and_special_blocks() {
-        let layout = layouts_for(340).unwrap().remove(0);
-        assert_eq!(layout.read_mode, ReadMode::SizedLists);
-        assert_eq!(layout.tables.len(), 383);
-        assert_eq!(layout.conversation_index, 382);
 
-        let weapon = synthetic_record(
-            340,
-            &layout.variant,
-            "WEAPON_ESSENCE",
-            &[
-                ("ID", TestValue::Int(4242)),
-                ("id_sub_type", TestValue::Int(7)),
-                ("Name", TestValue::Text("V340 test blade")),
-                ("file_model_right", TestValue::Text("models/test.ski")),
-                ("character_combo_id", TestValue::Int(1)),
-                ("require_level", TestValue::Int(1)),
-                ("level", TestValue::Int(0)),
-            ],
-        )
-        .unwrap();
-        let bytes = synthetic_file_for_layout(
-            &layout,
-            &[("WEAPON_ESSENCE", vec![weapon])],
-        )
-        .unwrap();
-        let parsed = parse_tables(&bytes, 340).unwrap();
-        let weapons = parsed.get("WEAPON_ESSENCE");
-        assert_eq!(weapons.len(), 1);
-        assert_eq!(weapons[0].get("ID"), Some(&FieldValue::Int(4242)));
-        assert_eq!(
-            weapons[0].get("Name"),
-            Some(&FieldValue::Text("V340 test blade".into()))
-        );
-        assert_eq!(
-            weapons[0].get("character_combo_id"),
-            Some(&FieldValue::Int(1))
-        );
-        assert!(parsed.get("CHARRACTER_CLASS_CONFIG").is_empty());
-    }
 }
