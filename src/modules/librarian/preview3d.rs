@@ -954,8 +954,11 @@ mod tests {
             trace: wgpu::Trace::Off,
         }))
         .unwrap();
-        let mut renderer =
-            egui_wgpu::Renderer::new(&device, wgpu::TextureFormat::Bgra8UnormSrgb, egui_wgpu::RendererOptions::default());
+        let mut renderer = egui_wgpu::Renderer::new(
+            &device,
+            wgpu::TextureFormat::Bgra8UnormSrgb,
+            egui_wgpu::RendererOptions::default(),
+        );
         let preview = Preview::new(&device, &mut renderer, wgpu::TextureFormat::Bgra8UnormSrgb);
         assert_eq!(preview.target.color.format(), PREVIEW_FORMAT);
         assert!(
@@ -1059,7 +1062,8 @@ mod tests {
         }))
         .expect("device");
         let format = wgpu::TextureFormat::Bgra8UnormSrgb;
-        let mut renderer = egui_wgpu::Renderer::new(&device, format, egui_wgpu::RendererOptions::default());
+        let mut renderer =
+            egui_wgpu::Renderer::new(&device, format, egui_wgpu::RendererOptions::default());
         let mut preview = Preview::new(&device, &mut renderer, format);
         let weapon = &db.items[*db.by_id.get(&6).unwrap()];
         let club = &db.items[*db.by_id.get(&89).unwrap()].model;
