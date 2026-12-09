@@ -1492,11 +1492,11 @@ mod tests {
         assert!(gpu::MARCH_SHADER.contains("p.scattering.z"));
         assert!(gpu::MARCH_SHADER.contains("p.scattering.w"));
         assert!(gpu::MARCH_SHADER.contains("let nearest_mix=mix(0.18,0.04,penumbra_factor)"));
-        assert!(gpu::MARCH_SHADER.contains("let nearest_mix=mix(0.16,0.04,penumbra)"));
+        assert!(gpu::MARCH_SHADER.contains("let nearest_mix=mix(0.16,0.04,penumbra_factor)"));
         assert!(gpu::MARCH_SHADER.contains("fn static_tap_visibility("));
         assert!(gpu::MARCH_SHADER.contains("sum_squared+=tap_visibility*tap_visibility"));
         assert!(gpu::MARCH_SHADER.contains(
-            "return vec3<f32>(mix(average,nearest,edge*nearest_mix)*fade,contrast*fade,penumbra*fade)"
+            "return vec3<f32>(mix(filtered_average,nearest,edge*nearest_mix)*fade,contrast*fade,penumbra_factor*fade)"
         ));
         assert!(gpu::MARCH_SHADER.contains("smoothstep(0.34,0.54,contrast)"));
         assert!(gpu::MARCH_SHADER.contains("fn footprint_fade("));
