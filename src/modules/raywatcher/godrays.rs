@@ -1085,9 +1085,9 @@ fn static_visibility(map_tex:texture_2d<f32>,uv:vec2<f32>,depth:f32,angular_radi
   let base=vec2<i32>(floor(pos));let f=fract(pos);let last=dim-vec2<i32>(1);
   var average=0.0;var weight_sum=0.0;var penumbra=0.0;
   var nearest=0.0;var nearest_weight=-1.0;
-  // Track the second-lowest and second-highest visibility. This trimmed range
-  // rejects one isolated bad texel, while retaining weak but spatially real
-  // foliage boundaries that a variance threshold would erase.
+  // Track the second-lowest and second-highest visibility. Coherent boundaries
+  // use this full range; a single extreme tap receives only a small fallback
+  // contribution, preserving thin blockers without restoring bright specks.
   var lowest=1.0;var second_lowest=1.0;
   var highest=0.0;var second_highest=0.0;
   for(var y=-1;y<=1;y=y+1){for(var x=-1;x<=1;x=x+1){
@@ -1592,7 +1592,7 @@ mod tests {
     }
 
     #[test]
-    fn neighborhood_contrast_rejects_single_outliers_but_keeps_soft_edges() {
+    fn neighborhood_contrast_caps_single_outliers_but_keeps_soft_edges() {
         let isolated = [0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0];
         let coherent_edge = [0.0, 1.0, 1.0, 0.0, 1.0, 1.0, 0.0, 1.0, 1.0];
         let soft_edge = [0.0, 0.15, 0.15, 0.0, 0.15, 0.15, 0.0, 0.15, 0.15];
