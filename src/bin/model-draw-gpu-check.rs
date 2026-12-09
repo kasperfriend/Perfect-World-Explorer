@@ -389,7 +389,7 @@ fn main() {
     let mut skin_encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
         label: Some("production model skinning regression"),
     });
-    let mut skin_belt = wgpu::util::StagingBelt::new(&device, 64 * 1024);
+    let mut skin_belt = wgpu::util::StagingBelt::new(device.clone(), 64 * 1024);
     {
         let mut upload =
             model_receiver_gpu::UploadContext::new(&device, &mut skin_encoder, &mut skin_belt);
