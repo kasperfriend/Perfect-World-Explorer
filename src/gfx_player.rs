@@ -6817,7 +6817,7 @@ fn integrate(
                 }
             }
             ControlData::ColorRamp { .. } => {
-                if let Some(track) = ramps.get(slot) {
+                if let Some(track) = ramps.get(slot).and_then(Option::as_ref) {
                     if let Some(color) = track.sample(state.age) {
                         state.color = color;
                     }

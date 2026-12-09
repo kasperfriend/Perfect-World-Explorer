@@ -67,7 +67,7 @@ fn clear_color() -> wgpu::Color {
 fn preview_device() -> Option<(wgpu::Device, wgpu::Queue)> {
     let options = wgpu::RequestAdapterOptions::default();
     let instance = wgpu::Instance::default();
-    let adapter = pollster::block_on(instance.request_adapter(&options))?;
+    let adapter = pollster::block_on(instance.request_adapter(&options)).ok()?;
     let descriptor = wgpu::DeviceDescriptor {
         label: Some("effect preview"),
         required_features: wgpu::Features::empty(),

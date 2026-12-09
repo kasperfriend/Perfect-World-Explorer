@@ -4200,7 +4200,7 @@ impl World {
             }
         }
         for candidate in &self.alpha {
-            if let Some(draw) = self.slots.get(candidate.slot).map(|s| &s.draw) {
+            if let Some(draw) = self.slots.get(candidate.slot).and_then(|s| s.draw.as_ref()) {
                 draw.draw_alpha_mesh(pass, candidate.mesh);
             }
         }
