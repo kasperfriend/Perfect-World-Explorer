@@ -4,6 +4,7 @@
 use super::mv::{FsrMotionVectorPass, FsrMvParams, COMPOSITE_SHADER};
 use glam::Mat4;
 use std::ffi::c_void;
+use windows::core::Interface as _;
 use winapi::shared::dxgiformat::{
     DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_TYPELESS, DXGI_FORMAT_B8G8R8A8_UNORM,
     DXGI_FORMAT_B8G8R8A8_UNORM_SRGB, DXGI_FORMAT_R16G16_FLOAT, DXGI_FORMAT_R32_FLOAT,
@@ -773,15 +774,20 @@ impl NativeTexture2D {
         };
         // SAFETY: this resource was created on this exact DX12 device with
         // the descriptor dimensions and format supplied below.
+        let mut resource_for_hal = resource.clone();
+        let hal_resource = unsafe {
+            windows::Win32::Graphics::Direct3D12::ID3D12Resource::from_raw(
+                resource_for_hal.as_mut_ptr() as _,
+            )
+        };
         let hal_texture = unsafe {
-            hal_device.texture_from_raw(
-                resource.clone(),
+            wgpu_hal::dx12::Device::texture_from_raw(
+                hal_resource,
                 format,
                 wgpu::TextureDimension::D2,
                 size3,
                 1,
                 1,
-                None,
             )
         };
         let import_desc = wgpu::TextureDescriptor {
@@ -799,7 +805,7 @@ impl NativeTexture2D {
             view_formats: &[],
         };
         let texture = unsafe {
-            device.create_texture_from_hal::<wgpu_hal::dx12::Api>(hal_texture, &import_desc, wgpu::TextureUses::UNINITIALIZED, false)
+            device.create_texture_from_hal::<wgpu_hal::dx12::Api>(hal_texture, &import_desc, wgpu::TextureUses::UNINITIALIZED)
         };
         let allocation_bytes =
             crate::mem_stats::texture_allocation_bytes(format, size.0, size.1, 1, 1, 1);
@@ -2127,8 +2133,8 @@ pub(crate) fn raw_dx12(
 ) -> Result<(d3d12::Device, d3d12::CommandQueue), String> {
     let hal_device = unsafe { device.as_hal::<wgpu_hal::dx12::Api>() }
         .ok_or_else(|| "the wgpu device is not a DX12 device".to_string())?;
-    let raw_device = hal_device.raw_device().clone();
-    let raw_queue = hal_device.raw_queue().clone();
+    let raw_device = unsafe { d3d12::Device::from_raw(hal_device.raw_device().as_raw() as *mut winapi::um::d3d12::ID3D12Device) };
+    let raw_queue = unsafe { d3d12::CommandQueue::from_raw(hal_device.raw_queue().as_raw() as *mut winapi::um::d3d12::ID3D12CommandQueue) };
     Ok((raw_device, raw_queue))
 }
 

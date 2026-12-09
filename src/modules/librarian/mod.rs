@@ -73,7 +73,7 @@ fn comparison_cell(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
 fn comparison_label(ui: &mut egui::Ui, text: &str) {
     ui.vertical(|ui| {
         ui.set_width(COMPARISON_LABEL_WIDTH);
-        ui.add(egui::Label::new(text).wrap(false));
+        ui.add(egui::Label::new(text).truncate());
     });
 }
 
@@ -84,7 +84,7 @@ fn comparison_value(ui: &mut egui::Ui, text: impl Into<String>, highlight: bool)
         text = text.color(egui::Color32::LIGHT_GREEN);
     }
     comparison_cell(ui, |ui| {
-        ui.add(egui::Label::new(text).truncate(true));
+        ui.add(egui::Label::new(text).truncate());
     });
 }
 
@@ -395,7 +395,7 @@ impl Librarian {
                         super::extend_fonts(ctx, |fonts| {
                             fonts
                                 .font_data
-                                .insert("pw-client-cjk".into(), egui::FontData::from_owned(bytes));
+                                .insert("pw-client-cjk".into(), std::sync::Arc::new(egui::FontData::from_owned(bytes)));
                             for family in
                                 [egui::FontFamily::Proportional, egui::FontFamily::Monospace]
                             {

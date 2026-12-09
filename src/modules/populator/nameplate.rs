@@ -155,7 +155,7 @@ impl NameFont {
                 let key = format!("{FAMILY}-{index}");
                 fonts
                     .font_data
-                    .insert(key.clone(), std::sync::Arc::new(egui::FontData::from_owned(file.bytes.clone())));
+                    .insert(key.clone(), std::sync::Arc::new(std::sync::Arc::new(egui::FontData::from_owned(file.bytes.clone()))));
                 family.push(key);
             }
             if let Some(defaults) = fonts.families.get(&egui::FontFamily::Proportional) {
@@ -335,7 +335,7 @@ pub fn install_client_cjk(ctx: &egui::Context, element: &Path) {
         }
         fonts
             .font_data
-            .insert(KEY.into(), egui::FontData::from_owned(file.bytes));
+            .insert(KEY.into(), std::sync::Arc::new(egui::FontData::from_owned(file.bytes)));
         for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
             fonts.families.entry(family).or_default().push(KEY.into());
         }
