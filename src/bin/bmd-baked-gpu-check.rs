@@ -96,7 +96,7 @@ fn main() {
         })
         .unwrap();
     rx.recv().unwrap().unwrap();
-    let data = slice.get_mapped_range();
+    let data = slice.get_mapped_range().expect("mapped buffer range");
     let colors: &[(u32, u32)] = &[
         (0xffffffff, 0xff000000),
         (0xff000000, 0xffffffff),

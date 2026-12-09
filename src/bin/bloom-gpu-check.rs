@@ -290,7 +290,7 @@ fn main() {
                             })
                             .unwrap();
                         rx.recv().unwrap().unwrap();
-                        let pixels = slice.get_mapped_range();
+                        let pixels = slice.get_mapped_range().expect("mapped buffer range");
                         let input = if underwater {
                             image.underwater_warp(time)
                         } else {

@@ -143,7 +143,10 @@ fn read_back(
         })
         .unwrap();
     rx.recv().unwrap().unwrap();
-    let bytes = slice.get_mapped_range().to_vec();
+    let bytes = slice
+        .get_mapped_range()
+        .expect("mapped buffer range")
+        .to_vec();
     t.read.unmap();
     bytes
 }

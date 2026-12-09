@@ -3402,7 +3402,11 @@ mod tests {
             })
             .unwrap();
         rx.recv().unwrap().unwrap();
-        let bytes = readback.slice(..).get_mapped_range().to_vec();
+        let bytes = readback
+            .slice(..)
+            .get_mapped_range()
+            .expect("mapped buffer range")
+            .to_vec();
         readback.unmap();
         let gpu_records: &[crate::indirect_args::DrawIndexedArgs] = bytemuck::cast_slice(&bytes);
         let mut actual: Vec<_> = gpu_records
@@ -3626,7 +3630,11 @@ mod tests {
                 })
                 .unwrap();
             rx.recv().unwrap().unwrap();
-            let bytes = out.slice(..).get_mapped_range().to_vec();
+            let bytes = out
+                .slice(..)
+                .get_mapped_range()
+                .expect("mapped buffer range")
+                .to_vec();
             out.unmap();
             bytes
         }

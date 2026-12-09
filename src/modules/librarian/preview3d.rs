@@ -306,7 +306,10 @@ impl Target {
             })
             .unwrap();
         rx.recv().unwrap().expect("map preview");
-        let data = slice.get_mapped_range().to_vec();
+        let data = slice
+            .get_mapped_range()
+            .expect("mapped buffer range")
+            .to_vec();
         data
     }
     pub fn new(device: &wgpu::Device, renderer: &mut egui_wgpu::Renderer) -> Self {

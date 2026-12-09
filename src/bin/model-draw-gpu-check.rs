@@ -228,7 +228,7 @@ fn check(device: &wgpu::Device, queue: &wgpu::Queue, draw: &dyn TestDraw, expect
         })
         .unwrap();
     rx.recv().unwrap().unwrap();
-    let bytes = slice.get_mapped_range();
+    let bytes = slice.get_mapped_range().expect("mapped buffer range");
     for i in 0..2 {
         for c in 0..4 {
             assert!(

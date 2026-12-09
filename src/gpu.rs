@@ -1262,7 +1262,11 @@ impl GpuFrameProfiler {
                 continue;
             };
             if success {
-                let mapped = slot.readback.slice(..).get_mapped_range();
+                let mapped = slot
+                    .readback
+                    .slice(..)
+                    .get_mapped_range()
+                    .expect("mapped buffer range");
                 let timestamps = std::array::from_fn(|query| {
                     let start = query * 8;
                     u64::from_ne_bytes(mapped[start..start + 8].try_into().unwrap())
@@ -13996,7 +14000,11 @@ fn read_target_pixels(
     rx.recv()
         .map_err(|e| e.to_string())?
         .map_err(|e| e.to_string())?;
-    let bytes = buffer.slice(..).get_mapped_range().to_vec();
+    let bytes = buffer
+        .slice(..)
+        .get_mapped_range()
+        .expect("mapped buffer range")
+        .to_vec();
     Ok(bytes)
 }
 
@@ -14370,7 +14378,10 @@ pub fn preview(
     rx.recv()
         .map_err(|e| e.to_string())?
         .map_err(|e| e.to_string())?;
-    let bytes = buffer.slice(..).get_mapped_range();
+    let bytes = buffer
+        .slice(..)
+        .get_mapped_range()
+        .expect("mapped buffer range");
     let file = std::fs::File::create(path).map_err(|e| e.to_string())?;
     let mut encoder = png::Encoder::new(std::io::BufWriter::new(file), width, height);
     encoder.set_color(png::ColorType::Rgba);

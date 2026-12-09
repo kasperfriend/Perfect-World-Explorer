@@ -539,7 +539,7 @@ mod tests {
             })
             .unwrap();
         receiver.recv().unwrap().unwrap();
-        let bytes = slice.get_mapped_range();
+        let bytes = slice.get_mapped_range().expect("mapped buffer range");
         let source: [f32; 4] = [
             128. / 255. * 0.5,
             64. / 255.,

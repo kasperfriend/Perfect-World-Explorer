@@ -191,7 +191,7 @@ fn main() {
                 })
                 .unwrap();
             rx.recv().unwrap().unwrap();
-            let bytes = sl.get_mapped_range();
+            let bytes = sl.get_mapped_range().expect("mapped buffer range");
             let at = (32 * 64 + 32) * 4;
             let alpha = 224f32 / 255.;
             for k in 0..3 {

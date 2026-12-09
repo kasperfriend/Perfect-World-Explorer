@@ -201,7 +201,7 @@ fn main() {
         })
         .unwrap();
         rx.recv().unwrap().unwrap();
-        let bytes = slice.get_mapped_range();
+        let bytes = slice.get_mapped_range().expect("mapped buffer range");
         let pixel = &bytes[(32 * 4)..(32 * 4 + 4)];
         assert_eq!(pixel, expected, "{label}: {pixel:?}");
         println!("{label}: {:?}", pixel);

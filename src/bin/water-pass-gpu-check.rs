@@ -321,7 +321,7 @@ fn main() {
                 })
                 .unwrap();
             rx.recv().unwrap().unwrap();
-            let bytes = slice.get_mapped_range();
+            let bytes = slice.get_mapped_range().expect("mapped buffer range");
             let at = (32 * 64 + 32) * 4;
             outputs.push(f32::from_le_bytes(bytes[at..at + 4].try_into().unwrap()));
             drop(bytes);
@@ -336,7 +336,7 @@ fn main() {
                 })
                 .unwrap();
             rx.recv().unwrap().unwrap();
-            let c = cs.get_mapped_range();
+            let c = cs.get_mapped_range().expect("mapped buffer range");
             let encode = |x: f32| {
                 if format.is_srgb() {
                     if x <= 0.0031308 {
@@ -494,7 +494,7 @@ fn main() {
                     })
                     .unwrap();
                 rx.recv().unwrap().unwrap();
-                let mapped = slice.get_mapped_range();
+                let mapped = slice.get_mapped_range().expect("mapped buffer range");
                 let at = (32 * 64 + 32) * 4;
                 let pixel = &mapped[at..at + 4];
                 let alpha = if occluded {

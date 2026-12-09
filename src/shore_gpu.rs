@@ -774,7 +774,7 @@ mod tests {
                 })
                 .unwrap();
                 rx.recv().unwrap().unwrap();
-                let data = slice.get_mapped_range();
+                let data = slice.get_mapped_range().expect("mapped buffer range");
                 assert!(
                     ((data[16 * 256 + 16 * 4] as i32)
                         - (match case {

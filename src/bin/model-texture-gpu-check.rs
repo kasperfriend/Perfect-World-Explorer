@@ -174,7 +174,7 @@ fn main() {
                 })
                 .unwrap();
             rx.recv().unwrap().unwrap();
-            let mapped = slice.get_mapped_range();
+            let mapped = slice.get_mapped_range().expect("mapped buffer range");
             let values: &[f32] = bytemuck::cast_slice(&mapped);
             for (m, color) in [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.], [1.; 3]]
                 .into_iter()

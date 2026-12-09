@@ -233,7 +233,7 @@ fn main() {
             })
             .unwrap();
         rx.recv().unwrap().unwrap();
-        let bytes = slice.get_mapped_range();
+        let bytes = slice.get_mapped_range().expect("mapped buffer range");
         let at = ((HEIGHT / 2) * WIDTH + column) * 4;
         let p = &bytes[at as usize..][..3];
         let depth = column as f32 + 0.5;

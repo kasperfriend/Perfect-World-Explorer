@@ -555,7 +555,12 @@ fn main() {
                 })
                 .unwrap();
             rx.recv().unwrap().unwrap();
-            frames.push(slice.get_mapped_range().to_vec());
+            frames.push(
+                slice
+                    .get_mapped_range()
+                    .expect("mapped buffer range")
+                    .to_vec(),
+            );
             buf.unmap();
         }
         let n = frames[0].chunks_exact(4).filter(|p| p[1] > 0).count();
@@ -698,7 +703,7 @@ fn main() {
             })
             .unwrap();
         rx.recv().unwrap().unwrap();
-        let bytes = slice.get_mapped_range();
+        let bytes = slice.get_mapped_range().expect("mapped buffer range");
         let (px, py) = (32usize, 73usize);
         let x = (px as f32 + 0.5) / 64. - 1.;
         let y = 1. - (py as f32 + 0.5) / 64.;
@@ -869,7 +874,12 @@ fn main() {
             })
             .unwrap();
         rx.recv().unwrap().unwrap();
-        fade_frames.push(slice.get_mapped_range().to_vec());
+        fade_frames.push(
+            slice
+                .get_mapped_range()
+                .expect("mapped buffer range")
+                .to_vec(),
+        );
         buf.unmap();
     }
     let count = |b: &Vec<u8>| b.chunks_exact(4).filter(|p| p[1] > 0).count();
@@ -1103,7 +1113,7 @@ fn main() {
                     })
                     .unwrap();
                 rx.recv().unwrap().unwrap();
-                let bytes = slice.get_mapped_range();
+                let bytes = slice.get_mapped_range().expect("mapped buffer range");
                 let green = bytes[(73 * 128 + 32) * 4 + 1];
                 let (day, night) = if area_mode { (96., 48.) } else { (64., 32.) };
                 let encoded = if unavailable && area_mode {
@@ -1227,7 +1237,7 @@ fn main() {
             })
             .unwrap();
         rx.recv().unwrap().unwrap();
-        let pixels = slice.get_mapped_range();
+        let pixels = slice.get_mapped_range().expect("mapped buffer range");
         let g = pixels.chunks_exact(4).map(|p| p[1]).max().unwrap();
         greens.push(g);
         colors.push(
@@ -1373,7 +1383,7 @@ fn main() {
             })
             .unwrap();
         rx.recv().unwrap().unwrap();
-        let pixels = slice.get_mapped_range();
+        let pixels = slice.get_mapped_range().expect("mapped buffer range");
         let mut rgb = [0u8; 3];
         for p in pixels.chunks_exact(4) {
             for c in 0..3 {
@@ -1517,7 +1527,7 @@ fn main() {
         })
         .unwrap();
     rx.recv().unwrap().unwrap();
-    let pixels = slice.get_mapped_range();
+    let pixels = slice.get_mapped_range().expect("mapped buffer range");
     let value = pixels.chunks_exact(4).map(|p| p[0]).max().unwrap();
     drop(pixels);
     buf.unmap();
@@ -1646,7 +1656,7 @@ fn main() {
             })
             .unwrap();
         rx.recv().unwrap().unwrap();
-        let data = slice.get_mapped_range();
+        let data = slice.get_mapped_range().expect("mapped buffer range");
         let visible = data.chunks_exact(4).any(|p| p[1] > 0);
         drop(data);
         buf.unmap();
@@ -1758,7 +1768,12 @@ fn main() {
             })
             .unwrap();
         rx.recv().unwrap().unwrap();
-        wind_frames.push(slice.get_mapped_range().to_vec());
+        wind_frames.push(
+            slice
+                .get_mapped_range()
+                .expect("mapped buffer range")
+                .to_vec(),
+        );
         buf.unmap();
     }
     assert_eq!(
