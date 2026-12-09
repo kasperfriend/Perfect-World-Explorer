@@ -231,12 +231,21 @@ pub fn temporal_history_weight(light_angle_radians: f32, relative_radiance_chang
 }
 
 /// Standard deviation of a 3x3 light-visibility neighborhood.
-pub fn neighborhood_visibility_contrast(samples: [f32; 9]) -> f32 {
-    let mean = samples.iter().map(|v| v.clamp(0.0, 1.0)).sum::<f32>() / 9.0;
-    let mean_square = samples.iter().map(|v| {
-        let value = v.clamp(0.0, 1.0);
-        value * value
-    }).sum::<f32>() / 9.0;
+#[cfg(test)]
+fn neighborhood_visibility_contrast(samples: [f32; 9]) -> f32 {
+    let mean = samples
+        .iter()
+        .map(|value| value.clamp(0.0, 1.0))
+        .sum::<f32>()
+        / 9.0;
+    let mean_square = samples
+        .iter()
+        .map(|value| {
+            let value = value.clamp(0.0, 1.0);
+            value * value
+        })
+        .sum::<f32>()
+        / 9.0;
     (mean_square - mean * mean).max(0.0).sqrt()
 }
 
@@ -1451,6 +1460,7 @@ mod tests {
     #[test]
     fn visibility_sampling_preserves_silhouettes_and_full_segment_integration() {
         assert!(gpu::MARCH_SHADER.contains("let visibility_mean=sum_visibility/9.0"));
+        assert!(!gpu::MARCH_SHADER.contains("base+vec2<i32>(-2,0)"));
         assert!(gpu::MARCH_SHADER.contains("let contrast=sqrt(max(sum_squared/9.0-visibility_mean*visibility_mean,0.0))"));
         assert!(gpu::MARCH_SHADER
             .contains("if(p.flags.x!=0u){dynamic_data=dynamic_visibility(dynamic_sun"));
