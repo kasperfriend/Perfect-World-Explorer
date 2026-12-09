@@ -140,6 +140,7 @@ def migrate_text(source: str) -> str:
     source = source.replace("Mat4::perspective_rh(", "::glam::camera::rh::proj::directx::perspective(")
     source = source.replace("Mat4::orthographic_rh(", "::glam::camera::rh::proj::directx::orthographic(")
     source = source.replace("Mat4::perspective_infinite_reverse_rh(", "::glam::camera::rh::proj::directx::perspective_infinite_reverse(")
+    source = source.replace("glam::glam::camera::", "::glam::camera::")
     source = re.sub(r"(?<!:)glam::camera::", "::glam::camera::", source)
 
     source = re.sub(r"(mag_filter|min_filter):\s*wgpu::MipmapFilterMode::", r"\1: wgpu::FilterMode::", source)
@@ -194,6 +195,7 @@ def migrate_text(source: str) -> str:
     source = map_structs(source, "RenderPipelineDescriptor", render_pipeline)
     source = map_structs(source, "RenderPassColorAttachment", lambda b: add_field(b, "depth_slice", "None"))
     source = map_structs(source, "RenderPassDescriptor", lambda b: add_field(b, "multiview_mask", "None"))
+    source = map_structs(source, "RenderBundleEncoderDescriptor", lambda b: add_field(b, "multiview", "None"))
 
     def device_descriptor(body):
         body = add_field(body, "experimental_features", "wgpu::ExperimentalFeatures::disabled()")
