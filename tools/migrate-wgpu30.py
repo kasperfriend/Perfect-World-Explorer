@@ -131,8 +131,10 @@ def migrate_text(source: str) -> str:
     source = source.replace("wgpu::Maintain::Wait", "wgpu::PollType::Wait { submission_index: None, timeout: None }")
     source = source.replace("wgpu::Maintain::Poll", "wgpu::PollType::Poll")
     source = re.sub(r"(\.poll\(wgpu::PollType::Wait\s*\{[^}]+\}\))\s*;", r"\1.unwrap();", source)
-    source = re.sub(r"\.get_mapped_range\(\)(?!\.expect)", '.get_mapped_range().expect("mapped buffer range")', source)
+    source = re.sub(r"\.get_mapped_range\(\)(?!\s*\.expect)", '.get_mapped_range().expect("mapped buffer range")', source)
+    source = re.sub(r'(\.get_mapped_range\(\)\s*\.expect\("mapped buffer range"\))\s*\.expect\("mapped buffer range"\)', r"\1", source)
     source = source.replace("wgpu::Features::MULTI_DRAW_INDIRECT", "wgpu::Features::empty()")
+    source = source.replace("wgpu::FilterMode::LinearLinear", "wgpu::FilterMode::Linear")
 
     source = source.replace("Mat4::look_to_rh(", "glam::camera::rh::view::look_to_mat4(")
     source = source.replace("Mat4::look_at_rh(", "glam::camera::rh::view::look_at_mat4(")
@@ -203,12 +205,12 @@ def migrate_text(source: str) -> str:
     source = map_structs(source, "TextureViewDescriptor", lambda b: add_field(b, "usage", "None"))
 
     source = re.sub(
-        r"(\.request_device\s*\(\s*&?wgpu::DeviceDescriptor\s*\{[\s\S]*?\})\s*,\s*None(\s*\))",
+        r"(\.request_device\s*\(\s*&?wgpu::DeviceDescriptor\s*\{[\s\S]*?\})\s*,\s*None,?(\s*\))",
         r"\1\2",
         source,
     )
     source = re.sub(
-        r"(\.request_device\s*\(\s*&?[A-Za-z_]\w*)\s*,\s*None(\s*\))",
+        r"(\.request_device\s*\(\s*&?[A-Za-z_]\w*)\s*,\s*None,?(\s*\))",
         r"\1\2",
         source,
     )
