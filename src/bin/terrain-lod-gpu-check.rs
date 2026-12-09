@@ -46,7 +46,8 @@ fn main() {
             layout: None,
             vertex: wgpu::VertexState {
                 module: &vertex,
-                entry_point: if far { "vs_far" } else { "vs" },
+                entry_point: Some(if far { "vs_far" } else { "vs" }),
+                compilation_options: Default::default(),
                 buffers: &[Some(wgpu::VertexBufferLayout {
                     array_stride: if far { 16 } else { 60 },
                     step_mode: wgpu::VertexStepMode::Vertex,
@@ -56,6 +57,7 @@ fn main() {
             fragment: Some(wgpu::FragmentState {
                 module: &fragment,
                 entry_point: Some("fs"),
+                compilation_options: Default::default(),
                 targets: &[Some(wgpu::ColorTargetState {
                     format: wgpu::TextureFormat::Rgba8Unorm,
                     blend: None,
