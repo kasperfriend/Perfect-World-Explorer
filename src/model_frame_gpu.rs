@@ -656,7 +656,7 @@ impl GpuAnimationSampler {
         });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("GPU keyframe interpolation pipeline layout"),
-            bind_group_layouts: &[Some(&layout)],
+            bind_group_layouts: &[Some(Some(&layout))],
             immediate_size: 0,
         });
         let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
@@ -665,6 +665,9 @@ impl GpuAnimationSampler {
             module: &shader,
         compilation_options: Default::default(),
             entry_point: Some("sample"),
+            cache: None,
+        compilation_options: Default::default(),
+        cache: None,
         });
         Self {
             pipeline,

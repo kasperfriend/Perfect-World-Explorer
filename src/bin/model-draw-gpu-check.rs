@@ -183,6 +183,7 @@ fn check(device: &wgpu::Device, queue: &wgpu::Queue, draw: &dyn TestDraw, expect
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                 view: &view,
                 resolve_target: None,
+                        depth_slice: None,
                 ops: wgpu::Operations {
                     load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
                     store: wgpu::StoreOp::Store,
@@ -200,14 +201,15 @@ fn check(device: &wgpu::Device, queue: &wgpu::Queue, draw: &dyn TestDraw, expect
             }),
             timestamp_writes: None,
             occlusion_query_set: None,
+                    multiview_mask: None,
         });
         draw.submit(&mut p);
     }
     e.copy_texture_to_buffer(
         target.as_image_copy(),
-        wgpu::ImageCopyBuffer {
+        wgpu::TexelCopyBufferInfo {
             buffer: &read,
-            layout: wgpu::ImageDataLayout {
+            layout: wgpu::TexelCopyBufferLayout {
                 offset: 0,
                 bytes_per_row: Some(256),
                 rows_per_image: Some(1),
@@ -219,9 +221,9 @@ fn check(device: &wgpu::Device, queue: &wgpu::Queue, draw: &dyn TestDraw, expect
     let slice = read.slice(..);
     let (tx, rx) = std::sync::mpsc::channel();
     slice.map_async(wgpu::MapMode::Read, move |r| tx.send(r).unwrap());
-    device.poll(wgpu::Maintain::Wait);
+    device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None }).unwrap();
     rx.recv().unwrap().unwrap();
-    let bytes = slice.get_mapped_range();
+    let bytes = slice.get_mapped_range().expect("mapped buffer range");
     for i in 0..2 {
         for c in 0..4 {
             assert!(
@@ -244,8 +246,10 @@ fn main() {
             label: None,
             required_features: wgpu::Features::empty(),
             required_limits: wgpu::Limits::downlevel_defaults(),
+            experimental_features: wgpu::ExperimentalFeatures::disabled(),
+            memory_hints: wgpu::MemoryHints::Performance,
+            trace: wgpu::Trace::Off,
         },
-        None,
     ))
     .unwrap();
     // Validate the actual experimental sky shader after changing its visibility
@@ -382,7 +386,7 @@ fn main() {
     let mut skin_encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
         label: Some("production model skinning regression"),
     });
-    let mut skin_belt = wgpu::util::StagingBelt::new(64 * 1024);
+    let mut skin_belt = wgpu::util::StagingBelt::new(&device, 64 * 1024);
     {
         let mut upload =
             model_receiver_gpu::UploadContext::new(&device, &mut skin_encoder, &mut skin_belt);

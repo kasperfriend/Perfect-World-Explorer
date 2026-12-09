@@ -1996,7 +1996,7 @@ impl World {
             address_mode_v: wgpu::AddressMode::Repeat,
             mag_filter: wgpu::FilterMode::Linear,
             min_filter: wgpu::FilterMode::Linear,
-            mipmap_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Linear,
             anisotropy_clamp: ANISOTROPY.load(Ordering::Relaxed).clamp(1, 16) as u16,
             ..Default::default()
         });
@@ -2015,7 +2015,7 @@ impl World {
             textures: ahash::AHashMap::new(),
             content_textures,
             receivers: Default::default(),
-            upload_belt: wgpu::util::StagingBelt::new(256 * 1024),
+            upload_belt: wgpu::util::StagingBelt::new(device, 256 * 1024),
             sampler,
             format: format.remove_srgb_suffix(),
             grid: StaticGrid::default(),
