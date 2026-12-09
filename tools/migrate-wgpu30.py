@@ -97,20 +97,23 @@ def map_structs(source: str, type_name: str, transform):
 
 
 def add_field(body: str, field: str, value: str) -> str:
-    if re.search(r"\b" + re.escape(field) + r"\s*:", body):
-        return body
     lines = body.splitlines()
-    indent = "    "
+    top_indent = None
     for line in lines:
-        match = re.match(r"(\s+)\w", line)
+        match = re.match(r"([ \t]+)[A-Za-z_]\w*\s*:", line)
         if match:
-            indent = match.group(1)
+            top_indent = match.group(1)
             break
+    if top_indent is not None and re.search(
+        r"(?m)^" + re.escape(top_indent) + re.escape(field) + r"\s*:", body
+    ):
+        return body
     default_match = re.search(r"(?m)^([ \t]*)\.\.Default::default\(\)", body)
     if default_match:
         insertion = default_match.start()
         default_indent = default_match.group(1)
         return body[:insertion] + default_indent + field + ": " + value + ",\n" + body[insertion:]
+    indent = top_indent or "    "
     trimmed = body.rstrip()
     suffix = body[len(trimmed):]
     return trimmed + "\n" + indent + field + ": " + value + "," + suffix
