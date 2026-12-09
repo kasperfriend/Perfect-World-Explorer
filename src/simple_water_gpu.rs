@@ -148,8 +148,8 @@ impl SimpleWaterGpu {
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             address_mode_u: wgpu::AddressMode::Repeat,
             address_mode_v: wgpu::AddressMode::Repeat,
-            mag_filter: wgpu::MipmapFilterMode::Linear,
-            min_filter: wgpu::MipmapFilterMode::Linear,
+            mag_filter: wgpu::FilterMode::LinearLinear,
+            min_filter: wgpu::FilterMode::LinearLinear,
             mipmap_filter: wgpu::MipmapFilterMode::Linear,
             ..Default::default()
         });
@@ -239,7 +239,6 @@ impl SimpleWaterGpu {
                             format: wgpu::VertexFormat::Float32x3,
                             offset: 0,
                             shader_location: 0,
-            cache: None,
                         },
                         wgpu::VertexAttribute {
                             format: wgpu::VertexFormat::Float32x2,
@@ -272,6 +271,7 @@ impl SimpleWaterGpu {
             }),
             multisample: Default::default(),
             multiview_mask: None,
+            cache: None,
         });
         Self {
             pipeline,
