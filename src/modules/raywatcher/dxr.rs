@@ -1312,7 +1312,7 @@ mod imp {
                 device.as_hal::<wgpu_hal::dx12::Api>().map(|hal_device| unsafe { (d3d12::Device::from_raw(hal_device.raw_device().as_raw() as *mut d12::ID3D12Device), d3d12::CommandQueue::from_raw(hal_device.raw_queue().as_raw() as *mut d12::ID3D12CommandQueue)) })
             }
             .ok_or_else(|| "DXR requires a wgpu DX12 device".to_string())?;
-            let dev_ptr = raw_device.as_raw();
+            let dev_ptr = raw_device.as_mut_ptr() as *mut c_void;
             let device5_guard = ComGuard(unsafe {
                 com_query_interface(dev_ptr as *mut c_void, &IID_ID3D12_DEVICE5)
                     .map_err(|hr| format!("ID3D12Device5 QueryInterface failed (0x{hr:08x})"))?
