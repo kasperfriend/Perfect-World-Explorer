@@ -5478,7 +5478,12 @@ mod ram_export_tests {
         let decoder =
             png::Decoder::new(std::io::BufReader::new(std::fs::File::open(&path).unwrap()));
         let mut reader = decoder.read_info().unwrap();
-        let mut pixels = vec![0; reader.output_buffer_size().expect("PNG output buffer size is representable")];
+        let mut pixels = vec![
+            0;
+            reader
+                .output_buffer_size()
+                .expect("PNG output buffer size is representable")
+        ];
         let frame = reader.next_frame(&mut pixels).unwrap();
         assert_eq!((frame.width, frame.height), (4, 3));
         assert_eq!(frame.color_type, png::ColorType::Rgb);
