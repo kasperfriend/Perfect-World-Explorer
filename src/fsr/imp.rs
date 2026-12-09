@@ -774,12 +774,19 @@ impl NativeTexture2D {
         };
         // SAFETY: this resource was created on this exact DX12 device with
         // the descriptor dimensions and format supplied below.
-        let mut resource_for_hal = resource.clone();
+        // Build an independently-owned Windows COM interface for wgpu-hal.
+        // `from_raw_borrowed` keeps the original d3d12::Resource owner
+        // intact, and Clone performs the AddRef that the HAL texture will
+        // release when it is destroyed. Do not use `from_raw` on a
+        // borrowed pointer: it takes ownership without AddRef.
+        let raw_resource = resource.as_mut_ptr() as *mut c_void;
         let hal_resource = unsafe {
-            windows::Win32::Graphics::Direct3D12::ID3D12Resource::from_raw(
-                resource_for_hal.as_mut_ptr() as _,
+            windows::Win32::Graphics::Direct3D12::ID3D12Resource::from_raw_borrowed(
+                &raw_resource,
             )
-        };
+        }
+        .ok_or_else(|| format!("the native D3D12 resource is null ({label})"))?
+        .clone();
         let hal_texture = unsafe {
             wgpu_hal::dx12::Device::texture_from_raw(
                 hal_resource,
