@@ -1594,7 +1594,13 @@ mod tests {
 
     fn harness() -> Option<Harness> {
         let instance = wgpu::Instance::default();
-        let adapter = pollster::block_on(instance.request_adapter(&Default::default()))?;
+        let adapter = match pollster::block_on(instance.request_adapter(&Default::default())) {
+            Ok(adapter) => adapter,
+            Err(error) => {
+                eprintln!("GPU effect harness adapter request failed: {error:?}");
+                return None;
+            }
+        };
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: None,
             required_features: wgpu::Features::empty(),
@@ -1764,7 +1770,7 @@ mod tests {
             })
             .unwrap();
         receiver.recv().unwrap().unwrap();
-        let bytes = slice.get_mapped_range().expect("mapped buffer range");
+        let bytes = slice.get_mapped_range();
         let pixel = [
             bytes[0] as f32 / 255.,
             bytes[1] as f32 / 255.,
@@ -2007,7 +2013,6 @@ mod tests {
             receiver.recv().unwrap().unwrap();
             let bytes = slice
                 .get_mapped_range()
-                .expect("mapped buffer range")
                 .to_vec();
             buffer.unmap();
             bytes

@@ -269,8 +269,8 @@ for file in ROOT.rglob("*.rs"):
     if file.as_posix() in {
         "src/bin/hiz-gpu-check.rs",
         "src/bin/tree-authored-mip-gpu-check.rs",
-        "src/bin/tree-lod-gpu-check.rs",
         "src/smaa_gpu.rs",
+        "src/gfx_effect_gpu.rs",
         "src/bin/phase5-sky-transition-gpu-check.rs",
         "src/bin/tree-gpu-mip-check.rs",
     }:
