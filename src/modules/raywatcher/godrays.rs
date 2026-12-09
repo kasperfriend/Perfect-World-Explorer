@@ -1094,25 +1094,22 @@ fn static_visibility(map_tex:texture_2d<f32>,uv:vec2<f32>,depth:f32,angular_radi
   let pos=uv*vec2<f32>(dim)-vec2<f32>(0.5);
   let base=vec2<i32>(floor(pos));let f=fract(pos);let last=dim-vec2<i32>(1);
   var average=0.0;var weight_sum=0.0;var penumbra=0.0;
-  var nearest=0.0;var nearest_weight=-1.0;
-  for(var y=0;y<2;y=y+1){for(var x=0;x<2;x=x+1){
-   let coord=base+vec2<i32>(x,y);if(any(coord<vec2<i32>(0))||any(coord>=dim)){continue;}
-   let d=textureLoad(map_tex,coord,0);let vis=static_tap_visibility(d,depth);
-   let w=select(1.0-f.x,f.x,x==1)*select(1.0-f.y,f.y,y==1);
-   average+=vis*w;weight_sum+=w;
-   let blocker_gap=select(max(d.y-depth,0.0),0.0,d.y>=p.config.y);
-   let penumbra_texels=blocker_gap*angular_radius*f32(dim.x)/p.config.x;
-   penumbra+=smoothstep(0.5,3.0,penumbra_texels)*w;
-   if(w>nearest_weight){nearest=vis;nearest_weight=w;}
-  }}
-  // Neighborhood variance rejects isolated BVH/alpha-mask texels that would
-  // otherwise turn into full-strength, round shaft blobs.
-  var sum_visibility=0.0;var sum_squared=0.0;
+  var nearest=0.0;var nearest_weight=-1.0;var sum_visibility=0.0;var sum_squared=0.0;
+  // One 3x3 fetch footprint supplies both consensus and bilinear reconstruction.
   for(var y=-1;y<=1;y=y+1){for(var x=-1;x<=1;x=x+1){
-   let coord=clamp(base+vec2<i32>(x,y),vec2<i32>(0),last);
-   let tap_visibility=static_tap_visibility(textureLoad(map_tex,coord,0),depth);
-   sum_visibility+=tap_visibility;sum_squared+=tap_visibility*tap_visibility;
+   let raw_coord=base+vec2<i32>(x,y);let coord=clamp(raw_coord,vec2<i32>(0),last);
+   let d=textureLoad(map_tex,coord,0);let vis=static_tap_visibility(d,depth);
+   sum_visibility+=vis;sum_squared+=vis*vis;
+   if(x>=0&&x<=1&&y>=0&&y<=1&&all(raw_coord>=vec2<i32>(0))&&all(raw_coord<dim)){
+    let w=select(1.0-f.x,f.x,x==1)*select(1.0-f.y,f.y,y==1);
+    average+=vis*w;weight_sum+=w;
+    let blocker_gap=select(max(d.y-depth,0.0),0.0,d.y>=p.config.y);
+    let penumbra_texels=blocker_gap*angular_radius*f32(dim.x)/p.config.x;
+    penumbra+=smoothstep(0.5,3.0,penumbra_texels)*w;
+    if(w>nearest_weight){nearest=vis;nearest_weight=w;}
+   }
   }}
+  // A single stray texel has too little neighborhood energy to form a shaft.
   let visibility_mean=sum_visibility/9.0;
   let contrast=sqrt(max(sum_squared/9.0-visibility_mean*visibility_mean,0.0));
   let edge=smoothstep(0.34,0.54,contrast);
@@ -1126,36 +1123,31 @@ fn dynamic_visibility(tex:texture_depth_2d,uv:vec2<f32>,depth:f32,angular_radius
   if(any(uv<vec2<f32>(0.0))||any(uv>vec2<f32>(1.0))){return vec3<f32>(0.0);}
   let dim=vec2<i32>(textureDimensions(tex));let pos=uv*vec2<f32>(dim)-vec2<f32>(0.5);
   let base=vec2<i32>(floor(pos));let f=fract(pos);let last=dim-vec2<i32>(1);
-  let a=textureLoad(tex,clamp(base,vec2<i32>(0),last),0);
-  let b=textureLoad(tex,clamp(base+vec2<i32>(1,0),vec2<i32>(0),last),0);
-  let c=textureLoad(tex,clamp(base+vec2<i32>(0,1),vec2<i32>(0),last),0);
-  let d=textureLoad(tex,clamp(base+vec2<i32>(1,1),vec2<i32>(0),last),0);
-  let va=dynamic_tap_visibility(a,depth);let vb=dynamic_tap_visibility(b,depth);
-  let vc=dynamic_tap_visibility(c,depth);let vd=dynamic_tap_visibility(d,depth);
-  let gap_a=select(max(a*p.config.y-depth,0.0),0.0,a>=1.0);
-  let gap_b=select(max(b*p.config.y-depth,0.0),0.0,b>=1.0);
-  let gap_c=select(max(c*p.config.y-depth,0.0),0.0,c>=1.0);
-  let gap_d=select(max(d*p.config.y-depth,0.0),0.0,d>=1.0);
-  let pen_a=smoothstep(0.5,3.0,gap_a*angular_radius*f32(dim.x)/p.config.x);
-  let pen_b=smoothstep(0.5,3.0,gap_b*angular_radius*f32(dim.x)/p.config.x);
-  let pen_c=smoothstep(0.5,3.0,gap_c*angular_radius*f32(dim.x)/p.config.x);
-  let pen_d=smoothstep(0.5,3.0,gap_d*angular_radius*f32(dim.x)/p.config.x);
-  let penumbra=mix(mix(pen_a,pen_b,f.x),mix(pen_c,pen_d,f.x),f.y);
-  let average=mix(mix(va,vb,f.x),mix(vc,vd,f.x),f.y);
-  let nearest=select(select(va,vb,f.x>=0.5),select(vc,vd,f.x>=0.5),f.y>=0.5);
-  // Match static-map neighborhood consensus for moving character occluders.
-  var sum_visibility=0.0;var sum_squared=0.0;
+  var average=0.0;var weight_sum=0.0;var penumbra=0.0;
+  var nearest=0.0;var nearest_weight=-1.0;var sum_visibility=0.0;var sum_squared=0.0;
+  // Reuse the 3x3 depth taps for bilinear visibility and angular penumbrae.
   for(var y=-1;y<=1;y=y+1){for(var x=-1;x<=1;x=x+1){
-   let coord=clamp(base+vec2<i32>(x,y),vec2<i32>(0),last);
-   let tap_visibility=dynamic_tap_visibility(textureLoad(tex,coord,0),depth);
-   sum_visibility+=tap_visibility;sum_squared+=tap_visibility*tap_visibility;
+   let raw_coord=base+vec2<i32>(x,y);let coord=clamp(raw_coord,vec2<i32>(0),last);
+   let stored_depth=textureLoad(tex,coord,0);
+   let vis=dynamic_tap_visibility(stored_depth,depth);
+   sum_visibility+=vis;sum_squared+=vis*vis;
+   if(x>=0&&x<=1&&y>=0&&y<=1&&all(raw_coord>=vec2<i32>(0))&&all(raw_coord<dim)){
+    let w=select(1.0-f.x,f.x,x==1)*select(1.0-f.y,f.y,y==1);
+    average+=vis*w;weight_sum+=w;
+    let blocker_gap=select(max(stored_depth*p.config.y-depth,0.0),0.0,stored_depth>=1.0);
+    let penumbra_texels=blocker_gap*angular_radius*f32(dim.x)/p.config.x;
+    penumbra+=smoothstep(0.5,3.0,penumbra_texels)*w;
+    if(w>nearest_weight){nearest=vis;nearest_weight=w;}
+   }
   }}
   let visibility_mean=sum_visibility/9.0;
   let contrast=sqrt(max(sum_squared/9.0-visibility_mean*visibility_mean,0.0));
   let edge=smoothstep(0.34,0.54,contrast);
-  let nearest_mix=mix(0.16,0.04,penumbra);
+  let penumbra_factor=select(0.0,penumbra/max(weight_sum,1e-5),weight_sum>0.0);
+  let nearest_mix=mix(0.16,0.04,penumbra_factor);
   let fade=footprint_fade(uv,dim);
-  return vec3<f32>(mix(average,nearest,edge*nearest_mix)*fade,contrast*fade,penumbra*fade);
+  let filtered_average=select(1.0,average/max(weight_sum,1e-5),weight_sum>0.0);
+  return vec3<f32>(mix(filtered_average,nearest,edge*nearest_mix)*fade,contrast*fade,penumbra_factor*fade);
 }
 fn hg(c:f32,g:f32)->f32{let gg=clamp(g,-0.95,0.95);let den=pow(max(1.0+gg*gg-2.0*gg*clamp(c,-1.0,1.0),1e-5),1.5);return (1.0-gg*gg)/(12.5663706*den);}
 @compute @workgroup_size(8,8,1)
@@ -1492,10 +1484,10 @@ mod tests {
         assert!(gpu::MARCH_SHADER
             .contains("let penumbra_texels=blocker_gap*angular_radius*f32(dim.x)/p.config.x"));
         assert!(
-            gpu::MARCH_SHADER.contains("let gap_a=select(max(a*p.config.y-depth,0.0),0.0,a>=1.0)")
+            gpu::MARCH_SHADER.contains("let blocker_gap=select(max(stored_depth*p.config.y-depth,0.0),0.0,stored_depth>=1.0)")
         );
         assert!(gpu::MARCH_SHADER
-            .contains("let penumbra=mix(mix(pen_a,pen_b,f.x),mix(pen_c,pen_d,f.x),f.y)"));
+            .contains("penumbra+=smoothstep(0.5,3.0,penumbra_texels)*w"));
         assert!(gpu::MARCH_SHADER.contains("angular_radius:f32"));
         assert!(gpu::MARCH_SHADER.contains("p.scattering.z"));
         assert!(gpu::MARCH_SHADER.contains("p.scattering.w"));
