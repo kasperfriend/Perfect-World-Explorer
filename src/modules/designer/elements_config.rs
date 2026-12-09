@@ -1371,5 +1371,4 @@ mod tests {
         let parsed = parse_tables(&bytes, 268).unwrap();
         assert_eq!(parsed.get("WEAPON_ESSENCE").len(), 2);
     }
-
 }
