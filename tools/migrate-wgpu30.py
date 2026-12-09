@@ -131,7 +131,11 @@ def migrate_text(source: str) -> str:
     source = source.replace("wgpu::Maintain::Wait", "wgpu::PollType::Wait { submission_index: None, timeout: None }")
     source = source.replace("wgpu::Maintain::Poll", "wgpu::PollType::Poll")
     source = re.sub(r"(\.poll\(wgpu::PollType::Wait\s*\{[^}]+\}\))\s*;", r"\1.unwrap();", source)
-    source = re.sub(r'\.get_mapped_range\(\)\s*\.expect\("mapped buffer range"\)', ".get_mapped_range()", source)
+    source = re.sub(
+        r"\\.get_mapped_range(_mut)?\\(\\)(?!\\.expect)",
+        r'.get_mapped_range\\1().expect("mapped buffer range")',
+        source,
+    )
     source = source.replace("wgpu::Features::MULTI_DRAW_INDIRECT", "wgpu::Features::empty()")
     source = source.replace("wgpu::FilterMode::LinearLinear", "wgpu::FilterMode::Linear")
 

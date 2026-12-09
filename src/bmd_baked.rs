@@ -561,7 +561,7 @@ mod tests {
         // Scenery must compare equal depth as a pass so duplicates keep the
         // later submission, as the client's LESSEQUAL test does.
         assert!(
-            gpu.contains("depth_compare: wgpu::CompareFunction::GreaterEqual"),
+            gpu.contains("depth_compare: Some(wgpu::CompareFunction::GreaterEqual)"),
             "scenery pipeline must keep the equal-depth tie"
         );
         // Baked meshes must not consume the ordinary receiving light.
