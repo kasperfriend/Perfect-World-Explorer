@@ -2,6 +2,7 @@
 # Table order and field offsets follow that CFG; wstring:N sizes are byte counts.
 # The parser shares the SizedLists and AUTO/TALK_PROC readers with other revisions.
 V|340|PW_1.7.2_v340|382|383|S
+# CHARRACTER_CLASS_CONFIG is retained as an opaque table: its sole v340 row is 'data modify chart 1' (character_class_id 40), not a player-class speed entry.
 T|340|PW_1.7.2_v340|0|EQUIPMENT_ADDON|0|84|H
 T|340|PW_1.7.2_v340|1|WEAPON_MAJOR_TYPE|0|68|F
 T|340|PW_1.7.2_v340|2|WEAPON_SUB_TYPE|0|356|F
