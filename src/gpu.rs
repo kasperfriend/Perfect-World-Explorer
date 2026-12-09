@@ -14765,7 +14765,7 @@ mod frame_snapshot_tests {
         // baked world opaque.
         assert!(SHADER.contains("!sdr_blend_band(i.kind) && ((i.kind>1.5 && i.kind<2.5)"));
         let src = source();
-        assert!(src.contains("entry_point: \"fs_sdr\""));
+        assert!(src.contains("entry_point: Some(\"fs_sdr\")"));
         assert!(src.contains("p.set_pipeline(&self.shared.sdr_blend_pipeline);"));
     }
 }
@@ -15251,10 +15251,11 @@ mod handoff_exit_tests {
             "the renderer child must not create a second title bar or frame"
         );
         let present = gpu
-            .find("frame.present();\n                                // The window now has a presentation history")
+            .find("renderer.queue.present(frame);")
             .expect("the first completed surface presentation");
-        let handoff = gpu
-            .find("signal_handoff_first_frame(\n                                    &mut handoff_ready_signaled,\n                                    host_window,\n                                );")
+        let handoff = gpu[present..]
+            .find("signal_handoff_first_frame(")
+            .map(|offset| present + offset)
             .expect("the replacement signals handoff after presentation");
         assert!(
             present < handoff,

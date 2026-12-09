@@ -1449,11 +1449,12 @@ mod tests {
     fn flipped_preview_is_a_textured_mesh_with_reversed_uvs() {
         let ctx = egui::Context::default();
         let texture = egui::TextureId::User(42);
-        let output = ctx.run_ui(egui::RawInput::default(), |ui| {
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
             egui::CentralPanel::default().show(ui, |ui| {
                 preview_image(ui, texture, 100., true);
             });
         });
+        output.textures_delta.clear();
         let primitives = ctx.tessellate(output.shapes, output.pixels_per_point);
         let mesh = primitives
             .iter()
@@ -1504,7 +1505,7 @@ mod tests {
         };
         let ctx = egui::Context::default();
         let run = |state: &mut State| {
-            let _ = ctx.run_ui(
+            let mut output = ctx.run_ui(
                 egui::RawInput {
                     screen_rect: Some(egui::Rect::from_min_size(
                         egui::Pos2::ZERO,
@@ -1516,6 +1517,7 @@ mod tests {
                     egui::CentralPanel::default().show(ui, |ui| state.ui(ui));
                 },
             );
+            output.textures_delta.clear();
         };
         run(&mut state);
         state.tab = Tab::Comparison;

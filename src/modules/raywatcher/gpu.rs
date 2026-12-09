@@ -2800,7 +2800,7 @@ fn temporal_pass(@builtin(global_invocation_id) id: vec3<u32>) {
     let valid = params.misc.w > 0.5 && n > 0.0;
     var blended = current;
     var blended_lf = current_lf;
-    var length = 1.0;
+    var history_length = 1.0;
     var m1 = luminance(current);
     var m2 = m1 * m1;
     if (valid) {
@@ -2854,7 +2854,7 @@ fn temporal_pass(@builtin(global_invocation_id) id: vec3<u32>) {
         );
         blended = mix(history, current_clamped, alpha);
         blended_lf = clamp(mix(history_lf, current_lf, alpha), 0.0, 1.0);
-        length = min(n + 1.0, history_cap);
+        history_length = min(n + 1.0, history_cap);
         let lum = luminance(blended);
         m1 = mix(prev.moments.x, lum, alpha);
         m2 = mix(prev.moments.y, lum * lum, alpha);
@@ -2885,7 +2885,7 @@ fn temporal_pass(@builtin(global_invocation_id) id: vec3<u32>) {
         m2 = l2_sum * (1.0 / 9.0);
     }
     textureStore(out_colour, pixel, vec4<f32>(blended, blended_lf));
-    textureStore(out_moments, pixel, vec4<f32>(m1, m2, depth, length));
+    textureStore(out_moments, pixel, vec4<f32>(m1, m2, depth, history_length));
 }
 
 fn variance_of(moments: vec4<f32>) -> f32 {

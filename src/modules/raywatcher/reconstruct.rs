@@ -1523,24 +1523,31 @@ mod ffi_tests {
 #[cfg(test)]
 mod persistent_shader_cache_tests {
     #[test]
-    fn dlss_ray_reconstruction_prep_uses_wgsl_when_spirv_round_trip_is_invalid() {
-        let error = super::super::shader_cache::compile_validated_wgsl_to_spirv(super::PREP_SHADER)
-            .expect_err("Naga 0.19 must reject the known-invalid SPIR-V access chain");
+    fn dlss_ray_reconstruction_prep_uses_validated_spirv_or_wgsl_fallback() {
+        match super::super::shader_cache::compile_validated_wgsl_to_spirv(super::PREP_SHADER) {
+            Ok(words) => {
+                // Naga 30 may validate the round trip that older Naga releases
+                // rejected. The cache only returns SPIR-V after that validation.
+                assert_eq!(
+                    words.first().copied(),
+                    Some(0x0723_0203),
+                    "validated SPIR-V must carry the SPIR-V magic"
+                );
+            }
+            Err(error) => {
+                assert!(!error.is_empty(), "SPIR-V rejection must be diagnosable");
 
-        assert!(
-            error.contains("InvalidAccess"),
-            "unexpected SPIR-V failure: {error}"
-        );
-
-        // The original wgpu WGSL path remains valid and is what
-        // create_shader_module selects when the SPIR-V check fails.
-        let module = naga::front::wgsl::parse_str(super::PREP_SHADER)
-            .expect("DLSS RR prep WGSL fallback must parse");
-        naga::valid::Validator::new(
-            naga::valid::ValidationFlags::all(),
-            naga::valid::Capabilities::all(),
-        )
-        .validate(&module)
-        .expect("DLSS RR prep WGSL fallback must validate");
+                // The cache deliberately falls back to the original WGSL source
+                // when SPIR-V parsing or validation rejects a shader.
+                let module = naga::front::wgsl::parse_str(super::PREP_SHADER)
+                    .expect("DLSS RR prep WGSL fallback must parse");
+                naga::valid::Validator::new(
+                    naga::valid::ValidationFlags::all(),
+                    naga::valid::Capabilities::all(),
+                )
+                .validate(&module)
+                .expect("DLSS RR prep WGSL fallback must validate");
+            }
+        }
     }
 }
