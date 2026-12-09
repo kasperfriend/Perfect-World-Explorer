@@ -283,15 +283,12 @@ impl Browser {
             egui::ScrollArea::both()
                 .id_salt("librarian_effect_list")
                 .show_rows(&mut cols[0], height, self.matches.len(), |ui, rows| {
-                    ui.style_mut().wrap = Some(false);
+                    ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
                     for row in rows {
                         let i = self.matches[row];
                         let e = &catalog.entries()[i];
                         if ui
-                            .add(egui::SelectableLabel::new(
-                                self.selected == Some(i),
-                                self.labels[i].text.as_str(),
-                            ))
+                            .add(egui::Button::new(self.labels[i].text.as_str(),).selected(self.selected == Some(i)))
                             .on_hover_text(format!("{}\n{}", self.labels[i].text, e.path))
                             .clicked()
                         {

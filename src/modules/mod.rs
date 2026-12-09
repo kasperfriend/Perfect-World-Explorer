@@ -183,7 +183,7 @@ impl Modules {
                 // Reserve the header/footer first. The central scroll panes then
                 // fill only the resized remainder instead of growing Resize back
                 // to their content height after a downward drag.
-                egui::TopBottomPanel::top("modules_intro")
+                egui::Panel::top("modules_intro")
                     .frame(egui::Frame::default())
                     .show_inside(ui, |ui| {
                         ui.label(
@@ -198,7 +198,7 @@ impl Modules {
                         }
                         ui.add_space(8.);
                     });
-                egui::TopBottomPanel::bottom("modules_back")
+                egui::Panel::bottom("modules_back")
                     .frame(egui::Frame::default())
                     .show_inside(ui, |ui| {
                         ui.separator();
@@ -226,8 +226,8 @@ impl Modules {
         spawn: Vec3,
         yaw: f32,
     ) {
-        egui::SidePanel::left("installed_module_browser")
-            .exact_width(190.)
+        egui::Panel::left("installed_module_browser")
+            .exact_size(190.)
             .resizable(false)
             .frame(egui::Frame::default())
             .show_inside(ui, |ui| {
@@ -250,7 +250,7 @@ impl Modules {
                             if ui
                                 .add_sized(
                                     [width, 28.],
-                                    egui::SelectableLabel::new(*selected == index, text),
+                                    egui::Button::new(text).selected(*selected == index),
                                 )
                                 .clicked()
                             {

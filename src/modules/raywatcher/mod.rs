@@ -400,7 +400,7 @@ impl Raywatcher {
                     || (self.hardware_rays && !self.hardware_probing);
                 let response = ui.add_enabled(
                     enabled,
-                    egui::SelectableLabel::new(settings.mode == mode, mode.label()),
+                    egui::Button::new(mode.label()).selected(settings.mode == mode),
                 );
                 if response.clicked() {
                     settings.mode = mode;
@@ -644,10 +644,7 @@ impl Raywatcher {
                 let available = self.availability.get(provider);
                 let response = ui.add_enabled(
                     available || provider == RayReconstruction::Off,
-                    egui::SelectableLabel::new(
-                        settings.reconstruction == provider,
-                        provider.label(),
-                    ),
+                    egui::Button::new(provider.label(),).selected(settings.reconstruction == provider),
                 );
                 if response.clicked() {
                     settings.reconstruction = provider;
