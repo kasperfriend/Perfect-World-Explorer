@@ -129,6 +129,9 @@ impl Assets {
                 if let Some(bytes) = self.models.read_unique_track_suffix(&normalized)? {
                     return Ok(bytes);
                 }
+                if let Some(bytes) = self.models.read_unique_track_class_name(&normalized)? {
+                    return Ok(bytes);
+                }
                 if let Some(bytes) = self.models.read_unique_track_name(&normalized)? {
                     return Ok(bytes);
                 }
