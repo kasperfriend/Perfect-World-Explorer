@@ -631,6 +631,9 @@ pub struct FarTrees {
     /// `multi_draw_indexed_indirect` + `first_instance` are optional device
     /// features; when they are present the whole batch list is one call.
     multi_draw: bool,
+    /// Per-batch fallback only; the supported multi-draw path stays direct.
+    bundle: Option<wgpu::RenderBundle>,
+    reflected_bundle: Option<wgpu::RenderBundle>,
 }
 const SHADER: &str = r#"
 struct Camera {matrix:mat4x4<f32>,direction:vec4<f32>,clip:vec4<f32>,bounds:vec4<f32>,tree_bounds:vec4<f32>,sun:vec4<f32>,light:vec4<f32>,region_ambient:vec4<f32>,region_diffuse:vec4<f32>,region_direction:vec4<f32>,grass_eye:vec4<f32>,grass_wind:vec4<f32>,grass_history:array<vec4<f32>,80>,fog_range:vec4<f32>,fog_color:vec4<f32>,lod:vec4<f32>};
@@ -1683,6 +1686,41 @@ impl FarTrees {
                 },
             ],
         });
+        // Keep one native multi-draw call when the adapter supports it.
+        // wgpu 0.19's bundle encoder cannot express multi-draw, so bundles are
+        // retained only for the !multi_draw compatibility path.
+        let (bundle, reflected_bundle) = if one_call {
+            (None, None)
+        } else {
+            (
+                Some(Self::record_bundle(
+                    device,
+                    format,
+                    &pipeline,
+                    &bind,
+                    &vertices,
+                    &indices,
+                    &instances,
+                    &batches,
+                    &lod_args,
+                    false,
+                    "far trees fallback",
+                )),
+                Some(Self::record_bundle(
+                    device,
+                    format,
+                    &pipeline,
+                    &reflected_bind,
+                    &vertices,
+                    &indices,
+                    &instances,
+                    &batches,
+                    &lod_args,
+                    false,
+                    "far trees reflected fallback",
+                )),
+            )
+        };
         eprintln!(
             "Uploaded {} tree placements in {} GPU LOD batches ({} textures, {}px atlas{} with foliage mips, {})",
             instance_count,
@@ -1721,8 +1759,54 @@ impl FarTrees {
             lod_args,
             lod_args_reset,
             multi_draw: one_call,
+            bundle,
+            reflected_bundle,
         }
     }
+
+    fn record_bundle(
+        device: &wgpu::Device,
+        format: wgpu::TextureFormat,
+        pipeline: &wgpu::RenderPipeline,
+        bind: &wgpu::BindGroup,
+        vertices: &crate::mem_stats::TrackedGpuBuffer,
+        indices: &crate::mem_stats::TrackedGpuBuffer,
+        instances: &crate::mem_stats::TrackedGpuBuffer,
+        batches: &[Batch],
+        lod_args: &crate::mem_stats::TrackedGpuBuffer,
+        multi_draw_layout: bool,
+        label: &'static str,
+    ) -> wgpu::RenderBundle {
+        let color_formats = [Some(format)];
+        let mut encoder =
+            device.create_render_bundle_encoder(&wgpu::RenderBundleEncoderDescriptor {
+                label: Some(label),
+                color_formats: &color_formats,
+                depth_stencil: Some(wgpu::RenderBundleDepthStencil {
+                    format: wgpu::TextureFormat::Depth32Float,
+                    depth_read_only: false,
+                    stencil_read_only: true,
+                }),
+                sample_count: 1,
+                multiview: None,
+            });
+        encoder.set_pipeline(pipeline);
+        encoder.set_bind_group(0, bind, &[]);
+        encoder.set_vertex_buffer(0, vertices.slice(..));
+        encoder.set_index_buffer(indices.slice(..), wgpu::IndexFormat::Uint32);
+        let stride = std::mem::size_of::<Instance>() as u64;
+        for (index, batch) in batches.iter().enumerate() {
+            if multi_draw_layout {
+                encoder.set_vertex_buffer(1, instances.slice(..));
+            } else {
+                encoder
+                    .set_vertex_buffer(1, instances.slice(batch.instances.start as u64 * stride..));
+            }
+            encoder.draw_indexed_indirect(lod_args, index as u64 * DRAW_ARGS);
+        }
+        encoder.finish(&wgpu::RenderBundleDescriptor { label: Some(label) })
+    }
+
     /// Select every placement's LOD on the GPU.
     ///
     /// The CPU used to walk the whole placement table here — distance, LOD
@@ -2125,35 +2209,29 @@ impl FarTrees {
         if self.batches.is_empty() {
             return;
         }
-        p.set_pipeline(&self.pipeline);
-        p.set_bind_group(
-            0,
-            if reflected {
-                &self.reflected_bind
-            } else {
-                &self.bind
-            },
-            &[],
-        );
-        p.set_vertex_buffer(0, self.vertices.slice(..));
-        p.set_index_buffer(self.indices.slice(..), wgpu::IndexFormat::Uint32);
-        // The counts come from the LOD pass, so the CPU never learns what is
-        // visible: every batch is one record in a single indirect buffer, and an
-        // empty level is a record with a zero instance count.
-        if self.multi_draw && !self.batches.is_empty() {
-            // The instance buffer is bound once; each record's `first_instance`
-            // picks that batch's slice, so the whole forest is one call.
+        if self.multi_draw {
+            p.set_pipeline(&self.pipeline);
+            p.set_bind_group(
+                0,
+                if reflected {
+                    &self.reflected_bind
+                } else {
+                    &self.bind
+                },
+                &[],
+            );
+            p.set_vertex_buffer(0, self.vertices.slice(..));
+            p.set_index_buffer(self.indices.slice(..), wgpu::IndexFormat::Uint32);
             p.set_vertex_buffer(1, self.instances.slice(..));
             p.multi_draw_indexed_indirect(&self.lod_args, 0, self.batches.len() as u32);
         } else {
-            let stride = std::mem::size_of::<Instance>() as u64;
-            for (index, batch) in self.batches.iter().enumerate() {
-                p.set_vertex_buffer(
-                    1,
-                    self.instances
-                        .slice(batch.instances.start as u64 * stride..),
-                );
-                p.draw_indexed_indirect(&self.lod_args, index as u64 * DRAW_ARGS);
+            let bundle = if reflected {
+                self.reflected_bundle.as_ref()
+            } else {
+                self.bundle.as_ref()
+            };
+            if let Some(bundle) = bundle {
+                p.execute_bundles(std::iter::once(bundle));
             }
         }
     }

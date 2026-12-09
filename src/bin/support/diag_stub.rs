@@ -26,6 +26,7 @@ pub mod diagnostics {
     pub enum Channel {
         SceneWater,
         TimingLoad,
+        TimingFrame,
     }
 
     pub fn enabled(_channel: Channel) -> bool {

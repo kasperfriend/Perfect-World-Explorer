@@ -463,7 +463,7 @@ impl PostGpu {
         glow_parameters: [f32; 6],
         client_gamma: bool,
         gamma_setting: f32,
-    ) {
+    ) -> Option<wgpu::CommandBuffer> {
         // Resolve every enable/disable rule in one audited place.
         let plan = post_plan::plan(post_plan::Inputs {
             bloom,
@@ -488,7 +488,7 @@ impl PostGpu {
             if let Ok(mut g) = self.composite_target.lock() {
                 *g = None;
             }
-            return;
+            return None;
         }
         queue.write_buffer(
             &self.uniform,
@@ -747,6 +747,6 @@ impl PostGpu {
             pass.set_bind_group(0, &group, &[]);
             pass.draw(0..3, 0..1);
         }
-        queue.submit(Some(encoder.finish()));
+        Some(encoder.finish())
     }
 }

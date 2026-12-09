@@ -214,6 +214,8 @@ The viewer executable embeds `tools/speedtree/speedtree-bake.exe`, a 32-bit help
 
 The executable distributed alongside this source was rebuilt from this packaged snapshot. Native Windows/physical-GPU verification of the latest changes and game-to-viewer image comparison remain outstanding.
 
+Release builds also enable fat LTO and a single codegen unit. An opt-in, workload-driven LLVM PGO path is documented in [Profile-guided release builds](docs/profile-guided-optimization.md); its instrumented training run must use a real client and representative camera route, rather than synthetic CI tests.
+
 ## Development and verification
 
 - `src/` contains parsers, scene loading, GPU rendering, UI and audio; `src/bin/` contains diagnostic and survey programs. These are development tools, are not required to run the viewer, and are not included in shipped viewer packages.

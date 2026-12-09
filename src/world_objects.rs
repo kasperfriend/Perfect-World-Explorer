@@ -222,6 +222,18 @@ pub struct WorldDrawChunk {
     pub end: usize,
 }
 
+/// Consecutive whole-world commands that share one GPU page binding. Bounds
+/// conservatively contain every command in the group, and order remains authored.
+#[derive(Clone, Copy, Debug)]
+struct WorldDrawGroup {
+    page: usize,
+    first_cmd: usize,
+    count: u32,
+    min: [f32; 3],
+    max: [f32; 3],
+    has_sdr: bool,
+}
+
 const WORLD_VISIBLE_CACHE_LIMIT: usize = 8;
 const PAGE_VISIBLE_CACHE_LIMIT: usize = 12;
 
@@ -270,21 +282,46 @@ struct WorldIndirectPage {
     args: std::sync::Arc<wgpu::Buffer>,
     count: u32,
 }
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 struct WorldVisibleRuns {
     frustum: [[f32; 4]; 6],
     sdr_only: bool,
     runs: Vec<(usize, u32, u32)>,
     indirect: Vec<WorldIndirectPage>,
+    /// Shared opaque draws for the two uniform/bind-group variants. Entries
+    /// with an identical run signature can reuse the same recorded commands
+    /// across nearby frusta instead of recording again on every cache miss.
+    bundles: [Option<std::sync::Arc<wgpu::RenderBundle>>; 2],
+    /// Consecutive preparations with an unchanged visible-run sequence.
+    stable_frames: u8,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 struct PageVisibleRuns {
     frustum: [[f32; 4]; 6],
     view: Pass,
     sdr_only: bool,
     runs: Vec<(u32, u32)>,
     indirect: Option<std::sync::Arc<wgpu::Buffer>>,
+    /// False is the primary camera bind group; true is the reflected one.
+    /// Identical visible runs share one bundle across frusta and view labels.
+    bundles: [Option<std::sync::Arc<wgpu::RenderBundle>>; 2],
+    /// Consecutive preparations with an unchanged visible-run sequence.
+    stable_frames: u8,
+}
+
+/// A bundle is only worth recording after the same ordered draw list has been
+/// selected in three consecutive preparations for that view/pipeline variant.
+fn next_stable_visibility<T: PartialEq>(
+    previous_runs: &[T],
+    current_runs: &[T],
+    previous_frames: u8,
+) -> u8 {
+    if previous_runs == current_runs {
+        previous_frames.saturating_add(1).min(3)
+    } else {
+        1
+    }
 }
 
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
@@ -308,6 +345,12 @@ struct WorldCullParams {
 /// is retained for every authored command, so the GPU can reject commands
 /// without a CPU readback or an atomic compaction pass. Consecutive records for
 /// one page are submitted as one multi-draw call, preserving authored order.
+struct WorldCullBindingSlot {
+    params: wgpu::Buffer,
+    bind_group: Option<wgpu::BindGroup>,
+    hiz_view_id: u64,
+}
+
 struct WorldGpuCull {
     pipeline: wgpu::ComputePipeline,
     // Retained because the bind groups reference the immutable input data.
@@ -316,6 +359,8 @@ struct WorldGpuCull {
     outputs: [wgpu::Buffer; 2],
     _dummy_hiz_texture: wgpu::Texture,
     dummy_hiz_view: wgpu::TextureView,
+    /// Each water plane and SDR variant owns stable parameters until its submit.
+    slots: Vec<[Option<WorldCullBindingSlot>; 2]>,
     prepared: [bool; 2],
 }
 
@@ -588,6 +633,7 @@ impl WorldGpuCull {
             outputs,
             _dummy_hiz_texture: dummy_hiz_texture,
             dummy_hiz_view,
+            slots: Vec::new(),
             prepared: [false, false],
         })
     }
@@ -595,72 +641,95 @@ impl WorldGpuCull {
     fn prepare(
         &mut self,
         device: &wgpu::Device,
+        queue: &wgpu::Queue,
         encoder: &mut wgpu::CommandEncoder,
         frustum: [[f32; 4]; 6],
         sdr_only: bool,
         count: usize,
+        cull_slot: usize,
         hiz: Option<(&crate::hiz::Pyramid, [[f32; 4]; 4])>,
     ) {
-        use wgpu::util::DeviceExt;
         let variant = usize::from(sdr_only);
         self.prepared[variant] = false;
-        let (view_projection, hiz_info, hiz_view) = if let Some((pyramid, matrix)) = hiz {
-            let (width, height) = pyramid.extent();
-            (
-                matrix,
-                [width, height, pyramid.levels().len() as u32, 1],
-                pyramid.view(),
-            )
-        } else {
-            (
-                glam::Mat4::IDENTITY.to_cols_array_2d(),
-                [1, 1, 1, 0],
-                &self.dummy_hiz_view,
-            )
-        };
+        let (view_projection, hiz_info, hiz_view, hiz_view_id) =
+            if let Some((pyramid, matrix)) = hiz {
+                let (width, height) = pyramid.extent();
+                (
+                    matrix,
+                    [width, height, pyramid.levels().len() as u32, 1],
+                    pyramid.view(),
+                    pyramid.view_id(),
+                )
+            } else {
+                (
+                    glam::Mat4::IDENTITY.to_cols_array_2d(),
+                    [1, 1, 1, 0],
+                    &self.dummy_hiz_view,
+                    0,
+                )
+            };
         let params = WorldCullParams {
             planes: frustum,
             view_projection,
             hiz_info,
             counts: [count as u32, u32::from(sdr_only), 0, 0],
         };
-        // Every view recorded in a frame encoder gets its own immutable
-        // parameter allocation. Queue::write_buffer batches writes ahead of
-        // the next submit, so reusing one uniform here would make earlier
-        // reflection dispatches observe the last water plane's frustum.
-        let params_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("world scenery culling view parameters"),
-            contents: bytemuck::bytes_of(&params),
-            usage: wgpu::BufferUsages::UNIFORM,
-        });
-        let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("world scenery culling view resources"),
-            layout: &self.layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: self._input.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: params_buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: self.outputs[variant].as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: wgpu::BindingResource::TextureView(hiz_view),
-                },
-            ],
-        });
+
+        if self.slots.len() <= cull_slot {
+            self.slots
+                .resize_with(cull_slot + 1, || std::array::from_fn(|_| None));
+        }
+        if self.slots[cull_slot][variant].is_none() {
+            self.slots[cull_slot][variant] = Some(WorldCullBindingSlot {
+                params: device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("persistent world scenery culling parameters"),
+                    size: std::mem::size_of::<WorldCullParams>() as u64,
+                    usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                }),
+                bind_group: None,
+                hiz_view_id: u64::MAX,
+            });
+        }
+        let binding_slot = self.slots[cull_slot][variant]
+            .as_mut()
+            .expect("world culling slot was just initialized");
+        if binding_slot.hiz_view_id != hiz_view_id {
+            binding_slot.bind_group = Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("cached world scenery culling view resources"),
+                layout: &self.layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: self._input.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: binding_slot.params.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: self.outputs[variant].as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: wgpu::BindingResource::TextureView(hiz_view),
+                    },
+                ],
+            }));
+            binding_slot.hiz_view_id = hiz_view_id;
+        }
+        queue.write_buffer(&binding_slot.params, 0, bytemuck::bytes_of(&params));
+        let bind = binding_slot
+            .bind_group
+            .as_ref()
+            .expect("world culling bind group was just initialized");
         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: Some("compute-cull static world scenery placements"),
             timestamp_writes: None,
         });
         pass.set_pipeline(&self.pipeline);
-        pass.set_bind_group(0, &bind, &[]);
+        pass.set_bind_group(0, bind, &[]);
         pass.dispatch_workgroups((count as u32).div_ceil(64), 1, 1);
         drop(pass);
         self.prepared[variant] = true;
@@ -790,10 +859,35 @@ fn world_visible_runs(
 pub struct WorldDrawList {
     pub cmds: Vec<WorldDrawCmd>,
     pub chunks: Vec<WorldDrawChunk>,
+    groups: Vec<WorldDrawGroup>,
+    /// True when any command in this view can contribute to the SDR curtain pass.
+    pub any_sdr: bool,
     /// GPU frustum culling of static scenery; initialized on the first capable view.
     gpu_cull: Option<WorldGpuCull>,
     /// CPU fallback visibility for adapters without multi-draw indirect support.
     visible_cache: Vec<WorldVisibleRuns>,
+}
+
+/// These bundles target the same single-colour, Depth32Float opaque pass used by
+/// the scenery pipelines. Scissor state remains owned by the render pass and is
+/// therefore still valid for water's restricted secondary views.
+fn scenery_bundle_encoder<'a>(
+    device: &'a wgpu::Device,
+    format: wgpu::TextureFormat,
+    label: &str,
+) -> wgpu::RenderBundleEncoder<'a> {
+    let color_formats = [Some(format)];
+    device.create_render_bundle_encoder(&wgpu::RenderBundleEncoderDescriptor {
+        label: Some(label),
+        color_formats: &color_formats,
+        depth_stencil: Some(wgpu::RenderBundleDepthStencil {
+            format: wgpu::TextureFormat::Depth32Float,
+            depth_read_only: false,
+            stencil_read_only: false,
+        }),
+        sample_count: 1,
+        multiview: None,
+    })
 }
 
 pub fn frustum_planes_from_matrix(m: [f32; 16]) -> [[f32; 4]; 6] {
@@ -3005,19 +3099,33 @@ impl GpuPage {
 
     pub fn prepare_world_culled(
         device: &wgpu::Device,
+        queue: &wgpu::Queue,
         encoder: &mut wgpu::CommandEncoder,
         list: &mut WorldDrawList,
         frustum: &[[f32; 4]; 6],
         sdr_only: bool,
+        cull_slot: usize,
         hiz: Option<(&crate::hiz::Pyramid, [[f32; 4]; 4])>,
     ) {
+        if sdr_only && !list.any_sdr {
+            return;
+        }
         let frustum = cached_culling_frustum(*frustum);
         if crate::indirect_args::multi_draw(device) {
             if list.gpu_cull.is_none() {
                 list.gpu_cull = WorldGpuCull::new(device, &list.cmds);
             }
             if let Some(cull) = list.gpu_cull.as_mut() {
-                cull.prepare(device, encoder, frustum, sdr_only, list.cmds.len(), hiz);
+                cull.prepare(
+                    device,
+                    queue,
+                    encoder,
+                    frustum,
+                    sdr_only,
+                    list.cmds.len(),
+                    cull_slot,
+                    hiz,
+                );
                 return;
             }
         }
@@ -3028,7 +3136,8 @@ impl GpuPage {
             .iter()
             .position(|entry| entry.frustum == frustum && entry.sdr_only == sdr_only)
         {
-            let entry = list.visible_cache.remove(index);
+            let mut entry = list.visible_cache.remove(index);
+            entry.stable_frames = entry.stable_frames.saturating_add(1).min(3);
             list.visible_cache.push(entry);
             return;
         }
@@ -3069,12 +3178,125 @@ impl GpuPage {
         if list.visible_cache.len() == WORLD_VISIBLE_CACHE_LIMIT {
             list.visible_cache.remove(0);
         }
+        // Compare only with the most recent preparation for this pipeline
+        // variant. Returning A -> B -> A restarts the warm-up rather than
+        // inheriting A's older stability count.
+        let stable_frames = list
+            .visible_cache
+            .iter()
+            .rev()
+            .find(|entry| entry.sdr_only == sdr_only)
+            .map_or(1, |entry| {
+                next_stable_visibility(&entry.runs, &runs, entry.stable_frames)
+            });
         list.visible_cache.push(WorldVisibleRuns {
             frustum,
             sdr_only,
             runs,
             indirect,
+            bundles: [None, None],
+            stable_frames,
         });
+    }
+
+    /// Records reusable commands for the CPU-culling fallback. The native
+    /// MultiDrawIndirect path is intentionally left alone: one multi-draw call
+    /// per page is cheaper than expanding it into individual bundle commands.
+    pub fn prepare_world_culled_bundles(
+        device: &wgpu::Device,
+        format: wgpu::TextureFormat,
+        regular_pipeline: &wgpu::RenderPipeline,
+        sdr_pipeline: &wgpu::RenderPipeline,
+        pages: &[Self],
+        list: &mut WorldDrawList,
+        frustum: &[[f32; 4]; 6],
+        sdr_only: bool,
+        reflected: bool,
+    ) {
+        if (sdr_only && !list.any_sdr) || list.gpu_cull.is_some() {
+            return;
+        }
+        let frustum = cached_culling_frustum(*frustum);
+        let Some(index) = list
+            .visible_cache
+            .iter()
+            .rposition(|entry| entry.frustum == frustum && entry.sdr_only == sdr_only)
+        else {
+            return;
+        };
+        let slot = usize::from(reflected);
+        {
+            let visible = &list.visible_cache[index];
+            // A bundle is worthwhile only for a long direct-draw list that has
+            // survived several consecutive frame preparations. Keep the early
+            // changing-camera frames on the direct path.
+            if !visible.indirect.is_empty()
+                || visible.runs.len() <= 2
+                || visible.stable_frames < 3
+                || visible.bundles[slot].is_some()
+            {
+                return;
+            }
+        }
+
+        // Frustum keys are deliberately separate for culling correctness, but
+        // the recorded commands depend only on the actual ordered run list,
+        // pipeline variant and reflected bind groups. Reuse a previous bundle
+        // when camera movement changes the frustum without changing visibility.
+        let shared = {
+            let target = &list.visible_cache[index];
+            list.visible_cache
+                .iter()
+                .enumerate()
+                .rev()
+                .find(|(candidate, entry)| {
+                    *candidate != index
+                        && entry.sdr_only == target.sdr_only
+                        && entry.runs == target.runs
+                })
+                .and_then(|(_, entry)| entry.bundles[slot].as_ref())
+                .cloned()
+        };
+        if let Some(bundle) = shared {
+            list.visible_cache[index].bundles[slot] = Some(bundle);
+            return;
+        }
+
+        let pipeline = if sdr_only {
+            sdr_pipeline
+        } else {
+            regular_pipeline
+        };
+        let bundle = {
+            let visible = &list.visible_cache[index];
+            let mut encoder =
+                scenery_bundle_encoder(device, format, "whole-world scenery CPU-cull bundle");
+            encoder.set_pipeline(pipeline);
+            let mut bound = None;
+            for &(page_index, start, end) in &visible.runs {
+                if bound != Some(page_index) {
+                    let page = &pages[page_index];
+                    encoder.set_bind_group(
+                        0,
+                        if reflected {
+                            &page.reflected
+                        } else {
+                            &page.normal
+                        },
+                        &[],
+                    );
+                    encoder.set_vertex_buffer(0, page.vertex.slice(..));
+                    encoder.set_index_buffer(page.index.slice(..), page.index_format);
+                    bound = Some(page_index);
+                }
+                encoder.draw_indexed(start..end, 0, 0..1);
+            }
+            std::sync::Arc::new(encoder.finish(&wgpu::RenderBundleDescriptor {
+                label: Some("whole-world scenery CPU-cull bundle"),
+            }))
+        };
+        list.visible_cache[index].bundles[slot] = Some(bundle);
+        crate::perf_timing::scenery_bundle_record();
     }
 
     pub fn draw_world_culled<'a>(
@@ -3084,19 +3306,24 @@ impl GpuPage {
         reflected: bool,
         frustum: &[[f32; 4]; 6],
         sdr_only: bool,
+        execute_bundle: bool,
     ) {
+        if sdr_only && !list.any_sdr {
+            // Do not fall through to the CPU visible-cache path: no SDR geometry
+            // exists in this view, even if the regular cull variant is prepared.
+            return;
+        }
         let frustum = cached_culling_frustum(*frustum);
         let variant = usize::from(sdr_only);
         if let Some(cull) = list.gpu_cull.as_ref() {
             if cull.prepared[variant] {
-                let mut cursor = 0usize;
-                while cursor < list.cmds.len() {
-                    let page_index = list.cmds[cursor].page;
-                    let start = cursor;
-                    while cursor < list.cmds.len() && list.cmds[cursor].page == page_index {
-                        cursor += 1;
+                for group in &list.groups {
+                    if (sdr_only && !group.has_sdr)
+                        || !aabb_in_frustum(&frustum, group.min, group.max)
+                    {
+                        continue;
                     }
-                    let page = &pages[page_index];
+                    let page = &pages[group.page];
                     pass.set_bind_group(
                         0,
                         if reflected {
@@ -3110,8 +3337,8 @@ impl GpuPage {
                     pass.set_index_buffer(page.index.slice(..), page.index_format);
                     pass.multi_draw_indexed_indirect(
                         &cull.outputs[variant],
-                        start as u64 * crate::indirect_args::DRAW_ARGS,
-                        (cursor - start) as u32,
+                        group.first_cmd as u64 * crate::indirect_args::DRAW_ARGS,
+                        group.count,
                     );
                 }
                 return;
@@ -3125,6 +3352,12 @@ impl GpuPage {
         else {
             return;
         };
+        if execute_bundle {
+            if let Some(bundle) = visible.bundles[usize::from(reflected)].as_deref() {
+                pass.execute_bundles(std::iter::once(bundle));
+                return;
+            }
+        }
         if !visible.indirect.is_empty() {
             for batch in &visible.indirect {
                 let page = &pages[batch.page];
@@ -3176,7 +3409,8 @@ impl GpuPage {
         if let Some(index) = self.visible_cache.iter().position(|entry| {
             entry.frustum == frustum && entry.view == view && entry.sdr_only == sdr_only
         }) {
-            let entry = self.visible_cache.remove(index);
+            let mut entry = self.visible_cache.remove(index);
+            entry.stable_frames = entry.stable_frames.saturating_add(1).min(3);
             self.visible_cache.push(entry);
             return;
         }
@@ -3216,13 +3450,112 @@ impl GpuPage {
         if self.visible_cache.len() == PAGE_VISIBLE_CACHE_LIMIT {
             self.visible_cache.remove(0);
         }
+        // Only the most recently prepared signature for this view/variant
+        // contributes to stability; older cached entries cannot satisfy the
+        // consecutive-frame warm-up after an intervening visibility change.
+        let stable_frames = self
+            .visible_cache
+            .iter()
+            .rev()
+            .find(|entry| entry.view == view && entry.sdr_only == sdr_only)
+            .map_or(1, |entry| {
+                next_stable_visibility(&entry.runs, &runs, entry.stable_frames)
+            });
         self.visible_cache.push(PageVisibleRuns {
             frustum,
             view,
             sdr_only,
             runs,
             indirect,
+            bundles: [None, None],
+            stable_frames,
         });
+    }
+
+    /// Build the regular/reflected render bundles for a cached local-page
+    /// visibility result. A cache hit reuses both bundles without re-recording.
+    pub fn prepare_selected_culled_bundles(
+        &mut self,
+        device: &wgpu::Device,
+        format: wgpu::TextureFormat,
+        regular_pipeline: &wgpu::RenderPipeline,
+        sdr_pipeline: &wgpu::RenderPipeline,
+        view: Pass,
+        frustum: &[[f32; 4]; 6],
+        sdr_only: bool,
+        reflected: bool,
+    ) {
+        let frustum = cached_culling_frustum(*frustum);
+        let Some(index) = self.visible_cache.iter().rposition(|entry| {
+            entry.frustum == frustum && entry.view == view && entry.sdr_only == sdr_only
+        }) else {
+            return;
+        };
+        let slot = usize::from(reflected);
+        {
+            let visible = &self.visible_cache[index];
+            if visible.runs.len() <= 2
+                || visible.indirect.is_some()
+                || visible.stable_frames < 3
+                || visible.bundles[slot].is_some()
+            {
+                return;
+            }
+        }
+
+        // A local page owns the same vertex/index buffers and normal/reflected
+        // bind groups for every pass. If a moving camera yields an identical run
+        // list, reuse the existing bundle rather than re-recording it for a new
+        // frustum or view-cache key.
+        let shared = {
+            let target = &self.visible_cache[index];
+            self.visible_cache
+                .iter()
+                .enumerate()
+                .rev()
+                .find(|(candidate, entry)| {
+                    *candidate != index
+                        && entry.sdr_only == target.sdr_only
+                        && entry.runs == target.runs
+                })
+                .and_then(|(_, entry)| entry.bundles[slot].as_ref())
+                .cloned()
+        };
+        if let Some(bundle) = shared {
+            self.visible_cache[index].bundles[slot] = Some(bundle);
+            return;
+        }
+
+        let pipeline = if sdr_only {
+            sdr_pipeline
+        } else {
+            regular_pipeline
+        };
+        let bundle = {
+            let visible = &self.visible_cache[index];
+            let mut encoder =
+                scenery_bundle_encoder(device, format, "local scenery visibility bundle");
+            encoder.set_pipeline(pipeline);
+            encoder.set_bind_group(
+                0,
+                if reflected {
+                    &self.reflected
+                } else {
+                    &self.normal
+                },
+                &[],
+            );
+            encoder.set_vertex_buffer(0, self.vertex.slice(..));
+            encoder.set_index_buffer(self.index.slice(..), self.index_format);
+            for &(start, end) in &visible.runs {
+                encoder.draw_indexed(start..end, 0, 0..1);
+            }
+            std::sync::Arc::new(encoder.finish(&wgpu::RenderBundleDescriptor {
+                label: Some("local scenery visibility bundle"),
+            }))
+        };
+        self.visible_cache[index].bundles[slot] = Some(bundle);
+        crate::perf_timing::scenery_bundle_record();
     }
 
     pub fn draw_selected_culled<'a>(
@@ -3232,6 +3565,7 @@ impl GpuPage {
         view: Pass,
         frustum: &[[f32; 4]; 6],
         sdr_only: bool,
+        execute_bundle: bool,
     ) {
         let frustum = cached_culling_frustum(*frustum);
         let Some(visible) = self.visible_cache.iter().rev().find(|entry| {
@@ -3241,6 +3575,12 @@ impl GpuPage {
         };
         if visible.runs.is_empty() {
             return;
+        }
+        if execute_bundle {
+            if let Some(bundle) = visible.bundles[usize::from(reflected)].as_deref() {
+                pass.execute_bundles(std::iter::once(bundle));
+                return;
+            }
         }
         pass.set_bind_group(
             0,
@@ -3361,6 +3701,35 @@ fn world_culled_commands_from_meta(pages: &[WorldPageMeta]) -> [WorldDrawList; W
                 has_sdr: bound.has_sdr,
             });
         }
+        let mut groups = Vec::with_capacity(out.len());
+        let mut cursor = 0usize;
+        while cursor < out.len() {
+            let first_cmd = cursor;
+            let page = out[cursor].page;
+            let mut min = out[cursor].min;
+            let mut max = out[cursor].max;
+            let mut has_sdr = out[cursor].has_sdr;
+            cursor += 1;
+            while cursor < out.len() && out[cursor].page == page {
+                let command = &out[cursor];
+                for axis in 0..3 {
+                    min[axis] = min[axis].min(command.min[axis]);
+                    max[axis] = max[axis].max(command.max[axis]);
+                }
+                has_sdr |= command.has_sdr;
+                cursor += 1;
+            }
+            groups.push(WorldDrawGroup {
+                page,
+                first_cmd,
+                count: (cursor - first_cmd) as u32,
+                min,
+                max,
+                has_sdr,
+            });
+        }
+        let any_sdr = groups.iter().any(|group| group.has_sdr);
+
         let mut chunks = Vec::with_capacity(out.len().div_ceil(32));
         for (i, group) in out.chunks(32).enumerate() {
             let start = i * 32;
@@ -3386,6 +3755,8 @@ fn world_culled_commands_from_meta(pages: &[WorldPageMeta]) -> [WorldDrawList; W
         WorldDrawList {
             cmds: out,
             chunks,
+            groups,
+            any_sdr,
             gpu_cull: None,
             visible_cache: Vec::new(),
         }
@@ -3411,6 +3782,22 @@ mod page_tests {
         )
         .validate(&module)
         .expect("world scenery culling WGSL must validate");
+    }
+
+    #[test]
+    fn bundle_warmup_requires_three_consecutive_identical_visible_run_lists() {
+        let a = [(0usize, 0u32, 30u32), (1, 0, 12)];
+        let b = [(0usize, 0u32, 30u32), (1, 0, 13)];
+
+        assert_eq!(next_stable_visibility(&[], &a, 0), 1);
+        assert_eq!(next_stable_visibility(&a, &a, 1), 2);
+        assert_eq!(next_stable_visibility(&a, &a, 2), 3);
+        assert_eq!(next_stable_visibility(&a, &a, 3), 3);
+
+        // A -> B -> A is a new run of stability, not a continuation of A.
+        assert_eq!(next_stable_visibility(&a, &b, 3), 1);
+        assert_eq!(next_stable_visibility(&b, &a, 1), 1);
+        assert_eq!(next_stable_visibility(&a, &a, 1), 2);
     }
 
     #[test]
@@ -3645,6 +4032,8 @@ mod page_tests {
                 start: 0,
                 end: 4,
             }],
+            groups: Vec::new(),
+            any_sdr: true,
             gpu_cull: None,
             visible_cache: Vec::new(),
         };
@@ -3725,6 +4114,8 @@ mod page_tests {
                 start: 0,
                 end: 1,
             }],
+            groups: Vec::new(),
+            any_sdr: true,
             gpu_cull: None,
             visible_cache: Vec::new(),
         };
