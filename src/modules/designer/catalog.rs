@@ -2298,5 +2298,4 @@ mod tests {
         assert!(!class_mask_allows_id(1 << 11, 10));
         assert!(!class_mask_allows_id(u32::MAX, 32));
     }
-
 }
