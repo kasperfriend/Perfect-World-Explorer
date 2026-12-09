@@ -271,6 +271,8 @@ for file in ROOT.rglob("*.rs"):
         "src/bin/tree-authored-mip-gpu-check.rs",
         "src/bin/tree-lod-gpu-check.rs",
         "src/smaa_gpu.rs",
+        "src/bin/phase5-sky-transition-gpu-check.rs",
+        "src/bin/tree-gpu-mip-check.rs",
     }:
         migrated = re.sub(
             r'(\.get_mapped_range(?:_mut)?\(\))(?:\s*\.expect\("mapped buffer range"\))+',
