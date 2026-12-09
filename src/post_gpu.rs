@@ -314,6 +314,7 @@ impl PostGpu {
                 depth_stencil: None,
                 multisample: Default::default(),
                 multiview_mask: None,
+                cache: None,
             })
         };
         Self {
@@ -619,7 +620,6 @@ impl PostGpu {
                 timestamp_writes: None,
                 occlusion_query_set: None,
                     multiview_mask: None,
-                cache: None,
             });
             pass.set_pipeline(&self.fog_pipeline);
             pass.set_bind_group(0, &group, &[]);
