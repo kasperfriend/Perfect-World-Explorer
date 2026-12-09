@@ -111,10 +111,15 @@ def add_field(body: str, field: str, value: str) -> str:
     if default_match:
         insertion = default_match.start()
         default_indent = default_match.group(1)
-        return body[:insertion] + default_indent + field + ": " + value + ",\n" + body[insertion:]
+        prefix = body[:insertion].rstrip()
+        if prefix and not prefix.endswith(","):
+            prefix += ","
+        return prefix + "\n" + default_indent + field + ": " + value + ",\n" + body[insertion:]
     indent = top_indent or "    "
     trimmed = body.rstrip()
-    suffix = body[len(trimmed):]
+    if trimmed and not trimmed.endswith(","):
+        trimmed += ","
+    suffix = body[len(body.rstrip()):]
     return trimmed + "\n" + indent + field + ": " + value + "," + suffix
 
 
