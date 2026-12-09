@@ -1461,7 +1461,10 @@ mod tests {
     fn visibility_sampling_preserves_silhouettes_and_full_segment_integration() {
         assert!(gpu::MARCH_SHADER.contains("let visibility_mean=sum_visibility/9.0"));
         assert!(!gpu::MARCH_SHADER.contains("base+vec2<i32>(-2,0)"));
-        assert!(gpu::MARCH_SHADER.contains("let contrast=sqrt(max(sum_squared/9.0-visibility_mean*visibility_mean,0.0))"));
+        assert!(
+            gpu::MARCH_SHADER
+                .contains("let contrast=sqrt(max(sum_squared/9.0-visibility_mean*visibility_mean,0.0))")
+        );
         assert!(gpu::MARCH_SHADER
             .contains("if(p.flags.x!=0u){dynamic_data=dynamic_visibility(dynamic_sun"));
         assert!(gpu::MARCH_SHADER
@@ -1547,7 +1550,10 @@ mod tests {
         assert!(gpu::TEMPORAL_SHADER.contains("abs(old_z-expected)/max(expected,1e-5)<=0.008"));
         assert!(gpu::COMPOSITE_SHADER.contains("relative_depth=abs(z-tap_z)/max(z,1e-5)"));
         assert!(gpu::COMPOSITE_SHADER.contains("relative_depth>0.008"));
-        assert!(gpu::COMPOSITE_SHADER.contains("if(all(full==half)){return vec4<f32>(textureLoad(rays,pixel,0).rgb,0.0);}"));
+        assert!(
+            gpu::COMPOSITE_SHADER
+                .contains("if(all(full==half)){return vec4<f32>(textureLoad(rays,pixel,0).rgb,0.0);}")
+        );
         assert!(gpu::COMPOSITE_SHADER.contains("0.60653066"));
         assert!(gpu::COMPOSITE_SHADER.contains("0.36787945"));
         assert!(!gpu::COMPOSITE_SHADER.contains("exp(-0.5*f32(x*x+y*y))"));
