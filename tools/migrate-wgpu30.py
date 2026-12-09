@@ -218,7 +218,8 @@ def migrate_text(source: str) -> str:
         source,
     )
     source = re.sub(r"let Some\((\w+)\) = (pollster::block_on\([^\n]*request_adapter\([^\n]*\)\))", r"let Ok(\1) = \2", source)
-    source = re.sub(r"Some\((&[A-Za-z_]\w*)\)\.([A-Za-z_]\w*)", r"Some(\1.\2)", source)
+    source = re.sub(r"(let|if let) Some\((\w+)\)(\s*=\s*pollster::block_on\([\s\S]{0,250}?request_adapter\()", r"\1 Ok(\2)\3", source)
+    source = re.sub(r"Some\((&[A-Za-z_]\w*)\)\.([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*)", r"Some(\1.\2)", source)
     source = map_structs(
         source,
         "InstanceDescriptor",
