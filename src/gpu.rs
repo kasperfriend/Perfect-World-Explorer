@@ -9174,7 +9174,7 @@ fn camera_cut_detected(
         || turned_around
 }
 
-fn close_old_window_after_handoff_ready<T: 'static>(
+fn close_old_window_after_handoff_ready(
     target: &winit::event_loop::ActiveEventLoop,
     window: &winit::window::Window,
 ) {

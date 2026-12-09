@@ -119,8 +119,6 @@ fn decode_dxr_pso_cache(key: u64, bytes: &[u8]) -> Option<&[u8]> {
 }
 
 use std::sync::Arc;
-#[cfg(not(windows))]
-use windows::core::Interface as _;
 
 #[cfg(not(windows))]
 use super::bvh::SceneGeometry;

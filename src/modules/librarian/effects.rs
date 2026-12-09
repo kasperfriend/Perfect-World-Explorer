@@ -678,9 +678,9 @@ mod tests {
         let instance = wgpu::Instance::default();
         let adapter = pollster::block_on(instance.request_adapter(&Default::default())).unwrap();
         let (device, queue) =
-            pollster::block_on(adapter.request_device(&Default::default(), None)).unwrap();
+            pollster::block_on(adapter.request_device(&Default::default())).unwrap();
         let mut renderer =
-            egui_wgpu::Renderer::new(&device, wgpu::TextureFormat::Bgra8UnormSrgb, None, 1);
+            egui_wgpu::Renderer::new(&device, wgpu::TextureFormat::Bgra8UnormSrgb, egui_wgpu::RendererOptions::default());
         let mut browser = Browser {
             clip: Some(clip),
             ..Default::default()
