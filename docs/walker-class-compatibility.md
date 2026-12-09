@@ -81,20 +81,36 @@ independently authenticated executable versions.
   tracks and no external STCK references. The later reports contain SMD v8/v9
   rigs with external STCK dependencies. Missing or invalid clips are isolated
   per action: an unresolved action keeps its bind pose while the remaining
-  character remains spawnable. In the new 1.8.4 diagnostics, the Blademaster
-  Female rig has 0/778 external tracks loaded. Across all 22 mapped legacy
-  combinations, the v585 client reports 12,173 loaded out of 13,043 external
-  references (870 missing or invalid). The same archive inventory contains
-  194,456 `.stck` members, so this is not an absence of animation assets in
-  general; the authored paths do not resolve to the required members.
-  Resolution now proceeds from exact path, to a unique parent-directory plus
-  filename suffix, to a basename unique within the same mapped character
-  folder (`models/players/形象/<class>`), and finally to a basename unique in
-  the entire archive. Every fallback refuses ambiguous candidates, and the
-  normal STCK parser still validates the joint count before a clip can be used.
-  The supplied report predates the new class-folder-scoped fallback, so a fresh
-  scan is still required before claiming that any of those missing tracks have
-  been recovered.
+  character remains spawnable.
+
+  The summed external-track results for the mapped legacy rigs in the supplied
+  diagnostics are:
+
+  | `elements.data` | External references | Loaded | Missing / invalid |
+  |---:|---:|---:|---:|
+  | v70 | 7,244 | 7,210 | 34 |
+  | v85 | 7,337 | 7,303 | 34 |
+  | v127 | 10,187 | 10,153 | 34 |
+  | v159 | 10,935 | 10,899 | 36 |
+  | v268 | 12,328 | 12,279 | 49 |
+  | v340 | 12,441 | 12,337 | 104 |
+  | v402 | 13,008 | 12,904 | 104 |
+  | v531 | 13,008 | 12,911 | 97 |
+  | v585 | 13,043 | 12,173 | 870 |
+
+  The 1.8.4/v585 Blademaster Female is the standout failure: **0 of 778**
+  external references load, even though its body rig and drawable meshes
+  prepare successfully. The same archive inventory contains 194,456
+  `.stck` members, so this is not a general lack of animation files; the
+  authored action paths fail to identify the intended members. The code now
+  tries the exact path, a unique parent-directory/filename suffix, a basename
+  unique inside the same mapped character folder's `tcks*` directory, and
+  finally a basename unique in the entire archive. Each fallback refuses
+  ambiguous candidates, and the normal STCK parser still validates the joint
+  count before using a clip. The supplied diagnostics predate the
+  class-folder-scoped fallback; a fresh scan is required before claiming any
+  recovery count.
+
 - **Catalogue-dependent equipment:** the newly supplied v10 (`1.3.1`) raw
   binary now passes a complete 119-section walk to exact EOF, including 3,325
   `TALK_PROC` entries and the serialized 68-byte `SKILLTOME_SUB_TYPE` and
