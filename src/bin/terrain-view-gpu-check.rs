@@ -372,7 +372,7 @@ fn main() {
                 module: &terrain,
                 entry_point: Some(entry),
                 buffers: &[Some(wgpu::VertexBufferLayout {
-                    array_stride: if far { 16 } else { 60 },
+                    array_stride: if far { 28 } else { 60 },
                     step_mode: wgpu::VertexStepMode::Vertex,
                     attributes: if far { &FAR } else { &NEAR },
                 })],
