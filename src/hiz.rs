@@ -340,17 +340,16 @@ impl Pyramid {
         });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("Hi-Z reduction pipeline layout"),
-            bind_group_layouts: &[Some(Some(&bind_layout))],
+            bind_group_layouts: &[Some(&bind_layout)],
             immediate_size: 0,
         });
         let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
             label: Some("Hi-Z minimum reduction"),
             layout: Some(&pipeline_layout),
             module: &module,
-        compilation_options: Default::default(),
             entry_point: Some("main"),
-        compilation_options: Default::default(),
-        cache: None,
+            compilation_options: Default::default(),
+            cache: None,
         });
 
         let mut params = Vec::with_capacity(levels.len());

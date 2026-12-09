@@ -603,8 +603,6 @@ impl WorldGpuCull {
             entry_point: Some("cull"),
             compilation_options: Default::default(),
             cache: None,
-        compilation_options: Default::default(),
-        cache: None,
         });
         let dummy_hiz_texture = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("world scenery disabled Hi-Z fallback"),
@@ -2999,9 +2997,9 @@ impl GpuPage {
         pass.set_bind_group(
             0,
             if reflected {
-                &self.reflected.as_ref()
+                self.reflected.as_ref()
             } else {
-                &self.normal.as_ref()
+                self.normal.as_ref()
             },
             &[],
         );
@@ -3084,7 +3082,7 @@ impl GpuPage {
         for cmd in cmds {
             let p = &pages[cmd.page];
             if bound != Some(cmd.page) {
-                pass.set_bind_group(0, if reflected { &p.reflected.as_ref() } else { &p.normal.as_ref() }, &[]);
+                pass.set_bind_group(0, if reflected { p.reflected.as_ref() } else { p.normal.as_ref() }, &[]);
                 pass.set_vertex_buffer(0, p.vertex.slice(..));
                 pass.set_index_buffer(p.index.slice(..), p.index_format);
                 bound = Some(cmd.page);
@@ -3283,9 +3281,9 @@ impl GpuPage {
                     encoder.set_bind_group(
                         0,
                         if reflected {
-                            &page.reflected.as_ref()
+                            page.reflected.as_ref()
                         } else {
-                            &page.normal.as_ref()
+                            page.normal.as_ref()
                         },
                         &[],
                     );
@@ -3331,9 +3329,9 @@ impl GpuPage {
                     pass.set_bind_group(
                         0,
                         if reflected {
-                            &page.reflected.as_ref()
+                            page.reflected.as_ref()
                         } else {
-                            &page.normal.as_ref()
+                            page.normal.as_ref()
                         },
                         &[],
                     );
@@ -3368,9 +3366,9 @@ impl GpuPage {
                 pass.set_bind_group(
                     0,
                     if reflected {
-                        &page.reflected.as_ref()
+                        page.reflected.as_ref()
                     } else {
-                        &page.normal.as_ref()
+                        page.normal.as_ref()
                     },
                     &[],
                 );
@@ -3386,9 +3384,9 @@ impl GpuPage {
                     pass.set_bind_group(
                         0,
                         if reflected {
-                            &page.reflected.as_ref()
+                            page.reflected.as_ref()
                         } else {
-                            &page.normal.as_ref()
+                            page.normal.as_ref()
                         },
                         &[],
                     );
@@ -3543,9 +3541,9 @@ impl GpuPage {
             encoder.set_bind_group(
                 0,
                 if reflected {
-                    &self.reflected.as_ref()
+                    self.reflected.as_ref()
                 } else {
-                    &self.normal.as_ref()
+                    self.normal.as_ref()
                 },
                 &[],
             );
@@ -3589,9 +3587,9 @@ impl GpuPage {
         pass.set_bind_group(
             0,
             if reflected {
-                &self.reflected.as_ref()
+                self.reflected.as_ref()
             } else {
-                &self.normal.as_ref()
+                self.normal.as_ref()
             },
             &[],
         );
@@ -3618,7 +3616,7 @@ impl GpuPage {
         Self::draw_world(pages, &cmds, pass, reflected);
     }
     pub fn shares_atlas_with(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.normal.as_ref(), &other.normal) && Arc::ptr_eq(&self.reflected.as_ref(), &other.reflected)
+        Arc::ptr_eq(&self.normal, &other.normal) && Arc::ptr_eq(&self.reflected, &other.reflected)
     }
     pub fn draw<'a>(&'a self, pass: &mut wgpu::RenderPass<'a>, reflected: bool) {
         self.draw_selected(pass, reflected, Pass::Main);
