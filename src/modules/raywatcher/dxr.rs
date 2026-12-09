@@ -2364,11 +2364,13 @@ mod imp {
                     shader4_component_mapping: 0x0000_1688,
                     u: [active_tlas_va, 0, 0],
                 };
-                (*(self.raw_device.as_mut_ptr() as *mut d12::ID3D12Device)).CreateShaderResourceView(
-                    null_mut(),
-                    &tlas_srv as *const RawSrvDesc as *const d12::D3D12_SHADER_RESOURCE_VIEW_DESC,
-                    self.cpu_handle(0),
-                );
+                (*(self.raw_device.as_mut_ptr() as *mut d12::ID3D12Device))
+                    .CreateShaderResourceView(
+                        null_mut(),
+                        &tlas_srv as *const RawSrvDesc
+                            as *const d12::D3D12_SHADER_RESOURCE_VIEW_DESC,
+                        self.cpu_handle(0),
+                    );
             }
         }
 
