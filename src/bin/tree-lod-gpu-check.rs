@@ -406,9 +406,7 @@ pub fn run(authored_mips: bool) {
                 })
                 .unwrap();
             rx.recv().unwrap().unwrap();
-            let pixels = slice
-                .get_mapped_range()
-                .to_vec();
+            let pixels = slice.get_mapped_range().to_vec();
             buffer.unmap();
             if pass_index == 0 {
                 frames.push(pixels);
