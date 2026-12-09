@@ -1108,8 +1108,9 @@ fn static_visibility(map_tex:texture_2d<f32>,uv:vec2<f32>,depth:f32,angular_radi
     if(w>nearest_weight){nearest=vis;nearest_weight=w;}
    }
   }}
-  // Ignoring one high and one low outlier prevents isolated circular specks.
-  let contrast=max(second_highest-second_lowest,0.0);
+  // Keep a small, capped signal for truly thin one-texel blockers, but do not
+  // let one outlier dominate the volume like the old max/min edge test did.
+  let contrast=max(second_highest-second_lowest,(highest-lowest)*0.10);
   let edge=smoothstep(0.08,0.30,contrast);
   let filtered_average=select(1.0,average/max(weight_sum,1e-5),weight_sum>0.0);
   let penumbra_factor=select(0.0,penumbra/max(weight_sum,1e-5),weight_sum>0.0);
@@ -1143,7 +1144,8 @@ fn dynamic_visibility(tex:texture_depth_2d,uv:vec2<f32>,depth:f32,angular_radius
     if(w>nearest_weight){nearest=vis;nearest_weight=w;}
    }
   }}
-  let contrast=max(second_highest-second_lowest,0.0);
+  // Retain thin moving-occluder silhouettes at a reduced contribution.
+  let contrast=max(second_highest-second_lowest,(highest-lowest)*0.10);
   let edge=smoothstep(0.08,0.30,contrast);
   let penumbra_factor=select(0.0,penumbra/max(weight_sum,1e-5),weight_sum>0.0);
   let nearest_mix=mix(0.16,0.04,penumbra_factor);
@@ -1408,7 +1410,7 @@ pub(crate) use gpu::GodRaysGpu;
 mod tests {
     use super::*;
 
-    fn trimmed_neighborhood_contrast(samples: [f32; 9]) -> f32 {
+    fn supported_neighborhood_contrast(samples: [f32; 9]) -> f32 {
         let mut lowest = 1.0_f32;
         let mut second_lowest = 1.0_f32;
         let mut highest = 0.0_f32;
@@ -1428,7 +1430,9 @@ mod tests {
                 second_highest = value;
             }
         }
-        (second_highest - second_lowest).max(0.0)
+        (second_highest - second_lowest)
+            .max((highest - lowest) * 0.10)
+            .max(0.0)
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -1476,7 +1480,7 @@ mod tests {
     #[test]
     fn visibility_sampling_preserves_silhouettes_and_full_segment_integration() {
         assert!(
-            gpu::MARCH_SHADER.contains("let contrast=max(second_highest-second_lowest,0.0)")
+            gpu::MARCH_SHADER.contains("let contrast=max(second_highest-second_lowest,(highest-lowest)*0.10)")
         );
         assert!(!gpu::MARCH_SHADER.contains("let visibility_mean=sum_visibility/9.0"));
         assert!(!gpu::MARCH_SHADER.contains("base+vec2<i32>(-2,0)"));
@@ -1522,7 +1526,7 @@ mod tests {
         assert!(gpu::MARCH_SHADER.contains("let nearest_mix=mix(0.18,0.04,penumbra_factor)"));
         assert!(gpu::MARCH_SHADER.contains("let nearest_mix=mix(0.16,0.04,penumbra_factor)"));
         assert!(gpu::MARCH_SHADER.contains("fn static_tap_visibility("));
-        assert!(gpu::MARCH_SHADER.contains("let contrast=max(second_highest-second_lowest,0.0)"));
+        assert!(gpu::MARCH_SHADER.contains("let contrast=max(second_highest-second_lowest,(highest-lowest)*0.10)"));
         assert!(gpu::MARCH_SHADER.contains(
             "return vec3<f32>(mix(filtered_average,nearest,edge*nearest_mix)*fade,contrast*fade,penumbra_factor*fade)"
         ));
@@ -1588,9 +1592,9 @@ mod tests {
         let isolated = [0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0];
         let coherent_edge = [0.0, 1.0, 1.0, 0.0, 1.0, 1.0, 0.0, 1.0, 1.0];
         let soft_edge = [0.0, 0.15, 0.15, 0.0, 0.15, 0.15, 0.0, 0.15, 0.15];
-        assert_eq!(trimmed_neighborhood_contrast(isolated), 0.0);
-        assert_eq!(trimmed_neighborhood_contrast(coherent_edge), 1.0);
-        assert!((trimmed_neighborhood_contrast(soft_edge) - 0.15).abs() < 1e-6);
+        assert!((supported_neighborhood_contrast(isolated) - 0.10).abs() < 1e-6);
+        assert_eq!(supported_neighborhood_contrast(coherent_edge), 1.0);
+        assert!((supported_neighborhood_contrast(soft_edge) - 0.15).abs() < 1e-6);
     }
 
     #[test]
