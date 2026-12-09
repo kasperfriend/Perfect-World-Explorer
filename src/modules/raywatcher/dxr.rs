@@ -2538,6 +2538,12 @@ mod imp {
             copy_terrain_map: bool,
         ) {
             let (tw, th) = self.targets.extent;
+            // The shared state flag below means every imported input has been
+            // put into COPY_DEST by wgpu at least once. Force the screen-raster
+            // copy on the first call just like the sky and terrain inputs;
+            // otherwise trace() would incorrectly transition this COMMON
+            // resource from COPY_DEST even when reflections and GI start off.
+            let force_screen = !self.targets.wgpu_tracked_copy_dst || copy_screen_raster;
             let force_sky = !self.targets.wgpu_tracked_copy_dst || copy_sky_env;
             let force_terrain = !self.targets.wgpu_tracked_copy_dst || copy_terrain_map;
             let pairs = [
@@ -2549,7 +2555,7 @@ mod imp {
                     &self.targets.in_screen_raster.texture,
                     self.targets.screen_extent.0,
                     self.targets.screen_extent.1,
-                    copy_screen_raster,
+                    force_screen,
                 ),
                 (
                     src_sky_env,
