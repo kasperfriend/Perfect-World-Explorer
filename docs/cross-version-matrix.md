@@ -68,15 +68,27 @@ Three new raw binaries validate additional list encodings and catalogue fields:
   is a verified Walker catalogue subset, not a claim that the entire v585
   DataTranslator schema is bundled.
 
+The newly supplied **v10 raw binary** is now verified end to end. Its 119
+count-prefixed sections, including the variable `TALK_PROC` section, consume
+the file to exact EOF (18,385,362 bytes). The walk contains 3,325 `TALK_PROC`
+entries, 13 `SKILLTOME_SUB_TYPE` rows (68-byte records) after the Special20
+block, and 2 `NPC_WAR_TOWERBUILD_SERVICE` rows (148-byte records) after the
+Special100 block. The selected catalogue tables produce 1,544 weapons, 1,124
+armor pieces, 163 fashion items, 117 face textures, 78 face shapes, 138 hair
+entries, 247 flight entries and 45 mounts; the class table contains IDs 0–7.
+The v10 diagnostic's catalogue counts are therefore backed by a raw-file walk,
+not just a synthetic schema fixture. The raw file SHA-256 is
+`25cb1e09e5518012eac6c7aa635d963dad6348ff9b0d6ab0736cc615c6f938f7`.
+
 The older v12 and v70 raw binaries also pass full walks to exact EOF. They
-contain two serialized arrays after special blocks: 68-byte
+contain the same two serialized arrays after special blocks: 68-byte
 `SKILLTOME_SUB_TYPE` rows and 148-byte `NPC_WAR_TOWERBUILD_SERVICE` rows.
 v70 has two structural candidates for the same numeric revision; the names-only
 candidate has no explicit field mappings, so the parser selects the field-rich
 candidate and continues to reject disagreements between equally informative
 candidates. v159 remains a previously verified complete catalogue.
-v10/v13/v85/v127 still need raw-file validation. The bounded TALK_PROC reader
-remains a separate structural correction, not the cause of the old
+v13/v85/v127 still need equivalent raw-file validation. The bounded TALK_PROC
+reader remains a separate structural correction, not the cause of the old
 pre-TALK_PROC offsets. Revisions without a bundled schema remain reported by
 version and refused rather than guessed.
 
