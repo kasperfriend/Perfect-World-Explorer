@@ -1448,11 +1448,11 @@ mod tests {
     fn flipped_preview_is_a_textured_mesh_with_reversed_uvs() {
         let ctx = egui::Context::default();
         let texture = egui::TextureId::User(42);
-        let output = ctx.run(egui::RawInput::default(), |ctx| {
-            egui::CentralPanel::default().show(ctx, |ui| {
-                preview_image(ui, texture, 100., true);
-            });
+        ctx.begin_pass(egui::RawInput::default());
+        egui::CentralPanel::default().show(&ctx, |ui| {
+            preview_image(ui, texture, 100., true);
         });
+        let output = ctx.end_pass();
         let primitives = ctx.tessellate(output.shapes, output.pixels_per_point);
         let mesh = primitives
             .iter()
@@ -1503,18 +1503,15 @@ mod tests {
         };
         let ctx = egui::Context::default();
         let run = |state: &mut State| {
-            let _ = ctx.run(
-                egui::RawInput {
-                    screen_rect: Some(egui::Rect::from_min_size(
-                        egui::Pos2::ZERO,
-                        egui::vec2(1200., 800.),
-                    )),
-                    ..Default::default()
-                },
-                |ctx| {
-                    egui::CentralPanel::default().show(ctx, |ui| state.ui(ui));
-                },
-            );
+            ctx.begin_pass(egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1200., 800.),
+                )),
+                ..Default::default()
+            });
+            egui::CentralPanel::default().show(&ctx, |ui| state.ui(ui));
+            let _ = ctx.end_pass();
         };
         run(&mut state);
         state.tab = Tab::Comparison;
