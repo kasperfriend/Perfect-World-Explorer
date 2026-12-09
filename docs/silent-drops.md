@@ -4,7 +4,7 @@ Every place a loader can lose a value without saying so, classified. Generated b
 
 | category | sites |
 |---|---|
-| named | 7 |
+| named | 8 |
 | unreachable | 0 |
 | probe | 47 |
 | fix | 0 |
@@ -66,5 +66,6 @@ Every place a loader can lose a value without saying so, classified. Generated b
 | `src/windows_setup.rs` | 1881 | `let-underscore` | **named** | `let _ = ready_tx.send(());` |
 | `src/world_audio.rs` | 342 | `else-continue` | **named** | `} else {` |
 | `src/world_catalog.rs` | 286 | `else-continue` | **named** | `else {` |
+| `src/world_objects.rs` | 131 | `else-continue` | **named** | `} else {` |
 | `src/world_catalog.rs` | 562 | `ok-question` | **probe** | `let number = digits.parse::<u32>().ok()?;` |
 | `src/world_objects.rs` | 131 | `else-continue` | **named** | `} else {` |
