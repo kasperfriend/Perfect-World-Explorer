@@ -2211,7 +2211,7 @@ impl FarTrees {
             })
             .unwrap();
         rx.recv().unwrap().unwrap();
-        let bytes = slice.get_mapped_range().to_vec();
+        let bytes = slice.get_mapped_range().expect("mapped buffer range").to_vec();
         read.unmap();
         bytes
     }

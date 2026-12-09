@@ -257,10 +257,11 @@ changed = []
 for file in ROOT.rglob("*.rs"):
     original = file.read_text(encoding="utf-8")
     migrated = migrate_text(original)
-    # These two readback paths are already mapped views in wgpu 30 and return
-    # BufferView directly, unlike the other mapped-range APIs in this tree.
+    # These GPU readback probes expose a BufferView directly rather than a
+    # fallible mapped-range result in their particular call sites.
     if file.as_posix() in {
-        "src/far_trees_gpu.rs",
+        "src/bin/hiz-gpu-check.rs",
+        "src/bin/tree-authored-mip-gpu-check.rs",
         "src/bin/tree-lod-gpu-check.rs",
     }:
         migrated = re.sub(
