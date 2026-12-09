@@ -13174,7 +13174,7 @@ if settings.upscaling!=crate::UpscaleMethod::Off || settings.frame_generation!=c
                                 egui_state.handle_platform_output(&window,output.platform_output);
                                 let jobs=egui_tessellation_cache.get_or_tessellate(&egui_ctx,output.shapes,output.pixels_per_point,[config.width,config.height],!output.textures_delta.set.is_empty() || !output.textures_delta.free.is_empty());
                                 let screen=egui_wgpu::ScreenDescriptor{size_in_pixels:[config.width,config.height],pixels_per_point:output.pixels_per_point};
-                                for (id,delta) in &output.textures_delta.set {egui_renderer.update_texture(&renderer.device,&renderer.queue,*id,delta);}
+                                for (id,deltas) in &output.textures_delta.set { for delta in deltas { egui_renderer.update_texture(&renderer.device,&renderer.queue,*id,delta); } }
                                 let mut encoder=renderer.device.create_command_encoder(&Default::default());
                                 let cmd=egui_renderer.update_buffers(&renderer.device,&renderer.queue,&mut encoder,&jobs,&screen);
                                 {

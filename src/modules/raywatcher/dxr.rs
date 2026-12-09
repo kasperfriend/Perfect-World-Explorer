@@ -217,6 +217,7 @@ impl DxrTracer {
 
 #[cfg(windows)]
 mod imp {
+    use windows::core::Interface as _;
     use std::ffi::c_void;
     use std::io::Write;
     use std::mem::{size_of, zeroed};
@@ -831,7 +832,7 @@ mod imp {
         };
         let mut opts5 = D3d12Options5::default();
         let hr = unsafe {
-            (*raw_device.as_raw()).CheckFeatureSupport(
+            (*(raw_device.as_raw() as *mut d12::ID3D12Device)).CheckFeatureSupport(
                 D3D12_FEATURE_D3D12_OPTIONS5,
                 &mut opts5 as *mut D3d12Options5 as *mut c_void,
                 size_of::<D3d12Options5>() as UINT,
@@ -855,7 +856,7 @@ mod imp {
             );
         }
         match unsafe {
-            com_query_interface(raw_device.as_raw() as *mut c_void, &IID_ID3D12_DEVICE5)
+            com_query_interface(raw_device.as_raw(), &IID_ID3D12_DEVICE5)
         } {
             Ok(dev5) => {
                 unsafe { com_release(dev5) };
@@ -1308,7 +1309,7 @@ mod imp {
             // Acquire the exact D3D12 device/queue wgpu created for this device.
             // wgpu 0.19 exposes HAL handles through its callback-based as_hal API.
             let (raw_device, raw_queue) = unsafe {
-                device.as_hal::<wgpu_hal::dx12::Api>().map(|hal_device| (hal_device.raw_device().clone(), hal_device.raw_queue().clone()))
+                device.as_hal::<wgpu_hal::dx12::Api>().map(|hal_device| unsafe { (d3d12::Device::from_raw(hal_device.raw_device().as_raw() as *mut d12::ID3D12Device), d3d12::CommandQueue::from_raw(hal_device.raw_queue().as_raw() as *mut d12::ID3D12CommandQueue)) })
             }
             .ok_or_else(|| "DXR requires a wgpu DX12 device".to_string())?;
             let dev_ptr = raw_device.as_raw();

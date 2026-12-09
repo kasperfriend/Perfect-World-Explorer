@@ -3341,7 +3341,7 @@ impl Pipelines {
             );
             drop(cached);
 
-            device.push_error_scope(wgpu::ErrorFilter::Validation);
+            let fallback_scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
             let fallback = Self::build(device, false);
             device
                 .poll(wgpu::PollType::Wait {
@@ -3349,7 +3349,7 @@ impl Pipelines {
                     timeout: None,
                 })
                 .unwrap();
-            if let Some(fallback_error) = pollster::block_on(cached_scope.pop()) {
+            if let Some(fallback_error) = pollster::block_on(fallback_scope.pop()) {
                 panic!("Raywatcher WGSL pipeline fallback failed: {fallback_error}");
             }
             fallback
