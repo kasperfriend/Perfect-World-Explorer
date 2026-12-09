@@ -6358,7 +6358,7 @@ impl RaywatcherGpu {
                 16000.0,
             );
         let cloud_proj =
-            glam::::glam::camera::rh::proj::directx::perspective_infinite_reverse(90.0f32.to_radians(), 1.0, 0.5);
+            ::glam::camera::rh::proj::directx::perspective_infinite_reverse(90.0f32.to_radians(), 1.0, 0.5);
 
         for &face in faces_to_render {
             let (dir, up, yaw, pitch) = FACES[face as usize];

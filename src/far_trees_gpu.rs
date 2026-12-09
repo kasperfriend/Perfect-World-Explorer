@@ -1793,6 +1793,7 @@ impl FarTrees {
                     stencil_read_only: true,
                 }),
                 sample_count: 1,
+                multiview: None,
             });
         encoder.set_pipeline(pipeline);
         encoder.set_bind_group(0, bind, &[]);

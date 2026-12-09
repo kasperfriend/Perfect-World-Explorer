@@ -1477,7 +1477,7 @@ mod gpu {
                 let pipeline_started = Instant::now();
                 let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                     label: Some("raywatcher canopy composite layout"),
-                    bind_group_layouts: &[Some(&self).composite_layout],
+                    bind_group_layouts: &[Some(&self.composite_layout)],
                     immediate_size: 0,
                 });
                 let blend = wgpu::BlendState {
