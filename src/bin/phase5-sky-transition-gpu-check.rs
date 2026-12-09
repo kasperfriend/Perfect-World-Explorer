@@ -147,6 +147,7 @@ fn read_back(
         .get_mapped_range()
         .expect("mapped buffer range")
         .expect("mapped buffer range")
+        .expect("mapped buffer range")
         .to_vec();
     t.read.unmap();
     bytes

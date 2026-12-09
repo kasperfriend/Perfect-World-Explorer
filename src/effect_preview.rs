@@ -805,6 +805,7 @@ fn capture(
         .get_mapped_range()
         .expect("mapped buffer range")
         .expect("mapped buffer range")
+        .expect("mapped buffer range")
         .expect("effect preview mapped readback");
     let row_bytes = (shot.width * 4) as usize;
     let mut pixels = Vec::with_capacity(row_bytes * shot.height as usize);
