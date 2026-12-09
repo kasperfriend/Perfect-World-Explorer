@@ -2691,7 +2691,7 @@ mod imp {
                 return Ok(());
             }
 
-            let dev_ptr = self.raw_device.as_mut_ptr() as *mut c_void;
+            let dev_ptr = self.raw_device.as_mut_ptr() as *mut d12::ID3D12Device;
             let s = self.dyn_slot;
             self.dyn_slot = (self.dyn_slot + 1) % 3;
 
