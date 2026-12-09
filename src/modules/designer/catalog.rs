@@ -2089,6 +2089,17 @@ mod tests {
     }
 
     #[test]
+    fn parses_v10_1_3_1_catalogue_records_from_its_bundled_schema() {
+        let catalog = configured_mount_and_flight(10, "PW_1.3.1_v10", false);
+        assert_eq!(catalog.mounts.len(), 1);
+        assert_eq!(catalog.mounts[0].name, "Test mount");
+        assert_eq!(catalog.mounts[0].sound_type, 2);
+        assert_eq!(catalog.flights.len(), 1);
+        assert_eq!(catalog.flight_options(Class::Blademaster).len(), 1);
+        assert_eq!(catalog.speeds(Class::Blademaster).unwrap().run, 5.25);
+    }
+
+    #[test]
     fn parses_v6_catalog_when_optional_newer_fields_are_absent() {
         let catalog = configured_mount_and_flight(6, "PW_1.2.4_v6", true);
         assert_eq!(catalog.mounts.len(), 1);
