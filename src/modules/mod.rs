@@ -174,6 +174,7 @@ impl Modules {
     pub fn menu_ui(&mut self, ctx: &egui::Context, spawn: Vec3, yaw: f32) -> bool {
         let mut back = false;
         egui::Window::new("MODULES  |  ◀ ESC / Right-click to go back")
+            .id(egui::Id::new("modules-window"))
             .default_pos(egui::pos2(16., 16.))
             .default_size(egui::vec2(780., 650.))
             .min_size(egui::vec2(560., 480.))
@@ -663,7 +664,7 @@ mod tests {
         // Let the default size and panel layout settle before grabbing the edge.
         frame(Vec::new());
         frame(Vec::new());
-        let id = egui::Id::new("MODULES  |  ◀ ESC / Right-click to go back");
+        let id = egui::Id::new("modules-window");
         let before = context
             .memory(|memory| memory.area_rect(id))
             .expect("Modules window area");
@@ -717,7 +718,7 @@ mod tests {
         }
         frame(&context, &mut modules, screen);
         frame(&context, &mut modules, screen);
-        let id = egui::Id::new("MODULES  |  ◀ ESC / Right-click to go back");
+        let id = egui::Id::new("modules-window");
         let before = context
             .memory(|memory| memory.area_rect(id))
             .expect("Modules window area");
