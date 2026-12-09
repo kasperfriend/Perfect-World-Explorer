@@ -6351,18 +6351,18 @@ impl RaywatcherGpu {
 
         let multi_face = faces_to_render.len() > 1;
         let sky_proj = glam::Mat4::from_scale(glam::Vec3::new(-1.0, 1.0, 1.0))
-            * glam::glam::camera::rh::proj::directx::perspective(
+            * ::glam::camera::rh::proj::directx::perspective(
                 90.0f32.to_radians(),
                 1.0,
                 1.0,
                 16000.0,
             );
         let cloud_proj =
-            glam::Mat4::perspective_infinite_reverse_rh(90.0f32.to_radians(), 1.0, 0.5);
+            glam::::glam::camera::rh::proj::directx::perspective_infinite_reverse(90.0f32.to_radians(), 1.0, 0.5);
 
         for &face in faces_to_render {
             let (dir, up, yaw, pitch) = FACES[face as usize];
-            let view = glam::glam::camera::rh::view::look_to_mat4(glam::Vec3::ZERO, dir, up);
+            let view = ::glam::camera::rh::view::look_to_mat4(glam::Vec3::ZERO, dir, up);
             sky.update_custom(queue, view, sky_proj, SKY_ENV_FACE, sky_frame, sky_sets);
 
             let mut local_enc = if multi_face {
@@ -6418,7 +6418,7 @@ impl RaywatcherGpu {
                 sky.draw(&mut pass, false);
             }
             if let Some(cloud) = cloud {
-                let cloud_view = glam::glam::camera::rh::view::look_to_mat4(camera_pos, dir, up);
+                let cloud_view = ::glam::camera::rh::view::look_to_mat4(camera_pos, dir, up);
                 let cloud_mat = cloud_proj * cloud_view;
                 cloud.draw(
                     queue,

@@ -144,7 +144,7 @@ struct Shot {
 impl Shot {
     fn matrix(self) -> [[f32; 4]; 4] {
         let aspect = self.width as f32 / self.height.max(1) as f32;
-        let projection = glam::glam::camera::rh::proj::directx::perspective(
+        let projection = ::glam::camera::rh::proj::directx::perspective(
             45f32.to_radians(),
             aspect,
             0.05,
@@ -152,7 +152,7 @@ impl Shot {
         );
         let eye = glam::Vec3::from_array(self.eye);
         let target = glam::Vec3::from_array(self.target);
-        let view = glam::glam::camera::rh::view::look_at_mat4(eye, target, glam::Vec3::Y);
+        let view = ::glam::camera::rh::view::look_at_mat4(eye, target, glam::Vec3::Y);
         (projection * view).to_cols_array_2d()
     }
 }
@@ -789,7 +789,7 @@ fn capture(
         .unwrap();
     let mapped = receiver.recv().map_err(|error| error.to_string())?;
     mapped.map_err(|error| format!("preview readback failed: {error}"))?;
-    let bytes = slice.get_mapped_range().expect("mapped buffer range");
+    let bytes = slice.get_mapped_range();
     let row_bytes = (shot.width * 4) as usize;
     let mut pixels = Vec::with_capacity(row_bytes * shot.height as usize);
     for row in 0..shot.height as usize {
