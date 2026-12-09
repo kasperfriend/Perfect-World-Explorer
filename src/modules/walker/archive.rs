@@ -448,10 +448,8 @@ mod tests {
             ))
         );
         assert_eq!(
-            track_class_name_key(
-                "models/players/形象/武侠女/躯干/tcks_武侠女/ex_ok.stck"
-            )
-            .as_deref(),
+            track_class_name_key("models/players/形象/武侠女/躯干/tcks_武侠女/ex_ok.stck")
+                .as_deref(),
             Some(key)
         );
         assert!(track_class_name_key("models/players/npcs/ex_ok.stck").is_none());
