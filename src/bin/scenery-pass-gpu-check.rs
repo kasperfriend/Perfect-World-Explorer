@@ -197,6 +197,9 @@ fn main() {
             label: None,
             required_features: wgpu::Features::empty(),
             required_limits: wgpu::Limits::downlevel_defaults(),
+            experimental_features: wgpu::ExperimentalFeatures::disabled(),
+            memory_hints: wgpu::MemoryHints::Performance,
+            trace: wgpu::Trace::Off,
         },
     ))
     .unwrap();
@@ -219,7 +222,6 @@ fn main() {
                         offset: 0,
                         shader_location: 0,
                         format: wgpu::VertexFormat::Float32x2,
-            cache: None,
                     },
                     wgpu::VertexAttribute {
                         offset: 8,
@@ -243,6 +245,7 @@ fn main() {
         depth_stencil: None,
         multisample: Default::default(),
         multiview_mask: None,
+        cache: None,
     });
 
     let colors = [[1.0f32, 0., 0., 1.], [0., 1., 0., 1.], [0., 0., 1., 1.]];
