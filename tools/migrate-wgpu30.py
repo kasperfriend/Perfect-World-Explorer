@@ -107,7 +107,7 @@ def add_field(body: str, field: str, value: str) -> str:
         r"(?m)^" + re.escape(top_indent) + re.escape(field) + r"\s*:", body
     ):
         return body
-    default_pattern = r"(?m)^" + re.escape(top_indent or "    ") + r"\.\.Default::default\(\)"
+    default_pattern = r"(?m)^(" + re.escape(top_indent or "    ") + r")\.\.Default::default\(\)"
     default_match = re.search(default_pattern, body)
     if default_match:
         insertion = default_match.start()
