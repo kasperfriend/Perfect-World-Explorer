@@ -337,6 +337,13 @@ fn track_class_name_key(path: &str) -> Option<String> {
     if !normalized.ends_with(".stck") {
         return None;
     }
+    let parent = normalized.rsplitn(2, '/').nth(1)?;
+    let track_folder = parent.rsplit('/').next()?;
+    // External character actions live in tcks* folders. Do not let a unique
+    // basename from an unrelated class asset directory satisfy an action.
+    if !track_folder.starts_with("tcks") {
+        return None;
+    }
     let mut components = normalized.split('/');
     if components.next() != Some("models")
         || components.next() != Some("players")
@@ -349,9 +356,7 @@ fn track_class_name_key(path: &str) -> Option<String> {
         return None;
     }
     let basename = normalized.rsplit('/').next()?;
-    (!basename.is_empty()).then(|| {
-        format!("models/players/形象/{class_folder}/{basename}")
-    })
+    (!basename.is_empty()).then(|| format!("models/players/形象/{class_folder}/{basename}"))
 }
 
 fn index_track_class_name(index: &mut HashMap<String, Option<String>>, path: &str) {
@@ -450,6 +455,7 @@ mod tests {
             Some(key)
         );
         assert!(track_class_name_key("models/players/npcs/ex_ok.stck").is_none());
+        assert!(track_class_name_key("models/players/形象/武侠女/animation/ex_ok.stck").is_none());
         assert!(track_class_name_key("models/players/形象/武侠女/body.smd").is_none());
     }
 
