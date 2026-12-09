@@ -233,17 +233,14 @@ fn main() {
     let adapter =
         pollster::block_on(instance.request_adapter(&Default::default())).expect("adapter");
     let bc_features = adapter.features() & wgpu::Features::TEXTURE_COMPRESSION_BC;
-    let (d, q) = pollster::block_on(adapter.request_device(
-        &wgpu::DeviceDescriptor {
-            label: None,
-            required_features: bc_features,
-            required_limits: wgpu::Limits::default(),
-            experimental_features: wgpu::ExperimentalFeatures::disabled(),
-            memory_hints: wgpu::MemoryHints::Performance,
-            trace: wgpu::Trace::Off,
-        },
-        None,
-    ))
+    let (d, q) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+        label: None,
+        required_features: bc_features,
+        required_limits: wgpu::Limits::default(),
+        experimental_features: wgpu::ExperimentalFeatures::disabled(),
+        memory_hints: wgpu::MemoryHints::Performance,
+        trace: wgpu::Trace::Off,
+    }))
     .unwrap();
     let layout = d.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
         label: None,

@@ -127,20 +127,17 @@ pub fn run(authored_mips: bool) {
     let instance = wgpu::Instance::default();
     let adapter = pollster::block_on(instance.request_adapter(&Default::default())).unwrap();
     println!("GPU {:?}", adapter.get_info());
-    let (device, queue) = pollster::block_on(adapter.request_device(
-        &wgpu::DeviceDescriptor {
-            label: None,
-            // Exercise the single-call path; the mip checks keep their
-            // devices feature-free and cover the per-batch fallback.
-            required_features: adapter.features()
-                & (wgpu::Features::empty() | wgpu::Features::INDIRECT_FIRST_INSTANCE),
-            required_limits: wgpu::Limits::downlevel_defaults().using_resolution(adapter.limits()),
-            experimental_features: wgpu::ExperimentalFeatures::disabled(),
-            memory_hints: wgpu::MemoryHints::Performance,
-            trace: wgpu::Trace::Off,
-        },
-        None,
-    ))
+    let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+        label: None,
+        // Exercise the single-call path; the mip checks keep their
+        // devices feature-free and cover the per-batch fallback.
+        required_features: adapter.features()
+            & (wgpu::Features::empty() | wgpu::Features::INDIRECT_FIRST_INSTANCE),
+        required_limits: wgpu::Limits::downlevel_defaults().using_resolution(adapter.limits()),
+        experimental_features: wgpu::ExperimentalFeatures::disabled(),
+        memory_hints: wgpu::MemoryHints::Performance,
+        trace: wgpu::Trace::Off,
+    }))
     .unwrap();
     let matrix = glam::glam::camera::rh::proj::directx::orthographic(-6., 6., -1., 7., 100., 0.1)
         * glam::glam::camera::rh::view::look_at_mat4(
@@ -411,7 +408,6 @@ pub fn run(authored_mips: bool) {
             rx.recv().unwrap().unwrap();
             let pixels = slice
                 .get_mapped_range()
-                .expect("mapped buffer range")
                 .expect("mapped buffer range")
                 .expect("mapped buffer range")
                 .to_vec();

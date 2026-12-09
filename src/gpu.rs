@@ -1268,7 +1268,6 @@ impl GpuFrameProfiler {
                     .get_mapped_range()
                     .expect("mapped buffer range")
                     .expect("mapped buffer range")
-                    .expect("mapped buffer range")
                     .expect("mapped buffer range");
                 let timestamps = std::array::from_fn(|query| {
                     let start = query * 8;
@@ -9791,24 +9790,21 @@ async fn adapter(
         .max_buffer_size
         .max(required_limits.max_buffer_size);
     let (d, q) = a
-        .request_device(
-            &wgpu::DeviceDescriptor {
-                label: None,
-                // The tree batches are one `multi_draw_indexed_indirect` call
-                // when the adapter has these; `FarTrees` falls back to one
-                // indirect draw per batch when it does not.
-                required_features: a.features()
-                    & (wgpu::Features::TEXTURE_COMPRESSION_BC
-                        | wgpu::Features::empty()
-                        | wgpu::Features::INDIRECT_FIRST_INSTANCE
-                        | wgpu::Features::TIMESTAMP_QUERY),
-                required_limits,
-                experimental_features: wgpu::ExperimentalFeatures::disabled(),
-                memory_hints: wgpu::MemoryHints::Performance,
-                trace: wgpu::Trace::Off,
-            },
-            None,
-        )
+        .request_device(&wgpu::DeviceDescriptor {
+            label: None,
+            // The tree batches are one `multi_draw_indexed_indirect` call
+            // when the adapter has these; `FarTrees` falls back to one
+            // indirect draw per batch when it does not.
+            required_features: a.features()
+                & (wgpu::Features::TEXTURE_COMPRESSION_BC
+                    | wgpu::Features::empty()
+                    | wgpu::Features::INDIRECT_FIRST_INSTANCE
+                    | wgpu::Features::TIMESTAMP_QUERY),
+            required_limits,
+            experimental_features: wgpu::ExperimentalFeatures::disabled(),
+            memory_hints: wgpu::MemoryHints::Performance,
+            trace: wgpu::Trace::Off,
+        })
         .await
         .map_err(|e| e.to_string())?;
 
@@ -14011,7 +14007,6 @@ fn read_target_pixels(
         .expect("mapped buffer range")
         .expect("mapped buffer range")
         .expect("mapped buffer range")
-        .expect("mapped buffer range")
         .to_vec();
     Ok(bytes)
 }
@@ -14389,7 +14384,6 @@ pub fn preview(
     let bytes = buffer
         .slice(..)
         .get_mapped_range()
-        .expect("mapped buffer range")
         .expect("mapped buffer range")
         .expect("mapped buffer range")
         .expect("mapped buffer range");

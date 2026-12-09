@@ -195,7 +195,6 @@ fn main() {
         .get_mapped_range()
         .expect("mapped buffer range")
         .expect("mapped buffer range")
-        .expect("mapped buffer range")
         .to_vec();
     let expected = [(13u32, 7u32), (6, 3), (3, 1), (1, 1)];
     assert_eq!(pyramid.levels().len(), expected.len());
@@ -296,7 +295,6 @@ fn main() {
         .expect("half-resolution Hi-Z mapping failed");
     let half_bytes = half_slice
         .get_mapped_range()
-        .expect("mapped buffer range")
         .expect("mapped buffer range")
         .expect("mapped buffer range")
         .to_vec();

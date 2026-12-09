@@ -61,17 +61,14 @@ fn main() {
             .unwrap();
     println!("GPU: {:?}", adapter.get_info());
     let limits = wgpu::Limits::downlevel_defaults().using_resolution(adapter.limits());
-    let (device, queue) = pollster::block_on(adapter.request_device(
-        &wgpu::DeviceDescriptor {
-            label: None,
-            required_features: wgpu::Features::empty(),
-            required_limits: limits,
-            experimental_features: wgpu::ExperimentalFeatures::disabled(),
-            memory_hints: wgpu::MemoryHints::Performance,
-            trace: wgpu::Trace::Off,
-        },
-        None,
-    ))
+    let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+        label: None,
+        required_features: wgpu::Features::empty(),
+        required_limits: limits,
+        experimental_features: wgpu::ExperimentalFeatures::disabled(),
+        memory_hints: wgpu::MemoryHints::Performance,
+        trace: wgpu::Trace::Off,
+    }))
     .unwrap();
     let eye = glam::Vec3::from_array(trees.placements[0].position) + glam::Vec3::new(35., 20., 35.);
     let direction = (glam::Vec3::from_array(trees.placements[0].position) + glam::Vec3::Y * 7.
@@ -222,7 +219,6 @@ fn main() {
         rx.recv().unwrap().unwrap();
         let pixels = slice
             .get_mapped_range()
-            .expect("mapped buffer range")
             .expect("mapped buffer range")
             .expect("mapped buffer range")
             .to_vec();

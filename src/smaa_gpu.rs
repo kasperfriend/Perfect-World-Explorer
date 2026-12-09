@@ -678,7 +678,6 @@ mod tests {
             .expect("mapped buffer range")
             .expect("mapped buffer range")
             .expect("mapped buffer range")
-            .expect("mapped buffer range")
             .to_vec();
         buffer.unmap();
         bytes

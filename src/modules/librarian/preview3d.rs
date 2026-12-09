@@ -311,7 +311,6 @@ impl Target {
             .expect("mapped buffer range")
             .expect("mapped buffer range")
             .expect("mapped buffer range")
-            .expect("mapped buffer range")
             .to_vec();
         data
     }
