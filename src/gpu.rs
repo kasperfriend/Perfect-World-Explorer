@@ -2267,7 +2267,7 @@ fn build(
         {
             continue;
         }
-        if let Some(model) = t.grass.models.get(area.type_id) {
+        if let Some(Some(model)) = t.grass.models.get(area.type_id) {
             // CELGrassType initialization overrides the serialized value.
             let alpha = 84u8;
             for mesh in &model.meshes {
@@ -2309,7 +2309,7 @@ fn build(
         {
             continue;
         }
-        let Some(model) = t.grass.models.get(area.type_id) else {
+        let Some(Some(model)) = t.grass.models.get(area.type_id) else {
             continue;
         };
         let typ = &t.grass.types[area.type_id];
@@ -9815,7 +9815,7 @@ async fn adapter(
     d.set_device_lost_callback(|reason, message| {
         eprintln!("[WGPU] DEVICE LOST reason={reason:?} message={message}");
     });
-    d.on_uncaptured_error(Box::new(|error| {
+    d.on_uncaptured_error(std::sync::Arc::new(|error| {
         eprintln!("[WGPU] UNCAPTURED ERROR {error:?}");
     }));
 
@@ -10370,8 +10370,9 @@ pub fn run(
         &*window,
         Some(window.scale_factor() as f32),
         None,
+        None,
     );
-    let mut egui_renderer = egui_wgpu::Renderer::new(&renderer.device, format, None, 1);
+    let mut egui_renderer = egui_wgpu::Renderer::new(&renderer.device, format, egui_wgpu::RendererOptions::default());
     let map_texture = crate::mem_stats::TrackedGpuTexture::estimated(
         renderer.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("live minimap"),
@@ -12699,7 +12700,7 @@ pub fn run(
                                         // `input` is the stable accessor across egui
                                         // versions; the viewport's rect is what the
                                         // picture has to cover.
-                                        let screen = ctx.input(|i| i.screen_rect());
+                                        let screen = ctx.input(|i| i.viewport_rect());
                                         if let Some(overlay) = world_loading_overlay.as_mut() {
                                             egui::Area::new(egui::Id::new("world-handoff-loading"))
                                                 .fixed_pos(screen.min)
@@ -12773,7 +12774,7 @@ pub fn run(
                                             });
                                     }
                                     if menu_page.is_open()
-                                        && !ctx.wants_keyboard_input()
+                                        && !ctx.input(|i| i.wants_keyboard_input())
                                         && ctx.input(|i| i.pointer.secondary_clicked())
                                     {
                                         menu_page = menu_page.escape();
@@ -13369,7 +13370,7 @@ if settings.upscaling!=crate::UpscaleMethod::Off || settings.frame_generation!=c
                                     }
                                 }
                             } else if let Some(frame) = frame {
-                                frame.present();
+                                renderer.queue.present(frame);
                                 // The window now has a presentation history, so
                                 // frame generation may take the swapchain over.
                                 presented_once = true;

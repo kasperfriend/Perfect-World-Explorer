@@ -789,7 +789,7 @@ fn capture(
         .unwrap();
     let mapped = receiver.recv().map_err(|error| error.to_string())?;
     mapped.map_err(|error| format!("preview readback failed: {error}"))?;
-    let bytes = slice.get_mapped_range();
+    let bytes = slice.get_mapped_range().expect("effect preview mapped readback");
     let row_bytes = (shot.width * 4) as usize;
     let mut pixels = Vec::with_capacity(row_bytes * shot.height as usize);
     for row in 0..shot.height as usize {

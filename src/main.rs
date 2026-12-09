@@ -4619,7 +4619,7 @@ fn diagnose_adapter() -> Option<GpuFacts> {
         compatible_surface: None,
         force_fallback_adapter: false,
         apply_limit_buckets: false,
-    }))?;
+    })).ok()?;
     let info = adapter.get_info();
     Some(GpuFacts::from_parts(
         info.vendor,
