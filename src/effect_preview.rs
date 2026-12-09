@@ -67,7 +67,13 @@ fn clear_color() -> wgpu::Color {
 fn preview_device() -> Option<(wgpu::Device, wgpu::Queue)> {
     let options = wgpu::RequestAdapterOptions::default();
     let instance = wgpu::Instance::default();
-    let adapter = pollster::block_on(instance.request_adapter(&options)).ok()?;
+    let adapter = match pollster::block_on(instance.request_adapter(&options)) {
+        Ok(adapter) => adapter,
+        Err(error) => {
+            eprintln!("effect-preview adapter request failed: {error:?}");
+            return None;
+        }
+    };
     let descriptor = wgpu::DeviceDescriptor {
         label: Some("effect preview"),
         required_features: wgpu::Features::empty(),
@@ -76,7 +82,13 @@ fn preview_device() -> Option<(wgpu::Device, wgpu::Queue)> {
         memory_hints: wgpu::MemoryHints::Performance,
         trace: wgpu::Trace::Off,
     };
-    pollster::block_on(adapter.request_device(&descriptor)).ok()
+    match pollster::block_on(adapter.request_device(&descriptor)) {
+        Ok(device_queue) => Some(device_queue),
+        Err(error) => {
+            eprintln!("effect-preview device request failed: {error:?}");
+            None
+        }
+    }
 }
 
 fn empty_scene() -> Scene {
