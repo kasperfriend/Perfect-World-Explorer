@@ -554,8 +554,8 @@ impl WaterGpu {
             std::sync::Arc::clone(&shared.screen_sampler)
         } else {
             std::sync::Arc::new(device.create_sampler(&wgpu::SamplerDescriptor {
-                mag_filter: wgpu::MipmapFilterMode::Linear,
-                min_filter: wgpu::MipmapFilterMode::Linear,
+                mag_filter: wgpu::FilterMode::Linear,
+                min_filter: wgpu::FilterMode::Linear,
                 ..Default::default()
             }))
         };
@@ -565,8 +565,8 @@ impl WaterGpu {
             std::sync::Arc::new(device.create_sampler(&wgpu::SamplerDescriptor {
                 address_mode_u: wgpu::AddressMode::Repeat,
                 address_mode_v: wgpu::AddressMode::Repeat,
-                mag_filter: wgpu::MipmapFilterMode::Linear,
-                min_filter: wgpu::MipmapFilterMode::Linear,
+                mag_filter: wgpu::FilterMode::Linear,
+                min_filter: wgpu::FilterMode::Linear,
                 mipmap_filter: wgpu::MipmapFilterMode::Linear,
                 ..Default::default()
             }))
@@ -698,7 +698,7 @@ impl WaterGpu {
                         array_stride: std::mem::size_of::<crate::gpu::Vertex>() as u64,
                         step_mode: wgpu::VertexStepMode::Vertex,
                         attributes: &ATTR,
-            cache: None,
+
                     })],
                 },
                 fragment: Some(wgpu::FragmentState {
@@ -724,6 +724,7 @@ impl WaterGpu {
                 }),
                 multisample: Default::default(),
                 multiview_mask: None,
+                    cache: None,
             });
             let blit_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some("water background"),
@@ -733,7 +734,7 @@ impl WaterGpu {
                     entry_point: Some("blit_vs"),
                 compilation_options: Default::default(),
                     buffers: &[],
-            cache: None,
+
                 },
                 fragment: Some(wgpu::FragmentState {
                     module: &shader,
@@ -749,6 +750,7 @@ impl WaterGpu {
                 depth_stencil: None,
                 multisample: Default::default(),
                 multiview_mask: None,
+                    cache: None,
             });
             // The water edge alpha layout/pipelines are format-independent.
             let edge_layout = std::sync::Arc::new(device.create_bind_group_layout(
@@ -790,7 +792,7 @@ impl WaterGpu {
                                 format: wgpu::VertexFormat::Float32x3,
                                 offset: 0,
                                 shader_location: 0,
-            cache: None,
+
                             }],
                         })],
                     },
@@ -817,6 +819,7 @@ impl WaterGpu {
                     }),
                     multisample: Default::default(),
                     multiview_mask: None,
+                    cache: None,
                 })
             };
             let edge_near = make_edge(std::mem::size_of::<crate::gpu::Vertex>() as u64, "near_vs");

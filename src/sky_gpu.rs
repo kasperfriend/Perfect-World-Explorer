@@ -1053,8 +1053,8 @@ impl SkyGpu {
             address_mode_u: wgpu::AddressMode::ClampToEdge,
             address_mode_v: wgpu::AddressMode::ClampToEdge,
             address_mode_w: wgpu::AddressMode::ClampToEdge,
-            mag_filter: wgpu::MipmapFilterMode::Linear,
-            min_filter: wgpu::MipmapFilterMode::Linear,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
             ..Default::default()
         });
         // The roof sheet is the one sky texture that is sampled past one tile;
@@ -1066,8 +1066,8 @@ impl SkyGpu {
             address_mode_u: wgpu::AddressMode::Repeat,
             address_mode_v: wgpu::AddressMode::Repeat,
             address_mode_w: wgpu::AddressMode::Repeat,
-            mag_filter: wgpu::MipmapFilterMode::Linear,
-            min_filter: wgpu::MipmapFilterMode::Linear,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
             ..Default::default()
         });
         let make_buf = || {
@@ -1236,7 +1236,7 @@ impl SkyGpu {
                 entry_point: Some("vs"),
                 compilation_options: Default::default(),
                 buffers: &[],
-            cache: None,
+
             },
             fragment: Some(wgpu::FragmentState {
                 module: &module,
@@ -1258,6 +1258,7 @@ impl SkyGpu {
             }),
             multisample: Default::default(),
             multiview_mask: None,
+                    cache: None,
         });
         Ok(Self {
             glow_center,

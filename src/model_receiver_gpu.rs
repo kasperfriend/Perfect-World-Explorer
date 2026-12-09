@@ -1581,7 +1581,7 @@ impl Receiver {
         let depth_stencil = depth.map(|(format, depth_compare)| wgpu::DepthStencilState {
             format,
             depth_write_enabled: Some(depth_write),
-            depth_compare,
+            depth_compare: Some(depth_compare),
             stencil: Default::default(),
             bias: Default::default(),
         });
@@ -1593,7 +1593,7 @@ impl Receiver {
                 entry_point: Some("vs"),
                 compilation_options: Default::default(),
                 buffers: &buffers,
-            cache: None,
+
             },
             fragment: Some(wgpu::FragmentState {
                 module: &shader,
@@ -1608,6 +1608,7 @@ impl Receiver {
             depth_stencil,
             multisample: Default::default(),
             multiview_mask: None,
+                    cache: None,
         });
         let skin_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("GPU model skinning bind group layout"),
@@ -1679,6 +1680,7 @@ impl Receiver {
             module: &skin_shader,
         compilation_options: Default::default(),
             entry_point: Some("skin"),
+                    cache: None,
         });
         let pose_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("GPU skeleton hierarchy evaluation layout"),
@@ -1750,6 +1752,7 @@ impl Receiver {
             module: &pose_shader,
         compilation_options: Default::default(),
             entry_point: Some("pose"),
+                    cache: None,
         });
         let animation_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("GPU animation clip sampling layout"),
@@ -1812,6 +1815,7 @@ impl Receiver {
             module: &animation_shader,
         compilation_options: Default::default(),
             entry_point: Some("sample_pose"),
+                    cache: None,
         });
         let instance_cull_layout =
             device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -1886,6 +1890,7 @@ impl Receiver {
                 module: &instance_cull_shader,
         compilation_options: Default::default(),
                 entry_point: Some("cull"),
+                    cache: None,
             });
         Ok(Self {
             pipeline,
@@ -2636,7 +2641,7 @@ impl Receiver {
                 color_formats: &color_formats,
                 depth_stencil,
                 sample_count: 1,
-                multiview_mask: None,
+                multiview: None,
             });
         encoder.set_pipeline(&self.pipeline);
         for (mesh, binding) in meshes {
