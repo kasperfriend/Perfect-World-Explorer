@@ -401,6 +401,7 @@ fn main() {
             depth_stencil: None,
             multisample: Default::default(),
             multiview_mask: None,
+            cache: None,
         })
     };
     let near_pipe = pipeline("vs", false);
@@ -1068,7 +1069,6 @@ fn check_color_wrap(device: &wgpu::Device, queue: &wgpu::Queue) {
             entry_point: Some("vs"),
                 compilation_options: Default::default(),
             buffers: &[],
-            cache: None,
         },
         fragment: Some(wgpu::FragmentState {
             module: &shader,
@@ -1084,6 +1084,7 @@ fn check_color_wrap(device: &wgpu::Device, queue: &wgpu::Queue) {
         depth_stencil: None,
         multisample: Default::default(),
         multiview_mask: None,
+        cache: None,
     });
     let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: None,
