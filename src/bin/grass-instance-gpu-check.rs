@@ -559,6 +559,7 @@ fn main() {
                 slice
                     .get_mapped_range()
                     .expect("mapped buffer range")
+                    .expect("mapped buffer range")
                     .to_vec(),
             );
             buf.unmap();
@@ -877,6 +878,7 @@ fn main() {
         fade_frames.push(
             slice
                 .get_mapped_range()
+                .expect("mapped buffer range")
                 .expect("mapped buffer range")
                 .to_vec(),
         );
@@ -1771,6 +1773,7 @@ fn main() {
         wind_frames.push(
             slice
                 .get_mapped_range()
+                .expect("mapped buffer range")
                 .expect("mapped buffer range")
                 .to_vec(),
         );

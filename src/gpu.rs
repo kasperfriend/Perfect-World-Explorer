@@ -1266,6 +1266,7 @@ impl GpuFrameProfiler {
                     .readback
                     .slice(..)
                     .get_mapped_range()
+                    .expect("mapped buffer range")
                     .expect("mapped buffer range");
                 let timestamps = std::array::from_fn(|query| {
                     let start = query * 8;
@@ -14004,6 +14005,7 @@ fn read_target_pixels(
         .slice(..)
         .get_mapped_range()
         .expect("mapped buffer range")
+        .expect("mapped buffer range")
         .to_vec();
     Ok(bytes)
 }
@@ -14381,6 +14383,7 @@ pub fn preview(
     let bytes = buffer
         .slice(..)
         .get_mapped_range()
+        .expect("mapped buffer range")
         .expect("mapped buffer range");
     let file = std::fs::File::create(path).map_err(|e| e.to_string())?;
     let mut encoder = png::Encoder::new(std::io::BufWriter::new(file), width, height);
