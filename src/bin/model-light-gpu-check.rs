@@ -121,7 +121,7 @@ fn main() {
         })
         .unwrap();
     rx.recv().unwrap().unwrap();
-    let bytes = slice.get_mapped_range();
+    let bytes = slice.get_mapped_range().expect("mapped readback buffer");
     let results: &[f32] = bytemuck::cast_slice(&bytes);
     for i in 0..CASES as usize {
         let mut p = LightInput {

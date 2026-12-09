@@ -351,7 +351,7 @@ fn main() {
         })
         .unwrap();
         rx.recv().unwrap().unwrap();
-        let bytes = slice.get_mapped_range();
+        let bytes = slice.get_mapped_range().expect("mapped readback buffer");
         let got: [[u8; 4]; 3] = (0..3)
             .map(|i| {
                 let x = 8 + i * 32;
