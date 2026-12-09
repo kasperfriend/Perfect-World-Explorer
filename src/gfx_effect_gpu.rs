@@ -1770,7 +1770,7 @@ mod tests {
             })
             .unwrap();
         receiver.recv().unwrap().unwrap();
-        let bytes = slice.get_mapped_range();
+        let bytes = slice.get_mapped_range().expect("mapped buffer range");
         let pixel = [
             bytes[0] as f32 / 255.,
             bytes[1] as f32 / 255.,
@@ -2011,7 +2011,10 @@ mod tests {
                 })
                 .unwrap();
             receiver.recv().unwrap().unwrap();
-            let bytes = slice.get_mapped_range().to_vec();
+            let bytes = slice
+                .get_mapped_range()
+                .expect("mapped buffer range")
+                .to_vec();
             buffer.unmap();
             bytes
         };
