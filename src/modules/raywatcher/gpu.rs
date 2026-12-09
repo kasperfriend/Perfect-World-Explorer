@@ -3327,7 +3327,7 @@ impl Pipelines {
         // otherwise valid SPIR-V modules or their generated pipelines. Keep
         // the whole cache-backed construction inside a validation scope and
         // retry the original WGSL route before giving up on the renderer.
-        let cached_scope = let cached_scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let cached_scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
         let cached = Self::build(device, true);
         device
             .poll(wgpu::PollType::Wait {
@@ -4194,7 +4194,7 @@ impl RaywatcherGpu {
         // pays pipeline compilation on its first visible frame.
         let blit_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("raywatcher blit"),
-            bind_group_layouts: &[Some(&pipelines).blit_layout],
+            bind_group_layouts: &[Some(&pipelines.blit_layout)],
             immediate_size: 0,
         });
         let blit_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -4259,7 +4259,7 @@ impl RaywatcherGpu {
         let composite_pipeline_layout =
             device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some("raywatcher composite"),
-                bind_group_layouts: &[Some(&pipelines).composite_layout],
+                bind_group_layouts: &[Some(&pipelines.composite_layout)],
                 immediate_size: 0,
             });
         let composite_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -6640,7 +6640,7 @@ impl RaywatcherGpu {
         {
             let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some("raywatcher composite"),
-                bind_group_layouts: &[Some(&self).pipelines.composite_layout],
+                bind_group_layouts: &[Some(&self.pipelines.composite_layout)],
                 immediate_size: 0,
             });
             let pipe = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -6752,7 +6752,7 @@ impl RaywatcherGpu {
         {
             let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some("raywatcher blit"),
-                bind_group_layouts: &[Some(&self).pipelines.blit_layout],
+                bind_group_layouts: &[Some(&self.pipelines.blit_layout)],
                 immediate_size: 0,
             });
             let pipe = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {

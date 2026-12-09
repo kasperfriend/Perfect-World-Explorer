@@ -119,6 +119,7 @@ fn decode_dxr_pso_cache(key: u64, bytes: &[u8]) -> Option<&[u8]> {
 }
 
 #[cfg(not(windows))]
+use windows::core::Interface as _;
 use std::sync::Arc;
 
 #[cfg(not(windows))]
@@ -830,7 +831,7 @@ mod imp {
         };
         let mut opts5 = D3d12Options5::default();
         let hr = unsafe {
-            (*raw_device.as_mut_ptr()).CheckFeatureSupport(
+            (*raw_device.as_raw()).CheckFeatureSupport(
                 D3D12_FEATURE_D3D12_OPTIONS5,
                 &mut opts5 as *mut D3d12Options5 as *mut c_void,
                 size_of::<D3d12Options5>() as UINT,
@@ -854,7 +855,7 @@ mod imp {
             );
         }
         match unsafe {
-            com_query_interface(raw_device.as_mut_ptr() as *mut c_void, &IID_ID3D12_DEVICE5)
+            com_query_interface(raw_device.as_raw() as *mut c_void, &IID_ID3D12_DEVICE5)
         } {
             Ok(dev5) => {
                 unsafe { com_release(dev5) };
@@ -1310,7 +1311,7 @@ mod imp {
                 device.as_hal::<wgpu_hal::dx12::Api>().map(|hal_device| (hal_device.raw_device().clone(), hal_device.raw_queue().clone()))
             }
             .ok_or_else(|| "DXR requires a wgpu DX12 device".to_string())?;
-            let dev_ptr = raw_device.as_mut_ptr();
+            let dev_ptr = raw_device.as_raw();
             let device5_guard = ComGuard(unsafe {
                 com_query_interface(dev_ptr as *mut c_void, &IID_ID3D12_DEVICE5)
                     .map_err(|hr| format!("ID3D12Device5 QueryInterface failed (0x{hr:08x})"))?
@@ -2353,7 +2354,7 @@ mod imp {
                     shader4_component_mapping: 0x0000_1688,
                     u: [active_tlas_va, 0, 0],
                 };
-                (*self.raw_device.as_mut_ptr()).CreateShaderResourceView(
+                (*self.raw_device.as_raw()).CreateShaderResourceView(
                     null_mut(),
                     &tlas_srv as *const RawSrvDesc as *const d12::D3D12_SHADER_RESOURCE_VIEW_DESC,
                     self.cpu_handle(0),
@@ -2364,7 +2365,7 @@ mod imp {
         fn write_scene_descriptors(&self) {
             self.write_tlas_descriptor();
             unsafe {
-                let dev = self.raw_device.as_mut_ptr();
+                let dev = self.raw_device.as_raw();
                 // Slot 1: tris StructuredBuffer SRV.
                 let mut tri_srv: d12::D3D12_SHADER_RESOURCE_VIEW_DESC = zeroed();
                 tri_srv.Format = DXGI_FORMAT_UNKNOWN;
@@ -2403,7 +2404,7 @@ mod imp {
 
         fn write_target_descriptors(&self) {
             unsafe {
-                let dev = self.raw_device.as_mut_ptr();
+                let dev = self.raw_device.as_raw();
                 // Slots 3..8: t3..t8 G-buffer, environment and full-res raster SRVs.
                 let in_specs = [
                     (
@@ -2625,7 +2626,7 @@ mod imp {
             self.gc_retired();
             let prev_fence = self.ring.current_fence();
             let (new_scene, staging, build_fence, compacted_source) = Self::build_scene(
-                self.raw_device.as_mut_ptr(),
+                self.raw_device.as_raw(),
                 self.device5,
                 &mut self.ring,
                 &self.raw_queue,
@@ -2678,7 +2679,7 @@ mod imp {
                 return Ok(());
             }
 
-            let dev_ptr = self.raw_device.as_mut_ptr();
+            let dev_ptr = self.raw_device.as_raw();
             let s = self.dyn_slot;
             self.dyn_slot = (self.dyn_slot + 1) % 3;
 
@@ -2993,7 +2994,7 @@ mod imp {
                 self.restir_reservoirs_enabled = reservoir_bytes <= device.limits().max_buffer_size;
                 self.restir_reservoirs = unsafe {
                     RawBuffer::create_with_category(
-                        self.raw_device.as_mut_ptr(),
+                        self.raw_device.as_raw(),
                         if self.restir_reservoirs_enabled {
                             reservoir_bytes.max(64)
                         } else {
