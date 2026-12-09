@@ -17,6 +17,9 @@ pub struct Archive {
     /// Unique basenames for STCK clips whose authored directory was relocated.
     /// A None value means more than one archive entry has the same filename.
     track_names: HashMap<String, Option<String>>,
+    /// Unique STCK basenames scoped to one character-model folder. A None value
+    /// means that folder contains more than one candidate with the same name.
+    track_class_names: HashMap<String, Option<String>>,
     root: Option<PathBuf>,
     label: String,
 }
@@ -45,6 +48,7 @@ impl Archive {
                 entries: HashMap::new(),
                 track_suffixes: HashMap::new(),
                 track_names: HashMap::new(),
+                track_class_names: HashMap::new(),
                 root: Some(root.to_path_buf()),
                 label: path
                     .file_name()
@@ -68,15 +72,18 @@ impl Archive {
             .collect();
         let mut track_suffixes = HashMap::new();
         let mut track_names = HashMap::new();
+        let mut track_class_names = HashMap::new();
         for path in entries.keys() {
             index_track_suffix(&mut track_suffixes, path);
             index_track_name(&mut track_names, path);
+            index_track_class_name(&mut track_class_names, path);
         }
         Ok(Self {
             package: Some(package),
             entries,
             track_suffixes,
             track_names,
+            track_class_names,
             root,
             label: path
                 .file_name()
@@ -228,10 +235,34 @@ impl Archive {
         package.read(entry).map(Some)
     }
 
+    /// Read a relocated .stck by basename only when it is unique inside the
+    /// same character-model folder (`models/players/形象/<class>`). This permits
+    /// regional clients to move a class's `tcks_*` directory without borrowing
+    /// an identically named clip from another class. Ambiguous names in that
+    /// class folder remain unresolved.
+    pub fn read_unique_track_class_name(&self, path: &str) -> Result<Option<Vec<u8>>, String> {
+        let Some(key) = track_class_name_key(path) else {
+            return Ok(None);
+        };
+        let Some(Some(candidate)) = self.track_class_names.get(&key) else {
+            return Ok(None);
+        };
+        let entry = self.entries.get(candidate).ok_or_else(|| {
+            format!(
+                "indexed class-scoped track path disappeared from {}: {candidate}",
+                self.label
+            )
+        })?;
+        let package = self
+            .package
+            .as_ref()
+            .ok_or_else(|| format!("{} package handle is unavailable", self.label))?;
+        package.read(entry).map(Some)
+    }
+
     /// Read a relocated .stck by filename only when that basename occurs once
-    /// in the entire archive. This is deliberately weaker than a directory
-    /// match and therefore runs only after the unique parent-directory match
-    /// has failed. Ambiguous names are never selected.
+    /// in the entire archive. This is the broadest fallback and therefore runs
+    /// only after the class-scoped lookup has failed.
     pub fn read_unique_track_name(&self, path: &str) -> Result<Option<Vec<u8>>, String> {
         let Some(name) = track_name_key(path) else {
             return Ok(None);
@@ -301,6 +332,42 @@ fn index_track_suffix(index: &mut HashMap<String, Option<String>>, path: &str) {
     }
 }
 
+fn track_class_name_key(path: &str) -> Option<String> {
+    let normalized = ecmodel::normalize(path);
+    if !normalized.ends_with(".stck") {
+        return None;
+    }
+    let mut components = normalized.split('/');
+    if components.next() != Some("models")
+        || components.next() != Some("players")
+        || components.next() != Some("形象")
+    {
+        return None;
+    }
+    let class_folder = components.next()?;
+    if class_folder.is_empty() {
+        return None;
+    }
+    let basename = normalized.rsplit('/').next()?;
+    (!basename.is_empty()).then(|| {
+        format!("models/players/形象/{class_folder}/{basename}")
+    })
+}
+
+fn index_track_class_name(index: &mut HashMap<String, Option<String>>, path: &str) {
+    let Some(key) = track_class_name_key(path) else {
+        return;
+    };
+    match index.entry(key) {
+        std::collections::hash_map::Entry::Vacant(entry) => {
+            entry.insert(Some(path.to_owned()));
+        }
+        std::collections::hash_map::Entry::Occupied(mut entry) => {
+            entry.insert(None);
+        }
+    }
+}
+
 fn track_name_key(path: &str) -> Option<String> {
     let normalized = ecmodel::normalize(path);
     if !normalized.ends_with(".stck") {
@@ -326,7 +393,10 @@ fn index_track_name(index: &mut HashMap<String, Option<String>>, path: &str) {
 
 #[cfg(test)]
 mod tests {
-    use super::{index_track_name, index_track_suffix, track_name_key, track_suffix_key, Archive};
+    use super::{
+        index_track_class_name, index_track_name, index_track_suffix, track_class_name_key,
+        track_name_key, track_suffix_key, Archive,
+    };
     use std::fs;
 
     #[test]
@@ -352,6 +422,52 @@ mod tests {
         );
         assert!(track_suffix_key("models/a/run.smd").is_none());
         assert!(track_suffix_key("run.stck").is_none());
+    }
+
+    #[test]
+    fn stck_class_scoped_basename_ignores_other_character_folders() {
+        let mut index = std::collections::HashMap::new();
+        index_track_class_name(
+            &mut index,
+            "models/players/形象/武侠女/躯干/tcks_武侠女/ex_ok.stck",
+        );
+        index_track_class_name(
+            &mut index,
+            "models/players/形象/武侠男/躯干/tcks_武侠男/ex_ok.stck",
+        );
+        let key = "models/players/形象/武侠女/ex_ok.stck";
+        assert_eq!(
+            index.get(key),
+            Some(&Some(
+                "models/players/形象/武侠女/躯干/tcks_武侠女/ex_ok.stck".to_owned()
+            ))
+        );
+        assert_eq!(
+            track_class_name_key(
+                "models/players/形象/武侠女/躯干/tcks_武侠女/ex_ok.stck"
+            )
+            .as_deref(),
+            Some(key)
+        );
+        assert!(track_class_name_key("models/players/npcs/ex_ok.stck").is_none());
+        assert!(track_class_name_key("models/players/形象/武侠女/body.smd").is_none());
+    }
+
+    #[test]
+    fn stck_class_scoped_basename_rejects_duplicates_inside_the_class_folder() {
+        let mut index = std::collections::HashMap::new();
+        index_track_class_name(
+            &mut index,
+            "models/players/形象/武侠女/躯干/tcks_武侠女/ex_ok.stck",
+        );
+        index_track_class_name(
+            &mut index,
+            "models/players/形象/武侠女/动作/tcks_武侠女/ex_ok.stck",
+        );
+        assert_eq!(
+            index.get("models/players/形象/武侠女/ex_ok.stck"),
+            Some(&None)
+        );
     }
 
     #[test]
