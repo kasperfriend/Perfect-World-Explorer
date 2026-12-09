@@ -182,7 +182,7 @@ impl Fsr1Gpu {
             multiview_mask: None,
         });
         pass.set_pipeline(pipeline);
-        pass.set_bind_group(0, &group, &[]);
+        pass.set_bind_group(0, Some(&group), &[]);
         pass.draw(0..3, 0..1);
     }
 

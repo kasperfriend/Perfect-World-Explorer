@@ -1346,7 +1346,7 @@ impl TerrainGpu {
             });
             let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some("terrain pipeline"),
-                bind_group_layouts: &[Some(&resources).layout],
+                bind_group_layouts: &[Some(&resources.layout)],
                 immediate_size: 0,
             });
             // Variant selection and pass state come from the recovered native
@@ -1384,7 +1384,7 @@ impl TerrainGpu {
             };
             let depth_state = || wgpu::DepthStencilState {
                 format: wgpu::TextureFormat::Depth32Float,
-                depth_write_enabled: state.z_write,
+                depth_write_enabled: Some(state.z_write),
                 depth_compare: Some(wgpu::CompareFunction::Greater),
                 stencil: Default::default(),
                 bias: Default::default(),
@@ -2035,7 +2035,7 @@ impl TerrainGpu {
                 timestamp_writes: None,
             });
             pass.set_pipeline(&self.shared.cull_clear_pipeline);
-            pass.set_bind_group(0, &bind, &[]);
+            pass.set_bind_group(0, Some(&bind), &[]);
             pass.dispatch_workgroups(workgroups, 1, 1);
         }
         {
@@ -2044,7 +2044,7 @@ impl TerrainGpu {
                 timestamp_writes: None,
             });
             pass.set_pipeline(&self.shared.cull_pipeline);
-            pass.set_bind_group(0, &bind, &[]);
+            pass.set_bind_group(0, Some(&bind), &[]);
             pass.dispatch_workgroups(workgroups, 1, 1);
         }
         self.near_records = count as u32;
@@ -2087,7 +2087,7 @@ impl TerrainGpu {
                 timestamp_writes: None,
             });
             pass.set_pipeline(&self.shared.cull_clear_pipeline);
-            pass.set_bind_group(0, bind, &[]);
+            pass.set_bind_group(0, Some(bind), &[]);
             pass.dispatch_workgroups(workgroups, 1, 1);
         }
         {
@@ -2096,7 +2096,7 @@ impl TerrainGpu {
                 timestamp_writes: None,
             });
             pass.set_pipeline(&self.shared.cull_pipeline);
-            pass.set_bind_group(0, bind, &[]);
+            pass.set_bind_group(0, Some(bind), &[]);
             pass.dispatch_workgroups(workgroups, 1, 1);
         }
         self.far_records = count as u32;
@@ -2123,7 +2123,7 @@ impl TerrainGpu {
                 !self.gpu_culled_far && (far_runs.is_none() || self.far_records > 0);
             if has_gpu_draws || has_cpu_draws {
                 p.set_pipeline(&self.far_pipeline);
-                p.set_bind_group(0, bind, &[]);
+                p.set_bind_group(0, Some(bind), &[]);
                 p.set_vertex_buffer(0, far.vertex.slice(..));
                 p.set_index_buffer(far.index.slice(..), wgpu::IndexFormat::Uint32);
                 if self.gpu_culled_far {
@@ -2152,7 +2152,7 @@ impl TerrainGpu {
         }
         if (runs.is_none() && !self.near_arena.resident.is_empty()) || self.near_records > 0 {
             p.set_pipeline(&self.pipeline);
-            p.set_bind_group(0, bind, &[]);
+            p.set_bind_group(0, Some(bind), &[]);
             p.set_vertex_buffer(0, self.near_arena.vertex.slice(..));
             p.set_index_buffer(self.near_arena.index.slice(..), wgpu::IndexFormat::Uint32);
             match runs {
@@ -3376,7 +3376,7 @@ mod tests {
                 timestamp_writes: None,
             });
             pass.set_pipeline(&clear);
-            pass.set_bind_group(0, &bind, &[]);
+            pass.set_bind_group(0, Some(&bind), &[]);
             pass.dispatch_workgroups(1, 1, 1);
         }
         {
@@ -3385,7 +3385,7 @@ mod tests {
                 timestamp_writes: None,
             });
             pass.set_pipeline(&cull);
-            pass.set_bind_group(0, &bind, &[]);
+            pass.set_bind_group(0, Some(&bind), &[]);
             pass.dispatch_workgroups(1, 1, 1);
         }
         encoder.copy_buffer_to_buffer(&args, 0, &readback, 0, args_size);

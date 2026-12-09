@@ -297,7 +297,7 @@ impl Draw {
                 last_key = Some(quad.key);
             }
             if last_binding != Some(quad.binding_index) {
-                pass.set_bind_group(0, &self.bindings[quad.binding_index], &[]);
+                pass.set_bind_group(0, Some(&self.bindings[quad.binding_index]), &[]);
                 last_binding = Some(quad.binding_index);
             }
             pass.set_vertex_buffer(0, quad.vertices.slice(..));
@@ -355,11 +355,7 @@ fn pipeline(
             depth_stencil: depth.map(|(format, compare)| wgpu::DepthStencilState {
                 format,
                 depth_write_enabled: Some(false),
-                depth_compare: if key.depth_test {
-                    compare
-                } else {
-                    wgpu::CompareFunction::Always
-                },
+                depth_compare: Some(if key.depth_test { compare } else { wgpu::CompareFunction::Always }),
                 stencil: Default::default(),
                 bias: Default::default(),
             }),
@@ -540,7 +536,7 @@ mod tests {
             })
             .unwrap();
         receiver.recv().unwrap().unwrap();
-        let bytes = slice.get_mapped_range().expect("mapped buffer range");
+        let bytes = slice.get_mapped_range();
         let source: [f32; 4] = [
             128. / 255. * 0.5,
             64. / 255.,

@@ -155,7 +155,7 @@ impl NameFont {
                 let key = format!("{FAMILY}-{index}");
                 fonts
                     .font_data
-                    .insert(key.clone(), egui::FontData::from_owned(file.bytes.clone()));
+                    .insert(key.clone(), std::sync::Arc::new(egui::FontData::from_owned(file.bytes.clone())));
                 family.push(key);
             }
             if let Some(defaults) = fonts.families.get(&egui::FontFamily::Proportional) {
