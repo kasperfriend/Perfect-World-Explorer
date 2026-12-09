@@ -3335,13 +3335,13 @@ impl Pipelines {
                 timeout: None,
             })
             .unwrap();
-        if let Some(error) = pollster::block_on(cached_scope.pop()) {
+        if let Some(error) = pollster::block_on(device.pop_error_scope()) {
             eprintln!(
                 "[Raywatcher] cached SPIR-V pipeline path rejected ({error}); retrying with WGSL"
             );
             drop(cached);
 
-            let fallback_scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+            device.push_error_scope(wgpu::ErrorFilter::Validation);
             let fallback = Self::build(device, false);
             device
                 .poll(wgpu::PollType::Wait {
@@ -3349,7 +3349,7 @@ impl Pipelines {
                     timeout: None,
                 })
                 .unwrap();
-            if let Some(fallback_error) = pollster::block_on(fallback_scope.pop()) {
+            if let Some(fallback_error) = pollster::block_on(device.pop_error_scope()) {
                 panic!("Raywatcher WGSL pipeline fallback failed: {fallback_error}");
             }
             fallback
@@ -6358,7 +6358,7 @@ impl RaywatcherGpu {
                 16000.0,
             );
         let cloud_proj =
-            ::glam::camera::rh::proj::directx::perspective_infinite_reverse(90.0f32.to_radians(), 1.0, 0.5);
+            glam::::glam::camera::rh::proj::directx::perspective_infinite_reverse(90.0f32.to_radians(), 1.0, 0.5);
 
         for &face in faces_to_render {
             let (dir, up, yaw, pitch) = FACES[face as usize];
