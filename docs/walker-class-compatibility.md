@@ -81,36 +81,48 @@ independently authenticated executable versions.
   tracks and no external STCK references. The later reports contain SMD v8/v9
   rigs with external STCK dependencies. Missing or invalid clips are isolated
   per action: an unresolved action keeps its bind pose while the remaining
-  character remains spawnable. In this new report, the 1.8.4 Blademaster Female
-  still has 0/778 external tracks loaded even though its body rig and meshes
-  prepare successfully. The exact path and final directory/filename lookup
-  both fail for this rig. Walker now also tries a filename-only lookup, but
-  accepts it only when exactly one `.stck` member in the entire `models.pck`
-  has that basename. Ambiguous names remain unresolved and the normal STCK
-  parser still validates the joint count before a clip can be used. The new
-  report must be rescanned to measure this stricter fallback.
-- **Catalogue-dependent equipment:** client 7 (elements.data v159) successfully
-  decoded 2,742 weapons, 2,532 armor pieces, 2,714 fashion items, 458 face
-  textures, 157 face shapes, 435 hair entries, 1,114 flights and 175 mounts,
-  with class IDs 0-11. Raw-binary checks now parse the supplied v12 and v70
-  `elements.data` files all the way to EOF. Both use two serialized arrays
-  after special blocks: `SKILLTOME_SUB_TYPE` (68-byte records) and
-  `NPC_WAR_TOWERBUILD_SERVICE` (148-byte records). The earlier reader skipped
-  only the prefixes, so it interpreted the first array's count as the next
-  table's count. The v70 file also matches a names-only v70 layout structurally;
-  when candidates both reach EOF, the parser now prefers the one with more
-  explicit field mappings and still rejects equal-coverage disagreements.
-  v10/v13/v85/v127 still need raw-file validation. The TALK_PROC correction is
-  a separate structural fix, and these two uploaded binaries do not validate
-  every client that reports the same revision.
-  The v268, v402 and v585 uploads now have bounded, version-specific
-  catalogue support. v268's 337 size-prefixed sections and v402's 403 MPPC
-  sections reach exact EOF; catalogue record IDs were sampled across the
-  field-bearing tables. v585's 437 MPPC sections and TALK_PROC also reach exact
-  EOF; its Walker catalogue fields are decoded only for tables whose layouts
-  were checked against the uploaded binary, while other lists remain opaque.
-  v340 and v531 still have no bundled Walker schema. This does not mean those
-  clients lack the in-game items.
+  character remains spawnable. In the new 1.8.4 diagnostics, the Blademaster
+  Female rig has 0/778 external tracks loaded. Across all 22 mapped legacy
+  combinations, the v585 client reports 12,173 loaded out of 13,043 external
+  references (870 missing or invalid). The same archive inventory contains
+  194,456 `.stck` members, so this is not an absence of animation assets in
+  general; the authored paths do not resolve to the required members.
+  Resolution now proceeds from exact path, to a unique parent-directory plus
+  filename suffix, to a basename unique within the same mapped character
+  folder (`models/players/形象/<class>`), and finally to a basename unique in
+  the entire archive. Every fallback refuses ambiguous candidates, and the
+  normal STCK parser still validates the joint count before a clip can be used.
+  The supplied report predates the new class-folder-scoped fallback, so a fresh
+  scan is still required before claiming that any of those missing tracks have
+  been recovered.
+- **Catalogue-dependent equipment:** the newly supplied v10 (`1.3.1`) raw
+  binary now passes a complete 119-section walk to exact EOF, including 3,325
+  `TALK_PROC` entries and the serialized 68-byte `SKILLTOME_SUB_TYPE` and
+  148-byte `NPC_WAR_TOWERBUILD_SERVICE` arrays. Walker decodes 1,544 weapons,
+  1,124 armor pieces, 163 fashion items, 117 face textures, 78 face shapes,
+  138 hair entries, 247 flights and 45 mounts; its class table contains IDs
+  0-7. The supplied v10 diagnostic reports 10/22 available legacy body rigs.
+  Client 7 (v159) successfully decoded 2,742 weapons, 2,532 armor pieces,
+  2,714 fashion items, 458 face textures, 157 face shapes, 435 hair entries,
+  1,114 flights and 175 mounts, with class IDs 0-11. Raw-binary checks also
+  parse the supplied v12 and v70 `elements.data` files all the way to EOF.
+  Both use the same two serialized arrays after special blocks. The earlier
+  reader skipped only the prefixes, so it interpreted the first array's count
+  as the next table's count. The v70 file also matches a names-only v70 layout
+  structurally; when candidates both reach EOF, the parser prefers the one
+  with more explicit field mappings and still rejects equal-coverage
+  disagreements. v13/v85/v127 still need equivalent raw-file validation.
+  The TALK_PROC correction is a separate structural fix, and these raw files
+  do not validate every regional client that reports the same revision.
+  The v268, v402 and v585 uploads have bounded, version-specific catalogue
+  support. v268's 337 size-prefixed sections and v402's 403 MPPC sections
+  reach exact EOF; catalogue record IDs were sampled across the field-bearing
+  tables. v585's 437 MPPC sections and TALK_PROC also reach exact EOF; its
+  Walker catalogue fields are decoded only for tables whose layouts were
+  checked against the uploaded binary, while other lists remain opaque.
+  v340 and v531 still have no bundled Walker schema. Their new diagnostics
+  nevertheless confirm that all 22 mapped legacy body combinations can spawn;
+  this is separate from catalogue support.
 - **Classes 12-17:** their names/races/gender restrictions remain metadata
   only in this Explorer. None of the supplied diagnostic sections reports a
   mapped body ECM/SKI for those IDs, so they are not exposed as spawnable
@@ -133,7 +145,7 @@ are not inferred by modulo arithmetic or guessed bit shifts.
 The uploaded clients report `elements.data` revisions v10, v12, v13, v70,
 v85, v127, v159, v268, v340, v402, v531 and v585; `tasks.data` revisions
 move independently. Full raw-binary walks to exact EOF are now verified for
-v12, v70, v268, v402 and v585, in addition to the previously parsed v159
+v10, v12, v70, v268, v402 and v585, in addition to the previously parsed v159
 client. v268 uses size-prefixed lists and carries its actual stride in each
 list header. v402 and v585 use MPPC-compressed record indexes and separate
 exporter control segments. For v402, and for the Walker-consumed catalogue
