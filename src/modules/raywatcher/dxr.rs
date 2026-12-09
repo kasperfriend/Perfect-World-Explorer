@@ -2416,7 +2416,7 @@ mod imp {
 
         fn write_target_descriptors(&self) {
             unsafe {
-                let dev = self.raw_device.as_raw();
+                let dev = self.raw_device.as_raw() as *mut d12::ID3D12Device;
                 // Slots 3..8: t3..t8 G-buffer, environment and full-res raster SRVs.
                 let in_specs = [
                     (
@@ -3006,7 +3006,7 @@ mod imp {
                 self.restir_reservoirs_enabled = reservoir_bytes <= device.limits().max_buffer_size;
                 self.restir_reservoirs = unsafe {
                     RawBuffer::create_with_category(
-                        self.raw_device.as_raw(),
+                        self.raw_device.as_raw() as *mut d12::ID3D12Device,
                         if self.restir_reservoirs_enabled {
                             reservoir_bytes.max(64)
                         } else {
