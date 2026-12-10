@@ -7854,9 +7854,9 @@ mod reflection_sampling_regression_tests {
 
     #[test]
     fn volumetrics_only_frames_are_marked_ready_for_the_host_compositor() {
-        assert!(GPU_SOURCE.contains("let ambient_fog_fallback = self.dxr_failed"));
-        assert!(GPU_SOURCE.contains("&& settings.canopy_fog_active();"));
-        let marker = "if (plan.effects.count() == 0 || ambient_fog_fallback) && settings.volumetrics_active() {";
+        assert!(GPU_SOURCE.contains("let volumetric_fallback = self.dxr_failed"));
+        assert!(GPU_SOURCE.contains("&& settings.volumetrics_active();"));
+        let marker = "if (plan.effects.count() == 0 || volumetric_fallback) && settings.volumetrics_active() {";
         let branch = GPU_SOURCE
             .split(&marker)
             .nth(1)
@@ -7866,7 +7866,8 @@ mod reflection_sampling_regression_tests {
             .expect("volumetrics-only branch body");
         assert!(branch.contains("let has_static_bvh ="));
         assert!(branch.contains("let run_fog = settings.canopy_fog_active();"));
-        assert!(branch.contains("let run_godrays = has_static_bvh && settings.godrays_active();"));
+        assert!(branch.contains("let run_godrays = settings.godrays_active();"));
+        assert!(GPU_SOURCE.contains("if settings.godrays_active() {"));
         assert!(branch.contains("if run_fog || run_godrays {"));
         assert!(branch.contains("run_fog,"));
         assert!(branch.contains("has_object_mv,"));
