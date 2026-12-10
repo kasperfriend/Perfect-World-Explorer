@@ -3418,7 +3418,7 @@ impl Pipelines {
         let trace_module = create_camera_space_shader_module("raywatcher trace", RAY_SHADER);
         let denoise_module =
             create_camera_space_shader_module("raywatcher denoise", DENOISE_SHADER);
-        let screen_raster_copy_module = create_shader_module(
+        let screen_raster_copy_module = create_camera_space_shader_module(
             "raywatcher full-resolution raster copy",
             SCREEN_RASTER_COPY_SHADER,
         );
@@ -3608,7 +3608,7 @@ impl Pipelines {
             screen_raster_copy_layout,
             screen_raster_copy,
             denoise_layout,
-            blit_module: create_shader_module("raywatcher blit", BLIT_SHADER),
+            blit_module: create_camera_space_shader_module("raywatcher blit", BLIT_SHADER),
             blit_layout: device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
                 label: Some("raywatcher blit"),
                 entries: &[
@@ -3636,7 +3636,12 @@ impl Pipelines {
                 min_filter: wgpu::FilterMode::Linear,
                 ..Default::default()
             }),
-            composite_module: create_shader_module("raywatcher composite", COMPOSITE_SHADER),
+            // This pass aligns ray colour/reflections with raster depth, normals,
+            // and the original scene. Keep all screen-space sampling in native WGSL.
+            composite_module: create_camera_space_shader_module(
+                "raywatcher composite",
+                COMPOSITE_SHADER,
+            ),
             composite_layout: device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
                 label: Some("raywatcher composite"),
                 entries: &[
