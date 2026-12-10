@@ -1492,9 +1492,7 @@ mod tests {
         sized_bytes[..4].copy_from_slice(&(0x3000_0000u32 | 340).to_le_bytes());
         sized_bytes.push(0);
         assert!(
-            !probe_self_describing_sized_lists(&sized_bytes, 340)
-                .unwrap_or_default()
-                .contains("PASSED")
+            !probe_self_describing_sized_lists(&sized_bytes, 340).is_ok()
         );
 
         let mppc = layouts_for(585).unwrap().remove(0);
@@ -1502,9 +1500,7 @@ mod tests {
         mppc_bytes[..4].copy_from_slice(&(0x3000_0000u32 | 531).to_le_bytes());
         mppc_bytes.push(0);
         assert!(
-            !probe_self_describing_mppc_lists(&mppc_bytes, 531)
-                .unwrap_or_default()
-                .contains("PASSED")
+            !probe_self_describing_mppc_lists(&mppc_bytes, 531).is_ok()
         );
     }
 
