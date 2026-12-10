@@ -12,8 +12,14 @@ pub(crate) struct Reader<'a> {
 }
 impl<'a> Reader<'a> {
     pub fn take(&mut self, n: usize) -> Result<&'a [u8], String> {
-        let end = self.p.checked_add(n).ok_or("length overflow")?;
-        let s = self.b.get(self.p..end).ok_or("truncated animation data")?;
+        let end = self.p.checked_add(n).ok_or("animation byte offset overflow")?;
+        let s = self.b.get(self.p..end).ok_or_else(|| {
+            format!(
+                "truncated animation data at byte {} (need {n} byte(s), {} remain)",
+                self.p,
+                self.b.len().saturating_sub(self.p)
+            )
+        })?;
         self.p = end;
         Ok(s)
     }
@@ -24,9 +30,13 @@ impl<'a> Reader<'a> {
         Ok(self.u32()? as i32)
     }
     pub fn f32(&mut self) -> Result<f32, String> {
+        let offset = self.p;
         let v = f32::from_bits(self.u32()?);
         if !v.is_finite() {
-            return Err("nonfinite animation data".into());
+            return Err(format!(
+                "non-finite animation float at byte {offset} (bits 0x{:08x})",
+                v.to_bits()
+            ));
         }
         Ok(v)
     }
@@ -43,9 +53,12 @@ impl<'a> Reader<'a> {
         Ok(s.trim_end_matches('\0').to_string())
     }
     pub fn count(&mut self, max: usize) -> Result<usize, String> {
+        let offset = self.p;
         let v = self.i32()?;
         if v < 0 || v as usize > max {
-            Err("invalid animation count".into())
+            Err(format!(
+                "invalid animation count {v} at byte {offset} (maximum {max})"
+            ))
         } else {
             Ok(v as usize)
         }
@@ -173,8 +186,17 @@ impl<const N: usize> KeyTrack<N> {
                 }
             }
         }
-        if frames.windows(2).any(|p| p[0] >= p[1]) {
-            return Err("non-increasing track key times".into());
+        if let Some((index, pair)) = frames
+            .windows(2)
+            .enumerate()
+            .find(|(_, pair)| pair[0] >= pair[1])
+        {
+            return Err(format!(
+                "non-increasing track key times at indexes {index} and {}: {:.4}, {:.4}",
+                index + 1,
+                pair[0],
+                pair[1]
+            ));
         }
         Ok(Self {
             fps,
@@ -324,13 +346,26 @@ impl TrackSet {
         }
         let mut seen = HashSet::with_capacity(n.min(4096));
         let mut tracks = Vec::with_capacity(n);
-        for _ in 0..n {
+        for track_index in 0..n {
+            let track_header_offset = r.p;
             let id = r.i32()?;
             if !seen.insert(id) {
-                return Err("duplicate animation track".into());
+                return Err(format!(
+                    "duplicate animation track id {id} at track index {track_index}, byte {track_header_offset}"
+                ));
             }
-            let position = KeyTrack::read(&mut r, version, false)?;
-            let rotation = KeyTrack::read(&mut r, version, true)?;
+            let position_offset = r.p;
+            let position = KeyTrack::read(&mut r, version, false).map_err(|error| {
+                format!(
+                    "bone track id {id} (track index {track_index}) position channel at byte {position_offset}: {error}"
+                )
+            })?;
+            let rotation_offset = r.p;
+            let rotation = KeyTrack::read(&mut r, version, true).map_err(|error| {
+                format!(
+                    "bone track id {id} (track index {track_index}) rotation channel at byte {rotation_offset}: {error}"
+                )
+            })?;
             tracks.push(BoneTrack {
                 id,
                 position,
@@ -352,12 +387,16 @@ impl TrackSet {
         })
     }
     pub fn validate_joint_count(&self, count: usize) -> Result<(), String> {
-        if self
+        if let Some(track) = self
             .tracks
             .iter()
-            .any(|t| t.id < 0 || t.id as usize >= count)
+            .find(|track| track.id < 0 || track.id as usize >= count)
         {
-            return Err("animation track references an invalid skeleton joint".into());
+            return Err(format!(
+                "animation track id {} references an invalid skeleton joint (skeleton has {count} joint(s); valid IDs are 0..{})",
+                track.id,
+                count.saturating_sub(1)
+            ));
         }
         Ok(())
     }
@@ -453,10 +492,14 @@ mod tests {
         }
         let t = TrackSet::parse(&b).unwrap();
         assert!(t.validate_joint_count(1).is_ok());
-        assert!(t.validate_joint_count(0).is_err());
+        assert!(t.validate_joint_count(0)
+            .unwrap_err()
+            .contains("animation track id 0"));
         let mut negative = t.clone();
         negative.tracks[0].id = -1;
-        assert!(negative.validate_joint_count(1).is_err());
+        let invalid_joint = negative.validate_joint_count(1).unwrap_err();
+        assert!(invalid_joint.contains("animation track id -1"));
+        assert!(invalid_joint.contains("1 joint"));
         let mut trailing = b.clone();
         trailing.push(0);
         assert!(TrackSet::parse(&trailing).is_err());
@@ -468,6 +511,73 @@ mod tests {
             assert!(TrackSet::parse(&b[..n]).is_err(), "{n}");
         }
     }
+    #[test]
+    fn parse_errors_identify_bone_track_channel_and_byte_offset() {
+        let mut bytes = b"MOXBKCTS".to_vec();
+        for value in [1, 1, 0, 10, 10, 0] {
+            word(&mut bytes, value);
+        }
+        for value in [2, 1, 10] {
+            word(&mut bytes, value);
+        }
+        for value in [0., 0., 0., 10., 0., 0.] {
+            f(&mut bytes, value);
+        }
+        for value in [0, 200, 0, 1] {
+            word(&mut bytes, value);
+        }
+        for value in [2, 1, 10] {
+            word(&mut bytes, value);
+        }
+        for value in [0., 0., 0., 1., 0., 0., 1., 0.] {
+            f(&mut bytes, value);
+        }
+        for value in [0, 200, 0, 1] {
+            word(&mut bytes, value);
+        }
+
+        let mut non_finite = bytes.clone();
+        non_finite[44..48].copy_from_slice(&f32::NAN.to_bits().to_le_bytes());
+        let error = TrackSet::parse(&non_finite).unwrap_err();
+        assert!(error.contains("bone track id 0"));
+        assert!(error.contains("position channel"));
+        assert!(error.contains("non-finite animation float at byte 44"));
+
+        let mut invalid_times = b"MOXBKCTS".to_vec();
+        for value in [2, 1, 0, 10, 10, 0] {
+            word(&mut invalid_times, value);
+        }
+        for value in [2, 0, 10] {
+            word(&mut invalid_times, value);
+        }
+        for value in [0., 0., 0., 10., 0., 0.] {
+            f(&mut invalid_times, value);
+        }
+        for value in [1000, 1] {
+            word(&mut invalid_times, value);
+        }
+        for value in [0u16, 10] {
+            invalid_times.extend_from_slice(&value.to_le_bytes());
+        }
+        for value in [2, 0, 10, 1] {
+            word(&mut invalid_times, value);
+        }
+        for value in [0., 0., 0., 0., 0., 0.6] {
+            f(&mut invalid_times, value);
+        }
+        for value in [1000, 1] {
+            word(&mut invalid_times, value);
+        }
+        for value in [0u16, 0] {
+            invalid_times.extend_from_slice(&value.to_le_bytes());
+        }
+        let error = TrackSet::parse(&invalid_times).unwrap_err();
+        assert!(error.contains("bone track id 0"));
+        assert!(error.contains("rotation channel"));
+        assert!(error.contains("non-increasing track key times"));
+        assert!(error.contains("0.0000, 0.0000"));
+    }
+
     #[test]
     fn compressed_v2_quaternions_and_key_ids() {
         let mut b = b"MOXBKCTS".to_vec();
