@@ -444,9 +444,7 @@ mod dlss_rr {
     fn ngx_perf_quality_for_extents(input: (u32, u32), output: (u32, u32)) -> i32 {
         if input == output {
             NGX_PERF_QUALITY_DLAA
-        } else if input.0.saturating_mul(4) <= output.0
-            && input.1.saturating_mul(4) <= output.1
-        {
+        } else if input.0.saturating_mul(4) <= output.0 && input.1.saturating_mul(4) <= output.1 {
             NGX_PERF_QUALITY_ULTRA_PERFORMANCE
         } else {
             NGX_PERF_QUALITY_MAX_PERF
@@ -696,8 +694,9 @@ mod dlss_rr {
             let normals_view = normals.texture.create_view(&Default::default());
             let diffuse_view = diffuse_albedo.texture.create_view(&Default::default());
             let specular_view = specular_albedo.texture.create_view(&Default::default());
-            let specular_hit_distance_view =
-                specular_hit_distance.texture.create_view(&Default::default());
+            let specular_hit_distance_view = specular_hit_distance
+                .texture
+                .create_view(&Default::default());
             let mv_view = mv.texture.create_view(&Default::default());
             Ok(Self {
                 color,
@@ -1074,10 +1073,7 @@ mod dlss_rr {
                     params.set_d3d12_resource(P_GBUFFER_NORMALS, rt_inputs[2] as *mut c_void);
                     params.set_d3d12_resource(P_DIFFUSE_ALBEDO, rt_inputs[3] as *mut c_void);
                     params.set_d3d12_resource(P_SPECULAR_ALBEDO, rt_inputs[4] as *mut c_void);
-                    params.set_d3d12_resource(
-                        P_SPECULAR_HIT_DISTANCE,
-                        rt_inputs[5] as *mut c_void,
-                    );
+                    params.set_d3d12_resource(P_SPECULAR_HIT_DISTANCE, rt_inputs[5] as *mut c_void);
                 }
                 params.set_f32(P_JITTER_X, inputs.jitter.0);
                 params.set_f32(P_JITTER_Y, inputs.jitter.1);
@@ -1629,9 +1625,7 @@ mod dlss_rr_guide_tests {
     #[test]
     fn diffuse_and_specular_guides_come_from_primary_material() {
         assert!(PREP_SHADER.contains("let material = textureLoad(src_albedo, gcoord, 0);"));
-        assert!(PREP_SHADER.contains(
-            "clamp(material.rgb, vec3<f32>(0.0), vec3<f32>(1.0))"
-        ));
+        assert!(PREP_SHADER.contains("clamp(material.rgb, vec3<f32>(0.0), vec3<f32>(1.0))"));
         assert!(PREP_SHADER.contains("let spec_f0 = clamp(material.a, 0.0, 1.0);"));
         assert!(!PREP_SHADER.contains("out.diffuse_albedo = vec4<f32>(full_albedo, 1.0);"));
     }

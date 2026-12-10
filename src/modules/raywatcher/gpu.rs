@@ -6088,8 +6088,7 @@ impl RaywatcherGpu {
                 sdk_dir,
                 self.grid_extent,
                 self.render_extent,
-            )
-            {
+            ) {
                 Ok(rr) => self.dlss_rr = Some(rr),
                 Err(err) => {
                     let nvngx = if super::reconstruct::driver_store_has_nvngx() {
@@ -7853,7 +7852,6 @@ mod reflection_sampling_regression_tests {
         assert!(!point_shadow.contains("RAY_FLAG_FORCE_OPAQUE"));
     }
 
-
     #[test]
     fn dlss_rr_material_guides_use_primary_material_in_software_and_dxr() {
         assert!(RAY_SHADER.contains("fn dlss_material_guide("));
@@ -7911,4 +7909,3 @@ mod persistent_shader_cache_tests {
         }
     }
 }
-
