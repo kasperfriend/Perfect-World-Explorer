@@ -1503,6 +1503,66 @@ mod tests {
     }
 
     #[test]
+    fn self_describing_probes_validate_nonempty_list_lengths_and_mppc_indexes() {
+        fn put_u32(bytes: &mut Vec<u8>, value: u32) {
+            bytes.extend_from_slice(&value.to_le_bytes());
+        }
+        fn put_ab_control(bytes: &mut Vec<u8>) {
+            put_u32(bytes, 0xab76_89dd);
+            put_u32(bytes, 0);
+            put_u32(bytes, 0);
+        }
+        fn put_ee_control(bytes: &mut Vec<u8>) {
+            put_u32(bytes, 0xee35_679f);
+            put_u32(bytes, 0);
+        }
+
+        let mut sized = Vec::new();
+        put_u32(&mut sized, 0x3000_0000 | 340);
+        put_u32(&mut sized, 0);
+        put_u32(&mut sized, 0);
+        put_u32(&mut sized, 1);
+        put_u32(&mut sized, 1);
+        put_u32(&mut sized, 2);
+        sized.extend_from_slice(&[0xaa, 0xbb]);
+        put_ab_control(&mut sized);
+        put_ee_control(&mut sized);
+        put_u32(&mut sized, 2);
+        put_u32(&mut sized, 0);
+        put_u32(&mut sized, 0);
+        put_u32(&mut sized, 0);
+        let sized_report = probe_self_describing_sized_lists(&sized, 340).unwrap();
+        assert!(sized_report.contains("2 unique list blocks, 1 rows, 1 empty lists"));
+        assert!(sized_report.contains("2 interleaved exporter control blocks"));
+
+        let mut mppc = Vec::new();
+        put_u32(&mut mppc, 0x3000_0000 | 531);
+        put_u32(&mut mppc, 0);
+        put_u32(&mut mppc, 0);
+        put_ab_control(&mut mppc);
+        put_ee_control(&mut mppc);
+        put_u32(&mut mppc, 2);
+        put_u32(&mut mppc, 101);
+        mppc.extend_from_slice(&2u16.to_le_bytes());
+        put_u32(&mut mppc, 102);
+        mppc.extend_from_slice(&3u16.to_le_bytes());
+        put_u32(&mut mppc, 5);
+        mppc.extend_from_slice(&[1, 2, 3, 4, 5]);
+        put_u32(&mut mppc, 0);
+        put_u32(&mut mppc, 0);
+        let mppc_report = probe_self_describing_mppc_lists(&mppc, 531).unwrap();
+        assert!(mppc_report.contains("2 list blocks, 2 indexed rows, 1 empty lists"));
+        assert!(mppc_report.contains("5 packed payload bytes"));
+        assert!(mppc_report.contains("2 header exporter controls"));
+
+        // The index claims five bytes but the list declares only four.
+        // This must fail before the bytes can be mistaken for TALK_PROC.
+        let mut invalid_mppc = mppc;
+        invalid_mppc[48..52].copy_from_slice(&4u32.to_le_bytes());
+        assert!(probe_self_describing_mppc_lists(&invalid_mppc, 531).is_err());
+    }
+
+    #[test]
     fn every_bundled_layout_consumes_special_subtype_rows_and_reaches_eof() {
         let versions: std::collections::BTreeSet<u32> = DATASETS
             .iter()
