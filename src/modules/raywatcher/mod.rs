@@ -880,6 +880,15 @@ impl Raywatcher {
             u8::from(self.settings.godrays_enabled)
         )
         .expect("writing Raywatcher settings into String is infallible");
+        // Version the opt-in state so old files that contain the previous
+        // default-off value can be migrated once without overriding future
+        // explicit user choices.
+        writeln!(
+            out,
+            "godrays_enabled_v2={}",
+            u8::from(self.settings.godrays_enabled)
+        )
+        .expect("writing Raywatcher settings into String is infallible");
         writeln!(out, "godrays_intensity={}", self.settings.godrays_intensity)
             .expect("writing Raywatcher settings into String is infallible");
         writeln!(
@@ -1068,8 +1077,14 @@ impl Raywatcher {
         if let Some(v) = get("debug_view").and_then(|v| DebugView::parse(&v)) {
             s.debug_view = v;
         }
-        if let Some(v) = get("godrays_enabled").and_then(parse_flag) {
+        if let Some(v) = get("godrays_enabled_v2").and_then(parse_flag) {
+            // New-format value: preserve an explicit on/off choice.
             s.godrays_enabled = v;
+        } else if get("godrays_enabled").is_some() {
+            // Older builds wrote godrays_enabled=0 by default. Treat that
+            // legacy value as "not yet configured" so existing installations
+            // actually receive the now-default-on feature once.
+            s.godrays_enabled = true;
         }
         if let Some(v) = get("godrays_intensity").and_then(|v| v.parse::<f32>().ok()) {
             s.godrays_intensity = v;
@@ -1561,6 +1576,31 @@ mod tests {
                 .map(str::to_string)
         });
         assert_eq!(restored.settings(), &s);
+    }
+
+    #[test]
+    fn legacy_default_off_godrays_are_migrated_but_new_opt_out_is_preserved() {
+        let mut migrated = module();
+        migrated.decode(|key| match key {
+            "godrays_enabled" => Some("0".into()),
+            _ => None,
+        });
+        assert!(
+            migrated.settings().godrays_enabled,
+            "the old implicit default-off value must not disable the new feature"
+        );
+
+        let mut opted_out = module();
+        opted_out.decode(|key| match key {
+            "godrays_enabled" => Some("0".into()),
+            "godrays_enabled_v2" => Some("0".into()),
+            _ => None,
+        });
+        assert!(!opted_out.settings().godrays_enabled);
+
+        let mut encoded = String::new();
+        opted_out.encode(&mut encoded);
+        assert!(encoded.lines().any(|line| line == "godrays_enabled_v2=0"));
     }
 
     #[test]
