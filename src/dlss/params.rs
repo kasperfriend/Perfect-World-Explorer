@@ -820,11 +820,12 @@ impl NgxMap {
     }
 
     fn set_void_pointer(&mut self, name: &str, value: *mut c_void) {
-        // `SetVoidPointer` is the same three-way choice as a resource, so it uses
-        // the slot the feature accepted for resources.
-        let slot = self.resource_set_slot;
-        let set = self.set_for_slot(slot);
-        Self::set_pointer(set, self.object, name, value);
+        // `SetVoidPointer` is a distinct NGX overload from
+        // `SetD3d12Resource`. Resource-slot probing only identifies the slot
+        // used for texture pointers; reusing that slot here stores matrices under
+        // the wrong parameter type on driver-owned maps. Always use the map's
+        // actual void-pointer setter (the exported helper or its vtable slot).
+        Self::set_pointer(self.set_void, self.object, name, value);
     }
 
     fn get_u32(&mut self, name: &str) -> Option<u32> {
@@ -1419,6 +1420,55 @@ mod tests {
         );
         assert_eq!(value, 1920);
         SET_U32_CALLS.fetch_add(1, Ordering::SeqCst);
+    }
+
+    static D3D12_POINTER_SET_CALLS: AtomicUsize = AtomicUsize::new(0);
+    static VOID_POINTER_SET_CALLS: AtomicUsize = AtomicUsize::new(0);
+
+    unsafe extern "C" fn counting_set_d3d12_pointer(
+        _object: *mut c_void,
+        _name: *const c_char,
+        _value: *mut c_void,
+    ) {
+        D3D12_POINTER_SET_CALLS.fetch_add(1, Ordering::SeqCst);
+    }
+
+    unsafe extern "C" fn counting_set_void_pointer(
+        _object: *mut c_void,
+        _name: *const c_char,
+        _value: *mut c_void,
+    ) {
+        VOID_POINTER_SET_CALLS.fetch_add(1, Ordering::SeqCst);
+    }
+
+    #[test]
+    fn void_pointer_parameters_use_the_void_overload_independently_of_resource_slots() {
+        D3D12_POINTER_SET_CALLS.store(0, Ordering::SeqCst);
+        VOID_POINTER_SET_CALLS.store(0, Ordering::SeqCst);
+
+        let mut map = NgxMap::new(
+            0xdead_beef as *mut c_void,
+            None,
+            None,
+            None,
+            None,
+            Some(counting_set_d3d12_pointer),
+            Some(counting_set_void_pointer),
+            None,
+            None,
+        );
+        // Simulate a feature that has selected the D3D12 overload for textures.
+        map.set_resource_set_slot(SLOT_SET_D3D12);
+        map.set_d3d12_resource("Color", 0x1234 as *mut c_void);
+        map.set_void_pointer("WorldToViewMatrix", 0x5678 as *mut c_void);
+        map.set_void_pointer("ViewToClipMatrix", 0x9abc as *mut c_void);
+
+        assert_eq!(D3D12_POINTER_SET_CALLS.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            VOID_POINTER_SET_CALLS.load(Ordering::SeqCst),
+            2,
+            "matrix pointers must use SetVoidPointer, not the measured resource setter"
+        );
     }
 
     unsafe extern "C" fn counting_destroy(_object: *mut c_void) -> u32 {
