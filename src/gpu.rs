@@ -5483,23 +5483,6 @@ impl Renderer {
     ) -> crate::modules::raywatcher::frame::RasterOverrides {
         use crate::modules::raywatcher::frame::RasterOverrides;
         self.prewarm_raywatcher_pipelines();
-        // The independent volumetric passes need only raster depth/motion and
-        // their own compute pipelines. Do not block them on a DXR capability
-        // probe or optional reconstruction SDK scan when core tracing is Off.
-        let raster_only_volumetrics = {
-            let settings = self.modules.raywatcher().settings();
-            !settings.mode.enabled() && settings.volumetrics_active()
-        };
-        if raster_only_volumetrics {
-            let module = self.modules.raywatcher_mut();
-            module.set_hardware_probing(false);
-            if reset_history {
-                module.reset_history();
-            }
-            let plan = module.plan(render_extent, !reset_history);
-            self.raywatcher_frame_plan = plan;
-            return RasterOverrides::NONE;
-        }
         let (availability, sdk_probe_pending) = {
             // The providers are probed from the DLLs that are present, not by
             // creating a context: a context is created on the first traced

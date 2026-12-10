@@ -569,7 +569,7 @@ impl Settings {
     }
 
     /// True when this configuration enables core ray effects or an effective
-    /// independent volumetric effect.
+    /// volumetric effect inside Raywatcher.
     pub fn replaces_effects(&self) -> bool {
         self.mode.enabled() && (self.effects.count() > 0 || self.volumetrics_active())
     }
@@ -665,23 +665,15 @@ impl Plan {
         hardware_rays: bool,
         reconstruction_available: impl Fn(RayReconstruction) -> bool,
     ) -> Plan {
-        // Core replacement effects require Software or Hardware tracing. The
-        // independent volumetric layers are different: they integrate the
-        // renderer's raster depth and can fall back to unoccluded scattering,
-        // so they remain available over the native raster world when Mode is
-        // Off. Never let the stored core-effect switches disable raster terms
-        // in this volume-only mode.
-        let mode_enabled = settings.mode.enabled();
-        let core_effects = if mode_enabled {
-            settings.effects
-        } else {
-            Effects::NONE
-        };
-        let has_core_effects = core_effects.count() > 0;
-        let has_volumetrics = settings.volumetrics_active();
-        if !mode_enabled && !has_volumetrics {
+        // Every Raywatcher layer, including canopy fog and independent god
+        // rays, requires the selected Software/Hardware mode. Mode Off must
+        // leave the renderer completely untouched.
+        if !settings.mode.enabled() {
             return Plan::OFF;
         }
+        let core_effects = settings.effects;
+        let has_core_effects = core_effects.count() > 0;
+        let has_volumetrics = settings.volumetrics_active();
         if !has_core_effects && !has_volumetrics {
             return Plan::OFF;
         }
@@ -717,12 +709,8 @@ impl Plan {
             grid: ((render.0 / ray_scale).max(1), (render.1 / ray_scale).max(1)),
             render,
             replace_raster: has_core_effects && settings.replace_raster,
-            point_light_shadows: has_core_effects && settings.point_light_shadows,
-            debug_view: if has_core_effects {
-                settings.debug_view
-            } else {
-                DebugView::None
-            },
+            point_light_shadows: settings.point_light_shadows,
+            debug_view: settings.debug_view,
         }
     }
 }
@@ -835,23 +823,17 @@ mod tests {
     }
 
     #[test]
-    fn off_mode_runs_independent_volumetrics_without_replacing_raster_effects() {
-        let s = settings();
-        assert_eq!(s.mode, RayTracingMode::Off);
-        assert!(!s.replaces_effects(), "volumetrics layer over raster; they do not replace it");
-        let plan = Plan::decide(&s, (1920, 1080), true, |_| true);
-        assert!(plan.trace);
-        assert_eq!(plan.effects, Effects::NONE);
-        assert!(!plan.replace_raster);
-        assert_eq!(plan.reconstruction, RayReconstruction::Off);
-        assert!(plan.grid.0 > 0 && plan.grid.1 > 0);
-
-        let mut disabled = s;
-        disabled.godrays_enabled = false;
+    fn off_mode_disables_all_raywatcher_volumetrics() {
+        let mut s = settings();
+        s.mode = RayTracingMode::Off;
+        s.effects = Effects::NONE;
+        s.canopy_fog_enabled = true;
+        s.godrays_enabled = true;
+        assert!(s.volumetrics_active());
         assert_eq!(
-            Plan::decide(&disabled, (1920, 1080), true, |_| true),
+            Plan::decide(&s, (1920, 1080), true, |_| true),
             Plan::OFF,
-            "Mode Off with no active volumetric layer must remain idle"
+            "Mode Off must disable even checked volumetric effects"
         );
     }
 

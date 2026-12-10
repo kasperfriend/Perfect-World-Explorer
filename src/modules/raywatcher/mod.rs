@@ -360,12 +360,7 @@ impl Raywatcher {
     pub fn status(&mut self, render_extent: (u32, u32), history_valid: bool) -> Status {
         let plan = self.plan(render_extent, history_valid);
         let overrides = frame::RasterOverrides::for_plan(&plan);
-        let note = if !self.settings.mode.enabled() && plan.trace {
-            Some(
-                "Ray tracing transport is off; volumetric effects are layered over the native raster world."
-                    .to_string(),
-            )
-        } else if !self.settings.mode.enabled() {
+        let note = if !self.settings.mode.enabled() {
             None
         } else if !plan.trace {
             Some(
@@ -394,12 +389,7 @@ impl Raywatcher {
                     godrays::resolution_extent(plan.render, self.settings.godrays_quality);
                 layers.push(format!("god rays {width}x{height}"));
             }
-            let label = if self.settings.mode.enabled() {
-                self.effective_mode().label()
-            } else {
-                "Raster-only volumetrics"
-            };
-            format!("{label} | {}", layers.join(" + "))
+            format!("{} | {}", self.effective_mode().label(), layers.join(" + "))
         } else if plan.trace {
             let mut volumetric = Vec::new();
             if self.settings.canopy_fog_active() {
@@ -552,7 +542,7 @@ impl Raywatcher {
         ui.separator();
         ui.heading("Volumetric god rays");
         ui.checkbox(&mut settings.godrays_enabled, "Enable independent volumetric god rays")
-            .on_hover_text("Runs over the native raster world, even with Ray Tracing Mode Off. Uses the CPU visibility BVH for real sun/moon shafts and falls back to unoccluded scattering if visibility data is unavailable.");
+            .on_hover_text("Requires Ray Tracing Mode Software or Hardware. Disabled while Ray Tracing Mode is Off. Uses the shared BVH visibility maps for real sun/moon shafts.");
         ui.add(
             egui::Slider::new(&mut settings.godrays_intensity, 0.0..=4.0).text("God-ray intensity"),
         );
@@ -1368,18 +1358,15 @@ mod tests {
     }
 
     #[test]
-    fn a_fresh_module_runs_default_godrays_over_the_raster_world() {
+    fn a_fresh_module_is_off_and_changes_nothing() {
         let mut m = module();
         m.configure(true, (true, true));
         assert_eq!(m.settings().mode, RayTracingMode::Off);
         let status = m.status((1920, 1080), false);
-        assert!(status.active);
+        assert!(!status.active);
         assert_eq!(status.overrides, frame::RasterOverrides::NONE);
-        assert!(status.summary.contains("Raster-only volumetrics"));
-        assert!(status.summary.contains("god rays"));
-        assert!(
-            status.note.as_deref().is_some_and(|note| note.contains("native raster world"))
-        );
+        assert_eq!(status.summary, "off");
+        assert!(status.note.is_none());
     }
 
     #[test]
