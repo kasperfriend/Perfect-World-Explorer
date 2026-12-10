@@ -5519,7 +5519,6 @@ impl RaywatcherGpu {
                     },
                 );
             }
-            let has_static_bvh = self.scene.counts.nodes > 0 && self.scene.counts.triangles > 0;
             let run_fog = settings.canopy_fog_active();
             // God rays can still scatter along celestial directions without a
             // BVH; their shader bypasses visibility sampling in that case.
@@ -7865,7 +7864,6 @@ mod reflection_sampling_regression_tests {
             .split("// Build the 1:1 depth-anchored G-buffer")
             .next()
             .expect("volumetrics-only branch body");
-        assert!(branch.contains("let has_static_bvh ="));
         assert!(branch.contains("let run_fog = settings.canopy_fog_active();"));
         assert!(branch.contains("let run_godrays = settings.godrays_active();"));
         assert!(GPU_SOURCE.contains("if settings.godrays_active() {"));
