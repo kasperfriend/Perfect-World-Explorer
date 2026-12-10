@@ -728,7 +728,9 @@ fn build_report(
         )
         .unwrap();
     }
-    let model_manifest = manifest.finish().unwrap_or_default();
+    let model_manifest = manifest
+        .finish()
+        .expect("in-memory GZIP manifest encoding failed");
     writeln!(
         out,
         "\nModel archive metadata sidecar: {MANIFEST_NAME} (gzip-compressed TSV; metadata only, no asset bytes)."
@@ -1767,10 +1769,13 @@ fn append_model_structure_manifest(
     }
 
     for (index, action) in asset.model.actions.iter().enumerate() {
-        let expected_path = asset
+        let expected_path = match asset
             .model
             .action_track_path(&asset.descriptor.skin_model_path, action)
-            .unwrap_or_default();
+        {
+            Some(path) => path,
+            None => String::new(),
+        };
         let resolution = if expected_path.is_empty() {
             super::archive::TrackDiagnosticResolution {
                 strategy: "no external track path",
@@ -1809,7 +1814,10 @@ fn append_model_structure_manifest(
                 action.name.clone(),
                 expected_path.clone(),
                 resolution.strategy.to_owned(),
-                resolution.matched_path.clone().unwrap_or_default(),
+                match &resolution.matched_path {
+                    Some(path) => path.clone(),
+                    None => String::new(),
+                },
                 resolution.ambiguous.to_string(),
                 format!(
                     "{track_status};start={:.4};end={:.4};fps={};joint_actions={}",
@@ -1876,7 +1884,10 @@ fn append_model_structure_manifest(
                     action.name.clone(),
                     expected_path.clone(),
                     resolution.strategy.to_owned(),
-                    resolution.matched_path.clone().unwrap_or_default(),
+                    match &resolution.matched_path {
+                    Some(path) => path.clone(),
+                    None => String::new(),
+                },
                     resolution.ambiguous.to_string(),
                     format!(
                         "STCK_v={};start={};end={};fps={};bone_tracks={}",
