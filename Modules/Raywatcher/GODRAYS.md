@@ -1,12 +1,12 @@
 # Raywatcher independent volumetric god rays
 
-The independent god-ray pass adds celestial-light scattering without changing the canopy-fog medium, density, near-camera start, or integration distance. It is disabled by default.
+The independent god-ray pass adds celestial-light scattering without changing the canopy-fog medium, density, near-camera start, or integration distance. The option is enabled by default but only runs when Ray Tracing Mode is Software or Hardware.
 
 ## Controls
 
 All keys live in the existing `[raywatcher]` settings section:
 
-- `godrays_enabled`: enables the effect (default `false`)
+- `godrays_enabled`: enables the effect (default `true`)
 - `godrays_intensity`: additive HDR radiance multiplier, clamped to 0–4 (default 1)
 - `godrays_medium_density`: independent Beer–Lambert extinction coefficient, clamped to 0–0.002 (default 0.00042)
 - `godrays_medium_height`: vertical density ramp scale, clamped to 128–2048 world units (default 768); the density profile begins above a ground datum of -64 world units
