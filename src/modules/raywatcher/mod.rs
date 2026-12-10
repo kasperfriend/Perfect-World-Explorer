@@ -542,7 +542,7 @@ impl Raywatcher {
         ui.separator();
         ui.heading("Volumetric god rays");
         ui.checkbox(&mut settings.godrays_enabled, "Enable independent volumetric god rays")
-            .on_hover_text("Separate celestial scattering from canopy fog. Uses shared light visibility; its distance and intensity do not affect fog.");
+            .on_hover_text("Requires Ray Tracing Mode Software or Hardware; Mode Off disables the pass. Separate celestial scattering from canopy fog. Uses shared visibility maps for shadows when the BVH is ready, and unoccluded scattering while it is unavailable.");
         ui.add(
             egui::Slider::new(&mut settings.godrays_intensity, 0.0..=4.0).text("God-ray intensity"),
         );
