@@ -379,7 +379,7 @@ mod dlss_rr {
     use std::time::Instant;
 
     use winapi::shared::dxgiformat::{
-        DXGI_FORMAT_R16G16_FLOAT, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R32_FLOAT,
+        DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R16G16_FLOAT, DXGI_FORMAT_R32_FLOAT,
     };
     use winapi::um::d3d12 as d12;
 
