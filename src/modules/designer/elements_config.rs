@@ -204,7 +204,7 @@ fn probe_self_describing_mppc_lists(bytes: &[u8], version: u32) -> Result<String
             if end == bytes.len() {
                 let talk_entries = read_u32(bytes, offset)?;
                 return Ok(format!(
-                    "structure-only self-describing MPPC framing PASSED: {version} contains {tables} list blocks, {rows} indexed rows, {empty_tables} empty lists, {packed_bytes} packed payload bytes and {controls} exporter controls; TALK_PROC entries={talk_entries}, {} bytes; exact EOF. MPPC rows were NOT decompressed and catalogue fields/class IDs are NOT validated or enabled by this result.",
+                    "structure-only self-describing MPPC framing PASSED: {version} contains {tables} list blocks, {rows} indexed rows, {empty_tables} empty lists, {packed_bytes} packed payload bytes; {initial_controls} header exporter controls and {controls} interleaved controls; TALK_PROC entries={talk_entries}, {} bytes; exact EOF. MPPC rows were NOT decompressed and catalogue fields/class IDs are NOT validated or enabled by this result.",
                     end - offset
                 ));
             }
