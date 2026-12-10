@@ -556,7 +556,7 @@ fn index_track_name(index: &mut HashMap<String, Option<String>>, path: &str) {
 mod tests {
     use super::{
         index_track_class_name, index_track_name, index_track_suffix, track_class_name_key,
-        track_name_key, track_suffix_key, Archive,
+        track_name_key, track_suffix_key, Archive, DiagnosticArchiveInfo,
     };
     use std::{collections::HashMap, fs};
 
