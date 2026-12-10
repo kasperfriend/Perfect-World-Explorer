@@ -408,6 +408,7 @@ impl Archive {
         TrackDiagnosticResolution {
             strategy: "missing",
             matched_path: None,
+            rejected_candidate_path: None,
             ambiguous: false,
         }
     }
