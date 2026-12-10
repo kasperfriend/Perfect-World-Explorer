@@ -102,6 +102,200 @@ impl ModelForensics {
     }
 }
 
+fn write_forensics_row(
+    manifest: &mut flate2::write::GzEncoder<Vec<u8>>,
+    cells: &[&str],
+) {
+    let row = cells
+        .iter()
+        .map(|cell| {
+            cell.replace('\\', "\\\\")
+                .replace('\t', "\\t")
+                .replace('\r', "\\r")
+                .replace('\n', "\\n")
+        })
+        .collect::<Vec<_>>()
+        .join("\t");
+    writeln!(manifest, "{row}").unwrap();
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::Digest;
+    sha2::Sha256::digest(bytes)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+fn raw_hex(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut output = String::with_capacity(bytes.len().saturating_mul(2));
+    for byte in bytes {
+        output.push(HEX[(byte >> 4) as usize] as char);
+        output.push(HEX[(byte & 0x0f) as usize] as char);
+    }
+    output
+}
+
+fn matrix_sha256(matrix: &[f32; 16]) -> String {
+    let mut bytes = Vec::with_capacity(16 * 4);
+    for value in matrix {
+        bytes.extend_from_slice(&value.to_le_bytes());
+    }
+    sha256_hex(&bytes)
+}
+
+fn append_forensic_asset(
+    forensics: &mut ModelForensics,
+    archive: &super::archive::Archive,
+    record_type: &str,
+    client: &str,
+    class_label: &str,
+    gender_label: &str,
+    model_path: &str,
+    action_index: &str,
+    action_name: &str,
+    expected_path: &str,
+    rejected_path: &str,
+    asset_path: &str,
+    track_error: &str,
+) {
+    if asset_path.is_empty() {
+        return;
+    }
+    let dedupe_key = format!("{client}\t{asset_path}");
+    if forensics.written_paths.contains(&dedupe_key) {
+        return;
+    }
+    let bytes = match archive.read(asset_path) {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            let detail = compact(&error, 700);
+            write_forensics_row(
+                &mut forensics.manifest,
+                &[
+                    "ASSET_READ_ERROR",
+                    client,
+                    class_label,
+                    gender_label,
+                    model_path,
+                    action_index,
+                    action_name,
+                    expected_path,
+                    rejected_path,
+                    asset_path,
+                    &detail,
+                    "",
+                    "",
+                    "",
+                ],
+            );
+            forensics.written_paths.insert(dedupe_key);
+            return;
+        }
+    };
+    let used = forensics.per_client_bytes.get(client).copied().unwrap_or(0);
+    if bytes.len() > MAX_FORENSIC_BYTES_PER_CLIENT.saturating_sub(used) {
+        let byte_length = bytes.len().to_string();
+        let digest = sha256_hex(&bytes);
+        write_forensics_row(
+            &mut forensics.manifest,
+            &[
+                "ASSET_SKIPPED_LIMIT",
+                client,
+                class_label,
+                gender_label,
+                model_path,
+                action_index,
+                action_name,
+                expected_path,
+                rejected_path,
+                asset_path,
+                "per-client forensic raw-byte limit reached",
+                &byte_length,
+                &digest,
+                "",
+            ],
+        );
+        forensics.written_paths.insert(dedupe_key);
+        return;
+    }
+    let byte_length = bytes.len().to_string();
+    let digest = sha256_hex(&bytes);
+    let payload = raw_hex(&bytes);
+    let detail = compact(track_error, 1000);
+    write_forensics_row(
+        &mut forensics.manifest,
+        &[
+            record_type,
+            client,
+            class_label,
+            gender_label,
+            model_path,
+            action_index,
+            action_name,
+            expected_path,
+            rejected_path,
+            asset_path,
+            &detail,
+            &byte_length,
+            &digest,
+            &payload,
+        ],
+    );
+    *forensics.per_client_bytes.entry(client.to_owned()).or_default() += bytes.len();
+    forensics.written_paths.insert(dedupe_key);
+    forensics.exported_assets += 1;
+}
+
+fn relative_model_dependency(model_path: &str, reference: &str) -> String {
+    let normalized = crate::ecmodel::normalize(reference);
+    if normalized.starts_with("models/") {
+        normalized
+    } else {
+        let parent = model_path.rsplit_once('/').map_or("", |part| part.0);
+        crate::ecmodel::normalize(&format!("{parent}/{normalized}"))
+    }
+}
+
+fn append_forensic_model_dependencies(
+    forensics: &mut ModelForensics,
+    archive: &super::archive::Archive,
+    client: &str,
+    class_label: &str,
+    gender_label: &str,
+    model_path: &str,
+    asset: &ModelAsset,
+) {
+    append_forensic_asset(
+        forensics, archive, "ECM", client, class_label, gender_label,
+        model_path, "", "", "", "", model_path, "",
+    );
+    let smd_path = &asset.descriptor.skin_model_path;
+    append_forensic_asset(
+        forensics, archive, "SMD", client, class_label, gender_label,
+        model_path, "", "", "", "", smd_path, "",
+    );
+    let bon_path = relative_model_dependency(smd_path, &asset.model.skeleton);
+    append_forensic_asset(
+        forensics, archive, "BON", client, class_label, gender_label,
+        model_path, "", "", "", "", &bon_path, "",
+    );
+    for reference in &asset.descriptor.additional_skins {
+        let normalized = crate::ecmodel::normalize(reference);
+        let primary = if normalized.starts_with("models/") {
+            normalized
+        } else {
+            format!("models/{normalized}")
+        };
+        append_forensic_asset(
+            forensics, archive, "SKI", client, class_label, gender_label,
+            model_path, "", "", "", "", &primary, "",
+        );
+    }
+}
+
+
 type DiagnosticRigMap = BTreeMap<String, Vec<(String, crate::skeleton::Skeleton)>>;
 
 #[derive(Clone)]
@@ -1113,6 +1307,7 @@ fn append_client_report(
                     gender,
                     &mut texture_cache,
                     manifest,
+                    forensics,
                     &selected.display().to_string(),
                     &mut rig_skeletons,
                 );
@@ -1131,6 +1326,7 @@ fn append_client_report(
                 out,
                 &mut assets,
                 manifest,
+                forensics,
                 &selected.display().to_string(),
                 &mut rig_skeletons,
             );
@@ -1195,6 +1391,7 @@ fn append_character_rig(
     gender: Gender,
     texture_cache: &mut HashMap<String, Result<(), String>>,
     manifest: &mut flate2::write::GzEncoder<Vec<u8>>,
+    forensics: &mut ModelForensics,
     client_label: &str,
     rig_skeletons: &mut DiagnosticRigMap,
 ) {
@@ -1305,6 +1502,7 @@ fn append_character_rig(
                 &body,
                 &assets.models,
                 &warnings,
+                forensics,
             );
             writeln!(
                 out,
@@ -1498,6 +1696,7 @@ fn append_candidate_character_models(
     out: &mut String,
     assets: &mut Assets,
     manifest: &mut flate2::write::GzEncoder<Vec<u8>>,
+    forensics: &mut ModelForensics,
     client_label: &str,
     rig_skeletons: &mut DiagnosticRigMap,
 ) {
@@ -1638,6 +1837,7 @@ fn append_candidate_character_models(
                     &model,
                     &assets.models,
                     &warnings,
+                    forensics,
                 );
                 for warning in warnings.iter().take(16) {
                     write_manifest_row(
@@ -2388,7 +2588,11 @@ fn append_model_structure_manifest(
     asset: &ModelAsset,
     archive: &super::archive::Archive,
     warnings: &[String],
+    forensics: &mut ModelForensics,
 ) {
+    append_forensic_model_dependencies(
+        forensics, archive, client_label, class_label, gender_label, model_path, asset,
+    );
     let skeleton = &asset.skeleton;
     append_model_skin_reference_manifest(
         manifest,
@@ -2456,7 +2660,7 @@ fn append_model_structure_manifest(
                 String::new(),
                 String::new(),
                 format!(
-                    "parent={};flags={};first_joint={};children={}",
+                    "parent={};flags={};first_joint={};children={};relative_sha256={};initial_sha256={}",
                     bone.parent,
                     bone.flags,
                     bone.first_joint,
@@ -2464,7 +2668,9 @@ fn append_model_structure_manifest(
                         .iter()
                         .map(i32::to_string)
                         .collect::<Vec<_>>()
-                        .join(",")
+                        .join(","),
+                    matrix_sha256(&bone.relative),
+                    matrix_sha256(&bone.initial)
                 ),
             ],
         );
@@ -2518,7 +2724,7 @@ fn append_model_structure_manifest(
                 String::new(),
                 String::new(),
                 String::new(),
-                format!("kind={};bone={}", hook.kind, hook.bone),
+                format!("kind={};bone={};matrix_sha256={}", hook.kind, hook.bone, matrix_sha256(&hook.matrix)),
             ],
         );
     }
@@ -2601,8 +2807,60 @@ fn append_model_structure_manifest(
                     action.joints.len(),
                     track_error
                 ),
+                match &resolution.rejected_candidate_path {
+                    Some(path) => path.clone(),
+                    None => String::new(),
+                },
             ],
         );
+
+        if track_status == "missing-or-invalid" {
+            if let Some(actual_path) = &resolution.matched_path {
+                append_forensic_asset(
+                    forensics,
+                    archive,
+                    "MALFORMED_STCK",
+                    client_label,
+                    class_label,
+                    gender_label,
+                    model_path,
+                    &index.to_string(),
+                    &action.name,
+                    &expected_path,
+                    "",
+                    actual_path,
+                    &track_error,
+                );
+            }
+        }
+        if let Some(rejected_path) = &resolution.rejected_candidate_path {
+            let rig_key = format!("{client_label}	{class_label}	{gender_label}");
+            let sampled = forensics
+                .per_rig_candidate_samples
+                .get(&rig_key)
+                .copied()
+                .unwrap_or(0);
+            if sampled < MAX_REJECTED_TRACK_SAMPLES_PER_RIG {
+                append_forensic_asset(
+                    forensics,
+                    archive,
+                    "REJECTED_CROSS_RIG_STCK",
+                    client_label,
+                    class_label,
+                    gender_label,
+                    model_path,
+                    &index.to_string(),
+                    &action.name,
+                    &expected_path,
+                    rejected_path,
+                    rejected_path,
+                    "candidate is intentionally not used by the runtime resolver",
+                );
+                forensics
+                    .per_rig_candidate_samples
+                    .insert(rig_key, sampled + 1);
+            }
+        }
 
         for (joint_index, joint_action) in action.joints.iter().enumerate() {
             write_manifest_row(
@@ -2828,8 +3086,13 @@ fn skeleton_status(assets: &mut Assets, path: &str) -> String {
 
 /// Write a TSV row with escaped control characters so client-supplied paths
 /// and action names cannot break the sidecar's row structure.
-fn write_manifest_row(manifest: &mut flate2::write::GzEncoder<Vec<u8>>, cells: &[String]) {
-    let row = cells
+fn write_manifest_row(
+    manifest: &mut flate2::write::GzEncoder<Vec<u8>>,
+    cells: &[String],
+) {
+    let mut padded = cells.to_vec();
+    padded.resize(19, String::new());
+    let row = padded
         .iter()
         .map(|cell| {
             cell.replace('\\', "\\\\")
