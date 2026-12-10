@@ -1240,11 +1240,9 @@ fn godray_march(@builtin(global_invocation_id) id:vec3<u32>){
    let vis=static_data.x*dynamic_data.x;
    let contrast=max(static_data.y,dynamic_data.y);
    let penumbra=max(static_data.z,dynamic_data.z);
-   // Require real light-space contrast before adding a shaft. The broad
-   // lobe is deliberately weak so filtered map fluctuations cannot become haze.
-   // Contrast strengthens coherent blocker edges, but must not gate away
-   // scattering in broad, uniformly sunlit openings. A fully lit sample keeps
-   // a real base contribution; a fully shadowed sample remains exactly dark.
+   // The broad lobe stays restrained so filtered map fluctuations do not
+   // become haze. Contrast strengthens coherent blocker edges without gating
+   // away scattering in uniformly lit openings; fully shadowed samples remain dark.
    let edge_support=smoothstep(0.035,0.20,contrast);
    let sharp=vis*mix(0.55,1.0,edge_support);
    let mid=vis*mix(0.70,1.0,edge_support);
@@ -1267,9 +1265,9 @@ fn godray_march(@builtin(global_invocation_id) id:vec3<u32>){
    let vis=static_data.x*dynamic_data.x;
    let contrast=max(static_data.y,dynamic_data.y);
    let penumbra=max(static_data.z,dynamic_data.z);
-   // Contrast strengthens coherent blocker edges, but must not gate away
-   // scattering in broad, uniformly sunlit openings. A fully lit sample keeps
-   // a real base contribution; a fully shadowed sample remains exactly dark.
+   // The broad lobe stays restrained so filtered map fluctuations do not
+   // become haze. Contrast strengthens coherent blocker edges without gating
+   // away scattering in uniformly lit openings; fully shadowed samples remain dark.
    let edge_support=smoothstep(0.035,0.20,contrast);
    let sharp=vis*mix(0.55,1.0,edge_support);
    let mid=vis*mix(0.70,1.0,edge_support);
