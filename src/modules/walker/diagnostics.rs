@@ -1737,6 +1737,18 @@ fn append_candidate_skin_compatibility(
             }
         };
         parsed_skins += 1;
+        let skeleton_bones_hint = match crate::skin::Skin::skeleton_bones_hint(&raw) {
+            Ok(value) => Some(value),
+            Err(error) => {
+                writeln!(
+                    out,
+                    "    SKI header BON-size hint unavailable: {}",
+                    compact(&error, 180)
+                )
+                .unwrap();
+                None
+            }
+        };
 
         let weighted_meshes = skin
             .meshes
@@ -1778,8 +1790,9 @@ fn append_candidate_skin_compatibility(
             .count();
         writeln!(
             out,
-            "  {skin_path}: SKI v{}; bone names={}; meshes={} (weighted={}, rigid={}); vertices={}; indices={}; non-finite weight vertices={}; negative-weight vertices={}",
+            "  {skin_path}: SKI v{}; BON-size hint={:?}; bone names={}; meshes={} (weighted={}, rigid={}); vertices={}; indices={}; non-finite weight vertices={}; negative-weight vertices={}",
             skin.version,
+            skeleton_bones_hint,
             skin.bones.len(),
             skin.meshes.len(),
             weighted_meshes,
@@ -1812,7 +1825,8 @@ fn append_candidate_skin_compatibility(
                 String::new(),
                 String::new(),
                 format!(
-                    "bone_names={};weighted_meshes={};rigid_meshes={};vertices={};indices={};materials={};textures={};nonfinite_weight_vertices={};negative_weight_vertices={}",
+                    "BON_size_hint={};bone_names={};weighted_meshes={};rigid_meshes={};vertices={};indices={};materials={};textures={};nonfinite_weight_vertices={};negative_weight_vertices={}",
+                    skeleton_bones_hint.map_or("unknown".to_owned(), |value| value.to_string()),
                     skin.bones.len(),
                     weighted_meshes,
                     rigid_meshes,
@@ -1828,7 +1842,8 @@ fn append_candidate_skin_compatibility(
 
         if let Some(rigs) = rig_skeletons.get(folder) {
             for (rig_path, skeleton) in rigs {
-                let compatibility = compare_skin_to_skeleton(&skin, skeleton);
+                let compatibility =
+                    compare_skin_to_skeleton(&skin, skeleton, skeleton_bones_hint);
                 if compatibility.compatible {
                     compatible_pairs += 1;
                 } else {
@@ -1841,6 +1856,15 @@ fn append_candidate_skin_compatibility(
                     compact(&compatibility.summary, 520)
                 )
                 .unwrap();
+                append_skin_palette_map_rows(
+                    manifest,
+                    client_label,
+                    folder,
+                    skin_path,
+                    rig_path,
+                    &skin,
+                    skeleton,
+                );
                 write_manifest_row(
                     manifest,
                     &[
@@ -1901,6 +1925,7 @@ struct SkinRigCompatibility {
 fn compare_skin_to_skeleton(
     skin: &crate::skin::Skin,
     skeleton: &crate::skeleton::Skeleton,
+    skeleton_bones_hint: Option<i32>,
 ) -> SkinRigCompatibility {
     let palette_mapping = crate::skeleton_pose::palette_indices(skin, skeleton);
     let palette_size = if skin.version >= 9 {
@@ -1975,8 +2000,23 @@ fn compare_skin_to_skeleton(
         && missing_bone_names.is_empty()
         && invalid_active_joint_refs == 0
         && invalid_rigid_bones.is_empty();
+    let header_hint_match = match skeleton_bones_hint {
+        Some(value) if value >= 0 => {
+            if value as usize == skeleton.bones.len() {
+                "yes"
+            } else {
+                "no"
+            }
+        }
+        Some(_) => "negative/unknown",
+        None => "unavailable",
+    };
     let mut details = vec![
         format!("palette={palette_mode}"),
+        format!(
+            "BON_size_hint={};header_hint_matches_BON_bones={header_hint_match}",
+            skeleton_bones_hint.map_or("unknown".to_owned(), |value| value.to_string())
+        ),
         format!("SKI_palette_bones={}", palette_size.saturating_sub(1)),
         format!("BON_bones={}", skeleton.bones.len()),
         format!("weighted_joint_oob={invalid_active_joint_refs}"),
@@ -2003,6 +2043,90 @@ fn compare_skin_to_skeleton(
     SkinRigCompatibility {
         compatible,
         summary: details.join(";"),
+    }
+}
+
+/// Export non-identity v9 SKI bone remaps explicitly. BON rows already list
+/// the destination names/indices; these rows identify the SKI palette slot and
+/// the exact destination (or missing name) selected by the runtime algorithm.
+fn append_skin_palette_map_rows(
+    manifest: &mut flate2::write::GzEncoder<Vec<u8>>,
+    client_label: &str,
+    folder: &str,
+    skin_path: &str,
+    rig_path: &str,
+    skin: &crate::skin::Skin,
+    skeleton: &crate::skeleton::Skeleton,
+) {
+    if skin.version < 9 {
+        return;
+    }
+    match crate::skeleton_pose::palette_indices(skin, skeleton) {
+        Ok(indices) => {
+            for (slot, (name, target)) in skin.bones.iter().zip(indices.iter()).enumerate() {
+                if slot == *target {
+                    continue;
+                }
+                let target_name = skeleton
+                    .bones
+                    .get(*target)
+                    .map(|bone| bone.name.clone())
+                    .unwrap_or_else(|| "(invalid target)".to_owned());
+                write_manifest_row(
+                    manifest,
+                    &[
+                        "SKIN_BONE_MAP".to_owned(),
+                        client_label.to_owned(),
+                        skin_path.to_owned(),
+                        String::new(),
+                        String::new(),
+                        String::new(),
+                        "ski-bone-map".to_owned(),
+                        String::new(),
+                        format!("unmapped-folder:{folder}"),
+                        String::new(),
+                        rig_path.to_owned(),
+                        slot.to_string(),
+                        name.clone(),
+                        target_name.clone(),
+                        "remapped".to_owned(),
+                        target_name,
+                        "false".to_owned(),
+                        format!("ski_palette_slot={slot};bon_bone_index={target}"),
+                    ],
+                );
+            }
+        }
+        Err(_) => {
+            for (slot, name) in skin.bones.iter().enumerate() {
+                if skeleton.bones.iter().any(|bone| bone.name == *name) {
+                    continue;
+                }
+                write_manifest_row(
+                    manifest,
+                    &[
+                        "SKIN_BONE_MAP".to_owned(),
+                        client_label.to_owned(),
+                        skin_path.to_owned(),
+                        String::new(),
+                        String::new(),
+                        String::new(),
+                        "ski-bone-map".to_owned(),
+                        String::new(),
+                        format!("unmapped-folder:{folder}"),
+                        String::new(),
+                        rig_path.to_owned(),
+                        slot.to_string(),
+                        name.clone(),
+                        String::new(),
+                        "missing".to_owned(),
+                        String::new(),
+                        "false".to_owned(),
+                        "skin bone name is not present in this BON skeleton".to_owned(),
+                    ],
+                );
+            }
+        }
     }
 }
 
