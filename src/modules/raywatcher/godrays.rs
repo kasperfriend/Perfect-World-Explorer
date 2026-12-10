@@ -83,18 +83,27 @@ pub const MAX_HISTORY_MOTION_PIXELS: f32 = 48.0;
 pub const SUN_HORIZON_MIN_Y: f32 = super::frame::SUN_SHAFT_MIN_DIRECTION_Y;
 pub const MOON_HORIZON_MIN_Y: f32 = super::frame::CELESTIAL_SHAFT_MIN_DIRECTION_Y;
 
-pub fn effective_distance(requested: f32, camera_far: f32) -> f32 {
+pub fn effective_distance(requested: f32, maximum_distance: f32) -> f32 {
     let requested = if requested.is_finite() {
         requested.clamp(MIN_DISTANCE, MAX_DISTANCE)
     } else {
         DEFAULT_DISTANCE
     };
-    let camera_far = if camera_far.is_finite() {
-        camera_far.max(0.0)
+    let maximum_distance = if maximum_distance.is_finite() {
+        maximum_distance.max(0.0)
     } else {
         MAX_DISTANCE
     };
-    requested.min(camera_far).min(MAX_DISTANCE)
+    requested.min(maximum_distance).min(MAX_DISTANCE)
+}
+
+/// God rays have their own view-volume range. Do not clamp this to
+/// `FrameParams::far`: the host currently fills that with Raywatcher's
+/// path-tracing ray-length budget, which is unrelated to the camera far clip.
+/// Opaque pixels are still stopped at their raster depth in the march shader;
+/// sky pixels use this independent range, bounded by the visibility-map range.
+pub fn effective_volume_distance(requested: f32) -> f32 {
+    effective_distance(requested, MAP_MAX_DISTANCE)
 }
 
 /// Stop the volume march well before the first raster surface. The shader
@@ -726,7 +735,7 @@ mod gpu {
                 config: [
                     MAP_COVERAGE,
                     MAP_MAX_DISTANCE,
-                    effective_distance(settings.godrays_max_distance, frame.far),
+                    effective_volume_distance(settings.godrays_max_distance),
                     settings.godrays_intensity,
                 ],
                 medium: [
@@ -933,7 +942,7 @@ mod gpu {
                     settings.godrays_quality.steps(),
                     hw,
                     hh,
-                    effective_distance(settings.godrays_max_distance, frame.far),
+                    effective_volume_distance(settings.godrays_max_distance),
                     settings.godrays_intensity
                 );
             }
@@ -1734,6 +1743,14 @@ mod tests {
         assert_eq!(effective_distance(f32::NAN, 5000.0), DEFAULT_DISTANCE);
         assert_eq!(effective_distance(100.0, 5000.0), MIN_DISTANCE);
         assert_eq!(effective_distance(5000.0, 1200.0), 1200.0);
+    }
+
+    #[test]
+    fn godray_volume_distance_is_independent_of_the_path_tracing_ray_budget() {
+        assert_eq!(effective_volume_distance(DEFAULT_DISTANCE), DEFAULT_DISTANCE);
+        assert_eq!(effective_volume_distance(MAX_DISTANCE), MAP_MAX_DISTANCE);
+        assert_eq!(effective_volume_distance(MAX_DISTANCE * 2.0), MAP_MAX_DISTANCE);
+        assert_eq!(effective_volume_distance(f32::NAN), DEFAULT_DISTANCE);
     }
 
     #[test]
