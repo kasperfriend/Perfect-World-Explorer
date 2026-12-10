@@ -1255,9 +1255,13 @@ fn godray_march(@builtin(global_invocation_id) id:vec3<u32>){
    let penumbra=max(static_data.z,dynamic_data.z);
    // Require real light-space contrast before adding a shaft. The broad
    // lobe is deliberately weak so filtered map fluctuations cannot become haze.
-   let sharp=vis*smoothstep(0.035,0.20,contrast);
-   let mid=vis*smoothstep(0.025,0.16,contrast);
-   let broad=vis*smoothstep(0.06,0.24,contrast);
+   // Contrast strengthens coherent blocker edges, but must not gate away
+   // scattering in broad, uniformly sunlit openings. A fully lit sample keeps
+   // a real base contribution; a fully shadowed sample remains exactly dark.
+   let edge_support=smoothstep(0.035,0.20,contrast);
+   let sharp=vis*mix(0.55,1.0,edge_support);
+   let mid=vis*mix(0.70,1.0,edge_support);
+   let broad=vis*mix(0.85,1.0,edge_support);
    let softening=clamp(max(distance_softening,penumbra),0.0,1.0);
    let primary_weight=mix(0.74,0.56,softening);
    let mid_weight=mix(0.24,0.38,softening);
@@ -1276,9 +1280,13 @@ fn godray_march(@builtin(global_invocation_id) id:vec3<u32>){
    let vis=static_data.x*dynamic_data.x;
    let contrast=max(static_data.y,dynamic_data.y);
    let penumbra=max(static_data.z,dynamic_data.z);
-   let sharp=vis*smoothstep(0.035,0.20,contrast);
-   let mid=vis*smoothstep(0.025,0.16,contrast);
-   let broad=vis*smoothstep(0.06,0.24,contrast);
+   // Contrast strengthens coherent blocker edges, but must not gate away
+   // scattering in broad, uniformly sunlit openings. A fully lit sample keeps
+   // a real base contribution; a fully shadowed sample remains exactly dark.
+   let edge_support=smoothstep(0.035,0.20,contrast);
+   let sharp=vis*mix(0.55,1.0,edge_support);
+   let mid=vis*mix(0.70,1.0,edge_support);
+   let broad=vis*mix(0.85,1.0,edge_support);
    let moon_softening=clamp(max(distance_softening,penumbra),0.0,1.0);
    let moon_primary_weight=mix(0.76,0.58,moon_softening);
    let moon_mid_weight=mix(0.23,0.36,moon_softening);
@@ -1410,6 +1418,11 @@ pub(crate) use gpu::GodRaysGpu;
 mod tests {
     use super::*;
 
+    fn scattering_visibility(vis: f32, contrast: f32, minimum: f32) -> f32 {
+        let edge_support = smoothstep(0.035, 0.20, contrast.clamp(0.0, 1.0));
+        vis.clamp(0.0, 1.0) * (minimum + (1.0 - minimum) * edge_support)
+    }
+
     fn supported_neighborhood_contrast(samples: [f32; 9]) -> f32 {
         let mut lowest = 1.0_f32;
         let mut second_lowest = 1.0_f32;
@@ -1534,9 +1547,15 @@ mod tests {
         assert!(gpu::MARCH_SHADER.contains(
             "return vec3<f32>(mix(filtered_average,nearest,edge*nearest_mix)*fade,contrast*fade,penumbra_factor*fade)"
         ));
-        assert!(gpu::MARCH_SHADER.contains("smoothstep(0.035,0.20,contrast)"));
-        assert!(gpu::MARCH_SHADER.contains("smoothstep(0.025,0.16,contrast)"));
-        assert!(gpu::MARCH_SHADER.contains("smoothstep(0.06,0.24,contrast)"));
+        assert_eq!(
+            gpu::MARCH_SHADER.matches("let edge_support=smoothstep(0.035,0.20,contrast);").count(),
+            2,
+            "solar and lunar scattering must retain a base visibility contribution"
+        );
+        assert_eq!(gpu::MARCH_SHADER.matches("let sharp=vis*mix(0.55,1.0,edge_support);").count(), 2);
+        assert_eq!(gpu::MARCH_SHADER.matches("let mid=vis*mix(0.70,1.0,edge_support);").count(), 2);
+        assert_eq!(gpu::MARCH_SHADER.matches("let broad=vis*mix(0.85,1.0,edge_support);").count(), 2);
+        assert!(!gpu::MARCH_SHADER.contains("let sharp=vis*smoothstep("));
         assert!(gpu::MARCH_SHADER.contains("fn footprint_fade("));
         assert_eq!(
             gpu::MARCH_SHADER
@@ -1589,6 +1608,14 @@ mod tests {
         assert!(
             gpu::TEMPORAL_SHADER.contains("let reactive_weight=base_weight*(1.0-0.85*reactive)")
         );
+    }
+
+    #[test]
+    fn uniformly_lit_volume_still_scatters_and_shadowed_volume_stays_dark() {
+        assert!((scattering_visibility(1.0, 0.0, 0.55) - 0.55).abs() < 1.0e-6);
+        assert_eq!(scattering_visibility(0.0, 1.0, 0.55), 0.0);
+        assert!(scattering_visibility(1.0, 0.10, 0.55) > 0.55);
+        assert_eq!(scattering_visibility(1.0, 1.0, 0.55), 1.0);
     }
 
     #[test]
