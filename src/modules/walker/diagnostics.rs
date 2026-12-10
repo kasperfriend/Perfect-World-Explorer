@@ -655,10 +655,7 @@ fn build_report(
 ) -> DiagnosticReport {
     let mut out = String::new();
     let mut summaries = Vec::new();
-    let mut manifest = flate2::write::GzEncoder::new(
-        Vec::new(),
-        flate2::Compression::default(),
-    );
+    let mut manifest = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
     write_manifest_row(
         &mut manifest,
         &[
