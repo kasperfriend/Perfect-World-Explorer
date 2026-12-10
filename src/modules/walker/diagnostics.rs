@@ -2684,6 +2684,134 @@ mod tests {
     }
 
     #[test]
+    fn skin_compatibility_uses_the_renderer_v9_name_remap_and_model_slot() {
+        let skeleton = crate::skeleton::Skeleton {
+            asset_generation: crate::skeleton::next_asset_generation(),
+            version: 6,
+            start: 0,
+            end: 1,
+            fps: 30,
+            bones: vec![
+                crate::skeleton::Bone {
+                    name: "spine".to_owned(),
+                    flags: 0,
+                    parent: -1,
+                    first_joint: 0,
+                    relative: [0.0; 16],
+                    initial: [0.0; 16],
+                    children: Vec::new(),
+                },
+                crate::skeleton::Bone {
+                    name: "root".to_owned(),
+                    flags: 0,
+                    parent: -1,
+                    first_joint: 0,
+                    relative: [0.0; 16],
+                    initial: [0.0; 16],
+                    children: Vec::new(),
+                },
+            ],
+            joints: Vec::new(),
+            hooks: Vec::new(),
+            embedded_tracks: Vec::new(),
+        };
+        let skin = crate::skin::Skin {
+            version: 9,
+            bones: vec!["root".to_owned(), "spine".to_owned()],
+            textures: Vec::new(),
+            materials: Vec::new(),
+            meshes: vec![
+                crate::skin::Mesh {
+                    name: "weighted".to_owned(),
+                    rigid_bone: None,
+                    texture: -1,
+                    material: -1,
+                    vertices: vec![crate::skin::Vertex {
+                        position: [0.0; 3],
+                        weights: [1.0, 0.0, 0.0, 0.0],
+                        joints: [0, 0, 0, 0],
+                        normal: [0.0; 3],
+                        uv: [0.0; 2],
+                    }],
+                    indices: Vec::new(),
+                },
+                crate::skin::Mesh {
+                    name: "rigid-model-slot".to_owned(),
+                    rigid_bone: Some(2),
+                    texture: -1,
+                    material: -1,
+                    vertices: Vec::new(),
+                    indices: Vec::new(),
+                },
+            ],
+        };
+        let result = compare_skin_to_skeleton(&skin, &skeleton);
+        assert!(result.compatible, "{}", result.summary);
+        assert!(result.summary.contains("palette=name-remapped"));
+        assert!(result.summary.contains("invalid_rigid_bones=0"));
+        assert!(result.summary.contains("weighted_joint_oob=0"));
+    }
+
+    #[test]
+    fn skin_compatibility_reports_missing_names_and_bad_active_indices() {
+        let skeleton = crate::skeleton::Skeleton {
+            asset_generation: crate::skeleton::next_asset_generation(),
+            version: 6,
+            start: 0,
+            end: 1,
+            fps: 30,
+            bones: vec![crate::skeleton::Bone {
+                name: "root".to_owned(),
+                flags: 0,
+                parent: -1,
+                first_joint: 0,
+                relative: [0.0; 16],
+                initial: [0.0; 16],
+                children: Vec::new(),
+            }],
+            joints: Vec::new(),
+            hooks: Vec::new(),
+            embedded_tracks: Vec::new(),
+        };
+        let skin = crate::skin::Skin {
+            version: 9,
+            bones: vec!["root".to_owned(), "missing-bone".to_owned()],
+            textures: Vec::new(),
+            materials: Vec::new(),
+            meshes: vec![
+                crate::skin::Mesh {
+                    name: "weighted-out-of-range".to_owned(),
+                    rigid_bone: None,
+                    texture: -1,
+                    material: -1,
+                    vertices: vec![crate::skin::Vertex {
+                        position: [0.0; 3],
+                        weights: [1.0, 0.0, 0.0, 0.0],
+                        joints: [3, 0, 0, 0],
+                        normal: [0.0; 3],
+                        uv: [0.0; 2],
+                    }],
+                    indices: Vec::new(),
+                },
+                crate::skin::Mesh {
+                    name: "rigid-out-of-range".to_owned(),
+                    rigid_bone: Some(4),
+                    texture: -1,
+                    material: -1,
+                    vertices: Vec::new(),
+                    indices: Vec::new(),
+                },
+            ],
+        };
+        let result = compare_skin_to_skeleton(&skin, &skeleton);
+        assert!(!result.compatible);
+        assert!(result.summary.contains("unresolved-name-remap"));
+        assert!(result.summary.contains("missing-bone-names=missing-bone"));
+        assert!(result.summary.contains("weighted_joint_oob=1"));
+        assert!(result.summary.contains("invalid_rigid_bones=1"));
+    }
+
+    #[test]
     fn nested_element_folder_is_found_when_world_maps_are_absent() {
         let root =
             std::env::temp_dir().join(format!("pwe-walker-diagnostics-{}", std::process::id()));
