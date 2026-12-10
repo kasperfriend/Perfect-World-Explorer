@@ -912,6 +912,54 @@ fn append_client_report(
                 elements_version.as_deref().unwrap_or("not detected")
             )
             .unwrap();
+            let elements_path = element.join("data/elements.data");
+            match fs::read(&elements_path) {
+                Ok(bytes) => {
+                    use sha2::Digest;
+                    let digest = sha2::Sha256::digest(&bytes);
+                    let sha256 = digest
+                        .iter()
+                        .map(|byte| format!("{byte:02x}"))
+                        .collect::<String>();
+                    let header = bytes
+                        .get(..4)
+                        .map(|raw| u32::from_le_bytes(raw.try_into().unwrap()))
+                        .map(|value| format!("0x{value:08x}"))
+                        .unwrap_or_else(|| "truncated".to_owned());
+                    writeln!(
+                        out,
+                        "elements.data fingerprint: {} bytes; header={header}; SHA-256={sha256}",
+                        bytes.len()
+                    )
+                    .unwrap();
+                    write_manifest_row(
+                        manifest,
+                        &[
+                            "ELEMENTS".to_owned(),
+                            selected.display().to_string(),
+                            elements_path.display().to_string(),
+                            String::new(),
+                            bytes.len().to_string(),
+                            bytes.len().to_string(),
+                            "data".to_owned(),
+                            String::new(),
+                            String::new(),
+                            String::new(),
+                            String::new(),
+                            String::new(),
+                            String::new(),
+                            String::new(),
+                            String::new(),
+                            String::new(),
+                            String::new(),
+                            format!("header={header};sha256={sha256}"),
+                        ],
+                    );
+                }
+                Err(error) => {
+                    writeln!(out, "elements.data fingerprint unavailable: {error}").unwrap();
+                }
+            }
             writeln!(
                 out,
                 "Catalogue records: weapons={}, armor={}, fashion={}, face textures={}, face shapes={}, hair={}, flights={}, mounts={}",
