@@ -154,7 +154,7 @@ impl Skin {
         } else {
             bytes
         };
-        if payload.get(..4) != Some(b"IKSA") {
+        if !payload.starts_with(b"IKSA") {
             return Err("invalid skin signature while reading BON-size hint".into());
         }
         let raw = payload
