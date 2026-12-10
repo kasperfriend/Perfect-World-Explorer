@@ -1467,11 +1467,7 @@ fn append_candidate_character_models(
         .into_iter()
         .take(MAX_CANDIDATE_MODEL_PROBES)
         .collect::<Vec<_>>();
-    writeln!(
-        out,
-        "\n[Additional character-folder ECM probes]"
-    )
-    .unwrap();
+    writeln!(out, "\n[Additional character-folder ECM probes]").unwrap();
     writeln!(
         out,
         "Candidate ECMs outside the mapped legacy body paths: {}; probing {} (limit {}).",
@@ -1484,10 +1480,7 @@ fn append_candidate_character_models(
     let mut parsed = 0usize;
     let mut failed = 0usize;
     for model_path in &selected_paths {
-        let folder = model_path
-            .split('/')
-            .nth(3)
-            .unwrap_or("unmapped");
+        let folder = model_path.split('/').nth(3).unwrap_or("unmapped");
         match ModelAsset::load_without_skins_with_report(model_path, |path| assets.read(path)) {
             Ok((model, warnings)) => {
                 parsed += 1;
@@ -1528,8 +1521,7 @@ fn append_candidate_character_models(
                 writeln!(
                     out,
                     "    SMD skeleton path: {}; ECM selected skin model: {}",
-                    model.model.skeleton,
-                    model.descriptor.skin_model_path
+                    model.model.skeleton, model.descriptor.skin_model_path
                 )
                 .unwrap();
 
@@ -1779,10 +1771,12 @@ fn append_candidate_skin_compatibility(
             .iter()
             .filter(|mesh| {
                 mesh.rigid_bone.is_none()
-                    && mesh
-                        .vertices
-                        .iter()
-                        .any(|vertex| vertex.weights.iter().any(|weight| weight.is_finite() && *weight < 0.0))
+                    && mesh.vertices.iter().any(|vertex| {
+                        vertex
+                            .weights
+                            .iter()
+                            .any(|weight| weight.is_finite() && *weight < 0.0)
+                    })
             })
             .count();
         writeln!(
@@ -1839,8 +1833,7 @@ fn append_candidate_skin_compatibility(
 
         if let Some(rigs) = rig_skeletons.get(folder) {
             for (rig_path, skeleton) in rigs {
-                let compatibility =
-                    compare_skin_to_skeleton(&skin, skeleton, skeleton_bones_hint);
+                let compatibility = compare_skin_to_skeleton(&skin, skeleton, skeleton_bones_hint);
                 if compatibility.compatible {
                     compatible_pairs += 1;
                 } else {
@@ -1877,10 +1870,7 @@ fn append_candidate_skin_compatibility(
                         String::new(),
                         rig_path.clone(),
                         String::new(),
-                        format!(
-                            "SKI v{} vs BON v{}",
-                            skin.version, skeleton.version
-                        ),
+                        format!("SKI v{} vs BON v{}", skin.version, skeleton.version),
                         skin_path.clone(),
                         if compatibility.compatible {
                             "compatible".to_owned()
@@ -2017,7 +2007,10 @@ fn compare_skin_to_skeleton(
         format!("SKI_palette_bones={}", palette_size.saturating_sub(1)),
         format!("BON_bones={}", skeleton.bones.len()),
         format!("weighted_joint_oob={invalid_active_joint_refs}"),
-        format!("max_active_joint={}", max_active_joint.map_or("none".to_owned(), |value| value.to_string())),
+        format!(
+            "max_active_joint={}",
+            max_active_joint.map_or("none".to_owned(), |value| value.to_string())
+        ),
         format!("invalid_rigid_bones={}", invalid_rigid_bones.len()),
         format!("nonfinite_weight_vertices={non_finite_weight_vertices}"),
         format!("negative_weight_vertices={negative_weight_vertices}"),
@@ -2025,13 +2018,23 @@ fn compare_skin_to_skeleton(
     if !missing_bone_names.is_empty() {
         details.push(format!(
             "missing_bone_names={}",
-            missing_bone_names.iter().take(8).cloned().collect::<Vec<_>>().join(",")
+            missing_bone_names
+                .iter()
+                .take(8)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join("," )
         ));
     }
     if !invalid_rigid_bones.is_empty() {
         details.push(format!(
             "rigid_bone_examples={}",
-            invalid_rigid_bones.iter().take(8).cloned().collect::<Vec<_>>().join(",")
+            invalid_rigid_bones
+                .iter()
+                .take(8)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join("," )
         ));
     }
     if let Some(error) = palette_error {
@@ -2302,9 +2305,7 @@ fn resolve_smd_skin_reference(skin_model_path: &str, reference: &str) -> String 
     if normalized.starts_with("models/") {
         normalized
     } else {
-        let parent = skin_model_path
-            .rsplit_once('/')
-            .map_or("", |path| path.0);
+        let parent = skin_model_path.rsplit_once('/').map_or("", |path| path.0);
         crate::ecmodel::normalize(&format!("{parent}/{normalized}"))
     }
 }
@@ -2589,9 +2590,9 @@ fn append_model_structure_manifest(
                     expected_path.clone(),
                     resolution.strategy.to_owned(),
                     match &resolution.matched_path {
-                    Some(path) => path.clone(),
-                    None => String::new(),
-                },
+                        Some(path) => path.clone(),
+                        None => String::new(),
+                    },
                     resolution.ambiguous.to_string(),
                     format!(
                         "STCK_v={};start={};end={};fps={};bone_tracks={}",
@@ -2760,10 +2761,7 @@ fn skeleton_status(assets: &mut Assets, path: &str) -> String {
 
 /// Write a TSV row with escaped control characters so client-supplied paths
 /// and action names cannot break the sidecar's row structure.
-fn write_manifest_row(
-    manifest: &mut flate2::write::GzEncoder<Vec<u8>>,
-    cells: &[String],
-) {
+fn write_manifest_row(manifest: &mut flate2::write::GzEncoder<Vec<u8>>, cells: &[String]) {
     let row = cells
         .iter()
         .map(|cell| {
@@ -2812,17 +2810,18 @@ fn append_archive_manifest(
         let normalized = entry.name.replace('\\', "/").to_lowercase();
         *normalized_counts.entry(normalized).or_default() += 1;
     }
-    let collision_paths = normalized_counts.values().filter(|count| **count > 1).count();
+    let collision_paths = normalized_counts
+        .values()
+        .filter(|count| **count > 1)
+        .count();
     writeln!(
         out,
         "Archive normalized-path collisions: {collision_paths} path(s); full original names and duplicate counts are in the sidecar."
     )
     .unwrap();
 
-    let mut folder_inventory = std::collections::BTreeMap::<
-        String,
-        std::collections::BTreeMap<String, usize>,
-    >::new();
+    let mut folder_inventory =
+        std::collections::BTreeMap::<String, std::collections::BTreeMap<String, usize>>::new();
     for entry in archive.diagnostic_entries() {
         let normalized = entry.name.replace('\\', "/");
         let mut parts = normalized.split('/');
@@ -3159,9 +3158,8 @@ mod tests {
         let mut decoder = flate2::read::GzDecoder::new(report.model_manifest.as_slice());
         let mut contents = String::new();
         std::io::Read::read_to_string(&mut decoder, &mut contents).unwrap();
-        assert!(contents.starts_with(
-            "record_type\tclient\tarchive_member\tarchive_offset\tcompressed_bytes"
-        ));
+        assert!(contents
+            .starts_with("record_type\tclient\tarchive_member\tarchive_offset\tcompressed_bytes"));
         assert!(report.text.contains(MANIFEST_NAME));
     }
 
