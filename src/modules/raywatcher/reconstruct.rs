@@ -193,9 +193,10 @@ pub struct DlssRrInputs<'a> {
     /// Untouched full raster world render (`None` only in opt-in replace mode).
     pub raster: Option<&'a wgpu::TextureView>,
     pub layered: bool,
-    /// Per-frame scene-illumination albedo recovery gain (`1 / max(scene_illum, 0.08)`),
-    /// keeping dark stone/wood dark instead of boosting every dark pixel to 0.75 grey.
+    /// Per-frame scene-illumination gain used only to compose the raster base with GI.
     pub scene_albedo_gain: f32,
+    /// Camera far distance in world units; reflection hit distances are stored normalised by it. 
+    pub far: f32,
     pub motion: &'a wgpu::TextureView,
     pub motion_coverage: &'a wgpu::TextureView,
     /// Pre-multiplied `prev_unjittered_vp * current_unjittered_vp.inverse()` for
@@ -292,9 +293,10 @@ fn fs(i: VOut) -> FOut {
         out.color = vec4<f32>(raster_rgb, 1.0);
         out.depth = 0.0;
         out.normals = vec4<f32>(0.0, 1.0, 0.0, 1.0);
-        out.diffuse_albedo = vec4<f32>(0.0, 0.0, 0.0, 1.0);
+        // Background guide: preserve the sky's own low-dynamic-range colour.
+        out.diffuse_albedo = vec4<f32>(clamp(raster_rgb, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
         out.specular_albedo = vec4<f32>(0.0, 0.0, 0.0, 1.0);
-        out.hit_distance = 1.0;
+        out.hit_distance = 0.0;
         out.motion = vec4<f32>(mv_px, 0.0, 0.0);
         return out;
     }
@@ -319,10 +321,18 @@ fn fs(i: VOut) -> FOut {
     let rough = clamp(n.w, 0.02, 1.0);
     out.depth = d;
     out.normals = vec4<f32>(n.xyz, rough);
-    out.diffuse_albedo = vec4<f32>(full_albedo, 1.0);
+    // The raster RGB contains lighting and texture modulation; it is not a
+    // material reflectance guide. Feeding it as albedo makes RR demodulate
+    // dark terrain as if the material itself had almost zero reflectance.
+    // Use a neutral linear diffuse guide for opaque non-water surfaces until
+    // true per-pixel material reflectance is available. Water is specular-only.
+    let diffuse_guide = select(vec3<f32>(0.5), vec3<f32>(0.0), is_water);
+    out.diffuse_albedo = vec4<f32>(diffuse_guide, 1.0);
     let spec_f0 = select(select(0.02, 0.06, rough <= 0.36), 0.18, is_water);
     out.specular_albedo = vec4<f32>(spec_f0, spec_f0, spec_f0, 1.0);
-    out.hit_distance = r.a;
+    // The trace pass stores reflection distance normalised by the camera far
+    // plane. DLSS RR expects the world-space distance from the primary surface.
+    out.hit_distance = select(r.a * max(prep_u.flags.w, 1e-3), 0.0, is_water);
     out.motion = vec4<f32>(mv_px, 0.0, 0.0);
     return out;
 }
@@ -813,7 +823,7 @@ mod dlss_rr {
                     } else {
                         0.0
                     },
-                    0.0,
+                    inputs.far.max(1e-3),
                 ],
                 prev_vp_inv_vp: inputs.prev_vp_inv_vp,
             };
@@ -1552,5 +1562,23 @@ mod persistent_shader_cache_tests {
                 .expect("DLSS RR prep WGSL fallback must validate");
             }
         }
+    }
+}
+
+
+#[cfg(test)]
+mod dlss_rr_guide_tests {
+    use super::PREP_SHADER;
+
+    #[test]
+    fn diffuse_guide_is_not_derived_from_lit_raster_colour() {
+        assert!(PREP_SHADER.contains("let diffuse_guide = select(vec3<f32>(0.5), vec3<f32>(0.0), is_water);"));
+        assert!(!PREP_SHADER.contains("out.diffuse_albedo = vec4<f32>(full_albedo, 1.0);"));
+    }
+
+    #[test]
+    fn specular_hit_distance_is_converted_back_to_world_units() {
+        assert!(PREP_SHADER.contains("r.a * max(prep_u.flags.w, 1e-3)"));
+        assert!(PREP_SHADER.contains("inputs.far.max(1e-3)"));
     }
 }
