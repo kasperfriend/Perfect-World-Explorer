@@ -8,6 +8,7 @@ use std::{
     collections::{BTreeSet, HashMap},
     fmt::Write as FmtWrite,
     fs,
+    io::Write as IoWrite,
     path::{Path, PathBuf},
     process::Command,
     sync::mpsc::{self, Receiver, TryRecvError},
@@ -24,6 +25,7 @@ use crate::{
 };
 
 const REPORT_NAME: &str = "Walker-Client-Diagnostics.txt";
+const MANIFEST_NAME: &str = "Walker-Model-Archive-Manifest.tsv.gz";
 const MAX_CLIENTS: usize = 12;
 const MAX_TRACK_EXAMPLES: usize = 8;
 const MAX_CHARACTER_FOLDER_EXAMPLES: usize = 128;
@@ -44,6 +46,7 @@ pub(super) struct Diagnostics {
 struct DiagnosticReport {
     text: String,
     summaries: Vec<String>,
+    model_manifest: Vec<u8>,
 }
 
 #[derive(Clone)]
@@ -67,7 +70,7 @@ impl Diagnostics {
         ui.heading("Walker diagnostics");
         ui.label(
             egui::RichText::new(
-                "Select multiple Perfect World client folders, scan their actual files and model assets, review the compact results here, then export one organized text report.",
+                "Select multiple Perfect World client folders, scan their actual files and model assets, then export the readable report plus a compressed, metadata-only models.pck manifest.",
             )
             .small()
             .weak(),
@@ -93,7 +96,7 @@ impl Diagnostics {
             if ui
                 .add_enabled(
                     !self.scanning && self.report.is_some(),
-                    egui::Button::new("Export to text file"),
+                    egui::Button::new("Export diagnostics + model manifest"),
                 )
                 .clicked()
             {
@@ -237,8 +240,17 @@ impl Diagnostics {
                 });
             ui.label(
                 egui::RichText::new(format!(
-                    "Export destination: {}",
+                    "Text report: {}",
                     crate::app_paths::root_dir().join(REPORT_NAME).display()
+                ))
+                .small()
+                .weak()
+                .monospace(),
+            );
+            ui.label(
+                egui::RichText::new(format!(
+                    "Model manifest: {}",
+                    crate::app_paths::root_dir().join(MANIFEST_NAME).display()
                 ))
                 .small()
                 .weak()
@@ -247,7 +259,7 @@ impl Diagnostics {
         }
         ui.label(
             egui::RichText::new(
-                "The report includes client/build markers, data and archive versions, model asset-extension counts, candidate player-model folders, detected class IDs, body/face rig availability, skeleton/action counts, and missing or invalid animation tracks. Asset discovery is metadata-only and bounded; it does not copy game assets.",
+                "The text report summarizes client/build markers, catalogue support and rig probes. The .tsv.gz sidecar inventories every models.pck member (path, offset and stored/unpacked sizes), character-folder assets, split-package metadata, and every parsed external STCK reference with the resolver decision. No model payloads or textures are copied.",
             )
             .small()
             .weak(),
@@ -395,10 +407,29 @@ impl Diagnostics {
         let Some(report) = &self.report else {
             return;
         };
-        let output = crate::app_paths::root_dir().join(REPORT_NAME);
-        match fs::write(&output, &report.text) {
-            Ok(()) => self.status = format!("Export complete: {}", output.display()),
-            Err(error) => self.status = format!("Could not export {}: {error}", output.display()),
+        let root = crate::app_paths::root_dir();
+        let output = root.join(REPORT_NAME);
+        let manifest = root.join(MANIFEST_NAME);
+        let result = (|| -> std::io::Result<()> {
+            fs::write(&output, &report.text)?;
+            fs::write(&manifest, &report.model_manifest)?;
+            Ok(())
+        })();
+        match result {
+            Ok(()) => {
+                self.status = format!(
+                    "Export complete: {} and {}",
+                    output.display(),
+                    manifest.display()
+                )
+            }
+            Err(error) => {
+                self.status = format!(
+                    "Could not export diagnostics ({} / {}): {error}",
+                    output.display(),
+                    manifest.display()
+                )
+            }
         }
     }
 
@@ -620,16 +651,43 @@ fn build_report(
 ) -> DiagnosticReport {
     let mut out = String::new();
     let mut summaries = Vec::new();
+    let mut manifest = flate2::write::GzEncoder::new(
+        Vec::new(),
+        flate2::Compression::default(),
+    );
+    write_manifest_row(
+        &mut manifest,
+        &[
+            "record_type",
+            "client",
+            "archive_member",
+            "archive_offset",
+            "compressed_bytes",
+            "uncompressed_bytes",
+            "extension",
+            "normalized_path_duplicates",
+            "class",
+            "gender",
+            "model_path",
+            "action_index",
+            "action_name",
+            "expected_track_path",
+            "resolution",
+            "matched_path",
+            "ambiguous",
+            "track_status",
+        ],
+    );
     writeln!(out, "PERFECT WORLD EXPLORER — WALKER CLIENT DIAGNOSTICS").unwrap();
     writeln!(out, "Generated: {:?}", std::time::SystemTime::now()).unwrap();
     writeln!(out, "Clients selected: {}", folders.len()).unwrap();
     writeln!(
         out,
-        "Scope: client metadata, archive inventory, Walker body/head/face rigs, referenced textures and CPU spawn/pose probes"
+        "Scope: client metadata, complete models.pck directory metadata, Walker body/head/face rigs, external STCK references, referenced textures and CPU spawn/pose probes"
     ).unwrap();
     writeln!(
         out,
-        "No client assets are copied into this report. Per-client output is intentionally bounded."
+        "No client asset payloads are copied. The compressed sidecar records paths and PCK metadata only; model archives remain on the user's machine."
     )
     .unwrap();
 
@@ -657,6 +715,7 @@ fn build_report(
             &mut out,
             selected,
             &mut client_progress,
+            &mut manifest,
         ));
         report_progress(index, total_clients, 1.0, &client_name, "Client complete");
     }
@@ -668,9 +727,16 @@ fn build_report(
         )
         .unwrap();
     }
+    let model_manifest = manifest.finish().unwrap_or_default();
+    writeln!(
+        out,
+        "\\nModel archive metadata sidecar: {MANIFEST_NAME} (gzip-compressed TSV; metadata only, no asset bytes)."
+    )
+    .unwrap();
     DiagnosticReport {
         text: out,
         summaries,
+        model_manifest,
     }
 }
 
@@ -704,6 +770,7 @@ fn append_client_report(
     out: &mut String,
     selected: &Path,
     progress: &mut impl FnMut(f32, String),
+    manifest: &mut flate2::write::GzEncoder<Vec<u8>>,
 ) -> String {
     progress(0.05, "Detecting executable and client data".to_owned());
     let first_scan = client_detect::scan(selected);
@@ -833,6 +900,7 @@ fn append_client_report(
                 "Inventory scope: models.pck members plus loose files under models/players (bounded scan); no asset contents are exported."
             )
             .unwrap();
+            append_archive_manifest(out, manifest, selected, &assets.models);
 
             let catalogue = &assets.catalog;
             let class_ids = catalogue.class_ids();
@@ -919,7 +987,15 @@ fn append_client_report(
             let mut completed_rigs = 0usize;
             progress(0.38, "Checking available character rigs".to_owned());
             for (class, gender) in rig_targets {
-                append_character_rig(out, &mut assets, class, gender, &mut texture_cache);
+                append_character_rig(
+                    out,
+                    &mut assets,
+                    class,
+                    gender,
+                    &mut texture_cache,
+                    manifest,
+                    &selected.display().to_string(),
+                );
                 completed_rigs += 1;
                 let fraction = 0.38 + 0.60 * completed_rigs as f32 / total_rigs.max(1) as f32;
                 progress(
@@ -980,6 +1056,8 @@ fn append_character_rig(
     class: Class,
     gender: Gender,
     texture_cache: &mut HashMap<String, Result<(), String>>,
+    manifest: &mut flate2::write::GzEncoder<Vec<u8>>,
+    client_label: &str,
 ) {
     let label = format!("{} {}", class.name(), gender.name());
     let body_path = class.body_model(gender);
@@ -1075,6 +1153,40 @@ fn append_character_rig(
                 })
                 .count();
             let missing = external.saturating_sub(loaded);
+            for (index, action) in body.model.actions.iter().enumerate() {
+                if action.track_file.is_empty() {
+                    continue;
+                }
+                let expected_path = body
+                    .model
+                    .action_track_path(&body.descriptor.skin_model_path, action)
+                    .unwrap_or_else(|| action.track_file.clone());
+                let resolution = assets.models.diagnostic_track_resolution(&expected_path);
+                let loaded = body.tracks.get(index).is_some_and(Option::is_some);
+                write_manifest_row(
+                    manifest,
+                    &[
+                        "TRACK".to_owned(),
+                        client_label.to_owned(),
+                        String::new(),
+                        String::new(),
+                        String::new(),
+                        String::new(),
+                        "stck".to_owned(),
+                        String::new(),
+                        class.name().to_owned(),
+                        gender.name().to_owned(),
+                        body_path.clone(),
+                        index.to_string(),
+                        action.name.clone(),
+                        expected_path,
+                        resolution.strategy.to_owned(),
+                        resolution.matched_path.unwrap_or_default(),
+                        resolution.ambiguous.to_string(),
+                        if loaded { "loaded" } else { "missing-or-invalid" }.to_owned(),
+                    ],
+                );
+            }
             writeln!(
                 out,
                 "  SMD: v{}, actions={}, external STCK refs={}, loaded={}, missing/invalid={}",
@@ -1360,6 +1472,174 @@ fn skeleton_status(assets: &mut Assets, path: &str) -> String {
     }
 }
 
+/// Write a TSV row with escaped control characters so client-supplied paths
+/// and action names cannot break the sidecar's row structure.
+fn write_manifest_row(
+    manifest: &mut flate2::write::GzEncoder<Vec<u8>>,
+    cells: &[String],
+) {
+    let row = cells
+        .iter()
+        .map(|cell| {
+            cell.replace('\\\\', "\\\\\\\\")
+                .replace('\\t', "\\\\t")
+                .replace('\\r', "\\\\r")
+                .replace('\\n', "\\\\n")
+        })
+        .collect::<Vec<_>>()
+        .join("\\t");
+    writeln!(manifest, "{row}").unwrap();
+}
+
+/// Append every models.pck directory row to the compressed manifest. This
+/// captures the names, exact offsets and stored/unpacked lengths needed to
+/// inspect a large archive without uploading or copying the archive itself.
+fn append_archive_manifest(
+    out: &mut String,
+    manifest: &mut flate2::write::GzEncoder<Vec<u8>>,
+    selected: &Path,
+    archive: &super::archive::Archive,
+) {
+    let info = archive.diagnostic_archive_info();
+    let version = info
+        .version
+        .map(|value| format!("0x{value:08x}"))
+        .unwrap_or_else(|| "unknown".to_owned());
+    writeln!(
+        out,
+        "models.pck: revision={version}; logical bytes={}; storage={}; directory members={}",
+        info.logical_size,
+        if info.is_split {
+            format!("split across {} piece(s)", info.part_sizes.len())
+        } else {
+            "single file".to_owned()
+        },
+        archive.diagnostic_entries().len()
+    )
+    .unwrap();
+    for (name, size) in &info.part_sizes {
+        writeln!(out, "  package piece: {name} ({size} bytes)").unwrap();
+    }
+
+    let mut normalized_counts = HashMap::<String, usize>::new();
+    for entry in archive.diagnostic_entries() {
+        let normalized = entry.name.replace('\\\\', "/").to_lowercase();
+        *normalized_counts.entry(normalized).or_default() += 1;
+    }
+    let collision_paths = normalized_counts.values().filter(|count| **count > 1).count();
+    writeln!(
+        out,
+        "Archive normalized-path collisions: {collision_paths} path(s); full original names and duplicate counts are in the sidecar."
+    )
+    .unwrap();
+
+    let mut folder_inventory = std::collections::BTreeMap::<
+        String,
+        std::collections::BTreeMap<String, usize>,
+    >::new();
+    for entry in archive.diagnostic_entries() {
+        let normalized = entry.name.replace('\\\\', "/");
+        let mut parts = normalized.split('/');
+        if parts.next() != Some("models")
+            || parts.next() != Some("players")
+            || parts.next() != Some("形象")
+        {
+            continue;
+        }
+        let Some(folder) = parts.next() else {
+            continue;
+        };
+        if folder.is_empty() {
+            continue;
+        }
+        let extension = Path::new(&entry.name)
+            .extension()
+            .and_then(|value| value.to_str())
+            .unwrap_or("(none)")
+            .to_ascii_lowercase();
+        *folder_inventory
+            .entry(folder.to_owned())
+            .or_default()
+            .entry(extension)
+            .or_default() += 1;
+    }
+    if folder_inventory.is_empty() {
+        writeln!(
+            out,
+            "Archive character-folder inventory: no models/players/形象 members."
+        )
+        .unwrap();
+    } else {
+        writeln!(
+            out,
+            "Archive character-folder inventory ({} folders; extension counts):",
+            folder_inventory.len()
+        )
+        .unwrap();
+        for (folder, extensions) in folder_inventory.iter().take(MAX_CHARACTER_FOLDER_EXAMPLES) {
+            let summary = ["ecm", "ski", "bon", "smd", "stck", "dds", "tga"]
+                .iter()
+                .filter_map(|extension| {
+                    extensions
+                        .get(*extension)
+                        .map(|count| format!(".{extension}={count}"))
+                })
+                .collect::<Vec<_>>();
+            writeln!(
+                out,
+                "  {folder}: {}",
+                if summary.is_empty() {
+                    "no recognized rig/texture extensions".to_owned()
+                } else {
+                    summary.join(", ")
+                }
+            )
+            .unwrap();
+        }
+        if folder_inventory.len() > MAX_CHARACTER_FOLDER_EXAMPLES {
+            writeln!(
+                out,
+                "  … {} additional character folder(s) are fully listed in the sidecar.",
+                folder_inventory.len() - MAX_CHARACTER_FOLDER_EXAMPLES
+            )
+            .unwrap();
+        }
+    }
+
+    for entry in archive.diagnostic_entries() {
+        let normalized = entry.name.replace('\\\\', "/").to_lowercase();
+        let extension = Path::new(&entry.name)
+            .extension()
+            .and_then(|value| value.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let duplicate_count = normalized_counts.get(&normalized).copied().unwrap_or(1);
+        write_manifest_row(
+            manifest,
+            &[
+                "MEMBER".to_owned(),
+                selected.display().to_string(),
+                entry.name.clone(),
+                entry.offset.to_string(),
+                entry.compressed.to_string(),
+                entry.size.to_string(),
+                extension,
+                duplicate_count.to_string(),
+                String::new(),
+                String::new(),
+                String::new(),
+                String::new(),
+                String::new(),
+                String::new(),
+                String::new(),
+                String::new(),
+                String::new(),
+                String::new(),
+            ],
+        );
+    }
+}
+
 fn compact(value: &str, max_chars: usize) -> String {
     let one_line = value.replace(['\r', '\n'], " ");
     if one_line.chars().count() <= max_chars {
@@ -1457,6 +1737,18 @@ mod tests {
             events.last().map(|event| event.4.as_str()),
             Some("Client complete")
         );
+    }
+
+    #[test]
+    fn model_manifest_is_a_gzip_tsv_with_archive_and_track_columns() {
+        let report = build_report(&[PathBuf::from("unavailable-client")], |_, _, _, _, _| {});
+        let mut decoder = flate2::read::GzDecoder::new(report.model_manifest.as_slice());
+        let mut contents = String::new();
+        std::io::Read::read_to_string(&mut decoder, &mut contents).unwrap();
+        assert!(contents.starts_with(
+            "record_type\\tclient\\tarchive_member\\tarchive_offset\\tcompressed_bytes"
+        ));
+        assert!(report.text.contains(MANIFEST_NAME));
     }
 
     #[test]
