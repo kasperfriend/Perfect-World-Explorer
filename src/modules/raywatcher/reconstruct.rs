@@ -300,12 +300,15 @@ fn fs(i: VOut) -> FOut {
     var out: FOut;
     if (d <= 1e-6) {
         out.color = vec4<f32>(raster_rgb, 1.0);
-        // Linear-depth RR treats background as the far plane, not the
-        // reversed-Z hardware clear value (zero).
-        out.depth = max(prep_u.flags.w, 1e-3);
-        out.normals = vec4<f32>(0.0, 1.0, 0.0, 1.0);
-        // Background guide: preserve the sky's own low-dynamic-range colour.
-        out.diffuse_albedo = vec4<f32>(clamp(raster_rgb, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
+        // Match NVIDIA's RR sample: sky is represented by FP16 max linear
+        // depth and has no geometric normal/roughness guide.
+        out.depth = 65504.0;
+        out.normals = vec4<f32>(0.0);
+        // Keep sky chroma as a bounded diffuse demodulation guide without
+        // clipping HDR highlights.
+        let sky_peak = max(max(raster_rgb.r, raster_rgb.g), max(raster_rgb.b, 1e-7));
+        let sky_diffuse = raster_rgb / (sky_peak + 1.0);
+        out.diffuse_albedo = vec4<f32>(clamp(sky_diffuse, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
         out.specular_albedo = vec4<f32>(0.0, 0.0, 0.0, 1.0);
         out.hit_distance = 0.0;
         out.motion = vec4<f32>(mv_px, 0.0, 0.0);
@@ -1694,7 +1697,9 @@ mod dlss_rr_guide_contract_tests {
     fn rr_uses_linear_view_depth_and_two_channel_motion() {
         let source = include_str!("reconstruct.rs");
         assert!(PREP_SHADER.contains("prep_u.inv_view_to_clip * vec4<f32>(depth_ndc, d, 1.0)"));
-        assert!(PREP_SHADER.contains("out.depth = max(prep_u.flags.w, 1e-3);"));
+        assert!(PREP_SHADER.contains("out.depth = 65504.0;"));
+        assert!(PREP_SHADER.contains("out.normals = vec4<f32>(0.0);"));
+        assert!(PREP_SHADER.contains("let sky_diffuse = raster_rgb / (sky_peak + 1.0);"));
         assert!(source.contains("const NGX_DEPTH_TYPE_LINEAR: u32 = 0;"));
         assert!(source.contains("params.set_u32(P_USE_HW_DEPTH, NGX_DEPTH_TYPE_LINEAR);"));
         assert!(source.contains("const P_GBUFFER_ROUGHNESS: &str = \"GBuffer.Roughness\";"));
