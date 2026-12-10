@@ -2162,6 +2162,150 @@ fn write_skin_error_row(
     );
 }
 
+/// Record the skin paths selected by the ECM separately from the SMD's
+/// available-skin menu. AddiSkinPath is authoritative when present; the SMD
+/// list becomes the fallback selection only when that ECM field is empty.
+fn append_model_skin_reference_manifest(
+    manifest: &mut flate2::write::GzEncoder<Vec<u8>>,
+    client_label: &str,
+    class_label: &str,
+    gender_label: &str,
+    model_path: &str,
+    asset: &ModelAsset,
+    archive: &super::archive::Archive,
+) {
+    let smd_dir = asset
+        .descriptor
+        .skin_model_path
+        .rsplit_once('/')
+        .map(|parent| parent.0.to_owned());
+    let descriptor_selects_skins = !asset.descriptor.additional_skins.is_empty();
+
+    if descriptor_selects_skins {
+        for (index, reference) in asset.descriptor.additional_skins.iter().enumerate() {
+            let full = crate::ecmodel::normalize(reference);
+            let primary = if full.starts_with("models/") {
+                full.clone()
+            } else {
+                format!("models/{full}")
+            };
+            let leaf = full.rsplit('/').next().unwrap_or(full.as_str());
+            let beside_smd = smd_dir
+                .as_ref()
+                .map(|directory| crate::ecmodel::normalize(&format!("{directory}/{leaf}")));
+            let primary_exists = archive.contains(&primary);
+            let beside_exists = beside_smd
+                .as_deref()
+                .is_some_and(|candidate| archive.contains(candidate));
+            write_manifest_row(
+                manifest,
+                &[
+                    "ECM_SKIN_REF".to_owned(),
+                    client_label.to_owned(),
+                    primary.clone(),
+                    String::new(),
+                    String::new(),
+                    String::new(),
+                    "ski".to_owned(),
+                    String::new(),
+                    class_label.to_owned(),
+                    gender_label.to_owned(),
+                    model_path.to_owned(),
+                    index.to_string(),
+                    reference.clone(),
+                    beside_smd.clone().unwrap_or_default(),
+                    "authoritative AddiSkinPath".to_owned(),
+                    if primary_exists {
+                        primary.clone()
+                    } else if beside_exists {
+                        beside_smd.clone().unwrap_or_default()
+                    } else {
+                        String::new()
+                    },
+                    "false".to_owned(),
+                    format!(
+                        "primary_exists={primary_exists};smd_directory_fallback_exists={beside_exists};smd_skin_menu_count={}",
+                        asset.model.skins.len()
+                    ),
+                ],
+            );
+        }
+        for (index, reference) in asset.model.skins.iter().enumerate() {
+            let resolved = resolve_smd_skin_reference(&asset.descriptor.skin_model_path, reference);
+            write_manifest_row(
+                manifest,
+                &[
+                    "SMD_SKIN_MENU".to_owned(),
+                    client_label.to_owned(),
+                    resolved.clone(),
+                    String::new(),
+                    String::new(),
+                    String::new(),
+                    "ski".to_owned(),
+                    String::new(),
+                    class_label.to_owned(),
+                    gender_label.to_owned(),
+                    model_path.to_owned(),
+                    index.to_string(),
+                    reference.clone(),
+                    String::new(),
+                    "menu only; ECM AddiSkinPath takes precedence".to_owned(),
+                    if archive.contains(&resolved) {
+                        resolved
+                    } else {
+                        String::new()
+                    },
+                    "false".to_owned(),
+                    "not the selected skin list for this ECM".to_owned(),
+                ],
+            );
+        }
+    } else {
+        for (index, reference) in asset.model.skins.iter().enumerate() {
+            let resolved = resolve_smd_skin_reference(&asset.descriptor.skin_model_path, reference);
+            write_manifest_row(
+                manifest,
+                &[
+                    "SMD_SKIN_REF".to_owned(),
+                    client_label.to_owned(),
+                    resolved.clone(),
+                    String::new(),
+                    String::new(),
+                    String::new(),
+                    "ski".to_owned(),
+                    String::new(),
+                    class_label.to_owned(),
+                    gender_label.to_owned(),
+                    model_path.to_owned(),
+                    index.to_string(),
+                    reference.clone(),
+                    String::new(),
+                    "selected fallback; ECM AddiSkinPath is empty".to_owned(),
+                    if archive.contains(&resolved) {
+                        resolved
+                    } else {
+                        String::new()
+                    },
+                    "false".to_owned(),
+                    format!("skin_model={}", asset.descriptor.skin_model_path),
+                ],
+            );
+        }
+    }
+}
+
+fn resolve_smd_skin_reference(skin_model_path: &str, reference: &str) -> String {
+    let normalized = crate::ecmodel::normalize(reference);
+    if normalized.starts_with("models/") {
+        normalized
+    } else {
+        let parent = skin_model_path
+            .rsplit_once('/')
+            .map_or("", |path| path.0);
+        crate::ecmodel::normalize(&format!("{parent}/{normalized}"))
+    }
+}
+
 /// Export only the structural metadata decoded by the existing ECM/SMD/BON/STCK
 /// readers. Keyframe values and vertex/texture payloads stay in models.pck.
 fn append_model_structure_manifest(
@@ -2175,6 +2319,15 @@ fn append_model_structure_manifest(
     warnings: &[String],
 ) {
     let skeleton = &asset.skeleton;
+    append_model_skin_reference_manifest(
+        manifest,
+        client_label,
+        class_label,
+        gender_label,
+        model_path,
+        asset,
+        archive,
+    );
     write_manifest_row(
         manifest,
         &[
@@ -2196,7 +2349,7 @@ fn append_model_structure_manifest(
             String::new(),
             String::new(),
             format!(
-                "start={};end={};fps={};bones={};joints={};hooks={};embedded_tracks={};SMD_v={}",
+                "start={};end={};fps={};bones={};joints={};hooks={};embedded_tracks={};SMD_v={};ECM_AddiSkinPath={};SMD_skin_menu={}",
                 skeleton.start,
                 skeleton.end,
                 skeleton.fps,
@@ -2204,7 +2357,9 @@ fn append_model_structure_manifest(
                 skeleton.joints.len(),
                 skeleton.hooks.len(),
                 skeleton.embedded_tracks.len(),
-                asset.model.version
+                asset.model.version,
+                asset.descriptor.additional_skins.len(),
+                asset.model.skins.len()
             ),
         ],
     );
