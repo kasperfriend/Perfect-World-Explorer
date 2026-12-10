@@ -6074,6 +6074,7 @@ impl RaywatcherGpu {
             raster: self.raster_copy.as_ref().map(|r| &r.3),
             layered,
             scene_albedo_gain: self.last_scene_albedo_gain,
+            far: params.far,
             motion,
             motion_coverage,
             prev_vp_inv_vp,
