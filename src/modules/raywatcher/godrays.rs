@@ -720,16 +720,21 @@ mod gpu {
                 self.previous_view_projection = None;
                 self.previous_sources = Some(sources);
                 if frame.frame % 60 == 0 {
-                    crate::diag!(
-                        TimingFrame,
-                        "[Raywatcher][GodRays] source gated frame={} sun_visible={} sun_dir_y={:.3} active_light_y={:.3} active_light_intensity={:.3} moon_visible={} moon_dir_y={:.3} moon_enabled={}",
+                    eprintln!(
+                        "[Raywatcher][GodRays] SOURCE_GATED frame={} native_sun_visible={} tracked_sun=({:.3},{:.3},{:.3}) active_light=({:.3},{:.3},{:.3}) active_light_intensity={:.3} moon_visible={} moon_dir=({:.3},{:.3},{:.3}) moon_enabled={}",
                         frame.frame,
                         frame.celestial_shafts.sun_visible,
-                        sun_geometry_direction.y,
+                        frame.celestial_shafts.sun_direction.x,
+                        frame.celestial_shafts.sun_direction.y,
+                        frame.celestial_shafts.sun_direction.z,
+                        frame.sun.direction.x,
                         frame.sun.direction.y,
+                        frame.sun.direction.z,
                         frame.sun.intensity,
                         frame.celestial_shafts.moon_visible,
+                        moon_geometry_direction.x,
                         moon_geometry_direction.y,
+                        moon_geometry_direction.z,
                         settings.godrays_moon_enabled
                     );
                 }
@@ -993,9 +998,8 @@ mod gpu {
             self.previous_source_radiance = Some((sun_radiance, moon_radiance));
             self.active = true;
             if frame.frame % 60 == 0 {
-                crate::diag!(
-                    TimingFrame,
-                    "[Raywatcher][GodRays] frame={} encode_cpu_ms={:.3} march=exponential steps={} resolution={}x{} distance={:.0} intensity={:.2} sun={} sun_fallback={} sun_luma={:.3} sun_map={} moon={} moon_map={}",
+                eprintln!(
+                    "[Raywatcher][GodRays] ACTIVE frame={} encode_cpu_ms={:.3} steps={} resolution={}x{} distance={:.0} intensity={:.2} density={:.6} medium_height={:.1} camera_y={:.1} sun={} sun_fallback={} sun_dir=({:.3},{:.3},{:.3}) sun_luma={:.3} sun_map={} moon={} moon_dir_y={:.3} moon_luma={:.3} moon_map={}",
                     frame.frame,
                     encode_started.elapsed().as_secs_f64() * 1000.0,
                     settings.godrays_quality.steps(),
@@ -1003,11 +1007,19 @@ mod gpu {
                     hh,
                     effective_volume_distance(settings.godrays_max_distance),
                     settings.godrays_intensity,
+                    settings.godrays_medium_density,
+                    settings.godrays_medium_height,
+                    frame.eye.y,
                     sun_on,
                     sun_fallback,
+                    sun_geometry_direction.x,
+                    sun_geometry_direction.y,
+                    sun_geometry_direction.z,
                     sun_radiance.length(),
                     sun_visibility_map_valid,
                     moon_on,
+                    moon_geometry_direction.y,
+                    moon_radiance.length(),
                     moon_visibility_map_valid
                 );
             }
@@ -1144,7 +1156,11 @@ fn dynamic_tap_visibility(stored_depth:f32,sample_depth:f32)->f32{
  return select(0.0,1.0,stored_depth>=1.0||sample_depth>=stored_depth*p.config.y);
 }
 fn static_visibility(map_tex:texture_2d<f32>,uv:vec2<f32>,depth:f32,angular_radius:f32)->vec3<f32>{
-  if(any(uv<vec2<f32>(0.0))||any(uv>vec2<f32>(1.0))){return vec3<f32>(0.0);}
+  // The light-space texture is finite. Outside its footprint no occluder
+  // data exists, so retain the unshadowed scattering baseline rather than
+  // incorrectly declaring all volume samples black. Real BVH visibility is
+  // still applied everywhere covered by the map.
+  if(any(uv<vec2<f32>(0.0))||any(uv>vec2<f32>(1.0))){return vec3<f32>(1.0,0.0,0.0);}
   let dim=vec2<i32>(textureDimensions(map_tex));
   let pos=uv*vec2<f32>(dim)-vec2<f32>(0.5);
   let base=vec2<i32>(floor(pos));let f=fract(pos);let last=dim-vec2<i32>(1);
@@ -1184,7 +1200,10 @@ fn static_visibility(map_tex:texture_2d<f32>,uv:vec2<f32>,depth:f32,angular_radi
   return vec3<f32>(mix(filtered_average,nearest,edge*nearest_mix)*fade,contrast*fade,penumbra_factor*fade);
 }
 fn dynamic_visibility(tex:texture_depth_2d,uv:vec2<f32>,depth:f32,angular_radius:f32)->vec3<f32>{
-  if(any(uv<vec2<f32>(0.0))||any(uv>vec2<f32>(1.0))){return vec3<f32>(0.0);}
+  // Dynamic depth is only valid inside the same finite light-space footprint.
+  // Outside it, keep the static/unoccluded baseline instead of suppressing the
+  // complete celestial source.
+  if(any(uv<vec2<f32>(0.0))||any(uv>vec2<f32>(1.0))){return vec3<f32>(1.0,0.0,0.0);}
   let dim=vec2<i32>(textureDimensions(tex));let pos=uv*vec2<f32>(dim)-vec2<f32>(0.5);
   let base=vec2<i32>(floor(pos));let f=fract(pos);let last=dim-vec2<i32>(1);
   var average=0.0;var weight_sum=0.0;var penumbra=0.0;
@@ -1329,7 +1348,7 @@ fn godray_march(@builtin(global_invocation_id) id:vec3<u32>){
    let sun_scattering=sun_phase_primary*sharp*primary_weight
        +sun_phase_mid*mid*mid_weight
        +sun_phase_broad*broad*broad_weight;
-   source+=p.sun_colour.rgb*sun_horizon*sun_scattering*0.72;
+   source+=p.sun_colour.rgb*sun_horizon*sun_scattering*1.10;
   }
   if(p.quality.w!=0u){
    let muv=moon_uv_origin+moon_uv_step*t;
