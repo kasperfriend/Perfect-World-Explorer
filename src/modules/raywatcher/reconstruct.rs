@@ -1586,6 +1586,6 @@ mod dlss_rr_guide_tests {
     #[test]
     fn specular_hit_distance_is_converted_back_to_world_units() {
         assert!(PREP_SHADER.contains("r.a * max(prep_u.flags.w, 1e-3)"));
-        assert!(PREP_SHADER.contains("inputs.far.max(1e-3)"));
+        assert!(include_str!("reconstruct.rs").contains("inputs.far.max(1e-3)"));
     }
 }
