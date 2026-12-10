@@ -5533,8 +5533,9 @@ impl RaywatcherGpu {
                         settings.canopy_resolution_scale,
                     )
                 });
-                // Ambient fog is independent of the compute BVH. Canopy and
-                // godray directional shafts remain gated by static visibility.
+                // Ambient fog is independent of the compute BVH. Canopy's
+                // directional shafts require visibility maps; god rays fall back
+                // to unoccluded scattering while those maps are unavailable.
                 canopy.record(
                     device,
                     queue,
