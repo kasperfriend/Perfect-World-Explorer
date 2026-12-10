@@ -2552,8 +2552,10 @@ mod imp {
             // copy on the first call just like the sky and terrain inputs;
             // otherwise trace() would incorrectly transition this COMMON
             // resource from COPY_DEST even when reflections and GI start off.
-            let force_screen =
-                super::should_copy_dxr_input(self.targets.wgpu_tracked_copy_dst, copy_screen_raster);
+            let force_screen = super::should_copy_dxr_input(
+                self.targets.wgpu_tracked_copy_dst,
+                copy_screen_raster,
+            );
             let force_sky =
                 super::should_copy_dxr_input(self.targets.wgpu_tracked_copy_dst, copy_sky_env);
             let force_terrain =
