@@ -99,17 +99,28 @@ independently authenticated executable versions.
   | v585 | 13,043 | 12,173 | 870 |
 
   The 1.8.4/v585 Blademaster Female is the standout failure: **0 of 778**
-  external references load, even though its body rig and drawable meshes
-  prepare successfully. The same archive inventory contains 194,456
-  `.stck` members, so this is not a general lack of animation files; the
-  authored action paths fail to identify the intended members. The code now
-  tries the exact path, a unique parent-directory/filename suffix, a basename
-  unique inside the same mapped character folder's `tcks*` directory, and
-  finally a basename unique in the entire archive. Each fallback refuses
-  ambiguous candidates, and the normal STCK parser still validates the joint
-  count before using a clip. The supplied diagnostics predate the
-  class-folder-scoped fallback; a fresh scan is required before claiming any
-  recovery count.
+  external references loaded in the supplied report, even though its body rig
+  and drawable meshes prepare successfully. The archive contains 194,456
+  `.stck` members, so this is not a general absence of animation files. The
+  manifest exposed a dangerous false match: an action requested from
+  `tcks_武侠女` was being borrowed from the sibling `tcks_武侠女ex` folder.
+  The two folders are separate rig variants; basename uniqueness at class
+  scope is not proof of animation compatibility.
+
+  Character-rig resolution is now deliberately stricter: exact archive/loose
+  path first, then a unique fallback only inside the same
+  `models/players/形象/<character>/tcks_*` directory leaf. Character-rig
+  lookups no longer use a directory+filename suffix from another character or
+  a globally unique basename from another class/face rig. Those candidates are
+  reported as rejected rather than treated as successful resolutions.
+  Non-character STCK lookups retain their suffix/global fallback. The STCK
+  parser still validates the track data and exact joint count after lookup.
+
+  The new manifest adds each failed action's actual read/parse/validation error
+  from `ModelAsset`, rather than collapsing all failures into
+  `missing-or-invalid`. A fresh report from the current branch is required to
+  measure the post-fix result; the uploaded manifest is the evidence for the
+  false-match diagnosis, not a post-fix recovery count.
 
 - **Catalogue-dependent equipment:** the newly supplied v10 (`1.3.1`) raw
   binary now passes a complete 119-section walk to exact EOF, including 3,325
