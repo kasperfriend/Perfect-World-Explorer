@@ -101,7 +101,9 @@ impl Archive {
             .to_owned();
         part_sizes.push((
             base_name,
-            fs::metadata(path).map(|metadata| metadata.len()).unwrap_or(0),
+            fs::metadata(path)
+                .map(|metadata| metadata.len())
+                .unwrap_or(0),
         ));
         for index in 1..=package.continuation_count() {
             if let Some(part_path) = package.continuation_path(index) {
@@ -670,9 +672,8 @@ mod tests {
             root: None,
             label: "models.pck".into(),
         };
-        let result = archive.diagnostic_track_resolution(
-            "models/players/形象/武侠女/动作/tcks_action/run.stck",
-        );
+        let result = archive
+            .diagnostic_track_resolution("models/players/形象/武侠女/动作/tcks_action/run.stck");
         assert_eq!(result.strategy, "unique character-folder basename");
         assert_eq!(
             result.matched_path.as_deref(),
@@ -712,9 +713,8 @@ mod tests {
             root: None,
             label: "models.pck".into(),
         };
-        let result = archive.diagnostic_track_resolution(
-            "models/players/形象/武侠女/头部/tcks_alt/run.stck",
-        );
+        let result = archive
+            .diagnostic_track_resolution("models/players/形象/武侠女/头部/tcks_alt/run.stck");
         assert!(result.ambiguous);
         assert!(result.matched_path.is_none());
         assert_eq!(result.strategy, "ambiguous character-folder basename");
