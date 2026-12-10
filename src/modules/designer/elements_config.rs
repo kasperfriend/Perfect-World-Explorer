@@ -64,6 +64,53 @@ pub(crate) fn has_bundled_layout(version: u32) -> bool {
         .unwrap_or(false)
 }
 
+/// Probe an unknown revision against nearby known table *framing* without
+/// trusting any of their record-field offsets. The candidate's header is
+/// substituted only in memory and all field decoders are disabled; a result is
+/// accepted solely when every table, special block, conversation record and
+/// byte through EOF follows the candidate framing exactly.
+pub(crate) fn structural_probe(bytes: &[u8], version: u32) -> String {
+    let templates: &[u32] = match version {
+        340 => &[268],
+        531 => &[402, 585],
+        _ => return format!("no structural probe is configured for elements.data v{version}"),
+    };
+    let mut failures = Vec::new();
+    for template_version in templates {
+        let layouts = match layouts_for(*template_version) {
+            Ok(layouts) => layouts,
+            Err(error) => {
+                failures.push(format!("v{template_version}: {error}"));
+                continue;
+            }
+        };
+        for mut layout in layouts {
+            let template_name = layout.variant.clone();
+            layout.version = version;
+            layout.variant = format!("{template_name} structural-only probe for v{version}");
+            for table in &mut layout.tables {
+                table.fields.clear();
+            }
+            match parse_with_layout(bytes, &layout) {
+                Ok(_) => {
+                    return format!(
+                        "structure-only probe PASSED: v{version} exactly matches the v{template_version} table framing ({} tables, {:?} lists) through EOF. Catalogue fields are NOT validated or enabled by this result.",
+                        layout.table_count, layout.read_mode
+                    );
+                }
+                Err(error) => failures.push(format!(
+                    "v{template_version} ({} tables, {:?}): {error}",
+                    layout.table_count, layout.read_mode
+                )),
+            }
+        }
+    }
+    format!(
+        "no known structural template reached exact EOF for v{version}; {}",
+        failures.into_iter().take(3).collect::<Vec<_>>().join(" | ")
+    )
+}
+
 pub(crate) fn parse_tables(bytes: &[u8], version: u32) -> Result<ParsedTables, String> {
     let layouts = layouts_for(version)?;
     if layouts.is_empty() {
@@ -1193,6 +1240,21 @@ fn synthetic_file_with_conversation(layout: &Layout) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn structure_only_probe_reuses_known_framing_without_field_decoding() {
+        let mut v340 = layouts_for(268).unwrap().remove(0);
+        let mut v340_bytes = synthetic_file_with_conversation(&v340);
+        v340_bytes[..4].copy_from_slice(&(0x3000_0000u32 | 340).to_le_bytes());
+        let v340_result = structural_probe(&v340_bytes, 340);
+        assert!(v340_result.contains("PASSED"), "{v340_result}");
+
+        let mut v531 = layouts_for(585).unwrap().remove(0);
+        let mut v531_bytes = synthetic_file_with_conversation(&v531);
+        v531_bytes[..4].copy_from_slice(&(0x3000_0000u32 | 531).to_le_bytes());
+        let v531_result = structural_probe(&v531_bytes, 531);
+        assert!(v531_result.contains("PASSED"), "{v531_result}");
+    }
 
     #[test]
     fn every_bundled_layout_consumes_special_subtype_rows_and_reaches_eof() {
