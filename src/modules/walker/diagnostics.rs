@@ -1183,7 +1183,7 @@ fn append_character_rig(
                         resolution.strategy.to_owned(),
                         resolution.matched_path.unwrap_or_default(),
                         resolution.ambiguous.to_string(),
-                        if loaded { "loaded" } else { "missing-or-invalid" }.to_owned(),
+                        String::from(if loaded { "loaded" } else { "missing-or-invalid" }),
                     ],
                 );
             }
@@ -1481,13 +1481,13 @@ fn write_manifest_row(
     let row = cells
         .iter()
         .map(|cell| {
-            cell.replace('\\\\', "\\\\\\\\")
-                .replace('\\t', "\\\\t")
-                .replace('\\r', "\\\\r")
-                .replace('\\n', "\\\\n")
+            cell.replace('\\', "\\\\")
+                .replace('\t', "\\t")
+                .replace('\r', "\\r")
+                .replace('\n', "\\n")
         })
         .collect::<Vec<_>>()
-        .join("\\t");
+        .join("\t");
     writeln!(manifest, "{row}").unwrap();
 }
 
@@ -1746,7 +1746,7 @@ mod tests {
         let mut contents = String::new();
         std::io::Read::read_to_string(&mut decoder, &mut contents).unwrap();
         assert!(contents.starts_with(
-            "record_type\\tclient\\tarchive_member\\tarchive_offset\\tcompressed_bytes"
+            "record_type\tclient\tarchive_member\tarchive_offset\tcompressed_bytes"
         ));
         assert!(report.text.contains(MANIFEST_NAME));
     }
