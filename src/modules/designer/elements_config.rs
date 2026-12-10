@@ -113,7 +113,9 @@ fn probe_self_describing_sized_lists(bytes: &[u8], version: u32) -> Result<Strin
         if tag == 0xab76_89dd || tag == 0xee35_679f {
             let end = skip_variable_block(bytes, offset, tag == 0xab76_89dd)?;
             if end <= offset {
-                return Err(format!("exporter control block at {offset} did not advance"));
+                return Err(format!(
+                    "exporter control block at {offset} did not advance"
+                ));
             }
             offset = end;
             controls += 1;
@@ -214,7 +216,9 @@ fn probe_self_describing_mppc_lists(bytes: &[u8], version: u32) -> Result<String
         if tag == 0xab76_89dd || tag == 0xee35_679f {
             let end = skip_variable_block(bytes, offset, tag == 0xab76_89dd)?;
             if end <= offset {
-                return Err(format!("MPPC exporter control block at {offset} did not advance"));
+                return Err(format!(
+                    "MPPC exporter control block at {offset} did not advance"
+                ));
             }
             offset = end;
             controls += 1;
@@ -270,9 +274,7 @@ fn probe_self_describing_mppc_lists(bytes: &[u8], version: u32) -> Result<String
             ));
         }
 
-        rows = rows
-            .checked_add(count)
-            .ok_or("MPPC row count overflow")?;
+        rows = rows.checked_add(count).ok_or("MPPC row count overflow")?;
         packed_bytes = packed_bytes
             .checked_add(declared_bytes)
             .ok_or("MPPC payload total overflow")?;
@@ -306,9 +308,7 @@ pub(crate) fn structural_probe(bytes: &[u8], version: u32) -> String {
     let result = match version {
         340 => probe_self_describing_sized_lists(bytes, version),
         531 => probe_self_describing_mppc_lists(bytes, version),
-        _ => {
-            return format!("no structural probe is configured for elements.data v{version}")
-        }
+        _ => return format!("no structural probe is configured for elements.data v{version}"),
     };
     match result {
         Ok(report) => report,
