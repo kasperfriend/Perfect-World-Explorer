@@ -1407,10 +1407,10 @@ fn append_candidate_character_models(
         if !normalized.starts_with("models/players/形象/") {
             continue;
         }
-        if Path::new(&normalized)
+        if !Path::new(&normalized)
             .extension()
             .and_then(|extension| extension.to_str())
-            .is_none_or(|extension| !extension.eq_ignore_ascii_case("ecm"))
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("ecm"))
         {
             continue;
         }
@@ -1506,18 +1506,20 @@ fn append_candidate_character_models(
                             "SMD v{} / BON v{}",
                             model.model.version, model.skeleton.version
                         ),
-                        model.model.skeleton.clone(),
                         String::new(),
-                        model.descriptor.skin_model_path.clone(),
+                        String::new(),
+                        String::new(),
                         String::new(),
                         format!(
-                            "parsed;bones={};joints={};hooks={};actions={};external_tracks={};loaded={}",
+                            "parsed;bones={};joints={};hooks={};actions={};external_tracks={};loaded={};smd_skeleton={};skin_model={}",
                             model.skeleton.bones.len(),
                             model.skeleton.joints.len(),
                             model.skeleton.hooks.len(),
                             model.model.actions.len(),
                             external,
-                            loaded
+                            loaded,
+                            model.model.skeleton,
+                            model.descriptor.skin_model_path
                         ),
                     ],
                 );
