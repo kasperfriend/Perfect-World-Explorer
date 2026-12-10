@@ -8,8 +8,31 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
+#[derive(Clone, Debug, Default)]
+pub struct DiagnosticArchiveInfo {
+    /// PCK trailer revision (for example, 0x0002_0003).
+    pub version: Option<u32>,
+    /// Logical size including any .pkx continuation pieces.
+    pub logical_size: u64,
+    pub is_split: bool,
+    /// File name and physical byte length for each PCK piece.
+    pub part_sizes: Vec<(String, u64)>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TrackDiagnosticResolution {
+    /// Exact archive, exact loose file, unique suffix, class-folder basename,
+    /// global basename, ambiguous fallback, or missing.
+    pub strategy: &'static str,
+    /// The actual member selected by a unique resolution.
+    pub matched_path: Option<String>,
+    pub ambiguous: bool,
+}
+
 pub struct Archive {
     package: Option<pck::Package>,
+    diagnostic_info: DiagnosticArchiveInfo,
+    diagnostic_entries: Vec<pck::Entry>,
     entries: HashMap<String, pck::Entry>,
     /// Unique (parent-directory, filename) suffixes for external STCK clips.
     /// A None value means more than one archive path shares that suffix.
@@ -45,6 +68,8 @@ impl Archive {
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Self {
                 package: None,
+                diagnostic_info: DiagnosticArchiveInfo::default(),
+                diagnostic_entries: Vec::new(),
                 entries: HashMap::new(),
                 track_suffixes: HashMap::new(),
                 track_names: HashMap::new(),
@@ -65,9 +90,45 @@ impl Archive {
         path: &Path,
         root: Option<PathBuf>,
     ) -> Result<Self, String> {
-        let entries: HashMap<String, pck::Entry> = package
-            .directory()?
-            .into_iter()
+        let version = package.version().ok();
+        let logical_size = package.len();
+        let is_split = package.is_split();
+        let mut part_sizes = Vec::with_capacity(1 + package.continuation_count());
+        let base_name = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("models.pck")
+            .to_owned();
+        part_sizes.push((
+            base_name,
+            fs::metadata(path).map(|metadata| metadata.len()).unwrap_or(0),
+        ));
+        for index in 1..=package.continuation_count() {
+            if let Some(part_path) = package.continuation_path(index) {
+                let name = part_path
+                    .file_name()
+                    .and_then(|value| value.to_str())
+                    .unwrap_or("models.pkx")
+                    .to_owned();
+                let size = fs::metadata(&part_path)
+                    .map(|metadata| metadata.len())
+                    .unwrap_or(0);
+                part_sizes.push((name, size));
+            }
+        }
+        let diagnostic_info = DiagnosticArchiveInfo {
+            version,
+            logical_size,
+            is_split,
+            part_sizes,
+        };
+        // Preserve the original directory rows for the diagnostic manifest.
+        // The runtime map below intentionally normalizes lookups; retaining this
+        // vector lets the report expose duplicate/case-colliding archive names.
+        let diagnostic_entries = package.directory()?;
+        let entries: HashMap<String, pck::Entry> = diagnostic_entries
+            .iter()
+            .cloned()
             .map(|entry| (ecmodel::normalize(&entry.name), entry))
             .collect();
         let mut track_suffixes = HashMap::new();
@@ -80,6 +141,8 @@ impl Archive {
         }
         Ok(Self {
             package: Some(package),
+            diagnostic_info,
+            diagnostic_entries,
             entries,
             track_suffixes,
             track_names,
@@ -200,6 +263,99 @@ impl Archive {
                         }
                     }
                 }
+            }
+        }
+    }
+
+    /// Metadata for the opened package, including split continuations.
+    pub fn diagnostic_archive_info(&self) -> &DiagnosticArchiveInfo {
+        &self.diagnostic_info
+    }
+
+    /// Original directory records, in package order, without discarding
+    /// duplicate normalized names. No member payload is read by this accessor.
+    pub fn diagnostic_entries(&self) -> &[pck::Entry] {
+        &self.diagnostic_entries
+    }
+
+    /// Explain which exact/fallback rule would satisfy an external STCK path.
+    /// This follows the same precedence as Designer::Assets::read and never
+    /// chooses an ambiguous basename.
+    pub fn diagnostic_track_resolution(&self, path: &str) -> TrackDiagnosticResolution {
+        let normalized = ecmodel::normalize(path);
+        if self.entries.contains_key(&normalized) {
+            return TrackDiagnosticResolution {
+                strategy: "exact archive path",
+                matched_path: Some(normalized),
+                ambiguous: false,
+            };
+        }
+        if self
+            .loose_path(&normalized)
+            .is_some_and(|candidate| candidate.is_file())
+        {
+            return TrackDiagnosticResolution {
+                strategy: "exact loose file",
+                matched_path: Some(normalized),
+                ambiguous: false,
+            };
+        }
+
+        let mut ambiguous_strategy = None;
+        if let Some(key) = track_suffix_key(&normalized) {
+            match self.track_suffixes.get(&key) {
+                Some(Some(candidate)) => {
+                    return TrackDiagnosticResolution {
+                        strategy: "unique directory + filename",
+                        matched_path: Some(candidate.clone()),
+                        ambiguous: false,
+                    };
+                }
+                Some(None) => ambiguous_strategy = Some("ambiguous directory + filename"),
+                _ => {}
+            }
+        }
+        if let Some(key) = track_class_name_key(&normalized) {
+            match self.track_class_names.get(&key) {
+                Some(Some(candidate)) => {
+                    return TrackDiagnosticResolution {
+                        strategy: "unique character-folder basename",
+                        matched_path: Some(candidate.clone()),
+                        ambiguous: false,
+                    };
+                }
+                Some(None) => {
+                    ambiguous_strategy = Some("ambiguous character-folder basename");
+                }
+                _ => {}
+            }
+        }
+        if let Some(key) = track_name_key(&normalized) {
+            match self.track_names.get(&key) {
+                Some(Some(candidate)) => {
+                    return TrackDiagnosticResolution {
+                        strategy: "unique global basename",
+                        matched_path: Some(candidate.clone()),
+                        ambiguous: false,
+                    };
+                }
+                Some(None) => {
+                    ambiguous_strategy = Some("ambiguous global basename");
+                }
+                _ => {}
+            }
+        }
+        if let Some(strategy) = ambiguous_strategy {
+            TrackDiagnosticResolution {
+                strategy,
+                matched_path: None,
+                ambiguous: true,
+            }
+        } else {
+            TrackDiagnosticResolution {
+                strategy: "missing",
+                matched_path: None,
+                ambiguous: false,
             }
         }
     }
@@ -492,6 +648,74 @@ mod tests {
         index_track_name(&mut index, "models/players/class-b/tcks_class-b/ex_ok.stck");
         assert_eq!(index.get("ex_ok.stck"), Some(&None));
         assert!(track_name_key("models/players/class-a/body.smd").is_none());
+    }
+
+    #[test]
+    fn diagnostic_track_resolution_reports_the_same_safe_class_fallback() {
+        let mut track_class_names = HashMap::new();
+        index_track_class_name(
+            &mut track_class_names,
+            "models/players/形象/武侠女/躯干/tcks_武侠女/run.stck",
+        );
+        let archive = Archive {
+            package: None,
+            diagnostic_info: DiagnosticArchiveInfo::default(),
+            diagnostic_entries: Vec::new(),
+            entries: HashMap::new(),
+            track_suffixes: HashMap::new(),
+            track_names: HashMap::new(),
+            track_class_names,
+            root: None,
+            label: "models.pck".into(),
+        };
+        let result = archive.diagnostic_track_resolution(
+            "models/players/形象/武侠女/动作/tcks_武侠女/run.stck",
+        );
+        assert_eq!(result.strategy, "unique character-folder basename");
+        assert_eq!(
+            result.matched_path.as_deref(),
+            Some("models/players/形象/武侠女/躯干/tcks_武侠女/run.stck")
+        );
+        assert!(!result.ambiguous);
+    }
+
+    #[test]
+    fn diagnostic_track_resolution_keeps_ambiguous_names_unresolved() {
+        let mut track_class_names = HashMap::new();
+        index_track_class_name(
+            &mut track_class_names,
+            "models/players/形象/武侠女/躯干/tcks_武侠女/run.stck",
+        );
+        index_track_class_name(
+            &mut track_class_names,
+            "models/players/形象/武侠女/动作/tcks_武侠女/run.stck",
+        );
+        let mut track_names = HashMap::new();
+        index_track_name(
+            &mut track_names,
+            "models/players/形象/武侠女/躯干/tcks_武侠女/run.stck",
+        );
+        index_track_name(
+            &mut track_names,
+            "models/players/形象/武侠女/动作/tcks_武侠女/run.stck",
+        );
+        let archive = Archive {
+            package: None,
+            diagnostic_info: DiagnosticArchiveInfo::default(),
+            diagnostic_entries: Vec::new(),
+            entries: HashMap::new(),
+            track_suffixes: HashMap::new(),
+            track_names,
+            track_class_names,
+            root: None,
+            label: "models.pck".into(),
+        };
+        let result = archive.diagnostic_track_resolution(
+            "models/players/形象/武侠女/头部/tcks_武侠女/run.stck",
+        );
+        assert!(result.ambiguous);
+        assert!(result.matched_path.is_none());
+        assert_eq!(result.strategy, "ambiguous character-folder basename");
     }
 
     #[test]
