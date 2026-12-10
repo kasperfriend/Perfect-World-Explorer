@@ -70,7 +70,7 @@ pub(crate) fn has_bundled_layout(version: u32) -> bool {
 fn probe_self_describing_sized_lists(bytes: &[u8], version: u32) -> Result<String, String> {
     validate_probe_header(bytes, version)?;
     let mut offset = skip_header_control(bytes, 4, ReadMode::SizedLists)?;
-    let mut table_ids = std::collections::BTreeSet::new();
+    let mut table_ids = std::collections::BTreeSet::<u32>::new();
     let mut rows = 0usize;
     let mut empty_tables = 0usize;
     let mut controls = 0usize;
