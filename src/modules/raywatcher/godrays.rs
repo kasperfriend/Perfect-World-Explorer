@@ -267,7 +267,7 @@ mod gpu {
         scattering: [f32; 4], // moon illumination, distance softening, sun angular radius, moon angular radius
         extents: [u32; 4],    // full width/height, half width/height
         quality: [u32; 4],    // frame, steps, sun enabled, moon enabled
-        flags: [u32; 4],      // current-frame dynamic occluders, reserved
+        flags: [u32; 4],      // dynamic occluders, valid sun map, valid moon map, reserved
     }
 
     #[repr(C)]
@@ -687,17 +687,26 @@ mod gpu {
             if !sun_on && !moon_on {
                 self.previous_view_projection = None;
                 self.previous_sources = Some(sources);
+                if frame.frame % 60 == 0 {
+                    crate::diag!(
+                        TimingFrame,
+                        "[Raywatcher][GodRays] source gated frame={} sun_visible={} sun_dir_y={:.3} moon_visible={} moon_dir_y={:.3} moon_enabled={}",
+                        frame.frame,
+                        frame.celestial_shafts.sun_visible,
+                        sun_geometry_direction.y,
+                        frame.celestial_shafts.moon_visible,
+                        moon_geometry_direction.y,
+                        settings.godrays_moon_enabled
+                    );
+                }
                 return;
             }
-            // The shared maps are only valid after CanopyFogGpu has traced
-            // this scene's BVH. Never sample newly allocated or stale textures
-            // when the scene has no RT geometry / map generation was skipped.
-            if (sun_on && visibility.sun_transform.is_none())
-                || (moon_on && visibility.moon_transform.is_none())
-            {
-                self.invalidate_history();
-                return;
-            }
+            // A shared map is used only when CanopyFogGpu actually generated
+            // it for this light. A missing CPU BVH must not suppress god rays:
+            // in that case the volume still scatters, but assumes unoccluded
+            // celestial light instead of sampling an uninitialised texture.
+            let sun_visibility_map_valid = visibility.sun_transform.is_some();
+            let moon_visibility_map_valid = visibility.moon_transform.is_some();
             let sun_transform = visibility.sun_transform.unwrap_or(sun_candidate);
             let moon_transform = visibility.moon_transform.unwrap_or(moon_candidate);
             let (hw, hh) = self.march_extent;
@@ -757,7 +766,12 @@ mod gpu {
                     u32::from(sun_on),
                     u32::from(moon_on),
                 ],
-                flags: [u32::from(visibility.has_dynamic_occluders), 0, 0, 0],
+                flags: [
+                    u32::from(visibility.has_dynamic_occluders),
+                    u32::from(sun_visibility_map_valid),
+                    u32::from(moon_visibility_map_valid),
+                    0,
+                ],
             };
             queue.write_buffer(&self.march_params, 0, bytemuck::bytes_of(&params));
             let march_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -936,14 +950,19 @@ mod gpu {
             if frame.frame % 60 == 0 {
                 crate::diag!(
                     TimingFrame,
-                    "[Raywatcher][GodRays] frame={} encode_cpu_ms={:.3} march=exponential steps={} resolution={}x{} distance={:.0} intensity={:.2}",
+                    "[Raywatcher][GodRays] frame={} encode_cpu_ms={:.3} march=exponential steps={} resolution={}x{} distance={:.0} intensity={:.2} sun={} sun_luma={:.3} sun_map={} moon={} moon_map={}",
                     frame.frame,
                     encode_started.elapsed().as_secs_f64() * 1000.0,
                     settings.godrays_quality.steps(),
                     hw,
                     hh,
                     effective_volume_distance(settings.godrays_max_distance),
-                    settings.godrays_intensity
+                    settings.godrays_intensity,
+                    sun_on,
+                    sun_radiance.length(),
+                    sun_visibility_map_valid,
+                    moon_on,
+                    moon_visibility_map_valid
                 );
             }
         }
@@ -1243,9 +1262,10 @@ fn godray_march(@builtin(global_invocation_id) id:vec3<u32>){
   if(p.quality.z!=0u){
    let suv=sun_uv_origin+sun_uv_step*t;
    let d=sun_depth_origin+sun_depth_step*t;
-   let static_data=static_visibility(sun_map,suv,d,p.scattering.z);
+   var static_data=vec3<f32>(1.0,0.0,0.0);
+   if(p.flags.y!=0u){static_data=static_visibility(sun_map,suv,d,p.scattering.z);}
    var dynamic_data=vec3<f32>(1.0,0.0,0.0);
-   if(p.flags.x!=0u){dynamic_data=dynamic_visibility(dynamic_sun,suv,d,p.scattering.z);}
+   if(p.flags.x!=0u&&p.flags.y!=0u){dynamic_data=dynamic_visibility(dynamic_sun,suv,d,p.scattering.z);}
    let vis=static_data.x*dynamic_data.x;
    let contrast=max(static_data.y,dynamic_data.y);
    let penumbra=max(static_data.z,dynamic_data.z);
@@ -1263,14 +1283,15 @@ fn godray_march(@builtin(global_invocation_id) id:vec3<u32>){
    let sun_scattering=sun_phase_primary*sharp*primary_weight
        +sun_phase_mid*mid*mid_weight
        +sun_phase_broad*broad*broad_weight;
-   source+=p.sun_colour.rgb*sun_horizon*sun_scattering*0.22;
+   source+=p.sun_colour.rgb*sun_horizon*sun_scattering*0.72;
   }
   if(p.quality.w!=0u){
    let muv=moon_uv_origin+moon_uv_step*t;
    let d=moon_depth_origin+moon_depth_step*t;
-   let static_data=static_visibility(moon_map,muv,d,p.scattering.w);
+   var static_data=vec3<f32>(1.0,0.0,0.0);
+   if(p.flags.z!=0u){static_data=static_visibility(moon_map,muv,d,p.scattering.w);}
    var dynamic_data=vec3<f32>(1.0,0.0,0.0);
-   if(p.flags.x!=0u){dynamic_data=dynamic_visibility(dynamic_moon,muv,d,p.scattering.w);}
+   if(p.flags.x!=0u&&p.flags.z!=0u){dynamic_data=dynamic_visibility(dynamic_moon,muv,d,p.scattering.w);}
    let vis=static_data.x*dynamic_data.x;
    let contrast=max(static_data.y,dynamic_data.y);
    let penumbra=max(static_data.z,dynamic_data.z);
@@ -1286,9 +1307,9 @@ fn godray_march(@builtin(global_invocation_id) id:vec3<u32>){
    let moon_mid_weight=mix(0.23,0.36,moon_softening);
    let moon_broad_weight=mix(0.02,0.07,moon_softening);
    let moon_scattering=lunar_illumination*(
-       moon_phase_primary*sharp*moon_primary_weight*0.16
-       +moon_phase_mid*mid*moon_mid_weight*0.16
-       +moon_phase_broad*broad*moon_broad_weight*0.16);
+       moon_phase_primary*sharp*moon_primary_weight*0.32
+       +moon_phase_mid*mid*moon_mid_weight*0.32
+       +moon_phase_broad*broad*moon_broad_weight*0.32);
    source+=p.moon_colour.rgb*moon_horizon*moon_scattering;
   }
   radiance+=trans*(1.0-attenuation)*source;
@@ -1590,6 +1611,12 @@ mod tests {
             .contains("let distance_softening=smoothstep(max_dist*0.15,max_dist*0.90,t)"));
         assert!(gpu::MARCH_SHADER.contains("let primary_weight=mix(0.74,0.56,softening)"));
         assert!(gpu::MARCH_SHADER.contains("lunar_illumination*("));
+        assert!(gpu::MARCH_SHADER.contains("if(p.flags.y!=0u){static_data=static_visibility(sun_map"));
+        assert!(gpu::MARCH_SHADER.contains("if(p.flags.z!=0u){static_data=static_visibility(moon_map"));
+        assert!(gpu::MARCH_SHADER.contains("if(p.flags.x!=0u&&p.flags.y!=0u)"));
+        assert!(gpu::MARCH_SHADER.contains("if(p.flags.x!=0u&&p.flags.z!=0u)"));
+        assert!(gpu::MARCH_SHADER.contains("sun_scattering*0.72"));
+        assert_eq!(gpu::MARCH_SHADER.matches("*0.32").count(), 3);
 
         assert!(gpu::TEMPORAL_SHADER.contains("bitcast<f32>(p.flags.y)"));
         assert!(gpu::TEMPORAL_SHADER.contains("abs(old_z-expected)/max(expected,1e-5)<=0.008"));
