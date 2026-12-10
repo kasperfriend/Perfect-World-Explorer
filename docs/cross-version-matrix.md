@@ -122,6 +122,15 @@ blocks, TALK_PROC structure and exact EOF, but never enable catalogue fields,
 item masks, or character class IDs. Revisions without independently verified
 field mappings remain reported as unsupported rather than guessed.
 
+The v340 IDs were also compared against v268's measured marker-to-table-index
+relationship (v268 marker = table index + 1). On that conditional comparison,
+only 74 of the 336 overlapping IDs retain the same record stride; 262 differ,
+and v340 adds 46 IDs beyond the v268 range. Equal stride is not proof of equal
+field meanings, but this mismatch demonstrates that copying v268 record
+offsets into v340 would be unsafe. v531's 419 MPPC blocks also differ from
+v402's 403 and v585's 437; its index/payload stream is checked independently
+rather than borrowing another revision's table ordering.
+
 
 ### Additional raw files supplied for direct validation
 
