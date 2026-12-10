@@ -303,7 +303,47 @@ impl Archive {
             };
         }
 
-        let mut ambiguous_strategy = None;
+        // Character rigs are a separate compatibility namespace. Never use a
+        // same-suffix or global basename to borrow animation from another
+        // class/face rig; only the same character folder + tcks directory leaf
+        // can satisfy a relocated path.
+        if is_character_track_path(&normalized) {
+            if let Some(key) = track_class_name_key(&normalized) {
+                match self.track_class_names.get(&key) {
+                    Some(Some(candidate)) => {
+                        return TrackDiagnosticResolution {
+                            strategy: "unique character-folder track-directory basename",
+                            matched_path: Some(candidate.clone()),
+                            ambiguous: false,
+                        };
+                    }
+                    Some(None) => {
+                        return TrackDiagnosticResolution {
+                            strategy: "ambiguous character-folder track-directory basename",
+                            matched_path: None,
+                            ambiguous: true,
+                        };
+                    }
+                    None => {}
+                }
+            }
+            let has_broader_candidate = track_suffix_key(&normalized)
+                .and_then(|key| self.track_suffixes.get(&key))
+                .is_some()
+                || track_name_key(&normalized)
+                    .and_then(|key| self.track_names.get(&key))
+                    .is_some();
+            return TrackDiagnosticResolution {
+                strategy: if has_broader_candidate {
+                    "unsafe cross-rig basename candidate rejected"
+                } else {
+                    "missing"
+                },
+                matched_path: None,
+                ambiguous: false,
+            };
+        }
+
         if let Some(key) = track_suffix_key(&normalized) {
             match self.track_suffixes.get(&key) {
                 Some(Some(candidate)) => {
@@ -314,24 +354,13 @@ impl Archive {
                     };
                 }
                 Some(None) => {
-                    ambiguous_strategy.get_or_insert("ambiguous directory + filename");
-                }
-                _ => {}
-            }
-        }
-        if let Some(key) = track_class_name_key(&normalized) {
-            match self.track_class_names.get(&key) {
-                Some(Some(candidate)) => {
                     return TrackDiagnosticResolution {
-                        strategy: "unique character-folder track-directory basename",
-                        matched_path: Some(candidate.clone()),
-                        ambiguous: false,
+                        strategy: "ambiguous directory + filename",
+                        matched_path: None,
+                        ambiguous: true,
                     };
                 }
-                Some(None) => {
-                    ambiguous_strategy.get_or_insert("ambiguous character-folder track-directory basename");
-                }
-                _ => {}
+                None => {}
             }
         }
         if let Some(key) = track_name_key(&normalized) {
@@ -344,23 +373,19 @@ impl Archive {
                     };
                 }
                 Some(None) => {
-                    ambiguous_strategy.get_or_insert("ambiguous global basename");
+                    return TrackDiagnosticResolution {
+                        strategy: "ambiguous global basename",
+                        matched_path: None,
+                        ambiguous: true,
+                    };
                 }
-                _ => {}
+                None => {}
             }
         }
-        if let Some(strategy) = ambiguous_strategy {
-            TrackDiagnosticResolution {
-                strategy,
-                matched_path: None,
-                ambiguous: true,
-            }
-        } else {
-            TrackDiagnosticResolution {
-                strategy: "missing",
-                matched_path: None,
-                ambiguous: false,
-            }
+        TrackDiagnosticResolution {
+            strategy: "missing",
+            matched_path: None,
+            ambiguous: false,
         }
     }
 
@@ -376,6 +401,9 @@ impl Archive {
     /// identify exactly one archive member. This avoids borrowing a clip from
     /// another class when client builds move animation directories.
     pub fn read_unique_track_suffix(&self, path: &str) -> Result<Option<Vec<u8>>, String> {
+        if is_character_track_path(path) {
+            return Ok(None);
+        }
         let Some(suffix) = track_suffix_key(path) else {
             return Ok(None);
         };
@@ -425,6 +453,9 @@ impl Archive {
     /// in the entire archive. This is the broadest fallback and therefore runs
     /// only after the class-scoped lookup has failed.
     pub fn read_unique_track_name(&self, path: &str) -> Result<Option<Vec<u8>>, String> {
+        if is_character_track_path(path) {
+            return Ok(None);
+        }
         let Some(name) = track_name_key(path) else {
             return Ok(None);
         };
@@ -463,6 +494,11 @@ impl Archive {
             )
         })
     }
+}
+
+fn is_character_track_path(path: &str) -> bool {
+    let normalized = ecmodel::normalize(path);
+    normalized.starts_with("models/players/形象/") && normalized.ends_with(".stck")
 }
 
 fn track_suffix_key(path: &str) -> Option<String> {
@@ -686,6 +722,39 @@ mod tests {
         index_track_name(&mut index, "models/players/class-b/tcks_class-b/ex_ok.stck");
         assert_eq!(index.get("ex_ok.stck"), Some(&None));
         assert!(track_name_key("models/players/class-a/body.smd").is_none());
+    }
+
+    #[test]
+    fn character_track_resolution_rejects_suffix_and_global_candidates_from_other_rigs() {
+        let mut track_suffixes = HashMap::new();
+        index_track_suffix(
+            &mut track_suffixes,
+            "models/players/形象/武侠男/躯干/tcks_武侠女/ex_ok.stck",
+        );
+        let mut track_names = HashMap::new();
+        index_track_name(
+            &mut track_names,
+            "models/face/法师女标准脸/tcks_法师女标准脸ex/ex_ok.stck",
+        );
+        let archive = Archive {
+            package: None,
+            diagnostic_info: DiagnosticArchiveInfo::default(),
+            diagnostic_entries: Vec::new(),
+            entries: HashMap::new(),
+            track_suffixes,
+            track_names,
+            track_class_names: HashMap::new(),
+            root: None,
+            label: "models.pck".into(),
+        };
+        let expected =
+            "models/players/形象/武侠女/躯干/tcks_武侠女/ex_ok.stck";
+        let result = archive.diagnostic_track_resolution(expected);
+        assert_eq!(result.strategy, "unsafe cross-rig basename candidate rejected");
+        assert!(result.matched_path.is_none());
+        assert!(!result.ambiguous);
+        assert!(archive.read_unique_track_suffix(expected).unwrap().is_none());
+        assert!(archive.read_unique_track_name(expected).unwrap().is_none());
     }
 
     #[test]
