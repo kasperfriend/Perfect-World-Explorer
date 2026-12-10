@@ -1212,40 +1212,15 @@ fn append_character_rig(
                 })
                 .count();
             let missing = external.saturating_sub(loaded);
-            for (index, action) in body.model.actions.iter().enumerate() {
-                if action.track_file.is_empty() {
-                    continue;
-                }
-                let expected_path = body
-                    .model
-                    .action_track_path(&body.descriptor.skin_model_path, action)
-                    .unwrap_or_else(|| action.track_file.clone());
-                let resolution = assets.models.diagnostic_track_resolution(&expected_path);
-                let loaded = body.tracks.get(index).is_some_and(Option::is_some);
-                write_manifest_row(
-                    manifest,
-                    &[
-                        "TRACK".to_owned(),
-                        client_label.to_owned(),
-                        String::new(),
-                        String::new(),
-                        String::new(),
-                        String::new(),
-                        "stck".to_owned(),
-                        String::new(),
-                        class.name().to_owned(),
-                        gender.name().to_owned(),
-                        body_path.clone(),
-                        index.to_string(),
-                        action.name.clone(),
-                        expected_path,
-                        resolution.strategy.to_owned(),
-                        resolution.matched_path.unwrap_or_default(),
-                        resolution.ambiguous.to_string(),
-                        String::from(if loaded { "loaded" } else { "missing-or-invalid" }),
-                    ],
-                );
-            }
+            append_model_structure_manifest(
+                manifest,
+                client_label,
+                class.name(),
+                gender.name(),
+                &body_path,
+                &body,
+                &assets.models,
+            );
             writeln!(
                 out,
                 "  SMD: v{}, actions={}, external STCK refs={}, loaded={}, missing/invalid={}",
@@ -1572,123 +1547,15 @@ fn append_candidate_character_models(
                     ],
                 );
 
-                for (index, bone) in model.skeleton.bones.iter().enumerate() {
-                    write_manifest_row(
-                        manifest,
-                        &[
-                            "BONE".to_owned(),
-                            client_label.to_owned(),
-                            String::new(),
-                            String::new(),
-                            String::new(),
-                            String::new(),
-                            "bone".to_owned(),
-                            String::new(),
-                            format!("unmapped-folder:{folder}"),
-                            String::new(),
-                            model_path.clone(),
-                            index.to_string(),
-                            bone.name.clone(),
-                            String::new(),
-                            String::new(),
-                            String::new(),
-                            String::new(),
-                            format!("parent={};flags={}", bone.parent, bone.flags),
-                        ],
-                    );
-                }
-                for (index, joint) in model.skeleton.joints.iter().enumerate() {
-                    write_manifest_row(
-                        manifest,
-                        &[
-                            "JOINT".to_owned(),
-                            client_label.to_owned(),
-                            String::new(),
-                            String::new(),
-                            String::new(),
-                            String::new(),
-                            "joint".to_owned(),
-                            String::new(),
-                            format!("unmapped-folder:{folder}"),
-                            String::new(),
-                            model_path.clone(),
-                            index.to_string(),
-                            joint.name.clone(),
-                            String::new(),
-                            String::new(),
-                            String::new(),
-                            String::new(),
-                            format!(
-                                "class={};parent={};child={};sibling={}",
-                                joint.class, joint.parent, joint.child, joint.sibling
-                            ),
-                        ],
-                    );
-                }
-                for (index, hook) in model.skeleton.hooks.iter().enumerate() {
-                    write_manifest_row(
-                        manifest,
-                        &[
-                            "HOOK".to_owned(),
-                            client_label.to_owned(),
-                            String::new(),
-                            String::new(),
-                            String::new(),
-                            String::new(),
-                            "hook".to_owned(),
-                            String::new(),
-                            format!("unmapped-folder:{folder}"),
-                            String::new(),
-                            model_path.clone(),
-                            index.to_string(),
-                            hook.name.clone(),
-                            String::new(),
-                            String::new(),
-                            String::new(),
-                            String::new(),
-                            format!("kind={};bone={}", hook.kind, hook.bone),
-                        ],
-                    );
-                }
-
-                for (index, action) in model.model.actions.iter().enumerate() {
-                    if action.track_file.is_empty() {
-                        continue;
-                    }
-                    let expected_path = model
-                        .model
-                        .action_track_path(&model.descriptor.skin_model_path, action)
-                        .unwrap_or_else(|| action.track_file.clone());
-                    let resolution = assets.models.diagnostic_track_resolution(&expected_path);
-                    let track_loaded = model.tracks.get(index).is_some_and(Option::is_some);
-                    write_manifest_row(
-                        manifest,
-                        &[
-                            "TRACK".to_owned(),
-                            client_label.to_owned(),
-                            String::new(),
-                            String::new(),
-                            String::new(),
-                            String::new(),
-                            "stck".to_owned(),
-                            String::new(),
-                            format!("unmapped-folder:{folder}"),
-                            String::new(),
-                            model_path.clone(),
-                            index.to_string(),
-                            action.name.clone(),
-                            expected_path,
-                            resolution.strategy.to_owned(),
-                            resolution.matched_path.unwrap_or_default(),
-                            resolution.ambiguous.to_string(),
-                            String::from(if track_loaded {
-                                "loaded"
-                            } else {
-                                "missing-or-invalid"
-                            }),
-                        ],
-                    );
-                }
+                append_model_structure_manifest(
+                    manifest,
+                    client_label,
+                    &format!("unmapped-folder:{folder}"),
+                    "",
+                    model_path,
+                    &model,
+                    &assets.models,
+                );
                 for warning in warnings.iter().take(16) {
                     write_manifest_row(
                         manifest,
@@ -1763,6 +1630,316 @@ fn append_candidate_character_models(
         )
         .unwrap();
     }
+}
+
+/// Export only the structural metadata decoded by the existing ECM/SMD/BON/STCK
+/// readers. Keyframe values and vertex/texture payloads stay in models.pck.
+fn append_model_structure_manifest(
+    manifest: &mut flate2::write::GzEncoder<Vec<u8>>,
+    client_label: &str,
+    class_label: &str,
+    gender_label: &str,
+    model_path: &str,
+    asset: &ModelAsset,
+    archive: &super::archive::Archive,
+) {
+    let skeleton = &asset.skeleton;
+    write_manifest_row(
+        manifest,
+        &[
+            "RIG".to_owned(),
+            client_label.to_owned(),
+            String::new(),
+            String::new(),
+            String::new(),
+            String::new(),
+            "bon".to_owned(),
+            String::new(),
+            class_label.to_owned(),
+            gender_label.to_owned(),
+            model_path.to_owned(),
+            String::new(),
+            format!("BON v{}", skeleton.version),
+            String::new(),
+            String::new(),
+            String::new(),
+            String::new(),
+            format!(
+                "start={};end={};fps={};bones={};joints={};hooks={};embedded_tracks={};SMD_v={}",
+                skeleton.start,
+                skeleton.end,
+                skeleton.fps,
+                skeleton.bones.len(),
+                skeleton.joints.len(),
+                skeleton.hooks.len(),
+                skeleton.embedded_tracks.len(),
+                asset.model.version
+            ),
+        ],
+    );
+    for (index, bone) in skeleton.bones.iter().enumerate() {
+        write_manifest_row(
+            manifest,
+            &[
+                "BONE".to_owned(),
+                client_label.to_owned(),
+                String::new(),
+                String::new(),
+                String::new(),
+                String::new(),
+                "bone".to_owned(),
+                String::new(),
+                class_label.to_owned(),
+                gender_label.to_owned(),
+                model_path.to_owned(),
+                index.to_string(),
+                bone.name.clone(),
+                String::new(),
+                String::new(),
+                String::new(),
+                String::new(),
+                format!(
+                    "parent={};flags={};first_joint={};children={}",
+                    bone.parent,
+                    bone.flags,
+                    bone.first_joint,
+                    bone.children
+                        .iter()
+                        .map(i32::to_string)
+                        .collect::<Vec<_>>()
+                        .join(",")
+                ),
+            ],
+        );
+    }
+    for (index, joint) in skeleton.joints.iter().enumerate() {
+        write_manifest_row(
+            manifest,
+            &[
+                "JOINT".to_owned(),
+                client_label.to_owned(),
+                String::new(),
+                String::new(),
+                String::new(),
+                String::new(),
+                "joint".to_owned(),
+                String::new(),
+                class_label.to_owned(),
+                gender_label.to_owned(),
+                model_path.to_owned(),
+                index.to_string(),
+                joint.name.clone(),
+                String::new(),
+                String::new(),
+                String::new(),
+                String::new(),
+                format!(
+                    "class={};parent={};child={};sibling={}",
+                    joint.class, joint.parent, joint.child, joint.sibling
+                ),
+            ],
+        );
+    }
+    for (index, hook) in skeleton.hooks.iter().enumerate() {
+        write_manifest_row(
+            manifest,
+            &[
+                "HOOK".to_owned(),
+                client_label.to_owned(),
+                String::new(),
+                String::new(),
+                String::new(),
+                String::new(),
+                "hook".to_owned(),
+                String::new(),
+                class_label.to_owned(),
+                gender_label.to_owned(),
+                model_path.to_owned(),
+                index.to_string(),
+                hook.name.clone(),
+                String::new(),
+                String::new(),
+                String::new(),
+                String::new(),
+                format!("kind={};bone={}", hook.kind, hook.bone),
+            ],
+        );
+    }
+
+    for (index, action) in asset.model.actions.iter().enumerate() {
+        let expected_path = asset
+            .model
+            .action_track_path(&asset.descriptor.skin_model_path, action)
+            .unwrap_or_default();
+        let resolution = if expected_path.is_empty() {
+            super::archive::TrackDiagnosticResolution {
+                strategy: "no external track path",
+                matched_path: None,
+                ambiguous: false,
+            }
+        } else {
+            archive.diagnostic_track_resolution(&expected_path)
+        };
+        let track_set = asset
+            .tracks
+            .get(index)
+            .and_then(|track_set| track_set.as_deref());
+        let track_status = if action.track_file.is_empty() {
+            "no external track"
+        } else if track_set.is_some() {
+            "loaded"
+        } else {
+            "missing-or-invalid"
+        };
+        write_manifest_row(
+            manifest,
+            &[
+                "ACTION".to_owned(),
+                client_label.to_owned(),
+                String::new(),
+                String::new(),
+                String::new(),
+                String::new(),
+                "smd-action".to_owned(),
+                String::new(),
+                class_label.to_owned(),
+                gender_label.to_owned(),
+                model_path.to_owned(),
+                index.to_string(),
+                action.name.clone(),
+                expected_path.clone(),
+                resolution.strategy.to_owned(),
+                resolution.matched_path.clone().unwrap_or_default(),
+                resolution.ambiguous.to_string(),
+                format!(
+                    "{track_status};start={:.4};end={:.4};fps={};joint_actions={}",
+                    action.start,
+                    action.end,
+                    action
+                        .fps
+                        .map(|fps| fps.to_string())
+                        .unwrap_or_else(|| "unspecified".to_owned()),
+                    action.joints.len()
+                ),
+            ],
+        );
+
+        for (joint_index, joint_action) in action.joints.iter().enumerate() {
+            write_manifest_row(
+                manifest,
+                &[
+                    "ACTION_JOINT".to_owned(),
+                    client_label.to_owned(),
+                    String::new(),
+                    String::new(),
+                    String::new(),
+                    String::new(),
+                    "smd-joint-action".to_owned(),
+                    String::new(),
+                    class_label.to_owned(),
+                    gender_label.to_owned(),
+                    model_path.to_owned(),
+                    format!("{index}:{joint_index}"),
+                    action.name.clone(),
+                    expected_path.clone(),
+                    String::new(),
+                    String::new(),
+                    String::new(),
+                    format!(
+                        "joint={};start={:.4};end={:.4};loops={};speed={:.6}",
+                        joint_action.joint,
+                        joint_action.start,
+                        joint_action.end,
+                        joint_action.loops,
+                        joint_action.speed
+                    ),
+                ],
+            );
+        }
+
+        if let Some(track_set) = track_set {
+            write_manifest_row(
+                manifest,
+                &[
+                    "TRACKSET".to_owned(),
+                    client_label.to_owned(),
+                    String::new(),
+                    String::new(),
+                    String::new(),
+                    String::new(),
+                    "stck".to_owned(),
+                    String::new(),
+                    class_label.to_owned(),
+                    gender_label.to_owned(),
+                    model_path.to_owned(),
+                    index.to_string(),
+                    action.name.clone(),
+                    expected_path.clone(),
+                    resolution.strategy.to_owned(),
+                    resolution.matched_path.clone().unwrap_or_default(),
+                    resolution.ambiguous.to_string(),
+                    format!(
+                        "STCK_v={};start={};end={};fps={};bone_tracks={}",
+                        track_set.version,
+                        track_set.start,
+                        track_set.end,
+                        track_set.fps,
+                        track_set.tracks.len()
+                    ),
+                ],
+            );
+            for bone_track in &track_set.tracks {
+                write_manifest_row(
+                    manifest,
+                    &[
+                        "BONE_TRACK".to_owned(),
+                        client_label.to_owned(),
+                        String::new(),
+                        String::new(),
+                        String::new(),
+                        String::new(),
+                        "stck-bone-track".to_owned(),
+                        String::new(),
+                        class_label.to_owned(),
+                        gender_label.to_owned(),
+                        model_path.to_owned(),
+                        index.to_string(),
+                        format!("{}:bone-track:{}", action.name, bone_track.id),
+                        expected_path.clone(),
+                        String::new(),
+                        String::new(),
+                        String::new(),
+                        format!(
+                            "position[{}];rotation[{}]",
+                            key_track_summary(&bone_track.position),
+                            key_track_summary(&bone_track.rotation)
+                        ),
+                    ],
+                );
+            }
+        }
+    }
+}
+
+fn key_track_summary<const N: usize>(track: &crate::animation::KeyTrack<N>) -> String {
+    let first_frame = track
+        .frames
+        .first()
+        .map(|frame| format!("{frame:.4}"))
+        .unwrap_or_else(|| "none".to_owned());
+    let last_frame = track
+        .frames
+        .last()
+        .map(|frame| format!("{frame:.4}"))
+        .unwrap_or_else(|| "none".to_owned());
+    format!(
+        "fps={};keys={};frames={};frame_range={first_frame}..{last_frame};length_ms={};compression={}",
+        track.fps,
+        track.keys.len(),
+        track.frames.len(),
+        track.length_ms,
+        track.compression
+    )
 }
 
 fn skin_status(
