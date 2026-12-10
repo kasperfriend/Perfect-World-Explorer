@@ -433,7 +433,10 @@ mod dlss_rr {
 
     impl PrepPipeline {
         fn new(device: &wgpu::Device) -> Self {
-            let module = super::super::shader_cache::create_shader_module(
+            // The prep shader consumes depth and camera matrices to form
+            // world-space DLSS RR guides. Keep this coordinate-critical pass on
+            // native WGSL so Naga SPIR-V round trips cannot alter its reprojection.
+            let module = super::super::shader_cache::create_wgsl_shader_module(
                 device,
                 "raywatcher dlss-rr prep",
                 super::PREP_SHADER,
