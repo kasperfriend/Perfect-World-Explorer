@@ -1687,7 +1687,14 @@ mod tests {
         ));
         assert!(gpu::MARCH_SHADER.contains("if(p.flags.x!=0u&&p.flags.y!=0u)"));
         assert!(gpu::MARCH_SHADER.contains("if(p.flags.x!=0u&&p.flags.z!=0u)"));
-        assert!(gpu::MARCH_SHADER.contains("sun_scattering*0.72"));
+        assert!(gpu::MARCH_SHADER.contains("sun_scattering*1.10"));
+        assert_eq!(
+            gpu::MARCH_SHADER
+                .matches("return vec3<f32>(1.0,0.0,0.0);")
+                .count(),
+            2,
+            "samples outside finite static/dynamic maps retain unoccluded scattering"
+        );
         assert_eq!(gpu::MARCH_SHADER.matches("*0.32").count(), 3);
 
         assert!(gpu::TEMPORAL_SHADER.contains("bitcast<f32>(p.flags.y)"));
