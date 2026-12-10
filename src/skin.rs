@@ -144,6 +144,25 @@ impl<'a> Reader<'a> {
     }
 }
 impl Skin {
+    /// Read the SKI header's BON-size/type hint without parsing mesh payloads.
+    /// The field is preserved as a diagnostic hint rather than treated as a
+    /// hard compatibility gate because clients may use it as an avatar/type
+    /// marker as well as a bone-count discriminator.
+    pub fn skeleton_bones_hint(bytes: &[u8]) -> Result<i32, String> {
+        let payload = if bytes.starts_with(b"MOXB") || bytes.starts_with(b"MOXT") {
+            &bytes[4..]
+        } else {
+            bytes
+        };
+        if payload.get(..4) != Some(b"IKSA") {
+            return Err("invalid skin signature while reading BON-size hint".into());
+        }
+        let raw = payload
+            .get(40..44)
+            .ok_or("truncated skin header before BON-size hint")?;
+        Ok(i32::from_le_bytes(raw.try_into().unwrap()))
+    }
+
     pub fn parse(bytes: &[u8]) -> Result<Self, String> {
         let (bytes, binary) = if bytes.starts_with(b"MOXB") {
             (&bytes[4..], true)
@@ -335,6 +354,13 @@ mod tests {
         }
         b
     }
+    #[test]
+    fn reports_the_header_bon_size_hint_without_requiring_mesh_parse() {
+        let bytes = sample();
+        assert_eq!(Skin::skeleton_bones_hint(&bytes).unwrap(), 1);
+        assert!(Skin::skeleton_bones_hint(b"not-a-skin").is_err());
+    }
+
     #[test]
     fn reads_skin_rigid_material_and_weights() {
         let b = sample();
