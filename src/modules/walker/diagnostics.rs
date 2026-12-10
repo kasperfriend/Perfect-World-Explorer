@@ -730,7 +730,7 @@ fn build_report(
     let model_manifest = manifest.finish().unwrap_or_default();
     writeln!(
         out,
-        "\\nModel archive metadata sidecar: {MANIFEST_NAME} (gzip-compressed TSV; metadata only, no asset bytes)."
+        "\nModel archive metadata sidecar: {MANIFEST_NAME} (gzip-compressed TSV; metadata only, no asset bytes)."
     )
     .unwrap();
     DiagnosticReport {
@@ -1523,7 +1523,7 @@ fn append_archive_manifest(
 
     let mut normalized_counts = HashMap::<String, usize>::new();
     for entry in archive.diagnostic_entries() {
-        let normalized = entry.name.replace('\\\\', "/").to_lowercase();
+        let normalized = entry.name.replace('\\', "/").to_lowercase();
         *normalized_counts.entry(normalized).or_default() += 1;
     }
     let collision_paths = normalized_counts.values().filter(|count| **count > 1).count();
@@ -1538,7 +1538,7 @@ fn append_archive_manifest(
         std::collections::BTreeMap<String, usize>,
     >::new();
     for entry in archive.diagnostic_entries() {
-        let normalized = entry.name.replace('\\\\', "/");
+        let normalized = entry.name.replace('\\', "/");
         let mut parts = normalized.split('/');
         if parts.next() != Some("models")
             || parts.next() != Some("players")
@@ -1607,7 +1607,7 @@ fn append_archive_manifest(
     }
 
     for entry in archive.diagnostic_entries() {
-        let normalized = entry.name.replace('\\\\', "/").to_lowercase();
+        let normalized = entry.name.replace('\\', "/").to_lowercase();
         let extension = Path::new(&entry.name)
             .extension()
             .and_then(|value| value.to_str())
