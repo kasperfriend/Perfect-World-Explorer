@@ -1532,9 +1532,11 @@ mod tests {
     #[test]
     fn all_godray_wgsl_shaders_parse_and_validate() {
         assert_eq!(
-            gpu::MARCH_SHADER.matches("return vec3<f32>(0.0);").count(),
+            gpu::MARCH_SHADER
+                .matches("return vec3<f32>(1.0,0.0,0.0);")
+                .count(),
             2,
-            "both static and dynamic visibility must reject out-of-footprint samples"
+            "static and dynamic visibility must retain unoccluded scattering outside map coverage"
         );
         for (label, source) in [
             ("god-ray march", gpu::MARCH_SHADER),
