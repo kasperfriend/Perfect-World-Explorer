@@ -804,6 +804,7 @@ mod tests {
             track_suffixes,
             track_names,
             track_class_names: HashMap::new(),
+            track_character_names: HashMap::new(),
             root: None,
             label: "models.pck".into(),
         };
@@ -864,6 +865,7 @@ mod tests {
             track_suffixes: HashMap::new(),
             track_names: HashMap::new(),
             track_class_names,
+            track_character_names: HashMap::new(),
             root: None,
             label: "models.pck".into(),
         };
