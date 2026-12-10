@@ -311,7 +311,9 @@ impl Archive {
                         ambiguous: false,
                     };
                 }
-                Some(None) => ambiguous_strategy = Some("ambiguous directory + filename"),
+                Some(None) => {
+                    ambiguous_strategy.get_or_insert("ambiguous directory + filename");
+                }
                 _ => {}
             }
         }
@@ -325,7 +327,7 @@ impl Archive {
                     };
                 }
                 Some(None) => {
-                    ambiguous_strategy = Some("ambiguous character-folder basename");
+                    ambiguous_strategy.get_or_insert("ambiguous character-folder basename");
                 }
                 _ => {}
             }
@@ -340,7 +342,7 @@ impl Archive {
                     };
                 }
                 Some(None) => {
-                    ambiguous_strategy = Some("ambiguous global basename");
+                    ambiguous_strategy.get_or_insert("ambiguous global basename");
                 }
                 _ => {}
             }
