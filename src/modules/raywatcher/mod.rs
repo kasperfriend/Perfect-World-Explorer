@@ -360,7 +360,12 @@ impl Raywatcher {
     pub fn status(&mut self, render_extent: (u32, u32), history_valid: bool) -> Status {
         let plan = self.plan(render_extent, history_valid);
         let overrides = frame::RasterOverrides::for_plan(&plan);
-        let note = if !self.settings.mode.enabled() {
+        let note = if !self.settings.mode.enabled() && plan.trace {
+            Some(
+                "Ray tracing transport is off; volumetric effects are layered over the native raster world."
+                    .to_string(),
+            )
+        } else if !self.settings.mode.enabled() {
             None
         } else if !plan.trace {
             Some(
@@ -389,7 +394,12 @@ impl Raywatcher {
                     godrays::resolution_extent(plan.render, self.settings.godrays_quality);
                 layers.push(format!("god rays {width}x{height}"));
             }
-            format!("{} | {}", self.effective_mode().label(), layers.join(" + "))
+            let label = if self.settings.mode.enabled() {
+                self.effective_mode().label()
+            } else {
+                "Raster-only volumetrics"
+            };
+            format!("{label} | {}", layers.join(" + "))
         } else if plan.trace {
             let mut volumetric = Vec::new();
             if self.settings.canopy_fog_active() {
