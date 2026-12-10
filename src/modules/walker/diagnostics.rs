@@ -5,7 +5,7 @@
 //! class catalogue and native model parsers as the application itself.
 
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     fmt::Write as FmtWrite,
     fs,
     io::Write as IoWrite,
@@ -26,6 +26,9 @@ use crate::{
 
 const REPORT_NAME: &str = "Walker-Client-Diagnostics.txt";
 const MANIFEST_NAME: &str = "Walker-Model-Archive-Manifest.tsv.gz";
+const FORENSICS_NAME: &str = "Walker-Model-Problem-Assets.tsv.gz";
+const MAX_FORENSIC_BYTES_PER_CLIENT: usize = 8 * 1024 * 1024;
+const MAX_REJECTED_TRACK_SAMPLES_PER_RIG: usize = 16;
 const MAX_CLIENTS: usize = 12;
 const MAX_TRACK_EXAMPLES: usize = 8;
 const MAX_CHARACTER_FOLDER_EXAMPLES: usize = 128;
@@ -49,6 +52,54 @@ struct DiagnosticReport {
     text: String,
     summaries: Vec<String>,
     model_manifest: Vec<u8>,
+    model_forensics: Vec<u8>,
+}
+
+struct ModelForensics {
+    manifest: flate2::write::GzEncoder<Vec<u8>>,
+    written_paths: HashSet<String>,
+    per_client_bytes: HashMap<String, usize>,
+    per_rig_candidate_samples: HashMap<String, usize>,
+    exported_assets: usize,
+}
+
+impl ModelForensics {
+    fn new() -> Self {
+        let mut manifest =
+            flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        write_forensics_row(
+            &mut manifest,
+            &[
+                "record_type",
+                "client",
+                "class",
+                "gender",
+                "model_path",
+                "action_index",
+                "action_name",
+                "expected_track_path",
+                "rejected_candidate_path",
+                "asset_path",
+                "track_error",
+                "byte_length",
+                "sha256",
+                "raw_hex",
+            ],
+        );
+        Self {
+            manifest,
+            written_paths: HashSet::new(),
+            per_client_bytes: HashMap::new(),
+            per_rig_candidate_samples: HashMap::new(),
+            exported_assets: 0,
+        }
+    }
+
+    fn finish(self) -> Vec<u8> {
+        self.manifest
+            .finish()
+            .expect("in-memory GZIP forensic asset encoding failed")
+    }
 }
 
 type DiagnosticRigMap = BTreeMap<String, Vec<(String, crate::skeleton::Skeleton)>>;
@@ -74,7 +125,7 @@ impl Diagnostics {
         ui.heading("Walker diagnostics");
         ui.label(
             egui::RichText::new(
-                "Select multiple Perfect World client folders, scan their actual files and model assets, then export the readable report plus a compressed, metadata-only models.pck manifest.",
+                "Select multiple Perfect World client folders, scan their actual files and model assets, then export the readable report, full metadata manifest and a bounded bundle of problem STCK samples.",
             )
             .small()
             .weak(),
@@ -414,24 +465,28 @@ impl Diagnostics {
         let root = crate::app_paths::root_dir();
         let output = root.join(REPORT_NAME);
         let manifest = root.join(MANIFEST_NAME);
+        let forensics = root.join(FORENSICS_NAME);
         let result = (|| -> std::io::Result<()> {
             fs::write(&output, &report.text)?;
             fs::write(&manifest, &report.model_manifest)?;
+            fs::write(&forensics, &report.model_forensics)?;
             Ok(())
         })();
         match result {
             Ok(()) => {
                 self.status = format!(
-                    "Export complete: {} and {}",
+                    "Export complete: {}, {} and {}",
                     output.display(),
-                    manifest.display()
+                    manifest.display(),
+                    forensics.display()
                 )
             }
             Err(error) => {
                 self.status = format!(
-                    "Could not export diagnostics ({} / {}): {error}",
+                    "Could not export diagnostics ({} / {} / {}): {error}",
                     output.display(),
-                    manifest.display()
+                    manifest.display(),
+                    forensics.display()
                 )
             }
         }
@@ -656,6 +711,7 @@ fn build_report(
     let mut out = String::new();
     let mut summaries = Vec::new();
     let mut manifest = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    let mut forensics = ModelForensics::new();
     write_manifest_row(
         &mut manifest,
         &[
@@ -677,6 +733,7 @@ fn build_report(
             "matched_path".to_owned(),
             "ambiguous".to_owned(),
             "track_status".to_owned(),
+            "rejected_candidate_path".to_owned(),
         ],
     );
     writeln!(out, "PERFECT WORLD EXPLORER — WALKER CLIENT DIAGNOSTICS").unwrap();
@@ -688,7 +745,7 @@ fn build_report(
     ).unwrap();
     writeln!(
         out,
-        "No client asset payloads are copied. The compressed sidecar records paths and PCK metadata only; model archives remain on the user's machine."
+        "Model payloads remain local except for a bounded forensic sidecar: malformed STCK clips and a small sample of rejected cross-rig candidates (maximum 8 MiB per client)."
     )
     .unwrap();
 
@@ -717,6 +774,7 @@ fn build_report(
             selected,
             &mut client_progress,
             &mut manifest,
+            &mut forensics,
         ));
         report_progress(index, total_clients, 1.0, &client_name, "Client complete");
     }
@@ -731,15 +789,23 @@ fn build_report(
     let model_manifest = manifest
         .finish()
         .expect("in-memory GZIP manifest encoding failed");
+    let model_forensics = forensics.finish();
     writeln!(
         out,
-        "\nModel archive metadata sidecar: {MANIFEST_NAME} (gzip-compressed TSV; metadata only, no asset bytes)."
+        "\nModel archive metadata sidecar: {MANIFEST_NAME} (gzip-compressed TSV; no archive payloads)."
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "Problem animation sample sidecar: {FORENSICS_NAME} (gzip-compressed TSV; raw malformed STCK files and up to {MAX_REJECTED_TRACK_SAMPLES_PER_RIG} rejected alternate-rig samples per rig, capped at {} MiB per client).",
+        MAX_FORENSIC_BYTES_PER_CLIENT / (1024 * 1024)
     )
     .unwrap();
     DiagnosticReport {
         text: out,
         summaries,
         model_manifest,
+        model_forensics,
     }
 }
 
@@ -774,6 +840,7 @@ fn append_client_report(
     selected: &Path,
     progress: &mut impl FnMut(f32, String),
     manifest: &mut flate2::write::GzEncoder<Vec<u8>>,
+    forensics: &mut ModelForensics,
 ) -> String {
     progress(0.05, "Detecting executable and client data".to_owned());
     let first_scan = client_detect::scan(selected);
