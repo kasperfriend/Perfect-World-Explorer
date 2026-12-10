@@ -1703,7 +1703,9 @@ mod dlss_rr_guide_contract_tests {
         assert!(source.contains("const NGX_DEPTH_TYPE_LINEAR: u32 = 0;"));
         assert!(source.contains("params.set_u32(P_USE_HW_DEPTH, NGX_DEPTH_TYPE_LINEAR);"));
         assert!(source.contains("const P_GBUFFER_ROUGHNESS: &str = \"GBuffer.Roughness\";"));
-        assert!(source.contains("params.set_d3d12_resource(P_GBUFFER_ROUGHNESS, rt_inputs[2] as *mut c_void);"));
+        assert!(source.contains(
+            "params.set_d3d12_resource(P_GBUFFER_ROUGHNESS, rt_inputs[2] as *mut c_void);"
+        ));
         assert!(source.contains("params.set_f32(P_JITTER_X, -inputs.jitter.0);"));
         assert!(source.contains("params.set_f32(P_JITTER_Y, -inputs.jitter.1);"));
         assert!(source.contains("TextureFormat::Rg16Float"));
