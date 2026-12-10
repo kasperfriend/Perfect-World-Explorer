@@ -5422,31 +5422,33 @@ impl RaywatcherGpu {
         // Hardware is preparing a new AS, retain the previous complete RT image
         // (or leave the raster untouched on first use) instead of doubling the
         // load with a Software trace on every frame.
+        // Volumetrics are independent layers inside Raywatcher. If Hardware
+        // tracing is still building its first acceleration structure, do not
+        // return before recording them: use the raster depth plus the CPU BVH
+        // visibility maps already harvested for the volumetric consumers.
+        // Core ray replacements remain disabled until a complete DXR frame is
+        // ready; the host's RasterOverrides readiness gate keeps native terms.
+        let mut hardware_trace_pending = false;
         if hardware_mode && !self.dxr_failed && plan.effects.count() > 0 {
             if self.dxr_init.is_some() {
                 if !self.poll_dxr_initialization(device) && self.dxr.is_none() {
-                    // First-use initialization has no active tracer yet. Keep
-                    // the raster path intact until the first DXR scene is ready.
-                    self.traced_last_frame = false;
-                    return;
+                    hardware_trace_pending = true;
                 }
                 // On a scene swap the old tracer remains live. Continue tracing
                 // it every frame while the replacement AS builds in parallel.
             } else if self.dxr.is_none() {
                 self.begin_dxr_initialization();
                 if !self.poll_dxr_initialization(device) {
-                    self.traced_last_frame = false;
-                    return;
+                    hardware_trace_pending = true;
                 }
             }
         }
-        // A DXR failure may leave the current snapshot with triangles but no
-        // CPU BVH. Do not dispatch Software against dummy buffers. Volumetrics
-        // can still run against raster depth: god rays fall back to unoccluded
-        // celestial scattering until visibility maps are available, while
-        // canopy fog retains its ambient environment contribution.
-        let volumetric_fallback = self.dxr_failed
-            && !software_fallback_ready(self.scene.counts.triangles, self.scene.counts.nodes)
+        // A failed DXR backend can leave a triangles-only snapshot; a pending
+        // first-use hardware build can also make transport unavailable. In both
+        // cases, keep the independent volumetric pass alive over raster depth.
+        let volumetric_fallback = (hardware_trace_pending
+            || (self.dxr_failed
+                && !software_fallback_ready(self.scene.counts.triangles, self.scene.counts.nodes)))
             && settings.volumetrics_active();
         if self.dxr_failed
             && !software_fallback_ready(self.scene.counts.triangles, self.scene.counts.nodes)
