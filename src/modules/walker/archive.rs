@@ -553,9 +553,8 @@ fn track_class_name_key(path: &str) -> Option<String> {
         return None;
     }
     let basename = normalized.rsplit('/').next()?;
-    (!basename.is_empty()).then(|| {
-        format!("models/players/形象/{class_folder}/{track_folder}/{basename}")
-    })
+    (!basename.is_empty())
+        .then(|| format!("models/players/形象/{class_folder}/{track_folder}/{basename}"))
 }
 
 fn index_track_class_name(index: &mut HashMap<String, Option<String>>, path: &str) {
@@ -696,9 +695,8 @@ mod tests {
             root: None,
             label: "models.pck".into(),
         };
-        let result = archive.diagnostic_track_resolution(
-            "models/players/形象/武侠女/躯干/tcks_武侠女/ex_ok.stck",
-        );
+        let result = archive
+            .diagnostic_track_resolution("models/players/形象/武侠女/躯干/tcks_武侠女/ex_ok.stck");
         assert_eq!(result.strategy, "missing");
         assert!(result.matched_path.is_none());
         assert!(!result.ambiguous);
@@ -747,13 +745,18 @@ mod tests {
             root: None,
             label: "models.pck".into(),
         };
-        let expected =
-            "models/players/形象/武侠女/躯干/tcks_武侠女/ex_ok.stck";
+        let expected = "models/players/形象/武侠女/躯干/tcks_武侠女/ex_ok.stck";
         let result = archive.diagnostic_track_resolution(expected);
-        assert_eq!(result.strategy, "unsafe cross-rig basename candidate rejected");
+        assert_eq!(
+            result.strategy,
+            "unsafe cross-rig basename candidate rejected"
+        );
         assert!(result.matched_path.is_none());
         assert!(!result.ambiguous);
-        assert!(archive.read_unique_track_suffix(expected).unwrap().is_none());
+        assert!(archive
+            .read_unique_track_suffix(expected)
+            .unwrap()
+            .is_none());
         assert!(archive.read_unique_track_name(expected).unwrap().is_none());
     }
 
