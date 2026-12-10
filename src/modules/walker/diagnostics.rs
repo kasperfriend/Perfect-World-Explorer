@@ -5,7 +5,7 @@
 //! class catalogue and native model parsers as the application itself.
 
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
     fmt::Write as FmtWrite,
     fs,
     io::Write as IoWrite,
@@ -30,6 +30,7 @@ const MAX_CLIENTS: usize = 12;
 const MAX_TRACK_EXAMPLES: usize = 8;
 const MAX_CHARACTER_FOLDER_EXAMPLES: usize = 128;
 const MAX_CANDIDATE_MODEL_PROBES: usize = 512;
+const MAX_CANDIDATE_SKIN_PROBES: usize = 2048;
 
 #[derive(Default)]
 pub(super) struct Diagnostics {
@@ -49,6 +50,8 @@ struct DiagnosticReport {
     summaries: Vec<String>,
     model_manifest: Vec<u8>,
 }
+
+type DiagnosticRigMap = BTreeMap<String, Vec<(String, crate::skeleton::Skeleton)>>;
 
 #[derive(Clone)]
 struct ScanProgress {
@@ -1036,6 +1039,7 @@ fn append_client_report(
             let rig_targets = diagnostic_rig_targets(&class_ids);
             let total_rigs = rig_targets.len();
             let mut completed_rigs = 0usize;
+            let mut rig_skeletons = DiagnosticRigMap::new();
             progress(0.38, "Checking available character rigs".to_owned());
             for (class, gender) in rig_targets {
                 append_character_rig(
@@ -1046,6 +1050,7 @@ fn append_client_report(
                     &mut texture_cache,
                     manifest,
                     &selected.display().to_string(),
+                    &mut rig_skeletons,
                 );
                 completed_rigs += 1;
                 let fraction = 0.38 + 0.60 * completed_rigs as f32 / total_rigs.max(1) as f32;
@@ -1063,6 +1068,14 @@ fn append_client_report(
                 &mut assets,
                 manifest,
                 &selected.display().to_string(),
+                &mut rig_skeletons,
+            );
+            append_candidate_skin_compatibility(
+                out,
+                &mut assets,
+                manifest,
+                &selected.display().to_string(),
+                &rig_skeletons,
             );
         }
         Err(error) => {
@@ -1119,6 +1132,7 @@ fn append_character_rig(
     texture_cache: &mut HashMap<String, Result<(), String>>,
     manifest: &mut flate2::write::GzEncoder<Vec<u8>>,
     client_label: &str,
+    rig_skeletons: &mut DiagnosticRigMap,
 ) {
     let label = format!("{} {}", class.name(), gender.name());
     let body_path = class.body_model(gender);
@@ -1188,6 +1202,10 @@ fn append_character_rig(
 
     match ModelAsset::load_without_skins_with_report(&body_path, |path| assets.read(path)) {
         Ok((body, warnings)) => {
+            rig_skeletons
+                .entry(class.body_folder(gender).to_owned())
+                .or_default()
+                .push((body_path.clone(), body.skeleton.clone()));
             writeln!(
                 out,
                 "  parsed rig: BON bones={}, joints={}, hooks={}, embedded tracks={}",
@@ -1417,6 +1435,7 @@ fn append_candidate_character_models(
     assets: &mut Assets,
     manifest: &mut flate2::write::GzEncoder<Vec<u8>>,
     client_label: &str,
+    rig_skeletons: &mut DiagnosticRigMap,
 ) {
     let mut known_legacy_models = BTreeSet::new();
     for class in Class::ALL {
@@ -1475,6 +1494,10 @@ fn append_candidate_character_models(
         match ModelAsset::load_without_skins_with_report(model_path, |path| assets.read(path)) {
             Ok((model, warnings)) => {
                 parsed += 1;
+                rig_skeletons
+                    .entry(folder.to_owned())
+                    .or_default()
+                    .push((model_path.clone(), model.skeleton.clone()));
                 let external = model
                     .model
                     .actions
@@ -1634,6 +1657,385 @@ fn append_candidate_character_models(
         )
         .unwrap();
     }
+}
+
+/// Compare each discovered character SKI with every mapped/discovered BON rig
+/// in that same character folder. This reuses the renderer's actual v9 bone-name
+/// remapping rule and checks the weighted and rigid index spaces separately.
+fn append_candidate_skin_compatibility(
+    out: &mut String,
+    assets: &mut Assets,
+    manifest: &mut flate2::write::GzEncoder<Vec<u8>>,
+    client_label: &str,
+    rig_skeletons: &DiagnosticRigMap,
+) {
+    let mut skin_paths = BTreeSet::new();
+    for entry in assets.models.diagnostic_entries() {
+        let normalized = crate::ecmodel::normalize(&entry.name);
+        if !normalized.starts_with("models/players/形象/") {
+            continue;
+        }
+        if !Path::new(&normalized)
+            .extension()
+            .and_then(|extension| extension.to_str())
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("ski"))
+        {
+            continue;
+        }
+        let folder = normalized.split('/').nth(3).unwrap_or("unmapped");
+        if rig_skeletons.contains_key(folder) {
+            skin_paths.insert(normalized);
+        }
+    }
+
+    let total_skins = skin_paths.len();
+    let selected_paths = skin_paths
+        .into_iter()
+        .take(MAX_CANDIDATE_SKIN_PROBES)
+        .collect::<Vec<_>>();
+    writeln!(out, "\n[Character-folder SKI-to-BON compatibility]").unwrap();
+    writeln!(
+        out,
+        "Found {total_skins} SKI files in folders with parsed rigs; parsing {} (limit {}).",
+        selected_paths.len(),
+        MAX_CANDIDATE_SKIN_PROBES
+    )
+    .unwrap();
+
+    let mut parsed_skins = 0usize;
+    let mut failed_skins = 0usize;
+    let mut compatible_pairs = 0usize;
+    let mut incompatible_pairs = 0usize;
+    for skin_path in &selected_paths {
+        let folder = skin_path.split('/').nth(3).unwrap_or("unmapped");
+        let raw = match assets.read(skin_path) {
+            Ok(raw) => raw,
+            Err(error) => {
+                failed_skins += 1;
+                write_skin_error_row(
+                    manifest,
+                    client_label,
+                    folder,
+                    skin_path,
+                    &format!("read failed: {error}"),
+                );
+                continue;
+            }
+        };
+        let skin = match crate::skin::Skin::parse(&raw) {
+            Ok(skin) => skin,
+            Err(error) => {
+                failed_skins += 1;
+                write_skin_error_row(
+                    manifest,
+                    client_label,
+                    folder,
+                    skin_path,
+                    &format!("parse failed: {error}"),
+                );
+                continue;
+            }
+        };
+        parsed_skins += 1;
+
+        let weighted_meshes = skin
+            .meshes
+            .iter()
+            .filter(|mesh| mesh.rigid_bone.is_none())
+            .count();
+        let rigid_meshes = skin.meshes.len().saturating_sub(weighted_meshes);
+        let vertex_count = skin
+            .meshes
+            .iter()
+            .map(|mesh| mesh.vertices.len())
+            .sum::<usize>();
+        let index_count = skin
+            .meshes
+            .iter()
+            .map(|mesh| mesh.indices.len())
+            .sum::<usize>();
+        let non_finite_weight_vertices = skin
+            .meshes
+            .iter()
+            .filter(|mesh| {
+                mesh.rigid_bone.is_none()
+                    && mesh
+                        .vertices
+                        .iter()
+                        .any(|vertex| vertex.weights.iter().any(|weight| !weight.is_finite()))
+            })
+            .count();
+        let negative_weight_vertices = skin
+            .meshes
+            .iter()
+            .filter(|mesh| {
+                mesh.rigid_bone.is_none()
+                    && mesh
+                        .vertices
+                        .iter()
+                        .any(|vertex| vertex.weights.iter().any(|weight| weight.is_finite() && *weight < 0.0))
+            })
+            .count();
+        writeln!(
+            out,
+            "  {skin_path}: SKI v{}; bone names={}; meshes={} (weighted={}, rigid={}); vertices={}; indices={}; non-finite weight vertices={}; negative-weight vertices={}",
+            skin.version,
+            skin.bones.len(),
+            skin.meshes.len(),
+            weighted_meshes,
+            rigid_meshes,
+            vertex_count,
+            index_count,
+            non_finite_weight_vertices,
+            negative_weight_vertices
+        )
+        .unwrap();
+
+        write_manifest_row(
+            manifest,
+            &[
+                "SKIN".to_owned(),
+                client_label.to_owned(),
+                skin_path.clone(),
+                String::new(),
+                raw.len().to_string(),
+                raw.len().to_string(),
+                "ski".to_owned(),
+                String::new(),
+                format!("unmapped-folder:{folder}"),
+                String::new(),
+                String::new(),
+                String::new(),
+                format!("SKI v{}", skin.version),
+                String::new(),
+                String::new(),
+                String::new(),
+                String::new(),
+                format!(
+                    "bone_names={};weighted_meshes={};rigid_meshes={};vertices={};indices={};materials={};textures={};nonfinite_weight_vertices={};negative_weight_vertices={}",
+                    skin.bones.len(),
+                    weighted_meshes,
+                    rigid_meshes,
+                    vertex_count,
+                    index_count,
+                    skin.materials.len(),
+                    skin.textures.len(),
+                    non_finite_weight_vertices,
+                    negative_weight_vertices
+                ),
+            ],
+        );
+
+        if let Some(rigs) = rig_skeletons.get(folder) {
+            for (rig_path, skeleton) in rigs {
+                let compatibility = compare_skin_to_skeleton(&skin, skeleton);
+                if compatibility.compatible {
+                    compatible_pairs += 1;
+                } else {
+                    incompatible_pairs += 1;
+                }
+                writeln!(
+                    out,
+                    "    vs {}: {}",
+                    rig_path,
+                    compact(&compatibility.summary, 520)
+                )
+                .unwrap();
+                write_manifest_row(
+                    manifest,
+                    &[
+                        "SKIN_MATCH".to_owned(),
+                        client_label.to_owned(),
+                        skin_path.clone(),
+                        String::new(),
+                        raw.len().to_string(),
+                        raw.len().to_string(),
+                        "ski".to_owned(),
+                        String::new(),
+                        format!("unmapped-folder:{folder}"),
+                        String::new(),
+                        rig_path.clone(),
+                        String::new(),
+                        format!(
+                            "SKI v{} vs BON v{}",
+                            skin.version, skeleton.version
+                        ),
+                        skin_path.clone(),
+                        if compatibility.compatible {
+                            "compatible".to_owned()
+                        } else {
+                            "incompatible".to_owned()
+                        },
+                        rig_path.clone(),
+                        "false".to_owned(),
+                        compatibility.summary,
+                    ],
+                );
+            }
+        }
+    }
+
+    writeln!(
+        out,
+        "SKI-to-BON result: {parsed_skins} parsed SKI, {failed_skins} read/parse failures, {compatible_pairs} compatible SKI/BON pairs, {incompatible_pairs} incompatible pairs."
+    )
+    .unwrap();
+    if total_skins > MAX_CANDIDATE_SKIN_PROBES {
+        writeln!(
+            out,
+            "  … {} additional SKI files were not parsed; their paths and sizes remain in the complete archive member inventory.",
+            total_skins - MAX_CANDIDATE_SKIN_PROBES
+        )
+        .unwrap();
+    }
+}
+
+/// Match exactly what skeleton_pose::palette_indices uses at runtime. For
+/// v9+ SKIs the vertex palette is the SKI's named bone list plus the model
+/// transform slot; older SKIs use the full BON bone order plus that slot.
+struct SkinRigCompatibility {
+    compatible: bool,
+    summary: String,
+}
+
+fn compare_skin_to_skeleton(
+    skin: &crate::skin::Skin,
+    skeleton: &crate::skeleton::Skeleton,
+) -> SkinRigCompatibility {
+    let palette_mapping = crate::skeleton_pose::palette_indices(skin, skeleton);
+    let palette_size = if skin.version >= 9 {
+        skin.bones.len()
+    } else {
+        skeleton.bones.len()
+    }
+    .saturating_add(1);
+    let mut invalid_active_joint_refs = 0usize;
+    let mut max_active_joint = None::<u8>;
+    let mut non_finite_weight_vertices = 0usize;
+    let mut negative_weight_vertices = 0usize;
+    let mut invalid_rigid_bones = Vec::new();
+
+    for mesh in &skin.meshes {
+        if let Some(bone) = mesh.rigid_bone {
+            if bone < 0 || bone as usize > skeleton.bones.len() {
+                invalid_rigid_bones.push(format!("{}:{}", mesh.name, bone));
+            }
+            continue;
+        }
+        for vertex in &mesh.vertices {
+            if vertex.weights.iter().any(|weight| !weight.is_finite()) {
+                non_finite_weight_vertices += 1;
+            }
+            if vertex
+                .weights
+                .iter()
+                .any(|weight| weight.is_finite() && *weight < 0.0)
+            {
+                negative_weight_vertices += 1;
+            }
+            for (weight, joint) in vertex.weights.iter().zip(vertex.joints.iter()) {
+                if weight.is_finite() && *weight > 0.0 {
+                    max_active_joint = Some(max_active_joint.map_or(*joint, |old| old.max(*joint)));
+                    if *joint as usize >= palette_size {
+                        invalid_active_joint_refs += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    let (palette_mode, missing_bone_names) = if skin.version < 9 {
+        ("native BON order".to_owned(), Vec::new())
+    } else {
+        let missing = skin
+            .bones
+            .iter()
+            .filter(|name| !skeleton.bones.iter().any(|bone| bone.name == **name))
+            .cloned()
+            .collect::<Vec<_>>();
+        let remapped = skin.bones.iter().enumerate().any(|(slot, name)| {
+            !skeleton
+                .bones
+                .get(slot)
+                .is_some_and(|bone| bone.name == *name)
+        });
+        (
+            if missing.is_empty() && remapped {
+                "name-remapped".to_owned()
+            } else if missing.is_empty() {
+                "identity-name-order".to_owned()
+            } else {
+                "unresolved-name-remap".to_owned()
+            },
+            missing,
+        )
+    };
+    let palette_error = palette_mapping.err();
+    let compatible = palette_error.is_none()
+        && missing_bone_names.is_empty()
+        && invalid_active_joint_refs == 0
+        && invalid_rigid_bones.is_empty();
+    let mut details = vec![
+        format!("palette={palette_mode}"),
+        format!("SKI_palette_bones={}", palette_size.saturating_sub(1)),
+        format!("BON_bones={}", skeleton.bones.len()),
+        format!("weighted_joint_oob={invalid_active_joint_refs}"),
+        format!("max_active_joint={}", max_active_joint.map_or("none".to_owned(), |value| value.to_string())),
+        format!("invalid_rigid_bones={}", invalid_rigid_bones.len()),
+        format!("nonfinite_weight_vertices={non_finite_weight_vertices}"),
+        format!("negative_weight_vertices={negative_weight_vertices}"),
+    ];
+    if !missing_bone_names.is_empty() {
+        details.push(format!(
+            "missing_bone_names={}",
+            missing_bone_names.iter().take(8).cloned().collect::<Vec<_>>().join(",")
+        ));
+    }
+    if !invalid_rigid_bones.is_empty() {
+        details.push(format!(
+            "rigid_bone_examples={}",
+            invalid_rigid_bones.iter().take(8).cloned().collect::<Vec<_>>().join(",")
+        ));
+    }
+    if let Some(error) = palette_error {
+        details.push(format!("palette_error={error}"));
+    }
+    SkinRigCompatibility {
+        compatible,
+        summary: details.join(";"),
+    }
+}
+
+fn write_skin_error_row(
+    manifest: &mut flate2::write::GzEncoder<Vec<u8>>,
+    client_label: &str,
+    folder: &str,
+    skin_path: &str,
+    error: &str,
+) {
+    write_manifest_row(
+        manifest,
+        &[
+            "SKIN_ERROR".to_owned(),
+            client_label.to_owned(),
+            skin_path.to_owned(),
+            String::new(),
+            String::new(),
+            String::new(),
+            "ski".to_owned(),
+            String::new(),
+            format!("unmapped-folder:{folder}"),
+            String::new(),
+            String::new(),
+            String::new(),
+            String::new(),
+            skin_path.to_owned(),
+            "parse-error".to_owned(),
+            String::new(),
+            "false".to_owned(),
+            error.to_owned(),
+        ],
+    );
 }
 
 /// Export only the structural metadata decoded by the existing ECM/SMD/BON/STCK
