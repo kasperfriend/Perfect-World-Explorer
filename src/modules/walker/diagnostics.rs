@@ -1222,6 +1222,7 @@ fn append_character_rig(
                 &body_path,
                 &body,
                 &assets.models,
+                &warnings,
             );
             writeln!(
                 out,
@@ -1557,6 +1558,7 @@ fn append_candidate_character_models(
                     model_path,
                     &model,
                     &assets.models,
+                    &warnings,
                 );
                 for warning in warnings.iter().take(16) {
                     write_manifest_row(
@@ -1644,6 +1646,7 @@ fn append_model_structure_manifest(
     model_path: &str,
     asset: &ModelAsset,
     archive: &super::archive::Archive,
+    warnings: &[String],
 ) {
     let skeleton = &asset.skeleton;
     write_manifest_row(
@@ -1796,6 +1799,22 @@ fn append_model_structure_manifest(
         } else {
             "missing-or-invalid"
         };
+        // ModelAsset reports one path-prefixed warning for every unavailable
+        // external track. Preserve that exact parse/read/validation reason on
+        // the action row instead of collapsing all failures into one status.
+        let normalized_expected = crate::ecmodel::normalize(&expected_path);
+        let warning_prefix = format!("{normalized_expected}: ");
+        let track_error = warnings
+            .iter()
+            .find_map(|warning| warning.strip_prefix(&warning_prefix))
+            .map(|error| compact(error, 480))
+            .unwrap_or_else(|| {
+                if track_status == "missing-or-invalid" {
+                    "no per-track warning was returned by ModelAsset".to_owned()
+                } else {
+                    String::new()
+                }
+            });
         write_manifest_row(
             manifest,
             &[
@@ -1820,14 +1839,15 @@ fn append_model_structure_manifest(
                 },
                 resolution.ambiguous.to_string(),
                 format!(
-                    "{track_status};start={:.4};end={:.4};fps={};joint_actions={}",
+                    "{track_status};start={:.4};end={:.4};fps={};joint_actions={};track_error={}",
                     action.start,
                     action.end,
                     action
                         .fps
                         .map(|fps| fps.to_string())
                         .unwrap_or_else(|| "unspecified".to_owned()),
-                    action.joints.len()
+                    action.joints.len(),
+                    track_error
                 ),
             ],
         );
