@@ -195,7 +195,7 @@ pub struct DlssRrInputs<'a> {
     pub layered: bool,
     /// Per-frame scene-illumination gain used only to compose the raster base with GI.
     pub scene_albedo_gain: f32,
-    /// Camera far distance in world units; reflection hit distances are stored normalised by it. 
+    /// Camera far distance in world units; reflection hit distances are stored normalised by it.
     pub far: f32,
     pub motion: &'a wgpu::TextureView,
     pub motion_coverage: &'a wgpu::TextureView,
@@ -219,6 +219,7 @@ const PREP_SHADER: &str = r#"
 @group(0) @binding(5) var lin_samp: sampler;
 @group(0) @binding(6) var src_raster: texture_2d<f32>;
 struct PrepUniform {
+    // x: layered mode, y: scene gain, z: history-valid, w: camera far in world units.
     flags: vec4<f32>,
     prev_vp_inv_vp: mat4x4<f32>,
 };
@@ -811,6 +812,7 @@ mod dlss_rr {
             #[repr(C)]
             #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
             struct PrepUniformData {
+                // x: layered mode, y: scene gain, z: history-valid, w: camera far in world units.
                 flags: [f32; 4],
                 prev_vp_inv_vp: [[f32; 4]; 4],
             }
