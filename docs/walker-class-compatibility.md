@@ -209,34 +209,17 @@ the overall batch completion. The active client label also shows its current
 phase, including each class/gender rig check and the additional character-model
 probe. Compact per-client summaries appear directly in the tab.
 
-Scanning does not write files automatically. Press **Export diagnostics +
-model manifest** to create two files beside the Explorer executable:
+Scanning does not write files automatically. Press **Export diagnostics + model manifest** to create three files beside the Explorer executable:
 
-- Walker-Client-Diagnostics.txt — readable client identity, catalogue, model,
-  rig and parser results.
-- Walker-Model-Archive-Manifest.tsv.gz — compressed, metadata-only inventory
-  of every models.pck directory member, preserving its original path, package
-  offset, stored size, uncompressed size, extension and normalized-name
-  collision count. It also records PCK format revision and split .pkx piece
-  sizes, every external STCK reference parsed from mapped and discovered
-  ECM/SMD rigs, the actual fallback rule and matched path, and whether the
-  track loaded or failed. Parsed rigs also export BON bone/joint/hook
-  hierarchies, SMD action timing/FPS and per-joint ranges/loops/speeds, and
-  STCK version/frame range/FPS plus each bone track's key counts, frame range,
-  duration and compression mode. Actual vertex data, textures and animation
-  key values remain inside the local archive.
+- Walker-Client-Diagnostics.txt — readable client identity, catalogue, model, rig and parser results.
+- Walker-Model-Archive-Manifest.tsv.gz — compressed inventory of every models.pck directory member, including original path, package offset, stored/uncompressed sizes, extension, normalized-name collisions and split .pkx information. It records every parsed external STCK reference, its strict resolver result, matched path or rejected cross-rig candidate, and whether the track loaded or failed. For parsed rigs it includes BON bone/joint/hook records, SMD action timing and per-joint action settings, STCK version/frame/FPS and per-bone key counts/ranges/duration/compression. Each BON bone also carries SHA-256 hashes of its local and initial 4x4 transforms, and each hook has a local-matrix hash, so sibling rigs can be compared without uploading the archive.
+- Walker-Model-Problem-Assets.tsv.gz — a bounded forensic sample of the actual assets needed to diagnose mismatches. It includes the parsed ECM/SMD/BON and referenced SKI dependencies for discovered rigs, selected body/head/face SKIs for mapped rigs, malformed STCK files whose archive member was found but failed parsing/validation, and up to 16 rejected alternate-rig STCK candidates per mapped/discovered rig. Every raw asset row includes its archive path, byte length, SHA-256 and hex-encoded bytes. The raw-file budget is capped at 8 MiB per client; rows beyond the cap are explicitly marked as skipped with their length and hash.
 
-The sidecar contains no model, texture, skeleton or animation payload bytes.
-For unfamiliar character folders under models/players/形象, diagnostics parses
-up to 512 additional ECM candidates and records SMD/BON versions, skeleton
-counts, bone names and parent indices, joint names/relationships, hook names,
-and action-track references. This provides the structural evidence needed to
-map an unknown class without uploading its large models.pck. The remaining
-candidate paths and sizes are still present in the full archive manifest even
-when the 512-model parse cap is reached.
+The forensic sidecar does **not** copy models.pck or export geometry/texture payloads wholesale. The only raw bytes are the selected small model dependencies and individual animation clips described above. The complete archive member path/size inventory remains in the metadata manifest, even when a raw asset is skipped by the forensic byte cap.
 
-In a development target/debug or target/release run, the portable root resolves
-back to the project root.
+For unfamiliar character folders under models/players/形象, diagnostics parses up to 512 additional ECM candidates and records SMD/BON versions, skeleton counts, bone names and parent indices, joint names/relationships, hook names and action-track references. A further pass parses up to 2,048 SKI files from character folders that have at least one parsed rig and compares each skin with every mapped/discovered BON skeleton in that folder. For v9+ SKIs it uses the renderer's bone-name palette remapper; older SKIs use native BON order. It checks active weighted-vertex joint indices, rigid-mesh bone IDs and non-finite/negative weights. This lets us compare base and alternate rigs such as 武侠女 and 武侠女ex without automatically switching Walker to a different ECM.
+
+In a development target/debug or target/release run, the portable root resolves back to the project root.
 
 Each client section includes the detected client folder and release/build
 identity, executable fingerprint and PE version details, data-file revisions,
@@ -277,11 +260,12 @@ pairings and the exact checks. This is specifically meant to compare base and
 alternate rigs such as 武侠女 and 武侠女ex, without automatically changing
 the character's selected ECM or SKI.
 
-The report files are diagnostics, not copies of game assets. They read the
-selected installations without modifying them. The compressed sidecar includes
-only archive directory metadata and structural facts emitted by the native
-readers; it never contains model, skeleton, animation, vertex or texture
-payloads or animation key values.
+The diagnostic scan reads the selected installations without modifying them.
+The main metadata manifest contains paths and structural facts only. The separate
+problem-assets sidecar contains only the explicitly selected raw ECM/SMD/BON/SKI
+dependencies and individual STCK clips described above, subject to its per-client
+8 MiB raw-byte limit; it never contains a full PCK archive, mesh geometry or
+texture payload collections.
 
 ## References
 
