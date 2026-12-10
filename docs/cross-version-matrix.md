@@ -87,11 +87,54 @@ v70 has two structural candidates for the same numeric revision; the names-only
 candidate has no explicit field mappings, so the parser selects the field-rich
 candidate and continues to reject disagreements between equally informative
 candidates. v159 remains a previously verified complete catalogue.
-v13/v85/v127 still need equivalent raw-file validation. The bounded TALK_PROC
-reader remains a separate structural correction, not the cause of the old
-pre-TALK_PROC offsets. Revisions without a bundled schema remain reported by
-version and refused rather than guessed.
+The newly uploaded v13, v85 and v127 files carry the matching
+0x3000000d, 0x30000055 and 0x3000007f header words. Their shipped layouts are
+already distinct, complete CountOnly definitions (119, 169 and 197 tables
+respectively). These uploads make direct full-file revalidation possible; the
+exact-EOF result should be taken from a fresh Walker Diagnostics run on each
+client, not inferred from the header or from the older catalogue-count report.
+The new v268 upload also carries the expected 0x3000010c header and sized-list
+framing; it is a fresh sample and should receive its own Diagnostics pass.
 
+Two more uploaded revisions reveal their framing even though their complete
+table definitions are not yet bundled:
+
+- v340: header 0x30000154; after its 994,547-byte header block, the first
+  list begins with marker 1, count 3,543 and serialized stride 84 bytes. This
+  is the same size-prefixed list family as v268, but its table count/order and
+  field layout are not assumed to be v268's.
+- v531: header 0x30000213; after its 1,237,473-byte header block, the
+  exporter segments are 0xAB7689DD (15-byte payload plus timestamp) and
+  0xEE35679F (80-byte payload). These are the MPPC exporter controls already
+  recognized by the reader. Its table definitions remain unknown.
+
+Walker now performs a structure-only probe for v340 against v268 framing, and
+for v531 against v402/v585 MPPC framing. That probe disables every field
+decoder and reports success only if all table blocks and TALK_PROC reach exact
+EOF. A successful result establishes table framing only; it does not enable
+catalogue fields, item masks, or class IDs. Revisions without a verified field
+schema remain reported as unsupported rather than guessed.
+
+
+### Additional raw files supplied for direct validation
+
+The six new uploads were checked against their actual little-endian header words
+and SHA-256 digests. The identity check is not itself a full table walk.
+
+| Header revision | Bytes | SHA-256 | Available schema / framing |
+|---:|---:|---|---|
+| v13 (0x3000000d) | 20,469,000 | 3bbfe401ac3b362d3771cb6fadd427207c59a026b9f39e0853e4ed1f5acfea99 | CountOnly, 119 tables |
+| v85 (0x30000055) | 40,052,722 | 800de7fce3361cd9f10523e0d39f9a33c4500bed60b3d2671cadeff85f901399 | CountOnly, 169 tables |
+| v127 (0x3000007f) | 48,765,563 | 030bf3dc462e05c3100609977fecbed1e360c76ef5aa64200792b8635f10e6b3 | CountOnly, 197 tables |
+| v268 (0x3000010c) | 93,089,502 | 968da6f89938908b3dc509883e339821afd4fb77c0b8aa462a8919e181d329d2 | SizedLists, 337 tables |
+| v340 (0x30000154) | 103,555,171 | d4a78c1eb0833fb4b81345f99150a38e018411f7e694c36930da060bf2181efa | SizedLists-like first list; schema unknown |
+| v531 (0x30000213) | 21,774,912 | 25373fdf90f8098d6f3ee6b42fc1277e9fb6673511da76c3c3db1a536f4e3388 | MPPC exporter controls; schema unknown |
+
+The v13/v85/v127 layouts are not interchangeable despite sharing the older
+count-prefixed framing. Their own table ordering, sizes, special blocks and
+TALK_PROC positions are selected by the revision-specific schema. v340/v531
+must remain separate until the structure-only probe and then the actual field
+layouts are independently verified.
 
 ### Walker catalogue results from the 12-client diagnostics
 
