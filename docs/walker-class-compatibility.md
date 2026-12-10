@@ -116,11 +116,15 @@ independently authenticated executable versions.
   Non-character STCK lookups retain their suffix/global fallback. The STCK
   parser still validates the track data and exact joint count after lookup.
 
-  The new manifest adds each failed action's actual read/parse/validation error
-  from `ModelAsset`, rather than collapsing all failures into
-  `missing-or-invalid`. A fresh report from the current branch is required to
-  measure the post-fix result; the uploaded manifest is the evidence for the
-  false-match diagnosis, not a post-fix recovery count.
+  The new manifest adds each failed action's actual read/parse/validation
+  error from `ModelAsset`, rather than collapsing all failures into
+  `missing-or-invalid`. STCK parser diagnostics now include the bone-track ID
+  and track index, position/rotation channel, byte offset, and (for invalid
+  key-time order) the adjacent key indexes and values. Joint-range errors
+  include the offending track ID and skeleton joint count. The action row also
+  includes the SMD action name. A fresh report from the current branch is
+  required to measure the post-fix result; the uploaded manifest is the
+  evidence for the false-match diagnosis, not a post-fix recovery count.
 
 - **Catalogue-dependent equipment:** the newly supplied v10 (`1.3.1`) raw
   binary now passes a complete 119-section walk to exact EOF, including 3,325
