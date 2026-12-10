@@ -7856,8 +7856,22 @@ mod reflection_sampling_regression_tests {
 
     #[test]
     fn volumetrics_only_frames_are_marked_ready_for_the_host_compositor() {
-        assert!(GPU_SOURCE.contains("let volumetric_fallback = self.dxr_failed"));
+        assert!(GPU_SOURCE.contains("let mut hardware_trace_pending = false;"));
+        assert!(GPU_SOURCE.contains("let volumetric_fallback = (hardware_trace_pending"));
+        assert!(GPU_SOURCE.contains("|| (self.dxr_failed"));
         assert!(GPU_SOURCE.contains("&& settings.volumetrics_active();"));
+        let hardware_wait = GPU_SOURCE
+            .split("let mut hardware_trace_pending = false;")
+            .nth(1)
+            .expect("hardware pending state")
+            .split("let volumetric_fallback =")
+            .next()
+            .expect("hardware pending decision");
+        assert!(hardware_wait.contains("hardware_trace_pending = true;"));
+        assert!(
+            !hardware_wait.contains("self.traced_last_frame = false;\n                    return;"),
+            "a pending first-use DXR build must not return before the volumetric pass"
+        );
         let marker = "if (plan.effects.count() == 0 || volumetric_fallback) && settings.volumetrics_active() {";
         let branch = GPU_SOURCE
             .split(&marker)
