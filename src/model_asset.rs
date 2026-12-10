@@ -492,16 +492,22 @@ impl ModelAsset {
                     let path = ecmodel::normalize(&path);
                     let loaded = match cache.0.get(&path).cloned() {
                         Some(tracks) => Ok(tracks),
-                        None => bytes(&path).and_then(|raw| {
-                            animation::TrackSet::parse(&raw)
-                                .map(std::sync::Arc::new)
-                                .map_err(|error| format!("{path}: {error}"))
-                        }),
+                        None => bytes(&path)
+                            .map_err(|error| format!("{error} (SMD action {:?})", action.name))
+                            .and_then(|raw| {
+                                animation::TrackSet::parse(&raw)
+                                    .map(std::sync::Arc::new)
+                                    .map_err(|error| {
+                                        format!("{path}: action {:?}: {error}", action.name)
+                                    })
+                            }),
                     };
                     let validated = loaded.and_then(|tracks| {
                         tracks
                             .validate_joint_count(skeleton.joints.len())
-                            .map_err(|error| format!("{path}: {error}"))?;
+                            .map_err(|error| {
+                                format!("{path}: action {:?}: {error}", action.name)
+                            })?;
                         cache
                             .0
                             .entry(path.clone())
