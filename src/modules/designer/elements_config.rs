@@ -76,15 +76,21 @@ fn probe_self_describing_sized_lists(bytes: &[u8], version: u32) -> Result<Strin
     let mut controls = 0usize;
 
     while offset < bytes.len() {
-        if table_ids.len() >= MAX_TABLE_BLOCKS {
+        if table_ids.len() + controls >= MAX_TABLE_BLOCKS {
             return Err(format!(
                 "self-describing SizedLists exceeds the {MAX_TABLE_BLOCKS}-block safety limit"
             ));
         }
         if let Ok(end) = skip_talk_proc(bytes, offset) {
             if end == bytes.len() {
-                let first = table_ids.first().copied().unwrap_or(0);
-                let last = table_ids.last().copied().unwrap_or(0);
+                let first = table_ids
+                    .first()
+                    .copied()
+                    .ok_or("SizedLists stream contains TALK_PROC but no list blocks")?;
+                let last = table_ids
+                    .last()
+                    .copied()
+                    .ok_or("SizedLists stream contains TALK_PROC but no list blocks")?;
                 let missing = (first..=last)
                     .filter(|id| !table_ids.contains(id))
                     .map(|id| id.to_string())
@@ -162,9 +168,10 @@ fn probe_self_describing_mppc_lists(bytes: &[u8], version: u32) -> Result<String
     let mut rows = 0usize;
     let mut empty_tables = 0usize;
     let mut packed_bytes = 0usize;
+    let mut controls = 0usize;
 
     while offset < bytes.len() {
-        if tables >= MAX_TABLE_BLOCKS {
+        if tables + controls >= MAX_TABLE_BLOCKS {
             return Err(format!(
                 "self-describing MPPC stream exceeds the {MAX_TABLE_BLOCKS}-block safety limit"
             ));
@@ -173,7 +180,7 @@ fn probe_self_describing_mppc_lists(bytes: &[u8], version: u32) -> Result<String
             if end == bytes.len() {
                 let talk_entries = read_u32(bytes, offset)?;
                 return Ok(format!(
-                    "structure-only self-describing MPPC framing PASSED: {version} contains {tables} list blocks, {rows} indexed rows, {empty_tables} empty lists and {packed_bytes} packed payload bytes; TALK_PROC entries={talk_entries}, {} bytes; exact EOF. MPPC rows were NOT decompressed and catalogue fields/class IDs are NOT validated or enabled by this result.",
+                    "structure-only self-describing MPPC framing PASSED: {version} contains {tables} list blocks, {rows} indexed rows, {empty_tables} empty lists, {packed_bytes} packed payload bytes and {controls} exporter controls; TALK_PROC entries={talk_entries}, {} bytes; exact EOF. MPPC rows were NOT decompressed and catalogue fields/class IDs are NOT validated or enabled by this result.",
                     end - offset
                 ));
             }
@@ -186,6 +193,7 @@ fn probe_self_describing_mppc_lists(bytes: &[u8], version: u32) -> Result<String
                 return Err(format!("MPPC exporter control block at {offset} did not advance"));
             }
             offset = end;
+            controls += 1;
             continue;
         }
 
@@ -266,11 +274,10 @@ fn validate_probe_header(bytes: &[u8], version: u32) -> Result<(), String> {
     Ok(())
 }
 
-/// Probe an unknown revision against nearby known table *framing* without
-/// trusting any of their record-field offsets. The candidate's header is
-/// substituted only in memory and all field decoders are disabled; a result is
-/// accepted solely when every table, special block, conversation record and
-/// byte through EOF follows the candidate framing exactly.
+/// Select the native self-describing directory probe for an unsupported
+/// revision. This never substitutes another client's table order or decodes
+/// guessed record fields; success requires its own list/index stream and the
+/// terminal TALK_PROC to consume the file exactly.
 pub(crate) fn structural_probe(bytes: &[u8], version: u32) -> String {
     let result = match version {
         340 => probe_self_describing_sized_lists(bytes, version),
@@ -1421,7 +1428,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn structure_only_probe_reuses_known_framing_without_field_decoding() {
+    fn structure_only_probe_uses_native_sized_and_mppc_framing_without_fields() {
         let v340 = layouts_for(268).unwrap().remove(0);
         let mut v340_bytes = synthetic_file_with_conversation(&v340);
         v340_bytes[..4].copy_from_slice(&(0x3000_0000u32 | 340).to_le_bytes());
@@ -1462,17 +1469,13 @@ mod tests {
         let mut sized_bytes = synthetic_file_with_conversation(&sized);
         sized_bytes[..4].copy_from_slice(&(0x3000_0000u32 | 340).to_le_bytes());
         sized_bytes.push(0);
-        assert!(
-            !probe_self_describing_sized_lists(&sized_bytes, 340).is_ok()
-        );
+        assert!(probe_self_describing_sized_lists(&sized_bytes, 340).is_err());
 
         let mppc = layouts_for(585).unwrap().remove(0);
         let mut mppc_bytes = synthetic_file_with_conversation(&mppc);
         mppc_bytes[..4].copy_from_slice(&(0x3000_0000u32 | 531).to_le_bytes());
         mppc_bytes.push(0);
-        assert!(
-            !probe_self_describing_mppc_lists(&mppc_bytes, 531).is_ok()
-        );
+        assert!(probe_self_describing_mppc_lists(&mppc_bytes, 531).is_err());
     }
 
     #[test]
