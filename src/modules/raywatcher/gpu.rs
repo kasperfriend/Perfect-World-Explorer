@@ -4059,7 +4059,7 @@ pub struct RaywatcherGpu {
     last_traced_hardware: Option<bool>,
     /// Optional canopy fog resources are compiled only after the module setting is enabled.
     canopy: Option<super::canopy::CanopyFogGpu>,
-    /// Independent volumetric god rays; consumes the shared canopy visibility maps.
+    /// Independent volumetric god rays; uses shared maps when available and an unoccluded fallback otherwise.
     godrays: Option<super::godrays::GodRaysGpu>,
     /// True when this frame only recorded volumetrics over the native raster scene.
     volumetrics_only_last_frame: bool,
