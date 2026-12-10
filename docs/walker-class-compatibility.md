@@ -201,7 +201,11 @@ model manifest** to create two files beside the Explorer executable:
   collision count. It also records PCK format revision and split .pkx piece
   sizes, every external STCK reference parsed from mapped and discovered
   ECM/SMD rigs, the actual fallback rule and matched path, and whether the
-  track loaded or failed.
+  track loaded or failed. Parsed rigs also export BON bone/joint/hook
+  hierarchies, SMD action timing/FPS and per-joint ranges/loops/speeds, and
+  STCK version/frame range/FPS plus each bone track's key counts, frame range,
+  duration and compression mode. Actual vertex data, textures and animation
+  key values remain inside the local archive.
 
 The sidecar contains no model, texture, skeleton or animation payload bytes.
 For unfamiliar character folders under models/players/形象, diagnostics parses
