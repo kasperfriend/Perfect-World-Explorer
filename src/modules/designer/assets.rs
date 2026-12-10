@@ -126,14 +126,23 @@ impl Assets {
                 return self.models.read(&normalized);
             }
             if normalized.ends_with(".stck") {
-                if let Some(bytes) = self.models.read_unique_track_suffix(&normalized)? {
-                    return Ok(bytes);
-                }
-                if let Some(bytes) = self.models.read_unique_track_class_name(&normalized)? {
-                    return Ok(bytes);
-                }
-                if let Some(bytes) = self.models.read_unique_track_name(&normalized)? {
-                    return Ok(bytes);
+                if normalized.starts_with("models/players/形象/") {
+                    // Character STCKs are rig-bound. Only the archive resolver's
+                    // same-character-folder + same-tcks-directory fallback is
+                    // safe here; suffix/global matches can borrow a different
+                    // class or face rig with an unrelated joint hierarchy.
+                    if let Some(bytes) =
+                        self.models.read_unique_track_class_name(&normalized)?
+                    {
+                        return Ok(bytes);
+                    }
+                } else {
+                    if let Some(bytes) = self.models.read_unique_track_suffix(&normalized)? {
+                        return Ok(bytes);
+                    }
+                    if let Some(bytes) = self.models.read_unique_track_name(&normalized)? {
+                        return Ok(bytes);
+                    }
                 }
             }
             return self.models.read(&normalized);
