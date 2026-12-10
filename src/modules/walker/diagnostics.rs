@@ -3518,6 +3518,15 @@ mod tests {
         assert!(contents
             .starts_with("record_type\tclient\tarchive_member\tarchive_offset\tcompressed_bytes"));
         assert!(report.text.contains(MANIFEST_NAME));
+
+        let mut forensic_decoder =
+            flate2::read::GzDecoder::new(report.model_forensics.as_slice());
+        let mut forensic_contents = String::new();
+        std::io::Read::read_to_string(&mut forensic_decoder, &mut forensic_contents).unwrap();
+        assert!(forensic_contents.starts_with(
+            "record_type\\tclient\\tclass\\tgender\\tmodel_path\\taction_index"
+        ));
+        assert!(report.text.contains(FORENSICS_NAME));
     }
 
     #[test]
