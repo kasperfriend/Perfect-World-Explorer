@@ -193,6 +193,7 @@ pub struct DlssRrInputs<'a> {
     /// Untouched full raster world render (`None` only in opt-in replace mode).
     pub raster: Option<&'a wgpu::TextureView>,
     pub layered: bool,
+    pub reflections_enabled: bool,
     /// Per-frame scene-illumination gain used only to compose the raster base with GI.
     pub scene_albedo_gain: f32,
     /// Camera far distance in world units; reflection hit distances are stored normalised by it.
@@ -221,6 +222,8 @@ const PREP_SHADER: &str = r#"
 struct PrepUniform {
     // x: layered mode, y: scene gain, z: history-valid, w: camera far in world units.
     flags: vec4<f32>,
+    // x: water reflections are actually traced this frame.
+    guide_flags: vec4<f32>,
     prev_vp_inv_vp: mat4x4<f32>,
 };
 @group(0) @binding(7) var<uniform> prep_u: PrepUniform;
@@ -260,6 +263,8 @@ struct FOut {
 @fragment
 fn fs(i: VOut) -> FOut {
     let depth_dim = vec2<f32>(textureDimensions(src_depth));
+    let input_dim = vec2<f32>(textureDimensions(src_colour));
+    let mv_scale = input_dim / depth_dim;
     let dcoord = vec2<i32>(clamp(i.uv * depth_dim, vec2<f32>(0.0), depth_dim - vec2<f32>(1.0)));
     let d = textureLoad(src_depth, dcoord, 0);
 
@@ -274,7 +279,7 @@ fn fs(i: VOut) -> FOut {
     let obj_mv = textureLoad(src_object_mv, dcoord, 0);
     let obj_coverage = textureLoad(src_object_coverage, dcoord, 0).x;
     if (obj_coverage > 0.5) {
-        mv_px = obj_mv.xy;
+        mv_px = obj_mv.xy * mv_scale;
     } else if (prep_u.flags.z > 0.5) {
         let uv_c = (vec2<f32>(dcoord) + vec2<f32>(0.5)) / depth_dim;
         let ndc = vec2<f32>(uv_c.x * 2.0 - 1.0, 1.0 - uv_c.y * 2.0);
@@ -283,7 +288,7 @@ fn fs(i: VOut) -> FOut {
         if (abs(prev_clip.w) > 1e-5) {
             let prev_ndc = prev_clip.xyz / prev_clip.w;
             let prev_uv = vec2<f32>(prev_ndc.x * 0.5 + 0.5, 0.5 - prev_ndc.y * 0.5);
-            mv_px = (prev_uv - uv_c) * depth_dim;
+            mv_px = (prev_uv - uv_c) * input_dim;
         }
     }
 
@@ -311,6 +316,7 @@ fn fs(i: VOut) -> FOut {
     let c = textureLoad(src_colour, gcoord, 0);
     let r = textureLoad(src_reflection, gcoord, 0);
     let n = textureLoad(src_normals, gcoord, 0);
+    let material = textureLoad(src_albedo, gcoord, 0);
 
     let layered = prep_u.flags.x > 0.5;
     let scene_gain = clamp(prep_u.flags.y, 1.0, 9.0);
@@ -327,13 +333,21 @@ fn fs(i: VOut) -> FOut {
     // dark terrain as if the material itself had almost zero reflectance.
     // Use a neutral linear diffuse guide for opaque non-water surfaces until
     // true per-pixel material reflectance is available. Water is specular-only.
-    let diffuse_guide = select(vec3<f32>(0.5), vec3<f32>(0.0), is_water);
+    // Raywatcher stores primary-hit linear material reflectance in grid_albedo.
+    // Lit raster RGB is not a diffuse albedo guide.
+    let diffuse_guide = select(
+        clamp(material.rgb, vec3<f32>(0.0), vec3<f32>(1.0)),
+        vec3<f32>(0.0),
+        is_water,
+    );
     out.diffuse_albedo = vec4<f32>(diffuse_guide, 1.0);
-    let spec_f0 = select(select(0.02, 0.06, rough <= 0.36), 0.18, is_water);
+    let spec_f0 = clamp(material.a, 0.0, 1.0);
     out.specular_albedo = vec4<f32>(spec_f0, spec_f0, spec_f0, 1.0);
-    // The trace pass stores reflection distance normalised by the camera far
-    // plane. DLSS RR expects the world-space distance from the primary surface.
-    out.hit_distance = select(r.a * max(prep_u.flags.w, 1e-3), 0.0, is_water);
+    out.hit_distance = select(
+        0.0,
+        r.a * max(prep_u.flags.w, 1e-3),
+        is_water && prep_u.guide_flags.x > 0.5,
+    );
     out.motion = vec4<f32>(mv_px, 0.0, 0.0);
     return out;
 }
@@ -383,7 +397,7 @@ mod dlss_rr {
     const P_DIFFUSE_ALBEDO: &str = "DLSS.Input.DiffuseAlbedo";
     const P_SPECULAR_ALBEDO: &str = "DLSS.Input.SpecularAlbedo";
     const P_GBUFFER_NORMALS: &str = "GBuffer.Normals";
-    const P_HIT_DISTANCE: &str = "RayTracingHitDistance";
+    const P_SPECULAR_HIT_DISTANCE: &str = "DLSSD.SpecularHitDistance";
     const P_WORLD_TO_VIEW: &str = "WorldToViewMatrix";
     const P_VIEW_TO_CLIP: &str = "ViewToClipMatrix";
 
@@ -414,14 +428,30 @@ mod dlss_rr {
         "DLSS.Input.DiffuseAlbedo.Subrect.Base.Y",
         "DLSS.Input.SpecularAlbedo.Subrect.Base.X",
         "DLSS.Input.SpecularAlbedo.Subrect.Base.Y",
+        "DLSSD.SpecularHitDistance.Subrect.Base.X",
+        "DLSSD.SpecularHitDistance.Subrect.Base.Y",
         "DLSS.Input.Normals.Subrect.Base.X",
         "DLSS.Input.Normals.Subrect.Base.Y",
         "DLSS.Input.Roughness.Subrect.Base.X",
         "DLSS.Input.Roughness.Subrect.Base.Y",
     ];
 
-    // `NVSDK_NGX_PerfQuality_Value_DLAA = 5` (1:1 ray reconstruction at render extent).
+    // Values from sdk/include/nvidia/nvsdk_ngx_defs.h.
+    const NGX_PERF_QUALITY_MAX_PERF: i32 = 0;
+    const NGX_PERF_QUALITY_ULTRA_PERFORMANCE: i32 = 3;
     const NGX_PERF_QUALITY_DLAA: i32 = 5;
+
+    fn ngx_perf_quality_for_extents(input: (u32, u32), output: (u32, u32)) -> i32 {
+        if input == output {
+            NGX_PERF_QUALITY_DLAA
+        } else if input.0.saturating_mul(4) <= output.0
+            && input.1.saturating_mul(4) <= output.1
+        {
+            NGX_PERF_QUALITY_ULTRA_PERFORMANCE
+        } else {
+            NGX_PERF_QUALITY_MAX_PERF
+        }
+    }
     // `IsHDR (1 << 0) | MVLowRes (1 << 1) | DepthInverted (1 << 3)`
     const NGX_DLSSD_CREATE_FLAGS: i32 = (1 << 0) | (1 << 1) | (1 << 3);
     // `NVSDK_NGX_DLSS_Denoise_Mode_DLUnified = 1`
@@ -550,7 +580,7 @@ mod dlss_rr {
             let flags_buf = crate::mem_stats::TrackedGpuBuffer::new(
                 device.create_buffer(&wgpu::BufferDescriptor {
                     label: Some("raywatcher dlss-rr prep uniform"),
-                    size: 80,
+                    size: 96,
                     usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
                     mapped_at_creation: false,
                 }),
@@ -572,14 +602,14 @@ mod dlss_rr {
         normals: NativeTexture2D,
         diffuse_albedo: NativeTexture2D,
         specular_albedo: NativeTexture2D,
-        hit_distance: NativeTexture2D,
+        specular_hit_distance: NativeTexture2D,
         output: NativeTexture2D,
         color_view: wgpu::TextureView,
         depth_view: wgpu::TextureView,
         normals_view: wgpu::TextureView,
         diffuse_view: wgpu::TextureView,
         specular_view: wgpu::TextureView,
-        hit_view: wgpu::TextureView,
+        specular_hit_distance_view: wgpu::TextureView,
         mv_view: wgpu::TextureView,
     }
 
@@ -587,8 +617,11 @@ mod dlss_rr {
         fn new(
             device: &wgpu::Device,
             raw_device: &d3d12::Device,
-            extent: (u32, u32),
+            input_extent: (u32, u32),
+            output_extent: (u32, u32),
         ) -> Result<Self, String> {
+            let input_extent = (input_extent.0.max(1), input_extent.1.max(1));
+            let output_extent = (output_extent.0.max(1), output_extent.1.max(1));
             let rt_flags = d12::D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
             let rt_usage = wgpu::TextureUsages::RENDER_ATTACHMENT
                 | wgpu::TextureUsages::TEXTURE_BINDING
@@ -600,7 +633,7 @@ mod dlss_rr {
                     label,
                     fmt,
                     dxgi,
-                    extent,
+                    input_extent,
                     rt_flags,
                     rt_usage,
                     d12::D3D12_RESOURCE_STATE_COMMON,
@@ -637,8 +670,8 @@ mod dlss_rr {
                 wgpu::TextureFormat::Rgba16Float,
                 DXGI_FORMAT_R16G16B16A16_FLOAT,
             )?;
-            let hit_distance = mk_rt(
-                "dlss-rr hit distance",
+            let specular_hit_distance = mk_rt(
+                "dlss-rr specular hit distance",
                 wgpu::TextureFormat::R32Float,
                 DXGI_FORMAT_R32_FLOAT,
             )?;
@@ -649,7 +682,7 @@ mod dlss_rr {
                     "dlss-rr output",
                     wgpu::TextureFormat::Rgba16Float,
                     DXGI_FORMAT_R16G16B16A16_FLOAT,
-                    extent,
+                    output_extent,
                     d12::D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
                     wgpu::TextureUsages::COPY_SRC
                         | wgpu::TextureUsages::TEXTURE_BINDING
@@ -663,7 +696,8 @@ mod dlss_rr {
             let normals_view = normals.texture.create_view(&Default::default());
             let diffuse_view = diffuse_albedo.texture.create_view(&Default::default());
             let specular_view = specular_albedo.texture.create_view(&Default::default());
-            let hit_view = hit_distance.texture.create_view(&Default::default());
+            let specular_hit_distance_view =
+                specular_hit_distance.texture.create_view(&Default::default());
             let mv_view = mv.texture.create_view(&Default::default());
             Ok(Self {
                 color,
@@ -672,14 +706,14 @@ mod dlss_rr {
                 normals,
                 diffuse_albedo,
                 specular_albedo,
-                hit_distance,
+                specular_hit_distance,
                 output,
                 color_view,
                 depth_view,
                 normals_view,
                 diffuse_view,
                 specular_view,
-                hit_view,
+                specular_hit_distance_view,
                 mv_view,
             })
         }
@@ -692,7 +726,8 @@ mod dlss_rr {
         handle: *mut c_void,
         queue: d3d12::CommandQueue,
         ring: NativeCommandRing,
-        extent: (u32, u32),
+        input_extent: (u32, u32),
+        output_extent: (u32, u32),
         natives: RrNatives,
         prep: PrepPipeline,
         prep_bg: Option<wgpu::BindGroup>,
@@ -720,9 +755,11 @@ mod dlss_rr {
         pub fn new(
             device: &wgpu::Device,
             sdk_dir: &Path,
-            extent: (u32, u32),
+            input_extent: (u32, u32),
+            output_extent: (u32, u32),
         ) -> Result<Self, String> {
-            let extent = (extent.0.max(1), extent.1.max(1));
+            let input_extent = (input_extent.0.max(1), input_extent.1.max(1));
+            let output_extent = (output_extent.0.max(1), output_extent.1.max(1));
             let (raw_device, raw_queue) = raw_dx12(device)?;
             let sdk_str = sdk_dir.to_string_lossy();
             let api = NgxApi::load(
@@ -733,11 +770,14 @@ mod dlss_rr {
             let mut params = api.new_parameters(false);
             params.set_u32(P_CREATION_NODE_MASK, 1);
             params.set_u32(P_VISIBILITY_NODE_MASK, 1);
-            params.set_u32(P_WIDTH, extent.0);
-            params.set_u32(P_HEIGHT, extent.1);
-            params.set_u32(P_OUT_WIDTH, extent.0);
-            params.set_u32(P_OUT_HEIGHT, extent.1);
-            params.set_i32(P_PERF_QUALITY, NGX_PERF_QUALITY_DLAA);
+            params.set_u32(P_WIDTH, input_extent.0);
+            params.set_u32(P_HEIGHT, input_extent.1);
+            params.set_u32(P_OUT_WIDTH, output_extent.0);
+            params.set_u32(P_OUT_HEIGHT, output_extent.1);
+            params.set_i32(
+                P_PERF_QUALITY,
+                ngx_perf_quality_for_extents(input_extent, output_extent),
+            );
             params.set_i32(P_CREATE_FLAGS, NGX_DLSSD_CREATE_FLAGS);
             params.set_i32(P_OUTPUT_SUBRECTS, 0);
             params.set_i32(P_DENOISE_MODE, NGX_DENOISE_MODE_DL_UNIFIED);
@@ -764,11 +804,11 @@ mod dlss_rr {
                     crate::dlss::result_name(result)
                 ));
             }
-            let natives = RrNatives::new(device, &raw_device, extent)?;
+            let natives = RrNatives::new(device, &raw_device, input_extent, output_extent)?;
             let prep = PrepPipeline::new(device);
             crate::dlss::diag(&format!(
-                "[DLSS-RR] initialized nvngx_dlssd.dll ({}x{}, DLUnified + packed roughness)",
-                extent.0, extent.1
+                "[DLSS-RR] initialized nvngx_dlssd.dll ({}x{} input -> {}x{} output, DLUnified + packed roughness)",
+                input_extent.0, input_extent.1, output_extent.0, output_extent.1
             ));
             Ok(Self {
                 api,
@@ -776,7 +816,8 @@ mod dlss_rr {
                 handle,
                 queue: raw_queue,
                 ring,
-                extent,
+                input_extent,
+                output_extent,
                 natives,
                 prep,
                 prep_bg: None,
@@ -786,8 +827,8 @@ mod dlss_rr {
             })
         }
 
-        pub fn extent(&self) -> (u32, u32) {
-            self.extent
+        pub fn extents(&self) -> ((u32, u32), (u32, u32)) {
+            (self.input_extent, self.output_extent)
         }
 
         /// Drop the cached prep bind group so it is rebuilt on the next frame
@@ -804,8 +845,10 @@ mod dlss_rr {
             inputs: &DlssRrInputs<'_>,
             dst_output: &wgpu::Texture,
         ) -> Result<(), String> {
-            let (w, h) = self.extent;
-            // 1. Resample ray grid + hardware depth into our NativeTexture2D inputs.
+            let (w, h) = self.input_extent;
+            let (out_w, out_h) = self.output_extent;
+            // 1. Prepare noisy color, material guides, depth and motion at the
+            //    ray-grid input extent; output remains full render size.
             let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("raywatcher dlss-rr prep"),
             });
@@ -814,6 +857,8 @@ mod dlss_rr {
             struct PrepUniformData {
                 // x: layered mode, y: scene gain, z: history-valid, w: camera far in world units.
                 flags: [f32; 4],
+                // x: water reflections are actually traced this frame.
+                guide_flags: [f32; 4],
                 prev_vp_inv_vp: [[f32; 4]; 4],
             }
             let uniform_data = PrepUniformData {
@@ -826,6 +871,12 @@ mod dlss_rr {
                         0.0
                     },
                     inputs.far.max(1e-3),
+                ],
+                guide_flags: [
+                    if inputs.reflections_enabled { 1.0 } else { 0.0 },
+                    0.0,
+                    0.0,
+                    0.0,
                 ],
                 prev_vp_inv_vp: inputs.prev_vp_inv_vp,
             };
@@ -899,7 +950,7 @@ mod dlss_rr {
                         attach(&self.natives.normals_view),
                         attach(&self.natives.diffuse_view),
                         attach(&self.natives.specular_view),
-                        attach(&self.natives.hit_view),
+                        attach(&self.natives.specular_hit_distance_view),
                         attach(&self.natives.mv_view),
                     ],
                     depth_stencil_attachment: None,
@@ -932,7 +983,7 @@ mod dlss_rr {
                 self.natives.normals.resource.as_mut_ptr(),
                 self.natives.diffuse_albedo.resource.as_mut_ptr(),
                 self.natives.specular_albedo.resource.as_mut_ptr(),
-                self.natives.hit_distance.resource.as_mut_ptr(),
+                self.natives.specular_hit_distance.resource.as_mut_ptr(),
             ];
             let mv_res = self.natives.mv.resource.as_mut_ptr();
             let out_res = self.natives.output.resource.as_mut_ptr();
@@ -1007,12 +1058,12 @@ mod dlss_rr {
                     for (name, val) in [
                         (P_WIDTH, w),
                         (P_HEIGHT, h),
-                        (P_OUT_WIDTH, w),
-                        (P_OUT_HEIGHT, h),
+                        (P_OUT_WIDTH, out_w),
+                        (P_OUT_HEIGHT, out_h),
                         (P_RESOURCE_WIDTH, w),
                         (P_RESOURCE_HEIGHT, h),
-                        (P_RESOURCE_OUT_WIDTH, w),
-                        (P_RESOURCE_OUT_HEIGHT, h),
+                        (P_RESOURCE_OUT_WIDTH, out_w),
+                        (P_RESOURCE_OUT_HEIGHT, out_h),
                     ] {
                         params.set_u32(name, val);
                     }
@@ -1023,7 +1074,10 @@ mod dlss_rr {
                     params.set_d3d12_resource(P_GBUFFER_NORMALS, rt_inputs[2] as *mut c_void);
                     params.set_d3d12_resource(P_DIFFUSE_ALBEDO, rt_inputs[3] as *mut c_void);
                     params.set_d3d12_resource(P_SPECULAR_ALBEDO, rt_inputs[4] as *mut c_void);
-                    params.set_d3d12_resource(P_HIT_DISTANCE, rt_inputs[5] as *mut c_void);
+                    params.set_d3d12_resource(
+                        P_SPECULAR_HIT_DISTANCE,
+                        rt_inputs[5] as *mut c_void,
+                    );
                 }
                 params.set_f32(P_JITTER_X, inputs.jitter.0);
                 params.set_f32(P_JITTER_Y, inputs.jitter.1);
@@ -1109,8 +1163,8 @@ mod dlss_rr {
                     aspect: wgpu::TextureAspect::All,
                 },
                 wgpu::Extent3d {
-                    width: w.min(dst_output.width()),
-                    height: h.min(dst_output.height()),
+                    width: out_w.min(dst_output.width()),
+                    height: out_h.min(dst_output.height()),
                     depth_or_array_layers: 1,
                 },
             );
@@ -1130,13 +1184,14 @@ impl DlssRayReconstructor {
     pub fn new(
         _device: &wgpu::Device,
         _sdk_dir: &Path,
-        _extent: (u32, u32),
+        _input_extent: (u32, u32),
+        _output_extent: (u32, u32),
     ) -> Result<Self, String> {
         Err("DLSS Ray Reconstruction is Windows + DX12 only".into())
     }
 
-    pub fn extent(&self) -> (u32, u32) {
-        (0, 0)
+    pub fn extents(&self) -> ((u32, u32), (u32, u32)) {
+        ((0, 0), (0, 0))
     }
 
     pub fn invalidate_prep(&mut self) {}
@@ -1582,5 +1637,31 @@ mod dlss_rr_guide_tests {
     fn specular_hit_distance_is_converted_back_to_world_units() {
         assert!(PREP_SHADER.contains("r.a * max(prep_u.flags.w, 1e-3)"));
         assert!(include_str!("reconstruct.rs").contains("inputs.far.max(1e-3)"));
+    }
+}
+
+#[cfg(test)]
+mod dlss_rr_guide_contract_tests {
+    use super::PREP_SHADER;
+
+    #[test]
+    fn rr_uses_real_material_guides_and_the_dedicated_specular_hit_distance() {
+        assert!(PREP_SHADER.contains("let material = textureLoad(src_albedo, gcoord, 0);"));
+        assert!(PREP_SHADER.contains("clamp(material.rgb, vec3<f32>(0.0), vec3<f32>(1.0))"));
+        assert!(PREP_SHADER.contains("is_water && prep_u.guide_flags.x > 0.5"));
+        assert!(include_str!("reconstruct.rs").contains("const P_SPECULAR_HIT_DISTANCE"));
+    }
+
+    #[test]
+    fn rr_motion_vectors_are_scaled_into_input_resolution_pixels() {
+        assert!(PREP_SHADER.contains("let input_dim = vec2<f32>(textureDimensions(src_colour));"));
+        assert!(PREP_SHADER.contains("mv_px = obj_mv.xy * mv_scale;"));
+        assert!(PREP_SHADER.contains("mv_px = (prev_uv - uv_c) * input_dim;"));
+    }
+
+    #[test]
+    fn rr_tracks_input_and_output_extents_separately() {
+        assert!(include_str!("reconstruct.rs").contains("input_extent: (u32, u32)"));
+        assert!(include_str!("reconstruct.rs").contains("output_extent: (u32, u32)"));
     }
 }

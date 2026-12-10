@@ -7370,6 +7370,7 @@ impl Renderer {
                     &self.object_coverage_view,
                     reset_history,
                     layered,
+                    plan.effects.reflections,
                     unjittered_vp,
                     view.to_cols_array_2d(),
                     proj.to_cols_array_2d(),

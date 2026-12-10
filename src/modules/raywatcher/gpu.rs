@@ -1598,6 +1598,34 @@ fn restir_reuse_history(
     }
 }
 
+fn dlss_material_guide(
+    point: vec3<f32>,
+    view_dir: vec3<f32>,
+    dist: f32,
+    is_water: bool,
+) -> vec4<f32> {
+    if (is_water) {
+        return vec4<f32>(0.0, 0.0, 0.0, 0.0204);
+    }
+    let primary = closest_hit(params.eye.xyz, view_dir, 0.1, params.lens.y);
+    if (primary.index != 0xffffffffu
+        && abs(primary.t - dist) <= max(0.75, dist * 0.02)) {
+        let material = material_of(primary.index);
+        var base_albedo = material.albedo.rgb;
+        let kind = tris[primary.index].a.w;
+        if (kind > 1.5 && kind < 2.5) {
+            base_albedo = sample_terrain_albedo(point, base_albedo);
+        }
+        base_albedo = clamp(base_albedo, vec3<f32>(0.0), vec3<f32>(1.0));
+        let metallic = clamp(material.surface.y, 0.0, 1.0);
+        let diffuse = base_albedo * (1.0 - metallic);
+        let f0 = mix(vec3<f32>(0.04), base_albedo, metallic);
+        let specular_f0 = dot(f0, vec3<f32>(0.2126, 0.7152, 0.0722));
+        return vec4<f32>(diffuse, clamp(specular_f0, 0.0, 1.0));
+    }
+    return vec4<f32>(0.5, 0.5, 0.5, 0.04);
+}
+
 @compute @workgroup_size(8, 8, 1)
 fn trace_pass(@builtin(global_invocation_id) id: vec3<u32>) {
     let extent = vec2<u32>(u32(params.extents.x), u32(params.extents.y));
@@ -1618,7 +1646,9 @@ fn trace_pass(@builtin(global_invocation_id) id: vec3<u32>) {
         textureStore(out_guide, ip, vec4<f32>(1.0, 1.0, 0.0, 0.0));
         textureStore(out_reflection, ip, vec4<f32>(0.0, 0.0, 0.0, 1.0));
         textureStore(out_normals, ip, vec4<f32>(0.0, 1.0, 0.0, 1.0));
-        textureStore(out_albedo, ip, vec4<f32>(0.0, 0.0, 0.0, 0.04));
+        if (params.point_light_meta.z > 0.5) {
+            textureStore(out_albedo, ip, vec4<f32>(0.0, 0.0, 0.0, 0.0));
+        }
         restir_clear(reservoir_index);
         return;
     }
@@ -1655,7 +1685,9 @@ fn trace_pass(@builtin(global_invocation_id) id: vec3<u32>) {
         textureStore(out_guide, ip, vec4<f32>(1.0, dist / max(params.lens.y, 1e-4), 1.0, roughness));
         textureStore(out_reflection, ip, vec4<f32>(0.0, 0.0, 0.0, 1.0));
         textureStore(out_normals, ip, vec4<f32>(normal, roughness));
-        textureStore(out_albedo, ip, vec4<f32>(raster_rgb, 0.0));
+        if (params.point_light_meta.z > 0.5) {
+            textureStore(out_albedo, ip, vec4<f32>(0.0, 0.0, 0.0, 0.0204));
+        }
         restir_clear(reservoir_index);
         return;
     }
@@ -1684,7 +1716,9 @@ fn trace_pass(@builtin(global_invocation_id) id: vec3<u32>) {
         textureStore(out_guide, ip, vec4<f32>(1.0, 1.0, dist, 1.0));
         textureStore(out_reflection, ip, vec4<f32>(0.0, 0.0, 0.0, 1.0));
         textureStore(out_normals, ip, vec4<f32>(normal, roughness));
-        textureStore(out_albedo, ip, vec4<f32>(raster_rgb, roughness));
+        if (params.point_light_meta.z > 0.5) {
+            textureStore(out_albedo, ip, vec4<f32>(0.5, 0.5, 0.5, 0.04));
+        }
         restir_clear(reservoir_index);
         return;
     }
@@ -2599,7 +2633,6 @@ fn trace_pass(@builtin(global_invocation_id) id: vec3<u32>) {
         store_refl = vec3<f32>(0.0);
     }
 
-    let spec_f0 = select(select(0.02, 0.06, is_glossy_trim), 0.18, is_water);
     if (is_water && debug_mode_early == 0u) {
         out_rgb = vec3<f32>(0.0);
         out_lf = 1.0;
@@ -2608,7 +2641,9 @@ fn trace_pass(@builtin(global_invocation_id) id: vec3<u32>) {
     textureStore(out_guide, ip, vec4<f32>(avg_open, dist / params.lens.y, avg_shadow, roughness));
     textureStore(out_reflection, ip, vec4<f32>(store_refl, avg_refl_dist / params.lens.y));
     textureStore(out_normals, ip, vec4<f32>(normal, roughness));
-    textureStore(out_albedo, ip, vec4<f32>(raster_rgb, spec_f0));
+    if (params.point_light_meta.z > 0.5) {
+        textureStore(out_albedo, ip, dlss_material_guide(point, view_dir, dist, is_water));
+    }
 }
 "#;
 
@@ -3105,25 +3140,6 @@ fn load_unit_normal(coord: vec2<i32>) -> vec3<f32> {
     return select(vec3<f32>(0.0, 1.0, 0.0), n / len, len > 1e-4);
 }
 
-fn preserve_raster_for_empty_rr(
-    raster: vec4<f32>,
-    reconstructed: vec4<f32>,
-    rr_has_raster_base: f32,
-) -> vec4<f32> {
-    // In layered mode, DLSS RR must return the raster base as well as the
-    // reconstructed lighting. A successful NGX dispatch can still produce an
-    // effectively empty output; never let that erase visible world pixels.
-    // Replace-raster mode deliberately bypasses this guard.
-    if (rr_has_raster_base > 0.5) {
-        let raster_peak = max(max(raster.r, raster.g), raster.b);
-        let reconstructed_peak = max(max(reconstructed.r, reconstructed.g), reconstructed.b);
-        if (raster_peak > 0.01 && reconstructed_peak < max(1e-5, raster_peak * 1e-4)) {
-            return raster;
-        }
-    }
-    return reconstructed;
-}
-
 @fragment
 fn fs(i: VOut) -> @location(0) vec4<f32> {
     let rdim = vec2<i32>(textureDimensions(src_raster));
@@ -3143,14 +3159,7 @@ fn fs(i: VOut) -> @location(0) vec4<f32> {
     // Sky is already passed through by the reconstruction prep stage. Keep
     // that exact result when this compositor is only restoring native water.
     if (z_center <= 0.0) {
-        if (comp_params.y > 0.5) {
-            return preserve_raster_for_empty_rr(
-                raster,
-                textureLoad(src_rt, px, 0),
-                comp_params.w,
-            );
-        }
-        return raster;
+        return select(raster, textureLoad(src_rt, px, 0), comp_params.y > 0.5);
     }
 
     let n_center_coord = clamp(
@@ -3171,13 +3180,12 @@ fn fs(i: VOut) -> @location(0) vec4<f32> {
     // In this mode the ray image is already composited. DLSS RR in layered mode
     // includes the raster base; explicit replace-raster mode does not.
     if (comp_params.y > 0.5) {
-        let rt = textureLoad(src_rt, px, 0);
         if (is_water) {
+            let rt = textureLoad(src_rt, px, 0);
             let water_rgb = select(raster.rgb + rt.rgb, rt.rgb, comp_params.w > 0.5);
-            let reconstructed_water = vec4<f32>(max(water_rgb, vec3<f32>(0.0)), raster.a);
-            return preserve_raster_for_empty_rr(raster, reconstructed_water, comp_params.w);
+            return vec4<f32>(max(water_rgb, vec3<f32>(0.0)), raster.a);
         }
-        return preserve_raster_for_empty_rr(raster, rt, comp_params.w);
+        return textureLoad(src_rt, px, 0);
     }
 
     // Boost #13: When src_rt is already full-resolution (1:1 with raster), skip the
@@ -4998,7 +5006,13 @@ impl RaywatcherGpu {
                 &self.temporal_colour,
                 &self.temporal_moments,
             );
-            if let Some(rr) = self.dlss_rr.as_mut() {
+            if self
+                .dlss_rr
+                .as_ref()
+                .is_some_and(|rr| rr.extents() != (self.grid_extent, self.render_extent))
+            {
+                self.dlss_rr = None;
+            } else if let Some(rr) = self.dlss_rr.as_mut() {
                 rr.invalidate_prep();
             }
             self.gbuf_prep_bind_group = None;
@@ -5124,7 +5138,7 @@ impl RaywatcherGpu {
             &temporal_moments,
         );
         if let Some(rr) = self.dlss_rr.as_mut() {
-            if rr.extent() != (w, h) {
+            if rr.extents() != (self.grid_extent, (w, h)) {
                 self.dlss_rr = None;
             } else {
                 // Grid or depth views were recreated; rebuild cached prep bindings.
@@ -6060,6 +6074,7 @@ impl RaywatcherGpu {
         motion_coverage: &wgpu::TextureView,
         reset: bool,
         layered: bool,
+        reflections_enabled: bool,
         unjittered_vp: glam::Mat4,
         world_to_view: [[f32; 4]; 4],
         view_to_clip: [[f32; 4]; 4],
@@ -6068,7 +6083,12 @@ impl RaywatcherGpu {
             return false;
         }
         if self.dlss_rr.is_none() {
-            match super::reconstruct::DlssRayReconstructor::new(device, sdk_dir, self.render_extent)
+            match super::reconstruct::DlssRayReconstructor::new(
+                device,
+                sdk_dir,
+                self.grid_extent,
+                self.render_extent,
+            )
             {
                 Ok(rr) => self.dlss_rr = Some(rr),
                 Err(err) => {
@@ -6092,6 +6112,7 @@ impl RaywatcherGpu {
         let prev_vp = self.prev_view_projection.unwrap_or(unjittered_vp);
         let prev_vp_inv_vp = (prev_vp * unjittered_vp.inverse()).to_cols_array_2d();
         let inputs = super::reconstruct::DlssRrInputs {
+            reflections_enabled,
             grid_colour: &self.grid.colour_view,
             grid_reflection: &self.grid.reflection_view,
             grid_normals: &self.grid.normals_view,
@@ -7832,6 +7853,17 @@ mod reflection_sampling_regression_tests {
         assert!(!point_shadow.contains("RAY_FLAG_FORCE_OPAQUE"));
     }
 
+
+    #[test]
+    fn dlss_rr_material_guides_use_primary_material_in_software_and_dxr() {
+        assert!(RAY_SHADER.contains("fn dlss_material_guide("));
+        assert!(RAY_SHADER.contains("let material = material_of(primary.index);"));
+        assert!(DXR_SHADER.contains("float4 dlss_material_guide("));
+        assert!(DXR_SHADER.contains("Material material = material_of(primary.index);"));
+        assert!(RAY_SHADER.contains("dlss_material_guide(point, view_dir, dist, is_water)"));
+        assert!(DXR_SHADER.contains("dlss_material_guide("));
+    }
+
     #[test]
     fn sky_and_cloud_reflection_atlas_uses_four_times_the_previous_edge_resolution() {
         assert_eq!(SKY_ENV_FACE, 512);
@@ -7880,18 +7912,3 @@ mod persistent_shader_cache_tests {
     }
 }
 
-#[cfg(test)]
-mod dlss_rr_output_guard_tests {
-    use super::COMPOSITE_SHADER;
-
-    #[test]
-    fn empty_layered_rr_output_preserves_the_original_raster() {
-        assert!(COMPOSITE_SHADER.contains("fn preserve_raster_for_empty_rr("));
-        assert!(COMPOSITE_SHADER.contains("rr_has_raster_base > 0.5"));
-        assert!(COMPOSITE_SHADER.contains("raster_peak > 0.01"));
-        assert!(COMPOSITE_SHADER
-            .contains("reconstructed_peak < max(1e-5, raster_peak * 1e-4)"));
-        assert!(COMPOSITE_SHADER
-            .contains("preserve_raster_for_empty_rr(raster, rt, comp_params.w)"));
-    }
-}
