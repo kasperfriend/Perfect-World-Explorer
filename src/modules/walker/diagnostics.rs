@@ -983,6 +983,8 @@ fn build_report(
     let model_manifest = manifest
         .finish()
         .expect("in-memory GZIP manifest encoding failed");
+    let forensic_raw_bytes = forensics.per_client_bytes.values().copied().sum::<usize>();
+    let forensic_asset_count = forensics.exported_assets;
     let model_forensics = forensics.finish();
     writeln!(
         out,
@@ -991,7 +993,9 @@ fn build_report(
     .unwrap();
     writeln!(
         out,
-        "Problem animation sample sidecar: {FORENSICS_NAME} (gzip-compressed TSV; raw malformed STCK files and up to {MAX_REJECTED_TRACK_SAMPLES_PER_RIG} rejected alternate-rig samples per rig, capped at {} MiB per client).",
+        "Problem/model asset sidecar: {FORENSICS_NAME} (gzip-compressed TSV; {} raw asset(s), {} MiB total uncompressed, at most {} MiB per client). It includes parsed-model dependencies, malformed STCK files, and up to {MAX_REJECTED_TRACK_SAMPLES_PER_RIG} rejected alternate-rig clips per rig.",
+        forensic_asset_count,
+        forensic_raw_bytes / (1024 * 1024),
         MAX_FORENSIC_BYTES_PER_CLIENT / (1024 * 1024)
     )
     .unwrap();
@@ -1504,6 +1508,28 @@ fn append_character_rig(
                 &warnings,
                 forensics,
             );
+            for (record_type, skin_path) in [
+                ("BODY_SKIN", body_skin.as_str()),
+                ("HEAD_SKIN", head_skin.as_str()),
+                ("FACE_BON", face_bon.as_str()),
+                ("FACE_SKIN", face_ski.as_str()),
+            ] {
+                append_forensic_asset(
+                    forensics,
+                    &assets.models,
+                    record_type,
+                    client_label,
+                    class.name(),
+                    gender.name(),
+                    &body_path,
+                    "",
+                    "",
+                    "",
+                    "",
+                    skin_path,
+                    "",
+                );
+            }
             writeln!(
                 out,
                 "  SMD: v{}, actions={}, external STCK refs={}, loaded={}, missing/invalid={}",
@@ -2741,6 +2767,7 @@ fn append_model_structure_manifest(
             super::archive::TrackDiagnosticResolution {
                 strategy: "no external track path",
                 matched_path: None,
+                rejected_candidate_path: None,
                 ambiguous: false,
             }
         } else {
