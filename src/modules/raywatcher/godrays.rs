@@ -1747,9 +1747,15 @@ mod tests {
 
     #[test]
     fn godray_volume_distance_is_independent_of_the_path_tracing_ray_budget() {
-        assert_eq!(effective_volume_distance(DEFAULT_DISTANCE), DEFAULT_DISTANCE);
+        assert_eq!(
+            effective_volume_distance(DEFAULT_DISTANCE),
+            DEFAULT_DISTANCE
+        );
         assert_eq!(effective_volume_distance(MAX_DISTANCE), MAP_MAX_DISTANCE);
-        assert_eq!(effective_volume_distance(MAX_DISTANCE * 2.0), MAP_MAX_DISTANCE);
+        assert_eq!(
+            effective_volume_distance(MAX_DISTANCE * 2.0),
+            MAP_MAX_DISTANCE
+        );
         assert_eq!(effective_volume_distance(f32::NAN), DEFAULT_DISTANCE);
     }
 
