@@ -1754,6 +1754,12 @@ mod tests {
             (at_ground_height - 0.277).abs() < 0.01,
             "normal ground-level view rays need useful medium density, got {at_ground_height}"
         );
+        let default_optical_depth = 0.00042 * at_ground_height * 2048.0;
+        let default_segment_opacity = 1.0 - (-default_optical_depth).exp();
+        assert!(
+            default_segment_opacity > 0.20,
+            "a 2048-unit ground-level ray must accumulate visible default scattering, got {default_segment_opacity}"
+        );
         assert_eq!(medium_altitude_density(200.0, -64.0, 768.0), 1.0);
         assert_eq!(medium_altitude_density(500.0, -64.0, 768.0), 1.0);
         assert_eq!(medium_altitude_density(f32::NAN, -64.0, 768.0), 0.0);
