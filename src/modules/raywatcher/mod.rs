@@ -1368,15 +1368,18 @@ mod tests {
     }
 
     #[test]
-    fn a_fresh_module_is_off_and_changes_nothing() {
+    fn a_fresh_module_runs_default_godrays_over_the_raster_world() {
         let mut m = module();
         m.configure(true, (true, true));
         assert_eq!(m.settings().mode, RayTracingMode::Off);
         let status = m.status((1920, 1080), false);
-        assert!(!status.active);
+        assert!(status.active);
         assert_eq!(status.overrides, frame::RasterOverrides::NONE);
-        assert_eq!(status.summary, "off");
-        assert!(status.note.is_none());
+        assert!(status.summary.contains("Raster-only volumetrics"));
+        assert!(status.summary.contains("god rays"));
+        assert!(
+            status.note.as_deref().is_some_and(|note| note.contains("native raster world"))
+        );
     }
 
     #[test]

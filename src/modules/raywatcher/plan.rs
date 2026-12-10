@@ -568,11 +568,10 @@ impl Settings {
         self.canopy_fog_active() || self.godrays_active()
     }
 
-    /// True when this configuration enables core ray effects that replace
-    /// their raster counterparts. Volumetric layers are additive and do not
-    /// replace the native raster effects.
+    /// True when this configuration enables core ray effects or an effective
+    /// independent volumetric effect.
     pub fn replaces_effects(&self) -> bool {
-        self.mode.enabled() && self.effects.count() > 0
+        self.mode.enabled() && (self.effects.count() > 0 || self.volumetrics_active())
     }
 }
 
@@ -953,13 +952,14 @@ mod tests {
     }
 
     #[test]
-    fn volumetrics_do_not_run_when_raywatcher_mode_is_off() {
+    fn disabled_volumetrics_do_not_run_when_raywatcher_mode_is_off() {
         let mut s = settings();
         s.mode = RayTracingMode::Off;
         s.effects = Effects::NONE;
-        s.canopy_fog_enabled = true;
-        s.godrays_enabled = true;
+        s.canopy_fog_enabled = false;
+        s.godrays_enabled = false;
         assert!(!s.replaces_effects());
+        assert!(!s.volumetrics_active());
         assert_eq!(Plan::decide(&s, (1920, 1080), false, |_| true), Plan::OFF);
     }
 
