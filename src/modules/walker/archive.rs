@@ -26,6 +26,9 @@ pub struct TrackDiagnosticResolution {
     pub strategy: &'static str,
     /// The actual member selected by a unique resolution.
     pub matched_path: Option<String>,
+    /// A unique same-character candidate in a different tcks directory.
+    /// Diagnostics may inspect it, but runtime loading must never use it.
+    pub rejected_candidate_path: Option<String>,
     pub ambiguous: bool,
 }
 
@@ -41,8 +44,11 @@ pub struct Archive {
     /// A None value means more than one archive entry has the same filename.
     track_names: HashMap<String, Option<String>>,
     /// Unique STCK basenames scoped to one character folder AND tcks directory.
-    /// A None value means that scoped directory contains multiple candidates.
+    /// Runtime resolution uses only this strict index.
     track_class_names: HashMap<String, Option<String>>,
+    /// Broader same-character-folder index used only to explain rejected
+    /// cross-rig candidates in diagnostics. Never used for asset resolution.
+    track_character_names: HashMap<String, Option<String>>,
     root: Option<PathBuf>,
     label: String,
 }
@@ -74,6 +80,7 @@ impl Archive {
                 track_suffixes: HashMap::new(),
                 track_names: HashMap::new(),
                 track_class_names: HashMap::new(),
+                track_character_names: HashMap::new(),
                 root: Some(root.to_path_buf()),
                 label: path
                     .file_name()
@@ -136,10 +143,12 @@ impl Archive {
         let mut track_suffixes = HashMap::new();
         let mut track_names = HashMap::new();
         let mut track_class_names = HashMap::new();
+        let mut track_character_names = HashMap::new();
         for path in entries.keys() {
             index_track_suffix(&mut track_suffixes, path);
             index_track_name(&mut track_names, path);
             index_track_class_name(&mut track_class_names, path);
+            index_track_character_name(&mut track_character_names, path);
         }
         Ok(Self {
             package: Some(package),
@@ -149,6 +158,7 @@ impl Archive {
             track_suffixes,
             track_names,
             track_class_names,
+            track_character_names,
             root,
             label: path
                 .file_name()
@@ -289,6 +299,7 @@ impl Archive {
             return TrackDiagnosticResolution {
                 strategy: "exact archive path",
                 matched_path: Some(normalized),
+                rejected_candidate_path: None,
                 ambiguous: false,
             };
         }
@@ -299,6 +310,7 @@ impl Archive {
             return TrackDiagnosticResolution {
                 strategy: "exact loose file",
                 matched_path: Some(normalized),
+                rejected_candidate_path: None,
                 ambiguous: false,
             };
         }
@@ -314,6 +326,7 @@ impl Archive {
                         return TrackDiagnosticResolution {
                             strategy: "unique character-folder track-directory basename",
                             matched_path: Some(candidate.clone()),
+                            rejected_candidate_path: None,
                             ambiguous: false,
                         };
                     }
@@ -321,25 +334,31 @@ impl Archive {
                         return TrackDiagnosticResolution {
                             strategy: "ambiguous character-folder track-directory basename",
                             matched_path: None,
+                            rejected_candidate_path: None,
                             ambiguous: true,
                         };
                     }
                     None => {}
                 }
             }
-            let has_broader_candidate = track_suffix_key(&normalized)
-                .and_then(|key| self.track_suffixes.get(&key))
-                .is_some()
+            let rejected_candidate_path = track_character_name_key(&normalized)
+                .and_then(|key| self.track_character_names.get(&key))
+                .and_then(|candidate| candidate.clone());
+            let has_broader_candidate = rejected_candidate_path.is_some()
+                || track_suffix_key(&normalized)
+                    .and_then(|key| self.track_suffixes.get(&key))
+                    .is_some()
                 || track_name_key(&normalized)
                     .and_then(|key| self.track_names.get(&key))
                     .is_some();
             return TrackDiagnosticResolution {
-                strategy: if has_broader_candidate {
+                strategy: if rejected_candidate_path.is_some() || has_broader_candidate {
                     "unsafe cross-rig basename candidate rejected"
                 } else {
                     "missing"
                 },
                 matched_path: None,
+                rejected_candidate_path,
                 ambiguous: false,
             };
         }
@@ -350,6 +369,7 @@ impl Archive {
                     return TrackDiagnosticResolution {
                         strategy: "unique directory + filename",
                         matched_path: Some(candidate.clone()),
+                        rejected_candidate_path: None,
                         ambiguous: false,
                     };
                 }
@@ -357,6 +377,7 @@ impl Archive {
                     return TrackDiagnosticResolution {
                         strategy: "ambiguous directory + filename",
                         matched_path: None,
+                        rejected_candidate_path: None,
                         ambiguous: true,
                     };
                 }
@@ -369,6 +390,7 @@ impl Archive {
                     return TrackDiagnosticResolution {
                         strategy: "unique global basename",
                         matched_path: Some(candidate.clone()),
+                        rejected_candidate_path: None,
                         ambiguous: false,
                     };
                 }
@@ -376,6 +398,7 @@ impl Archive {
                     return TrackDiagnosticResolution {
                         strategy: "ambiguous global basename",
                         matched_path: None,
+                        rejected_candidate_path: None,
                         ambiguous: true,
                     };
                 }
@@ -529,6 +552,42 @@ fn index_track_suffix(index: &mut HashMap<String, Option<String>>, path: &str) {
     }
 }
 
+fn track_character_name_key(path: &str) -> Option<String> {
+    let normalized = ecmodel::normalize(path);
+    if !normalized.ends_with(".stck") {
+        return None;
+    }
+    let mut components = normalized.split('/');
+    if components.next() != Some("models")
+        || components.next() != Some("players")
+        || components.next() != Some("形象")
+    {
+        return None;
+    }
+    let class_folder = components.next()?;
+    if class_folder.is_empty() {
+        return None;
+    }
+    let basename = normalized.rsplit('/').next()?;
+    (!basename.is_empty()).then(|| {
+        format!("models/players/形象/{class_folder}/{basename}")
+    })
+}
+
+fn index_track_character_name(index: &mut HashMap<String, Option<String>>, path: &str) {
+    let Some(key) = track_character_name_key(path) else {
+        return;
+    };
+    match index.entry(key) {
+        std::collections::hash_map::Entry::Vacant(entry) => {
+            entry.insert(Some(path.to_owned()));
+        }
+        std::collections::hash_map::Entry::Occupied(mut entry) => {
+            entry.insert(None);
+        }
+    }
+}
+
 fn track_class_name_key(path: &str) -> Option<String> {
     let normalized = ecmodel::normalize(path);
     if !normalized.ends_with(".stck") {
@@ -597,8 +656,9 @@ fn index_track_name(index: &mut HashMap<String, Option<String>>, path: &str) {
 #[cfg(test)]
 mod tests {
     use super::{
-        index_track_class_name, index_track_name, index_track_suffix, track_class_name_key,
-        track_name_key, track_suffix_key, Archive, DiagnosticArchiveInfo,
+        index_track_character_name, index_track_class_name, index_track_name,
+        index_track_suffix, track_character_name_key, track_class_name_key, track_name_key,
+        track_suffix_key, Archive, DiagnosticArchiveInfo,
     };
     use std::{collections::HashMap, fs};
 
@@ -692,6 +752,7 @@ mod tests {
             track_suffixes: HashMap::new(),
             track_names: HashMap::new(),
             track_class_names,
+            track_character_names: HashMap::new(),
             root: None,
             label: "models.pck".into(),
         };
@@ -761,6 +822,33 @@ mod tests {
     }
 
     #[test]
+    fn diagnostic_character_lookup_identifies_but_does_not_select_other_tcks_folder() {
+        let mut track_class_names = HashMap::new();
+        let mut track_character_names = HashMap::new();
+        let candidate = "models/players/形象/武侠女/躯干/tcks_武侠女ex/ex_run.stck";
+        index_track_class_name(&mut track_class_names, candidate);
+        index_track_character_name(&mut track_character_names, candidate);
+        let archive = Archive {
+            package: None,
+            diagnostic_info: DiagnosticArchiveInfo::default(),
+            diagnostic_entries: Vec::new(),
+            entries: HashMap::new(),
+            track_suffixes: HashMap::new(),
+            track_names: HashMap::new(),
+            track_class_names,
+            track_character_names,
+            root: None,
+            label: "models.pck".into(),
+        };
+        let result = archive.diagnostic_track_resolution(
+            "models/players/形象/武侠女/躯干/tcks_武侠女/ex_run.stck",
+        );
+        assert_eq!(result.strategy, "unsafe cross-rig basename candidate rejected");
+        assert_eq!(result.matched_path, None);
+        assert_eq!(result.rejected_candidate_path.as_deref(), Some(candidate));
+    }
+
+    #[test]
     fn diagnostic_track_resolution_reports_the_same_safe_class_fallback() {
         let mut track_class_names = HashMap::new();
         index_track_class_name(
@@ -819,6 +907,7 @@ mod tests {
             track_suffixes: HashMap::new(),
             track_names,
             track_class_names,
+            track_character_names: HashMap::new(),
             root: None,
             label: "models.pck".into(),
         };
