@@ -34,7 +34,7 @@ impl<'a> Reader<'a> {
         let v = f32::from_bits(self.u32()?);
         if !v.is_finite() {
             return Err(format!(
-                "non-finite animation float at byte {offset} (bits 0x{:08x})",
+                "non-finite animation float at STCK stream byte {offset} (after optional MOXB wrapper; bits 0x{:08x})",
                 v.to_bits()
             ));
         }
@@ -541,7 +541,7 @@ mod tests {
         let error = TrackSet::parse(&non_finite).unwrap_err();
         assert!(error.contains("bone track id 0"));
         assert!(error.contains("position channel"));
-        assert!(error.contains("non-finite animation float at byte 44"));
+        assert!(error.contains("non-finite animation float at STCK stream byte 40"));
 
         let mut invalid_times = b"MOXBKCTS".to_vec();
         for value in [2, 1, 0, 10, 10, 0] {
