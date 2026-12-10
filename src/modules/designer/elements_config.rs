@@ -172,7 +172,9 @@ fn count_exporter_segments(bytes: &[u8], mut offset: usize) -> Result<usize, Str
         }
         let end = skip_variable_block(bytes, offset, tag == 0xab76_89dd)?;
         if end <= offset {
-            return Err(format!("exporter control block at {offset} did not advance"));
+            return Err(format!(
+                "exporter control block at {offset} did not advance"
+            ));
         }
         offset = end;
         count += 1;
