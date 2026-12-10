@@ -568,8 +568,9 @@ impl Settings {
         self.canopy_fog_active() || self.godrays_active()
     }
 
-    /// True when this configuration enables core ray effects or an effective
-    /// independent volumetric effect.
+    /// True when this configuration enables core ray effects that replace
+    /// their raster counterparts. Volumetric layers are additive and do not
+    /// replace the native raster effects.
     pub fn replaces_effects(&self) -> bool {
         self.mode.enabled() && self.effects.count() > 0
     }
