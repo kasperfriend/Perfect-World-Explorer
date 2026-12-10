@@ -781,9 +781,7 @@ impl NativeTexture2D {
         // borrowed pointer: it takes ownership without AddRef.
         let raw_resource = resource.as_mut_ptr() as *mut c_void;
         let hal_resource = unsafe {
-            windows::Win32::Graphics::Direct3D12::ID3D12Resource::from_raw_borrowed(
-                &raw_resource,
-            )
+            windows::Win32::Graphics::Direct3D12::ID3D12Resource::from_raw_borrowed(&raw_resource)
         }
         .ok_or_else(|| format!("the native D3D12 resource is null ({label})"))?
         .clone();
