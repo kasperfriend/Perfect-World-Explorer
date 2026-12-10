@@ -87,54 +87,63 @@ v70 has two structural candidates for the same numeric revision; the names-only
 candidate has no explicit field mappings, so the parser selects the field-rich
 candidate and continues to reject disagreements between equally informative
 candidates. v159 remains a previously verified complete catalogue.
-The newly uploaded v13, v85 and v127 files carry the matching
-0x3000000d, 0x30000055 and 0x3000007f header words. Their shipped layouts are
-already distinct, complete CountOnly definitions (119, 169 and 197 tables
-respectively). These uploads make direct full-file revalidation possible; the
-exact-EOF result should be taken from a fresh Walker Diagnostics run on each
-client, not inferred from the header or from the older catalogue-count report.
-The new v268 upload also carries the expected 0x3000010c header and sized-list
-framing; it is a fresh sample and should receive its own Diagnostics pass.
+The newly supplied raw files have now been walked directly, not merely
+fingerprinted. The v13, v85 and v127 CountOnly layouts are each revision-
+specific (119, 169 and 197 tables); all three files consume exactly to EOF,
+including their special blocks and variable TALK_PROC sections. The fresh
+v268 file also passes its dedicated SizedLists layout: all 337 blocks and its
+TALK_PROC section consume exactly to EOF. Its TALK_PROC begins at byte
+89,761,802 and ends at byte 93,089,502; there are no trailing bytes.
 
-Two more uploaded revisions reveal their framing even though their complete
-table definitions are not yet bundled:
+The uploaded v340 file has no bundled table-field schema, but its self-
+describing SizedLists framing is now independently verified. After the
+994,547-byte initial header payload, the file contains 382 unique list blocks
+with IDs 1..383 (only ID 59 is absent), 95,912 rows and 3 empty lists. Two
+interleaved exporter controls are handled: 0xAB7689DD with a 15-byte payload
+and trailing timestamp, and 0xEE35679F with an 81-byte payload. The terminal
+TALK_PROC contains 3,411 entries and consumes the final 3,325,560 bytes to
+exact EOF (103,555,171 bytes total). Table IDs, row counts and strides are
+now observed from the stream itself; no field offsets have been inferred.
 
-- v340: header 0x30000154; after its 994,547-byte header block, the first
-  list begins with marker 1, count 3,543 and serialized stride 84 bytes. This
-  is the same size-prefixed list family as v268, but its table count/order and
-  field layout are not assumed to be v268's.
-- v531: header 0x30000213; after its 1,237,473-byte header block, the
-  exporter segments are 0xAB7689DD (15-byte payload plus timestamp) and
-  0xEE35679F (80-byte payload). These are the MPPC exporter controls already
-  recognized by the reader. Its table definitions remain unknown.
+The uploaded v531 file's MPPC directory framing is also independently verified.
+After the 1,237,473-byte header payload and two exporter controls
+(0xAB7689DD: 15 bytes plus timestamp; 0xEE35679F: 80 bytes), Walker's
+self-describing directory walk finds 419 list blocks, 106,113 indexed rows,
+7 empty lists and 16,550,914 packed payload bytes. For every list, the sum of
+the six-byte index entries' packed sizes equals the list's declared payload
+length. Its terminal TALK_PROC contains 3,422 entries and consumes the final
+3,346,396 bytes to exact EOF (21,774,912 bytes total). The MPPC payloads are
+not decompressed by this structural probe; table field layouts and catalogue
+IDs remain unverified.
 
-Walker now performs a structure-only probe for v340 against v268 framing, and
-for v531 against v402/v585 MPPC framing. That probe disables every field
-decoder and reports success only if all table blocks and TALK_PROC reach exact
-EOF. A successful result establishes table framing only; it does not enable
-catalogue fields, item masks, or class IDs. Revisions without a verified field
-schema remain reported as unsupported rather than guessed.
+The v340 and v531 probes are deliberately separate from catalogue parsing.
+They validate the actual self-describing list directory, recognized control
+blocks, TALK_PROC structure and exact EOF, but never enable catalogue fields,
+item masks, or character class IDs. Revisions without independently verified
+field mappings remain reported as unsupported rather than guessed.
 
 
 ### Additional raw files supplied for direct validation
 
-The six new uploads were checked against their actual little-endian header words
-and SHA-256 digests. The identity check is not itself a full table walk.
+The six uploads were checked against their actual little-endian header words,
+SHA-256 digests and raw structure. v13/v85/v127/v268 are complete table walks
+to exact EOF. v340/v531 are complete self-describing directory/TALK_PROC walks
+to exact EOF, without claiming catalogue field validation.
 
 | Header revision | Bytes | SHA-256 | Available schema / framing |
 |---:|---:|---|---|
-| v13 (0x3000000d) | 20,469,000 | 3bbfe401ac3b362d3771cb6fadd427207c59a026b9f39e0853e4ed1f5acfea99 | CountOnly, 119 tables |
-| v85 (0x30000055) | 40,052,722 | 800de7fce3361cd9f10523e0d39f9a33c4500bed60b3d2671cadeff85f901399 | CountOnly, 169 tables |
-| v127 (0x3000007f) | 48,765,563 | 030bf3dc462e05c3100609977fecbed1e360c76ef5aa64200792b8635f10e6b3 | CountOnly, 197 tables |
-| v268 (0x3000010c) | 93,089,502 | 968da6f89938908b3dc509883e339821afd4fb77c0b8aa462a8919e181d329d2 | SizedLists, 337 tables |
-| v340 (0x30000154) | 103,555,171 | d4a78c1eb0833fb4b81345f99150a38e018411f7e694c36930da060bf2181efa | SizedLists-like first list; schema unknown |
-| v531 (0x30000213) | 21,774,912 | 25373fdf90f8098d6f3ee6b42fc1277e9fb6673511da76c3c3db1a536f4e3388 | MPPC exporter controls; schema unknown |
+| v13 (0x3000000d) | 20,469,000 | 3bbfe401ac3b362d3771cb6fadd427207c59a026b9f39e0853e4ed1f5acfea99 | CountOnly, 119 tables; exact EOF |
+| v85 (0x30000055) | 40,052,722 | 800de7fce3361cd9f10523e0d39f9a33c4500bed60b3d2671cadeff85f901399 | CountOnly, 169 tables; exact EOF |
+| v127 (0x3000007f) | 48,765,563 | 030bf3dc462e05c3100609977fecbed1e360c76ef5aa64200792b8635f10e6b3 | CountOnly, 197 tables; exact EOF |
+| v268 (0x3000010c) | 93,089,502 | 968da6f89938908b3dc509883e339821afd4fb77c0b8aa462a8919e181d329d2 | SizedLists, 337 tables; exact EOF |
+| v340 (0x30000154) | 103,555,171 | d4a78c1eb0833fb4b81345f99150a38e018411f7e694c36930da060bf2181efa | 382 self-describing SizedLists blocks; exact EOF; fields unknown |
+| v531 (0x30000213) | 21,774,912 | 25373fdf90f8098d6f3ee6b42fc1277e9fb6673511da76c3c3db1a536f4e3388 | 419 MPPC directory blocks; exact EOF; rows not decompressed |
 
 The v13/v85/v127 layouts are not interchangeable despite sharing the older
-count-prefixed framing. Their own table ordering, sizes, special blocks and
-TALK_PROC positions are selected by the revision-specific schema. v340/v531
-must remain separate until the structure-only probe and then the actual field
-layouts are independently verified.
+count-prefixed framing. Their own table ordering, record sizes, special blocks
+and TALK_PROC positions are selected by each revision's schema. For v340 and
+v531, the complete list-directory stream is now verified, but the underlying
+field schemas and decoded row values remain deliberately unavailable.
 
 ### Walker catalogue results from the 12-client diagnostics
 
