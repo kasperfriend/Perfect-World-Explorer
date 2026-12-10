@@ -40,8 +40,8 @@ pub struct Archive {
     /// Unique basenames for STCK clips whose authored directory was relocated.
     /// A None value means more than one archive entry has the same filename.
     track_names: HashMap<String, Option<String>>,
-    /// Unique STCK basenames scoped to one character-model folder. A None value
-    /// means that folder contains more than one candidate with the same name.
+    /// Unique STCK basenames scoped to one character folder AND tcks directory.
+    /// A None value means that scoped directory contains multiple candidates.
     track_class_names: HashMap<String, Option<String>>,
     root: Option<PathBuf>,
     label: String,
@@ -751,10 +751,13 @@ mod tests {
             label: "models.pck".into(),
         };
         let result = archive
-            .diagnostic_track_resolution("models/players/形象/武侠女/头部/tcks_alt/run.stck");
+            .diagnostic_track_resolution("models/players/形象/武侠女/头部/tcks_body/run.stck");
         assert!(result.ambiguous);
         assert!(result.matched_path.is_none());
-        assert_eq!(result.strategy, "ambiguous character-folder basename");
+        assert_eq!(
+            result.strategy,
+            "ambiguous character-folder track-directory basename"
+        );
     }
 
     #[test]
