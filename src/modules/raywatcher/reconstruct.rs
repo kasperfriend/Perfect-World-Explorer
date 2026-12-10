@@ -414,6 +414,7 @@ mod dlss_rr {
     const P_DIFFUSE_ALBEDO: &str = "DLSS.Input.DiffuseAlbedo";
     const P_SPECULAR_ALBEDO: &str = "DLSS.Input.SpecularAlbedo";
     const P_GBUFFER_NORMALS: &str = "GBuffer.Normals";
+    const P_GBUFFER_ROUGHNESS: &str = "GBuffer.Roughness";
     const P_SPECULAR_HIT_DISTANCE: &str = "DLSSD.SpecularHitDistance";
     const P_WORLD_TO_VIEW: &str = "WorldToViewMatrix";
     const P_VIEW_TO_CLIP: &str = "ViewToClipMatrix";
@@ -1094,12 +1095,16 @@ mod dlss_rr {
                     params.set_d3d12_resource(P_MOTION_VECTORS, mv_res as *mut c_void);
                     params.set_d3d12_resource(P_OUTPUT, out_res as *mut c_void);
                     params.set_d3d12_resource(P_GBUFFER_NORMALS, rt_inputs[2] as *mut c_void);
+                    // The NVIDIA helper binds the packed normal/roughness plane
+                    // to both guide slots, even when Packed roughness mode is set.
+                    params.set_d3d12_resource(P_GBUFFER_ROUGHNESS, rt_inputs[2] as *mut c_void);
                     params.set_d3d12_resource(P_DIFFUSE_ALBEDO, rt_inputs[3] as *mut c_void);
                     params.set_d3d12_resource(P_SPECULAR_ALBEDO, rt_inputs[4] as *mut c_void);
                     params.set_d3d12_resource(P_SPECULAR_HIT_DISTANCE, rt_inputs[5] as *mut c_void);
                 }
-                params.set_f32(P_JITTER_X, inputs.jitter.0);
-                params.set_f32(P_JITTER_Y, inputs.jitter.1);
+                // NGX expects the inverse of the renderer's projection jitter.
+                params.set_f32(P_JITTER_X, -inputs.jitter.0);
+                params.set_f32(P_JITTER_Y, -inputs.jitter.1);
                 params.set_i32(P_RESET, i32::from(inputs.reset || self.frame_index == 0));
                 params.set_f32(P_FRAME_TIME_MS, frame_time_ms);
                 params.set_void_pointer(P_WORLD_TO_VIEW, w2v.as_mut_ptr() as *mut c_void);
@@ -1692,6 +1697,10 @@ mod dlss_rr_guide_contract_tests {
         assert!(PREP_SHADER.contains("out.depth = max(prep_u.flags.w, 1e-3);"));
         assert!(source.contains("const NGX_DEPTH_TYPE_LINEAR: u32 = 0;"));
         assert!(source.contains("params.set_u32(P_USE_HW_DEPTH, NGX_DEPTH_TYPE_LINEAR);"));
+        assert!(source.contains("const P_GBUFFER_ROUGHNESS: &str = \"GBuffer.Roughness\";"));
+        assert!(source.contains("params.set_d3d12_resource(P_GBUFFER_ROUGHNESS, rt_inputs[2] as *mut c_void);"));
+        assert!(source.contains("params.set_f32(P_JITTER_X, -inputs.jitter.0);"));
+        assert!(source.contains("params.set_f32(P_JITTER_Y, -inputs.jitter.1);"));
         assert!(source.contains("TextureFormat::Rg16Float"));
         assert!(source.contains("DXGI_FORMAT_R16G16_FLOAT"));
         assert!(source.contains("size: 160,"));
