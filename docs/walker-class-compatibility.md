@@ -263,10 +263,25 @@ hook relationships, SMD action lists, external track-path resolution, and
 warnings or parse failures. This is intended to expose enough rig structure to
 reverse-map newer classes without sending the underlying archive.
 
+A third pass parses up to 2,048 SKI files from character folders that have at
+least one parsed rig, and compares each skin with every mapped or discovered
+BON skeleton in that same folder. For v9+ SKIs it calls the renderer's own
+bone-name palette remapper; older SKIs use native BON bone order. It checks
+active weighted-vertex joint indices against the SKI palette (including the
+model slot), checks rigid-mesh bone IDs against the BON bone array (including
+its final model slot), and reports non-finite/negative weights. The SKI header's
+BON-size/type value is preserved as an informational hint and is not alone used
+to reject a pairing. Non-identity name remaps and unresolved names are exported
+as SKIN_BONE_MAP records; SKIN_MATCH rows report compatible/incompatible
+pairings and the exact checks. This is specifically meant to compare base and
+alternate rigs such as 武侠女 and 武侠女ex, without automatically changing
+the character's selected ECM or SKI.
+
 The report files are diagnostics, not copies of game assets. They read the
 selected installations without modifying them. The compressed sidecar includes
-only directory metadata and structural facts emitted by the native readers;
-it never contains model, skeleton, animation or texture payloads.
+only archive directory metadata and structural facts emitted by the native
+readers; it never contains model, skeleton, animation, vertex or texture
+payloads or animation key values.
 
 ## References
 
