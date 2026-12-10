@@ -12687,6 +12687,7 @@ pub fn run(
                                 // scaled, and costs one frame of Latin faces.
                                 if !ui_fonts_installed {
                                     crate::modules::install_client_cjk(&egui_ctx, &element_dir);
+                                    crate::modules::install_interface_font(&egui_ctx);
                                     ui_fonts_installed = true;
                                 }
                                 let input=egui_state.take_egui_input(&window);
