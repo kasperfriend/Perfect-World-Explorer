@@ -1611,8 +1611,10 @@ mod tests {
             .contains("let distance_softening=smoothstep(max_dist*0.15,max_dist*0.90,t)"));
         assert!(gpu::MARCH_SHADER.contains("let primary_weight=mix(0.74,0.56,softening)"));
         assert!(gpu::MARCH_SHADER.contains("lunar_illumination*("));
-        assert!(gpu::MARCH_SHADER.contains("if(p.flags.y!=0u){static_data=static_visibility(sun_map"));
-        assert!(gpu::MARCH_SHADER.contains("if(p.flags.z!=0u){static_data=static_visibility(moon_map"));
+        assert!(gpu::MARCH_SHADER
+            .contains("if(p.flags.y!=0u){static_data=static_visibility(sun_map"));
+        assert!(gpu::MARCH_SHADER
+            .contains("if(p.flags.z!=0u){static_data=static_visibility(moon_map"));
         assert!(gpu::MARCH_SHADER.contains("if(p.flags.x!=0u&&p.flags.y!=0u)"));
         assert!(gpu::MARCH_SHADER.contains("if(p.flags.x!=0u&&p.flags.z!=0u)"));
         assert!(gpu::MARCH_SHADER.contains("sun_scattering*0.72"));
