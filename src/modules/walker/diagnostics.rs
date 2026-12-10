@@ -29,6 +29,7 @@ const MANIFEST_NAME: &str = "Walker-Model-Archive-Manifest.tsv.gz";
 const MAX_CLIENTS: usize = 12;
 const MAX_TRACK_EXAMPLES: usize = 8;
 const MAX_CHARACTER_FOLDER_EXAMPLES: usize = 128;
+const MAX_CANDIDATE_MODEL_PROBES: usize = 512;
 
 #[derive(Default)]
 pub(super) struct Diagnostics {
@@ -1003,6 +1004,16 @@ fn append_client_report(
                     format!("Checking {} {}", class.name(), gender.name()),
                 );
             }
+            progress(
+                0.985,
+                "Probing additional character-folder ECM models".to_owned(),
+            );
+            append_candidate_character_models(
+                out,
+                &mut assets,
+                manifest,
+                &selected.display().to_string(),
+            );
         }
         Err(error) => {
             progress(
@@ -1368,6 +1379,339 @@ fn append_character_rig(
                 writeln!(out, "  CPU spawn/pose FAILED: {}", compact(&error, 700)).unwrap();
             }
         }
+    }
+}
+
+/// Parse candidate character ECMs that do not use one of Walker's currently
+/// mapped legacy body paths. This is the important discovery path for classes
+/// introduced by newer clients: the report captures the native skeleton and
+/// action metadata without exporting the ECM/SMD/BON/STCK payloads.
+fn append_candidate_character_models(
+    out: &mut String,
+    assets: &mut Assets,
+    manifest: &mut flate2::write::GzEncoder<Vec<u8>>,
+    client_label: &str,
+) {
+    let mut known_legacy_models = BTreeSet::new();
+    for class in Class::ALL {
+        for gender in Gender::ALL {
+            if class.allows(gender) {
+                known_legacy_models.insert(crate::ecmodel::normalize(&class.body_model(gender)));
+            }
+        }
+    }
+
+    let mut candidate_paths = BTreeSet::new();
+    for entry in assets.models.diagnostic_entries() {
+        let normalized = crate::ecmodel::normalize(&entry.name);
+        if !normalized.starts_with("models/players/形象/") {
+            continue;
+        }
+        if Path::new(&normalized)
+            .extension()
+            .and_then(|extension| extension.to_str())
+            .is_none_or(|extension| !extension.eq_ignore_ascii_case("ecm"))
+        {
+            continue;
+        }
+        if known_legacy_models.contains(&normalized) {
+            continue;
+        }
+        candidate_paths.insert(normalized);
+    }
+
+    let total_candidates = candidate_paths.len();
+    let selected_paths = candidate_paths
+        .into_iter()
+        .take(MAX_CANDIDATE_MODEL_PROBES)
+        .collect::<Vec<_>>();
+    writeln!(
+        out,
+        "\n[Additional character-folder ECM probes]"
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "Candidate ECMs outside the mapped legacy body paths: {}; probing {} (limit {}).",
+        total_candidates,
+        selected_paths.len(),
+        MAX_CANDIDATE_MODEL_PROBES
+    )
+    .unwrap();
+
+    let mut parsed = 0usize;
+    let mut failed = 0usize;
+    for model_path in &selected_paths {
+        let folder = model_path
+            .split('/')
+            .nth(3)
+            .unwrap_or("unmapped");
+        match ModelAsset::load_without_skins_with_report(model_path, |path| assets.read(path)) {
+            Ok((model, warnings)) => {
+                parsed += 1;
+                let external = model
+                    .model
+                    .actions
+                    .iter()
+                    .filter(|action| !action.track_file.is_empty())
+                    .count();
+                let loaded = model
+                    .model
+                    .actions
+                    .iter()
+                    .enumerate()
+                    .filter(|(index, action)| {
+                        !action.track_file.is_empty()
+                            && model.tracks.get(*index).is_some_and(Option::is_some)
+                    })
+                    .count();
+                writeln!(
+                    out,
+                    "  {folder} — {}: parsed SMD v{}; BON v{}; bones={}, joints={}, hooks={}, actions={}, external STCK refs={}/{} loaded",
+                    model_path,
+                    model.model.version,
+                    model.skeleton.version,
+                    model.skeleton.bones.len(),
+                    model.skeleton.joints.len(),
+                    model.skeleton.hooks.len(),
+                    model.model.actions.len(),
+                    loaded,
+                    external
+                )
+                .unwrap();
+                writeln!(
+                    out,
+                    "    SMD skeleton path: {}; ECM selected skin model: {}",
+                    model.model.skeleton,
+                    model.descriptor.skin_model_path
+                )
+                .unwrap();
+
+                write_manifest_row(
+                    manifest,
+                    &[
+                        "MODEL".to_owned(),
+                        client_label.to_owned(),
+                        String::new(),
+                        String::new(),
+                        String::new(),
+                        String::new(),
+                        "ecm".to_owned(),
+                        String::new(),
+                        format!("unmapped-folder:{folder}"),
+                        String::new(),
+                        model_path.clone(),
+                        String::new(),
+                        format!(
+                            "SMD v{} / BON v{}",
+                            model.model.version, model.skeleton.version
+                        ),
+                        model.model.skeleton.clone(),
+                        String::new(),
+                        model.descriptor.skin_model_path.clone(),
+                        String::new(),
+                        format!(
+                            "parsed;bones={};joints={};hooks={};actions={};external_tracks={};loaded={}",
+                            model.skeleton.bones.len(),
+                            model.skeleton.joints.len(),
+                            model.skeleton.hooks.len(),
+                            model.model.actions.len(),
+                            external,
+                            loaded
+                        ),
+                    ],
+                );
+
+                for (index, bone) in model.skeleton.bones.iter().enumerate() {
+                    write_manifest_row(
+                        manifest,
+                        &[
+                            "BONE".to_owned(),
+                            client_label.to_owned(),
+                            String::new(),
+                            String::new(),
+                            String::new(),
+                            String::new(),
+                            "bone".to_owned(),
+                            String::new(),
+                            format!("unmapped-folder:{folder}"),
+                            String::new(),
+                            model_path.clone(),
+                            index.to_string(),
+                            bone.name.clone(),
+                            String::new(),
+                            String::new(),
+                            String::new(),
+                            String::new(),
+                            format!("parent={};flags={}", bone.parent, bone.flags),
+                        ],
+                    );
+                }
+                for (index, joint) in model.skeleton.joints.iter().enumerate() {
+                    write_manifest_row(
+                        manifest,
+                        &[
+                            "JOINT".to_owned(),
+                            client_label.to_owned(),
+                            String::new(),
+                            String::new(),
+                            String::new(),
+                            String::new(),
+                            "joint".to_owned(),
+                            String::new(),
+                            format!("unmapped-folder:{folder}"),
+                            String::new(),
+                            model_path.clone(),
+                            index.to_string(),
+                            joint.name.clone(),
+                            String::new(),
+                            String::new(),
+                            String::new(),
+                            String::new(),
+                            format!(
+                                "class={};parent={};child={};sibling={}",
+                                joint.class, joint.parent, joint.child, joint.sibling
+                            ),
+                        ],
+                    );
+                }
+                for (index, hook) in model.skeleton.hooks.iter().enumerate() {
+                    write_manifest_row(
+                        manifest,
+                        &[
+                            "HOOK".to_owned(),
+                            client_label.to_owned(),
+                            String::new(),
+                            String::new(),
+                            String::new(),
+                            String::new(),
+                            "hook".to_owned(),
+                            String::new(),
+                            format!("unmapped-folder:{folder}"),
+                            String::new(),
+                            model_path.clone(),
+                            index.to_string(),
+                            hook.name.clone(),
+                            String::new(),
+                            String::new(),
+                            String::new(),
+                            String::new(),
+                            format!("kind={};bone={}", hook.kind, hook.bone),
+                        ],
+                    );
+                }
+
+                for (index, action) in model.model.actions.iter().enumerate() {
+                    if action.track_file.is_empty() {
+                        continue;
+                    }
+                    let expected_path = model
+                        .model
+                        .action_track_path(&model.descriptor.skin_model_path, action)
+                        .unwrap_or_else(|| action.track_file.clone());
+                    let resolution = assets.models.diagnostic_track_resolution(&expected_path);
+                    let track_loaded = model.tracks.get(index).is_some_and(Option::is_some);
+                    write_manifest_row(
+                        manifest,
+                        &[
+                            "TRACK".to_owned(),
+                            client_label.to_owned(),
+                            String::new(),
+                            String::new(),
+                            String::new(),
+                            String::new(),
+                            "stck".to_owned(),
+                            String::new(),
+                            format!("unmapped-folder:{folder}"),
+                            String::new(),
+                            model_path.clone(),
+                            index.to_string(),
+                            action.name.clone(),
+                            expected_path,
+                            resolution.strategy.to_owned(),
+                            resolution.matched_path.unwrap_or_default(),
+                            resolution.ambiguous.to_string(),
+                            String::from(if track_loaded {
+                                "loaded"
+                            } else {
+                                "missing-or-invalid"
+                            }),
+                        ],
+                    );
+                }
+                for warning in warnings.iter().take(16) {
+                    write_manifest_row(
+                        manifest,
+                        &[
+                            "WARNING".to_owned(),
+                            client_label.to_owned(),
+                            String::new(),
+                            String::new(),
+                            String::new(),
+                            String::new(),
+                            "ecm/smd/stck".to_owned(),
+                            String::new(),
+                            format!("unmapped-folder:{folder}"),
+                            String::new(),
+                            model_path.clone(),
+                            String::new(),
+                            String::new(),
+                            String::new(),
+                            String::new(),
+                            String::new(),
+                            String::new(),
+                            warning.clone(),
+                        ],
+                    );
+                }
+            }
+            Err(error) => {
+                failed += 1;
+                writeln!(
+                    out,
+                    "  {folder} — {}: parse failed: {}",
+                    model_path,
+                    compact(&error, 520)
+                )
+                .unwrap();
+                write_manifest_row(
+                    manifest,
+                    &[
+                        "MODEL_ERROR".to_owned(),
+                        client_label.to_owned(),
+                        String::new(),
+                        String::new(),
+                        String::new(),
+                        String::new(),
+                        "ecm".to_owned(),
+                        String::new(),
+                        format!("unmapped-folder:{folder}"),
+                        String::new(),
+                        model_path.clone(),
+                        String::new(),
+                        String::new(),
+                        String::new(),
+                        String::new(),
+                        String::new(),
+                        String::new(),
+                        error,
+                    ],
+                );
+            }
+        }
+    }
+    writeln!(
+        out,
+        "Additional ECM probe result: {parsed} parsed, {failed} failed."
+    )
+    .unwrap();
+    if total_candidates > MAX_CANDIDATE_MODEL_PROBES {
+        writeln!(
+            out,
+            "  … {} remaining ECM candidates were not parsed; their archive paths and sizes remain in the complete sidecar inventory.",
+            total_candidates - MAX_CANDIDATE_MODEL_PROBES
+        )
+        .unwrap();
     }
 }
 
