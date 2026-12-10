@@ -329,7 +329,7 @@ impl Archive {
                     };
                 }
                 Some(None) => {
-                    ambiguous_strategy.get_or_insert("ambiguous character-folder basename");
+                    ambiguous_strategy.get_or_insert("ambiguous character-folder track-directory basename");
                 }
                 _ => {}
             }
@@ -707,7 +707,7 @@ mod tests {
             label: "models.pck".into(),
         };
         let result = archive
-            .diagnostic_track_resolution("models/players/形象/武侠女/动作/tcks_action/run.stck");
+            .diagnostic_track_resolution("models/players/形象/武侠女/动作/tcks_body/run.stck");
         assert_eq!(
             result.strategy,
             "unique character-folder track-directory basename"
@@ -728,7 +728,7 @@ mod tests {
         );
         index_track_class_name(
             &mut track_class_names,
-            "models/players/形象/武侠女/动作/tcks_武侠女/run.stck",
+            "models/players/形象/武侠女/动作/tcks_body/run.stck",
         );
         let mut track_names = HashMap::new();
         index_track_name(
@@ -737,7 +737,7 @@ mod tests {
         );
         index_track_name(
             &mut track_names,
-            "models/players/形象/武侠女/动作/tcks_武侠女/run.stck",
+            "models/players/形象/武侠女/动作/tcks_body/run.stck",
         );
         let archive = Archive {
             package: None,
