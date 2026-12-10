@@ -2213,12 +2213,18 @@ fn append_model_skin_reference_manifest(
                     model_path.to_owned(),
                     index.to_string(),
                     reference.clone(),
-                    beside_smd.clone().unwrap_or_default(),
+                    match &beside_smd {
+                        Some(path) => path.clone(),
+                        None => String::new(),
+                    },
                     "authoritative AddiSkinPath".to_owned(),
                     if primary_exists {
                         primary.clone()
                     } else if beside_exists {
-                        beside_smd.clone().unwrap_or_default()
+                        match &beside_smd {
+                            Some(path) => path.clone(),
+                            None => String::new(),
+                        }
                     } else {
                         String::new()
                     },
@@ -3024,7 +3030,7 @@ mod tests {
                 },
             ],
         };
-        let result = compare_skin_to_skeleton(&skin, &skeleton);
+        let result = compare_skin_to_skeleton(&skin, &skeleton, None);
         assert!(result.compatible, "{}", result.summary);
         assert!(result.summary.contains("palette=name-remapped"));
         assert!(result.summary.contains("invalid_rigid_bones=0"));
