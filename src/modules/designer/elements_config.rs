@@ -76,6 +76,11 @@ fn probe_self_describing_sized_lists(bytes: &[u8], version: u32) -> Result<Strin
     let mut controls = 0usize;
 
     while offset < bytes.len() {
+        if table_ids.len() >= MAX_TABLE_BLOCKS {
+            return Err(format!(
+                "self-describing SizedLists exceeds the {MAX_TABLE_BLOCKS}-block safety limit"
+            ));
+        }
         if let Ok(end) = skip_talk_proc(bytes, offset) {
             if end == bytes.len() {
                 let first = table_ids.first().copied().unwrap_or(0);
@@ -159,6 +164,11 @@ fn probe_self_describing_mppc_lists(bytes: &[u8], version: u32) -> Result<String
     let mut packed_bytes = 0usize;
 
     while offset < bytes.len() {
+        if tables >= MAX_TABLE_BLOCKS {
+            return Err(format!(
+                "self-describing MPPC stream exceeds the {MAX_TABLE_BLOCKS}-block safety limit"
+            ));
+        }
         if let Ok(end) = skip_talk_proc(bytes, offset) {
             if end == bytes.len() {
                 let talk_entries = read_u32(bytes, offset)?;
@@ -262,59 +272,19 @@ fn validate_probe_header(bytes: &[u8], version: u32) -> Result<(), String> {
 /// accepted solely when every table, special block, conversation record and
 /// byte through EOF follows the candidate framing exactly.
 pub(crate) fn structural_probe(bytes: &[u8], version: u32) -> String {
-    let dynamic_result = match version {
+    let result = match version {
         340 => probe_self_describing_sized_lists(bytes, version),
         531 => probe_self_describing_mppc_lists(bytes, version),
         _ => {
             return format!("no structural probe is configured for elements.data v{version}")
         }
     };
-    if let Ok(result) = dynamic_result.as_ref() {
-        return result.clone();
+    match result {
+        Ok(report) => report,
+        Err(error) => format!(
+            "structure-only probe did not verify elements.data v{version}: {error}. Catalogue fields and class/item IDs remain disabled."
+        ),
     }
-
-    let templates: &[u32] = match version {
-        340 => &[268],
-        531 => &[402, 585],
-        _ => &[],
-    };
-    let mut failures = vec![format!(
-        "self-describing probe: {}",
-        dynamic_result.expect_err("the successful dynamic probe returned above")
-    )];
-    for template_version in templates {
-        let layouts = match layouts_for(*template_version) {
-            Ok(layouts) => layouts,
-            Err(error) => {
-                failures.push(format!("v{template_version}: {error}"));
-                continue;
-            }
-        };
-        for mut layout in layouts {
-            let template_name = layout.variant.clone();
-            layout.version = version;
-            layout.variant = format!("{template_name} structural-only probe for v{version}");
-            for table in &mut layout.tables {
-                table.fields.clear();
-            }
-            match parse_with_layout(bytes, &layout) {
-                Ok(_) => {
-                    return format!(
-                        "structure-only probe PASSED: v{version} exactly matches the v{template_version} table framing ({} tables, {:?} lists) through EOF. Catalogue fields are NOT validated or enabled by this result.",
-                        layout.table_count, layout.read_mode
-                    );
-                }
-                Err(error) => failures.push(format!(
-                    "v{template_version} ({} tables, {:?}): {error}",
-                    layout.table_count, layout.read_mode
-                )),
-            }
-        }
-    }
-    format!(
-        "no known structural template reached exact EOF for v{version}; {}",
-        failures.into_iter().take(4).collect::<Vec<_>>().join(" | ")
-    )
 }
 pub(crate) fn parse_tables(bytes: &[u8], version: u32) -> Result<ParsedTables, String> {
     let layouts = layouts_for(version)?;
@@ -625,6 +595,7 @@ fn parse_with_layout(bytes: &[u8], layout: &Layout) -> Result<ParsedTables, Stri
 }
 
 const MAX_TABLE_ROWS: usize = 1_000_000;
+const MAX_TABLE_BLOCKS: usize = 10_000;
 const MAX_RECORD_SIZE: usize = 16 * 1024 * 1024;
 
 fn parse_list(
