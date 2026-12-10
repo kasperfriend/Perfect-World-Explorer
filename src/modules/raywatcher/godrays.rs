@@ -110,8 +110,9 @@ pub fn stop_before_surface(max_distance: f32, surface_distance: f32) -> f32 {
         .min((surface_distance - clearance).max(0.0))
 }
 
-/// Smooth vertical medium profile: the lowest world-space band is deliberately
-/// clear, and the volume builds only as samples rise above the ground datum.
+/// Smooth vertical medium profile. Density starts at the configured floor
+/// datum and reaches full strength within the lower quarter of the medium
+/// height, so ordinary camera-height rays still contain scattering medium.
 pub fn medium_altitude_density(world_y: f32, floor_y: f32, medium_height: f32) -> f32 {
     if !world_y.is_finite()
         || !floor_y.is_finite()
@@ -121,17 +122,7 @@ pub fn medium_altitude_density(world_y: f32, floor_y: f32, medium_height: f32) -
         return 0.0;
     }
     let altitude = ((world_y - floor_y) / medium_height).clamp(0.0, 1.0);
-    smoothstep(0.08, 0.58, altitude)
-}
-
-/// Fade godray medium in above the actual visible receiver, not merely above
-/// a global world-Y datum. This keeps elevated terrain and building surfaces clear.
-pub fn receiver_relative_altitude_density(height_above_surface: f32, medium_height: f32) -> f32 {
-    if !height_above_surface.is_finite() || !medium_height.is_finite() || medium_height <= 0.0 {
-        return 0.0;
-    }
-    let normalized_height = height_above_surface.max(0.0) / medium_height;
-    smoothstep(0.01, 0.08, normalized_height)
+    smoothstep(0.0, 0.24, altitude)
 }
 
 /// Suppress volumetric samples immediately in front of opaque raster receivers.
@@ -1227,15 +1218,11 @@ fn godray_march(@builtin(global_invocation_id) id:vec3<u32>){
   let distance_softening=smoothstep(max_dist*0.15,max_dist*0.90,t)*clamp(p.scattering.y,0.0,1.0);
   let world=p.eye.xyz+ray*t;
   let altitude=clamp((world.y-p.medium.z)/max(p.medium.y,1.0),0.0,1.0);
-  // Keep the absolute low-altitude band clear, then also measure height above
-  // the actual raster receiver. A global datum alone leaves elevated terrain
-  // inside the medium and creates a fog-like layer directly on the ground.
-  let absolute_altitude_density=smoothstep(0.08,0.58,altitude);
-  let receiver_altitude_density=select(
-   1.0,
-   smoothstep(0.01,0.08,max(world.y-surface_world.y,0.0)/max(p.medium.y,1.0)),
-   depth>0.0);
-  let altitude_density=absolute_altitude_density*receiver_altitude_density;
+  // Keep the datum below the visible world, but bring the medium up to
+  // useful density near normal camera height. Receiver clearance is handled
+  // separately below; a second height-above-surface gate would erase nearly
+  // every sample on terrain-facing rays from a ground-level camera.
+  let altitude_density=smoothstep(0.0,0.24,altitude);
   // Fade the final volume samples before opaque ground/building receivers.
   // This prevents quality-scaled pixel reconstruction from depositing noisy radiance on
   // the surface even when the reconstructed depth is slightly imperfect.
@@ -1512,13 +1499,9 @@ mod tests {
         assert!(!gpu::MARCH_SHADER.contains("world_noise("));
         assert!(!gpu::MARCH_SHADER.contains("wind_offset"));
         assert!(gpu::MARCH_SHADER
-            .contains("let absolute_altitude_density=smoothstep(0.08,0.58,altitude);"));
-        assert!(gpu::MARCH_SHADER.contains("let receiver_altitude_density=select("));
-        assert!(gpu::MARCH_SHADER.contains(
-            "smoothstep(0.01,0.08,max(world.y-surface_world.y,0.0)/max(p.medium.y,1.0))"
-        ));
-        assert!(gpu::MARCH_SHADER
-            .contains("let altitude_density=absolute_altitude_density*receiver_altitude_density;"));
+            .contains("let altitude_density=smoothstep(0.0,0.24,altitude);"));
+        assert!(!gpu::MARCH_SHADER.contains("receiver_altitude_density"));
+        assert!(!gpu::MARCH_SHADER.contains("world.y-surface_world.y"));
         assert!(gpu::MARCH_SHADER.contains(
             "let receiver_density=select(1.0,smoothstep(12.0,64.0,receiver_clearance),depth>0.0);"
         ));
@@ -1766,9 +1749,14 @@ mod tests {
     }
 
     #[test]
-    fn godray_medium_is_clear_near_ground_and_fades_before_receivers() {
-        assert!(medium_altitude_density(0.0, -64.0, 768.0) < 0.001);
-        assert!((medium_altitude_density(200.0, -64.0, 768.0) - 0.54).abs() < 0.03);
+    fn godray_medium_has_density_at_ground_height_and_fades_before_receivers() {
+        assert_eq!(medium_altitude_density(-64.0, -64.0, 768.0), 0.0);
+        let at_ground_height = medium_altitude_density(0.0, -64.0, 768.0);
+        assert!(
+            (at_ground_height - 0.277).abs() < 0.01,
+            "normal ground-level view rays need useful medium density, got {at_ground_height}"
+        );
+        assert_eq!(medium_altitude_density(200.0, -64.0, 768.0), 1.0);
         assert_eq!(medium_altitude_density(500.0, -64.0, 768.0), 1.0);
         assert_eq!(medium_altitude_density(f32::NAN, -64.0, 768.0), 0.0);
         assert_eq!(medium_altitude_density(300.0, 0.0, 0.0), 0.0);
@@ -1777,11 +1765,5 @@ mod tests {
         assert!((receiver_clearance_density(38.0) - 0.5).abs() < 1e-6);
         assert_eq!(receiver_clearance_density(64.0), 1.0);
         assert_eq!(receiver_clearance_density(f32::NAN), 0.0);
-
-        assert_eq!(receiver_relative_altitude_density(0.0, 768.0), 0.0);
-        assert!((receiver_relative_altitude_density(34.56, 768.0) - 0.5).abs() < 1e-6);
-        assert_eq!(receiver_relative_altitude_density(64.0, 768.0), 1.0);
-        assert_eq!(receiver_relative_altitude_density(100.0, 0.0), 0.0);
-        assert_eq!(receiver_relative_altitude_density(f32::NAN, 768.0), 0.0);
     }
 }
