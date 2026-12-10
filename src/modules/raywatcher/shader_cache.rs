@@ -247,6 +247,25 @@ fn store(key: &[u8; 32], words: &[u32]) {
     }
 }
 
+/// Create a shader module from its original WGSL source without the optional
+/// WGSL -> SPIR-V -> Naga round trip.
+///
+/// Keep this path for shaders that define world positions, camera reprojection,
+/// depth reconstruction, or temporal history. Round-trip validation guarantees
+/// that SPIR-V is structurally valid, but does not prove pixel equivalence to
+/// the original WGSL on every backend. A coordinate-space mismatch here can
+/// corrupt every downstream shadow and reflection ray while still validating.
+pub(super) fn create_wgsl_shader_module(
+    device: &wgpu::Device,
+    label: &'static str,
+    source: &'static str,
+) -> wgpu::ShaderModule {
+    device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some(label),
+        source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(source)),
+    })
+}
+
 pub(super) fn create_shader_module(
     device: &wgpu::Device,
     label: &'static str,
