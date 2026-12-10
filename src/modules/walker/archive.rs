@@ -558,7 +558,7 @@ mod tests {
         index_track_class_name, index_track_name, index_track_suffix, track_class_name_key,
         track_name_key, track_suffix_key, Archive,
     };
-    use std::fs;
+    use std::{collections::HashMap, fs};
 
     #[test]
     fn stck_suffix_index_requires_a_unique_directory_and_filename_pair() {
@@ -655,7 +655,7 @@ mod tests {
         let mut track_class_names = HashMap::new();
         index_track_class_name(
             &mut track_class_names,
-            "models/players/形象/武侠女/躯干/tcks_武侠女/run.stck",
+            "models/players/形象/武侠女/躯干/tcks_body/run.stck",
         );
         let archive = Archive {
             package: None,
@@ -669,12 +669,12 @@ mod tests {
             label: "models.pck".into(),
         };
         let result = archive.diagnostic_track_resolution(
-            "models/players/形象/武侠女/动作/tcks_武侠女/run.stck",
+            "models/players/形象/武侠女/动作/tcks_action/run.stck",
         );
         assert_eq!(result.strategy, "unique character-folder basename");
         assert_eq!(
             result.matched_path.as_deref(),
-            Some("models/players/形象/武侠女/躯干/tcks_武侠女/run.stck")
+            Some("models/players/形象/武侠女/躯干/tcks_body/run.stck")
         );
         assert!(!result.ambiguous);
     }
@@ -684,7 +684,7 @@ mod tests {
         let mut track_class_names = HashMap::new();
         index_track_class_name(
             &mut track_class_names,
-            "models/players/形象/武侠女/躯干/tcks_武侠女/run.stck",
+            "models/players/形象/武侠女/躯干/tcks_body/run.stck",
         );
         index_track_class_name(
             &mut track_class_names,
@@ -693,7 +693,7 @@ mod tests {
         let mut track_names = HashMap::new();
         index_track_name(
             &mut track_names,
-            "models/players/形象/武侠女/躯干/tcks_武侠女/run.stck",
+            "models/players/形象/武侠女/躯干/tcks_body/run.stck",
         );
         index_track_name(
             &mut track_names,
@@ -711,7 +711,7 @@ mod tests {
             label: "models.pck".into(),
         };
         let result = archive.diagnostic_track_resolution(
-            "models/players/形象/武侠女/头部/tcks_武侠女/run.stck",
+            "models/players/形象/武侠女/头部/tcks_alt/run.stck",
         );
         assert!(result.ambiguous);
         assert!(result.matched_path.is_none());
