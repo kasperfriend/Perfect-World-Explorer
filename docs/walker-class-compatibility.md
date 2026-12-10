@@ -160,23 +160,27 @@ are not inferred by modulo arithmetic or guessed bit shifts.
 
 The uploaded clients report `elements.data` revisions v10, v12, v13, v70,
 v85, v127, v159, v268, v340, v402, v531 and v585; `tasks.data` revisions
-move independently. Full raw-binary walks to exact EOF are now verified for
-v10, v12, v70, v268, v402 and v585, in addition to the previously parsed v159
-client. v268 uses size-prefixed lists and carries its actual stride in each
-list header. v402 and v585 use MPPC-compressed record indexes and separate
-exporter control segments. For v402, and for the Walker-consumed catalogue
-tables in v585, first/middle/last decoded IDs match the serialized indexes.
-The v585 schema deliberately leaves unrelated tables opaque rather than
-assigning them unverified record strides. v12 and v70 both contain the 68-byte
+move independently. Full CountOnly walks to exact EOF are verified for v10,
+v12, v13, v70, v85 and v127, in addition to the previously parsed v159
+client. The fresh v268 SizedLists file also reaches exact EOF. v340's
+self-describing SizedLists stream reaches exact EOF across 382 unique blocks
+(IDs 1..383, missing ID 59) and 95,912 rows; v531's MPPC stream reaches exact
+EOF across 419 index/payload blocks and 106,113 indexed rows. Both terminate
+in correctly parsed TALK_PROC sections. v531's row payloads are not
+decompressed and the table-field schema remains unsupported.
+
+v402 and v585 use MPPC-compressed record indexes and separate exporter
+control segments. For v402, and for the Walker-consumed catalogue tables in
+v585, first/middle/last decoded IDs match the serialized indexes. The v585
+schema deliberately leaves unrelated tables opaque rather than assigning
+them unverified record strides. v12 and v70 both contain the 68-byte
 skill-tome subtype array after table 20's variable block and the 148-byte NPC
 tower-build service array after table 100's control block. The v70
 duplicate-revision candidates are disambiguated in favor of the layout with
-explicit field mappings. Raw v13/v85/v127 files have now been supplied, but
-their complete table walks remain to be confirmed by the updated diagnostics.
-The new v268 file is also a fresh sample; its header and first serialized list
-match the known SizedLists family, while its own exact-EOF result still needs
-to be recorded. Body discovery does not depend on these tables: Walker checks
-the selected client's body ECM/SKI paths directly.
+explicit field mappings. These measurements validate the supplied binaries
+only; another regional client with the same header still requires its own
+fingerprint and walk. Body discovery does not depend on these tables: Walker
+checks the selected client's body ECM/SKI paths directly.
 
 
 ## Walker diagnostics report
@@ -222,9 +226,10 @@ back to the project root.
 Each client section includes the detected client folder and release/build
 identity, executable fingerprint and PE version details, data-file revisions,
 available PCK inventory and version markers, plus any catalogue tables and
-class IDs the current parser could read. v340 and v531 additionally report a
-structure-only probe against nearby known table framing; a successful exact-EOF
-probe does not validate or enable any catalogue field offsets. The model
+class IDs the current parser could read. v340 and v531 additionally run
+self-describing SizedLists/MPPC directory probes; a successful exact-EOF
+result verifies list/index/payload boundaries and TALK_PROC only, not catalogue
+field offsets or decoded record values. The model
 discovery subsection counts common model/rig/texture file extensions and lists
 candidate folders under models/players/. It combines indexed models.pck members
 with a bounded scan of loose player files (up to 50,000 files). Folder names
