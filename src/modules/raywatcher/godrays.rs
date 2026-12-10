@@ -187,6 +187,32 @@ pub fn source_direction_enabled(visible: bool, direction: Vec3, moon: bool) -> b
         && source_enabled(visible, direction.y, moon)
 }
 
+/// Prefer the native Sun-disc direction. If the ephemeris could not produce a
+/// usable Sun vector, fall back to the renderer's active directional light
+/// only when no Moon is currently selected and that light is clearly daytime.
+/// This keeps a malformed/missing regional sky record from silently disabling
+/// the complete volumetric pass, without turning moonlight into a fake Sun.
+fn resolve_sun_source(
+    sun_visible: bool,
+    sun_direction: Vec3,
+    moon_visible: bool,
+    active_light_direction: Vec3,
+    active_light_intensity: f32,
+) -> Option<(Vec3, bool)> {
+    let tracked = sun_direction.normalize_or_zero();
+    if source_direction_enabled(sun_visible, tracked, false) {
+        return Some((tracked, false));
+    }
+
+    let fallback = active_light_direction.normalize_or_zero();
+    let fallback_is_daylight = !moon_visible
+        && active_light_intensity.is_finite()
+        && active_light_intensity > 0.15
+        && fallback.y > 0.02;
+    (fallback_is_daylight && source_direction_enabled(true, fallback, false))
+        .then_some((fallback, true))
+}
+
 /// Approximate the illuminated lunar fraction from the apparent directions
 /// to the sun and moon. Opposite directions produce a full moon; aligned
 /// directions produce a new moon, with a quarter phase at one-half illumination.
@@ -662,7 +688,18 @@ mod gpu {
                 self.invalidate_history();
                 return;
             }
-            let sun_geometry_direction = frame.celestial_shafts.sun_direction.normalize_or_zero();
+            let sun_source = resolve_sun_source(
+                frame.celestial_shafts.sun_visible,
+                frame.celestial_shafts.sun_direction,
+                frame.celestial_shafts.moon_visible,
+                frame.sun.direction,
+                frame.sun.intensity,
+            );
+            let sun_on = sun_source.is_some();
+            let (sun_geometry_direction, sun_fallback) = sun_source.unwrap_or((
+                frame.celestial_shafts.sun_direction.normalize_or_zero(),
+                false,
+            ));
             let moon_geometry_direction = frame.celestial_shafts.moon_direction.normalize_or_zero();
             let sun_candidate = super::super::light_visibility::light_map_transform(
                 frame.eye,
@@ -671,11 +708,6 @@ mod gpu {
             let moon_candidate = super::super::light_visibility::light_map_transform(
                 frame.eye,
                 moon_geometry_direction,
-            );
-            let sun_on = source_direction_enabled(
-                frame.celestial_shafts.sun_visible,
-                sun_geometry_direction,
-                false,
             );
             let moon_on = settings.godrays_moon_enabled
                 && source_direction_enabled(
@@ -690,10 +722,12 @@ mod gpu {
                 if frame.frame % 60 == 0 {
                     crate::diag!(
                         TimingFrame,
-                        "[Raywatcher][GodRays] source gated frame={} sun_visible={} sun_dir_y={:.3} moon_visible={} moon_dir_y={:.3} moon_enabled={}",
+                        "[Raywatcher][GodRays] source gated frame={} sun_visible={} sun_dir_y={:.3} active_light_y={:.3} active_light_intensity={:.3} moon_visible={} moon_dir_y={:.3} moon_enabled={}",
                         frame.frame,
                         frame.celestial_shafts.sun_visible,
                         sun_geometry_direction.y,
+                        frame.sun.direction.y,
+                        frame.sun.intensity,
                         frame.celestial_shafts.moon_visible,
                         moon_geometry_direction.y,
                         settings.godrays_moon_enabled
@@ -705,10 +739,19 @@ mod gpu {
             // it for this light. A missing CPU BVH must not suppress god rays:
             // in that case the volume still scatters, but assumes unoccluded
             // celestial light instead of sampling an uninitialised texture.
-            let sun_visibility_map_valid = visibility.sun_transform.is_some();
-            let moon_visibility_map_valid = visibility.moon_transform.is_some();
-            let sun_transform = visibility.sun_transform.unwrap_or(sun_candidate);
-            let moon_transform = visibility.moon_transform.unwrap_or(moon_candidate);
+            // A cached transform is valid only for the direction that generated
+            // its map. A stale map from the previous celestial source must not
+            // suppress the unoccluded fallback for a newly selected source.
+            let sun_cached_transform = visibility
+                .sun_transform
+                .filter(|map| map.direction.dot(sun_geometry_direction) > 0.99999);
+            let moon_cached_transform = visibility
+                .moon_transform
+                .filter(|map| map.direction.dot(moon_geometry_direction) > 0.99999);
+            let sun_visibility_map_valid = sun_cached_transform.is_some();
+            let moon_visibility_map_valid = moon_cached_transform.is_some();
+            let sun_transform = sun_cached_transform.unwrap_or(sun_candidate);
+            let moon_transform = moon_cached_transform.unwrap_or(moon_candidate);
             let (hw, hh) = self.march_extent;
             let sun_angular_radius = if frame.sun.angular_radius.is_finite() {
                 frame.sun.angular_radius.clamp(0.001, 0.02)
@@ -750,7 +793,9 @@ mod gpu {
                 medium: [
                     settings.godrays_medium_density,
                     settings.godrays_medium_height,
-                    -64.0,
+                    // Keep the lower medium boundary below the camera instead of
+                    // assuming every PW zone uses the same world-space elevation.
+                    frame.eye.y - settings.godrays_medium_height * 0.35,
                     0.60,
                 ],
                 scattering: [
@@ -950,7 +995,7 @@ mod gpu {
             if frame.frame % 60 == 0 {
                 crate::diag!(
                     TimingFrame,
-                    "[Raywatcher][GodRays] frame={} encode_cpu_ms={:.3} march=exponential steps={} resolution={}x{} distance={:.0} intensity={:.2} sun={} sun_luma={:.3} sun_map={} moon={} moon_map={}",
+                    "[Raywatcher][GodRays] frame={} encode_cpu_ms={:.3} march=exponential steps={} resolution={}x{} distance={:.0} intensity={:.2} sun={} sun_fallback={} sun_luma={:.3} sun_map={} moon={} moon_map={}",
                     frame.frame,
                     encode_started.elapsed().as_secs_f64() * 1000.0,
                     settings.godrays_quality.steps(),
@@ -959,6 +1004,7 @@ mod gpu {
                     effective_volume_distance(settings.godrays_max_distance),
                     settings.godrays_intensity,
                     sun_on,
+                    sun_fallback,
                     sun_radiance.length(),
                     sun_visibility_map_valid,
                     moon_on,
@@ -1209,7 +1255,7 @@ fn godray_march(@builtin(global_invocation_id) id:vec3<u32>){
  let moon_phase_mid=min(hg(moon_cos,0.30)*12.5663706,2.0);
  let moon_phase_broad=min(hg(moon_cos,0.12)*12.5663706,1.25);
  let lunar_illumination=p.scattering.x;
- let sun_horizon=smoothstep(0.10,0.24,p.sun_dir.y);
+ let sun_horizon=smoothstep(0.02,0.08,p.sun_dir.y);
  let moon_horizon=smoothstep(0.03,0.13,p.moon_dir.y);
  // Light-space coordinates and receiver depth vary linearly along this view
  // ray. Project the ray once instead of repeating basis dot products per step.
@@ -1511,17 +1557,20 @@ mod tests {
             .contains("let contrast=max(second_highest-second_lowest,(highest-lowest)*0.10)"));
         assert!(!gpu::MARCH_SHADER.contains("let visibility_mean=sum_visibility/9.0"));
         assert!(!gpu::MARCH_SHADER.contains("base+vec2<i32>(-2,0)"));
-        assert!(gpu::MARCH_SHADER
-            .contains("if(p.flags.x!=0u&&p.flags.y!=0u){dynamic_data=dynamic_visibility(dynamic_sun"));
-        assert!(gpu::MARCH_SHADER
-            .contains("if(p.flags.x!=0u&&p.flags.z!=0u){dynamic_data=dynamic_visibility(dynamic_moon"));
+        assert!(gpu::MARCH_SHADER.contains(
+            "if(p.flags.x!=0u&&p.flags.y!=0u){dynamic_data=dynamic_visibility(dynamic_sun"
+        ));
+        assert!(gpu::MARCH_SHADER.contains(
+            "if(p.flags.x!=0u&&p.flags.z!=0u){dynamic_data=dynamic_visibility(dynamic_moon"
+        ));
         let rust_source = include_str!("godrays.rs");
         let production_source = rust_source
             .split("#[cfg(test)]")
             .next()
             .unwrap_or(rust_source);
-        assert!(production_source
-            .contains("u32::from(sun_visibility_map_valid),"));
+        assert!(production_source.contains("u32::from(sun_visibility_map_valid),"));
+        assert!(production_source.contains("frame.eye.y - settings.godrays_medium_height * 0.35"));
+        assert!(production_source.contains("sun_fallback"));
         assert!(!gpu::MARCH_SHADER.contains("fn world_noise("));
         assert!(!gpu::MARCH_SHADER.contains("fn atmospheric_variation("));
         assert!(!gpu::MARCH_SHADER.contains("world_noise("));
@@ -1611,10 +1660,12 @@ mod tests {
             .contains("let distance_softening=smoothstep(max_dist*0.15,max_dist*0.90,t)"));
         assert!(gpu::MARCH_SHADER.contains("let primary_weight=mix(0.74,0.56,softening)"));
         assert!(gpu::MARCH_SHADER.contains("lunar_illumination*("));
-        assert!(gpu::MARCH_SHADER
-            .contains("if(p.flags.y!=0u){static_data=static_visibility(sun_map"));
-        assert!(gpu::MARCH_SHADER
-            .contains("if(p.flags.z!=0u){static_data=static_visibility(moon_map"));
+        assert!(gpu::MARCH_SHADER.contains(
+            "if(p.flags.y!=0u){static_data=static_visibility(sun_map"
+        ));
+        assert!(gpu::MARCH_SHADER.contains(
+            "if(p.flags.z!=0u){static_data=static_visibility(moon_map"
+        ));
         assert!(gpu::MARCH_SHADER.contains("if(p.flags.x!=0u&&p.flags.y!=0u)"));
         assert!(gpu::MARCH_SHADER.contains("if(p.flags.x!=0u&&p.flags.z!=0u)"));
         assert!(gpu::MARCH_SHADER.contains("sun_scattering*0.72"));
@@ -1732,6 +1783,37 @@ mod tests {
             false,
         ));
         assert!(!source_direction_enabled(false, Vec3::Y, true));
+    }
+
+    #[test]
+    fn renderer_light_recovers_sun_when_ephemeris_data_is_unavailable() {
+        let native = Vec3::new(0.2, 0.9, 0.1).normalize();
+        let fallback = Vec3::new(0.8, 0.4, 0.2).normalize();
+        assert_eq!(
+            resolve_sun_source(true, native, false, fallback, 1.0),
+            Some((native, false)),
+            "native Sun tracking remains authoritative"
+        );
+        assert_eq!(
+            resolve_sun_source(false, Vec3::ZERO, false, fallback, 0.8),
+            Some((fallback, true)),
+            "a valid daytime renderer light must keep the volume alive"
+        );
+        assert_eq!(
+            resolve_sun_source(false, Vec3::ZERO, true, fallback, 0.8),
+            None,
+            "the active Moon must never be re-labelled as the Sun"
+        );
+        assert_eq!(
+            resolve_sun_source(false, Vec3::ZERO, false, fallback, 0.02),
+            None,
+            "the dim astronomical-night fallback must stay dark"
+        );
+        assert_eq!(
+            resolve_sun_source(false, Vec3::ZERO, false, Vec3::NEG_Y, 1.0),
+            None,
+            "a below-horizon light is not a valid source"
+        );
     }
 
     #[test]

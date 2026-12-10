@@ -407,7 +407,7 @@ pub struct Settings {
     pub canopy_shaft_strength: f32,
     /// Full-resolution pixels per fog texel (1 = full, 2 = half, 4 = quarter, 8 = eighth); default is 2.
     pub canopy_resolution_scale: u32,
-    /// Independent volumetric god rays, separate from canopy fog.
+    /// Independent volumetric god rays, separate from canopy fog (enabled by default).
     pub godrays_enabled: bool,
     /// Additive HDR radiance multiplier (0..=4).
     pub godrays_intensity: f32,
@@ -478,7 +478,7 @@ impl Default for Settings {
             canopy_fog_pockets: 0.35,
             canopy_shaft_strength: 1.0,
             canopy_resolution_scale: 2,
-            godrays_enabled: false,
+            godrays_enabled: true,
             godrays_intensity: 1.0,
             godrays_medium_density: 0.00042,
             godrays_medium_height: 768.0,
@@ -911,6 +911,19 @@ mod tests {
         s.godrays_intensity = 1.0;
         assert!(s.godrays_active());
         assert!(s.volumetrics_active());
+    }
+
+    #[test]
+    fn godrays_are_enabled_by_default_but_still_obey_the_raywatcher_mode() {
+        let mut s = Settings::default();
+        assert!(s.godrays_enabled);
+        assert!(s.godrays_active());
+        assert!(!s.replaces_effects(), "Ray Tracing Mode defaults to Off");
+        s.mode = RayTracingMode::Software;
+        assert!(
+            s.replaces_effects(),
+            "the default god-ray layer is schedulable when Raywatcher is enabled"
+        );
     }
 
     #[test]
