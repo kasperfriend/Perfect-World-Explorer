@@ -43,14 +43,15 @@ fn extend_fonts(ctx: &egui::Context, extend: impl FnOnce(&mut egui::FontDefiniti
 /// Inter is placed before egui's built-in faces rather than replacing the
 /// fallback list, so scripts missing from Inter (notably CJK glyphs) still
 /// resolve through the existing defaults and client-installed fonts. The
-/// monospace family remains unchanged for code and diagnostic readouts.
+/// bundled variable face includes Latin, Cyrillic and Greek. Monospace stays
+/// unchanged for code and diagnostic readouts.
 pub fn install_interface_font(ctx: &egui::Context) {
-    const FONT_KEY: &str = "pwe-interface-inter-regular";
+    const FONT_KEY: &str = "pwe-interface-inter-variable";
     extend_fonts(ctx, |fonts| {
         fonts.font_data.insert(
             FONT_KEY.into(),
             std::sync::Arc::new(egui::FontData::from_owned(
-                include_bytes!("../../assets/fonts/Inter-Regular.ttf").to_vec(),
+                include_bytes!("../../assets/fonts/Inter-Variable.ttf").to_vec(),
             )),
         );
         let proportional = fonts
