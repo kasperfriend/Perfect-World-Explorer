@@ -1243,13 +1243,13 @@ mod tests {
 
     #[test]
     fn structure_only_probe_reuses_known_framing_without_field_decoding() {
-        let mut v340 = layouts_for(268).unwrap().remove(0);
+        let v340 = layouts_for(268).unwrap().remove(0);
         let mut v340_bytes = synthetic_file_with_conversation(&v340);
         v340_bytes[..4].copy_from_slice(&(0x3000_0000u32 | 340).to_le_bytes());
         let v340_result = structural_probe(&v340_bytes, 340);
         assert!(v340_result.contains("PASSED"), "{v340_result}");
 
-        let mut v531 = layouts_for(585).unwrap().remove(0);
+        let v531 = layouts_for(585).unwrap().remove(0);
         let mut v531_bytes = synthetic_file_with_conversation(&v531);
         v531_bytes[..4].copy_from_slice(&(0x3000_0000u32 | 531).to_le_bytes());
         let v531_result = structural_probe(&v531_bytes, 531);
