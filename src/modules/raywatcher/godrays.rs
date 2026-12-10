@@ -1789,16 +1789,17 @@ mod tests {
     fn renderer_light_recovers_sun_when_ephemeris_data_is_unavailable() {
         let native = Vec3::new(0.2, 0.9, 0.1).normalize();
         let fallback = Vec3::new(0.8, 0.4, 0.2).normalize();
-        assert_eq!(
-            resolve_sun_source(true, native, false, fallback, 1.0),
-            Some((native, false)),
-            "native Sun tracking remains authoritative"
-        );
-        assert_eq!(
-            resolve_sun_source(false, Vec3::ZERO, false, fallback, 0.8),
-            Some((fallback, true)),
-            "a valid daytime renderer light must keep the volume alive"
-        );
+        let (resolved_native, native_fallback) =
+            resolve_sun_source(true, native, false, fallback, 1.0)
+                .expect("the native daytime Sun must remain enabled");
+        assert!(!native_fallback, "native Sun tracking remains authoritative");
+        assert!(resolved_native.distance(native) < 1.0e-6);
+
+        let (resolved_fallback, used_fallback) =
+            resolve_sun_source(false, Vec3::ZERO, false, fallback, 0.8)
+                .expect("a valid daytime renderer light must keep the volume alive");
+        assert!(used_fallback);
+        assert!(resolved_fallback.distance(fallback) < 1.0e-6);
         assert_eq!(
             resolve_sun_source(false, Vec3::ZERO, true, fallback, 0.8),
             None,

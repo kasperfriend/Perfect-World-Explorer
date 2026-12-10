@@ -1524,6 +1524,7 @@ mod tests {
             moonlit_night: false,
             twilight_sky: false,
         };
+        s.godrays_enabled = false;
         m.set_settings(s);
         let none = m.status((640, 360), false);
         assert!(!none.active);

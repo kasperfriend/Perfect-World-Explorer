@@ -848,6 +848,7 @@ mod tests {
             moonlit_night: false,
             twilight_sky: false,
         };
+        s.godrays_enabled = false;
         assert!(!s.replaces_effects());
         assert_eq!(
             Plan::decide(&s, (1280, 720), false, |_| true),
