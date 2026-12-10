@@ -158,11 +158,35 @@ fn probe_self_describing_sized_lists(bytes: &[u8], version: u32) -> Result<Strin
     ))
 }
 
+fn count_exporter_segments(bytes: &[u8], mut offset: usize) -> Result<usize, String> {
+    let mut count = 0usize;
+    for _ in 0..4 {
+        let tag = match read_u32(bytes, offset) {
+            Ok(tag) => tag,
+            Err(_) => break,
+        };
+        if tag != 0xab76_89dd && tag != 0xee35_679f {
+            break;
+        }
+        let end = skip_variable_block(bytes, offset, tag == 0xab76_89dd)?;
+        if end <= offset {
+            return Err(format!("exporter control block at {offset} did not advance"));
+        }
+        offset = end;
+        count += 1;
+    }
+    Ok(count)
+}
+
 /// Probe MPPC list directory framing without decompressing any row payload.
 /// Every six-byte index entry is checked and its packed-size sum must exactly
 /// equal the following payload length. Field mappings are never consulted.
 fn probe_self_describing_mppc_lists(bytes: &[u8], version: u32) -> Result<String, String> {
     validate_probe_header(bytes, version)?;
+    let header_payload_length = read_u32(bytes, 8)? as usize;
+    let exporter_start = advance(bytes, 4, 1, 8)?;
+    let exporter_start = advance(bytes, exporter_start, header_payload_length, 1)?;
+    let initial_controls = count_exporter_segments(bytes, exporter_start)?;
     let mut offset = skip_header_control(bytes, 4, ReadMode::MppcLists)?;
     let mut tables = 0usize;
     let mut rows = 0usize;
