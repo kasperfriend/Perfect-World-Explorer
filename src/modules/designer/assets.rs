@@ -131,9 +131,7 @@ impl Assets {
                     // same-character-folder + same-tcks-directory fallback is
                     // safe here; suffix/global matches can borrow a different
                     // class or face rig with an unrelated joint hierarchy.
-                    if let Some(bytes) =
-                        self.models.read_unique_track_class_name(&normalized)?
-                    {
+                    if let Some(bytes) = self.models.read_unique_track_class_name(&normalized)? {
                         return Ok(bytes);
                     }
                 } else {
