@@ -760,7 +760,17 @@ impl Catalog {
                 Err(error) if elements_config::has_bundled_layout(version) => Err(format!(
                     "elements.data v{version} has bundled schema metadata, but none of its layouts matched this file: {error}"
                 )),
-                Err(error) => Err(format!("{}; {error}", unsupported_layout(raw_version))),
+                Err(error) => {
+                    let structural = if matches!(version, 340 | 531) {
+                        format!("; {}", elements_config::structural_probe(bytes, version))
+                    } else {
+                        String::new()
+                    };
+                    Err(format!(
+                        "{}; {error}{structural}",
+                        unsupported_layout(raw_version)
+                    ))
+                },
             },
         }
     }
