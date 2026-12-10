@@ -1627,9 +1627,12 @@ mod dlss_rr_guide_tests {
     use super::PREP_SHADER;
 
     #[test]
-    fn diffuse_guide_is_not_derived_from_lit_raster_colour() {
-        assert!(PREP_SHADER
-            .contains("let diffuse_guide = select(vec3<f32>(0.5), vec3<f32>(0.0), is_water);"));
+    fn diffuse_and_specular_guides_come_from_primary_material() {
+        assert!(PREP_SHADER.contains("let material = textureLoad(src_albedo, gcoord, 0);"));
+        assert!(PREP_SHADER.contains(
+            "clamp(material.rgb, vec3<f32>(0.0), vec3<f32>(1.0))"
+        ));
+        assert!(PREP_SHADER.contains("let spec_f0 = clamp(material.a, 0.0, 1.0);"));
         assert!(!PREP_SHADER.contains("out.diffuse_albedo = vec4<f32>(full_albedo, 1.0);"));
     }
 
