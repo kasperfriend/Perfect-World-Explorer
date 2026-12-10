@@ -1492,10 +1492,8 @@ mod tests {
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn visibility_sampling_preserves_silhouettes_and_full_segment_integration() {
-        assert!(
-            gpu::MARCH_SHADER
-                .contains("let contrast=max(second_highest-second_lowest,(highest-lowest)*0.10)")
-        );
+        assert!(gpu::MARCH_SHADER
+            .contains("let contrast=max(second_highest-second_lowest,(highest-lowest)*0.10)"));
         assert!(!gpu::MARCH_SHADER.contains("let visibility_mean=sum_visibility/9.0"));
         assert!(!gpu::MARCH_SHADER.contains("base+vec2<i32>(-2,0)"));
         assert!(gpu::MARCH_SHADER
@@ -1529,32 +1527,46 @@ mod tests {
         );
         assert!(gpu::MARCH_SHADER
             .contains("let penumbra_texels=blocker_gap*angular_radius*f32(dim.x)/p.config.x"));
-        assert!(
-            gpu::MARCH_SHADER.contains("let blocker_gap=select(max(stored_depth*p.config.y-depth,0.0),0.0,stored_depth>=1.0)")
-        );
-        assert!(gpu::MARCH_SHADER
-            .contains("penumbra+=smoothstep(0.5,3.0,penumbra_texels)*w"));
+        assert!(gpu::MARCH_SHADER.contains(
+            "let blocker_gap=select(max(stored_depth*p.config.y-depth,0.0),0.0,stored_depth>=1.0)"
+        ));
+        assert!(gpu::MARCH_SHADER.contains("penumbra+=smoothstep(0.5,3.0,penumbra_texels)*w"));
         assert!(gpu::MARCH_SHADER.contains("angular_radius:f32"));
         assert!(gpu::MARCH_SHADER.contains("p.scattering.z"));
         assert!(gpu::MARCH_SHADER.contains("p.scattering.w"));
         assert!(gpu::MARCH_SHADER.contains("let nearest_mix=mix(0.18,0.04,penumbra_factor)"));
         assert!(gpu::MARCH_SHADER.contains("let nearest_mix=mix(0.16,0.04,penumbra_factor)"));
         assert!(gpu::MARCH_SHADER.contains("fn static_tap_visibility("));
-        assert!(
-            gpu::MARCH_SHADER
-                .contains("let contrast=max(second_highest-second_lowest,(highest-lowest)*0.10)")
-        );
+        assert!(gpu::MARCH_SHADER
+            .contains("let contrast=max(second_highest-second_lowest,(highest-lowest)*0.10)"));
         assert!(gpu::MARCH_SHADER.contains(
             "return vec3<f32>(mix(filtered_average,nearest,edge*nearest_mix)*fade,contrast*fade,penumbra_factor*fade)"
         ));
         assert_eq!(
-            gpu::MARCH_SHADER.matches("let edge_support=smoothstep(0.035,0.20,contrast);").count(),
+            gpu::MARCH_SHADER
+                .matches("let edge_support=smoothstep(0.035,0.20,contrast);")
+                .count(),
             2,
             "solar and lunar scattering must retain a base visibility contribution"
         );
-        assert_eq!(gpu::MARCH_SHADER.matches("let sharp=vis*mix(0.55,1.0,edge_support);").count(), 2);
-        assert_eq!(gpu::MARCH_SHADER.matches("let mid=vis*mix(0.70,1.0,edge_support);").count(), 2);
-        assert_eq!(gpu::MARCH_SHADER.matches("let broad=vis*mix(0.85,1.0,edge_support);").count(), 2);
+        assert_eq!(
+            gpu::MARCH_SHADER
+                .matches("let sharp=vis*mix(0.55,1.0,edge_support);")
+                .count(),
+            2
+        );
+        assert_eq!(
+            gpu::MARCH_SHADER
+                .matches("let mid=vis*mix(0.70,1.0,edge_support);")
+                .count(),
+            2
+        );
+        assert_eq!(
+            gpu::MARCH_SHADER
+                .matches("let broad=vis*mix(0.85,1.0,edge_support);")
+                .count(),
+            2
+        );
         assert!(!gpu::MARCH_SHADER.contains("let sharp=vis*smoothstep("));
         assert!(gpu::MARCH_SHADER.contains("fn footprint_fade("));
         assert_eq!(
@@ -1594,10 +1606,8 @@ mod tests {
         assert!(gpu::TEMPORAL_SHADER.contains("abs(old_z-expected)/max(expected,1e-5)<=0.008"));
         assert!(gpu::COMPOSITE_SHADER.contains("relative_depth=abs(z-tap_z)/max(z,1e-5)"));
         assert!(gpu::COMPOSITE_SHADER.contains("relative_depth>0.008"));
-        assert!(
-            gpu::COMPOSITE_SHADER
-                .contains("if(all(full==half)){return vec4<f32>(textureLoad(rays,pixel,0).rgb,0.0);}")
-        );
+        assert!(gpu::COMPOSITE_SHADER
+            .contains("if(all(full==half)){return vec4<f32>(textureLoad(rays,pixel,0).rgb,0.0);}"));
         assert!(gpu::COMPOSITE_SHADER.contains("0.60653066"));
         assert!(gpu::COMPOSITE_SHADER.contains("0.36787945"));
         assert!(!gpu::COMPOSITE_SHADER.contains("exp(-0.5*f32(x*x+y*y))"));
