@@ -225,6 +225,9 @@ struct PrepUniform {
     // x: water reflections are actually traced this frame.
     guide_flags: vec4<f32>,
     prev_vp_inv_vp: mat4x4<f32>,
+    // Inverse projection converts reversed hardware depth to positive
+    // view-space distance, the linear-depth convention used by the RR sample.
+    inv_view_to_clip: mat4x4<f32>,
 };
 @group(0) @binding(7) var<uniform> prep_u: PrepUniform;
 @group(0) @binding(8) var src_object_mv: texture_2d<f32>;
@@ -297,7 +300,9 @@ fn fs(i: VOut) -> FOut {
     var out: FOut;
     if (d <= 1e-6) {
         out.color = vec4<f32>(raster_rgb, 1.0);
-        out.depth = 0.0;
+        // Linear-depth RR treats background as the far plane, not the
+        // reversed-Z hardware clear value (zero).
+        out.depth = max(prep_u.flags.w, 1e-3);
         out.normals = vec4<f32>(0.0, 1.0, 0.0, 1.0);
         // Background guide: preserve the sky's own low-dynamic-range colour.
         out.diffuse_albedo = vec4<f32>(clamp(raster_rgb, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
@@ -326,7 +331,17 @@ fn fs(i: VOut) -> FOut {
     let base_rgb = select(c.rgb, max(raster_rgb * clamp(c.a, 0.0, 1.0) + modulated_gi, vec3<f32>(0.0)), layered);
     out.color = vec4<f32>(max(base_rgb + r.rgb, vec3<f32>(0.0)), 1.0);
     let rough = clamp(n.w, 0.02, 1.0);
-    out.depth = d;
+    // DLSS RR consumes view-space linear depth. Reconstruct the view position
+    // at this pixel center using the same reversed-Z depth used for reprojection.
+    let depth_uv = (vec2<f32>(dcoord) + vec2<f32>(0.5)) / depth_dim;
+    let depth_ndc = vec2<f32>(depth_uv.x * 2.0 - 1.0, 1.0 - depth_uv.y * 2.0);
+    let view_position = prep_u.inv_view_to_clip * vec4<f32>(depth_ndc, d, 1.0);
+    let linear_depth = clamp(
+        abs(view_position.z) / max(abs(view_position.w), 1e-6),
+        1e-3,
+        max(prep_u.flags.w, 1e-3),
+    );
+    out.depth = linear_depth;
     out.normals = vec4<f32>(n.xyz, rough);
     // The raster RGB contains lighting and texture modulation; it is not a
     // material reflectance guide. Feeding it as albedo makes RR demodulate
@@ -363,7 +378,9 @@ mod dlss_rr {
     use std::path::Path;
     use std::time::Instant;
 
-    use winapi::shared::dxgiformat::{DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R32_FLOAT};
+    use winapi::shared::dxgiformat::{
+        DXGI_FORMAT_R16G16_FLOAT, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R32_FLOAT,
+    };
     use winapi::um::d3d12 as d12;
 
     use super::{DlssRrInputs, DLSS_RR_DLL};
@@ -450,18 +467,19 @@ mod dlss_rr {
             NGX_PERF_QUALITY_MAX_PERF
         }
     }
-    // `IsHDR (1 << 0) | MVLowRes (1 << 1) | DepthInverted (1 << 3)`
-    const NGX_DLSSD_CREATE_FLAGS: i32 = (1 << 0) | (1 << 1) | (1 << 3);
+    // `IsHDR (1 << 0) | MVLowRes (1 << 1)`. Depth is explicitly linear,
+    // so the DepthInverted bit is not set.
+    const NGX_DLSSD_CREATE_FLAGS: i32 = (1 << 0) | (1 << 1);
     // `NVSDK_NGX_DLSS_Denoise_Mode_DLUnified = 1`
     const NGX_DENOISE_MODE_DL_UNIFIED: i32 = 1;
     // `NVSDK_NGX_DLSS_Roughness_Mode_Packed = 1` (roughness in `GBuffer.Normals.w`)
     const NGX_ROUGHNESS_MODE_PACKED: u32 = 1;
-    // `NVSDK_NGX_DLSS_Depth_Type_HW = 1`
-    const NGX_DEPTH_TYPE_HW: u32 = 1;
+    // `NVSDK_NGX_DLSS_Depth_Type_Linear = 0`
+    const NGX_DEPTH_TYPE_LINEAR: u32 = 0;
 
     /// Fullscreen MRT prep pass: resamples the ray grid's noisy radiance,
     /// packed normals+roughness, diffuse/specular albedo, hit distance, and
-    /// copies hardware `Depth32Float` into `R32Float` for DLSS-D in one pass.
+    /// linearizes reversed hardware depth into view-space `R32Float` for DLSS-RR.
 
     struct PrepPipeline {
         layout: wgpu::BindGroupLayout,
@@ -559,7 +577,7 @@ mod dlss_rr {
                         target(wgpu::TextureFormat::Rgba16Float),
                         target(wgpu::TextureFormat::Rgba16Float),
                         target(wgpu::TextureFormat::R32Float),
-                        target(wgpu::TextureFormat::Rgba16Float),
+                        target(wgpu::TextureFormat::Rg16Float),
                     ],
                     compilation_options: Default::default(),
                 }),
@@ -578,7 +596,7 @@ mod dlss_rr {
             let flags_buf = crate::mem_stats::TrackedGpuBuffer::new(
                 device.create_buffer(&wgpu::BufferDescriptor {
                     label: Some("raywatcher dlss-rr prep uniform"),
-                    size: 96,
+                    size: 160,
                     usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
                     mapped_at_creation: false,
                 }),
@@ -648,10 +666,11 @@ mod dlss_rr {
                 wgpu::TextureFormat::R32Float,
                 DXGI_FORMAT_R32_FLOAT,
             )?;
+            // NGX expects motion vectors as a two-channel RG16F/RG32F plane.
             let mv = mk_rt(
                 "dlss-rr mv",
-                wgpu::TextureFormat::Rgba16Float,
-                DXGI_FORMAT_R16G16B16A16_FLOAT,
+                wgpu::TextureFormat::Rg16Float,
+                DXGI_FORMAT_R16G16_FLOAT,
             )?;
             let normals = mk_rt(
                 "dlss-rr normals",
@@ -781,7 +800,7 @@ mod dlss_rr {
             params.set_i32(P_OUTPUT_SUBRECTS, 0);
             params.set_i32(P_DENOISE_MODE, NGX_DENOISE_MODE_DL_UNIFIED);
             params.set_u32(P_ROUGHNESS_MODE, NGX_ROUGHNESS_MODE_PACKED);
-            params.set_u32(P_USE_HW_DEPTH, NGX_DEPTH_TYPE_HW);
+            params.set_u32(P_USE_HW_DEPTH, NGX_DEPTH_TYPE_LINEAR);
 
             let mut ring = NativeCommandRing::new(&raw_device, "DLSS-RR")?;
             let slot_idx = ring.acquire("DLSS-RR-Create")?;
@@ -859,6 +878,7 @@ mod dlss_rr {
                 // x: water reflections are actually traced this frame.
                 guide_flags: [f32; 4],
                 prev_vp_inv_vp: [[f32; 4]; 4],
+                inv_view_to_clip: [[f32; 4]; 4],
             }
             let uniform_data = PrepUniformData {
                 flags: [
@@ -878,6 +898,9 @@ mod dlss_rr {
                     0.0,
                 ],
                 prev_vp_inv_vp: inputs.prev_vp_inv_vp,
+                inv_view_to_clip: glam::Mat4::from_cols_array_2d(&inputs.view_to_clip)
+                    .inverse()
+                    .to_cols_array_2d(),
             };
             queue.write_buffer(&self.prep.flags_buf, 0, bytemuck::bytes_of(&uniform_data));
             let raster_view = inputs.raster.unwrap_or(inputs.grid_colour);
@@ -1660,5 +1683,31 @@ mod dlss_rr_guide_contract_tests {
     fn rr_tracks_input_and_output_extents_separately() {
         assert!(include_str!("reconstruct.rs").contains("input_extent: (u32, u32)"));
         assert!(include_str!("reconstruct.rs").contains("output_extent: (u32, u32)"));
+    }
+
+    #[test]
+    fn rr_uses_linear_view_depth_and_two_channel_motion() {
+        let source = include_str!("reconstruct.rs");
+        assert!(PREP_SHADER.contains("prep_u.inv_view_to_clip * vec4<f32>(depth_ndc, d, 1.0)"));
+        assert!(PREP_SHADER.contains("out.depth = max(prep_u.flags.w, 1e-3);"));
+        assert!(source.contains("const NGX_DEPTH_TYPE_LINEAR: u32 = 0;"));
+        assert!(source.contains("params.set_u32(P_USE_HW_DEPTH, NGX_DEPTH_TYPE_LINEAR);"));
+        assert!(source.contains("TextureFormat::Rg16Float"));
+        assert!(source.contains("DXGI_FORMAT_R16G16_FLOAT"));
+        assert!(source.contains("size: 160,"));
+        assert!(source.contains("const NGX_DLSSD_CREATE_FLAGS: i32 = (1 << 0) | (1 << 1);"));
+    }
+
+    #[test]
+    fn rr_prep_shader_validates() {
+        let module = wgpu::naga::front::wgsl::parse_str(PREP_SHADER)
+            .unwrap_or_else(|err| panic!("DLSS RR prep WGSL parse failed: {err}"));
+        let mut validator = wgpu::naga::valid::Validator::new(
+            wgpu::naga::valid::ValidationFlags::all(),
+            wgpu::naga::valid::Capabilities::all(),
+        );
+        validator
+            .validate(&module)
+            .unwrap_or_else(|err| panic!("DLSS RR prep WGSL validation failed: {err}"));
     }
 }
