@@ -1573,14 +1573,9 @@ mod dlss_rr_guide_tests {
 
     #[test]
     fn diffuse_guide_is_not_derived_from_lit_raster_colour() {
-        assert!(
-            PREP_SHADER.contains(
-                "let diffuse_guide = select(vec3<f32>(0.5), vec3<f32>(0.0), is_water);"
-            )
-        );
-        assert!(
-            !PREP_SHADER.contains("out.diffuse_albedo = vec4<f32>(full_albedo, 1.0);")
-        );
+        assert!(PREP_SHADER
+            .contains("let diffuse_guide = select(vec3<f32>(0.5), vec3<f32>(0.0), is_water);"));
+        assert!(!PREP_SHADER.contains("out.diffuse_albedo = vec4<f32>(full_albedo, 1.0);"));
     }
 
     #[test]
