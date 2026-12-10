@@ -1496,8 +1496,7 @@ mod tests {
         assert!(!gpu::MARCH_SHADER.contains("fn atmospheric_variation("));
         assert!(!gpu::MARCH_SHADER.contains("world_noise("));
         assert!(!gpu::MARCH_SHADER.contains("wind_offset"));
-        assert!(gpu::MARCH_SHADER
-            .contains("let altitude_density=smoothstep(0.0,0.24,altitude);"));
+        assert!(gpu::MARCH_SHADER.contains("let altitude_density=smoothstep(0.0,0.24,altitude);"));
         assert!(!gpu::MARCH_SHADER.contains("receiver_altitude_density"));
         assert!(!gpu::MARCH_SHADER.contains("world.y-surface_world.y"));
         assert!(gpu::MARCH_SHADER.contains(
