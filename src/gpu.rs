@@ -12684,7 +12684,8 @@ pub fn run(
                                 // known once a frame supplies it, and
                                 // `ctx.fonts()` panics until then. Doing it at
                                 // the first `run` is both valid and correctly
-                                // scaled, and costs one frame of Latin faces.
+                                // scaled. The first frame receives the bundled
+                                // Inter Latin face with the existing CJK fallbacks.
                                 if !ui_fonts_installed {
                                     crate::modules::install_client_cjk(&egui_ctx, &element_dir);
                                     crate::modules::install_interface_font(&egui_ctx);
