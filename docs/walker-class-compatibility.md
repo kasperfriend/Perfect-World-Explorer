@@ -171,9 +171,12 @@ assigning them unverified record strides. v12 and v70 both contain the 68-byte
 skill-tome subtype array after table 20's variable block and the 148-byte NPC
 tower-build service array after table 100's control block. The v70
 duplicate-revision candidates are disambiguated in favor of the layout with
-explicit field mappings. v10, v13, v85 and v127 still need raw-file
-validation. Body discovery does not depend on these tables: Walker checks the
-selected client's body ECM/SKI paths directly.
+explicit field mappings. Raw v13/v85/v127 files have now been supplied, but
+their complete table walks remain to be confirmed by the updated diagnostics.
+The new v268 file is also a fresh sample; its header and first serialized list
+match the known SizedLists family, while its own exact-EOF result still needs
+to be recorded. Body discovery does not depend on these tables: Walker checks
+the selected client's body ECM/SKI paths directly.
 
 
 ## Walker diagnostics report
