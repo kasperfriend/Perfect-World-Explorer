@@ -1512,16 +1512,16 @@ mod tests {
         assert!(!gpu::MARCH_SHADER.contains("let visibility_mean=sum_visibility/9.0"));
         assert!(!gpu::MARCH_SHADER.contains("base+vec2<i32>(-2,0)"));
         assert!(gpu::MARCH_SHADER
-            .contains("if(p.flags.x!=0u){dynamic_data=dynamic_visibility(dynamic_sun"));
+            .contains("if(p.flags.x!=0u&&p.flags.y!=0u){dynamic_data=dynamic_visibility(dynamic_sun"));
         assert!(gpu::MARCH_SHADER
-            .contains("if(p.flags.x!=0u){dynamic_data=dynamic_visibility(dynamic_moon"));
+            .contains("if(p.flags.x!=0u&&p.flags.z!=0u){dynamic_data=dynamic_visibility(dynamic_moon"));
         let rust_source = include_str!("godrays.rs");
         let production_source = rust_source
             .split("#[cfg(test)]")
             .next()
             .unwrap_or(rust_source);
         assert!(production_source
-            .contains("flags: [u32::from(visibility.has_dynamic_occluders), 0, 0, 0]"));
+            .contains("u32::from(sun_visibility_map_valid),"));
         assert!(!gpu::MARCH_SHADER.contains("fn world_noise("));
         assert!(!gpu::MARCH_SHADER.contains("fn atmospheric_variation("));
         assert!(!gpu::MARCH_SHADER.contains("world_noise("));
