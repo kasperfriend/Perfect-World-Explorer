@@ -2023,7 +2023,7 @@ fn compare_skin_to_skeleton(
                 .take(8)
                 .cloned()
                 .collect::<Vec<_>>()
-                .join("," )
+                .join(",")
         ));
     }
     if !invalid_rigid_bones.is_empty() {
@@ -2034,7 +2034,7 @@ fn compare_skin_to_skeleton(
                 .take(8)
                 .cloned()
                 .collect::<Vec<_>>()
-                .join("," )
+                .join(",")
         ));
     }
     if let Some(error) = palette_error {
