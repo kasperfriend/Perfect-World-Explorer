@@ -3369,7 +3369,15 @@ impl Pipelines {
                 })
             }
         };
-        let gbuf_prep_module = create_shader_module("raywatcher gbuf prep", GBUF_PREP_SHADER);
+        // These shaders reconstruct world-space positions from camera depth,
+        // cast rays from those positions, and reproject results through camera
+        // matrices. Keep them on the original WGSL path across Naga upgrades:
+        // valid SPIR-V round-trip validation is not a pixel-equivalence test.
+        let create_camera_space_shader_module = |label, source| {
+            super::shader_cache::create_wgsl_shader_module(device, label, source)
+        };
+        let gbuf_prep_module =
+            create_camera_space_shader_module("raywatcher gbuf prep", GBUF_PREP_SHADER);
         let gbuf_prep_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("raywatcher gbuf prep"),
             entries: &[
@@ -3407,8 +3415,9 @@ impl Pipelines {
             compilation_options: Default::default(),
             cache: None,
         });
-        let trace_module = create_shader_module("raywatcher trace", RAY_SHADER);
-        let denoise_module = create_shader_module("raywatcher denoise", DENOISE_SHADER);
+        let trace_module = create_camera_space_shader_module("raywatcher trace", RAY_SHADER);
+        let denoise_module =
+            create_camera_space_shader_module("raywatcher denoise", DENOISE_SHADER);
         let screen_raster_copy_module = create_shader_module(
             "raywatcher full-resolution raster copy",
             SCREEN_RASTER_COPY_SHADER,
