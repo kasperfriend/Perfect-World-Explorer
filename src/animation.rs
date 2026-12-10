@@ -12,7 +12,10 @@ pub(crate) struct Reader<'a> {
 }
 impl<'a> Reader<'a> {
     pub fn take(&mut self, n: usize) -> Result<&'a [u8], String> {
-        let end = self.p.checked_add(n).ok_or("animation byte offset overflow")?;
+        let end = self
+            .p
+            .checked_add(n)
+            .ok_or("animation byte offset overflow")?;
         let s = self.b.get(self.p..end).ok_or_else(|| {
             format!(
                 "truncated animation data at byte {} (need {n} byte(s), {} remain)",
@@ -492,7 +495,8 @@ mod tests {
         }
         let t = TrackSet::parse(&b).unwrap();
         assert!(t.validate_joint_count(1).is_ok());
-        assert!(t.validate_joint_count(0)
+        assert!(t
+            .validate_joint_count(0)
             .unwrap_err()
             .contains("animation track id 0"));
         let mut negative = t.clone();
