@@ -3088,7 +3088,7 @@ mod tests {
                 },
             ],
         };
-        let result = compare_skin_to_skeleton(&skin, &skeleton);
+        let result = compare_skin_to_skeleton(&skin, &skeleton, None);
         assert!(!result.compatible);
         assert!(result.summary.contains("unresolved-name-remap"));
         assert!(result.summary.contains("missing-bone-names=missing-bone"));
