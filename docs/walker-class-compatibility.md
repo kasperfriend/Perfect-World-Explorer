@@ -182,29 +182,64 @@ The **Walker → Diagnostics** subtab can scan several installed clients in one
 run. Open **Select client folders…**, add the client folders to the selection,
 remove any unwanted entries, and confirm with **Use selected folders**. Up to
 12 unique folders are accepted. Press **Scan selected clients** to run the
-background scan. Two progress bars track the active client's own completion and the overall
-batch completion. The active client label also shows its current phase,
-including each class/gender rig check. Compact per-client summaries appear directly in the tab.
-Scanning does not write a file automatically. Press **Export to text file** to
-create the single organized `Walker-Client-Diagnostics.txt` report beside the
-Explorer executable. In a development `target/debug` or `target/release` run,
-the portable root resolves back to the project root.
+background scan. Two progress bars track the active client's own completion and
+the overall batch completion. The active client label also shows its current
+phase, including each class/gender rig check and the additional character-model
+probe. Compact per-client summaries appear directly in the tab.
+
+Scanning does not write files automatically. Press **Export diagnostics +
+model manifest** to create two files beside the Explorer executable:
+
+- Walker-Client-Diagnostics.txt — readable client identity, catalogue, model,
+  rig and parser results.
+- Walker-Model-Archive-Manifest.tsv.gz — compressed, metadata-only inventory
+  of every models.pck directory member, preserving its original path, package
+  offset, stored size, uncompressed size, extension and normalized-name
+  collision count. It also records PCK format revision and split .pkx piece
+  sizes, every external STCK reference parsed from mapped and discovered
+  ECM/SMD rigs, the actual fallback rule and matched path, and whether the
+  track loaded or failed.
+
+The sidecar contains no model, texture, skeleton or animation payload bytes.
+For unfamiliar character folders under models/players/形象, diagnostics parses
+up to 512 additional ECM candidates and records SMD/BON versions, skeleton
+counts, bone names and parent indices, joint names/relationships, hook names,
+and action-track references. This provides the structural evidence needed to
+map an unknown class without uploading its large models.pck. The remaining
+candidate paths and sizes are still present in the full archive manifest even
+when the 512-model parse cap is reached.
+
+In a development target/debug or target/release run, the portable root resolves
+back to the project root.
 
 Each client section includes the detected client folder and release/build
 identity, executable fingerprint and PE version details, data-file revisions,
 available PCK inventory and version markers, plus any catalogue tables and
-class IDs the current parser could read. The model discovery subsection counts common model/rig/texture file extensions and lists candidate folders under `models/players/`. It combines indexed `models.pck` members with a bounded scan of loose player files (up to 50,000 files). These folder names are discovery clues only, not guessed class mappings. For each mapped class/gender, it checks
-the default character INI when present, enumerates body IDs from actual body
-SKI files, and checks separate head SKI and face BON/SKI capabilities
-independently. It parses the body ECM/SMD/BON and available face resources, and
-records external STCK action-track references that loaded or failed. Missing
-or invalid action tracks are listed with the action name and resolved path (up
-to 8 examples per rig), while total counts are retained.
+class IDs the current parser could read. v340 and v531 additionally report a
+structure-only probe against nearby known table framing; a successful exact-EOF
+probe does not validate or enable any catalogue field offsets. The model
+discovery subsection counts common model/rig/texture file extensions and lists
+candidate folders under models/players/. It combines indexed models.pck members
+with a bounded scan of loose player files (up to 50,000 files). Folder names
+remain discovery clues only, not guessed class mappings. For each mapped
+class/gender, it checks the default character INI when present, enumerates body
+IDs from actual body SKI files, and checks separate head SKI and face BON/SKI
+capabilities independently. It parses the body ECM/SMD/BON and available face
+resources, and records external STCK action-track references that loaded or
+failed. Missing or invalid action tracks are listed with the action name and
+resolved path (up to 8 examples per rig), while total counts are retained.
 
-The report is a compact text diagnostic, not a copy of game assets. It reads
-the selected installations without modifying them. The scan is bounded to 12
-client folders and omits bulk binary data, texture contents and long asset
-inventories so the useful parser and compatibility findings remain readable.
+A second pass parses other ECMs discovered under models/players/形象 (up to 512
+files), not just the 22 legacy body paths already mapped by Walker. The
+metadata sidecar records their skeleton bone names/parent links, joint and
+hook relationships, SMD action lists, external track-path resolution, and
+warnings or parse failures. This is intended to expose enough rig structure to
+reverse-map newer classes without sending the underlying archive.
+
+The report files are diagnostics, not copies of game assets. They read the
+selected installations without modifying them. The compressed sidecar includes
+only directory metadata and structural facts emitted by the native readers;
+it never contains model, skeleton, animation or texture payloads.
 
 ## References
 
