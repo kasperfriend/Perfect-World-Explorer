@@ -58,7 +58,7 @@ pub fn install_interface_font(ctx: &egui::Context) {
             .families
             .entry(egui::FontFamily::Proportional)
             .or_default();
-        proportional.retain(|key| key != FONT_KEY);
+        proportional.retain(|key| key.as_str() != FONT_KEY);
         proportional.insert(0, FONT_KEY.into());
     });
 }
