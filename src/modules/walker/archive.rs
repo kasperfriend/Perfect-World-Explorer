@@ -323,7 +323,7 @@ impl Archive {
             match self.track_class_names.get(&key) {
                 Some(Some(candidate)) => {
                     return TrackDiagnosticResolution {
-                        strategy: "unique character-folder basename",
+                        strategy: "unique character-folder track-directory basename",
                         matched_path: Some(candidate.clone()),
                         ambiguous: false,
                     };
@@ -395,11 +395,12 @@ impl Archive {
         package.read(entry).map(Some)
     }
 
-    /// Read a relocated .stck by basename only when it is unique inside the
-    /// same character-model folder (`models/players/形象/<class>`). This permits
-    /// regional clients to move a class's `tcks_*` directory without borrowing
-    /// an identically named clip from another class. Ambiguous names in that
-    /// class folder remain unresolved.
+    /// Read a relocated .stck only when both its character folder and
+    /// `tcks_*` directory name match the requested rig. A class folder can
+    /// contain several rig variants (for example `tcks_武侠女` and
+    /// `tcks_武侠女ex`); using the class name alone borrows clips across
+    /// skeletons. The path may move above the matching `tcks_*` directory,
+    /// but a different track-directory name is never considered compatible.
     pub fn read_unique_track_class_name(&self, path: &str) -> Result<Option<Vec<u8>>, String> {
         let Some(key) = track_class_name_key(path) else {
             return Ok(None);
@@ -516,7 +517,9 @@ fn track_class_name_key(path: &str) -> Option<String> {
         return None;
     }
     let basename = normalized.rsplit('/').next()?;
-    (!basename.is_empty()).then(|| format!("models/players/形象/{class_folder}/{basename}"))
+    (!basename.is_empty()).then(|| {
+        format!("models/players/形象/{class_folder}/{track_folder}/{basename}")
+    })
 }
 
 fn index_track_class_name(index: &mut HashMap<String, Option<String>>, path: &str) {
@@ -590,7 +593,7 @@ mod tests {
     }
 
     #[test]
-    fn stck_class_scoped_basename_ignores_other_character_folders() {
+    fn stck_class_scoped_basename_includes_track_directory_and_character_folder() {
         let mut index = std::collections::HashMap::new();
         index_track_class_name(
             &mut index,
@@ -600,7 +603,7 @@ mod tests {
             &mut index,
             "models/players/形象/武侠男/躯干/tcks_武侠男/ex_ok.stck",
         );
-        let key = "models/players/形象/武侠女/ex_ok.stck";
+        let key = "models/players/形象/武侠女/tcks_武侠女/ex_ok.stck";
         assert_eq!(
             index.get(key),
             Some(&Some(
@@ -612,13 +615,18 @@ mod tests {
                 .as_deref(),
             Some(key)
         );
+        assert_eq!(
+            track_class_name_key("models/players/形象/武侠女/躯干/tcks_武侠女ex/ex_ok.stck")
+                .as_deref(),
+            Some("models/players/形象/武侠女/tcks_武侠女ex/ex_ok.stck")
+        );
         assert!(track_class_name_key("models/players/npcs/ex_ok.stck").is_none());
         assert!(track_class_name_key("models/players/形象/武侠女/animation/ex_ok.stck").is_none());
         assert!(track_class_name_key("models/players/形象/武侠女/body.smd").is_none());
     }
 
     #[test]
-    fn stck_class_scoped_basename_rejects_duplicates_inside_the_class_folder() {
+    fn stck_class_scoped_basename_rejects_duplicates_inside_the_same_track_directory() {
         let mut index = std::collections::HashMap::new();
         index_track_class_name(
             &mut index,
@@ -629,9 +637,35 @@ mod tests {
             "models/players/形象/武侠女/动作/tcks_武侠女/ex_ok.stck",
         );
         assert_eq!(
-            index.get("models/players/形象/武侠女/ex_ok.stck"),
+            index.get("models/players/形象/武侠女/tcks_武侠女/ex_ok.stck"),
             Some(&None)
         );
+    }
+
+    #[test]
+    fn class_scoped_track_fallback_never_crosses_tcks_rig_variants() {
+        let mut track_class_names = HashMap::new();
+        index_track_class_name(
+            &mut track_class_names,
+            "models/players/形象/武侠女/躯干/tcks_武侠女ex/ex_ok.stck",
+        );
+        let archive = Archive {
+            package: None,
+            diagnostic_info: DiagnosticArchiveInfo::default(),
+            diagnostic_entries: Vec::new(),
+            entries: HashMap::new(),
+            track_suffixes: HashMap::new(),
+            track_names: HashMap::new(),
+            track_class_names,
+            root: None,
+            label: "models.pck".into(),
+        };
+        let result = archive.diagnostic_track_resolution(
+            "models/players/形象/武侠女/躯干/tcks_武侠女/ex_ok.stck",
+        );
+        assert_eq!(result.strategy, "missing");
+        assert!(result.matched_path.is_none());
+        assert!(!result.ambiguous);
     }
 
     #[test]
@@ -674,7 +708,10 @@ mod tests {
         };
         let result = archive
             .diagnostic_track_resolution("models/players/形象/武侠女/动作/tcks_action/run.stck");
-        assert_eq!(result.strategy, "unique character-folder basename");
+        assert_eq!(
+            result.strategy,
+            "unique character-folder track-directory basename"
+        );
         assert_eq!(
             result.matched_path.as_deref(),
             Some("models/players/形象/武侠女/躯干/tcks_body/run.stck")
