@@ -720,7 +720,7 @@ mod gpu {
                 self.previous_view_projection = None;
                 self.previous_sources = Some(sources);
                 if frame.frame % 60 == 0 {
-                    eprintln!(
+                    let diagnostic = format!(
                         "[Raywatcher][GodRays] SOURCE_GATED frame={} native_sun_visible={} tracked_sun=({:.3},{:.3},{:.3}) active_light=({:.3},{:.3},{:.3}) active_light_intensity={:.3} moon_visible={} moon_dir=({:.3},{:.3},{:.3}) moon_enabled={}",
                         frame.frame,
                         frame.celestial_shafts.sun_visible,
@@ -736,6 +736,11 @@ mod gpu {
                         moon_geometry_direction.y,
                         moon_geometry_direction.z,
                         settings.godrays_moon_enabled
+                    );
+                    eprintln!("{diagnostic}");
+                    crate::diagnostics::emit(
+                        crate::diagnostics::Channel::TimingFrame,
+                        &diagnostic,
                     );
                 }
                 return;
@@ -998,7 +1003,7 @@ mod gpu {
             self.previous_source_radiance = Some((sun_radiance, moon_radiance));
             self.active = true;
             if frame.frame % 60 == 0 {
-                eprintln!(
+                let diagnostic = format!(
                     "[Raywatcher][GodRays] ACTIVE frame={} encode_cpu_ms={:.3} steps={} resolution={}x{} distance={:.0} intensity={:.2} density={:.6} medium_height={:.1} camera_y={:.1} sun={} sun_fallback={} sun_dir=({:.3},{:.3},{:.3}) sun_luma={:.3} sun_map={} moon={} moon_dir_y={:.3} moon_luma={:.3} moon_map={}",
                     frame.frame,
                     encode_started.elapsed().as_secs_f64() * 1000.0,
@@ -1021,6 +1026,11 @@ mod gpu {
                     moon_geometry_direction.y,
                     moon_radiance.length(),
                     moon_visibility_map_valid
+                );
+                eprintln!("{diagnostic}");
+                crate::diagnostics::emit(
+                    crate::diagnostics::Channel::TimingFrame,
+                    &diagnostic,
                 );
             }
         }
