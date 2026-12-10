@@ -64,18 +64,224 @@ pub(crate) fn has_bundled_layout(version: u32) -> bool {
         .unwrap_or(false)
 }
 
+/// Probe the self-describing list directory used by newer SizedLists exports.
+/// Table IDs are unique but not required to be monotonic: some real clients
+/// reorder blocks. No record fields are decoded or inferred here.
+fn probe_self_describing_sized_lists(bytes: &[u8], version: u32) -> Result<String, String> {
+    validate_probe_header(bytes, version)?;
+    let mut offset = skip_header_control(bytes, 4, ReadMode::SizedLists)?;
+    let mut table_ids = std::collections::BTreeSet::new();
+    let mut rows = 0usize;
+    let mut empty_tables = 0usize;
+    let mut controls = 0usize;
+
+    while offset < bytes.len() {
+        if let Ok(end) = skip_talk_proc(bytes, offset) {
+            if end == bytes.len() {
+                let first = table_ids.first().copied().unwrap_or(0);
+                let last = table_ids.last().copied().unwrap_or(0);
+                let missing = (first..=last)
+                    .filter(|id| !table_ids.contains(id))
+                    .map(|id| id.to_string())
+                    .collect::<Vec<_>>();
+                let missing_summary = if missing.is_empty() {
+                    "none".to_owned()
+                } else {
+                    missing.join(",")
+                };
+                let talk_entries = read_u32(bytes, offset)?;
+                return Ok(format!(
+                    "structure-only self-describing SizedLists framing PASSED: {version} contains {} unique list blocks, {rows} rows, {empty_tables} empty lists, IDs {first}..{last} (missing {missing_summary}), {controls} interleaved exporter control blocks; TALK_PROC entries={talk_entries}, {} bytes; exact EOF. Catalogue fields and class/item IDs are NOT validated or enabled by this result.",
+                    table_ids.len(),
+                    end - offset
+                ));
+            }
+        }
+
+        let tag = read_u32(bytes, offset)?;
+        if tag == 0xab76_89dd || tag == 0xee35_679f {
+            let end = skip_variable_block(bytes, offset, tag == 0xab76_89dd)?;
+            if end <= offset {
+                return Err(format!("exporter control block at {offset} did not advance"));
+            }
+            offset = end;
+            controls += 1;
+            continue;
+        }
+
+        let count_offset = advance(bytes, offset, 1, 4)?;
+        let stride_offset = advance(bytes, count_offset, 1, 4)?;
+        let count = read_u32(bytes, count_offset)? as usize;
+        let stride = read_u32(bytes, stride_offset)? as usize;
+        if tag == 0
+            || tag > 65_535
+            || count > MAX_TABLE_ROWS
+            || stride > MAX_RECORD_SIZE
+            || (count > 0 && stride == 0)
+            || (count == 0 && stride != 0 && stride > MAX_RECORD_SIZE)
+        {
+            return Err(format!(
+                "invalid self-describing SizedLists block at offset {offset}: id={tag}, count={count}, stride={stride}"
+            ));
+        }
+        if !table_ids.insert(tag) {
+            return Err(format!(
+                "duplicate self-describing SizedLists table id {tag} at offset {offset}"
+            ));
+        }
+        let payload_start = advance(bytes, stride_offset, 1, 4)?;
+        let end = advance(bytes, payload_start, count, stride)
+            .map_err(|error| format!("sized list id {tag} at {offset}: {error}"))?;
+        rows = rows
+            .checked_add(count)
+            .ok_or("self-describing SizedLists row count overflow")?;
+        if count == 0 {
+            empty_tables += 1;
+        }
+        offset = end;
+    }
+
+    Err(format!(
+        "self-describing SizedLists stream ended at EOF without a TALK_PROC terminator ({} list blocks)",
+        table_ids.len()
+    ))
+}
+
+/// Probe MPPC list directory framing without decompressing any row payload.
+/// Every six-byte index entry is checked and its packed-size sum must exactly
+/// equal the following payload length. Field mappings are never consulted.
+fn probe_self_describing_mppc_lists(bytes: &[u8], version: u32) -> Result<String, String> {
+    validate_probe_header(bytes, version)?;
+    let mut offset = skip_header_control(bytes, 4, ReadMode::MppcLists)?;
+    let mut tables = 0usize;
+    let mut rows = 0usize;
+    let mut empty_tables = 0usize;
+    let mut packed_bytes = 0usize;
+
+    while offset < bytes.len() {
+        if let Ok(end) = skip_talk_proc(bytes, offset) {
+            if end == bytes.len() {
+                let talk_entries = read_u32(bytes, offset)?;
+                return Ok(format!(
+                    "structure-only self-describing MPPC framing PASSED: {version} contains {tables} list blocks, {rows} indexed rows, {empty_tables} empty lists and {packed_bytes} packed payload bytes; TALK_PROC entries={talk_entries}, {} bytes; exact EOF. MPPC rows were NOT decompressed and catalogue fields/class IDs are NOT validated or enabled by this result.",
+                    end - offset
+                ));
+            }
+        }
+
+        let tag = read_u32(bytes, offset)?;
+        if tag == 0xab76_89dd || tag == 0xee35_679f {
+            let end = skip_variable_block(bytes, offset, tag == 0xab76_89dd)?;
+            if end <= offset {
+                return Err(format!("MPPC exporter control block at {offset} did not advance"));
+            }
+            offset = end;
+            continue;
+        }
+
+        let count = tag as usize;
+        if count > MAX_TABLE_ROWS {
+            return Err(format!(
+                "MPPC list at offset {offset} has unreasonable row count {count}"
+            ));
+        }
+        let index_start = advance(bytes, offset, 1, 4)?;
+        if count == 0 {
+            offset = index_start;
+            tables += 1;
+            empty_tables += 1;
+            continue;
+        }
+
+        let index_end = advance(bytes, index_start, count, 6)
+            .map_err(|error| format!("MPPC index at {offset}: {error}"))?;
+        let declared_bytes = read_u32(bytes, index_end)? as usize;
+        let payload_start = advance(bytes, index_end, 1, 4)?;
+        let payload_end = advance(bytes, payload_start, declared_bytes, 1)
+            .map_err(|error| format!("MPPC payload at {offset}: {error}"))?;
+
+        let mut indexed_bytes = 0usize;
+        for row in 0..count {
+            let entry = index_start + row * 6;
+            let packed_size = u16::from_le_bytes(
+                bytes[entry + 4..entry + 6]
+                    .try_into()
+                    .map_err(|_| format!("truncated MPPC index at {entry}"))?,
+            ) as usize;
+            if packed_size == 0 {
+                return Err(format!(
+                    "MPPC list at offset {offset}, row {row} has a zero packed size"
+                ));
+            }
+            indexed_bytes = indexed_bytes
+                .checked_add(packed_size)
+                .ok_or("MPPC packed-size total overflow")?;
+            if indexed_bytes > declared_bytes {
+                return Err(format!(
+                    "MPPC list at offset {offset} index exceeds its {declared_bytes}-byte payload"
+                ));
+            }
+        }
+        if indexed_bytes != declared_bytes {
+            return Err(format!(
+                "MPPC list at offset {offset} index sums to {indexed_bytes} bytes, payload declares {declared_bytes}"
+            ));
+        }
+
+        rows = rows
+            .checked_add(count)
+            .ok_or("MPPC row count overflow")?;
+        packed_bytes = packed_bytes
+            .checked_add(declared_bytes)
+            .ok_or("MPPC payload total overflow")?;
+        tables += 1;
+        offset = payload_end;
+    }
+
+    Err(format!(
+        "self-describing MPPC stream ended at EOF without a TALK_PROC terminator ({tables} list blocks)"
+    ))
+}
+
+fn validate_probe_header(bytes: &[u8], version: u32) -> Result<(), String> {
+    if bytes.len() < 4 {
+        return Err("elements.data is shorter than its four-byte header".to_owned());
+    }
+    let header = read_u32(bytes, 0)?;
+    if header >> 16 != 0x3000 || header & 0xffff != version {
+        return Err(format!(
+            "header 0x{header:08x} does not identify elements.data v{version}"
+        ));
+    }
+    Ok(())
+}
+
 /// Probe an unknown revision against nearby known table *framing* without
 /// trusting any of their record-field offsets. The candidate's header is
 /// substituted only in memory and all field decoders are disabled; a result is
 /// accepted solely when every table, special block, conversation record and
 /// byte through EOF follows the candidate framing exactly.
 pub(crate) fn structural_probe(bytes: &[u8], version: u32) -> String {
+    let dynamic_result = match version {
+        340 => probe_self_describing_sized_lists(bytes, version),
+        531 => probe_self_describing_mppc_lists(bytes, version),
+        _ => {
+            return format!("no structural probe is configured for elements.data v{version}")
+        }
+    };
+    if let Ok(result) = dynamic_result.as_ref() {
+        return result.clone();
+    }
+
     let templates: &[u32] = match version {
         340 => &[268],
         531 => &[402, 585],
-        _ => return format!("no structural probe is configured for elements.data v{version}"),
+        _ => &[],
     };
-    let mut failures = Vec::new();
+    let mut failures = vec![format!(
+        "self-describing probe: {}",
+        dynamic_result.expect_err("the successful dynamic probe returned above")
+    )];
     for template_version in templates {
         let layouts = match layouts_for(*template_version) {
             Ok(layouts) => layouts,
@@ -107,10 +313,9 @@ pub(crate) fn structural_probe(bytes: &[u8], version: u32) -> String {
     }
     format!(
         "no known structural template reached exact EOF for v{version}; {}",
-        failures.into_iter().take(3).collect::<Vec<_>>().join(" | ")
+        failures.into_iter().take(4).collect::<Vec<_>>().join(" | ")
     )
 }
-
 pub(crate) fn parse_tables(bytes: &[u8], version: u32) -> Result<ParsedTables, String> {
     let layouts = layouts_for(version)?;
     if layouts.is_empty() {
@@ -1105,7 +1310,10 @@ fn append_synthetic_list(
             }
         }
         ReadMode::SizedLists => {
-            bytes.extend_from_slice(&0u32.to_le_bytes());
+            // Sized-list exporters carry a table marker before count/stride.
+            // Use the schema's sequential table index in synthetic fixtures so
+            // the self-describing framing probe can exercise unique IDs.
+            bytes.extend_from_slice(&((table.index + 1) as u32).to_le_bytes());
             bytes.extend_from_slice(&(rows.len() as u32).to_le_bytes());
             let size = if rows.is_empty() {
                 0
@@ -1254,6 +1462,50 @@ mod tests {
         v531_bytes[..4].copy_from_slice(&(0x3000_0000u32 | 531).to_le_bytes());
         let v531_result = structural_probe(&v531_bytes, 531);
         assert!(v531_result.contains("PASSED"), "{v531_result}");
+    }
+
+    #[test]
+    fn self_describing_probes_reach_talk_proc_for_sized_and_mppc_fixtures() {
+        let sized = layouts_for(268).unwrap().remove(0);
+        let mut sized_bytes = synthetic_file_with_conversation(&sized);
+        sized_bytes[..4].copy_from_slice(&(0x3000_0000u32 | 340).to_le_bytes());
+        let sized_report = structural_probe(&sized_bytes, 340);
+        assert!(
+            sized_report.contains("self-describing SizedLists framing PASSED"),
+            "{sized_report}"
+        );
+
+        let mppc = layouts_for(585).unwrap().remove(0);
+        let mut mppc_bytes = synthetic_file_with_conversation(&mppc);
+        mppc_bytes[..4].copy_from_slice(&(0x3000_0000u32 | 531).to_le_bytes());
+        let mppc_report = structural_probe(&mppc_bytes, 531);
+        assert!(
+            mppc_report.contains("self-describing MPPC framing PASSED"),
+            "{mppc_report}"
+        );
+    }
+
+    #[test]
+    fn self_describing_probes_reject_trailing_bytes() {
+        let sized = layouts_for(268).unwrap().remove(0);
+        let mut sized_bytes = synthetic_file_with_conversation(&sized);
+        sized_bytes[..4].copy_from_slice(&(0x3000_0000u32 | 340).to_le_bytes());
+        sized_bytes.push(0);
+        assert!(
+            !probe_self_describing_sized_lists(&sized_bytes, 340)
+                .unwrap_or_default()
+                .contains("PASSED")
+        );
+
+        let mppc = layouts_for(585).unwrap().remove(0);
+        let mut mppc_bytes = synthetic_file_with_conversation(&mppc);
+        mppc_bytes[..4].copy_from_slice(&(0x3000_0000u32 | 531).to_le_bytes());
+        mppc_bytes.push(0);
+        assert!(
+            !probe_self_describing_mppc_lists(&mppc_bytes, 531)
+                .unwrap_or_default()
+                .contains("PASSED")
+        );
     }
 
     #[test]
