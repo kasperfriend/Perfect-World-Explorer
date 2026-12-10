@@ -3105,6 +3105,25 @@ fn load_unit_normal(coord: vec2<i32>) -> vec3<f32> {
     return select(vec3<f32>(0.0, 1.0, 0.0), n / len, len > 1e-4);
 }
 
+fn preserve_raster_for_empty_rr(
+    raster: vec4<f32>,
+    reconstructed: vec4<f32>,
+    rr_has_raster_base: f32,
+) -> vec4<f32> {
+    // In layered mode, DLSS RR must return the raster base as well as the
+    // reconstructed lighting. A successful NGX dispatch can still produce an
+    // effectively empty output; never let that erase visible world pixels.
+    // Replace-raster mode deliberately bypasses this guard.
+    if (rr_has_raster_base > 0.5) {
+        let raster_peak = max(max(raster.r, raster.g), raster.b);
+        let reconstructed_peak = max(max(reconstructed.r, reconstructed.g), reconstructed.b);
+        if (raster_peak > 0.01 && reconstructed_peak < max(1e-5, raster_peak * 1e-4)) {
+            return raster;
+        }
+    }
+    return reconstructed;
+}
+
 @fragment
 fn fs(i: VOut) -> @location(0) vec4<f32> {
     let rdim = vec2<i32>(textureDimensions(src_raster));
@@ -3124,7 +3143,14 @@ fn fs(i: VOut) -> @location(0) vec4<f32> {
     // Sky is already passed through by the reconstruction prep stage. Keep
     // that exact result when this compositor is only restoring native water.
     if (z_center <= 0.0) {
-        return select(raster, textureLoad(src_rt, px, 0), comp_params.y > 0.5);
+        if (comp_params.y > 0.5) {
+            return preserve_raster_for_empty_rr(
+                raster,
+                textureLoad(src_rt, px, 0),
+                comp_params.w,
+            );
+        }
+        return raster;
     }
 
     let n_center_coord = clamp(
@@ -3145,12 +3171,13 @@ fn fs(i: VOut) -> @location(0) vec4<f32> {
     // In this mode the ray image is already composited. DLSS RR in layered mode
     // includes the raster base; explicit replace-raster mode does not.
     if (comp_params.y > 0.5) {
+        let rt = textureLoad(src_rt, px, 0);
         if (is_water) {
-            let rt = textureLoad(src_rt, px, 0);
             let water_rgb = select(raster.rgb + rt.rgb, rt.rgb, comp_params.w > 0.5);
-            return vec4<f32>(max(water_rgb, vec3<f32>(0.0)), raster.a);
+            let reconstructed_water = vec4<f32>(max(water_rgb, vec3<f32>(0.0)), raster.a);
+            return preserve_raster_for_empty_rr(raster, reconstructed_water, comp_params.w);
         }
-        return textureLoad(src_rt, px, 0);
+        return preserve_raster_for_empty_rr(raster, rt, comp_params.w);
     }
 
     // Boost #13: When src_rt is already full-resolution (1:1 with raster), skip the
@@ -7850,5 +7877,21 @@ mod persistent_shader_cache_tests {
                 });
             assert_eq!(words.first().copied(), Some(0x0723_0203), "{label}");
         }
+    }
+}
+
+#[cfg(test)]
+mod dlss_rr_output_guard_tests {
+    use super::COMPOSITE_SHADER;
+
+    #[test]
+    fn empty_layered_rr_output_preserves_the_original_raster() {
+        assert!(COMPOSITE_SHADER.contains("fn preserve_raster_for_empty_rr("));
+        assert!(COMPOSITE_SHADER.contains("rr_has_raster_base > 0.5"));
+        assert!(COMPOSITE_SHADER.contains("raster_peak > 0.01"));
+        assert!(COMPOSITE_SHADER
+            .contains("reconstructed_peak < max(1e-5, raster_peak * 1e-4)"));
+        assert!(COMPOSITE_SHADER
+            .contains("preserve_raster_for_empty_rr(raster, rt, comp_params.w)"));
     }
 }
