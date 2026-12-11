@@ -346,11 +346,19 @@ fn detect_vtable_layout(object: *mut c_void) -> Option<NgxVTableLayout> {
             )
         } {
             (
-                Some(set_u32), Some(set_i32), Some(set_f32), Some(set_d3d12), Some(set_void),
-                Some(get_u32), Some(get_i32), Some(get_f32), Some(get_d3d12), Some(get_void),
+                Some(set_u32),
+                Some(set_i32),
+                Some(set_f32),
+                Some(set_d3d12),
+                Some(set_void),
+                Some(get_u32),
+                Some(get_i32),
+                Some(get_f32),
+                Some(get_d3d12),
+                Some(get_void),
             ) => (
-                set_u32, set_i32, set_f32, set_d3d12, set_void,
-                get_u32, get_i32, get_f32, get_d3d12, get_void,
+                set_u32, set_i32, set_f32, set_d3d12, set_void, get_u32, get_i32, get_f32,
+                get_d3d12, get_void,
             ),
             _ => continue,
         };
@@ -384,18 +392,27 @@ fn detect_vtable_layout(object: *mut c_void) -> Option<NgxVTableLayout> {
         let mut d3d12_value = std::ptr::null_mut();
         let mut void_value = std::ptr::null_mut();
         let u32_ok = unsafe {
-            get_u32(object, u32_key.as_ptr(), u32_scratch.as_mut_ptr() as *mut u32)
-                == NGX_SUCCESS
+            get_u32(
+                object,
+                u32_key.as_ptr(),
+                u32_scratch.as_mut_ptr() as *mut u32,
+            ) == NGX_SUCCESS
                 && u32_scratch[0] as u32 == U32_PROBE
         };
         let i32_ok = unsafe {
-            get_i32(object, i32_key.as_ptr(), i32_scratch.as_mut_ptr() as *mut i32)
-                == NGX_SUCCESS
+            get_i32(
+                object,
+                i32_key.as_ptr(),
+                i32_scratch.as_mut_ptr() as *mut i32,
+            ) == NGX_SUCCESS
                 && i32_scratch[0] as i32 == I32_PROBE
         };
         let f32_ok = unsafe {
-            get_f32(object, f32_key.as_ptr(), f32_scratch.as_mut_ptr() as *mut f32)
-                == NGX_SUCCESS
+            get_f32(
+                object,
+                f32_key.as_ptr(),
+                f32_scratch.as_mut_ptr() as *mut f32,
+            ) == NGX_SUCCESS
                 && f32_scratch[0] as u32 == F32_PROBE.to_bits()
         };
         let d3d12_ok = unsafe {
@@ -511,11 +528,7 @@ impl Owned {
     /// `Value::Ptr`, so all three readers answer with the stored address — the
     /// same shape the diagnostics print for NGX's map when that map behaves.
     fn describe_pointer_gets(&self, name: &str) -> String {
-        pointer_get_report(
-            self as *const Owned as *mut c_void,
-            name,
-            POINTER_GET_SLOTS,
-        )
+        pointer_get_report(self as *const Owned as *mut c_void, name, POINTER_GET_SLOTS)
     }
 
     /// Drop every entry; NGX calls this between frames in some paths.
@@ -583,11 +596,7 @@ pub(crate) struct NgxMap {
 /// readable), `untouched` (the reader did not recognise the key) and `fail` —
 /// and they separate "the map lost the value" from "the map has it under a tag
 /// the feature does not read" (`docs/blockers.md` B-27).
-fn pointer_get_report(
-    object: *mut c_void,
-    name: &str,
-    get_slots: [usize; 3],
-) -> String {
+fn pointer_get_report(object: *mut c_void, name: &str, get_slots: [usize; 3]) -> String {
     type GetPtr = unsafe extern "C" fn(*mut c_void, *const c_char, *mut *mut c_void) -> u32;
     let Ok(name) = CString::new(name) else {
         return String::from("unreadable key");
@@ -823,7 +832,6 @@ impl NgxMap {
         ));
         Some(map)
     }
-
 
     /// Write one real resource pointer through every declared `Set` overload and
     /// read it back through four readers (see [`pointer_slot_matrix`]).
@@ -1588,15 +1596,21 @@ mod tests {
             map.set_f32("Jitter.Offset.X", -0.25);
             map.set_d3d12_resource("Color", 0x1234 as *mut c_void);
             map.set_void_pointer("WorldToViewMatrix", 0x5678 as *mut c_void);
-            let (measured, _) =
-                map.resource_slot_matrix("NGX.Viewer.LayoutProbe.RealResource", 0x9abc as *mut c_void);
+            let (measured, _) = map
+                .resource_slot_matrix("NGX.Viewer.LayoutProbe.RealResource", 0x9abc as *mut c_void);
             assert_eq!(measured, Some(DECLARED_VTABLE_LAYOUT.set_d3d12));
         }
 
         assert!(matches!(own.values.get("Width"), Some(Value::U32(3440))));
-        assert!(matches!(own.values.get("Jitter.Offset.X"), Some(Value::F32(value)) if value.to_bits() == (-0.25f32).to_bits()));
-        assert!(matches!(own.values.get("Color"), Some(Value::Ptr(ptr)) if *ptr as usize == 0x1234));
-        assert!(matches!(own.values.get("WorldToViewMatrix"), Some(Value::Ptr(ptr)) if *ptr as usize == 0x5678));
+        assert!(
+            matches!(own.values.get("Jitter.Offset.X"), Some(Value::F32(value)) if value.to_bits() == (-0.25f32).to_bits())
+        );
+        assert!(
+            matches!(own.values.get("Color"), Some(Value::Ptr(ptr)) if *ptr as usize == 0x1234)
+        );
+        assert!(
+            matches!(own.values.get("WorldToViewMatrix"), Some(Value::Ptr(ptr)) if *ptr as usize == 0x5678)
+        );
     }
 
     #[test]
