@@ -20,7 +20,11 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
+
+#[cfg(windows)]
+static DUMPED_RR_NGX_LOGS: AtomicBool = AtomicBool::new(false);
 
 #[derive(Default)]
 struct OfflineProbeCache {
@@ -435,6 +439,8 @@ mod dlss_rr {
     const P_INDICATOR_INVERT_Y: &str = "DLSS.Indicator.Invert.Y.Axis";
     const P_RENDER_WIDTH: &str = "DLSS.Render.Subrect.Dimensions.Width";
     const P_RENDER_HEIGHT: &str = "DLSS.Render.Subrect.Dimensions.Height";
+    const P_FEATURE_AVAILABLE: &str = "SuperSamplingDenoising.Available";
+    const P_FEATURE_INIT_RESULT: &str = "SuperSamplingDenoising.FeatureInitResult";
 
     const P_ZERO_SUBRECTS: &[&str] = &[
         "DLSS.Input.Color.Subrect.Base.X",
@@ -862,7 +868,83 @@ mod dlss_rr {
                     crate::dlss::result_name(result)
                 ));
             }
-            let natives = RrNatives::new(device, &raw_device, input_extent, output_extent)?;
+
+            // RR has its own capability and feature-init result keys. A
+            // successful CreateFeature HRESULT alone does not prove that the
+            // denoising model initialized; mirror the checks used by DLSS-SR.
+            match params.get_u32(P_FEATURE_AVAILABLE) {
+                Some(available) => crate::dlss::diag(&format!(
+                    "[DLSS-RR] NGX reports SuperSamplingDenoising.Available = {available}"
+                )),
+                None => crate::dlss::diag(
+                    "[DLSS-RR] NGX parameter map has no SuperSamplingDenoising.Available",
+                ),
+            }
+            match params.get_u32(P_FEATURE_INIT_RESULT) {
+                Some(init_result) => crate::dlss::diag(&format!(
+                    "[DLSS-RR] feature init result: {} (0x{init_result:08x})",
+                    crate::dlss::result_name(init_result)
+                )),
+                None => crate::dlss::diag(
+                    "[DLSS-RR] NGX parameter map has no SuperSamplingDenoising.FeatureInitResult",
+                ),
+            }
+
+            let mut natives = RrNatives::new(device, &raw_device, input_extent, output_extent)?;
+            for (name, address, heap, desc) in [
+                (
+                    "color",
+                    natives.color.resource.as_mut_ptr() as usize,
+                    natives.color.heap_kind(),
+                    natives.color.desc_summary(),
+                ),
+                (
+                    "depth",
+                    natives.depth.resource.as_mut_ptr() as usize,
+                    natives.depth.heap_kind(),
+                    natives.depth.desc_summary(),
+                ),
+                (
+                    "motion",
+                    natives.mv.resource.as_mut_ptr() as usize,
+                    natives.mv.heap_kind(),
+                    natives.mv.desc_summary(),
+                ),
+                (
+                    "normals/roughness",
+                    natives.normals.resource.as_mut_ptr() as usize,
+                    natives.normals.heap_kind(),
+                    natives.normals.desc_summary(),
+                ),
+                (
+                    "diffuse albedo",
+                    natives.diffuse_albedo.resource.as_mut_ptr() as usize,
+                    natives.diffuse_albedo.heap_kind(),
+                    natives.diffuse_albedo.desc_summary(),
+                ),
+                (
+                    "specular albedo",
+                    natives.specular_albedo.resource.as_mut_ptr() as usize,
+                    natives.specular_albedo.heap_kind(),
+                    natives.specular_albedo.desc_summary(),
+                ),
+                (
+                    "specular hit distance",
+                    natives.specular_hit_distance.resource.as_mut_ptr() as usize,
+                    natives.specular_hit_distance.heap_kind(),
+                    natives.specular_hit_distance.desc_summary(),
+                ),
+                (
+                    "output",
+                    natives.output.resource.as_mut_ptr() as usize,
+                    natives.output.heap_kind(),
+                    natives.output.desc_summary(),
+                ),
+            ] {
+                crate::dlss::diag(&format!(
+                    "[DLSS-RR] native {name}: ID3D12Resource=0x{address:x}, heap={heap}, DXGI={desc}"
+                ));
+            }
             let prep = PrepPipeline::new(device);
             let param_slot = params.resource_set_slot();
             crate::dlss::diag(&format!(
@@ -1045,17 +1127,33 @@ mod dlss_rr {
             let input_active = (0..SAMPLE_COUNT)
                 .filter(|&sample| sample_has_signal(sample))
                 .count();
+            let input_samples: Vec<[u16; 3]> = (0..SAMPLE_COUNT)
+                .map(|sample| {
+                    std::array::from_fn(|channel| {
+                        let at = sample * ROW_PITCH as usize + channel * 2;
+                        u16::from_ne_bytes([bytes[at], bytes[at + 1]])
+                    })
+                })
+                .collect();
 
             // Detect untouched allocation contents rather than testing for
             // non-zero radiance. A successful reconstruction is allowed to
             // return black; it is not allowed to leave our unique sentinels.
-            let output_written = (0..SAMPLE_COUNT)
-                .filter(|&sample| {
+            let output_samples: Vec<[u16; 3]> = (0..SAMPLE_COUNT)
+                .map(|sample| {
                     let base = (SAMPLE_COUNT + sample) * ROW_PITCH as usize;
-                    !(0..3).all(|channel| {
+                    std::array::from_fn(|channel| {
                         let at = base + channel * 2;
-                        let actual = u16::from_ne_bytes([bytes[at], bytes[at + 1]]);
-                        actual == RR_VALIDATION_SENTINELS[sample][channel]
+                        u16::from_ne_bytes([bytes[at], bytes[at + 1]])
+                    })
+                })
+                .collect();
+            let output_written = output_samples
+                .iter()
+                .enumerate()
+                .filter(|(sample, actual)| {
+                    !(0..3).all(|channel| {
+                        actual[channel] == RR_VALIDATION_SENTINELS[*sample][channel]
                     })
                 })
                 .count();
@@ -1065,7 +1163,13 @@ mod dlss_rr {
             crate::dlss::diag(&format!(
                 "[DLSS-RR] first-frame output validation: {output_written}/{SAMPLE_COUNT} sentinel pixels overwritten; input radiance at validation points {input_active}/{SAMPLE_COUNT}"
             ));
+            crate::dlss::diag(&format!(
+                "[DLSS-RR] first-frame RGB16F sample bits: input={input_samples:?}, output={output_samples:?}"
+            ));
             if output_written != SAMPLE_COUNT {
+                if !DUMPED_RR_NGX_LOGS.swap(true, Ordering::Relaxed) {
+                    crate::dlss::loader::dump_ngx_log_files();
+                }
                 return Err(format!(
                     "DLSS Ray Reconstruction returned success but left {} of {SAMPLE_COUNT} first-frame validation pixels untouched (only {output_written}/{SAMPLE_COUNT} sentinels overwritten; input radiance {input_active}/{SAMPLE_COUNT}); RR disabled and the in-house denoiser will be used",
                     SAMPLE_COUNT - output_written
@@ -1365,6 +1469,25 @@ mod dlss_rr {
                 params.set_void_pointer(P_WORLD_TO_VIEW, w2v.as_mut_ptr() as *mut c_void);
                 params.set_void_pointer(P_VIEW_TO_CLIP, v2c.as_mut_ptr() as *mut c_void);
 
+                if self.frame_index == 0 {
+                    for (name, key) in [
+                        ("Color", P_COLOR),
+                        ("Depth", P_DEPTH),
+                        ("MotionVectors", P_MOTION_VECTORS),
+                        ("Output", P_OUTPUT),
+                        ("GBuffer.Normals", P_GBUFFER_NORMALS),
+                        ("GBuffer.Roughness", P_GBUFFER_ROUGHNESS),
+                        ("DiffuseAlbedo", P_DIFFUSE_ALBEDO),
+                        ("SpecularAlbedo", P_SPECULAR_ALBEDO),
+                        ("SpecularHitDistance", P_SPECULAR_HIT_DISTANCE),
+                    ] {
+                        crate::dlss::diag(&format!(
+                            "[DLSS-RR] parameter {name}: {}",
+                            params.describe_pointer_gets(key)
+                        ));
+                    }
+                }
+
                 result = unsafe {
                     (self.api.evaluate_feature)(
                         list as *mut c_void,
@@ -1373,6 +1496,11 @@ mod dlss_rr {
                         std::ptr::null(),
                     )
                 };
+                crate::dlss::diag(&format!(
+                    "[DLSS-RR] EvaluateFeature attempt {} via resource Set slot {slot}: {} (0x{result:08x})",
+                    attempt + 1,
+                    crate::dlss::result_name(result)
+                ));
                 if crate::dlss::succeeded(result) {
                     winning_slot = slot;
                     break;
