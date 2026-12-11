@@ -998,7 +998,11 @@ mod dlss_rr {
             slice.map_async(wgpu::MapMode::Read, move |result| {
                 let _ = sender.send(result);
             });
-            device.poll(wgpu::Maintain::Wait);
+            device
+                .poll(wgpu::PollType::wait_indefinitely())
+                .map_err(|error| {
+                    format!("DLSS RR output validation GPU poll failed: {error:?}")
+                })?;
             receiver
                 .recv()
                 .map_err(|error| format!("DLSS RR output validation channel failed: {error}"))?
