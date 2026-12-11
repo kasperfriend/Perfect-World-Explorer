@@ -1,6 +1,6 @@
 //! Optional canopy-transmittance volumetric shafts for Raywatcher.
 //!
-//! The only scene rays in this effect are the two 768x768 light-space maps.
+//! The only scene rays in this effect are the two 1024x1024 light-space maps.
 //! The quarter-resolution fog march samples those maps; it never traces a
 //! shadow ray. The CPU helpers below are the reference for the shader's
 //! transmittance, phase, step-distribution and temporal-rejection rules.
@@ -10,11 +10,14 @@ use glam::{Mat4, Vec3};
 #[cfg(not(target_arch = "wasm32"))]
 use std::time::Instant;
 
-pub const SHAFT_MAP_SIZE: u32 = 768;
+pub const SHAFT_MAP_SIZE: u32 = 1024;
 const SHAFT_MAP_COVERAGE: f32 = 2048.0;
 const SHAFT_MAX_DISTANCE: f32 = 4096.0;
 const MAX_FOG_START_DISTANCE: f32 = 1024.0;
 const MAX_HISTORY_MOTION_PIXELS: f32 = 64.0;
+/// Continue through dense alpha-cutout foliage before failing closed, so a wall
+/// behind many transparent cards is still reached by the light-space ray.
+pub const MAX_SHAFT_TRACE_LAYERS: u32 = 64;
 
 /// The shader rejects reprojects longer than this render-pixel displacement.
 pub fn motion_reprojection_rejected(delta_x: f32, delta_y: f32) -> bool {
@@ -411,14 +414,14 @@ mod gpu {
         );
         let sun = tracked_texture(
             device,
-            "raywatcher canopy sun transmittance 768",
+            "raywatcher canopy sun transmittance 1024",
             SHAFT_MAP_SIZE,
             SHAFT_MAP_SIZE,
             wgpu::TextureFormat::Rgba16Float,
         );
         let moon = tracked_texture(
             device,
-            "raywatcher canopy moon transmittance 768",
+            "raywatcher canopy moon transmittance 1024",
             SHAFT_MAP_SIZE,
             SHAFT_MAP_SIZE,
             wgpu::TextureFormat::Rgba16Float,
@@ -1408,7 +1411,7 @@ mod gpu {
                 );
                 let started = Instant::now();
                 let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                    label: Some("raywatcher canopy sun shaft map 768x768"),
+                    label: Some("raywatcher canopy sun shaft map 1024x1024"),
                     timestamp_writes: None,
                 });
                 pass.set_pipeline(&self.shaft_sun_pipeline);
@@ -1430,7 +1433,7 @@ mod gpu {
                 );
                 let started = Instant::now();
                 let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                    label: Some("raywatcher canopy moon shaft map 768x768"),
+                    label: Some("raywatcher canopy moon shaft map 1024x1024"),
                     timestamp_writes: None,
                 });
                 pass.set_pipeline(&self.shaft_moon_pipeline);
@@ -1852,9 +1855,16 @@ fn trace_shaft(origin: vec3<f32>) -> vec4<f32> {
     var transmission = 1.0;
     var first_solid = shaft.map.y;
     var t_min = 0.04;
-    for (var layer = 0u; layer < 12u; layer = layer + 1u) {
+    // Reaching the cap without finding a solid hit is not evidence of an open
+    // path. Fail closed rather than leaking sunlight through dense foliage
+    // before a building that lies farther along the same ray.
+    var layer_budget_exhausted = true;
+    for (var layer = 0u; layer < 64u; layer = layer + 1u) {
         let hit = closest_hit(origin, direction, inv_dir, t_min, shaft.map.y);
-        if hit.index == 0xffffffffu { break; }
+        if hit.index == 0xffffffffu {
+            layer_budget_exhausted = false;
+            break;
+        }
         let mask_low = bitcast<u32>(tris[hit.index].c.w);
         let mask_high = bitcast<u32>(tris[hit.index].n.w);
         let has_alpha_mask = (mask_low | mask_high) != 0u;
@@ -1877,19 +1887,25 @@ fn trace_shaft(origin: vec3<f32>) -> vec4<f32> {
             let opacity = select(material_opacity, mask_coverage, has_alpha_mask);
             transmission = transmission * (1.0 - opacity);
             t_min = hit.t + 0.08;
-            if transmission <= 0.01 { transmission = 0.0; break; }
+            if transmission <= 0.01 {
+                transmission = 0.0;
+                layer_budget_exhausted = false;
+                break;
+            }
         } else {
             first_solid = hit.t;
+            layer_budget_exhausted = false;
             break;
         }
     }
+    if layer_budget_exhausted { transmission = 0.0; }
     return vec4<f32>(clamp(transmission, 0.0, 1.0), first_solid, 0.0, 1.0);
 }
 
 @compute @workgroup_size(8, 8, 1)
 fn shaft_map_sun(@builtin(global_invocation_id) id: vec3<u32>) {
-    if id.x >= 768u || id.y >= 768u { return; }
-    let uv = (vec2<f32>(id.xy) + vec2<f32>(0.5)) / 768.0;
+    if id.x >= 1024u || id.y >= 1024u { return; }
+    let uv = (vec2<f32>(id.xy) + vec2<f32>(0.5)) / 1024.0;
     let origin = shaft.eye.xyz
         + shaft.right.xyz * ((uv.x - 0.5) * shaft.map.x)
         + shaft.up.xyz * ((uv.y - 0.5) * shaft.map.x);
@@ -1898,8 +1914,8 @@ fn shaft_map_sun(@builtin(global_invocation_id) id: vec3<u32>) {
 
 @compute @workgroup_size(8, 8, 1)
 fn shaft_map_moon(@builtin(global_invocation_id) id: vec3<u32>) {
-    if id.x >= 768u || id.y >= 768u { return; }
-    let uv = (vec2<f32>(id.xy) + vec2<f32>(0.5)) / 768.0;
+    if id.x >= 1024u || id.y >= 1024u { return; }
+    let uv = (vec2<f32>(id.xy) + vec2<f32>(0.5)) / 1024.0;
     let origin = shaft.eye.xyz
         + shaft.right.xyz * ((uv.x - 0.5) * shaft.map.x)
         + shaft.up.xyz * ((uv.y - 0.5) * shaft.map.x);
@@ -1946,7 +1962,7 @@ fn map_visibility(map_tex: texture_2d<f32>, uv: vec2<f32>, sample_depth: f32) ->
     let dim = vec2<i32>(textureDimensions(map_tex));
     // The old integer lookup produced razor-sharp one-map-texel transitions.
     // Bilinear filtering makes leaf gaps and object silhouettes blend smoothly
-    // across adjacent 768x768 shaft texels rather than snapping between them.
+    // across adjacent 1024x1024 shaft texels rather than snapping between them.
     let sample_pos = uv * vec2<f32>(dim) - vec2<f32>(0.5);
     let base = vec2<i32>(floor(sample_pos));
     let frac = fract(sample_pos);
@@ -2467,16 +2483,19 @@ mod tests {
     }
 
     #[test]
-    fn shared_celestial_visibility_maps_use_the_higher_768_square_resolution() {
-        assert_eq!(super::SHAFT_MAP_SIZE, 768);
-        assert!(gpu::CANOPY_SHADER.contains("id.x >= 768u || id.y >= 768u"));
+    fn shared_celestial_visibility_maps_use_the_higher_1024_square_resolution() {
+        assert_eq!(super::SHAFT_MAP_SIZE, 1024);
+        assert_eq!(super::MAX_SHAFT_TRACE_LAYERS, 64);
+        assert!(gpu::CANOPY_SHADER.contains("id.x >= 1024u || id.y >= 1024u"));
+        assert!(gpu::CANOPY_SHADER.contains("for (var layer = 0u; layer < 64u; layer = layer + 1u)"));
+        assert!(gpu::CANOPY_SHADER.contains("if layer_budget_exhausted { transmission = 0.0; }"));
         assert!(gpu::CANOPY_SHADER.contains("let history_weight = 0.90 * (1.0 - 0.88 * reactive)"));
         assert!(
             gpu::CANOPY_SHADER.contains("let transmittance_delta = abs(current.a - old_value.a)")
         );
         assert!(gpu::CANOPY_SHADER.contains("select(0.0001, current_depth, current_depth > 0.0)"));
         assert!(gpu::CANOPY_SHADER.contains("old_depth <= 0.0"));
-        assert!(gpu::CANOPY_SHADER.contains("/ 768.0"));
+        assert!(gpu::CANOPY_SHADER.contains("/ 1024.0"));
     }
 
     #[test]
