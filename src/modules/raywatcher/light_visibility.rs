@@ -7,7 +7,7 @@
 use glam::Vec3;
 
 /// Rebuild a light-space map once its angular drift would move the far edge
-/// by roughly half a 768-map texel (4096 units / 768 texels).
+/// by roughly 0.61 of a 1024-map texel (4096 units / 2 units per texel).
 pub(crate) const LIGHT_MAP_DIRECTION_EPSILON: f32 = 0.0003;
 pub(crate) const LIGHT_MAP_MAX_AGE_FRAMES: u32 = 2;
 
