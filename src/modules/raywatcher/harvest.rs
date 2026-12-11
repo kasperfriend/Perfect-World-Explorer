@@ -62,6 +62,13 @@ fn instance_proxy_triangle_budget(already_harvested: usize) -> usize {
         .saturating_sub(already_harvested)
         .min(MAX_INSTANCE_PROXY_TRIANGLES)
 }
+
+/// Alpha-cutout and blended cards are useful secondary occluders, but solid
+/// page faces must claim the finite page budget first so a dense canopy cannot
+/// remove the building behind it from the shared shaft BVH.
+fn page_triangle_is_solid_occluder(triangle: &crate::world_objects::RtMeshTriangle) -> bool {
+    triangle.alpha_mask == 0 && triangle.opacity.is_finite() && triangle.opacity >= 0.99
+}
 /// Maximum horizontal terrain harvest radius (world units).
 const MAX_TERRAIN_HARVEST_FAR: f32 = 2048.0;
 
@@ -618,43 +625,59 @@ impl Harvester {
                 let eff_page_budget =
                     page_occluder_triangle_budget(page_tri_budget, tree_and_other_mesh_tris);
                 let mut page_added = 0usize;
-                for tris in &page_tris {
-                    if worker_cancel.load(Ordering::Relaxed) {
-                        return;
-                    }
-                    if tris.is_empty() || page_added >= eff_page_budget {
+                let mut page_added_solid = 0usize;
+                // Two passes over the same nearby pages: retain opaque building
+                // and prop faces first, then use remaining capacity for foliage,
+                // cutout cards and genuinely blended materials. Page order remains
+                // nearest-first in both passes.
+                for solid_pass in [true, false] {
+                    if page_added >= eff_page_budget {
                         break;
                     }
-                    for (triangle_index, t) in tris.iter().enumerate() {
-                        if triangle_index & 0x3ff == 0
-                            && worker_cancel.load(Ordering::Relaxed)
-                        {
+                    for tris in &page_tris {
+                        if worker_cancel.load(Ordering::Relaxed) {
                             return;
                         }
-                        if page_added >= eff_page_budget {
+                        if tris.is_empty() || page_added >= eff_page_budget {
                             break;
                         }
-                        let t_max_x = t.a[0].max(t.b[0]).max(t.c[0]);
-                        let t_min_x = t.a[0].min(t.b[0]).min(t.c[0]);
-                        if t_max_x < min_x || t_min_x > max_x {
-                            continue;
+                        for (triangle_index, t) in tris.iter().enumerate() {
+                            if triangle_index & 0x3ff == 0
+                                && worker_cancel.load(Ordering::Relaxed)
+                            {
+                                return;
+                            }
+                            if page_added >= eff_page_budget {
+                                break;
+                            }
+                            if page_triangle_is_solid_occluder(t) != solid_pass {
+                                continue;
+                            }
+                            let t_max_x = t.a[0].max(t.b[0]).max(t.c[0]);
+                            let t_min_x = t.a[0].min(t.b[0]).min(t.c[0]);
+                            if t_max_x < min_x || t_min_x > max_x {
+                                continue;
+                            }
+                            let t_max_z = t.a[2].max(t.b[2]).max(t.c[2]);
+                            let t_min_z = t.a[2].min(t.b[2]).min(t.c[2]);
+                            if t_max_z < min_z || t_min_z > max_z {
+                                continue;
+                            }
+                            real_meshes.push(MeshTriangle {
+                                a: Vec3::from_array(t.a),
+                                b: Vec3::from_array(t.b),
+                                c: Vec3::from_array(t.c),
+                                normal: Vec3::from_array(t.normal),
+                                albedo: t.albedo,
+                                roughness: 0.72,
+                                opacity: t.opacity,
+                                alpha_mask: t.alpha_mask,
+                            });
+                            page_added += 1;
+                            if solid_pass {
+                                page_added_solid += 1;
+                            }
                         }
-                        let t_max_z = t.a[2].max(t.b[2]).max(t.c[2]);
-                        let t_min_z = t.a[2].min(t.b[2]).min(t.c[2]);
-                        if t_max_z < min_z || t_min_z > max_z {
-                            continue;
-                        }
-                        real_meshes.push(MeshTriangle {
-                            a: Vec3::from_array(t.a),
-                            b: Vec3::from_array(t.b),
-                            c: Vec3::from_array(t.c),
-                            normal: Vec3::from_array(t.normal),
-                            albedo: t.albedo,
-                            roughness: 0.72,
-                            opacity: t.opacity,
-                            alpha_mask: t.alpha_mask,
-                        });
-                        page_added += 1;
                     }
                 }
                 let before_mesh = triangles.len();
@@ -756,7 +779,7 @@ impl Harvester {
                         }
                     }
                     eprintln!(
-                        "[Raywatcher] bg_build: kinds(water={k_water}, terrain_lod={k_terrain}, real_mesh={k_mesh}, tree_proxy={k_proxy}) page_tris={page_added}/{eff_page_budget} trees(instances={real_tree_instances}, tris={real_tree_tris}, budget_skips={tree_budget_skips}, harvest_ms={tree_harvest_ms:.1}) lod_terrain_tris=[near:{}, mid:{}, far:{}, vfar:{}] real_mesh_tris={real_mesh_tris} proxy_tris={proxy_tris} total_tris={total_tris} bvh_build_ms={bvh_ms:.2} total_ms={total_ms:.2}",
+                        "[Raywatcher] bg_build: kinds(water={k_water}, terrain_lod={k_terrain}, real_mesh={k_mesh}, tree_proxy={k_proxy}) page_tris={page_added}/{eff_page_budget} solid_page_tris={page_added_solid} trees(instances={real_tree_instances}, tris={real_tree_tris}, budget_skips={tree_budget_skips}, harvest_ms={tree_harvest_ms:.1}) lod_terrain_tris=[near:{}, mid:{}, far:{}, vfar:{}] real_mesh_tris={real_mesh_tris} proxy_tris={proxy_tris} total_tris={total_tris} bvh_build_ms={bvh_ms:.2} total_ms={total_ms:.2}",
                         terrain_lod_tris[0],
                         terrain_lod_tris[1],
                         terrain_lod_tris[2],
@@ -2095,6 +2118,23 @@ mod tests {
         // A different eye at the far end of the world is a miss.
         let third = harvester.scene(config, Vec3::new(9000., 2., 0.), None, &[instance]);
         assert!(!std::sync::Arc::ptr_eq(&first, &third));
+    }
+
+    #[test]
+    fn page_triangle_priority_marks_only_unmasked_opaque_faces_as_solid() {
+        let triangle = |opacity: f32, alpha_mask: u64| crate::world_objects::RtMeshTriangle {
+            a: [0.0, 0.0, 0.0],
+            b: [1.0, 0.0, 0.0],
+            c: [0.0, 1.0, 0.0],
+            normal: [0.0, 0.0, 1.0],
+            albedo: [0.5, 0.5, 0.5],
+            opacity,
+            alpha_mask,
+        };
+        assert!(page_triangle_is_solid_occluder(&triangle(1.0, 0)));
+        assert!(!page_triangle_is_solid_occluder(&triangle(0.75, 0)));
+        assert!(!page_triangle_is_solid_occluder(&triangle(1.0, 1)));
+        assert!(!page_triangle_is_solid_occluder(&triangle(f32::NAN, 0)));
     }
 
     #[test]
