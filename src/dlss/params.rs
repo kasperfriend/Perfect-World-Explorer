@@ -496,6 +496,7 @@ impl Owned {
             self as *const Owned as *mut c_void,
             name,
             resource,
+            RESOURCE_SET_SLOT_CANDIDATES,
             POINTER_GET_SLOTS,
         )
     }
@@ -632,6 +633,7 @@ fn pointer_slot_matrix(
     object: *mut c_void,
     name: &str,
     resource: *mut c_void,
+    set_slots: [usize; 3],
     get_slots: [usize; 3],
 ) -> (Option<usize>, Vec<String>) {
     type SetPtr = unsafe extern "C" fn(*mut c_void, *const c_char, *mut c_void);
@@ -679,8 +681,8 @@ fn pointer_slot_matrix(
         }
         lines.push(format!("Set {set_slot}: {}", parts.join(", ")));
     }
-    let found = if matches.contains(&SLOT_SET_D3D12) {
-        Some(SLOT_SET_D3D12)
+    let found = if matches.contains(&set_slots[0]) {
+        Some(set_slots[0])
     } else {
         matches.first().copied()
     };
@@ -754,6 +756,17 @@ impl NgxMap {
         get_u32: Option<unsafe extern "C" fn(*mut c_void, *const c_char, *mut u32) -> u32>,
         get_void: Option<unsafe extern "C" fn(*mut c_void, *const c_char, *mut *mut c_void) -> u32>,
     ) -> Self {
+        let resource_set_candidates = if set_d3d12.is_some() {
+            vec![SLOT_SET_D3D12]
+        } else if set_void.is_some() {
+            vec![SLOT_SET_VOID]
+        } else {
+            Vec::new()
+        };
+        let resource_set_slot = resource_set_candidates
+            .first()
+            .copied()
+            .unwrap_or(usize::MAX);
         Self {
             object,
             destroy,
@@ -764,38 +777,53 @@ impl NgxMap {
             set_void,
             get_u32,
             get_void,
-            resource_set_slot: SLOT_SET_D3D12,
+            layout: None,
+            resource_set_candidates,
+            pointer_get_slots: POINTER_GET_SLOTS,
+            resource_set_slot,
         }
     }
 
-    /// NGX's own map, written through its vtable.
-    ///
-    /// The vendored DLSS 4.x build exports none of `NVSDK_NGX_Parameter_Set*`,
-    /// `…AllocateParameters`, `…GetCapabilityParameters` or `…GetParameters`
-    /// (checked against `nvngx_dlss.dll` 310.9.16's export table), so requiring
-    /// those helpers before asking Core for a map was backwards: it sent the
-    /// viewer's own table to NGX even when an NGX-owned one was available.
-    /// Filling the map through the object's own `Set` slots needs no exported
-    /// helper at all.
+    /// NGX's own map, written through its vtable after the live object proves
+    /// which of the SDK-declared or measured-reversed layouts it implements.
     #[cfg_attr(not(windows), allow(dead_code))]
     pub(crate) fn through_vtable(
         object: *mut c_void,
         destroy: Option<unsafe extern "C" fn(*mut c_void) -> u32>,
-    ) -> Self {
-        unsafe { Self::report_map_probes(object) };
-        Self {
+    ) -> Option<Self> {
+        let Some(layout) = detect_vtable_layout(object) else {
+            super::diag(
+                "[NGX] parameter map rejected: neither the SDK-declared nor the measured-reversed \
+                 Set/Get layout passed U32, I32, F32, D3D12-resource and void-pointer round trips",
+            );
+            return None;
+        };
+        let map = Self {
             object,
             destroy,
-            set_u32: unsafe { vtable_setter(object, SLOT_SET_U32) },
-            set_i32: unsafe { vtable_setter(object, SLOT_SET_I32) },
-            set_f32: unsafe { vtable_setter(object, SLOT_SET_F32) },
-            set_d3d12: unsafe { vtable_setter(object, SLOT_SET_D3D12) },
-            set_void: unsafe { vtable_setter(object, SLOT_SET_VOID) },
-            get_u32: unsafe { vtable_setter(object, SLOT_GET_U32) },
-            get_void: unsafe { vtable_setter(object, SLOT_GET_VOID) },
-            resource_set_slot: SLOT_SET_D3D12,
-        }
+            set_u32: unsafe { vtable_setter(object, layout.set_u32) },
+            set_i32: unsafe { vtable_setter(object, layout.set_i32) },
+            set_f32: unsafe { vtable_setter(object, layout.set_f32) },
+            set_d3d12: unsafe { vtable_setter(object, layout.set_d3d12) },
+            set_void: unsafe { vtable_setter(object, layout.set_void) },
+            get_u32: unsafe { vtable_getter(object, layout.get_u32) },
+            get_void: unsafe { vtable_getter(object, layout.get_void) },
+            layout: Some(layout),
+            resource_set_candidates: layout.resource_set_slots().to_vec(),
+            pointer_get_slots: layout.resource_get_slots(),
+            resource_set_slot: layout.set_d3d12,
+        };
+        super::diag(&format!(
+            "[NGX] parameter map: verified {} vtable (SetD3D12={}, GetD3D12={}, SetVoid={}, GetVoid={})",
+            layout.name,
+            layout.set_d3d12,
+            layout.get_d3d12,
+            layout.set_void,
+            layout.get_void
+        ));
+        Some(map)
     }
+
 
     /// Write one real resource pointer through every declared `Set` overload and
     /// read it back through four readers (see [`pointer_slot_matrix`]).
@@ -805,7 +833,20 @@ impl NgxMap {
         name: &str,
         resource: *mut c_void,
     ) -> (Option<usize>, Vec<String>) {
-        pointer_slot_matrix(self.object, name, resource)
+        if let Some(layout) = self.layout {
+            pointer_slot_matrix(
+                self.object,
+                name,
+                resource,
+                layout.resource_set_slots(),
+                layout.resource_get_slots(),
+            )
+        } else {
+            (
+                self.resource_set_candidates.first().copied(),
+                vec!["using NGX exported typed resource setter".to_string()],
+            )
+        }
     }
 
     /// The numeric half of the same measurement (see [`numeric_slot_matrix`]).
@@ -824,7 +865,7 @@ impl NgxMap {
     /// is known to be pointless when the map agrees with the declared order.
     #[cfg_attr(not(windows), allow(dead_code))]
     pub(crate) fn measured_pointer_slot(&self) -> Option<usize> {
-        unsafe { Self::probe_pointer_slots(self.object, std::ptr::null_mut()) }.map(|(set, _)| set)
+        self.resource_set_candidates.first().copied()
     }
 
     /// Which `Set` slot resource pointers go through.
@@ -834,7 +875,22 @@ impl NgxMap {
 
     /// Record the slot the feature accepted, so the ladder is paid once.
     pub(crate) fn set_resource_set_slot(&mut self, slot: usize) {
-        self.resource_set_slot = slot;
+        if self.resource_set_candidates.contains(&slot) {
+            self.resource_set_slot = slot;
+        }
+    }
+
+    pub(crate) fn resource_slot_ladder(&self, measured: usize) -> Vec<usize> {
+        let mut ladder = Vec::with_capacity(self.resource_set_candidates.len());
+        if self.resource_set_candidates.contains(&measured) {
+            ladder.push(measured);
+        }
+        for &slot in &self.resource_set_candidates {
+            if !ladder.contains(&slot) {
+                ladder.push(slot);
+            }
+        }
+        ladder
     }
 
     /// Find the `Set`/`Get` pair a resource pointer round-trips through.
@@ -947,7 +1003,11 @@ impl NgxMap {
     /// The diagnostic half of the `Set` ladder: it says whether NGX's map still
     /// holds the pointer that was just written, and through which reader.
     pub(crate) fn describe_pointer_gets(&self, name: &str) -> String {
-        pointer_get_report(self.object, name)
+        if self.layout.is_some() {
+            pointer_get_report(self.object, name, self.pointer_get_slots)
+        } else {
+            "pointer readers unavailable for an exported-helper map".to_string()
+        }
     }
 
     fn set_u32(&mut self, name: &str, value: u32) {
@@ -1006,10 +1066,22 @@ impl NgxMap {
         &self,
         slot: usize,
     ) -> Option<unsafe extern "C" fn(*mut c_void, *const c_char, *mut c_void)> {
+        if let Some(layout) = self.layout {
+            if slot == layout.set_d3d12 {
+                return self.set_d3d12;
+            }
+            if slot == layout.set_void {
+                return self.set_void;
+            }
+            if slot == layout.set_d3d11 {
+                return unsafe { vtable_setter(self.object, slot) };
+            }
+            return None;
+        }
         match slot {
             SLOT_SET_D3D12 => self.set_d3d12,
             SLOT_SET_VOID => self.set_void,
-            other => unsafe { vtable_setter(self.object, other) },
+            _ => None,
         }
     }
 
@@ -1145,6 +1217,12 @@ impl NgxParams {
     pub(crate) fn set_resource_set_slot(&mut self, slot: usize) {
         if let Kind::Ngx(map) = &mut self.kind {
             map.set_resource_set_slot(slot);
+        }
+    }
+    pub(crate) fn resource_slot_ladder(&self, measured: usize) -> Vec<usize> {
+        match &self.kind {
+            Kind::Owned(_) => resource_slot_ladder(measured),
+            Kind::Ngx(map) => map.resource_slot_ladder(measured),
         }
     }
 
