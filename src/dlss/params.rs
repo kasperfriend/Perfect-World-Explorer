@@ -756,10 +756,12 @@ impl NgxMap {
         get_u32: Option<unsafe extern "C" fn(*mut c_void, *const c_char, *mut u32) -> u32>,
         get_void: Option<unsafe extern "C" fn(*mut c_void, *const c_char, *mut *mut c_void) -> u32>,
     ) -> Self {
+        // Resource inputs must use SetD3d12Resource. SetVoidPointer is only
+        // for matrix/data pointers and stores a different NGX parameter type.
+        // If this core does not export the typed D3D12 helper and its vtable
+        // layout was not verified above, do not pretend SetVoid is a substitute.
         let resource_set_candidates = if set_d3d12.is_some() {
             vec![SLOT_SET_D3D12]
-        } else if set_void.is_some() {
-            vec![SLOT_SET_VOID]
         } else {
             Vec::new()
         };
