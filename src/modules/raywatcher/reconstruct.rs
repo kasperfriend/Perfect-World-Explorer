@@ -1158,16 +1158,30 @@ mod dlss_rr {
                     })
                 })
                 .count();
+            // A changed sentinel only proves that the UAV was touched. NGX
+            // can still return a successful HRESULT and write black everywhere,
+            // which used to make the viewer accept an unusable image and replace
+            // the whole world with a black frame. Require at least one sampled
+            // pixel to contain normal-range FP16 radiance as well.
+            let output_active = output_samples
+                .iter()
+                .filter(|sample| {
+                    sample.iter().any(|value| (value & 0x7fff) >= 0x0400)
+                })
+                .count();
             drop(bytes);
             readback.unmap();
 
             crate::dlss::diag(&format!(
-                "[DLSS-RR] first-frame output validation: {output_written}/{SAMPLE_COUNT} sentinel pixels overwritten; input radiance at validation points {input_active}/{SAMPLE_COUNT}"
+                "[DLSS-RR] first-frame output validation: {output_written}/{SAMPLE_COUNT} sentinel pixels overwritten; input radiance {input_active}/{SAMPLE_COUNT}; output radiance {output_active}/{SAMPLE_COUNT}"
             ));
             crate::dlss::diag(&format!(
                 "[DLSS-RR] first-frame RGB16F sample bits: input={input_samples:?}, output={output_samples:?}"
             ));
-            if output_written != SAMPLE_COUNT {
+            if output_written != SAMPLE_COUNT || output_active == 0 {
+                crate::dlss::diag(
+                    "[DLSS-RR] first-frame output is untouched or entirely black at the validation samples; rejecting this resource setter",
+                );
                 return Ok(false);
             }
             Ok(true)
