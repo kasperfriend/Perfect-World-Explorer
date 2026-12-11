@@ -83,8 +83,10 @@ independently authenticated executable versions.
   per action: an unresolved action keeps its bind pose while the remaining
   character remains spawnable.
 
-  The summed external-track results for the mapped legacy rigs in the supplied
-  diagnostics are:
+  Each of the three 1.3.x reports parses 2,486 SMD action definitions across
+  its available body rigs. Those SMD v5/v6 rigs carry embedded tracks: external
+  STCK references and missing external tracks are both zero. The later
+  external-track results for the mapped legacy rigs are:
 
   | `elements.data` | External references | Loaded | Missing / invalid |
   |---:|---:|---:|---:|
@@ -93,22 +95,23 @@ independently authenticated executable versions.
   | v127 | 10,187 | 10,153 | 34 |
   | v159 | 10,935 | 10,899 | 36 |
   | v268 | 12,328 | 12,279 | 49 |
-  | v340 | 12,441 | 12,337 | 104 |
-  | v402 | 13,008 | 12,904 | 104 |
-  | v531 | 13,008 | 12,911 | 97 |
-  | v585 | 13,043 | 12,173 | 870 |
+  | v340 | 12,441 | 12,334 | 107 |
+  | v402 | 13,008 | 12,901 | 107 |
+  | v531 | 13,008 | 12,908 | 100 |
+  | v585 | 13,043 | 12,171 | 872 |
 
   The 1.8.4/v585 Blademaster Female is the standout failure: **0 of 778**
-  external references loaded in the supplied report, even though its body rig
-  and drawable meshes prepare successfully. The archive contains 194,456
-  `.stck` members, so this is not a general absence of animation files. The
-  manifest exposed a dangerous false match: an action requested from
-  `tcks_武侠女` was being borrowed from the sibling `tcks_武侠女ex` folder.
-  The two folders are separate rig variants; basename uniqueness at class
-  scope is not proof of animation compatibility.
+  external references loaded, even though its body rig and drawable meshes
+  prepare successfully. The new report identifies all 778 as requests for
+  `tcks_武侠女` whose only same-basename candidates are in the sibling
+  `tcks_武侠女ex` folder. These are different rigs: the selected
+  `武侠女.ecm` skeleton has 41 joints, while `武侠女ex.ecm` has 139.
+  The alternate rig can load its own actions, but those clips are not safe
+  substitutes for the 41-joint base rig. The 194,456 archive `.stck` members
+  therefore do not imply that every action reference is compatible.
 
-  Character-rig resolution is now deliberately stricter: exact archive/loose
-  path first, then a unique fallback only inside the same
+  Character-rig resolution is deliberately strict: exact archive/loose path
+  first, then a unique fallback only inside the same
   `models/players/形象/<character>/tcks_*` directory leaf. Character-rig
   lookups no longer use a directory+filename suffix from another character or
   a globally unique basename from another class/face rig. Those candidates are
@@ -116,15 +119,18 @@ independently authenticated executable versions.
   Non-character STCK lookups retain their suffix/global fallback. The STCK
   parser still validates the track data and exact joint count after lookup.
 
-  The new manifest adds each failed action's actual read/parse/validation
-  error from `ModelAsset`, rather than collapsing all failures into
-  `missing-or-invalid`. STCK parser diagnostics now include the bone-track ID
-  and track index, position/rotation channel, byte offset, and (for invalid
-  key-time order) the adjacent key indexes and values. Joint-range errors
-  include the offending track ID and skeleton joint count. The action row also
-  includes the SMD action name. A fresh report from the current branch is
-  required to measure the post-fix result; the uploaded manifest is the
-  evidence for the false-match diagnosis, not a post-fix recovery count.
+  The newly supplied post-fix manifest confirms that all 778 v585 base-female
+  action rows are labelled `unsafe cross-rig basename candidate rejected` and
+  retain the rejected `tcks_武侠女ex` path. They account for 778 of the 872
+  missing/invalid actions in that client; the other 94 are failures elsewhere
+  in the mapped profiles. The manifest also records each failed action's
+  actual read/parse/validation error from `ModelAsset`, rather than
+  collapsing every failure into `missing-or-invalid`. STCK parser diagnostics
+  include the bone-track ID and track index, position/rotation channel, byte
+  offset, and (for invalid key-time order) the adjacent key indexes and values.
+  Joint-range errors include the offending track ID and skeleton joint count.
+  The action row preserves the SMD action name. This is a post-fix measurement,
+  not merely the original false-match diagnosis.
 
 - **Catalogue-dependent equipment:** the newly supplied v10 (`1.3.1`) raw
   binary now passes a complete 119-section walk to exact EOF, including 3,325
@@ -142,7 +148,7 @@ independently authenticated executable versions.
   as the next table's count. The v70 file also matches a names-only v70 layout
   structurally; when candidates both reach EOF, the parser prefers the one
   with more explicit field mappings and still rejects equal-coverage
-  disagreements. v13/v85/v127 still need equivalent raw-file validation.
+  disagreements. The supplied v13, v85 and v127 binaries now also pass their own revision-specific CountOnly walks to exact EOF (119, 169 and 197 tables respectively); these layouts are not interchangeable.
   The TALK_PROC correction is a separate structural fix, and these raw files
   do not validate every regional client that reports the same revision.
   The v268, v402 and v585 uploads have bounded, version-specific catalogue
