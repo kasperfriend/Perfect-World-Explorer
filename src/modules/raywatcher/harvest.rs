@@ -597,9 +597,9 @@ impl Harvester {
                 // The budget reserves explicit headroom for both nearby buildings
                 // and the later ground mesh, instead of letting dense terrain consume
                 // the space that should have held solid architecture.
-                // The shared 2048-unit map is centred on the camera, giving
-                // a +/-1024-unit horizontal half-span for building occluders.
-                let cull_r = far.clamp(512.0, 1024.0);
+                // The 2048-unit light-map square has a 1448-unit diagonal
+                // radius; include its corners in the page-triangle cull.
+                let cull_r = far.clamp(512.0, 1448.2);
                 let min_x = eye.x - cull_r;
                 let max_x = eye.x + cull_r;
                 let min_z = eye.z - cull_r;
