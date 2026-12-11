@@ -935,14 +935,14 @@ mod dlss_rr {
                 usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
                 mapped_at_creation: false,
             });
-            let mut encoder =
-                device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                    label: Some("dlss-rr first-frame output validation"),
-                });
+            let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("dlss-rr first-frame output validation"),
+            });
 
             let (in_width, in_height) = self.input_extent;
             let (out_width, out_height) = self.output_extent;
-            for (index, (grid_x, grid_y)) in RR_VALIDATION_SAMPLE_POSITIONS.into_iter().enumerate() {
+            for (index, (grid_x, grid_y)) in RR_VALIDATION_SAMPLE_POSITIONS.into_iter().enumerate()
+            {
                 let input_x = (in_width.saturating_mul(grid_x) / 4).min(in_width - 1);
                 let input_y = (in_height.saturating_mul(grid_y) / 4).min(in_height - 1);
                 let output_x = (out_width.saturating_mul(grid_x) / 4).min(out_width - 1);
@@ -1000,9 +1000,7 @@ mod dlss_rr {
             });
             device
                 .poll(wgpu::PollType::wait_indefinitely())
-                .map_err(|error| {
-                    format!("DLSS RR output validation GPU poll failed: {error:?}")
-                })?;
+                .map_err(|error| format!("DLSS RR output validation GPU poll failed: {error:?}"))?;
             receiver
                 .recv()
                 .map_err(|error| format!("DLSS RR output validation channel failed: {error}"))?
@@ -1202,10 +1200,9 @@ mod dlss_rr {
             // all Set overloads cannot leave a wrongly tagged feature input.
             if self.frame_index == 0 {
                 const RESOURCE_PROBE_KEY: &str = "NGX.Viewer.DLSSRR.ResourceProbe";
-                let (measured, lines) = self.params.resource_slot_matrix(
-                    RESOURCE_PROBE_KEY,
-                    rt_inputs[0] as *mut c_void,
-                );
+                let (measured, lines) = self
+                    .params
+                    .resource_slot_matrix(RESOURCE_PROBE_KEY, rt_inputs[0] as *mut c_void);
                 for line in lines {
                     crate::dlss::diag(&format!("[DLSS-RR]   {line}"));
                 }
@@ -1228,7 +1225,8 @@ mod dlss_rr {
             };
             if ladder.is_empty() {
                 return Err(
-                    "DLSS Ray Reconstruction disabled: NGX map exposes no verified resource setter".to_string(),
+                    "DLSS Ray Reconstruction disabled: NGX map exposes no verified resource setter"
+                        .to_string(),
                 );
             }
 
