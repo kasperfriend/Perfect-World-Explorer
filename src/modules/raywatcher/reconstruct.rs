@@ -1008,7 +1008,9 @@ mod dlss_rr {
                 .map_err(|error| format!("DLSS RR output validation channel failed: {error}"))?
                 .map_err(|error| format!("DLSS RR output validation readback failed: {error}"))?;
 
-            let bytes = slice.get_mapped_range();
+            let bytes = slice.get_mapped_range().map_err(|error| {
+                format!("DLSS RR output validation buffer mapping failed: {error:?}")
+            })?;
             let sample_has_signal = |sample: usize| {
                 // The textures are RGBA16F. Ignore sign-only zero and values
                 // below the smallest normal half float; these are not visible
@@ -1921,12 +1923,9 @@ mod dlss_rr_guide_contract_tests {
         let source = include_str!("reconstruct.rs");
         assert!(source.contains("d12::D3D12_RESOURCE_STATE_COPY_DEST,\n                    wgpu::TextureUses::COPY_DST,"));
         assert!(source.contains("self.initialize_first_frame_validation_pixels(queue);"));
-        assert_eq!(
-            source
-                .matches("let out_wgpu_state = if self.frame_index == 0")
-                .count(),
-            2
-        );
+        let output_state_assignment =
+            ["let out_wgpu_state = ", "if self.frame_index == 0"].concat();
+        assert_eq!(source.matches(&output_state_assignment).count(), 2);
         assert!(source.contains("if output_active == 0"));
     }
     #[test]
