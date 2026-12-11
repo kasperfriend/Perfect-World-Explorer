@@ -1169,8 +1169,7 @@ fn static_visibility(map_tex:texture_2d<f32>,uv:vec2<f32>,depth:f32,angular_radi
   let dim=vec2<i32>(textureDimensions(map_tex));
   let pos=uv*vec2<f32>(dim)-vec2<f32>(0.5);
   let base=vec2<i32>(floor(pos));let f=fract(pos);
-  var average=0.0;var weight_sum=0.0;var penumbra=0.0;
-  var lowest=1.0;var highest=0.0;
+  var average=0.0;var second_moment=0.0;var weight_sum=0.0;var penumbra=0.0;
   for(var y=0;y<=1;y=y+1){for(var x=0;x<=1;x=x+1){
    let raw_coord=base+vec2<i32>(x,y);
    let w=select(1.0-f.x,f.x,x==1)*select(1.0-f.y,f.y,y==1);
@@ -1180,16 +1179,14 @@ fn static_visibility(map_tex:texture_2d<f32>,uv:vec2<f32>,depth:f32,angular_radi
    if(all(raw_coord>=vec2<i32>(0))&&all(raw_coord<dim)){
     let d=textureLoad(map_tex,raw_coord,0);
     let vis=static_tap_visibility(d,depth);
-    average+=vis*w;lowest=min(lowest,vis);highest=max(highest,vis);
+    average+=vis*w;second_moment+=vis*vis*w;
     let blocker_gap=select(max(d.y-depth,0.0),0.0,d.y>=p.config.y);
     let penumbra_texels=blocker_gap*angular_radius*f32(dim.x)/p.config.x;
     penumbra+=smoothstep(0.5,3.0,penumbra_texels)*w;
-   }else{
-    lowest=0.0;
    }
   }}
   let filtered_visibility=select(0.0,average/max(weight_sum,1e-5),weight_sum>0.0);
-  let contrast=highest-lowest;
+  let contrast=sqrt(max(second_moment/max(weight_sum,1e-5)-filtered_visibility*filtered_visibility,0.0));
   let penumbra_factor=select(0.0,penumbra/max(weight_sum,1e-5),weight_sum>0.0);
   let fade=footprint_fade(uv,dim);
   return vec3<f32>(filtered_visibility*fade,contrast*fade,penumbra_factor*fade);
@@ -1200,7 +1197,7 @@ fn dynamic_visibility(tex:texture_depth_2d,uv:vec2<f32>,depth:f32,angular_radius
   if(any(uv<vec2<f32>(0.0))||any(uv>vec2<f32>(1.0))){return vec3<f32>(0.0,0.0,0.0);}
   let dim=vec2<i32>(textureDimensions(tex));let pos=uv*vec2<f32>(dim)-vec2<f32>(0.5);
   let base=vec2<i32>(floor(pos));let f=fract(pos);
-  var average=0.0;var weight_sum=0.0;var lowest=1.0;var highest=0.0;var penumbra=0.0;
+  var average=0.0;var second_moment=0.0;var weight_sum=0.0;var penumbra=0.0;
   for(var y=0;y<=1;y=y+1){for(var x=0;x<=1;x=x+1){
    let raw_coord=base+vec2<i32>(x,y);
    let w=select(1.0-f.x,f.x,x==1)*select(1.0-f.y,f.y,y==1);
@@ -1208,16 +1205,14 @@ fn dynamic_visibility(tex:texture_depth_2d,uv:vec2<f32>,depth:f32,angular_radius
    if(all(raw_coord>=vec2<i32>(0))&&all(raw_coord<dim)){
     let stored_depth=textureLoad(tex,raw_coord,0);
     let vis=dynamic_tap_visibility(stored_depth,depth);
-    average+=vis*w;lowest=min(lowest,vis);highest=max(highest,vis);
+    average+=vis*w;second_moment+=vis*vis*w;
     let blocker_gap=select(max(stored_depth*p.config.y-depth,0.0),0.0,stored_depth>=1.0);
     let penumbra_texels=blocker_gap*angular_radius*f32(dim.x)/p.config.x;
     penumbra+=smoothstep(0.5,3.0,penumbra_texels)*w;
-   }else{
-    lowest=0.0;
    }
   }}
   let filtered_visibility=select(0.0,average/max(weight_sum,1e-5),weight_sum>0.0);
-  let contrast=highest-lowest;
+  let contrast=sqrt(max(second_moment/max(weight_sum,1e-5)-filtered_visibility*filtered_visibility,0.0));
   let penumbra_factor=select(0.0,penumbra/max(weight_sum,1e-5),weight_sum>0.0);
   let fade=footprint_fade(uv,dim);
   return vec3<f32>(filtered_visibility*fade,contrast*fade,penumbra_factor*fade);
@@ -1324,7 +1319,7 @@ fn godray_march(@builtin(global_invocation_id) id:vec3<u32>){
    // No scattering is added in uniformly clear air. A shaft needs an actual
    // visibility transition around an occluder; this keeps the volume from
    // turning into world-wide atmospheric fog.
-   let edge_support=smoothstep(0.12,0.40,contrast);
+   let edge_support=smoothstep(0.44,0.50,contrast);
    let sharp=vis*edge_support;
    let mid=vis*edge_support;
    let broad=vis*edge_support;
@@ -1352,7 +1347,7 @@ fn godray_march(@builtin(global_invocation_id) id:vec3<u32>){
    // No scattering is added in uniformly clear air. A shaft needs an actual
    // visibility transition around an occluder; this keeps the volume from
    // turning into world-wide atmospheric fog.
-   let edge_support=smoothstep(0.12,0.40,contrast);
+   let edge_support=smoothstep(0.44,0.50,contrast);
    let sharp=vis*edge_support;
    let mid=vis*edge_support;
    let broad=vis*edge_support;
@@ -1490,7 +1485,7 @@ mod tests {
     use super::*;
 
     fn scattering_visibility(vis: f32, contrast: f32) -> f32 {
-        let edge_support = smoothstep(0.12, 0.40, contrast.clamp(0.0, 1.0));
+        let edge_support = smoothstep(0.44, 0.50, contrast.clamp(0.0, 1.0));
         vis.clamp(0.0, 1.0) * edge_support
     }
 
@@ -1600,10 +1595,18 @@ mod tests {
         assert!(!gpu::MARCH_SHADER.contains("mix(filtered_average,nearest"));
         assert_eq!(
             gpu::MARCH_SHADER
-                .matches("let edge_support=smoothstep(0.12,0.40,contrast);")
+                .matches("let edge_support=smoothstep(0.44,0.50,contrast);")
                 .count(),
             2
         );
+        assert_eq!(
+            gpu::MARCH_SHADER
+                .matches("let contrast=sqrt(max(second_moment/max(weight_sum,1e-5)-filtered_visibility*filtered_visibility,0.0));")
+                .count(),
+            2,
+            "static and dynamic visibility both use the same weighted-variance edge metric"
+        );
+        assert!(!gpu::MARCH_SHADER.contains("let contrast=highest-lowest;"));
         assert_eq!(
             gpu::MARCH_SHADER.matches("let sharp=vis*edge_support;").count(),
             2
@@ -1696,9 +1699,10 @@ mod tests {
     #[test]
     fn clear_volume_has_no_scattering_and_coherent_edges_keep_the_beams() {
         assert_eq!(scattering_visibility(1.0, 0.0), 0.0);
-        assert_eq!(scattering_visibility(0.0, 1.0), 0.0);
-        assert!(scattering_visibility(1.0, 0.25) > 0.0);
-        assert_eq!(scattering_visibility(1.0, 1.0), 1.0);
+        assert_eq!(scattering_visibility(0.0, 0.5), 0.0);
+        assert_eq!(scattering_visibility(1.0, 0.25), 0.0);
+        assert!(scattering_visibility(1.0, 0.46) > 0.0);
+        assert_eq!(scattering_visibility(1.0, 0.5), 1.0);
     }
 
     #[test]
@@ -1826,6 +1830,23 @@ mod tests {
         assert_eq!(moon_source_illumination(false), 0.0);
         assert!(relative_radiance_change(Vec3::ZERO, Vec3::ZERO).abs() < 1.0e-6);
         assert!(relative_radiance_change(Vec3::ZERO, Vec3::splat(0.2)) > 0.9);
+    }
+
+    #[test]
+    fn four_tap_variance_rejects_an_isolated_visibility_texel() {
+        let visibility_contrast = |samples: [f32; 4]| {
+            let mean = samples.iter().sum::<f32>() * 0.25;
+            let second_moment = samples.iter().map(|v| v * v).sum::<f32>() * 0.25;
+            (second_moment - mean * mean).max(0.0).sqrt()
+        };
+        let isolated = visibility_contrast([1.0, 1.0, 1.0, 0.0]);
+        let coherent_edge = visibility_contrast([1.0, 1.0, 0.0, 0.0]);
+        assert!((isolated - 0.4330127).abs() < 1.0e-5);
+        assert!((coherent_edge - 0.5).abs() < 1.0e-6);
+        assert!(
+            scattering_visibility(1.0, isolated) < scattering_visibility(1.0, coherent_edge),
+            "one isolated tap must not produce the same beam support as a coherent split"
+        );
     }
 
     #[test]
