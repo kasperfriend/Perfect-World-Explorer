@@ -1570,7 +1570,7 @@ mod dlss_rr {
             }
 
             if !feature_completed {
-                if !DUMPED_RR_NGX_LOGS.swap(true, Ordering::Relaxed) {
+                if !super::DUMPED_RR_NGX_LOGS.swap(true, std::sync::atomic::Ordering::Relaxed) {
                     crate::dlss::loader::dump_ngx_log_files();
                 }
                 if successful_but_unwritten > 0 {
