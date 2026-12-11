@@ -44,8 +44,8 @@ impl GodRayQuality {
     pub const fn steps(self) -> u32 {
         match self {
             Self::Low => 16,
-            Self::Medium => 32,
-            Self::High => 48,
+            Self::Medium => 24,
+            Self::High => 32,
         }
     }
     /// Low retains 75% linear pixel coverage; Medium and High run full
@@ -1532,8 +1532,8 @@ mod tests {
     #[test]
     fn quality_steps() {
         assert_eq!(GodRayQuality::Low.steps(), 16);
-        assert_eq!(GodRayQuality::Medium.steps(), 32);
-        assert_eq!(GodRayQuality::High.steps(), 48);
+        assert_eq!(GodRayQuality::Medium.steps(), 24);
+        assert_eq!(GodRayQuality::High.steps(), 32);
         assert_eq!(GodRayQuality::Low.resolution_scale(), 0.75);
         assert_eq!(GodRayQuality::Medium.resolution_scale(), 1.0);
         assert_eq!(GodRayQuality::High.resolution_scale(), 1.0);
