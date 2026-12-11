@@ -989,7 +989,7 @@ fn push_instances(
         .iter()
         .enumerate()
         .filter(|(_, instance)| {
-            instance.half.min_element() >= config.min_instance_size * 0.5
+            instance.half.max_element() >= config.min_instance_size * 0.5
                 && instance.half.max_element() > 0.
         })
         .map(|(index, instance)| {
@@ -1560,7 +1560,7 @@ fn push_instances_chunked_cancellable(
         if index & 0x3ff == 0 && harvest_cancelled(cancel) {
             return None;
         }
-        if inst.half.min_element() < config.min_instance_size * 0.5
+        if inst.half.max_element() < config.min_instance_size * 0.5
             || inst.half.max_element() <= 0.0
         {
             continue;
@@ -2019,6 +2019,35 @@ mod tests {
             .is_some());
         // And the ground faces the sky, which is what the shading normal is for.
         assert!(hit.normal.y > 0.9, "{hit:?}");
+    }
+
+    #[test]
+    fn thin_building_proxy_is_retained_and_occludes_light() {
+        let mut harvester = Harvester::new();
+        let wall = InstanceProxy {
+            centre: Vec3::new(0.0, 5.0, 0.0),
+            half: Vec3::new(0.12, 5.0, 6.0),
+            albedo: [0.55, 0.52, 0.48],
+            yaw: 0.0,
+        };
+        let tiny_clutter = InstanceProxy {
+            centre: Vec3::new(100.0, 0.0, 0.0),
+            half: Vec3::splat(0.1),
+            albedo: [0.2, 0.5, 0.2],
+            yaw: 0.0,
+        };
+        let scene = harvester.scene(
+            HarvestConfig::default(),
+            Vec3::new(0.0, 5.0, 20.0),
+            None,
+            &[wall, tiny_clutter],
+        );
+        assert_eq!(harvester.instances, 1, "thin walls must survive the size filter");
+        assert_eq!(scene.triangle_count(), 12);
+        assert!(
+            scene.closest_hit(Vec3::new(0.0, 5.0, 20.0), Vec3::NEG_Z, 0.0, 100.0).is_some(),
+            "a ray through the thin wall must hit its proxy"
+        );
     }
 
     #[test]
