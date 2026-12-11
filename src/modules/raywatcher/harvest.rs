@@ -37,23 +37,26 @@ pub const KIND_PROXY: f32 = 4.0;
 /// `RayTriangle` records alone, before nodes/materials) so extreme `ray_length`
 /// values cannot exceed the GPU storage-buffer budget.
 pub const MAX_SCENE_TRIANGLES: usize = 1_200_000;
-/// Scene-build quotas protect each occluder class. Keep a dedicated reserve
-/// for placement proxies: some building shells/props do not have resident BMD
-/// page triangles, so dropping proxies at the hard scene cap makes them
-/// invisible to the shaft BVH even while the raster scene still draws them.
-const MAX_PAGE_OCCLUDER_TRIANGLES: usize = 680_000;
+/// Scene-build quotas protect each occluder class. Page meshes can use the
+/// full non-tree/non-terrain allowance when no placement proxies are supplied;
+/// a proxy reserve is taken only for callers that actually pass proxies.
+const MAX_PAGE_OCCLUDER_TRIANGLES: usize = 820_000;
 const MAX_TREE_OCCLUDER_TRIANGLES: usize = 160_000;
 const MAX_TERRAIN_OCCLUDER_TRIANGLES: usize = 220_000;
 const MAX_INSTANCE_PROXY_TRIANGLES: usize = 140_000;
 
-fn page_occluder_triangle_budget(requested: usize, already_harvested: usize) -> usize {
+fn page_occluder_triangle_budget(
+    requested: usize,
+    already_harvested: usize,
+    proxy_reserve: usize,
+) -> usize {
     requested
         .min(MAX_PAGE_OCCLUDER_TRIANGLES)
         .min(
             MAX_SCENE_TRIANGLES
                 .saturating_sub(already_harvested)
                 .saturating_sub(MAX_TERRAIN_OCCLUDER_TRIANGLES)
-                .saturating_sub(MAX_INSTANCE_PROXY_TRIANGLES),
+                .saturating_sub(proxy_reserve.min(MAX_INSTANCE_PROXY_TRIANGLES)),
         )
 }
 
@@ -622,8 +625,16 @@ impl Harvester {
                 let min_z = eye.z - cull_r;
                 let max_z = eye.z + cull_r;
                 let tree_and_other_mesh_tris = real_meshes.len();
-                let eff_page_budget =
-                    page_occluder_triangle_budget(page_tri_budget, tree_and_other_mesh_tris);
+                let proxy_reserve = if instances.is_empty() {
+                    0
+                } else {
+                    MAX_INSTANCE_PROXY_TRIANGLES
+                };
+                let eff_page_budget = page_occluder_triangle_budget(
+                    page_tri_budget,
+                    tree_and_other_mesh_tris,
+                    proxy_reserve,
+                );
                 let mut page_added = 0usize;
                 let mut page_added_solid = 0usize;
                 // Two passes over the same nearby pages: retain opaque building
@@ -717,7 +728,11 @@ impl Harvester {
                 }
 
                 let before_proxy = triangles.len();
-                let proxy_triangle_budget = instance_proxy_triangle_budget(triangles.len());
+                let proxy_triangle_budget = if instances.is_empty() {
+                    0
+                } else {
+                    instance_proxy_triangle_budget(triangles.len())
+                };
                 let Some(instance_count) = push_instances_chunked_cancellable(
                     &mut triangles,
                     &mut materials,
@@ -2138,21 +2153,26 @@ mod tests {
     }
 
     #[test]
-    fn scene_budget_reserves_space_for_buildings_terrain_and_instance_proxies() {
-        assert_eq!(page_occluder_triangle_budget(900_000, 160_000), 680_000);
-        assert_eq!(page_occluder_triangle_budget(900_000, 400_000), 440_000);
-        assert_eq!(page_occluder_triangle_budget(900_000, 1_000_000), 0);
-        assert_eq!(page_occluder_triangle_budget(100_000, 160_000), 100_000);
+    fn scene_budget_preserves_page_capacity_when_proxies_are_not_used() {
+        assert_eq!(page_occluder_triangle_budget(900_000, 160_000, 0), 820_000);
+        assert_eq!(page_occluder_triangle_budget(900_000, 160_000, 140_000), 680_000);
+        assert_eq!(page_occluder_triangle_budget(900_000, 400_000, 140_000), 440_000);
+        assert_eq!(page_occluder_triangle_budget(900_000, 1_000_000, 140_000), 0);
+        assert_eq!(page_occluder_triangle_budget(100_000, 160_000, 0), 100_000);
 
         assert_eq!(instance_proxy_triangle_budget(1_060_000), 140_000);
         assert_eq!(instance_proxy_triangle_budget(1_150_000), 50_000);
         assert_eq!(instance_proxy_triangle_budget(MAX_SCENE_TRIANGLES), 0);
 
-        let maximum_reserved = MAX_TREE_OCCLUDER_TRIANGLES
+        let no_proxy_maximum = MAX_TREE_OCCLUDER_TRIANGLES
             + MAX_PAGE_OCCLUDER_TRIANGLES
+            + MAX_TERRAIN_OCCLUDER_TRIANGLES;
+        assert_eq!(no_proxy_maximum, MAX_SCENE_TRIANGLES);
+        let proxy_maximum = MAX_TREE_OCCLUDER_TRIANGLES
+            + (MAX_PAGE_OCCLUDER_TRIANGLES - MAX_INSTANCE_PROXY_TRIANGLES)
             + MAX_TERRAIN_OCCLUDER_TRIANGLES
             + MAX_INSTANCE_PROXY_TRIANGLES;
-        assert_eq!(maximum_reserved, MAX_SCENE_TRIANGLES);
+        assert_eq!(proxy_maximum, MAX_SCENE_TRIANGLES);
     }
 
     #[test]
