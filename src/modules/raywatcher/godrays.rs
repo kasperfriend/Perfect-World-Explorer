@@ -187,6 +187,13 @@ pub fn source_direction_enabled(visible: bool, direction: Vec3, moon: bool) -> b
         && source_enabled(visible, direction.y, moon)
 }
 
+/// Celestial volumetric scattering is meaningful only when its matching
+/// light-space occlusion map exists. Treating a missing map as fully lit turns
+/// the complete integration volume into an unshadowed haze layer.
+pub fn source_visibility_enabled(source_visible: bool, map_valid: bool) -> bool {
+    source_visible && map_valid
+}
+
 /// Prefer the native Sun-disc direction. If the ephemeris could not produce a
 /// usable Sun vector, fall back to the renderer's active directional light
 /// only when no Moon is currently selected and that light is clearly daytime.
@@ -691,7 +698,7 @@ mod gpu {
                 frame.sun.direction,
                 frame.sun.intensity,
             );
-            let sun_on = sun_source.is_some();
+            let sun_source_visible = sun_source.is_some();
             let (sun_geometry_direction, sun_fallback) = sun_source.unwrap_or((
                 frame.celestial_shafts.sun_direction.normalize_or_zero(),
                 false,
@@ -705,33 +712,39 @@ mod gpu {
                 frame.eye,
                 moon_geometry_direction,
             );
-            let moon_on = settings.godrays_moon_enabled
+            let moon_source_visible = settings.godrays_moon_enabled
                 && source_direction_enabled(
                     frame.celestial_shafts.moon_visible,
                     moon_geometry_direction,
                     true,
                 );
+
+            // A cached map is valid only for the exact light direction that
+            // generated it. Without that map we cannot distinguish a shaft
+            // from unoccluded atmospheric scattering, so that source stays off.
+            let sun_cached_transform = visibility
+                .sun_transform
+                .filter(|map| map.direction.dot(sun_geometry_direction) > 0.99999);
+            let moon_cached_transform = visibility
+                .moon_transform
+                .filter(|map| map.direction.dot(moon_geometry_direction) > 0.99999);
+            let sun_visibility_map_valid = sun_cached_transform.is_some();
+            let moon_visibility_map_valid = moon_cached_transform.is_some();
+            let sun_on = source_visibility_enabled(sun_source_visible, sun_visibility_map_valid);
+            let moon_on =
+                source_visibility_enabled(moon_source_visible, moon_visibility_map_valid);
             let sources = (sun_on, moon_on);
             if !sun_on && !moon_on {
-                self.previous_view_projection = None;
+                self.invalidate_history();
                 self.previous_sources = Some(sources);
                 if frame.frame % 60 == 0 {
                     let diagnostic = format!(
-                        "[Raywatcher][GodRays] SOURCE_GATED frame={} native_sun_visible={} tracked_sun=({:.3},{:.3},{:.3}) active_light=({:.3},{:.3},{:.3}) active_light_intensity={:.3} moon_visible={} moon_dir=({:.3},{:.3},{:.3}) moon_enabled={}",
+                        "[Raywatcher][GodRays] SOURCE_GATED frame={} sun_source={} sun_map={} moon_source={} moon_map={} reason=no_matching_visibility_map",
                         frame.frame,
-                        frame.celestial_shafts.sun_visible,
-                        frame.celestial_shafts.sun_direction.x,
-                        frame.celestial_shafts.sun_direction.y,
-                        frame.celestial_shafts.sun_direction.z,
-                        frame.sun.direction.x,
-                        frame.sun.direction.y,
-                        frame.sun.direction.z,
-                        frame.sun.intensity,
-                        frame.celestial_shafts.moon_visible,
-                        moon_geometry_direction.x,
-                        moon_geometry_direction.y,
-                        moon_geometry_direction.z,
-                        settings.godrays_moon_enabled
+                        sun_source_visible,
+                        sun_visibility_map_valid,
+                        moon_source_visible,
+                        moon_visibility_map_valid
                     );
                     eprintln!("{diagnostic}");
                     crate::diagnostics::emit(
@@ -741,21 +754,6 @@ mod gpu {
                 }
                 return;
             }
-            // A shared map is used only when CanopyFogGpu actually generated
-            // it for this light. A missing CPU BVH must not suppress god rays:
-            // in that case the volume still scatters, but assumes unoccluded
-            // celestial light instead of sampling an uninitialised texture.
-            // A cached transform is valid only for the direction that generated
-            // its map. A stale map from the previous celestial source must not
-            // suppress the unoccluded fallback for a newly selected source.
-            let sun_cached_transform = visibility
-                .sun_transform
-                .filter(|map| map.direction.dot(sun_geometry_direction) > 0.99999);
-            let moon_cached_transform = visibility
-                .moon_transform
-                .filter(|map| map.direction.dot(moon_geometry_direction) > 0.99999);
-            let sun_visibility_map_valid = sun_cached_transform.is_some();
-            let moon_visibility_map_valid = moon_cached_transform.is_some();
             let sun_transform = sun_cached_transform.unwrap_or(sun_candidate);
             let moon_transform = moon_cached_transform.unwrap_or(moon_candidate);
             let (hw, hh) = self.march_extent;
@@ -803,7 +801,7 @@ mod gpu {
                     // Keep the lower medium boundary below the camera instead of
                     // assuming every PW zone uses the same world-space elevation.
                     frame.eye.y - settings.godrays_medium_height * 0.35,
-                    0.60,
+                    0.82,
                 ],
                 scattering: [
                     lunar_illumination,
@@ -1255,11 +1253,11 @@ fn godray_march(@builtin(global_invocation_id) id:vec3<u32>){
  // medium penumbrae, and a restrained broad halo. Their mix broadens with
  // camera-to-sample distance while view transmittance attenuates distant light.
  let sun_phase_primary=min(hg(sun_cos,p.medium.w)*12.5663706,3.0);
- let sun_phase_mid=min(hg(sun_cos,0.48)*12.5663706,2.0);
- let sun_phase_broad=min(hg(sun_cos,0.18)*12.5663706,1.25);
- let moon_phase_primary=min(hg(moon_cos,0.48)*12.5663706,3.0);
- let moon_phase_mid=min(hg(moon_cos,0.30)*12.5663706,2.0);
- let moon_phase_broad=min(hg(moon_cos,0.12)*12.5663706,1.25);
+ let sun_phase_mid=min(hg(sun_cos,0.68)*12.5663706,2.0);
+ let sun_phase_broad=min(hg(sun_cos,0.45)*12.5663706,1.25);
+ let moon_phase_primary=min(hg(moon_cos,0.72)*12.5663706,3.0);
+ let moon_phase_mid=min(hg(moon_cos,0.55)*12.5663706,2.0);
+ let moon_phase_broad=min(hg(moon_cos,0.35)*12.5663706,1.25);
  let lunar_illumination=p.scattering.x;
  let sun_horizon=smoothstep(0.02,0.08,p.sun_dir.y);
  let moon_horizon=smoothstep(0.03,0.13,p.moon_dir.y);
@@ -1314,7 +1312,7 @@ fn godray_march(@builtin(global_invocation_id) id:vec3<u32>){
   if(p.quality.z!=0u){
    let suv=sun_uv_origin+sun_uv_step*t;
    let d=sun_depth_origin+sun_depth_step*t;
-   var static_data=vec3<f32>(1.0,0.0,0.0);
+   var static_data=vec3<f32>(0.0,0.0,0.0);
    if(p.flags.y!=0u){static_data=static_visibility(sun_map,suv,d,p.scattering.z);}
    var dynamic_data=vec3<f32>(1.0,0.0,0.0);
    if(p.flags.x!=0u&&p.flags.y!=0u){dynamic_data=dynamic_visibility(dynamic_sun,suv,d,p.scattering.z);}
@@ -1325,13 +1323,15 @@ fn godray_march(@builtin(global_invocation_id) id:vec3<u32>){
    // become haze. Contrast strengthens coherent blocker edges without gating
    // away scattering in uniformly lit openings; fully shadowed samples remain dark.
    let edge_support=smoothstep(0.035,0.20,contrast);
-   let sharp=vis*mix(0.55,1.0,edge_support);
-   let mid=vis*mix(0.70,1.0,edge_support);
-   let broad=vis*mix(0.85,1.0,edge_support);
+   // Keep only a faint forward-scattering floor in uniformly clear volume.
+   // Stronger light is concentrated around coherent visibility boundaries.
+   let sharp=vis*mix(0.08,1.0,edge_support);
+   let mid=vis*mix(0.03,1.0,edge_support);
+   let broad=vis*edge_support;
    let softening=clamp(max(distance_softening,penumbra),0.0,1.0);
-   let primary_weight=mix(0.74,0.56,softening);
-   let mid_weight=mix(0.24,0.38,softening);
-   let broad_weight=mix(0.02,0.08,softening);
+   let primary_weight=mix(0.76,0.62,softening);
+   let mid_weight=mix(0.22,0.34,softening);
+   let broad_weight=mix(0.02,0.04,softening);
    let sun_scattering=sun_phase_primary*sharp*primary_weight
        +sun_phase_mid*mid*mid_weight
        +sun_phase_broad*broad*broad_weight;
@@ -1340,7 +1340,7 @@ fn godray_march(@builtin(global_invocation_id) id:vec3<u32>){
   if(p.quality.w!=0u){
    let muv=moon_uv_origin+moon_uv_step*t;
    let d=moon_depth_origin+moon_depth_step*t;
-   var static_data=vec3<f32>(1.0,0.0,0.0);
+   var static_data=vec3<f32>(0.0,0.0,0.0);
    if(p.flags.z!=0u){static_data=static_visibility(moon_map,muv,d,p.scattering.w);}
    var dynamic_data=vec3<f32>(1.0,0.0,0.0);
    if(p.flags.x!=0u&&p.flags.z!=0u){dynamic_data=dynamic_visibility(dynamic_moon,muv,d,p.scattering.w);}
@@ -1355,9 +1355,9 @@ fn godray_march(@builtin(global_invocation_id) id:vec3<u32>){
    let mid=vis*mix(0.70,1.0,edge_support);
    let broad=vis*mix(0.85,1.0,edge_support);
    let moon_softening=clamp(max(distance_softening,penumbra),0.0,1.0);
-   let moon_primary_weight=mix(0.76,0.58,moon_softening);
-   let moon_mid_weight=mix(0.23,0.36,moon_softening);
-   let moon_broad_weight=mix(0.02,0.07,moon_softening);
+   let moon_primary_weight=mix(0.78,0.64,moon_softening);
+   let moon_mid_weight=mix(0.20,0.32,moon_softening);
+   let moon_broad_weight=mix(0.02,0.04,moon_softening);
    // Moon visibility is already gated by the native sky clock; no extra
    // arbitrary 0.32 attenuation is applied to its scattering lobes.
    let moon_scattering=lunar_illumination*(
@@ -1600,27 +1600,27 @@ mod tests {
             gpu::MARCH_SHADER
                 .matches("let edge_support=smoothstep(0.035,0.20,contrast);")
                 .count(),
-            2,
-            "solar and lunar scattering must retain a base visibility contribution"
+            2
         );
         assert_eq!(
             gpu::MARCH_SHADER
-                .matches("let sharp=vis*mix(0.55,1.0,edge_support);")
+                .matches("let sharp=vis*mix(0.08,1.0,edge_support);")
                 .count(),
             2
         );
         assert_eq!(
             gpu::MARCH_SHADER
-                .matches("let mid=vis*mix(0.70,1.0,edge_support);")
+                .matches("let mid=vis*mix(0.03,1.0,edge_support);")
                 .count(),
             2
         );
         assert_eq!(
-            gpu::MARCH_SHADER
-                .matches("let broad=vis*mix(0.85,1.0,edge_support);")
-                .count(),
+            gpu::MARCH_SHADER.matches("let broad=vis*edge_support;").count(),
             2
         );
+        assert!(gpu::MARCH_SHADER.contains("hg(sun_cos,0.68)"));
+        assert!(gpu::MARCH_SHADER.contains("hg(sun_cos,0.45)"));
+        assert!(gpu::MARCH_SHADER.contains("hg(moon_cos,0.72)"));
         assert!(!gpu::MARCH_SHADER.contains("let sharp=vis*smoothstep("));
         assert!(gpu::MARCH_SHADER.contains("fn footprint_fade("));
         assert_eq!(
@@ -1655,6 +1655,7 @@ mod tests {
             .contains("let distance_softening=smoothstep(max_dist*0.15,max_dist*0.90,t)"));
         assert!(gpu::MARCH_SHADER.contains("let primary_weight=mix(0.74,0.56,softening)"));
         assert!(gpu::MARCH_SHADER.contains("lunar_illumination*("));
+        assert!(gpu::MARCH_SHADER.contains("var static_data=vec3<f32>(0.0,0.0,0.0);"));
         assert!(gpu::MARCH_SHADER.contains(
             "if(p.flags.y!=0u){static_data=static_visibility(sun_map"
         ));
@@ -1686,11 +1687,11 @@ mod tests {
     }
 
     #[test]
-    fn uniformly_lit_volume_still_scatters_and_shadowed_volume_stays_dark() {
-        assert!((scattering_visibility(1.0, 0.0, 0.55) - 0.55).abs() < 1.0e-6);
-        assert_eq!(scattering_visibility(0.0, 1.0, 0.55), 0.0);
-        assert!(scattering_visibility(1.0, 0.10, 0.55) > 0.55);
-        assert_eq!(scattering_visibility(1.0, 1.0, 0.55), 1.0);
+    fn clear_volume_is_not_a_fog_source_and_blocker_edges_keep_the_beams() {
+        assert!((scattering_visibility(1.0, 0.0, 0.08) - 0.08).abs() < 1.0e-6);
+        assert_eq!(scattering_visibility(0.0, 1.0, 0.08), 0.0);
+        assert!(scattering_visibility(1.0, 0.10, 0.08) > 0.08);
+        assert_eq!(scattering_visibility(1.0, 1.0, 0.08), 1.0);
     }
 
     #[test]
@@ -1751,6 +1752,13 @@ mod tests {
         assert!(!source_enabled(true, -0.2, false));
         assert!(!source_enabled(false, 0.8, true));
         assert!(source_enabled(true, 0.2, true));
+    }
+
+    #[test]
+    fn missing_or_stale_visibility_maps_never_enable_unoccluded_scattering() {
+        assert!(!source_visibility_enabled(true, false));
+        assert!(!source_visibility_enabled(false, true));
+        assert!(source_visibility_enabled(true, true));
     }
 
     #[test]
