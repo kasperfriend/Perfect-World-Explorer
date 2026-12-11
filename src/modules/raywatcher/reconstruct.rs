@@ -1137,9 +1137,9 @@ mod dlss_rr {
                 })
                 .collect();
 
-            // Detect untouched allocation contents rather than testing for
-            // non-zero radiance. A successful reconstruction is allowed to
-            // return black; it is not allowed to leave our unique sentinels.
+            // Distinguish untouched allocation contents from a real image.
+            // Individual samples may be black, but the whole validation grid
+            // must not remain black after a successful reconstruction.
             let output_samples: Vec<[u16; 3]> = (0..SAMPLE_COUNT)
                 .map(|sample| {
                     let base = (SAMPLE_COUNT + sample) * ROW_PITCH as usize;
