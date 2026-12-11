@@ -5848,11 +5848,11 @@ impl Renderer {
         ) && !self.raywatcher_harvest.is_building_in_background()
         {
             use crate::modules::raywatcher::harvest::{MeshTriangle, WaterSurface};
-            // Keep a focused nearest-first real-mesh bubble around the camera
-            // (covering both on-screen and off-screen reflected buildings) with a
-            // bounded triangle budget so BLAS/BVH rebuilds stay hitch-free while
-            // moving; distant scenery beyond `detail_radius` uses compact proxies.
-            let detail_radius = view_distance.clamp(512.0, 1024.0);
+            // Harvest exact page triangles out to the shared light-map coverage.
+            // The background worker visits nearer pages first and reserves a
+            // separate quota for buildings, trees and terrain, so expanding this
+            // radius does not let ground tessellation erase nearby architecture.
+            let detail_radius = view_distance.clamp(512.0, 2048.0);
             let detail_radius_sq = detail_radius * detail_radius;
             const REAL_MESH_TRI_BUDGET: usize = 900_000;
 
