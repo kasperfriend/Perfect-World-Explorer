@@ -388,7 +388,7 @@ mod dlss_rr {
 
     use super::{DlssRrInputs, DLSS_RR_DLL};
     use crate::dlss::loader::{NgxApi, NGX_FEATURE_RAY_RECONSTRUCTION};
-    use crate::dlss::params::{resource_slot_ladder, NgxParams, NGX_FAIL};
+    use crate::dlss::params::{NgxParams, NGX_FAIL};
     use crate::fsr::{raw_dx12, NativeCommandRing, NativeTexture2D};
 
     // NGX DLSS-D parameter names from `sdk/include/nvidia/nvsdk_ngx_defs.h` and
@@ -1728,8 +1728,12 @@ mod dlss_rr_guide_contract_tests {
     fn rr_output_import_state_matches_the_native_first_frame_state() {
         let source = include_str!("reconstruct.rs");
         assert!(source.contains("d12::D3D12_RESOURCE_STATE_COPY_SOURCE,\n                    wgpu::TextureUses::COPY_SRC,"));
-        assert!(source.contains("let out_wgpu_state = d12::D3D12_RESOURCE_STATE_COPY_SOURCE;"));
-        assert_eq!(source.matches("let out_wgpu_state = d12::D3D12_RESOURCE_STATE_COPY_SOURCE;").count(), 2);
+        assert_eq!(
+            source
+                .matches("let out_wgpu_state = d12::D3D12_RESOURCE_STATE_COPY_SOURCE;")
+                .count(),
+            2
+        );
     }
     #[test]
     fn rr_uses_linear_view_depth_and_two_channel_motion() {
