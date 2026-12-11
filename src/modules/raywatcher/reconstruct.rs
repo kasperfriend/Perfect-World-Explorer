@@ -1153,9 +1153,8 @@ mod dlss_rr {
                 .iter()
                 .enumerate()
                 .filter(|(sample, actual)| {
-                    !(0..3).all(|channel| {
-                        actual[channel] == RR_VALIDATION_SENTINELS[*sample][channel]
-                    })
+                    !(0..3)
+                        .all(|channel| actual[channel] == RR_VALIDATION_SENTINELS[*sample][channel])
                 })
                 .count();
             // A changed sentinel only proves that the UAV was touched. NGX
@@ -1401,11 +1400,10 @@ mod dlss_rr {
                     replacement = Some(self.api.new_parameters(false));
                     if self.frame_index == 0 {
                         self.initialize_first_frame_validation_pixels(queue);
-                        let flush = device.create_command_encoder(
-                            &wgpu::CommandEncoderDescriptor {
+                        let flush =
+                            device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
                                 label: Some("dlss-rr retry validation sentinel upload"),
-                            },
-                        );
+                            });
                         queue.submit(Some(flush.finish()));
                     }
                 }
