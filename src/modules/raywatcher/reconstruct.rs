@@ -645,7 +645,8 @@ mod dlss_rr {
             let rt_flags = d12::D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
             let rt_usage = wgpu::TextureUsages::RENDER_ATTACHMENT
                 | wgpu::TextureUsages::TEXTURE_BINDING
-                | wgpu::TextureUsages::COPY_DST;
+                | wgpu::TextureUsages::COPY_DST
+                | wgpu::TextureUsages::COPY_SRC;
             let mk_rt = |label: &str, fmt: wgpu::TextureFormat, dxgi: u32| unsafe {
                 NativeTexture2D::create(
                     device,
@@ -861,6 +862,138 @@ mod dlss_rr {
         /// (e.g. after `grid_extent` changes while `render_extent` stays fixed).
         pub fn invalidate_prep(&mut self) {
             self.prep_bg = None;
+        }
+
+        /// Verify that a successful NGX call actually wrote visible pixels.
+        ///
+        /// EvaluateFeature can report success even when a parameter map accepted
+        /// the wrong resource overload and the output remains zeroed. Sample a
+        /// small grid from both the prepared colour input and the native RR output
+        /// before allowing the first reconstructed frame to replace the viewer.
+        /// This readback is intentionally only performed on session startup.
+        fn verify_first_frame_output(
+            &self,
+            device: &wgpu::Device,
+            queue: &wgpu::Queue,
+        ) -> Result<(), String> {
+            const ROW_PITCH: u64 = 256;
+            const SAMPLE_COUNT: usize = 9;
+            const SAMPLE_POSITIONS: [(u32, u32); SAMPLE_COUNT] = [
+                (1, 1),
+                (2, 1),
+                (3, 1),
+                (1, 2),
+                (2, 2),
+                (3, 2),
+                (1, 3),
+                (2, 3),
+                (3, 3),
+            ];
+
+            let readback = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("dlss-rr first-frame output validation"),
+                size: ROW_PITCH * (SAMPLE_COUNT * 2) as u64,
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            });
+            let mut encoder =
+                device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("dlss-rr first-frame output validation"),
+                });
+
+            let (in_width, in_height) = self.input_extent;
+            let (out_width, out_height) = self.output_extent;
+            for (index, (grid_x, grid_y)) in SAMPLE_POSITIONS.into_iter().enumerate() {
+                let input_x = (in_width.saturating_mul(grid_x) / 4).min(in_width - 1);
+                let input_y = (in_height.saturating_mul(grid_y) / 4).min(in_height - 1);
+                let output_x = (out_width.saturating_mul(grid_x) / 4).min(out_width - 1);
+                let output_y = (out_height.saturating_mul(grid_y) / 4).min(out_height - 1);
+
+                for (texture, origin, offset) in [
+                    (
+                        &self.natives.color.texture,
+                        wgpu::Origin3d {
+                            x: input_x,
+                            y: input_y,
+                            z: 0,
+                        },
+                        index as u64 * ROW_PITCH,
+                    ),
+                    (
+                        &self.natives.output.texture,
+                        wgpu::Origin3d {
+                            x: output_x,
+                            y: output_y,
+                            z: 0,
+                        },
+                        (SAMPLE_COUNT + index) as u64 * ROW_PITCH,
+                    ),
+                ] {
+                    encoder.copy_texture_to_buffer(
+                        wgpu::TexelCopyTextureInfo {
+                            texture,
+                            mip_level: 0,
+                            origin,
+                            aspect: wgpu::TextureAspect::All,
+                        },
+                        wgpu::TexelCopyBufferInfo {
+                            buffer: &readback,
+                            layout: wgpu::TexelCopyBufferLayout {
+                                offset,
+                                bytes_per_row: Some(ROW_PITCH as u32),
+                                rows_per_image: Some(1),
+                            },
+                        },
+                        wgpu::Extent3d {
+                            width: 1,
+                            height: 1,
+                            depth_or_array_layers: 1,
+                        },
+                    );
+                }
+            }
+
+            queue.submit(Some(encoder.finish()));
+            let slice = readback.slice(..);
+            let (sender, receiver) = std::sync::mpsc::channel();
+            slice.map_async(wgpu::MapMode::Read, move |result| {
+                let _ = sender.send(result);
+            });
+            device.poll(wgpu::Maintain::Wait);
+            receiver
+                .recv()
+                .map_err(|error| format!("DLSS RR output validation channel failed: {error}"))?
+                .map_err(|error| format!("DLSS RR output validation readback failed: {error}"))?;
+
+            let bytes = slice.get_mapped_range();
+            let sample_has_signal = |sample: usize| {
+                // The textures are RGBA16F. Ignore sign-only zero and values
+                // below the smallest normal half float; these are not visible
+                // radiance and should not mask a genuinely black output.
+                (0..3).any(|channel| {
+                    let at = sample * ROW_PITCH as usize + channel * 2;
+                    let bits = u16::from_ne_bytes([bytes[at], bytes[at + 1]]) & 0x7fff;
+                    bits >= 0x0400
+                })
+            };
+            let input_active = (0..SAMPLE_COUNT)
+                .filter(|&sample| sample_has_signal(sample))
+                .count();
+            let output_active = (0..SAMPLE_COUNT)
+                .filter(|&sample| sample_has_signal(SAMPLE_COUNT + sample))
+                .count();
+            drop(bytes);
+            readback.unmap();
+
+            crate::dlss::diag(&format!(
+                "[DLSS-RR] first-frame pixel validation: {input_active}/{SAMPLE_COUNT} input samples contain radiance; {output_active}/{SAMPLE_COUNT} output samples contain radiance"
+            ));
+            if input_active >= 2 && output_active == 0 {
+                return Err(
+                    "DLSS Ray Reconstruction returned success but its first-frame output is black while the prepared input contains radiance; RR disabled and the in-house denoiser will be used".to_string(),
+                );
+            }
+            Ok(())
         }
 
         pub fn evaluate(
@@ -1198,6 +1331,9 @@ mod dlss_rr {
                     "DLSS Ray Reconstruction EvaluateFeature failed ({})",
                     crate::dlss::result_name(result)
                 ));
+            }
+            if self.frame_index == 0 {
+                self.verify_first_frame_output(device, queue)?;
             }
             if let Some(map) = replacement {
                 self.params = map;
