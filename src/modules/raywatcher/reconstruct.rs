@@ -697,7 +697,7 @@ mod dlss_rr {
                 DXGI_FORMAT_R32_FLOAT,
             )?;
             let output = unsafe {
-                NativeTexture2D::create(
+                NativeTexture2D::create_with_initial_use(
                     device,
                     raw_device,
                     "dlss-rr output",
@@ -708,7 +708,10 @@ mod dlss_rr {
                     wgpu::TextureUsages::COPY_SRC
                         | wgpu::TextureUsages::TEXTURE_BINDING
                         | wgpu::TextureUsages::STORAGE_BINDING,
-                    d12::D3D12_RESOURCE_STATE_COMMON,
+                    // NGX writes this texture natively before wgpu first reads it.
+                    // Keep the D3D12 resource and wgpu's imported state aligned.
+                    d12::D3D12_RESOURCE_STATE_COPY_SOURCE,
+                    wgpu::TextureUses::COPY_SRC,
                     false,
                 )?
             };
@@ -1032,11 +1035,9 @@ mod dlss_rr {
                     StateBefore: d12::D3D12_RESOURCE_STATE_RENDER_TARGET,
                     StateAfter: d12::D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
                 };
-                let out_wgpu_state = if self.frame_index == 0 {
-                    d12::D3D12_RESOURCE_STATE_COMMON
-                } else {
-                    d12::D3D12_RESOURCE_STATE_COPY_SOURCE
-                };
+                // This imported resource starts and remains in COPY_SOURCE
+                // between NGX dispatches; only the reconstruction pass uses UAV.
+                let out_wgpu_state = d12::D3D12_RESOURCE_STATE_COPY_SOURCE;
                 before[7].Type = d12::D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
                 *before[7].u.Transition_mut() = d12::D3D12_RESOURCE_TRANSITION_BARRIER {
                     pResource: out_res,
@@ -1145,11 +1146,9 @@ mod dlss_rr {
                     StateBefore: d12::D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
                     StateAfter: d12::D3D12_RESOURCE_STATE_RENDER_TARGET,
                 };
-                let out_wgpu_state = if self.frame_index == 0 {
-                    d12::D3D12_RESOURCE_STATE_COMMON
-                } else {
-                    d12::D3D12_RESOURCE_STATE_COPY_SOURCE
-                };
+                // This imported resource starts and remains in COPY_SOURCE
+                // between NGX dispatches; only the reconstruction pass uses UAV.
+                let out_wgpu_state = d12::D3D12_RESOURCE_STATE_COPY_SOURCE;
                 after[7].Type = d12::D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
                 *after[7].u.Transition_mut() = d12::D3D12_RESOURCE_TRANSITION_BARRIER {
                     pResource: out_res,
@@ -1693,6 +1692,13 @@ mod dlss_rr_guide_contract_tests {
         assert!(include_str!("reconstruct.rs").contains("output_extent: (u32, u32)"));
     }
 
+    #[test]
+    fn rr_output_import_state_matches_the_native_first_frame_state() {
+        let source = include_str!("reconstruct.rs");
+        assert!(source.contains("d12::D3D12_RESOURCE_STATE_COPY_SOURCE,\n                    wgpu::TextureUses::COPY_SRC,"));
+        assert!(source.contains("let out_wgpu_state = d12::D3D12_RESOURCE_STATE_COPY_SOURCE;"));
+        assert!(!source.contains("let out_wgpu_state = if self.frame_index == 0"));
+    }
     #[test]
     fn rr_uses_linear_view_depth_and_two_channel_motion() {
         let source = include_str!("reconstruct.rs");
