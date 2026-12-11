@@ -1314,8 +1314,7 @@ fn godray_march(@builtin(global_invocation_id) id:vec3<u32>){
    let vis=static_data.x*dynamic_data.x;
    let contrast=max(static_data.y,dynamic_data.y);
    let penumbra=max(static_data.z,dynamic_data.z);
-   // Broad scattering is gated by local visibility contrast; the small
-   // primary/mid-lobe floor preserves subtle forward light without filling the view.
+   // Every lobe uses the same coherent local visibility-boundary support.
    // No scattering is added in uniformly clear air. A shaft needs an actual
    // visibility transition around an occluder; this keeps the volume from
    // turning into world-wide atmospheric fog.
@@ -1342,8 +1341,7 @@ fn godray_march(@builtin(global_invocation_id) id:vec3<u32>){
    let vis=static_data.x*dynamic_data.x;
    let contrast=max(static_data.y,dynamic_data.y);
    let penumbra=max(static_data.z,dynamic_data.z);
-   // Broad scattering is gated by local visibility contrast; the small
-   // primary/mid-lobe floor preserves subtle forward light without filling the view.
+   // Every lobe uses the same coherent local visibility-boundary support.
    // No scattering is added in uniformly clear air. A shaft needs an actual
    // visibility transition around an occluder; this keeps the volume from
    // turning into world-wide atmospheric fog.
