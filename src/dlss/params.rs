@@ -321,17 +321,17 @@ fn detect_vtable_layout(object: *mut c_void) -> Option<NgxVTableLayout> {
 
     for layout in [REVERSED_VTABLE_LAYOUT, DECLARED_VTABLE_LAYOUT] {
         let (
-            Some(set_u32),
-            Some(set_i32),
-            Some(set_f32),
-            Some(set_d3d12),
-            Some(set_void),
-            Some(get_u32),
-            Some(get_i32),
-            Some(get_f32),
-            Some(get_d3d12),
-            Some(get_void),
-        ) = unsafe {
+            set_u32,
+            set_i32,
+            set_f32,
+            set_d3d12,
+            set_void,
+            get_u32,
+            get_i32,
+            get_f32,
+            get_d3d12,
+            get_void,
+        ) = match unsafe {
             (
                 vtable_setter::<SetU32>(object, layout.set_u32),
                 vtable_setter::<SetI32>(object, layout.set_i32),
@@ -344,28 +344,27 @@ fn detect_vtable_layout(object: *mut c_void) -> Option<NgxVTableLayout> {
                 vtable_getter::<GetPtr>(object, layout.get_d3d12),
                 vtable_getter::<GetPtr>(object, layout.get_void),
             )
-        } else {
-            continue;
+        } {
+            (
+                Some(set_u32), Some(set_i32), Some(set_f32), Some(set_d3d12), Some(set_void),
+                Some(get_u32), Some(get_i32), Some(get_f32), Some(get_d3d12), Some(get_void),
+            ) => (
+                set_u32, set_i32, set_f32, set_d3d12, set_void,
+                get_u32, get_i32, get_f32, get_d3d12, get_void,
+            ),
+            _ => continue,
         };
 
-        let Ok(u32_key) = CString::new(format!("NGX.Viewer.LayoutProbe.{}.U32", layout.name)) else {
-            continue;
-        };
-        let Ok(i32_key) = CString::new(format!("NGX.Viewer.LayoutProbe.{}.I32", layout.name)) else {
-            continue;
-        };
-        let Ok(f32_key) = CString::new(format!("NGX.Viewer.LayoutProbe.{}.F32", layout.name)) else {
-            continue;
-        };
-        let Ok(d3d12_key) =
-            CString::new(format!("NGX.Viewer.LayoutProbe.{}.D3D12", layout.name))
-        else {
-            continue;
-        };
-        let Ok(void_key) = CString::new(format!("NGX.Viewer.LayoutProbe.{}.Void", layout.name))
-        else {
-            continue;
-        };
+        let u32_key = CString::new(format!("NGX.Viewer.LayoutProbe.{}.U32", layout.name))
+            .expect("static NGX probe key cannot contain NUL");
+        let i32_key = CString::new(format!("NGX.Viewer.LayoutProbe.{}.I32", layout.name))
+            .expect("static NGX probe key cannot contain NUL");
+        let f32_key = CString::new(format!("NGX.Viewer.LayoutProbe.{}.F32", layout.name))
+            .expect("static NGX probe key cannot contain NUL");
+        let d3d12_key = CString::new(format!("NGX.Viewer.LayoutProbe.{}.D3D12", layout.name))
+            .expect("static NGX probe key cannot contain NUL");
+        let void_key = CString::new(format!("NGX.Viewer.LayoutProbe.{}.Void", layout.name))
+            .expect("static NGX probe key cannot contain NUL");
 
         const U32_PROBE: u32 = 0x5a5a_37c1;
         const I32_PROBE: i32 = -0x1234_567;
