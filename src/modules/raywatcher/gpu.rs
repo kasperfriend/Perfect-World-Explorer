@@ -6142,6 +6142,7 @@ impl RaywatcherGpu {
             }
             Err(err) => {
                 eprintln!("[Raywatcher] DLSS Ray Reconstruction evaluate failed ({err}); falling back to in-house denoiser");
+                self.dlss_rr_error = Some(err);
                 self.dlss_rr = None;
                 self.dlss_rr_failed = true;
                 false
