@@ -642,13 +642,12 @@ fn pointer_slot_matrix(
         return (None, Vec::new());
     };
     let sentinel = 1usize as *mut c_void;
-    // Every `Set` overload whose write the `ID3D12Resource **` reader returns
-    // unchanged. More than one can qualify — a map that converts pointer types
-    // answers through several — so the declared overload is preferred and only
-    // then the first that works.
-    let mut matches: Vec<usize> = Vec::with_capacity(3);
-    let mut lines = Vec::with_capacity(SLOT_SET_LAST + 1);
-    for set_slot in 0..=SLOT_SET_LAST {
+    // Only call resource-pointer overloads here. Calling a numeric or floating
+    // setter through a pointer signature is an ABI mismatch and can corrupt the
+    // probe map. The resource candidate list comes from the detected vtable.
+    let mut matches: Vec<usize> = Vec::with_capacity(set_slots.len());
+    let mut lines = Vec::with_capacity(set_slots.len());
+    for set_slot in set_slots {
         let Some(set) = (unsafe { vtable_setter::<SetPtr>(object, set_slot) }) else {
             lines.push(format!("Set {set_slot}: no vtable entry"));
             continue;
