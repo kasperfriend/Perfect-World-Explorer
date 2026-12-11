@@ -1165,7 +1165,7 @@ mod dlss_rr {
             let output_active = output_samples
                 .iter()
                 .filter(|sample| {
-                    sample.iter().any(|value| (value & 0x7fff) >= 0x0400)
+                    sample.iter().any(|value| (*value & 0x7fff) >= 0x0400)
                 })
                 .count();
             drop(bytes);
