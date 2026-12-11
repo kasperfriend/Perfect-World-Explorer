@@ -1472,9 +1472,13 @@ fn extract_rt_triangles(
         return (Vec::new(), diag);
     }
     // Never stride individual triangles (step > 1 deletes every 2nd triangle of quads!).
+    // Keep a bounded per-page result, but do not let early alpha-cutout foliage
+    // consume every slot before opaque building triangles later in the index stream.
     let mut out = Vec::with_capacity(tri_count.min(MAX_RT_TRIS_PER_PAGE));
+    let mut replaceable_translucent = Vec::new();
+    let mut next_replaceable = 0usize;
     let mut t = 0usize;
-    while t < tri_count && out.len() < MAX_RT_TRIS_PER_PAGE {
+    while t < tri_count {
         let i0 = indices[t * 3] as usize;
         let i1 = indices[t * 3 + 1] as usize;
         let i2 = indices[t * 3 + 2] as usize;
@@ -1693,7 +1697,7 @@ fn extract_rt_triangles(
                 } else {
                     diag.semi_unmasked_tris += 1;
                 }
-                out.push(RtMeshTriangle {
+                let triangle = RtMeshTriangle {
                     a,
                     b,
                     c,
@@ -1701,7 +1705,22 @@ fn extract_rt_triangles(
                     albedo,
                     opacity,
                     alpha_mask,
-                });
+                };
+                let solid_occluder = alpha_mask == 0 && opacity >= 0.99;
+                if out.len() < MAX_RT_TRIS_PER_PAGE {
+                    let slot = out.len();
+                    out.push(triangle);
+                    if !solid_occluder {
+                        replaceable_translucent.push(slot);
+                    }
+                } else if solid_occluder && next_replaceable < replaceable_translucent.len() {
+                    // Prefer a real opaque face over an earlier transparent card.
+                    // The per-page memory limit remains fixed; only its contents
+                    // change, so a wall is not discarded behind dense foliage.
+                    let slot = replaceable_translucent[next_replaceable];
+                    next_replaceable += 1;
+                    out[slot] = triangle;
+                }
             } else {
                 diag.degenerate_tris += 1;
             }
