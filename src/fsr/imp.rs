@@ -602,6 +602,42 @@ impl NativeTexture2D {
         initial_state: u32,
         allow_format_twins: bool,
     ) -> Result<NativeTexture2D, String> {
+        // Existing callers write the resource through wgpu before reading it.
+        unsafe {
+            Self::create_with_initial_use(
+                device,
+                raw_device,
+                label,
+                format,
+                dxgi_format,
+                size,
+                resource_flags,
+                wgpu_usage,
+                initial_state,
+                wgpu::TextureUses::UNINITIALIZED,
+                allow_format_twins,
+            )
+        }
+    }
+
+    /// Create/import a native texture while declaring its real initial usage to wgpu.
+    /// The native D3D12 state and this tracker state must describe the same state.
+    ///
+    /// # Safety
+    /// The caller guarantees the wgpu device was created by raw_device.
+    pub(crate) unsafe fn create_with_initial_use(
+        device: &wgpu::Device,
+        raw_device: &d3d12::Device,
+        label: &str,
+        format: wgpu::TextureFormat,
+        dxgi_format: DXGI_FORMAT,
+        size: (u32, u32),
+        resource_flags: d3d12_ty::D3D12_RESOURCE_FLAGS,
+        wgpu_usage: wgpu::TextureUsages,
+        initial_state: u32,
+        initial_texture_use: wgpu::TextureUses,
+        allow_format_twins: bool,
+    ) -> Result<NativeTexture2D, String> {
         let primary = Self::create_in_heap(
             device,
             raw_device,
@@ -612,6 +648,7 @@ impl NativeTexture2D {
             resource_flags,
             wgpu_usage,
             initial_state,
+            initial_texture_use,
             d3d12_ty::D3D12_HEAP_TYPE_DEFAULT,
             d3d12_ty::D3D12_MEMORY_POOL_UNKNOWN,
             false,
@@ -646,6 +683,7 @@ impl NativeTexture2D {
                         resource_flags,
                         wgpu_usage,
                         initial_state,
+                        initial_texture_use,
                         fallback.heap_type,
                         fallback.memory_pool,
                         true,
@@ -682,6 +720,7 @@ impl NativeTexture2D {
         resource_flags: d3d12_ty::D3D12_RESOURCE_FLAGS,
         wgpu_usage: wgpu::TextureUsages,
         initial_state: u32,
+        initial_texture_use: wgpu::TextureUses,
         heap_type: d3d12_ty::D3D12_HEAP_TYPE,
         memory_pool: d3d12_ty::D3D12_MEMORY_POOL,
         log_failure: bool,
@@ -813,7 +852,7 @@ impl NativeTexture2D {
             device.create_texture_from_hal::<wgpu_hal::dx12::Api>(
                 hal_texture,
                 &import_desc,
-                wgpu::TextureUses::UNINITIALIZED,
+                initial_texture_use,
             )
         };
         let allocation_bytes =
