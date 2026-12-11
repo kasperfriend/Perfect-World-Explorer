@@ -44,16 +44,16 @@ impl GodRayQuality {
     pub const fn steps(self) -> u32 {
         match self {
             Self::Low => 16,
-            Self::Medium => 24,
-            Self::High => 32,
+            Self::Medium => 32,
+            Self::High => 48,
         }
     }
-    /// Low is a performance tier; Medium and High retain full pixel coverage
-    /// so shafts do not form visible blocks. High spends more work on the
-    /// integration itself (32 rather than 24 steps).
+    /// Low retains 75% linear pixel coverage; Medium and High run full
+    /// resolution. More march samples reduce discontinuities where visibility
+    /// changes along a long view ray.
     pub const fn resolution_scale(self) -> f32 {
         match self {
-            Self::Low => 0.5,
+            Self::Low => 0.75,
             Self::Medium | Self::High => 1.0,
         }
     }
@@ -1321,11 +1321,12 @@ fn godray_march(@builtin(global_invocation_id) id:vec3<u32>){
    let penumbra=max(static_data.z,dynamic_data.z);
    // Broad scattering is gated by local visibility contrast; the small
    // primary/mid-lobe floor preserves subtle forward light without filling the view.
-   let edge_support=smoothstep(0.035,0.20,contrast);
-   // Keep only a faint forward-scattering floor in uniformly clear volume.
-   // Stronger light is concentrated around coherent visibility boundaries.
-   let sharp=vis*mix(0.08,1.0,edge_support);
-   let mid=vis*mix(0.03,1.0,edge_support);
+   // No scattering is added in uniformly clear air. A shaft needs an actual
+   // visibility transition around an occluder; this keeps the volume from
+   // turning into world-wide atmospheric fog.
+   let edge_support=smoothstep(0.12,0.40,contrast);
+   let sharp=vis*edge_support;
+   let mid=vis*edge_support;
    let broad=vis*edge_support;
    let softening=clamp(max(distance_softening,penumbra),0.0,1.0);
    let primary_weight=mix(0.76,0.62,softening);
@@ -1348,11 +1349,12 @@ fn godray_march(@builtin(global_invocation_id) id:vec3<u32>){
    let penumbra=max(static_data.z,dynamic_data.z);
    // Broad scattering is gated by local visibility contrast; the small
    // primary/mid-lobe floor preserves subtle forward light without filling the view.
-   let edge_support=smoothstep(0.035,0.20,contrast);
-   // Keep only a faint forward-scattering floor in uniformly clear volume.
-   // Stronger light is concentrated around coherent visibility boundaries.
-   let sharp=vis*mix(0.08,1.0,edge_support);
-   let mid=vis*mix(0.03,1.0,edge_support);
+   // No scattering is added in uniformly clear air. A shaft needs an actual
+   // visibility transition around an occluder; this keeps the volume from
+   // turning into world-wide atmospheric fog.
+   let edge_support=smoothstep(0.12,0.40,contrast);
+   let sharp=vis*edge_support;
+   let mid=vis*edge_support;
    let broad=vis*edge_support;
    let moon_softening=clamp(max(distance_softening,penumbra),0.0,1.0);
    let moon_primary_weight=mix(0.78,0.64,moon_softening);
@@ -1487,9 +1489,9 @@ pub(crate) use gpu::GodRaysGpu;
 mod tests {
     use super::*;
 
-    fn scattering_visibility(vis: f32, contrast: f32, minimum: f32) -> f32 {
-        let edge_support = smoothstep(0.035, 0.20, contrast.clamp(0.0, 1.0));
-        vis.clamp(0.0, 1.0) * (minimum + (1.0 - minimum) * edge_support)
+    fn scattering_visibility(vis: f32, contrast: f32) -> f32 {
+        let edge_support = smoothstep(0.12, 0.40, contrast.clamp(0.0, 1.0));
+        vis.clamp(0.0, 1.0) * edge_support
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -1523,9 +1525,9 @@ mod tests {
     #[test]
     fn quality_steps() {
         assert_eq!(GodRayQuality::Low.steps(), 16);
-        assert_eq!(GodRayQuality::Medium.steps(), 24);
-        assert_eq!(GodRayQuality::High.steps(), 32);
-        assert_eq!(GodRayQuality::Low.resolution_scale(), 0.5);
+        assert_eq!(GodRayQuality::Medium.steps(), 32);
+        assert_eq!(GodRayQuality::High.steps(), 48);
+        assert_eq!(GodRayQuality::Low.resolution_scale(), 0.75);
         assert_eq!(GodRayQuality::Medium.resolution_scale(), 1.0);
         assert_eq!(GodRayQuality::High.resolution_scale(), 1.0);
         assert_eq!(GodRayQuality::Low.sun_refresh_frames(), 2);
@@ -1598,26 +1600,24 @@ mod tests {
         assert!(!gpu::MARCH_SHADER.contains("mix(filtered_average,nearest"));
         assert_eq!(
             gpu::MARCH_SHADER
-                .matches("let edge_support=smoothstep(0.035,0.20,contrast);")
+                .matches("let edge_support=smoothstep(0.12,0.40,contrast);")
                 .count(),
             2
         );
         assert_eq!(
-            gpu::MARCH_SHADER
-                .matches("let sharp=vis*mix(0.08,1.0,edge_support);")
-                .count(),
+            gpu::MARCH_SHADER.matches("let sharp=vis*edge_support;").count(),
             2
         );
         assert_eq!(
-            gpu::MARCH_SHADER
-                .matches("let mid=vis*mix(0.03,1.0,edge_support);")
-                .count(),
+            gpu::MARCH_SHADER.matches("let mid=vis*edge_support;").count(),
             2
         );
         assert_eq!(
             gpu::MARCH_SHADER.matches("let broad=vis*edge_support;").count(),
             2
         );
+        assert!(!gpu::MARCH_SHADER.contains("mix(0.08,1.0,edge_support)"));
+        assert!(!gpu::MARCH_SHADER.contains("mix(0.03,1.0,edge_support)"));
         assert!(gpu::MARCH_SHADER.contains("hg(sun_cos,0.68)"));
         assert!(gpu::MARCH_SHADER.contains("hg(sun_cos,0.45)"));
         assert!(gpu::MARCH_SHADER.contains("hg(moon_cos,0.72)"));
@@ -1694,11 +1694,11 @@ mod tests {
     }
 
     #[test]
-    fn clear_volume_is_not_a_fog_source_and_blocker_edges_keep_the_beams() {
-        assert!((scattering_visibility(1.0, 0.0, 0.08) - 0.08).abs() < 1.0e-6);
-        assert_eq!(scattering_visibility(0.0, 1.0, 0.08), 0.0);
-        assert!(scattering_visibility(1.0, 0.10, 0.08) > 0.08);
-        assert_eq!(scattering_visibility(1.0, 1.0, 0.08), 1.0);
+    fn clear_volume_has_no_scattering_and_coherent_edges_keep_the_beams() {
+        assert_eq!(scattering_visibility(1.0, 0.0), 0.0);
+        assert_eq!(scattering_visibility(0.0, 1.0), 0.0);
+        assert!(scattering_visibility(1.0, 0.25) > 0.0);
+        assert_eq!(scattering_visibility(1.0, 1.0), 1.0);
     }
 
     #[test]
@@ -1724,7 +1724,7 @@ mod tests {
     fn quality_resolution_matches_the_allocated_render_extent() {
         assert_eq!(
             resolution_extent((3440, 1440), GodRayQuality::Low),
-            (1720, 720)
+            (2580, 1080)
         );
         assert_eq!(
             resolution_extent((3440, 1440), GodRayQuality::Medium),
@@ -1736,7 +1736,7 @@ mod tests {
         );
         assert_eq!(
             resolution_extent((1919, 1079), GodRayQuality::Low),
-            (960, 540)
+            (1440, 810)
         );
         assert_eq!(
             resolution_extent((1919, 1079), GodRayQuality::Medium),
