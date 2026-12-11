@@ -3073,7 +3073,7 @@ mod tests {
 
     #[test]
     fn an_image_without_a_resource_directory_yields_no_version_strings() {
-        let image = PeBuilder::new(0x1000, vec![0u8; 8], 0x200).finish();
+        let image = PeBuilder::new(0, Vec::new(), 0).finish();
         let pe = goblin::pe::PE::parse(&image).unwrap();
         assert_eq!(version_blob(&image, &pe), None);
         assert_eq!(version_string(b"", "FileVersion"), None);

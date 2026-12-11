@@ -593,14 +593,16 @@ impl WorldGpuCull {
         });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("world scenery compute culling pipeline layout"),
-            bind_group_layouts: &[&layout],
-            push_constant_ranges: &[],
+            bind_group_layouts: &[Some(&layout)],
+            immediate_size: 0,
         });
         let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
             label: Some("world scenery compute frustum culling"),
             layout: Some(&pipeline_layout),
             module: &shader,
-            entry_point: "cull",
+            entry_point: Some("cull"),
+            compilation_options: Default::default(),
+            cache: None,
         });
         let dummy_hiz_texture = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("world scenery disabled Hi-Z fallback"),
@@ -625,6 +627,7 @@ impl WorldGpuCull {
             mip_level_count: Some(1),
             base_array_layer: 0,
             array_layer_count: Some(1),
+            usage: None,
         });
         Some(Self {
             pipeline,
@@ -2655,14 +2658,14 @@ impl GpuPage {
                 let blocks_x = width.div_ceil(4);
                 let blocks_y = height.div_ceil(4);
                 queue.write_texture(
-                    wgpu::ImageCopyTexture {
+                    wgpu::TexelCopyTextureInfo {
                         texture: &image,
                         mip_level: mip_level as u32,
                         origin: wgpu::Origin3d::ZERO,
                         aspect: wgpu::TextureAspect::All,
                     },
                     level,
-                    wgpu::ImageDataLayout {
+                    wgpu::TexelCopyBufferLayout {
                         offset: 0,
                         bytes_per_row: Some(blocks_x * block_bytes),
                         rows_per_image: Some(blocks_y),
@@ -2684,14 +2687,14 @@ impl GpuPage {
                     &page.mips[(mip - 1) as usize]
                 };
                 queue.write_texture(
-                    wgpu::ImageCopyTexture {
+                    wgpu::TexelCopyTextureInfo {
                         texture: &image,
                         mip_level: mip,
                         origin: wgpu::Origin3d::ZERO,
                         aspect: wgpu::TextureAspect::All,
                     },
                     level,
-                    wgpu::ImageDataLayout {
+                    wgpu::TexelCopyBufferLayout {
                         offset: 0,
                         bytes_per_row: Some((width * 4) as u32),
                         rows_per_image: Some(height as u32),
@@ -2937,7 +2940,7 @@ impl GpuPage {
         ];
         let draw_args = if device
             .features()
-            .contains(wgpu::Features::MULTI_DRAW_INDIRECT)
+            .contains(wgpu::Features::INDIRECT_FIRST_INSTANCE)
         {
             std::array::from_fn(|index| {
                 let commands = page_draw_args(&draw_spans[index]);
@@ -2995,9 +2998,9 @@ impl GpuPage {
         pass.set_bind_group(
             0,
             if reflected {
-                &self.reflected
+                self.reflected.as_ref()
             } else {
-                &self.normal
+                self.normal.as_ref()
             },
             &[],
         );
@@ -3080,7 +3083,15 @@ impl GpuPage {
         for cmd in cmds {
             let p = &pages[cmd.page];
             if bound != Some(cmd.page) {
-                pass.set_bind_group(0, if reflected { &p.reflected } else { &p.normal }, &[]);
+                pass.set_bind_group(
+                    0,
+                    if reflected {
+                        p.reflected.as_ref()
+                    } else {
+                        p.normal.as_ref()
+                    },
+                    &[],
+                );
                 pass.set_vertex_buffer(0, p.vertex.slice(..));
                 pass.set_index_buffer(p.index.slice(..), p.index_format);
                 bound = Some(cmd.page);
@@ -3279,9 +3290,9 @@ impl GpuPage {
                     encoder.set_bind_group(
                         0,
                         if reflected {
-                            &page.reflected
+                            page.reflected.as_ref()
                         } else {
-                            &page.normal
+                            page.normal.as_ref()
                         },
                         &[],
                     );
@@ -3327,9 +3338,9 @@ impl GpuPage {
                     pass.set_bind_group(
                         0,
                         if reflected {
-                            &page.reflected
+                            page.reflected.as_ref()
                         } else {
-                            &page.normal
+                            page.normal.as_ref()
                         },
                         &[],
                     );
@@ -3364,9 +3375,9 @@ impl GpuPage {
                 pass.set_bind_group(
                     0,
                     if reflected {
-                        &page.reflected
+                        page.reflected.as_ref()
                     } else {
-                        &page.normal
+                        page.normal.as_ref()
                     },
                     &[],
                 );
@@ -3382,9 +3393,9 @@ impl GpuPage {
                     pass.set_bind_group(
                         0,
                         if reflected {
-                            &page.reflected
+                            page.reflected.as_ref()
                         } else {
-                            &page.normal
+                            page.normal.as_ref()
                         },
                         &[],
                     );
@@ -3539,9 +3550,9 @@ impl GpuPage {
             encoder.set_bind_group(
                 0,
                 if reflected {
-                    &self.reflected
+                    self.reflected.as_ref()
                 } else {
-                    &self.normal
+                    self.normal.as_ref()
                 },
                 &[],
             );
@@ -3585,9 +3596,9 @@ impl GpuPage {
         pass.set_bind_group(
             0,
             if reflected {
-                &self.reflected
+                self.reflected.as_ref()
             } else {
-                &self.normal
+                self.normal.as_ref()
             },
             &[],
         );

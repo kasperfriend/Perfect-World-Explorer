@@ -1162,14 +1162,17 @@ impl TerrainGpu {
         );
         let tv = tex.create_view(&wgpu::TextureViewDescriptor {
             dimension: Some(wgpu::TextureViewDimension::D2Array),
+            usage: None,
             ..Default::default()
         });
         let small_view = small_tex.create_view(&wgpu::TextureViewDescriptor {
             dimension: Some(wgpu::TextureViewDimension::D2Array),
+            usage: None,
             ..Default::default()
         });
         let full_view = full_tex.create_view(&wgpu::TextureViewDescriptor {
             dimension: Some(wgpu::TextureViewDimension::D2Array),
+            usage: None,
             ..Default::default()
         });
         let native_views: Vec<_> = native_textures
@@ -1177,12 +1180,14 @@ impl TerrainGpu {
             .map(|t| {
                 t.create_view(&wgpu::TextureViewDescriptor {
                     dimension: Some(wgpu::TextureViewDimension::D2Array),
+                    usage: None,
                     ..Default::default()
                 })
             })
             .collect();
         let light_view = lighttex.create_view(&wgpu::TextureViewDescriptor {
             dimension: Some(wgpu::TextureViewDimension::D2Array),
+            usage: None,
             ..Default::default()
         });
         // These are repeating colour-layer UVs, not mask-stage coordinates.
@@ -1207,7 +1212,7 @@ impl TerrainGpu {
                     address_mode_v: wgpu::AddressMode::ClampToEdge,
                     mag_filter: wgpu::FilterMode::Linear,
                     min_filter: wgpu::FilterMode::Linear,
-                    mipmap_filter: wgpu::FilterMode::Nearest,
+                    mipmap_filter: wgpu::MipmapFilterMode::Nearest,
                     anisotropy_clamp: 1,
                     ..Default::default()
                 }))
@@ -1341,8 +1346,8 @@ impl TerrainGpu {
             });
             let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some("terrain pipeline"),
-                bind_group_layouts: &[&resources.layout],
-                push_constant_ranges: &[],
+                bind_group_layouts: &[Some(&resources.layout)],
+                immediate_size: 0,
             });
             // Variant selection and pass state come from the recovered native
             // switch (`src/terrain_shading.rs`, 0x7c1450) instead of being restated
@@ -1379,8 +1384,8 @@ impl TerrainGpu {
             };
             let depth_state = || wgpu::DepthStencilState {
                 format: wgpu::TextureFormat::Depth32Float,
-                depth_write_enabled: state.z_write,
-                depth_compare: wgpu::CompareFunction::Greater,
+                depth_write_enabled: Some(state.z_write),
+                depth_compare: Some(wgpu::CompareFunction::Greater),
                 stencil: Default::default(),
                 bias: Default::default(),
             };
@@ -1391,22 +1396,25 @@ impl TerrainGpu {
                 layout: Some(&pl),
                 vertex: wgpu::VertexState {
                     module: &shader,
-                    entry_point: "vs",
-                    buffers: &[wgpu::VertexBufferLayout {
+                    entry_point: Some("vs"),
+                    buffers: &[Some(wgpu::VertexBufferLayout {
                         array_stride: std::mem::size_of::<Vertex>() as u64,
                         step_mode: wgpu::VertexStepMode::Vertex,
                         attributes: &ATTR,
-                    }],
+                    })],
+                    compilation_options: Default::default(),
                 },
                 fragment: Some(wgpu::FragmentState {
                     module: &shader,
-                    entry_point: "fs",
+                    entry_point: Some("fs"),
                     targets: &targets,
+                    compilation_options: Default::default(),
                 }),
                 primitive: primitive_state(),
                 depth_stencil: Some(depth_state()),
                 multisample: Default::default(),
-                multiview: None,
+                multiview_mask: None,
+                cache: None,
             });
             const FAR_ATTR: [wgpu::VertexAttribute; 2] =
                 wgpu::vertex_attr_array![0=>Float32x3,1=>Snorm8x4];
@@ -1416,22 +1424,25 @@ impl TerrainGpu {
                 layout: Some(&pl),
                 vertex: wgpu::VertexState {
                     module: &shader,
-                    entry_point: "vs_far",
-                    buffers: &[wgpu::VertexBufferLayout {
+                    entry_point: Some("vs_far"),
+                    buffers: &[Some(wgpu::VertexBufferLayout {
                         array_stride: std::mem::size_of::<FarVertex>() as u64,
                         step_mode: wgpu::VertexStepMode::Vertex,
                         attributes: &FAR_ATTR,
-                    }],
+                    })],
+                    compilation_options: Default::default(),
                 },
                 fragment: Some(wgpu::FragmentState {
                     module: &shader,
-                    entry_point: "fs",
+                    entry_point: Some("fs"),
                     targets: &far_targets,
+                    compilation_options: Default::default(),
                 }),
                 primitive: primitive_state(),
                 depth_stencil: Some(depth_state()),
                 multisample: Default::default(),
-                multiview: None,
+                multiview_mask: None,
+                cache: None,
             });
 
             let cull_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -1488,15 +1499,17 @@ impl TerrainGpu {
             let cull_pipeline_layout =
                 device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                     label: Some("terrain block GPU culling pipeline layout"),
-                    bind_group_layouts: &[&cull_layout],
-                    push_constant_ranges: &[],
+                    bind_group_layouts: &[Some(&cull_layout)],
+                    immediate_size: 0,
                 });
             let cull_clear_pipeline = std::sync::Arc::new(device.create_compute_pipeline(
                 &wgpu::ComputePipelineDescriptor {
                     label: Some("clear terrain indirect command buffer"),
                     layout: Some(&cull_pipeline_layout),
                     module: &cull_shader,
-                    entry_point: "clear",
+                    entry_point: Some("clear"),
+                    compilation_options: Default::default(),
+                    cache: None,
                 },
             ));
             let cull_pipeline = std::sync::Arc::new(device.create_compute_pipeline(
@@ -1504,7 +1517,9 @@ impl TerrainGpu {
                     label: Some("compact visible terrain block commands"),
                     layout: Some(&cull_pipeline_layout),
                     module: &cull_shader,
-                    entry_point: "cull",
+                    entry_point: Some("cull"),
+                    compilation_options: Default::default(),
+                    cache: None,
                 },
             ));
             std::sync::Arc::new(TerrainGpuShared {
@@ -2020,7 +2035,7 @@ impl TerrainGpu {
                 timestamp_writes: None,
             });
             pass.set_pipeline(&self.shared.cull_clear_pipeline);
-            pass.set_bind_group(0, &bind, &[]);
+            pass.set_bind_group(0, Some(bind), &[]);
             pass.dispatch_workgroups(workgroups, 1, 1);
         }
         {
@@ -2029,7 +2044,7 @@ impl TerrainGpu {
                 timestamp_writes: None,
             });
             pass.set_pipeline(&self.shared.cull_pipeline);
-            pass.set_bind_group(0, &bind, &[]);
+            pass.set_bind_group(0, Some(bind), &[]);
             pass.dispatch_workgroups(workgroups, 1, 1);
         }
         self.near_records = count as u32;
@@ -2072,7 +2087,7 @@ impl TerrainGpu {
                 timestamp_writes: None,
             });
             pass.set_pipeline(&self.shared.cull_clear_pipeline);
-            pass.set_bind_group(0, bind, &[]);
+            pass.set_bind_group(0, Some(bind), &[]);
             pass.dispatch_workgroups(workgroups, 1, 1);
         }
         {
@@ -2081,7 +2096,7 @@ impl TerrainGpu {
                 timestamp_writes: None,
             });
             pass.set_pipeline(&self.shared.cull_pipeline);
-            pass.set_bind_group(0, bind, &[]);
+            pass.set_bind_group(0, Some(bind), &[]);
             pass.dispatch_workgroups(workgroups, 1, 1);
         }
         self.far_records = count as u32;
@@ -2108,7 +2123,7 @@ impl TerrainGpu {
                 !self.gpu_culled_far && (far_runs.is_none() || self.far_records > 0);
             if has_gpu_draws || has_cpu_draws {
                 p.set_pipeline(&self.far_pipeline);
-                p.set_bind_group(0, bind, &[]);
+                p.set_bind_group(0, Some(bind), &[]);
                 p.set_vertex_buffer(0, far.vertex.slice(..));
                 p.set_index_buffer(far.index.slice(..), wgpu::IndexFormat::Uint32);
                 if self.gpu_culled_far {
@@ -2137,7 +2152,7 @@ impl TerrainGpu {
         }
         if (runs.is_none() && !self.near_arena.resident.is_empty()) || self.near_records > 0 {
             p.set_pipeline(&self.pipeline);
-            p.set_bind_group(0, bind, &[]);
+            p.set_bind_group(0, Some(bind), &[]);
             p.set_vertex_buffer(0, self.near_arena.vertex.slice(..));
             p.set_index_buffer(self.near_arena.index.slice(..), wgpu::IndexFormat::Uint32);
             match runs {
@@ -2628,6 +2643,7 @@ fn upload_masks(
     );
     let mv = masktex.create_view(&wgpu::TextureViewDescriptor {
         dimension: Some(wgpu::TextureViewDimension::D2Array),
+        usage: None,
         ..Default::default()
     });
     let metadata_bytes = info_data.len() * std::mem::size_of::<MaskInfoGpu>()
@@ -3078,19 +3094,20 @@ mod tests {
     #[test]
     fn terrain_texture_array_pool_reuses_only_exact_unshared_arrays() {
         let instance = wgpu::Instance::default();
-        let Some(adapter) = pollster::block_on(instance.request_adapter(&Default::default()))
-        else {
+        let Ok(adapter) = pollster::block_on(instance.request_adapter(&Default::default())) else {
             eprintln!("skipping GPU-backed terrain test: no headless adapter is available");
             return;
         };
-        let Ok((device, _queue)) = pollster::block_on(adapter.request_device(
-            &wgpu::DeviceDescriptor {
+        let Ok((device, _queue)) =
+            pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
                 label: Some("terrain texture array pool test"),
                 required_features: wgpu::Features::empty(),
                 required_limits: wgpu::Limits::default(),
-            },
-            None,
-        )) else {
+                experimental_features: wgpu::ExperimentalFeatures::disabled(),
+                memory_hints: wgpu::MemoryHints::Performance,
+                trace: wgpu::Trace::Off,
+            }))
+        else {
             eprintln!("skipping GPU-backed terrain test: adapter could not create a device");
             return;
         };
@@ -3161,19 +3178,20 @@ mod tests {
     #[test]
     fn gpu_block_culling_matches_cpu_visibility_and_base_vertices() {
         let instance = wgpu::Instance::default();
-        let Some(adapter) = pollster::block_on(instance.request_adapter(&Default::default()))
-        else {
+        let Ok(adapter) = pollster::block_on(instance.request_adapter(&Default::default())) else {
             eprintln!("skipping GPU-backed terrain test: no headless adapter is available");
             return;
         };
-        let Ok((device, queue)) = pollster::block_on(adapter.request_device(
-            &wgpu::DeviceDescriptor {
+        let Ok((device, queue)) =
+            pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
                 label: Some("terrain culling parity test"),
                 required_features: wgpu::Features::empty(),
                 required_limits: wgpu::Limits::default(),
-            },
-            None,
-        )) else {
+                experimental_features: wgpu::ExperimentalFeatures::disabled(),
+                memory_hints: wgpu::MemoryHints::Performance,
+                trace: wgpu::Trace::Off,
+            }))
+        else {
             eprintln!("skipping GPU-backed terrain test: adapter could not create a device");
             return;
         };
@@ -3299,20 +3317,24 @@ mod tests {
         });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("terrain culling parity pipeline layout"),
-            bind_group_layouts: &[&layout],
-            push_constant_ranges: &[],
+            bind_group_layouts: &[Some(&layout)],
+            immediate_size: 0,
         });
         let clear = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
             label: Some("terrain culling parity clear"),
             layout: Some(&pipeline_layout),
             module: &shader,
-            entry_point: "clear",
+            entry_point: Some("clear"),
+            compilation_options: Default::default(),
+            cache: None,
         });
         let cull = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
             label: Some("terrain culling parity compact"),
             layout: Some(&pipeline_layout),
             module: &shader,
-            entry_point: "cull",
+            entry_point: Some("cull"),
+            compilation_options: Default::default(),
+            cache: None,
         });
         let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("terrain culling parity resources"),
@@ -3352,7 +3374,7 @@ mod tests {
                 timestamp_writes: None,
             });
             pass.set_pipeline(&clear);
-            pass.set_bind_group(0, &bind, &[]);
+            pass.set_bind_group(0, Some(&bind), &[]);
             pass.dispatch_workgroups(1, 1, 1);
         }
         {
@@ -3361,7 +3383,7 @@ mod tests {
                 timestamp_writes: None,
             });
             pass.set_pipeline(&cull);
-            pass.set_bind_group(0, &bind, &[]);
+            pass.set_bind_group(0, Some(&bind), &[]);
             pass.dispatch_workgroups(1, 1, 1);
         }
         encoder.copy_buffer_to_buffer(&args, 0, &readback, 0, args_size);
@@ -3373,9 +3395,18 @@ mod tests {
             .map_async(wgpu::MapMode::Read, move |result| {
                 let _ = tx.send(result);
             });
-        device.poll(wgpu::Maintain::Wait);
+        device
+            .poll(wgpu::PollType::Wait {
+                submission_index: None,
+                timeout: None,
+            })
+            .unwrap();
         rx.recv().unwrap().unwrap();
-        let bytes = readback.slice(..).get_mapped_range().to_vec();
+        let bytes = readback
+            .slice(..)
+            .get_mapped_range()
+            .expect("mapped buffer range")
+            .to_vec();
         readback.unmap();
         let gpu_records: &[crate::indirect_args::DrawIndexedArgs] = bytemuck::cast_slice(&bytes);
         let mut actual: Vec<_> = gpu_records
@@ -3545,16 +3576,16 @@ mod tests {
         let instance = wgpu::Instance::default();
         let adapter = pollster::block_on(instance.request_adapter(&Default::default()))
             .expect("headless adapter");
-        let (device, queue) = pollster::block_on(adapter.request_device(
-            &wgpu::DeviceDescriptor {
-                label: Some("cutoff residency test"),
-                required_features: wgpu::Features::empty(),
-                required_limits: wgpu::Limits::default(),
-            },
-            None,
-        ))
+        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            label: Some("cutoff residency test"),
+            required_features: wgpu::Features::empty(),
+            required_limits: wgpu::Limits::default(),
+            experimental_features: wgpu::ExperimentalFeatures::disabled(),
+            memory_hints: wgpu::MemoryHints::Performance,
+            trace: wgpu::Trace::Off,
+        }))
         .unwrap();
-        device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let validation_scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
         let mut stager = crate::terrain_upload::TextureStager::new(&device);
         let mut m = crate::material::cutoff_mask_fixture();
         let full = upload_masks(&device, &queue, &mut stager, &m, &[0]).unwrap();
@@ -3592,9 +3623,18 @@ mod tests {
             let (tx, rx) = std::sync::mpsc::channel();
             out.slice(..)
                 .map_async(wgpu::MapMode::Read, move |r| tx.send(r).unwrap());
-            device.poll(wgpu::Maintain::Wait);
+            device
+                .poll(wgpu::PollType::Wait {
+                    submission_index: None,
+                    timeout: None,
+                })
+                .unwrap();
             rx.recv().unwrap().unwrap();
-            let bytes = out.slice(..).get_mapped_range().to_vec();
+            let bytes = out
+                .slice(..)
+                .get_mapped_range()
+                .expect("mapped buffer range")
+                .to_vec();
             out.unmap();
             bytes
         }
@@ -3638,8 +3678,13 @@ mod tests {
         let empty_gpu = upload_masks(&device, &queue, &mut stager, &empty, &[0]).unwrap();
         stager.flush(&device, &queue);
         assert!(empty_gpu.layer_buffer.size() >= std::mem::size_of::<Layer>() as u64);
-        device.poll(wgpu::Maintain::Wait);
-        assert!(pollster::block_on(device.pop_error_scope()).is_none());
+        device
+            .poll(wgpu::PollType::Wait {
+                submission_index: None,
+                timeout: None,
+            })
+            .unwrap();
+        assert!(pollster::block_on(validation_scope.pop()).is_none());
     }
 }
 

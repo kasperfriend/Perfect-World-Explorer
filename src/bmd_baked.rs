@@ -538,7 +538,8 @@ mod tests {
         // exists to avoid cannot return through a depth-writing translucent
         // card drawn after the world.
         assert!(
-            gpu.contains("entry_point: \"fs_sdr\"") && gpu.contains("depth_write_enabled: false"),
+            gpu.contains("entry_point: Some(\"fs_sdr\")")
+                && gpu.contains("depth_write_enabled: Some(false)"),
             "the sdr band must draw in its own blended, depth-write-off pass"
         );
         // The classified kinds must land on the intended side of the shader's
@@ -560,7 +561,7 @@ mod tests {
         // Scenery must compare equal depth as a pass so duplicates keep the
         // later submission, as the client's LESSEQUAL test does.
         assert!(
-            gpu.contains("depth_compare: wgpu::CompareFunction::GreaterEqual"),
+            gpu.contains("depth_compare: Some(wgpu::CompareFunction::GreaterEqual)"),
             "scenery pipeline must keep the equal-depth tie"
         );
         // Baked meshes must not consume the ordinary receiving light.

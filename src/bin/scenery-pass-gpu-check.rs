@@ -192,14 +192,14 @@ fn main() {
 
     let inst = wgpu::Instance::default();
     let adapter = pollster::block_on(inst.request_adapter(&Default::default())).expect("adapter");
-    let (d, q) = pollster::block_on(adapter.request_device(
-        &wgpu::DeviceDescriptor {
-            label: None,
-            required_features: wgpu::Features::empty(),
-            required_limits: wgpu::Limits::downlevel_defaults(),
-        },
-        None,
-    ))
+    let (d, q) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+        label: None,
+        required_features: wgpu::Features::empty(),
+        required_limits: wgpu::Limits::downlevel_defaults(),
+        experimental_features: wgpu::ExperimentalFeatures::disabled(),
+        memory_hints: wgpu::MemoryHints::Performance,
+        trace: wgpu::Trace::Off,
+    }))
     .unwrap();
     let module = d.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: None,
@@ -210,8 +210,8 @@ fn main() {
         layout: None,
         vertex: wgpu::VertexState {
             module: &module,
-            entry_point: "vs",
-            buffers: &[wgpu::VertexBufferLayout {
+            entry_point: Some("vs"),
+            buffers: &[Some(wgpu::VertexBufferLayout {
                 array_stride: std::mem::size_of::<Vertex>() as u64,
                 step_mode: wgpu::VertexStepMode::Vertex,
                 attributes: &[
@@ -226,21 +226,24 @@ fn main() {
                         format: wgpu::VertexFormat::Float32x4,
                     },
                 ],
-            }],
+            })],
+            compilation_options: Default::default(),
         },
         fragment: Some(wgpu::FragmentState {
             module: &module,
-            entry_point: "fs",
+            entry_point: Some("fs"),
             targets: &[Some(wgpu::ColorTargetState {
                 format: wgpu::TextureFormat::Rgba8Unorm,
                 blend: None,
                 write_mask: wgpu::ColorWrites::ALL,
             })],
+            compilation_options: Default::default(),
         }),
         primitive: Default::default(),
         depth_stencil: None,
         multisample: Default::default(),
-        multiview: None,
+        multiview_mask: None,
+        cache: None,
     });
 
     let colors = [[1.0f32, 0., 0., 1.], [0., 1., 0., 1.], [0., 0., 1., 1.]];
@@ -310,10 +313,12 @@ fn main() {
                         load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
                         store: wgpu::StoreOp::Store,
                     },
+                    depth_slice: None,
                 })],
                 depth_stencil_attachment: None,
                 timestamp_writes: None,
                 occlusion_query_set: None,
+                multiview_mask: None,
             });
             rp.set_pipeline(&pipeline);
             rp.set_vertex_buffer(0, vertex.slice(..));
@@ -326,9 +331,9 @@ fn main() {
         }
         enc.copy_texture_to_buffer(
             target.as_image_copy(),
-            wgpu::ImageCopyBuffer {
+            wgpu::TexelCopyBufferInfo {
                 buffer: &read,
-                layout: wgpu::ImageDataLayout {
+                layout: wgpu::TexelCopyBufferLayout {
                     offset: 0,
                     bytes_per_row: Some(512),
                     rows_per_image: Some(16),
@@ -340,9 +345,13 @@ fn main() {
         let slice = read.slice(..);
         let (tx, rx) = std::sync::mpsc::channel();
         slice.map_async(wgpu::MapMode::Read, move |r| tx.send(r).unwrap());
-        d.poll(wgpu::Maintain::Wait);
+        d.poll(wgpu::PollType::Wait {
+            submission_index: None,
+            timeout: None,
+        })
+        .unwrap();
         rx.recv().unwrap().unwrap();
-        let bytes = slice.get_mapped_range();
+        let bytes = slice.get_mapped_range().expect("mapped readback buffer");
         let got: [[u8; 4]; 3] = (0..3)
             .map(|i| {
                 let x = 8 + i * 32;

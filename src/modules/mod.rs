@@ -38,6 +38,31 @@ fn extend_fonts(ctx: &egui::Context, extend: impl FnOnce(&mut egui::FontDefiniti
     ctx.set_fonts(definitions);
 }
 
+/// Install the bundled Inter face for all proportional egui text.
+///
+/// Inter is placed before egui's built-in faces rather than replacing the
+/// fallback list, so scripts missing from Inter (notably CJK glyphs) still
+/// resolve through the existing defaults and client-installed fonts. The
+/// bundled variable face includes Latin, Cyrillic and Greek. Monospace stays
+/// unchanged for code and diagnostic readouts.
+pub fn install_interface_font(ctx: &egui::Context) {
+    const FONT_KEY: &str = "pwe-interface-inter-variable";
+    extend_fonts(ctx, |fonts| {
+        fonts.font_data.insert(
+            FONT_KEY.into(),
+            std::sync::Arc::new(egui::FontData::from_owned(
+                include_bytes!("../../assets/fonts/Inter-Variable.ttf").to_vec(),
+            )),
+        );
+        let proportional = fonts
+            .families
+            .entry(egui::FontFamily::Proportional)
+            .or_default();
+        proportional.retain(|key| key.as_str() != FONT_KEY);
+        proportional.insert(0, FONT_KEY.into());
+    });
+}
+
 pub struct Modules {
     walker: Walker,
     librarian: librarian::Librarian,
@@ -174,6 +199,7 @@ impl Modules {
     pub fn menu_ui(&mut self, ctx: &egui::Context, spawn: Vec3, yaw: f32) -> bool {
         let mut back = false;
         egui::Window::new("MODULES  |  ◀ ESC / Right-click to go back")
+            .id(egui::Id::new("modules-window"))
             .default_pos(egui::pos2(16., 16.))
             .default_size(egui::vec2(780., 650.))
             .min_size(egui::vec2(560., 480.))
@@ -183,7 +209,7 @@ impl Modules {
                 // Reserve the header/footer first. The central scroll panes then
                 // fill only the resized remainder instead of growing Resize back
                 // to their content height after a downward drag.
-                egui::TopBottomPanel::top("modules_intro")
+                egui::Panel::top("modules_intro")
                     .frame(egui::Frame::default())
                     .show_inside(ui, |ui| {
                         ui.label(
@@ -198,7 +224,7 @@ impl Modules {
                         }
                         ui.add_space(8.);
                     });
-                egui::TopBottomPanel::bottom("modules_back")
+                egui::Panel::bottom("modules_back")
                     .frame(egui::Frame::default())
                     .show_inside(ui, |ui| {
                         ui.separator();
@@ -226,15 +252,15 @@ impl Modules {
         spawn: Vec3,
         yaw: f32,
     ) {
-        egui::SidePanel::left("installed_module_browser")
-            .exact_width(190.)
+        egui::Panel::left("installed_module_browser")
+            .exact_size(190.)
             .resizable(false)
             .frame(egui::Frame::default())
             .show_inside(ui, |ui| {
                 ui.heading("Installed modules");
                 ui.separator();
                 egui::ScrollArea::vertical()
-                    .id_source("installed_module_list")
+                    .id_salt("installed_module_list")
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         for (index, installed) in self.packages.packages.iter().enumerate() {
@@ -250,7 +276,7 @@ impl Modules {
                             if ui
                                 .add_sized(
                                     [width, 28.],
-                                    egui::SelectableLabel::new(*selected == index, text),
+                                    egui::Button::new(text).selected(*selected == index),
                                 )
                                 .clicked()
                             {
@@ -281,7 +307,7 @@ impl Modules {
             .show_inside(ui, |ui| {
                 let width = ui.available_width();
                 egui::ScrollArea::vertical()
-                    .id_source("selected_module_description")
+                    .id_salt("selected_module_description")
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         // Cap the content at the pane's existing width. Long
@@ -648,7 +674,7 @@ mod tests {
         let mut modules = Modules::default();
         let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280., 1000.));
         let mut frame = |events| {
-            let _ = context.run(
+            let mut output = context.run_pass(
                 egui::RawInput {
                     screen_rect: Some(screen),
                     events,
@@ -658,11 +684,12 @@ mod tests {
                     modules.menu_ui(context, Vec3::ZERO, 0.);
                 },
             );
+            output.textures_delta.clear();
         };
         // Let the default size and panel layout settle before grabbing the edge.
         frame(Vec::new());
         frame(Vec::new());
-        let id = egui::Id::new("MODULES  |  ◀ ESC / Right-click to go back");
+        let id = egui::Id::new("modules-window");
         let before = context
             .memory(|memory| memory.area_rect(id))
             .expect("Modules window area");
@@ -703,7 +730,7 @@ mod tests {
         let mut modules = Modules::default();
         let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280., 1000.));
         fn frame(context: &egui::Context, modules: &mut Modules, screen: egui::Rect) {
-            let _ = context.run(
+            let mut output = context.run_pass(
                 egui::RawInput {
                     screen_rect: Some(screen),
                     ..Default::default()
@@ -712,10 +739,11 @@ mod tests {
                     modules.menu_ui(context, Vec3::ZERO, 0.);
                 },
             );
+            output.textures_delta.clear();
         }
         frame(&context, &mut modules, screen);
         frame(&context, &mut modules, screen);
-        let id = egui::Id::new("MODULES  |  ◀ ESC / Right-click to go back");
+        let id = egui::Id::new("modules-window");
         let before = context
             .memory(|memory| memory.area_rect(id))
             .expect("Modules window area");

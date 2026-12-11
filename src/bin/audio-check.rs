@@ -9,8 +9,8 @@ fn main() {
         let n = d.take(44100).count();
         println!("{:?}: {rate} Hz {channels} channels {n} decoded samples", p);
     }
-    match rodio::OutputStream::try_default() {
-        Ok((_s, _h)) => println!("Default audio device available"),
+    match rodio::DeviceSinkBuilder::open_default_sink() {
+        Ok(_sink) => println!("Default audio device available"),
         Err(e) => println!("No audio output device: {e}"),
     }
 }

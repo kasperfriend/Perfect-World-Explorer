@@ -3554,6 +3554,7 @@ impl Populator {
                     load: wgpu::LoadOp::Load,
                     store: wgpu::StoreOp::Store,
                 },
+                depth_slice: None,
             })],
             depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                 view: depth,
@@ -3565,6 +3566,7 @@ impl Populator {
             }),
             timestamp_writes: None,
             occlusion_query_set: None,
+            multiview_mask: None,
         });
         for (index, live) in self.live.iter().enumerate() {
             // An actor this pass culled keeps its GPU buffers but is not

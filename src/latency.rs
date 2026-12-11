@@ -122,7 +122,12 @@ mod imp {
         pub fn new(device: &wgpu::Device, sdk_dir: &str) -> Result<Self, String> {
             // Intel: "application must ensure any GPU activity is finished
             // before xellSetSleepMode is called".
-            device.poll(wgpu::Maintain::Wait);
+            device
+                .poll(wgpu::PollType::Wait {
+                    submission_index: None,
+                    timeout: None,
+                })
+                .unwrap();
             let (raw_device, _queue) = crate::fsr::raw_dx12(device)?;
             let device_ptr = raw_device.as_mut_ptr() as *mut c_void;
             let xell = Xell::create(device_ptr, sdk_dir)?;

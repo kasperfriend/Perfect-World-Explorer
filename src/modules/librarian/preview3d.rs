@@ -273,15 +273,15 @@ impl Target {
         });
         let mut encoder = device.create_command_encoder(&Default::default());
         encoder.copy_texture_to_buffer(
-            wgpu::ImageCopyTexture {
+            wgpu::TexelCopyTextureInfo {
                 texture: &self.color,
                 mip_level: 0,
                 origin: wgpu::Origin3d::ZERO,
                 aspect: wgpu::TextureAspect::All,
             },
-            wgpu::ImageCopyBuffer {
+            wgpu::TexelCopyBufferInfo {
                 buffer: &buffer,
-                layout: wgpu::ImageDataLayout {
+                layout: wgpu::TexelCopyBufferLayout {
                     offset: 0,
                     bytes_per_row: Some(512 * 4),
                     rows_per_image: Some(512),
@@ -299,9 +299,17 @@ impl Target {
         slice.map_async(wgpu::MapMode::Read, move |result| {
             tx.send(result).unwrap();
         });
-        device.poll(wgpu::Maintain::Wait);
+        device
+            .poll(wgpu::PollType::Wait {
+                submission_index: None,
+                timeout: None,
+            })
+            .unwrap();
         rx.recv().unwrap().expect("map preview");
-        let data = slice.get_mapped_range().to_vec();
+        let data = slice
+            .get_mapped_range()
+            .expect("mapped buffer range")
+            .to_vec();
         data
     }
     pub fn new(device: &wgpu::Device, renderer: &mut egui_wgpu::Renderer) -> Self {
@@ -346,6 +354,7 @@ impl Target {
             // sRGB-sampling view and performs its own display conversion.
             &color.create_view(&wgpu::TextureViewDescriptor {
                 format: Some(wgpu::TextureFormat::Rgba8UnormSrgb),
+                usage: None,
                 ..Default::default()
             }),
             wgpu::FilterMode::Linear,
@@ -373,6 +382,7 @@ impl Target {
                     }),
                     store: wgpu::StoreOp::Store,
                 },
+                depth_slice: None,
             })],
             depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                 view: &self.depth_view,
@@ -384,6 +394,7 @@ impl Target {
             }),
             timestamp_writes: None,
             occlusion_query_set: None,
+            multiview_mask: None,
         })
     }
 }
@@ -537,7 +548,7 @@ impl Preview {
                         address_mode_v: wgpu::AddressMode::Repeat,
                         mag_filter: wgpu::FilterMode::Linear,
                         min_filter: wgpu::FilterMode::Linear,
-                        mipmap_filter: wgpu::FilterMode::Linear,
+                        mipmap_filter: wgpu::MipmapFilterMode::Linear,
                         ..Default::default()
                     });
                     let draw = Draw::new(
@@ -759,7 +770,8 @@ pub(super) fn camera_matrix(target: Vec3, radius: f32, zoom: f32, yaw: f32, pitc
         ) * distance;
     let near = (distance * 0.01).max(0.001);
     let far = distance + radius * 10.;
-    Mat4::perspective_rh(45f32.to_radians(), 1., far, near) * Mat4::look_at_rh(eye, target, Vec3::Y)
+    ::glam::camera::rh::proj::directx::perspective(45f32.to_radians(), 1., far, near)
+        * ::glam::camera::rh::view::look_at_mat4(eye, target, Vec3::Y)
 }
 
 #[cfg(test)]
@@ -933,17 +945,20 @@ mod tests {
         }
         let instance = wgpu::Instance::default();
         let adapter = pollster::block_on(instance.request_adapter(&Default::default())).unwrap();
-        let (device, queue) = pollster::block_on(adapter.request_device(
-            &wgpu::DeviceDescriptor {
-                label: Some("Librarian sRGB preview regression"),
-                required_features: wgpu::Features::empty(),
-                required_limits: wgpu::Limits::downlevel_defaults(),
-            },
-            None,
-        ))
+        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            label: Some("Librarian sRGB preview regression"),
+            required_features: wgpu::Features::empty(),
+            required_limits: wgpu::Limits::downlevel_defaults(),
+            experimental_features: wgpu::ExperimentalFeatures::disabled(),
+            memory_hints: wgpu::MemoryHints::Performance,
+            trace: wgpu::Trace::Off,
+        }))
         .unwrap();
-        let mut renderer =
-            egui_wgpu::Renderer::new(&device, wgpu::TextureFormat::Bgra8UnormSrgb, None, 1);
+        let mut renderer = egui_wgpu::Renderer::new(
+            &device,
+            wgpu::TextureFormat::Bgra8UnormSrgb,
+            egui_wgpu::RendererOptions::default(),
+        );
         let preview = Preview::new(&device, &mut renderer, wgpu::TextureFormat::Bgra8UnormSrgb);
         assert_eq!(preview.target.color.format(), PREVIEW_FORMAT);
         assert!(
@@ -1000,6 +1015,7 @@ mod tests {
                         load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
                         store: wgpu::StoreOp::Store,
                     },
+                    depth_slice: None,
                 })],
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                     view: &depth,
@@ -1011,11 +1027,17 @@ mod tests {
                 }),
                 timestamp_writes: None,
                 occlusion_query_set: None,
+                multiview_mask: None,
             });
             draw.draw(&mut pass);
         }
         queue.submit(Some(encoder.finish()));
-        device.poll(wgpu::Maintain::Wait);
+        device
+            .poll(wgpu::PollType::Wait {
+                submission_index: None,
+                timeout: None,
+            })
+            .unwrap();
     }
 
     #[test]
@@ -1030,17 +1052,18 @@ mod tests {
         let instance = wgpu::Instance::default();
         let adapter = pollster::block_on(instance.request_adapter(&Default::default()))
             .expect("headless GPU adapter");
-        let (device, queue) = pollster::block_on(adapter.request_device(
-            &wgpu::DeviceDescriptor {
-                label: Some("Librarian client preview test"),
-                required_features: wgpu::Features::empty(),
-                required_limits: wgpu::Limits::downlevel_defaults(),
-            },
-            None,
-        ))
+        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            label: Some("Librarian client preview test"),
+            required_features: wgpu::Features::empty(),
+            required_limits: wgpu::Limits::downlevel_defaults(),
+            experimental_features: wgpu::ExperimentalFeatures::disabled(),
+            memory_hints: wgpu::MemoryHints::Performance,
+            trace: wgpu::Trace::Off,
+        }))
         .expect("device");
         let format = wgpu::TextureFormat::Bgra8UnormSrgb;
-        let mut renderer = egui_wgpu::Renderer::new(&device, format, None, 1);
+        let mut renderer =
+            egui_wgpu::Renderer::new(&device, format, egui_wgpu::RendererOptions::default());
         let mut preview = Preview::new(&device, &mut renderer, format);
         let weapon = &db.items[*db.by_id.get(&6).unwrap()];
         let club = &db.items[*db.by_id.get(&89).unwrap()].model;

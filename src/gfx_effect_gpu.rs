@@ -389,7 +389,7 @@ impl Draw {
             address_mode_v: wgpu::AddressMode::Repeat,
             mag_filter: wgpu::FilterMode::Linear,
             min_filter: wgpu::FilterMode::Linear,
-            mipmap_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Linear,
             ..Default::default()
         });
         let sampler_clamp = device.create_sampler(&wgpu::SamplerDescriptor {
@@ -398,7 +398,7 @@ impl Draw {
             address_mode_v: wgpu::AddressMode::ClampToEdge,
             mag_filter: wgpu::FilterMode::Linear,
             min_filter: wgpu::FilterMode::Linear,
-            mipmap_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Linear,
             ..Default::default()
         });
         let uniform = crate::mem_stats::TrackedGpuBuffer::new(
@@ -495,8 +495,8 @@ impl Draw {
         );
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("GFX effect pipeline layout"),
-            bind_group_layouts: &[&binding_layout, &quad_layout],
-            push_constant_ranges: &[],
+            bind_group_layouts: &[Some(&binding_layout), Some(&quad_layout)],
+            immediate_size: 0,
         });
         // `model_light::WGSL` is the ported skin-model vertex lighting
         // (`model_specular_variant_diffuse`, `model_directional_specular`) with
@@ -534,14 +534,14 @@ impl Draw {
             // `RingGlowWhite9` ring becomes a white slab in retail too, which
             // is why the earlier white run looked wrong but matched).
             queue.write_texture(
-                wgpu::ImageCopyTexture {
+                wgpu::TexelCopyTextureInfo {
                     texture: &texture,
                     mip_level: 0,
                     origin: wgpu::Origin3d::ZERO,
                     aspect: wgpu::TextureAspect::All,
                 },
                 &[255, 255, 255, 255],
-                wgpu::ImageDataLayout {
+                wgpu::TexelCopyBufferLayout {
                     offset: 0,
                     bytes_per_row: Some(4),
                     rows_per_image: Some(1),
@@ -1284,11 +1284,11 @@ impl Draw {
         let buffers = if key.pull {
             Vec::new()
         } else {
-            vec![wgpu::VertexBufferLayout {
+            vec![Some(wgpu::VertexBufferLayout {
                 array_stride: std::mem::size_of::<Vertex>() as u64,
                 step_mode: wgpu::VertexStepMode::Vertex,
                 attributes: &attributes,
-            }]
+            })]
         };
         Ok(
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -1296,13 +1296,15 @@ impl Draw {
                 layout: Some(&self.pipeline_layout),
                 vertex: wgpu::VertexState {
                     module: &self.shader,
-                    entry_point: if key.pull { "vs_quad" } else { "vs" },
+                    entry_point: Some(if key.pull { "vs_quad" } else { "vs" }),
                     buffers: &buffers,
+                    compilation_options: Default::default(),
                 },
                 fragment: Some(wgpu::FragmentState {
                     module: &self.shader,
-                    entry_point: if key.motion { "cover" } else { "fs" },
+                    entry_point: Some(if key.motion { "cover" } else { "fs" }),
                     targets: &targets,
+                    compilation_options: Default::default(),
                 }),
                 primitive: wgpu::PrimitiveState {
                     topology: wgpu::PrimitiveTopology::TriangleList,
@@ -1317,17 +1319,18 @@ impl Draw {
                     // motion twin never writes: it tests, so a sheet behind a
                     // wall claims nothing, and leaves the buffer alone, so
                     // nothing drawn afterwards is rejected behind it.
-                    depth_write_enabled: key.write_depth && !key.motion,
-                    depth_compare: if key.depth_test {
+                    depth_write_enabled: Some(key.write_depth && !key.motion),
+                    depth_compare: Some(if key.depth_test {
                         compare
                     } else {
                         wgpu::CompareFunction::Always
-                    },
+                    }),
                     stencil: Default::default(),
                     bias: Default::default(),
                 }),
                 multisample: Default::default(),
-                multiview: None,
+                multiview_mask: None,
+                cache: None,
             }),
         )
     }
@@ -1591,16 +1594,21 @@ mod tests {
 
     fn harness() -> Option<Harness> {
         let instance = wgpu::Instance::default();
-        let adapter = pollster::block_on(instance.request_adapter(&Default::default()))?;
-        let (device, queue) = pollster::block_on(adapter.request_device(
-            &wgpu::DeviceDescriptor {
-                label: None,
-                required_features: wgpu::Features::empty(),
-                required_limits:
-                    wgpu::Limits::downlevel_defaults().using_resolution(adapter.limits()),
-            },
-            None,
-        ))
+        let adapter = match pollster::block_on(instance.request_adapter(&Default::default())) {
+            Ok(adapter) => adapter,
+            Err(error) => {
+                eprintln!("GPU effect harness adapter request failed: {error:?}");
+                return None;
+            }
+        };
+        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            label: None,
+            required_features: wgpu::Features::empty(),
+            required_limits: wgpu::Limits::downlevel_defaults().using_resolution(adapter.limits()),
+            experimental_features: wgpu::ExperimentalFeatures::disabled(),
+            memory_hints: wgpu::MemoryHints::Performance,
+            trace: wgpu::Trace::Off,
+        }))
         .ok()?;
         let size = wgpu::Extent3d {
             width: 4,
@@ -1717,10 +1725,12 @@ mod tests {
                         }),
                         store: wgpu::StoreOp::Store,
                     },
+                    depth_slice: None,
                 })],
                 depth_stencil_attachment: None,
                 timestamp_writes: None,
                 occlusion_query_set: None,
+                multiview_mask: None,
             });
             draw.draw(&mut pass);
         }
@@ -1730,15 +1740,15 @@ mod tests {
             depth_or_array_layers: 1,
         };
         encoder.copy_texture_to_buffer(
-            wgpu::ImageCopyTexture {
+            wgpu::TexelCopyTextureInfo {
                 texture: &harness.target,
                 mip_level: 0,
                 origin: wgpu::Origin3d::ZERO,
                 aspect: wgpu::TextureAspect::All,
             },
-            wgpu::ImageCopyBuffer {
+            wgpu::TexelCopyBufferInfo {
                 buffer: &harness.readback,
-                layout: wgpu::ImageDataLayout {
+                layout: wgpu::TexelCopyBufferLayout {
                     offset: 0,
                     bytes_per_row: Some(256),
                     rows_per_image: Some(4),
@@ -1752,9 +1762,15 @@ mod tests {
         slice.map_async(wgpu::MapMode::Read, move |result| {
             sender.send(result).unwrap();
         });
-        harness.device.poll(wgpu::Maintain::Wait);
+        harness
+            .device
+            .poll(wgpu::PollType::Wait {
+                submission_index: None,
+                timeout: None,
+            })
+            .unwrap();
         receiver.recv().unwrap().unwrap();
-        let bytes = slice.get_mapped_range();
+        let bytes = slice.get_mapped_range().expect("mapped buffer range");
         let pixel = [
             bytes[0] as f32 / 255.,
             bytes[1] as f32 / 255.,
@@ -1904,6 +1920,7 @@ mod tests {
                         load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
                         store: wgpu::StoreOp::Store,
                     },
+                    depth_slice: None,
                 })],
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                     view: &depth_view,
@@ -1915,6 +1932,7 @@ mod tests {
                 }),
                 timestamp_writes: None,
                 occlusion_query_set: None,
+                multiview_mask: None,
             });
             draw.draw(&mut pass);
         }
@@ -1929,6 +1947,7 @@ mod tests {
                             load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
                             store: wgpu::StoreOp::Store,
                         },
+                        depth_slice: None,
                     }),
                     Some(wgpu::RenderPassColorAttachment {
                         view: &coverage_view,
@@ -1937,6 +1956,7 @@ mod tests {
                             load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
                             store: wgpu::StoreOp::Store,
                         },
+                        depth_slice: None,
                     }),
                 ],
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
@@ -1949,6 +1969,7 @@ mod tests {
                 }),
                 timestamp_writes: None,
                 occlusion_query_set: None,
+                multiview_mask: None,
             });
             draw.draw_motion(&harness.queue, &mut pass, current_vp, (4, 4));
         }
@@ -1958,15 +1979,15 @@ mod tests {
             (&depth, &depths, wgpu::TextureAspect::DepthOnly),
         ] {
             encoder.copy_texture_to_buffer(
-                wgpu::ImageCopyTexture {
+                wgpu::TexelCopyTextureInfo {
                     texture,
                     mip_level: 0,
                     origin: wgpu::Origin3d::ZERO,
                     aspect,
                 },
-                wgpu::ImageCopyBuffer {
+                wgpu::TexelCopyBufferInfo {
                     buffer,
-                    layout: wgpu::ImageDataLayout {
+                    layout: wgpu::TexelCopyBufferLayout {
                         offset: 0,
                         bytes_per_row: Some(256),
                         rows_per_image: Some(4),
@@ -1982,9 +2003,18 @@ mod tests {
             slice.map_async(wgpu::MapMode::Read, move |result| {
                 sender.send(result).unwrap();
             });
-            harness.device.poll(wgpu::Maintain::Wait);
+            harness
+                .device
+                .poll(wgpu::PollType::Wait {
+                    submission_index: None,
+                    timeout: None,
+                })
+                .unwrap();
             receiver.recv().unwrap().unwrap();
-            let bytes = slice.get_mapped_range().to_vec();
+            let bytes = slice
+                .get_mapped_range()
+                .expect("mapped buffer range")
+                .to_vec();
             buffer.unmap();
             bytes
         };

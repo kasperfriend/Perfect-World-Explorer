@@ -4618,7 +4618,9 @@ fn diagnose_adapter() -> Option<GpuFacts> {
         power_preference: wgpu::PowerPreference::HighPerformance,
         compatible_surface: None,
         force_fallback_adapter: false,
-    }))?;
+        apply_limit_buckets: false,
+    }))
+    .ok()?;
     let info = adapter.get_info();
     Some(GpuFacts::from_parts(
         info.vendor,
@@ -5473,9 +5475,15 @@ mod ram_export_tests {
             std::env::temp_dir().join(format!("pw-streamed-export-{}.png", std::process::id()));
         let heights = vec![0.; 12].into();
         super::export_height_png(4, 3, &heights, &path).unwrap();
-        let decoder = png::Decoder::new(std::fs::File::open(&path).unwrap());
+        let decoder =
+            png::Decoder::new(std::io::BufReader::new(std::fs::File::open(&path).unwrap()));
         let mut reader = decoder.read_info().unwrap();
-        let mut pixels = vec![0; reader.output_buffer_size()];
+        let mut pixels = vec![
+            0;
+            reader
+                .output_buffer_size()
+                .expect("PNG output buffer size is representable")
+        ];
         let frame = reader.next_frame(&mut pixels).unwrap();
         assert_eq!((frame.width, frame.height), (4, 3));
         assert_eq!(frame.color_type, png::ColorType::Rgb);

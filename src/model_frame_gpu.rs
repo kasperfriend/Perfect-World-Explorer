@@ -287,6 +287,7 @@ impl ModelTextureArray {
             dimension: Some(wgpu::TextureViewDimension::D2Array),
             base_array_layer: 0,
             array_layer_count: Some(layers),
+            usage: None,
             ..Default::default()
         });
         Ok(Self {
@@ -327,13 +328,13 @@ impl ModelTextureArray {
         let layer = self.next_layer;
         for mip in 0..self.mip_count {
             encoder.copy_texture_to_texture(
-                wgpu::ImageCopyTexture {
+                wgpu::TexelCopyTextureInfo {
                     texture: &**source,
                     mip_level: mip,
                     origin: wgpu::Origin3d::ZERO,
                     aspect: wgpu::TextureAspect::All,
                 },
-                wgpu::ImageCopyTexture {
+                wgpu::TexelCopyTextureInfo {
                     texture: &self.texture,
                     mip_level: mip,
                     origin: wgpu::Origin3d {
@@ -407,7 +408,7 @@ impl ModelTextureArray {
                 return Err("decoded mip byte count does not match texture format".into());
             }
             queue.write_texture(
-                wgpu::ImageCopyTexture {
+                wgpu::TexelCopyTextureInfo {
                     texture: &self.texture,
                     mip_level: level as u32,
                     origin: wgpu::Origin3d {
@@ -418,7 +419,7 @@ impl ModelTextureArray {
                     aspect: wgpu::TextureAspect::All,
                 },
                 &mip.bytes,
-                wgpu::ImageDataLayout {
+                wgpu::TexelCopyBufferLayout {
                     offset: 0,
                     bytes_per_row: Some(row_bytes),
                     rows_per_image: Some(blocks_y),
@@ -653,14 +654,16 @@ impl GpuAnimationSampler {
         });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("GPU keyframe interpolation pipeline layout"),
-            bind_group_layouts: &[&layout],
-            push_constant_ranges: &[],
+            bind_group_layouts: &[Some(&layout)],
+            immediate_size: 0,
         });
         let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
             label: Some("GPU keyframe interpolation pipeline"),
             layout: Some(&pipeline_layout),
             module: &shader,
-            entry_point: "sample",
+            entry_point: Some("sample"),
+            compilation_options: Default::default(),
+            cache: None,
         });
         Self {
             pipeline,

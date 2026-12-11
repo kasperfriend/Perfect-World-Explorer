@@ -6817,7 +6817,7 @@ fn integrate(
                 }
             }
             ControlData::ColorRamp { .. } => {
-                if let Some(Some(track)) = ramps.get(slot) {
+                if let Some(track) = ramps.get(slot).and_then(Option::as_ref) {
                     if let Some(color) = track.sample(state.age) {
                         state.color = color;
                     }
@@ -10923,8 +10923,13 @@ mod tests {
                 0.02,
             ),
         ] {
-            let projection = Mat4::perspective_rh(70f32.to_radians(), aspect, near, far);
-            let view = Mat4::look_to_rh(position, direction, Vec3::Y);
+            let projection = ::glam::camera::rh::proj::directx::perspective(
+                70f32.to_radians(),
+                aspect,
+                near,
+                far,
+            );
+            let view = ::glam::camera::rh::view::look_to_mat4(position, direction, Vec3::Y);
             let matrix = if mirrored {
                 Mat4::from_scale(Vec3::new(-1., 1., 1.)) * projection * view
             } else {
