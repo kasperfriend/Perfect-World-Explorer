@@ -831,6 +831,7 @@ mod dlss_rr {
             }
             let natives = RrNatives::new(device, &raw_device, input_extent, output_extent)?;
             let prep = PrepPipeline::new(device);
+            let param_slot = params.resource_set_slot();
             crate::dlss::diag(&format!(
                 "[DLSS-RR] initialized nvngx_dlssd.dll ({}x{} input -> {}x{} output, DLUnified + packed roughness)",
                 input_extent.0, input_extent.1, output_extent.0, output_extent.1
@@ -847,7 +848,7 @@ mod dlss_rr {
                 prep,
                 prep_bg: None,
                 frame_index: 0,
-                param_slot: params.resource_set_slot(),
+                param_slot,
                 last_instant: Instant::now(),
             })
         }
@@ -1039,6 +1040,17 @@ mod dlss_rr {
                 ));
             }
 
+            let ladder: Vec<usize> = if self.frame_index == 0 {
+                self.params.resource_slot_ladder(self.param_slot)
+            } else {
+                vec![self.param_slot]
+            };
+            if ladder.is_empty() {
+                return Err(
+                    "DLSS Ray Reconstruction disabled: NGX map exposes no verified resource setter".to_string(),
+                );
+            }
+
             let slot_idx = self.ring.acquire("DLSS-RR-Eval")?;
             let list = self.ring.slot_mut(slot_idx).list.as_mut_ptr();
 
@@ -1073,16 +1085,6 @@ mod dlss_rr {
                 (*list).ResourceBarrier(before.len() as u32, before.as_ptr());
             }
 
-            let ladder: Vec<usize> = if self.frame_index == 0 {
-                self.params.resource_slot_ladder(self.param_slot)
-            } else {
-                vec![self.param_slot]
-            };
-            if ladder.is_empty() {
-                return Err(
-                    "DLSS Ray Reconstruction disabled: NGX map exposes no verified resource setter".to_string(),
-                );
-            }
             let mut result = NGX_FAIL;
             let mut winning_slot = self.param_slot;
             let mut replacement: Option<Box<NgxParams>> = None;
