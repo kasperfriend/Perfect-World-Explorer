@@ -1884,8 +1884,15 @@ mod resource_matrix_tests {
             Some(SLOT_SET_D3D12),
             "a table the viewer owns keeps a pointer through the declared slot"
         );
-        assert_eq!(lines.len(), SLOT_SET_LAST + 1, "one line per declared Set");
-        let declared = &lines[SLOT_SET_D3D12];
+        assert_eq!(
+            lines.len(),
+            POINTER_SET_SLOTS.len(),
+            "only the three resource-pointer Set overloads are probed"
+        );
+        let declared = lines
+            .iter()
+            .find(|line| line.starts_with(&format!("Set {SLOT_SET_D3D12}:")))
+            .expect("the declared D3D12 resource setter must be reported");
         assert!(
             declared.contains("d3d12 keeps it"),
             "the declared slot must report the pointer as kept: {declared}"
