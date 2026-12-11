@@ -1389,6 +1389,29 @@ pub struct RtMeshTriangle {
     pub alpha_mask: u64,
 }
 
+fn retain_rt_triangle(
+    out: &mut Vec<RtMeshTriangle>,
+    replaceable_translucent: &mut Vec<usize>,
+    next_replaceable: &mut usize,
+    triangle: RtMeshTriangle,
+    capacity: usize,
+) {
+    let solid = triangle.alpha_mask == 0
+        && triangle.opacity.is_finite()
+        && triangle.opacity >= 0.99;
+    if out.len() < capacity {
+        let slot = out.len();
+        out.push(triangle);
+        if !solid {
+            replaceable_translucent.push(slot);
+        }
+    } else if solid && *next_replaceable < replaceable_translucent.len() {
+        let slot = replaceable_translucent[*next_replaceable];
+        *next_replaceable += 1;
+        out[slot] = triangle;
+    }
+}
+
 /// Hard per-page cap on retained CPU triangles so whole-world preloads across
 /// hundreds of pages stay within a few megabytes of RAM while near-camera
 /// buildings and props retain real mesh silhouettes for shadows & reflections.
@@ -1706,21 +1729,13 @@ fn extract_rt_triangles(
                     opacity,
                     alpha_mask,
                 };
-                let solid_occluder = alpha_mask == 0 && opacity >= 0.99;
-                if out.len() < MAX_RT_TRIS_PER_PAGE {
-                    let slot = out.len();
-                    out.push(triangle);
-                    if !solid_occluder {
-                        replaceable_translucent.push(slot);
-                    }
-                } else if solid_occluder && next_replaceable < replaceable_translucent.len() {
-                    // Prefer a real opaque face over an earlier transparent card.
-                    // The per-page memory limit remains fixed; only its contents
-                    // change, so a wall is not discarded behind dense foliage.
-                    let slot = replaceable_translucent[next_replaceable];
-                    next_replaceable += 1;
-                    out[slot] = triangle;
-                }
+                retain_rt_triangle(
+                    &mut out,
+                    &mut replaceable_translucent,
+                    &mut next_replaceable,
+                    triangle,
+                    MAX_RT_TRIS_PER_PAGE,
+                );
             } else {
                 diag.degenerate_tris += 1;
             }
@@ -2657,6 +2672,33 @@ fn world_culled_commands_from_meta(pages: &[WorldPageMeta]) -> [WorldDrawList; W
 #[cfg(test)]
 mod page_tests {
     use super::*;
+
+    #[test]
+    fn bounded_rt_page_retention_replaces_translucent_cards_with_solid_faces() {
+        let triangle = |opacity: f32, alpha_mask: u64, x: f32| RtMeshTriangle {
+            a: [x, 0.0, 0.0],
+            b: [x + 1.0, 0.0, 0.0],
+            c: [x, 1.0, 0.0],
+            normal: [0.0, 0.0, 1.0],
+            albedo: [0.5, 0.5, 0.5],
+            opacity,
+            alpha_mask,
+        };
+        let mut retained = Vec::new();
+        let mut replaceable = Vec::new();
+        let mut cursor = 0;
+        retain_rt_triangle(&mut retained, &mut replaceable, &mut cursor, triangle(0.6, 0, 0.0), 2);
+        retain_rt_triangle(&mut retained, &mut replaceable, &mut cursor, triangle(1.0, 1, 2.0), 2);
+        retain_rt_triangle(&mut retained, &mut replaceable, &mut cursor, triangle(1.0, 0, 4.0), 2);
+        retain_rt_triangle(&mut retained, &mut replaceable, &mut cursor, triangle(1.0, 0, 6.0), 2);
+        retain_rt_triangle(&mut retained, &mut replaceable, &mut cursor, triangle(0.4, 0, 8.0), 2);
+
+        assert_eq!(retained.len(), 2, "the per-page memory budget stays bounded");
+        assert!(retained.iter().all(|triangle| triangle.alpha_mask == 0 && triangle.opacity >= 0.99));
+        assert!(retained.iter().any(|triangle| triangle.a[0] == 4.0));
+        assert!(retained.iter().any(|triangle| triangle.a[0] == 6.0));
+    }
+
 
     #[test]
     fn index_format_is_selected_per_page_vertex_count() {
