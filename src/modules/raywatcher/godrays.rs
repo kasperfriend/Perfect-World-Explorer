@@ -1492,31 +1492,6 @@ mod tests {
         vis.clamp(0.0, 1.0) * (minimum + (1.0 - minimum) * edge_support)
     }
 
-    fn supported_neighborhood_contrast(samples: [f32; 9]) -> f32 {
-        let mut lowest = 1.0_f32;
-        let mut second_lowest = 1.0_f32;
-        let mut highest = 0.0_f32;
-        let mut second_highest = 0.0_f32;
-        for sample in samples {
-            let value = sample.clamp(0.0, 1.0);
-            if value < lowest {
-                second_lowest = lowest;
-                lowest = value;
-            } else if value < second_lowest {
-                second_lowest = value;
-            }
-            if value > highest {
-                second_highest = highest;
-                highest = value;
-            } else if value > second_highest {
-                second_highest = value;
-            }
-        }
-        (second_highest - second_lowest)
-            .max((highest - lowest) * 0.10)
-            .max(0.0)
-    }
-
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn all_godray_wgsl_shaders_parse_and_validate() {
@@ -1716,16 +1691,6 @@ mod tests {
         assert_eq!(scattering_visibility(0.0, 1.0, 0.55), 0.0);
         assert!(scattering_visibility(1.0, 0.10, 0.55) > 0.55);
         assert_eq!(scattering_visibility(1.0, 1.0, 0.55), 1.0);
-    }
-
-    #[test]
-    fn neighborhood_contrast_caps_single_outliers_but_keeps_soft_edges() {
-        let isolated = [0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0];
-        let coherent_edge = [0.0, 1.0, 1.0, 0.0, 1.0, 1.0, 0.0, 1.0, 1.0];
-        let soft_edge = [0.0, 0.15, 0.15, 0.0, 0.15, 0.15, 0.0, 0.15, 0.15];
-        assert!((supported_neighborhood_contrast(isolated) - 0.10).abs() < 1e-6);
-        assert_eq!(supported_neighborhood_contrast(coherent_edge), 1.0);
-        assert!((supported_neighborhood_contrast(soft_edge) - 0.15).abs() < 1e-6);
     }
 
     #[test]
