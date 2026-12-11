@@ -481,6 +481,21 @@ mod dlss_rr {
     // `NVSDK_NGX_DLSS_Depth_Type_Linear = 0`
     const NGX_DEPTH_TYPE_LINEAR: u32 = 0;
 
+    // Validation pixels are cleared before the first NGX call, then sampled
+    // after it. This turns a black readback into proof of a failed write rather
+    // than a guess about the undefined initial contents of a new D3D12 texture.
+    const RR_VALIDATION_SAMPLE_POSITIONS: [(u32, u32); 9] = [
+        (1, 1),
+        (2, 1),
+        (3, 1),
+        (1, 2),
+        (2, 2),
+        (3, 2),
+        (1, 3),
+        (2, 3),
+        (3, 3),
+    ];
+
     /// Fullscreen MRT prep pass: resamples the ray grid's noisy radiance,
     /// packed normals+roughness, diffuse/specular albedo, hit distance, and
     /// linearizes reversed hardware depth into view-space `R32Float` for DLSS-RR.
@@ -707,12 +722,14 @@ mod dlss_rr {
                     output_extent,
                     d12::D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
                     wgpu::TextureUsages::COPY_SRC
+                        | wgpu::TextureUsages::COPY_DST
                         | wgpu::TextureUsages::TEXTURE_BINDING
                         | wgpu::TextureUsages::STORAGE_BINDING,
-                    // NGX writes this texture natively before wgpu first reads it.
-                    // Keep the D3D12 resource and wgpu's imported state aligned.
-                    d12::D3D12_RESOURCE_STATE_COPY_SOURCE,
-                    wgpu::TextureUses::COPY_SRC,
+                    // First-frame validation pixels are initialized through wgpu.
+                    // Native D3D12 and the wgpu tracker both start in COPY_DEST;
+                    // later frames start in COPY_SOURCE after the validation readback.
+                    d12::D3D12_RESOURCE_STATE_COPY_DEST,
+                    wgpu::TextureUses::COPY_DST,
                     false,
                 )?
             };
@@ -864,6 +881,39 @@ mod dlss_rr {
             self.prep_bg = None;
         }
 
+        /// Set the exact output pixels used by the startup validator to known zero.
+        ///
+        /// The D3D12 resource begins in COPY_DEST and this method runs only before
+        /// its first native use. All later samples therefore distinguish an NGX
+        /// write from untouched allocation memory.
+        fn initialize_first_frame_validation_pixels(&self, queue: &wgpu::Queue) {
+            const ZERO_RGBA16F: [u8; 8] = [0; 8];
+            let (width, height) = self.output_extent;
+            for (grid_x, grid_y) in RR_VALIDATION_SAMPLE_POSITIONS {
+                let x = (width.saturating_mul(grid_x) / 4).min(width - 1);
+                let y = (height.saturating_mul(grid_y) / 4).min(height - 1);
+                queue.write_texture(
+                    wgpu::TexelCopyTextureInfo {
+                        texture: &self.natives.output.texture,
+                        mip_level: 0,
+                        origin: wgpu::Origin3d { x, y, z: 0 },
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    &ZERO_RGBA16F,
+                    wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(8),
+                        rows_per_image: Some(1),
+                    },
+                    wgpu::Extent3d {
+                        width: 1,
+                        height: 1,
+                        depth_or_array_layers: 1,
+                    },
+                );
+            }
+        }
+
         /// Verify that a successful NGX call actually wrote visible pixels.
         ///
         /// EvaluateFeature can report success even when a parameter map accepted
@@ -877,18 +927,7 @@ mod dlss_rr {
             queue: &wgpu::Queue,
         ) -> Result<(), String> {
             const ROW_PITCH: u64 = 256;
-            const SAMPLE_COUNT: usize = 9;
-            const SAMPLE_POSITIONS: [(u32, u32); SAMPLE_COUNT] = [
-                (1, 1),
-                (2, 1),
-                (3, 1),
-                (1, 2),
-                (2, 2),
-                (3, 2),
-                (1, 3),
-                (2, 3),
-                (3, 3),
-            ];
+            const SAMPLE_COUNT: usize = RR_VALIDATION_SAMPLE_POSITIONS.len();
 
             let readback = device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("dlss-rr first-frame output validation"),
@@ -903,7 +942,7 @@ mod dlss_rr {
 
             let (in_width, in_height) = self.input_extent;
             let (out_width, out_height) = self.output_extent;
-            for (index, (grid_x, grid_y)) in SAMPLE_POSITIONS.into_iter().enumerate() {
+            for (index, (grid_x, grid_y)) in RR_VALIDATION_SAMPLE_POSITIONS.into_iter().enumerate() {
                 let input_x = (in_width.saturating_mul(grid_x) / 4).min(in_width - 1);
                 let input_y = (in_height.saturating_mul(grid_y) / 4).min(in_height - 1);
                 let output_x = (out_width.saturating_mul(grid_x) / 4).min(out_width - 1);
@@ -988,10 +1027,10 @@ mod dlss_rr {
             crate::dlss::diag(&format!(
                 "[DLSS-RR] first-frame pixel validation: {input_active}/{SAMPLE_COUNT} input samples contain radiance; {output_active}/{SAMPLE_COUNT} output samples contain radiance"
             ));
-            if input_active >= 2 && output_active == 0 {
-                return Err(
-                    "DLSS Ray Reconstruction returned success but its first-frame output is black while the prepared input contains radiance; RR disabled and the in-house denoiser will be used".to_string(),
-                );
+            if output_active == 0 {
+                return Err(format!(
+                    "DLSS Ray Reconstruction returned success but wrote no radiance to any initialized first-frame validation pixel (input signal {input_active}/{SAMPLE_COUNT}); RR disabled and the in-house denoiser will be used"
+                ));
             }
             Ok(())
         }
@@ -1006,6 +1045,9 @@ mod dlss_rr {
         ) -> Result<(), String> {
             let (w, h) = self.input_extent;
             let (out_w, out_h) = self.output_extent;
+            if self.frame_index == 0 {
+                self.initialize_first_frame_validation_pixels(queue);
+            }
             // 1. Prepare noisy color, material guides, depth and motion at the
             //    ray-grid input extent; output remains full render size.
             let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -1205,9 +1247,14 @@ mod dlss_rr {
                     StateBefore: d12::D3D12_RESOURCE_STATE_RENDER_TARGET,
                     StateAfter: d12::D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
                 };
-                // This imported resource starts and remains in COPY_SOURCE
-                // between NGX dispatches; only the reconstruction pass uses UAV.
-                let out_wgpu_state = d12::D3D12_RESOURCE_STATE_COPY_SOURCE;
+                // The first frame follows our initialized COPY_DEST pixels;
+                // validation readback moves the tracked resource to COPY_SOURCE
+                // for all later frames.
+                let out_wgpu_state = if self.frame_index == 0 {
+                    d12::D3D12_RESOURCE_STATE_COPY_DEST
+                } else {
+                    d12::D3D12_RESOURCE_STATE_COPY_SOURCE
+                };
                 before[7].Type = d12::D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
                 *before[7].u.Transition_mut() = d12::D3D12_RESOURCE_TRANSITION_BARRIER {
                     pResource: out_res,
@@ -1311,9 +1358,14 @@ mod dlss_rr {
                     StateBefore: d12::D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
                     StateAfter: d12::D3D12_RESOURCE_STATE_RENDER_TARGET,
                 };
-                // This imported resource starts and remains in COPY_SOURCE
-                // between NGX dispatches; only the reconstruction pass uses UAV.
-                let out_wgpu_state = d12::D3D12_RESOURCE_STATE_COPY_SOURCE;
+                // The first frame follows our initialized COPY_DEST pixels;
+                // validation readback moves the tracked resource to COPY_SOURCE
+                // for all later frames.
+                let out_wgpu_state = if self.frame_index == 0 {
+                    d12::D3D12_RESOURCE_STATE_COPY_DEST
+                } else {
+                    d12::D3D12_RESOURCE_STATE_COPY_SOURCE
+                };
                 after[7].Type = d12::D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
                 *after[7].u.Transition_mut() = d12::D3D12_RESOURCE_TRANSITION_BARRIER {
                     pResource: out_res,
@@ -1863,13 +1915,15 @@ mod dlss_rr_guide_contract_tests {
     #[test]
     fn rr_output_import_state_matches_the_native_first_frame_state() {
         let source = include_str!("reconstruct.rs");
-        assert!(source.contains("d12::D3D12_RESOURCE_STATE_COPY_SOURCE,\n                    wgpu::TextureUses::COPY_SRC,"));
+        assert!(source.contains("d12::D3D12_RESOURCE_STATE_COPY_DEST,\n                    wgpu::TextureUses::COPY_DST,"));
+        assert!(source.contains("self.initialize_first_frame_validation_pixels(queue);"));
         assert_eq!(
             source
-                .matches("let out_wgpu_state = d12::D3D12_RESOURCE_STATE_COPY_SOURCE;")
+                .matches("let out_wgpu_state = if self.frame_index == 0")
                 .count(),
             2
         );
+        assert!(source.contains("if output_active == 0"));
     }
     #[test]
     fn rr_uses_linear_view_depth_and_two_channel_motion() {
