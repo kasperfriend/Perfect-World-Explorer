@@ -1502,6 +1502,13 @@ fn extract_rt_triangles(
     let mut next_replaceable = 0usize;
     let mut t = 0usize;
     while t < tri_count {
+        if out.len() >= MAX_RT_TRIS_PER_PAGE
+            && next_replaceable >= replaceable_translucent.len()
+        {
+            // The bounded set is now entirely opaque; no later triangle can
+            // improve it, so stop without scanning the rest of a huge page.
+            break;
+        }
         let i0 = indices[t * 3] as usize;
         let i1 = indices[t * 3 + 1] as usize;
         let i2 = indices[t * 3 + 2] as usize;
