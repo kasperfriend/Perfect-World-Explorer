@@ -570,9 +570,7 @@ fn track_character_name_key(path: &str) -> Option<String> {
         return None;
     }
     let basename = normalized.rsplit('/').next()?;
-    (!basename.is_empty()).then(|| {
-        format!("models/players/形象/{class_folder}/{basename}")
-    })
+    (!basename.is_empty()).then(|| format!("models/players/形象/{class_folder}/{basename}"))
 }
 
 fn index_track_character_name(index: &mut HashMap<String, Option<String>>, path: &str) {
@@ -657,9 +655,9 @@ fn index_track_name(index: &mut HashMap<String, Option<String>>, path: &str) {
 #[cfg(test)]
 mod tests {
     use super::{
-        index_track_character_name, index_track_class_name, index_track_name,
-        index_track_suffix, track_character_name_key, track_class_name_key, track_name_key,
-        track_suffix_key, Archive, DiagnosticArchiveInfo,
+        index_track_character_name, index_track_class_name, index_track_name, index_track_suffix,
+        track_character_name_key, track_class_name_key, track_name_key, track_suffix_key, Archive,
+        DiagnosticArchiveInfo,
     };
     use std::{collections::HashMap, fs};
 
@@ -842,10 +840,12 @@ mod tests {
             root: None,
             label: "models.pck".into(),
         };
-        let result = archive.diagnostic_track_resolution(
-            "models/players/形象/武侠女/躯干/tcks_武侠女/ex_run.stck",
+        let result = archive
+            .diagnostic_track_resolution("models/players/形象/武侠女/躯干/tcks_武侠女/ex_run.stck");
+        assert_eq!(
+            result.strategy,
+            "unsafe cross-rig basename candidate rejected"
         );
-        assert_eq!(result.strategy, "unsafe cross-rig basename candidate rejected");
         assert_eq!(result.matched_path, None);
         assert_eq!(result.rejected_candidate_path.as_deref(), Some(candidate));
     }
