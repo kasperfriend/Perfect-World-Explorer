@@ -1857,9 +1857,9 @@ fn trace_shaft(origin: vec3<f32>) -> vec4<f32> {
         if hit.index == 0xffffffffu { break; }
         let mask_low = bitcast<u32>(tris[hit.index].c.w);
         let mask_high = bitcast<u32>(tris[hit.index].n.w);
-        let has_leaf_mask = (mask_low | mask_high) != 0u;
+        let has_alpha_mask = (mask_low | mask_high) != 0u;
         var mask_coverage = 1.0;
-        if has_leaf_mask {
+        if has_alpha_mask {
             mask_coverage = alpha_mask_coverage(mask_low, mask_high, hit.bary);
         }
         if mask_coverage <= 0.001 {
@@ -1868,13 +1868,13 @@ fn trace_shaft(origin: vec3<f32>) -> vec4<f32> {
         }
         let mat_index = min(u32(round(tris[hit.index].b.w)), max(u32(shaft.map.z), 1u) - 1u);
         let material_opacity = clamp(materials[mat_index].surface.w, 0.0, 1.0);
-        if has_leaf_mask || material_opacity < 0.99 {
+        if has_alpha_mask || material_opacity < 0.99 {
             // A packed mask is already the raster alpha-cutout decision.
             // Material opacity on these triangles is an aggregate mask-fill
             // estimate, not a second transmission factor. Multiplying the two
             // made a 48/49-filled opaque wall pass about 8% of the light.
             // Unmasked, genuinely blended materials still use scalar opacity.
-            let opacity = select(material_opacity, mask_coverage, has_leaf_mask);
+            let opacity = select(material_opacity, mask_coverage, has_alpha_mask);
             transmission = transmission * (1.0 - opacity);
             t_min = hit.t + 0.08;
             if transmission <= 0.01 { transmission = 0.0; break; }
@@ -2709,7 +2709,7 @@ mod tests {
 
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
-    fn foliage_mask_uses_fractional_bilinear_coverage() {
+    fn alpha_cutout_mask_uses_fractional_coverage_without_double_attenuation() {
         assert!(gpu::CANOPY_SHADER.contains("fn alpha_mask_bit("));
         assert!(gpu::CANOPY_SHADER.contains("let inv_dir = safe_inv_dir(direction);"));
         assert!(gpu::CANOPY_SHADER
@@ -2718,7 +2718,7 @@ mod tests {
         assert!(gpu::CANOPY_SHADER.contains("vec2<f32>(s, t) * 7.0 - vec2<f32>(0.5)"));
         assert!(gpu::CANOPY_SHADER
             .contains("return clamp(mix(mix(a, b, f.x), mix(c, d, f.x), f.y), 0.0, 1.0);"));
-        assert!(gpu::CANOPY_SHADER.contains("let opacity = select(material_opacity, mask_coverage, has_leaf_mask);"));
+        assert!(gpu::CANOPY_SHADER.contains("let opacity = select(material_opacity, mask_coverage, has_alpha_mask);"));
         assert!(!gpu::CANOPY_SHADER.contains("* mask_coverage;"));
         assert!(!gpu::CANOPY_SHADER.contains("fn alpha_mask_filled("));
     }
