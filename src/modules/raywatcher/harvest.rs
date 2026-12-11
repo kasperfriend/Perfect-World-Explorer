@@ -597,10 +597,9 @@ impl Harvester {
                 // The budget reserves explicit headroom for both nearby buildings
                 // and the later ground mesh, instead of letting dense terrain consume
                 // the space that should have held solid architecture.
-                // Match the static building harvest to the shared light-map's
-                // 2048-unit footprint; otherwise distant volume samples can see
-                // through buildings that were never inserted into the BVH.
-                let cull_r = far.clamp(512.0, 2048.0);
+                // The shared 2048-unit map is centred on the camera, giving
+                // a +/-1024-unit horizontal half-span for building occluders.
+                let cull_r = far.clamp(512.0, 1024.0);
                 let min_x = eye.x - cull_r;
                 let max_x = eye.x + cull_r;
                 let min_z = eye.z - cull_r;
