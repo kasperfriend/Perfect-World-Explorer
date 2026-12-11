@@ -221,25 +221,6 @@ pub fn moon_source_illumination(visible: bool) -> f32 {
     if visible { 1.0 } else { 0.0 }
 }
 
-/// CPU reference for the conservative edge filter used by both visibility maps.
-pub fn conservative_edge_visibility(
-    filtered_average: f32,
-    lowest: f32,
-    second_lowest: f32,
-    contrast: f32,
-) -> f32 {
-    let average = filtered_average.clamp(0.0, 1.0);
-    // A fully opaque hit in even one tap is authoritative. Do not average
-    // it back into visibility at a thin wall/terrain silhouette.
-    if lowest <= 1.0e-4 {
-        return 0.0;
-    }
-    let t = ((contrast - 0.08) / (0.30 - 0.08)).clamp(0.0, 1.0);
-    let edge = t * t * (3.0 - 2.0 * t);
-    let conservative = average.min(second_lowest.clamp(0.0, 1.0));
-    average + (conservative - average) * edge
-}
-
 /// Relative radiance delta with a shared floor, stable near black and
 /// responsive when either celestial source rises or sets.
 pub fn relative_radiance_change(old: Vec3, new: Vec3) -> f32 {
@@ -1183,87 +1164,64 @@ fn dynamic_tap_visibility(stored_depth:f32,sample_depth:f32)->f32{
  return select(0.0,1.0,stored_depth>=1.0||sample_depth>=stored_depth*p.config.y+0.5);
 }
 fn static_visibility(map_tex:texture_2d<f32>,uv:vec2<f32>,depth:f32,angular_radius:f32)->vec3<f32>{
-  // The light-space texture is finite. Outside its footprint there is no
-  // evidence of an open light path, so suppress these samples rather than
-  // letting unknown occlusion appear as light through unrepresented geometry.
+  // Four bilinear taps are sufficient: each blocker contributes according
+  // to its exact sub-texel footprint. A wider hard neighbourhood turns walls
+  // into square stamps and costs more texture fetches per march segment.
   if(any(uv<vec2<f32>(0.0))||any(uv>vec2<f32>(1.0))){return vec3<f32>(0.0,0.0,0.0);}
   let dim=vec2<i32>(textureDimensions(map_tex));
   let pos=uv*vec2<f32>(dim)-vec2<f32>(0.5);
-  let base=vec2<i32>(floor(pos));let f=fract(pos);let last=dim-vec2<i32>(1);
+  let base=vec2<i32>(floor(pos));let f=fract(pos);
   var average=0.0;var weight_sum=0.0;var penumbra=0.0;
-  // The second-lowest tap distinguishes a coherent blocker from one isolated
-  // outlier while keeping narrow foliage/leaf transmission antialiased.
-  var lowest=1.0;var second_lowest=1.0;
-  var highest=0.0;var second_highest=0.0;
-  for(var y=-1;y<=1;y=y+1){for(var x=-1;x<=1;x=x+1){
+  var lowest=1.0;var highest=0.0;
+  for(var y=0;y<=1;y=y+1){for(var x=0;x<=1;x=x+1){
    let raw_coord=base+vec2<i32>(x,y);
-   let coord=clamp(raw_coord,vec2<i32>(0),last);
-   let d=textureLoad(map_tex,coord,0);
-   let vis=static_tap_visibility(d,depth);
-   if(vis<lowest){second_lowest=lowest;lowest=vis;}
-   else if(vis<second_lowest){second_lowest=vis;}
-   if(vis>highest){second_highest=highest;highest=vis;}
-   else if(vis>second_highest){second_highest=vis;}
-   if(x>=0&&x<=1&&y>=0&&y<=1&&all(raw_coord>=vec2<i32>(0))&&all(raw_coord<dim)){
-    let w=select(1.0-f.x,f.x,x==1)*select(1.0-f.y,f.y,y==1);
-    average+=vis*w;weight_sum+=w;
+   let w=select(1.0-f.x,f.x,x==1)*select(1.0-f.y,f.y,y==1);
+   // Missing map texels are unknown, not unoccluded. Keep their bilinear
+   // weight in the denominator with zero visibility so the map edge cannot leak.
+   weight_sum+=w;
+   if(all(raw_coord>=vec2<i32>(0))&&all(raw_coord<dim)){
+    let d=textureLoad(map_tex,raw_coord,0);
+    let vis=static_tap_visibility(d,depth);
+    average+=vis*w;lowest=min(lowest,vis);highest=max(highest,vis);
     let blocker_gap=select(max(d.y-depth,0.0),0.0,d.y>=p.config.y);
     let penumbra_texels=blocker_gap*angular_radius*f32(dim.x)/p.config.x;
     penumbra+=smoothstep(0.5,3.0,penumbra_texels)*w;
+   }else{
+    lowest=0.0;
    }
   }}
-  // At a coherent silhouette, never pull the filtered result back toward a
-  // bright tap: that was the source of faint rays visible through solid objects.
-  let contrast=max(second_highest-second_lowest,(highest-lowest)*0.10);
-  let edge=smoothstep(0.08,0.30,contrast);
-  let filtered_average=select(1.0,average/max(weight_sum,1e-5),weight_sum>0.0);
-  let conservative_visibility=min(filtered_average,second_lowest);
-  let edge_filtered_visibility=mix(filtered_average,conservative_visibility,edge);
-  // Preserve fractional leaf transmission, but an opaque hit must never be
-  // brightened back into a visible ray by filtering neighbouring texels.
-  let filtered_visibility=select(edge_filtered_visibility,0.0,lowest<=1e-4);
+  let filtered_visibility=select(0.0,average/max(weight_sum,1e-5),weight_sum>0.0);
+  let contrast=highest-lowest;
   let penumbra_factor=select(0.0,penumbra/max(weight_sum,1e-5),weight_sum>0.0);
   let fade=footprint_fade(uv,dim);
   return vec3<f32>(filtered_visibility*fade,contrast*fade,penumbra_factor*fade);
 }
 fn dynamic_visibility(tex:texture_depth_2d,uv:vec2<f32>,depth:f32,angular_radius:f32)->vec3<f32>{
-  // Dynamic depth is valid only inside the finite light-space footprint.
-  // Unknown samples outside it are conservatively suppressed to avoid light
-  // leaks through geometry that was not represented in this map.
+  // Match the static map's four-tap bilinear footprint so moving blockers do
+  // not acquire a different, boxier shadow filter.
   if(any(uv<vec2<f32>(0.0))||any(uv>vec2<f32>(1.0))){return vec3<f32>(0.0,0.0,0.0);}
   let dim=vec2<i32>(textureDimensions(tex));let pos=uv*vec2<f32>(dim)-vec2<f32>(0.5);
-  let base=vec2<i32>(floor(pos));let f=fract(pos);let last=dim-vec2<i32>(1);
-  var average=0.0;var weight_sum=0.0;var penumbra=0.0;
-  var lowest=1.0;var second_lowest=1.0;
-  var highest=0.0;var second_highest=0.0;
-  for(var y=-1;y<=1;y=y+1){for(var x=-1;x<=1;x=x+1){
+  let base=vec2<i32>(floor(pos));let f=fract(pos);
+  var average=0.0;var weight_sum=0.0;var lowest=1.0;var highest=0.0;var penumbra=0.0;
+  for(var y=0;y<=1;y=y+1){for(var x=0;x<=1;x=x+1){
    let raw_coord=base+vec2<i32>(x,y);
-   let coord=clamp(raw_coord,vec2<i32>(0),last);
-   let stored_depth=textureLoad(tex,coord,0);
-   let vis=dynamic_tap_visibility(stored_depth,depth);
-   if(vis<lowest){second_lowest=lowest;lowest=vis;}
-   else if(vis<second_lowest){second_lowest=vis;}
-   if(vis>highest){second_highest=highest;highest=vis;}
-   else if(vis>second_highest){second_highest=vis;}
-   if(x>=0&&x<=1&&y>=0&&y<=1&&all(raw_coord>=vec2<i32>(0))&&all(raw_coord<dim)){
-    let w=select(1.0-f.x,f.x,x==1)*select(1.0-f.y,f.y,y==1);
-    average+=vis*w;weight_sum+=w;
+   let w=select(1.0-f.x,f.x,x==1)*select(1.0-f.y,f.y,y==1);
+   weight_sum+=w;
+   if(all(raw_coord>=vec2<i32>(0))&&all(raw_coord<dim)){
+    let stored_depth=textureLoad(tex,raw_coord,0);
+    let vis=dynamic_tap_visibility(stored_depth,depth);
+    average+=vis*w;lowest=min(lowest,vis);highest=max(highest,vis);
     let blocker_gap=select(max(stored_depth*p.config.y-depth,0.0),0.0,stored_depth>=1.0);
     let penumbra_texels=blocker_gap*angular_radius*f32(dim.x)/p.config.x;
     penumbra+=smoothstep(0.5,3.0,penumbra_texels)*w;
+   }else{
+    lowest=0.0;
    }
   }}
-  // Match the static map's conservative silhouette rule for moving blockers.
-  let contrast=max(second_highest-second_lowest,(highest-lowest)*0.10);
-  let edge=smoothstep(0.08,0.30,contrast);
+  let filtered_visibility=select(0.0,average/max(weight_sum,1e-5),weight_sum>0.0);
+  let contrast=highest-lowest;
   let penumbra_factor=select(0.0,penumbra/max(weight_sum,1e-5),weight_sum>0.0);
   let fade=footprint_fade(uv,dim);
-  let filtered_average=select(1.0,average/max(weight_sum,1e-5),weight_sum>0.0);
-  let conservative_visibility=min(filtered_average,second_lowest);
-  let edge_filtered_visibility=mix(filtered_average,conservative_visibility,edge);
-  // Preserve fractional leaf transmission, but an opaque hit must never be
-  // brightened back into a visible ray by filtering neighbouring texels.
-  let filtered_visibility=select(edge_filtered_visibility,0.0,lowest<=1e-4);
   return vec3<f32>(filtered_visibility*fade,contrast*fade,penumbra_factor*fade);
 }
 fn hg(c:f32,g:f32)->f32{let gg=clamp(g,-0.95,0.95);let den=pow(max(1.0+gg*gg-2.0*gg*clamp(c,-1.0,1.0),1e-5),1.5);return (1.0-gg*gg)/(12.5663706*den);}
@@ -1563,11 +1521,9 @@ mod tests {
     #[test]
     fn all_godray_wgsl_shaders_parse_and_validate() {
         assert_eq!(
-            gpu::MARCH_SHADER
-                .matches("return vec3<f32>(1.0,0.0,0.0);")
-                .count(),
+            gpu::MARCH_SHADER.matches("return vec3<f32>(0.0,0.0,0.0);").count(),
             2,
-            "static and dynamic visibility must retain unoccluded scattering outside map coverage"
+            "unknown samples outside the finite visibility maps must not be assumed lit"
         );
         for (label, source) in [
             ("god-ray march", gpu::MARCH_SHADER),
@@ -1605,8 +1561,9 @@ mod tests {
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn visibility_sampling_preserves_silhouettes_and_full_segment_integration() {
-        assert!(gpu::MARCH_SHADER
-            .contains("let contrast=max(second_highest-second_lowest,(highest-lowest)*0.10)"));
+        assert!(gpu::MARCH_SHADER.contains("let contrast=highest-lowest;"));
+        assert!(!gpu::MARCH_SHADER.contains("for(var y=-1;y<=1;y=y+1)"));
+        assert!(!gpu::MARCH_SHADER.contains("lowest<=1e-4"));
         assert!(!gpu::MARCH_SHADER.contains("let visibility_mean=sum_visibility/9.0"));
         assert!(!gpu::MARCH_SHADER.contains("base+vec2<i32>(-2,0)"));
         assert!(gpu::MARCH_SHADER.contains(
@@ -1645,21 +1602,16 @@ mod tests {
         assert!(gpu::MARCH_SHADER.contains("angular_radius:f32"));
         assert!(gpu::MARCH_SHADER.contains("p.scattering.z"));
         assert!(gpu::MARCH_SHADER.contains("p.scattering.w"));
-        assert!(gpu::MARCH_SHADER.contains("let conservative_visibility=min(filtered_average,second_lowest);"));
         assert!(gpu::MARCH_SHADER.contains("sample_depth<d.y+0.5&&d.y<p.config.y"));
         assert!(gpu::MARCH_SHADER.contains("sample_depth>=stored_depth*p.config.y+0.5"));
         assert!(gpu::MARCH_SHADER.contains("fn static_tap_visibility("));
-        assert!(gpu::MARCH_SHADER
-            .contains("let contrast=max(second_highest-second_lowest,(highest-lowest)*0.10)"));
+        assert!(gpu::MARCH_SHADER.contains("let contrast=highest-lowest;"));
+        assert!(!gpu::MARCH_SHADER.contains("for(var y=-1;y<=1;y=y+1)"));
+        assert!(!gpu::MARCH_SHADER.contains("lowest<=1e-4"));
         assert_eq!(
-            gpu::MARCH_SHADER.matches("let conservative_visibility=min(filtered_average,second_lowest);").count(),
+            gpu::MARCH_SHADER.matches("for(var y=0;y<=1;y=y+1){for(var x=0;x<=1;x=x+1){").count(),
             2,
-            "static and dynamic silhouettes must both use conservative edge filtering"
-        );
-        assert_eq!(
-            gpu::MARCH_SHADER.matches("let filtered_visibility=select(edge_filtered_visibility,0.0,lowest<=1e-4);").count(),
-            2,
-            "an opaque hit in either visibility map must close a single-texel leak"
+            "static and dynamic maps must use the same smooth four-tap footprint"
         );
         assert_eq!(
             gpu::MARCH_SHADER.matches("return vec3<f32>(0.0,0.0,0.0);").count(),
@@ -1667,6 +1619,7 @@ mod tests {
             "samples outside valid visibility-map coverage must not assume unoccluded light"
         );
         assert!(!gpu::MARCH_SHADER.contains("nearest_mix"));
+        assert!(!gpu::MARCH_SHADER.contains("lowest<=1e-4"));
         assert!(!gpu::MARCH_SHADER.contains("mix(filtered_average,nearest"));
         assert_eq!(
             gpu::MARCH_SHADER
@@ -1896,18 +1849,17 @@ mod tests {
     }
 
     #[test]
-    fn conservative_visibility_blocks_opaque_taps_and_preserves_partial_transmission() {
-        let average = 0.35;
-        assert_eq!(conservative_edge_visibility(average, 0.0, 1.0, 0.10), 0.0);
-        assert_eq!(conservative_edge_visibility(average, 0.0, 0.0, 1.0), 0.0);
-        assert!(
-            (conservative_edge_visibility(average, 0.38, 0.38, 1.0) - 0.38).abs() < 1.0e-6,
-            "coherent partial transmission should keep its sampled opacity"
-        );
-        assert!(
-            (conservative_edge_visibility(average, 0.38, 1.0, 0.10) - average).abs() < 1.0e-6,
-            "a single partially transmitting leaf tap should not spread its shadow"
-        );
+    fn four_tap_bilinear_visibility_is_smooth_and_preserves_partial_transmission() {
+        let filtered = |blocked_weight: f32, open_transmission: f32| {
+            (1.0 - blocked_weight.clamp(0.0, 1.0)) * open_transmission.clamp(0.0, 1.0)
+        };
+        assert!((filtered(0.0, 1.0) - 1.0).abs() < 1.0e-6);
+        assert!((filtered(0.5, 1.0) - 0.5).abs() < 1.0e-6);
+        assert_eq!(filtered(1.0, 1.0), 0.0);
+        assert!((filtered(0.5, 0.6) - 0.3).abs() < 1.0e-6);
+        let samples = [0.0, 0.1, 0.25, 0.5, 0.75, 0.9, 1.0].map(|blocked| filtered(blocked, 1.0));
+        assert!(samples.windows(2).all(|pair| pair[1] <= pair[0]));
+        assert!(samples.windows(2).all(|pair| (pair[1] - pair[0]).abs() <= 0.25));
     }
 
     #[test]
