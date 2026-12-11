@@ -1533,7 +1533,7 @@ mod tests {
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn visibility_sampling_preserves_silhouettes_and_full_segment_integration() {
-        assert!(gpu::MARCH_SHADER.contains("let contrast=highest-lowest;"));
+        assert!(gpu::MARCH_SHADER.contains("let contrast=sqrt(max(second_moment/max(weight_sum,1e-5)-filtered_visibility*filtered_visibility,0.0));"));
         assert!(!gpu::MARCH_SHADER.contains("for(var y=-1;y<=1;y=y+1)"));
         assert!(!gpu::MARCH_SHADER.contains("lowest<=1e-4"));
         assert!(!gpu::MARCH_SHADER.contains("let visibility_mean=sum_visibility/9.0"));
@@ -1577,7 +1577,7 @@ mod tests {
         assert!(gpu::MARCH_SHADER.contains("sample_depth<d.y+0.5&&d.y<p.config.y"));
         assert!(gpu::MARCH_SHADER.contains("sample_depth>=stored_depth*p.config.y+0.5"));
         assert!(gpu::MARCH_SHADER.contains("fn static_tap_visibility("));
-        assert!(gpu::MARCH_SHADER.contains("let contrast=highest-lowest;"));
+        assert!(gpu::MARCH_SHADER.contains("let contrast=sqrt(max(second_moment/max(weight_sum,1e-5)-filtered_visibility*filtered_visibility,0.0));"));
         assert!(!gpu::MARCH_SHADER.contains("for(var y=-1;y<=1;y=y+1)"));
         assert!(!gpu::MARCH_SHADER.contains("lowest<=1e-4"));
         assert_eq!(
