@@ -1319,9 +1319,8 @@ fn godray_march(@builtin(global_invocation_id) id:vec3<u32>){
    let vis=static_data.x*dynamic_data.x;
    let contrast=max(static_data.y,dynamic_data.y);
    let penumbra=max(static_data.z,dynamic_data.z);
-   // The broad lobe stays restrained so filtered map fluctuations do not
-   // become haze. Contrast strengthens coherent blocker edges without gating
-   // away scattering in uniformly lit openings; fully shadowed samples remain dark.
+   // Broad scattering is gated by local visibility contrast; the small
+   // primary/mid-lobe floor preserves subtle forward light without filling the view.
    let edge_support=smoothstep(0.035,0.20,contrast);
    // Keep only a faint forward-scattering floor in uniformly clear volume.
    // Stronger light is concentrated around coherent visibility boundaries.
@@ -1347,9 +1346,8 @@ fn godray_march(@builtin(global_invocation_id) id:vec3<u32>){
    let vis=static_data.x*dynamic_data.x;
    let contrast=max(static_data.y,dynamic_data.y);
    let penumbra=max(static_data.z,dynamic_data.z);
-   // The broad lobe stays restrained so filtered map fluctuations do not
-   // become haze. Contrast strengthens coherent blocker edges without gating
-   // away scattering in uniformly lit openings; fully shadowed samples remain dark.
+   // Broad scattering is gated by local visibility contrast; the small
+   // primary/mid-lobe floor preserves subtle forward light without filling the view.
    let edge_support=smoothstep(0.035,0.20,contrast);
    // Keep only a faint forward-scattering floor in uniformly clear volume.
    // Stronger light is concentrated around coherent visibility boundaries.
