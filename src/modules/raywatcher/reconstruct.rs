@@ -1030,7 +1030,7 @@ mod dlss_rr {
             &self,
             device: &wgpu::Device,
             queue: &wgpu::Queue,
-        ) -> Result<(), String> {
+        ) -> Result<bool, String> {
             const ROW_PITCH: u64 = 256;
             const SAMPLE_COUNT: usize = RR_VALIDATION_SAMPLE_POSITIONS.len();
 
@@ -1167,15 +1167,9 @@ mod dlss_rr {
                 "[DLSS-RR] first-frame RGB16F sample bits: input={input_samples:?}, output={output_samples:?}"
             ));
             if output_written != SAMPLE_COUNT {
-                if !DUMPED_RR_NGX_LOGS.swap(true, Ordering::Relaxed) {
-                    crate::dlss::loader::dump_ngx_log_files();
-                }
-                return Err(format!(
-                    "DLSS Ray Reconstruction returned success but left {} of {SAMPLE_COUNT} first-frame validation pixels untouched (only {output_written}/{SAMPLE_COUNT} sentinels overwritten; input radiance {input_active}/{SAMPLE_COUNT}); RR disabled and the in-house denoiser will be used",
-                    SAMPLE_COUNT - output_written
-                ));
+                return Ok(false);
             }
-            Ok(())
+            Ok(true)
         }
 
         pub fn evaluate(
@@ -1369,53 +1363,32 @@ mod dlss_rr {
                 );
             }
 
-            let slot_idx = self.ring.acquire("DLSS-RR-Eval")?;
-            let list = self.ring.slot_mut(slot_idx).list.as_mut_ptr();
-
-            unsafe {
-                let mut before: [d12::D3D12_RESOURCE_BARRIER; 8] = zeroed();
-                for (i, res) in rt_inputs.into_iter().enumerate() {
-                    before[i].Type = d12::D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-                    *before[i].u.Transition_mut() = d12::D3D12_RESOURCE_TRANSITION_BARRIER {
-                        pResource: res,
-                        Subresource: d12::D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
-                        StateBefore: d12::D3D12_RESOURCE_STATE_RENDER_TARGET,
-                        StateAfter: d12::D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-                    };
-                }
-                before[6].Type = d12::D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-                *before[6].u.Transition_mut() = d12::D3D12_RESOURCE_TRANSITION_BARRIER {
-                    pResource: mv_res,
-                    Subresource: d12::D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
-                    StateBefore: d12::D3D12_RESOURCE_STATE_RENDER_TARGET,
-                    StateAfter: d12::D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-                };
-                // The first frame follows our initialized COPY_DEST pixels;
-                // validation readback moves the tracked resource to COPY_SOURCE
-                // for all later frames.
-                let out_wgpu_state = if self.frame_index == 0 {
-                    d12::D3D12_RESOURCE_STATE_COPY_DEST
-                } else {
-                    d12::D3D12_RESOURCE_STATE_COPY_SOURCE
-                };
-                before[7].Type = d12::D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-                *before[7].u.Transition_mut() = d12::D3D12_RESOURCE_TRANSITION_BARRIER {
-                    pResource: out_res,
-                    Subresource: d12::D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
-                    StateBefore: out_wgpu_state,
-                    StateAfter: d12::D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                };
-                (*list).ResourceBarrier(before.len() as u32, before.as_ptr());
-            }
-
+            let attempt_count = ladder.len();
             let mut result = NGX_FAIL;
             let mut winning_slot = self.param_slot;
             let mut replacement: Option<Box<NgxParams>> = None;
+            let mut feature_completed = false;
+            let mut successful_but_unwritten = 0usize;
             let mut w2v = inputs.world_to_view;
             let mut v2c = inputs.view_to_clip;
+
             for (attempt, slot) in ladder.into_iter().enumerate() {
                 if attempt > 0 {
+                    // A successful HRESULT is not sufficient evidence for RR:
+                    // on some cores the feature can return success without
+                    // consuming the parameter's resource overload. Retry each
+                    // candidate on a fresh map and use an actual output write
+                    // as the first-frame acceptance test.
                     replacement = Some(self.api.new_parameters(false));
+                    if self.frame_index == 0 {
+                        self.initialize_first_frame_validation_pixels(queue);
+                        let flush = device.create_command_encoder(
+                            &wgpu::CommandEncoderDescriptor {
+                                label: Some("dlss-rr retry validation sentinel upload"),
+                            },
+                        );
+                        queue.submit(Some(flush.finish()));
+                    }
                 }
                 let params = match attempt {
                     0 => &mut self.params,
@@ -1488,6 +1461,44 @@ mod dlss_rr {
                     }
                 }
 
+                let slot_idx = self.ring.acquire("DLSS-RR-Eval")?;
+                let list = self.ring.slot_mut(slot_idx).list.as_mut_ptr();
+
+                unsafe {
+                    let mut before: [d12::D3D12_RESOURCE_BARRIER; 8] = zeroed();
+                    for (i, res) in rt_inputs.iter().enumerate() {
+                        before[i].Type = d12::D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                        *before[i].u.Transition_mut() = d12::D3D12_RESOURCE_TRANSITION_BARRIER {
+                            pResource: *res,
+                            Subresource: d12::D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                            StateBefore: d12::D3D12_RESOURCE_STATE_RENDER_TARGET,
+                            StateAfter: d12::D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                        };
+                    }
+                    before[6].Type = d12::D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                    *before[6].u.Transition_mut() = d12::D3D12_RESOURCE_TRANSITION_BARRIER {
+                        pResource: mv_res,
+                        Subresource: d12::D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                        StateBefore: d12::D3D12_RESOURCE_STATE_RENDER_TARGET,
+                        StateAfter: d12::D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                    };
+                    // Frame zero starts in COPY_DEST and each retry reinitializes
+                    // the sentinels there. Later frames park output in COPY_SOURCE.
+                    let out_wgpu_state = if self.frame_index == 0 {
+                        d12::D3D12_RESOURCE_STATE_COPY_DEST
+                    } else {
+                        d12::D3D12_RESOURCE_STATE_COPY_SOURCE
+                    };
+                    before[7].Type = d12::D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                    *before[7].u.Transition_mut() = d12::D3D12_RESOURCE_TRANSITION_BARRIER {
+                        pResource: out_res,
+                        Subresource: d12::D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                        StateBefore: out_wgpu_state,
+                        StateAfter: d12::D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                    };
+                    (*list).ResourceBarrier(before.len() as u32, before.as_ptr());
+                }
+
                 result = unsafe {
                     (self.api.evaluate_feature)(
                         list as *mut c_void,
@@ -1501,58 +1512,77 @@ mod dlss_rr {
                     attempt + 1,
                     crate::dlss::result_name(result)
                 ));
-                if crate::dlss::succeeded(result) {
-                    winning_slot = slot;
-                    break;
-                }
-            }
 
-            unsafe {
-                let mut after: [d12::D3D12_RESOURCE_BARRIER; 8] = zeroed();
-                for (i, res) in rt_inputs.into_iter().enumerate() {
-                    after[i].Type = d12::D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-                    *after[i].u.Transition_mut() = d12::D3D12_RESOURCE_TRANSITION_BARRIER {
-                        pResource: res,
+                unsafe {
+                    let mut after: [d12::D3D12_RESOURCE_BARRIER; 8] = zeroed();
+                    for (i, res) in rt_inputs.iter().enumerate() {
+                        after[i].Type = d12::D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                        *after[i].u.Transition_mut() = d12::D3D12_RESOURCE_TRANSITION_BARRIER {
+                            pResource: *res,
+                            Subresource: d12::D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                            StateBefore: d12::D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                            StateAfter: d12::D3D12_RESOURCE_STATE_RENDER_TARGET,
+                        };
+                    }
+                    after[6].Type = d12::D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                    *after[6].u.Transition_mut() = d12::D3D12_RESOURCE_TRANSITION_BARRIER {
+                        pResource: mv_res,
                         Subresource: d12::D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
                         StateBefore: d12::D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
                         StateAfter: d12::D3D12_RESOURCE_STATE_RENDER_TARGET,
                     };
+                    let out_wgpu_state = if self.frame_index == 0 {
+                        d12::D3D12_RESOURCE_STATE_COPY_DEST
+                    } else {
+                        d12::D3D12_RESOURCE_STATE_COPY_SOURCE
+                    };
+                    after[7].Type = d12::D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                    *after[7].u.Transition_mut() = d12::D3D12_RESOURCE_TRANSITION_BARRIER {
+                        pResource: out_res,
+                        Subresource: d12::D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                        StateBefore: d12::D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                        StateAfter: out_wgpu_state,
+                    };
+                    (*list).ResourceBarrier(after.len() as u32, after.as_ptr());
                 }
-                after[6].Type = d12::D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-                *after[6].u.Transition_mut() = d12::D3D12_RESOURCE_TRANSITION_BARRIER {
-                    pResource: mv_res,
-                    Subresource: d12::D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
-                    StateBefore: d12::D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-                    StateAfter: d12::D3D12_RESOURCE_STATE_RENDER_TARGET,
-                };
-                // The first frame follows our initialized COPY_DEST pixels;
-                // validation readback moves the tracked resource to COPY_SOURCE
-                // for all later frames.
-                let out_wgpu_state = if self.frame_index == 0 {
-                    d12::D3D12_RESOURCE_STATE_COPY_DEST
-                } else {
-                    d12::D3D12_RESOURCE_STATE_COPY_SOURCE
-                };
-                after[7].Type = d12::D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-                *after[7].u.Transition_mut() = d12::D3D12_RESOURCE_TRANSITION_BARRIER {
-                    pResource: out_res,
-                    Subresource: d12::D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
-                    StateBefore: d12::D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                    StateAfter: out_wgpu_state,
-                };
-                (*list).ResourceBarrier(after.len() as u32, after.as_ptr());
+
+                self.ring.retire(slot_idx, &self.queue, "DLSS-RR-Eval")?;
+
+                if !crate::dlss::succeeded(result) {
+                    continue;
+                }
+                if self.frame_index == 0 {
+                    match self.verify_first_frame_output(device, queue)? {
+                        true => {}
+                        false => {
+                            successful_but_unwritten += 1;
+                            crate::dlss::diag(&format!(
+                                "[DLSS-RR] EvaluateFeature succeeded with Set slot {slot}, but the output was untouched; trying the next resource setter"
+                            ));
+                            continue;
+                        }
+                    }
+                }
+
+                winning_slot = slot;
+                feature_completed = true;
+                break;
             }
 
-            self.ring.retire(slot_idx, &self.queue, "DLSS-RR-Eval")?;
-
-            if !crate::dlss::succeeded(result) {
+            if !feature_completed {
+                if !DUMPED_RR_NGX_LOGS.swap(true, Ordering::Relaxed) {
+                    crate::dlss::loader::dump_ngx_log_files();
+                }
+                if successful_but_unwritten > 0 {
+                    return Err(format!(
+                        "DLSS Ray Reconstruction returned success but did not overwrite first-frame output validation pixels with any of the {attempt_count} resource setter variants ({successful_but_unwritten} success/no-write attempts; last result {}); RR disabled and the in-house denoiser will be used",
+                        crate::dlss::result_name(result)
+                    ));
+                }
                 return Err(format!(
-                    "DLSS Ray Reconstruction EvaluateFeature failed ({})",
+                    "DLSS Ray Reconstruction EvaluateFeature failed for all {attempt_count} resource setter variants ({})",
                     crate::dlss::result_name(result)
                 ));
-            }
-            if self.frame_index == 0 {
-                self.verify_first_frame_output(device, queue)?;
             }
             if let Some(map) = replacement {
                 self.params = map;
