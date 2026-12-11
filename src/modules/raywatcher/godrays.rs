@@ -1351,9 +1351,11 @@ fn godray_march(@builtin(global_invocation_id) id:vec3<u32>){
    // become haze. Contrast strengthens coherent blocker edges without gating
    // away scattering in uniformly lit openings; fully shadowed samples remain dark.
    let edge_support=smoothstep(0.035,0.20,contrast);
-   let sharp=vis*mix(0.55,1.0,edge_support);
-   let mid=vis*mix(0.70,1.0,edge_support);
-   let broad=vis*mix(0.85,1.0,edge_support);
+   // Keep only a faint forward-scattering floor in uniformly clear volume.
+   // Stronger light is concentrated around coherent visibility boundaries.
+   let sharp=vis*mix(0.08,1.0,edge_support);
+   let mid=vis*mix(0.03,1.0,edge_support);
+   let broad=vis*edge_support;
    let moon_softening=clamp(max(distance_softening,penumbra),0.0,1.0);
    let moon_primary_weight=mix(0.78,0.64,moon_softening);
    let moon_mid_weight=mix(0.20,0.32,moon_softening);
@@ -1621,6 +1623,9 @@ mod tests {
         assert!(gpu::MARCH_SHADER.contains("hg(sun_cos,0.68)"));
         assert!(gpu::MARCH_SHADER.contains("hg(sun_cos,0.45)"));
         assert!(gpu::MARCH_SHADER.contains("hg(moon_cos,0.72)"));
+        assert!(gpu::MARCH_SHADER.contains("hg(moon_cos,0.55)"));
+        assert!(gpu::MARCH_SHADER.contains("hg(moon_cos,0.35)"));
+        assert!(gpu::MARCH_SHADER.contains("let moon_primary_weight=mix(0.78,0.64,moon_softening)"));
         assert!(!gpu::MARCH_SHADER.contains("let sharp=vis*smoothstep("));
         assert!(gpu::MARCH_SHADER.contains("fn footprint_fade("));
         assert_eq!(
@@ -1631,7 +1636,7 @@ mod tests {
         );
         assert!(gpu::MARCH_SHADER.contains("let t1=pow(u1,1.45)*max_dist"));
         assert!(gpu::MARCH_SHADER.contains("surface_distance-max(4.0,surface_distance*0.01)"));
-        assert!(gpu::MARCH_SHADER.contains("let broad_weight=mix(0.02,0.08,softening)"));
+        assert!(gpu::MARCH_SHADER.contains("let broad_weight=mix(0.02,0.04,softening)"));
         assert!(gpu::MARCH_SHADER.contains("var segment_start=0.0;"));
         assert!(gpu::MARCH_SHADER.contains("let t=0.5*(t0+t1);"));
         assert!(gpu::MARCH_SHADER.contains("let ds=max(t1-t0,0.0)"));
@@ -1653,9 +1658,13 @@ mod tests {
         assert!(gpu::MARCH_SHADER.contains("let sun_phase_broad"));
         assert!(gpu::MARCH_SHADER
             .contains("let distance_softening=smoothstep(max_dist*0.15,max_dist*0.90,t)"));
-        assert!(gpu::MARCH_SHADER.contains("let primary_weight=mix(0.74,0.56,softening)"));
+        assert!(gpu::MARCH_SHADER.contains("let primary_weight=mix(0.76,0.62,softening)"));
         assert!(gpu::MARCH_SHADER.contains("lunar_illumination*("));
-        assert!(gpu::MARCH_SHADER.contains("var static_data=vec3<f32>(0.0,0.0,0.0);"));
+        assert_eq!(
+            gpu::MARCH_SHADER.matches("var static_data=vec3<f32>(0.0,0.0,0.0);").count(),
+            2,
+            "both celestial sources fail closed when their map is unavailable"
+        );
         assert!(gpu::MARCH_SHADER.contains(
             "if(p.flags.y!=0u){static_data=static_visibility(sun_map"
         ));
