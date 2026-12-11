@@ -223,7 +223,7 @@ fn main() {
                         }
                         post.set_sharpen(sharpen);
                         post.set_glow_color(argb, brightness_fade, opacity_fade);
-                        post.render(
+                        if let Some(command) = post.render(
                             &device,
                             &queue,
                             &target_view,
@@ -246,7 +246,9 @@ fn main() {
                             [level, power, mono[0], mono[1], mono[2], mono[3]],
                             gamma,
                             67.,
-                        );
+                        ) {
+                            queue.submit(Some(command));
+                        }
                         let row = (w * 4 + 255) / 256 * 256;
                         let buffer = device.create_buffer(&wgpu::BufferDescriptor {
                             label: None,

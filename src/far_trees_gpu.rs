@@ -64,6 +64,8 @@ pub(crate) struct LodParams {
     pub(crate) bounds: [f32; 4],
     /// `placements, groups, bounds_active, 0`.
     pub(crate) counts: [u32; 4],
+    /// Conservative world-space frustum planes for GPU-side placement rejection.
+    pub(crate) frustum: [[f32; 4]; 6],
 }
 
 /// The LOD selection pass.
@@ -79,7 +81,7 @@ pub(crate) struct LodParams {
 /// which can move a distance by ~1e-7 relative — inside a transition window that
 /// changes the fade fraction, never whether the tree is drawn.
 pub(crate) const LOD_COMPUTE: &str = r#"
-struct LodParamsGpu {camera:vec4<f32>,bounds:vec4<f32>,counts:vec4<u32>};
+struct LodParamsGpu {camera:vec4<f32>,bounds:vec4<f32>,counts:vec4<u32>,frustum:array<vec4<f32>,6>};
 struct Placement {pos_height:vec4<f32>,group:u32,pad0:u32,pad1:u32,pad2:u32};
 struct GroupInfo {height:f32,args_base:u32,first_instance:u32,capacity:u32};
 struct Args {index_count:u32,instance_count:atomic<u32>,first_index:u32,base_vertex:i32,first_instance:u32};
@@ -140,6 +142,16 @@ fn main(@builtin(global_invocation_id) id:vec3<u32>) {
   if position.z<p.bounds.z || position.z>=p.bounds.w {return;}
  }
  let constants=groups[placement.group];
+ // Reject trees wholly outside any frustum plane before touching the LOD
+ // batches. The sphere encloses the full vertical tree and is deliberately
+ // wider than the authored height to keep branch/frond overhangs conservative.
+ let center=position+vec3<f32>(0.,constants.height*0.5,0.);
+ let radius=max(constants.height*1.5,2.0);
+ for(var plane_index=0u;plane_index<6u;plane_index=plane_index+1u){
+  let plane=p.frustum[plane_index];
+  let normal_length=length(plane.xyz);
+  if dot(plane.xyz,center)+plane.w < -radius*normal_length {return;}
+ }
  let distance=client_distance(position,p.camera.xyz);
  if distance<0. {return;}
  let selection=select_level(distance,constants.height,p.camera.w);
@@ -204,6 +216,21 @@ fn group_table(groups: &[Group], batches: &[Batch]) -> Vec<GroupInfo> {
 #[allow(dead_code)]
 pub fn lod_admits(bounds: Option<[f32; 4]>, p: [f32; 3]) -> bool {
     cutoff_residency::contains(bounds, p)
+}
+
+/// Conservative sphere test shared with the tree LOD compute shader. The
+/// vertical centre and radius deliberately enclose branch/frond overhangs;
+/// plane normals need not be normalized.
+pub fn tree_in_frustum(planes: &[[f32; 4]; 6], position: [f32; 3], height: f32) -> bool {
+    let center = [position[0], position[1] + height * 0.5, position[2]];
+    let radius = (height * 1.5).max(2.0);
+    planes.iter().all(|plane| {
+        let distance =
+            plane[0] * center[0] + plane[1] * center[1] + plane[2] * center[2] + plane[3];
+        let normal_length =
+            (plane[0] * plane[0] + plane[1] * plane[1] + plane[2] * plane[2]).sqrt();
+        distance >= -radius * normal_length
+    })
 }
 
 /// World- or local-space tree triangle retained for ray-tracing harvest.
@@ -587,7 +614,7 @@ pub struct FarTrees {
     rt_species: std::sync::Arc<[RtTreeSpecies]>,
     /// Slots in the instance buffer: three level slices per placement.
     capacity: usize,
-    last_resident_update: Option<([f32; 3], f32, Option<[f32; 4]>)>,
+    last_resident_update: Option<([f32; 3], f32, Option<[f32; 4]>, [[f32; 4]; 6])>,
     /// The LOD selection pass: a camera move dispatches this instead of walking
     /// every placement on the CPU and re-uploading the instance buffer.
     lod_pipeline: wgpu::ComputePipeline,
@@ -604,6 +631,9 @@ pub struct FarTrees {
     /// `multi_draw_indexed_indirect` + `first_instance` are optional device
     /// features; when they are present the whole batch list is one call.
     multi_draw: bool,
+    /// Per-batch fallback only; the supported multi-draw path stays direct.
+    bundle: Option<wgpu::RenderBundle>,
+    reflected_bundle: Option<wgpu::RenderBundle>,
 }
 const SHADER: &str = r#"
 struct Camera {matrix:mat4x4<f32>,direction:vec4<f32>,clip:vec4<f32>,bounds:vec4<f32>,tree_bounds:vec4<f32>,sun:vec4<f32>,light:vec4<f32>,region_ambient:vec4<f32>,region_diffuse:vec4<f32>,region_direction:vec4<f32>,grass_eye:vec4<f32>,grass_wind:vec4<f32>,grass_history:array<vec4<f32>,80>,fog_range:vec4<f32>,fog_color:vec4<f32>,lod:vec4<f32>};
@@ -1256,7 +1286,7 @@ impl FarTrees {
         let view = image.create_view(&Default::default());
         // The authored-mip experiment changes mip sources only. Keep the
         // already-approved renderer sampler (including 16x anisotropy) intact.
-        let anisotropy_clamp = crate::vegetation_material::LEGACY_ANISOTROPY;
+        let anisotropy_clamp = crate::vegetation_material::anisotropy();
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             mag_filter: wgpu::FilterMode::Linear,
             min_filter: wgpu::FilterMode::Linear,
@@ -1656,6 +1686,41 @@ impl FarTrees {
                 },
             ],
         });
+        // Keep one native multi-draw call when the adapter supports it.
+        // wgpu 0.19's bundle encoder cannot express multi-draw, so bundles are
+        // retained only for the !multi_draw compatibility path.
+        let (bundle, reflected_bundle) = if one_call {
+            (None, None)
+        } else {
+            (
+                Some(Self::record_bundle(
+                    device,
+                    format,
+                    &pipeline,
+                    &bind,
+                    &vertices,
+                    &indices,
+                    &instances,
+                    &batches,
+                    &lod_args,
+                    false,
+                    "far trees fallback",
+                )),
+                Some(Self::record_bundle(
+                    device,
+                    format,
+                    &pipeline,
+                    &reflected_bind,
+                    &vertices,
+                    &indices,
+                    &instances,
+                    &batches,
+                    &lod_args,
+                    false,
+                    "far trees reflected fallback",
+                )),
+            )
+        };
         eprintln!(
             "Uploaded {} tree placements in {} GPU LOD batches ({} textures, {}px atlas{} with foliage mips, {})",
             instance_count,
@@ -1694,8 +1759,54 @@ impl FarTrees {
             lod_args,
             lod_args_reset,
             multi_draw: one_call,
+            bundle,
+            reflected_bundle,
         }
     }
+
+    fn record_bundle(
+        device: &wgpu::Device,
+        format: wgpu::TextureFormat,
+        pipeline: &wgpu::RenderPipeline,
+        bind: &wgpu::BindGroup,
+        vertices: &crate::mem_stats::TrackedGpuBuffer,
+        indices: &crate::mem_stats::TrackedGpuBuffer,
+        instances: &crate::mem_stats::TrackedGpuBuffer,
+        batches: &[Batch],
+        lod_args: &crate::mem_stats::TrackedGpuBuffer,
+        multi_draw_layout: bool,
+        label: &'static str,
+    ) -> wgpu::RenderBundle {
+        let color_formats = [Some(format)];
+        let mut encoder =
+            device.create_render_bundle_encoder(&wgpu::RenderBundleEncoderDescriptor {
+                label: Some(label),
+                color_formats: &color_formats,
+                depth_stencil: Some(wgpu::RenderBundleDepthStencil {
+                    format: wgpu::TextureFormat::Depth32Float,
+                    depth_read_only: false,
+                    stencil_read_only: true,
+                }),
+                sample_count: 1,
+                multiview: None,
+            });
+        encoder.set_pipeline(pipeline);
+        encoder.set_bind_group(0, bind, &[]);
+        encoder.set_vertex_buffer(0, vertices.slice(..));
+        encoder.set_index_buffer(indices.slice(..), wgpu::IndexFormat::Uint32);
+        let stride = std::mem::size_of::<Instance>() as u64;
+        for (index, batch) in batches.iter().enumerate() {
+            if multi_draw_layout {
+                encoder.set_vertex_buffer(1, instances.slice(..));
+            } else {
+                encoder
+                    .set_vertex_buffer(1, instances.slice(batch.instances.start as u64 * stride..));
+            }
+            encoder.draw_indexed_indirect(lod_args, index as u64 * DRAW_ARGS);
+        }
+        encoder.finish(&wgpu::RenderBundleDescriptor { label: Some(label) })
+    }
+
     /// Select every placement's LOD on the GPU.
     ///
     /// The CPU used to walk the whole placement table here — distance, LOD
@@ -1883,6 +1994,22 @@ impl FarTrees {
         out
     }
 
+    /// Re-evaluate the resident tree instances for a secondary view. Water
+    /// reflections and map views have their own frusta; reusing the main
+    /// camera's visible set would incorrectly omit trees that only those views
+    /// can see. The immutable placement/group buffers are reused.
+    pub fn update_resident_frustum(
+        &mut self,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        frustum: [[f32; 4]; 6],
+    ) {
+        let Some((camera, scale, bounds, _)) = self.last_resident_update else {
+            return;
+        };
+        self.update_resident_lods(queue, encoder, camera, scale, bounds, frustum);
+    }
+
     pub fn update_resident_lods(
         &mut self,
         queue: &wgpu::Queue,
@@ -1890,11 +2017,12 @@ impl FarTrees {
         camera: [f32; 3],
         scale: f32,
         bounds: Option<[f32; 4]>,
+        frustum: [[f32; 4]; 6],
     ) {
         if self.placements == 0 {
             return;
         }
-        let key = (camera, scale, bounds);
+        let key = (camera, scale, bounds, frustum);
         if self.last_resident_update == Some(key) {
             return;
         }
@@ -1907,6 +2035,7 @@ impl FarTrees {
                 u32::from(bounds.is_some()),
                 0,
             ],
+            frustum,
         };
         // Zero the per-batch instance counts, keep the static draw spans.
         queue.write_buffer(&self.lod_args, 0, &self.lod_args_reset);
@@ -2080,37 +2209,66 @@ impl FarTrees {
         if self.batches.is_empty() {
             return;
         }
-        p.set_pipeline(&self.pipeline);
-        p.set_bind_group(
-            0,
-            if reflected {
-                &self.reflected_bind
-            } else {
-                &self.bind
-            },
-            &[],
-        );
-        p.set_vertex_buffer(0, self.vertices.slice(..));
-        p.set_index_buffer(self.indices.slice(..), wgpu::IndexFormat::Uint32);
-        // The counts come from the LOD pass, so the CPU never learns what is
-        // visible: every batch is one record in a single indirect buffer, and an
-        // empty level is a record with a zero instance count.
-        if self.multi_draw && !self.batches.is_empty() {
-            // The instance buffer is bound once; each record's `first_instance`
-            // picks that batch's slice, so the whole forest is one call.
+        if self.multi_draw {
+            p.set_pipeline(&self.pipeline);
+            p.set_bind_group(
+                0,
+                if reflected {
+                    &self.reflected_bind
+                } else {
+                    &self.bind
+                },
+                &[],
+            );
+            p.set_vertex_buffer(0, self.vertices.slice(..));
+            p.set_index_buffer(self.indices.slice(..), wgpu::IndexFormat::Uint32);
             p.set_vertex_buffer(1, self.instances.slice(..));
             p.multi_draw_indexed_indirect(&self.lod_args, 0, self.batches.len() as u32);
         } else {
-            let stride = std::mem::size_of::<Instance>() as u64;
-            for (index, batch) in self.batches.iter().enumerate() {
-                p.set_vertex_buffer(
-                    1,
-                    self.instances
-                        .slice(batch.instances.start as u64 * stride..),
-                );
-                p.draw_indexed_indirect(&self.lod_args, index as u64 * DRAW_ARGS);
+            let bundle = if reflected {
+                self.reflected_bundle.as_ref()
+            } else {
+                self.bundle.as_ref()
+            };
+            if let Some(bundle) = bundle {
+                p.execute_bundles(std::iter::once(bundle));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tree_frustum_tests {
+    use super::tree_in_frustum;
+
+    #[test]
+    fn frustum_rejects_only_trees_wholly_outside_a_plane() {
+        let planes = [
+            [1., 0., 0., 10.],
+            [-1., 0., 0., 10.],
+            [0., 1., 0., 10.],
+            [0., -1., 0., 10.],
+            [0., 0., 1., 10.],
+            [0., 0., -1., 10.],
+        ];
+        assert!(tree_in_frustum(&planes, [0., 0., 0.], 12.));
+        // Radius is 1.5 * height: x=-29 is fully outside; x=-28 is tangent.
+        assert!(!tree_in_frustum(&planes, [-29., 0., 0.], 12.));
+        assert!(tree_in_frustum(&planes, [-28., 0., 0.], 12.));
+    }
+
+    #[test]
+    fn frustum_test_handles_non_unit_planes() {
+        let planes = [
+            [2., 0., 0., 20.],
+            [-2., 0., 0., 20.],
+            [0., 2., 0., 20.],
+            [0., -2., 0., 20.],
+            [0., 0., 2., 20.],
+            [0., 0., -2., 20.],
+        ];
+        assert!(!tree_in_frustum(&planes, [-30., 0., 0.], 4.));
+        assert!(tree_in_frustum(&planes, [-12., 0., 0.], 4.));
     }
 }
 

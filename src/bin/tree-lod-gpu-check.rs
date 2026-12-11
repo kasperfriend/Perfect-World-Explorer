@@ -271,7 +271,15 @@ pub fn run(authored_mips: bool) {
             queue.write_buffer(&uniform, 0, bytemuck::cast_slice(&uni));
         }
         let mut encoder = device.create_command_encoder(&Default::default());
-        renderer.update_resident_lods(&queue, &mut encoder, [dist, 0., 0.], 1., bounds);
+        let unbounded_frustum = [[0.0, 0.0, 0.0, 1.0e6]; 6];
+        renderer.update_resident_lods(
+            &queue,
+            &mut encoder,
+            [dist, 0., 0.],
+            1.,
+            bounds,
+            unbounded_frustum,
+        );
         queue.submit(Some(encoder.finish()));
         let (count, bytes) = renderer.residency_stats();
         // The instance buffer keeps every (group, level) slice: two `vec4`s per
@@ -563,7 +571,15 @@ fn multi_group(device: &wgpu::Device, queue: &wgpu::Queue) {
     assert_eq!(heights.len(), 3, "three tree types, three groups");
     for dist in [20f32, 40., 120., 300., 1000., 3000., 12000.] {
         let mut encoder = device.create_command_encoder(&Default::default());
-        renderer.update_resident_lods(queue, &mut encoder, [dist, 0., 0.], 1., None);
+        let unbounded_frustum = [[0.0, 0.0, 0.0, 1.0e6]; 6];
+        renderer.update_resident_lods(
+            queue,
+            &mut encoder,
+            [dist, 0., 0.],
+            1.,
+            None,
+            unbounded_frustum,
+        );
         queue.submit(Some(encoder.finish()));
         let counts = renderer.lod_instance_counts(device, queue);
         assert_eq!(

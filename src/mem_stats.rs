@@ -233,6 +233,118 @@ pub fn texture_allocation_bytes(
     total
 }
 
+/// Process CPU use over the last sample interval. Core equivalents are
+/// process CPU-seconds per wall-second; system_percent is normalised across
+/// the logical processors available to this process.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ProcessCpuSample {
+    pub core_equivalents: f64,
+    pub system_percent: f64,
+}
+
+/// Pure CPU counter conversion, in Windows FILETIME 100 ns units.
+pub fn process_cpu_sample(
+    cpu_delta_100ns: u64,
+    elapsed: std::time::Duration,
+    logical_processors: usize,
+) -> Option<ProcessCpuSample> {
+    let wall_seconds = elapsed.as_secs_f64();
+    if wall_seconds <= 0.0 || logical_processors == 0 {
+        return None;
+    }
+    let core_equivalents = (cpu_delta_100ns as f64 / 10_000_000.0) / wall_seconds;
+    if !core_equivalents.is_finite() {
+        return None;
+    }
+    Some(ProcessCpuSample {
+        core_equivalents,
+        system_percent: core_equivalents / logical_processors as f64 * 100.0,
+    })
+}
+
+/// Low-frequency, process-wide CPU sampler. The caller decides when to sample;
+/// the Timing channel uses it once per second so no per-frame clocks or FFI run
+/// when diagnostics are disabled.
+#[cfg(windows)]
+pub struct ProcessCpuSampler {
+    last_cpu_100ns: Option<u64>,
+    last_sample: Option<std::time::Instant>,
+    logical_processors: usize,
+}
+
+#[cfg(windows)]
+impl ProcessCpuSampler {
+    pub fn new() -> Self {
+        Self {
+            last_cpu_100ns: None,
+            last_sample: None,
+            logical_processors: std::thread::available_parallelism()
+                .map(std::num::NonZeroUsize::get)
+                .unwrap_or(1),
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.last_cpu_100ns = None;
+        self.last_sample = None;
+    }
+
+    pub fn sample(&mut self) -> Option<ProcessCpuSample> {
+        use winapi::um::processthreadsapi::{GetCurrentProcess, GetProcessTimes};
+
+        // Let the API infer FILETIME from its pointer parameters, avoiding a
+        // second Windows type surface in this otherwise platform-neutral file.
+        let mut creation = unsafe { std::mem::zeroed() };
+        let mut exit = unsafe { std::mem::zeroed() };
+        let mut kernel = unsafe { std::mem::zeroed() };
+        let mut user = unsafe { std::mem::zeroed() };
+        let ok = unsafe {
+            GetProcessTimes(
+                GetCurrentProcess(),
+                &mut creation,
+                &mut exit,
+                &mut kernel,
+                &mut user,
+            )
+        };
+        if ok == 0 {
+            return None;
+        }
+
+        let ticks = |time: &winapi::shared::minwindef::FILETIME| {
+            (u64::from(time.dwHighDateTime) << 32) | u64::from(time.dwLowDateTime)
+        };
+        let total = ticks(&kernel).saturating_add(ticks(&user));
+        let now = std::time::Instant::now();
+        let previous_total = self.last_cpu_100ns.replace(total);
+        let previous_at = self.last_sample.replace(now);
+        let (Some(previous_total), Some(previous_at)) = (previous_total, previous_at) else {
+            return None;
+        };
+        process_cpu_sample(
+            total.saturating_sub(previous_total),
+            now.duration_since(previous_at),
+            self.logical_processors,
+        )
+    }
+}
+
+#[cfg(not(windows))]
+pub struct ProcessCpuSampler;
+
+#[cfg(not(windows))]
+impl ProcessCpuSampler {
+    pub fn new() -> Self {
+        Self
+    }
+
+    pub fn reset(&mut self) {}
+
+    pub fn sample(&mut self) -> Option<ProcessCpuSample> {
+        None
+    }
+}
+
 pub fn report(label: &str) {
     let mut total = 0u64;
     let mut fields = String::with_capacity(192);
@@ -437,6 +549,15 @@ impl DxgiMemoryMonitor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn process_cpu_is_reported_as_core_equivalents_and_machine_percent() {
+        let sample = process_cpu_sample(5_000_000, std::time::Duration::from_secs(2), 8).unwrap();
+        assert!((sample.core_equivalents - 0.25).abs() < 1e-9);
+        assert!((sample.system_percent - 3.125).abs() < 1e-9);
+        assert!(process_cpu_sample(1, std::time::Duration::ZERO, 8).is_none());
+        assert!(process_cpu_sample(1, std::time::Duration::from_secs(1), 0).is_none());
+    }
 
     #[test]
     fn allocation_add_sub_balances() {

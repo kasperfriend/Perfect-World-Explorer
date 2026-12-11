@@ -17,6 +17,8 @@
 #![allow(dead_code)]
 #[path = "../angelica_pck.rs"]
 mod angelica_pck;
+#[path = "../lod_policy.rs"]
+mod lod_policy;
 #[path = "../mem_stats.rs"]
 mod mem_stats;
 #[path = "../pck.rs"]

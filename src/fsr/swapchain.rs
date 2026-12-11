@@ -55,11 +55,13 @@ use winapi::shared::dxgi1_2::{
 };
 use winapi::shared::dxgi1_3;
 use winapi::shared::dxgi1_5::IDXGISwapChain4;
+use winapi::shared::dxgi1_5::{IDXGIFactory5, DXGI_FEATURE_PRESENT_ALLOW_TEARING};
 use winapi::shared::dxgiformat::DXGI_FORMAT;
 use winapi::shared::dxgitype::{
     DXGI_MODE_SCALING_UNSPECIFIED, DXGI_MODE_SCANLINE_ORDER_UNSPECIFIED, DXGI_RATIONAL,
     DXGI_SAMPLE_DESC, DXGI_USAGE_RENDER_TARGET_OUTPUT,
 };
+use winapi::shared::minwindef::BOOL;
 use winapi::um::unknwnbase::IUnknown;
 use winapi::Interface;
 
@@ -86,6 +88,28 @@ pub(crate) struct Prepared {
     pub(crate) factory: *mut IDXGIFactory2,
     /// What happened, for the diagnostic log.
     pub(crate) report: String,
+}
+
+/// Query the documented DXGI tearing capability before attempting a
+/// tearing-enabled proxy swapchain. This is a system capability gate, not a
+/// per-monitor VRR-range query; the user explicitly selects VRR in Settings.
+unsafe fn factory_supports_tearing(factory: *mut IDXGIFactory2) -> bool {
+    let mut factory5: *mut IDXGIFactory5 = std::ptr::null_mut();
+    let query_hr = (*factory).QueryInterface(
+        &IDXGIFactory5::uuidof(),
+        &mut factory5 as *mut *mut IDXGIFactory5 as *mut *mut c_void,
+    );
+    if query_hr < 0 || factory5.is_null() {
+        return false;
+    }
+    let mut supported: BOOL = 0;
+    let check_hr = (*factory5).CheckFeatureSupport(
+        DXGI_FEATURE_PRESENT_ALLOW_TEARING,
+        &mut supported as *mut BOOL as *mut c_void,
+        std::mem::size_of::<BOOL>() as u32,
+    );
+    (*factory5).Release();
+    check_hr >= 0 && supported != 0
 }
 
 /// A named proxy swapchain description to try.
@@ -309,6 +333,7 @@ pub(crate) fn prepare(
     height: u32,
     backbuffer_format: DXGI_FORMAT,
     preferred_buffer_count: u32,
+    prefer_tearing: bool,
 ) -> Result<Prepared, String> {
     let (raw_device, raw_queue) = super::raw_dx12(device)?;
     let device_ptr = raw_device.as_mut_ptr() as *mut c_void;
@@ -333,8 +358,26 @@ pub(crate) fn prepare(
     }
 
     let fullscreen = windowed_fullscreen();
-    let list = candidates(width, height, backbuffer_format, preferred_buffer_count);
+    let tearing_supported = prefer_tearing
+        && factories
+            .iter()
+            .any(|(_, factory)| unsafe { factory_supports_tearing(*factory) });
+    let mut list = candidates(width, height, backbuffer_format, preferred_buffer_count);
+    if tearing_supported {
+        // Probe the VRR-capable descriptors first only after DXGI's documented
+        // CheckFeatureSupport query confirms tearing is supported.
+        list.sort_by_key(|candidate| {
+            if candidate.desc.Flags & DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING != 0 {
+                0
+            } else {
+                1
+            }
+        });
+    }
     let mut report = String::new();
+    if prefer_tearing && !tearing_supported {
+        report.push_str("DXGI tearing capability unavailable; using FIFO descriptors; ");
+    }
     let mut attempts = 0u32;
     let mut last_hr: Option<i32> = None;
 

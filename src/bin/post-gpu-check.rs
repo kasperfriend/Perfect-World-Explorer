@@ -100,7 +100,7 @@ fn main() {
             });
         }
         queue.submit(Some(e.finish()));
-        post.render(
+        if let Some(command) = post.render(
             &device,
             &queue,
             &tv,
@@ -118,7 +118,9 @@ fn main() {
             [0.25, 0.25, mono[0], mono[1], mono[2], mono[3]],
             gamma,
             setting,
-        );
+        ) {
+            queue.submit(Some(command));
+        }
         let buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: None,
             size: 64 * 64 * 4,
@@ -244,10 +246,12 @@ struct O {@builtin(position) p:vec4<f32>,@location(0) uv:vec2<f32>};
     }
     queue.submit(Some(e.finish()));
     let time = 0.3f32;
-    post.render(
+    if let Some(command) = post.render(
         &device, &queue, &tv, &dv, 64, 64, time, 100., 1., fog, false, false, false, 0., [0.; 6],
         false, 41.,
-    );
+    ) {
+        queue.submit(Some(command));
+    }
     let buffer = device.create_buffer(&wgpu::BufferDescriptor {
         label: None,
         size: 64 * 64 * 4,
