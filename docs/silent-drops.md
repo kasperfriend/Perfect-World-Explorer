@@ -7,7 +7,7 @@ Every place a loader can lose a value without saying so, classified. Generated b
 | named | 6 |
 | unreachable | 0 |
 | probe | 47 |
-| fix | 0 |
+| fix | 3 |
 | ? | 0 |
 
 ## Sites
@@ -28,8 +28,11 @@ Every place a loader can lose a value without saying so, classified. Generated b
 | `src/client_detect.rs` | 1536 | `ok-question` | **probe** | `bytes.get(offset..offset + 2)?.try_into().ok()?,` |
 | `src/client_detect.rs` | 1685 | `ok-question` | **probe** | `let declared = u32::from_le_bytes(prefix[4..8].try_into().ok()?) as u64;` |
 | `src/client_detect.rs` | 1826 | `ok-question` | **probe** | `let declared = u64::from(u32::from_le_bytes(prefix[4..8].try_into().ok()?));` |
-| `src/dlss/loader.rs` | 1100 | `ok-question` | **probe** | `bytes.get(offset..offset + 2)?.try_into().ok()?,` |
-| `src/dlss/loader.rs` | 1105 | `ok-question` | **probe** | `bytes.get(offset..offset + 4)?.try_into().ok()?,` |
+| `src/dlss/loader.rs` | 1091 | `ok-question` | **probe** | `bytes.get(offset..offset + 2)?.try_into().ok()?,` |
+| `src/dlss/loader.rs` | 1096 | `ok-question` | **probe** | `bytes.get(offset..offset + 4)?.try_into().ok()?,` |
+| `src/dlss/params.rs` | 347 | `else-continue` | **fix** | `} else {` |
+| `src/dlss/params.rs` | 362 | `else-continue` | **fix** | `else {` |
+| `src/dlss/params.rs` | 366 | `else-continue` | **fix** | `else {` |
 | `src/grass_random.rs` | 144 | `else-continue` | **probe** | `else {` |
 | `src/loading_screen.rs` | 292 | `ok-question` | **probe** | `let number = number.parse::<u32>().ok()?;` |
 | `src/modules/librarian/elements.rs` | 31 | `ok-question` | **probe** | `let raw: [u8; 4] = bytes.get(..4)?.try_into().ok()?;` |
