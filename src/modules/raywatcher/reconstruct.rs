@@ -20,6 +20,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+#[cfg(windows)]
 use std::sync::atomic::AtomicBool;
 use std::sync::{Mutex, OnceLock};
 
