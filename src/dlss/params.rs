@@ -226,8 +226,194 @@ unsafe fn vtable_getter<F: Copy>(object: *mut c_void, index: usize) -> Option<F>
 /// through its own vtable.
 #[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn is_writable(object: *mut c_void) -> bool {
+    detect_vtable_layout(object).is_some()
+}
+
+/// Runtime NGX parameter-map vtable layout. Some shipping cores implement the
+/// reverse of the order declared by the public SDK header; probe each map.
+#[derive(Clone, Copy, Debug)]
+struct NgxVTableLayout {
+    name: &'static str,
+    set_void: usize,
+    set_d3d12: usize,
+    set_d3d11: usize,
+    set_i32: usize,
+    set_u32: usize,
+    set_f64: usize,
+    set_f32: usize,
+    set_u64: usize,
+    get_void: usize,
+    get_d3d12: usize,
+    get_d3d11: usize,
+    get_i32: usize,
+    get_u32: usize,
+    get_f64: usize,
+    get_f32: usize,
+    get_u64: usize,
+}
+
+const REVERSED_VTABLE_LAYOUT: NgxVTableLayout = NgxVTableLayout {
+    name: "driver-reversed",
+    set_void: 0,
+    set_d3d12: 1,
+    set_d3d11: 2,
+    set_i32: 3,
+    set_u32: 4,
+    set_f64: 5,
+    set_f32: 6,
+    set_u64: 7,
+    get_void: 8,
+    get_d3d12: 9,
+    get_d3d11: 10,
+    get_i32: 11,
+    get_u32: 12,
+    get_f64: 13,
+    get_f32: 14,
+    get_u64: 15,
+};
+
+const DECLARED_VTABLE_LAYOUT: NgxVTableLayout = NgxVTableLayout {
+    name: "sdk-declared",
+    set_u64: 0,
+    set_f32: 1,
+    set_f64: 2,
+    set_u32: 3,
+    set_i32: 4,
+    set_d3d11: 5,
+    set_d3d12: 6,
+    set_void: 7,
+    get_u64: 8,
+    get_f32: 9,
+    get_f64: 10,
+    get_u32: 11,
+    get_i32: 12,
+    get_d3d11: 13,
+    get_d3d12: 14,
+    get_void: 15,
+};
+
+impl NgxVTableLayout {
+    fn resource_set_slots(self) -> [usize; 3] {
+        [self.set_d3d12, self.set_d3d11, self.set_void]
+    }
+
+    fn resource_get_slots(self) -> [usize; 3] {
+        [self.get_d3d12, self.get_d3d11, self.get_void]
+    }
+}
+
+/// Identify the layout by round-tripping values of different ABI classes.
+/// Scratch buffers are eight bytes wide because a wrong candidate getter may
+/// actually be a pointer or u64 getter, and must not overrun a four-byte value.
+fn detect_vtable_layout(object: *mut c_void) -> Option<NgxVTableLayout> {
     type SetU32 = unsafe extern "C" fn(*mut c_void, *const c_char, u32);
-    unsafe { vtable_setter::<SetU32>(object, SLOT_SET_U32) }.is_some()
+    type SetI32 = unsafe extern "C" fn(*mut c_void, *const c_char, i32);
+    type SetF32 = unsafe extern "C" fn(*mut c_void, *const c_char, f32);
+    type SetPtr = unsafe extern "C" fn(*mut c_void, *const c_char, *mut c_void);
+    type GetU32 = unsafe extern "C" fn(*mut c_void, *const c_char, *mut u32) -> u32;
+    type GetI32 = unsafe extern "C" fn(*mut c_void, *const c_char, *mut i32) -> u32;
+    type GetF32 = unsafe extern "C" fn(*mut c_void, *const c_char, *mut f32) -> u32;
+    type GetPtr = unsafe extern "C" fn(*mut c_void, *const c_char, *mut *mut c_void) -> u32;
+
+    if object.is_null() {
+        return None;
+    }
+
+    for layout in [REVERSED_VTABLE_LAYOUT, DECLARED_VTABLE_LAYOUT] {
+        let (
+            Some(set_u32),
+            Some(set_i32),
+            Some(set_f32),
+            Some(set_d3d12),
+            Some(set_void),
+            Some(get_u32),
+            Some(get_i32),
+            Some(get_f32),
+            Some(get_d3d12),
+            Some(get_void),
+        ) = unsafe {
+            (
+                vtable_setter::<SetU32>(object, layout.set_u32),
+                vtable_setter::<SetI32>(object, layout.set_i32),
+                vtable_setter::<SetF32>(object, layout.set_f32),
+                vtable_setter::<SetPtr>(object, layout.set_d3d12),
+                vtable_setter::<SetPtr>(object, layout.set_void),
+                vtable_getter::<GetU32>(object, layout.get_u32),
+                vtable_getter::<GetI32>(object, layout.get_i32),
+                vtable_getter::<GetF32>(object, layout.get_f32),
+                vtable_getter::<GetPtr>(object, layout.get_d3d12),
+                vtable_getter::<GetPtr>(object, layout.get_void),
+            )
+        } else {
+            continue;
+        };
+
+        let Ok(u32_key) = CString::new(format!("NGX.Viewer.LayoutProbe.{}.U32", layout.name)) else {
+            continue;
+        };
+        let Ok(i32_key) = CString::new(format!("NGX.Viewer.LayoutProbe.{}.I32", layout.name)) else {
+            continue;
+        };
+        let Ok(f32_key) = CString::new(format!("NGX.Viewer.LayoutProbe.{}.F32", layout.name)) else {
+            continue;
+        };
+        let Ok(d3d12_key) =
+            CString::new(format!("NGX.Viewer.LayoutProbe.{}.D3D12", layout.name))
+        else {
+            continue;
+        };
+        let Ok(void_key) = CString::new(format!("NGX.Viewer.LayoutProbe.{}.Void", layout.name))
+        else {
+            continue;
+        };
+
+        const U32_PROBE: u32 = 0x5a5a_37c1;
+        const I32_PROBE: i32 = -0x1234_567;
+        const F32_PROBE: f32 = 31.25;
+        let pointer_probe = 0x1234_5678usize as *mut c_void;
+        unsafe {
+            set_u32(object, u32_key.as_ptr(), U32_PROBE);
+            set_i32(object, i32_key.as_ptr(), I32_PROBE);
+            set_f32(object, f32_key.as_ptr(), F32_PROBE);
+            set_d3d12(object, d3d12_key.as_ptr(), pointer_probe);
+            set_void(object, void_key.as_ptr(), pointer_probe);
+        }
+
+        let mut u32_scratch = [u64::MAX; 2];
+        let mut i32_scratch = [u64::MAX; 2];
+        let mut f32_scratch = [u64::MAX; 2];
+        let mut d3d12_value = std::ptr::null_mut();
+        let mut void_value = std::ptr::null_mut();
+        let u32_ok = unsafe {
+            get_u32(object, u32_key.as_ptr(), u32_scratch.as_mut_ptr() as *mut u32)
+                == NGX_SUCCESS
+                && u32_scratch[0] as u32 == U32_PROBE
+        };
+        let i32_ok = unsafe {
+            get_i32(object, i32_key.as_ptr(), i32_scratch.as_mut_ptr() as *mut i32)
+                == NGX_SUCCESS
+                && i32_scratch[0] as i32 == I32_PROBE
+        };
+        let f32_ok = unsafe {
+            get_f32(object, f32_key.as_ptr(), f32_scratch.as_mut_ptr() as *mut f32)
+                == NGX_SUCCESS
+                && f32_scratch[0] as u32 == F32_PROBE.to_bits()
+        };
+        let d3d12_ok = unsafe {
+            get_d3d12(object, d3d12_key.as_ptr(), &mut d3d12_value) == NGX_SUCCESS
+                && d3d12_value == pointer_probe
+        };
+        let void_ok = unsafe {
+            get_void(object, void_key.as_ptr(), &mut void_value) == NGX_SUCCESS
+                && void_value == pointer_probe
+        };
+
+        if u32_ok && i32_ok && f32_ok && d3d12_ok && void_ok {
+            return Some(layout);
+        }
+    }
+
+    None
 }
 
 /// The parameter table the viewer supplies itself. Pass [`Owned::as_ptr`] to
@@ -306,7 +492,12 @@ impl Owned {
         name: &str,
         resource: *mut c_void,
     ) -> (Option<usize>, Vec<String>) {
-        pointer_slot_matrix(self as *const Owned as *mut c_void, name, resource)
+        pointer_slot_matrix(
+            self as *const Owned as *mut c_void,
+            name,
+            resource,
+            POINTER_GET_SLOTS,
+        )
     }
 
     /// The numeric half of the same measurement.
@@ -320,7 +511,11 @@ impl Owned {
     /// `Value::Ptr`, so all three readers answer with the stored address — the
     /// same shape the diagnostics print for NGX's map when that map behaves.
     fn describe_pointer_gets(&self, name: &str) -> String {
-        pointer_get_report(self as *const Owned as *mut c_void, name)
+        pointer_get_report(
+            self as *const Owned as *mut c_void,
+            name,
+            POINTER_GET_SLOTS,
+        )
     }
 
     /// Drop every entry; NGX calls this between frames in some paths.
@@ -373,13 +568,9 @@ pub(crate) struct NgxMap {
     set_void: Option<unsafe extern "C" fn(*mut c_void, *const c_char, *mut c_void)>,
     get_u32: Option<unsafe extern "C" fn(*mut c_void, *const c_char, *mut u32) -> u32>,
     get_void: Option<unsafe extern "C" fn(*mut c_void, *const c_char, *mut *mut c_void) -> u32>,
-    /// The `Set` slot resource pointers are written through.
-    ///
-    /// Starts as the declaration order's `ID3D12Resource *` slot and is replaced
-    /// by whichever slot the feature *accepts*, which the caller measures with
-    /// real evaluates (see `DlssUpscaler::record`). A wrong slot is silent: the
-    /// pointer is stored under a different type tag and the feature reports the
-    /// key as missing, which is why this cannot be decided from the header.
+    layout: Option<NgxVTableLayout>,
+    resource_set_candidates: Vec<usize>,
+    pointer_get_slots: [usize; 3],
     resource_set_slot: usize,
 }
 
@@ -392,28 +583,31 @@ pub(crate) struct NgxMap {
 /// readable), `untouched` (the reader did not recognise the key) and `fail` —
 /// and they separate "the map lost the value" from "the map has it under a tag
 /// the feature does not read" (`docs/blockers.md` B-27).
-fn pointer_get_report(object: *mut c_void, name: &str) -> String {
+fn pointer_get_report(
+    object: *mut c_void,
+    name: &str,
+    get_slots: [usize; 3],
+) -> String {
     type GetPtr = unsafe extern "C" fn(*mut c_void, *const c_char, *mut *mut c_void) -> u32;
     let Ok(name) = CString::new(name) else {
         return String::from("unreadable key");
     };
     let sentinel = 1usize as *mut c_void;
-    let mut parts = Vec::with_capacity(POINTER_GET_SLOTS.len());
-    for slot in POINTER_GET_SLOTS {
+    let labels = ["d3d12", "d3d11", "void"];
+    let mut parts = Vec::with_capacity(get_slots.len());
+    for (label, slot) in labels.into_iter().zip(get_slots) {
         let Some(get) = (unsafe { vtable_getter::<GetPtr>(object, slot) }) else {
-            parts.push(format!("slot {slot} absent"));
+            parts.push(format!("{label} slot {slot} absent"));
             continue;
         };
-        // A map that does not hold the key leaves the out-parameter alone, so it
-        // is pre-filled to tell "not stored" from "stored as null".
         let mut value = sentinel;
         let result = unsafe { get(object, name.as_ptr(), &mut value) };
         if result != NGX_SUCCESS {
-            parts.push(format!("slot {slot} fail(0x{result:08x})"));
+            parts.push(format!("{label} slot {slot} fail(0x{result:08x})"));
         } else if value == sentinel {
-            parts.push(format!("slot {slot} untouched"));
+            parts.push(format!("{label} slot {slot} untouched"));
         } else {
-            parts.push(format!("slot {slot} 0x{:x}", value as usize));
+            parts.push(format!("{label} slot {slot} 0x{:x}", value as usize));
         }
     }
     parts.join(", ")
@@ -438,6 +632,7 @@ fn pointer_slot_matrix(
     object: *mut c_void,
     name: &str,
     resource: *mut c_void,
+    get_slots: [usize; 3],
 ) -> (Option<usize>, Vec<String>) {
     type SetPtr = unsafe extern "C" fn(*mut c_void, *const c_char, *mut c_void);
     type GetPtr = unsafe extern "C" fn(*mut c_void, *const c_char, *mut *mut c_void) -> u32;
@@ -459,10 +654,9 @@ fn pointer_slot_matrix(
         unsafe { set(object, key.as_ptr(), resource) };
         let mut parts = Vec::with_capacity(4);
         for (label, get_slot) in [
-            ("d3d12", SLOT_GET_D3D12),
-            ("d3d11", SLOT_GET_D3D11),
-            ("void", SLOT_GET_VOID),
-            ("u64", SLOT_GET_U64),
+            ("d3d12", get_slots[0]),
+            ("d3d11", get_slots[1]),
+            ("void", get_slots[2]),
         ] {
             let Some(get) = (unsafe { vtable_getter::<GetPtr>(object, get_slot) }) else {
                 parts.push(format!("{label} absent"));
@@ -474,7 +668,7 @@ fn pointer_slot_matrix(
                 parts.push(format!("{label} fail(0x{result:08x})"));
             } else if value == resource {
                 parts.push(format!("{label} keeps it"));
-                if get_slot == SLOT_GET_D3D12 {
+                if get_slot == get_slots[0] {
                     matches.push(set_slot);
                 }
             } else if value == sentinel {
