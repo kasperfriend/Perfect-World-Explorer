@@ -1530,7 +1530,14 @@ mod dlss_rr {
                             pResource: *res,
                             Subresource: d12::D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
                             StateBefore: d12::D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-                            StateAfter: d12::D3D12_RESOURCE_STATE_RENDER_TARGET,
+                            // Keep the colour resource in the state wgpu last
+                            // observed after validation readback; all other
+                            // prepared inputs return to their render-target state.
+                            StateAfter: if i == 0 && color_copy_source {
+                                d12::D3D12_RESOURCE_STATE_COPY_SOURCE
+                            } else {
+                                d12::D3D12_RESOURCE_STATE_RENDER_TARGET
+                            },
                         };
                     }
                     after[6].Type = d12::D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
@@ -1556,10 +1563,6 @@ mod dlss_rr {
                 }
 
                 self.ring.retire(slot_idx, &self.queue, "DLSS-RR-Eval")?;
-                // The after-barrier above puts all prepared inputs back in
-                // RENDER_TARGET. The validator may move the colour plane to
-                // COPY_SOURCE again below.
-                color_copy_source = false;
 
                 if !crate::dlss::succeeded(result) {
                     continue;
