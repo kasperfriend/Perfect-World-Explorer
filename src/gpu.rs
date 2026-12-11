@@ -5848,11 +5848,10 @@ impl Renderer {
         ) && !self.raywatcher_harvest.is_building_in_background()
         {
             use crate::modules::raywatcher::harvest::{MeshTriangle, WaterSurface};
-            // Harvest exact page triangles out to the shared light-map coverage.
-            // The background worker visits nearer pages first and reserves a
-            // separate quota for buildings, trees and terrain, so expanding this
-            // radius does not let ground tessellation erase nearby architecture.
-            let detail_radius = view_distance.clamp(512.0, 2048.0);
+            // Harvest exact page triangles across the shared map's full
+            // +/-1024-unit half-span. The background worker visits nearer pages
+            // first and reserves separate quotas for buildings, trees and terrain.
+            let detail_radius = view_distance.clamp(512.0, 1024.0);
             let detail_radius_sq = detail_radius * detail_radius;
             const REAL_MESH_TRI_BUDGET: usize = 900_000;
 
