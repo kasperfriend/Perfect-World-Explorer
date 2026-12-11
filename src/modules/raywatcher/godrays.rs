@@ -1169,7 +1169,7 @@ fn static_visibility(map_tex:texture_2d<f32>,uv:vec2<f32>,depth:f32,angular_radi
   let dim=vec2<i32>(textureDimensions(map_tex));
   let pos=uv*vec2<f32>(dim)-vec2<f32>(0.5);
   let base=vec2<i32>(floor(pos));let f=fract(pos);
-  var average=0.0;var second_moment=0.0;var weight_sum=0.0;var penumbra=0.0;
+  var average=0.0;var contrast_sum=0.0;var contrast_second_moment=0.0;var weight_sum=0.0;var penumbra=0.0;
   for(var y=0;y<=1;y=y+1){for(var x=0;x<=1;x=x+1){
    let raw_coord=base+vec2<i32>(x,y);
    let w=select(1.0-f.x,f.x,x==1)*select(1.0-f.y,f.y,y==1);
@@ -1179,14 +1179,15 @@ fn static_visibility(map_tex:texture_2d<f32>,uv:vec2<f32>,depth:f32,angular_radi
    if(all(raw_coord>=vec2<i32>(0))&&all(raw_coord<dim)){
     let d=textureLoad(map_tex,raw_coord,0);
     let vis=static_tap_visibility(d,depth);
-    average+=vis*w;second_moment+=vis*vis*w;
+    average+=vis*w;contrast_sum+=vis;contrast_second_moment+=vis*vis;
     let blocker_gap=select(max(d.y-depth,0.0),0.0,d.y>=p.config.y);
     let penumbra_texels=blocker_gap*angular_radius*f32(dim.x)/p.config.x;
     penumbra+=smoothstep(0.5,3.0,penumbra_texels)*w;
    }
   }}
   let filtered_visibility=select(0.0,average/max(weight_sum,1e-5),weight_sum>0.0);
-  let contrast=sqrt(max(second_moment/max(weight_sum,1e-5)-filtered_visibility*filtered_visibility,0.0));
+  let contrast_mean=contrast_sum*0.25;
+  let contrast=sqrt(max(contrast_second_moment*0.25-contrast_mean*contrast_mean,0.0));
   let penumbra_factor=select(0.0,penumbra/max(weight_sum,1e-5),weight_sum>0.0);
   let fade=footprint_fade(uv,dim);
   return vec3<f32>(filtered_visibility*fade,contrast*fade,penumbra_factor*fade);
@@ -1197,7 +1198,7 @@ fn dynamic_visibility(tex:texture_depth_2d,uv:vec2<f32>,depth:f32,angular_radius
   if(any(uv<vec2<f32>(0.0))||any(uv>vec2<f32>(1.0))){return vec3<f32>(0.0,0.0,0.0);}
   let dim=vec2<i32>(textureDimensions(tex));let pos=uv*vec2<f32>(dim)-vec2<f32>(0.5);
   let base=vec2<i32>(floor(pos));let f=fract(pos);
-  var average=0.0;var second_moment=0.0;var weight_sum=0.0;var penumbra=0.0;
+  var average=0.0;var contrast_sum=0.0;var contrast_second_moment=0.0;var weight_sum=0.0;var penumbra=0.0;
   for(var y=0;y<=1;y=y+1){for(var x=0;x<=1;x=x+1){
    let raw_coord=base+vec2<i32>(x,y);
    let w=select(1.0-f.x,f.x,x==1)*select(1.0-f.y,f.y,y==1);
@@ -1205,14 +1206,15 @@ fn dynamic_visibility(tex:texture_depth_2d,uv:vec2<f32>,depth:f32,angular_radius
    if(all(raw_coord>=vec2<i32>(0))&&all(raw_coord<dim)){
     let stored_depth=textureLoad(tex,raw_coord,0);
     let vis=dynamic_tap_visibility(stored_depth,depth);
-    average+=vis*w;second_moment+=vis*vis*w;
+    average+=vis*w;contrast_sum+=vis;contrast_second_moment+=vis*vis;
     let blocker_gap=select(max(stored_depth*p.config.y-depth,0.0),0.0,stored_depth>=1.0);
     let penumbra_texels=blocker_gap*angular_radius*f32(dim.x)/p.config.x;
     penumbra+=smoothstep(0.5,3.0,penumbra_texels)*w;
    }
   }}
   let filtered_visibility=select(0.0,average/max(weight_sum,1e-5),weight_sum>0.0);
-  let contrast=sqrt(max(second_moment/max(weight_sum,1e-5)-filtered_visibility*filtered_visibility,0.0));
+  let contrast_mean=contrast_sum*0.25;
+  let contrast=sqrt(max(contrast_second_moment*0.25-contrast_mean*contrast_mean,0.0));
   let penumbra_factor=select(0.0,penumbra/max(weight_sum,1e-5),weight_sum>0.0);
   let fade=footprint_fade(uv,dim);
   return vec3<f32>(filtered_visibility*fade,contrast*fade,penumbra_factor*fade);
@@ -1531,7 +1533,8 @@ mod tests {
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn visibility_sampling_preserves_silhouettes_and_full_segment_integration() {
-        assert!(gpu::MARCH_SHADER.contains("let contrast=sqrt(max(second_moment/max(weight_sum,1e-5)-filtered_visibility*filtered_visibility,0.0));"));
+        assert!(gpu::MARCH_SHADER.contains("let contrast_mean=contrast_sum*0.25;"));
+        assert!(gpu::MARCH_SHADER.contains("let contrast=sqrt(max(contrast_second_moment*0.25-contrast_mean*contrast_mean,0.0));"));
         assert!(!gpu::MARCH_SHADER.contains("for(var y=-1;y<=1;y=y+1)"));
         assert!(!gpu::MARCH_SHADER.contains("lowest<=1e-4"));
         assert!(!gpu::MARCH_SHADER.contains("let visibility_mean=sum_visibility/9.0"));
@@ -1575,7 +1578,8 @@ mod tests {
         assert!(gpu::MARCH_SHADER.contains("sample_depth<d.y+0.5&&d.y<p.config.y"));
         assert!(gpu::MARCH_SHADER.contains("sample_depth>=stored_depth*p.config.y+0.5"));
         assert!(gpu::MARCH_SHADER.contains("fn static_tap_visibility("));
-        assert!(gpu::MARCH_SHADER.contains("let contrast=sqrt(max(second_moment/max(weight_sum,1e-5)-filtered_visibility*filtered_visibility,0.0));"));
+        assert!(gpu::MARCH_SHADER.contains("let contrast_mean=contrast_sum*0.25;"));
+        assert!(gpu::MARCH_SHADER.contains("let contrast=sqrt(max(contrast_second_moment*0.25-contrast_mean*contrast_mean,0.0));"));
         assert!(!gpu::MARCH_SHADER.contains("for(var y=-1;y<=1;y=y+1)"));
         assert!(!gpu::MARCH_SHADER.contains("lowest<=1e-4"));
         assert_eq!(
@@ -1599,7 +1603,7 @@ mod tests {
         );
         assert_eq!(
             gpu::MARCH_SHADER
-                .matches("let contrast=sqrt(max(second_moment/max(weight_sum,1e-5)-filtered_visibility*filtered_visibility,0.0));")
+                .matches("let contrast=sqrt(max(contrast_second_moment*0.25-contrast_mean*contrast_mean,0.0));")
                 .count(),
             2,
             "static and dynamic visibility both use the same weighted-variance edge metric"
