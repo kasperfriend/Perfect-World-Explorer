@@ -1530,6 +1530,75 @@ mod tests {
         }
     }
 
+    #[repr(C)]
+    struct DeclaredTestVTable {
+        set_u64: unsafe extern "C" fn(*mut Owned, *const c_char, u64),
+        set_f32: unsafe extern "C" fn(*mut Owned, *const c_char, f32),
+        set_f64: unsafe extern "C" fn(*mut Owned, *const c_char, f64),
+        set_u32: unsafe extern "C" fn(*mut Owned, *const c_char, u32),
+        set_i32: unsafe extern "C" fn(*mut Owned, *const c_char, i32),
+        set_d3d11: unsafe extern "C" fn(*mut Owned, *const c_char, *mut c_void),
+        set_d3d12: unsafe extern "C" fn(*mut Owned, *const c_char, *mut c_void),
+        set_void: unsafe extern "C" fn(*mut Owned, *const c_char, *mut c_void),
+        get_u64: unsafe extern "C" fn(*mut Owned, *const c_char, *mut u64) -> u32,
+        get_f32: unsafe extern "C" fn(*mut Owned, *const c_char, *mut f32) -> u32,
+        get_f64: unsafe extern "C" fn(*mut Owned, *const c_char, *mut f64) -> u32,
+        get_u32: unsafe extern "C" fn(*mut Owned, *const c_char, *mut u32) -> u32,
+        get_i32: unsafe extern "C" fn(*mut Owned, *const c_char, *mut i32) -> u32,
+        get_d3d11: unsafe extern "C" fn(*mut Owned, *const c_char, *mut *mut c_void) -> u32,
+        get_d3d12: unsafe extern "C" fn(*mut Owned, *const c_char, *mut *mut c_void) -> u32,
+        get_void: unsafe extern "C" fn(*mut Owned, *const c_char, *mut *mut c_void) -> u32,
+        reset: unsafe extern "C" fn(*mut Owned),
+    }
+
+    static DECLARED_TEST_VTABLE: DeclaredTestVTable = DeclaredTestVTable {
+        set_u64: vtable_set_u64,
+        set_f32: vtable_set_f32,
+        set_f64: vtable_set_f64,
+        set_u32: vtable_set_u32,
+        set_i32: vtable_set_i32,
+        set_d3d11: vtable_set_ptr,
+        set_d3d12: vtable_set_ptr,
+        set_void: vtable_set_ptr,
+        get_u64: vtable_get_u64,
+        get_f32: vtable_get_f32,
+        get_f64: vtable_get_f64,
+        get_u32: vtable_get_u32,
+        get_i32: vtable_get_i32,
+        get_d3d11: vtable_get_ptr,
+        get_d3d12: vtable_get_ptr,
+        get_void: vtable_get_ptr,
+        reset: vtable_reset,
+    };
+
+    #[test]
+    fn detects_the_sdk_declared_vtable_layout_too() {
+        let mut own = Owned::new();
+        own.vtable = &DECLARED_TEST_VTABLE as *const DeclaredTestVTable as *const NgxParamVTable;
+        assert_eq!(
+            detect_vtable_layout(own.as_ptr()).map(|layout| layout.name),
+            Some("sdk-declared")
+        );
+
+        {
+            let mut map = NgxMap::through_vtable(own.as_ptr(), None)
+                .expect("the declared SDK vtable must pass the typed probes");
+            assert_eq!(map.resource_set_slot(), DECLARED_VTABLE_LAYOUT.set_d3d12);
+            map.set_u32("Width", 3440);
+            map.set_f32("Jitter.Offset.X", -0.25);
+            map.set_d3d12_resource("Color", 0x1234 as *mut c_void);
+            map.set_void_pointer("WorldToViewMatrix", 0x5678 as *mut c_void);
+            let (measured, _) =
+                map.resource_slot_matrix("NGX.Viewer.LayoutProbe.RealResource", 0x9abc as *mut c_void);
+            assert_eq!(measured, Some(DECLARED_VTABLE_LAYOUT.set_d3d12));
+        }
+
+        assert!(matches!(own.values.get("Width"), Some(Value::U32(3440))));
+        assert!(matches!(own.values.get("Jitter.Offset.X"), Some(Value::F32(value)) if value.to_bits() == (-0.25f32).to_bits()));
+        assert!(matches!(own.values.get("Color"), Some(Value::Ptr(ptr)) if *ptr as usize == 0x1234));
+        assert!(matches!(own.values.get("WorldToViewMatrix"), Some(Value::Ptr(ptr)) if *ptr as usize == 0x5678));
+    }
+
     #[test]
     fn ngx_maps_are_written_through_their_own_vtable() {
         // `Owned` is itself a complete `NVSDK_NGX_Parameter`, so pointing
