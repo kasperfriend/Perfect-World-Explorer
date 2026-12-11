@@ -102,10 +102,7 @@ impl ModelForensics {
     }
 }
 
-fn write_forensics_row(
-    manifest: &mut flate2::write::GzEncoder<Vec<u8>>,
-    cells: &[&str],
-) {
+fn write_forensics_row(manifest: &mut flate2::write::GzEncoder<Vec<u8>>, cells: &[&str]) {
     let row = cells
         .iter()
         .map(|cell| {
@@ -243,7 +240,10 @@ fn append_forensic_asset(
             &payload,
         ],
     );
-    *forensics.per_client_bytes.entry(client.to_owned()).or_default() += bytes.len();
+    *forensics
+        .per_client_bytes
+        .entry(client.to_owned())
+        .or_default() += bytes.len();
     forensics.written_paths.insert(dedupe_key);
     forensics.exported_assets += 1;
 }
@@ -268,18 +268,51 @@ fn append_forensic_model_dependencies(
     asset: &ModelAsset,
 ) {
     append_forensic_asset(
-        forensics, archive, "ECM", client, class_label, gender_label,
-        model_path, "", "", "", "", model_path, "",
+        forensics,
+        archive,
+        "ECM",
+        client,
+        class_label,
+        gender_label,
+        model_path,
+        "",
+        "",
+        "",
+        "",
+        model_path,
+        "",
     );
     let smd_path = &asset.descriptor.skin_model_path;
     append_forensic_asset(
-        forensics, archive, "SMD", client, class_label, gender_label,
-        model_path, "", "", "", "", smd_path, "",
+        forensics,
+        archive,
+        "SMD",
+        client,
+        class_label,
+        gender_label,
+        model_path,
+        "",
+        "",
+        "",
+        "",
+        smd_path,
+        "",
     );
     let bon_path = relative_model_dependency(smd_path, &asset.model.skeleton);
     append_forensic_asset(
-        forensics, archive, "BON", client, class_label, gender_label,
-        model_path, "", "", "", "", &bon_path, "",
+        forensics,
+        archive,
+        "BON",
+        client,
+        class_label,
+        gender_label,
+        model_path,
+        "",
+        "",
+        "",
+        "",
+        &bon_path,
+        "",
     );
     for reference in &asset.descriptor.additional_skins {
         let normalized = crate::ecmodel::normalize(reference);
@@ -289,12 +322,22 @@ fn append_forensic_model_dependencies(
             format!("models/{normalized}")
         };
         append_forensic_asset(
-            forensics, archive, "SKI", client, class_label, gender_label,
-            model_path, "", "", "", "", &primary, "",
+            forensics,
+            archive,
+            "SKI",
+            client,
+            class_label,
+            gender_label,
+            model_path,
+            "",
+            "",
+            "",
+            "",
+            &primary,
+            "",
         );
     }
 }
-
 
 type DiagnosticRigMap = BTreeMap<String, Vec<(String, crate::skeleton::Skeleton)>>;
 
@@ -2617,7 +2660,13 @@ fn append_model_structure_manifest(
     forensics: &mut ModelForensics,
 ) {
     append_forensic_model_dependencies(
-        forensics, archive, client_label, class_label, gender_label, model_path, asset,
+        forensics,
+        archive,
+        client_label,
+        class_label,
+        gender_label,
+        model_path,
+        asset,
     );
     let skeleton = &asset.skeleton;
     append_model_skin_reference_manifest(
@@ -2750,7 +2799,12 @@ fn append_model_structure_manifest(
                 String::new(),
                 String::new(),
                 String::new(),
-                format!("kind={};bone={};matrix_sha256={}", hook.kind, hook.bone, matrix_sha256(&hook.matrix)),
+                format!(
+                    "kind={};bone={};matrix_sha256={}",
+                    hook.kind,
+                    hook.bone,
+                    matrix_sha256(&hook.matrix)
+                ),
             ],
         );
     }
@@ -3113,10 +3167,7 @@ fn skeleton_status(assets: &mut Assets, path: &str) -> String {
 
 /// Write a TSV row with escaped control characters so client-supplied paths
 /// and action names cannot break the sidecar's row structure.
-fn write_manifest_row(
-    manifest: &mut flate2::write::GzEncoder<Vec<u8>>,
-    cells: &[String],
-) {
+fn write_manifest_row(manifest: &mut flate2::write::GzEncoder<Vec<u8>>, cells: &[String]) {
     let mut padded = cells.to_vec();
     padded.resize(19, String::new());
     let row = padded
@@ -3519,13 +3570,11 @@ mod tests {
             .starts_with("record_type\tclient\tarchive_member\tarchive_offset\tcompressed_bytes"));
         assert!(report.text.contains(MANIFEST_NAME));
 
-        let mut forensic_decoder =
-            flate2::read::GzDecoder::new(report.model_forensics.as_slice());
+        let mut forensic_decoder = flate2::read::GzDecoder::new(report.model_forensics.as_slice());
         let mut forensic_contents = String::new();
         std::io::Read::read_to_string(&mut forensic_decoder, &mut forensic_contents).unwrap();
-        assert!(forensic_contents.starts_with(
-            "record_type\\tclient\\tclass\\tgender\\tmodel_path\\taction_index"
-        ));
+        assert!(forensic_contents
+            .starts_with("record_type\\tclient\\tclass\\tgender\\tmodel_path\\taction_index"));
         assert!(report.text.contains(FORENSICS_NAME));
     }
 
