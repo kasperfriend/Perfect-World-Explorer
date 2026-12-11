@@ -37,6 +37,21 @@ pub const KIND_PROXY: f32 = 4.0;
 /// `RayTriangle` records alone, before nodes/materials) so extreme `ray_length`
 /// values cannot exceed the GPU storage-buffer budget.
 pub const MAX_SCENE_TRIANGLES: usize = 1_200_000;
+/// Scene-build quotas keep nearby building silhouettes from being displaced
+/// by dense SpeedTree and coarse terrain harvests.
+const MAX_PAGE_OCCLUDER_TRIANGLES: usize = 800_000;
+const MAX_TREE_OCCLUDER_TRIANGLES: usize = 180_000;
+const MAX_TERRAIN_OCCLUDER_TRIANGLES: usize = 220_000;
+
+fn page_occluder_triangle_budget(requested: usize, already_harvested: usize) -> usize {
+    requested
+        .min(MAX_PAGE_OCCLUDER_TRIANGLES)
+        .min(
+            MAX_SCENE_TRIANGLES
+                .saturating_sub(already_harvested)
+                .saturating_sub(MAX_TERRAIN_OCCLUDER_TRIANGLES),
+        )
+}
 /// Maximum horizontal terrain harvest radius (world units).
 const MAX_TERRAIN_HARVEST_FAR: f32 = 2048.0;
 
@@ -557,7 +572,7 @@ impl Harvester {
                         tree_harvest.view_direction,
                         tree_harvest.max_distance,
                         tree_harvest.lod_scale,
-                        tree_harvest.triangle_budget,
+                        tree_harvest.triangle_budget.min(MAX_TREE_OCCLUDER_TRIANGLES),
                         &mut tree_tris,
                         Some(worker_cancel.as_ref()),
                     );
@@ -578,37 +593,18 @@ impl Harvester {
                     });
                 }
                 let tree_harvest_ms = tree_started.elapsed().as_secs_f64() * 1000.0;
-                if let Some(ground_fn) = ground {
-                    let Some(lod) = push_terrain_frustum_cancellable(
-                        &mut triangles,
-                        &mut materials,
-                        eye,
-                        &frustum,
-                        far,
-                        base_cell.max(0.5),
-                        config,
-                        ground_fn.as_ref(),
-                        Some(worker_cancel.as_ref()),
-                    ) else {
-                        return;
-                    };
-                    terrain_lod_tris = lod;
-                }
-                // Unpack O(1)-cloned page Arc slices entirely off the main thread.
-                // Never stride individual triangles (`step > 1` skips every 2nd
-                // triangle of quads, turning sails/walls into checkerboards).
-                // Quad-safe triangle-AABB vs horizontal window test: both triangles
-                // of any quad straddling the boundary share the diagonal and AABB, so
-                // objects near `cull_r` are never sliced into lone half-quad triangles.
+                // Building/page triangles are selected before terrain is emitted.
+                // The budget reserves explicit headroom for both nearby buildings
+                // and the later ground mesh, instead of letting dense terrain consume
+                // the space that should have held solid architecture.
                 let cull_r = far.clamp(512.0, 960.0);
                 let min_x = eye.x - cull_r;
                 let max_x = eye.x + cull_r;
                 let min_z = eye.z - cull_r;
                 let max_z = eye.z + cull_r;
-                let remaining_cap = MAX_SCENE_TRIANGLES
-                    .saturating_sub(triangles.len())
-                    .saturating_sub(real_meshes.len());
-                let eff_page_budget = page_tri_budget.min(remaining_cap);
+                let tree_and_other_mesh_tris = real_meshes.len();
+                let eff_page_budget =
+                    page_occluder_triangle_budget(page_tri_budget, tree_and_other_mesh_tris);
                 let mut page_added = 0usize;
                 for tris in &page_tris {
                     if worker_cancel.load(Ordering::Relaxed) {
@@ -659,6 +655,31 @@ impl Harvester {
                     return;
                 }
                 let real_mesh_tris = triangles.len() - before_mesh;
+
+                // Terrain is important, but it must not evict the solid building
+                // triangles just selected above. Limit this coarse occluder layer
+                // to its reserved share of the scene budget.
+                if let Some(ground_fn) = ground {
+                    let terrain_triangle_limit = triangles
+                        .len()
+                        .saturating_add(MAX_TERRAIN_OCCLUDER_TRIANGLES)
+                        .min(MAX_SCENE_TRIANGLES);
+                    let Some(lod) = push_terrain_frustum_cancellable(
+                        &mut triangles,
+                        &mut materials,
+                        eye,
+                        &frustum,
+                        far,
+                        base_cell.max(0.5),
+                        config,
+                        ground_fn.as_ref(),
+                        Some(worker_cancel.as_ref()),
+                        terrain_triangle_limit,
+                    ) else {
+                        return;
+                    };
+                    terrain_lod_tris = lod;
+                }
 
                 let before_proxy = triangles.len();
                 let proxy_triangle_budget = MAX_SCENE_TRIANGLES.saturating_sub(triangles.len());
@@ -723,7 +744,7 @@ impl Harvester {
                         }
                     }
                     eprintln!(
-                        "[Raywatcher] bg_build: kinds(water={k_water}, terrain_lod={k_terrain}, real_mesh={k_mesh}, tree_proxy={k_proxy}) water_quads={water_quads} lod_terrain_tris=[near:{}, mid:{}, far:{}, vfar:{}] real_mesh_tris={real_mesh_tris} trees(instances={real_tree_instances}, tris={real_tree_tris}, budget_skips={tree_budget_skips}, harvest_ms={tree_harvest_ms:.1}) proxy_tris={proxy_tris} total_tris={total_tris} bvh_build_ms={bvh_ms:.2} total_ms={total_ms:.2}",
+                        "[Raywatcher] bg_build: kinds(water={k_water}, terrain_lod={k_terrain}, real_mesh={k_mesh}, tree_proxy={k_proxy}) page_tris={page_added}/{eff_page_budget} trees(instances={real_tree_instances}, tris={real_tree_tris}, budget_skips={tree_budget_skips}, harvest_ms={tree_harvest_ms:.1}) lod_terrain_tris=[near:{}, mid:{}, far:{}, vfar:{}] real_mesh_tris={real_mesh_tris} proxy_tris={proxy_tris} total_tris={total_tris} bvh_build_ms={bvh_ms:.2} total_ms={total_ms:.2}",
                         terrain_lod_tris[0],
                         terrain_lod_tris[1],
                         terrain_lod_tris[2],
@@ -1623,7 +1644,7 @@ fn push_terrain_frustum(
     ground: &dyn Fn(f32, f32) -> f32,
 ) -> [usize; 4] {
     push_terrain_frustum_cancellable(
-        triangles, materials, eye, frustum, far, base_cell, config, ground, None,
+        triangles, materials, eye, frustum, far, base_cell, config, ground, None, usize::MAX,
     )
     .unwrap_or([0; 4])
 }
@@ -1639,6 +1660,7 @@ fn push_terrain_frustum_cancellable(
     config: HarvestConfig,
     ground: &dyn Fn(f32, f32) -> f32,
     cancel: Option<&AtomicBool>,
+    triangle_limit: usize,
 ) -> Option<[usize; 4]> {
     if harvest_cancelled(cancel) {
         return None;
@@ -1777,6 +1799,11 @@ fn push_terrain_frustum_cancellable(
                 let row0 = iz * side;
                 let row1 = (iz + 1) * side;
                 for ix in 0..divs_u {
+                    // Leave a small margin for the largest (eight-triangle)
+                    // watertight terrain cell so this pass cannot overrun its quota.
+                    if triangles.len().saturating_add(8) > triangle_limit {
+                        return Some(lod_tris);
+                    }
                     let wx0 = x0 + ix as f32 * step;
                     let wx1 = wx0 + step;
                     let wxc = (wx0 + wx1) * 0.5;
@@ -2027,6 +2054,14 @@ mod tests {
         // A different eye at the far end of the world is a miss.
         let third = harvester.scene(config, Vec3::new(9000., 2., 0.), None, &[instance]);
         assert!(!std::sync::Arc::ptr_eq(&first, &third));
+    }
+
+    #[test]
+    fn scene_budget_reserves_space_for_nearby_page_geometry() {
+        assert_eq!(page_occluder_triangle_budget(900_000, 180_000), 800_000);
+        assert_eq!(page_occluder_triangle_budget(900_000, 420_000), 560_000);
+        assert_eq!(page_occluder_triangle_budget(900_000, 1_000_000), 0);
+        assert_eq!(page_occluder_triangle_budget(100_000, 180_000), 100_000);
     }
 
     #[test]
