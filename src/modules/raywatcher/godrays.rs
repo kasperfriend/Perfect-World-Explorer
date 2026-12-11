@@ -213,16 +213,25 @@ fn resolve_sun_source(
         .then_some((fallback, true))
 }
 
-/// Approximate the illuminated lunar fraction from the apparent directions
-/// to the sun and moon. Opposite directions produce a full moon; aligned
-/// directions produce a new moon, with a quarter phase at one-half illumination.
-pub fn moon_illumination(sun_direction: Vec3, moon_direction: Vec3) -> f32 {
-    let sun = sun_direction.normalize_or_zero();
-    let moon = moon_direction.normalize_or_zero();
-    if sun == Vec3::ZERO || moon == Vec3::ZERO {
-        return 0.0;
-    }
-    ((1.0 - sun.dot(moon).clamp(-1.0, 1.0)) * 0.5).clamp(0.0, 1.0)
+/// The native PW sky clock is not a lunar-phase ephemeris: the Sun and Moon
+/// billboards share the same regional azimuth and only their elevations change.
+/// Their direction-vector dot product therefore cannot represent moon phase.
+/// A visible Moon is a valid shaft source at full configured strength.
+pub fn moon_source_illumination(visible: bool) -> f32 {
+    if visible { 1.0 } else { 0.0 }
+}
+
+/// CPU reference for the conservative edge filter used by both visibility maps.
+pub fn conservative_edge_visibility(
+    filtered_average: f32,
+    second_lowest: f32,
+    contrast: f32,
+) -> f32 {
+    let t = ((contrast - 0.08) / (0.30 - 0.08)).clamp(0.0, 1.0);
+    let edge = t * t * (3.0 - 2.0 * t);
+    let average = filtered_average.clamp(0.0, 1.0);
+    let conservative = average.min(second_lowest.clamp(0.0, 1.0));
+    average + (conservative - average) * edge
 }
 
 /// Relative radiance delta with a shared floor, stable near black and
@@ -774,8 +783,9 @@ mod gpu {
             } else {
                 Vec3::ZERO
             };
-            let lunar_illumination =
-                moon_illumination(sun_geometry_direction, moon_geometry_direction);
+            // Both native sky discs share the regional azimuth; their vectors
+            // are not a lunar-phase model. Use only the actual moon visibility gate.
+            let lunar_illumination = moon_source_illumination(moon_on);
             let moon_radiance = if moon_on {
                 Vec3::new(0.30, 0.48, 1.0) * lunar_illumination
             } else {
@@ -1160,25 +1170,24 @@ fn footprint_fade(uv:vec2<f32>,dim:vec2<i32>)->f32{
  return smoothstep(0.0,2.0,texel_distance);
 }
 fn static_tap_visibility(d:vec4<f32>,sample_depth:f32)->f32{
- return select(clamp(d.x,0.0,1.0),0.0,sample_depth<d.y&&d.y<p.config.y);
+ // Bias toward the blocker when sample and first-hit depths nearly coincide.
+ return select(clamp(d.x,0.0,1.0),0.0,sample_depth<d.y+0.5&&d.y<p.config.y);
 }
 fn dynamic_tap_visibility(stored_depth:f32,sample_depth:f32)->f32{
- return select(0.0,1.0,stored_depth>=1.0||sample_depth>=stored_depth*p.config.y);
+ return select(0.0,1.0,stored_depth>=1.0||sample_depth>=stored_depth*p.config.y+0.5);
 }
 fn static_visibility(map_tex:texture_2d<f32>,uv:vec2<f32>,depth:f32,angular_radius:f32)->vec3<f32>{
   // The light-space texture is finite. Outside its footprint no occluder
   // data exists, so retain the unshadowed scattering baseline rather than
   // incorrectly declaring all volume samples black. Real BVH visibility is
   // still applied everywhere covered by the map.
-  if(any(uv<vec2<f32>(0.0))||any(uv>vec2<f32>(1.0))){return vec3<f32>(1.0,0.0,0.0);}
+  if(any(uv<vec2<f32>(0.0))||any(uv>vec2<f32>(1.0))){return vec3<f32>(0.0,0.0,0.0);}
   let dim=vec2<i32>(textureDimensions(map_tex));
   let pos=uv*vec2<f32>(dim)-vec2<f32>(0.5);
   let base=vec2<i32>(floor(pos));let f=fract(pos);let last=dim-vec2<i32>(1);
   var average=0.0;var weight_sum=0.0;var penumbra=0.0;
-  var nearest=0.0;var nearest_weight=-1.0;
-  // Track the second-lowest and second-highest visibility. Coherent boundaries
-  // use this full range; a single extreme tap receives only a small fallback
-  // contribution, preserving thin blockers without restoring bright specks.
+  // The second-lowest tap distinguishes a coherent blocker from one isolated
+  // outlier while keeping narrow foliage/leaf transmission antialiased.
   var lowest=1.0;var second_lowest=1.0;
   var highest=0.0;var second_highest=0.0;
   for(var y=-1;y<=1;y=y+1){for(var x=-1;x<=1;x=x+1){
@@ -1196,28 +1205,27 @@ fn static_visibility(map_tex:texture_2d<f32>,uv:vec2<f32>,depth:f32,angular_radi
     let blocker_gap=select(max(d.y-depth,0.0),0.0,d.y>=p.config.y);
     let penumbra_texels=blocker_gap*angular_radius*f32(dim.x)/p.config.x;
     penumbra+=smoothstep(0.5,3.0,penumbra_texels)*w;
-    if(w>nearest_weight){nearest=vis;nearest_weight=w;}
    }
   }}
-  // Keep a small, capped signal for truly thin one-texel blockers, but do not
-  // let one outlier dominate the volume like the old max/min edge test did.
+  // At a coherent silhouette, never pull the filtered result back toward a
+  // bright tap: that was the source of faint rays visible through solid objects.
   let contrast=max(second_highest-second_lowest,(highest-lowest)*0.10);
   let edge=smoothstep(0.08,0.30,contrast);
   let filtered_average=select(1.0,average/max(weight_sum,1e-5),weight_sum>0.0);
+  let conservative_visibility=min(filtered_average,second_lowest);
+  let filtered_visibility=mix(filtered_average,conservative_visibility,edge);
   let penumbra_factor=select(0.0,penumbra/max(weight_sum,1e-5),weight_sum>0.0);
-  let nearest_mix=mix(0.18,0.04,penumbra_factor);
   let fade=footprint_fade(uv,dim);
-  return vec3<f32>(mix(filtered_average,nearest,edge*nearest_mix)*fade,contrast*fade,penumbra_factor*fade);
+  return vec3<f32>(filtered_visibility*fade,contrast*fade,penumbra_factor*fade);
 }
 fn dynamic_visibility(tex:texture_depth_2d,uv:vec2<f32>,depth:f32,angular_radius:f32)->vec3<f32>{
   // Dynamic depth is only valid inside the same finite light-space footprint.
   // Outside it, keep the static/unoccluded baseline instead of suppressing the
   // complete celestial source.
-  if(any(uv<vec2<f32>(0.0))||any(uv>vec2<f32>(1.0))){return vec3<f32>(1.0,0.0,0.0);}
+  if(any(uv<vec2<f32>(0.0))||any(uv>vec2<f32>(1.0))){return vec3<f32>(0.0,0.0,0.0);}
   let dim=vec2<i32>(textureDimensions(tex));let pos=uv*vec2<f32>(dim)-vec2<f32>(0.5);
   let base=vec2<i32>(floor(pos));let f=fract(pos);let last=dim-vec2<i32>(1);
   var average=0.0;var weight_sum=0.0;var penumbra=0.0;
-  var nearest=0.0;var nearest_weight=-1.0;
   var lowest=1.0;var second_lowest=1.0;
   var highest=0.0;var second_highest=0.0;
   for(var y=-1;y<=1;y=y+1){for(var x=-1;x<=1;x=x+1){
@@ -1235,17 +1243,17 @@ fn dynamic_visibility(tex:texture_depth_2d,uv:vec2<f32>,depth:f32,angular_radius
     let blocker_gap=select(max(stored_depth*p.config.y-depth,0.0),0.0,stored_depth>=1.0);
     let penumbra_texels=blocker_gap*angular_radius*f32(dim.x)/p.config.x;
     penumbra+=smoothstep(0.5,3.0,penumbra_texels)*w;
-    if(w>nearest_weight){nearest=vis;nearest_weight=w;}
    }
   }}
-  // Retain thin moving-occluder silhouettes at a reduced contribution.
+  // Match the static map's conservative silhouette rule for moving blockers.
   let contrast=max(second_highest-second_lowest,(highest-lowest)*0.10);
   let edge=smoothstep(0.08,0.30,contrast);
   let penumbra_factor=select(0.0,penumbra/max(weight_sum,1e-5),weight_sum>0.0);
-  let nearest_mix=mix(0.16,0.04,penumbra_factor);
   let fade=footprint_fade(uv,dim);
   let filtered_average=select(1.0,average/max(weight_sum,1e-5),weight_sum>0.0);
-  return vec3<f32>(mix(filtered_average,nearest,edge*nearest_mix)*fade,contrast*fade,penumbra_factor*fade);
+  let conservative_visibility=min(filtered_average,second_lowest);
+  let filtered_visibility=mix(filtered_average,conservative_visibility,edge);
+  return vec3<f32>(filtered_visibility*fade,contrast*fade,penumbra_factor*fade);
 }
 fn hg(c:f32,g:f32)->f32{let gg=clamp(g,-0.95,0.95);let den=pow(max(1.0+gg*gg-2.0*gg*clamp(c,-1.0,1.0),1e-5),1.5);return (1.0-gg*gg)/(12.5663706*den);}
 @compute @workgroup_size(8,8,1)
@@ -1381,10 +1389,12 @@ fn godray_march(@builtin(global_invocation_id) id:vec3<u32>){
    let moon_primary_weight=mix(0.76,0.58,moon_softening);
    let moon_mid_weight=mix(0.23,0.36,moon_softening);
    let moon_broad_weight=mix(0.02,0.07,moon_softening);
+   // Moon visibility is already gated by the native sky clock; no extra
+   // arbitrary 0.32 attenuation is applied to its scattering lobes.
    let moon_scattering=lunar_illumination*(
-       moon_phase_primary*sharp*moon_primary_weight*0.32
-       +moon_phase_mid*mid*moon_mid_weight*0.32
-       +moon_phase_broad*broad*moon_broad_weight*0.32);
+       moon_phase_primary*sharp*moon_primary_weight
+       +moon_phase_mid*mid*moon_mid_weight
+       +moon_phase_broad*broad*moon_broad_weight);
    source+=p.moon_colour.rgb*moon_horizon*moon_scattering;
   }
   radiance+=trans*(1.0-attenuation)*source;
@@ -1624,14 +1634,24 @@ mod tests {
         assert!(gpu::MARCH_SHADER.contains("angular_radius:f32"));
         assert!(gpu::MARCH_SHADER.contains("p.scattering.z"));
         assert!(gpu::MARCH_SHADER.contains("p.scattering.w"));
-        assert!(gpu::MARCH_SHADER.contains("let nearest_mix=mix(0.18,0.04,penumbra_factor)"));
-        assert!(gpu::MARCH_SHADER.contains("let nearest_mix=mix(0.16,0.04,penumbra_factor)"));
+        assert!(gpu::MARCH_SHADER.contains("let conservative_visibility=min(filtered_average,second_lowest);"));
+        assert!(gpu::MARCH_SHADER.contains("sample_depth<d.y+0.5&&d.y<p.config.y"));
+        assert!(gpu::MARCH_SHADER.contains("sample_depth>=stored_depth*p.config.y+0.5"));
         assert!(gpu::MARCH_SHADER.contains("fn static_tap_visibility("));
         assert!(gpu::MARCH_SHADER
             .contains("let contrast=max(second_highest-second_lowest,(highest-lowest)*0.10)"));
-        assert!(gpu::MARCH_SHADER.contains(
-            "return vec3<f32>(mix(filtered_average,nearest,edge*nearest_mix)*fade,contrast*fade,penumbra_factor*fade)"
-        ));
+        assert_eq!(
+            gpu::MARCH_SHADER.matches("let conservative_visibility=min(filtered_average,second_lowest);").count(),
+            2,
+            "static and dynamic silhouettes must both use conservative edge filtering"
+        );
+        assert_eq!(
+            gpu::MARCH_SHADER.matches("return vec3<f32>(0.0,0.0,0.0);").count(),
+            2,
+            "samples outside valid visibility-map coverage must not assume unoccluded light"
+        );
+        assert!(!gpu::MARCH_SHADER.contains("nearest_mix"));
+        assert!(!gpu::MARCH_SHADER.contains("mix(filtered_average,nearest"));
         assert_eq!(
             gpu::MARCH_SHADER
                 .matches("let edge_support=smoothstep(0.035,0.20,contrast);")
@@ -1700,14 +1720,8 @@ mod tests {
         assert!(gpu::MARCH_SHADER.contains("if(p.flags.x!=0u&&p.flags.y!=0u)"));
         assert!(gpu::MARCH_SHADER.contains("if(p.flags.x!=0u&&p.flags.z!=0u)"));
         assert!(gpu::MARCH_SHADER.contains("sun_scattering*1.10"));
-        assert_eq!(
-            gpu::MARCH_SHADER
-                .matches("return vec3<f32>(1.0,0.0,0.0);")
-                .count(),
-            2,
-            "samples outside finite static/dynamic maps retain unoccluded scattering"
-        );
-        assert_eq!(gpu::MARCH_SHADER.matches("*0.32").count(), 3);
+        assert_eq!(gpu::MARCH_SHADER.matches("*0.32").count(), 0);
+        assert!(gpu::MARCH_SHADER.contains("let moon_scattering=lunar_illumination*("));
 
         assert!(gpu::TEMPORAL_SHADER.contains("bitcast<f32>(p.flags.y)"));
         assert!(gpu::TEMPORAL_SHADER.contains("abs(old_z-expected)/max(expected,1e-5)<=0.008"));
@@ -1856,16 +1870,20 @@ mod tests {
     }
 
     #[test]
-    fn lunar_illumination_tracks_new_quarter_and_full_moon_geometry() {
-        let sun = Vec3::X;
-        assert!(moon_illumination(sun, sun).abs() < 1.0e-6);
-        let quarter = moon_illumination(sun, Vec3::Y);
-        let full = moon_illumination(sun, -sun);
-        assert!((quarter - 0.5).abs() < 1.0e-6);
-        assert!((full - 1.0).abs() < 1.0e-6);
-        assert_eq!(moon_illumination(Vec3::ZERO, -sun), 0.0);
+    fn visible_moon_is_not_attenuated_by_the_shared_sky_azimuth() {
+        // The client sky clock does not expose lunar phase. A visible moon
+        // must not be reduced because it shares the Sun's regional azimuth.
+        assert_eq!(moon_source_illumination(true), 1.0);
+        assert_eq!(moon_source_illumination(false), 0.0);
         assert!(relative_radiance_change(Vec3::ZERO, Vec3::ZERO).abs() < 1.0e-6);
         assert!(relative_radiance_change(Vec3::ZERO, Vec3::splat(0.2)) > 0.9);
+    }
+
+    #[test]
+    fn conservative_visibility_closes_coherent_solid_edges_without_spreading_single_outliers() {
+        let average = 0.35;
+        assert_eq!(conservative_edge_visibility(average, 0.0, 1.0), 0.0);
+        assert!((conservative_edge_visibility(average, 1.0, 0.10) - average).abs() < 1.0e-6);
     }
 
     #[test]
