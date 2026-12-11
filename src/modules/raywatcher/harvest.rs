@@ -37,11 +37,14 @@ pub const KIND_PROXY: f32 = 4.0;
 /// `RayTriangle` records alone, before nodes/materials) so extreme `ray_length`
 /// values cannot exceed the GPU storage-buffer budget.
 pub const MAX_SCENE_TRIANGLES: usize = 1_200_000;
-/// Scene-build quotas keep nearby building silhouettes from being displaced
-/// by dense SpeedTree and coarse terrain harvests.
-const MAX_PAGE_OCCLUDER_TRIANGLES: usize = 800_000;
-const MAX_TREE_OCCLUDER_TRIANGLES: usize = 180_000;
+/// Scene-build quotas protect each occluder class. Keep a dedicated reserve
+/// for placement proxies: some building shells/props do not have resident BMD
+/// page triangles, so dropping proxies at the hard scene cap makes them
+/// invisible to the shaft BVH even while the raster scene still draws them.
+const MAX_PAGE_OCCLUDER_TRIANGLES: usize = 680_000;
+const MAX_TREE_OCCLUDER_TRIANGLES: usize = 160_000;
 const MAX_TERRAIN_OCCLUDER_TRIANGLES: usize = 220_000;
+const MAX_INSTANCE_PROXY_TRIANGLES: usize = 140_000;
 
 fn page_occluder_triangle_budget(requested: usize, already_harvested: usize) -> usize {
     requested
@@ -49,8 +52,15 @@ fn page_occluder_triangle_budget(requested: usize, already_harvested: usize) -> 
         .min(
             MAX_SCENE_TRIANGLES
                 .saturating_sub(already_harvested)
-                .saturating_sub(MAX_TERRAIN_OCCLUDER_TRIANGLES),
+                .saturating_sub(MAX_TERRAIN_OCCLUDER_TRIANGLES)
+                .saturating_sub(MAX_INSTANCE_PROXY_TRIANGLES),
         )
+}
+
+fn instance_proxy_triangle_budget(already_harvested: usize) -> usize {
+    MAX_SCENE_TRIANGLES
+        .saturating_sub(already_harvested)
+        .min(MAX_INSTANCE_PROXY_TRIANGLES)
 }
 /// Maximum horizontal terrain harvest radius (world units).
 const MAX_TERRAIN_HARVEST_FAR: f32 = 2048.0;
@@ -684,7 +694,7 @@ impl Harvester {
                 }
 
                 let before_proxy = triangles.len();
-                let proxy_triangle_budget = MAX_SCENE_TRIANGLES.saturating_sub(triangles.len());
+                let proxy_triangle_budget = instance_proxy_triangle_budget(triangles.len());
                 let Some(instance_count) = push_instances_chunked_cancellable(
                     &mut triangles,
                     &mut materials,
@@ -2059,11 +2069,21 @@ mod tests {
     }
 
     #[test]
-    fn scene_budget_reserves_space_for_nearby_page_geometry() {
-        assert_eq!(page_occluder_triangle_budget(900_000, 180_000), 800_000);
-        assert_eq!(page_occluder_triangle_budget(900_000, 420_000), 560_000);
+    fn scene_budget_reserves_space_for_buildings_terrain_and_instance_proxies() {
+        assert_eq!(page_occluder_triangle_budget(900_000, 160_000), 680_000);
+        assert_eq!(page_occluder_triangle_budget(900_000, 400_000), 440_000);
         assert_eq!(page_occluder_triangle_budget(900_000, 1_000_000), 0);
-        assert_eq!(page_occluder_triangle_budget(100_000, 180_000), 100_000);
+        assert_eq!(page_occluder_triangle_budget(100_000, 160_000), 100_000);
+
+        assert_eq!(instance_proxy_triangle_budget(1_060_000), 140_000);
+        assert_eq!(instance_proxy_triangle_budget(1_150_000), 50_000);
+        assert_eq!(instance_proxy_triangle_budget(MAX_SCENE_TRIANGLES), 0);
+
+        let maximum_reserved = MAX_TREE_OCCLUDER_TRIANGLES
+            + MAX_PAGE_OCCLUDER_TRIANGLES
+            + MAX_TERRAIN_OCCLUDER_TRIANGLES
+            + MAX_INSTANCE_PROXY_TRIANGLES;
+        assert_eq!(maximum_reserved, MAX_SCENE_TRIANGLES);
     }
 
     #[test]
