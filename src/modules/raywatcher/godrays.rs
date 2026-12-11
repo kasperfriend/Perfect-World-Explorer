@@ -224,12 +224,18 @@ pub fn moon_source_illumination(visible: bool) -> f32 {
 /// CPU reference for the conservative edge filter used by both visibility maps.
 pub fn conservative_edge_visibility(
     filtered_average: f32,
+    lowest: f32,
     second_lowest: f32,
     contrast: f32,
 ) -> f32 {
+    let average = filtered_average.clamp(0.0, 1.0);
+    // A fully opaque hit in even one tap is authoritative. Do not average
+    // it back into visibility at a thin wall/terrain silhouette.
+    if lowest <= 1.0e-4 {
+        return 0.0;
+    }
     let t = ((contrast - 0.08) / (0.30 - 0.08)).clamp(0.0, 1.0);
     let edge = t * t * (3.0 - 2.0 * t);
-    let average = filtered_average.clamp(0.0, 1.0);
     let conservative = average.min(second_lowest.clamp(0.0, 1.0));
     average + (conservative - average) * edge
 }
@@ -1177,10 +1183,9 @@ fn dynamic_tap_visibility(stored_depth:f32,sample_depth:f32)->f32{
  return select(0.0,1.0,stored_depth>=1.0||sample_depth>=stored_depth*p.config.y+0.5);
 }
 fn static_visibility(map_tex:texture_2d<f32>,uv:vec2<f32>,depth:f32,angular_radius:f32)->vec3<f32>{
-  // The light-space texture is finite. Outside its footprint no occluder
-  // data exists, so retain the unshadowed scattering baseline rather than
-  // incorrectly declaring all volume samples black. Real BVH visibility is
-  // still applied everywhere covered by the map.
+  // The light-space texture is finite. Outside its footprint there is no
+  // evidence of an open light path, so suppress these samples rather than
+  // letting unknown occlusion appear as light through unrepresented geometry.
   if(any(uv<vec2<f32>(0.0))||any(uv>vec2<f32>(1.0))){return vec3<f32>(0.0,0.0,0.0);}
   let dim=vec2<i32>(textureDimensions(map_tex));
   let pos=uv*vec2<f32>(dim)-vec2<f32>(0.5);
@@ -1213,15 +1218,18 @@ fn static_visibility(map_tex:texture_2d<f32>,uv:vec2<f32>,depth:f32,angular_radi
   let edge=smoothstep(0.08,0.30,contrast);
   let filtered_average=select(1.0,average/max(weight_sum,1e-5),weight_sum>0.0);
   let conservative_visibility=min(filtered_average,second_lowest);
-  let filtered_visibility=mix(filtered_average,conservative_visibility,edge);
+  let edge_filtered_visibility=mix(filtered_average,conservative_visibility,edge);
+  // Preserve fractional leaf transmission, but an opaque hit must never be
+  // brightened back into a visible ray by filtering neighbouring texels.
+  let filtered_visibility=select(edge_filtered_visibility,0.0,lowest<=1e-4);
   let penumbra_factor=select(0.0,penumbra/max(weight_sum,1e-5),weight_sum>0.0);
   let fade=footprint_fade(uv,dim);
   return vec3<f32>(filtered_visibility*fade,contrast*fade,penumbra_factor*fade);
 }
 fn dynamic_visibility(tex:texture_depth_2d,uv:vec2<f32>,depth:f32,angular_radius:f32)->vec3<f32>{
-  // Dynamic depth is only valid inside the same finite light-space footprint.
-  // Outside it, keep the static/unoccluded baseline instead of suppressing the
-  // complete celestial source.
+  // Dynamic depth is valid only inside the finite light-space footprint.
+  // Unknown samples outside it are conservatively suppressed to avoid light
+  // leaks through geometry that was not represented in this map.
   if(any(uv<vec2<f32>(0.0))||any(uv>vec2<f32>(1.0))){return vec3<f32>(0.0,0.0,0.0);}
   let dim=vec2<i32>(textureDimensions(tex));let pos=uv*vec2<f32>(dim)-vec2<f32>(0.5);
   let base=vec2<i32>(floor(pos));let f=fract(pos);let last=dim-vec2<i32>(1);
@@ -1252,7 +1260,10 @@ fn dynamic_visibility(tex:texture_depth_2d,uv:vec2<f32>,depth:f32,angular_radius
   let fade=footprint_fade(uv,dim);
   let filtered_average=select(1.0,average/max(weight_sum,1e-5),weight_sum>0.0);
   let conservative_visibility=min(filtered_average,second_lowest);
-  let filtered_visibility=mix(filtered_average,conservative_visibility,edge);
+  let edge_filtered_visibility=mix(filtered_average,conservative_visibility,edge);
+  // Preserve fractional leaf transmission, but an opaque hit must never be
+  // brightened back into a visible ray by filtering neighbouring texels.
+  let filtered_visibility=select(edge_filtered_visibility,0.0,lowest<=1e-4);
   return vec3<f32>(filtered_visibility*fade,contrast*fade,penumbra_factor*fade);
 }
 fn hg(c:f32,g:f32)->f32{let gg=clamp(g,-0.95,0.95);let den=pow(max(1.0+gg*gg-2.0*gg*clamp(c,-1.0,1.0),1e-5),1.5);return (1.0-gg*gg)/(12.5663706*den);}
@@ -1646,6 +1657,11 @@ mod tests {
             "static and dynamic silhouettes must both use conservative edge filtering"
         );
         assert_eq!(
+            gpu::MARCH_SHADER.matches("let filtered_visibility=select(edge_filtered_visibility,0.0,lowest<=1e-4);").count(),
+            2,
+            "an opaque hit in either visibility map must close a single-texel leak"
+        );
+        assert_eq!(
             gpu::MARCH_SHADER.matches("return vec3<f32>(0.0,0.0,0.0);").count(),
             2,
             "samples outside valid visibility-map coverage must not assume unoccluded light"
@@ -1882,8 +1898,12 @@ mod tests {
     #[test]
     fn conservative_visibility_closes_coherent_solid_edges_without_spreading_single_outliers() {
         let average = 0.35;
-        assert_eq!(conservative_edge_visibility(average, 0.0, 1.0), 0.0);
-        assert!((conservative_edge_visibility(average, 1.0, 0.10) - average).abs() < 1.0e-6);
+        assert_eq!(conservative_edge_visibility(average, 0.0, 1.0, 0.10), 0.0);
+        assert_eq!(conservative_edge_visibility(average, 0.0, 0.0, 1.0), 0.0);
+        assert!(
+            (conservative_edge_visibility(average, 0.38, 1.0, 0.10) - average).abs() < 1.0e-6,
+            "a partially transmitting leaf must keep its filtered transmission"
+        );
     }
 
     #[test]
