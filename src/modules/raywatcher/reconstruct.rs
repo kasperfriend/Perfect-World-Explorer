@@ -847,7 +847,7 @@ mod dlss_rr {
                 prep,
                 prep_bg: None,
                 frame_index: 0,
-                param_slot: 0,
+                param_slot: params.resource_set_slot(),
                 last_instant: Instant::now(),
             })
         }
@@ -1003,9 +1003,6 @@ mod dlss_rr {
                 .clamp(0.1, 1000.0);
             self.last_instant = now;
 
-            let slot_idx = self.ring.acquire("DLSS-RR-Eval")?;
-            let list = self.ring.slot_mut(slot_idx).list.as_mut_ptr();
-
             let rt_inputs = [
                 self.natives.color.resource.as_mut_ptr(),
                 self.natives.depth.resource.as_mut_ptr(),
@@ -1016,6 +1013,34 @@ mod dlss_rr {
             ];
             let mv_res = self.natives.mv.resource.as_mut_ptr();
             let out_res = self.natives.output.resource.as_mut_ptr();
+
+            // Match the working DLSS Super Resolution path: measure a real
+            // resource pointer against the map's D3D12 Get overload before the
+            // first RR evaluation. Use a private key, not "Color", so probing
+            // all Set overloads cannot leave a wrongly tagged feature input.
+            if self.frame_index == 0 {
+                const RESOURCE_PROBE_KEY: &str = "NGX.Viewer.DLSSRR.ResourceProbe";
+                let (measured, lines) = self.params.resource_slot_matrix(
+                    RESOURCE_PROBE_KEY,
+                    rt_inputs[0] as *mut c_void,
+                );
+                for line in lines {
+                    crate::dlss::diag(&format!("[DLSS-RR]   {line}"));
+                }
+                let Some(slot) = measured else {
+                    return Err(
+                        "DLSS Ray Reconstruction disabled: NGX parameter map could not round-trip an ID3D12Resource through its D3D12 getter".to_string(),
+                    );
+                };
+                self.param_slot = slot;
+                self.params.set_resource_set_slot(slot);
+                crate::dlss::diag(&format!(
+                    "[DLSS-RR] verified resource parameter slot {slot} before first evaluate"
+                ));
+            }
+
+            let slot_idx = self.ring.acquire("DLSS-RR-Eval")?;
+            let list = self.ring.slot_mut(slot_idx).list.as_mut_ptr();
 
             unsafe {
                 let mut before: [d12::D3D12_RESOURCE_BARRIER; 8] = zeroed();
@@ -1049,10 +1074,15 @@ mod dlss_rr {
             }
 
             let ladder: Vec<usize> = if self.frame_index == 0 {
-                resource_slot_ladder(self.param_slot)
+                self.params.resource_slot_ladder(self.param_slot)
             } else {
                 vec![self.param_slot]
             };
+            if ladder.is_empty() {
+                return Err(
+                    "DLSS Ray Reconstruction disabled: NGX map exposes no verified resource setter".to_string(),
+                );
+            }
             let mut result = NGX_FAIL;
             let mut winning_slot = self.param_slot;
             let mut replacement: Option<Box<NgxParams>> = None;
@@ -1697,7 +1727,7 @@ mod dlss_rr_guide_contract_tests {
         let source = include_str!("reconstruct.rs");
         assert!(source.contains("d12::D3D12_RESOURCE_STATE_COPY_SOURCE,\n                    wgpu::TextureUses::COPY_SRC,"));
         assert!(source.contains("let out_wgpu_state = d12::D3D12_RESOURCE_STATE_COPY_SOURCE;"));
-        assert!(!source.contains("let out_wgpu_state = if self.frame_index == 0"));
+        assert_eq!(source.matches("let out_wgpu_state = d12::D3D12_RESOURCE_STATE_COPY_SOURCE;").count(), 2);
     }
     #[test]
     fn rr_uses_linear_view_depth_and_two_channel_motion() {
