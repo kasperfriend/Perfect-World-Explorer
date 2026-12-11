@@ -1609,7 +1609,7 @@ mod tests {
                 .matches("let contrast=highest-lowest;")
                 .count(),
             2,
-            "static and dynamic visibility both use the same weighted-variance edge metric"
+            "static and dynamic visibility both use the same local visibility-range metric"
         );
         assert!(!gpu::MARCH_SHADER.contains("let contrast=highest-lowest;"));
         assert_eq!(
