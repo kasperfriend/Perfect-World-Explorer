@@ -147,6 +147,18 @@ pub struct TransmittanceResult {
     pub first_solid_depth: f32,
 }
 
+/// Resolve the opacity of one shaft hit. A packed alpha mask is the cutout
+/// decision itself; the material opacity stored beside a masked triangle is an
+/// aggregate mask-fill estimate and must not attenuate its opaque texels again.
+pub fn shaft_hit_opacity(material_opacity: f32, mask_coverage: f32, has_alpha_mask: bool) -> f32 {
+    let opacity = if has_alpha_mask { mask_coverage } else { material_opacity };
+    if opacity.is_finite() {
+        opacity.clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
 /// CPU reference for the canopy rule: each leaf multiplies T by (1 - alpha),
 /// while the first solid surface records its depth and terminates the ray.
 pub fn accumulate_transmittance(
@@ -1857,12 +1869,12 @@ fn trace_shaft(origin: vec3<f32>) -> vec4<f32> {
         let mat_index = min(u32(round(tris[hit.index].b.w)), max(u32(shaft.map.z), 1u) - 1u);
         let material_opacity = clamp(materials[mat_index].surface.w, 0.0, 1.0);
         if has_leaf_mask || material_opacity < 0.99 {
-            // Alpha-cutout geometry is the harvested foliage proxy. If its
-            // source material did not preserve scalar alpha, use a conservative
-            // 0.55 leaf opacity rather than treating it as a solid wall.
-            // Fractional mask coverage antialiases the packed 7x7 leaf edge.
-            let opacity = select(0.55, material_opacity, material_opacity < 0.99)
-                * mask_coverage;
+            // A packed mask is already the raster alpha-cutout decision.
+            // Material opacity on these triangles is an aggregate mask-fill
+            // estimate, not a second transmission factor. Multiplying the two
+            // made a 48/49-filled opaque wall pass about 8% of the light.
+            // Unmasked, genuinely blended materials still use scalar opacity.
+            let opacity = select(material_opacity, mask_coverage, has_leaf_mask);
             transmission = transmission * (1.0 - opacity);
             t_min = hit.t + 0.08;
             if transmission <= 0.01 { transmission = 0.0; break; }
@@ -2706,7 +2718,8 @@ mod tests {
         assert!(gpu::CANOPY_SHADER.contains("vec2<f32>(s, t) * 7.0 - vec2<f32>(0.5)"));
         assert!(gpu::CANOPY_SHADER
             .contains("return clamp(mix(mix(a, b, f.x), mix(c, d, f.x), f.y), 0.0, 1.0);"));
-        assert!(gpu::CANOPY_SHADER.contains("* mask_coverage;"));
+        assert!(gpu::CANOPY_SHADER.contains("let opacity = select(material_opacity, mask_coverage, has_leaf_mask);"));
+        assert!(!gpu::CANOPY_SHADER.contains("* mask_coverage;"));
         assert!(!gpu::CANOPY_SHADER.contains("fn alpha_mask_filled("));
     }
 
@@ -2854,6 +2867,15 @@ mod tests {
         assert!(solid_hit_blocks_sample(-2.0, 8.0, 100.0));
         assert!(!solid_hit_blocks_sample(12.0, 8.0, 100.0));
         assert!(!solid_hit_blocks_sample(2.0, 100.0, 100.0));
+    }
+
+    #[test]
+    fn masked_opaque_texels_do_not_inherit_the_aggregate_mask_fill_ratio() {
+        assert_eq!(shaft_hit_opacity(0.92, 1.0, true), 1.0);
+        assert_eq!(shaft_hit_opacity(0.92, 0.0, true), 0.0);
+        assert!((shaft_hit_opacity(0.92, 0.35, true) - 0.35).abs() < 1e-6);
+        assert!((shaft_hit_opacity(0.62, 1.0, false) - 0.62).abs() < 1e-6);
+        assert_eq!(shaft_hit_opacity(f32::NAN, 1.0, false), 0.0);
     }
 
     #[test]
