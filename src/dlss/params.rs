@@ -1538,7 +1538,8 @@ mod tests {
         let mut own = Owned::new();
         assert!(is_writable(own.as_ptr()));
         {
-            let mut map = NgxMap::through_vtable(own.as_ptr(), None);
+            let mut map = NgxMap::through_vtable(own.as_ptr(), None)
+                .expect("the viewer-owned test map uses the measured reversed layout");
             map.set_u32("Width", 3440);
             map.set_i32("Reset", 1);
             map.set_f32("Sharpness", 0.35);
