@@ -5848,10 +5848,10 @@ impl Renderer {
         ) && !self.raywatcher_harvest.is_building_in_background()
         {
             use crate::modules::raywatcher::harvest::{MeshTriangle, WaterSurface};
-            // Harvest exact page triangles across the shared map's full
-            // +/-1024-unit half-span. The background worker visits nearer pages
-            // first and reserves separate quotas for buildings, trees and terrain.
-            let detail_radius = view_distance.clamp(512.0, 1024.0);
+            // The shared map is a 2048-unit square; its corners lie about
+            // 1448 units from the camera. Include that diagonal in the page
+            // candidate radius while the worker retains a strict triangle cap.
+            let detail_radius = view_distance.clamp(512.0, 1448.2);
             let detail_radius_sq = detail_radius * detail_radius;
             const REAL_MESH_TRI_BUDGET: usize = 900_000;
 
