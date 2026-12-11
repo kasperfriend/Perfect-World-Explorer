@@ -905,8 +905,7 @@ mod dlss_rr {
         /// its first native use.
         fn initialize_first_frame_validation_pixels(&self, queue: &wgpu::Queue) {
             let (width, height) = self.output_extent;
-            for (index, (grid_x, grid_y)) in
-                RR_VALIDATION_SAMPLE_POSITIONS.into_iter().enumerate()
+            for (index, (grid_x, grid_y)) in RR_VALIDATION_SAMPLE_POSITIONS.into_iter().enumerate()
             {
                 let x = (width.saturating_mul(grid_x) / 4).min(width - 1);
                 let y = (height.saturating_mul(grid_y) / 4).min(height - 1);
