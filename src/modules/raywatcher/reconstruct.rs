@@ -1370,6 +1370,10 @@ mod dlss_rr {
             let mut replacement: Option<Box<NgxParams>> = None;
             let mut feature_completed = false;
             let mut successful_but_unwritten = 0usize;
+            // The validator copies the prepared colour input to a readback
+            // buffer. That leaves it in COPY_SOURCE until the next native
+            // evaluation transitions it back to NON_PIXEL_SHADER_RESOURCE.
+            let mut color_copy_source = false;
             let mut w2v = inputs.world_to_view;
             let mut v2c = inputs.view_to_clip;
 
@@ -1472,7 +1476,11 @@ mod dlss_rr {
                         *before[i].u.Transition_mut() = d12::D3D12_RESOURCE_TRANSITION_BARRIER {
                             pResource: *res,
                             Subresource: d12::D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
-                            StateBefore: d12::D3D12_RESOURCE_STATE_RENDER_TARGET,
+                            StateBefore: if i == 0 && color_copy_source {
+                                d12::D3D12_RESOURCE_STATE_COPY_SOURCE
+                            } else {
+                                d12::D3D12_RESOURCE_STATE_RENDER_TARGET
+                            },
                             StateAfter: d12::D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
                         };
                     }
@@ -1548,12 +1556,18 @@ mod dlss_rr {
                 }
 
                 self.ring.retire(slot_idx, &self.queue, "DLSS-RR-Eval")?;
+                // The after-barrier above puts all prepared inputs back in
+                // RENDER_TARGET. The validator may move the colour plane to
+                // COPY_SOURCE again below.
+                color_copy_source = false;
 
                 if !crate::dlss::succeeded(result) {
                     continue;
                 }
                 if self.frame_index == 0 {
-                    match self.verify_first_frame_output(device, queue)? {
+                    let output_written = self.verify_first_frame_output(device, queue)?;
+                    color_copy_source = true;
+                    match output_written {
                         true => {}
                         false => {
                             successful_but_unwritten += 1;
