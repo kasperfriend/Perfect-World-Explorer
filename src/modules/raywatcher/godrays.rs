@@ -1896,13 +1896,17 @@ mod tests {
     }
 
     #[test]
-    fn conservative_visibility_closes_coherent_solid_edges_without_spreading_single_outliers() {
+    fn conservative_visibility_blocks_opaque_taps_and_preserves_partial_transmission() {
         let average = 0.35;
         assert_eq!(conservative_edge_visibility(average, 0.0, 1.0, 0.10), 0.0);
         assert_eq!(conservative_edge_visibility(average, 0.0, 0.0, 1.0), 0.0);
         assert!(
+            (conservative_edge_visibility(average, 0.38, 0.38, 1.0) - 0.38).abs() < 1.0e-6,
+            "coherent partial transmission should keep its sampled opacity"
+        );
+        assert!(
             (conservative_edge_visibility(average, 0.38, 1.0, 0.10) - average).abs() < 1.0e-6,
-            "a partially transmitting leaf must keep its filtered transmission"
+            "a single partially transmitting leaf tap should not spread its shadow"
         );
     }
 
