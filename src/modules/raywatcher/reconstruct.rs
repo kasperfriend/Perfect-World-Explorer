@@ -1164,9 +1164,7 @@ mod dlss_rr {
             // pixel to contain normal-range FP16 radiance as well.
             let output_active = output_samples
                 .iter()
-                .filter(|sample| {
-                    sample.iter().any(|value| (*value & 0x7fff) >= 0x0400)
-                })
+                .filter(|sample| sample.iter().any(|value| (*value & 0x7fff) >= 0x0400))
                 .count();
             drop(bytes);
             readback.unmap();
