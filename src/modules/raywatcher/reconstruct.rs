@@ -496,6 +496,21 @@ mod dlss_rr {
         (3, 3),
     ];
 
+    // Distinct, finite FP16 RGB markers written before the first NGX dispatch.
+    // Comparing against these markers detects an actual UAV write even when
+    // the correct reconstructed radiance is black or below FP16's normal range.
+    const RR_VALIDATION_SENTINELS: [[u16; 3]; 9] = [
+        [0x3555, 0x3a66, 0x2d55],
+        [0x3a66, 0x2d55, 0x3555],
+        [0x2d55, 0x3555, 0x3a66],
+        [0x3980, 0x3400, 0x3b00],
+        [0x3400, 0x3b00, 0x3980],
+        [0x3b00, 0x3980, 0x3400],
+        [0x3000, 0x3800, 0x3a00],
+        [0x3800, 0x3a00, 0x3000],
+        [0x3a00, 0x3000, 0x3800],
+    ];
+
     /// Fullscreen MRT prep pass: resamples the ray grid's noisy radiance,
     /// packed normals+roughness, diffuse/specular albedo, hit distance, and
     /// linearizes reversed hardware depth into view-space `R32Float` for DLSS-RR.
@@ -881,17 +896,26 @@ mod dlss_rr {
             self.prep_bg = None;
         }
 
-        /// Set the exact output pixels used by the startup validator to known zero.
+        /// Set the exact output pixels used by the startup validator to distinct
+        /// finite FP16 sentinels. A zero marker cannot distinguish a missing NGX
+        /// write from a valid black result, so the validator checks whether these
+        /// bit patterns changed instead of requiring non-zero output radiance.
         ///
         /// The D3D12 resource begins in COPY_DEST and this method runs only before
-        /// its first native use. All later samples therefore distinguish an NGX
-        /// write from untouched allocation memory.
+        /// its first native use.
         fn initialize_first_frame_validation_pixels(&self, queue: &wgpu::Queue) {
-            const ZERO_RGBA16F: [u8; 8] = [0; 8];
             let (width, height) = self.output_extent;
-            for (grid_x, grid_y) in RR_VALIDATION_SAMPLE_POSITIONS {
+            for (index, (grid_x, grid_y)) in
+                RR_VALIDATION_SAMPLE_POSITIONS.into_iter().enumerate()
+            {
                 let x = (width.saturating_mul(grid_x) / 4).min(width - 1);
                 let y = (height.saturating_mul(grid_y) / 4).min(height - 1);
+                let mut sentinel = [0u8; 8];
+                for channel in 0..3 {
+                    sentinel[channel * 2..channel * 2 + 2]
+                        .copy_from_slice(&RR_VALIDATION_SENTINELS[index][channel].to_ne_bytes());
+                }
+                sentinel[6..8].copy_from_slice(&0x3c00u16.to_ne_bytes()); // alpha = 1.0
                 queue.write_texture(
                     wgpu::TexelCopyTextureInfo {
                         texture: &self.natives.output.texture,
@@ -899,7 +923,7 @@ mod dlss_rr {
                         origin: wgpu::Origin3d { x, y, z: 0 },
                         aspect: wgpu::TextureAspect::All,
                     },
-                    &ZERO_RGBA16F,
+                    &sentinel,
                     wgpu::TexelCopyBufferLayout {
                         offset: 0,
                         bytes_per_row: Some(8),
@@ -1010,9 +1034,9 @@ mod dlss_rr {
                 format!("DLSS RR output validation buffer mapping failed: {error:?}")
             })?;
             let sample_has_signal = |sample: usize| {
-                // The textures are RGBA16F. Ignore sign-only zero and values
-                // below the smallest normal half float; these are not visible
-                // radiance and should not mask a genuinely black output.
+                // The input textures are RGBA16F. This is diagnostic context,
+                // not a success condition: a valid dark scene may contain no
+                // normal-range radiance at these particular sample positions.
                 (0..3).any(|channel| {
                     let at = sample * ROW_PITCH as usize + channel * 2;
                     let bits = u16::from_ne_bytes([bytes[at], bytes[at + 1]]) & 0x7fff;
@@ -1022,18 +1046,30 @@ mod dlss_rr {
             let input_active = (0..SAMPLE_COUNT)
                 .filter(|&sample| sample_has_signal(sample))
                 .count();
-            let output_active = (0..SAMPLE_COUNT)
-                .filter(|&sample| sample_has_signal(SAMPLE_COUNT + sample))
+
+            // Detect untouched allocation contents rather than testing for
+            // non-zero radiance. A successful reconstruction is allowed to
+            // return black; it is not allowed to leave our unique sentinels.
+            let output_written = (0..SAMPLE_COUNT)
+                .filter(|&sample| {
+                    let base = (SAMPLE_COUNT + sample) * ROW_PITCH as usize;
+                    !(0..3).all(|channel| {
+                        let at = base + channel * 2;
+                        let actual = u16::from_ne_bytes([bytes[at], bytes[at + 1]]);
+                        actual == RR_VALIDATION_SENTINELS[sample][channel]
+                    })
+                })
                 .count();
             drop(bytes);
             readback.unmap();
 
             crate::dlss::diag(&format!(
-                "[DLSS-RR] first-frame pixel validation: {input_active}/{SAMPLE_COUNT} input samples contain radiance; {output_active}/{SAMPLE_COUNT} output samples contain radiance"
+                "[DLSS-RR] first-frame output validation: {output_written}/{SAMPLE_COUNT} sentinel pixels overwritten; input radiance at validation points {input_active}/{SAMPLE_COUNT}"
             ));
-            if output_active == 0 {
+            if output_written != SAMPLE_COUNT {
                 return Err(format!(
-                    "DLSS Ray Reconstruction returned success but wrote no radiance to any initialized first-frame validation pixel (input signal {input_active}/{SAMPLE_COUNT}); RR disabled and the in-house denoiser will be used"
+                    "DLSS Ray Reconstruction returned success but left {} of {SAMPLE_COUNT} first-frame validation pixels untouched (only {output_written}/{SAMPLE_COUNT} sentinels overwritten; input radiance {input_active}/{SAMPLE_COUNT}); RR disabled and the in-house denoiser will be used",
+                    SAMPLE_COUNT - output_written
                 ));
             }
             Ok(())
