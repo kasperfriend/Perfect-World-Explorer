@@ -1382,7 +1382,7 @@ mod dlss_rr {
             let mut winning_slot = self.param_slot;
             let mut replacement: Option<Box<NgxParams>> = None;
             let mut feature_completed = false;
-            let mut successful_but_unwritten = 0usize;
+            let mut successful_but_unusable = 0usize;
             // The validator copies the prepared colour input to a readback
             // buffer. That leaves it in COPY_SOURCE until the next native
             // evaluation transitions it back to NON_PIXEL_SHADER_RESOURCE.
@@ -1585,9 +1585,9 @@ mod dlss_rr {
                     match output_written {
                         true => {}
                         false => {
-                            successful_but_unwritten += 1;
+                            successful_but_unusable += 1;
                             crate::dlss::diag(&format!(
-                                "[DLSS-RR] EvaluateFeature succeeded with Set slot {slot}, but the output was untouched; trying the next resource setter"
+                                "[DLSS-RR] EvaluateFeature succeeded with Set slot {slot}, but first-frame output validation failed (untouched or black); trying the next resource setter"
                             ));
                             continue;
                         }
@@ -1603,9 +1603,9 @@ mod dlss_rr {
                 if !super::DUMPED_RR_NGX_LOGS.swap(true, std::sync::atomic::Ordering::Relaxed) {
                     crate::dlss::loader::dump_ngx_log_files();
                 }
-                if successful_but_unwritten > 0 {
+                if successful_but_unusable > 0 {
                     return Err(format!(
-                        "DLSS Ray Reconstruction returned success but did not overwrite first-frame output validation pixels with any of the {attempt_count} resource setter variants ({successful_but_unwritten} success/no-write attempts; last result {}); RR disabled and the in-house denoiser will be used",
+                        "DLSS Ray Reconstruction returned success but produced no usable first-frame image with any of the {attempt_count} resource setter variants ({successful_but_unusable} success/unusable attempts; last result {}); RR disabled and the in-house denoiser will be used",
                         crate::dlss::result_name(result)
                     ));
                 }
