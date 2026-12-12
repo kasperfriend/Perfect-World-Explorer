@@ -4075,6 +4075,10 @@ pub struct RaywatcherGpu {
     last_traced_hardware: Option<bool>,
     /// Optional canopy fog resources are compiled only after the module setting is enabled.
     canopy: Option<super::canopy::CanopyFogGpu>,
+    /// Independent volumetric god rays; uses shared maps when available and an unoccluded fallback otherwise.
+    godrays: Option<super::godrays::GodRaysGpu>,
+    /// True when this frame only recorded volumetrics over the native raster scene.
+    volumetrics_only_last_frame: bool,
 }
 
 // SAFETY: the initialized value is sent once from its construction worker to
@@ -4575,6 +4579,8 @@ impl RaywatcherGpu {
             traced_last_frame: false,
             last_traced_hardware: None,
             canopy: None,
+            godrays: None,
+            volumetrics_only_last_frame: false,
         }
     }
 
@@ -5296,6 +5302,9 @@ impl RaywatcherGpu {
         if let Some(canopy) = self.canopy.as_mut() {
             canopy.invalidate_history();
         }
+        if let Some(godrays) = self.godrays.as_mut() {
+            godrays.invalidate_history();
+        }
     }
 
     pub fn discard_completed_background_work(&mut self) -> bool {
@@ -5403,7 +5412,16 @@ impl RaywatcherGpu {
         walker_rt_verts: &[[f32; 3]],
     ) {
         self.traced_last_frame = false;
+        self.volumetrics_only_last_frame = false;
         if !plan.trace {
+            // A disabled Raywatcher plan must not leave last frame's retained
+            // volumetric layers marked active for composite_to().
+            if let Some(canopy) = self.canopy.as_mut() {
+                canopy.invalidate_history();
+            }
+            if let Some(godrays) = self.godrays.as_mut() {
+                godrays.invalidate_history();
+            }
             return;
         }
         // Copy hardware depth FIRST so both the 1:1 G-buffer prep pass and the
@@ -5420,29 +5438,37 @@ impl RaywatcherGpu {
         // Hardware is preparing a new AS, retain the previous complete RT image
         // (or leave the raster untouched on first use) instead of doubling the
         // load with a Software trace on every frame.
-        if hardware_mode && !self.dxr_failed {
+        // Volumetrics are independent layers inside Raywatcher. If Hardware
+        // tracing is still building its first acceleration structure, do not
+        // return before recording them: use the raster depth plus the CPU BVH
+        // visibility maps already harvested for the volumetric consumers.
+        // Core ray replacements remain disabled until a complete DXR frame is
+        // ready; the host's RasterOverrides readiness gate keeps native terms.
+        let mut hardware_trace_pending = false;
+        if hardware_mode && !self.dxr_failed && plan.effects.count() > 0 {
             if self.dxr_init.is_some() {
                 if !self.poll_dxr_initialization(device) && self.dxr.is_none() {
-                    // First-use initialization has no active tracer yet. Keep
-                    // the raster path intact until the first DXR scene is ready.
-                    self.traced_last_frame = false;
-                    return;
+                    hardware_trace_pending = true;
                 }
                 // On a scene swap the old tracer remains live. Continue tracing
                 // it every frame while the replacement AS builds in parallel.
             } else if self.dxr.is_none() {
                 self.begin_dxr_initialization();
                 if !self.poll_dxr_initialization(device) {
-                    self.traced_last_frame = false;
-                    return;
+                    hardware_trace_pending = true;
                 }
             }
         }
-        // A DXR failure may leave the current snapshot with triangles but no
-        // CPU BVH. Do not dispatch Software against dummy buffers; native raster
-        // effects remain active until the CPU scene is ready.
+        // A failed DXR backend can leave a triangles-only snapshot; a pending
+        // first-use hardware build can also make transport unavailable. In both
+        // cases, keep the independent volumetric pass alive over raster depth.
+        let volumetric_fallback = (hardware_trace_pending
+            || (self.dxr_failed
+                && !software_fallback_ready(self.scene.counts.triangles, self.scene.counts.nodes)))
+            && settings.volumetrics_active();
         if self.dxr_failed
             && !software_fallback_ready(self.scene.counts.triangles, self.scene.counts.nodes)
+            && !volumetric_fallback
         {
             return;
         }
@@ -5466,6 +5492,127 @@ impl RaywatcherGpu {
                 depth_or_array_layers: 1,
             },
         );
+
+        // A god-ray-only plan leaves the native raster scene intact and
+        // skips the core path tracer entirely. It still prepares the shared
+        // light-space visibility maps and records the independent volume pass.
+        if (plan.effects.count() == 0 || volumetric_fallback) && settings.volumetrics_active() {
+            if has_object_mv {
+                encoder.copy_texture_to_texture(
+                    wgpu::ImageCopyTexture {
+                        texture: motion,
+                        mip_level: 0,
+                        origin: wgpu::Origin3d::ZERO,
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    wgpu::ImageCopyTexture {
+                        texture: &self._motion_tex,
+                        mip_level: 0,
+                        origin: wgpu::Origin3d::ZERO,
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    wgpu::Extent3d {
+                        width: rw.min(motion.width()),
+                        height: rh.min(motion.height()),
+                        depth_or_array_layers: 1,
+                    },
+                );
+                encoder.copy_texture_to_texture(
+                    wgpu::ImageCopyTexture {
+                        texture: motion_coverage,
+                        mip_level: 0,
+                        origin: wgpu::Origin3d::ZERO,
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    wgpu::ImageCopyTexture {
+                        texture: &self._motion_coverage_tex,
+                        mip_level: 0,
+                        origin: wgpu::Origin3d::ZERO,
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    wgpu::Extent3d {
+                        width: rw.min(motion_coverage.width()),
+                        height: rh.min(motion_coverage.height()),
+                        depth_or_array_layers: 1,
+                    },
+                );
+            }
+            let run_fog = settings.canopy_fog_active();
+            // God rays can still scatter along celestial directions without a
+            // BVH; their shader bypasses visibility sampling in that case.
+            let run_godrays = settings.godrays_active();
+            if run_fog || run_godrays {
+                let render_extent = self.render_extent;
+                let canopy = self.canopy.get_or_insert_with(|| {
+                    super::canopy::CanopyFogGpu::new(
+                        device,
+                        render_extent,
+                        settings.canopy_resolution_scale,
+                    )
+                });
+                // Ambient fog is independent of the compute BVH. Canopy's
+                // directional shafts require visibility maps; god rays fall back
+                // to unoccluded scattering while those maps are unavailable.
+                canopy.record(
+                    device,
+                    queue,
+                    encoder,
+                    &self.scene,
+                    params,
+                    settings,
+                    run_fog,
+                    has_object_mv,
+                    walker_rt_verts,
+                    &self.depth,
+                    &self.motion,
+                    &self.motion_coverage,
+                    unjittered_vp,
+                    timestamp_queries,
+                );
+                if run_godrays {
+                    let visibility = canopy.visibility_views();
+                    let godrays = self.godrays.get_or_insert_with(|| {
+                        super::godrays::GodRaysGpu::new(
+                            device,
+                            render_extent,
+                            settings.godrays_quality,
+                        )
+                    });
+                    godrays.record(
+                        device,
+                        queue,
+                        encoder,
+                        params,
+                        settings,
+                        timestamp_queries,
+                        &self.depth,
+                        &self.motion,
+                        &self.motion_coverage,
+                        has_object_mv,
+                        unjittered_vp,
+                        &visibility,
+                    );
+                } else if let Some(godrays) = self.godrays.as_mut() {
+                    godrays.invalidate_history();
+                }
+            } else {
+                if let Some(canopy) = self.canopy.as_mut() {
+                    canopy.invalidate_history();
+                }
+                if let Some(godrays) = self.godrays.as_mut() {
+                    godrays.invalidate_history();
+                }
+            }
+            self.frames = 0;
+            self.prev_view_projection = None;
+            self.last_traced_hardware = None;
+            self.volumetrics_only_last_frame = true;
+            // The host compositor is gated by traced_last_frame(). Volumetrics
+            // do not run the core path tracer, but they still produce a complete
+            // raster-plus-volume frame that must reach composite_to().
+            self.traced_last_frame = true;
+            return;
+        }
 
         // Build the 1:1 depth-anchored G-buffer (world pos, normal, water
         // roughness, and untouched raster colour) at ray-grid resolution.
@@ -5720,9 +5867,9 @@ impl RaywatcherGpu {
                 unjittered_vp,
                 has_object_mv,
             );
-        } else if settings.canopy_fog_enabled && has_object_mv {
+        } else if settings.volumetrics_active() && has_object_mv {
             // DLSS RR bypasses the in-house denoiser (and its motion-copy step).
-            // Canopy fog still needs the same current-frame object vectors.
+            // Both volumetric consumers still need current-frame object vectors.
             let (rw, rh) = self.render_extent;
             encoder.copy_texture_to_texture(
                 wgpu::ImageCopyTexture {
@@ -5764,10 +5911,10 @@ impl RaywatcherGpu {
             );
         }
 
-        // Canopy fog runs after the core trace/denoiser and only on this
-        // Raywatcher main-view record path. Reflection/refraction views never
-        // call this method. The setting is opt-in, so pipelines remain lazy.
-        if settings.canopy_fog_enabled {
+        // The shared visibility-map owner is lazy and exists whenever either
+        // volumetric effect needs it. Fog may be disabled while god rays continue
+        // to use the exact same static and current-frame dynamic occluder maps.
+        if settings.volumetrics_active() {
             let render_extent = self.render_extent;
             let resolution_scale = settings.canopy_resolution_scale;
             let canopy = self.canopy.get_or_insert_with(|| {
@@ -5780,6 +5927,7 @@ impl RaywatcherGpu {
                 &self.scene,
                 params,
                 settings,
+                settings.canopy_fog_active(),
                 has_object_mv,
                 walker_rt_verts,
                 &self.depth,
@@ -5788,8 +5936,39 @@ impl RaywatcherGpu {
                 unjittered_vp,
                 timestamp_queries,
             );
-        } else if let Some(canopy) = self.canopy.as_mut() {
-            canopy.invalidate_history();
+            if settings.godrays_active() {
+                let visibility = canopy.visibility_views();
+                let godrays = self.godrays.get_or_insert_with(|| {
+                    super::godrays::GodRaysGpu::new(
+                        device,
+                        self.render_extent,
+                        settings.godrays_quality,
+                    )
+                });
+                godrays.record(
+                    device,
+                    queue,
+                    encoder,
+                    params,
+                    settings,
+                    timestamp_queries,
+                    &self.depth,
+                    &self.motion,
+                    &self.motion_coverage,
+                    has_object_mv,
+                    unjittered_vp,
+                    &visibility,
+                );
+            } else if let Some(godrays) = self.godrays.as_mut() {
+                godrays.invalidate_history();
+            }
+        } else {
+            if let Some(canopy) = self.canopy.as_mut() {
+                canopy.invalidate_history();
+            }
+            if let Some(godrays) = self.godrays.as_mut() {
+                godrays.invalidate_history();
+            }
         }
 
         self.frames = self.frames.saturating_add(1);
@@ -6552,10 +6731,100 @@ impl RaywatcherGpu {
         copy_pass.dispatch_workgroups(ext.0.div_ceil(8), ext.1.div_ceil(8), 1);
     }
 
-    /// Composite Raywatcher's denoised lighting layer on top of the untouched
-    /// raster world render (`layered && !dlss_rr_ran`), or blit `self.output`
-    /// directly when DLSS RR already produced the composited image or when the
-    /// user explicitly opted into `replace_raster`.
+    /// Composite the Raywatcher output, or preserve the native raster image
+    /// for a volumetrics-only frame. The latter deliberately bypasses the core
+    /// ray-traced output and applies only the independent volumetric layers.
+    fn blit_raster_copy_to(
+        &mut self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        destination: &wgpu::Texture,
+    ) {
+        let Some((_, extent, _, source_view, _)) = self.raster_copy.as_ref() else {
+            return;
+        };
+        let width = destination.width().min(extent.0);
+        let height = destination.height().min(extent.1);
+        if width == 0 || height == 0 {
+            return;
+        }
+
+        let target_format = destination.format();
+        if !self
+            .blit_pipeline
+            .iter()
+            .any(|(format, _)| *format == target_format)
+        {
+            let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("raywatcher raster-copy blit"),
+                bind_group_layouts: &[&self.pipelines.blit_layout],
+                push_constant_ranges: &[],
+            });
+            let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("raywatcher raster-copy blit"),
+                layout: Some(&layout),
+                vertex: wgpu::VertexState {
+                    module: &self.pipelines.blit_module,
+                    entry_point: "vs",
+                    buffers: &[],
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &self.pipelines.blit_module,
+                    entry_point: "fs",
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: target_format,
+                        blend: None,
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                }),
+                primitive: wgpu::PrimitiveState::default(),
+                depth_stencil: None,
+                multisample: wgpu::MultisampleState::default(),
+                multiview: None,
+            });
+            self.blit_pipeline.push((target_format, pipeline));
+        }
+        let Some((_, pipeline)) = self
+            .blit_pipeline
+            .iter()
+            .find(|(format, _)| *format == target_format)
+        else {
+            return;
+        };
+        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("raywatcher raster-copy blit bindings"),
+            layout: &self.pipelines.blit_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(source_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(&self.pipelines.blit_sampler),
+                },
+            ],
+        });
+        let destination_view = destination.create_view(&Default::default());
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("raywatcher raster-copy blit"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &destination_view,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+        });
+        pass.set_pipeline(pipeline);
+        pass.set_bind_group(0, &bind_group, &[]);
+        pass.draw(0..3, 0..1);
+    }
+
     pub fn composite_to(
         &mut self,
         device: &wgpu::Device,
@@ -6566,10 +6835,24 @@ impl RaywatcherGpu {
         dlss_rr_ran: bool,
         rt_water_reflections: bool,
     ) {
+        if self.volumetrics_only_last_frame {
+            self.volumetrics_only_last_frame = false;
+            self.blit_raster_copy_to(device, encoder, destination);
+            if let Some(canopy) = self.canopy.as_mut() {
+                canopy.composite(device, encoder, destination, &self.depth);
+            }
+            if let Some(godrays) = self.godrays.as_mut() {
+                godrays.composite(device, encoder, destination, &self.depth);
+            }
+            return;
+        }
         if self.raster_copy.is_none() {
             self.blit_to(device, encoder, destination);
             if let Some(canopy) = self.canopy.as_mut() {
                 canopy.composite(device, encoder, destination, &self.depth);
+            }
+            if let Some(godrays) = self.godrays.as_mut() {
+                godrays.composite(device, encoder, destination, &self.depth);
             }
             return;
         }
@@ -6653,6 +6936,9 @@ impl RaywatcherGpu {
         drop(rp);
         if let Some(canopy) = self.canopy.as_mut() {
             canopy.composite(device, encoder, destination, &self.depth);
+        }
+        if let Some(godrays) = self.godrays.as_mut() {
+            godrays.composite(device, encoder, destination, &self.depth);
         }
     }
 
@@ -7594,6 +7880,44 @@ mod reflection_sampling_regression_tests {
 
     const DXR_SHADER: &str = include_str!("dxr_trace.hlsl");
     const GPU_SOURCE: &str = include_str!("gpu.rs");
+
+    #[test]
+    fn volumetrics_only_frames_are_marked_ready_for_the_host_compositor() {
+        assert!(GPU_SOURCE.contains("let mut hardware_trace_pending = false;"));
+        assert!(GPU_SOURCE.contains("let volumetric_fallback = (hardware_trace_pending"));
+        assert!(GPU_SOURCE.contains("|| (self.dxr_failed"));
+        assert!(GPU_SOURCE.contains("&& settings.volumetrics_active();"));
+        let hardware_wait = GPU_SOURCE
+            .split("let mut hardware_trace_pending = false;")
+            .nth(1)
+            .expect("hardware pending state")
+            .split("let volumetric_fallback =")
+            .next()
+            .expect("hardware pending decision");
+        assert!(hardware_wait.contains("hardware_trace_pending = true;"));
+        assert!(
+            !hardware_wait.contains("self.traced_last_frame = false;\n                    return;"),
+            "a pending first-use DXR build must not return before the volumetric pass"
+        );
+        let marker = "if (plan.effects.count() == 0 || volumetric_fallback) && settings.volumetrics_active() {";
+        let branch = GPU_SOURCE
+            .split(&marker)
+            .nth(1)
+            .expect("volumetrics-only or DXR-fallback record path")
+            .split("// Build the 1:1 depth-anchored G-buffer")
+            .next()
+            .expect("volumetrics-only branch body");
+        assert!(branch.contains("let run_fog = settings.canopy_fog_active();"));
+        assert!(branch.contains("let run_godrays = settings.godrays_active();"));
+        assert!(GPU_SOURCE.contains("if settings.godrays_active() {"));
+        assert!(branch.contains("if run_fog || run_godrays {"));
+        assert!(branch.contains("run_fog,"));
+        assert!(branch.contains("has_object_mv,"));
+        assert!(branch.contains("walker_rt_verts,"));
+        assert!(branch.contains("self.volumetrics_only_last_frame = true;"));
+        assert!(branch.contains("self.traced_last_frame = true;"));
+        assert!(branch.contains("return;"));
+    }
 
     #[test]
     fn temporal_reprojection_uses_bilinear_depth_validated_history() {

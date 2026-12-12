@@ -37,6 +37,39 @@ pub const KIND_PROXY: f32 = 4.0;
 /// `RayTriangle` records alone, before nodes/materials) so extreme `ray_length`
 /// values cannot exceed the GPU storage-buffer budget.
 pub const MAX_SCENE_TRIANGLES: usize = 1_200_000;
+/// Scene-build quotas protect each occluder class. Page meshes can use the
+/// full non-tree/non-terrain allowance when no placement proxies are supplied;
+/// a proxy reserve is taken only for callers that actually pass proxies.
+const MAX_PAGE_OCCLUDER_TRIANGLES: usize = 820_000;
+const MAX_TREE_OCCLUDER_TRIANGLES: usize = 160_000;
+const MAX_TERRAIN_OCCLUDER_TRIANGLES: usize = 220_000;
+const MAX_INSTANCE_PROXY_TRIANGLES: usize = 140_000;
+
+fn page_occluder_triangle_budget(
+    requested: usize,
+    already_harvested: usize,
+    proxy_reserve: usize,
+) -> usize {
+    requested.min(MAX_PAGE_OCCLUDER_TRIANGLES).min(
+        MAX_SCENE_TRIANGLES
+            .saturating_sub(already_harvested)
+            .saturating_sub(MAX_TERRAIN_OCCLUDER_TRIANGLES)
+            .saturating_sub(proxy_reserve.min(MAX_INSTANCE_PROXY_TRIANGLES)),
+    )
+}
+
+fn instance_proxy_triangle_budget(already_harvested: usize) -> usize {
+    MAX_SCENE_TRIANGLES
+        .saturating_sub(already_harvested)
+        .min(MAX_INSTANCE_PROXY_TRIANGLES)
+}
+
+/// Alpha-cutout and blended cards are useful secondary occluders, but solid
+/// page faces must claim the finite page budget first so a dense canopy cannot
+/// remove the building behind it from the shared shaft BVH.
+fn page_triangle_is_solid_occluder(triangle: &crate::world_objects::RtMeshTriangle) -> bool {
+    triangle.alpha_mask == 0 && triangle.opacity.is_finite() && triangle.opacity >= 0.99
+}
 /// Maximum horizontal terrain harvest radius (world units).
 const MAX_TERRAIN_HARVEST_FAR: f32 = 2048.0;
 
@@ -557,7 +590,7 @@ impl Harvester {
                         tree_harvest.view_direction,
                         tree_harvest.max_distance,
                         tree_harvest.lod_scale,
-                        tree_harvest.triangle_budget,
+                        tree_harvest.triangle_budget.min(MAX_TREE_OCCLUDER_TRIANGLES),
                         &mut tree_tris,
                         Some(worker_cancel.as_ref()),
                     );
@@ -578,75 +611,82 @@ impl Harvester {
                     });
                 }
                 let tree_harvest_ms = tree_started.elapsed().as_secs_f64() * 1000.0;
-                if let Some(ground_fn) = ground {
-                    let Some(lod) = push_terrain_frustum_cancellable(
-                        &mut triangles,
-                        &mut materials,
-                        eye,
-                        &frustum,
-                        far,
-                        base_cell.max(0.5),
-                        config,
-                        ground_fn.as_ref(),
-                        Some(worker_cancel.as_ref()),
-                    ) else {
-                        return;
-                    };
-                    terrain_lod_tris = lod;
-                }
-                // Unpack O(1)-cloned page Arc slices entirely off the main thread.
-                // Never stride individual triangles (`step > 1` skips every 2nd
-                // triangle of quads, turning sails/walls into checkerboards).
-                // Quad-safe triangle-AABB vs horizontal window test: both triangles
-                // of any quad straddling the boundary share the diagonal and AABB, so
-                // objects near `cull_r` are never sliced into lone half-quad triangles.
-                let cull_r = far.clamp(512.0, 960.0);
+                // Building/page triangles are selected before terrain is emitted.
+                // The budget reserves explicit headroom for both nearby buildings
+                // and the later ground mesh, instead of letting dense terrain consume
+                // the space that should have held solid architecture.
+                // The 2048-unit light-map square has a 1448-unit diagonal
+                // radius; include its corners in the page-triangle cull.
+                let cull_r = far.clamp(512.0, 1448.2);
                 let min_x = eye.x - cull_r;
                 let max_x = eye.x + cull_r;
                 let min_z = eye.z - cull_r;
                 let max_z = eye.z + cull_r;
-                let remaining_cap = MAX_SCENE_TRIANGLES
-                    .saturating_sub(triangles.len())
-                    .saturating_sub(real_meshes.len());
-                let eff_page_budget = page_tri_budget.min(remaining_cap);
+                let tree_and_other_mesh_tris = real_meshes.len();
+                let proxy_reserve = if instances.is_empty() {
+                    0
+                } else {
+                    MAX_INSTANCE_PROXY_TRIANGLES
+                };
+                let eff_page_budget = page_occluder_triangle_budget(
+                    page_tri_budget,
+                    tree_and_other_mesh_tris,
+                    proxy_reserve,
+                );
                 let mut page_added = 0usize;
-                for tris in &page_tris {
-                    if worker_cancel.load(Ordering::Relaxed) {
-                        return;
-                    }
-                    if tris.is_empty() || page_added >= eff_page_budget {
+                let mut page_added_solid = 0usize;
+                // Two passes over the same nearby pages: retain opaque building
+                // and prop faces first, then use remaining capacity for foliage,
+                // cutout cards and genuinely blended materials. Page order remains
+                // nearest-first in both passes.
+                for solid_pass in [true, false] {
+                    if page_added >= eff_page_budget {
                         break;
                     }
-                    for (triangle_index, t) in tris.iter().enumerate() {
-                        if triangle_index & 0x3ff == 0
-                            && worker_cancel.load(Ordering::Relaxed)
-                        {
+                    for tris in &page_tris {
+                        if worker_cancel.load(Ordering::Relaxed) {
                             return;
                         }
-                        if page_added >= eff_page_budget {
+                        if tris.is_empty() || page_added >= eff_page_budget {
                             break;
                         }
-                        let t_max_x = t.a[0].max(t.b[0]).max(t.c[0]);
-                        let t_min_x = t.a[0].min(t.b[0]).min(t.c[0]);
-                        if t_max_x < min_x || t_min_x > max_x {
-                            continue;
+                        for (triangle_index, t) in tris.iter().enumerate() {
+                            if triangle_index & 0x3ff == 0
+                                && worker_cancel.load(Ordering::Relaxed)
+                            {
+                                return;
+                            }
+                            if page_added >= eff_page_budget {
+                                break;
+                            }
+                            if page_triangle_is_solid_occluder(t) != solid_pass {
+                                continue;
+                            }
+                            let t_max_x = t.a[0].max(t.b[0]).max(t.c[0]);
+                            let t_min_x = t.a[0].min(t.b[0]).min(t.c[0]);
+                            if t_max_x < min_x || t_min_x > max_x {
+                                continue;
+                            }
+                            let t_max_z = t.a[2].max(t.b[2]).max(t.c[2]);
+                            let t_min_z = t.a[2].min(t.b[2]).min(t.c[2]);
+                            if t_max_z < min_z || t_min_z > max_z {
+                                continue;
+                            }
+                            real_meshes.push(MeshTriangle {
+                                a: Vec3::from_array(t.a),
+                                b: Vec3::from_array(t.b),
+                                c: Vec3::from_array(t.c),
+                                normal: Vec3::from_array(t.normal),
+                                albedo: t.albedo,
+                                roughness: 0.72,
+                                opacity: t.opacity,
+                                alpha_mask: t.alpha_mask,
+                            });
+                            page_added += 1;
+                            if solid_pass {
+                                page_added_solid += 1;
+                            }
                         }
-                        let t_max_z = t.a[2].max(t.b[2]).max(t.c[2]);
-                        let t_min_z = t.a[2].min(t.b[2]).min(t.c[2]);
-                        if t_max_z < min_z || t_min_z > max_z {
-                            continue;
-                        }
-                        real_meshes.push(MeshTriangle {
-                            a: Vec3::from_array(t.a),
-                            b: Vec3::from_array(t.b),
-                            c: Vec3::from_array(t.c),
-                            normal: Vec3::from_array(t.normal),
-                            albedo: t.albedo,
-                            roughness: 0.72,
-                            opacity: t.opacity,
-                            alpha_mask: t.alpha_mask,
-                        });
-                        page_added += 1;
                     }
                 }
                 let before_mesh = triangles.len();
@@ -660,8 +700,37 @@ impl Harvester {
                 }
                 let real_mesh_tris = triangles.len() - before_mesh;
 
+                // Terrain is important, but it must not evict the solid building
+                // triangles just selected above. Limit this coarse occluder layer
+                // to its reserved share of the scene budget.
+                if let Some(ground_fn) = ground {
+                    let terrain_triangle_limit = triangles
+                        .len()
+                        .saturating_add(MAX_TERRAIN_OCCLUDER_TRIANGLES)
+                        .min(MAX_SCENE_TRIANGLES);
+                    let Some(lod) = push_terrain_frustum_cancellable(
+                        &mut triangles,
+                        &mut materials,
+                        eye,
+                        &frustum,
+                        far,
+                        base_cell.max(0.5),
+                        config,
+                        ground_fn.as_ref(),
+                        Some(worker_cancel.as_ref()),
+                        terrain_triangle_limit,
+                    ) else {
+                        return;
+                    };
+                    terrain_lod_tris = lod;
+                }
+
                 let before_proxy = triangles.len();
-                let proxy_triangle_budget = MAX_SCENE_TRIANGLES.saturating_sub(triangles.len());
+                let proxy_triangle_budget = if instances.is_empty() {
+                    0
+                } else {
+                    instance_proxy_triangle_budget(triangles.len())
+                };
                 let Some(instance_count) = push_instances_chunked_cancellable(
                     &mut triangles,
                     &mut materials,
@@ -723,7 +792,7 @@ impl Harvester {
                         }
                     }
                     eprintln!(
-                        "[Raywatcher] bg_build: kinds(water={k_water}, terrain_lod={k_terrain}, real_mesh={k_mesh}, tree_proxy={k_proxy}) water_quads={water_quads} lod_terrain_tris=[near:{}, mid:{}, far:{}, vfar:{}] real_mesh_tris={real_mesh_tris} trees(instances={real_tree_instances}, tris={real_tree_tris}, budget_skips={tree_budget_skips}, harvest_ms={tree_harvest_ms:.1}) proxy_tris={proxy_tris} total_tris={total_tris} bvh_build_ms={bvh_ms:.2} total_ms={total_ms:.2}",
+                        "[Raywatcher] bg_build: kinds(water={k_water}, terrain_lod={k_terrain}, real_mesh={k_mesh}, tree_proxy={k_proxy}) page_tris={page_added}/{eff_page_budget} solid_page_tris={page_added_solid} trees(instances={real_tree_instances}, tris={real_tree_tris}, budget_skips={tree_budget_skips}, harvest_ms={tree_harvest_ms:.1}) lod_terrain_tris=[near:{}, mid:{}, far:{}, vfar:{}] real_mesh_tris={real_mesh_tris} proxy_tris={proxy_tris} total_tris={total_tris} bvh_build_ms={bvh_ms:.2} total_ms={total_ms:.2}",
                         terrain_lod_tris[0],
                         terrain_lod_tris[1],
                         terrain_lod_tris[2],
@@ -956,7 +1025,7 @@ fn push_instances(
         .iter()
         .enumerate()
         .filter(|(_, instance)| {
-            instance.half.min_element() >= config.min_instance_size * 0.5
+            instance.half.max_element() >= config.min_instance_size * 0.5
                 && instance.half.max_element() > 0.
         })
         .map(|(index, instance)| {
@@ -1527,7 +1596,7 @@ fn push_instances_chunked_cancellable(
         if index & 0x3ff == 0 && harvest_cancelled(cancel) {
             return None;
         }
-        if inst.half.min_element() < config.min_instance_size * 0.5
+        if inst.half.max_element() < config.min_instance_size * 0.5
             || inst.half.max_element() <= 0.0
         {
             continue;
@@ -1623,7 +1692,16 @@ fn push_terrain_frustum(
     ground: &dyn Fn(f32, f32) -> f32,
 ) -> [usize; 4] {
     push_terrain_frustum_cancellable(
-        triangles, materials, eye, frustum, far, base_cell, config, ground, None,
+        triangles,
+        materials,
+        eye,
+        frustum,
+        far,
+        base_cell,
+        config,
+        ground,
+        None,
+        usize::MAX,
     )
     .unwrap_or([0; 4])
 }
@@ -1639,6 +1717,7 @@ fn push_terrain_frustum_cancellable(
     config: HarvestConfig,
     ground: &dyn Fn(f32, f32) -> f32,
     cancel: Option<&AtomicBool>,
+    triangle_limit: usize,
 ) -> Option<[usize; 4]> {
     if harvest_cancelled(cancel) {
         return None;
@@ -1777,6 +1856,11 @@ fn push_terrain_frustum_cancellable(
                 let row0 = iz * side;
                 let row1 = (iz + 1) * side;
                 for ix in 0..divs_u {
+                    // Leave a small margin for the largest (eight-triangle)
+                    // watertight terrain cell so this pass cannot overrun its quota.
+                    if triangles.len().saturating_add(8) > triangle_limit {
+                        return Some(lod_tris);
+                    }
                     let wx0 = x0 + ix as f32 * step;
                     let wx1 = wx0 + step;
                     let wxc = (wx0 + wx1) * 0.5;
@@ -1983,6 +2067,40 @@ mod tests {
     }
 
     #[test]
+    fn thin_building_proxy_is_retained_and_occludes_light() {
+        let mut harvester = Harvester::new();
+        let wall = InstanceProxy {
+            centre: Vec3::new(0.0, 5.0, 0.0),
+            half: Vec3::new(0.12, 5.0, 6.0),
+            albedo: [0.55, 0.52, 0.48],
+            yaw: 0.0,
+        };
+        let tiny_clutter = InstanceProxy {
+            centre: Vec3::new(100.0, 0.0, 0.0),
+            half: Vec3::splat(0.1),
+            albedo: [0.2, 0.5, 0.2],
+            yaw: 0.0,
+        };
+        let scene = harvester.scene(
+            HarvestConfig::default(),
+            Vec3::new(0.0, 5.0, 20.0),
+            None,
+            &[wall, tiny_clutter],
+        );
+        assert_eq!(
+            harvester.instances, 1,
+            "thin walls must survive the size filter"
+        );
+        assert_eq!(scene.triangle_count(), 12);
+        assert!(
+            scene
+                .closest_hit(Vec3::new(0.0, 5.0, 20.0), Vec3::NEG_Z, 0.0, 100.0)
+                .is_some(),
+            "a ray through the thin wall must hit its proxy"
+        );
+    }
+
+    #[test]
     fn a_box_instance_occludes_its_own_volume_and_stops_a_shadow_ray() {
         let mut harvester = Harvester::new();
         let instance = InstanceProxy {
@@ -2027,6 +2145,55 @@ mod tests {
         // A different eye at the far end of the world is a miss.
         let third = harvester.scene(config, Vec3::new(9000., 2., 0.), None, &[instance]);
         assert!(!std::sync::Arc::ptr_eq(&first, &third));
+    }
+
+    #[test]
+    fn page_triangle_priority_marks_only_unmasked_opaque_faces_as_solid() {
+        let triangle = |opacity: f32, alpha_mask: u64| crate::world_objects::RtMeshTriangle {
+            a: [0.0, 0.0, 0.0],
+            b: [1.0, 0.0, 0.0],
+            c: [0.0, 1.0, 0.0],
+            normal: [0.0, 0.0, 1.0],
+            albedo: [0.5, 0.5, 0.5],
+            opacity,
+            alpha_mask,
+        };
+        assert!(page_triangle_is_solid_occluder(&triangle(1.0, 0)));
+        assert!(!page_triangle_is_solid_occluder(&triangle(0.75, 0)));
+        assert!(!page_triangle_is_solid_occluder(&triangle(1.0, 1)));
+        assert!(!page_triangle_is_solid_occluder(&triangle(f32::NAN, 0)));
+    }
+
+    #[test]
+    fn scene_budget_preserves_page_capacity_when_proxies_are_not_used() {
+        assert_eq!(page_occluder_triangle_budget(900_000, 160_000, 0), 820_000);
+        assert_eq!(
+            page_occluder_triangle_budget(900_000, 160_000, 140_000),
+            680_000
+        );
+        assert_eq!(
+            page_occluder_triangle_budget(900_000, 400_000, 140_000),
+            440_000
+        );
+        assert_eq!(
+            page_occluder_triangle_budget(900_000, 1_000_000, 140_000),
+            0
+        );
+        assert_eq!(page_occluder_triangle_budget(100_000, 160_000, 0), 100_000);
+
+        assert_eq!(instance_proxy_triangle_budget(1_060_000), 140_000);
+        assert_eq!(instance_proxy_triangle_budget(1_150_000), 50_000);
+        assert_eq!(instance_proxy_triangle_budget(MAX_SCENE_TRIANGLES), 0);
+
+        let no_proxy_maximum = MAX_TREE_OCCLUDER_TRIANGLES
+            + MAX_PAGE_OCCLUDER_TRIANGLES
+            + MAX_TERRAIN_OCCLUDER_TRIANGLES;
+        assert_eq!(no_proxy_maximum, MAX_SCENE_TRIANGLES);
+        let proxy_maximum = MAX_TREE_OCCLUDER_TRIANGLES
+            + (MAX_PAGE_OCCLUDER_TRIANGLES - MAX_INSTANCE_PROXY_TRIANGLES)
+            + MAX_TERRAIN_OCCLUDER_TRIANGLES
+            + MAX_INSTANCE_PROXY_TRIANGLES;
+        assert_eq!(proxy_maximum, MAX_SCENE_TRIANGLES);
     }
 
     #[test]

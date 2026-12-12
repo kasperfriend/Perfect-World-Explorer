@@ -1,6 +1,6 @@
 //! Optional canopy-transmittance volumetric shafts for Raywatcher.
 //!
-//! The only scene rays in this effect are the two 512x512 light-space maps.
+//! The only scene rays in this effect are the two 1024x1024 light-space maps.
 //! The quarter-resolution fog march samples those maps; it never traces a
 //! shadow ray. The CPU helpers below are the reference for the shader's
 //! transmittance, phase, step-distribution and temporal-rejection rules.
@@ -10,11 +10,14 @@ use glam::{Mat4, Vec3};
 #[cfg(not(target_arch = "wasm32"))]
 use std::time::Instant;
 
-pub const SHAFT_MAP_SIZE: u32 = 512;
+pub const SHAFT_MAP_SIZE: u32 = 1024;
 const SHAFT_MAP_COVERAGE: f32 = 2048.0;
 const SHAFT_MAX_DISTANCE: f32 = 4096.0;
 const MAX_FOG_START_DISTANCE: f32 = 1024.0;
 const MAX_HISTORY_MOTION_PIXELS: f32 = 64.0;
+/// Continue through dense alpha-cutout foliage before failing closed, so a wall
+/// behind many transparent cards is still reached by the light-space ray.
+pub const MAX_SHAFT_TRACE_LAYERS: u32 = 64;
 
 /// The shader rejects reprojects longer than this render-pixel displacement.
 pub fn motion_reprojection_rejected(delta_x: f32, delta_y: f32) -> bool {
@@ -78,7 +81,7 @@ pub fn shaft_visibility_with_strength(visibility: f32, strength: f32) -> f32 {
     visibility.clamp(0.0, 1.0).powf(strength.clamp(0.0, 8.0))
 }
 const HISTORY_DEPTH_RELATIVE_LIMIT: f32 = 0.02;
-const FOG_DENSITY_UNIT: f32 = 0.001;
+const FOG_DENSITY_UNIT: f32 = 0.0015;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ShaftQuality {
@@ -125,13 +128,10 @@ impl ShaftQuality {
         }
     }
 
-    /// Sun map cadence. Refreshes were doubled: Low=2, Medium/High=1 frame.
+    /// Shared visibility maps have a two-frame maximum age at every quality;
+    /// larger celestial drift or camera recentering refreshes them immediately.
     pub const fn sun_refresh_frames(self) -> u32 {
-        match self {
-            Self::Low => 2,
-            Self::Medium => 1,
-            Self::High => 1,
-        }
+        2
     }
 }
 
@@ -148,6 +148,22 @@ pub struct TransmittanceHit {
 pub struct TransmittanceResult {
     pub transmittance: f32,
     pub first_solid_depth: f32,
+}
+
+/// Resolve the opacity of one shaft hit. A packed alpha mask is the cutout
+/// decision itself; the material opacity stored beside a masked triangle is an
+/// aggregate mask-fill estimate and must not attenuate its opaque texels again.
+pub fn shaft_hit_opacity(material_opacity: f32, mask_coverage: f32, has_alpha_mask: bool) -> f32 {
+    let opacity = if has_alpha_mask {
+        mask_coverage
+    } else {
+        material_opacity
+    };
+    if opacity.is_finite() {
+        opacity.clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
 }
 
 /// CPU reference for the canopy rule: each leaf multiplies T by (1 - alpha),
@@ -179,16 +195,35 @@ pub fn accumulate_transmittance(
 }
 
 /// Convert the Fog density slider (0..=3) into world-space extinction.
-/// A slider value of 1.0 is the user's preferred coefficient of 0.001.
+/// A slider value of 1.0 is the visible medium coefficient of 0.0015.
 pub fn fog_extinction_coefficient(slider_value: f32) -> f32 {
-    slider_value.clamp(0.0, 3.0) * FOG_DENSITY_UNIT
+    if slider_value.is_finite() {
+        slider_value.clamp(0.0, 3.0) * FOG_DENSITY_UNIT
+    } else {
+        0.0
+    }
+}
+
+/// Height envelope for the fog medium. Density ramps in below the configured
+/// world-space ceiling, then remains full-strength throughout lower terrain.
+pub fn fog_height_density(height_below_ceiling: f32) -> f32 {
+    if !height_below_ceiling.is_finite() {
+        return 0.0;
+    }
+    let t = (height_below_ceiling / 180.0).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
 }
 
 /// Dense-near / sparse-far normalized raymarch position.
+/// CPU reference for the GPU's near-dense segment distribution. Jitter is
+/// applied uniformly inside the computed world-distance interval.
 pub fn step_distribution(step: u32, jitter: f32, steps: u32) -> f32 {
     let count = steps.max(1) as f32;
-    let u = ((step as f32 + jitter.clamp(0.0, 0.999_999)) / count).clamp(0.0, 1.0);
-    u.powf(1.65)
+    let u0 = (step as f32 / count).clamp(0.0, 1.0);
+    let u1 = ((step + 1) as f32 / count).clamp(0.0, 1.0);
+    let start = u0.powf(1.65);
+    let end = u1.powf(1.65);
+    start + (end - start) * jitter.clamp(0.0, 1.0)
 }
 
 /// Normalized Henyey-Greenstein phase function (integrates to one over 4π).
@@ -213,20 +248,22 @@ pub const fn moon_term_enabled(moon_visible: bool, moon_shafts: bool) -> bool {
     moon_visible && moon_shafts
 }
 
-/// CPU reference for the shader dispatch cadence. The first frame, a forced
-/// refresh (camera relocation), or a wrapped frame delta at the interval refreshes.
-pub fn should_refresh_map(
-    frame: u32,
-    last_refresh: Option<u32>,
-    force_refresh: bool,
-    interval: u32,
+/// Whether the shared moon visibility map is needed by either volumetric
+/// consumer. This is deliberately distinct from the canopy's own moon toggle:
+/// enabling moon god rays must not silently enable blue canopy fog shafts.
+pub const fn moon_visibility_needed(
+    moon_visible: bool,
+    canopy_directional_active: bool,
+    canopy_moon_shafts: bool,
+    godrays_active: bool,
+    godrays_moon_enabled: bool,
 ) -> bool {
-    force_refresh
-        || match last_refresh {
-            None => true,
-            Some(last) => frame.wrapping_sub(last) >= interval.max(1),
-        }
+    moon_visible
+        && ((canopy_directional_active && canopy_moon_shafts)
+            || (godrays_active && godrays_moon_enabled))
 }
+
+pub use super::light_visibility::should_refresh_map;
 
 /// Reject stale fog history at cuts, invalid history, sky/depth discontinuities,
 /// or a relative depth mismatch above the renderer's two-percent threshold.
@@ -286,9 +323,10 @@ mod gpu {
         moon_map_center: [f32; 4],
         map_data: [f32; 4], // coverage, max shaft distance, minimum camera fog distance, unused
         fog: [f32; 4],      // density, top height, visibility contrast, max view distance
+        profiles: [f32; 4], // lowland mist, distant haze, localized pockets, reserved
         extents: [u32; 4],  // render width/height, fog width/height
         quality: [u32; 4],  // frame, steps, moon enabled, scale
-        celestial: [u32; 4], // sun visible, moon visible, reserved, reserved
+        celestial: [u32; 4], // sun source, moon source, has dynamic occluders, reserved
     }
 
     /// Params for motion-vector reprojection, depth rejection and colour clamping.
@@ -300,34 +338,7 @@ mod gpu {
         flags: [u32; 4],   // valid, scale, frame, has_object_motion
     }
 
-    #[derive(Clone, Copy)]
-    struct LightMapTransform {
-        center: Vec3,
-        direction: Vec3,
-        right: Vec3,
-        up: Vec3,
-    }
-
-    fn light_map_transform(center: Vec3, direction: Vec3) -> LightMapTransform {
-        let direction = if direction.length_squared() > 0.5 {
-            direction.normalize()
-        } else {
-            Vec3::Y
-        };
-        let axis = if direction.y.abs() > 0.95 {
-            Vec3::X
-        } else {
-            Vec3::Y
-        };
-        let right = direction.cross(axis).normalize_or_zero();
-        let up = right.cross(direction).normalize_or_zero();
-        LightMapTransform {
-            center,
-            direction,
-            right,
-            up,
-        }
-    }
+    use super::super::light_visibility::{light_map_transform, LightMapTransform};
 
     struct Targets {
         sun: crate::mem_stats::TrackedGpuTexture,
@@ -407,14 +418,14 @@ mod gpu {
         );
         let sun = tracked_texture(
             device,
-            "raywatcher canopy sun transmittance 512",
+            "raywatcher canopy sun transmittance 1024",
             SHAFT_MAP_SIZE,
             SHAFT_MAP_SIZE,
             wgpu::TextureFormat::Rgba16Float,
         );
         let moon = tracked_texture(
             device,
-            "raywatcher canopy moon transmittance 512",
+            "raywatcher canopy moon transmittance 1024",
             SHAFT_MAP_SIZE,
             SHAFT_MAP_SIZE,
             wgpu::TextureFormat::Rgba16Float,
@@ -578,14 +589,13 @@ mod gpu {
         scale: u32,
         history_index: usize,
         previous_view_projection: Option<Mat4>,
-        previous_eye: Option<Vec3>,
-        last_sun_refresh: Option<u32>,
-        last_moon_refresh: Option<u32>,
-        sun_map_transform: Option<LightMapTransform>,
-        moon_map_transform: Option<LightMapTransform>,
+        visibility: super::super::light_visibility::LightVisibilityState,
         previous_celestial_sources: Option<(bool, bool)>,
         pipeline_compile_ms: f64,
         active: bool,
+        /// Current-frame dynamic character/Populator triangles; stale depth maps
+        /// are ignored whenever this is false.
+        has_dynamic_occluders: bool,
     }
 
     impl CanopyFogGpu {
@@ -835,7 +845,7 @@ mod gpu {
             let allocation_scale = if matches!(scale, 1 | 2 | 4 | 8) {
                 scale
             } else {
-                4
+                2
             };
             let (targets, fog_extent) = make_targets(device, render_extent, allocation_scale);
             let shaft_sun_params = uniform_buffer::<ShaftParams>(device, "canopy sun shaft params");
@@ -873,25 +883,22 @@ mod gpu {
                 scale: if matches!(scale, 1 | 2 | 4 | 8) {
                     scale
                 } else {
-                    4
+                    2
                 },
                 history_index: 0,
                 previous_view_projection: None,
-                previous_eye: None,
-                last_sun_refresh: None,
-                last_moon_refresh: None,
-                sun_map_transform: None,
-                moon_map_transform: None,
+                visibility: super::super::light_visibility::LightVisibilityState::default(),
                 previous_celestial_sources: None,
                 pipeline_compile_ms,
                 active: false,
+                has_dynamic_occluders: false,
             }
         }
 
         fn resize(&mut self, device: &wgpu::Device, render_extent: (u32, u32), scale: u32) {
             let scale = match scale {
                 1 | 2 | 4 | 8 => scale,
-                _ => 4,
+                _ => 2,
             };
             if self.render_extent == render_extent && self.scale == scale {
                 return;
@@ -903,13 +910,27 @@ mod gpu {
             self.scale = scale;
             self.history_index = 0;
             self.previous_view_projection = None;
-            self.previous_eye = None;
-            self.last_sun_refresh = None;
-            self.last_moon_refresh = None;
-            self.sun_map_transform = None;
-            self.moon_map_transform = None;
+            self.visibility.reset();
             self.previous_celestial_sources = None;
             self.active = false;
+            self.has_dynamic_occluders = false;
+        }
+
+        /// Read-only view of the shared static and dynamic celestial visibility
+        /// maps. Independent volumetric consumers bind these same maps rather
+        /// than generating duplicate scene visibility passes.
+        pub(crate) fn visibility_views(
+            &self,
+        ) -> super::super::light_visibility::LightVisibilityViews<'_> {
+            super::super::light_visibility::LightVisibilityViews {
+                sun: &self.targets.sun_view,
+                moon: &self.targets.moon_view,
+                dynamic_sun_depth: &self.targets.dynamic_sun_depth_view,
+                dynamic_moon_depth: &self.targets.dynamic_moon_depth_view,
+                has_dynamic_occluders: self.has_dynamic_occluders,
+                sun_transform: self.visibility.sun_transform,
+                moon_transform: self.visibility.moon_transform,
+            }
         }
 
         pub(crate) fn invalidate_history(&mut self) {
@@ -918,13 +939,10 @@ mod gpu {
             // previous frame over the scene after the checkbox is disabled.
             self.active = false;
             self.previous_view_projection = None;
-            self.previous_eye = None;
             self.history_index = 0;
-            self.last_sun_refresh = None;
-            self.last_moon_refresh = None;
-            self.sun_map_transform = None;
-            self.moon_map_transform = None;
+            self.visibility.reset();
             self.previous_celestial_sources = None;
+            self.has_dynamic_occluders = false;
         }
 
         fn shaft_bind_group(
@@ -1132,6 +1150,7 @@ mod gpu {
             scene: &super::super::gpu::SceneBuffers,
             frame: &super::super::frame::FrameParams,
             settings: &super::super::plan::Settings,
+            run_fog: bool,
             has_object_motion: bool,
             dynamic_vertices: &[[f32; 3]],
             depth: &wgpu::TextureView,
@@ -1142,43 +1161,76 @@ mod gpu {
         ) {
             self.resize(device, frame.extent, settings.canopy_resolution_scale);
             self.active = false;
-            if scene.counts.nodes == 0 || scene.counts.triangles == 0 {
-                self.invalidate_history();
-                eprintln!(
-                    "[Raywatcher][Canopy] skipped: compute BVH is unavailable for this scene"
-                );
-                return;
+            // Ambient fog is a view-ray integration and does not need the
+            // scene BVH. Only the optional Sun/Moon visibility terms require it.
+            let has_static_bvh = scene.counts.nodes > 0 && scene.counts.triangles > 0;
+            if !has_static_bvh {
+                self.visibility.reset();
             }
             let eye = frame.eye;
+            let dynamic_vertex_count = (dynamic_vertices.len() / 3 * 3) as u32;
+            self.has_dynamic_occluders = has_static_bvh && dynamic_vertex_count > 0;
             let sun_dir = frame.celestial_shafts.sun_direction.normalize_or_zero();
             let moon_dir = frame.celestial_shafts.moon_direction.normalize_or_zero();
             let sun_candidate = light_map_transform(eye, sun_dir);
             let moon_candidate = light_map_transform(eye, moon_dir);
-            let moved_far = self
-                .previous_eye
-                .is_some_and(|old| old.distance(eye) > 192.0);
-            let force_map_refresh = self.previous_eye.is_none() || moved_far;
-            let sun_active = sun_term_enabled(frame.celestial_shafts.sun_visible)
+            let fog_directional_active = has_static_bvh
+                && run_fog
+                && settings.canopy_fog_density > 0.0
+                && settings.canopy_shaft_strength > 0.0;
+            let godrays_active = has_static_bvh && settings.godrays_active();
+            let sun_source_visible = has_static_bvh
+                && sun_term_enabled(frame.celestial_shafts.sun_visible)
                 && sun_dir.y > super::super::frame::SUN_SHAFT_MIN_DIRECTION_Y;
-            let moon_active = moon_term_enabled(
+            // Shared map generation follows actual directional consumers, not
+            // merely their checkboxes. Ambient-only fog needs no celestial map.
+            let fog_sun_active = fog_directional_active && sun_source_visible;
+            let sun_active = (fog_directional_active || godrays_active) && sun_source_visible;
+            // The shared moon map is required if either effective consumer needs
+            // it, while the fog shader obeys only its own source toggle.
+            let fog_moon_active = fog_directional_active
+                && moon_term_enabled(
+                    frame.celestial_shafts.moon_visible,
+                    settings.canopy_moon_shafts,
+                )
+                && moon_dir.y > super::super::frame::CELESTIAL_SHAFT_MIN_DIRECTION_Y;
+            let moon_active = moon_visibility_needed(
                 frame.celestial_shafts.moon_visible,
+                fog_directional_active,
                 settings.canopy_moon_shafts,
+                godrays_active,
+                settings.godrays_moon_enabled,
             ) && moon_dir.y
                 > super::super::frame::CELESTIAL_SHAFT_MIN_DIRECTION_Y;
-            let celestial_sources = (sun_active, moon_active);
+            let force_map_refresh =
+                self.visibility
+                    .camera_requires_refresh(eye, sun_active, moon_active);
+            // A map recenter changes the projection used by every volume sample;
+            // discard temporal history on that same frame. With no celestial
+            // source there is no visibility-map anchor to refresh, and ambient
+            // fog must still be allowed to accumulate history.
+            let moved_far = force_map_refresh;
+            // Canopy fog/shafts and volumetric god rays are independent layers.
+            // Keep the canopy's own directional contribution when both are on;
+            // the two layers are composited separately in the HDR destination.
+            let celestial_sources = (fog_sun_active, fog_moon_active);
             let celestial_changed =
                 celestial_sources_changed(self.previous_celestial_sources, celestial_sources);
 
             let quality = settings.canopy_sun_quality;
-            let sun_refresh = self.sun_map_transform.is_none()
-                || should_refresh_map(
-                    frame.frame,
-                    self.last_sun_refresh,
-                    force_map_refresh,
-                    quality.sun_refresh_frames(),
-                );
-            let moon_refresh = self.moon_map_transform.is_none()
-                || should_refresh_map(frame.frame, self.last_moon_refresh, force_map_refresh, 2);
+            // Reuse the shared static maps for at most two frames when the
+            // light direction remains within half a map texel. Camera recentering
+            // and larger celestial changes still force an immediate rebuild.
+            let sun_refresh = self.visibility.sun_requires_refresh(
+                frame.frame,
+                force_map_refresh,
+                sun_candidate.direction,
+            );
+            let moon_refresh = self.visibility.moon_requires_refresh(
+                frame.frame,
+                force_map_refresh,
+                moon_candidate.direction,
+            );
 
             let make_shaft_params = |transform: LightMapTransform| ShaftParams {
                 eye: transform.center.extend(1.0).to_array(),
@@ -1194,7 +1246,7 @@ mod gpu {
             };
             if sun_active {
                 if sun_refresh {
-                    self.sun_map_transform = Some(sun_candidate);
+                    self.visibility.sun_transform = Some(sun_candidate);
                     queue.write_buffer(
                         &self.shaft_sun_params,
                         0,
@@ -1202,11 +1254,11 @@ mod gpu {
                     );
                 }
             } else {
-                self.last_sun_refresh = None;
+                self.visibility.last_sun_refresh = None;
             }
             if moon_active {
                 if moon_refresh {
-                    self.moon_map_transform = Some(moon_candidate);
+                    self.visibility.moon_transform = Some(moon_candidate);
                     queue.write_buffer(
                         &self.shaft_moon_params,
                         0,
@@ -1214,12 +1266,12 @@ mod gpu {
                     );
                 }
             } else {
-                self.last_moon_refresh = None;
+                self.visibility.last_moon_refresh = None;
             }
 
             // Keep each cached texture paired with the exact projection that generated it.
-            let sun_map = self.sun_map_transform.unwrap_or(sun_candidate);
-            let moon_map = self.moon_map_transform.unwrap_or(moon_candidate);
+            let sun_map = self.visibility.sun_transform.unwrap_or(sun_candidate);
+            let moon_map = self.visibility.moon_transform.unwrap_or(moon_candidate);
             let scale = self.scale;
             let (fw, fh) = self.fog_extent;
             let fog_params = FogParams {
@@ -1231,7 +1283,7 @@ mod gpu {
                 // becomes the Moon at night. Never let moon radiance leak into
                 // the independent solar term, even if a future shader edit
                 // accidentally weakens the source flag.
-                sun_colour: (if sun_active {
+                sun_colour: (if fog_sun_active {
                     frame.sun.colour * frame.sun.intensity
                 } else {
                     Vec3::ZERO
@@ -1263,6 +1315,12 @@ mod gpu {
                     settings.canopy_shaft_strength,
                     effective_fog_distance(settings.canopy_fog_distance, frame.far),
                 ],
+                profiles: [
+                    settings.canopy_fog_lowland,
+                    settings.canopy_fog_haze,
+                    settings.canopy_fog_pockets,
+                    0.0,
+                ],
                 extents: [frame.extent.0, frame.extent.1, fw, fh],
                 quality: [
                     frame.frame,
@@ -1270,7 +1328,12 @@ mod gpu {
                     u32::from(settings.canopy_moon_shafts),
                     scale,
                 ],
-                celestial: [u32::from(sun_active), u32::from(moon_active), 0, 0],
+                celestial: [
+                    u32::from(fog_sun_active),
+                    u32::from(fog_moon_active),
+                    u32::from(self.has_dynamic_occluders),
+                    0,
+                ],
             };
             queue.write_buffer(&self.fog_params, 0, bytemuck::bytes_of(&fog_params));
 
@@ -1300,7 +1363,6 @@ mod gpu {
                 bytemuck::bytes_of(&temporal_params),
             );
 
-            let dynamic_vertex_count = (dynamic_vertices.len() / 3 * 3) as u32;
             let required_vertex_bytes =
                 (dynamic_vertex_count as u64) * std::mem::size_of::<[f32; 3]>() as u64;
             if required_vertex_bytes > self.dynamic_vertex_capacity {
@@ -1319,25 +1381,27 @@ mod gpu {
                     bytemuck::cast_slice(&dynamic_vertices[..dynamic_vertex_count as usize]),
                 );
             }
-            let bind_fog = self.fog_bind_group(device, depth);
-            let bind_temporal = self.temporal_bind_group(
-                device,
-                depth,
-                motion,
-                motion_coverage,
-                history_read,
-                history_write,
-            );
+            let bind_fog = run_fog.then(|| self.fog_bind_group(device, depth));
+            let bind_temporal = run_fog.then(|| {
+                self.temporal_bind_group(
+                    device,
+                    depth,
+                    motion,
+                    motion_coverage,
+                    history_read,
+                    history_write,
+                )
+            });
 
             let mut shaft_cpu_ms = 0.0;
             if let Some(queries) = timestamp_queries {
                 encoder.write_timestamp(queries, crate::gpu::GPU_QUERY_CANOPY_SHAFT_START);
             }
             if !sun_active {
-                self.last_sun_refresh = None;
+                self.visibility.last_sun_refresh = None;
             }
             if !moon_active {
-                self.last_moon_refresh = None;
+                self.visibility.last_moon_refresh = None;
             }
             if sun_active && sun_refresh {
                 let bind_sun_shaft = self.shaft_bind_group(
@@ -1351,7 +1415,7 @@ mod gpu {
                 );
                 let started = Instant::now();
                 let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                    label: Some("raywatcher canopy sun shaft map 512x512"),
+                    label: Some("raywatcher canopy sun shaft map 1024x1024"),
                     timestamp_writes: None,
                 });
                 pass.set_pipeline(&self.shaft_sun_pipeline);
@@ -1359,7 +1423,7 @@ mod gpu {
                 pass.dispatch_workgroups(SHAFT_MAP_SIZE.div_ceil(8), SHAFT_MAP_SIZE.div_ceil(8), 1);
                 drop(pass);
                 shaft_cpu_ms += started.elapsed().as_secs_f64() * 1000.0;
-                self.last_sun_refresh = Some(frame.frame);
+                self.visibility.last_sun_refresh = Some(frame.frame);
             }
             if moon_active && moon_refresh {
                 let bind_moon_shaft = self.shaft_bind_group(
@@ -1373,7 +1437,7 @@ mod gpu {
                 );
                 let started = Instant::now();
                 let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                    label: Some("raywatcher canopy moon shaft map 512x512"),
+                    label: Some("raywatcher canopy moon shaft map 1024x1024"),
                     timestamp_writes: None,
                 });
                 pass.set_pipeline(&self.shaft_moon_pipeline);
@@ -1381,64 +1445,85 @@ mod gpu {
                 pass.dispatch_workgroups(SHAFT_MAP_SIZE.div_ceil(8), SHAFT_MAP_SIZE.div_ceil(8), 1);
                 drop(pass);
                 shaft_cpu_ms += started.elapsed().as_secs_f64() * 1000.0;
-                self.last_moon_refresh = Some(frame.frame);
+                self.visibility.last_moon_refresh = Some(frame.frame);
             }
             let dynamic_started = Instant::now();
-            if sun_active {
-                self.draw_dynamic_occluder_map(
-                    device,
-                    encoder,
-                    &self.shaft_sun_params,
-                    &self.targets.dynamic_sun_depth_view,
-                    dynamic_vertex_count,
-                    "raywatcher canopy dynamic sun occluder depth map",
-                );
-            }
-            if moon_active {
-                self.draw_dynamic_occluder_map(
-                    device,
-                    encoder,
-                    &self.shaft_moon_params,
-                    &self.targets.dynamic_moon_depth_view,
-                    dynamic_vertex_count,
-                    "raywatcher canopy dynamic moon occluder depth map",
-                );
+            // When no moving geometry exists, leave the previous depth maps
+            // untouched and make consumers skip them entirely. The next frame
+            // with actors clears before drawing, so stale blockers never leak.
+            if dynamic_vertex_count > 0 {
+                if sun_active {
+                    self.draw_dynamic_occluder_map(
+                        device,
+                        encoder,
+                        &self.shaft_sun_params,
+                        &self.targets.dynamic_sun_depth_view,
+                        dynamic_vertex_count,
+                        "raywatcher canopy dynamic sun occluder depth map",
+                    );
+                }
+                if moon_active {
+                    self.draw_dynamic_occluder_map(
+                        device,
+                        encoder,
+                        &self.shaft_moon_params,
+                        &self.targets.dynamic_moon_depth_view,
+                        dynamic_vertex_count,
+                        "raywatcher canopy dynamic moon occluder depth map",
+                    );
+                }
             }
             shaft_cpu_ms += dynamic_started.elapsed().as_secs_f64() * 1000.0;
             if let Some(queries) = timestamp_queries {
                 encoder.write_timestamp(queries, crate::gpu::GPU_QUERY_CANOPY_SHAFT_END);
-                encoder.write_timestamp(queries, crate::gpu::GPU_QUERY_CANOPY_FOG_START);
+                if run_fog {
+                    encoder.write_timestamp(queries, crate::gpu::GPU_QUERY_CANOPY_FOG_START);
+                }
             }
 
             let fog_started = Instant::now();
-            {
+            if run_fog {
                 let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                     label: Some("raywatcher canopy volumetric fog quarter-resolution"),
                     timestamp_writes: None,
                 });
                 pass.set_pipeline(&self.fog_pipeline);
-                pass.set_bind_group(0, &bind_fog, &[]);
+                pass.set_bind_group(
+                    0,
+                    bind_fog
+                        .as_ref()
+                        .expect("fog bindings created when enabled"),
+                    &[],
+                );
                 pass.dispatch_workgroups(fw.div_ceil(8), fh.div_ceil(8), 1);
-            }
-            if let Some(queries) = timestamp_queries {
-                encoder.write_timestamp(queries, crate::gpu::GPU_QUERY_CANOPY_FOG_END);
-            }
-            let fog_cpu_ms = fog_started.elapsed().as_secs_f64() * 1000.0;
-            {
+                drop(pass);
+                if let Some(queries) = timestamp_queries {
+                    encoder.write_timestamp(queries, crate::gpu::GPU_QUERY_CANOPY_FOG_END);
+                }
                 let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                     label: Some("raywatcher canopy motion-reprojected temporal accumulation"),
                     timestamp_writes: None,
                 });
                 pass.set_pipeline(&self.temporal_pipeline);
-                pass.set_bind_group(0, &bind_temporal, &[]);
+                pass.set_bind_group(
+                    0,
+                    bind_temporal
+                        .as_ref()
+                        .expect("temporal bindings created when enabled"),
+                    &[],
+                );
                 pass.dispatch_workgroups(fw.div_ceil(8), fh.div_ceil(8), 1);
+                drop(pass);
+                self.history_index = history_write;
+                self.previous_view_projection = Some(unjittered_view_projection);
+                self.previous_celestial_sources = Some(celestial_sources);
+                self.active = true;
+            } else {
+                self.previous_view_projection = None;
+                self.previous_celestial_sources = None;
+                self.active = false;
             }
-
-            self.history_index = history_write;
-            self.previous_view_projection = Some(unjittered_view_projection);
-            self.previous_eye = Some(eye);
-            self.previous_celestial_sources = Some(celestial_sources);
-            self.active = true;
+            let fog_cpu_ms = fog_started.elapsed().as_secs_f64() * 1000.0;
             if frame.frame % 60 == 0 {
                 eprintln!(
                     "[Raywatcher][Canopy] frame={} fog_encode_cpu_ms={:.3} shaft_map_encode_cpu_ms={:.3} pipeline_compile_ms={:.3} (GPU pass durations are in TimingFrame telemetry when timestamp queries are available)",
@@ -1583,6 +1668,7 @@ struct FogParams {
     moon_map_center: vec4<f32>,
     map_data: vec4<f32>,
     fog: vec4<f32>,
+    profiles: vec4<f32>,
     extents: vec4<u32>,
     quality: vec4<u32>,
     celestial: vec4<u32>,
@@ -1676,13 +1762,18 @@ fn triangle_hit(tri: Tri, origin: vec3<f32>, dir: vec3<f32>, t_min: f32, t_max: 
 
 struct Hit { t: f32, index: u32, bary: vec2<f32>, };
 
-fn closest_hit(origin: vec3<f32>, direction: vec3<f32>, t_min: f32, t_max: f32) -> Hit {
+fn closest_hit(
+    origin: vec3<f32>,
+    direction: vec3<f32>,
+    inv_dir: vec3<f32>,
+    t_min: f32,
+    t_max: f32,
+) -> Hit {
     var result: Hit;
     result.t = t_max;
     result.index = 0xffffffffu;
     result.bary = vec2<f32>(0.0);
     if shaft.map.w < 1.0 { return result; }
-    let inv_dir = safe_inv_dir(direction);
     if box_hit(nodes[0].bounds_min.xyz, nodes[0].bounds_max.xyz, origin, inv_dir, t_min, t_max) < 0.0 {
         return result;
     }
@@ -1726,58 +1817,99 @@ fn closest_hit(origin: vec3<f32>, direction: vec3<f32>, t_min: f32, t_max: f32) 
     return result;
 }
 
-fn alpha_mask_filled(index: u32, bary: vec2<f32>) -> bool {
-    let low = bitcast<u32>(tris[index].c.w);
-    let high = bitcast<u32>(tris[index].n.w);
-    if (low | high) == 0u { return true; }
+fn alpha_mask_bit(lo25: u32, hi24: u32, x: u32, y: u32) -> f32 {
+    let bit = y * 7u + x;
+    var value = 0u;
+    if bit < 25u {
+        value = (lo25 >> bit) & 1u;
+    } else {
+        value = (hi24 >> (bit - 25u)) & 1u;
+    }
+    return f32(value);
+}
+
+fn alpha_mask_coverage(low: u32, high: u32, bary: vec2<f32>) -> f32 {
+    if (low | high) == 0u { return 1.0; }
     let lo25 = (low & 0x00ffffffu) | ((low >> 7u) & 0x01000000u);
     let hi24 = (high & 0x00ffffffu) | ((high >> 7u) & 0x01000000u);
     let s = clamp(bary.x, 0.0, 1.0);
     let t = clamp(bary.y / max(1.0 - s, 1e-4), 0.0, 1.0);
-    let x = min(u32(s * 7.0), 6u);
-    let y = min(u32(t * 7.0), 6u);
-    let bit = y * 7u + x;
-    let value = select((hi24 >> (bit - 25u)) & 1u, (lo25 >> bit) & 1u, bit < 25u);
-    return value != 0u;
+    // The packed source mask contains a 7x7 binary grid. Reconstruct its
+    // fractional coverage bilinearly so a ray near a leaf-mask boundary does
+    // not flicker between fully open and fully attenuated as map texels move.
+    // The seven mask values are cell-centred coverage samples, not values
+    // on triangle corners. Offset by half a cell so solid cell centres stay
+    // fully covered and interpolation is confined to their shared edges.
+    let grid = clamp(vec2<f32>(s, t) * 7.0 - vec2<f32>(0.5), vec2<f32>(0.0), vec2<f32>(6.0));
+    let base = min(vec2<u32>(grid), vec2<u32>(6u));
+    let next = min(base + vec2<u32>(1u), vec2<u32>(6u));
+    let f = fract(grid);
+    let a = alpha_mask_bit(lo25, hi24, base.x, base.y);
+    let b = alpha_mask_bit(lo25, hi24, next.x, base.y);
+    let c = alpha_mask_bit(lo25, hi24, base.x, next.y);
+    let d = alpha_mask_bit(lo25, hi24, next.x, next.y);
+    return clamp(mix(mix(a, b, f.x), mix(c, d, f.x), f.y), 0.0, 1.0);
 }
 
 fn trace_shaft(origin: vec3<f32>) -> vec4<f32> {
     let direction = normalize(shaft.light_dir.xyz);
+    // Every alpha layer is searched along the same light ray. Compute its safe
+    // inverse once instead of repeating the reciprocal setup per BVH traversal.
+    let inv_dir = safe_inv_dir(direction);
     var transmission = 1.0;
     var first_solid = shaft.map.y;
     var t_min = 0.04;
-    for (var layer = 0u; layer < 12u; layer = layer + 1u) {
-        let hit = closest_hit(origin, direction, t_min, shaft.map.y);
-        if hit.index == 0xffffffffu { break; }
+    // Reaching the cap without finding a solid hit is not evidence of an open
+    // path. Fail closed rather than leaking sunlight through dense foliage
+    // before a building that lies farther along the same ray.
+    var layer_budget_exhausted = true;
+    for (var layer = 0u; layer < 64u; layer = layer + 1u) {
+        let hit = closest_hit(origin, direction, inv_dir, t_min, shaft.map.y);
+        if hit.index == 0xffffffffu {
+            layer_budget_exhausted = false;
+            break;
+        }
         let mask_low = bitcast<u32>(tris[hit.index].c.w);
         let mask_high = bitcast<u32>(tris[hit.index].n.w);
-        let has_leaf_mask = (mask_low | mask_high) != 0u;
-        if has_leaf_mask && !alpha_mask_filled(hit.index, hit.bary) {
+        let has_alpha_mask = (mask_low | mask_high) != 0u;
+        var mask_coverage = 1.0;
+        if has_alpha_mask {
+            mask_coverage = alpha_mask_coverage(mask_low, mask_high, hit.bary);
+        }
+        if mask_coverage <= 0.001 {
             t_min = hit.t + 0.06;
             continue;
         }
         let mat_index = min(u32(round(tris[hit.index].b.w)), max(u32(shaft.map.z), 1u) - 1u);
         let material_opacity = clamp(materials[mat_index].surface.w, 0.0, 1.0);
-        if has_leaf_mask || material_opacity < 0.99 {
-            // Alpha-cutout geometry is the harvested foliage proxy. If its
-            // source material did not preserve scalar alpha, use a conservative
-            // 0.55 leaf opacity rather than treating it as a solid wall.
-            let opacity = select(0.55, material_opacity, material_opacity < 0.99);
+        if has_alpha_mask || material_opacity < 0.99 {
+            // A packed mask is already the raster alpha-cutout decision.
+            // Material opacity on these triangles is an aggregate mask-fill
+            // estimate, not a second transmission factor. Multiplying the two
+            // made a 48/49-filled opaque wall pass about 8% of the light.
+            // Unmasked, genuinely blended materials still use scalar opacity.
+            let opacity = select(material_opacity, mask_coverage, has_alpha_mask);
             transmission = transmission * (1.0 - opacity);
             t_min = hit.t + 0.08;
-            if transmission <= 0.01 { transmission = 0.0; break; }
+            if transmission <= 0.01 {
+                transmission = 0.0;
+                layer_budget_exhausted = false;
+                break;
+            }
         } else {
             first_solid = hit.t;
+            layer_budget_exhausted = false;
             break;
         }
     }
+    if layer_budget_exhausted { transmission = 0.0; }
     return vec4<f32>(clamp(transmission, 0.0, 1.0), first_solid, 0.0, 1.0);
 }
 
 @compute @workgroup_size(8, 8, 1)
 fn shaft_map_sun(@builtin(global_invocation_id) id: vec3<u32>) {
-    if id.x >= 512u || id.y >= 512u { return; }
-    let uv = (vec2<f32>(id.xy) + vec2<f32>(0.5)) / 512.0;
+    if id.x >= 1024u || id.y >= 1024u { return; }
+    let uv = (vec2<f32>(id.xy) + vec2<f32>(0.5)) / 1024.0;
     let origin = shaft.eye.xyz
         + shaft.right.xyz * ((uv.x - 0.5) * shaft.map.x)
         + shaft.up.xyz * ((uv.y - 0.5) * shaft.map.x);
@@ -1786,8 +1918,8 @@ fn shaft_map_sun(@builtin(global_invocation_id) id: vec3<u32>) {
 
 @compute @workgroup_size(8, 8, 1)
 fn shaft_map_moon(@builtin(global_invocation_id) id: vec3<u32>) {
-    if id.x >= 512u || id.y >= 512u { return; }
-    let uv = (vec2<f32>(id.xy) + vec2<f32>(0.5)) / 512.0;
+    if id.x >= 1024u || id.y >= 1024u { return; }
+    let uv = (vec2<f32>(id.xy) + vec2<f32>(0.5)) / 1024.0;
     let origin = shaft.eye.xyz
         + shaft.right.xyz * ((uv.x - 0.5) * shaft.map.x)
         + shaft.up.xyz * ((uv.y - 0.5) * shaft.map.x);
@@ -1798,13 +1930,6 @@ fn phase_hg(cos_theta: f32, g: f32) -> f32 {
     let c = clamp(cos_theta, -1.0, 1.0);
     let d = pow(max(1.0 + g * g - 2.0 * g * c, 1e-5), 1.5);
     return (1.0 - g * g) / (4.0 * 3.14159265 * d);
-}
-
-fn hash_noise(p: vec3<f32>, frame_index: u32) -> f32 {
-    let phase = f32(frame_index & 255u) * 0.013;
-    let wave = sin(p.x * 0.0021 + phase) * sin(p.z * 0.0017 - phase * 0.7)
-        * sin(p.y * 0.0028 + phase * 0.31);
-    return 0.80 + 0.20 * (0.5 + 0.5 * wave);
 }
 
 fn map_uv(world: vec3<f32>, center: vec3<f32>, right: vec3<f32>, up: vec3<f32>) -> vec2<f32> {
@@ -1841,7 +1966,7 @@ fn map_visibility(map_tex: texture_2d<f32>, uv: vec2<f32>, sample_depth: f32) ->
     let dim = vec2<i32>(textureDimensions(map_tex));
     // The old integer lookup produced razor-sharp one-map-texel transitions.
     // Bilinear filtering makes leaf gaps and object silhouettes blend smoothly
-    // across adjacent 512x512 shaft texels rather than snapping between them.
+    // across adjacent 1024x1024 shaft texels rather than snapping between them.
     let sample_pos = uv * vec2<f32>(dim) - vec2<f32>(0.5);
     let base = vec2<i32>(floor(sample_pos));
     let frac = fract(sample_pos);
@@ -1915,16 +2040,44 @@ fn fog_march(@builtin(global_invocation_id) id: vec3<u32>) {
         return;
     }
     let steps = max(fog.quality.y, 1u);
-    // Interleaved-gradient (blue-noise-style) screen jitter, decorrelated each frame.
-    let phase = f32(fog.quality.x & 63u) * vec2<f32>(0.754877666, 0.569840296);
-    let jitter = fract(52.9829189 * fract(dot(vec2<f32>(id.xy) + phase, vec2<f32>(0.06711056, 0.00583715))));
-    var previous_t = start_distance;
+    // Deterministic midpoint quadrature keeps fog coverage stable across pixels
+    // and frames. Temporal reprojection handles camera motion, not fresh sample noise.
     var transmittance = 1.0;
     var scatter = vec3<f32>(0.0);
     // Strength zero produces no shaft radiance, so avoid all map work in that case.
     let shaft_enabled = fog.fog.z > 0.0;
     let sun_on = fog.celestial.x != 0u && shaft_enabled;
     let moon_on = fog.quality.z != 0u && fog.celestial.y != 0u && shaft_enabled;
+    // Each map projection is affine along the view ray. Compute its origin and
+    // per-unit-distance slope once, rather than repeating several dot products
+    // and reconstructing the light-plane origin at every fog step.
+    var sun_uv_origin = vec2<f32>(0.0);
+    var sun_uv_step = vec2<f32>(0.0);
+    var sun_depth_origin = 0.0;
+    var sun_depth_step = 0.0;
+    if sun_on {
+        sun_uv_origin = map_uv(fog.eye.xyz, fog.sun_map_center.xyz, fog.right.xyz, fog.up.xyz);
+        sun_uv_step = vec2<f32>(dot(ray_dir, fog.right.xyz), dot(ray_dir, fog.up.xyz))
+            / fog.map_data.x;
+        sun_depth_origin = dot(fog.eye.xyz - fog.sun_map_center.xyz, fog.sun_dir.xyz);
+        sun_depth_step = dot(ray_dir, fog.sun_dir.xyz);
+    }
+    var moon_uv_origin = vec2<f32>(0.0);
+    var moon_uv_step = vec2<f32>(0.0);
+    var moon_depth_origin = 0.0;
+    var moon_depth_step = 0.0;
+    if moon_on {
+        moon_uv_origin = map_uv(
+            fog.eye.xyz,
+            fog.moon_map_center.xyz,
+            fog.moon_right.xyz,
+            fog.moon_up.xyz,
+        );
+        moon_uv_step = vec2<f32>(dot(ray_dir, fog.moon_right.xyz), dot(ray_dir, fog.moon_up.xyz))
+            / fog.map_data.x;
+        moon_depth_origin = dot(fog.eye.xyz - fog.moon_map_center.xyz, fog.moon_dir.xyz);
+        moon_depth_step = dot(ray_dir, fog.moon_dir.xyz);
+    }
     // The view/light angles are constant for every sample on this pixel's ray.
     // Evaluate the HG phase once per pixel rather than repeating pow() per step.
     var sun_phase = 0.0;
@@ -1935,43 +2088,90 @@ fn fog_march(@builtin(global_invocation_id) id: vec3<u32>) {
     if moon_on {
         moon_phase = phase_hg(dot(ray_dir, fog.moon_dir.xyz), 0.3) * 12.5663706;
     }
+    let range = max_distance - start_distance;
+    var segment_start = start_distance;
     for (var step = 0u; step < steps; step = step + 1u) {
-        let u = (f32(step) + jitter) / f32(steps);
-        let t = start_distance
-            + (max_distance - start_distance) * pow(clamp(u, 0.0, 1.0), 1.65);
-        let segment = max(t - previous_t, 0.0);
-        previous_t = t;
+        // Stratify the sample inside the actual world-distance interval. The
+        // full near-to-far integral is preserved while only one nonlinear
+        // boundary evaluation is needed per step.
+        let u1 = f32(step + 1u) / f32(steps);
+        let t0 = segment_start;
+        let t1 = start_distance + range * pow(u1, 1.65);
+        segment_start = t1;
+        let t = 0.5 * (t0 + t1);
+        let segment = max(t1 - t0, 0.0);
         let world = fog.eye.xyz + ray_dir * t;
-        let height = smoothstep(0.0, 180.0, fog.fog.y - world.y);
-        let density = fog.fog.x * height * hash_noise(world, fog.quality.x);
+        let height_below_ceiling = max(fog.fog.y - world.y, 0.0);
+        // Match the original fog envelope: once below the soft ceiling,
+        // density remains present through valleys instead of disappearing at
+        // lower world heights.
+        let general_height = smoothstep(0.0, 180.0, height_below_ceiling);
+        // A distinct lower-altitude band creates valley/lowland mist while the
+        // broad component remains available for ordinary atmospheric fog.
+        let lowland_band = smoothstep(96.0, 260.0, height_below_ceiling)
+            * (1.0 - smoothstep(560.0, 960.0, height_below_ceiling));
+        let height_density = general_height
+            + lowland_band * fog.profiles.x;
+        // Distant haze is a separate distance-only contribution. It does not
+        // inherit the lowland profile, so mountains and far terrain still fade
+        // naturally even when lowland mist is disabled.
+        // Fade over the remaining march range. Using absolute max distance
+        // here collapses the transition to a one-unit step when start_distance
+        // is already beyond 32% of the configured fog distance.
+        // Explicit Fog start distance already protects nearby objects;
+        // only use a short build-in ramp instead of delaying fog through a
+        // third of every visible ray.
+        let fade_start = start_distance + range * 0.005;
+        let fade_end = start_distance + range * 0.12;
+        let distance_fade = smoothstep(fade_start, fade_end, t);
+        // Distant haze is the always-available atmospheric baseline. Keep it
+        // independent of the absolute vertical ceiling so high-elevation scenes
+        // do not lose all fog when the camera is above that configurable bank.
+        let haze_density = distance_fade * fog.profiles.y;
+        // Smooth, world-anchored density pockets make localized wisps. The
+        // field is spatial, not screen-space, so it does not swim with camera motion.
+        let pocket_wave = sin(world.x * 0.0031 + world.y * 0.0013)
+            * sin(world.z * 0.0027 - world.x * 0.0011)
+            * sin(world.y * 0.0022 + world.z * 0.0009);
+        let pocket_mask = smoothstep(0.08, 0.72, 0.5 + 0.5 * pocket_wave);
+        let pocket_density = pocket_mask * fog.profiles.z * general_height;
+        // Apply the gradual distance build to the base medium and localized
+        // pockets too; otherwise near fog appears at full density immediately
+        // after Fog start distance instead of accumulating naturally.
+        let base_density = (height_density + pocket_density) * distance_fade;
+        let density = fog.fog.x * (base_density + haze_density);
         if density <= 1e-6 { continue; }
         // Ambient/environment in-scattering is isotropic and always present.
         // Directional Sun/Moon terms add shafts but never gate the base fog.
-        var source = fog.ambient_colour.rgb;
+        // Keep the ambient veil restrained; directional light supplies the
+        // stronger colour and depth cues instead of washing the whole frame.
+        // Keep the neutral medium from lifting the entire raster image. The
+        // denser path still attenuates the scene; a restrained ambient term
+        // supplies just enough in-scattering to keep the fog from going black.
+        var source = max(
+            fog.ambient_colour.rgb * 0.72,
+            vec3<f32>(0.18, 0.21, 0.26),
+        );
         if sun_on {
-            let sun_uv = map_uv(world, fog.sun_map_center.xyz, fog.right.xyz, fog.up.xyz);
-            let sun_origin = fog.sun_map_center.xyz
-                + fog.right.xyz * ((sun_uv.x - 0.5) * fog.map_data.x)
-                + fog.up.xyz * ((sun_uv.y - 0.5) * fog.map_data.x);
-            let sun_sample_depth = dot(world - sun_origin, fog.sun_dir.xyz);
-            let visibility = pow(
-                map_visibility(sun_map, sun_uv, sun_sample_depth)
-                    * dynamic_depth_visibility(dynamic_sun_map, sun_uv, sun_sample_depth),
-                max(fog.fog.z, 0.001),
-            );
+            let sun_uv = sun_uv_origin + sun_uv_step * t;
+            let sun_sample_depth = sun_depth_origin + sun_depth_step * t;
+            var visibility = map_visibility(sun_map, sun_uv, sun_sample_depth);
+            if fog.celestial.z != 0u {
+                visibility *=
+                    dynamic_depth_visibility(dynamic_sun_map, sun_uv, sun_sample_depth);
+            }
+            visibility = pow(visibility, max(fog.fog.z, 0.001));
             source += fog.sun_colour.rgb * sun_phase * visibility;
         }
         if moon_on {
-            let moon_uv = map_uv(world, fog.moon_map_center.xyz, fog.moon_right.xyz, fog.moon_up.xyz);
-            let moon_origin = fog.moon_map_center.xyz
-                + fog.moon_right.xyz * ((moon_uv.x - 0.5) * fog.map_data.x)
-                + fog.moon_up.xyz * ((moon_uv.y - 0.5) * fog.map_data.x);
-            let moon_sample_depth = dot(world - moon_origin, fog.moon_dir.xyz);
-            let visibility = pow(
-                map_visibility(moon_map, moon_uv, moon_sample_depth)
-                    * dynamic_depth_visibility(dynamic_moon_map, moon_uv, moon_sample_depth),
-                max(fog.fog.z, 0.001),
-            );
+            let moon_uv = moon_uv_origin + moon_uv_step * t;
+            let moon_sample_depth = moon_depth_origin + moon_depth_step * t;
+            var visibility = map_visibility(moon_map, moon_uv, moon_sample_depth);
+            if fog.celestial.z != 0u {
+                visibility *=
+                    dynamic_depth_visibility(dynamic_moon_map, moon_uv, moon_sample_depth);
+            }
+            visibility = pow(visibility, max(fog.fog.z, 0.001));
             source += vec3<f32>(0.30, 0.48, 1.0) * (0.12 * moon_phase * visibility);
         }
         let attenuation = exp(-density * segment);
@@ -1999,12 +2199,12 @@ fn temporal_fog(@builtin(global_invocation_id) id: vec3<u32>) {
     let current = textureLoad(raw_fog, fog_pixel, 0);
     var result = current;
 
-    if temporal.flags.x != 0u && current_depth > 0.0 {
+    if temporal.flags.x != 0u {
         let center = vec2<f32>(full_pixel) + vec2<f32>(0.5);
         var source_pixel = center;
         var expected_depth = current_depth;
         var used_object_motion = false;
-        if temporal.flags.w != 0u {
+        if current_depth > 0.0 && temporal.flags.w != 0u {
             let coverage = textureLoad(src_motion_coverage, vec2<i32>(full_pixel), 0).x;
             if coverage >= 0.5 {
                 // The shared object-motion target stores a render-pixel displacement.
@@ -2017,14 +2217,20 @@ fn temporal_fog(@builtin(global_invocation_id) id: vec3<u32>) {
             let uv = center / vec2<f32>(f32(rw), f32(rh));
             let ndc = vec2<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
             let previous_clip = temporal.previous_vp_times_current_inverse
-                * vec4<f32>(ndc, current_depth, 1.0);
-            if abs(previous_clip.w) > 1e-5 {
+                * vec4<f32>(ndc, select(0.0001, current_depth, current_depth > 0.0), 1.0);
+            // Reject points behind the previous camera and points outside
+            // its reversed-Z clip-depth interval before accepting history.
+            if previous_clip.w > 1e-5 {
                 let previous_ndc = previous_clip.xyz / previous_clip.w;
-                source_pixel = vec2<f32>(
-                    (previous_ndc.x * 0.5 + 0.5) * f32(rw),
-                    (0.5 - previous_ndc.y * 0.5) * f32(rh)
-                );
-                expected_depth = previous_ndc.z;
+                if previous_ndc.z >= 0.0 && previous_ndc.z <= 1.0 {
+                    source_pixel = vec2<f32>(
+                        (previous_ndc.x * 0.5 + 0.5) * f32(rw),
+                        (0.5 - previous_ndc.y * 0.5) * f32(rh)
+                    );
+                    expected_depth = select(0.0, previous_ndc.z, current_depth > 0.0);
+                } else {
+                    source_pixel = vec2<f32>(-1.0);
+                }
             } else {
                 source_pixel = vec2<f32>(-1.0);
             }
@@ -2039,8 +2245,13 @@ fn temporal_fog(@builtin(global_invocation_id) id: vec3<u32>) {
                 vec2<i32>(i32(fw) - 1, i32(fh) - 1)
             );
             let old_depth = textureLoad(history_depth, old_pixel, 0).x;
-            let relative_depth_error = abs(old_depth - expected_depth) / max(expected_depth, 1e-3);
-            if old_depth > 0.0 && expected_depth > 0.0 && relative_depth_error <= 0.02 {
+            let relative_depth_error = abs(old_depth - expected_depth) / max(expected_depth, 1e-5);
+            let depth_matches = select(
+                old_depth <= 0.0,
+                old_depth > 0.0 && expected_depth > 0.0 && relative_depth_error <= 0.008,
+                current_depth > 0.0,
+            );
+            if depth_matches {
                 var lo = vec4<f32>(1e20);
                 var hi = vec4<f32>(-1e20);
                 for (var dy = -1; dy <= 1; dy = dy + 1) {
@@ -2052,8 +2263,19 @@ fn temporal_fog(@builtin(global_invocation_id) id: vec3<u32>) {
                     }
                 }
                 let old_value = textureLoad(history_fog, old_pixel, 0);
+                // React to changing volumetric lighting/occluders independently
+                // of camera motion. Moving Populator characters can alter the
+                // light-space shadow while the receiver remains stationary.
+                let radiance_delta = length(current.rgb - old_value.rgb)
+                    / max(max(length(current.rgb), length(old_value.rgb)), 0.02);
+                let transmittance_delta = abs(current.a - old_value.a);
+                let reactive = max(
+                    smoothstep(0.06, 0.30, radiance_delta),
+                    smoothstep(0.025, 0.12, transmittance_delta)
+                );
                 let clamped_old = clamp(old_value, lo - vec4<f32>(0.025), hi + vec4<f32>(0.025));
-                result = mix(current, clamped_old, 0.80);
+                let history_weight = 0.90 * (1.0 - 0.88 * reactive);
+                result = mix(current, clamped_old, history_weight);
             }
         }
     }
@@ -2108,6 +2330,23 @@ fn fs(input: VOut) -> @location(0) vec4<f32> {
     }
     let fog_pos = (vec2<f32>(pixel) + vec2<f32>(0.5)) / vec2<f32>(full_dim) * vec2<f32>(fog_dim) - vec2<f32>(0.5);
     let base = vec2<i32>(round(fog_pos));
+    // The bilateral footprint is separable: exp(-0.5*(dx²+dy²)) equals
+    // exp(-0.5*dx²) * exp(-0.5*dy²). Precompute three weights per axis so
+    // the nine taps need six exponentials rather than nine.
+    let x0 = f32(clamp(base.x - 1, 0, fog_dim.x - 1)) - fog_pos.x;
+    let x1 = f32(clamp(base.x, 0, fog_dim.x - 1)) - fog_pos.x;
+    let x2 = f32(clamp(base.x + 1, 0, fog_dim.x - 1)) - fog_pos.x;
+    let y0 = f32(clamp(base.y - 1, 0, fog_dim.y - 1)) - fog_pos.y;
+    let y1 = f32(clamp(base.y, 0, fog_dim.y - 1)) - fog_pos.y;
+    let y2 = f32(clamp(base.y + 1, 0, fog_dim.y - 1)) - fog_pos.y;
+    // Select the three axis taps without dynamically indexing a local
+    // WGSL array. This remains valid on the Naga version used by wgpu 0.19.
+    let spatial_x0 = exp(-0.5 * x0 * x0);
+    let spatial_x1 = exp(-0.5 * x1 * x1);
+    let spatial_x2 = exp(-0.5 * x2 * x2);
+    let spatial_y0 = exp(-0.5 * y0 * y0);
+    let spatial_y1 = exp(-0.5 * y1 * y1);
+    let spatial_y2 = exp(-0.5 * y2 * y2);
     var scatter = vec3<f32>(0.0);
     var transmittance = 0.0;
     var weight_sum = 0.0;
@@ -2115,17 +2354,26 @@ fn fs(input: VOut) -> @location(0) vec4<f32> {
         for (var dx = -1; dx <= 1; dx = dx + 1) {
             let tap = clamp(base + vec2<i32>(dx, dy), vec2<i32>(0), fog_dim - vec2<i32>(1));
             let tap_depth = textureLoad(fog_depth, tap, 0).x;
+            let relative_depth = abs(center_depth - tap_depth) / max(center_depth, 1e-5);
             if (center_depth > 0.0 && tap_depth > 0.0) {
-                let dz = abs(center_depth - tap_depth) / max(center_depth, 1e-3);
-                if dz > 0.02 { continue; }
+                if relative_depth > 0.008 { continue; }
             } else if (center_depth <= 0.0 && tap_depth > 0.0) {
                 continue;
             } else if (center_depth > 0.0 && tap_depth <= 0.0) {
                 continue;
             }
-            let delta = vec2<f32>(tap) - fog_pos;
-            let spatial = exp(-0.5 * dot(delta, delta));
-            let depth_weight = select(1.0, exp(-abs(center_depth - tap_depth) * 80.0), center_depth > 0.0);
+            let spatial_x = select(
+                select(spatial_x0, spatial_x1, dx == 0),
+                spatial_x2,
+                dx == 1,
+            );
+            let spatial_y = select(
+                select(spatial_y0, spatial_y1, dy == 0),
+                spatial_y2,
+                dy == 1,
+            );
+            let spatial = spatial_x * spatial_y;
+            let depth_weight = select(1.0, exp(-relative_depth * 48.0), center_depth > 0.0);
             let weight = spatial * depth_weight;
             let value = textureLoad(fog_layer, tap, 0);
             scatter += value.rgb * weight;
@@ -2161,22 +2409,99 @@ mod tests {
         assert!(first < 0.01);
         assert!(second - first < last - middle);
         assert!(last < 1.0 && last > 0.8);
+        assert!(step_distribution(0, 0.0, steps) < step_distribution(0, 1.0, steps));
+        let first_segment_end = (1.0_f32 / steps as f32).powf(1.65);
+        assert!((step_distribution(0, 1.0, steps) - first_segment_end).abs() < 1e-6);
     }
 
     #[test]
     fn target_allocation_preserves_full_resolution_scale() {
         assert!(include_str!("canopy.rs").contains(
-            "let allocation_scale = if matches!(scale, 1 | 2 | 4 | 8) { scale } else { 4 };"
+            "let allocation_scale = if matches!(scale, 1 | 2 | 4 | 8) { scale } else { 2 };"
         ));
     }
 
     #[test]
-    fn fog_density_slider_maps_one_to_the_preferred_point_zero_zero_one() {
+    fn fog_march_integrates_deterministic_segments_and_builds_distance() {
+        assert!(gpu::CANOPY_SHADER.contains("let t1 = start_distance + range * pow(u1, 1.65)"));
+        assert!(gpu::CANOPY_SHADER.contains("var segment_start = start_distance;"));
+        assert!(gpu::CANOPY_SHADER.contains("let t = 0.5 * (t0 + t1);"));
+        assert!(!gpu::CANOPY_SHADER.contains("sample_jitter"));
+        assert!(!gpu::CANOPY_SHADER.contains("let jitter = fract("));
+        assert!(gpu::CANOPY_SHADER.contains("let segment = max(t1 - t0, 0.0)"));
+        assert!(!gpu::CANOPY_SHADER.contains("jitter + f32(step)"));
+        assert!(!gpu::CANOPY_SHADER.contains("pow(sample_u, 1.65)"));
+        assert!(gpu::CANOPY_SHADER.contains("let fade_start = start_distance + range * 0.005;"));
+        assert!(gpu::CANOPY_SHADER.contains("let fade_end = start_distance + range * 0.12;"));
+        assert!(
+            gpu::CANOPY_SHADER.contains("let distance_fade = smoothstep(fade_start, fade_end, t);")
+        );
+        assert!(gpu::CANOPY_SHADER
+            .contains("let base_density = (height_density + pocket_density) * distance_fade;"));
+        assert!(gpu::CANOPY_SHADER
+            .contains("let general_height = smoothstep(0.0, 180.0, height_below_ceiling);"));
+        assert!(
+            !gpu::CANOPY_SHADER.contains("exp(-max(height_below_ceiling - 180.0, 0.0) / 1800.0)")
+        );
+        assert!(gpu::CANOPY_SHADER.contains("let lowland_band = smoothstep("));
+        assert!(gpu::CANOPY_SHADER.contains("let haze_density = distance_fade * fog.profiles.y;"));
+        assert!(!gpu::CANOPY_SHADER
+            .contains("let haze_density = distance_fade * general_height * fog.profiles.y;"));
+        assert!(gpu::CANOPY_SHADER.contains("let pocket_mask = smoothstep("));
+        assert!(!gpu::CANOPY_SHADER.contains("fn hash_noise("));
+        assert!(!gpu::CANOPY_SHADER.contains("hash_noise(world)"));
+        assert!(
+            gpu::CANOPY_SHADER.contains("let density = fog.fog.x * (base_density + haze_density);")
+        );
+        assert!(!gpu::CANOPY_SHADER.contains("frame_index & 255u"));
+        assert!(gpu::CANOPY_SHADER.contains("fog.ambient_colour.rgb * 0.72"));
+        assert!(gpu::CANOPY_SHADER.contains("vec3<f32>(0.18, 0.21, 0.26)"));
+    }
+
+    #[test]
+    fn fog_height_density_remains_full_below_the_configured_ceiling() {
+        assert_eq!(fog_height_density(-1.0), 0.0);
+        assert!((fog_height_density(90.0) - 0.5).abs() < 1e-6);
+        assert_eq!(fog_height_density(180.0), 1.0);
+        assert_eq!(fog_height_density(420.0), 1.0);
+        assert_eq!(fog_height_density(2400.0), 1.0);
+        assert_eq!(fog_height_density(f32::NAN), 0.0);
+
+        let optical_depth = fog_extinction_coefficient(1.0) * fog_height_density(2400.0) * 1200.0;
+        let transmittance = (-optical_depth).exp();
+        assert!((optical_depth - 1.8).abs() < 1e-6);
+        assert!((transmittance - (-1.8_f32).exp()).abs() < 1e-6);
+        assert!(
+            transmittance < 0.17,
+            "1200 world units below the ceiling must produce visible extinction: T={transmittance}"
+        );
+    }
+
+    #[test]
+    fn fog_density_slider_maps_one_to_the_visible_point_zero_zero_one_five() {
         assert_eq!(fog_extinction_coefficient(0.0), 0.0);
-        assert!((fog_extinction_coefficient(1.0) - 0.001).abs() < 1e-7);
-        assert!((fog_extinction_coefficient(3.0) - 0.003).abs() < 1e-7);
+        assert!((fog_extinction_coefficient(1.0) - 0.0015).abs() < 1e-7);
+        assert!((fog_extinction_coefficient(3.0) - 0.0045).abs() < 1e-7);
         assert_eq!(fog_extinction_coefficient(-1.0), 0.0);
-        assert!((fog_extinction_coefficient(9.0) - 0.003).abs() < 1e-7);
+        assert!((fog_extinction_coefficient(9.0) - 0.0045).abs() < 1e-7);
+    }
+
+    #[test]
+    fn shared_celestial_visibility_maps_use_the_higher_1024_square_resolution() {
+        assert_eq!(super::SHAFT_MAP_SIZE, 1024);
+        assert_eq!(super::MAX_SHAFT_TRACE_LAYERS, 64);
+        assert!(gpu::CANOPY_SHADER.contains("id.x >= 1024u || id.y >= 1024u"));
+        assert!(
+            gpu::CANOPY_SHADER.contains("for (var layer = 0u; layer < 64u; layer = layer + 1u)")
+        );
+        assert!(gpu::CANOPY_SHADER.contains("if layer_budget_exhausted { transmission = 0.0; }"));
+        assert!(gpu::CANOPY_SHADER.contains("let history_weight = 0.90 * (1.0 - 0.88 * reactive)"));
+        assert!(
+            gpu::CANOPY_SHADER.contains("let transmittance_delta = abs(current.a - old_value.a)")
+        );
+        assert!(gpu::CANOPY_SHADER.contains("select(0.0001, current_depth, current_depth > 0.0)"));
+        assert!(gpu::CANOPY_SHADER.contains("old_depth <= 0.0"));
+        assert!(gpu::CANOPY_SHADER.contains("/ 1024.0"));
     }
 
     #[test]
@@ -2185,8 +2510,8 @@ mod tests {
         assert_eq!(ShaftQuality::Medium.fog_steps(), 12);
         assert_eq!(ShaftQuality::High.fog_steps(), 16);
         assert_eq!(ShaftQuality::Low.sun_refresh_frames(), 2);
-        assert_eq!(ShaftQuality::Medium.sun_refresh_frames(), 1);
-        assert_eq!(ShaftQuality::High.sun_refresh_frames(), 1);
+        assert_eq!(ShaftQuality::Medium.sun_refresh_frames(), 2);
+        assert_eq!(ShaftQuality::High.sun_refresh_frames(), 2);
         assert_eq!(ShaftQuality::parse("HIGH"), Some(ShaftQuality::High));
         assert_eq!(ShaftQuality::parse("unknown"), None);
     }
@@ -2243,13 +2568,25 @@ mod tests {
         assert!(!moon_term_enabled(true, false));
     }
 
+    #[test]
+    fn moon_map_is_shared_without_leaking_godrays_toggle_into_canopy() {
+        assert!(!moon_visibility_needed(true, false, false, false, true));
+        assert!(!moon_visibility_needed(true, false, true, true, false));
+        assert!(!moon_visibility_needed(true, false, false, true, false));
+        assert!(moon_visibility_needed(true, false, false, true, true));
+        assert!(!moon_visibility_needed(true, true, false, false, true));
+        assert!(moon_visibility_needed(true, true, true, false, false));
+        assert!(!moon_visibility_needed(false, true, true, true, true));
+        assert!(!moon_term_enabled(true, false));
+    }
+
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn temporal_shader_uses_object_motion_and_camera_reprojection_safely() {
         assert!(gpu::CANOPY_SHADER.contains("temporal.flags.w != 0u"));
         assert!(gpu::CANOPY_SHADER.contains("source_pixel = center - motion.xy"));
         assert!(gpu::CANOPY_SHADER.contains("previous_vp_times_current_inverse"));
-        assert!(gpu::CANOPY_SHADER.contains("relative_depth_error <= 0.02"));
+        assert!(gpu::CANOPY_SHADER.contains("relative_depth_error <= 0.008"));
         assert!(gpu::CANOPY_SHADER
             .contains("fn motion_reprojection_rejected(delta_x: f32, delta_y: f32) -> bool"));
         assert!(gpu::CANOPY_SHADER
@@ -2301,6 +2638,38 @@ mod tests {
 
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
+    fn temporal_reprojection_rejects_points_behind_the_previous_camera() {
+        assert!(gpu::CANOPY_SHADER.contains("if previous_clip.w > 1e-5"));
+        assert!(gpu::CANOPY_SHADER.contains("previous_ndc.z >= 0.0 && previous_ndc.z <= 1.0"));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn canopy_scattering_remains_independent_when_godrays_are_enabled() {
+        let source = include_str!("canopy.rs");
+        // Inspect production code only: this test contains the legacy patterns
+        // in its own negative assertions, which must not self-match.
+        let production_source = source.split("#[cfg(test)]").next().unwrap_or(source);
+        assert!(production_source.contains(
+            "let has_static_bvh = scene.counts.nodes > 0 && scene.counts.triangles > 0;"
+        ));
+        assert!(production_source.contains("let fog_directional_active = has_static_bvh"));
+        assert!(!production_source.contains("skipped: compute BVH is unavailable for this scene"));
+        assert!(production_source
+            .contains("let fog_sun_active = fog_directional_active && sun_source_visible;"));
+        assert!(production_source.contains("let fog_moon_active = fog_directional_active"));
+        assert!(production_source.contains("let moon_active = moon_visibility_needed("));
+        assert!(!production_source.contains("let fog_moon_active = moon_active;"));
+        assert!(production_source.contains("u32::from(settings.canopy_moon_shafts),"));
+        assert!(!production_source.contains("sun_active && !settings.godrays_enabled"));
+        assert!(!production_source.contains("moon_active && !settings.godrays_enabled"));
+        assert!(
+            !production_source.contains("settings.canopy_moon_shafts && !settings.godrays_enabled")
+        );
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
     fn disabling_the_feature_prevents_the_retained_composite_from_drawing() {
         let source = include_str!("canopy.rs");
         let invalidate = source
@@ -2324,7 +2693,15 @@ mod tests {
     fn full_resolution_composite_uses_a_one_to_one_texel_mapping() {
         assert!(gpu::CANOPY_COMPOSITE_SHADER.contains("if all(full_dim == fog_dim)"));
         assert!(gpu::CANOPY_COMPOSITE_SHADER.contains("textureLoad(fog_layer, pixel, 0)"));
-        assert!(gpu::CANOPY_COMPOSITE_SHADER.contains("if dz > 0.02 { continue; }"));
+        assert!(gpu::CANOPY_COMPOSITE_SHADER.contains("if relative_depth > 0.008 { continue; }"));
+        assert!(gpu::CANOPY_COMPOSITE_SHADER.contains("max(center_depth, 1e-5)"));
+        assert!(gpu::CANOPY_COMPOSITE_SHADER.contains("let spatial_x0 = exp(-0.5 * x0 * x0);"));
+        assert!(gpu::CANOPY_COMPOSITE_SHADER.contains("let spatial_y2 = exp(-0.5 * y2 * y2);"));
+        assert!(gpu::CANOPY_COMPOSITE_SHADER.contains("clamp(base.x - 1, 0, fog_dim.x - 1)"));
+        assert!(gpu::CANOPY_COMPOSITE_SHADER.contains("clamp(base.y + 1, 0, fog_dim.y - 1)"));
+        assert!(gpu::CANOPY_COMPOSITE_SHADER.contains("let spatial = spatial_x * spatial_y;"));
+        assert!(!gpu::CANOPY_COMPOSITE_SHADER.contains("spatial_x[u32(dx + 1)]"));
+        assert!(!gpu::CANOPY_COMPOSITE_SHADER.contains("exp(-0.5 * dot(delta, delta))"));
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -2346,11 +2723,30 @@ mod tests {
         let host = include_str!("../../gpu.rs");
         assert!(integration.contains("walker_rt_verts,"));
         assert!(canopy.contains("fn draw_dynamic_occluder_map("));
+        assert!(canopy.contains("if dynamic_vertex_count > 0 {"));
+        assert!(canopy.contains("has_dynamic_occluders: self.has_dynamic_occluders"));
         assert!(canopy.contains("dynamic_sun_depth_view"));
         assert!(canopy.contains("dynamic_moon_depth_view"));
         assert!(host.contains("walker_rt_triangles"));
         assert!(host.contains("populator_rt_triangles"));
         assert!(host.contains("raywatcher_dyn_rt_verts"));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn alpha_cutout_mask_uses_fractional_coverage_without_double_attenuation() {
+        assert!(gpu::CANOPY_SHADER.contains("fn alpha_mask_bit("));
+        assert!(gpu::CANOPY_SHADER.contains("let inv_dir = safe_inv_dir(direction);"));
+        assert!(gpu::CANOPY_SHADER
+            .contains("closest_hit(origin, direction, inv_dir, t_min, shaft.map.y)"));
+        assert!(gpu::CANOPY_SHADER.contains("fn alpha_mask_coverage("));
+        assert!(gpu::CANOPY_SHADER.contains("vec2<f32>(s, t) * 7.0 - vec2<f32>(0.5)"));
+        assert!(gpu::CANOPY_SHADER
+            .contains("return clamp(mix(mix(a, b, f.x), mix(c, d, f.x), f.y), 0.0, 1.0);"));
+        assert!(gpu::CANOPY_SHADER
+            .contains("let opacity = select(material_opacity, mask_coverage, has_alpha_mask);"));
+        assert!(!gpu::CANOPY_SHADER.contains("* mask_coverage;"));
+        assert!(!gpu::CANOPY_SHADER.contains("fn alpha_mask_filled("));
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -2434,32 +2830,40 @@ mod tests {
         let before_loop = &shader[..loop_start];
         let loop_body = &shader[loop_start..];
         assert!(before_loop.contains("sun_phase = phase_hg("));
+        assert!(before_loop.contains("sun_uv_origin = map_uv(fog.eye.xyz"));
+        assert!(before_loop.contains("sun_uv_step = vec2<f32>(dot(ray_dir, fog.right.xyz)"));
+        assert!(loop_body.contains("let sun_uv = sun_uv_origin + sun_uv_step * t;"));
+        assert!(loop_body.contains("let moon_uv = moon_uv_origin + moon_uv_step * t;"));
         assert!(before_loop.contains("moon_phase = phase_hg("));
         assert!(
             !loop_body.contains("phase_hg("),
             "HG phase is constant per pixel ray"
         );
         let sun_branch = loop_body.find("if sun_on {").expect("sun branch");
-        assert!(loop_body[sun_branch..]
-            .find("let sun_uv = map_uv(")
-            .is_some());
+        assert!(loop_body[sun_branch..].contains("let sun_uv = sun_uv_origin + sun_uv_step * t;"));
+        assert!(!loop_body[sun_branch..].contains("map_uv("));
         let moon_branch = loop_body.find("if moon_on {").expect("moon branch");
-        assert!(loop_body[moon_branch..]
-            .find("let moon_uv = map_uv(")
-            .is_some());
+        assert!(
+            loop_body[moon_branch..].contains("let moon_uv = moon_uv_origin + moon_uv_step * t;")
+        );
+        assert!(!loop_body[moon_branch..].contains("map_uv("));
         assert!(
             before_loop.contains("let start_distance = clamp(fog.map_data.z, 0.0, max_distance)")
         );
         assert!(before_loop.contains("if max_distance <= start_distance"));
-        assert!(loop_body.contains("let t = start_distance"));
+        assert!(loop_body.contains("let t = 0.5 * (t0 + t1);"));
         assert!(loop_body.contains("pow("));
-        assert!(shader.contains("pow(\n                map_visibility(sun_map"));
-        assert!(shader.contains("pow(\n                map_visibility(moon_map"));
+        assert!(
+            shader.contains("var visibility = map_visibility(sun_map, sun_uv, sun_sample_depth);")
+        );
+        assert!(shader
+            .contains("var visibility = map_visibility(moon_map, moon_uv, moon_sample_depth);"));
+        assert!(shader.contains("visibility = pow(visibility, max(fog.fog.z, 0.001));"));
         assert!(!shader.contains("* fog.fog.z"));
         assert!(shader.contains("let shaft_enabled = fog.fog.z > 0.0;"));
-        assert!(shader.contains("var source = fog.ambient_colour.rgb;"));
+        assert!(shader.contains("fog.ambient_colour.rgb * 0.72"));
         assert!(rust_source.contains("ambient_colour: frame.fog_ambient"));
-        let ambient_source = shader.find("var source = fog.ambient_colour.rgb;").unwrap();
+        let ambient_source = shader.find("fog.ambient_colour.rgb * 0.72").unwrap();
         let sun_scatter = shader
             .find("source += fog.sun_colour.rgb * sun_phase * visibility;")
             .unwrap();
@@ -2472,7 +2876,9 @@ mod tests {
         assert!(shader.contains(
             "let moon_on = fog.quality.z != 0u && fog.celestial.y != 0u && shaft_enabled;"
         ));
+        assert!(shader.contains("if fog.celestial.z != 0u {"));
         assert!(shader.contains("dynamic_depth_visibility(dynamic_sun_map"));
+        assert!(shader.contains("dynamic_depth_visibility(dynamic_moon_map"));
         assert!(shader.contains("dynamic_depth_visibility(dynamic_moon_map"));
         assert!(shader.contains("fn dynamic_occluder_vs("));
         assert!(shader.contains("let ndc_y = -dot(relative, shaft.up.xyz)"));
@@ -2487,6 +2893,15 @@ mod tests {
         assert!(solid_hit_blocks_sample(-2.0, 8.0, 100.0));
         assert!(!solid_hit_blocks_sample(12.0, 8.0, 100.0));
         assert!(!solid_hit_blocks_sample(2.0, 100.0, 100.0));
+    }
+
+    #[test]
+    fn masked_opaque_texels_do_not_inherit_the_aggregate_mask_fill_ratio() {
+        assert_eq!(shaft_hit_opacity(0.92, 1.0, true), 1.0);
+        assert_eq!(shaft_hit_opacity(0.92, 0.0, true), 0.0);
+        assert!((shaft_hit_opacity(0.92, 0.35, true) - 0.35).abs() < 1e-6);
+        assert!((shaft_hit_opacity(0.62, 1.0, false) - 0.62).abs() < 1e-6);
+        assert_eq!(shaft_hit_opacity(f32::NAN, 1.0, false), 0.0);
     }
 
     #[test]
