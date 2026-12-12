@@ -516,7 +516,7 @@ mod tests {
         }
     }
     #[test]
-    fn 139_track_sibling_clip_is_rejected_by_41_joint_base_skeleton() {
+    fn a_139_track_sibling_clip_is_rejected_by_41_joint_base_skeleton() {
         // The v585 forensic export contains sibling-rig STCK v2 clips with
         // 139 tracks (IDs 0..=138). Their shape is valid for the 139-joint
         // variant, but IDs 41..=138 cannot bind to the 41-joint base rig.
