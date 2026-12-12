@@ -225,7 +225,11 @@ fn resolve_sun_source(
 /// Their direction-vector dot product therefore cannot represent moon phase.
 /// A visible Moon is a valid shaft source at full configured strength.
 pub fn moon_source_illumination(visible: bool) -> f32 {
-    if visible { 1.0 } else { 0.0 }
+    if visible {
+        1.0
+    } else {
+        0.0
+    }
 }
 
 /// Relative radiance delta with a shared floor, stable near black and
@@ -731,8 +735,7 @@ mod gpu {
             let sun_visibility_map_valid = sun_cached_transform.is_some();
             let moon_visibility_map_valid = moon_cached_transform.is_some();
             let sun_on = source_visibility_enabled(sun_source_visible, sun_visibility_map_valid);
-            let moon_on =
-                source_visibility_enabled(moon_source_visible, moon_visibility_map_valid);
+            let moon_on = source_visibility_enabled(moon_source_visible, moon_visibility_map_valid);
             let sources = (sun_on, moon_on);
             if !sun_on && !moon_on {
                 self.invalidate_history();
@@ -747,10 +750,7 @@ mod gpu {
                         moon_visibility_map_valid
                     );
                     eprintln!("{diagnostic}");
-                    crate::diagnostics::emit(
-                        crate::diagnostics::Channel::TimingFrame,
-                        &diagnostic,
-                    );
+                    crate::diagnostics::emit(crate::diagnostics::Channel::TimingFrame, &diagnostic);
                 }
                 return;
             }
@@ -1023,10 +1023,7 @@ mod gpu {
                     moon_visibility_map_valid
                 );
                 eprintln!("{diagnostic}");
-                crate::diagnostics::emit(
-                    crate::diagnostics::Channel::TimingFrame,
-                    &diagnostic,
-                );
+                crate::diagnostics::emit(crate::diagnostics::Channel::TimingFrame, &diagnostic);
             }
         }
 
@@ -1496,7 +1493,9 @@ mod tests {
     #[test]
     fn all_godray_wgsl_shaders_parse_and_validate() {
         assert_eq!(
-            gpu::MARCH_SHADER.matches("return vec3<f32>(0.0,0.0,0.0);").count(),
+            gpu::MARCH_SHADER
+                .matches("return vec3<f32>(0.0,0.0,0.0);")
+                .count(),
             2,
             "unknown samples outside the finite visibility maps must not be assumed lit"
         );
@@ -1586,12 +1585,16 @@ mod tests {
         assert!(!gpu::MARCH_SHADER.contains("for(var y=-1;y<=1;y=y+1)"));
         assert!(!gpu::MARCH_SHADER.contains("lowest<=1e-4"));
         assert_eq!(
-            gpu::MARCH_SHADER.matches("for(var y=0;y<=1;y=y+1){for(var x=0;x<=1;x=x+1){").count(),
+            gpu::MARCH_SHADER
+                .matches("for(var y=0;y<=1;y=y+1){for(var x=0;x<=1;x=x+1){")
+                .count(),
             2,
             "static and dynamic maps must use the same smooth four-tap footprint"
         );
         assert_eq!(
-            gpu::MARCH_SHADER.matches("return vec3<f32>(0.0,0.0,0.0);").count(),
+            gpu::MARCH_SHADER
+                .matches("return vec3<f32>(0.0,0.0,0.0);")
+                .count(),
             2,
             "samples outside valid visibility-map coverage must not assume unoccluded light"
         );
@@ -1616,15 +1619,21 @@ mod tests {
             "visibility filtering uses the stable local range without a checkerboard penalty"
         );
         assert_eq!(
-            gpu::MARCH_SHADER.matches("let sharp=vis*mix(0.08,1.0,edge_support);").count(),
+            gpu::MARCH_SHADER
+                .matches("let sharp=vis*mix(0.08,1.0,edge_support);")
+                .count(),
             2
         );
         assert_eq!(
-            gpu::MARCH_SHADER.matches("let mid=vis*mix(0.03,1.0,edge_support);").count(),
+            gpu::MARCH_SHADER
+                .matches("let mid=vis*mix(0.03,1.0,edge_support);")
+                .count(),
             2
         );
         assert_eq!(
-            gpu::MARCH_SHADER.matches("let broad=vis*edge_support;").count(),
+            gpu::MARCH_SHADER
+                .matches("let broad=vis*edge_support;")
+                .count(),
             2
         );
         assert!(gpu::MARCH_SHADER.contains("mix(0.08,1.0,edge_support)"));
@@ -1670,16 +1679,18 @@ mod tests {
         assert!(gpu::MARCH_SHADER.contains("let primary_weight=mix(0.76,0.62,softening)"));
         assert!(gpu::MARCH_SHADER.contains("lunar_illumination*("));
         assert_eq!(
-            gpu::MARCH_SHADER.matches("var static_data=vec3<f32>(0.0,0.0,0.0);").count(),
+            gpu::MARCH_SHADER
+                .matches("var static_data=vec3<f32>(0.0,0.0,0.0);")
+                .count(),
             2,
             "both celestial sources fail closed when their map is unavailable"
         );
-        assert!(gpu::MARCH_SHADER.contains(
-            "if(p.flags.y!=0u){static_data=static_visibility(sun_map"
-        ));
-        assert!(gpu::MARCH_SHADER.contains(
-            "if(p.flags.z!=0u){static_data=static_visibility(moon_map"
-        ));
+        assert!(
+            gpu::MARCH_SHADER.contains("if(p.flags.y!=0u){static_data=static_visibility(sun_map")
+        );
+        assert!(
+            gpu::MARCH_SHADER.contains("if(p.flags.z!=0u){static_data=static_visibility(moon_map")
+        );
         assert!(gpu::MARCH_SHADER.contains("if(p.flags.x!=0u&&p.flags.y!=0u)"));
         assert!(gpu::MARCH_SHADER.contains("if(p.flags.x!=0u&&p.flags.z!=0u)"));
         assert!(gpu::MARCH_SHADER.contains("sun_scattering*1.10"));
@@ -1805,7 +1816,10 @@ mod tests {
         let (resolved_native, native_fallback) =
             resolve_sun_source(true, native, false, fallback, 1.0)
                 .expect("the native daytime Sun must remain enabled");
-        assert!(!native_fallback, "native Sun tracking remains authoritative");
+        assert!(
+            !native_fallback,
+            "native Sun tracking remains authoritative"
+        );
         assert!(resolved_native.distance(native) < 1.0e-6);
 
         let (resolved_fallback, used_fallback) =
@@ -1868,7 +1882,9 @@ mod tests {
         assert!((filtered(0.5, 0.6) - 0.3).abs() < 1.0e-6);
         let samples = [0.0, 0.1, 0.25, 0.5, 0.75, 0.9, 1.0].map(|blocked| filtered(blocked, 1.0));
         assert!(samples.windows(2).all(|pair| pair[1] <= pair[0]));
-        assert!(samples.windows(2).all(|pair| (pair[1] - pair[0]).abs() <= 0.25));
+        assert!(samples
+            .windows(2)
+            .all(|pair| (pair[1] - pair[0]).abs() <= 0.25));
     }
 
     #[test]
