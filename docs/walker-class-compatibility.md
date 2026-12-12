@@ -132,6 +132,18 @@ independently authenticated executable versions.
   The action row preserves the SMD action name. This is a post-fix measurement,
   not merely the original false-match diagnosis.
 
+  The accompanying problem-assets sidecar independently validates the mismatch
+  with raw bytes. The selected `武侠女` body ECM points to its base SMD; its BON
+  is v6 with 41 bones and 41 joints (38 hooks), and its body SKI is v8 with a
+  41-joint BON-size hint. All 16 captured rejected clips (the export cap for
+  this rig) are structurally complete STCK v2 files; each contains 139 bone
+  tracks with IDs 0–138. Therefore 98 IDs (41–138) are outside the base
+  41-joint skeleton's valid range. This is not a filename-only distinction:
+  the sampled payloads are internally consistent with the 139-joint
+  `武侠女ex` sibling reported by the diagnostic scan and cannot be used by the
+  base rig. The 16 samples are illustrative, not a complete raw dump of all
+  778 rejected actions.
+
 - **Catalogue-dependent equipment:** the newly supplied v10 (`1.3.1`) raw
   binary now passes a complete 119-section walk to exact EOF, including 3,325
   `TALK_PROC` entries and the serialized 68-byte `SKILLTOME_SUB_TYPE` and
