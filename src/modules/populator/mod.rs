@@ -18,6 +18,7 @@ mod archive;
 mod data;
 mod draw;
 mod nameplate;
+mod server_import;
 
 pub use nameplate::install_client_cjk;
 mod patrol;
@@ -1048,11 +1049,19 @@ impl Live {
     }
 }
 
-/// The shipped client placement records have no per-instance facing. Keep the
-/// model's authored forward direction until server-authored yaw data is
-/// available; invented per-record rotations make existing NPCs face randomly.
-fn initial_yaw(_spawn: &Spawn) -> f32 {
-    0.0
+/// Client task-NPC records have no per-instance facing. Imported server
+/// placements carry an area direction vector; only those records rotate from
+/// it, while client-authored records keep the model's original forward axis.
+fn initial_yaw(spawn: &Spawn) -> f32 {
+    let Some(direction) = spawn.direction else {
+        return 0.0;
+    };
+    let direction = Vec3::new(direction[0], 0.0, direction[2]);
+    if direction.length_squared() < 1e-8 {
+        0.0
+    } else {
+        patrol::yaw_towards(direction)
+    }
 }
 
 /// Model-to-world matrix with the actor's local `+Z` as forward, matching
@@ -1115,13 +1124,29 @@ fn spot_height(
         .unwrap_or(terrain)
 }
 
+fn resolved_spawn_height(
+    spawn: &Spawn,
+    anchor: [f32; 2],
+    terrain: f32,
+    floors: Option<&dyn FloorSource>,
+    enabled: bool,
+) -> f32 {
+    let height = spot_height(spawn.height, anchor, terrain, floors, enabled);
+    let height = if spawn.clamp_height_to_terrain {
+        height.max(terrain)
+    } else {
+        height
+    };
+    height + spawn.height_offset
+}
+
 fn stand_height(
     spawn: &Spawn,
     terrain: f32,
     floors: Option<&dyn FloorSource>,
     enabled: bool,
 ) -> f32 {
-    spot_height(spawn.height, spawn.anchor, terrain, floors, enabled)
+    resolved_spawn_height(spawn, spawn.anchor, terrain, floors, enabled)
 }
 
 /// Where one placement ends up, and what had to be done to get it there.
@@ -1156,7 +1181,7 @@ fn resolve_placement(
 ) -> Placement {
     let anchor = spawn.anchor;
     let terrain = map.ground(anchor[0], anchor[1]);
-    let height = spot_height(spawn.height, anchor, terrain, floors, stand_on_objects);
+    let height = resolved_spawn_height(spawn, anchor, terrain, floors, stand_on_objects);
     let mut placement = Placement {
         position: Vec3::new(anchor[0], height, anchor[1]),
         on_floor: spawn.height.is_none() && height > terrain + 0.5,
@@ -1174,7 +1199,7 @@ fn resolve_placement(
     // ground under it than half inside the wall, but only when that ground is
     // within reach: a bridge deck is never traded for the river bed.
     if spawn.height.is_none() && (placement.position.y - terrain).abs() <= WALL_RING_LIFT {
-        let ground = Vec3::new(anchor[0], terrain, anchor[1]);
+        let ground = Vec3::new(anchor[0], terrain + spawn.height_offset, anchor[1]);
         if !floors.solid_at(ground, WALL_PROBE) {
             return Placement {
                 position: ground,
@@ -1190,13 +1215,8 @@ fn resolve_placement(
             let x = anchor[0] + angle.cos() * ring;
             let z = anchor[1] + angle.sin() * ring;
             let terrain = map.ground(x, z);
-            let height = spot_height(
-                spawn.height,
-                [x, z],
-                terrain,
-                Some(floors),
-                stand_on_objects,
-            );
+            let height =
+                resolved_spawn_height(spawn, [x, z], terrain, Some(floors), stand_on_objects);
             if (height - placement.position.y).abs() > WALL_RING_LIFT {
                 continue;
             }
@@ -2015,6 +2035,9 @@ fn build_live_world_spawn(
                 model: template.model.clone(),
                 anchor: [start.x, start.z],
                 height: None,
+                height_offset: 0.0,
+                clamp_height_to_terrain: false,
+                direction: None,
                 task_count: 0,
                 route: None,
             },
@@ -2168,7 +2191,7 @@ pub struct Populator {
     live_world_radius: f32,
     live_world_residents_per_zone: usize,
     population: Option<Population>,
-    /// The immutable client-authored prefix of `population.spawns`.
+    /// The immutable prefix of client and selected-server authored placements.
     authored_spawn_count: usize,
     /// Preserve any authored route table when removing generated residents.
     authored_route_count: usize,
@@ -2246,6 +2269,12 @@ pub struct Populator {
     /// The client's own overhead-name font, read from `configs/fonts.txt` and
     /// handed to the host's egui context on first use.
     name_font: Option<NameFont>,
+    /// Explicit server release selected for placements; empty means client-only.
+    placement_version: String,
+    available_placement_versions: Vec<String>,
+    server_config_path: String,
+    server_release_label: String,
+    server_import_status: Option<String>,
 }
 
 impl Default for Populator {
@@ -2306,6 +2335,11 @@ impl Default for Populator {
             playback_millis_remainder: 0.,
             stream_cache: None,
             name_font: None,
+            placement_version: String::new(),
+            available_placement_versions: Vec::new(),
+            server_config_path: String::new(),
+            server_release_label: String::new(),
+            server_import_status: None,
         }
     }
 }
@@ -2316,12 +2350,15 @@ impl Populator {
             Ok(zones) => (zones, None),
             Err(error) => (Vec::new(), Some(error)),
         };
+        let placement_root = server_import::placement_store_root();
+        let placement_version = server_import::load_selected_release(&placement_root);
         Self {
             element,
             map_dir,
             map: Some(map),
             city_zones,
             city_zone_error,
+            placement_version,
             ..Self::default()
         }
     }
@@ -2568,10 +2605,12 @@ impl Populator {
                     })
                     .count();
                 format!(
-                    "{} client-placed NPCs ({} records total, {} server-placed): {} actors in range, {} drawn{}",
-                    self.authored_spawn_count,
+                    "{} client NPCs, {} server NPCs, {} server monsters ({} source records, {} unresolved): {} actors in range, {} drawn{}",
+                    self.authored_spawn_count.saturating_sub(population.server_npc_placements + population.server_monster_placements),
+                    population.server_npc_placements,
+                    population.server_monster_placements,
                     self.authored_spawn_count + population.unplaced + population.skipped,
-                    population.unplaced,
+                    population.server_unresolved_templates,
                     in_range,
                     self.live.len(),
                     if self.live_world {
@@ -2636,10 +2675,26 @@ impl Populator {
             return;
         }
         if self.population.is_none() && self.load_error.is_none() {
-            match Population::open(&self.element) {
-                Ok(population) => {
+            let selected_release = self.placement_version.clone();
+            let release_dir = if selected_release.is_empty() {
+                None
+            } else {
+                server_import::find_release_dir(&selected_release)
+            };
+            let missing_release = !selected_release.is_empty() && release_dir.is_none();
+            match Population::open_with_server(&self.element, &self.map_dir, release_dir.as_deref())
+            {
+                Ok(mut population) => {
+                    if missing_release {
+                        let message = format!(
+                            "Selected placement release {} is not installed. Client placements are shown; no other server release was substituted.",
+                            selected_release
+                        );
+                        population.mob_placement = message.clone();
+                        population.provenance.push(message);
+                    }
                     eprintln!(
-                        "Populator: {} client-placed NPCs, {} server-placed records, {} skipped",
+                        "Populator: {} client/server placements, {} task NPCs without client positions, {} unresolved templates",
                         population.spawns.len(),
                         population.unplaced,
                         population.skipped
@@ -3813,6 +3868,154 @@ impl Populator {
         ui.label(egui::RichText::new(self.status()).small().weak());
         ui.separator();
 
+        ui.heading("Use following placements");
+        let placement_root = server_import::placement_store_root();
+        match server_import::available_releases(&placement_root) {
+            Ok(versions) => {
+                self.available_placement_versions = versions;
+                if !self.placement_version.is_empty()
+                    && !self
+                        .available_placement_versions
+                        .iter()
+                        .any(|version| version == &self.placement_version)
+                {
+                    self.placement_version.clear();
+                    if let Err(error) = server_import::save_selected_release(&placement_root, "") {
+                        self.server_import_status = Some(format!(
+                            "Could not clear missing placement selection: {error}"
+                        ));
+                    } else {
+                        self.server_import_status = Some("The previously selected placement release is no longer installed; using client placements only.".into());
+                    }
+                    self.reload_pending = true;
+                }
+            }
+            Err(error) => {
+                self.server_import_status = Some(format!(
+                    "Could not scan installed placement datasets: {error}"
+                ));
+            }
+        }
+        let selected_label = if self.placement_version.is_empty() {
+            "Client placements only"
+        } else {
+            self.placement_version.as_str()
+        };
+        egui::ComboBox::from_id_source("populator-placement-release")
+            .selected_text(selected_label)
+            .show_ui(ui, |ui| {
+                if ui
+                    .selectable_label(self.placement_version.is_empty(), "Client placements only")
+                    .clicked()
+                {
+                    self.placement_version.clear();
+                    if let Err(error) = server_import::save_selected_release(&placement_root, "") {
+                        self.server_import_status =
+                            Some(format!("Could not save placement selection: {error}"));
+                    }
+                    self.reload_pending = true;
+                }
+                for version in self.available_placement_versions.clone() {
+                    if ui
+                        .selectable_label(self.placement_version == version, &version)
+                        .clicked()
+                    {
+                        self.placement_version = version;
+                        if let Err(error) = server_import::save_selected_release(
+                            &placement_root,
+                            &self.placement_version,
+                        ) {
+                            self.server_import_status =
+                                Some(format!("Could not save placement selection: {error}"));
+                        }
+                        self.reload_pending = true;
+                    }
+                }
+            });
+        ui.label(
+            egui::RichText::new("Placement release is independent of the selected client build. Only converted datasets installed in this folder are listed; no other release is used as a fallback.")
+                .small().weak(),
+        );
+        ui.label("Server config folder (the folder containing map folders):");
+        ui.text_edit_singleline(&mut self.server_config_path);
+        #[cfg(windows)]
+        if ui.button("Browse for server config folder...").clicked() {
+            match crate::windows_setup::choose_server_config() {
+                Ok(Some(path)) => self.server_config_path = path.to_string_lossy().into_owned(),
+                Ok(None) => {}
+                Err(error) => {
+                    self.server_import_status = Some(format!("Folder selection failed: {error}"))
+                }
+            }
+        }
+        ui.label("Server release label (for example 1.4.2):");
+        ui.text_edit_singleline(&mut self.server_release_label);
+        if ui.button("Convert server placement files").clicked() {
+            let source = Path::new(self.server_config_path.trim());
+            match server_import::import_config(source, &self.server_release_label, &placement_root)
+            {
+                Ok(report) => {
+                    self.available_placement_versions =
+                        server_import::available_releases(&placement_root).unwrap_or_default();
+                    self.placement_version = report.release_label.clone();
+                    self.reload_pending = true;
+                    let imported_spawns = report
+                        .maps
+                        .iter()
+                        .map(|map| map.spawns.len())
+                        .sum::<usize>();
+                    let imported_routes = report
+                        .maps
+                        .iter()
+                        .map(|map| map.routes.len())
+                        .sum::<usize>();
+                    let missing_paths = report
+                        .maps
+                        .iter()
+                        .map(|map| map.missing_paths.len())
+                        .sum::<usize>();
+                    let unresolved_server_templates = report
+                        .maps
+                        .iter()
+                        .flat_map(|map| map.spawns.iter())
+                        .filter(|spawn| spawn.model_fingerprint == 0)
+                        .count();
+                    let summary = format!(
+                        "Imported {} maps for {}: {} placements, {} patrol routes, {} missing route references, {} server templates missing from server elements.data. Output: {}",
+                        report.maps.len(),
+                        report.release_label,
+                        imported_spawns,
+                        imported_routes,
+                        missing_paths,
+                        unresolved_server_templates,
+                        report.output_dir.display()
+                    );
+                    self.server_import_status = Some(
+                        match server_import::save_selected_release(
+                            &placement_root,
+                            &self.placement_version,
+                        ) {
+                            Ok(()) => summary,
+                            Err(error) => {
+                                format!("{summary} Selection could not be saved: {error}")
+                            }
+                        },
+                    );
+                }
+                Err(error) => self.server_import_status = Some(format!("Import failed: {error}")),
+            }
+        }
+        if let Some(status) = &self.server_import_status {
+            ui.label(egui::RichText::new(status).small().color(
+                if status.starts_with("Import failed") {
+                    egui::Color32::LIGHT_RED
+                } else {
+                    egui::Color32::LIGHT_GREEN
+                },
+            ));
+        }
+        ui.separator();
+
         ui.heading("Real population");
         let mut go_to_nearest = false;
         match (&self.population, &self.load_error) {
@@ -3820,12 +4023,11 @@ impl Populator {
                 ui.colored_label(egui::Color32::LIGHT_RED, error);
             }
             (Some(population), None) => {
-                let npcs = self.authored_spawn_count;
-                let monsters = population
-                    .spawns
-                    .iter()
-                    .filter(|spawn| spawn.kind == TemplateKind::Monster)
-                    .count();
+                let client_npcs = self.authored_spawn_count.saturating_sub(
+                    population.server_npc_placements + population.server_monster_placements,
+                );
+                let server_npcs = population.server_npc_placements;
+                let server_monsters = population.server_monster_placements;
                 let linked = population
                     .spawns
                     .iter()
@@ -3833,12 +4035,12 @@ impl Populator {
                     .count();
                 let records = self.authored_spawn_count + population.unplaced + population.skipped;
                 ui.label(format!(
-                    "{npcs} client-placed NPCs, {monsters} monster placements, {linked} with task links, {} server-placed, {} skipped",
-                    population.unplaced, population.skipped
+                    "{client_npcs} client-placed NPCs, {server_npcs} server NPCs, {server_monsters} server monsters, {linked} task-linked; {} task NPCs have no client position, {} templates unresolved",
+                    population.unplaced, population.server_unresolved_templates
                 ));
                 ui.label(
                     egui::RichText::new(format!(
-                        "task_npc.data: {} bytes, timestamp 0x{:08x}, {records} records",
+                        "task_npc.data: {} bytes, timestamp 0x{:08x}, {records} combined source records",
                         population.table_size, population.table_timestamp
                     ))
                     .small()
@@ -3877,7 +4079,7 @@ impl Populator {
                     ui.colored_label(
                         egui::Color32::from_rgb(240, 190, 80),
                         format!(
-                            "Nothing is placed within {:.0} units of the camera. {server_placed:.0}% of this table is server-placed, and the client's own placements cluster in towns: widen the spawn distance, or use the button below.",
+                            "Nothing is placed within {:.0} units of the camera. {server_placed:.0}% of task_npc.data entries have no client position; use a matching server placement release for those NPCs and monsters.",
                             self.settings.spawn_distance
                         ),
                     );
@@ -4064,6 +4266,9 @@ mod tests {
             model: "models/npcs/npc/男npc4/男npc4.ecm".into(),
             anchor: [-1571., 2184.],
             height,
+            height_offset: 0.0,
+            clamp_height_to_terrain: false,
+            direction: None,
             task_count: 12,
             route: None,
         }
@@ -5469,6 +5674,27 @@ mod tests {
         };
         assert_eq!(initial_yaw(&a), 0.0);
         assert_eq!(initial_yaw(&b), 0.0);
+    }
+
+    #[test]
+    fn imported_server_direction_controls_actor_yaw() {
+        let mut spawn = spawn(None);
+        spawn.direction = Some([1.0, 0.0, 0.0]);
+        assert!((initial_yaw(&spawn) - std::f32::consts::FRAC_PI_2).abs() < 1e-6);
+        spawn.direction = Some([0.0, 99.0, -1.0]);
+        assert!(initial_yaw(&spawn).abs() < 1e-6);
+    }
+
+    #[test]
+    fn server_ground_offset_is_applied_after_terrain_resolution() {
+        let mut ground_spawn = spawn(None);
+        ground_spawn.height_offset = 0.75;
+        assert!((stand_height(&ground_spawn, 12.0, None, false) - 12.75).abs() < 1e-6);
+        let mut box_spawn = spawn(Some(30.0));
+        box_spawn.height_offset = 0.0;
+        box_spawn.clamp_height_to_terrain = true;
+        assert!((stand_height(&box_spawn, 40.0, None, false) - 40.0).abs() < 1e-6);
+        assert!((stand_height(&box_spawn, 20.0, None, false) - 30.0).abs() < 1e-6);
     }
 
     #[test]
