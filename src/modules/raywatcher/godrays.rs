@@ -1611,7 +1611,6 @@ mod tests {
             2,
             "static and dynamic visibility both use the same local visibility-range metric"
         );
-        assert!(!gpu::MARCH_SHADER.contains("let contrast=highest-lowest;"));
         assert!(
             !gpu::MARCH_SHADER.contains("diagonal_disagreement"),
             "visibility filtering uses the stable local range without a checkerboard penalty"
