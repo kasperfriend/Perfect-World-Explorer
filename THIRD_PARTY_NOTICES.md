@@ -251,3 +251,26 @@ print exactly which names were found):
 - The game client, its DLLs, archives, extracted assets and derived caches
   are **not** included in, or redistributable as part of, this project.
 - `Modules/Walker` and `Modules/Populator` are part of this project (GPL-2.0).
+
+
+## Perfect World elements.data layout metadata
+
+The v7, v156 and v159 table sizes and selected field offsets in
+`src/modules/designer/elements_layout.rs` are adapted from the independently
+validated layouts in `mur1ll0/pw-universal-server`.
+
+- Copyright: Copyright (c) 2026 Murillo Andre Maleski
+- License: MIT
+- License text: `licenses/pw-universal-server-MIT.txt`
+
+The Walker-specific parser implementation is original to this repository.
+
+## DataTranslator layout metadata
+
+The compact `elements.data` schemas in `src/modules/designer/elements_layouts*.tsv` include the DataTranslator revision set derived from the configuration files in [Kn1fe/DataTranslator](https://github.com/Kn1fe/DataTranslator), distributed under the Apache License, Version 2.0.
+
+The v268 and v402 table metadata was cross-checked against the version-specific community `.cfg` definitions maintained in [ipasetto/MyAceEditor](https://github.com/ipasetto/MyAceEditor/tree/main/PerfectWorld/cfg). The v585 file uses the corresponding later table sequence only to locate its 437 MPPC list blocks; Walker's selected catalogue field offsets and record sizes are checked against the supplied v585 raw binary. Tables not consumed by Walker remain opaque in that schema. No MyAceEditor parser code or game client assets are copied into this repository.
+
+The imported metadata is limited to table order, serialized list format, per-table skip lengths, record sizes where validated, and the offsets/types of fields consumed by Walker. The Rust parser and MPPC decoder in this repository are independently implemented; DataTranslator or MyAceEditor source code is not copied.
+
+The full Apache-2.0 license is included at `licenses/DataTranslator-APACHE-2.0.txt`.

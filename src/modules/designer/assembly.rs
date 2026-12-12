@@ -162,7 +162,9 @@ pub struct TravelAnimation {
 pub struct Character {
     pub design: CharacterDesign,
     pub body: ModelAsset,
-    pub face: ModelAsset,
+    /// Separate CECFace rig. Some newer clients place all head geometry in the
+    /// body skin and ship no separate BON/SKI face package.
+    pub face: Option<ModelAsset>,
     pub weapons: Vec<WeaponModel>,
     pub flight: Option<FlightModel>,
     pub mount: Option<MountModel>,
@@ -173,14 +175,14 @@ pub struct Character {
     pub warnings: Vec<String>,
     body_scales: Vec<BoneScale>,
     face_controls: Vec<BoneControl>,
-    body_head: usize,
-    face_neck: usize,
-    original_neck: Mat4,
+    body_head: Option<usize>,
+    face_neck: Option<usize>,
+    original_neck: Option<Mat4>,
 }
 
 pub struct CharacterPose {
     pub body: Pose,
-    pub face: Pose,
+    pub face: Option<Pose>,
     pub weapons: Vec<Pose>,
     pub flight: Option<Pose>,
     pub mount: Option<Pose>,
@@ -209,8 +211,10 @@ impl Character {
             .contains(&design.customize.body_id)
         {
             return Err(format!(
-                "body ID {} does not have a complete authentic body/head/face set",
-                design.customize.body_id
+                "body ID {} is unavailable for {} {}: this client has no matching body ECM/SKI variant",
+                design.customize.body_id,
+                design.class.name(),
+                design.gender.name()
             ));
         }
         let mut warnings = Vec::new();
@@ -219,7 +223,13 @@ impl Character {
 
         let equipment = plan_equipment(&design, &assets.catalog)?;
         let body_path = design.class.body_model(design.gender);
-        let mut body = ModelAsset::load_without_skins_with(&body_path, |path| assets.read(path))?;
+        let (mut body, body_track_warnings) =
+            ModelAsset::load_without_skins_with_report(&body_path, |path| assets.read(path))?;
+        for warning in body_track_warnings {
+            warnings.push(format!(
+                "body animation unavailable: {warning}; that action will use the bind pose"
+            ));
+        }
 
         // SMD owns the skeleton/actions; CECPlayer replaces its skin slots.
         // Keep those native slots isolated rather than modifying shared skin
@@ -230,10 +240,33 @@ impl Character {
         let head_skin_path = design
             .class
             .head_skin(design.gender, design.customize.body_id);
-        let head_skin = load_skin(assets, &head_skin_path)?;
-        let head_mesh_count = head_skin.data.meshes.len();
-        let mut body_skins = vec![load_skin(assets, &body_skin_path)?, head_skin];
-        let mut body_skin_paths = vec![body_skin_path, head_skin_path];
+        let head_skin = if assets.contains(&head_skin_path) {
+            match load_skin(assets, &head_skin_path) {
+                Ok(skin) => Some(skin),
+                Err(error) => {
+                    warnings.push(format!(
+                        "separate head SKI {} could not be loaded: {error}; using the head geometry in its body skin",
+                        head_skin_path
+                    ));
+                    None
+                }
+            }
+        } else {
+            warnings.push(format!(
+                "{} has no separate head SKI {}; using the head geometry in its body skin",
+                design.class.name(),
+                head_skin_path
+            ));
+            None
+        };
+        let head_mesh_count = head_skin.as_ref().map_or(0, |skin| skin.data.meshes.len());
+        let head_skin_index = head_skin.as_ref().map(|_| 1usize);
+        let mut body_skins = vec![load_skin(assets, &body_skin_path)?];
+        let mut body_skin_paths = vec![body_skin_path];
+        if let Some(head_skin) = head_skin {
+            body_skin_paths.push(head_skin_path);
+            body_skins.push(head_skin);
+        }
         let mut diffuse_alpha_meshes = std::collections::HashSet::new();
         for part in &equipment {
             match load_skin(assets, &part.path) {
@@ -264,7 +297,12 @@ impl Character {
         body.model.skins = body_skin_paths;
         body.texture_overrides = HashMap::new();
         body.mesh_tints = HashMap::new();
-        body.hidden_meshes = (0..head_mesh_count).map(|mesh| (1, mesh)).collect();
+        body.hidden_meshes = match head_skin_index {
+            Some(skin) => (0..head_mesh_count).map(|mesh| (skin, mesh)).collect(),
+            // Without a separate head SKI there are no head-layer meshes to
+            // suppress; keep the body skin's own geometry visible.
+            None => std::collections::HashSet::new(),
+        };
         body.diffuse_alpha_meshes = diffuse_alpha_meshes;
         if let Some(base) = body.skins.first_mut() {
             // CECPlayer::LoadBodySkin's default body material override.
@@ -291,129 +329,183 @@ impl Character {
             }
         }
 
-        let face_bon = design
-            .class
-            .face_asset(design.gender, design.customize.body_id, "bon");
-        let face_ski = design
-            .class
-            .face_asset(design.gender, design.customize.body_id, "ski");
-        let mut face_model = ModelAsset::load_static_skins_with(
-            &face_bon,
-            std::slice::from_ref(&face_ski),
-            |path| assets.read(path),
-        )?;
-        let mut face_skins = FaceSkinSlots::default();
+        // Shared even when the client has no separate face rig: third-eye
+        // GFX metadata still belongs to the character design in body-only mode.
         let customized = &effective_design.customize.face;
-
-        if customized.id_hair_model != 0 {
-            match assets
-                .catalog
-                .hair_item(customized.id_hair_model as u32)
-                .cloned()
-            {
-                Some(item) => {
-                    if let Some(skin) = load_optional_face_skin(
-                        assets,
-                        &item.skin,
-                        &format!("hair model {}", item.id),
-                        &mut warnings,
-                    ) {
-                        let index = face_model.skins.len();
-                        face_model.model.skins.push(item.skin.clone());
-                        face_model.skins.push(skin);
-                        face_skins.hair = Some(index);
-                    }
-                }
-                None => warnings.push(format!(
-                    "hair model ID {} is absent from elements.data; no hair skin was added",
-                    customized.id_hair_model
-                )),
-            }
-        }
-        if design.gender == Gender::Male && customized.id_moustache_skin != 0 {
-            match assets
-                .catalog
-                .moustache_item(customized.id_moustache_skin as u32)
-                .cloned()
-            {
-                Some(item) => {
-                    if let Some(skin) = load_optional_face_skin(
-                        assets,
-                        &item.path,
-                        &format!("goatee skin {}", item.id),
-                        &mut warnings,
-                    ) {
-                        let index = face_model.skins.len();
-                        face_model.model.skins.push(item.path.clone());
-                        face_model.skins.push(skin);
-                        face_skins.goatee = Some(index);
-                    }
-                }
-                None => warnings.push(format!(
-                    "goatee skin ID {} is absent from elements.data; no goatee skin was added",
-                    customized.id_moustache_skin
-                )),
-            }
-        }
-        if design.gender == Gender::Male
-            && design.class != Class::Barbarian
-            && customized.id_faling_skin != 0
-        {
-            match assets
-                .catalog
-                .faling_item(customized.id_faling_skin as u32)
-                .cloned()
-            {
-                Some(item) => {
-                    if let Some(skin) = load_optional_face_skin(
-                        assets,
-                        &item.path,
-                        &format!("faling skin {}", item.id),
-                        &mut warnings,
-                    ) {
-                        let index = face_model.skins.len();
-                        face_model.model.skins.push(item.path.clone());
-                        face_model.skins.push(skin);
-                        face_skins.faling = Some(index);
-                    }
-                }
-                None => warnings.push(format!(
-                    "faling skin ID {} is absent from elements.data; no faling skin was added",
-                    customized.id_faling_skin
-                )),
-            }
-        }
-
+        let body_head = bone_index(&body.skeleton, "Bip01 Head");
+        let mut face_model = None;
+        let mut face_skins = FaceSkinSlots::default();
         let mut texture_stages = Vec::new();
-        apply_face_textures_and_colors(
-            &effective_design,
-            &face_skins,
-            &mut face_model,
-            assets,
-            &mut texture_stages,
-            &mut warnings,
-        )?;
+        let mut face_controls = Vec::new();
+        let mut face_neck = None;
+        let mut original_neck = None;
 
-        let face_config = FaceConfig::load(assets)?;
-        let face_resources = FaceResources::load(&effective_design, assets, &mut warnings);
-        let rig = face::evaluate_face(
-            &face_model.skeleton,
-            face_config,
-            &effective_design,
-            &face_resources,
-        )?;
-        let face_controls = rig
-            .controlled_bones()
-            .map(|(bone, matrix)| BoneControl { bone, matrix })
-            .collect::<Vec<_>>();
+        if assets.has_face_rig(design.class, design.gender, design.customize.body_id) {
+            if body_head.is_none() {
+                warnings.push(format!(
+                    "{} {} has separate face files but its body skeleton has no Bip01 Head attachment; rendering the body without a separate face",
+                    design.class.name(),
+                    design.gender.name()
+                ));
+            } else {
+                let face_result = (|| -> Result<
+                    (ModelAsset, FaceSkinSlots, Vec<FaceTextureStage>, Vec<BoneControl>, usize, Mat4),
+                    String,
+                > {
+                    let face_bon = design
+                        .class
+                        .face_asset(design.gender, design.customize.body_id, "bon");
+                    let face_ski = design
+                        .class
+                        .face_asset(design.gender, design.customize.body_id, "ski");
+                    let mut face_model = ModelAsset::load_static_skins_with(
+                        &face_bon,
+                        std::slice::from_ref(&face_ski),
+                        |path| assets.read(path),
+                    )?;
+                    let mut face_skins = FaceSkinSlots::default();
 
-        let body_head = bone_index(&body.skeleton, "Bip01 Head")
-            .ok_or("body skeleton has no Bip01 Head attachment bone")?;
-        let face_neck = bone_index(&face_model.skeleton, "脖子对齐")
-            .ok_or("face skeleton has no 脖子对齐 attachment bone")?;
-        let original_neck = Mat4::from_cols_array(&face_model.skeleton.bones[face_neck].relative);
-        if !original_neck.is_finite() || !original_neck.inverse().is_finite() {
-            return Err("non-invertible/non-finite native neck attachment matrix".into());
+                    if customized.id_hair_model != 0 {
+                        match assets
+                            .catalog
+                            .hair_item(customized.id_hair_model as u32)
+                            .cloned()
+                        {
+                            Some(item) => {
+                                if let Some(skin) = load_optional_face_skin(
+                                    assets,
+                                    &item.skin,
+                                    &format!("hair model {}", item.id),
+                                    &mut warnings,
+                                ) {
+                                    let index = face_model.skins.len();
+                                    face_model.model.skins.push(item.skin.clone());
+                                    face_model.skins.push(skin);
+                                    face_skins.hair = Some(index);
+                                }
+                            }
+                            None => warnings.push(format!(
+                                "hair model ID {} is absent from elements.data; no hair skin was added",
+                                customized.id_hair_model
+                            )),
+                        }
+                    }
+                    if design.gender == Gender::Male && customized.id_moustache_skin != 0 {
+                        match assets
+                            .catalog
+                            .moustache_item(customized.id_moustache_skin as u32)
+                            .cloned()
+                        {
+                            Some(item) => {
+                                if let Some(skin) = load_optional_face_skin(
+                                    assets,
+                                    &item.path,
+                                    &format!("goatee skin {}", item.id),
+                                    &mut warnings,
+                                ) {
+                                    let index = face_model.skins.len();
+                                    face_model.model.skins.push(item.path.clone());
+                                    face_model.skins.push(skin);
+                                    face_skins.goatee = Some(index);
+                                }
+                            }
+                            None => warnings.push(format!(
+                                "goatee skin ID {} is absent from elements.data; no goatee skin was added",
+                                customized.id_moustache_skin
+                            )),
+                        }
+                    }
+                    if design.gender == Gender::Male
+                        && design.class != Class::Barbarian
+                        && customized.id_faling_skin != 0
+                    {
+                        match assets
+                            .catalog
+                            .faling_item(customized.id_faling_skin as u32)
+                            .cloned()
+                        {
+                            Some(item) => {
+                                if let Some(skin) = load_optional_face_skin(
+                                    assets,
+                                    &item.path,
+                                    &format!("faling skin {}", item.id),
+                                    &mut warnings,
+                                ) {
+                                    let index = face_model.skins.len();
+                                    face_model.model.skins.push(item.path.clone());
+                                    face_model.skins.push(skin);
+                                    face_skins.faling = Some(index);
+                                }
+                            }
+                            None => warnings.push(format!(
+                                "faling skin ID {} is absent from elements.data; no faling skin was added",
+                                customized.id_faling_skin
+                            )),
+                        }
+                    }
+
+                    let mut texture_stages = Vec::new();
+                    apply_face_textures_and_colors(
+                        &effective_design,
+                        &face_skins,
+                        &mut face_model,
+                        assets,
+                        &mut texture_stages,
+                        &mut warnings,
+                    )?;
+
+                    let face_config = FaceConfig::load(assets)?;
+                    let face_resources = FaceResources::load(&effective_design, assets, &mut warnings);
+                    let rig = face::evaluate_face(
+                        &face_model.skeleton,
+                        face_config,
+                        &effective_design,
+                        &face_resources,
+                    )?;
+                    let face_controls = rig
+                        .controlled_bones()
+                        .map(|(bone, matrix)| BoneControl { bone, matrix })
+                        .collect::<Vec<_>>();
+
+
+                    let face_neck = bone_index(&face_model.skeleton, "脖子对齐")
+                        .ok_or("face skeleton has no 脖子对齐 attachment bone")?;
+                    let original_neck =
+                        Mat4::from_cols_array(&face_model.skeleton.bones[face_neck].relative);
+                    if !original_neck.is_finite() || !original_neck.inverse().is_finite() {
+                        return Err("non-invertible/non-finite native neck attachment matrix".into());
+                    }
+                    Ok((
+                        face_model,
+                        face_skins,
+                        texture_stages,
+                        face_controls,
+                        face_neck,
+                        original_neck,
+                    ))
+                })();
+
+                match face_result {
+                    Ok((model, skins, stages, controls, neck, original)) => {
+                        face_model = Some(model);
+                        face_skins = skins;
+                        texture_stages = stages;
+                        face_controls = controls;
+                        face_neck = Some(neck);
+                        original_neck = Some(original);
+                    }
+                    Err(error) => warnings.push(format!(
+                        "separate face rig unavailable: {error}; rendering the body's own head geometry instead"
+                    )),
+                }
+            }
+        } else {
+            warnings.push(format!(
+                "{} {} has no separate face BON/SKI for body {}; rendering the body's own head geometry",
+                design.class.name(),
+                design.gender.name(),
+                design.customize.body_id
+            ));
         }
         let body_scales = body_scales(&body.skeleton, &design);
 
@@ -425,7 +517,7 @@ impl Character {
                 .cloned()
                 .ok_or_else(|| {
                     format!(
-                        "weapon ID {} is absent from PW 1.4.2 elements.data",
+                        "weapon ID {} is absent from the loaded elements.data catalogue",
                         design.equipment.weapon
                     )
                 })?;
@@ -472,7 +564,7 @@ impl Character {
                 .cloned()
                 .ok_or_else(|| {
                     format!(
-                        "flight item {} is absent from PW 1.4.2 elements.data",
+                        "flight item {} is absent from the loaded elements.data catalogue",
                         design.equipment.flight
                     )
                 })?;
@@ -535,11 +627,11 @@ impl Character {
                 .cloned()
                 .ok_or_else(|| {
                     format!(
-                        "mount {} is absent from PW 1.4.2 Ride-pet records",
+                        "mount {} is absent from the loaded client's Ride-pet records",
                         design.equipment.mount
                     )
                 })?;
-            if item.class_mask & design.class.bit() == 0 {
+            if !item.allows_class_id(design.class.index() as u32) {
                 return Err(format!(
                     "mount {} does not allow {}",
                     item.id,
@@ -552,9 +644,15 @@ impl Character {
             // CECPlayer::LoadPetModel loads the rig with LSF_NOSKIN, then
             // attaches the SKI obtained by changing the ECM extension. It also
             // uses the armor-reflection replacement shader for the pet.
-            let mut asset =
-                ModelAsset::load_without_skins_with(&item.model, |path| assets.read(path))
+            let (mut asset, track_warnings) =
+                ModelAsset::load_without_skins_with_report(&item.model, |path| assets.read(path))
                     .map_err(|error| format!("mount {} ({}): {error}", item.id, item.model))?;
+            for warning in track_warnings {
+                warnings.push(format!(
+                    "mount {} animation unavailable: {warning}; that action will use the bind pose",
+                    item.id
+                ));
+            }
             let skin_path = ecmodel::normalize(&item.model)
                 .rsplit_once('.')
                 .map(|(stem, _)| format!("{stem}.ski"))
@@ -647,14 +745,21 @@ impl Character {
                         .tracks
                         .get(action)
                         .ok_or("character action index out of range")?;
-                    let tracks = match set {
+                    let tracks: &[crate::animation::BoneTrack] = match set {
                         Some(tracks) => &tracks.tracks,
-                        None if !self.body.skeleton.embedded_tracks.is_empty() => {
+                        None if self
+                            .body
+                            .model
+                            .actions
+                            .get(action)
+                            .is_some_and(|clip| clip.track_file.is_empty())
+                            && !self.body.skeleton.embedded_tracks.is_empty() =>
+                        {
                             &self.body.skeleton.embedded_tracks
                         }
-                        None => {
-                            return Err("character action has no external or embedded tracks".into())
-                        }
+                        // A missing external clip follows native player
+                        // behavior: keep the character drawable in its bind pose.
+                        None => &[],
                     };
                     (tracks, seconds)
                 }
@@ -687,21 +792,32 @@ impl Character {
             world
         };
         let body = evaluate_body(body_world)?;
-        // CECFace::Tick: InverseTM(originalNeck) * headAbsolute.
-        // All matrices here are transposed native matrices, so reverse the
-        // product. There is no body-bind/head-inverse term in the native code.
-        let face_world = body.absolute[self.body_head] * self.original_neck.inverse();
-        if !face_world.is_finite() {
-            return Err("non-finite face attachment transform".into());
-        }
-        let face = pose::evaluate_controlled(
-            &self.face.skeleton,
-            &[],
-            0.0,
-            face_world,
-            &self.face_controls,
-            &[],
-        )?;
+        // CECFace is a separate optional rig. Newer clients can provide a
+        // complete body ECM/SKI without the head/face BON/SKI package.
+        let face = match (&self.face, self.body_head, self.original_neck) {
+            (Some(face_model), Some(body_head), Some(original_neck)) => {
+                let head = body
+                    .absolute
+                    .get(body_head)
+                    .ok_or("character head bone is outside the body pose")?;
+                // CECFace::Tick: InverseTM(originalNeck) * headAbsolute.
+                // Matrices are transposed native matrices, so reverse product.
+                let face_world = *head * original_neck.inverse();
+                if !face_world.is_finite() {
+                    return Err("non-finite face attachment transform".into());
+                }
+                Some(pose::evaluate_controlled(
+                    &face_model.skeleton,
+                    &[],
+                    0.0,
+                    face_world,
+                    &self.face_controls,
+                    &[],
+                )?)
+            }
+            (None, _, _) => None,
+            _ => return Err("separate face rig has incomplete body attachment data".into()),
+        };
         let mut weapon_poses = Vec::with_capacity(self.weapons.len());
         for weapon in &self.weapons {
             let parent = model_asset::hook_matrix(&self.body.skeleton, &body, weapon.hook)?;
@@ -754,7 +870,12 @@ impl Character {
             return Err("weapon pose count does not match the assembled character".into());
         }
         let body = self.body.meshes_from_pose(&pose.body)?;
-        let face = self.face.meshes_from_pose(&pose.face)?;
+        let face = match (&self.face, &pose.face) {
+            (Some(model), Some(pose)) => model.meshes_from_pose(pose)?,
+            (None, None) => Vec::new(),
+            (Some(_), None) => return Err("separate face asset has no evaluated face pose".into()),
+            (None, Some(_)) => return Err("face pose exists without a separate face asset".into()),
+        };
         let weapons = if pose.travel == TravelState::Mounted {
             // CECPlayer hides hand weapons while riding.
             Vec::new()
@@ -784,7 +905,7 @@ impl Character {
         })
     }
 
-    pub fn face_neck_bone(&self) -> usize {
+    pub fn face_neck_bone(&self) -> Option<usize> {
         self.face_neck
     }
 }
@@ -1170,7 +1291,7 @@ fn choice_base_high(texture: FaceTexture) -> TextureChoice {
 fn native_face_texture(class: Class, path: &str) -> String {
     let path = ecmodel::normalize(path);
     // CECFace::ChangeFaceTexture selects the `rw_` face texture for Monk and
-    // Ghost (and for later classes not present in this PW 1.4.2 catalog).
+    // Ghost (and for later classes not represented by the current Class enum).
     if !matches!(class, Class::Psychic | Class::Assassin) {
         return path;
     }
@@ -1521,7 +1642,7 @@ mod tests {
         }
         let mut assets = Assets::open(element).unwrap();
         let mut evaluated = 0;
-        for class in Class::ALL {
+        for class in Class::ALL.into_iter().take(8) {
             for gender in Gender::ALL {
                 if !class.allows(gender) {
                     continue;
@@ -1560,9 +1681,19 @@ mod tests {
                     class.name(),
                     gender.name()
                 );
-                let expected =
-                    pose.body.absolute[character.body_head] * character.original_neck.inverse();
-                let actual = pose.face.model.to_cols_array();
+                let body_head = character
+                    .body_head
+                    .expect("test fixture has a body head bone");
+                let original_neck = character
+                    .original_neck
+                    .expect("test fixture has a separate face rig");
+                let expected = pose.body.absolute[body_head] * original_neck.inverse();
+                let actual = pose
+                    .face
+                    .as_ref()
+                    .expect("test fixture has a separate face rig")
+                    .model
+                    .to_cols_array();
                 let expected = expected.to_cols_array();
                 assert!(
                     actual
@@ -1639,7 +1770,10 @@ mod tests {
                 .face_texture(design.customize.face.id_moustache_tex as u32)
                 .map(|texture| texture.high.clone());
             let character = Character::assemble(design, &mut assets).unwrap();
-            let face = &character.face;
+            let face = character
+                .face
+                .as_ref()
+                .expect("test fixture has a separate face rig");
             for part in [0, 4] {
                 let name = format!("model人脸_{part}");
                 let (mesh, _) = face.skins[character.face_skins.face]
@@ -1710,7 +1844,7 @@ mod tests {
         }
         let mut assets = Assets::open(element).unwrap();
         let mut evaluated = 0;
-        for class in Class::ALL {
+        for class in Class::ALL.into_iter().take(8) {
             for gender in Gender::ALL {
                 if !class.allows(gender) {
                     continue;
@@ -1720,7 +1854,10 @@ mod tests {
                 let brow_color = design.customize.face.color_brow;
                 let skin_color = design.customize.face.color_face;
                 let character = Character::assemble(design, &mut assets).unwrap();
-                let face = &character.face;
+                let face = character
+                    .face
+                    .as_ref()
+                    .expect("test fixture has a separate face rig");
                 for (mesh_index, mesh) in face.skins[character.face_skins.face]
                     .data
                     .meshes
@@ -1779,7 +1916,10 @@ mod tests {
         let eyeball_color = design.customize.face.color_eye_ball;
         let skin_color = design.customize.face.color_face;
         let character = Character::assemble(design, &mut assets).unwrap();
-        let face = &character.face;
+        let face = character
+            .face
+            .as_ref()
+            .expect("test fixture has a separate face rig");
         let mut eye = false;
         let mut eyeball = false;
         for (mesh_index, mesh) in face.skins[character.face_skins.face]

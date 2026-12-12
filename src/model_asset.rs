@@ -301,6 +301,7 @@ impl ModelAsset {
             &mut TrackCache::default(),
             true,
             Some(&mut warnings),
+            None,
         )?;
         Ok((asset, warnings))
     }
@@ -312,7 +313,28 @@ impl ModelAsset {
         descriptor_path: &str,
         read: impl FnMut(&str) -> Result<Vec<u8>, String>,
     ) -> Result<Self, String> {
-        Self::load_impl(descriptor_path, read, false)
+        Self::load_without_skins_with_report(descriptor_path, read).map(|(asset, _)| asset)
+    }
+
+    /// Native LSF_NOSKIN loading does not require every SMD action clip to be
+    /// present. The retail player can still draw its rig when BindTrackSet
+    /// fails; that particular action simply does not play. Preserve that
+    /// behavior and report unavailable external clips to the owning module.
+    pub fn load_without_skins_with_report(
+        descriptor_path: &str,
+        read: impl FnMut(&str) -> Result<Vec<u8>, String>,
+    ) -> Result<(Self, Vec<String>), String> {
+        let mut warnings = Vec::new();
+        let mut read = read;
+        let asset = Self::load_cached_impl(
+            descriptor_path,
+            &mut read,
+            &mut TrackCache::default(),
+            false,
+            None,
+            Some(&mut warnings),
+        )?;
+        Ok((asset, warnings))
     }
 
     fn load_impl(
@@ -326,6 +348,7 @@ impl ModelAsset {
             &mut TrackCache::default(),
             load_skins,
             None,
+            None,
         )
     }
     pub fn load_cached(
@@ -333,7 +356,7 @@ impl ModelAsset {
         mut read: impl FnMut(&str) -> Result<Vec<u8>, String>,
         cache: &mut TrackCache,
     ) -> Result<Self, String> {
-        Self::load_cached_impl(descriptor_path, &mut read, cache, true, None)
+        Self::load_cached_impl(descriptor_path, &mut read, cache, true, None, None)
     }
     fn load_cached_impl(
         descriptor_path: &str,
@@ -341,6 +364,7 @@ impl ModelAsset {
         cache: &mut TrackCache,
         load_skins: bool,
         mut missing_skins: Option<&mut Vec<String>>,
+        mut missing_tracks: Option<&mut Vec<String>>,
     ) -> Result<Self, String> {
         let descriptor_path = ecmodel::normalize(descriptor_path);
         let mut bytes = |p: &str| read(p).map_err(|e| format!("{p}: {e}"));
@@ -467,17 +491,39 @@ impl ModelAsset {
                 model.action_track_path(&descriptor.skin_model_path, action)
             {
                 let path = ecmodel::normalize(&path);
-                let t = match cache.0.get(&path) {
-                    Some(t) => t.clone(),
-                    None => {
-                        let t = std::sync::Arc::new(animation::TrackSet::parse(&bytes(&path)?)?);
-                        cache.0.insert(path, t.clone());
-                        t
-                    }
+                let loaded = match cache.0.get(&path).cloned() {
+                    Some(tracks) => Ok(tracks),
+                    None => bytes(&path)
+                        .map_err(|error| format!("{error} (SMD action {:?})", action.name))
+                        .and_then(|raw| {
+                            animation::TrackSet::parse(&raw)
+                                .map(std::sync::Arc::new)
+                                .map_err(|error| {
+                                    format!("{path}: action {:?}: {error}", action.name)
+                                })
+                        }),
                 };
-                // Each skeleton still validates its own binding, even on a hit.
-                t.validate_joint_count(skeleton.joints.len())?;
-                Some(t)
+                let validated = loaded.and_then(|tracks| {
+                    tracks
+                        .validate_joint_count(skeleton.joints.len())
+                        .map_err(|error| format!("{path}: action {:?}: {error}", action.name))?;
+                    cache
+                        .0
+                        .entry(path.clone())
+                        .or_insert_with(|| tracks.clone());
+                    Ok(tracks)
+                });
+                match validated {
+                    Ok(tracks) => Some(tracks),
+                    Err(error) => {
+                        if let Some(warnings) = missing_tracks.as_deref_mut() {
+                            warnings.push(error);
+                            None
+                        } else {
+                            return Err(error);
+                        }
+                    }
+                }
             } else {
                 None
             };
@@ -754,10 +800,20 @@ impl ModelAsset {
             .tracks
             .get(action)
             .ok_or("model action index out of range")?;
-        let tracks = match set {
+        let tracks: &[animation::BoneTrack] = match set {
             Some(t) => &t.tracks,
-            None if !self.skeleton.embedded_tracks.is_empty() => &self.skeleton.embedded_tracks,
-            None => return Err("action has neither external nor embedded bone tracks".into()),
+            None if self
+                .model
+                .actions
+                .get(action)
+                .is_some_and(|clip| clip.track_file.is_empty())
+                && !self.skeleton.embedded_tracks.is_empty() =>
+            {
+                &self.skeleton.embedded_tracks
+            }
+            // An authored external clip that failed to load is not replaced
+            // with another action's legacy embedded tracks.
+            None => &[],
         };
         skeleton_pose::evaluate(&self.skeleton, tracks, seconds, world)
     }
@@ -1120,8 +1176,12 @@ mod tests {
     }
 
     fn put_string(bytes: &mut Vec<u8>, value: &str) {
-        put_u32(bytes, value.len() as u32);
-        bytes.extend_from_slice(value.as_bytes());
+        // SMD string tables are GBK. Keep Chinese track fixtures faithful to
+        // the client format instead of feeding UTF-8 into its decoder.
+        let (encoded, _, had_errors) = encoding_rs::GBK.encode(value);
+        assert!(!had_errors, "test fixture contains text outside GBK");
+        put_u32(bytes, encoded.len() as u32);
+        bytes.extend_from_slice(&encoded);
     }
 
     fn rig_files(skin_count: u32) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
@@ -1149,6 +1209,24 @@ mod tests {
         (ecm, smd, bon)
     }
 
+    fn rig_files_with_missing_track() -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+        let mut files = rig_files(0);
+        let mut smd = b"MOXBDMSA".to_vec();
+        for value in [8, 0, 1, 0, 0] {
+            put_u32(&mut smd, value);
+        }
+        smd.resize(88, 0);
+        put_string(&mut smd, "rig.bon");
+        put_string(&mut smd, "");
+        put_string(&mut smd, "tcks_羽芒男");
+        put_string(&mut smd, "时装动作_天使弓箭_通用");
+        put_u32(&mut smd, 0.0_f32.to_bits());
+        put_u32(&mut smd, 1.0_f32.to_bits());
+        put_string(&mut smd, "时装动作_天使弓箭_通用.stck");
+        files.1 = smd;
+        files
+    }
+
     fn read_rig(path: &str, files: &(Vec<u8>, Vec<u8>, Vec<u8>)) -> Result<Vec<u8>, String> {
         match path {
             "models/a.ecm" => Ok(files.0.clone()),
@@ -1170,6 +1248,36 @@ mod tests {
         assert!(asset.skins.is_empty());
         assert_eq!(asset.model.skins, ["unselected.ski"]);
         assert_eq!(reads, ["models/a.ecm", "models/a.smd", "models/rig.bon"]);
+    }
+
+    #[test]
+    fn skinless_player_rig_treats_missing_external_stck_as_a_per_action_warning() {
+        let files = rig_files_with_missing_track();
+        let (asset, warnings) =
+            ModelAsset::load_without_skins_with_report("Models\\a.ecm", |path| {
+                read_rig(path, &files)
+            })
+            .unwrap();
+
+        assert_eq!(asset.tracks.len(), 1);
+        assert!(asset.tracks[0].is_none());
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(
+            warnings[0].contains("models/tcks_羽芒男/时装动作_天使弓箭_通用.stck"),
+            "{:?}",
+            warnings[0]
+        );
+        // The missing action clip must not prevent the otherwise valid rig
+        // from producing its authored bind pose.
+        asset.action_pose(0, 0.0, Mat4::IDENTITY).unwrap();
+
+        // Ordinary model loading remains strict; optionality is limited to
+        // native skinless player/pet rigs.
+        let error = match ModelAsset::load_with("Models\\a.ecm", |path| read_rig(path, &files)) {
+            Ok(_) => panic!("ordinary model loading accepted a missing external STCK"),
+            Err(error) => error,
+        };
+        assert!(error.contains("时装动作_天使弓箭_通用.stck"), "{error}");
     }
 
     #[test]

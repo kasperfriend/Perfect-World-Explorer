@@ -192,7 +192,7 @@ def classify(
     # reason reaches a human, not which macro carried it.
     window = "\n".join(context)
     logs = re.search(
-        r"eprintln!|println!|crate::diag!|diag_keyed!|log::(?:warn|error|info)|"
+        r"eprintln!|println!|warnings?\.push\s*\(|crate::diag!|diag_keyed!|log::(?:warn|error|info)|"
         r"off_reason|drop_reason|record_drop|load_status::dropped|send_status\s*\(|"
         r"format!\(\s*\"[^\"]*(?:unsupported|missing|cannot|failed|invalid|skipped)",
         window,

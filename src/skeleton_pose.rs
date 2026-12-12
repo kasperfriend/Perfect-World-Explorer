@@ -604,7 +604,7 @@ pub fn rigid_matrix(pose: &Pose, bone: i32) -> Result<Mat4, String> {
 
 /// Resolve a version-9 skin's names to skeleton indices. Earlier SKI
 /// versions use the skeleton's native order and need no remap table.
-fn palette_indices(skin: &Skin, skeleton: &Skeleton) -> Result<Vec<usize>, String> {
+pub(crate) fn palette_indices(skin: &Skin, skeleton: &Skeleton) -> Result<Vec<usize>, String> {
     if skin.version < 9 {
         return Ok(Vec::new());
     }

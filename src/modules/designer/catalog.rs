@@ -4,6 +4,8 @@
 //! consumption. A record layout from another client version must never shift the
 //! face, equipment, or preset tables into silently plausible garbage.
 
+use super::elements_config;
+use super::elements_layout::{self, FieldValue, ParsedTables, Record};
 use crate::ecmodel;
 use std::collections::HashMap;
 
@@ -16,17 +18,18 @@ pub fn unsupported_layout(version: u32) -> String {
     let number = version & 0xffff;
     let family = version >> 16;
     if version == ELEMENTS_V27 {
-        return "elements.data v27 is the supported layout".into();
+        return "elements.data v27 is a supported Walker layout".into();
     }
     if family != 0x3000 {
         return format!(
             "elements.data 0x{version:08x} is not an elements file this build knows \
-             (family 0x{family:04x}, version {number}); the v27 reader expects family 0x3000"
+             (family 0x{family:04x}, version {number}); Walker elements readers expect family 0x3000"
         );
     }
     format!(
-        "elements.data is v{number}, not the v27 layout this build reads; \
-         the face and equipment tables are version-specific and are not guessed"
+        "elements.data is v{number}, with no bundled Walker schema for this revision; \
+         bundled layouts cover selected revisions from v6 through v190 plus validated \
+         later revisions v268, v402 and v585, and unknown face/equipment layouts are never guessed"
     )
 }
 
@@ -63,6 +66,36 @@ impl Gender {
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum Race {
+    Human,
+    WingedElf,
+    Untamed,
+    Tideborn,
+    Earthguard,
+    Nightshade,
+}
+impl Race {
+    pub const ALL: [Self; 6] = [
+        Self::Human,
+        Self::WingedElf,
+        Self::Untamed,
+        Self::Tideborn,
+        Self::Earthguard,
+        Self::Nightshade,
+    ];
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Human => "Human",
+            Self::WingedElf => "Winged Elf",
+            Self::Untamed => "Untamed",
+            Self::Tideborn => "Tideborn",
+            Self::Earthguard => "Earthguard",
+            Self::Nightshade => "Nightshade",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 #[repr(usize)]
 pub enum Class {
     Blademaster = 0,
@@ -73,9 +106,13 @@ pub enum Class {
     Assassin = 5,
     Archer = 6,
     Cleric = 7,
+    Seeker = 8,
+    Mystic = 9,
+    Duskblade = 10,
+    Stormbringer = 11,
 }
 impl Class {
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 12] = [
         Self::Blademaster,
         Self::Wizard,
         Self::Psychic,
@@ -84,12 +121,19 @@ impl Class {
         Self::Assassin,
         Self::Archer,
         Self::Cleric,
+        Self::Seeker,
+        Self::Mystic,
+        Self::Duskblade,
+        Self::Stormbringer,
     ];
     pub fn index(self) -> usize {
         self as usize
     }
     pub fn bit(self) -> u32 {
         1 << self.index()
+    }
+    pub fn race(self) -> Race {
+        class_race_for_id(self.index() as u32).expect("every Walker class has a race")
     }
     pub fn name(self) -> &'static str {
         match self {
@@ -101,6 +145,10 @@ impl Class {
             Self::Assassin => "Assassin",
             Self::Archer => "Archer",
             Self::Cleric => "Cleric",
+            Self::Seeker => "Seeker",
+            Self::Mystic => "Mystic",
+            Self::Duskblade => "Duskblade",
+            Self::Stormbringer => "Stormbringer",
         }
     }
     pub fn allows(self, gender: Gender) -> bool {
@@ -136,6 +184,14 @@ impl Class {
             (Self::Archer, Gender::Female) => "羽芒女",
             (Self::Cleric, Gender::Male) => "羽灵男",
             (Self::Cleric, Gender::Female) => "羽灵女",
+            (Self::Seeker, Gender::Male) => "剑灵男",
+            (Self::Seeker, Gender::Female) => "剑灵女",
+            (Self::Mystic, Gender::Male) => "魅灵男",
+            (Self::Mystic, Gender::Female) => "魅灵女",
+            (Self::Duskblade, Gender::Male) => "夜影男",
+            (Self::Duskblade, Gender::Female) => "夜影女",
+            (Self::Stormbringer, Gender::Male) => "月仙男",
+            (Self::Stormbringer, Gender::Female) => "月仙女",
             _ => unreachable!("invalid class/gender combination"),
         }
     }
@@ -155,6 +211,14 @@ impl Class {
             (Self::Archer, Gender::Female) => "羽芒女标准脸",
             (Self::Cleric, Gender::Male) => "羽灵男标准脸",
             (Self::Cleric, Gender::Female) => "羽灵女标准脸",
+            (Self::Seeker, Gender::Male) => "剑灵男标准脸",
+            (Self::Seeker, Gender::Female) => "剑灵女标准脸",
+            (Self::Mystic, Gender::Male) => "魅灵男标准脸",
+            (Self::Mystic, Gender::Female) => "魅灵女标准脸",
+            (Self::Duskblade, Gender::Male) => "夜影男标准脸",
+            (Self::Duskblade, Gender::Female) => "夜影女标准脸",
+            (Self::Stormbringer, Gender::Male) => "月仙男标准脸",
+            (Self::Stormbringer, Gender::Female) => "月仙女标准脸",
             _ => unreachable!("invalid class/gender combination"),
         }
     }
@@ -261,6 +325,63 @@ impl Class {
             "models/players/装备/{gender_folder}/{name}/{prefix}{name}一级.ski"
         )))
     }
+}
+
+/// Known client class IDs. IDs 0-11 have legacy Walker rig definitions;
+/// later IDs are catalogued so the UI can report what the selected client adds.
+pub fn class_name_for_id(id: u32) -> Option<&'static str> {
+    Some(match id {
+        0 => "Blademaster",
+        1 => "Wizard",
+        2 => "Psychic",
+        3 => "Venomancer",
+        4 => "Barbarian",
+        5 => "Assassin",
+        6 => "Archer",
+        7 => "Cleric",
+        8 => "Seeker",
+        9 => "Mystic",
+        10 => "Duskblade",
+        11 => "Stormbringer",
+        12 => "Technician",
+        13 => "Edgerunner",
+        14 => "Wildwalker",
+        15 => "Bard",
+        16 => "Blood Spirit / Reaper",
+        17 => "Azure Dragon",
+        _ => return None,
+    })
+}
+pub fn class_race_for_id(id: u32) -> Option<Race> {
+    Some(match id {
+        0 | 1 | 12 => Race::Human,
+        2 | 5 | 15 => Race::Tideborn,
+        3 | 4 | 14 => Race::Untamed,
+        6 | 7 | 13 => Race::WingedElf,
+        8 | 9 | 16 => Race::Earthguard,
+        10 | 11 | 17 => Race::Nightshade,
+        _ => return None,
+    })
+}
+pub fn class_gender_label_for_id(id: u32) -> Option<&'static str> {
+    match id {
+        3 | 12 => Some("Female only"),
+        4 | 13 | 14 => Some("Male only"),
+        0..=17 => Some("Male and female"),
+        _ => None,
+    }
+}
+pub fn class_allows_gender_id(id: u32, gender: Gender) -> bool {
+    match class_gender_label_for_id(id) {
+        Some("Female only") => gender == Gender::Female,
+        Some("Male only") => gender == Gender::Male,
+        Some("Male and female") => true,
+        _ => false,
+    }
+}
+/// Essence class-compatibility values are bit masks indexed by numeric client class ID.
+pub fn class_mask_allows_id(mask: u32, class_id: u32) -> bool {
+    class_id < u32::BITS && mask & (1u32 << class_id) != 0
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -443,7 +564,11 @@ pub struct FlightItem {
 }
 impl FlightItem {
     pub fn allows(&self, class: Class) -> bool {
-        self.class_mask.map_or(true, |mask| mask & class.bit() != 0)
+        self.allows_class_id(class.index() as u32)
+    }
+    pub fn allows_class_id(&self, class_id: u32) -> bool {
+        self.class_mask
+            .map_or(true, |mask| class_mask_allows_id(mask, class_id))
     }
 }
 
@@ -514,6 +639,9 @@ impl MountItem {
     pub fn has_loadable_model(&self) -> bool {
         !self.model.is_empty() && self.model != "0"
     }
+    pub fn allows_class_id(&self, class_id: u32) -> bool {
+        class_mask_allows_id(self.class_mask, class_id)
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -540,6 +668,8 @@ pub struct Catalog {
     pub npcs: Vec<NpcItem>,
     pub monsters: Vec<MonsterItem>,
     pub class_speeds: HashMap<Class, ClassSpeeds>,
+    /// Raw client class IDs, including classes this Walker build cannot yet assemble.
+    pub class_speeds_by_id: HashMap<u32, ClassSpeeds>,
     pub weapon_actions: HashMap<u32, i32>,
     pub armor_equip_masks: HashMap<u32, u32>,
     pub fashion_equip_masks: HashMap<u32, u32>,
@@ -548,8 +678,14 @@ impl Catalog {
     pub fn parse_v27(bytes: &[u8]) -> Result<Self, String> {
         let mut cursor = Cursor { bytes, pos: 0 };
         let version = cursor.u32()?;
-        if version != ELEMENTS_V27 {
+        if version >> 16 != 0x3000 {
             return Err(unsupported_layout(version));
+        }
+        if version != ELEMENTS_V27 {
+            return Err(format!(
+                "elements.data is v{}, not the v27 layout",
+                version & 0xffff
+            ));
         }
         let _timestamp = cursor.u32()?;
         let mut catalog = Self::default();
@@ -593,11 +729,350 @@ impl Catalog {
         }
         Ok(catalog)
     }
+    /// Dispatch only to layouts with verified table definitions. Unknown revisions
+    /// remain unavailable rather than being interpreted with a nearby version's offsets.
+    pub fn parse(bytes: &[u8]) -> Result<Self, String> {
+        let raw_version = bytes
+            .get(..4)
+            .ok_or_else(|| "elements.data is shorter than its version header".to_string())?;
+        let raw_version = u32::from_le_bytes(raw_version.try_into().unwrap());
+        if raw_version >> 16 != 0x3000 {
+            return Err(unsupported_layout(raw_version));
+        }
+        let version = raw_version & 0xffff;
+
+        let known_layout = match raw_version {
+            ELEMENTS_V27 => Some(Self::parse_v27(bytes)),
+            0x3000_0007 => Some(Self::parse_versioned(bytes, 7)),
+            0x3000_009c => Some(Self::parse_versioned(bytes, 156)),
+            0x3000_009f => Some(Self::parse_versioned(bytes, 159)),
+            _ => None,
+        };
+        match known_layout {
+            Some(Ok(catalog)) => Ok(catalog),
+            Some(Err(primary)) => elements_config::parse_tables(bytes, version)
+                .and_then(Self::from_parsed_tables)
+                .map_err(|fallback| format!("{primary}; configured-layout fallback: {fallback}")),
+            None => match elements_config::parse_tables(bytes, version)
+                .and_then(Self::from_parsed_tables)
+            {
+                Ok(catalog) => Ok(catalog),
+                Err(error) if elements_config::has_bundled_layout(version) => Err(format!(
+                    "elements.data v{version} has bundled schema metadata, but none of its layouts matched this file: {error}"
+                )),
+                Err(error) => {
+                    let structural = if matches!(version, 340 | 531) {
+                        format!("; {}", elements_config::structural_probe(bytes, version))
+                    } else {
+                        String::new()
+                    };
+                    Err(format!(
+                        "{}; {error}{structural}",
+                        unsupported_layout(raw_version)
+                    ))
+                },
+            },
+        }
+    }
+
+    fn parse_versioned(bytes: &[u8], version: u32) -> Result<Self, String> {
+        let tables = elements_layout::parse_tables(bytes, version)?;
+        Self::from_parsed_tables(tables)
+    }
+
+    fn from_parsed_tables(tables: ParsedTables) -> Result<Self, String> {
+        let mut catalog = Self::default();
+
+        for record in tables.get("WEAPON_SUB_TYPE") {
+            catalog.weapon_actions.insert(
+                record_u32(record, "ID")?,
+                record_i32(record, "action_type")?,
+            );
+        }
+        for record in tables.get("WEAPON_ESSENCE") {
+            let id = record_u32(record, "ID")?;
+            let subtype = record_u32(record, "id_sub_type")?;
+            catalog.weapons.push(WeaponItem {
+                id,
+                subtype,
+                name: record_text(record, "Name")?,
+                right_model: record_path(record, "file_model_right")?,
+                left_model: record_path(record, "file_model_left")?,
+                class_mask: record_u32(record, "character_combo_id")?,
+                required_level: record_i32(record, "require_level")?,
+                item_level: record_i32(record, "level")?,
+                action_type: catalog.weapon_actions.get(&subtype).copied().unwrap_or(-1),
+            });
+        }
+        for record in tables.get("ARMOR_SUB_TYPE") {
+            catalog
+                .armor_equip_masks
+                .insert(record_u32(record, "ID")?, record_u32(record, "equip_mask")?);
+        }
+        for record in tables.get("ARMOR_ESSENCE") {
+            let id = record_u32(record, "ID")?;
+            let location = record_i32(record, "equip_location")?;
+            let Some(slot) = ArmorSlot::from_location(location) else {
+                continue;
+            };
+            catalog.armor.push(ArmorItem {
+                id,
+                subtype: record_u32(record, "id_sub_type")?,
+                name: record_text(record, "Name")?,
+                realname: record_text(record, "realname")?,
+                slot,
+                equip_location: location,
+                class_mask: record_u32(record, "character_combo_id")?,
+                required_level: record_i32(record, "require_level")?,
+                item_level: record_i32(record, "level")?,
+                id_hair: record_u32_or(record, "id_hair", 0),
+                id_hair_texture: record_u32_or(record, "id_hair_texture", 0),
+            });
+        }
+        for record in tables.get("FLYSWORD_ESSENCE") {
+            let id = record_u32(record, "ID")?;
+            let mode = match record_u32(record, "fly_mode")? {
+                0 => FlightMode::FlySword,
+                1 => FlightMode::Wing,
+                2 => FlightMode::DoubleWheel,
+                value => return Err(format!("flight item {id} has invalid fly mode {value}")),
+            };
+            catalog.flights.push(FlightItem {
+                id,
+                name: record_text(record, "Name")?,
+                model: record_path(record, "file_model")?,
+                secondary_model: record_path_or(record, "file_model2", ""),
+                mode,
+                required_level: record_i32(record, "require_player_level_min")?,
+                class_mask: Some(record_u32(record, "character_combo_id")?),
+                normal_speed: (
+                    record_f32(record, "speed_increase_min")?,
+                    record_f32(record, "speed_increase_max")?,
+                ),
+                rush_speed: Some((
+                    record_f32(record, "speed_rush_increase_min")?,
+                    record_f32(record, "speed_rush_increase_max")?,
+                )),
+                flight_time: Some((
+                    record_f32(record, "time_max_min")?,
+                    record_f32(record, "time_max_max")?,
+                )),
+                time_per_element: record_f32(record, "time_increase_per_element")?,
+                mp_launch: 0,
+                mp_per_second: 0,
+            });
+        }
+        for record in tables.get("WINGMANWING_ESSENCE") {
+            let speed = record_f32(record, "speed_increase")?;
+            catalog.flights.push(FlightItem {
+                id: record_u32(record, "ID")?,
+                name: record_text(record, "Name")?,
+                model: record_path(record, "file_model")?,
+                secondary_model: String::new(),
+                mode: FlightMode::Wing,
+                required_level: record_i32(record, "require_player_level_min")?,
+                class_mask: None,
+                normal_speed: (speed, speed),
+                rush_speed: None,
+                flight_time: None,
+                time_per_element: 0.0,
+                mp_launch: record_i32(record, "mp_launch")?,
+                mp_per_second: record_i32(record, "mp_per_second")?,
+            });
+        }
+        for record in tables.get("MONSTER_ESSENCE") {
+            catalog.monsters.push(MonsterItem {
+                id: record_u32(record, "ID")?,
+                monster_type: record_u32(record, "id_type")?,
+                name: record_text(record, "Name")?.trim().to_string(),
+                short_desc: record_text(record, "desc")?.trim().to_string(),
+                model: record_path(record, "file_model")?,
+                level: record_u32(record, "level")?,
+                hp: record_u32(record, "life")?,
+            });
+        }
+        for record in tables.get("NPC_ESSENCE") {
+            catalog.npcs.push(NpcItem {
+                id: record_u32(record, "ID")?,
+                name: record_text(record, "Name")?.trim().to_string(),
+                model: record_path(record, "file_model")?,
+                greeting: record_text(record, "hello_msg")?.trim().to_string(),
+            });
+        }
+        for record in tables.get("FACE_TEXTURE_ESSENCE") {
+            catalog.face_textures.push(FaceTexture {
+                id: record_u32(record, "ID")?,
+                name: record_text(record, "Name")?,
+                base: record_path(record, "file_base_tex")?,
+                high: record_path(record, "file_high_tex")?,
+                part: record_u32(record, "tex_part_id")?,
+                class_mask: record_u32(record, "character_combo_id")?,
+                gender: record_u32(record, "gender_id")?,
+                visualize: record_u32(record, "visualize_id")?,
+                user_data: record_u32(record, "user_data")?,
+                facepill_only: record_u32(record, "facepill_only")?,
+            });
+        }
+        for record in tables.get("FACE_SHAPE_ESSENCE") {
+            catalog.face_shapes.push(FaceShape {
+                id: record_u32(record, "ID")?,
+                name: record_text(record, "Name")?,
+                path: record_path(record, "file_shape")?,
+                part: record_u32(record, "shape_part_id")?,
+                class_mask: record_u32(record, "character_combo_id")?,
+                gender: record_u32(record, "gender_id")?,
+                visualize: record_u32(record, "visualize_id")?,
+                user_data: record_u32(record, "user_data")?,
+                facepill_only: record_u32(record, "facepill_only")?,
+            });
+        }
+        for record in tables.get("FACE_HAIR_ESSENCE") {
+            catalog.hair.push(HairItem {
+                id: record_u32(record, "ID")?,
+                name: record_text(record, "Name")?,
+                skin: record_path(record, "file_hair_skin")?,
+                model: record_path(record, "file_hair_model")?,
+                class_mask: record_u32(record, "character_combo_id")?,
+                gender: record_u32(record, "gender_id")?,
+                visualize: record_u32(record, "visualize_id")?,
+                facepill_only: record_u32(record, "facepill_only")?,
+            });
+        }
+        for record in tables.get("FACE_MOUSTACHE_ESSENCE") {
+            catalog.moustache.push(ExtraSkin {
+                id: record_u32(record, "ID")?,
+                name: record_text(record, "Name")?,
+                path: record_path(record, "file_moustache_skin")?,
+                class_mask: record_u32(record, "character_combo_id")?,
+                gender: record_u32(record, "gender_id")?,
+                visualize: record_u32(record, "visualize_id")?,
+                facepill_only: record_u32(record, "facepill_only")?,
+            });
+        }
+        for record in tables.get("FACE_FALING_ESSENCE") {
+            catalog.faling.push(ExtraSkin {
+                id: record_u32(record, "ID")?,
+                name: record_text(record, "Name")?,
+                path: record_path(record, "file_faling_skin")?,
+                class_mask: record_u32(record, "character_combo_id")?,
+                gender: record_u32(record, "gender_id")?,
+                visualize: record_u32(record, "visualize_id")?,
+                facepill_only: record_u32(record, "facepill_only")?,
+            });
+        }
+        for record in tables.get("CUSTOMIZEDATA_ESSENCE") {
+            catalog.presets.push(Preset {
+                id: record_u32(record, "ID")?,
+                name: record_text(record, "Name")?,
+                path: record_path(record, "file_data")?,
+                class_mask: record_u32(record, "character_combo_id")?,
+                gender: record_u32(record, "gender_id")?,
+            });
+        }
+        for record in tables.get("CHARRACTER_CLASS_CONFIG") {
+            let class_id = record_u32(record, "character_class_id")?;
+            let speeds = ClassSpeeds {
+                walk: record_f32(record, "walk_speed")?,
+                run: record_f32(record, "run_speed")?,
+                swim: record_f32(record, "swim_speed")?,
+                fly: record_f32(record, "fly_speed")?,
+            };
+            catalog.class_speeds_by_id.insert(class_id, speeds);
+            if class_id < Class::ALL.len() as u32 {
+                catalog
+                    .class_speeds
+                    .insert(Class::ALL[class_id as usize], speeds);
+            }
+        }
+        for record in tables.get("FASHION_SUB_TYPE") {
+            catalog.fashion_equip_masks.insert(
+                record_u32(record, "ID")?,
+                record_u32(record, "equip_fashion_mask")?,
+            );
+        }
+        for record in tables.get("FASHION_ESSENCE") {
+            let location = record_i32(record, "equip_location")?;
+            let Some(slot) = ArmorSlot::from_location(location) else {
+                continue;
+            };
+            catalog.fashion.push(FashionItem {
+                id: record_u32(record, "ID")?,
+                subtype: record_u32(record, "id_sub_type")?,
+                name: record_text(record, "Name")?,
+                realname: record_text(record, "realname")?,
+                slot,
+                equip_location: location,
+                required_level: record_i32(record, "require_level")?,
+                item_level: record_i32(record, "level")?,
+                dye_count: record_i32_or(record, "require_dye_count", 0),
+                gender: record_u32(record, "gender")?,
+                id_hair: record_u32_or(record, "id_hair", 0),
+                id_hair_texture: record_u32_or(record, "id_hair_texture", 0),
+            });
+        }
+        for record in tables.get("PET_ESSENCE") {
+            if record_u32(record, "id_type")? == 8781 {
+                catalog.mounts.push(MountItem {
+                    id: record_u32(record, "ID")?,
+                    name: record_text(record, "Name")?,
+                    model: record_path(record, "file_model")?,
+                    class_mask: record_u32(record, "character_combo_id")?,
+                    max_level: record_i32(record, "level_max")?,
+                    required_level: record_i32(record, "level_require")?,
+                    speed_a: record_f32(record, "speed_a")?,
+                    speed_b: record_f32(record, "speed_b")?,
+                    sound_type: record_u32_or(record, "pet_snd_type", 0),
+                });
+            }
+        }
+        Ok(catalog)
+    }
+
     pub fn weapon(&self, id: u32) -> Option<&WeaponItem> {
         self.weapons.iter().find(|item| item.id == id)
     }
     pub fn armor_item(&self, id: u32) -> Option<&ArmorItem> {
         self.armor.iter().find(|item| item.id == id)
+    }
+
+    /// Compatible first-level weapons in deterministic ID order. Walker checks
+    /// each candidate's model file and continues when a catalogue entry is stale.
+    pub fn starter_weapons_for_class(&self, class: Class) -> impl Iterator<Item = &WeaponItem> {
+        self.weapons.iter().filter(move |item| {
+            item.id != 0
+                && item.required_level == 1
+                && item.item_level == 0
+                && class_mask_allows_id(item.class_mask, class.index() as u32)
+                && !item.right_model.is_empty()
+                && item.right_model != "0"
+        })
+    }
+
+    pub fn starter_weapon_for_class(&self, class: Class) -> Option<&WeaponItem> {
+        self.starter_weapons_for_class(class)
+            .min_by_key(|item| item.id)
+    }
+
+    /// Compatible first-level armor in deterministic ID order for one body slot.
+    pub fn starter_armors_for_class(
+        &self,
+        class: Class,
+        slot: ArmorSlot,
+    ) -> impl Iterator<Item = &ArmorItem> {
+        self.armor.iter().filter(move |item| {
+            item.id != 0
+                && item.slot == slot
+                && item.required_level == 1
+                && item.item_level == 0
+                && class_mask_allows_id(item.class_mask, class.index() as u32)
+                && !item.realname.is_empty()
+                && item.realname != "0"
+        })
+    }
+
+    pub fn starter_armor_for_class(&self, class: Class, slot: ArmorSlot) -> Option<&ArmorItem> {
+        self.starter_armors_for_class(class, slot)
+            .min_by_key(|item| item.id)
     }
     pub fn fashion_item(&self, id: u32) -> Option<&FashionItem> {
         self.fashion.iter().find(|item| item.id == id)
@@ -629,8 +1104,38 @@ impl Catalog {
     pub fn monster(&self, id: u32) -> Option<&MonsterItem> {
         self.monsters.iter().find(|item| item.id == id)
     }
+    /// Sorted IDs actually present in the loaded client's class table.
+    pub fn class_ids(&self) -> Vec<u32> {
+        let mut ids: Vec<_> = self.class_speeds_by_id.keys().copied().collect();
+        ids.sort_unstable();
+        ids
+    }
+    /// An empty table means this revision did not expose a readable class list.
+    pub fn supports_class_id(&self, class_id: u32) -> bool {
+        self.class_speeds_by_id.is_empty() || self.class_speeds_by_id.contains_key(&class_id)
+    }
+    pub fn additional_class_ids(&self) -> Vec<u32> {
+        self.class_ids()
+            .into_iter()
+            .filter(|id| *id >= Class::ALL.len() as u32)
+            .collect()
+    }
+    pub fn speeds_for_id(&self, class_id: u32) -> Option<ClassSpeeds> {
+        self.class_speeds_by_id.get(&class_id).copied()
+    }
     pub fn speeds(&self, class: Class) -> Option<ClassSpeeds> {
-        self.class_speeds.get(&class).copied()
+        Some(
+            self.speeds_for_id(class.index() as u32)
+                .or_else(|| self.class_speeds.get(&class).copied())
+                .unwrap_or(ClassSpeeds {
+                    // ponytail: clients without a decoded speed table use conservative
+                    // common movement defaults until their native table is understood.
+                    walk: 1.5,
+                    run: 5.5,
+                    swim: 3.0,
+                    fly: 5.0,
+                }),
+        )
     }
     pub fn flight_options(&self, class: Class) -> Vec<&FlightItem> {
         let mut items: Vec<_> = self
@@ -645,7 +1150,7 @@ impl Catalog {
         let mut items: Vec<_> = self
             .mounts
             .iter()
-            .filter(|item| item.class_mask & class.bit() != 0 && item.has_loadable_model())
+            .filter(|item| item.allows_class_id(class.index() as u32) && item.has_loadable_model())
             .collect();
         items.sort_by(|a, b| a.name.cmp(&b.name).then(a.id.cmp(&b.id)));
         items
@@ -657,7 +1162,7 @@ impl Catalog {
             .filter(|item| {
                 item.part == part
                     && item.gender == gender as u32
-                    && item.class_mask & class.bit() != 0
+                    && class_mask_allows_id(item.class_mask, class.index() as u32)
                     && item.facepill_only == 0
             })
             .collect();
@@ -671,7 +1176,7 @@ impl Catalog {
             .filter(|item| {
                 item.part == part
                     && item.gender == gender as u32
-                    && item.class_mask & class.bit() != 0
+                    && class_mask_allows_id(item.class_mask, class.index() as u32)
                     && item.facepill_only == 0
             })
             .collect();
@@ -684,7 +1189,7 @@ impl Catalog {
             .iter()
             .filter(|item| {
                 item.gender == gender as u32
-                    && item.class_mask & class.bit() != 0
+                    && class_mask_allows_id(item.class_mask, class.index() as u32)
                     && item.facepill_only == 0
             })
             .collect();
@@ -695,11 +1200,73 @@ impl Catalog {
         let mut items: Vec<_> = self
             .presets
             .iter()
-            .filter(|item| item.class_mask & class.bit() != 0 && item.gender == gender as u32)
+            .filter(|item| {
+                class_mask_allows_id(item.class_mask, class.index() as u32)
+                    && item.gender == gender as u32
+            })
             .collect();
         items.sort_by(|a, b| a.name.cmp(&b.name).then(a.id.cmp(&b.id)));
         items
     }
+}
+
+fn record_i32(record: &Record, field: &str) -> Result<i32, String> {
+    match record.get(field) {
+        Some(FieldValue::Int(value)) => i32::try_from(*value)
+            .map_err(|_| format!("elements.data field {field} is outside the i32 range")),
+        Some(_) => Err(format!("elements.data field {field} is not an integer")),
+        None => Err(format!("elements.data record is missing field {field}")),
+    }
+}
+fn record_u32(record: &Record, field: &str) -> Result<u32, String> {
+    match record.get(field) {
+        Some(FieldValue::Int(value)) => Ok(*value as u32),
+        Some(_) => Err(format!("elements.data field {field} is not an integer")),
+        None => Err(format!("elements.data record is missing field {field}")),
+    }
+}
+fn record_f32(record: &Record, field: &str) -> Result<f32, String> {
+    match record.get(field) {
+        Some(FieldValue::Float(value)) if value.is_finite() => Ok(*value as f32),
+        Some(FieldValue::Float(_)) => Err(format!("elements.data field {field} is not finite")),
+        Some(_) => Err(format!("elements.data field {field} is not a float")),
+        None => Err(format!("elements.data record is missing field {field}")),
+    }
+}
+fn record_text(record: &Record, field: &str) -> Result<String, String> {
+    match record.get(field) {
+        Some(FieldValue::Text(value)) => Ok(value.clone()),
+        Some(_) => Err(format!("elements.data field {field} is not text")),
+        None => Err(format!("elements.data record is missing field {field}")),
+    }
+}
+fn record_i32_or(record: &Record, field: &str, default: i32) -> i32 {
+    match record.get(field) {
+        Some(FieldValue::Int(value)) => *value as i32,
+        _ => default,
+    }
+}
+fn record_u32_or(record: &Record, field: &str, default: u32) -> u32 {
+    record
+        .get(field)
+        .and_then(|value| match value {
+            FieldValue::Int(value) => Some(*value as u32),
+            _ => None,
+        })
+        .unwrap_or(default)
+}
+fn record_path(record: &Record, field: &str) -> Result<String, String> {
+    Ok(ecmodel::normalize(&record_text(record, field)?))
+}
+fn record_path_or(record: &Record, field: &str, default: &str) -> String {
+    record
+        .get(field)
+        .and_then(|value| match value {
+            FieldValue::Text(value) => Some(value.as_str()),
+            _ => None,
+        })
+        .map(ecmodel::normalize)
+        .unwrap_or_else(|| default.to_string())
 }
 
 fn parses_section(section: usize) -> bool {
@@ -865,19 +1432,19 @@ fn parse_record(section: usize, record: &[u8], catalog: &mut Catalog) -> Result<
             gender: u32_at(record, 200)?,
         }),
         72 => {
-            let class_id = u32_at(record, 68)? as usize;
-            let class = *Class::ALL
-                .get(class_id)
-                .ok_or_else(|| format!("invalid v27 class id {class_id}"))?;
-            catalog.class_speeds.insert(
-                class,
-                ClassSpeeds {
-                    walk: f32_at(record, 96)?,
-                    run: f32_at(record, 100)?,
-                    swim: f32_at(record, 104)?,
-                    fly: f32_at(record, 108)?,
-                },
-            );
+            let class_id = u32_at(record, 68)?;
+            let speeds = ClassSpeeds {
+                walk: f32_at(record, 96)?,
+                run: f32_at(record, 100)?,
+                swim: f32_at(record, 104)?,
+                fly: f32_at(record, 108)?,
+            };
+            catalog.class_speeds_by_id.insert(class_id, speeds);
+            if class_id < Class::ALL.len() as u32 {
+                catalog
+                    .class_speeds
+                    .insert(Class::ALL[class_id as usize], speeds);
+            }
         }
         77 => catalog.faling.push(ExtraSkin {
             id,
@@ -1164,6 +1731,7 @@ const SECTION_SIZES: [Size; 131] = [
 
 #[cfg(test)]
 mod tests {
+    use super::super::elements_config::{self, TestValue};
     use super::*;
 
     #[test]
@@ -1218,6 +1786,26 @@ mod tests {
             Class::Cleric.face_asset(Gender::Female, 0, "bon"),
             "models/face/羽灵女标准脸/羽灵女标准脸.bon"
         );
+        for (class, index, folder) in [
+            (Class::Seeker, 8, "剑灵男"),
+            (Class::Mystic, 9, "魅灵男"),
+            (Class::Duskblade, 10, "夜影男"),
+            (Class::Stormbringer, 11, "月仙男"),
+        ] {
+            assert_eq!(class.index(), index);
+            assert_eq!(
+                class.default_ini(Gender::Male),
+                format!("userdata/character/character{index}0.ini")
+            );
+            assert_eq!(
+                class.body_model(Gender::Male),
+                format!("models/players/形象/{folder}/躯干/{folder}.ecm")
+            );
+            assert_eq!(
+                class.face_asset(Gender::Male, 0, "ski"),
+                format!("models/face/{folder}标准脸/{folder}标准脸.ski")
+            );
+        }
     }
     #[test]
     fn parses_authentic_v27_to_the_exact_last_byte() {
@@ -1294,5 +1882,441 @@ mod tests {
         assert!(catalog.face_texture(106).is_none());
         assert!(catalog.face_texture(15776).is_none());
         assert!(catalog.face_texture(100).is_some());
+    }
+    fn put_i32(record: &mut [u8], offset: usize, value: i32) {
+        record[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+    }
+
+    fn put_f32(record: &mut [u8], offset: usize, value: f32) {
+        record[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+    }
+
+    fn put_wide(record: &mut [u8], offset: usize, size: usize, value: &str) {
+        for (index, unit) in value.encode_utf16().take(size / 2).enumerate() {
+            let start = offset + index * 2;
+            record[start..start + 2].copy_from_slice(&unit.to_le_bytes());
+        }
+    }
+
+    fn put_gbk(record: &mut [u8], offset: usize, size: usize, value: &str) {
+        let bytes = value.as_bytes();
+        let count = bytes.len().min(size);
+        record[offset..offset + count].copy_from_slice(&bytes[..count]);
+    }
+
+    fn versioned_mount_and_flight(version: u32) -> Catalog {
+        let (
+            pet_size,
+            pet_speed,
+            flight_size,
+            flight_model2,
+            flight_level,
+            flight_speed,
+            class_size,
+        ) = if version == 7 {
+            (476, 380, 516, None, 464, 468, 160)
+        } else {
+            (684, 384, 776, Some(196), 592, 596, 208)
+        };
+
+        let mut pet = vec![0; pet_size];
+        put_i32(&mut pet, 0, 500);
+        put_i32(&mut pet, 4, 8781);
+        put_wide(&mut pet, 8, 64, "Test mount");
+        put_gbk(&mut pet, 72, 128, "models/test_mount.ecm");
+        put_i32(&mut pet, 328, Class::Blademaster.bit() as i32);
+        put_i32(&mut pet, 332, 50);
+        put_i32(&mut pet, 336, 1);
+        if version != 7 {
+            put_i32(&mut pet, 340, 2);
+        }
+        put_f32(&mut pet, pet_speed, 8.0);
+        put_f32(&mut pet, pet_speed + 4, 0.25);
+
+        let mut flight = vec![0; flight_size];
+        put_i32(&mut flight, 0, 600);
+        put_wide(&mut flight, 4, 64, "Test flight");
+        put_gbk(&mut flight, 68, 128, "models/test_flight.ecm");
+        if let Some(offset) = flight_model2 {
+            put_gbk(&mut flight, offset, 128, "models/test_flight_alt.ecm");
+        }
+        put_i32(&mut flight, flight_level, 1);
+        put_f32(&mut flight, flight_speed, 1.0);
+        put_f32(&mut flight, flight_speed + 4, 1.5);
+        put_f32(&mut flight, flight_speed + 8, 2.0);
+        put_f32(&mut flight, flight_speed + 12, 2.5);
+        put_f32(&mut flight, flight_speed + 16, 30.0);
+        put_f32(&mut flight, flight_speed + 20, 40.0);
+        put_f32(&mut flight, flight_speed + 24, 0.5);
+        put_i32(&mut flight, flight_speed + 28, 0);
+        put_i32(
+            &mut flight,
+            flight_speed + 32,
+            Class::Blademaster.bit() as i32,
+        );
+
+        let mut class = vec![0; class_size];
+        put_i32(&mut class, 68, Class::Blademaster.index() as i32);
+        put_f32(&mut class, 96, 1.25);
+        put_f32(&mut class, 100, 5.25);
+        put_f32(&mut class, 104, 3.0);
+        put_f32(&mut class, 108, 5.0);
+
+        let bytes = elements_layout::synthetic_file(
+            version,
+            &[
+                ("PET_ESSENCE", vec![pet]),
+                ("FLYSWORD_ESSENCE", vec![flight]),
+                ("CHARRACTER_CLASS_CONFIG", vec![class]),
+            ],
+        );
+        Catalog::parse(&bytes).expect("synthetic versioned catalog")
+    }
+
+    #[test]
+    fn parses_old_v7_mounts_flights_and_class_speeds() {
+        let catalog = versioned_mount_and_flight(7);
+        assert_eq!(catalog.mounts.len(), 1);
+        assert_eq!(catalog.mounts[0].name, "Test mount");
+        assert_eq!(catalog.mounts[0].sound_type, 0);
+        assert_eq!(catalog.mounts[0].speed_a, 8.0);
+        assert_eq!(catalog.flight_options(Class::Blademaster).len(), 1);
+        assert_eq!(catalog.flights[0].normal_speed, (1.0, 1.5));
+        assert_eq!(catalog.flights[0].rush_speed, Some((2.0, 2.5)));
+        assert_eq!(catalog.speeds(Class::Blademaster).unwrap().run, 5.25);
+    }
+
+    #[test]
+    fn parses_v156_mounts_flights_and_class_speeds() {
+        let catalog = versioned_mount_and_flight(156);
+        assert_eq!(catalog.mounts.len(), 1);
+        assert_eq!(catalog.mounts[0].sound_type, 2);
+        assert_eq!(catalog.mounts[0].model, "models/test_mount.ecm");
+        assert_eq!(catalog.flight_options(Class::Blademaster).len(), 1);
+        assert_eq!(
+            catalog.flights[0].secondary_model,
+            "models/test_flight_alt.ecm"
+        );
+        assert_eq!(catalog.speeds(Class::Blademaster).unwrap().run, 5.25);
+    }
+
+    #[test]
+    fn dispatches_all_known_layout_versions() {
+        for version in [7, 156, 159] {
+            let bytes = elements_layout::synthetic_file(version, &[]);
+            assert!(Catalog::parse(&bytes).is_ok(), "v{version}");
+        }
+    }
+
+    fn configured_mount_and_flight(version: u32, variant: &str, old_fields: bool) -> Catalog {
+        let mut pet_values = vec![
+            ("ID", TestValue::Int(500)),
+            ("id_type", TestValue::Int(8781)),
+            ("Name", TestValue::Text("Test mount")),
+            ("file_model", TestValue::Text("models/test_mount.ecm")),
+            (
+                "character_combo_id",
+                TestValue::Int(i64::from(Class::Blademaster.bit())),
+            ),
+            ("level_max", TestValue::Int(50)),
+            ("level_require", TestValue::Int(1)),
+            ("speed_a", TestValue::Float(8.0)),
+            ("speed_b", TestValue::Float(0.25)),
+        ];
+        if !old_fields {
+            pet_values.push(("pet_snd_type", TestValue::Int(2)));
+        }
+        let pet = elements_config::synthetic_record(version, variant, "PET_ESSENCE", &pet_values)
+            .unwrap();
+
+        let mut flight_values = vec![
+            ("ID", TestValue::Int(600)),
+            ("Name", TestValue::Text("Test flight")),
+            ("file_model", TestValue::Text("models/test_flight.ecm")),
+            ("require_player_level_min", TestValue::Int(1)),
+            ("speed_increase_min", TestValue::Float(1.0)),
+            ("speed_increase_max", TestValue::Float(1.5)),
+            ("speed_rush_increase_min", TestValue::Float(2.0)),
+            ("speed_rush_increase_max", TestValue::Float(2.5)),
+            ("time_max_min", TestValue::Float(30.0)),
+            ("time_max_max", TestValue::Float(40.0)),
+            ("time_increase_per_element", TestValue::Float(0.5)),
+            ("fly_mode", TestValue::Int(0)),
+            (
+                "character_combo_id",
+                TestValue::Int(i64::from(Class::Blademaster.bit())),
+            ),
+        ];
+        if matches!(version, 127 | 190) {
+            flight_values.push(("file_model2", TestValue::Text("models/test_flight_alt.ecm")));
+        }
+        let flight =
+            elements_config::synthetic_record(version, variant, "FLYSWORD_ESSENCE", &flight_values)
+                .unwrap();
+
+        let class = elements_config::synthetic_record(
+            version,
+            variant,
+            "CHARRACTER_CLASS_CONFIG",
+            &[
+                (
+                    "character_class_id",
+                    TestValue::Int(Class::Blademaster.index() as i64),
+                ),
+                ("walk_speed", TestValue::Float(1.25)),
+                ("run_speed", TestValue::Float(5.25)),
+                ("swim_speed", TestValue::Float(3.0)),
+                ("fly_speed", TestValue::Float(5.0)),
+            ],
+        )
+        .unwrap();
+
+        let bytes = elements_config::synthetic_file(
+            version,
+            variant,
+            &[
+                ("PET_ESSENCE", vec![pet]),
+                ("FLYSWORD_ESSENCE", vec![flight]),
+                ("CHARRACTER_CLASS_CONFIG", vec![class]),
+            ],
+        )
+        .unwrap();
+        Catalog::parse(&bytes).expect("configured synthetic catalog")
+    }
+
+    #[test]
+    fn parses_v70_mounts_flights_and_class_speeds_from_client_schema() {
+        let catalog = configured_mount_and_flight(70, "PW_1.4.6_v70", false);
+        assert_eq!(catalog.mounts.len(), 1);
+        assert_eq!(catalog.mounts[0].name, "Test mount");
+        assert_eq!(catalog.mounts[0].sound_type, 2);
+        assert_eq!(catalog.mounts[0].speed_a, 8.0);
+        assert_eq!(catalog.flight_options(Class::Blademaster).len(), 1);
+        assert_eq!(catalog.flights[0].normal_speed, (1.0, 1.5));
+        assert_eq!(catalog.flights[0].rush_speed, Some((2.0, 2.5)));
+        assert!(catalog.flights[0].secondary_model.is_empty());
+        assert_eq!(catalog.speeds(Class::Blademaster).unwrap().run, 5.25);
+    }
+
+    #[test]
+    fn parses_v10_1_3_1_catalogue_records_from_its_bundled_schema() {
+        let catalog = configured_mount_and_flight(10, "PW_1.3.1_v10", false);
+        assert_eq!(catalog.mounts.len(), 1);
+        assert_eq!(catalog.mounts[0].name, "Test mount");
+        assert_eq!(catalog.mounts[0].sound_type, 2);
+        assert_eq!(catalog.flights.len(), 1);
+        assert_eq!(catalog.flight_options(Class::Blademaster).len(), 1);
+        assert_eq!(catalog.speeds(Class::Blademaster).unwrap().run, 5.25);
+    }
+
+    #[test]
+    fn parses_v6_catalog_when_optional_newer_fields_are_absent() {
+        let catalog = configured_mount_and_flight(6, "PW_1.2.4_v6", true);
+        assert_eq!(catalog.mounts.len(), 1);
+        assert_eq!(catalog.mounts[0].sound_type, 0);
+        assert_eq!(catalog.flights.len(), 1);
+        assert!(catalog.flights[0].secondary_model.is_empty());
+
+        let fashion = elements_config::synthetic_record(
+            6,
+            "PW_1.2.4_v6",
+            "FASHION_ESSENCE",
+            &[
+                ("ID", TestValue::Int(501)),
+                ("id_sub_type", TestValue::Int(1)),
+                ("Name", TestValue::Text("Legacy fashion")),
+                ("realname", TestValue::Text("Legacy fashion")),
+                ("equip_location", TestValue::Int(1)),
+                ("level", TestValue::Int(1)),
+                ("require_level", TestValue::Int(1)),
+                ("gender", TestValue::Int(0)),
+            ],
+        )
+        .unwrap();
+        let bytes = elements_config::synthetic_file(
+            6,
+            "PW_1.2.4_v6",
+            &[("FASHION_ESSENCE", vec![fashion])],
+        )
+        .unwrap();
+        let catalog = Catalog::parse(&bytes).unwrap();
+        assert_eq!(catalog.fashion.len(), 1);
+        assert_eq!(catalog.fashion[0].dye_count, 0);
+    }
+
+    #[test]
+    fn parses_regional_v29_and_v127_client_catalogs() {
+        let rus = configured_mount_and_flight(29, "PW_1.4.2_v29", false);
+        assert_eq!(rus.mounts[0].name, "Test mount");
+        assert_eq!(rus.flights[0].normal_speed, (1.0, 1.5));
+        assert!(rus.flights[0].secondary_model.is_empty());
+
+        let later = configured_mount_and_flight(127, "PW_1.5.2_v127", false);
+        assert_eq!(later.mounts[0].sound_type, 2);
+        assert_eq!(
+            later.flights[0].secondary_model,
+            "models/test_flight_alt.ecm"
+        );
+        assert_eq!(later.speeds(Class::Blademaster).unwrap().run, 5.25);
+    }
+
+    #[test]
+    fn parses_latest_bundled_v190_catalogue_records() {
+        let catalog = configured_mount_and_flight(190, "PW_1.5.6_v190", false);
+        assert_eq!(catalog.mounts.len(), 1);
+        assert_eq!(catalog.mounts[0].sound_type, 2);
+        assert_eq!(catalog.flights.len(), 1);
+        assert_eq!(
+            catalog.flights[0].secondary_model,
+            "models/test_flight_alt.ecm"
+        );
+        assert_eq!(catalog.speeds(Class::Blademaster).unwrap().run, 5.25);
+    }
+
+    #[test]
+    fn keeps_future_class_ids_from_schema_catalogues() {
+        let class = elements_config::synthetic_record(
+            190,
+            "PW_1.5.6_v190",
+            "CHARRACTER_CLASS_CONFIG",
+            &[
+                ("character_class_id", TestValue::Int(16)),
+                ("walk_speed", TestValue::Float(1.75)),
+                ("run_speed", TestValue::Float(6.25)),
+                ("swim_speed", TestValue::Float(3.5)),
+                ("fly_speed", TestValue::Float(5.75)),
+            ],
+        )
+        .unwrap();
+        let bytes = elements_config::synthetic_file(
+            190,
+            "PW_1.5.6_v190",
+            &[("CHARRACTER_CLASS_CONFIG", vec![class])],
+        )
+        .unwrap();
+        let catalog = Catalog::parse(&bytes).unwrap();
+        assert_eq!(catalog.class_ids(), vec![16]);
+        assert_eq!(catalog.additional_class_ids(), vec![16]);
+        assert!(catalog.supports_class_id(16));
+        assert!(!catalog.supports_class_id(17));
+        assert_eq!(catalog.speeds_for_id(16).unwrap().run, 6.25);
+        assert_eq!(catalog.class_speeds.len(), 0);
+    }
+
+    #[test]
+    fn preserves_unknown_v27_class_speed_records_instead_of_rejecting_catalogue() {
+        let mut record = vec![0; 160];
+        put_i32(&mut record, 68, 17);
+        put_f32(&mut record, 96, 1.75);
+        put_f32(&mut record, 100, 6.25);
+        put_f32(&mut record, 104, 3.5);
+        put_f32(&mut record, 108, 5.75);
+        let mut catalog = Catalog::default();
+        parse_record(72, &record, &mut catalog).unwrap();
+        assert_eq!(catalog.speeds_for_id(17).unwrap().run, 6.25);
+        assert!(catalog.class_ids().contains(&17));
+        assert_eq!(catalog.class_speeds.len(), 0);
+    }
+
+    #[test]
+    fn starter_item_selection_uses_the_loaded_classes_masks_and_levels() {
+        let mut catalog = Catalog::default();
+        catalog.weapons = vec![
+            WeaponItem {
+                id: 900,
+                subtype: 1,
+                name: "Seeker starter".into(),
+                right_model: "models/weapon_seeker.ecm".into(),
+                left_model: "0".into(),
+                class_mask: Class::Seeker.bit(),
+                required_level: 1,
+                item_level: 0,
+                action_type: 1,
+            },
+            WeaponItem {
+                id: 100,
+                subtype: 1,
+                name: "Too high level".into(),
+                right_model: "models/weapon_bad.ecm".into(),
+                left_model: "0".into(),
+                class_mask: Class::Seeker.bit(),
+                required_level: 10,
+                item_level: 0,
+                action_type: 1,
+            },
+            WeaponItem {
+                id: 101,
+                subtype: 1,
+                name: "Wrong class".into(),
+                right_model: "models/weapon_wrong.ecm".into(),
+                left_model: "0".into(),
+                class_mask: Class::Wizard.bit(),
+                required_level: 1,
+                item_level: 0,
+                action_type: 1,
+            },
+        ];
+        catalog.armor.push(ArmorItem {
+            id: 901,
+            subtype: 1,
+            name: "Seeker starter coat".into(),
+            realname: "SeekerStarter".into(),
+            slot: ArmorSlot::Upper,
+            equip_location: 1,
+            class_mask: Class::Seeker.bit(),
+            required_level: 1,
+            item_level: 0,
+            id_hair: 0,
+            id_hair_texture: 0,
+        });
+        catalog.armor.push(ArmorItem {
+            id: 902,
+            subtype: 1,
+            name: "Wrong-level coat".into(),
+            realname: "WrongLevel".into(),
+            slot: ArmorSlot::Upper,
+            equip_location: 1,
+            class_mask: Class::Seeker.bit(),
+            required_level: 10,
+            item_level: 0,
+            id_hair: 0,
+            id_hair_texture: 0,
+        });
+
+        assert_eq!(
+            catalog.starter_weapon_for_class(Class::Seeker).unwrap().id,
+            900
+        );
+        assert_eq!(
+            catalog
+                .starter_armor_for_class(Class::Seeker, ArmorSlot::Upper)
+                .unwrap()
+                .id,
+            901
+        );
+        assert!(catalog
+            .starter_armor_for_class(Class::Seeker, ArmorSlot::Foot)
+            .is_none());
+    }
+
+    #[test]
+    fn class_identity_and_masks_cover_known_later_ids_without_fabricating_rigs() {
+        assert_eq!(Class::Blademaster.race(), Race::Human);
+        assert_eq!(Class::Psychic.race(), Race::Tideborn);
+        assert_eq!(class_name_for_id(12), Some("Technician"));
+        assert_eq!(class_race_for_id(13), Some(Race::WingedElf));
+        assert_eq!(class_name_for_id(16), Some("Blood Spirit / Reaper"));
+        assert_eq!(class_name_for_id(17), Some("Azure Dragon"));
+        assert_eq!(class_gender_label_for_id(14), Some("Male only"));
+        assert!(class_allows_gender_id(12, Gender::Female));
+        assert!(!class_allows_gender_id(12, Gender::Male));
+        assert!(class_allows_gender_id(13, Gender::Male));
+        assert!(!class_allows_gender_id(13, Gender::Female));
+        // IDs 0-11 are the compatibility-mask range validated against the
+        // bundled item catalogues. Newer 1.8.9 item masks need their own
+        // client-specific remapping and are not assumed to be direct shifts.
+        assert!(class_mask_allows_id(1 << 11, 11));
+        assert!(!class_mask_allows_id(1 << 11, 10));
+        assert!(!class_mask_allows_id(u32::MAX, 32));
     }
 }

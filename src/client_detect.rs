@@ -161,8 +161,8 @@ pub struct DataFileInfo {
 ///   tool prints (`27` for the inspected 1.4.2 client, `6`, `12`, `70`, `85`,
 ///   `253`, `267` for other releases). This is the low half of the `u32`.
 /// * the high half is the table-family marker `0x3000`, so the whole word for
-///   the 1.4.2 client is `0x3000_001b` — the exact constant the Librarian and
-///   Designer readers compare against.
+///   the 1.4.2 client is `0x3000_001b` — the exact constant the legacy v27
+///   record-table readers compare against.
 ///
 /// Reading the version out of the high half (or calling the low half a "flag")
 /// is the mistake this struct exists to prevent: it would report v27 as `0x1b`.
@@ -1417,7 +1417,7 @@ fn scan_elements(element: &Path) -> Option<DataFileInfo> {
     let support = if header.is_v27_layout() {
         "v27 layout, read by the Librarian/Designer readers"
     } else {
-        "no v27 reader: element/record tables are reported, not parsed"
+        "non-v27 revision; Walker catalogue support is schema/version dependent"
     };
     info.detail = Some(format!(
         "{} · timestamp 0x{:08x} · family 0x{:04x} · {} bytes",
@@ -1712,14 +1712,22 @@ fn scan_archive(element: &Path, name: &str) -> ArchiveInfo {
             return info;
         }
     };
-    // A `.pck` at `MAX_FILE_PACKAGE` is one half of a split archive; the rest
-    // is in the `.pkx` of the same stem. `src/pck.rs` is handed a single open
-    // file and cannot follow the continuation, so the split is named here with
-    // the file that holds the other half instead of being reported as a
-    // truncated package.
+
+    // Use the complete package reader, not the single-file directory helper:
+    // clients can split one logical archive over .pck, .pkx and .pkx1.
     let continuation = split_continuation(element, name);
-    // Retail v2 PCK first, then the Angelica trailer the config packs use.
-    let (kind, directory) = match crate::pck::directory(&mut file) {
+    let mut package = None;
+    let pck_directory = match crate::pck::Package::open(&path) {
+        Ok(mut opened) => match opened.directory() {
+            Ok(entries) => {
+                package = Some(opened);
+                Ok(entries)
+            }
+            Err(error) => Err(error),
+        },
+        Err(error) => Err(error),
+    };
+    let (kind, directory) = match pck_directory {
         Ok(entries) => (ContainerKind::Pck, Ok(entries)),
         Err(pck_error) => match crate::angelica_pck::directory(&mut file) {
             Ok(entries) => (ContainerKind::Angelica, Ok(entries)),
@@ -1727,7 +1735,7 @@ fn scan_archive(element: &Path, name: &str) -> ArchiveInfo {
                 ContainerKind::Unknown,
                 Err(match continuation {
                     Some(pkx) => format!(
-                        "{pck_error}; {angelica_error} · the other half is in {}",
+                        "{pck_error}; {angelica_error} · continuation present at {}",
                         pkx.display()
                     ),
                     None => format!("{pck_error}; {angelica_error}"),
@@ -1736,24 +1744,24 @@ fn scan_archive(element: &Path, name: &str) -> ArchiveInfo {
         },
     };
     info.kind = kind;
-    info.version = container_version(&path, kind);
+    info.version = match package.as_mut() {
+        Some(package) => package.version().ok(),
+        None => container_version(&path, kind),
+    };
     match directory {
         Ok(entries) => {
             info.entries = Some(entries.len());
-            // `PackDLL::FillPackVersion` writes `<pack stem>\version.sw` into
-            // the pack it patches. A patcher-written marker looks like that,
-            // but the shipped 1.5.2 `script.pck` carries a bare `version.sw`
-            // instead -- a two-entry pack whose whole content is that file --
-            // and matching only the prefixed name meant the one real marker
-            // staged here was never read. Both spellings name the same thing,
-            // so both are accepted.
             let stem = name.strip_suffix(".pck").unwrap_or(name);
-            let prefixed = format!("{stem}\\version.sw");
+            let prefixed = format!("{stem}\\\\version.sw");
             if let Some(entry) = entries.iter().find(|entry| {
                 entry.name.eq_ignore_ascii_case(&prefixed)
                     || entry.name.eq_ignore_ascii_case("version.sw")
             }) {
-                match crate::pck::read_entry(&mut file, entry) {
+                let marker = match package.as_ref() {
+                    Some(package) => package.read(entry),
+                    None => crate::pck::read_entry(&mut file, entry),
+                };
+                match marker {
                     Ok(bytes) => {
                         info.pack_version = Some(
                             String::from_utf8_lossy(&bytes)
@@ -1924,7 +1932,7 @@ pub fn scan(selected: &Path) -> Scan {
                 // The exact layout the Designer/Librarian readers implement.
             } else {
                 scan.notes.push(format!(
-                    "elements.data is {}. The world itself does not depend on it, but the Character Designer and Librarian read the v27 layout only, so their sections report the version and stop.",
+                    "elements.data is {}. The world itself does not depend on it. The Librarian's record-table reader remains v27-only; Walker's Character Designer also tries dedicated and bundled versioned schemas, but catalogue options are omitted when the selected file does not match a validated layout. Walker body discovery is independent of elements.data.",
                     header.describe()
                 ));
             }
@@ -2572,9 +2580,11 @@ mod tests {
         assert_eq!(elements.raw, Some(0x3000_001d));
         assert_eq!(elements.version.as_deref(), Some("v29"));
         assert!(
-            scan.notes
-                .iter()
-                .any(|note| note.contains("v29") && note.contains("v27 layout")),
+            scan.notes.iter().any(|note| {
+                note.contains("v29")
+                    && note.contains("versioned schemas")
+                    && note.contains("body discovery is independent")
+            }),
             "{:?}",
             scan.notes
         );

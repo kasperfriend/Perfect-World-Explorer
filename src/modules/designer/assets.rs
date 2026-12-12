@@ -20,24 +20,64 @@ pub struct Assets {
     pub textures: Archive,
     pub gfx: Archive,
     pub catalog: Catalog,
+    pub catalog_warning: Option<String>,
     pub bounds: SliderBounds,
 }
 impl Assets {
     pub fn open(element: &Path) -> Result<Self, String> {
         let models = Archive::open(element)?;
-        let facedata = Archive::open_archive(&element.join("facedata.pck"))?;
-        let configs = Archive::open_archive(&element.join("configs.pck"))?;
-        let textures = Archive::open_archive(&element.join("textures.pck"))?;
-        let gfx = Archive::open_archive(&element.join("gfx.pck"))?;
+        let facedata = Archive::open_optional(&element.join("facedata.pck"), element)?;
+        let configs = Archive::open_optional(&element.join("configs.pck"), element)?;
+        let textures = Archive::open_optional(&element.join("textures.pck"), element)?;
+        let gfx = Archive::open_optional(&element.join("gfx.pck"), element)?;
         let elements_path = element.join("data/elements.data");
-        let elements = fs::read(&elements_path)
-            .map_err(|error| format!("{}: {error}", elements_path.display()))?;
-        let catalog = Catalog::parse_v27(&elements)
-            .map_err(|error| format!("{}: {error}", elements_path.display()))?;
+        let (catalog, catalog_warning) = match fs::read(&elements_path) {
+            Ok(elements) => match Catalog::parse(&elements) {
+                Ok(catalog) => (catalog, None),
+                Err(error) => (
+                    Catalog::default(),
+                    Some(format!(
+                        "{error}; Walker will use files present in this client and omit catalogue-only equipment"
+                    )),
+                ),
+            },
+            Err(error) => (
+                Catalog::default(),
+                Some(format!(
+                    "{} could not be read ({error}); Walker will use files present in this client and omit catalogue-only equipment",
+                    elements_path.display()
+                )),
+            ),
+        };
         let mut facedata = facedata;
+        let mut warnings = Vec::new();
+        for archive in [
+            "models.pck",
+            "facedata.pck",
+            "configs.pck",
+            "textures.pck",
+            "gfx.pck",
+        ] {
+            if !element.join(archive).is_file() {
+                warnings.push(format!("{archive} is absent; Walker will use available loose files and disable features that need missing assets"));
+            }
+        }
+        if let Some(warning) = catalog_warning {
+            warnings.insert(0, warning);
+        }
         let bounds_path = "facedata/整容卷/普通整容卷限制参数.ini";
-        let bounds = SliderBounds::parse(&facedata.read(bounds_path)?)
+        let bounds_bytes = match facedata.read(bounds_path) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                warnings.push(format!(
+                    "{bounds_path} unavailable ({error}); using default slider bounds"
+                ));
+                Vec::new()
+            }
+        };
+        let bounds = SliderBounds::parse(&bounds_bytes)
             .map_err(|error| format!("{bounds_path}: {error}"))?;
+        let catalog_warning = (!warnings.is_empty()).then(|| warnings.join("; "));
         Ok(Self {
             element: element.to_owned(),
             models,
@@ -46,8 +86,28 @@ impl Assets {
             textures,
             gfx,
             catalog,
+            catalog_warning,
             bounds,
         })
+    }
+
+    /// Model-local texture references can be stored in either models.pck or
+    /// textures.pck. Retry the exact normalized key in the sibling archive.
+    pub fn read_model_texture(&self, path: &str) -> Result<Vec<u8>, String> {
+        let normalized = ecmodel::normalize(path);
+        let (primary, fallback) = if normalized.starts_with("models/") {
+            (&self.models, &self.textures)
+        } else if normalized.starts_with("textures/") {
+            (&self.textures, &self.models)
+        } else {
+            return Err(format!("not a model texture path: {normalized}"));
+        };
+        match primary.read(&normalized) {
+            Ok(bytes) => Ok(bytes),
+            Err(primary_error) => fallback.read(&normalized).map_err(|fallback_error| {
+                format!("{primary_error}; sibling archive fallback: {fallback_error}")
+            }),
+        }
     }
 
     pub fn read(&mut self, path: &str) -> Result<Vec<u8>, String> {
@@ -62,6 +122,27 @@ impl Assets {
             return self.configs.read(&normalized);
         }
         if normalized.starts_with("models/") {
+            if self.models.contains(&normalized) {
+                return self.models.read(&normalized);
+            }
+            if normalized.ends_with(".stck") {
+                if normalized.starts_with("models/players/形象/") {
+                    // Character STCKs are rig-bound. Only the archive resolver's
+                    // same-character-folder + same-tcks-directory fallback is
+                    // safe here; suffix/global matches can borrow a different
+                    // class or face rig with an unrelated joint hierarchy.
+                    if let Some(bytes) = self.models.read_unique_track_class_name(&normalized)? {
+                        return Ok(bytes);
+                    }
+                } else {
+                    if let Some(bytes) = self.models.read_unique_track_suffix(&normalized)? {
+                        return Ok(bytes);
+                    }
+                    if let Some(bytes) = self.models.read_unique_track_name(&normalized)? {
+                        return Ok(bytes);
+                    }
+                }
+            }
             return self.models.read(&normalized);
         }
         if normalized.starts_with("textures/") {
@@ -103,45 +184,89 @@ impl Assets {
                 gender.name()
             ));
         }
+
+        // Many inspected clients ship body rigs but omit the per-character
+        // userdata INIs. The native defaults are neutral values, so retain the
+        // actual client rig and use those values instead of rejecting it.
         let path = class.default_ini(gender);
-        let bytes = self.read(&path)?;
-        let mut design = CharacterDesign::from_default_ini(class, gender, &bytes)
-            .map_err(|error| format!("{path}: {error}"))?;
+        let default_bytes = if self.contains(&path) {
+            Some(self.read(&path)?)
+        } else {
+            None
+        };
+        let (mut design, missing_ini) =
+            default_design_from_optional_ini(class, gender, default_bytes.as_deref())
+                .map_err(|error| format!("{path}: {error}"))?;
         design.clamp(&self.bounds);
-        if self.body_variants(class, gender).is_empty() {
+
+        let variants = self.body_variants(class, gender);
+        if variants.is_empty() {
             return Err(format!(
-                "no complete body/head/face variant for {} {}",
+                "no loadable body ECM/SKI variant for {} {}",
                 class.name(),
                 gender.name()
             ));
         }
-        if !self
-            .body_variants(class, gender)
-            .contains(&design.customize.body_id)
-        {
-            return Err(format!(
-                "{} {} default body ID {} has incomplete authentic assets",
+        if !variants.contains(&design.customize.body_id) {
+            let requested = design.customize.body_id;
+            design.customize.body_id = variants[0];
+            self.push_compatibility_warning(format!(
+                "{} {} body variant {requested} is absent; using the first body variant actually present ({})",
                 class.name(),
                 gender.name(),
-                design.customize.body_id
+                variants[0]
+            ));
+        }
+        if missing_ini {
+            self.push_compatibility_warning(format!(
+                "{} {} has no {}; using neutral appearance settings",
+                class.name(),
+                gender.name(),
+                path
+            ));
+        }
+        if !self.has_head_skin(class, gender, design.customize.body_id) {
+            self.push_compatibility_warning(format!(
+                "{} {} has no separate head SKI; Walker will retain the head geometry in the selected body skin",
+                class.name(),
+                gender.name()
+            ));
+        }
+        if !self.has_face_rig(class, gender, design.customize.body_id) {
+            self.push_compatibility_warning(format!(
+                "{} {} has no separate face BON/SKI; Walker will render the body's own head geometry without a separate face rig",
+                class.name(),
+                gender.name()
             ));
         }
         Ok(design)
     }
 
-    /// Only variants with the complete native body, head, BON and SKI set are
-    /// offered. In particular, numbered assets use bodyID + 1 and are never
-    /// substituted with a different race's model.
+    fn push_compatibility_warning(&mut self, warning: String) {
+        self.catalog_warning = Some(match self.catalog_warning.take() {
+            Some(existing) if !existing.is_empty() => format!("{existing}; {warning}"),
+            _ => warning,
+        });
+    }
+
+    /// Body variants are discovered independently from the optional head and
+    /// face assets. Several later clients ship a valid body ECM/SKI and BON but
+    /// no separate head SKI or face BON/SKI; those rigs remain renderable using
+    /// their own body geometry and must not borrow another class's face.
+    /// Numbered body assets use bodyID + 1.
     pub fn body_variants(&self, class: Class, gender: Gender) -> Vec<u16> {
-        let count = if class.numbered_body() { 16 } else { 1 };
-        (0..count)
-            .filter(|&body_id| {
-                self.contains(&class.body_skin(gender, body_id))
-                    && self.contains(&class.head_skin(gender, body_id))
-                    && self.contains(&class.face_asset(gender, body_id, "bon"))
-                    && self.contains(&class.face_asset(gender, body_id, "ski"))
-            })
-            .collect()
+        body_variants_with(class, gender, |path| self.contains(path))
+    }
+
+    /// Whether the selected body variant has a separate native face BON/SKI.
+    /// The separate head SKI is independently optional: some clients still
+    /// ship the face skeleton while folding head geometry into the body skin.
+    pub fn has_face_rig(&self, class: Class, gender: Gender, body_id: u16) -> bool {
+        has_face_rig_with(class, gender, body_id, |path| self.contains(path))
+    }
+
+    pub fn has_head_skin(&self, class: Class, gender: Gender, body_id: u16) -> bool {
+        has_head_skin_with(class, gender, body_id, |path| self.contains(path))
     }
 
     pub fn apply_preset(&mut self, design: &mut CharacterDesign, path: &str) -> Result<(), String> {
@@ -219,6 +344,52 @@ impl Assets {
     }
 }
 
+fn default_design_from_optional_ini(
+    class: Class,
+    gender: Gender,
+    bytes: Option<&[u8]>,
+) -> Result<(CharacterDesign, bool), String> {
+    match bytes {
+        Some(bytes) => {
+            CharacterDesign::from_default_ini(class, gender, bytes).map(|design| (design, false))
+        }
+        None => Ok((CharacterDesign::new(class, gender), true)),
+    }
+}
+
+fn body_variants_with(
+    class: Class,
+    gender: Gender,
+    mut contains: impl FnMut(&str) -> bool,
+) -> Vec<u16> {
+    if !contains(&class.body_model(gender)) {
+        return Vec::new();
+    }
+    let count = if class.numbered_body() { 16 } else { 1 };
+    (0..count)
+        .filter(|&body_id| contains(&class.body_skin(gender, body_id)))
+        .collect()
+}
+
+fn has_face_rig_with(
+    class: Class,
+    gender: Gender,
+    body_id: u16,
+    mut contains: impl FnMut(&str) -> bool,
+) -> bool {
+    contains(&class.face_asset(gender, body_id, "bon"))
+        && contains(&class.face_asset(gender, body_id, "ski"))
+}
+
+fn has_head_skin_with(
+    class: Class,
+    gender: Gender,
+    body_id: u16,
+    mut contains: impl FnMut(&str) -> bool,
+) -> bool {
+    contains(&class.head_skin(gender, body_id))
+}
+
 #[derive(Clone, Debug)]
 pub struct UserPreset {
     pub name: String,
@@ -258,6 +429,56 @@ fn valid_preset_name(name: &str) -> Result<&str, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn absent_default_ini_uses_neutral_character_design_instead_of_rejecting_body() {
+        let (design, missing_ini) =
+            default_design_from_optional_ini(Class::Seeker, Gender::Male, None).unwrap();
+        assert!(missing_ini);
+        assert_eq!(design.class, Class::Seeker);
+        assert_eq!(design.gender, Gender::Male);
+        assert_eq!(design.customize.body_id, 0);
+        assert_eq!(design.equipment, Default::default());
+    }
+
+    #[test]
+    fn body_only_clients_remain_spawnable_without_separate_head_or_face_files() {
+        let class = Class::Seeker;
+        let gender = Gender::Male;
+        let mut files = std::collections::HashSet::new();
+        files.insert(class.body_model(gender));
+        files.insert(class.body_skin(gender, 0));
+
+        let variants = body_variants_with(class, gender, |path| files.contains(path));
+        assert_eq!(variants, vec![0]);
+        assert!(!has_face_rig_with(class, gender, 0, |path| files.contains(path)));
+    }
+
+    #[test]
+    fn separate_face_skeleton_does_not_require_a_separate_head_skin() {
+        let class = Class::Seeker;
+        let gender = Gender::Female;
+        let mut files = std::collections::HashSet::new();
+        files.insert(class.face_asset(gender, 0, "bon"));
+        files.insert(class.face_asset(gender, 0, "ski"));
+        assert!(has_face_rig_with(class, gender, 0, |path| files.contains(path)));
+        assert!(!has_head_skin_with(class, gender, 0, |path| files.contains(path)));
+    }
+
+    #[test]
+    fn numbered_body_variants_are_discovered_only_when_their_own_skins_exist() {
+        let class = Class::Venomancer;
+        let gender = Gender::Female;
+        let mut files = std::collections::HashSet::new();
+        files.insert(class.body_model(gender));
+        for body_id in [0, 2, 5] {
+            files.insert(class.body_skin(gender, body_id));
+        }
+        assert_eq!(
+            body_variants_with(class, gender, |path| files.contains(path)),
+            vec![0, 2, 5]
+        );
+    }
+
     #[test]
     fn loose_paths_cannot_escape_element_directory() {
         assert!(safe_relative("../outside.ini").is_err());
