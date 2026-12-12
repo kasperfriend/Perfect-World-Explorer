@@ -154,7 +154,11 @@ pub struct TransmittanceResult {
 /// decision itself; the material opacity stored beside a masked triangle is an
 /// aggregate mask-fill estimate and must not attenuate its opaque texels again.
 pub fn shaft_hit_opacity(material_opacity: f32, mask_coverage: f32, has_alpha_mask: bool) -> f32 {
-    let opacity = if has_alpha_mask { mask_coverage } else { material_opacity };
+    let opacity = if has_alpha_mask {
+        mask_coverage
+    } else {
+        material_opacity
+    };
     if opacity.is_finite() {
         opacity.clamp(0.0, 1.0)
     } else {
@@ -2487,7 +2491,9 @@ mod tests {
         assert_eq!(super::SHAFT_MAP_SIZE, 1024);
         assert_eq!(super::MAX_SHAFT_TRACE_LAYERS, 64);
         assert!(gpu::CANOPY_SHADER.contains("id.x >= 1024u || id.y >= 1024u"));
-        assert!(gpu::CANOPY_SHADER.contains("for (var layer = 0u; layer < 64u; layer = layer + 1u)"));
+        assert!(
+            gpu::CANOPY_SHADER.contains("for (var layer = 0u; layer < 64u; layer = layer + 1u)")
+        );
         assert!(gpu::CANOPY_SHADER.contains("if layer_budget_exhausted { transmission = 0.0; }"));
         assert!(gpu::CANOPY_SHADER.contains("let history_weight = 0.90 * (1.0 - 0.88 * reactive)"));
         assert!(
@@ -2737,7 +2743,8 @@ mod tests {
         assert!(gpu::CANOPY_SHADER.contains("vec2<f32>(s, t) * 7.0 - vec2<f32>(0.5)"));
         assert!(gpu::CANOPY_SHADER
             .contains("return clamp(mix(mix(a, b, f.x), mix(c, d, f.x), f.y), 0.0, 1.0);"));
-        assert!(gpu::CANOPY_SHADER.contains("let opacity = select(material_opacity, mask_coverage, has_alpha_mask);"));
+        assert!(gpu::CANOPY_SHADER
+            .contains("let opacity = select(material_opacity, mask_coverage, has_alpha_mask);"));
         assert!(!gpu::CANOPY_SHADER.contains("* mask_coverage;"));
         assert!(!gpu::CANOPY_SHADER.contains("fn alpha_mask_filled("));
     }
