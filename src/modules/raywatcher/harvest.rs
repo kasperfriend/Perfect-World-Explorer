@@ -50,14 +50,12 @@ fn page_occluder_triangle_budget(
     already_harvested: usize,
     proxy_reserve: usize,
 ) -> usize {
-    requested
-        .min(MAX_PAGE_OCCLUDER_TRIANGLES)
-        .min(
-            MAX_SCENE_TRIANGLES
-                .saturating_sub(already_harvested)
-                .saturating_sub(MAX_TERRAIN_OCCLUDER_TRIANGLES)
-                .saturating_sub(proxy_reserve.min(MAX_INSTANCE_PROXY_TRIANGLES)),
-        )
+    requested.min(MAX_PAGE_OCCLUDER_TRIANGLES).min(
+        MAX_SCENE_TRIANGLES
+            .saturating_sub(already_harvested)
+            .saturating_sub(MAX_TERRAIN_OCCLUDER_TRIANGLES)
+            .saturating_sub(proxy_reserve.min(MAX_INSTANCE_PROXY_TRIANGLES)),
+    )
 }
 
 fn instance_proxy_triangle_budget(already_harvested: usize) -> usize {
@@ -1694,7 +1692,16 @@ fn push_terrain_frustum(
     ground: &dyn Fn(f32, f32) -> f32,
 ) -> [usize; 4] {
     push_terrain_frustum_cancellable(
-        triangles, materials, eye, frustum, far, base_cell, config, ground, None, usize::MAX,
+        triangles,
+        materials,
+        eye,
+        frustum,
+        far,
+        base_cell,
+        config,
+        ground,
+        None,
+        usize::MAX,
     )
     .unwrap_or([0; 4])
 }
@@ -2080,10 +2087,15 @@ mod tests {
             None,
             &[wall, tiny_clutter],
         );
-        assert_eq!(harvester.instances, 1, "thin walls must survive the size filter");
+        assert_eq!(
+            harvester.instances, 1,
+            "thin walls must survive the size filter"
+        );
         assert_eq!(scene.triangle_count(), 12);
         assert!(
-            scene.closest_hit(Vec3::new(0.0, 5.0, 20.0), Vec3::NEG_Z, 0.0, 100.0).is_some(),
+            scene
+                .closest_hit(Vec3::new(0.0, 5.0, 20.0), Vec3::NEG_Z, 0.0, 100.0)
+                .is_some(),
             "a ray through the thin wall must hit its proxy"
         );
     }
@@ -2155,9 +2167,18 @@ mod tests {
     #[test]
     fn scene_budget_preserves_page_capacity_when_proxies_are_not_used() {
         assert_eq!(page_occluder_triangle_budget(900_000, 160_000, 0), 820_000);
-        assert_eq!(page_occluder_triangle_budget(900_000, 160_000, 140_000), 680_000);
-        assert_eq!(page_occluder_triangle_budget(900_000, 400_000, 140_000), 440_000);
-        assert_eq!(page_occluder_triangle_budget(900_000, 1_000_000, 140_000), 0);
+        assert_eq!(
+            page_occluder_triangle_budget(900_000, 160_000, 140_000),
+            680_000
+        );
+        assert_eq!(
+            page_occluder_triangle_budget(900_000, 400_000, 140_000),
+            440_000
+        );
+        assert_eq!(
+            page_occluder_triangle_budget(900_000, 1_000_000, 140_000),
+            0
+        );
         assert_eq!(page_occluder_triangle_budget(100_000, 160_000, 0), 100_000);
 
         assert_eq!(instance_proxy_triangle_budget(1_060_000), 140_000);
