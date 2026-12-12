@@ -516,6 +516,37 @@ mod tests {
         }
     }
     #[test]
+    fn 139_track_sibling_clip_is_rejected_by_41_joint_base_skeleton() {
+        // The v585 forensic export contains sibling-rig STCK v2 clips with
+        // 139 tracks (IDs 0..=138). Their shape is valid for the 139-joint
+        // variant, but IDs 41..=138 cannot bind to the 41-joint base rig.
+        let mut bytes = b"MOXBKCTS".to_vec();
+        for value in [2, 139, 0, 1000, 30] {
+            word(&mut bytes, value);
+        }
+        for id in 0..139 {
+            word(&mut bytes, id);
+            // Version-2 position channel: no keys, 30 FPS, uncompressed.
+            for value in [0, 0, 30, 0, 0] {
+                word(&mut bytes, value);
+            }
+            // Version-2 rotation channel adds its quaternion format word.
+            for value in [0, 0, 30, 0, 0, 0] {
+                word(&mut bytes, value);
+            }
+        }
+
+        let tracks = TrackSet::parse(&bytes).unwrap();
+        assert_eq!(tracks.tracks.len(), 139);
+        assert!(tracks.validate_joint_count(139).is_ok());
+
+        let error = tracks.validate_joint_count(41).unwrap_err();
+        assert!(error.contains("animation track id 41"));
+        assert!(error.contains("skeleton has 41 joint(s)"));
+        assert!(error.contains("valid IDs are 0..40"));
+    }
+
+    #[test]
     fn parse_errors_identify_bone_track_channel_and_byte_offset() {
         let mut bytes = b"MOXBKCTS".to_vec();
         for value in [1, 1, 0, 10, 10, 0] {
