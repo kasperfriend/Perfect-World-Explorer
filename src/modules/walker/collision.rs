@@ -852,8 +852,13 @@ fn building_worker(
     tx: SyncSender<BuildingMessage>,
 ) {
     let result = (|| -> Result<(), String> {
-        let mut file = File::open(element.join("litmodels.pck")).map_err(|e| e.to_string())?;
-        let entries: HashMap<_, _> = pck::directory(&mut file)?
+        // Later clients split `litmodels` across `.pkx` / `.pkx1` pieces, so
+        // the directory and every payload must come from the whole package.
+        // Opening only the first file made every scenery model stored past the
+        // 2 GiB split point unreadable.
+        let mut package = pck::Package::open(&element.join("litmodels.pck"))?;
+        let entries: HashMap<_, _> = package
+            .directory()?
             .into_iter()
             .map(|entry| (normalize(&entry.name), entry))
             .collect();
@@ -875,7 +880,7 @@ fn building_worker(
                         let entry = entries
                             .get(&key)
                             .ok_or_else(|| format!("resolver/index mismatch for {key}"))?;
-                        pck::read_entry(&mut file, entry)
+                        package.read(entry)
                     })
                     .and_then(|data| {
                         crate::bmd::Model::parse(&data)

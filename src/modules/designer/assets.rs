@@ -2,7 +2,7 @@
 //! written back to the original PCK files.
 
 use super::{
-    catalog::{Catalog, Class, Gender},
+    catalog::{Catalog, Class, Gender, ModelDetail},
     customize::{CharacterDesign, SliderBounds},
 };
 use crate::{ecmodel, modules::walker::archive::Archive};
@@ -15,6 +15,11 @@ use std::{
 pub struct Assets {
     pub element: PathBuf,
     pub models: Archive,
+    /// Supplemental high-detail character archive. Absent in older clients and
+    /// in clients that ship only the classic rig set.
+    pub models2: Archive,
+    /// Which model tree the current Walker assembles.
+    pub detail: ModelDetail,
     pub facedata: Archive,
     pub configs: Archive,
     pub textures: Archive,
@@ -26,6 +31,7 @@ pub struct Assets {
 impl Assets {
     pub fn open(element: &Path) -> Result<Self, String> {
         let models = Archive::open(element)?;
+        let models2 = Archive::open_optional(&element.join("models2.pck"), element)?;
         let facedata = Archive::open_optional(&element.join("facedata.pck"), element)?;
         let configs = Archive::open_optional(&element.join("configs.pck"), element)?;
         let textures = Archive::open_optional(&element.join("textures.pck"), element)?;
@@ -81,6 +87,8 @@ impl Assets {
         Ok(Self {
             element: element.to_owned(),
             models,
+            models2,
+            detail: ModelDetail::default(),
             facedata,
             configs,
             textures,
@@ -95,6 +103,9 @@ impl Assets {
     /// textures.pck. Retry the exact normalized key in the sibling archive.
     pub fn read_model_texture(&self, path: &str) -> Result<Vec<u8>, String> {
         let normalized = ecmodel::normalize(path);
+        if normalized.starts_with("models2/") {
+            return self.models2.read(&normalized);
+        }
         let (primary, fallback) = if normalized.starts_with("models/") {
             (&self.models, &self.textures)
         } else if normalized.starts_with("textures/") {
@@ -112,6 +123,9 @@ impl Assets {
 
     pub fn read(&mut self, path: &str) -> Result<Vec<u8>, String> {
         let normalized = ecmodel::normalize(path);
+        if normalized.starts_with("models2/") {
+            return self.models2.read(&normalized);
+        }
         if normalized.starts_with("gfx/") {
             return self.gfx.read(&normalized);
         }
@@ -155,6 +169,9 @@ impl Assets {
 
     pub fn contains(&self, path: &str) -> bool {
         let normalized = ecmodel::normalize(path);
+        if normalized.starts_with("models2/") {
+            return self.models2.contains(&normalized);
+        }
         if normalized.starts_with("gfx/") {
             self.gfx.contains(&normalized)
         } else if normalized.starts_with("facedata/") {
@@ -255,17 +272,107 @@ impl Assets {
     /// their own body geometry and must not borrow another class's face.
     /// Numbered body assets use bodyID + 1.
     pub fn body_variants(&self, class: Class, gender: Gender) -> Vec<u16> {
+        if self.detail == ModelDetail::Hd {
+            return if self.hd_available(class, gender) {
+                vec![0]
+            } else {
+                Vec::new()
+            };
+        }
         body_variants_with(class, gender, |path| self.contains(path))
+    }
+
+    /// Whether this client ships a `models2.pck` at all.
+    pub fn has_models2(&self) -> bool {
+        self.element.join("models2.pck").is_file()
+    }
+
+    /// Whether `models2.pck` holds at least one complete HD character rig.
+    /// Some clients ship the archive with equipment and NPCs only.
+    pub fn has_hd_characters(&self) -> bool {
+        self.has_models2()
+            && Class::ALL.iter().any(|class| {
+                Gender::ALL
+                    .iter()
+                    .any(|gender| self.hd_available(*class, *gender))
+            })
+    }
+
+    /// Whether the selected class/gender has a complete HD rig and body skin in
+    /// this client's `models2.pck`. Clients without the archive, and classes the
+    /// archive does not cover, keep the classic rig.
+    pub fn hd_available(&self, class: Class, gender: Gender) -> bool {
+        self.has_models2()
+            && class.allows(gender)
+            && self.contains(&class.hd_body_model(gender))
+            && self.contains(&class.hd_body_skin(gender))
+    }
+
+    /// The body rig path for the current model detail. HD falls back to the
+    /// classic rig only when the caller already checked `hd_available`.
+    pub fn body_model_path(&self, class: Class, gender: Gender) -> String {
+        if self.detail == ModelDetail::Hd {
+            class.hd_body_model(gender)
+        } else {
+            class.body_model(gender)
+        }
+    }
+    pub fn body_skin_path(&self, class: Class, gender: Gender, body_id: u16) -> String {
+        if self.detail == ModelDetail::Hd {
+            class.hd_body_skin(gender)
+        } else {
+            class.body_skin(gender, body_id)
+        }
+    }
+    pub fn head_skin_path(&self, class: Class, gender: Gender, body_id: u16) -> String {
+        if self.detail == ModelDetail::Hd {
+            class.hd_head_skin(gender)
+        } else {
+            class.head_skin(gender, body_id)
+        }
+    }
+    /// First HD equipment SKI the client actually ships for a realname.
+    pub fn hd_equipment_skin(
+        &self,
+        class: Class,
+        gender: Gender,
+        realname: &str,
+        lod: i32,
+    ) -> Option<String> {
+        class
+            .hd_equipment_skin_candidates(gender, realname, lod)
+            .into_iter()
+            .find(|path| self.contains(path))
+    }
+    /// First HD default starter armor SKI the client ships for one slot.
+    pub fn hd_default_armor_skin(
+        &self,
+        class: Class,
+        gender: Gender,
+        slot: super::catalog::ArmorSlot,
+    ) -> Option<String> {
+        class
+            .hd_default_armor_skin_candidates(gender, slot)
+            .into_iter()
+            .find(|path| self.contains(path))
     }
 
     /// Whether the selected body variant has a separate native face BON/SKI.
     /// The separate head SKI is independently optional: some clients still
     /// ship the face skeleton while folding head geometry into the body skin.
     pub fn has_face_rig(&self, class: Class, gender: Gender, body_id: u16) -> bool {
+        if self.detail == ModelDetail::Hd {
+            // The HD head is a skin on the HD rig; the classic 41-joint face
+            // BON/SKI is a different skeleton and is never mixed in.
+            return false;
+        }
         has_face_rig_with(class, gender, body_id, |path| self.contains(path))
     }
 
     pub fn has_head_skin(&self, class: Class, gender: Gender, body_id: u16) -> bool {
+        if self.detail == ModelDetail::Hd {
+            return self.contains(&class.hd_head_skin(gender));
+        }
         has_head_skin_with(class, gender, body_id, |path| self.contains(path))
     }
 

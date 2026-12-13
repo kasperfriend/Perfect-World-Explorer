@@ -62,6 +62,17 @@ independently authenticated executable versions.
   and Assassin male/female body pairs are absent from all three 1.3.x reports
   and present from the 1.4.4 report onward. Walker offers only combinations
   whose body ECM and body SKI are actually present.
+- **Class IDs 12-16:** the Walker maps these classes to their own client body
+  folders: Technician `神机女`, Edgerunner `羽锋男`, Wildwalker `妖猴男`, Bard
+  `琴剑男`/`琴剑女` and Blood Spirit `血灵男`/`血灵女`. Their body, head and
+  face stems were read from the client files, not guessed: `神机女头.ski`,
+  `羽锋男头.ski`, `妖猴男头N.ski`, `琴剑男ex.ecm` with `琴剑男头N.ski` and
+  `血灵女头N.ski`, with face stems `神机女标准脸`, `羽锋男标准脸`,
+  `妖猴男标准脸`, `琴剑男标准脸`, `琴剑女标准脸`, `血灵男标准脸` and
+  `血灵女标准脸`. Measured body presence: Technician and Edgerunner from the
+  v268 client, Wildwalker from v340, Bard from v531 and Blood Spirit from v585.
+  ID 17 (Azure Dragon) is absent from these class tables and has no verified
+  body folder, so it is reported but not offered.
 - **Class IDs 8-11:** Seeker and Mystic body rigs first appear in the 1.4.4
   report (and are present in 1.4.8). Duskblade and Stormbringer first appear
   in the 1.5.2 report. Their bodies remain usable when separate head SKI or
@@ -284,6 +295,87 @@ problem-assets sidecar contains only the explicitly selected raw ECM/SMD/BON/SKI
 dependencies and individual STCK clips described above, subject to its per-client
 8 MiB raw-byte limit; it never contains a full PCK archive, mesh geometry or
 texture payload collections.
+
+## Split `litmodels.pck` and the later-client archive layout
+
+From the 1.5.2 client on, `litmodels.pck` is cut at the 2 GiB container limit
+and continues in `litmodels.pkx` (and `litmodels.pkx1` in 1.7.8 and later).
+Walker's object collision opened only the first file, so the trailer, the entry
+table and every scenery BMD stored past the first piece were unreachable. The
+worker now reads the whole package with the shared split-aware reader
+(`pck::Package`), which follows `.pkx`, `.pkx1`, ... and reads each entry from
+the piece that holds it.
+
+Measured on the supplied corpus: 5 of the 12 clients ship a split
+`litmodels.pck` (2 pieces for v127-v340, 3 pieces for v402-v585). The last
+`.bmd` member of every one of the 19 pieces reads and parses. Before the fix
+the package could not even list its directory, because the entry table lives
+in the final piece.
+
+### Supplemental `models2.pck`
+
+Five supplied clients also ship `models2.pck` (+ `.pkx`). Its members are
+namespaced `models2/...` and the player content under it is the HD set
+(`models2/players/形象/通用高模/<character>/...`). The classic character
+clips that the base rigs ask for (for example `时装动作_天使双手短刀_通用.stck`)
+exist only in that HD tree, not in the classic `通用装备` tree, so supplying
+them to a classic rig would swap a 41-joint rig's clip for an HD rig's clip.
+SD mode therefore reads only `models.pck`, exactly as before.
+
+### SD/HD model switch
+
+The Walker character designer has a **Model detail** switch, `SD (classic)` /
+`HD (通用高模)`. SD stays the default. HD is enabled only when the loaded
+client's `models2.pck` ships at least one complete HD character rig, and it
+uses only the HD tree:
+
+- body rig and body skin `models2/players/形象/通用高模/<folder>/躯干/<stem>.ecm`
+  and `.ski`;
+- head skin `models2/players/形象/通用高模/<folder>/头简化/头简化.ski`;
+- equipment `models2/players/装备/通用高模/<gender>/<realname>/…一级.ski`, then
+  `models2/players/装备/<gender>/…`, then `models2/players/装备/新<gender>/…`;
+  starter default armor tries the class prefix and then `男通用`/`女通用`.
+
+A class accepted by HD must have both its HD body ECM and its HD body SKI.
+Classes absent from the HD tree keep SD, and the switch is disabled for a
+client whose `models2.pck` holds equipment or NPCs only (for example
+`pw166_e268_t176`).
+
+The classic face BON/SKI, hair and eye assets are authored for the 41-joint
+skeleton and are never mixed into an HD rig; HD uses its own head skin.
+
+Measured on `pw184_e585_t223`: the HD tree holds 6,770 members and 9 complete
+class rigs (`武侠男` 108 bones/664 actions, `武侠女` 115/570, `法师男` 108/395,
+`法师女` 115/415, `妖兽男` 108/379, `妖精` 115/320, `妖猴男` 108/288,
+`神机女` 115/354, `羽锋男` 108/452). Every parsed rig reads, every HD body,
+head and equipment SKI parses, and every SKI joint name exists in its rig
+skeleton (0 missing names). `walker_hd_models_read_and_assemble_for_every_client`
+assembles each HD class through the same starter-loadout and assembly path the
+Walker uses, per client.
+
+### Headless read pass over the 12-client corpus
+
+`walker_client_corpus_reads_every_required_file` runs the Diagnostics report
+builder without the GUI, one section per client folder, and fails when an
+archive cannot be opened, a present asset cannot be parsed, or a mapped rig
+cannot prepare for drawing. Authored-absent clips are counted, not treated as
+reader errors. It writes the full report beside the run.
+
+```
+PWE_WALKER_CORPUS=U:\PW cargo test --release --bin perfect-world-explorer \
+  walker_client_corpus_reads_every_required_file -- --ignored --nocapture --test-threads=1
+```
+
+`PWE_WALKER_CORPUS_ONLY=<name>` restricts a run to matching client folders and
+`PWE_WALKER_CORPUS_OUT=<dir>` chooses where the text report is written.
+
+Measured result over `U:\PW` (v10-v585): 12 clients, 240 mapped rigs (IDs 0-16,
+including Technician, Edgerunner, Wildwalker, Bard and Blood Spirit), 113,627
+external action references, 1,394 missing/invalid (all authored-absent or
+rejected cross-rig candidates such as the 778 `tcks_武侠女ex` requests of the
+v585 41-joint Blademaster Female), and 0 archive, parse or draw-preparation
+errors. Two smaller probes report the `models2` inventory and read the last
+member of every split `litmodels` package.
 
 ## References
 

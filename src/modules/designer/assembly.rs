@@ -11,7 +11,9 @@ use glam::{Mat4, Vec3};
 
 use super::{
     assets::Assets,
-    catalog::{ArmorSlot, Catalog, Class, ClassSpeeds, FaceTexture, FlightMode, Gender},
+    catalog::{
+        ArmorSlot, Catalog, Class, ClassSpeeds, FaceTexture, FlightMode, Gender, ModelDetail,
+    },
     customize::CharacterDesign,
     face::{self, FaceConfig, FaceResources},
 };
@@ -221,8 +223,8 @@ impl Character {
         let mut effective_design = design.clone();
         apply_head_hair_override(&mut effective_design, &design, &assets.catalog)?;
 
-        let equipment = plan_equipment(&design, &assets.catalog)?;
-        let body_path = design.class.body_model(design.gender);
+        let equipment = plan_equipment(&design, assets)?;
+        let body_path = assets.body_model_path(design.class, design.gender);
         let (mut body, body_track_warnings) =
             ModelAsset::load_without_skins_with_report(&body_path, |path| assets.read(path))?;
         for warning in body_track_warnings {
@@ -234,12 +236,10 @@ impl Character {
         // SMD owns the skeleton/actions; CECPlayer replaces its skin slots.
         // Keep those native slots isolated rather than modifying shared skin
         // data or inventing a combined equipment skeleton.
-        let body_skin_path = design
-            .class
-            .body_skin(design.gender, design.customize.body_id);
-        let head_skin_path = design
-            .class
-            .head_skin(design.gender, design.customize.body_id);
+        let body_skin_path =
+            assets.body_skin_path(design.class, design.gender, design.customize.body_id);
+        let head_skin_path =
+            assets.head_skin_path(design.class, design.gender, design.customize.body_id);
         let head_skin = if assets.contains(&head_skin_path) {
             match load_skin(assets, &head_skin_path) {
                 Ok(skin) => Some(skin),
@@ -1067,10 +1067,9 @@ fn location_target(location: i32) -> Option<ArmorSlot> {
     }
 }
 
-fn plan_equipment(
-    design: &CharacterDesign,
-    catalog: &Catalog,
-) -> Result<Vec<EquipmentPart>, String> {
+fn plan_equipment(design: &CharacterDesign, assets: &Assets) -> Result<Vec<EquipmentPart>, String> {
+    let catalog = &assets.catalog;
+    let hd = assets.detail == ModelDetail::Hd;
     let fashion = design.equipment.fashion_mode;
     let mut parts: [Option<EquipmentPart>; 4] = std::array::from_fn(|_| None);
     let mut show_mask = 0_u32;
@@ -1092,7 +1091,12 @@ fn plan_equipment(
             // empty and exposes the base body, including in fashion mode.
             if !fashion && design.equipment.native_default_armor(slot) {
                 show_mask |= 1 << basic_location;
-                if let Some(path) = design.class.default_armor_skin(design.gender, slot) {
+                let path = if hd {
+                    assets.hd_default_armor_skin(design.class, design.gender, slot)
+                } else {
+                    design.class.default_armor_skin(design.gender, slot)
+                };
+                if let Some(path) = path {
                     parts[target_index(slot)] = Some(EquipmentPart {
                         target: slot,
                         item_id: 0,
@@ -1120,13 +1124,24 @@ fn plan_equipment(
             format!("item {id} has non-body equip_location {location} in a body slot")
         })?;
         show_mask |= 1 << location;
+        // LoadPlayerSkin's close/LOD0 suffix is always 一级. Essence
+        // item_level is not an LOD selector.
+        let path = if hd {
+            assets
+                .hd_equipment_skin(design.class, design.gender, &realname, 0)
+                .ok_or_else(|| {
+                    format!(
+                        "HD model tree has no skin for item {id} ({realname}); switch to SD or pick another item"
+                    )
+                })?
+        } else {
+            design.class.equipment_skin(design.gender, &realname, 0)
+        };
         parts[target_index(target)] = Some(EquipmentPart {
             target,
             item_id: id,
             equip_location: location,
-            // LoadPlayerSkin's close/LOD0 suffix is always 一级. Essence
-            // item_level is not an LOD selector.
-            path: design.class.equipment_skin(design.gender, &realname, 0),
+            path,
             visible: true,
         });
     }

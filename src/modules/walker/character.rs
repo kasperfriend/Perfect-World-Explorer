@@ -729,20 +729,24 @@ pub struct Posed {
 fn starter_loadout(class: Class) -> (u32, [u32; 4]) {
     use Class::*;
     let weapon = match class {
-        Blademaster => 2097,                             // Wooden Sword
-        Barbarian => 2258,                               // Splintered Club
-        Archer => 2250,                                  // Wooden Bow
-        Assassin => 26331,                               // Bonerazor (Assassin-only record)
-        Psychic => 26332,                                // Lesser Soulsphere (Psychic-only record)
-        Wizard | Venomancer | Cleric => 2251,            // Wand
-        Seeker | Mystic | Duskblade | Stormbringer => 0, // Select from the loaded catalogue below.
+        Blademaster => 2097,                  // Wooden Sword
+        Barbarian => 2258,                    // Splintered Club
+        Archer => 2250,                       // Wooden Bow
+        Assassin => 26331,                    // Bonerazor (Assassin-only record)
+        Psychic => 26332,                     // Lesser Soulsphere (Psychic-only record)
+        Wizard | Venomancer | Cleric => 2251, // Wand
+        // Classes added after 1.5.2 have no verified PW142 starter record, so
+        // the client's own catalogue supplies the lowest compatible item.
+        Seeker | Mystic | Duskblade | Stormbringer | Technician | Edgerunner | Wildwalker
+        | Bard | BloodSpirit => 0,
     };
     // Heavy, light, and arcane armor respectively: upper, wrist, lower, foot.
     let armor = match class {
         Blademaster | Barbarian => [8451, 8535, 8456, 8459],
         Archer | Assassin => [8453, 8536, 8457, 8460],
         Wizard | Psychic | Venomancer | Cleric => [8455, 8537, 8458, 8461],
-        Seeker | Mystic | Duskblade | Stormbringer => [0; 4],
+        Seeker | Mystic | Duskblade | Stormbringer | Technician | Edgerunner | Wildwalker
+        | Bard | BloodSpirit => [0; 4],
     };
     (weapon, armor)
 }
@@ -763,27 +767,51 @@ pub(super) fn starter_design(
     let mut design = assets.default_design(class, gender)?;
     let (preferred_weapon, preferred_armor) = starter_loadout(class);
 
-    let is_usable_weapon = |item: &crate::modules::designer::catalog::WeaponItem| {
+    let meets_weapon_rules = |item: &crate::modules::designer::catalog::WeaponItem| {
         item.id != 0
             && item.required_level == 1
             && item.item_level == 0
             && class_mask_allows_id(item.class_mask, class.index() as u32)
             && !item.right_model.is_empty()
             && item.right_model != "0"
-            && assets.contains(&item.right_model)
     };
-    let weapon = assets
+    let mut weapon_candidates = Vec::new();
+    if let Some(item) = assets.catalog.weapon(preferred_weapon) {
+        if meets_weapon_rules(item) {
+            weapon_candidates.push(item.id);
+        }
+    }
+    let mut catalogue_weapons = assets
         .catalog
-        .weapon(preferred_weapon)
-        .filter(|item| is_usable_weapon(item))
-        .or_else(|| {
-            assets
-                .catalog
-                .starter_weapons_for_class(class)
-                .filter(|item| is_usable_weapon(item))
-                .min_by_key(|item| item.id)
-        });
-    design.equipment.weapon = weapon.map_or(0, |item| item.id);
+        .starter_weapons_for_class(class)
+        .map(|item| item.id)
+        .collect::<Vec<_>>();
+    catalogue_weapons.sort_unstable();
+    catalogue_weapons.dedup();
+    weapon_candidates.extend(catalogue_weapons);
+    // A catalogue record can point at an ECM whose SMD action is stale; keep
+    // testing candidates until one fully loads, as the Walker otherwise spawns
+    // a character the assembler cannot build.
+    let mut validated_weapons = std::collections::HashSet::new();
+    let mut weapon_id = 0;
+    for id in weapon_candidates {
+        if !validated_weapons.insert(id) {
+            continue;
+        }
+        let Some(item) = assets.catalog.weapon(id).cloned() else {
+            continue;
+        };
+        if !meets_weapon_rules(&item) || !assets.contains(&item.right_model) {
+            continue;
+        }
+        if crate::model_asset::ModelAsset::load_with(&item.right_model, |path| assets.read(path))
+            .is_ok()
+        {
+            weapon_id = id;
+            break;
+        }
+    }
+    design.equipment.weapon = weapon_id;
     design.equipment.fashion_mode = false;
 
     for (index, slot) in [
@@ -795,29 +823,58 @@ pub(super) fn starter_design(
     .into_iter()
     .enumerate()
     {
-        let has_skin = |item: &crate::modules::designer::catalog::ArmorItem| {
-            item.slot == slot
-                && item.required_level == 1
-                && item.item_level == 0
-                && class_mask_allows_id(item.class_mask, class.index() as u32)
-                && !item.realname.is_empty()
-                && item.realname != "0"
-                && assets.contains(&class.equipment_skin(gender, &item.realname, 0))
-        };
         let preferred_id = preferred_armor[index];
-        let item = (preferred_id != 0)
-            .then(|| assets.catalog.armor_item(preferred_id))
-            .flatten()
-            .filter(|item| has_skin(item))
-            .or_else(|| {
-                assets
-                    .catalog
-                    .starter_armors_for_class(class, slot)
-                    .filter(|item| has_skin(item))
-                    .min_by_key(|item| item.id)
-            });
-        if let Some(item) = item {
-            design.equipment.set_armor(slot, item.id);
+        let mut candidates = Vec::new();
+        if preferred_id != 0 {
+            candidates.push(preferred_id);
+        }
+        let mut catalogue_armor = assets
+            .catalog
+            .starter_armors_for_class(class, slot)
+            .map(|item| item.id)
+            .collect::<Vec<_>>();
+        catalogue_armor.sort_unstable();
+        catalogue_armor.dedup();
+        candidates.extend(catalogue_armor);
+        let mut skin_paths = std::collections::HashSet::new();
+        let mut chosen = None;
+        for id in candidates {
+            let Some(item) = assets.catalog.armor_item(id).cloned() else {
+                continue;
+            };
+            if item.slot != slot
+                || item.required_level != 1
+                || item.item_level != 0
+                || !class_mask_allows_id(item.class_mask, class.index() as u32)
+                || item.realname.is_empty()
+                || item.realname == "0"
+            {
+                continue;
+            }
+            let path = if assets.detail == crate::modules::designer::catalog::ModelDetail::Hd {
+                assets.hd_equipment_skin(class, gender, &item.realname, 0)
+            } else {
+                let path = class.equipment_skin(gender, &item.realname, 0);
+                assets.contains(&path).then_some(path)
+            };
+            let Some(path) = path else {
+                continue;
+            };
+            if !skin_paths.insert(path.clone()) {
+                continue;
+            }
+            if assets
+                .read(&path)
+                .ok()
+                .and_then(|bytes| crate::skin::Skin::parse(&bytes).ok())
+                .is_some()
+            {
+                chosen = Some(id);
+                break;
+            }
+        }
+        if let Some(id) = chosen {
+            design.equipment.set_armor(slot, id);
             design.equipment.set_native_default_armor(slot, false);
         } else {
             design.equipment.set_armor(slot, 0);

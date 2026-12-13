@@ -95,6 +95,31 @@ impl Race {
     }
 }
 
+/// Which client model tree the Walker assembles. Later clients ship the
+/// classic 41-joint rigs in `models.pck` and a higher-detail rig set in
+/// `models2.pck` under `形象/通用高模`; the switch selects between them.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum ModelDetail {
+    #[default]
+    Sd,
+    Hd,
+}
+impl ModelDetail {
+    pub const ALL: [Self; 2] = [Self::Sd, Self::Hd];
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Sd => "SD",
+            Self::Hd => "HD",
+        }
+    }
+    pub fn description(self) -> &'static str {
+        match self {
+            Self::Sd => "Classic models.pck rigs",
+            Self::Hd => "High-detail models2.pck rigs (通用高模)",
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 #[repr(usize)]
 pub enum Class {
@@ -110,9 +135,14 @@ pub enum Class {
     Mystic = 9,
     Duskblade = 10,
     Stormbringer = 11,
+    Technician = 12,
+    Edgerunner = 13,
+    Wildwalker = 14,
+    Bard = 15,
+    BloodSpirit = 16,
 }
 impl Class {
-    pub const ALL: [Self; 12] = [
+    pub const ALL: [Self; 17] = [
         Self::Blademaster,
         Self::Wizard,
         Self::Psychic,
@@ -125,6 +155,11 @@ impl Class {
         Self::Mystic,
         Self::Duskblade,
         Self::Stormbringer,
+        Self::Technician,
+        Self::Edgerunner,
+        Self::Wildwalker,
+        Self::Bard,
+        Self::BloodSpirit,
     ];
     pub fn index(self) -> usize {
         self as usize
@@ -149,17 +184,22 @@ impl Class {
             Self::Mystic => "Mystic",
             Self::Duskblade => "Duskblade",
             Self::Stormbringer => "Stormbringer",
+            Self::Technician => "Technician",
+            Self::Edgerunner => "Edgerunner",
+            Self::Wildwalker => "Wildwalker",
+            Self::Bard => "Bard",
+            Self::BloodSpirit => "Blood Spirit / Reaper",
         }
     }
     pub fn allows(self, gender: Gender) -> bool {
         match self {
-            Self::Venomancer => gender == Gender::Female,
-            Self::Barbarian => gender == Gender::Male,
+            Self::Venomancer | Self::Technician => gender == Gender::Female,
+            Self::Barbarian | Self::Edgerunner | Self::Wildwalker => gender == Gender::Male,
             _ => true,
         }
     }
     pub fn default_gender(self) -> Gender {
-        if self == Self::Venomancer {
+        if self == Self::Venomancer || self == Self::Technician {
             Gender::Female
         } else {
             Gender::Male
@@ -192,7 +232,25 @@ impl Class {
             (Self::Duskblade, Gender::Female) => "夜影女",
             (Self::Stormbringer, Gender::Male) => "月仙男",
             (Self::Stormbringer, Gender::Female) => "月仙女",
+            (Self::Technician, Gender::Female) => "神机女",
+            (Self::Edgerunner, Gender::Male) => "羽锋男",
+            (Self::Wildwalker, Gender::Male) => "妖猴男",
+            (Self::Bard, Gender::Male) => "琴剑男",
+            (Self::Bard, Gender::Female) => "琴剑女",
+            (Self::BloodSpirit, Gender::Male) => "血灵男",
+            (Self::BloodSpirit, Gender::Female) => "血灵女",
             _ => unreachable!("invalid class/gender combination"),
+        }
+    }
+    /// Body ECM file name inside the body folder. The Bard client ships its
+    /// loadable body as `<folder>ex.ecm`; every other class uses the folder
+    /// name itself.
+    fn body_ecm_stem(self, gender: Gender) -> String {
+        let folder = self.body_folder(gender);
+        if self == Self::Bard {
+            format!("{folder}ex")
+        } else {
+            folder.to_owned()
         }
     }
     /// `CECFace::_face_skin` stems. Face sharing is independent of the
@@ -219,14 +277,27 @@ impl Class {
             (Self::Duskblade, Gender::Female) => "夜影女标准脸",
             (Self::Stormbringer, Gender::Male) => "月仙男标准脸",
             (Self::Stormbringer, Gender::Female) => "月仙女标准脸",
+            (Self::Technician, Gender::Female) => "神机女标准脸",
+            (Self::Edgerunner, Gender::Male) => "羽锋男标准脸",
+            (Self::Wildwalker, Gender::Male) => "妖猴男标准脸",
+            (Self::Bard, Gender::Male) => "琴剑男标准脸",
+            (Self::Bard, Gender::Female) => "琴剑女标准脸",
+            (Self::BloodSpirit, Gender::Male) => "血灵男标准脸",
+            (Self::BloodSpirit, Gender::Female) => "血灵女标准脸",
             _ => unreachable!("invalid class/gender combination"),
         }
     }
     pub fn numbered_body(self) -> bool {
         matches!(
             self,
-            Self::Psychic | Self::Venomancer | Self::Barbarian | Self::Assassin
+            Self::Psychic | Self::Venomancer | Self::Barbarian | Self::Assassin | Self::Wildwalker
         )
+    }
+    /// Head SKI files are numbered separately from the body for the Bard and
+    /// Blood Spirit rigs: their bodies ship a single base SKI while the heads
+    /// ship `头1` through `头5`.
+    pub fn numbered_head(self) -> bool {
+        self.numbered_body() || matches!(self, Self::Bard | Self::BloodSpirit)
     }
     fn generic_equipment_prefix(self, gender: Gender) -> &'static str {
         match self {
@@ -254,7 +325,8 @@ impl Class {
     }
     pub fn body_model(self, gender: Gender) -> String {
         let folder = self.body_folder(gender);
-        format!("models/players/形象/{folder}/躯干/{folder}.ecm")
+        let stem = self.body_ecm_stem(gender);
+        format!("models/players/形象/{folder}/躯干/{stem}.ecm")
     }
     pub fn body_skin(self, gender: Gender, body_id: u16) -> String {
         let folder = self.body_folder(gender);
@@ -267,12 +339,102 @@ impl Class {
     }
     pub fn head_skin(self, gender: Gender, body_id: u16) -> String {
         let folder = self.body_folder(gender);
-        let suffix = if self.numbered_body() {
+        let suffix = if self.numbered_head() {
             (body_id + 1).to_string()
         } else {
             String::new()
         };
         format!("models/players/形象/{folder}/头/{folder}头{suffix}.ski")
+    }
+    /// High-detail rig shipped by later clients in their supplemental
+    /// `models2.pck`. The tree repeats the classic class folder and `躯干`
+    /// layout under `形象/通用高模`; the rig and its body skin sit together.
+    pub fn hd_body_model(self, gender: Gender) -> String {
+        let folder = self.body_folder(gender);
+        let stem = self.body_ecm_stem(gender);
+        format!("models2/players/形象/通用高模/{folder}/躯干/{stem}.ecm")
+    }
+    pub fn hd_body_skin(self, gender: Gender) -> String {
+        let folder = self.body_folder(gender);
+        format!("models2/players/形象/通用高模/{folder}/躯干/{folder}.ski")
+    }
+    /// The HD head is shared per class folder and is not numbered.
+    pub fn hd_head_skin(self, gender: Gender) -> String {
+        let folder = self.body_folder(gender);
+        format!("models2/players/形象/通用高模/{folder}/头简化/头简化.ski")
+    }
+    /// HD equipment SKI candidates in preference order: the explicit high-model
+    /// set, then the per-gender set, then the newest-class set. The caller uses
+    /// the first one the client actually ships.
+    pub fn hd_equipment_skin_candidates(
+        self,
+        gender: Gender,
+        realname: &str,
+        lod: i32,
+    ) -> Vec<String> {
+        let level = match lod {
+            0 => "一级",
+            1 => "二级",
+            2 => "三级",
+            _ => "",
+        };
+        let prefix = self.generic_equipment_prefix(gender);
+        let gender = gender.folder();
+        let newest = match gender {
+            "男" => "新男",
+            _ => "新女",
+        };
+        [
+            format!(
+                "models2/players/装备/通用高模/{gender}/{realname}/{prefix}{realname}{level}.ski"
+            ),
+            format!("models2/players/装备/{gender}/{realname}/{prefix}{realname}{level}.ski"),
+            format!("models2/players/装备/{newest}/{realname}/{prefix}{realname}{level}.ski"),
+        ]
+        .into_iter()
+        .map(|path| ecmodel::normalize(&path))
+        .collect()
+    }
+    /// HD default starter armor candidates. The class folder prefix comes
+    /// first, then the shared `男通用`/`女通用` prefix, as the client ships both
+    /// class-specific and shared default sets.
+    pub fn hd_default_armor_skin_candidates(self, gender: Gender, slot: ArmorSlot) -> Vec<String> {
+        let name = match slot {
+            ArmorSlot::Upper => "默认上衣",
+            ArmorSlot::Lower => "默认裤子",
+            ArmorSlot::Wrist => "默认护腕",
+            ArmorSlot::Foot => "默认靴子",
+            ArmorSlot::Head => return Vec::new(),
+        };
+        let prefixes = [
+            self.default_equipment_prefix(gender),
+            self.generic_equipment_prefix(gender),
+        ];
+        let gender_folder = gender.folder();
+        let newest = if gender_folder == "男" {
+            "新男"
+        } else {
+            "新女"
+        };
+        let mut paths = Vec::new();
+        for root in [
+            format!("models2/players/装备/{gender_folder}"),
+            format!("models2/players/装备/{newest}"),
+            format!("models2/players/装备/通用高模/{gender_folder}"),
+        ] {
+            for prefix in prefixes {
+                if !paths
+                    .iter()
+                    .any(|path| path == &format!("{root}/{name}/{prefix}{name}一级.ski"))
+                {
+                    paths.push(format!("{root}/{name}/{prefix}{name}一级.ski"));
+                }
+            }
+        }
+        paths
+            .into_iter()
+            .map(|path| ecmodel::normalize(&path))
+            .collect()
     }
     pub fn face_asset(self, gender: Gender, body_id: u16, extension: &str) -> String {
         let stem = self.face_stem(gender);
@@ -2180,7 +2342,7 @@ mod tests {
             "PW_1.5.6_v190",
             "CHARRACTER_CLASS_CONFIG",
             &[
-                ("character_class_id", TestValue::Int(16)),
+                ("character_class_id", TestValue::Int(17)),
                 ("walk_speed", TestValue::Float(1.75)),
                 ("run_speed", TestValue::Float(6.25)),
                 ("swim_speed", TestValue::Float(3.5)),
@@ -2195,11 +2357,11 @@ mod tests {
         )
         .unwrap();
         let catalog = Catalog::parse(&bytes).unwrap();
-        assert_eq!(catalog.class_ids(), vec![16]);
-        assert_eq!(catalog.additional_class_ids(), vec![16]);
-        assert!(catalog.supports_class_id(16));
-        assert!(!catalog.supports_class_id(17));
-        assert_eq!(catalog.speeds_for_id(16).unwrap().run, 6.25);
+        assert_eq!(catalog.class_ids(), vec![17]);
+        assert_eq!(catalog.additional_class_ids(), vec![17]);
+        assert!(catalog.supports_class_id(17));
+        assert!(!catalog.supports_class_id(18));
+        assert_eq!(catalog.speeds_for_id(17).unwrap().run, 6.25);
         assert_eq!(catalog.class_speeds.len(), 0);
     }
 

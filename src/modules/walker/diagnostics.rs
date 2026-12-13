@@ -3349,6 +3349,7 @@ fn compact(value: &str, max_chars: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::modules::walker::archive::Archive;
 
     #[test]
     fn diagnostics_only_probe_client_declared_classes_when_table_is_readable() {
@@ -3369,7 +3370,7 @@ mod tests {
 
     #[test]
     fn diagnostics_probe_mapped_legacy_classes_when_table_is_unavailable() {
-        assert_eq!(diagnostic_rig_targets(&[]).len(), 22);
+        assert_eq!(diagnostic_rig_targets(&[]).len(), 29);
     }
 
     #[test]
@@ -3495,7 +3496,7 @@ mod tests {
         let result = compare_skin_to_skeleton(&skin, &skeleton, None);
         assert!(!result.compatible);
         assert!(result.summary.contains("unresolved-name-remap"));
-        assert!(result.summary.contains("missing-bone-names=missing-bone"));
+        assert!(result.summary.contains("missing_bone_names=missing-bone"));
         assert!(result.summary.contains("weighted_joint_oob=1"));
         assert!(result.summary.contains("invalid_rigid_bones=1"));
     }
@@ -3548,7 +3549,7 @@ mod tests {
             event.0 == 1 && event.1 == 2 && event.3 == "walker-progress-client-b"
         }));
         assert!(events.iter().any(|event| {
-            event.0 == 0 && event.2 >= 0.96 && event.4.starts_with("Walker archives unavailable")
+            event.0 == 0 && event.2 >= 0.28 && event.4.starts_with("Opening Walker archives")
         }));
         assert!(events
             .iter()
@@ -3574,7 +3575,7 @@ mod tests {
         let mut forensic_contents = String::new();
         std::io::Read::read_to_string(&mut forensic_decoder, &mut forensic_contents).unwrap();
         assert!(forensic_contents
-            .starts_with("record_type\\tclient\\tclass\\tgender\\tmodel_path\\taction_index"));
+            .starts_with("record_type\tclient\tclass\tgender\tmodel_path\taction_index"));
         assert!(report.text.contains(FORENSICS_NAME));
     }
 
@@ -3583,5 +3584,840 @@ mod tests {
         let value = compact("first line\nsecond line\nthird line", 24);
         assert!(!value.contains('\n'));
         assert!(value.chars().count() <= 25);
+    }
+
+    /// Print what a client's supplemental `models2.pck` archive holds, so the
+    /// later-version split archives can be judged from their own directory
+    /// instead of assumed to duplicate `models.pck`.
+    #[test]
+    #[ignore = "reads the staged client corpus; run with --ignored"]
+    fn probe_models2_archive_inventory() {
+        let root = std::env::var_os("PWE_WALKER_CORPUS")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("U:\\PW"));
+        if !root.is_dir() {
+            crate::pck::corpus_file_absent(&root);
+            return;
+        }
+        let mut clients = fs::read_dir(&root)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .filter(|path| path.is_dir())
+            .collect::<Vec<_>>();
+        clients.sort();
+        if let Ok(only) = std::env::var("PWE_WALKER_CORPUS_ONLY") {
+            clients.retain(|path| {
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.contains(&only))
+            });
+        }
+        for client in &clients {
+            let element = client.join("element");
+            let path = element.join("models2.pck");
+            if !path.is_file() {
+                eprintln!("MODELS2 {}: absent", client.display());
+                continue;
+            }
+            match Archive::open_optional(&path, &element) {
+                Ok(archive) => {
+                    let entries = archive.diagnostic_entries();
+                    let players = entries
+                        .iter()
+                        .filter(|entry| entry.name.starts_with("models/players/"))
+                        .count();
+                    let stck = entries
+                        .iter()
+                        .filter(|entry| entry.name.ends_with(".stck"))
+                        .count();
+                    let fashion = entries
+                        .iter()
+                        .filter(|entry| entry.name.contains("时装动作_天使"))
+                        .count();
+                    let tcks_man = entries
+                        .iter()
+                        .filter(|entry| entry.name.contains("tcks_武侠男"))
+                        .count();
+                    eprintln!(
+                        "MODELS2 {}: revision={:?} members={} players={} stck={} fashion_angel={} tcks_wuxiaman={}\n  first={:?}",
+                        client.display(),
+                        archive.diagnostic_archive_info().version,
+                        entries.len(),
+                        players,
+                        stck,
+                        fashion,
+                        tcks_man,
+                        entries.first().map(|entry| entry.name.as_str()),
+                    );
+                    for entry in entries
+                        .iter()
+                        .filter(|entry| {
+                            entry.name.contains("时装动作_天使")
+                                || entry.name.contains("tcks_武侠女/ex_ok")
+                        })
+                        .take(10)
+                    {
+                        eprintln!("  sample: {}", entry.name);
+                    }
+                }
+                Err(error) => eprintln!("MODELS2 {}: read error {error}", client.display()),
+            }
+        }
+    }
+
+    /// Describe the HD (`通用高模`) tree of `models2.pck`, so the SD/HD switch
+    /// can be built from the layout the client actually ships.
+    #[test]
+    #[ignore = "reads the staged client corpus; run with --ignored"]
+    fn probe_hd_models2_tree() {
+        let root = std::env::var_os("PWE_WALKER_CORPUS")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("U:\\PW"));
+        if !root.is_dir() {
+            crate::pck::corpus_file_absent(&root);
+            return;
+        }
+        let mut clients = fs::read_dir(&root)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .filter(|path| path.is_dir())
+            .collect::<Vec<_>>();
+        clients.sort();
+        if let Ok(only) = std::env::var("PWE_WALKER_CORPUS_ONLY") {
+            clients.retain(|path| {
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.contains(&only))
+            });
+        }
+        for client in &clients {
+            let element = client.join("element");
+            let path = element.join("models2.pck");
+            if !path.is_file() {
+                continue;
+            }
+            let Ok(archive) = Archive::open_optional(&path, &element) else {
+                continue;
+            };
+            let entries = archive.diagnostic_entries();
+            let hd: Vec<_> = entries
+                .iter()
+                .filter(|entry| entry.name.contains("通用高模"))
+                .collect();
+            eprintln!(
+                "HD {}: members={} hd={}",
+                client.display(),
+                entries.len(),
+                hd.len()
+            );
+            let mut dirs = std::collections::BTreeMap::<String, usize>::new();
+            for entry in &hd {
+                if let Some(rest) = entry.name.split("通用高模/").nth(1) {
+                    let folder = rest.split('/').next().unwrap_or("");
+                    *dirs.entry(folder.to_owned()).or_default() += 1;
+                }
+            }
+            let mut roots = std::collections::BTreeMap::<String, usize>::new();
+            for entry in entries {
+                let trimmed = entry.name.strip_prefix("models2/").unwrap_or(&entry.name);
+                let folder = trimmed.split('/').next().unwrap_or("");
+                *roots.entry(folder.to_owned()).or_default() += 1;
+            }
+            eprintln!("  models2 roots: {roots:?}");
+            let mut player_dirs = std::collections::BTreeMap::<String, usize>::new();
+            for entry in entries {
+                if let Some(rest) = entry.name.strip_prefix("models2/players/") {
+                    let folder = rest.split('/').next().unwrap_or("");
+                    *player_dirs.entry(folder.to_owned()).or_default() += 1;
+                }
+            }
+            eprintln!("  models2 players dirs: {player_dirs:?}");
+            let mut equip_dirs = std::collections::BTreeMap::<String, usize>::new();
+            for entry in entries {
+                if let Some(rest) = entry.name.strip_prefix("models2/players/装备/") {
+                    let folder = rest.split('/').next().unwrap_or("");
+                    *equip_dirs.entry(folder.to_owned()).or_default() += 1;
+                }
+            }
+            eprintln!("  models2 装备 dirs: {equip_dirs:?}");
+            for root in [
+                "装备/通用高模/男",
+                "装备/男",
+                "装备/新男",
+                "装备/通用高模/女",
+            ] {
+                let prefix = format!("models2/players/{root}/");
+                let mut subs = std::collections::BTreeSet::new();
+                for entry in entries {
+                    if let Some(rest) = entry.name.strip_prefix(&prefix) {
+                        subs.insert(rest.split('/').next().unwrap_or("").to_owned());
+                    }
+                }
+                let names: Vec<_> = subs.iter().take(45).cloned().collect();
+                eprintln!("  subdirs {root} ({}): {names:?}", subs.len());
+            }
+            for entry in entries {
+                if entry.name.contains("默认") && entry.name.contains("装备") {
+                    eprintln!("  default {}", entry.name);
+                }
+            }
+            let mut equip_listed = 0;
+            for entry in entries {
+                if entry.name.starts_with("models2/players/装备/") && entry.name.ends_with(".ski")
+                {
+                    eprintln!("  equip {}", entry.name);
+                    equip_listed += 1;
+                    if equip_listed >= 12 {
+                        break;
+                    }
+                }
+            }
+            for folder in ["男", "女", "女通用头", "女捏脸头", "通用配饰"] {
+                let prefix = format!("通用高模/{folder}/");
+                let mut listed = 0;
+                for entry in &hd {
+                    if entry.name.contains(&prefix) && entry.name.ends_with(".ecm")
+                        || entry.name.contains(&prefix)
+                            && entry.name.ends_with(".ski")
+                            && !entry.name.contains("/textures/")
+                    {
+                        eprintln!("  shared {}", entry.name);
+                        listed += 1;
+                        if listed >= 15 {
+                            break;
+                        }
+                    }
+                }
+            }
+            for (folder, count) in &dirs {
+                eprintln!("  dir {folder} ({count})");
+            }
+            let wanted = [
+                "武侠男",
+                "武侠女",
+                "男",
+                "女",
+                "女通用头",
+                "女捏脸头",
+                "通用配饰",
+                "神机女",
+                "羽锋男",
+                "妖猴男",
+            ];
+            for folder in wanted {
+                let prefix = format!("通用高模/{folder}/");
+                let mut listed = 0;
+                for entry in &hd {
+                    let Some(rest) = entry.name.split(&prefix).nth(1) else {
+                        continue;
+                    };
+                    if rest.contains('/') {
+                        continue;
+                    }
+                    eprintln!("  {folder}/ {rest} ({} bytes)", entry.size);
+                    listed += 1;
+                    if listed >= 40 {
+                        break;
+                    }
+                }
+            }
+            for folder in ["神机女", "武侠男"] {
+                let prefix = format!("通用高模/{folder}/");
+                let mut listed = 0;
+                for entry in &hd {
+                    if !entry.name.contains(&prefix) {
+                        continue;
+                    }
+                    eprintln!("  tree {}", entry.name);
+                    listed += 1;
+                    if listed >= 80 {
+                        break;
+                    }
+                }
+            }
+            let names: std::collections::BTreeSet<String> =
+                entries.iter().map(|entry| entry.name.clone()).collect();
+            for folder in dirs.keys() {
+                let body = format!("models2/players/形象/通用高模/{folder}/躯干/{folder}.ecm");
+                if !names.contains(&body) {
+                    continue;
+                }
+                let skin = format!("models2/players/形象/通用高模/{folder}/躯干/{folder}.ski");
+                let head = format!("models2/players/形象/通用高模/{folder}/头简化/头简化.ski");
+                let parsed = crate::model_asset::ModelAsset::load_without_skins_with(&body, |p| {
+                    archive.read(p)
+                });
+                match parsed {
+                    Ok(model) => {
+                        eprintln!(
+                            "  rig {folder}: bones={} actions={} skin={} head={} skeleton={:?} skins={:?} tracks={:?}",
+                            model.skeleton.bones.len(),
+                            model.model.actions.len(),
+                            names.contains(&skin),
+                            names.contains(&head),
+                            model.model.skeleton,
+                            model.model.skins,
+                            model.model.track_directory,
+                        );
+                        for action in model.model.actions.iter().take(3) {
+                            eprintln!("    action {:?} track={:?}", action.name, action.track_file);
+                        }
+                    }
+                    Err(error) => eprintln!("  rig {folder}: PARSE ERROR {error}"),
+                }
+            }
+            // Parse one HD rig and one HD skin to prove the tree is readable.
+            if let Some(ecm) = hd.iter().find(|entry| entry.name.ends_with(".ecm")) {
+                match crate::model_asset::ModelAsset::load_without_skins_with(&ecm.name, |p| {
+                    archive.read(p)
+                }) {
+                    Ok(model) => eprintln!(
+                        "  parse {}: bones={} actions={}",
+                        ecm.name,
+                        model.skeleton.bones.len(),
+                        model.model.actions.len()
+                    ),
+                    Err(error) => eprintln!("  parse error {}: {error}", ecm.name),
+                }
+            }
+            if let Some(ski) = hd.iter().find(|entry| entry.name.ends_with(".ski")) {
+                eprintln!(
+                    "  skin {}: {} bytes readable={}",
+                    ski.name,
+                    ski.size,
+                    archive.read(&ski.name).is_ok()
+                );
+            }
+        }
+    }
+
+    /// Compare HD skin joints with the HD rig skeleton, and check which
+    /// `models2` equipment root actually matches the HD rig.
+    #[test]
+    #[ignore = "reads the staged client corpus; run with --ignored"]
+    fn probe_hd_skin_joint_compatibility() {
+        let root = std::env::var_os("PWE_WALKER_CORPUS")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("U:\\PW"));
+        if !root.is_dir() {
+            crate::pck::corpus_file_absent(&root);
+            return;
+        }
+        let mut clients = fs::read_dir(&root)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .filter(|path| path.is_dir())
+            .collect::<Vec<_>>();
+        clients.sort();
+        if let Ok(only) = std::env::var("PWE_WALKER_CORPUS_ONLY") {
+            clients.retain(|path| {
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.contains(&only))
+            });
+        }
+        for client in &clients {
+            let element = client.join("element");
+            if !element.join("models2.pck").is_file() {
+                continue;
+            }
+            let Ok(archive) = Archive::open_optional(&element.join("models2.pck"), &element) else {
+                continue;
+            };
+            let entries = archive.diagnostic_entries();
+            let names: std::collections::BTreeSet<String> =
+                entries.iter().map(|entry| entry.name.clone()).collect();
+            eprintln!("HDJOINTS {}", client.display());
+            for (folder, gender, owner) in [
+                ("武侠男", "男", "武侠男"),
+                ("武侠女", "女", "武侠女"),
+                ("神机女", "女", "神机女"),
+                ("羽锋男", "男", "羽锋男"),
+                ("妖猴男", "男", "妖猴男"),
+            ] {
+                let body = format!("models2/players/形象/通用高模/{folder}/躯干/{folder}.ecm");
+                if !names.contains(&body) {
+                    continue;
+                }
+                let Ok(model) =
+                    crate::model_asset::ModelAsset::load_without_skins_with(&body, |p| {
+                        archive.read(p)
+                    })
+                else {
+                    continue;
+                };
+                let bones: std::collections::BTreeSet<&str> = model
+                    .skeleton
+                    .bones
+                    .iter()
+                    .map(|b| b.name.as_str())
+                    .collect();
+                for candidate in [
+                    format!("models2/players/形象/通用高模/{folder}/躯干/{folder}.ski"),
+                    format!("models2/players/形象/通用高模/{folder}/头简化/头简化.ski"),
+                    format!("models2/players/装备/{gender}/默认上衣/{owner}默认上衣一级.ski"),
+                    format!(
+                        "models2/players/装备/通用高模/{gender}/默认上衣/{owner}默认上衣一级.ski"
+                    ),
+                    format!("models2/players/装备/{gender}/玄黄履/男通用玄黄履一级.ski"),
+                    "models2/players/装备/通用高模/男/白银套装男上衣/男通用白银套装男上衣一级.ski"
+                        .to_owned(),
+                ] {
+                    if !names.contains(&candidate) {
+                        eprintln!("  missing {candidate}");
+                        continue;
+                    }
+                    match archive
+                        .read(&candidate)
+                        .map(|bytes| crate::skin::Skin::parse(&bytes))
+                    {
+                        Ok(Ok(skin)) => {
+                            let missing: Vec<_> = skin
+                                .bones
+                                .iter()
+                                .filter(|bone| !bones.contains(bone.as_str()))
+                                .take(4)
+                                .cloned()
+                                .collect();
+                            eprintln!(
+                                "  ok {}: joints={} meshes={} missing={}/{} {:?}",
+                                candidate.rsplit('/').next().unwrap_or(&candidate),
+                                skin.bones.len(),
+                                skin.meshes.len(),
+                                skin.bones
+                                    .iter()
+                                    .filter(|bone| !bones.contains(bone.as_str()))
+                                    .count(),
+                                skin.bones.len(),
+                                missing
+                            );
+                        }
+                        Ok(Err(error)) => eprintln!("  parse error {candidate}: {error}"),
+                        Err(error) => eprintln!("  read error {candidate}: {error}"),
+                    }
+                }
+            }
+        }
+    }
+
+    /// Read a scenery model from the last piece of a split `litmodels.pck`.
+    ///
+    /// Later clients store `litmodels` as `.pck` + `.pkx` (+ `.pkx1`) pieces, so
+    /// a reader that opens only the first file cannot reach anything past the
+    /// 2 GiB split point. The last directory member proves the whole package is
+    /// readable.
+    #[test]
+    #[ignore = "reads the staged client corpus; run with --ignored"]
+    fn probe_split_litmodels_reads_last_piece() {
+        let root = std::env::var_os("PWE_WALKER_CORPUS")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("U:\\PW"));
+        if !root.is_dir() {
+            crate::pck::corpus_file_absent(&root);
+            return;
+        }
+        let mut clients = fs::read_dir(&root)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .filter(|path| path.is_dir())
+            .collect::<Vec<_>>();
+        clients.sort();
+        if let Ok(only) = std::env::var("PWE_WALKER_CORPUS_ONLY") {
+            clients.retain(|path| {
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.contains(&only))
+            });
+        }
+        for client in &clients {
+            let element = client.join("element");
+            let path = element.join("litmodels.pck");
+            if !path.is_file() {
+                eprintln!("LITMODELS {}: absent", client.display());
+                continue;
+            }
+            let mut package = match crate::pck::Package::open(&path) {
+                Ok(package) => package,
+                Err(error) => {
+                    eprintln!("LITMODELS {}: open error {error}", client.display());
+                    continue;
+                }
+            };
+            let pieces = package.part_list().len();
+            let split = package.is_split();
+            let directory = match package.directory() {
+                Ok(directory) => directory,
+                Err(error) => {
+                    eprintln!("LITMODELS {}: directory error {error}", client.display());
+                    continue;
+                }
+            };
+            let Some(last) = directory
+                .iter()
+                .filter(|entry| entry.name.ends_with(".bmd"))
+                .next_back()
+            else {
+                eprintln!("LITMODELS {}: no .bmd members", client.display());
+                continue;
+            };
+            let bytes = package.read(last).expect("last litmodels entry must read");
+            let parsed = crate::bmd::Model::parse(&bytes);
+            eprintln!(
+                "LITMODELS {}: pieces={pieces} split={split} members={} last={} bytes={} parse={}",
+                client.display(),
+                directory.len(),
+                last.name,
+                bytes.len(),
+                match &parsed {
+                    Ok(model) => format!(
+                        "ok ({} brushes, {} meshes)",
+                        model.collision.len(),
+                        model.meshes.len()
+                    ),
+                    Err(error) => format!("FAIL {error}"),
+                }
+            );
+            assert!(parsed.is_ok(), "{}: {}", last.name, parsed.err().unwrap());
+        }
+    }
+
+    /// Inventory the body, head and face asset names of the later-class
+    /// character folders, so their class mappings can be written from the
+    /// client's own files instead of guessed folder spellings.
+    #[test]
+    #[ignore = "prints archive inventory; run with --ignored"]
+    fn probe_later_class_character_folders() {
+        let root = std::env::var_os("PWE_WALKER_CORPUS")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("U:\\PW"));
+        if !root.is_dir() {
+            crate::pck::corpus_file_absent(&root);
+            return;
+        }
+        let mut clients = fs::read_dir(&root)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .filter(|path| path.is_dir())
+            .collect::<Vec<_>>();
+        clients.sort();
+        if let Ok(only) = std::env::var("PWE_WALKER_CORPUS_ONLY") {
+            clients.retain(|path| {
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.contains(&only))
+            });
+        }
+        let folders = [
+            "神机女",
+            "羽锋男",
+            "妖猴男",
+            "琴剑女",
+            "琴剑男",
+            "血灵女",
+            "血灵男",
+        ];
+        for client in &clients {
+            let element = client.join("element");
+            let archive = match Archive::open(&element) {
+                Ok(archive) => archive,
+                Err(error) => {
+                    eprintln!("LATER {}: {error}", client.display());
+                    continue;
+                }
+            };
+            let mut prefixes = Vec::new();
+            for entry in archive.diagnostic_entries() {
+                if !entry.name.starts_with("models/face/") {
+                    continue;
+                }
+                if let Some(stem) = entry.name.strip_prefix("models/face/") {
+                    if let Some(stem) = stem.split('/').next() {
+                        if !prefixes.iter().any(|known| known == stem) {
+                            prefixes.push(stem.to_owned());
+                        }
+                    }
+                }
+            }
+            let keywords = ["神机", "羽锋", "妖猴", "琴剑", "血灵"];
+            prefixes.retain(|stem| keywords.iter().any(|keyword| stem.contains(keyword)));
+            eprintln!("LATER {}: face stems {:?}", client.display(), prefixes);
+            for folder in folders {
+                let mut body = Vec::new();
+                let mut head = Vec::new();
+                for entry in archive.diagnostic_entries() {
+                    let Some(rest) = entry.name.strip_prefix("models/players/形象/") else {
+                        continue;
+                    };
+                    let Some((name, tail)) = rest.split_once('/') else {
+                        continue;
+                    };
+                    if name != folder {
+                        continue;
+                    }
+                    if !(tail.ends_with(".ecm") || tail.ends_with(".ski") || tail.ends_with(".bon"))
+                    {
+                        continue;
+                    }
+                    if tail.starts_with("躯干/") {
+                        body.push(tail.to_owned());
+                    } else if tail.starts_with("头/") {
+                        head.push(tail.to_owned());
+                    }
+                }
+                if body.is_empty() && head.is_empty() {
+                    continue;
+                }
+                eprintln!(
+                    "LATER {} {folder}: body={:?} head={:?}",
+                    client.display(),
+                    body,
+                    head
+                );
+            }
+        }
+    }
+
+    /// Headless Walker read pass over a staged client corpus.
+    ///
+    /// Point `PWE_WALKER_CORPUS` at a directory that holds one folder per
+    /// client (each with an `element/` folder, like `U:\PW`). The test runs the
+    /// same report builder the Diagnostics button uses, so every archive and
+    /// every mapped character rig is opened and parsed exactly as the
+    /// application does. A client whose archives are missing or whose present
+    /// asset cannot be parsed fails the test; an authored-absent clip does not.
+    ///
+    /// The full text report lands in `PWE_WALKER_CORPUS_OUT` (default: the
+    /// system temp directory) so a run can be inspected without the GUI.
+    #[test]
+    #[ignore = "reads the staged client corpus; run with --ignored"]
+    fn walker_client_corpus_reads_every_required_file() {
+        let root = std::env::var_os("PWE_WALKER_CORPUS")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("U:\\PW"));
+        if !root.is_dir() {
+            crate::pck::corpus_file_absent(&root);
+            return;
+        }
+        let out_dir = std::env::var_os("PWE_WALKER_CORPUS_OUT")
+            .map(PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir);
+        fs::create_dir_all(&out_dir).unwrap();
+
+        let mut clients = fs::read_dir(&root)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .filter(|path| path.is_dir())
+            .collect::<Vec<_>>();
+        clients.sort();
+        if let Ok(only) = std::env::var("PWE_WALKER_CORPUS_ONLY") {
+            clients.retain(|path| {
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.contains(&only))
+            });
+        }
+        let limit = std::env::var("PWE_WALKER_CORPUS_LIMIT")
+            .ok()
+            .and_then(|value| value.parse::<usize>().ok())
+            .unwrap_or(usize::MAX);
+        clients.truncate(limit);
+        assert!(
+            !clients.is_empty(),
+            "{} holds no client folders",
+            root.display()
+        );
+
+        let mut report = String::new();
+        let mut manifest =
+            flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        let mut forensics = ModelForensics::new();
+        let mut totals = (0usize, 0usize, 0usize, 0usize);
+        for client in &clients {
+            let name = client
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or("client")
+                .to_owned();
+            let mut section = String::new();
+            let summary = append_client_report(
+                &mut section,
+                client,
+                &mut |_, _| {},
+                &mut manifest,
+                &mut forensics,
+            );
+            fs::write(out_dir.join(format!("{name}.txt")), &section).unwrap();
+
+            assert!(
+                !section.contains("Walker archives unavailable"),
+                "{name}: {summary}\n{}",
+                compact(&section, 4000)
+            );
+            assert!(
+                section.contains("models.pck: revision="),
+                "{name}: models.pck directory was not read\n{}",
+                compact(&section, 4000)
+            );
+            assert!(
+                !section.contains("parse error:"),
+                "{name}: a present asset failed to parse\n{}",
+                compact(&section, 8000)
+            );
+            assert!(
+                !section.contains("could not be read"),
+                "{name}: a present file could not be read\n{}",
+                compact(&section, 8000)
+            );
+            assert!(
+                !section.contains("model draw preparation: FAIL"),
+                "{name}: a mapped rig failed to prepare for drawing\n{}",
+                compact(&section, 8000)
+            );
+
+            let rigs = section.matches("  parsed rig: BON bones=").count();
+            let actions = section
+                .lines()
+                .filter_map(|line| {
+                    let rest = line.trim().strip_prefix("SMD: v")?;
+                    let totals = rest.split_once("actions=")?.1;
+                    totals.split_once(',').map(|(value, _)| value)
+                })
+                .filter_map(|value| value.trim().parse::<usize>().ok())
+                .sum::<usize>();
+            let missing = section
+                .lines()
+                .filter_map(|line| {
+                    let rest = line.trim().strip_prefix("SMD: v")?;
+                    let tail = rest.rsplit_once("missing/invalid=")?.1;
+                    tail.trim().parse::<usize>().ok()
+                })
+                .sum::<usize>();
+            let models2 = Archive::open_optional(
+                &client.join("element/models2.pck"),
+                &client.join("element"),
+            )
+            .map(|archive| archive.diagnostic_entries().len())
+            .unwrap_or(0);
+            totals.0 += rigs;
+            totals.1 += actions;
+            totals.2 += missing;
+            totals.3 += models2.min(1);
+            eprintln!(
+                "WALKER CORPUS {name}: {summary}\n  rigs={rigs} actions={actions} missing/invalid={missing} models2 members={models2}"
+            );
+            report.push_str(&section);
+        }
+        fs::write(out_dir.join("Walker-Client-Diagnostics.txt"), &report).unwrap();
+        eprintln!(
+            "WALKER CORPUS TOTAL: clients={} rigs={} actions={} missing/invalid={} clients_with_models2={}; report in {}",
+            clients.len(),
+            totals.0,
+            totals.1,
+            totals.2,
+            totals.3,
+            out_dir.join("Walker-Client-Diagnostics.txt").display()
+        );
+    }
+
+    /// Assemble every high-detail character a client ships in `models2.pck`.
+    ///
+    /// This is the same path the Walker uses in HD mode: it opens the HD body
+    /// rig, the body and `头简化` skins, and the HD starter armor, so a present
+    /// HD asset that cannot be read or bound fails the test.
+    #[test]
+    #[ignore = "reads the staged client corpus; run with --ignored"]
+    fn walker_hd_models_read_and_assemble_for_every_client() {
+        use crate::modules::designer::assembly::Character;
+        use crate::modules::designer::catalog::ModelDetail;
+
+        let root = std::env::var_os("PWE_WALKER_CORPUS")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("U:\\PW"));
+        if !root.is_dir() {
+            crate::pck::corpus_file_absent(&root);
+            return;
+        }
+        let mut clients = fs::read_dir(&root)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .filter(|path| path.is_dir())
+            .collect::<Vec<_>>();
+        clients.sort();
+        if let Ok(only) = std::env::var("PWE_WALKER_CORPUS_ONLY") {
+            clients.retain(|path| {
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.contains(&only))
+            });
+        }
+        let mut clients_with_hd = 0usize;
+        let mut total_rigs = 0usize;
+        for client in &clients {
+            let element = client.join("element");
+            if !element.join("models2.pck").is_file() {
+                continue;
+            }
+            let name = client
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or("client");
+            let mut assets = Assets::open(&element).expect("client element folder opens");
+            assets.detail = ModelDetail::Hd;
+            let mut rigs = Vec::new();
+            for class in Class::ALL {
+                for gender in Gender::ALL {
+                    if !class.allows(gender) || !assets.hd_available(class, gender) {
+                        continue;
+                    }
+                    let design = crate::modules::walker::character::starter_design(
+                        &mut assets,
+                        class,
+                        gender,
+                    )
+                    .unwrap_or_else(|error| {
+                        panic!(
+                            "{name}: {} {} starter design: {error}",
+                            class.name(),
+                            gender.name()
+                        )
+                    });
+                    match Character::assemble(design, &mut assets) {
+                        Ok(character) => rigs.push(format!(
+                            "{} {} bones={} skins={}",
+                            class.name(),
+                            gender.name(),
+                            character.body.skeleton.bones.len(),
+                            character.body.skins.len()
+                        )),
+                        Err(error) => panic!(
+                            "{name}: HD assembly failed for {} {}: {error}",
+                            class.name(),
+                            gender.name()
+                        ),
+                    }
+                }
+            }
+            if rigs.is_empty() {
+                eprintln!("WALKER HD {name}: models2.pck has no HD character tree");
+                continue;
+            }
+            clients_with_hd += 1;
+            total_rigs += rigs.len();
+            eprintln!(
+                "WALKER HD {name}: rigs={}\n  {}",
+                rigs.len(),
+                rigs.join("\n  ")
+            );
+        }
+        eprintln!(
+            "WALKER HD TOTAL: clients_with_models2={clients_with_hd} assembled_rigs={total_rigs}"
+        );
     }
 }

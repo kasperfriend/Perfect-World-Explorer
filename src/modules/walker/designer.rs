@@ -6,7 +6,7 @@ use crate::modules::designer::{
     assets::{Assets, UserPreset},
     catalog::{
         class_allows_gender_id, class_gender_label_for_id, class_name_for_id, class_race_for_id,
-        Class, Gender, Race,
+        Class, Gender, ModelDetail, Race,
     },
     controls,
     customize::CharacterDesign,
@@ -161,8 +161,48 @@ impl Designer {
             );
             ui.colored_label(
                 egui::Color32::YELLOW,
-                "These class records are recognised but are not yet spawnable. Technician and Edgerunner support both classic and HD customization in the game client; Walker still needs their classic rig paths and classic-compatible equipment mapped. Wildwalker, Bard, Blood Spirit/Reaper and Azure Dragon also need verified rig and item mappings. HD customization and the 1.8.9 folded item-class mask are separate formats and are not guessed.",
+                "These classes spawn from their own client rigs. When this client's models2.pck ships a high-detail rig for the selected class, the Model detail switch loads it; classes without one keep their classic rig. HD face and hair customization is not mixed into the HD skeleton.",
             );
+        }
+
+        // SD/HD switch. Only later clients ship the high-detail character
+        // tree, and only for the classes it contains; everything else keeps
+        // the classic rig instead of borrowing another rig.
+        let mut detail = assets.detail;
+        let mut detail_changed = false;
+        let hd_characters = assets.has_hd_characters();
+        ui.horizontal(|ui| {
+            ui.label("Model detail");
+            ui.selectable_value(&mut detail, ModelDetail::Sd, "SD (classic)");
+            ui.add_enabled_ui(hd_characters, |ui| {
+                ui.selectable_value(&mut detail, ModelDetail::Hd, "HD (通用高模)");
+            })
+            .response
+            .on_hover_text(ModelDetail::Hd.description());
+        });
+        if !hd_characters {
+            ui.label(
+                egui::RichText::new(if assets.has_models2() {
+                    "This client's models2.pck has no HD character rigs (it holds other content), so the SD rig set is used."
+                } else {
+                    "This client has no models2.pck, so it has no HD character models; the SD rig set is used."
+                })
+                .small()
+                .weak(),
+            );
+        }
+        if detail != assets.detail {
+            let previous = assets.detail;
+            assets.detail = detail;
+            if detail == ModelDetail::Hd && Self::available_characters(assets).is_empty() {
+                assets.detail = previous;
+                detail = previous;
+                self.status =
+                    "This client's models2.pck has no complete HD class rig; keeping SD.".into();
+                self.status_error = true;
+            } else {
+                detail_changed = true;
+            }
         }
 
         let available = Self::available_characters(assets);
@@ -257,11 +297,12 @@ impl Designer {
                 (class, gender) = available[0];
             }
         }
-        let mut rebuild = if class != self.design.class || gender != self.design.gender {
-            self.load_default(assets, class, gender)
-        } else {
-            None
-        };
+        let mut rebuild =
+            if detail_changed || class != self.design.class || gender != self.design.gender {
+                self.load_default(assets, class, gender)
+            } else {
+                None
+            };
 
         if !assets.has_head_skin(
             self.design.class,
@@ -273,7 +314,15 @@ impl Designer {
                 "This client has no separate head SKI for this body variant. Walker uses the head geometry, if present, in the character's own body skin.",
             );
         }
-        if !assets.has_face_rig(
+        if assets.detail == ModelDetail::Hd {
+            ui.label(
+                egui::RichText::new(
+                    "HD rig active. The separate face, hair and eye assets belong to the classic skeleton, so they are not mixed into the HD rig; the HD head skin is used.",
+                )
+                .small()
+                .weak(),
+            );
+        } else if !assets.has_face_rig(
             self.design.class,
             self.design.gender,
             self.design.customize.body_id,
