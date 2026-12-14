@@ -5688,11 +5688,11 @@ impl RaywatcherGpu {
             bytemuck::bytes_of(&[scene_albedo_gain, 0.0, 0.0, 0.0]),
         );
 
-        // The frame-level caller always invokes reconstruct_dlss_rr for this
-        // plan and records the in-house denoiser when that function returns
-        // false. Keep the in-house pass skipped here even after a sticky RR
-        // failure, or the same frame gets denoised twice (once here and once
-        // in the caller's fallback path).
+        // The frame-level caller invokes reconstruct_dlss_rr after this trace
+        // pass and records the in-house denoiser immediately if RR returns
+        // false. This deliberately skips the local pass only while RR is
+        // selected, avoiding a duplicate denoise on successful RR frames while
+        // preserving same-frame fallback (including the first RR frame).
         let skip_inhouse =
             plan.reconstruction == super::plan::RayReconstruction::DlssRayReconstruction;
 
