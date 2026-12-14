@@ -1460,9 +1460,24 @@ mod dlss_rr {
             let mut w2v = glam::Mat4::from_cols_array_2d(&inputs.world_to_view)
                 .transpose()
                 .to_cols_array_2d();
-            let mut v2c = glam::Mat4::from_cols_array_2d(&inputs.view_to_clip)
-                .transpose()
-                .to_cols_array_2d();
+            let mut projection = glam::Mat4::from_cols_array_2d(&inputs.view_to_clip);
+            // Diagnostic A/B switch: convert a reversed-Z [0, 1] projection
+            // into the conventional near=0/far=1 clip-depth convention for NGX.
+            // The prep shader still uses the renderer's original reversed-Z
+            // matrix to linearize the hardware depth texture.
+            if self.frame_index == 0
+                && std::env::var_os("PWE_DLSS_RR_STANDARD_PROJECTION").is_some()
+            {
+                let mut columns = projection.to_cols_array_2d();
+                for column in &mut columns {
+                    column[2] = column[3] - column[2];
+                }
+                projection = glam::Mat4::from_cols_array_2d(&columns);
+                crate::dlss::diag(
+                    "[DLSS-RR] experimental standard-Z projection enabled via PWE_DLSS_RR_STANDARD_PROJECTION",
+                );
+            }
+            let mut v2c = projection.transpose().to_cols_array_2d();
 
             for (attempt, slot) in ladder.into_iter().enumerate() {
                 if attempt > 0 {
