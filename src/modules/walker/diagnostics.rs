@@ -4325,6 +4325,314 @@ mod tests {
         );
     }
 
+    /// Report which default armor SKI paths exist, plus the lowest level-1
+    /// armor records per slot, to explain empty starter equipment.
+    #[test]
+    #[ignore = "prints archive inventory; run with --ignored"]
+    fn probe_starter_armor_inventory() {
+        use crate::modules::designer::catalog::{ArmorSlot, Class, Gender};
+
+        let root = std::env::var_os("PWE_WALKER_CORPUS")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("U:\\PW"));
+        if !root.is_dir() {
+            crate::pck::corpus_file_absent(&root);
+            return;
+        }
+        let mut clients = fs::read_dir(&root)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .filter(|path| path.is_dir())
+            .collect::<Vec<_>>();
+        clients.sort();
+        if let Ok(only) = std::env::var("PWE_WALKER_CORPUS_ONLY") {
+            clients.retain(|path| {
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.contains(&only))
+            });
+        }
+        for client in &clients {
+            let element = client.join("element");
+            let Ok(mut assets) = Assets::open(&element) else {
+                continue;
+            };
+            let name = client
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("client");
+            let mut lines = Vec::new();
+            for slot in [
+                ArmorSlot::Upper,
+                ArmorSlot::Wrist,
+                ArmorSlot::Lower,
+                ArmorSlot::Foot,
+            ] {
+                let path = Class::Blademaster
+                    .default_armor_skin(Gender::Male, slot)
+                    .unwrap_or_default();
+                let found = assets.contains(&path);
+                let parsed = assets
+                    .read(&path)
+                    .ok()
+                    .and_then(|bytes| crate::skin::Skin::parse(&bytes).ok())
+                    .map(|skin| format!("parse ok meshes={}", skin.meshes.len()))
+                    .unwrap_or_else(|| "no parse".to_owned());
+                lines.push(format!("{slot:?} {path} exists={found} {parsed}"));
+            }
+            // Where do this client's armor SKIs live: models.pck or models2.pck?
+            for (label, archive) in [("models", &assets.models), ("models2", &assets.models2)] {
+                let mut samples = Vec::new();
+                for entry in archive.diagnostic_entries() {
+                    if entry.name.ends_with(".ski")
+                        && (entry.name.contains("默认上衣")
+                            || entry.name.contains("守护战甲")
+                            || entry.name.contains("软皮战铠"))
+                    {
+                        samples.push(entry.name.clone());
+                        if samples.len() >= 6 {
+                            break;
+                        }
+                    }
+                }
+                eprintln!("  {label} armor samples: {samples:?}");
+            }
+            // First catalogue candidates actually available for this class.
+            let mut candidates = Vec::new();
+            for item in assets
+                .catalog
+                .starter_armors_for_class(Class::Blademaster, ArmorSlot::Upper)
+                .take(5)
+            {
+                let path = Class::Blademaster.equipment_skin(Gender::Male, &item.realname, 0);
+                candidates.push(format!(
+                    "id={} realname={:?} level={} item_level={} skin_exists={} ",
+                    item.id,
+                    item.realname,
+                    item.required_level,
+                    item.item_level,
+                    assets.contains(&path)
+                ));
+            }
+            for class_id in [12u32, 13, 14, 15, 16] {
+                let mut best = Vec::new();
+                for item in assets.catalog.weapons.iter().filter(|item| {
+                    crate::modules::designer::catalog::class_mask_allows_id(
+                        item.class_mask,
+                        class_id,
+                    )
+                }) {
+                    best.push((item.required_level, item.item_level, item.id));
+                }
+                best.sort_unstable();
+                eprintln!(
+                    "  class {class_id} weapons-matching={} lowest={:?}",
+                    best.len(),
+                    &best[..best.len().min(3)]
+                );
+            }
+            let probes = assets
+                .catalog
+                .weapons
+                .iter()
+                .filter(|item| {
+                    item.required_level == 1
+                        && item.item_level <= 1
+                        && crate::modules::designer::catalog::class_mask_allows_id(
+                            item.class_mask,
+                            13,
+                        )
+                })
+                .take(4)
+                .cloned()
+                .collect::<Vec<_>>();
+            for item in &probes {
+                let model = item.right_model.clone();
+                let exists = assets.contains(&model);
+                let moved = model
+                    .strip_prefix("models/")
+                    .map(|rest| format!("models2/{rest}"))
+                    .filter(|path| assets.contains(path));
+                let loaded = crate::model_asset::ModelAsset::load_with(&model, |p| assets.read(p));
+                eprintln!(
+                    "  class13 weapon id={} item_level={} model={model} exists={exists} models2={moved:?} load={}",
+                    item.id,
+                    item.item_level,
+                    loaded.map(|asset| format!("ok actions={}", asset.model.actions.len()))
+                        .unwrap_or_else(|error| format!("FAIL {error}"))
+                );
+            }
+            // Why do 剑盾 weapon models fail? Print their ECM combined actions
+            // and the SMD action names side by side.
+            let ecm_path = "models/weapons/人物/剑盾/剑盾1品/剑.ecm";
+            if let Ok(bytes) = assets.read(ecm_path) {
+                if let Ok(descriptor) = crate::ecmodel::parse_ecm(&bytes) {
+                    let smd = assets
+                        .read(&crate::ecmodel::normalize(&descriptor.skin_model_path))
+                        .ok()
+                        .and_then(|raw| crate::ecmodel::parse_smd(&raw).ok());
+                    eprintln!(
+                        "  ECM {ecm_path}: smd={:?} combined={:?}",
+                        descriptor.skin_model_path,
+                        descriptor
+                            .actions
+                            .iter()
+                            .map(|action| (
+                                action.name.clone(),
+                                action
+                                    .bases
+                                    .iter()
+                                    .map(|b| b.name.clone())
+                                    .collect::<Vec<_>>()
+                            ))
+                            .take(8)
+                            .collect::<Vec<_>>()
+                    );
+                    if let Some(smd) = smd {
+                        eprintln!(
+                            "  SMD actions: {:?}",
+                            smd.actions
+                                .iter()
+                                .map(|action| action.name.clone())
+                                .take(24)
+                                .collect::<Vec<_>>()
+                        );
+                    }
+                }
+            }
+            for slot in [
+                crate::modules::designer::catalog::ArmorSlot::Upper,
+                crate::modules::designer::catalog::ArmorSlot::Wrist,
+                crate::modules::designer::catalog::ArmorSlot::Lower,
+                crate::modules::designer::catalog::ArmorSlot::Foot,
+            ] {
+                let path = crate::modules::designer::catalog::Class::Blademaster
+                    .default_armor_skin(Gender::Male, slot)
+                    .unwrap_or_default();
+                let moved = path
+                    .strip_prefix("models/")
+                    .map(|rest| format!("models2/{rest}"));
+                eprintln!(
+                    "  default {slot:?}: models={} models2={:?}",
+                    assets.contains(&path),
+                    moved.as_deref().map(|p| assets.contains(p))
+                );
+            }
+            eprintln!(
+                "STARTER ARMOR {name}: {}\n  catalogue candidates: {}",
+                lines.join("\n  "),
+                candidates.join("; ")
+            );
+        }
+    }
+
+    /// Assemble every classic (SD) class a client ships with the same starter
+    /// weapon and armor selection the Walker uses on spawn. A body, weapon or
+    /// equipment asset that cannot be read or bound fails the test, so this
+    /// covers rigs, classes and wearable items per client.
+    #[test]
+    #[ignore = "reads the staged client corpus; run with --ignored"]
+    fn walker_starter_spawn_assembles_for_every_client_class() {
+        use crate::modules::designer::assembly::Character;
+        use crate::modules::designer::catalog::ModelDetail;
+
+        let root = std::env::var_os("PWE_WALKER_CORPUS")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("U:\\PW"));
+        if !root.is_dir() {
+            crate::pck::corpus_file_absent(&root);
+            return;
+        }
+        let mut clients = fs::read_dir(&root)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .filter(|path| path.is_dir())
+            .collect::<Vec<_>>();
+        clients.sort();
+        if let Ok(only) = std::env::var("PWE_WALKER_CORPUS_ONLY") {
+            clients.retain(|path| {
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.contains(&only))
+            });
+        }
+        let mut total_rigs = 0usize;
+        let mut total_armor = 0usize;
+        for client in &clients {
+            let element = client.join("element");
+            if !element.is_dir() {
+                continue;
+            }
+            let name = client
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or("client");
+            let mut assets = Assets::open(&element).expect("client element folder opens");
+            assets.detail = ModelDetail::Sd;
+            let mut rigs = Vec::new();
+            for class in Class::ALL {
+                for gender in Gender::ALL {
+                    if !class.allows(gender) || assets.body_variants(class, gender).is_empty() {
+                        continue;
+                    }
+                    let design = crate::modules::walker::character::starter_design(
+                        &mut assets,
+                        class,
+                        gender,
+                    )
+                    .unwrap_or_else(|error| {
+                        panic!(
+                            "{name}: {} {} starter design: {error}",
+                            class.name(),
+                            gender.name()
+                        )
+                    });
+                    let weapon = design.equipment.weapon;
+                    match Character::assemble(design, &mut assets) {
+                        Ok(character) => {
+                            // Count the armor skins actually planned and bound,
+                            // not the catalogue IDs: a client without a
+                            // catalogue still wears class/gender default SKIs.
+                            let armor = character.equipment.len();
+                            total_armor += armor;
+                            rigs.push(format!(
+                                "{} {} bones={} skins={} weapon={weapon} armor={armor}",
+                                class.name(),
+                                gender.name(),
+                                character.body.skeleton.bones.len(),
+                                character.body.skins.len()
+                            ));
+                        }
+                        Err(error) => panic!(
+                            "{name}: SD spawn failed for {} {} (weapon {weapon}): {error}",
+                            class.name(),
+                            gender.name()
+                        ),
+                    }
+                }
+            }
+            total_rigs += rigs.len();
+            if let Some(warning) = &assets.catalog_warning {
+                eprintln!(
+                    "WALKER SPAWN {name}: catalogue warning: {warning} (weapons={} armor={})",
+                    assets.catalog.weapons.len(),
+                    assets.catalog.armor.len()
+                );
+            }
+            eprintln!(
+                "WALKER SPAWN {name}: rigs={}\n  {}",
+                rigs.len(),
+                rigs.join("\n  ")
+            );
+        }
+        eprintln!(
+            "WALKER SPAWN TOTAL: clients={} assembled_rigs={total_rigs} armor_skins={total_armor}",
+            clients.len()
+        );
+    }
+
     /// Assemble every high-detail character a client ships in `models2.pck`.
     ///
     /// This is the same path the Walker uses in HD mode: it opens the HD body

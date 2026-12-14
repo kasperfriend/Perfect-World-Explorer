@@ -320,7 +320,34 @@ namespaced `models2/...` and the player content under it is the HD set
 clips that the base rigs ask for (for example `时装动作_天使双手短刀_通用.stck`)
 exist only in that HD tree, not in the classic `通用装备` tree, so supplying
 them to a classic rig would swap a 41-joint rig's clip for an HD rig's clip.
-SD mode therefore reads only `models.pck`, exactly as before.
+SD bodies, faces, weapons and hangers stay on `models.pck`. Item skins
+(`装备/...`) are the exception: from about v268 the client moved the whole
+`装备` tree into `models2.pck` and left the classic bodies in `models.pck`.
+SD therefore loads a body, face or weapon only from `models.pck`, and resolves
+equipment by trying the classic path first and then the identical relative path
+under `models2/`. In `pw166_e268_t176` `models.pck` holds no `装备` member at
+all, and every starter armor SKI is found under `models2/players/装备/...`.
+
+### Clients whose `elements.data` revision is not decoded
+
+`pw172_e340_t187` (`elements.data` v340) and `pw180_e531_t198` (v531) pass the
+structure-only probe but have no bundled field schema, so Walker loads their
+models without a catalogue. It still spawns every class and gender: when no
+catalogue armor item is usable, the starter loadout marks the slot as native
+default, and the assembly binds the class/gender default armor SKI from
+`models.pck` or, as in v340, from the moved `models2/players/装备/...` tree.
+Weapons stay empty for these two clients because a weapon model path can only
+come from `WEAPON_ESSENCE`; the Walker shows the catalogue warning instead of
+guessing an ID.
+
+### Weapon models without their own clips
+
+Weapons load in tolerant mode: an unavailable action track, or a combined
+action whose base action is absent from the `.smd`, becomes a warning and the
+weapon stays attached. The shipped Edgerunner `剑盾` (sword and shield) set
+uses combined actions such as `火 -> 剑` while its `.smd` has no action of its
+own; the strict player/equipment path would reject the model and leave the
+character's hands empty. Body, face and armor assets stay strict.
 
 ### SD/HD model switch
 
@@ -352,6 +379,21 @@ head and equipment SKI parses, and every SKI joint name exists in its rig
 skeleton (0 missing names). `walker_hd_models_read_and_assemble_for_every_client`
 assembles each HD class through the same starter-loadout and assembly path the
 Walker uses, per client.
+
+### Starter spawn pass over the 12-client corpus
+
+`walker_starter_spawn_assembles_for_every_client_class` builds the Walker's own
+starter character for every class and gender the client ships, through
+`starter_design` and `Character::assemble`. It counts the armor skins that were
+actually planned and bound, so a client without a catalogue still proves its
+default armor assets load.
+
+Measured result over `U:\PW`: 12 clients, 240 rigs, 951 armor skins, 0 assembly
+errors. 237 rigs wear all four armor slots. The three exceptions are authored
+default-armor gaps, not read errors: Wildwalker in v340 and v531 ships no
+default armor set, and Bard Female in v531 has three of the four. Every rig in
+the ten clients with a decoded catalogue carries a weapon; the 52 rigs of v340
+and v531 have none because their `elements.data` revision has no field schema.
 
 ### Headless read pass over the 12-client corpus
 

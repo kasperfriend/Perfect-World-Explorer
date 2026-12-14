@@ -331,6 +331,42 @@ impl Assets {
             class.head_skin(gender, body_id)
         }
     }
+    /// Classic equipment SKI. Clients from about v268 onward keep the whole
+    /// `装备` tree in `models2.pck` while the classic bodies stay in
+    /// `models.pck`, so the same relative path is tried there second.
+    pub fn equipment_skin_path(
+        &self,
+        class: Class,
+        gender: Gender,
+        realname: &str,
+        lod: i32,
+    ) -> Option<String> {
+        let classic = class.equipment_skin(gender, realname, lod);
+        self.classic_or_models2(classic)
+    }
+
+    /// Classic default starter armor SKI with the same `models2` fallback.
+    pub fn default_armor_skin_path(
+        &self,
+        class: Class,
+        gender: Gender,
+        slot: super::catalog::ArmorSlot,
+    ) -> Option<String> {
+        self.classic_or_models2(class.default_armor_skin(gender, slot)?)
+    }
+
+    /// Return the classic path when present, else the identical relative path
+    /// under `models2/` (which holds the equipment tree in later clients).
+    fn classic_or_models2(&self, classic: String) -> Option<String> {
+        if self.contains(&classic) {
+            return Some(classic);
+        }
+        let relocated = classic
+            .strip_prefix("models/")
+            .map(|rest| format!("models2/{rest}"))?;
+        self.contains(&relocated).then_some(relocated)
+    }
+
     /// First HD equipment SKI the client actually ships for a realname.
     pub fn hd_equipment_skin(
         &self,

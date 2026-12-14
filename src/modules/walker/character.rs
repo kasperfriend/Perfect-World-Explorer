@@ -767,10 +767,12 @@ pub(super) fn starter_design(
     let mut design = assets.default_design(class, gender)?;
     let (preferred_weapon, preferred_armor) = starter_loadout(class);
 
+    // Item level 0 is the preferred starter set, but a client can ship its only
+    // level-0 class weapon with a stale model, so item level 1 is the fallback.
     let meets_weapon_rules = |item: &crate::modules::designer::catalog::WeaponItem| {
         item.id != 0
             && item.required_level == 1
-            && item.item_level == 0
+            && item.item_level <= 1
             && class_mask_allows_id(item.class_mask, class.index() as u32)
             && !item.right_model.is_empty()
             && item.right_model != "0"
@@ -783,12 +785,20 @@ pub(super) fn starter_design(
     }
     let mut catalogue_weapons = assets
         .catalog
-        .starter_weapons_for_class(class)
-        .map(|item| item.id)
+        .weapons
+        .iter()
+        .filter(|item| {
+            item.required_level == 1
+                && item.item_level <= 1
+                && class_mask_allows_id(item.class_mask, class.index() as u32)
+                && !item.right_model.is_empty()
+                && item.right_model != "0"
+        })
+        .map(|item| (item.item_level, item.id))
         .collect::<Vec<_>>();
     catalogue_weapons.sort_unstable();
     catalogue_weapons.dedup();
-    weapon_candidates.extend(catalogue_weapons);
+    weapon_candidates.extend(catalogue_weapons.into_iter().map(|(_, id)| id));
     // A catalogue record can point at an ECM whose SMD action is stale; keep
     // testing candidates until one fully loads, as the Walker otherwise spawns
     // a character the assembler cannot build.
@@ -804,8 +814,10 @@ pub(super) fn starter_design(
         if !meets_weapon_rules(&item) || !assets.contains(&item.right_model) {
             continue;
         }
-        if crate::model_asset::ModelAsset::load_with(&item.right_model, |path| assets.read(path))
-            .is_ok()
+        if crate::model_asset::ModelAsset::load_tolerant_with(&item.right_model, |path| {
+            assets.read(path)
+        })
+        .is_ok()
         {
             weapon_id = id;
             break;
@@ -854,8 +866,7 @@ pub(super) fn starter_design(
             let path = if assets.detail == crate::modules::designer::catalog::ModelDetail::Hd {
                 assets.hd_equipment_skin(class, gender, &item.realname, 0)
             } else {
-                let path = class.equipment_skin(gender, &item.realname, 0);
-                assets.contains(&path).then_some(path)
+                assets.equipment_skin_path(class, gender, &item.realname, 0)
             };
             let Some(path) = path else {
                 continue;

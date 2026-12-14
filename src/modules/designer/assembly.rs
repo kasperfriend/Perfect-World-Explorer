@@ -530,8 +530,18 @@ impl Character {
                 if path.is_empty() || path == "0" {
                     continue;
                 }
-                let mut asset = ModelAsset::load_with(&path, |path| assets.read(path))
-                    .map_err(|error| format!("weapon {} ({path}): {error}", weapon.id))?;
+                // Weapons tolerate missing clips and unresolved combined-action
+                // bases: the shipped 剑盾 set has `火 -> 剑` with no SMD action,
+                // and the client still attaches and draws it.
+                let (mut asset, weapon_warnings) =
+                    ModelAsset::load_tolerant_with(&path, |path| assets.read(path))
+                        .map_err(|error| format!("weapon {} ({path}): {error}", weapon.id))?;
+                for warning in weapon_warnings {
+                    warnings.push(format!(
+                        "weapon {} ({path}): {warning}; the weapon stays equipped and that clip is skipped",
+                        weapon.id
+                    ));
+                }
                 apply_weapon_material(&mut asset);
                 let has_hook = |name| asset.skeleton.hooks.iter().any(|hook| hook.name == name);
                 let child_hook = if has_hook("CC_weapon") {
@@ -1094,7 +1104,7 @@ fn plan_equipment(design: &CharacterDesign, assets: &Assets) -> Result<Vec<Equip
                 let path = if hd {
                     assets.hd_default_armor_skin(design.class, design.gender, slot)
                 } else {
-                    design.class.default_armor_skin(design.gender, slot)
+                    assets.default_armor_skin_path(design.class, design.gender, slot)
                 };
                 if let Some(path) = path {
                     parts[target_index(slot)] = Some(EquipmentPart {
@@ -1135,7 +1145,13 @@ fn plan_equipment(design: &CharacterDesign, assets: &Assets) -> Result<Vec<Equip
                     )
                 })?
         } else {
-            design.class.equipment_skin(design.gender, &realname, 0)
+            assets
+                .equipment_skin_path(design.class, design.gender, &realname, 0)
+                .ok_or_else(|| {
+                    format!(
+                        "this client has no skin for item {id} ({realname}) in models.pck or models2.pck"
+                    )
+                })?
         };
         parts[target_index(target)] = Some(EquipmentPart {
             target,

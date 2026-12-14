@@ -306,6 +306,27 @@ impl ModelAsset {
         Ok((asset, warnings))
     }
 
+    /// Full model load with skins where an unavailable animation track or an
+    /// unresolved combined-action base is a warning, not a fatal error. Weapon
+    /// models use this: the shipped 剑盾 set carries combined actions such as
+    /// `火 -> 剑` while its SMD has no action of its own, and the client still
+    /// draws and attaches the weapon.
+    pub fn load_tolerant_with(
+        descriptor_path: &str,
+        mut read: impl FnMut(&str) -> Result<Vec<u8>, String>,
+    ) -> Result<(Self, Vec<String>), String> {
+        let mut warnings = Vec::new();
+        let asset = Self::load_cached_impl(
+            descriptor_path,
+            &mut read,
+            &mut TrackCache::default(),
+            true,
+            None,
+            Some(&mut warnings),
+        )?;
+        Ok((asset, warnings))
+    }
+
     /// Load an ECM/SMD/BON rig without reading its authored skin menu. This is
     /// the native `A3DSkinModel::LSF_NOSKIN` path used by `CECPlayer`: the
     /// caller installs its selected body/equipment/head skins afterwards.
@@ -538,10 +559,18 @@ impl ModelAsset {
             for combined in &descriptor.actions {
                 for base in &combined.bases {
                     if !model.actions.iter().any(|a| a.name == base.name) {
-                        return Err(format!(
+                        let message = format!(
                             "{descriptor_path}: {} -> missing SMD action {}",
                             combined.name, base.name
-                        ));
+                        );
+                        // The strict player/equipment path rejects a broken
+                        // combined action. A caller that asked for warnings
+                        // (weapons) keeps the model and reports it.
+                        if let Some(warnings) = missing_tracks.as_deref_mut() {
+                            warnings.push(message);
+                            continue;
+                        }
+                        return Err(message);
                     }
                 }
             }
