@@ -832,7 +832,27 @@ mod dlss_rr {
                 DLSS_RR_DLL,
                 raw_device.as_mut_ptr() as *mut c_void,
             )?;
+            // RR must use an NGX-Core-allocated parameter object. The viewer's
+            // Owned fallback maps all pointer overloads to the same Rust slot,
+            // so its apparent three-way retry ladder is not three experiments.
+            let mut capabilities = api.new_parameters(true);
             let mut params = api.new_parameters(false);
+            if params.is_owned() {
+                return Err(
+                    "DLSS Ray Reconstruction requires an NGX-Core parameter map; the viewer-owned fallback is not ABI-compatible for RR resource probing".to_string(),
+                );
+            }
+            match capabilities.get_u32(P_FEATURE_AVAILABLE) {
+                Some(0) => return Err(
+                    "DLSS Ray Reconstruction unavailable: NGX explicitly reports SuperSamplingDenoising.Available = 0".to_string(),
+                ),
+                Some(available) => crate::dlss::diag(&format!(
+                    "[DLSS-RR] NGX capability map reports SuperSamplingDenoising.Available = {available}"
+                )),
+                None => crate::dlss::diag(
+                    "[DLSS-RR] warning: NGX capability map omitted SuperSamplingDenoising.Available; continuing to CreateFeature and frame validation",
+                ),
+            }
             params.set_u32(P_CREATION_NODE_MASK, 1);
             params.set_u32(P_VISIBILITY_NODE_MASK, 1);
             params.set_u32(P_WIDTH, input_extent.0);
@@ -870,24 +890,25 @@ mod dlss_rr {
                 ));
             }
 
-            // RR has its own capability and feature-init result keys. A
-            // successful CreateFeature HRESULT alone does not prove that the
-            // denoising model initialized; mirror the checks used by DLSS-SR.
-            match params.get_u32(P_FEATURE_AVAILABLE) {
-                Some(available) => crate::dlss::diag(&format!(
-                    "[DLSS-RR] NGX reports SuperSamplingDenoising.Available = {available}"
-                )),
+            // NGX writes its feature-init verdict to the capability map, not
+            // the per-feature evaluate map. A successful HRESULT alone is not
+            // proof that the RR model initialized.
+            match capabilities.get_u32(P_FEATURE_INIT_RESULT) {
+                Some(init_result) => {
+                    crate::dlss::diag(&format!(
+                        "[DLSS-RR] capability map feature init result: {} (0x{init_result:08x})",
+                        crate::dlss::result_name(init_result)
+                    ));
+                    if !crate::dlss::succeeded(init_result) {
+                        unsafe { (api.release_feature)(handle); }
+                        return Err(format!(
+                            "DLSS Ray Reconstruction initialization failed: NGX FeatureInitResult was {} (0x{init_result:08x})",
+                            crate::dlss::result_name(init_result)
+                        ));
+                    }
+                }
                 None => crate::dlss::diag(
-                    "[DLSS-RR] NGX parameter map has no SuperSamplingDenoising.Available",
-                ),
-            }
-            match params.get_u32(P_FEATURE_INIT_RESULT) {
-                Some(init_result) => crate::dlss::diag(&format!(
-                    "[DLSS-RR] feature init result: {} (0x{init_result:08x})",
-                    crate::dlss::result_name(init_result)
-                )),
-                None => crate::dlss::diag(
-                    "[DLSS-RR] NGX parameter map has no SuperSamplingDenoising.FeatureInitResult",
+                    "[DLSS-RR] warning: NGX capability map omitted SuperSamplingDenoising.FeatureInitResult; continuing to frame validation",
                 ),
             }
 
@@ -1037,7 +1058,7 @@ mod dlss_rr {
 
             let readback = device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("dlss-rr first-frame output validation"),
-                size: ROW_PITCH * (SAMPLE_COUNT * 2) as u64,
+                size: ROW_PITCH * (SAMPLE_COUNT * 7) as u64,
                 usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
                 mapped_at_creation: false,
             });
@@ -1054,25 +1075,14 @@ mod dlss_rr {
                 let output_x = (out_width.saturating_mul(grid_x) / 4).min(out_width - 1);
                 let output_y = (out_height.saturating_mul(grid_y) / 4).min(out_height - 1);
 
-                for (texture, origin, offset) in [
-                    (
-                        &self.natives.color.texture,
-                        wgpu::Origin3d {
-                            x: input_x,
-                            y: input_y,
-                            z: 0,
-                        },
-                        index as u64 * ROW_PITCH,
-                    ),
-                    (
-                        &self.natives.output.texture,
-                        wgpu::Origin3d {
-                            x: output_x,
-                            y: output_y,
-                            z: 0,
-                        },
-                        (SAMPLE_COUNT + index) as u64 * ROW_PITCH,
-                    ),
+                for (texture, origin, slot) in [
+                    (&self.natives.color.texture, wgpu::Origin3d { x: input_x, y: input_y, z: 0 }, 0u64),
+                    (&self.natives.output.texture, wgpu::Origin3d { x: output_x, y: output_y, z: 0 }, 1u64),
+                    (&self.natives.normals.texture, wgpu::Origin3d { x: input_x, y: input_y, z: 0 }, 2u64),
+                    (&self.natives.diffuse_albedo.texture, wgpu::Origin3d { x: input_x, y: input_y, z: 0 }, 3u64),
+                    (&self.natives.specular_albedo.texture, wgpu::Origin3d { x: input_x, y: input_y, z: 0 }, 4u64),
+                    (&self.natives.depth.texture, wgpu::Origin3d { x: input_x, y: input_y, z: 0 }, 5u64),
+                    (&self.natives.mv.texture, wgpu::Origin3d { x: input_x, y: input_y, z: 0 }, 6u64),
                 ] {
                     encoder.copy_texture_to_buffer(
                         wgpu::TexelCopyTextureInfo {
@@ -1084,7 +1094,7 @@ mod dlss_rr {
                         wgpu::TexelCopyBufferInfo {
                             buffer: &readback,
                             layout: wgpu::TexelCopyBufferLayout {
-                                offset,
+                                offset: (slot * SAMPLE_COUNT as u64 + index as u64) * ROW_PITCH,
                                 bytes_per_row: Some(ROW_PITCH as u32),
                                 rows_per_image: Some(1),
                             },
@@ -1149,6 +1159,29 @@ mod dlss_rr {
                     })
                 })
                 .collect();
+            let read_half = |slot: usize, sample: usize, channel: usize| {
+                let at = (slot * SAMPLE_COUNT + sample) * ROW_PITCH as usize + channel * 2;
+                u16::from_ne_bytes([bytes[at], bytes[at + 1]])
+            };
+            let guide_summary: Vec<String> = (0..SAMPLE_COUNT).map(|sample| {
+                let normals = std::array::from_fn::<_, 4, _>(|c| read_half(2, sample, c));
+                let diffuse = std::array::from_fn::<_, 4, _>(|c| read_half(3, sample, c));
+                let specular = std::array::from_fn::<_, 4, _>(|c| read_half(4, sample, c));
+                let depth_at = (5 * SAMPLE_COUNT + sample) * ROW_PITCH as usize;
+                let depth = f32::from_ne_bytes(bytes[depth_at..depth_at + 4].try_into().unwrap());
+                let motion = [read_half(6, sample, 0), read_half(6, sample, 1)];
+                format!("n={normals:04x?} da={diffuse:04x?} sa={specular:04x?} d={depth:.4} mv={motion:04x?}")
+            }).collect();
+            let guide_valid = (0..SAMPLE_COUNT).filter(|&sample| {
+                let depth_at = (5 * SAMPLE_COUNT + sample) * ROW_PITCH as usize;
+                let depth = f32::from_ne_bytes(bytes[depth_at..depth_at + 4].try_into().unwrap());
+                let normals_alpha = read_half(2, sample, 3);
+                let diffuse_alpha = read_half(3, sample, 3);
+                let specular_alpha = read_half(4, sample, 3);
+                let guide_alpha_valid = diffuse_alpha != 0 && specular_alpha != 0
+                    && (depth >= 65504.0 || normals_alpha != 0);
+                depth.is_finite() && depth > 0.0 && depth <= 65504.0 && guide_alpha_valid
+            }).count();
             let output_written = output_samples
                 .iter()
                 .enumerate()
@@ -1166,6 +1199,11 @@ mod dlss_rr {
                 .iter()
                 .filter(|sample| sample.iter().any(|value| (*value & 0x7fff) >= 0x0400))
                 .count();
+            let output_zero = output_samples
+                .iter()
+                .filter(|sample| sample.iter().all(|value| (*value & 0x7fff) == 0))
+                .count();
+            let output_untouched = SAMPLE_COUNT - output_written;
             drop(bytes);
             readback.unmap();
 
@@ -1175,10 +1213,43 @@ mod dlss_rr {
             crate::dlss::diag(&format!(
                 "[DLSS-RR] first-frame RGB16F sample bits: input={input_samples:?}, output={output_samples:?}"
             ));
-            if output_written != SAMPLE_COUNT || output_active == 0 {
+            crate::dlss::diag(&format!(
+                "[DLSS-RR] guide readback: {guide_valid}/{SAMPLE_COUNT} samples have finite positive depth and non-zero guide alpha; samples={guide_summary:?}"
+            ));
+            if input_active == 0 {
                 crate::dlss::diag(
-                    "[DLSS-RR] first-frame output is untouched or entirely black at the validation samples; rejecting this resource setter",
+                    "[DLSS-RR] validator diagnosis: prepared Color input is already black at all nine samples; investigate the prep pass/source guides",
                 );
+            }
+            if output_untouched == SAMPLE_COUNT {
+                crate::dlss::diag(
+                    "[DLSS-RR] validator diagnosis: output still equals all sentinels; NGX did not write the output UAV",
+                );
+            } else if output_zero == SAMPLE_COUNT {
+                crate::dlss::diag(
+                    "[DLSS-RR] validator diagnosis: NGX overwrote the output but all nine samples are zero; inspect RR guides and input radiance",
+                );
+            } else if output_active == 0 {
+                crate::dlss::diag(&format!(
+                    "[DLSS-RR] validator diagnosis: output changed at {} samples but contains no normal-range FP16 radiance (zero samples: {output_zero}/{SAMPLE_COUNT})",
+                    output_written
+                ));
+            }
+            let first_frame = self.frame_index == 0;
+            let unusable = if first_frame {
+                output_written != SAMPLE_COUNT || output_active == 0
+            } else {
+                // Later frames no longer contain startup sentinels. Any all-black
+                // sampled output during the first five frames is a temporal RR
+                // failure, even if the prepared colour was also black; the caller
+                // must use its in-house denoiser for this exact frame.
+                output_active == 0
+            };
+            if unusable {
+                crate::dlss::diag(&format!(
+                    "[DLSS-RR] frame {} output validation failed (input radiance {input_active}/{SAMPLE_COUNT}, output radiance {output_active}/{SAMPLE_COUNT}, sentinel changes {output_written}/{SAMPLE_COUNT}); disabling RR and requesting same-frame in-house denoising",
+                    self.frame_index
+                ));
                 return Ok(false);
             }
             Ok(true)
@@ -1385,8 +1456,29 @@ mod dlss_rr {
             // buffer. That leaves it in COPY_SOURCE until the next native
             // evaluation transitions it back to NON_PIXEL_SHADER_RESOURCE.
             let mut color_copy_source = false;
-            let mut w2v = inputs.world_to_view;
-            let mut v2c = inputs.view_to_clip;
+            // glam stores matrices column-major; NGX's void-pointer matrix
+            // parameters consume row-major arrays. Transpose at the ABI edge.
+            let mut w2v = glam::Mat4::from_cols_array_2d(&inputs.world_to_view)
+                .transpose()
+                .to_cols_array_2d();
+            let mut projection = glam::Mat4::from_cols_array_2d(&inputs.view_to_clip);
+            // Diagnostic A/B switch: convert a reversed-Z [0, 1] projection
+            // into the conventional near=0/far=1 clip-depth convention for NGX.
+            // The prep shader still uses the renderer's original reversed-Z
+            // matrix to linearize the hardware depth texture.
+            if self.frame_index == 0
+                && std::env::var_os("PWE_DLSS_RR_STANDARD_PROJECTION").is_some()
+            {
+                let mut columns = projection.to_cols_array_2d();
+                for column in &mut columns {
+                    column[2] = column[3] - column[2];
+                }
+                projection = glam::Mat4::from_cols_array_2d(&columns);
+                crate::dlss::diag(
+                    "[DLSS-RR] experimental standard-Z projection enabled via PWE_DLSS_RR_STANDARD_PROJECTION",
+                );
+            }
+            let mut v2c = projection.transpose().to_cols_array_2d();
 
             for (attempt, slot) in ladder.into_iter().enumerate() {
                 if attempt > 0 {
@@ -1413,6 +1505,20 @@ mod dlss_rr {
                 // resource pointers once on frame 0 (or on a retry map).
                 if self.frame_index == 0 || attempt > 0 {
                     params.set_resource_set_slot(slot);
+                    // A replacement map is a fresh Create/Evaluate parameter
+                    // block, not merely a per-frame resource container. Repeat
+                    // every key used to initialize the RR feature.
+                    params.set_u32(P_CREATION_NODE_MASK, 1);
+                    params.set_u32(P_VISIBILITY_NODE_MASK, 1);
+                    params.set_i32(
+                        P_PERF_QUALITY,
+                        ngx_perf_quality_for_extents(self.input_extent, self.output_extent),
+                    );
+                    params.set_i32(P_CREATE_FLAGS, NGX_DLSSD_CREATE_FLAGS);
+                    params.set_i32(P_DENOISE_MODE, NGX_DENOISE_MODE_DL_UNIFIED);
+                    params.set_u32(P_ROUGHNESS_MODE, NGX_ROUGHNESS_MODE_PACKED);
+                    params.set_u32(P_USE_HW_DEPTH, NGX_DEPTH_TYPE_LINEAR);
+                    params.set_i32(P_OUTPUT_SUBRECTS, 0);
                     params.set_f32(P_MV_SCALE_X, 1.0);
                     params.set_f32(P_MV_SCALE_Y, 1.0);
                     params.set_f32(P_PRE_EXPOSURE, 1.0);
@@ -1577,18 +1683,16 @@ mod dlss_rr {
                 if !crate::dlss::succeeded(result) {
                     continue;
                 }
-                if self.frame_index == 0 {
+                if self.frame_index < 5 {
                     let output_written = self.verify_first_frame_output(device, queue)?;
                     color_copy_source = true;
-                    match output_written {
-                        true => {}
-                        false => {
-                            successful_but_unusable += 1;
-                            crate::dlss::diag(&format!(
-                                "[DLSS-RR] EvaluateFeature succeeded with Set slot {slot}, but first-frame output validation failed (untouched or black); trying the next resource setter"
-                            ));
-                            continue;
-                        }
+                    if !output_written {
+                        successful_but_unusable += 1;
+                        crate::dlss::diag(&format!(
+                            "[DLSS-RR] EvaluateFeature succeeded with Set slot {slot}, but frame {} validation failed; rejecting RR so the caller uses the in-house denoiser on this same frame",
+                            self.frame_index
+                        ));
+                        continue;
                     }
                 }
 
