@@ -182,9 +182,11 @@ pub(crate) const RESOURCE_SET_SLOT_CANDIDATES: [usize; 3] =
 /// this is a first-frame search, not a per-frame cost.
 pub(crate) fn resource_slot_ladder(measured: usize) -> Vec<usize> {
     let mut ladder = Vec::with_capacity(RESOURCE_SET_SLOT_CANDIDATES.len());
-    ladder.push(measured);
+    if RESOURCE_SET_SLOT_CANDIDATES.contains(&measured) {
+        ladder.push(measured);
+    }
     for slot in RESOURCE_SET_SLOT_CANDIDATES {
-        if slot != measured {
+        if !ladder.contains(&slot) {
             ladder.push(slot);
         }
     }
@@ -1381,6 +1383,13 @@ impl NgxParams {
             Kind::Owned(table) => table.len(),
             Kind::Ngx(_) => 0,
         }
+    }
+
+    /// Whether this map was allocated by NGX Core rather than by the viewer.
+    /// RR requires the real NGX map: the viewer-owned fallback stores all
+    /// resource overloads identically and cannot meaningfully probe a setter.
+    pub(crate) fn is_owned(&self) -> bool {
+        matches!(self.kind, Kind::Owned(_))
     }
 
     /// `true` while the map belongs to NGX Core (tests).
