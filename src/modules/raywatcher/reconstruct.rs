@@ -1238,10 +1238,11 @@ mod dlss_rr {
             let unusable = if first_frame {
                 output_written != SAMPLE_COUNT || output_active == 0
             } else {
-                // Later frames no longer contain the startup sentinels. A zero
-                // result is suspicious when the corresponding prepared colour
-                // contains radiance; reject RR so the caller denoises this frame.
-                input_active > 0 && output_active == 0
+                // Later frames no longer contain startup sentinels. Any all-black
+                // sampled output during the first five frames is a temporal RR
+                // failure, even if the prepared colour was also black; the caller
+                // must use its in-house denoiser for this exact frame.
+                output_active == 0
             };
             if unusable {
                 crate::dlss::diag(&format!(
