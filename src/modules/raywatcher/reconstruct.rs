@@ -1666,18 +1666,16 @@ mod dlss_rr {
                 if !crate::dlss::succeeded(result) {
                     continue;
                 }
-                if self.frame_index == 0 {
+                if self.frame_index < 5 {
                     let output_written = self.verify_first_frame_output(device, queue)?;
                     color_copy_source = true;
-                    match output_written {
-                        true => {}
-                        false => {
-                            successful_but_unusable += 1;
-                            crate::dlss::diag(&format!(
-                                "[DLSS-RR] EvaluateFeature succeeded with Set slot {slot}, but first-frame output validation failed (untouched or black); trying the next resource setter"
-                            ));
-                            continue;
-                        }
+                    if !output_written {
+                        successful_but_unusable += 1;
+                        crate::dlss::diag(&format!(
+                            "[DLSS-RR] EvaluateFeature succeeded with Set slot {slot}, but frame {} validation failed; rejecting RR so the caller uses the in-house denoiser on this same frame",
+                            self.frame_index
+                        ));
+                        continue;
                     }
                 }
 
