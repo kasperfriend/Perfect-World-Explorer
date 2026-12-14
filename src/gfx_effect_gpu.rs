@@ -1426,15 +1426,17 @@ fn quad_corner(vertex_index:u32)->u32 {
  // selects the colour rather than the yes/no: `GFX_FOG_CURRENT` (1) fades to the
  // frame's fog colour and `GFX_FOG_ZERO` (2, additive slots) fades to black.
  var keep=1.;
+ // Guard against zero or negative span (invalid fog range)
  if p.fog_range.z>0.5 && v.fog>0.5 {
   let depth=1./max(v.position.w,0.0000001);
   let span=p.fog_range.y-p.fog_range.x;
-  if abs(span)<0.001 {keep=select(1.,0.,depth>=p.fog_range.y);}
-  else {keep=clamp((p.fog_range.y-depth)/span,0.,1.);}
- }
- let fog_rgb=select(p.fog_color.rgb,vec3<f32>(0.),v.fog>1.5);
- if p.water_fog.z>0.5 && v.fog>0.5 {
-  keep*=model_water_transmittance(v.world,p.camera.xyz,p.water_fog.x,p.water_fog.y);
+  // Use epsilon fallback for division and guard against negative span
+  let safe_span=select(span,max(abs(span),0.001));
+  if abs(span)<0.001 || span<=0. {
+    keep=select(1.,0.,depth>=p.fog_range.y);
+  } else {
+    keep=clamp((p.fog_range.y-depth)/safe_span,0.,1.);
+  }
  }
  rgb=mix(fog_rgb,rgb,keep);
  return vec4<f32>(rgb,opacity);
