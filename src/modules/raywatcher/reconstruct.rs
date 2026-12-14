@@ -842,17 +842,17 @@ mod dlss_rr {
                     "DLSS Ray Reconstruction requires an NGX-Core parameter map; the viewer-owned fallback is not ABI-compatible for RR resource probing".to_string(),
                 );
             }
-            let available = capabilities.get_u32(P_FEATURE_AVAILABLE).ok_or_else(|| {
-                "DLSS Ray Reconstruction unavailable: NGX capability map did not provide SuperSamplingDenoising.Available".to_string()
-            })?;
-            if available == 0 {
-                return Err(
-                    "DLSS Ray Reconstruction unavailable: NGX reports SuperSamplingDenoising.Available = 0".to_string(),
-                );
+            match capabilities.get_u32(P_FEATURE_AVAILABLE) {
+                Some(0) => return Err(
+                    "DLSS Ray Reconstruction unavailable: NGX explicitly reports SuperSamplingDenoising.Available = 0".to_string(),
+                ),
+                Some(available) => crate::dlss::diag(&format!(
+                    "[DLSS-RR] NGX capability map reports SuperSamplingDenoising.Available = {available}"
+                )),
+                None => crate::dlss::diag(
+                    "[DLSS-RR] warning: NGX capability map omitted SuperSamplingDenoising.Available; continuing to CreateFeature and frame validation",
+                ),
             }
-            crate::dlss::diag(&format!(
-                "[DLSS-RR] NGX capability map reports SuperSamplingDenoising.Available = {available}"
-            ));
             params.set_u32(P_CREATION_NODE_MASK, 1);
             params.set_u32(P_VISIBILITY_NODE_MASK, 1);
             params.set_u32(P_WIDTH, input_extent.0);
@@ -893,20 +893,23 @@ mod dlss_rr {
             // NGX writes its feature-init verdict to the capability map, not
             // the per-feature evaluate map. A successful HRESULT alone is not
             // proof that the RR model initialized.
-            let init_result = capabilities.get_u32(P_FEATURE_INIT_RESULT).ok_or_else(|| {
-                unsafe { (api.release_feature)(handle); }
-                "DLSS Ray Reconstruction initialization failed: capability map did not provide SuperSamplingDenoising.FeatureInitResult".to_string()
-            })?;
-            crate::dlss::diag(&format!(
-                "[DLSS-RR] capability map feature init result: {} (0x{init_result:08x})",
-                crate::dlss::result_name(init_result)
-            ));
-            if !crate::dlss::succeeded(init_result) {
-                unsafe { (api.release_feature)(handle); }
-                return Err(format!(
-                    "DLSS Ray Reconstruction initialization failed: NGX FeatureInitResult was {} (0x{init_result:08x})",
-                    crate::dlss::result_name(init_result)
-                ));
+            match capabilities.get_u32(P_FEATURE_INIT_RESULT) {
+                Some(init_result) => {
+                    crate::dlss::diag(&format!(
+                        "[DLSS-RR] capability map feature init result: {} (0x{init_result:08x})",
+                        crate::dlss::result_name(init_result)
+                    ));
+                    if !crate::dlss::succeeded(init_result) {
+                        unsafe { (api.release_feature)(handle); }
+                        return Err(format!(
+                            "DLSS Ray Reconstruction initialization failed: NGX FeatureInitResult was {} (0x{init_result:08x})",
+                            crate::dlss::result_name(init_result)
+                        ));
+                    }
+                }
+                None => crate::dlss::diag(
+                    "[DLSS-RR] warning: NGX capability map omitted SuperSamplingDenoising.FeatureInitResult; continuing to frame validation",
+                ),
             }
 
             let mut natives = RrNatives::new(device, &raw_device, input_extent, output_extent)?;
@@ -1217,10 +1220,20 @@ mod dlss_rr {
                     output_written
                 ));
             }
-            if output_written != SAMPLE_COUNT || output_active == 0 {
-                crate::dlss::diag(
-                    "[DLSS-RR] first-frame output is unusable; rejecting this resource setter",
-                );
+            let first_frame = self.frame_index == 0;
+            let unusable = if first_frame {
+                output_written != SAMPLE_COUNT || output_active == 0
+            } else {
+                // Later frames no longer contain the startup sentinels. A zero
+                // result is suspicious when the corresponding prepared colour
+                // contains radiance; reject RR so the caller denoises this frame.
+                input_active > 0 && output_active == 0
+            };
+            if unusable {
+                crate::dlss::diag(&format!(
+                    "[DLSS-RR] frame {} output validation failed (input radiance {input_active}/{SAMPLE_COUNT}, output radiance {output_active}/{SAMPLE_COUNT}, sentinel changes {output_written}/{SAMPLE_COUNT}); disabling RR and requesting same-frame in-house denoising",
+                    self.frame_index
+                ));
                 return Ok(false);
             }
             Ok(true)
