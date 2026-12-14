@@ -1058,7 +1058,7 @@ mod dlss_rr {
 
             let readback = device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("dlss-rr first-frame output validation"),
-                size: ROW_PITCH * (SAMPLE_COUNT * 2) as u64,
+                size: ROW_PITCH * (SAMPLE_COUNT * 7) as u64,
                 usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
                 mapped_at_creation: false,
             });
@@ -1075,25 +1075,14 @@ mod dlss_rr {
                 let output_x = (out_width.saturating_mul(grid_x) / 4).min(out_width - 1);
                 let output_y = (out_height.saturating_mul(grid_y) / 4).min(out_height - 1);
 
-                for (texture, origin, offset) in [
-                    (
-                        &self.natives.color.texture,
-                        wgpu::Origin3d {
-                            x: input_x,
-                            y: input_y,
-                            z: 0,
-                        },
-                        index as u64 * ROW_PITCH,
-                    ),
-                    (
-                        &self.natives.output.texture,
-                        wgpu::Origin3d {
-                            x: output_x,
-                            y: output_y,
-                            z: 0,
-                        },
-                        (SAMPLE_COUNT + index) as u64 * ROW_PITCH,
-                    ),
+                for (texture, origin, slot) in [
+                    (&self.natives.color.texture, wgpu::Origin3d { x: input_x, y: input_y, z: 0 }, 0u64),
+                    (&self.natives.output.texture, wgpu::Origin3d { x: output_x, y: output_y, z: 0 }, 1u64),
+                    (&self.natives.normals.texture, wgpu::Origin3d { x: input_x, y: input_y, z: 0 }, 2u64),
+                    (&self.natives.diffuse_albedo.texture, wgpu::Origin3d { x: input_x, y: input_y, z: 0 }, 3u64),
+                    (&self.natives.specular_albedo.texture, wgpu::Origin3d { x: input_x, y: input_y, z: 0 }, 4u64),
+                    (&self.natives.depth.texture, wgpu::Origin3d { x: input_x, y: input_y, z: 0 }, 5u64),
+                    (&self.natives.mv.texture, wgpu::Origin3d { x: input_x, y: input_y, z: 0 }, 6u64),
                 ] {
                     encoder.copy_texture_to_buffer(
                         wgpu::TexelCopyTextureInfo {
@@ -1105,7 +1094,7 @@ mod dlss_rr {
                         wgpu::TexelCopyBufferInfo {
                             buffer: &readback,
                             layout: wgpu::TexelCopyBufferLayout {
-                                offset,
+                                offset: (slot * SAMPLE_COUNT as u64 + index as u64) * ROW_PITCH,
                                 bytes_per_row: Some(ROW_PITCH as u32),
                                 rows_per_image: Some(1),
                             },
@@ -1170,6 +1159,28 @@ mod dlss_rr {
                     })
                 })
                 .collect();
+            let read_half = |slot: usize, sample: usize, channel: usize| {
+                let at = (slot * SAMPLE_COUNT + sample) * ROW_PITCH as usize + channel * 2;
+                u16::from_ne_bytes([bytes[at], bytes[at + 1]])
+            };
+            let guide_summary: Vec<String> = (0..SAMPLE_COUNT).map(|sample| {
+                let normals = std::array::from_fn::<_, 4, _>(|c| read_half(2, sample, c));
+                let diffuse = std::array::from_fn::<_, 4, _>(|c| read_half(3, sample, c));
+                let specular = std::array::from_fn::<_, 4, _>(|c| read_half(4, sample, c));
+                let depth_at = (5 * SAMPLE_COUNT + sample) * ROW_PITCH as usize;
+                let depth = f32::from_ne_bytes(bytes[depth_at..depth_at + 4].try_into().unwrap());
+                let motion = [read_half(6, sample, 0), read_half(6, sample, 1)];
+                format!("n={normals:04x?} da={diffuse:04x?} sa={specular:04x?} d={depth:.4} mv={motion:04x?}")
+            }).collect();
+            let guide_valid = (0..SAMPLE_COUNT).filter(|&sample| {
+                let depth_at = (5 * SAMPLE_COUNT + sample) * ROW_PITCH as usize;
+                let depth = f32::from_ne_bytes(bytes[depth_at..depth_at + 4].try_into().unwrap());
+                let normals_alpha = read_half(2, sample, 3);
+                let diffuse_alpha = read_half(3, sample, 3);
+                let specular_alpha = read_half(4, sample, 3);
+                depth.is_finite() && depth > 0.0 && depth <= 65504.0
+                    && normals_alpha != 0 && diffuse_alpha != 0 && specular_alpha != 0
+            }).count();
             let output_written = output_samples
                 .iter()
                 .enumerate()
@@ -1200,6 +1211,9 @@ mod dlss_rr {
             ));
             crate::dlss::diag(&format!(
                 "[DLSS-RR] first-frame RGB16F sample bits: input={input_samples:?}, output={output_samples:?}"
+            ));
+            crate::dlss::diag(&format!(
+                "[DLSS-RR] guide readback: {guide_valid}/{SAMPLE_COUNT} samples have finite positive depth and non-zero guide alpha; samples={guide_summary:?}"
             ));
             if input_active == 0 {
                 crate::dlss::diag(
