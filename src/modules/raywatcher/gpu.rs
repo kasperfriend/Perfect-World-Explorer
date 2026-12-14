@@ -1604,9 +1604,22 @@ fn dlss_material_guide(
     dist: f32,
     is_water: bool,
 ) -> vec4<f32> {
+    // Contract: .rgb is diffuse albedo, .a is the specular F0 luma the
+    // in-house denoiser consumes as `spec_f0` (reconstruct.rs). Water is
+    // specular-only (diffuse 0) with the physical dielectric F0 for IOR~1.33,
+    // ((1-1.33)/(1+1.33))^2 ~= 0.0204; the previous 0.18 read as specular
+    // roughness was out of this contract and made water reflect like metal.
     if (is_water) {
         return vec4<f32>(0.0, 0.0, 0.0, 0.0204);
     }
+    // This re-trace is deliberate, not a duplicate: the main trace pass has no
+    // primary hit for the guide (its geometry comes from the G-buffer), so this
+    // is the only primary ray the guide can build. `dist` is the radial world
+    // distance written to `pos_d.w` by the compositor, and `primary.t` is
+    // measured along the normalized `view_dir`, so both are radial and the
+    // tolerance check rejects hits on surfaces nearer/farther than the pixel's
+    // own depth (transparency or occlusion mismatches). Cost is bounded by the
+    // one-tap-per-pixel BVH query plus the early-out for water.
     let primary = closest_hit(params.eye.xyz, view_dir, 0.1, params.lens.y);
     if (primary.index != 0xffffffffu
         && abs(primary.t - dist) <= max(0.75, dist * 0.02)) {
@@ -3364,12 +3377,14 @@ impl Pipelines {
         // retry the original WGSL route before giving up on the renderer.
         let cached_scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
         let cached = Self::build(device, true);
-        device
-            .poll(wgpu::PollType::Wait {
-                submission_index: None,
-                timeout: None,
-            })
-            .unwrap();
+        // Device loss must not crash on top of an already-failing frame; log
+        // and continue, since the error scope below is what actually decides.
+        if let Err(error) = device.poll(wgpu::PollType::Wait {
+            submission_index: None,
+            timeout: None,
+        }) {
+            eprintln!("[Raywatcher] cached SPIR-V pipeline poll failed: {error}");
+        }
         if let Some(error) = pollster::block_on(cached_scope.pop()) {
             eprintln!(
                 "[Raywatcher] cached SPIR-V pipeline path rejected ({error}); retrying with WGSL"
@@ -3378,12 +3393,12 @@ impl Pipelines {
 
             let fallback_scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
             let fallback = Self::build(device, false);
-            device
-                .poll(wgpu::PollType::Wait {
-                    submission_index: None,
-                    timeout: None,
-                })
-                .unwrap();
+            if let Err(error) = device.poll(wgpu::PollType::Wait {
+                submission_index: None,
+                timeout: None,
+            }) {
+                eprintln!("[Raywatcher] WGSL fallback pipeline poll failed: {error}");
+            }
             if let Some(fallback_error) = pollster::block_on(fallback_scope.pop()) {
                 panic!("Raywatcher WGSL pipeline fallback failed: {fallback_error}");
             }
@@ -6056,16 +6071,15 @@ impl RaywatcherGpu {
         self.prev_view_projection = Some(unjittered_vp);
     }
 
-    /// Run NVIDIA DLSS Ray Reconstruction (`nvngx_dlssd.dll`) over the freshly
-    /// traced ray grid, overwriting `self.output` with the reconstructed image.
-    /// Returns `true` when DLSS RR ran; falls back silently to the in-house
-    /// denoiser output already in `self.output` on failure.
-    #[allow(clippy::too_many_arguments)]
     /// Last runtime DLSS Ray Reconstruction failure diagnostic, if any.
     pub fn dlss_rr_error(&self) -> Option<&str> {
         self.dlss_rr_error.as_deref()
     }
 
+    /// Run NVIDIA DLSS Ray Reconstruction (`nvngx_dlssd.dll`) over the freshly
+    /// traced ray grid, overwriting `self.output` with the reconstructed image.
+    /// Returns `true` when DLSS RR ran; falls back silently to the in-house
+    /// denoiser output already in `self.output` on failure.
     #[allow(clippy::too_many_arguments)]
     pub fn reconstruct_dlss_rr(
         &mut self,

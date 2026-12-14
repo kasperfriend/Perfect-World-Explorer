@@ -1,0 +1,49 @@
+The system cannot find the path specified.
+   Compiling bytemuck v1.25.2
+   Compiling thiserror v2.0.21
+   Compiling yoke-derive v0.8.4
+   Compiling windows-collections v0.3.2
+   Compiling zerofrom v0.1.8
+   Compiling half v2.7.1
+   Compiling fearless_simd_macros v0.1.0
+   Compiling ahash v0.8.16
+   Compiling moxcms v0.8.1
+   Compiling zstd-safe v8.4.0
+   Compiling zstd-sys v2.2.0+zstd.1.6.0
+   Compiling scroll_derive v0.13.2
+   Compiling winit v0.30.13
+   Compiling libmimalloc-sys v0.1.49
+   Compiling perfect-world-explorer v0.1.0 (E:\PWE_SOURCE\Perfect-World-Explorer)
+   Compiling minifb v0.29.0
+   Compiling d3d12 v22.0.0
+   Compiling mimalloc v0.1.52
+   Compiling naga-types v30.0.2
+   Compiling symphonia-core v0.5.5
+   Compiling font-types v0.12.7
+   Compiling color v0.3.3
+   Compiling wgpu-types v30.0.2
+   Compiling naga v30.0.2
+   Compiling emath v0.38.0
+   Compiling windows v0.62.2
+   Compiling zstd v0.14.5
+   Compiling scroll v0.13.0
+error: failed to run custom build command for `perfect-world-explorer v0.1.0 (E:\PWE_SOURCE\Perfect-World-Explorer)`
+
+Caused by:
+  process didn't exit successfully: `E:\PWE_SOURCE\Perfect-World-Explorer\target\debug\build\perfect-world-explorer/5b7760ec94354f3a\out\build_script_build` (exit code: 101)
+  --- stdout
+  cargo:rustc-check-cfg=cfg(pwe_directstorage)
+  cargo:rustc-check-cfg=cfg(pwe_dxr_shader)
+  cargo:rerun-if-env-changed=DIRECTSTORAGE_SDK_DIR
+  cargo:rerun-if-env-changed=DXC_PATH
+  cargo:rerun-if-changed=src/directstorage_shim.cpp
+  cargo:rerun-if-changed=src/modules/raywatcher/dxr_trace.hlsl
+  cargo:rustc-cfg=pwe_dxr_shader
+  cargo:rerun-if-changed=E:\PWE_SOURCE\Perfect-World-Explorer\sdk/DirectStorage/1.4.0-preview2-2606.904\native/include\dstorage.h
+
+  --- stderr
+
+  thread 'main' (18696) panicked at build.rs:135:10:
+  DirectStorage enabled but cl.exe was not found; build from a Visual Studio developer environment: Error { kind: NotFound, message: "program not found" }
+  note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+warning: build failed, waiting for other jobs to finish...

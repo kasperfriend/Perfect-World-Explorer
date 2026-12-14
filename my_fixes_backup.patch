@@ -1,0 +1,453 @@
+diff --git a/src/dlss/params.rs b/src/dlss/params.rs
+index c117725f..af3cc2ad 100644
+--- a/src/dlss/params.rs
++++ b/src/dlss/params.rs
+@@ -293,8 +293,12 @@ const DECLARED_VTABLE_LAYOUT: NgxVTableLayout = NgxVTableLayout {
+ };
+ 
+ impl NgxVTableLayout {
+-    fn resource_set_slots(self) -> [usize; 3] {
+-        [self.set_d3d12, self.set_d3d11, self.set_void]
++    fn resource_set_slots(self) -> [usize; 2] {
++        // NOTE: set_void is deliberately excluded. Writing a resource pointer
++        // through SetVoid stores it under the wrong NGX type tag, so the driver
++        // silently ignores it — better to fail loudly than fall back to a
++        // silently-broken map.
++        [self.set_d3d12, self.set_d3d11]
+     }
+ 
+     fn resource_get_slots(self) -> [usize; 3] {
+@@ -432,6 +436,39 @@ fn detect_vtable_layout(object: *mut c_void) -> Option<NgxVTableLayout> {
+     None
+ }
+ 
++/// True when every entry of the SDK-declared vtable is present and callable.
++/// The strict round-trip probe can fail on maps that are otherwise intact (e.g.
++/// one that stores f32 as a double); such maps still beat rejecting them
++/// outright, so [`NgxMap::through_vtable`] uses this as its fallback check.
++#[cfg_attr(not(windows), allow(dead_code))]
++fn declared_vtable_entries_callable(object: *mut c_void) -> bool {
++    type SetU32 = unsafe extern "C" fn(*mut c_void, *const c_char, u32);
++    type SetI32 = unsafe extern "C" fn(*mut c_void, *const c_char, i32);
++    type SetF32 = unsafe extern "C" fn(*mut c_void, *const c_char, f32);
++    type SetPtr = unsafe extern "C" fn(*mut c_void, *const c_char, *mut c_void);
++    type GetU32 = unsafe extern "C" fn(*mut c_void, *const c_char, *mut u32) -> u32;
++    type GetI32 = unsafe extern "C" fn(*mut c_void, *const c_char, *mut i32) -> u32;
++    type GetF32 = unsafe extern "C" fn(*mut c_void, *const c_char, *mut f32) -> u32;
++    type GetPtr = unsafe extern "C" fn(*mut c_void, *const c_char, *mut *mut c_void) -> u32;
++
++    if object.is_null() {
++        return false;
++    }
++    let layout = DECLARED_VTABLE_LAYOUT;
++    unsafe {
++        vtable_setter::<SetU32>(object, layout.set_u32).is_some()
++            && vtable_setter::<SetI32>(object, layout.set_i32).is_some()
++            && vtable_setter::<SetF32>(object, layout.set_f32).is_some()
++            && vtable_setter::<SetPtr>(object, layout.set_d3d12).is_some()
++            && vtable_setter::<SetPtr>(object, layout.set_void).is_some()
++            && vtable_getter::<GetU32>(object, layout.get_u32).is_some()
++            && vtable_getter::<GetI32>(object, layout.get_i32).is_some()
++            && vtable_getter::<GetF32>(object, layout.get_f32).is_some()
++            && vtable_getter::<GetPtr>(object, layout.get_d3d12).is_some()
++            && vtable_getter::<GetPtr>(object, layout.get_void).is_some()
++    }
++}
++
+ /// The parameter table the viewer supplies itself. Pass [`Owned::as_ptr`] to
+ /// NGX as `NVSDK_NGX_Parameter*`; the first field is the vtable pointer, so the
+ /// object and the `this` pointer NGX passes back are the same address.
+@@ -512,8 +549,8 @@ impl Owned {
+             self as *const Owned as *mut c_void,
+             name,
+             resource,
+-            RESOURCE_SET_SLOT_CANDIDATES,
+-            POINTER_GET_SLOTS,
++            &RESOURCE_SET_SLOT_CANDIDATES,
++            &POINTER_GET_SLOTS,
+         )
+     }
+ 
+@@ -641,8 +678,8 @@ fn pointer_slot_matrix(
+     object: *mut c_void,
+     name: &str,
+     resource: *mut c_void,
+-    set_slots: [usize; 3],
+-    get_slots: [usize; 3],
++    set_slots: &[usize],
++    get_slots: &[usize],
+ ) -> (Option<usize>, Vec<String>) {
+     type SetPtr = unsafe extern "C" fn(*mut c_void, *const c_char, *mut c_void);
+     type GetPtr = unsafe extern "C" fn(*mut c_void, *const c_char, *mut *mut c_void) -> u32;
+@@ -656,7 +693,7 @@ fn pointer_slot_matrix(
+     let mut matches: Vec<usize> = Vec::with_capacity(set_slots.len());
+     let mut lines = Vec::with_capacity(set_slots.len());
+     for set_slot in set_slots {
+-        let Some(set) = (unsafe { vtable_setter::<SetPtr>(object, set_slot) }) else {
++        let Some(set) = (unsafe { vtable_setter::<SetPtr>(object, *set_slot) }) else {
+             lines.push(format!("Set {set_slot}: no vtable entry"));
+             continue;
+         };
+@@ -678,7 +715,7 @@ fn pointer_slot_matrix(
+             } else if value == resource {
+                 parts.push(format!("{label} keeps it"));
+                 if get_slot == get_slots[0] {
+-                    matches.push(set_slot);
++                    matches.push(*set_slot);
+                 }
+             } else if value == sentinel {
+                 parts.push(format!("{label} untouched"));
+@@ -800,12 +837,29 @@ impl NgxMap {
+         object: *mut c_void,
+         destroy: Option<unsafe extern "C" fn(*mut c_void) -> u32>,
+     ) -> Option<Self> {
+-        let Some(layout) = detect_vtable_layout(object) else {
+-            super::diag(
+-                "[NGX] parameter map rejected: neither the SDK-declared nor the measured-reversed \
+-                 Set/Get layout passed U32, I32, F32, D3D12-resource and void-pointer round trips",
+-            );
+-            return None;
++        let layout = match detect_vtable_layout(object) {
++            Some(layout) => layout,
++            None => {
++                // The strict round-trip probe can fail for ABI quirks (e.g. a
++                // driver map that stores f32 as a double) while the vtable is
++                // perfectly intact. Fall back to the SDK-declared layout rather
++                // than discarding an otherwise working map; only reject when the
++                // vtable entries themselves are absent or non-callable.
++                if declared_vtable_entries_callable(object) {
++                    super::diag(
++                        "[NGX] parameter map: round-trip probe failed, falling back to the \
++                         SDK-declared layout (a value type the driver stores with a different \
++                         ABI width may not round-trip)",
++                    );
++                    DECLARED_VTABLE_LAYOUT
++                } else {
++                    super::diag(
++                        "[NGX] parameter map rejected: the vtable has no callable SDK-declared or \
++                         measured-reversed Set/Get entries",
++                    );
++                    return None;
++                }
++            }
+         };
+         let map = Self {
+             object,
+@@ -846,8 +900,8 @@ impl NgxMap {
+                 self.object,
+                 name,
+                 resource,
+-                layout.resource_set_slots(),
+-                layout.resource_get_slots(),
++                &layout.resource_set_slots(),
++                &layout.resource_get_slots(),
+             )
+         } else {
+             (
+@@ -1099,7 +1153,27 @@ impl NgxMap {
+         // used for texture pointers; reusing that slot here stores matrices under
+         // the wrong parameter type on driver-owned maps. Always use the map's
+         // actual void-pointer setter (the exported helper or its vtable slot).
+-        Self::set_pointer(self.set_void, self.object, name, value);
++        let setter = match self.set_void {
++            Some(set) => Some(set),
++            None => {
++                // The exported helper never resolved; before silently dropping
++                // the write, try the void slot at its declared vtable offset.
++                unsafe { vtable_setter(self.object, SLOT_SET_VOID) }
++            }
++        };
++        if setter.is_none() {
++            // Log once: without this setter the matrix never gets written and
++            // the frame silently becomes garbage, so this must be diagnosable.
++            static VOID_SETTER_WARNED: std::sync::Once = std::sync::Once::new();
++            VOID_SETTER_WARNED.call_once(|| {
++                super::diag(&format!(
++                    "[NGX] SetVoidPointer unavailable for parameter '{}': the matrix cannot be \
++                     written and this frame's upscaling will be invalid",
++                    name
++                ));
++            });
++        }
++        Self::set_pointer(setter, self.object, name, value);
+     }
+ 
+     fn get_u32(&mut self, name: &str) -> Option<u32> {
+diff --git a/src/gpu.rs b/src/gpu.rs
+index 6b39922f..3f78088c 100644
+--- a/src/gpu.rs
++++ b/src/gpu.rs
+@@ -3927,12 +3927,15 @@ impl Renderer {
+         t.materials.release_gpu_source();
+         t.heights.trim();
+         queue.submit(std::iter::empty());
+-        device
+-            .poll(wgpu::PollType::Wait {
+-                submission_index: None,
+-                timeout: None,
+-            })
+-            .unwrap();
++        // A failed poll means device loss; crashing here would stack a panic on
++        // top of the frame that already failed. Log and continue — later stages
++        // will surface the loss cleanly.
++        if let Err(error) = device.poll(wgpu::PollType::Wait {
++            submission_index: None,
++            timeout: None,
++        }) {
++            eprintln!("[GPU] staging flush poll failed: {error}");
++        }
+         let (pipeline, scenery_pipeline, sdr_blend_pipeline) = if let Some(resources) =
+             shared.as_ref()
+         {
+@@ -6516,7 +6519,11 @@ impl Renderer {
+                                 worker_output_format,
+                                 std::sync::Arc::clone(&worker_pipelines),
+                             );
+-                            worker_device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None }).unwrap();
++                            // Device loss must not panic on top of an already-failing
++                            // frame; log and let the error scope below decide.
++                            if let Err(error) = worker_device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None }) {
++                                eprintln!("[Raywatcher] worker cache setup poll failed: {error}");
++                            }
+                             if let Some(error) =
+                                 pollster::block_on(worker_scope.pop())
+                             {
+@@ -6539,7 +6546,9 @@ impl Renderer {
+                                     worker_output_format,
+                                     fallback_pipelines,
+                                 );
+-                                worker_device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None }).unwrap();
++                                if let Err(error) = worker_device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None }) {
++                                    eprintln!("[Raywatcher] worker WGSL fallback poll failed: {error}");
++                                }
+                                 if let Some(fallback_error) =
+                                     pollster::block_on(fallback_scope.pop())
+                                 {
+@@ -7359,6 +7368,12 @@ impl Renderer {
+             let view = camera.view_matrix();
+             // Pass UNJITTERED projection to DLSS RR (jitter is already supplied via P_JITTER_X/Y).
+             let proj = unjittered_vp * view.inverse();
++            // Invariant: `raywatcher_record` bails out at the `let Some(gpu) =
++            // self.raywatcher_gpu.as_mut() else { return; }` guard above and
++            // nothing between there and here clears the option, so the GPU
++            // state is always present when a DLSS-RR plan runs. The fallback
++            // below only covers a reconstruct failure, never a missing GPU.
++            debug_assert!(self.raywatcher_gpu.is_some());
+             if let Some(gpu) = self.raywatcher_gpu.as_mut() {
+                 dlss_rr_ran = gpu.reconstruct_dlss_rr(
+                     &self.device,
+@@ -13454,7 +13469,11 @@ if settings.upscaling!=crate::UpscaleMethod::Off || settings.frame_generation!=c
+                             if let Some(profiler) = gpu_frame_profiler.as_mut() {
+                                 profiler.report();
+                             }
+-                            if software_adapter { renderer.device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None }).unwrap(); }
++                            if software_adapter {
++                                if let Err(error) = renderer.device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None }) {
++                                    eprintln!("[Renderer] software adapter poll failed: {error}");
++                                }
++                            }
+                         }
+                 }
+                 _ => {}
+@@ -13993,13 +14012,15 @@ fn read_target_pixels(
+             eprintln!("[GPU] readback result receiver disconnected before mapping completed");
+         }
+     });
+-    renderer
+-        .device
+-        .poll(wgpu::PollType::Wait {
+-            submission_index: None,
+-            timeout: None,
+-        })
+-        .unwrap();
++    if let Err(error) = renderer.device.poll(wgpu::PollType::Wait {
++        submission_index: None,
++        timeout: None,
++    }) {
++        // Device loss during readback: return an error instead of panicking,
++        // since the mapping below cannot succeed anyway.
++        eprintln!("[GPU] readback poll failed: {error}");
++        return Err("device lost during readback".to_string());
++    }
+     rx.recv()
+         .map_err(|e| e.to_string())?
+         .map_err(|e| e.to_string())?;
+@@ -14371,13 +14392,15 @@ pub fn preview(
+             eprintln!("[GPU] readback result receiver disconnected before mapping completed");
+         }
+     });
+-    renderer
+-        .device
+-        .poll(wgpu::PollType::Wait {
+-            submission_index: None,
+-            timeout: None,
+-        })
+-        .unwrap();
++    if let Err(error) = renderer.device.poll(wgpu::PollType::Wait {
++        submission_index: None,
++        timeout: None,
++    }) {
++        // Device loss during readback: return an error instead of panicking,
++        // since the mapping below cannot succeed anyway.
++        eprintln!("[GPU] readback poll failed: {error}");
++        return Err("device lost during readback".to_string());
++    }
+     rx.recv()
+         .map_err(|e| e.to_string())?
+         .map_err(|e| e.to_string())?;
+@@ -14516,6 +14539,47 @@ mod water_batch_tests {
+         let restored = anchored_zoom_offset(new, local * scale, 1. / scale);
+         assert!((restored - offset).length() < 1e-4);
+     }
++    #[test]
++    fn minimap_directx_orthographic_preserves_depth_order() {
++        // The minimap switched from glam's `orthographic_rh` (GL convention,
++        // z in [-1, 1]) to `directx::orthographic` (z in [0, 1]) while every
++        // pipeline that consumes it keeps `depth_compare: Greater`. Both
++        // variants are passed the same reversed near/far pair (20000, 1), so
++        // the only thing that must hold is that the two matrices order the
++        // same view points identically: an affine remap z_new = a * z_old + b
++        // with a > 0 preserves Greater, and Greater is what makes the reversed
++        // projection pick the nearer surface.
++        let range = 256.0;
++        let eye = Vec3::new(120., 10000., -70.);
++        let view = ::glam::camera::rh::view::look_to_mat4(eye, Vec3::NEG_Y, Vec3::Z);
++        let legacy = ::glam::camera::rh::proj::opengl::orthographic(range, -range, -range, range, 20000., 1.) * view;
++        let directx =
++            ::glam::camera::rh::proj::directx::orthographic(range, -range, -range, range, 20000., 1.)
++                * view;
++        let sample = [
++            Vec3::new(eye.x + 30., 20., eye.z + 10.),
++            Vec3::new(eye.x - 30., 100., eye.z - 10.),
++            Vec3::new(eye.x + 60., 60., eye.z + 50.),
++            Vec3::new(eye.x, 150., eye.z),
++        ];
++        let ndc = |m: Mat4, p: Vec3| {
++            let clip = m * Vec4::new(p.x, p.y, p.z, 1.0);
++            (clip.x / clip.w, clip.y / clip.w, clip.z / clip.w)
++        };
++        for (a, b) in sample.iter().zip(sample.iter().skip(1)) {
++            let za = ndc(legacy, *a).2;
++            let zb = ndc(legacy, *b).2;
++            let wa = ndc(directx, *a).2;
++            let wb = ndc(directx, *b).2;
++            // Same ordering under both conventions, and the DX variant stays
++            // inside the [0, 1] clip window the Greater comparison expects.
++            assert_eq!(za.total_cmp(&zb), wa.total_cmp(&wb),
++                "minimap projection must not reorder depths under Greater");
++            assert!(wa >= 0. && wa <= 1. && wb >= 0. && wb <= 1.,
++                "minimap clip window shifted out of [0, 1]");
++        }
++    }
++
+     #[test]
+     fn projection_mirroring_preserves_reversed_depth() {
+         let normal =
+diff --git a/src/modules/raywatcher/gpu.rs b/src/modules/raywatcher/gpu.rs
+index 255cb9cd..ee3c66eb 100644
+--- a/src/modules/raywatcher/gpu.rs
++++ b/src/modules/raywatcher/gpu.rs
+@@ -1604,9 +1604,22 @@ fn dlss_material_guide(
+     dist: f32,
+     is_water: bool,
+ ) -> vec4<f32> {
++    // Contract: .rgb is diffuse albedo, .a is the specular F0 luma the
++    // in-house denoiser consumes as `spec_f0` (reconstruct.rs). Water is
++    // specular-only (diffuse 0) with the physical dielectric F0 for IOR~1.33,
++    // ((1-1.33)/(1+1.33))^2 ~= 0.0204; the previous 0.18 read as specular
++    // roughness was out of this contract and made water reflect like metal.
+     if (is_water) {
+         return vec4<f32>(0.0, 0.0, 0.0, 0.0204);
+     }
++    // This re-trace is deliberate, not a duplicate: the main trace pass has no
++    // primary hit for the guide (its geometry comes from the G-buffer), so this
++    // is the only primary ray the guide can build. `dist` is the radial world
++    // distance written to `pos_d.w` by the compositor, and `primary.t` is
++    // measured along the normalized `view_dir`, so both are radial and the
++    // tolerance check rejects hits on surfaces nearer/farther than the pixel's
++    // own depth (transparency or occlusion mismatches). Cost is bounded by the
++    // one-tap-per-pixel BVH query plus the early-out for water.
+     let primary = closest_hit(params.eye.xyz, view_dir, 0.1, params.lens.y);
+     if (primary.index != 0xffffffffu
+         && abs(primary.t - dist) <= max(0.75, dist * 0.02)) {
+@@ -3364,12 +3377,14 @@ impl Pipelines {
+         // retry the original WGSL route before giving up on the renderer.
+         let cached_scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+         let cached = Self::build(device, true);
+-        device
+-            .poll(wgpu::PollType::Wait {
+-                submission_index: None,
+-                timeout: None,
+-            })
+-            .unwrap();
++        // Device loss must not crash on top of an already-failing frame; log
++        // and continue, since the error scope below is what actually decides.
++        if let Err(error) = device.poll(wgpu::PollType::Wait {
++            submission_index: None,
++            timeout: None,
++        }) {
++            eprintln!("[Raywatcher] cached SPIR-V pipeline poll failed: {error}");
++        }
+         if let Some(error) = pollster::block_on(cached_scope.pop()) {
+             eprintln!(
+                 "[Raywatcher] cached SPIR-V pipeline path rejected ({error}); retrying with WGSL"
+@@ -3378,12 +3393,12 @@ impl Pipelines {
+ 
+             let fallback_scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+             let fallback = Self::build(device, false);
+-            device
+-                .poll(wgpu::PollType::Wait {
+-                    submission_index: None,
+-                    timeout: None,
+-                })
+-                .unwrap();
++            if let Err(error) = device.poll(wgpu::PollType::Wait {
++                submission_index: None,
++                timeout: None,
++            }) {
++                eprintln!("[Raywatcher] WGSL fallback pipeline poll failed: {error}");
++            }
+             if let Some(fallback_error) = pollster::block_on(fallback_scope.pop()) {
+                 panic!("Raywatcher WGSL pipeline fallback failed: {fallback_error}");
+             }
+@@ -6056,16 +6071,15 @@ impl RaywatcherGpu {
+         self.prev_view_projection = Some(unjittered_vp);
+     }
+ 
+-    /// Run NVIDIA DLSS Ray Reconstruction (`nvngx_dlssd.dll`) over the freshly
+-    /// traced ray grid, overwriting `self.output` with the reconstructed image.
+-    /// Returns `true` when DLSS RR ran; falls back silently to the in-house
+-    /// denoiser output already in `self.output` on failure.
+-    #[allow(clippy::too_many_arguments)]
+     /// Last runtime DLSS Ray Reconstruction failure diagnostic, if any.
+     pub fn dlss_rr_error(&self) -> Option<&str> {
+         self.dlss_rr_error.as_deref()
+     }
+ 
++    /// Run NVIDIA DLSS Ray Reconstruction (`nvngx_dlssd.dll`) over the freshly
++    /// traced ray grid, overwriting `self.output` with the reconstructed image.
++    /// Returns `true` when DLSS RR ran; falls back silently to the in-house
++    /// denoiser output already in `self.output` on failure.
+     #[allow(clippy::too_many_arguments)]
+     pub fn reconstruct_dlss_rr(
+         &mut self,
+diff --git a/src/world_objects.rs b/src/world_objects.rs
+index 33a7293b..cb7593f5 100644
+--- a/src/world_objects.rs
++++ b/src/world_objects.rs
+@@ -2938,10 +2938,11 @@ impl GpuPage {
+             fold_page_spans(&page.placements, Pass::Reflection),
+             fold_page_spans(&page.placements, Pass::Refraction),
+         ];
+-        let draw_args = if device
+-            .features()
+-            .contains(wgpu::Features::INDIRECT_FIRST_INSTANCE)
+-        {
++        // Multi-draw indirect is core on wgpu 30; the commands built below use
++        // `first_instance: 0`, so the optional `INDIRECT_FIRST_INSTANCE`
++        // feature is not required here (see crate::indirect_args). Gating on it
++        // silently dropped batching on adapters lacking the feature.
++        let draw_args = if crate::indirect_args::multi_draw(device) {
+             std::array::from_fn(|index| {
+                 let commands = page_draw_args(&draw_spans[index]);
+                 (!commands.is_empty()).then(|| {

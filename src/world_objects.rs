@@ -2938,10 +2938,11 @@ impl GpuPage {
             fold_page_spans(&page.placements, Pass::Reflection),
             fold_page_spans(&page.placements, Pass::Refraction),
         ];
-        let draw_args = if device
-            .features()
-            .contains(wgpu::Features::INDIRECT_FIRST_INSTANCE)
-        {
+        // Multi-draw indirect is core on wgpu 30; the commands built below use
+        // `first_instance: 0`, so the optional `INDIRECT_FIRST_INSTANCE`
+        // feature is not required here (see crate::indirect_args). Gating on it
+        // silently dropped batching on adapters lacking the feature.
+        let draw_args = if crate::indirect_args::multi_draw(device) {
             std::array::from_fn(|index| {
                 let commands = page_draw_args(&draw_spans[index]);
                 (!commands.is_empty()).then(|| {

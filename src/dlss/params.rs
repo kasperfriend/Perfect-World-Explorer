@@ -293,8 +293,12 @@ const DECLARED_VTABLE_LAYOUT: NgxVTableLayout = NgxVTableLayout {
 };
 
 impl NgxVTableLayout {
-    fn resource_set_slots(self) -> [usize; 3] {
-        [self.set_d3d12, self.set_d3d11, self.set_void]
+    fn resource_set_slots(self) -> [usize; 2] {
+        // NOTE: set_void is deliberately excluded. Writing a resource pointer
+        // through SetVoid stores it under the wrong NGX type tag, so the driver
+        // silently ignores it — better to fail loudly than fall back to a
+        // silently-broken map.
+        [self.set_d3d12, self.set_d3d11]
     }
 
     fn resource_get_slots(self) -> [usize; 3] {
@@ -432,6 +436,39 @@ fn detect_vtable_layout(object: *mut c_void) -> Option<NgxVTableLayout> {
     None
 }
 
+/// True when every entry of the SDK-declared vtable is present and callable.
+/// The strict round-trip probe can fail on maps that are otherwise intact (e.g.
+/// one that stores f32 as a double); such maps still beat rejecting them
+/// outright, so [`NgxMap::through_vtable`] uses this as its fallback check.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn declared_vtable_entries_callable(object: *mut c_void) -> bool {
+    type SetU32 = unsafe extern "C" fn(*mut c_void, *const c_char, u32);
+    type SetI32 = unsafe extern "C" fn(*mut c_void, *const c_char, i32);
+    type SetF32 = unsafe extern "C" fn(*mut c_void, *const c_char, f32);
+    type SetPtr = unsafe extern "C" fn(*mut c_void, *const c_char, *mut c_void);
+    type GetU32 = unsafe extern "C" fn(*mut c_void, *const c_char, *mut u32) -> u32;
+    type GetI32 = unsafe extern "C" fn(*mut c_void, *const c_char, *mut i32) -> u32;
+    type GetF32 = unsafe extern "C" fn(*mut c_void, *const c_char, *mut f32) -> u32;
+    type GetPtr = unsafe extern "C" fn(*mut c_void, *const c_char, *mut *mut c_void) -> u32;
+
+    if object.is_null() {
+        return false;
+    }
+    let layout = DECLARED_VTABLE_LAYOUT;
+    unsafe {
+        vtable_setter::<SetU32>(object, layout.set_u32).is_some()
+            && vtable_setter::<SetI32>(object, layout.set_i32).is_some()
+            && vtable_setter::<SetF32>(object, layout.set_f32).is_some()
+            && vtable_setter::<SetPtr>(object, layout.set_d3d12).is_some()
+            && vtable_setter::<SetPtr>(object, layout.set_void).is_some()
+            && vtable_getter::<GetU32>(object, layout.get_u32).is_some()
+            && vtable_getter::<GetI32>(object, layout.get_i32).is_some()
+            && vtable_getter::<GetF32>(object, layout.get_f32).is_some()
+            && vtable_getter::<GetPtr>(object, layout.get_d3d12).is_some()
+            && vtable_getter::<GetPtr>(object, layout.get_void).is_some()
+    }
+}
+
 /// The parameter table the viewer supplies itself. Pass [`Owned::as_ptr`] to
 /// NGX as `NVSDK_NGX_Parameter*`; the first field is the vtable pointer, so the
 /// object and the `this` pointer NGX passes back are the same address.
@@ -512,8 +549,8 @@ impl Owned {
             self as *const Owned as *mut c_void,
             name,
             resource,
-            RESOURCE_SET_SLOT_CANDIDATES,
-            POINTER_GET_SLOTS,
+            &RESOURCE_SET_SLOT_CANDIDATES,
+            &POINTER_GET_SLOTS,
         )
     }
 
@@ -641,8 +678,8 @@ fn pointer_slot_matrix(
     object: *mut c_void,
     name: &str,
     resource: *mut c_void,
-    set_slots: [usize; 3],
-    get_slots: [usize; 3],
+    set_slots: &[usize],
+    get_slots: &[usize],
 ) -> (Option<usize>, Vec<String>) {
     type SetPtr = unsafe extern "C" fn(*mut c_void, *const c_char, *mut c_void);
     type GetPtr = unsafe extern "C" fn(*mut c_void, *const c_char, *mut *mut c_void) -> u32;
@@ -656,7 +693,7 @@ fn pointer_slot_matrix(
     let mut matches: Vec<usize> = Vec::with_capacity(set_slots.len());
     let mut lines = Vec::with_capacity(set_slots.len());
     for set_slot in set_slots {
-        let Some(set) = (unsafe { vtable_setter::<SetPtr>(object, set_slot) }) else {
+        let Some(set) = (unsafe { vtable_setter::<SetPtr>(object, *set_slot) }) else {
             lines.push(format!("Set {set_slot}: no vtable entry"));
             continue;
         };
@@ -678,7 +715,7 @@ fn pointer_slot_matrix(
             } else if value == resource {
                 parts.push(format!("{label} keeps it"));
                 if get_slot == get_slots[0] {
-                    matches.push(set_slot);
+                    matches.push(*set_slot);
                 }
             } else if value == sentinel {
                 parts.push(format!("{label} untouched"));
@@ -800,12 +837,29 @@ impl NgxMap {
         object: *mut c_void,
         destroy: Option<unsafe extern "C" fn(*mut c_void) -> u32>,
     ) -> Option<Self> {
-        let Some(layout) = detect_vtable_layout(object) else {
-            super::diag(
-                "[NGX] parameter map rejected: neither the SDK-declared nor the measured-reversed \
-                 Set/Get layout passed U32, I32, F32, D3D12-resource and void-pointer round trips",
-            );
-            return None;
+        let layout = match detect_vtable_layout(object) {
+            Some(layout) => layout,
+            None => {
+                // The strict round-trip probe can fail for ABI quirks (e.g. a
+                // driver map that stores f32 as a double) while the vtable is
+                // perfectly intact. Fall back to the SDK-declared layout rather
+                // than discarding an otherwise working map; only reject when the
+                // vtable entries themselves are absent or non-callable.
+                if declared_vtable_entries_callable(object) {
+                    super::diag(
+                        "[NGX] parameter map: round-trip probe failed, falling back to the \
+                         SDK-declared layout (a value type the driver stores with a different \
+                         ABI width may not round-trip)",
+                    );
+                    DECLARED_VTABLE_LAYOUT
+                } else {
+                    super::diag(
+                        "[NGX] parameter map rejected: the vtable has no callable SDK-declared or \
+                         measured-reversed Set/Get entries",
+                    );
+                    return None;
+                }
+            }
         };
         let map = Self {
             object,
@@ -846,8 +900,8 @@ impl NgxMap {
                 self.object,
                 name,
                 resource,
-                layout.resource_set_slots(),
-                layout.resource_get_slots(),
+                &layout.resource_set_slots(),
+                &layout.resource_get_slots(),
             )
         } else {
             (
@@ -1099,7 +1153,27 @@ impl NgxMap {
         // used for texture pointers; reusing that slot here stores matrices under
         // the wrong parameter type on driver-owned maps. Always use the map's
         // actual void-pointer setter (the exported helper or its vtable slot).
-        Self::set_pointer(self.set_void, self.object, name, value);
+        let setter = match self.set_void {
+            Some(set) => Some(set),
+            None => {
+                // The exported helper never resolved; before silently dropping
+                // the write, try the void slot at its declared vtable offset.
+                unsafe { vtable_setter(self.object, SLOT_SET_VOID) }
+            }
+        };
+        if setter.is_none() {
+            // Log once: without this setter the matrix never gets written and
+            // the frame silently becomes garbage, so this must be diagnosable.
+            static VOID_SETTER_WARNED: std::sync::Once = std::sync::Once::new();
+            VOID_SETTER_WARNED.call_once(|| {
+                super::diag(&format!(
+                    "[NGX] SetVoidPointer unavailable for parameter '{}': the matrix cannot be \
+                     written and this frame's upscaling will be invalid",
+                    name
+                ));
+            });
+        }
+        Self::set_pointer(setter, self.object, name, value);
     }
 
     fn get_u32(&mut self, name: &str) -> Option<u32> {

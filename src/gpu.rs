@@ -3927,12 +3927,15 @@ impl Renderer {
         t.materials.release_gpu_source();
         t.heights.trim();
         queue.submit(std::iter::empty());
-        device
-            .poll(wgpu::PollType::Wait {
-                submission_index: None,
-                timeout: None,
-            })
-            .unwrap();
+        // A failed poll means device loss; crashing here would stack a panic on
+        // top of the frame that already failed. Log and continue — later stages
+        // will surface the loss cleanly.
+        if let Err(error) = device.poll(wgpu::PollType::Wait {
+            submission_index: None,
+            timeout: None,
+        }) {
+            eprintln!("[GPU] staging flush poll failed: {error}");
+        }
         let (pipeline, scenery_pipeline, sdr_blend_pipeline) = if let Some(resources) =
             shared.as_ref()
         {
@@ -6516,7 +6519,11 @@ impl Renderer {
                                 worker_output_format,
                                 std::sync::Arc::clone(&worker_pipelines),
                             );
-                            worker_device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None }).unwrap();
+                            // Device loss must not panic on top of an already-failing
+                            // frame; log and let the error scope below decide.
+                            if let Err(error) = worker_device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None }) {
+                                eprintln!("[Raywatcher] worker cache setup poll failed: {error}");
+                            }
                             if let Some(error) =
                                 pollster::block_on(worker_scope.pop())
                             {
@@ -6539,7 +6546,9 @@ impl Renderer {
                                     worker_output_format,
                                     fallback_pipelines,
                                 );
-                                worker_device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None }).unwrap();
+                                if let Err(error) = worker_device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None }) {
+                                    eprintln!("[Raywatcher] worker WGSL fallback poll failed: {error}");
+                                }
                                 if let Some(fallback_error) =
                                     pollster::block_on(fallback_scope.pop())
                                 {
@@ -7359,6 +7368,12 @@ impl Renderer {
             let view = camera.view_matrix();
             // Pass UNJITTERED projection to DLSS RR (jitter is already supplied via P_JITTER_X/Y).
             let proj = unjittered_vp * view.inverse();
+            // Invariant: `raywatcher_record` bails out at the `let Some(gpu) =
+            // self.raywatcher_gpu.as_mut() else { return; }` guard above and
+            // nothing between there and here clears the option, so the GPU
+            // state is always present when a DLSS-RR plan runs. The fallback
+            // below only covers a reconstruct failure, never a missing GPU.
+            debug_assert!(self.raywatcher_gpu.is_some());
             if let Some(gpu) = self.raywatcher_gpu.as_mut() {
                 dlss_rr_ran = gpu.reconstruct_dlss_rr(
                     &self.device,
@@ -13454,7 +13469,11 @@ if settings.upscaling!=crate::UpscaleMethod::Off || settings.frame_generation!=c
                             if let Some(profiler) = gpu_frame_profiler.as_mut() {
                                 profiler.report();
                             }
-                            if software_adapter { renderer.device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None }).unwrap(); }
+                            if software_adapter {
+                                if let Err(error) = renderer.device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None }) {
+                                    eprintln!("[Renderer] software adapter poll failed: {error}");
+                                }
+                            }
                         }
                 }
                 _ => {}
@@ -13993,13 +14012,15 @@ fn read_target_pixels(
             eprintln!("[GPU] readback result receiver disconnected before mapping completed");
         }
     });
-    renderer
-        .device
-        .poll(wgpu::PollType::Wait {
-            submission_index: None,
-            timeout: None,
-        })
-        .unwrap();
+    if let Err(error) = renderer.device.poll(wgpu::PollType::Wait {
+        submission_index: None,
+        timeout: None,
+    }) {
+        // Device loss during readback: return an error instead of panicking,
+        // since the mapping below cannot succeed anyway.
+        eprintln!("[GPU] readback poll failed: {error}");
+        return Err("device lost during readback".to_string());
+    }
     rx.recv()
         .map_err(|e| e.to_string())?
         .map_err(|e| e.to_string())?;
@@ -14371,13 +14392,15 @@ pub fn preview(
             eprintln!("[GPU] readback result receiver disconnected before mapping completed");
         }
     });
-    renderer
-        .device
-        .poll(wgpu::PollType::Wait {
-            submission_index: None,
-            timeout: None,
-        })
-        .unwrap();
+    if let Err(error) = renderer.device.poll(wgpu::PollType::Wait {
+        submission_index: None,
+        timeout: None,
+    }) {
+        // Device loss during readback: return an error instead of panicking,
+        // since the mapping below cannot succeed anyway.
+        eprintln!("[GPU] readback poll failed: {error}");
+        return Err("device lost during readback".to_string());
+    }
     rx.recv()
         .map_err(|e| e.to_string())?
         .map_err(|e| e.to_string())?;
@@ -14516,6 +14539,47 @@ mod water_batch_tests {
         let restored = anchored_zoom_offset(new, local * scale, 1. / scale);
         assert!((restored - offset).length() < 1e-4);
     }
+    #[test]
+    fn minimap_directx_orthographic_preserves_depth_order() {
+        // The minimap switched from glam's `orthographic_rh` (GL convention,
+        // z in [-1, 1]) to `directx::orthographic` (z in [0, 1]) while every
+        // pipeline that consumes it keeps `depth_compare: Greater`. Both
+        // variants are passed the same reversed near/far pair (20000, 1), so
+        // the only thing that must hold is that the two matrices order the
+        // same view points identically: an affine remap z_new = a * z_old + b
+        // with a > 0 preserves Greater, and Greater is what makes the reversed
+        // projection pick the nearer surface.
+        let range = 256.0;
+        let eye = Vec3::new(120., 10000., -70.);
+        let view = ::glam::camera::rh::view::look_to_mat4(eye, Vec3::NEG_Y, Vec3::Z);
+        let legacy = ::glam::camera::rh::proj::opengl::orthographic(range, -range, -range, range, 20000., 1.) * view;
+        let directx =
+            ::glam::camera::rh::proj::directx::orthographic(range, -range, -range, range, 20000., 1.)
+                * view;
+        let sample = [
+            Vec3::new(eye.x + 30., 20., eye.z + 10.),
+            Vec3::new(eye.x - 30., 100., eye.z - 10.),
+            Vec3::new(eye.x + 60., 60., eye.z + 50.),
+            Vec3::new(eye.x, 150., eye.z),
+        ];
+        let ndc = |m: Mat4, p: Vec3| {
+            let clip = m * Vec4::new(p.x, p.y, p.z, 1.0);
+            (clip.x / clip.w, clip.y / clip.w, clip.z / clip.w)
+        };
+        for (a, b) in sample.iter().zip(sample.iter().skip(1)) {
+            let za = ndc(legacy, *a).2;
+            let zb = ndc(legacy, *b).2;
+            let wa = ndc(directx, *a).2;
+            let wb = ndc(directx, *b).2;
+            // Same ordering under both conventions, and the DX variant stays
+            // inside the [0, 1] clip window the Greater comparison expects.
+            assert_eq!(za.total_cmp(&zb), wa.total_cmp(&wb),
+                "minimap projection must not reorder depths under Greater");
+            assert!(wa >= 0. && wa <= 1. && wb >= 0. && wb <= 1.,
+                "minimap clip window shifted out of [0, 1]");
+        }
+    }
+
     #[test]
     fn projection_mirroring_preserves_reversed_depth() {
         let normal =
