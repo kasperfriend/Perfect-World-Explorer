@@ -1178,8 +1178,9 @@ mod dlss_rr {
                 let normals_alpha = read_half(2, sample, 3);
                 let diffuse_alpha = read_half(3, sample, 3);
                 let specular_alpha = read_half(4, sample, 3);
-                depth.is_finite() && depth > 0.0 && depth <= 65504.0
-                    && normals_alpha != 0 && diffuse_alpha != 0 && specular_alpha != 0
+                let guide_alpha_valid = diffuse_alpha != 0 && specular_alpha != 0
+                    && (depth >= 65504.0 || normals_alpha != 0);
+                depth.is_finite() && depth > 0.0 && depth <= 65504.0 && guide_alpha_valid
             }).count();
             let output_written = output_samples
                 .iter()
