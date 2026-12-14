@@ -1588,6 +1588,13 @@ mod tests {
     use std::ffi::CString;
 
     #[test]
+    fn viewer_owned_map_is_identified_for_features_that_require_core_maps() {
+        let params = NgxParams::new();
+        assert!(params.is_owned());
+        assert!(!params.is_ngx());
+    }
+
+    #[test]
     fn stores_and_returns_every_overload() {
         let mut params = NgxParams::new();
         let ptr = params.as_ptr() as *mut Owned;
