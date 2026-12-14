@@ -261,7 +261,13 @@ impl Character {
         };
         let head_mesh_count = head_skin.as_ref().map_or(0, |skin| skin.data.meshes.len());
         let head_skin_index = head_skin.as_ref().map(|_| 1usize);
-        let mut body_skins = vec![load_skin(assets, &body_skin_path)?];
+        let body_skin = load_skin(assets, &body_skin_path)?;
+        if body_skin.data.meshes.is_empty() {
+            warnings.push(format!(
+                "body skin {body_skin_path} has no meshes; this body renders only its equipment skins"
+            ));
+        }
+        let mut body_skins = vec![body_skin];
         let mut body_skin_paths = vec![body_skin_path];
         if let Some(head_skin) = head_skin {
             body_skin_paths.push(head_skin_path);
@@ -298,10 +304,14 @@ impl Character {
         body.texture_overrides = HashMap::new();
         body.mesh_tints = HashMap::new();
         body.hidden_meshes = match head_skin_index {
-            Some(skin) => (0..head_mesh_count).map(|mesh| (skin, mesh)).collect(),
-            // Without a separate head SKI there are no head-layer meshes to
-            // suppress; keep the body skin's own geometry visible.
-            None => std::collections::HashSet::new(),
+            // The classic head SKI duplicates a head that the face rig (or the
+            // body skin of a face-less client) already draws, so it is hidden.
+            Some(skin) if assets.detail != ModelDetail::Hd => {
+                (0..head_mesh_count).map(|mesh| (skin, mesh)).collect()
+            }
+            // The HD rig has no separate face package: its head skin is the only
+            // head geometry, so it must stay visible.
+            _ => std::collections::HashSet::new(),
         };
         body.diffuse_alpha_meshes = diffuse_alpha_meshes;
         if let Some(base) = body.skins.first_mut() {
@@ -499,7 +509,9 @@ impl Character {
                     )),
                 }
             }
-        } else {
+        } else if assets.detail != ModelDetail::Hd {
+            // The HD rig never has a classic face package; its head skin is the
+            // head, so an SD-only warning here would be wrong for every HD class.
             warnings.push(format!(
                 "{} {} has no separate face BON/SKI for body {}; rendering the body's own head geometry",
                 design.class.name(),

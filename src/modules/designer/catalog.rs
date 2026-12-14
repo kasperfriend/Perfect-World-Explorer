@@ -207,8 +207,14 @@ impl Class {
     }
     /// `CECPlayer::_body_skin` / `_head_skin` body/head folders. These are
     /// profession-specific even though `CECFace::_face_skin` shares the two
-    /// human face rigs below.
+    /// human face rigs below. A class that does not allow the requested gender
+    /// uses its native gender, so a mis-paired call cannot panic.
     pub fn body_folder(self, gender: Gender) -> &'static str {
+        let gender = if self.allows(gender) {
+            gender
+        } else {
+            self.default_gender()
+        };
         match (self, gender) {
             (Self::Blademaster, Gender::Male) => "武侠男",
             (Self::Blademaster, Gender::Female) => "武侠女",
@@ -256,6 +262,11 @@ impl Class {
     /// `CECFace::_face_skin` stems. Face sharing is independent of the
     /// profession-specific body/head folders above.
     pub fn face_stem(self, gender: Gender) -> &'static str {
+        let gender = if self.allows(gender) {
+            gender
+        } else {
+            self.default_gender()
+        };
         match (self, gender) {
             (Self::Blademaster | Self::Wizard, Gender::Male) => "武侠男标准脸",
             (Self::Blademaster | Self::Wizard, Gender::Female) => "法师女标准脸",
@@ -358,6 +369,20 @@ impl Class {
         let folder = self.body_folder(gender);
         format!("models2/players/形象/通用高模/{folder}/躯干/{folder}.ski")
     }
+    /// Real HD body geometry. The unsuffixed `<folder>.ski` next to the HD rig
+    /// is an empty placeholder in every inspected client; the body mesh and its
+    /// shoes are authored in `<folder>简化.ski`. Clients that ship only one of
+    /// the two still work, because the caller takes the first candidate it has.
+    pub fn hd_body_skin_candidates(self, gender: Gender) -> Vec<String> {
+        let folder = self.body_folder(gender);
+        [
+            format!("models2/players/形象/通用高模/{folder}/躯干/{folder}简化.ski"),
+            self.hd_body_skin(gender),
+        ]
+        .into_iter()
+        .map(|path| ecmodel::normalize(&path))
+        .collect()
+    }
     /// The HD head is shared per class folder and is not numbered.
     pub fn hd_head_skin(self, gender: Gender) -> String {
         let folder = self.body_folder(gender);
@@ -379,21 +404,49 @@ impl Class {
             _ => "",
         };
         let prefix = self.generic_equipment_prefix(gender);
-        let gender = gender.folder();
-        let newest = match gender {
+        let gender_folder = gender.folder();
+        let newest = match gender_folder {
             "男" => "新男",
             _ => "新女",
         };
         [
             format!(
-                "models2/players/装备/通用高模/{gender}/{realname}/{prefix}{realname}{level}.ski"
+                "models2/players/装备/通用高模/{gender_folder}/{realname}/{prefix}{realname}{level}.ski"
             ),
-            format!("models2/players/装备/{gender}/{realname}/{prefix}{realname}{level}.ski"),
-            format!("models2/players/装备/{newest}/{realname}/{prefix}{realname}{level}.ski"),
+            format!(
+                "models2/players/装备/{gender_folder}/{realname}/{prefix}{realname}{level}.ski"
+            ),
+            format!(
+                "models2/players/装备/{newest}/{realname}/{prefix}{realname}{level}.ski"
+            ),
         ]
         .into_iter()
+        .chain(
+            // Class-specific HD names such as `武侠男默认上衣一级.ski` live in
+            // the same realname folders as the shared `男通用` files. Try them
+            // after the shared names so existing choices never change.
+            self.hd_class_equipment_skin_candidates(gender, realname, &level)
+                .into_iter()
+                .map(|name| {
+                    format!("models2/players/装备/{gender_folder}/{realname}/{name}")
+                }),
+        )
         .map(|path| ecmodel::normalize(&path))
         .collect()
+    }
+    /// Class-prefixed HD file names for one realname, e.g. `武侠男默认上衣一级.ski`.
+    fn hd_class_equipment_skin_candidates(
+        self,
+        gender: Gender,
+        realname: &str,
+        level: &str,
+    ) -> Vec<String> {
+        let prefix = self.default_equipment_prefix(gender);
+        let generic = self.generic_equipment_prefix(gender);
+        if prefix == generic {
+            return Vec::new();
+        }
+        vec![format!("{prefix}{realname}{level}.ski")]
     }
     /// HD default starter armor candidates. The class folder prefix comes
     /// first, then the shared `男通用`/`女通用` prefix, as the client ships both
@@ -1918,6 +1971,41 @@ mod tests {
         };
         assert!(error.contains("not an elements file"), "{error}");
         assert!(unsupported_layout(ELEMENTS_V27).contains("supported"));
+    }
+
+    #[test]
+    fn hd_body_prefers_the_simplified_skin_over_the_empty_placeholder() {
+        // The unsuffixed HD body SKI is an empty placeholder in the client; the
+        // body geometry is in the simplified file, so it must come first.
+        assert_eq!(
+            Class::Blademaster.hd_body_skin_candidates(Gender::Male),
+            vec![
+                "models2/players/形象/通用高模/武侠男/躯干/武侠男简化.ski".to_owned(),
+                "models2/players/形象/通用高模/武侠男/躯干/武侠男.ski".to_owned(),
+            ]
+        );
+    }
+
+    #[test]
+    fn hd_equipment_can_fall_back_to_a_class_prefixed_file() {
+        let candidates =
+            Class::Blademaster.hd_equipment_skin_candidates(Gender::Male, "默认上衣", 0);
+        assert!(candidates
+            .contains(&"models2/players/装备/男/默认上衣/武侠男默认上衣一级.ski".to_owned()));
+        assert!(candidates
+            .iter()
+            .any(|path| path.contains("男通用默认上衣一级.ski")));
+    }
+
+    #[test]
+    fn a_gender_the_class_does_not_allow_uses_its_native_folder() {
+        // A mis-paired call must name the class's own folder, not panic.
+        assert_eq!(Class::Venomancer.body_folder(Gender::Male), "妖精");
+        assert_eq!(Class::Edgerunner.body_folder(Gender::Female), "羽锋男");
+        assert_eq!(
+            Class::Edgerunner.hd_body_model(Gender::Female),
+            "models2/players/形象/通用高模/羽锋男/躯干/羽锋男.ecm"
+        );
     }
 
     #[test]

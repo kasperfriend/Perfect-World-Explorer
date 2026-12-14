@@ -305,7 +305,18 @@ impl Assets {
         self.has_models2()
             && class.allows(gender)
             && self.contains(&class.hd_body_model(gender))
-            && self.contains(&class.hd_body_skin(gender))
+            && self.hd_body_skin_path(class, gender).is_some()
+    }
+
+    /// Real HD body skin for one class. The client ships an empty
+    /// `<folder>.ski` placeholder beside the HD rig and authors the body mesh in
+    /// `<folder>简化.ski`; take the simplified skin when present and fall back
+    /// to the placeholder only when it is the only file the client has.
+    pub fn hd_body_skin_path(&self, class: Class, gender: Gender) -> Option<String> {
+        class
+            .hd_body_skin_candidates(gender)
+            .into_iter()
+            .find(|path| self.contains(path))
     }
 
     /// The body rig path for the current model detail. HD falls back to the
@@ -319,7 +330,8 @@ impl Assets {
     }
     pub fn body_skin_path(&self, class: Class, gender: Gender, body_id: u16) -> String {
         if self.detail == ModelDetail::Hd {
-            class.hd_body_skin(gender)
+            self.hd_body_skin_path(class, gender)
+                .unwrap_or_else(|| class.hd_body_skin(gender))
         } else {
             class.body_skin(gender, body_id)
         }

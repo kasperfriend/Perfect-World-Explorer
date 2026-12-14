@@ -356,9 +356,13 @@ The Walker character designer has a **Model detail** switch, `SD (classic)` /
 client's `models2.pck` ships at least one complete HD character rig, and it
 uses only the HD tree:
 
-- body rig and body skin `models2/players/形象/通用高模/<folder>/躯干/<stem>.ecm`
-  and `.ski`;
-- head skin `models2/players/形象/通用高模/<folder>/头简化/头简化.ski`;
+- body rig `models2/players/形象/通用高模/<folder>/躯干/<stem>.ecm` and body
+  skin `<stem>简化.ski`. The unsuffixed `<stem>.ski` beside the rig is an empty
+  placeholder in every inspected client, so it is used only when the simplified
+  skin is absent;
+- head skin `models2/players/形象/通用高模/<folder>/头简化/头简化.ski`. The HD rig
+  has no face package, so this head skin stays visible; only the classic head
+  skin of a face-rigged SD body is hidden;
 - equipment `models2/players/装备/通用高模/<gender>/<realname>/…一级.ski`, then
   `models2/players/装备/<gender>/…`, then `models2/players/装备/新<gender>/…`;
   starter default armor tries the class prefix and then `男通用`/`女通用`.

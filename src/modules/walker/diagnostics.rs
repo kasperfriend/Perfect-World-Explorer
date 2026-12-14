@@ -3956,6 +3956,7 @@ mod tests {
                     .map(|b| b.name.as_str())
                     .collect();
                 for candidate in [
+                    format!("models2/players/形象/通用高模/{folder}/躯干/{folder}简化.ski"),
                     format!("models2/players/形象/通用高模/{folder}/躯干/{folder}.ski"),
                     format!("models2/players/形象/通用高模/{folder}/头简化/头简化.ski"),
                     format!("models2/players/装备/{gender}/默认上衣/{owner}默认上衣一级.ski"),
@@ -4697,13 +4698,36 @@ mod tests {
                         )
                     });
                     match Character::assemble(design, &mut assets) {
-                        Ok(character) => rigs.push(format!(
-                            "{} {} bones={} skins={}",
-                            class.name(),
-                            gender.name(),
-                            character.body.skeleton.bones.len(),
-                            character.body.skins.len()
-                        )),
+                        Ok(character) => {
+                            // A present but empty body SKI is useless: the client
+                            // ships the real HD body in `<folder>简化.ski`.
+                            let body_meshes = character
+                                .body
+                                .skins
+                                .first()
+                                .map_or(0, |skin| skin.data.meshes.len());
+                            assert!(
+                                body_meshes > 0,
+                                "{name}: {} {} HD body skin has no meshes",
+                                class.name(),
+                                gender.name()
+                            );
+                            // The HD rig has no face package, so its head skin
+                            // must stay visible or the character is headless.
+                            assert!(
+                                character.body.hidden_meshes.is_empty(),
+                                "{name}: {} {} HD hidden the only head skin",
+                                class.name(),
+                                gender.name()
+                            );
+                            rigs.push(format!(
+                                "{} {} bones={} skins={} body_meshes={body_meshes}",
+                                class.name(),
+                                gender.name(),
+                                character.body.skeleton.bones.len(),
+                                character.body.skins.len()
+                            ));
+                        }
                         Err(error) => panic!(
                             "{name}: HD assembly failed for {} {}: {error}",
                             class.name(),
@@ -4727,5 +4751,150 @@ mod tests {
         eprintln!(
             "WALKER HD TOTAL: clients_with_models2={clients_with_hd} assembled_rigs={total_rigs}"
         );
+    }
+
+    /// Print the HD body and head skin geometry. Walker hides the separate head
+    /// skin because a face rig draws the head; the HD rig has no separate face,
+    /// so this probe shows whether the HD body skin already reaches head height
+    /// (the head is part of the body) or the head would be hidden.
+    #[test]
+    #[ignore = "reads the staged client corpus; run with --ignored"]
+    fn probe_hd_body_and_head_skin_geometry() {
+        use crate::modules::designer::catalog::{Class, ModelDetail};
+        let root = std::env::var_os("PWE_WALKER_CORPUS")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("U:\\PW"));
+        if !root.is_dir() {
+            crate::pck::corpus_file_absent(&root);
+            return;
+        }
+        let mut clients = fs::read_dir(&root)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .filter(|path| path.is_dir())
+            .collect::<Vec<_>>();
+        clients.sort();
+        if let Ok(only) = std::env::var("PWE_WALKER_CORPUS_ONLY") {
+            clients.retain(|path| {
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.contains(&only))
+            });
+        }
+        for client in &clients {
+            let element = client.join("element");
+            if !element.join("models2.pck").is_file() {
+                continue;
+            }
+            let name = client
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or("client");
+            let mut assets = Assets::open(&element).expect("element folder opens");
+            assets.detail = ModelDetail::Hd;
+            for class in Class::ALL {
+                for gender in Gender::ALL {
+                    if !class.allows(gender) || !assets.hd_available(class, gender) {
+                        continue;
+                    }
+                    let prefix = format!(
+                        "models2/players/形象/通用高模/{}/",
+                        class.body_folder(gender)
+                    );
+                    let listed: Vec<_> = assets
+                        .models2
+                        .diagnostic_entries()
+                        .iter()
+                        .map(|entry| entry.name.as_str())
+                        .filter(|name| name.starts_with(&prefix))
+                        .filter(|name| name.ends_with(".ski") || name.ends_with(".ecm"))
+                        .collect();
+                    eprintln!(
+                        "HDLIST {name} {} {}: {listed:?}",
+                        class.name(),
+                        gender.name()
+                    );
+                    let default_armor = assets
+                        .hd_default_armor_skin(
+                            class,
+                            gender,
+                            crate::modules::designer::catalog::ArmorSlot::Upper,
+                        )
+                        .unwrap_or_default();
+                    let simplified = format!(
+                        "models2/players/形象/通用高模/{}/躯干/{}简化.ski",
+                        class.body_folder(gender),
+                        class.body_folder(gender)
+                    );
+                    let rig = class.hd_body_model(gender);
+                    if let Ok(bytes) = assets.read(&rig) {
+                        if let Ok(descriptor) = crate::ecmodel::parse_ecm(&bytes) {
+                            let smd = assets
+                                .read(&crate::ecmodel::normalize(&descriptor.skin_model_path))
+                                .ok()
+                                .and_then(|raw| crate::ecmodel::parse_smd(&raw).ok());
+                            let (smd_skins, smd_actions) = match smd {
+                                Some(smd) => (smd.skins, smd.actions.len()),
+                                None => (Vec::new(), 0),
+                            };
+                            eprintln!(
+                                "HDRIG {name} {} {}: ecm_skins={:?} smd_skins={smd_skins:?} smd_actions={smd_actions}",
+                                class.name(),
+                                gender.name(),
+                                descriptor.additional_skins,
+                            );
+                        }
+                    }
+                    for path in [
+                        assets.body_skin_path(class, gender, 0),
+                        assets.head_skin_path(class, gender, 0),
+                        default_armor,
+                        simplified,
+                    ] {
+                        if path.is_empty() {
+                            continue;
+                        }
+                        let parsed = assets
+                            .read(&path)
+                            .and_then(|bytes| crate::skin::Skin::parse(&bytes));
+                        match parsed {
+                            Ok(skin) => {
+                                let vertices: Vec<_> =
+                                    skin.meshes.iter().flat_map(|m| m.vertices.iter()).collect();
+                                let min_y = vertices
+                                    .iter()
+                                    .map(|v| v.position[1])
+                                    .fold(f32::INFINITY, f32::min);
+                                let max_y = vertices
+                                    .iter()
+                                    .map(|v| v.position[1])
+                                    .fold(f32::NEG_INFINITY, f32::max);
+                                let meshes = skin
+                                    .meshes
+                                    .iter()
+                                    .map(|m| {
+                                        format!("{}({}v,{}t)", m.name, m.vertices.len(), m.texture)
+                                    })
+                                    .collect::<Vec<_>>();
+                                eprintln!(
+                                    "HDGEO {name} {} {} {path}: y=[{min_y:.2},{max_y:.2}] meshes={meshes:?} textures={:?}",
+                                    class.name(),
+                                    gender.name(),
+                                    skin.textures
+                                );
+                            }
+                            Err(error) => {
+                                eprintln!(
+                                    "HDGEO {name} {} {} {path}: FAIL {error}",
+                                    class.name(),
+                                    gender.name()
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }
