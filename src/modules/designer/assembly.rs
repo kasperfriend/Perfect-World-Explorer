@@ -299,20 +299,19 @@ impl Character {
                 )),
             }
         }
+        if assets.detail == ModelDetail::Hd {
+            remap_legacy_hd_skins(
+                &design,
+                &body.skeleton,
+                &mut body_skins,
+                assets,
+                &mut warnings,
+            );
+        }
         body.skins = body_skins;
         body.model.skins = body_skin_paths;
         body.texture_overrides = HashMap::new();
         body.mesh_tints = HashMap::new();
-        body.hidden_meshes = match head_skin_index {
-            // The classic head SKI duplicates a head that the face rig (or the
-            // body skin of a face-less client) already draws, so it is hidden.
-            Some(skin) if assets.detail != ModelDetail::Hd => {
-                (0..head_mesh_count).map(|mesh| (skin, mesh)).collect()
-            }
-            // The HD rig has no separate face package: its head skin is the only
-            // head geometry, so it must stay visible.
-            _ => std::collections::HashSet::new(),
-        };
         body.diffuse_alpha_meshes = diffuse_alpha_meshes;
         if let Some(base) = body.skins.first_mut() {
             // CECPlayer::LoadBodySkin's default body material override.
@@ -509,16 +508,21 @@ impl Character {
                     )),
                 }
             }
-        } else if assets.detail != ModelDetail::Hd {
-            // The HD rig never has a classic face package; its head skin is the
-            // head, so an SD-only warning here would be wrong for every HD class.
-            warnings.push(format!(
-                "{} {} has no separate face BON/SKI for body {}; rendering the body's own head geometry",
-                design.class.name(),
-                design.gender.name(),
-                design.customize.body_id
-            ));
         }
+        // A missing separate face package is normal for newer classes (Seeker,
+        // Mystic, Duskblade, Stormbringer, Bard) and for HD: those rigs draw
+        // their head from the body or head skin, so it is not a warning. The
+        // Designer panel reports the missing face customization separately.
+        // The classic head SKI duplicates the head the separate face rig draws,
+        // so it is hidden only when that face rig actually loaded. A client
+        // without a face package (for example Bard) draws its head from this
+        // head skin, and so does the HD rig.
+        body.hidden_meshes = match head_skin_index {
+            Some(skin) if assets.detail != ModelDetail::Hd && face_model.is_some() => {
+                (0..head_mesh_count).map(|mesh| (skin, mesh)).collect()
+            }
+            _ => std::collections::HashSet::new(),
+        };
         let body_scales = body_scales(&body.skeleton, &design);
 
         let mut weapons = Vec::new();
@@ -1002,6 +1006,102 @@ fn hanger_world(parent: Mat4, child: Mat4) -> Result<Mat4, String> {
 
 fn bone_index(skeleton: &Skeleton, name: &str) -> Option<usize> {
     skeleton.bones.iter().position(|bone| bone.name == name)
+}
+
+/// Old v8 equipment SKIs carry no joint names: their vertex joint numbers
+/// index the classic class skeleton (35 joints for 武侠男). Binding those
+/// numbers to the 108-bone HD skeleton attaches each armor vertex to the
+/// wrong bone and stretches the armor. Rewrite the numbers through the
+/// classic-to-HD bone name map once at assembly time; the v8 runtime path
+/// then addresses HD skeleton indices directly.
+fn remap_legacy_hd_skins(
+    design: &CharacterDesign,
+    skeleton: &Skeleton,
+    skins: &mut [SkinAsset],
+    assets: &mut Assets,
+    warnings: &mut Vec<String>,
+) {
+    let legacy: Vec<usize> = skins
+        .iter()
+        .enumerate()
+        .filter(|(_, skin)| {
+            skin.data.version < 9
+                && skin.data.meshes.iter().any(|mesh| {
+                    mesh.rigid_bone.is_some() || mesh.vertices.iter().any(|v| v.joints != [0; 4])
+                })
+        })
+        .map(|(index, _)| index)
+        .collect();
+    if legacy.is_empty() {
+        return;
+    }
+    let classic_path = design.class.body_model(design.gender);
+    let classic = match ModelAsset::load_without_skins_with(&classic_path, |path| assets.read(path))
+    {
+        Ok(model) => model,
+        Err(error) => {
+            warnings.push(format!(
+                "HD armor skins use the classic joint order, but {classic_path} could not be read for the joint map: {error}"
+            ));
+            return;
+        }
+    };
+    let bones = &classic.skeleton.bones;
+    let mut map = Vec::with_capacity(bones.len());
+    let mut resolved = 0usize;
+    for start in 0..bones.len() {
+        // A classic-only bone such as Venomancer's Bip01 Tail has no HD
+        // counterpart; its vertices follow the nearest mapped ancestor.
+        let mut current = Some(start);
+        let mut found = None;
+        while let Some(index) = current {
+            if let Some(hd) = skeleton
+                .bones
+                .iter()
+                .position(|bone| bone.name == bones[index].name)
+            {
+                found = Some(hd);
+                break;
+            }
+            let parent = bones[index].parent;
+            current = usize::try_from(parent)
+                .ok()
+                .filter(|&parent| parent != index && parent < bones.len());
+        }
+        match found {
+            Some(hd) => {
+                resolved += 1;
+                map.push(hd);
+            }
+            None => map.push(start.min(skeleton.bones.len().saturating_sub(1))),
+        }
+    }
+    if resolved == 0 {
+        warnings.push(format!(
+            "HD skeleton shares no bone name with the classic skeleton in {classic_path}; classic armor skins keep their original joint numbers"
+        ));
+        return;
+    }
+    for index in legacy {
+        for mesh in &mut skins[index].data.meshes {
+            if let Some(bone) = mesh.rigid_bone {
+                if let Ok(slot) = usize::try_from(bone) {
+                    if let Some(&mapped) = map.get(slot) {
+                        mesh.rigid_bone = i32::try_from(mapped).ok();
+                    }
+                }
+            }
+            for vertex in &mut mesh.vertices {
+                for joint in &mut vertex.joints {
+                    if let Some(&mapped) = map.get(usize::from(*joint)) {
+                        if let Ok(mapped) = u8::try_from(mapped) {
+                            *joint = mapped;
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 fn load_skin(assets: &mut Assets, path: &str) -> Result<SkinAsset, String> {

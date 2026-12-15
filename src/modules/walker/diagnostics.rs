@@ -4593,6 +4593,26 @@ mod tests {
                     let weapon = design.equipment.weapon;
                     match Character::assemble(design, &mut assets) {
                         Ok(character) => {
+                            // Every SD rig must draw a head: either through the
+                            // separate face rig or through its own body/head
+                            // skin. Hiding the classic head skin without a
+                            // loaded face rig removes the head completely.
+                            assert!(
+                                character.face.is_some() || character.body.hidden_meshes.is_empty(),
+                                "{name}: {} {} hides its head skin without a face rig",
+                                class.name(),
+                                gender.name()
+                            );
+                            assert!(
+                                !character
+                                    .warnings
+                                    .iter()
+                                    .any(|warning| warning.contains("has no separate head SKI")),
+                                "{name}: {} {} did not find its head SKI: {:?}",
+                                class.name(),
+                                gender.name(),
+                                character.warnings
+                            );
                             // Count the armor skins actually planned and bound,
                             // not the catalogue IDs: a client without a
                             // catalogue still wears class/gender default SKIs.
@@ -4719,6 +4739,39 @@ mod tests {
                                 "{name}: {} {} HD hidden the only head skin",
                                 class.name(),
                                 gender.name()
+                            );
+                            // Every vertex joint index must address the HD
+                            // skeleton, including remapped v8 armor skins.
+                            let bone_count = character.body.skeleton.bones.len();
+                            for skin in &character.body.skins {
+                                for mesh in &skin.data.meshes {
+                                    let max_joint = mesh
+                                        .vertices
+                                        .iter()
+                                        .flat_map(|vertex| vertex.joints)
+                                        .max()
+                                        .unwrap_or(0);
+                                    assert!(
+                                        usize::from(max_joint) < bone_count,
+                                        "{name}: {} {} HD skin {} mesh {} joint {} outside {bone_count} bones",
+                                        class.name(),
+                                        gender.name(),
+                                        skin.path,
+                                        mesh.name,
+                                        max_joint
+                                    );
+                                }
+                            }
+                            assert!(
+                                !character.warnings.iter().any(|warning| {
+                                    warning.contains("classic armor joint map")
+                                        || warning.contains("keep their original joint numbers")
+                                        || warning.contains("could not be read for")
+                                }),
+                                "{name}: {} {} HD armor joint remap warning: {:?}",
+                                class.name(),
+                                gender.name(),
+                                character.warnings
                             );
                             rigs.push(format!(
                                 "{} {} bones={} skins={} body_meshes={body_meshes}",
@@ -4893,6 +4946,202 @@ mod tests {
                             }
                         }
                     }
+                }
+            }
+        }
+    }
+
+    /// Prints how the HD armor skins bind to the HD skeleton.
+    #[test]
+    #[ignore = "reads the staged client corpus; run with --ignored"]
+    fn probe_hd_armor_skinning() {
+        use crate::modules::designer::assembly::Character;
+        use crate::modules::designer::catalog::ModelDetail;
+
+        let root = std::env::var_os("PWE_WALKER_CORPUS")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("U:\\PW"));
+        let Ok(only) = std::env::var("PWE_WALKER_CORPUS_ONLY") else {
+            return;
+        };
+        let mut clients: Vec<PathBuf> = fs::read_dir(&root)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .filter(|path| path.is_dir())
+            .filter(|path| {
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.contains(&only))
+            })
+            .collect();
+        clients.sort();
+        for client in &clients {
+            let element = client.join("element");
+            let mut assets = Assets::open(&element).expect("client element folder opens");
+            assets.detail = ModelDetail::Hd;
+            for (class, gender) in [
+                (Class::Blademaster, Gender::Male),
+                (Class::Wildwalker, Gender::Male),
+                (Class::Venomancer, Gender::Female),
+            ] {
+                if !assets.hd_available(class, gender) {
+                    continue;
+                }
+                let design =
+                    crate::modules::walker::character::starter_design(&mut assets, class, gender)
+                        .unwrap_or_else(|error| panic!("starter design FAIL {error}"));
+                let character = Character::assemble(design, &mut assets)
+                    .unwrap_or_else(|error| panic!("assemble FAIL {error}"));
+                if class == Class::Venomancer {
+                    eprintln!(
+                        "HDARMOR {only} Venomancer skeleton={:?} warnings={:?}",
+                        character
+                            .body
+                            .skeleton
+                            .bones
+                            .iter()
+                            .map(|bone| bone.name.as_str())
+                            .collect::<Vec<_>>(),
+                        character.warnings
+                    );
+                }
+                for (index, skin) in character.body.skins.iter().enumerate() {
+                    let palette =
+                        crate::skeleton_pose::palette_indices(&skin.data, &character.body.skeleton)
+                            .unwrap_or_default();
+                    let non_identity = palette
+                        .iter()
+                        .enumerate()
+                        .filter(|(slot, mapped)| *slot != **mapped)
+                        .count();
+                    let meshes: Vec<String> = skin
+                        .data
+                        .meshes
+                        .iter()
+                        .map(|mesh| {
+                            let max_joint = mesh
+                                .vertices
+                                .iter()
+                                .flat_map(|v| v.joints)
+                                .max()
+                                .unwrap_or(0);
+                            format!(
+                                "{}/rigid={:?}/verts={}/maxj={}",
+                                mesh.name,
+                                mesh.rigid_bone,
+                                mesh.vertices.len(),
+                                max_joint
+                            )
+                        })
+                        .collect();
+                    eprintln!(
+                        "HDARMOR {only} {} skin{index} {} v{} bones={} nonidentity={non_identity} {meshes:?}",
+                        class.name(),
+                        skin.path,
+                        skin.data.version,
+                        skin.data.bones.len()
+                    );
+                }
+            }
+        }
+    }
+
+    /// Lists the actual classic body/head/face archive files and the SD
+    /// assembled head state for each client rig.
+    #[test]
+    #[ignore = "reads the staged client corpus; run with --ignored"]
+    fn probe_sd_head_inventory() {
+        use crate::modules::designer::assembly::Character;
+        use crate::modules::designer::catalog::ModelDetail;
+
+        let root = std::env::var_os("PWE_WALKER_CORPUS")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("U:\\PW"));
+        if !root.is_dir() {
+            crate::pck::corpus_file_absent(&root);
+            return;
+        }
+        let mut clients = fs::read_dir(&root)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .filter(|path| path.is_dir())
+            .collect::<Vec<_>>();
+        clients.sort();
+        if let Ok(only) = std::env::var("PWE_WALKER_CORPUS_ONLY") {
+            clients.retain(|path| {
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.contains(&only))
+            });
+        }
+        for client in &clients {
+            let element = client.join("element");
+            if !element.is_dir() {
+                continue;
+            }
+            let name = client
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or("client");
+            let mut assets = Assets::open(&element).expect("client element folder opens");
+            assets.detail = ModelDetail::Sd;
+            let archive = match super::super::archive::Archive::open(&element) {
+                Ok(archive) => archive,
+                Err(error) => {
+                    eprintln!("SDHEAD {name}: archive FAIL {error}");
+                    continue;
+                }
+            };
+            for class in Class::ALL {
+                for gender in Gender::ALL {
+                    if !class.allows(gender) || assets.body_variants(class, gender).is_empty() {
+                        continue;
+                    }
+                    let folder = class.body_folder(gender);
+                    let prefix = format!("models/players/形象/{folder}/");
+                    let mut files: Vec<String> = archive
+                        .diagnostic_entries()
+                        .into_iter()
+                        .filter_map(|entry| entry.name.strip_prefix(&prefix).map(str::to_owned))
+                        .filter(|rest| rest.ends_with(".ski") || rest.ends_with(".ecm"))
+                        .collect();
+                    files.sort();
+                    let design = crate::modules::walker::character::starter_design(
+                        &mut assets,
+                        class,
+                        gender,
+                    )
+                    .unwrap_or_else(|error| panic!("{name}: starter design FAIL {error}"));
+                    let character = Character::assemble(design, &mut assets)
+                        .unwrap_or_else(|error| panic!("{name}: assemble FAIL {error}"));
+                    let body_skins: Vec<String> = character
+                        .body
+                        .skins
+                        .iter()
+                        .map(|skin| {
+                            format!(
+                                "{}[{}:{}]",
+                                skin.path.rsplit('/').next().unwrap_or(""),
+                                skin.data.meshes.len(),
+                                skin.data
+                                    .meshes
+                                    .iter()
+                                    .map(|mesh| mesh.name.clone())
+                                    .collect::<Vec<_>>()
+                                    .join(",")
+                            )
+                        })
+                        .collect();
+                    eprintln!(
+                        "SDHEAD {name} {} {} files={files:?} face={} hidden={} body={body_skins:?} warnings={:?}",
+                        class.name(),
+                        gender.name(),
+                        character.face.as_ref().map_or(0, |face| face.skins.iter().map(|skin| skin.data.meshes.len()).sum::<usize>()),
+                        character.body.hidden_meshes.len(),
+                        character.warnings
+                    );
                 }
             }
         }

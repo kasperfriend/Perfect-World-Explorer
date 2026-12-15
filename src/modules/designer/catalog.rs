@@ -308,7 +308,16 @@ impl Class {
     /// Blood Spirit rigs: their bodies ship a single base SKI while the heads
     /// ship `头1` through `头5`.
     pub fn numbered_head(self) -> bool {
-        self.numbered_body() || matches!(self, Self::Bard | Self::BloodSpirit)
+        self.numbered_body()
+            || matches!(
+                self,
+                Self::Seeker
+                    | Self::Mystic
+                    | Self::Duskblade
+                    | Self::Stormbringer
+                    | Self::Bard
+                    | Self::BloodSpirit
+            )
     }
     fn generic_equipment_prefix(self, gender: Gender) -> &'static str {
         match self {
@@ -1995,6 +2004,49 @@ mod tests {
         assert!(candidates
             .iter()
             .any(|path| path.contains("男通用默认上衣一级.ski")));
+    }
+
+    #[test]
+    fn newer_classes_use_their_numbered_head_skins() {
+        // Ships 剑灵男头1.ski ... 剑灵男头5.ski, not 剑灵男头.ski.
+        for (class, gender, path) in [
+            (
+                Class::Seeker,
+                Gender::Male,
+                "models/players/形象/剑灵男/头/剑灵男头1.ski",
+            ),
+            (
+                Class::Mystic,
+                Gender::Female,
+                "models/players/形象/魅灵女/头/魅灵女头1.ski",
+            ),
+            (
+                Class::Duskblade,
+                Gender::Male,
+                "models/players/形象/夜影男/头/夜影男头1.ski",
+            ),
+            (
+                Class::Stormbringer,
+                Gender::Female,
+                "models/players/形象/月仙女/头/月仙女头1.ski",
+            ),
+            (
+                Class::Bard,
+                Gender::Male,
+                "models/players/形象/琴剑男/头/琴剑男头1.ski",
+            ),
+        ] {
+            assert_eq!(class.head_skin(gender, 0), path);
+        }
+        // Edgerunner and Technician keep one unnumbered head file.
+        assert_eq!(
+            Class::Edgerunner.head_skin(Gender::Male, 0),
+            "models/players/形象/羽锋男/头/羽锋男头.ski"
+        );
+        assert_eq!(
+            Class::Technician.head_skin(Gender::Female, 0),
+            "models/players/形象/神机女/头/神机女头.ski"
+        );
     }
 
     #[test]

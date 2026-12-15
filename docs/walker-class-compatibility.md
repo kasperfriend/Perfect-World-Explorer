@@ -75,9 +75,14 @@ independently authenticated executable versions.
   body folder, so it is reported but not offered.
 - **Class IDs 8-11:** Seeker and Mystic body rigs first appear in the 1.4.4
   report (and are present in 1.4.8). Duskblade and Stormbringer first appear
-  in the 1.5.2 report. Their bodies remain usable when separate head SKI or
-  face BON/SKI assets are absent; Walker uses the body's own geometry and
-  never substitutes another class's head or face.
+  in the 1.5.2 report. Their head skin is numbered like the classic 5-variant
+  heads (`剑灵男头1.ski` through `剑灵男头5.ski`, `魅灵`, `夜影`, `月仙` alike),
+  while their body skin is a single file. They ship no separate face BON/SKI,
+  and Walker never substitutes another class's head or face.
+- **Classic head skin visibility:** the separate head SKI is hidden only when
+  a separate face rig loaded and draws the head itself. Rigs without a face
+  package (Seeker through Stormbringer, Bard, and HD) draw the head from their
+  own head skin.
 - **Optional default customization INIs:** many reported clients do not ship
   `userdata/character/characterXY.ini` for the selected class/gender. When
   present, Walker reads the client's INI as before. When absent, Walker starts
@@ -366,6 +371,11 @@ uses only the HD tree:
 - equipment `models2/players/装备/通用高模/<gender>/<realname>/…一级.ski`, then
   `models2/players/装备/<gender>/…`, then `models2/players/装备/新<gender>/…`;
   starter default armor tries the class prefix and then `男通用`/`女通用`.
+- older v8 equipment skins in `models2` carry no joint names and number their
+  joints by the classic class skeleton (35 joints for 武侠男). Walker rewrites
+  those joint numbers through the classic-to-HD bone name map when it binds
+  them to the 108-bone HD skeleton; without that step the armor vertices follow
+  the wrong bones and the armor stretches.
 
 A class accepted by HD must have both its HD body ECM and its HD body SKI.
 Classes absent from the HD tree keep SD, and the switch is disabled for a
