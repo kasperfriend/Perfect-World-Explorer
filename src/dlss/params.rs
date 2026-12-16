@@ -695,7 +695,8 @@ fn pointer_slot_matrix(
     let mut matches: Vec<usize> = Vec::with_capacity(set_slots.len());
     let mut lines = Vec::with_capacity(set_slots.len());
     for set_slot in set_slots {
-        let Some(set) = (unsafe { vtable_setter::<SetPtr>(object, set_slot as *const c_void) }) else {
+        let Some(set) = (unsafe { vtable_setter::<SetPtr>(object, set_slot as *const c_void) })
+        else {
             lines.push(format!("Set {set_slot}: no vtable entry"));
             continue;
         };
@@ -764,7 +765,8 @@ fn numeric_slot_matrix(object: *mut c_void) -> Vec<String> {
     ];
     let mut lines = Vec::with_capacity(SLOT_SET_LAST + 1);
     for set_slot in 0..=SLOT_SET_LAST {
-        let Some(set) = (unsafe { vtable_setter::<SetU64>(object, set_slot as *const c_void) }) else {
+        let Some(set) = (unsafe { vtable_setter::<SetU64>(object, set_slot as *const c_void) })
+        else {
             lines.push(format!("Set {set_slot}: no vtable entry"));
             continue;
         };
