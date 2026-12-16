@@ -211,7 +211,7 @@ impl Assets {
         } else {
             None
         };
-        let (mut design, missing_ini) =
+        let (mut design, _) =
             default_design_from_optional_ini(class, gender, default_bytes.as_deref())
                 .map_err(|error| format!("{path}: {error}"))?;
         design.clamp(&self.bounds);
@@ -224,32 +224,14 @@ impl Assets {
                 gender.name()
             ));
         }
+        // Most clients omit some or all per-character userdata INIs, and an
+        // INI may name a body variant this client does not ship. The native
+        // defaults are neutral appearance values and the first present body
+        // variant is the correct fallback, so neither case is a warning.
         if !variants.contains(&design.customize.body_id) {
-            let requested = design.customize.body_id;
             design.customize.body_id = variants[0];
-            self.push_compatibility_warning(format!(
-                "{} {} body variant {requested} is absent; using the first body variant actually present ({})",
-                class.name(),
-                gender.name(),
-                variants[0]
-            ));
-        }
-        if missing_ini {
-            self.push_compatibility_warning(format!(
-                "{} {} has no {}; using neutral appearance settings",
-                class.name(),
-                gender.name(),
-                path
-            ));
         }
         Ok(design)
-    }
-
-    fn push_compatibility_warning(&mut self, warning: String) {
-        self.catalog_warning = Some(match self.catalog_warning.take() {
-            Some(existing) if !existing.is_empty() => format!("{existing}; {warning}"),
-            _ => warning,
-        });
     }
 
     /// Body variants are discovered independently from the optional head and
@@ -258,12 +240,8 @@ impl Assets {
     /// their own body geometry and must not borrow another class's face.
     /// Numbered body assets use bodyID + 1.
     pub fn body_variants(&self, class: Class, gender: Gender) -> Vec<u16> {
-        if self.detail == ModelDetail::Hd {
-            return if self.hd_available(class, gender) {
-                vec![0]
-            } else {
-                Vec::new()
-            };
+        if self.rig_is_hd(class, gender) {
+            return vec![0];
         }
         body_variants_with(class, gender, |path| self.contains(path))
     }
@@ -294,6 +272,13 @@ impl Assets {
             && self.hd_body_skin_path(class, gender).is_some()
     }
 
+    /// Whether this specific class/gender is assembled from its HD rig. In HD
+    /// mode classes the client's `models2.pck` does not cover keep their
+    /// classic rig instead of disappearing from the Designer list.
+    pub fn rig_is_hd(&self, class: Class, gender: Gender) -> bool {
+        self.detail == ModelDetail::Hd && self.hd_available(class, gender)
+    }
+
     /// Real HD body skin for one class. The client ships an empty
     /// `<folder>.ski` placeholder beside the HD rig and authors the body mesh in
     /// `<folder>简化.ski`; take the simplified skin when present and fall back
@@ -308,14 +293,14 @@ impl Assets {
     /// The body rig path for the current model detail. HD falls back to the
     /// classic rig only when the caller already checked `hd_available`.
     pub fn body_model_path(&self, class: Class, gender: Gender) -> String {
-        if self.detail == ModelDetail::Hd {
+        if self.rig_is_hd(class, gender) {
             class.hd_body_model(gender)
         } else {
             class.body_model(gender)
         }
     }
     pub fn body_skin_path(&self, class: Class, gender: Gender, body_id: u16) -> String {
-        if self.detail == ModelDetail::Hd {
+        if self.rig_is_hd(class, gender) {
             self.hd_body_skin_path(class, gender)
                 .unwrap_or_else(|| class.hd_body_skin(gender))
         } else {
@@ -323,7 +308,7 @@ impl Assets {
         }
     }
     pub fn head_skin_path(&self, class: Class, gender: Gender, body_id: u16) -> String {
-        if self.detail == ModelDetail::Hd {
+        if self.rig_is_hd(class, gender) {
             class.hd_head_skin(gender)
         } else {
             class.head_skin(gender, body_id)
@@ -395,7 +380,7 @@ impl Assets {
     /// The separate head SKI is independently optional: some clients still
     /// ship the face skeleton while folding head geometry into the body skin.
     pub fn has_face_rig(&self, class: Class, gender: Gender, body_id: u16) -> bool {
-        if self.detail == ModelDetail::Hd {
+        if self.rig_is_hd(class, gender) {
             // The HD head is a skin on the HD rig; the classic 41-joint face
             // BON/SKI is a different skeleton and is never mixed in.
             return false;
@@ -404,7 +389,7 @@ impl Assets {
     }
 
     pub fn has_head_skin(&self, class: Class, gender: Gender, body_id: u16) -> bool {
-        if self.detail == ModelDetail::Hd {
+        if self.rig_is_hd(class, gender) {
             return self.contains(&class.hd_head_skin(gender));
         }
         has_head_skin_with(class, gender, body_id, |path| self.contains(path))

@@ -66,11 +66,15 @@ independently authenticated executable versions.
   folders: Technician `神机女`, Edgerunner `羽锋男`, Wildwalker `妖猴男`, Bard
   `琴剑男`/`琴剑女` and Blood Spirit `血灵男`/`血灵女`. Their body, head and
   face stems were read from the client files, not guessed: `神机女头.ski`,
-  `羽锋男头.ski`, `妖猴男头N.ski`, `琴剑男ex.ecm` with `琴剑男头N.ski` and
+  `羽锋男头.ski`, `妖猴男头N.ski`,   `琴剑男ex.ecm` with `琴剑男头N.ski` and
   `血灵女头N.ski`, with face stems `神机女标准脸`, `羽锋男标准脸`,
   `妖猴男标准脸`, `琴剑男标准脸`, `琴剑女标准脸`, `血灵男标准脸` and
-  `血灵女标准脸`. Measured body presence: Technician and Edgerunner from the
-  v268 client, Wildwalker from v340, Bard from v531 and Blood Spirit from v585.
+  `血灵女标准脸`. Bard bodies are numbered like Psychic: `bodyID` 2 selects
+  `琴剑男3.ski` and the numbered face package `琴剑男标准脸3.bon/ski`. Blood
+  Spirit ships a single unnumbered body file (`血灵男.ski`, `血灵女.ski`) and
+  keeps the first present body variant. Measured body presence: Technician and
+  Edgerunner from the v268 client, Wildwalker from v340, Bard from v531 and
+  Blood Spirit from v585.
   ID 17 (Azure Dragon) is absent from these class tables and has no verified
   body folder, so it is reported but not offered.
 - **Class IDs 8-11:** Seeker and Mystic body rigs first appear in the 1.4.4
@@ -80,14 +84,19 @@ independently authenticated executable versions.
   while their body skin is a single file. They ship no separate face BON/SKI,
   and Walker never substitutes another class's head or face.
 - **Classic head skin visibility:** the separate head SKI is hidden only when
-  a separate face rig loaded and draws the head itself. Rigs without a face
-  package (Seeker through Stormbringer, Bard, and HD) draw the head from their
-  own head skin.
+  a separate face rig loaded and covers the whole head (its mesh count is at
+  least the head skin's mesh count). Later clients such as Psychic and Assassin
+  in 1.8.4 ship a two-mesh face-features rig (`model人脸_0`, `model人脸_5`)
+  while the four-mesh head SKI still carries the skull and hair; that head SKI
+  stays visible. Rigs without a face package (Seeker through Stormbringer,
+  Blood Spirit, and HD) draw the head from their own head skin.
 - **Optional default customization INIs:** many reported clients do not ship
   `userdata/character/characterXY.ini` for the selected class/gender. When
   present, Walker reads the client's INI as before. When absent, Walker starts
   from neutral customization values and the first body variant actually
   available in that client; this does not invent a preset or a catalogue.
+  Neither a missing INI nor an INI body variant this client does not ship is
+  raised as a warning; both use the native neutral fallback silently.
 - **Head and face are independent capabilities:** a separate head SKI may be
   missing while face BON/SKI are present, or the entire separate face rig may
   be absent. Walker checks these assets independently. A missing separate head
@@ -378,8 +387,10 @@ uses only the HD tree:
   the wrong bones and the armor stretches.
 
 A class accepted by HD must have both its HD body ECM and its HD body SKI.
-Classes absent from the HD tree keep SD, and the switch is disabled for a
-client whose `models2.pck` holds equipment or NPCs only (for example
+Classes absent from the HD tree keep their classic SD rig while HD mode stays
+active for the covered classes, so they remain in the Designer list (1.8.4 has
+9 HD rigs and 29 SD class/gender rigs). The switch itself is disabled only for
+a client whose `models2.pck` holds equipment or NPCs only (for example
 `pw166_e268_t176`).
 
 The classic face BON/SKI, hair and eye assets are authored for the 41-joint

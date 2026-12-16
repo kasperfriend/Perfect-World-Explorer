@@ -301,7 +301,12 @@ impl Class {
     pub fn numbered_body(self) -> bool {
         matches!(
             self,
-            Self::Psychic | Self::Venomancer | Self::Barbarian | Self::Assassin | Self::Wildwalker
+            Self::Psychic
+                | Self::Venomancer
+                | Self::Barbarian
+                | Self::Assassin
+                | Self::Wildwalker
+                | Self::Bard
         )
     }
     /// Head SKI files are numbered separately from the body for the Bard and
@@ -2046,6 +2051,22 @@ mod tests {
         assert_eq!(
             Class::Technician.head_skin(Gender::Female, 0),
             "models/players/形象/神机女/头/神机女头.ski"
+        );
+        // Bard bodies are numbered like their heads: bodyID 2 uses 琴剑男3.ski
+        // and 琴剑男头3.ski. Blood Spirit keeps its single unnumbered body.
+        assert!(Class::Bard.numbered_body());
+        assert_eq!(
+            Class::Bard.body_skin(Gender::Male, 2),
+            "models/players/形象/琴剑男/躯干/琴剑男3.ski"
+        );
+        assert_eq!(
+            Class::Bard.body_model(Gender::Male),
+            "models/players/形象/琴剑男/躯干/琴剑男ex.ecm"
+        );
+        assert!(!Class::BloodSpirit.numbered_body());
+        assert_eq!(
+            Class::BloodSpirit.body_skin(Gender::Male, 1),
+            "models/players/形象/血灵男/躯干/血灵男.ski"
         );
     }
 

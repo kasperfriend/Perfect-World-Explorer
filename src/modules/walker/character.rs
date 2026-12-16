@@ -863,7 +863,7 @@ pub(super) fn starter_design(
             {
                 continue;
             }
-            let path = if assets.detail == crate::modules::designer::catalog::ModelDetail::Hd {
+            let path = if assets.rig_is_hd(class, gender) {
                 assets.hd_equipment_skin(class, gender, &item.realname, 0)
             } else {
                 assets.equipment_skin_path(class, gender, &item.realname, 0)

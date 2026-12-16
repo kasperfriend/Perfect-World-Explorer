@@ -314,10 +314,18 @@ impl Designer {
                 "This client has no separate head SKI for this body variant. Walker uses the head geometry, if present, in the character's own body skin.",
             );
         }
-        if assets.detail == ModelDetail::Hd {
+        if assets.rig_is_hd(self.design.class, self.design.gender) {
             ui.label(
                 egui::RichText::new(
                     "HD rig active. The separate face, hair and eye assets belong to the classic skeleton, so they are not mixed into the HD rig; the HD head skin is used.",
+                )
+                .small()
+                .weak(),
+            );
+        } else if assets.detail == ModelDetail::Hd {
+            ui.label(
+                egui::RichText::new(
+                    "This class has no HD rig in this client's models2.pck, so it keeps its classic SD rig.",
                 )
                 .small()
                 .weak(),

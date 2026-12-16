@@ -4613,6 +4613,30 @@ mod tests {
                                 gender.name(),
                                 character.warnings
                             );
+                            assert!(
+                                !character.warnings.iter().any(|warning| {
+                                    warning.contains("has no separate face BON/SKI")
+                                        || warning.contains("has no userdata/character")
+                                        || warning.contains("body variant")
+                                }),
+                                "{name}: {} {} noisy warning: {:?}",
+                                class.name(),
+                                gender.name(),
+                                character.warnings
+                            );
+                            // Every SD rig must carry visible head geometry:
+                            // either a loaded face rig or its own head skin.
+                            assert!(
+                                character.face.is_some()
+                                    || character
+                                        .body
+                                        .skins
+                                        .iter()
+                                        .any(|skin| skin.path.contains("/头/")),
+                                "{name}: {} {} assembled without any head geometry",
+                                class.name(),
+                                gender.name()
+                            );
                             // Count the armor skins actually planned and bound,
                             // not the catalogue IDs: a client without a
                             // catalogue still wears class/gender default SKIs.
@@ -4700,9 +4724,33 @@ mod tests {
             let mut assets = Assets::open(&element).expect("client element folder opens");
             assets.detail = ModelDetail::Hd;
             let mut rigs = Vec::new();
+            let mut sd_fallbacks = Vec::new();
             for class in Class::ALL {
                 for gender in Gender::ALL {
-                    if !class.allows(gender) || !assets.hd_available(class, gender) {
+                    if !class.allows(gender) {
+                        continue;
+                    }
+                    if !assets.hd_available(class, gender) {
+                        // Classes without an HD rig stay selectable in HD mode
+                        // and use their classic SD rig.
+                        if !assets.body_variants(class, gender).is_empty() {
+                            assert_eq!(
+                                assets.body_model_path(class, gender),
+                                class.body_model(gender),
+                                "{name}: {} {} HD fallback body rig",
+                                class.name(),
+                                gender.name()
+                            );
+                            assert!(
+                                assets
+                                    .body_skin_path(class, gender, 0)
+                                    .starts_with("models/players/形象/"),
+                                "{name}: {} {} HD fallback body skin",
+                                class.name(),
+                                gender.name()
+                            );
+                            sd_fallbacks.push(format!("{} {}", class.name(), gender.name()));
+                        }
                         continue;
                     }
                     let design = crate::modules::walker::character::starter_design(
@@ -4793,11 +4841,48 @@ mod tests {
                 eprintln!("WALKER HD {name}: models2.pck has no HD character tree");
                 continue;
             }
+            // 1.8.4 ships 29 SD class/gender rigs but only 9 HD rigs. Every
+            // SD rig must remain in the HD class list through the fallback.
+            let sd_total = {
+                assets.detail = ModelDetail::Sd;
+                let count = Class::ALL
+                    .into_iter()
+                    .flat_map(|class| Gender::ALL.into_iter().map(move |gender| (class, gender)))
+                    .filter(|(class, gender)| {
+                        class.allows(*gender) && !assets.body_variants(*class, *gender).is_empty()
+                    })
+                    .count();
+                assets.detail = ModelDetail::Hd;
+                count
+            };
+            assert_eq!(
+                rigs.len() + sd_fallbacks.len(),
+                sd_total,
+                "{name}: HD mode dropped class rigs: HD={} SD fallback={} SD={}",
+                rigs.len(),
+                sd_fallbacks.len(),
+                sd_total
+            );
+            if name.contains("pw184") {
+                for expected in [
+                    format!("{} {}", Class::Bard.name(), Gender::Male.name()),
+                    format!("{} {}", Class::Bard.name(), Gender::Female.name()),
+                    format!("{} {}", Class::Technician.name(), Gender::Female.name()),
+                    format!("{} {}", Class::Stormbringer.name(), Gender::Male.name()),
+                ] {
+                    assert!(
+                        rigs.iter().any(|rig| rig.starts_with(&format!("{expected} ")))
+                            || sd_fallbacks.contains(&expected),
+                        "{name}: 1.8.4 HD mode is missing {expected}; HD rigs={rigs:?}; fallbacks={sd_fallbacks:?}"
+                    );
+                }
+            }
             clients_with_hd += 1;
             total_rigs += rigs.len();
             eprintln!(
-                "WALKER HD {name}: rigs={}\n  {}",
+                "WALKER HD {name}: rigs={} sd_fallbacks={}\n  {}",
                 rigs.len(),
+                sd_fallbacks.len(),
                 rigs.join("\n  ")
             );
         }
@@ -5134,15 +5219,198 @@ mod tests {
                             )
                         })
                         .collect();
+                    let face_meshes: Vec<String> = character
+                        .face
+                        .as_ref()
+                        .map(|face| {
+                            face.skins
+                                .iter()
+                                .flat_map(|skin| {
+                                    skin.data.meshes.iter().map(|mesh| mesh.name.clone())
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
                     eprintln!(
-                        "SDHEAD {name} {} {} files={files:?} face={} hidden={} body={body_skins:?} warnings={:?}",
+                        "SDHEAD {name} {} {} files={files:?} face={face_meshes:?} hidden={} body={body_skins:?} warnings={:?}",
                         class.name(),
                         gender.name(),
-                        character.face.as_ref().map_or(0, |face| face.skins.iter().map(|skin| skin.data.meshes.len()).sum::<usize>()),
                         character.body.hidden_meshes.len(),
                         character.warnings
                     );
                 }
+            }
+        }
+    }
+
+    /// Prints head/body asset coverage and HD body mesh bounds for every
+    /// client/class so missing combinations and duplicate body geometry can
+    /// be located without the GUI.
+    #[test]
+    #[ignore = "reads the staged client corpus; run with --ignored"]
+    fn probe_rig_coverage_for_all_clients() {
+        use crate::modules::designer::catalog::ModelDetail;
+
+        let root = std::env::var_os("PWE_WALKER_CORPUS")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("U:\\PW"));
+        if !root.is_dir() {
+            crate::pck::corpus_file_absent(&root);
+            return;
+        }
+        let mut clients = fs::read_dir(&root)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .filter(|path| path.is_dir())
+            .collect::<Vec<_>>();
+        clients.sort();
+        if let Ok(only) = std::env::var("PWE_WALKER_CORPUS_ONLY") {
+            clients.retain(|path| {
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.contains(&only))
+            });
+        }
+        for client in &clients {
+            let element = client.join("element");
+            if !element.is_dir() {
+                continue;
+            }
+            let name = client
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or("client");
+            let mut assets = Assets::open(&element).expect("client element folder opens");
+            assets.detail = ModelDetail::Sd;
+            let mut sd_classes = Vec::new();
+            for class in Class::ALL {
+                for gender in Gender::ALL {
+                    if !class.allows(gender) {
+                        continue;
+                    }
+                    let variants = assets.body_variants(class, gender);
+                    if variants.is_empty() {
+                        continue;
+                    }
+                    sd_classes.push(format!("{} {}", class.name(), gender.name()));
+                    for &variant in &variants {
+                        let head = class.head_skin(gender, variant);
+                        let head_ok = assets.contains(&head);
+                        let face_ok = assets.has_face_rig(class, gender, variant);
+                        if !head_ok && !face_ok {
+                            eprintln!(
+                                "COVER {name} SD {} {} variant {variant}: NO HEAD skin={head} face={face_ok}",
+                                class.name(),
+                                gender.name()
+                            );
+                        }
+                    }
+                }
+            }
+            eprintln!(
+                "COVER {name} SD classes({}): {}",
+                sd_classes.len(),
+                sd_classes.join(", ")
+            );
+            if assets.has_models2() {
+                let mut hd_classes = Vec::new();
+                for class in Class::ALL {
+                    for gender in Gender::ALL {
+                        if !class.allows(gender) || !assets.hd_available(class, gender) {
+                            continue;
+                        }
+                        hd_classes.push(format!("{} {}", class.name(), gender.name()));
+                        let head = class.hd_head_skin(gender);
+                        if !assets.contains(&head) {
+                            eprintln!(
+                                "COVER {name} HD {} {}: NO HEAD skin={head}",
+                                class.name(),
+                                gender.name()
+                            );
+                        }
+                        if class == Class::Blademaster || class == Class::Wildwalker {
+                            let previous = assets.detail;
+                            assets.detail = ModelDetail::Hd;
+                            let path = assets.body_skin_path(class, gender, 0);
+                            assets.detail = previous;
+                            if let Ok(skin) = assets
+                                .read(&path)
+                                .and_then(|bytes| crate::skin::Skin::parse(&bytes))
+                            {
+                                let meshes: Vec<String> = skin
+                                    .meshes
+                                    .iter()
+                                    .map(|mesh| {
+                                        let (mut min, mut max) =
+                                            ([f32::INFINITY; 3], [f32::NEG_INFINITY; 3]);
+                                        let mut unique = std::collections::HashSet::new();
+                                        for v in &mesh.vertices {
+                                            for i in 0..3 {
+                                                min[i] = min[i].min(v.position[i]);
+                                                max[i] = max[i].max(v.position[i]);
+                                            }
+                                            unique.insert((
+                                                (v.position[0] * 1000.0) as i32,
+                                                (v.position[1] * 1000.0) as i32,
+                                                (v.position[2] * 1000.0) as i32,
+                                            ));
+                                        }
+                                        format!(
+                                            "{}({}v,{}unique,{}i,min={min:.2?},max={max:.2?})",
+                                            mesh.name,
+                                            mesh.vertices.len(),
+                                            unique.len(),
+                                            mesh.indices.len()
+                                        )
+                                    })
+                                    .collect();
+                                eprintln!(
+                                    "COVER {name} HD {} {} body meshes: {meshes:?}",
+                                    class.name(),
+                                    gender.name()
+                                );
+                                if let Some(mesh) = skin.meshes.first() {
+                                    let count = mesh.vertices.len();
+                                    let mut parent: Vec<usize> = (0..count).collect();
+                                    fn find(parent: &mut [usize], mut x: usize) -> usize {
+                                        while parent[x] != x {
+                                            parent[x] = parent[parent[x]];
+                                            x = parent[x];
+                                        }
+                                        x
+                                    }
+                                    for tri in mesh.indices.chunks_exact(3) {
+                                        let a = find(&mut parent, tri[0] as usize);
+                                        let b = find(&mut parent, tri[1] as usize);
+                                        let c = find(&mut parent, tri[2] as usize);
+                                        parent[b] = a;
+                                        parent[c] = a;
+                                    }
+                                    let mut sizes = std::collections::BTreeMap::new();
+                                    for i in 0..count {
+                                        let root = find(&mut parent, i);
+                                        *sizes.entry(root).or_insert(0usize) += 1;
+                                    }
+                                    let mut top: Vec<usize> = sizes.into_values().collect();
+                                    top.sort_unstable_by(|a, b| b.cmp(a));
+                                    top.truncate(8);
+                                    eprintln!(
+                                        "COVER {name} HD {} {} body components: {:?}",
+                                        class.name(),
+                                        gender.name(),
+                                        top
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+                eprintln!(
+                    "COVER {name} HD classes({}): {}",
+                    hd_classes.len(),
+                    hd_classes.join(", ")
+                );
             }
         }
     }

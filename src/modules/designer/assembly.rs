@@ -11,9 +11,7 @@ use glam::{Mat4, Vec3};
 
 use super::{
     assets::Assets,
-    catalog::{
-        ArmorSlot, Catalog, Class, ClassSpeeds, FaceTexture, FlightMode, Gender, ModelDetail,
-    },
+    catalog::{ArmorSlot, Catalog, Class, ClassSpeeds, FaceTexture, FlightMode, Gender},
     customize::CharacterDesign,
     face::{self, FaceConfig, FaceResources},
 };
@@ -220,6 +218,7 @@ impl Character {
             ));
         }
         let mut warnings = Vec::new();
+        let hd_rig = assets.rig_is_hd(design.class, design.gender);
         let mut effective_design = design.clone();
         apply_head_hair_override(&mut effective_design, &design, &assets.catalog)?;
 
@@ -252,11 +251,8 @@ impl Character {
                 }
             }
         } else {
-            warnings.push(format!(
-                "{} has no separate head SKI {}; using the head geometry in its body skin",
-                design.class.name(),
-                head_skin_path
-            ));
+            // Absent classic head SKI is not a warning: the separate face rig
+            // may draw the head, or the body skin may carry its own head.
             None
         };
         let head_mesh_count = head_skin.as_ref().map_or(0, |skin| skin.data.meshes.len());
@@ -299,7 +295,7 @@ impl Character {
                 )),
             }
         }
-        if assets.detail == ModelDetail::Hd {
+        if hd_rig {
             remap_legacy_hd_skins(
                 &design,
                 &body.skeleton,
@@ -517,8 +513,22 @@ impl Character {
         // so it is hidden only when that face rig actually loaded. A client
         // without a face package (for example Bard) draws its head from this
         // head skin, and so does the HD rig.
+        // The classic head SKI is hidden only when the separate face rig
+        // replaces it. In several later clients the face package holds just
+        // the facial features (two meshes, e.g. Psychic and Assassin in 1.8.4)
+        // while the head SKI still carries the skull and hair; hiding it there
+        // removes the head. Only a face rig with at least as many meshes as the
+        // head skin covers the whole head.
+        let face_mesh_count: usize = face_model
+            .as_ref()
+            .map(|face| face.skins.iter().map(|skin| skin.data.meshes.len()).sum())
+            .unwrap_or(0);
         body.hidden_meshes = match head_skin_index {
-            Some(skin) if assets.detail != ModelDetail::Hd && face_model.is_some() => {
+            Some(skin)
+                if !hd_rig
+                    && face_model.is_some()
+                    && classic_head_hidden_by_face(face_mesh_count, head_mesh_count) =>
+            {
                 (0..head_mesh_count).map(|mesh| (skin, mesh)).collect()
             }
             _ => std::collections::HashSet::new(),
@@ -1008,6 +1018,15 @@ fn bone_index(skeleton: &Skeleton, name: &str) -> Option<usize> {
     skeleton.bones.iter().position(|bone| bone.name == name)
 }
 
+/// Whether a loaded separate face rig replaces the classic head SKI. The
+/// classic face package carries the whole head (8+ meshes on Blademaster);
+/// later clients such as Psychic and Assassin ship only two facial-feature
+/// meshes (`model人脸_0`, `model人脸_5`) and keep the skull and hair in the
+/// classic head SKI, so that head SKI must stay visible.
+fn classic_head_hidden_by_face(face_meshes: usize, head_meshes: usize) -> bool {
+    face_meshes > 0 && head_meshes > 0 && face_meshes >= head_meshes
+}
+
 /// Old v8 equipment SKIs carry no joint names: their vertex joint numbers
 /// index the classic class skeleton (35 joints for 武侠男). Binding those
 /// numbers to the 108-bone HD skeleton attaches each armor vertex to the
@@ -1191,7 +1210,7 @@ fn location_target(location: i32) -> Option<ArmorSlot> {
 
 fn plan_equipment(design: &CharacterDesign, assets: &Assets) -> Result<Vec<EquipmentPart>, String> {
     let catalog = &assets.catalog;
-    let hd = assets.detail == ModelDetail::Hd;
+    let hd = assets.rig_is_hd(design.class, design.gender);
     let fashion = design.equipment.fashion_mode;
     let mut parts: [Option<EquipmentPart>; 4] = std::array::from_fn(|_| None);
     let mut show_mask = 0_u32;
@@ -1737,6 +1756,19 @@ fn apply_texture_choice(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn features_only_face_rig_keeps_the_classic_head_skin() {
+        // Blademaster: 8 face meshes replace a 2-mesh head skin.
+        assert!(classic_head_hidden_by_face(8, 2));
+        // Psychic/Assassin in 1.8.4: a 2-mesh feature rig must not hide the
+        // 4-mesh head skin that carries the skull and hair.
+        assert!(!classic_head_hidden_by_face(2, 4));
+        assert!(!classic_head_hidden_by_face(0, 3));
+        assert!(!classic_head_hidden_by_face(3, 0));
+        // Technician: the head skin repeats the same 3 face meshes.
+        assert!(classic_head_hidden_by_face(3, 3));
+    }
 
     #[test]
     fn reflect_prefix_replacement_does_not_capture_ordinary_wing_alpha() {
