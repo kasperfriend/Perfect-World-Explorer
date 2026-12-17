@@ -483,7 +483,11 @@ impl Class {
         } else {
             "新女"
         };
-        let mut paths = Vec::new();
+        let folder = self.body_folder(gender);
+        let short = folder.strip_suffix(gender_folder).unwrap_or(folder);
+        let mut paths = vec![format!(
+            "models2/players/装备/通用高模/{gender_folder}/{name}_{short}/{gender_folder}通用{name}一级.ski"
+        )];
         for root in [
             format!("models2/players/装备/{gender_folder}"),
             format!("models2/players/装备/{newest}"),

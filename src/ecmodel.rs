@@ -143,15 +143,45 @@ impl SkinModel {
     /// External STCK paths are relative to the SMD's own directory, then its
     /// track-directory field; they are not relative to models.pck's root.
     pub fn action_track_path(&self, descriptor_path: &str, action: &Action) -> Option<String> {
+        self.action_track_paths(descriptor_path, action)
+            .into_iter()
+            .next()
+    }
+
+    /// Candidate paths for one external action clip. Later clients rename
+    /// classic clips with an `ex_` prefix: the enhanced clip lives in the
+    /// sibling `tcks_<class>ex` directory while the classic-body clip keeps
+    /// the unprefixed name in `tcks_<class>`. Try the enhanced directory and
+    /// the authored path first, then the unprefixed classic clip; the joint-count
+    /// check in ModelAsset picks the clip that matches the loaded skeleton.
+    pub fn action_track_paths(&self, descriptor_path: &str, action: &Action) -> Vec<String> {
         if action.track_file.is_empty() {
-            return None;
+            return Vec::new();
         }
         let descriptor = normalize(descriptor_path);
         let parent = descriptor.rsplit_once('/').map_or("", |x| x.0);
-        Some(normalize(&format!(
-            "{parent}/{}/{}",
-            self.track_directory, action.track_file
-        )))
+        let directory = self.track_directory.trim_matches(['/', '\\']);
+        let mut directories = Vec::new();
+        let lower_file = action.track_file.to_lowercase();
+        let lower_dir = directory.to_lowercase();
+        if lower_file.starts_with("ex_") && !lower_dir.ends_with("ex") {
+            directories.push(format!("{directory}ex"));
+        }
+        directories.push(directory.to_owned());
+        let stripped = lower_file
+            .starts_with("ex_")
+            .then(|| action.track_file[3..].to_owned());
+        let mut paths = Vec::new();
+        for directory in directories {
+            paths.push(normalize(&format!(
+                "{parent}/{directory}/{}",
+                action.track_file
+            )));
+            if let Some(stripped) = &stripped {
+                paths.push(normalize(&format!("{parent}/{directory}/{stripped}")));
+            }
+        }
+        paths
     }
 }
 fn gbk(bytes: &[u8]) -> Result<String, String> {
@@ -594,6 +624,17 @@ mod tests {
         let mut embedded = m.actions[0].clone();
         embedded.track_file.clear();
         assert!(m.action_track_path("models/rig.smd", &embedded).is_none());
+        let mut enhanced = m.actions[0].clone();
+        enhanced.track_file = "ex_idle.stck".into();
+        assert_eq!(
+            m.action_track_paths("models/scene/rig.smd", &enhanced),
+            vec![
+                "models/scene/tracksex/ex_idle.stck".to_string(),
+                "models/scene/tracksex/idle.stck".to_string(),
+                "models/scene/tracks/ex_idle.stck".to_string(),
+                "models/scene/tracks/idle.stck".to_string(),
+            ]
+        );
         assert!(m.hangers[0].on_bone);
         assert_eq!(m.hangers[0].child_hook, "root");
         assert_eq!(m.properties[0], ("mode".into(), "visible".into()));

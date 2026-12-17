@@ -96,7 +96,10 @@ independently authenticated executable versions.
   from neutral customization values and the first body variant actually
   available in that client; this does not invent a preset or a catalogue.
   Neither a missing INI nor an INI body variant this client does not ship is
-  raised as a warning; both use the native neutral fallback silently.
+  raised as a warning; both use the native neutral fallback silently. The
+  neutral face colours are white (`0xffffffff`), as in the native
+  `LoadDefaultCustomizeData`; zero face colours multiply the face shaders to
+  black and produce black heads or black facial features on new classes.
 - **Head and face are independent capabilities:** a separate head SKI may be
   missing while face BON/SKI are present, or the entire separate face rig may
   be absent. Walker checks these assets independently. A missing separate head
@@ -125,43 +128,37 @@ independently authenticated executable versions.
   | v531 | 13,008 | 12,908 | 100 |
   | v585 | 13,043 | 12,171 | 872 |
 
-  The 1.8.4/v585 Blademaster Female is the standout failure: **0 of 778**
-  external references loaded, even though its body rig and drawable meshes
-  prepare successfully. The new report identifies all 778 as requests for
-  `tcks_武侠女` whose only same-basename candidates are in the sibling
-  `tcks_武侠女ex` folder. These are different rigs: the selected
-  `武侠女.ecm` skeleton has 41 joints, while `武侠女ex.ecm` has 139.
-  The alternate rig can load its own actions, but those clips are not safe
-  substitutes for the 41-joint base rig. The 194,456 archive `.stck` members
-  therefore do not imply that every action reference is compatible.
+  The 1.8.4/v585 Blademaster Female is the standout case: its base
+  `武侠女.smd` has 778 actions whose names and track files carry an `ex_`
+  prefix, while the 41-joint `武侠女.ecm` body skeleton still matches the
+  unprefixed classic clips in `tcks_武侠女`. The prefixed clips in the sibling
+  `tcks_武侠女ex` folder belong to the 139-joint `武侠女ex` rig and fail the
+  joint-count check for the base body. Action resolution therefore tries the
+  enhanced directory and authored path first, then the same clip with the
+  `ex_` prefix stripped from the classic directory; the STCK joint-count
+  validation in `ModelAsset` selects the clip that matches the loaded
+  skeleton. On `pw184_e585_t223` this raises Blademaster Female from 0 loaded
+  actions to **719 of 778**; the remaining 59 are authored-absent or
+  incompatible clips.
 
   Character-rig resolution is deliberately strict: exact archive/loose path
   first, then a unique fallback only inside the same
   `models/players/形象/<character>/tcks_*` directory leaf. Character-rig
-  lookups no longer use a directory+filename suffix from another character or
-  a globally unique basename from another class/face rig. Those candidates are
-  reported as rejected rather than treated as successful resolutions.
-  Non-character STCK lookups retain their suffix/global fallback. The STCK
-  parser still validates the track data and exact joint count after lookup.
+  lookups never use a directory+filename suffix from another character or a
+  globally unique basename from another class/face rig. The STCK parser still
+  validates the track data and exact joint count after lookup, so the
+  `tcks_<class>ex` candidates are accepted only when their joint count matches
+  the engine skeleton. The action row preserves the SMD action name and its
+  exact read/parse/validation error when every candidate fails.
 
-  The newly supplied post-fix manifest confirms that all 778 v585 base-female
-  action rows are labelled `unsafe cross-rig basename candidate rejected` and
-  retain the rejected `tcks_武侠女ex` path. They account for 778 of the 872
-  missing/invalid actions in that client; the other 94 are failures elsewhere
-  in the mapped profiles. The manifest also records each failed action's
-  actual read/parse/validation error from `ModelAsset`, rather than
-  collapsing every failure into `missing-or-invalid`. STCK parser diagnostics
-  include the bone-track ID and track index, position/rotation channel, byte
-  offset, and (for invalid key-time order) the adjacent key indexes and values.
-  Joint-range errors include the offending track ID and skeleton joint count.
-  The action row preserves the SMD action name. This is a post-fix measurement,
-  not merely the original false-match diagnosis.
-
-  The accompanying problem-assets sidecar independently validates the mismatch
-  with raw bytes. The selected `武侠女` body ECM points to its base SMD; its BON
-  is v6 with 41 bones and 41 joints (38 hooks), and its body SKI is v8 with a
-  41-joint BON-size hint. All 16 captured rejected clips (the export cap for
-  this rig) are structurally complete STCK v2 files; each contains 139 bone
+  The earlier post-fix manifest for v585 recorded the 778 base-female rows as
+  rejected because the `ex_` fallback did not exist yet. Those rows are now
+  loaded when the unprefixed classic clip is valid; the remaining missing
+  actions in that client are reported with their exact reader/validator error.
+  STCK parser diagnostics include the bone-track ID and track index,
+  position/rotation channel, byte offset, and (for invalid key-time order) the
+  adjacent key indexes and values. Joint-range errors include the offending
+  track ID and skeleton joint count.
   tracks with IDs 0–138. Therefore 98 IDs (41–138) are outside the base
   41-joint skeleton's valid range. This is not a filename-only distinction:
   the sampled payloads are internally consistent with the 139-joint
@@ -354,6 +351,17 @@ Weapons stay empty for these two clients because a weapon model path can only
 come from `WEAPON_ESSENCE`; the Walker shows the catalogue warning instead of
 guessing an ID.
 
+### Starter armor and default outfits
+
+Every class ships its own default outfit. SD starters try the class/gender
+`models/players/装备/<gender>/默认<slot>/<prefix>默认<slot>一级.ski` (with the
+`models2/` and `新<gender>` lookups as fallbacks); HD starters try
+`models2/players/装备/通用高模/<gender>/默认<slot>_<short>/<gender>通用默认<slot>一级.ski`
+first. A usable class default set is selected as native default armor instead
+of the shared three-set catalogue starter items, so different classes no
+longer wear the same neutral armor. Catalogue level-1 items remain the
+fallback when a class/gender default set is absent.
+
 ### Weapon models without their own clips
 
 Weapons load in tolerant mode: an unavailable action track, or a combined
@@ -362,6 +370,14 @@ weapon stays attached. The shipped Edgerunner `剑盾` (sword and shield) set
 uses combined actions such as `火 -> 剑` while its `.smd` has no action of its
 own; the strict player/equipment path would reject the model and leave the
 character's hands empty. Body, face and armor assets stay strict.
+
+Hand-specific weapon hooks `CC_weapon1` (right) and `CC_weapon2` (left) take
+precedence over the generic `CC_weapon` hook: the Edgerunner sword/shield
+models put `CC_weapon` at the blade or shield centre while `CC_weapon1` /
+`CC_weapon2` sit at the grip. Psychic soulspheres are identified by the
+weapon's `CC_qiu` hook and the body's `HH_qiu` hook instead of a fixed
+subtype ID; the soulsphere attaches at body-root `HH_qiu` with its gendered
+stand/run/flight action set, which positions the orb beside the shoulder.
 
 ### SD/HD model switch
 
@@ -379,7 +395,9 @@ uses only the HD tree:
   skin of a face-rigged SD body is hidden;
 - equipment `models2/players/装备/通用高模/<gender>/<realname>/…一级.ski`, then
   `models2/players/装备/<gender>/…`, then `models2/players/装备/新<gender>/…`;
-  starter default armor tries the class prefix and then `男通用`/`女通用`.
+  starter default armor first tries the per-class default folder
+  `通用高模/<gender>/默认<slot>_<short>/<gender>通用默认<slot>一级.ski`, then
+  the class prefix and `男通用`/`女通用` fallbacks.
 - older v8 equipment skins in `models2` carry no joint names and number their
   joints by the classic class skeleton (35 joints for 武侠男). Walker rewrites
   those joint numbers through the classic-to-HD bone name map when it binds

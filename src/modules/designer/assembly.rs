@@ -64,18 +64,37 @@ pub struct WeaponModel {
 }
 
 /// Native `CECPlayer::GetRightWeaponHookPos`: Psychic soulspheres hang from
-/// HH_qiu rather than the ordinary right-hand weapon hook. PROF_MONK is the
-/// native Psychic profession and 25333 is its soulsphere major-type record.
+/// HH_qiu rather than the ordinary right-hand weapon hook. Later clients
+/// changed the soulsphere subtype record, so identify it by the weapon's own
+/// CC_qiu hook instead of a fixed subtype ID.
 fn weapon_parent_hook(
     class: Class,
-    major_type: u32,
+    soulsphere: bool,
     right: bool,
     ordinary: &'static str,
 ) -> &'static str {
-    if right && class == Class::Psychic && major_type == 25333 {
+    if right && class == Class::Psychic && soulsphere {
         "HH_qiu"
     } else {
         ordinary
+    }
+}
+
+/// Native `GetRight/LeftWeaponOwnHookPos`. Hand-specific hooks take precedence:
+/// later sword/shield models carry CC_weapon1/CC_weapon2 at the grip while the
+/// generic CC_weapon points at the blade centre. Only a right-hand soulsphere
+/// falls back to CC_qiu.
+fn weapon_child_hook(right: bool, hooks: &[&str]) -> Option<&'static str> {
+    let has_hook = |name: &str| hooks.contains(&name);
+    let hand_hook = if right { "CC_weapon1" } else { "CC_weapon2" };
+    if has_hook(hand_hook) {
+        Some(hand_hook)
+    } else if has_hook("CC_weapon") {
+        Some("CC_weapon")
+    } else if right && has_hook("CC_qiu") {
+        Some("CC_qiu")
+    } else {
+        None
     }
 }
 
@@ -569,21 +588,22 @@ impl Character {
                     ));
                 }
                 apply_weapon_material(&mut asset);
-                let has_hook = |name| asset.skeleton.hooks.iter().any(|hook| hook.name == name);
-                let child_hook = if has_hook("CC_weapon") {
-                    Some("CC_weapon")
-                } else if right && has_hook("CC_qiu") {
-                    Some("CC_qiu")
-                } else {
-                    None
-                };
+                let hook_names: Vec<&str> = asset
+                    .skeleton
+                    .hooks
+                    .iter()
+                    .map(|hook| hook.name.as_str())
+                    .collect();
+                let soulsphere = right
+                    && design.class == Class::Psychic
+                    && hook_names.contains(&"CC_qiu")
+                    && body.skeleton.hooks.iter().any(|hook| hook.name == "HH_qiu");
+                let child_hook = weapon_child_hook(right, &hook_names);
                 weapons.push(WeaponModel {
                     asset,
-                    hook: weapon_parent_hook(design.class, weapon.subtype, right, ordinary_hook),
+                    hook: weapon_parent_hook(design.class, soulsphere, right, ordinary_hook),
                     child_hook,
-                    state_actions: right
-                        && design.class == Class::Psychic
-                        && weapon.subtype == 25333,
+                    state_actions: soulsphere,
                 });
             }
         }
@@ -2173,21 +2193,36 @@ mod tests {
     #[test]
     fn psychic_soulsphere_uses_native_qiu_parent_hook() {
         assert_eq!(
-            weapon_parent_hook(Class::Psychic, 25333, true, "HH_righthandweapon"),
+            weapon_parent_hook(Class::Psychic, true, true, "HH_righthandweapon"),
             "HH_qiu"
         );
         assert_eq!(
-            weapon_parent_hook(Class::Psychic, 292, true, "HH_righthandweapon"),
+            weapon_parent_hook(Class::Psychic, false, true, "HH_righthandweapon"),
             "HH_righthandweapon"
         );
         assert_eq!(
-            weapon_parent_hook(Class::Wizard, 25333, true, "HH_righthandweapon"),
+            weapon_parent_hook(Class::Wizard, true, true, "HH_righthandweapon"),
             "HH_righthandweapon"
         );
         assert_eq!(
-            weapon_parent_hook(Class::Psychic, 25333, false, "HH_lefthandweapon"),
+            weapon_parent_hook(Class::Psychic, true, false, "HH_lefthandweapon"),
             "HH_lefthandweapon"
         );
+    }
+
+    #[test]
+    fn weapon_child_hook_prefers_hand_specific_hooks() {
+        let sword = ["CC_weapon", "CC_weapon1"];
+        let shield = ["CC_weapon", "CC_weapon2"];
+        let plain = ["CC_weapon"];
+        let qi = ["CC_qiu"];
+        assert_eq!(weapon_child_hook(true, &sword), Some("CC_weapon1"));
+        assert_eq!(weapon_child_hook(false, &shield), Some("CC_weapon2"));
+        assert_eq!(weapon_child_hook(true, &plain), Some("CC_weapon"));
+        assert_eq!(weapon_child_hook(false, &plain), Some("CC_weapon"));
+        assert_eq!(weapon_child_hook(true, &qi), Some("CC_qiu"));
+        assert_eq!(weapon_child_hook(false, &qi), None);
+        assert_eq!(weapon_child_hook(true, &[]), None);
     }
 
     #[test]

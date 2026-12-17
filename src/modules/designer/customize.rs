@@ -125,8 +125,18 @@ pub struct PlayerCustomize {
 }
 impl Default for PlayerCustomize {
     fn default() -> Self {
+        let mut face = FaceCustomize::default();
+        // Native LoadDefaultCustomizeData starts from white skin and face
+        // colours. A zero colour multiplies every face shader to black.
+        face.color_hair = u32::MAX;
+        face.color_face = u32::MAX;
+        face.color_eye = u32::MAX;
+        face.color_brow = u32::MAX;
+        face.color_mouth = u32::MAX;
+        face.color_eye_ball = u32::MAX;
+        face.color_moustache = u32::MAX;
         Self {
-            face: FaceCustomize::default(),
+            face,
             body_id: 0,
             color_body: u32::MAX,
             head_scale: 128,

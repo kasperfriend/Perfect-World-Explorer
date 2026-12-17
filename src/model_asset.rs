@@ -508,9 +508,9 @@ impl ModelAsset {
         }
         let mut tracks = Vec::with_capacity(model.actions.len());
         for action in &model.actions {
-            let set = if let Some(path) =
-                model.action_track_path(&descriptor.skin_model_path, action)
-            {
+            let mut set = None;
+            let mut last_error = None;
+            for path in model.action_track_paths(&descriptor.skin_model_path, action) {
                 let path = ecmodel::normalize(&path);
                 let loaded = match cache.0.get(&path).cloned() {
                     Some(tracks) => Ok(tracks),
@@ -535,19 +535,22 @@ impl ModelAsset {
                     Ok(tracks)
                 });
                 match validated {
-                    Ok(tracks) => Some(tracks),
-                    Err(error) => {
-                        if let Some(warnings) = missing_tracks.as_deref_mut() {
-                            warnings.push(error);
-                            None
-                        } else {
-                            return Err(error);
-                        }
+                    Ok(tracks) => {
+                        set = Some(tracks);
+                        break;
+                    }
+                    Err(error) => last_error = Some(error),
+                }
+            }
+            if set.is_none() {
+                if let Some(error) = last_error {
+                    if let Some(warnings) = missing_tracks.as_deref_mut() {
+                        warnings.push(error);
+                    } else {
+                        return Err(error);
                     }
                 }
-            } else {
-                None
-            };
+            }
             tracks.push(set);
         }
         // Full model loads retain strict combined-action validation. The
@@ -653,7 +656,7 @@ impl ModelAsset {
         let mut tracks = Vec::with_capacity(model.actions.len());
         for action in &model.actions {
             let mut set = None;
-            if let Some(path) = model.action_track_path(&smd_path, action) {
+            for path in model.action_track_paths(&smd_path, action) {
                 let path = ecmodel::normalize(&path);
                 let parsed = match cache.0.get(&path).cloned() {
                     Some(tracks) => Some(tracks),
@@ -672,6 +675,7 @@ impl ModelAsset {
                 if let Some(tracks) = parsed {
                     if tracks.validate_joint_count(skeleton.joints.len()).is_ok() {
                         set = Some(tracks);
+                        break;
                     }
                 }
             }

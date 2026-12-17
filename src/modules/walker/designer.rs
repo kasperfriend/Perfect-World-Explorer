@@ -330,15 +330,6 @@ impl Designer {
                 .small()
                 .weak(),
             );
-        } else if !assets.has_face_rig(
-            self.design.class,
-            self.design.gender,
-            self.design.customize.body_id,
-        ) {
-            ui.colored_label(
-                egui::Color32::YELLOW,
-                "This client has no separate face BON/SKI for this body variant. The body remains usable, but separate facial customization and accessories are unavailable.",
-            );
         }
 
         let mut selected_preset = None;

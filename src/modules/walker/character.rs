@@ -223,6 +223,16 @@ impl MountActionSet {
     }
 }
 
+fn find_action_index(actions: &[ecmodel::Action], name: &str) -> Option<usize> {
+    actions
+        .iter()
+        .position(|action| action.name == name)
+        .or_else(|| {
+            let prefixed = format!("ex_{name}");
+            actions.iter().position(|action| action.name == prefixed)
+        })
+}
+
 fn resolve_action(
     combined: &[ecmodel::CombinedAction],
     actions: &[ecmodel::Action],
@@ -234,9 +244,9 @@ fn resolve_action(
         let [base] = combined.bases.as_slice() else {
             return None;
         };
-        return actions.iter().position(|action| action.name == base.name);
+        return find_action_index(actions, &base.name);
     }
-    actions.iter().position(|action| action.name == wanted)
+    find_action_index(actions, wanted)
 }
 
 fn find_action(
@@ -835,6 +845,25 @@ pub(super) fn starter_design(
     .into_iter()
     .enumerate()
     {
+        // Every class ships its own default outfit. Prefer that class-specific
+        // set over the shared catalogue starter items, which otherwise give
+        // many classes the same neutral armour.
+        let default_path = if assets.rig_is_hd(class, gender) {
+            assets.hd_default_armor_skin(class, gender, slot)
+        } else {
+            assets.default_armor_skin_path(class, gender, slot)
+        };
+        if default_path.as_ref().is_some_and(|path| {
+            assets
+                .read(path)
+                .ok()
+                .and_then(|bytes| crate::skin::Skin::parse(&bytes).ok())
+                .is_some()
+        }) {
+            design.equipment.set_armor(slot, 0);
+            design.equipment.set_native_default_armor(slot, true);
+            continue;
+        }
         let preferred_id = preferred_armor[index];
         let mut candidates = Vec::new();
         if preferred_id != 0 {
@@ -1620,13 +1649,19 @@ mod tests {
                     ArmorSlot::Foot,
                 ] {
                     let id = design.equipment.armor(slot);
-                    assert_ne!(id, 0);
-                    assert!(!design.equipment.native_default_armor(slot));
-                    let item = assets.catalog.armor_item(id).unwrap();
-                    assert_eq!(item.slot, slot);
-                    assert_eq!(item.required_level, 1);
-                    assert_eq!(item.item_level, 0);
-                    assert_ne!(item.class_mask & class.bit(), 0);
+                    if id == 0 {
+                        assert!(design.equipment.native_default_armor(slot));
+                        assert!(assets
+                            .default_armor_skin_path(class, gender, slot)
+                            .is_some());
+                    } else {
+                        assert!(!design.equipment.native_default_armor(slot));
+                        let item = assets.catalog.armor_item(id).unwrap();
+                        assert_eq!(item.slot, slot);
+                        assert_eq!(item.required_level, 1);
+                        assert_eq!(item.item_level, 0);
+                        assert_ne!(item.class_mask & class.bit(), 0);
+                    }
                 }
                 count += 1;
             }
@@ -1646,8 +1681,9 @@ mod tests {
         design.equipment.set_armor(ArmorSlot::Upper, 0);
         assert!(!design.equipment.native_default_armor(ArmorSlot::Upper));
         for slot in [ArmorSlot::Wrist, ArmorSlot::Lower, ArmorSlot::Foot] {
-            assert_ne!(design.equipment.armor(slot), 0);
-            assert!(!design.equipment.native_default_armor(slot));
+            assert!(
+                design.equipment.armor(slot) != 0 || design.equipment.native_default_armor(slot)
+            );
         }
         let character = Assembly::assemble(design, &mut assets).unwrap();
         assert_eq!(character.equipment.len(), 3);
