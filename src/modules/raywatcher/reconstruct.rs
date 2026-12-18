@@ -464,6 +464,41 @@ mod dlss_rr {
         "DLSS.Input.Roughness.Subrect.Base.Y",
     ];
 
+    // Optional DLSS-D resources bound as nullptr on frame 0 / retry maps so
+    // fresh NGX parameter maps always carry the keys the helper expects.
+    const P_NULL_RESOURCES: &[&str] = &[
+        "TransparencyMask",
+        "ExposureTexture",
+        "DLSS.Input.Bias.Current.Color.Mask",
+        "GBuffer.Albedo",
+        "GBuffer.Metallic",
+        "GBuffer.Specular",
+        "GBuffer.Subsurface",
+        "GBuffer.ShadingModelId",
+        "GBuffer.MaterialId",
+        "GBuffer.Emissive",
+        "MotionVectors3D",
+        "IsParticleMask",
+        "AnimatedTextureMask",
+        "DepthHighRes",
+        "Position.ViewSpace",
+        "RayTracingHitDistance",
+        "GBuffer.SpecularMvec",
+        "DLSSD.DiffuseHitDistance",
+        "DLSSD.DiffuseRayDirection",
+        "DLSSD.SpecularRayDirection",
+        "DLSSD.DiffuseRayDirectionHitDistance",
+        "DLSSD.SpecularRayDirectionHitDistance",
+        "DLSSD.Alpha",
+        "DLSSD.OutputAlpha",
+        "DLSSD.ReflectedAlbedo",
+        "DLSS.TransparencyLayer",
+        "DLSS.TransparencyLayerOpacity",
+        "DLSS.TransparencyLayerMvecs",
+        "DLSS.DisocclusionMask",
+        "DLSSD.ResponsivityMask",
+    ];
+
     // Values from sdk/include/nvidia/nvsdk_ngx_defs.h.
     const NGX_PERF_QUALITY_MAX_PERF: i32 = 0;
     const NGX_PERF_QUALITY_ULTRA_PERFORMANCE: i32 = 3;
@@ -1452,10 +1487,11 @@ mod dlss_rr {
             let mut replacement: Option<Box<NgxParams>> = None;
             let mut feature_completed = false;
             let mut successful_but_unusable = 0usize;
-            // The validator copies the prepared colour input to a readback
-            // buffer. That leaves it in COPY_SOURCE until the next native
-            // evaluation transitions it back to NON_PIXEL_SHADER_RESOURCE.
-            let mut color_copy_source = false;
+            // The validator copies color, depth, normals, diffuse/specular albedo
+            // and motion vectors to a readback buffer (leaving only
+            // specular_hit_distance, rt_inputs[5], in RENDER_TARGET). Track that
+            // so retry barriers match wgpu's actual COPY_SOURCE state.
+            let mut readback_copy_source = false;
             // glam stores matrices column-major; NGX's void-pointer matrix
             // parameters consume row-major arrays. Transpose at the ABI edge.
             let mut w2v = glam::Mat4::from_cols_array_2d(&inputs.world_to_view)
@@ -1466,17 +1502,17 @@ mod dlss_rr {
             // into the conventional near=0/far=1 clip-depth convention for NGX.
             // The prep shader still uses the renderer's original reversed-Z
             // matrix to linearize the hardware depth texture.
-            if self.frame_index == 0
-                && std::env::var_os("PWE_DLSS_RR_STANDARD_PROJECTION").is_some()
-            {
+            if std::env::var_os("PWE_DLSS_RR_STANDARD_PROJECTION").is_some() {
                 let mut columns = projection.to_cols_array_2d();
                 for column in &mut columns {
                     column[2] = column[3] - column[2];
                 }
                 projection = glam::Mat4::from_cols_array_2d(&columns);
-                crate::dlss::diag(
-                    "[DLSS-RR] experimental standard-Z projection enabled via PWE_DLSS_RR_STANDARD_PROJECTION",
-                );
+                if self.frame_index == 0 {
+                    crate::dlss::diag(
+                        "[DLSS-RR] experimental standard-Z projection enabled via PWE_DLSS_RR_STANDARD_PROJECTION",
+                    );
+                }
             }
             let mut v2c = projection.transpose().to_cols_array_2d();
 
@@ -1543,6 +1579,9 @@ mod dlss_rr {
                     ] {
                         params.set_u32(name, val);
                     }
+                    for name in P_NULL_RESOURCES {
+                        params.set_d3d12_resource(name, std::ptr::null_mut());
+                    }
                     params.set_d3d12_resource(P_COLOR, rt_inputs[0] as *mut c_void);
                     params.set_d3d12_resource(P_DEPTH, rt_inputs[1] as *mut c_void);
                     params.set_d3d12_resource(P_MOTION_VECTORS, mv_res as *mut c_void);
@@ -1592,7 +1631,7 @@ mod dlss_rr {
                         *before[i].u.Transition_mut() = d12::D3D12_RESOURCE_TRANSITION_BARRIER {
                             pResource: *res,
                             Subresource: d12::D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
-                            StateBefore: if i == 0 && color_copy_source {
+                            StateBefore: if readback_copy_source && i != 5 {
                                 d12::D3D12_RESOURCE_STATE_COPY_SOURCE
                             } else {
                                 d12::D3D12_RESOURCE_STATE_RENDER_TARGET
@@ -1604,7 +1643,11 @@ mod dlss_rr {
                     *before[6].u.Transition_mut() = d12::D3D12_RESOURCE_TRANSITION_BARRIER {
                         pResource: mv_res,
                         Subresource: d12::D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
-                        StateBefore: d12::D3D12_RESOURCE_STATE_RENDER_TARGET,
+                        StateBefore: if readback_copy_source {
+                            d12::D3D12_RESOURCE_STATE_COPY_SOURCE
+                        } else {
+                            d12::D3D12_RESOURCE_STATE_RENDER_TARGET
+                        },
                         StateAfter: d12::D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
                     };
                     // Frame zero starts in COPY_DEST and each retry reinitializes
@@ -1646,10 +1689,10 @@ mod dlss_rr {
                             pResource: *res,
                             Subresource: d12::D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
                             StateBefore: d12::D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-                            // Keep the colour resource in the state wgpu last
-                            // observed after validation readback; all other
-                            // prepared inputs return to their render-target state.
-                            StateAfter: if i == 0 && color_copy_source {
+                            // Keep every read-back input in the COPY_SOURCE state
+                            // wgpu last observed; specular_hit_distance (i == 5)
+                            // was not read back and returns to RENDER_TARGET.
+                            StateAfter: if readback_copy_source && i != 5 {
                                 d12::D3D12_RESOURCE_STATE_COPY_SOURCE
                             } else {
                                 d12::D3D12_RESOURCE_STATE_RENDER_TARGET
@@ -1661,7 +1704,11 @@ mod dlss_rr {
                         pResource: mv_res,
                         Subresource: d12::D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
                         StateBefore: d12::D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-                        StateAfter: d12::D3D12_RESOURCE_STATE_RENDER_TARGET,
+                        StateAfter: if readback_copy_source {
+                            d12::D3D12_RESOURCE_STATE_COPY_SOURCE
+                        } else {
+                            d12::D3D12_RESOURCE_STATE_RENDER_TARGET
+                        },
                     };
                     let out_wgpu_state = if self.frame_index == 0 {
                         d12::D3D12_RESOURCE_STATE_COPY_DEST
@@ -1683,9 +1730,9 @@ mod dlss_rr {
                 if !crate::dlss::succeeded(result) {
                     continue;
                 }
-                if self.frame_index < 5 {
+                if self.frame_index < 5 || inputs.reset {
                     let output_written = self.verify_first_frame_output(device, queue)?;
-                    color_copy_source = true;
+                    readback_copy_source = true;
                     if !output_written {
                         successful_but_unusable += 1;
                         crate::dlss::diag(&format!(

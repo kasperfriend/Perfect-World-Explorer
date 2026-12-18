@@ -1157,11 +1157,9 @@ impl NgxMap {
         // actual void-pointer setter (the exported helper or its vtable slot).
         let setter = match self.set_void {
             Some(set) => Some(set),
-            None => {
-                // The exported helper never resolved; before silently dropping
-                // the write, try the void slot at its declared vtable offset.
-                unsafe { vtable_setter(self.object, SLOT_SET_VOID) }
-            }
+            None => self
+                .layout
+                .and_then(|layout| unsafe { vtable_setter(self.object, layout.set_void) }),
         };
         if setter.is_none() {
             // Log once: without this setter the matrix never gets written and
