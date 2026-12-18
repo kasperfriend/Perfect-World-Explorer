@@ -40,14 +40,14 @@ use wgpu::util::DeviceExt;
 fn main() {
     let inst = wgpu::Instance::default();
     let adapter = pollster::block_on(inst.request_adapter(&Default::default())).unwrap();
-    let (device, queue) = pollster::block_on(adapter.request_device(
-        &wgpu::DeviceDescriptor {
-            label: None,
-            required_features: wgpu::Features::empty(),
-            required_limits: wgpu::Limits::downlevel_defaults(),
-        },
-        None,
-    ))
+    let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+        label: None,
+        required_features: wgpu::Features::empty(),
+        required_limits: wgpu::Limits::downlevel_defaults(),
+        experimental_features: wgpu::ExperimentalFeatures::disabled(),
+        memory_hints: wgpu::MemoryHints::Performance,
+        trace: wgpu::Trace::Off,
+    }))
     .unwrap();
     for format in [
         wgpu::TextureFormat::Rgba8Unorm,
@@ -101,6 +101,7 @@ fn main() {
         });
         let view = target.create_view(&wgpu::TextureViewDescriptor {
             format: Some(raw),
+            usage: None,
             ..Default::default()
         });
         let depth = gpu::depth(&device, 64, 64);
@@ -136,6 +137,7 @@ fn main() {
                             }),
                             store: wgpu::StoreOp::Store,
                         },
+                        depth_slice: None,
                     })],
                     depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                         view: &dv,
@@ -147,6 +149,7 @@ fn main() {
                     }),
                     timestamp_writes: None,
                     occlusion_query_set: None,
+                    multiview_mask: None,
                 });
             }
             simple.draw(&mut e, &view, &dv, &vb, &ib, 0, 6);
@@ -157,15 +160,15 @@ fn main() {
                 mapped_at_creation: false,
             });
             e.copy_texture_to_buffer(
-                wgpu::ImageCopyTexture {
+                wgpu::TexelCopyTextureInfo {
                     texture: &target,
                     mip_level: 0,
                     origin: wgpu::Origin3d::ZERO,
                     aspect: wgpu::TextureAspect::All,
                 },
-                wgpu::ImageCopyBuffer {
+                wgpu::TexelCopyBufferInfo {
                     buffer: &read,
-                    layout: wgpu::ImageDataLayout {
+                    layout: wgpu::TexelCopyBufferLayout {
                         offset: 0,
                         bytes_per_row: Some(256),
                         rows_per_image: Some(64),
@@ -181,9 +184,14 @@ fn main() {
             let sl = read.slice(..);
             let (tx, rx) = std::sync::mpsc::channel();
             sl.map_async(wgpu::MapMode::Read, move |r| tx.send(r).unwrap());
-            device.poll(wgpu::Maintain::Wait);
+            device
+                .poll(wgpu::PollType::Wait {
+                    submission_index: None,
+                    timeout: None,
+                })
+                .unwrap();
             rx.recv().unwrap().unwrap();
-            let bytes = sl.get_mapped_range();
+            let bytes = sl.get_mapped_range().expect("mapped buffer range");
             let at = (32 * 64 + 32) * 4;
             let alpha = 224f32 / 255.;
             for k in 0..3 {

@@ -130,9 +130,7 @@ impl<'a> UploadContext<'a> {
         }
         let size =
             std::num::NonZeroU64::new(bytes.len() as u64).ok_or("empty GPU staging upload")?;
-        let mut mapped = self
-            .belt
-            .write_buffer(self.encoder, target, offset, size, self.device);
+        let mut mapped = self.belt.write_buffer(self.encoder, target, offset, size);
         mapped.copy_from_slice(bytes);
         Ok(())
     }
@@ -1525,8 +1523,8 @@ impl Receiver {
         let empty_cluster_lighting = ClusterLightingBuffers::create(device, &cluster_layout, 1)?;
         let render_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("retained model material/view pipeline layout"),
-            bind_group_layouts: &[&layout, &cluster_layout],
-            push_constant_ranges: &[],
+            bind_group_layouts: &[Some(&layout), Some(&cluster_layout)],
+            immediate_size: 0,
         });
         let source = format!(
             "{}\n{}\n{}",
@@ -1565,11 +1563,11 @@ impl Receiver {
                 shader_location: 3,
             },
         ];
-        let buffers = [wgpu::VertexBufferLayout {
+        let buffers = [Some(wgpu::VertexBufferLayout {
             array_stride: std::mem::size_of::<GpuVertex>() as u64,
             step_mode: wgpu::VertexStepMode::Vertex,
             attributes: &ATTRIBUTES,
-        }];
+        })];
         let targets = [Some(wgpu::ColorTargetState {
             format,
             blend: enabled.then_some(wgpu::BlendState {
@@ -1580,8 +1578,8 @@ impl Receiver {
         })];
         let depth_stencil = depth.map(|(format, depth_compare)| wgpu::DepthStencilState {
             format,
-            depth_write_enabled: depth_write,
-            depth_compare,
+            depth_write_enabled: Some(depth_write),
+            depth_compare: Some(depth_compare),
             stencil: Default::default(),
             bias: Default::default(),
         });
@@ -1590,13 +1588,15 @@ impl Receiver {
             layout: Some(&render_layout),
             vertex: wgpu::VertexState {
                 module: &shader,
-                entry_point: "vs",
+                entry_point: Some("vs"),
                 buffers: &buffers,
+                compilation_options: Default::default(),
             },
             fragment: Some(wgpu::FragmentState {
                 module: &shader,
-                entry_point: "fs",
+                entry_point: Some("fs"),
                 targets: &targets,
+                compilation_options: Default::default(),
             }),
             primitive: wgpu::PrimitiveState {
                 cull_mode: None,
@@ -1604,7 +1604,8 @@ impl Receiver {
             },
             depth_stencil,
             multisample: Default::default(),
-            multiview: None,
+            multiview_mask: None,
+            cache: None,
         });
         let skin_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("GPU model skinning bind group layout"),
@@ -1667,14 +1668,16 @@ impl Receiver {
         });
         let skin_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("production model skinning pipeline layout"),
-            bind_group_layouts: &[&skin_layout],
-            push_constant_ranges: &[],
+            bind_group_layouts: &[Some(&skin_layout)],
+            immediate_size: 0,
         });
         let skin_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
             label: Some("production model skinning compute pipeline"),
             layout: Some(&skin_pipeline_layout),
             module: &skin_shader,
-            entry_point: "skin",
+            entry_point: Some("skin"),
+            compilation_options: Default::default(),
+            cache: None,
         });
         let pose_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("GPU skeleton hierarchy evaluation layout"),
@@ -1737,14 +1740,16 @@ impl Receiver {
         });
         let pose_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("GPU skeleton hierarchy pipeline layout"),
-            bind_group_layouts: &[&pose_layout],
-            push_constant_ranges: &[],
+            bind_group_layouts: &[Some(&pose_layout)],
+            immediate_size: 0,
         });
         let pose_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
             label: Some("GPU skeleton hierarchy compute pipeline"),
             layout: Some(&pose_pipeline_layout),
             module: &pose_shader,
-            entry_point: "pose",
+            entry_point: Some("pose"),
+            compilation_options: Default::default(),
+            cache: None,
         });
         let animation_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("GPU animation clip sampling layout"),
@@ -1798,14 +1803,16 @@ impl Receiver {
         let animation_pipeline_layout =
             device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some("GPU animation sampler pipeline layout"),
-                bind_group_layouts: &[&animation_layout],
-                push_constant_ranges: &[],
+                bind_group_layouts: &[Some(&animation_layout)],
+                immediate_size: 0,
             });
         let animation_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
             label: Some("GPU animation pose sampling pipeline"),
             layout: Some(&animation_pipeline_layout),
             module: &animation_shader,
-            entry_point: "sample_pose",
+            entry_point: Some("sample_pose"),
+            compilation_options: Default::default(),
+            cache: None,
         });
         let instance_cull_layout =
             device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -1870,15 +1877,17 @@ impl Receiver {
         let instance_cull_pipeline_layout =
             device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some("static model instance culling pipeline layout"),
-                bind_group_layouts: &[&instance_cull_layout],
-                push_constant_ranges: &[],
+                bind_group_layouts: &[Some(&instance_cull_layout)],
+                immediate_size: 0,
             });
         let instance_cull_pipeline =
             device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
                 label: Some("static model instance frustum culling"),
                 layout: Some(&instance_cull_pipeline_layout),
                 module: &instance_cull_shader,
-                entry_point: "cull",
+                entry_point: Some("cull"),
+                compilation_options: Default::default(),
+                cache: None,
             });
         Ok(Self {
             pipeline,

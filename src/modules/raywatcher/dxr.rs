@@ -24,6 +24,15 @@ const PIPELINE_LIBRARY_VERSION: u32 = 1;
 const PIPELINE_LIBRARY_HEADER_BYTES: usize = 36;
 const PIPELINE_LIBRARY_MAX_BYTES: usize = 256 * 1024 * 1024;
 
+/// Whether an imported DXR input needs a wgpu copy before native D3D12 use.
+/// The first call must initialize every input even when its optional effect
+/// is disabled, because the native trace path transitions the entire input
+/// set from COPY_DEST after this function marks the shared state as tracked.
+#[inline]
+fn should_copy_dxr_input(wgpu_tracked_copy_dst: bool, requested: bool) -> bool {
+    !wgpu_tracked_copy_dst || requested
+}
+
 fn encode_pipeline_library(
     adapter_luid: [u8; 8],
     driver_version: u64,
@@ -118,7 +127,6 @@ fn decode_dxr_pso_cache(key: u64, bytes: &[u8]) -> Option<&[u8]> {
     Some(&bytes[DXR_PSO_CACHE_HEADER_BYTES..])
 }
 
-#[cfg(not(windows))]
 use std::sync::Arc;
 
 #[cfg(not(windows))]
@@ -221,6 +229,7 @@ mod imp {
     use std::mem::{size_of, zeroed};
     use std::ptr::{null, null_mut};
     use std::sync::Arc;
+    use windows::core::Interface as _;
 
     use winapi::shared::dxgiformat::{
         DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R32G32B32A32_FLOAT,
@@ -818,11 +827,10 @@ mod imp {
             );
         }
         let raw_device = unsafe {
-            device.as_hal::<wgpu_hal::dx12::Api, _, _>(|hal_device| {
-                hal_device.map(|hal_device| hal_device.raw_device().clone())
-            })
-        }
-        .flatten();
+            device
+                .as_hal::<wgpu_hal::dx12::Api>()
+                .map(|hal_device| hal_device.raw_device().clone())
+        };
         let Some(raw_device) = raw_device else {
             return (
                 false,
@@ -833,7 +841,7 @@ mod imp {
         };
         let mut opts5 = D3d12Options5::default();
         let hr = unsafe {
-            (*raw_device.as_mut_ptr()).CheckFeatureSupport(
+            (*(raw_device.as_raw() as *mut d12::ID3D12Device)).CheckFeatureSupport(
                 D3D12_FEATURE_D3D12_OPTIONS5,
                 &mut opts5 as *mut D3d12Options5 as *mut c_void,
                 size_of::<D3d12Options5>() as UINT,
@@ -856,9 +864,7 @@ mod imp {
                 )),
             );
         }
-        match unsafe {
-            com_query_interface(raw_device.as_mut_ptr() as *mut c_void, &IID_ID3D12_DEVICE5)
-        } {
+        match unsafe { com_query_interface(raw_device.as_raw(), &IID_ID3D12_DEVICE5) } {
             Ok(dev5) => {
                 unsafe { com_release(dev5) };
                 (true, None)
@@ -1310,18 +1316,21 @@ mod imp {
             // Acquire the exact D3D12 device/queue wgpu created for this device.
             // wgpu 0.19 exposes HAL handles through its callback-based as_hal API.
             let (raw_device, raw_queue) = unsafe {
-                device.as_hal::<wgpu_hal::dx12::Api, _, _>(|hal_device| {
-                    hal_device.map(|hal_device| {
+                device
+                    .as_hal::<wgpu_hal::dx12::Api>()
+                    .map(|hal_device| unsafe {
                         (
-                            hal_device.raw_device().clone(),
-                            hal_device.raw_queue().clone(),
+                            d3d12::Device::from_raw(
+                                hal_device.raw_device().as_raw() as *mut d12::ID3D12Device
+                            ),
+                            d3d12::CommandQueue::from_raw(
+                                hal_device.raw_queue().as_raw() as *mut d12::ID3D12CommandQueue
+                            ),
                         )
                     })
-                })
             }
-            .flatten()
             .ok_or_else(|| "DXR requires a wgpu DX12 device".to_string())?;
-            let dev_ptr = raw_device.as_mut_ptr();
+            let dev_ptr = raw_device.as_mut_ptr() as *mut d12::ID3D12Device;
             let device5_guard = ComGuard(unsafe {
                 com_query_interface(dev_ptr as *mut c_void, &IID_ID3D12_DEVICE5)
                     .map_err(|hr| format!("ID3D12Device5 QueryInterface failed (0x{hr:08x})"))?
@@ -2364,18 +2373,20 @@ mod imp {
                     shader4_component_mapping: 0x0000_1688,
                     u: [active_tlas_va, 0, 0],
                 };
-                (*self.raw_device.as_mut_ptr()).CreateShaderResourceView(
-                    null_mut(),
-                    &tlas_srv as *const RawSrvDesc as *const d12::D3D12_SHADER_RESOURCE_VIEW_DESC,
-                    self.cpu_handle(0),
-                );
+                (*(self.raw_device.as_mut_ptr() as *mut d12::ID3D12Device))
+                    .CreateShaderResourceView(
+                        null_mut(),
+                        &tlas_srv as *const RawSrvDesc
+                            as *const d12::D3D12_SHADER_RESOURCE_VIEW_DESC,
+                        self.cpu_handle(0),
+                    );
             }
         }
 
         fn write_scene_descriptors(&self) {
             self.write_tlas_descriptor();
             unsafe {
-                let dev = self.raw_device.as_mut_ptr();
+                let dev = self.raw_device.as_mut_ptr() as *mut d12::ID3D12Device;
                 // Slot 1: tris StructuredBuffer SRV.
                 let mut tri_srv: d12::D3D12_SHADER_RESOURCE_VIEW_DESC = zeroed();
                 tri_srv.Format = DXGI_FORMAT_UNKNOWN;
@@ -2414,7 +2425,7 @@ mod imp {
 
         fn write_target_descriptors(&self) {
             unsafe {
-                let dev = self.raw_device.as_mut_ptr();
+                let dev = self.raw_device.as_mut_ptr() as *mut d12::ID3D12Device;
                 // Slots 3..8: t3..t8 G-buffer, environment and full-res raster SRVs.
                 let in_specs = [
                     (
@@ -2536,8 +2547,19 @@ mod imp {
             copy_terrain_map: bool,
         ) {
             let (tw, th) = self.targets.extent;
-            let force_sky = !self.targets.wgpu_tracked_copy_dst || copy_sky_env;
-            let force_terrain = !self.targets.wgpu_tracked_copy_dst || copy_terrain_map;
+            // The shared state flag below means every imported input has been
+            // put into COPY_DEST by wgpu at least once. Force the screen-raster
+            // copy on the first call just like the sky and terrain inputs;
+            // otherwise trace() would incorrectly transition this COMMON
+            // resource from COPY_DEST even when reflections and GI start off.
+            let force_screen = super::should_copy_dxr_input(
+                self.targets.wgpu_tracked_copy_dst,
+                copy_screen_raster,
+            );
+            let force_sky =
+                super::should_copy_dxr_input(self.targets.wgpu_tracked_copy_dst, copy_sky_env);
+            let force_terrain =
+                super::should_copy_dxr_input(self.targets.wgpu_tracked_copy_dst, copy_terrain_map);
             let pairs = [
                 (src_pos, &self.targets.in_pos.texture, tw, th, true),
                 (src_norm, &self.targets.in_norm.texture, tw, th, true),
@@ -2547,7 +2569,7 @@ mod imp {
                     &self.targets.in_screen_raster.texture,
                     self.targets.screen_extent.0,
                     self.targets.screen_extent.1,
-                    copy_screen_raster,
+                    force_screen,
                 ),
                 (
                     src_sky_env,
@@ -2574,13 +2596,13 @@ mod imp {
                     depth_or_array_layers: 1,
                 };
                 encoder.copy_texture_to_texture(
-                    wgpu::ImageCopyTexture {
+                    wgpu::TexelCopyTextureInfo {
                         texture: src,
                         mip_level: 0,
                         origin: wgpu::Origin3d::ZERO,
                         aspect: wgpu::TextureAspect::All,
                     },
-                    wgpu::ImageCopyTexture {
+                    wgpu::TexelCopyTextureInfo {
                         texture: dst,
                         mip_level: 0,
                         origin: wgpu::Origin3d::ZERO,
@@ -2636,7 +2658,7 @@ mod imp {
             self.gc_retired();
             let prev_fence = self.ring.current_fence();
             let (new_scene, staging, build_fence, compacted_source) = Self::build_scene(
-                self.raw_device.as_mut_ptr(),
+                self.raw_device.as_mut_ptr() as *mut d12::ID3D12Device,
                 self.device5,
                 &mut self.ring,
                 &self.raw_queue,
@@ -2689,7 +2711,7 @@ mod imp {
                 return Ok(());
             }
 
-            let dev_ptr = self.raw_device.as_mut_ptr();
+            let dev_ptr = self.raw_device.as_mut_ptr() as *mut d12::ID3D12Device;
             let s = self.dyn_slot;
             self.dyn_slot = (self.dyn_slot + 1) % 3;
 
@@ -3004,7 +3026,7 @@ mod imp {
                 self.restir_reservoirs_enabled = reservoir_bytes <= device.limits().max_buffer_size;
                 self.restir_reservoirs = unsafe {
                     RawBuffer::create_with_category(
-                        self.raw_device.as_mut_ptr(),
+                        self.raw_device.as_mut_ptr() as *mut d12::ID3D12Device,
                         if self.restir_reservoirs_enabled {
                             reservoir_bytes.max(64)
                         } else {
@@ -3188,13 +3210,13 @@ mod imp {
                 let Some(dst) = dst_opt else { continue };
                 self.targets.wgpu_tracked_copy_src[idx] = true;
                 encoder.copy_texture_to_texture(
-                    wgpu::ImageCopyTexture {
+                    wgpu::TexelCopyTextureInfo {
                         texture: src,
                         mip_level: 0,
                         origin: wgpu::Origin3d::ZERO,
                         aspect: wgpu::TextureAspect::All,
                     },
-                    wgpu::ImageCopyTexture {
+                    wgpu::TexelCopyTextureInfo {
                         texture: dst,
                         mip_level: 0,
                         origin: wgpu::Origin3d::ZERO,
@@ -3205,6 +3227,25 @@ mod imp {
             }
             Ok(())
         }
+    }
+}
+
+#[cfg(test)]
+mod input_state_tracking_tests {
+    use super::should_copy_dxr_input;
+
+    #[test]
+    fn every_imported_input_is_initialized_before_shared_copy_state_is_set() {
+        // Screen raster can be unused on the first frame when both reflections
+        // and GI are disabled, but trace() still transitions all six inputs.
+        assert!(should_copy_dxr_input(false, false));
+        assert!(should_copy_dxr_input(false, true));
+    }
+
+    #[test]
+    fn optional_input_copy_can_be_skipped_after_it_has_a_tracked_state() {
+        assert!(!should_copy_dxr_input(true, false));
+        assert!(should_copy_dxr_input(true, true));
     }
 }
 

@@ -1424,8 +1424,9 @@ mod tests {
             span(12, 9., 11.),  // straddles the eye line
         ];
         // 10 degrees of vertical field at 25 units is +-2.19 around `y = 10`.
-        let matrix = Mat4::perspective_rh(10f32.to_radians(), 1., 0.1, 200.)
-            * Mat4::from_translation(Vec3::new(0., -10., 0.));
+        let matrix =
+            ::glam::camera::rh::proj::directx::perspective(10f32.to_radians(), 1., 0.1, 200.)
+                * Mat4::from_translation(Vec3::new(0., -10., 0.));
         // The lake surface is the `y = 0` plane, so the mirror is a plain flip.
         let flip = Mat4::from_scale(Vec3::new(1., -1., 1.));
         assert_eq!(
@@ -1454,8 +1455,13 @@ mod tests {
             bounds: [x - 32., -500., -32., x + 32., 2000., 32.],
         };
         let spans = [span(0, 0.), span(6, 5000.)];
-        let map = Mat4::orthographic_rh(256., -256., -256., 256., 20000., 1.)
-            * Mat4::look_to_rh(Vec3::new(0., 10000., 0.), Vec3::NEG_Y, Vec3::Z);
+        let map =
+            ::glam::camera::rh::proj::directx::orthographic(256., -256., -256., 256., 20000., 1.)
+                * ::glam::camera::rh::view::look_to_mat4(
+                    Vec3::new(0., 10000., 0.),
+                    Vec3::NEG_Y,
+                    Vec3::Z,
+                );
         assert_eq!(
             visible_runs(&spans, map),
             vec![(0, 6)],

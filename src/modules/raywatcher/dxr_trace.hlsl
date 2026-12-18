@@ -1005,6 +1005,39 @@ void restir_reuse_history(
     }
 }
 
+float4 dlss_material_guide(
+    float3 world_pos,
+    float3 view_dir,
+    float dist,
+    bool is_water,
+    uint opaque_offset,
+    uint tri_count
+) {
+    if (is_water) {
+        return float4(0.0, 0.0, 0.0, 0.0204);
+    }
+    Hit primary = closest_hit(params.eye.xyz, view_dir, 0.1, params.lens.y, opaque_offset, tri_count);
+    if (primary.index < tri_count
+        && abs(primary.t - dist) <= max(0.75, dist * 0.02)) {
+        Material material = material_of(primary.index);
+        float3 base_albedo = material.albedo.rgb;
+        float kind = tris[primary.index].a.w;
+        if (kind > 1.5 && kind < 2.5) {
+            base_albedo = sample_terrain_albedo(world_pos, base_albedo);
+        }
+        base_albedo = saturate(base_albedo);
+        float metallic = saturate(material.surface.y);
+        float3 diffuse = base_albedo * (1.0 - metallic);
+        float3 f0 = lerp(float3(0.04, 0.04, 0.04), base_albedo, metallic);
+        return float4(diffuse, saturate(luma(f0)));
+    }
+    if (primary.index == 0xfffffffeu) {
+        float3 terrain = sample_terrain_albedo(world_pos, float3(0.32, 0.36, 0.28));
+        return float4(terrain, 0.04);
+    }
+    return float4(0.5, 0.5, 0.5, 0.04);
+}
+
 [numthreads(8, 8, 1)] // Opt #13: square 8x8 tile for L1/wave64 coherence
 void trace_pass(uint3 id : SV_DispatchThreadID) {
     uint2 extent = uint2(uint(params.extents.x), uint(params.extents.y));
@@ -1029,7 +1062,7 @@ void trace_pass(uint3 id : SV_DispatchThreadID) {
         out_reflection[id.xy] = float4(0.0, 0.0, 0.0, 1.0);
         out_normals[id.xy] = float4(0.0, 1.0, 0.0, 1.0);
         if (params.point_light_meta.z > 0.5) {
-            out_albedo[id.xy] = float4(0.0, 0.0, 0.0, 0.04);
+            out_albedo[id.xy] = float4(0.0, 0.0, 0.0, 0.0);
         }
         restir_clear(reservoir_index);
         return;
@@ -1074,7 +1107,7 @@ void trace_pass(uint3 id : SV_DispatchThreadID) {
         out_reflection[id.xy] = float4(0.0, 0.0, 0.0, 1.0);
         out_normals[id.xy] = float4(normal, roughness);
         if (params.point_light_meta.z > 0.5) {
-            out_albedo[id.xy] = float4(raster_rgb, 0.0);
+            out_albedo[id.xy] = float4(0.0, 0.0, 0.0, 0.0204);
         }
         restir_clear(reservoir_index);
         return;
@@ -1142,7 +1175,7 @@ void trace_pass(uint3 id : SV_DispatchThreadID) {
         out_reflection[id.xy] = float4(0.0, 0.0, 0.0, 1.0);
         out_normals[id.xy] = float4(normal, roughness);
         if (params.point_light_meta.z > 0.5) {
-            out_albedo[id.xy] = float4(raster_rgb, roughness);
+            out_albedo[id.xy] = float4(0.5, 0.5, 0.5, 0.04);
         }
         restir_clear(reservoir_index);
         return;
@@ -2186,7 +2219,8 @@ void trace_pass(uint3 id : SV_DispatchThreadID) {
     out_reflection[id.xy] = float4(store_refl, avg_refl_dist / params.lens.y);
     out_normals[id.xy] = float4(normal, roughness);
     if (params.point_light_meta.z > 0.5) {
-        float spec_f0 = is_water ? 0.18 : (is_glossy_trim ? 0.06 : 0.02);
-        out_albedo[id.xy] = float4(raster_rgb, spec_f0);
+        out_albedo[id.xy] = dlss_material_guide(
+            world_pos, view_dir, dist, is_water, opaque_offset, tri_count
+        );
     }
 }

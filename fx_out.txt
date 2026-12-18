@@ -1,0 +1,26 @@
+
+running 15 tests
+test gfx_effect_gpu::tests::a_model_that_writes_depth_draws_before_the_sheets_in_its_layer ... ok
+test gfx_effect_gpu::tests::grouping_order_is_deterministic_without_a_device ... ok
+test gfx_effect_gpu::tests::priority_orders_elements_within_a_layer ... ok
+test gfx_effect_gpu::tests::the_shader_carries_the_motion_entry_point ... ok
+test gfx_effect_gpu::tests::gpu_effect_rejects_non_unorm_targets_and_reports_missing_textures ... ok
+test gfx_effect_gpu::tests::gpu_effect_fogs_every_slot_towards_its_own_fog_colour ... FAILED
+test gfx_effect_gpu::tests::gpu_effect_grows_buffers_when_a_burst_arrives ... ok
+test gfx_effect_gpu::tests::quad_vertex_colours_interpolate_across_the_cell ... ok
+test gfx_effect_gpu::tests::gpu_effect_applies_the_element_alpha_as_material_transparency ... ok
+test gfx_effect_gpu::tests::a_late_texture_replaces_the_placeholder_binding ... ok
+test gfx_effect_gpu::tests::gpu_effect_adds_the_model_blinn_term ... ok
+test gfx_effect_gpu::tests::a_failed_texture_renders_the_same_pixel_as_white ... ok
+test gfx_effect_gpu::tests::motion_publishes_the_sheets_own_vector_and_never_a_surface ... FAILED
+test gfx_effect_gpu::tests::gpu_effect_shades_a_model_mesh_against_the_directional_light ... ok
+test gfx_effect_gpu::tests::gpu_effect_batches_honour_blend_mode_layer_and_depth_test ... ok
+
+failures:
+
+failures:
+    gfx_effect_gpu::tests::gpu_effect_fogs_every_slot_towards_its_own_fog_colour
+    gfx_effect_gpu::tests::motion_publishes_the_sheets_own_vector_and_never_a_surface
+
+test result: FAILED. 13 passed; 2 failed; 0 ignored; 0 measured; 1971 filtered out; finished in 5.03s
+

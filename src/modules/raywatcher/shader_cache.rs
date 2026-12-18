@@ -30,7 +30,7 @@ fn cache_key(source: &str) -> [u8; 32] {
     let mut hash = Sha256::new();
     hash.update(b"Perfect-World-Explorer/Raywatcher/WGSL-to-SPIRV");
     hash.update(FORMAT_VERSION.to_le_bytes());
-    hash.update(b"naga-0.19.2/spv-1.0");
+    hash.update(b"naga-30.0.2/spv-1.0");
     hash.update((source.len() as u64).to_le_bytes());
     hash.update(source.as_bytes());
     hash.finalize().into()
@@ -104,7 +104,7 @@ fn decode(key: &[u8; 32], bytes: &[u8]) -> Option<Vec<u32>> {
 }
 
 fn validate_spirv(words: &[u32]) -> Result<(), String> {
-    // wgpu 0.19 parses ShaderSource::SpirV with this same Naga front end.
+    // wgpu 30 parses ShaderSource::SpirV with this same Naga front end.
     // Validate the emitted artifact before it reaches create_shader_module:
     // WGSL validation alone cannot catch a writer/reader round-trip mismatch.
     let options = naga::front::spv::Options::default();
@@ -128,8 +128,8 @@ pub(super) fn compile_wgsl_to_spirv(source: &str) -> Result<Vec<u32>, String> {
 }
 
 /// Produce an artifact only when it survives the same Naga SPIR-V import and
-/// validation that wgpu 0.19 performs for ShaderSource::SpirV. Some valid WGSL
-/// constructs currently emitted by Naga 0.19 do not survive this round trip;
+/// validation that wgpu 30 performs for ShaderSource::SpirV. Some valid WGSL
+/// constructs currently emitted by Naga 30 do not survive this round trip;
 /// those shaders must use the original WGSL source path instead.
 pub(super) fn compile_validated_wgsl_to_spirv(source: &str) -> Result<Vec<u32>, String> {
     let words = compile_wgsl_to_spirv(source)?;
@@ -245,6 +245,25 @@ fn store(key: &[u8; 32], words: &[u32]) {
             path.display()
         );
     }
+}
+
+/// Create a shader module from its original WGSL source without the optional
+/// WGSL -> SPIR-V -> Naga round trip.
+///
+/// Keep this path for shaders that define world positions, camera reprojection,
+/// depth reconstruction, or temporal history. Round-trip validation guarantees
+/// that SPIR-V is structurally valid, but does not prove pixel equivalence to
+/// the original WGSL on every backend. A coordinate-space mismatch here can
+/// corrupt every downstream shadow and reflection ray while still validating.
+pub(super) fn create_wgsl_shader_module(
+    device: &wgpu::Device,
+    label: &'static str,
+    source: &'static str,
+) -> wgpu::ShaderModule {
+    device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some(label),
+        source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(source)),
+    })
 }
 
 pub(super) fn create_shader_module(

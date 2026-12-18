@@ -31,14 +31,14 @@ fn main() {
     }));
     let instance = wgpu::Instance::default();
     let adapter = pollster::block_on(instance.request_adapter(&Default::default())).unwrap();
-    let (device, queue) = pollster::block_on(adapter.request_device(
-        &wgpu::DeviceDescriptor {
-            label: None,
-            required_features: wgpu::Features::empty(),
-            required_limits: wgpu::Limits::downlevel_defaults(),
-        },
-        None,
-    ))
+    let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+        label: None,
+        required_features: wgpu::Features::empty(),
+        required_limits: wgpu::Limits::downlevel_defaults(),
+        experimental_features: wgpu::ExperimentalFeatures::disabled(),
+        memory_hints: wgpu::MemoryHints::Performance,
+        trace: wgpu::Trace::Off,
+    }))
     .unwrap();
     let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some("encoded patterned glow fixture"),
@@ -68,22 +68,25 @@ fn main() {
             layout: None,
             vertex: wgpu::VertexState {
                 module: &shader,
-                entry_point: "vs",
+                entry_point: Some("vs"),
                 buffers: &[],
+                compilation_options: Default::default(),
             },
             fragment: Some(wgpu::FragmentState {
                 module: &shader,
-                entry_point: "fs",
+                entry_point: Some("fs"),
                 targets: &[Some(wgpu::ColorTargetState {
                     format: format.remove_srgb_suffix(),
                     blend: None,
                     write_mask: wgpu::ColorWrites::ALL,
                 })],
+                compilation_options: Default::default(),
             }),
             primitive: Default::default(),
             depth_stencil: None,
             multisample: Default::default(),
-            multiview: None,
+            multiview_mask: None,
+            cache: None,
         });
         for (w, h) in [(64u32, 64u32), (23, 19), (67, 61)] {
             let size = wgpu::Extent3d {
@@ -127,10 +130,12 @@ fn main() {
                             load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
                             store: wgpu::StoreOp::Store,
                         },
+                        depth_slice: None,
                     })],
                     depth_stencil_attachment: None,
                     timestamp_writes: None,
                     occlusion_query_set: None,
+                    multiview_mask: None,
                 });
                 pass.set_pipeline(&fixture_pipeline);
                 pass.draw(0..3, 0..1);
@@ -258,15 +263,15 @@ fn main() {
                         });
                         let mut encoder = device.create_command_encoder(&Default::default());
                         encoder.copy_texture_to_buffer(
-                            wgpu::ImageCopyTexture {
+                            wgpu::TexelCopyTextureInfo {
                                 texture: &target,
                                 mip_level: 0,
                                 origin: wgpu::Origin3d::ZERO,
                                 aspect: wgpu::TextureAspect::All,
                             },
-                            wgpu::ImageCopyBuffer {
+                            wgpu::TexelCopyBufferInfo {
                                 buffer: &buffer,
-                                layout: wgpu::ImageDataLayout {
+                                layout: wgpu::TexelCopyBufferLayout {
                                     offset: 0,
                                     bytes_per_row: Some(row),
                                     rows_per_image: Some(h),
@@ -278,9 +283,14 @@ fn main() {
                         let slice = buffer.slice(..);
                         let (tx, rx) = std::sync::mpsc::channel();
                         slice.map_async(wgpu::MapMode::Read, move |r| tx.send(r).unwrap());
-                        device.poll(wgpu::Maintain::Wait);
+                        device
+                            .poll(wgpu::PollType::Wait {
+                                submission_index: None,
+                                timeout: None,
+                            })
+                            .unwrap();
                         rx.recv().unwrap().unwrap();
-                        let pixels = slice.get_mapped_range();
+                        let pixels = slice.get_mapped_range().expect("mapped buffer range");
                         let input = if underwater {
                             image.underwater_warp(time)
                         } else {
