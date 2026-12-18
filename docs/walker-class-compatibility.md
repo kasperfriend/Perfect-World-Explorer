@@ -95,11 +95,19 @@ independently authenticated executable versions.
   present, Walker reads the client's INI as before. When absent, Walker starts
   from neutral customization values and the first body variant actually
   available in that client; this does not invent a preset or a catalogue.
+  Neutral customization sets every face slider to 128 (the native midpoint)
+  and every face colour to white (`0xffffffff`), as in the native
+  `LoadDefaultCustomizeData`. Zeroed sliders distorted the head mesh, and zero
+  face colours multiply the face shaders to black and produce black heads or
+  black facial features on new classes. Preset INIs are still read through
+  the native zero-slider + white-colour preset path.
+- **Default body design:** when `userdata/character/characterXX.ini` is absent
+  for an SD class, `default_design` falls back to the client's own
+  `userdata/character/lowpolydefault/characterXX.ini`. In 1.8.4 the root INIs
+  only cover the new classes; the classic classes have their defaults in the
+  low-poly folder.
   Neither a missing INI nor an INI body variant this client does not ship is
-  raised as a warning; both use the native neutral fallback silently. The
-  neutral face colours are white (`0xffffffff`), as in the native
-  `LoadDefaultCustomizeData`; zero face colours multiply the face shaders to
-  black and produce black heads or black facial features on new classes.
+  raised as a warning; both use the native neutral fallback silently.
 - **Head and face are independent capabilities:** a separate head SKI may be
   missing while face BON/SKI are present, or the entire separate face rig may
   be absent. Walker checks these assets independently. A missing separate head
@@ -191,9 +199,12 @@ independently authenticated executable versions.
   tables. v585's 437 MPPC sections and TALK_PROC also reach exact EOF; its
   Walker catalogue fields are decoded only for tables whose layouts were
   checked against the uploaded binary, while other lists remain opaque.
-  v340 and v531 still have no bundled Walker schema. Their new diagnostics
-  nevertheless confirm that all 22 mapped legacy body combinations can spawn;
-  this is separate from catalogue support.
+  v340 and v531 now also have bundled catalogue-prefix schemas: v340's
+  self-describing SizedLists records decode with the same verified prefix
+  fields as v585, and v531's MPPC rows are decompressed and decoded with the
+  same prefix fields (with its own MONSTER/NPC record strides). Their table
+  orders and field offsets were checked against the supplied binaries, so all
+  classes and gender rigs get real catalogue starters and item lists.
 - **Classes 12-17:** their names/races/gender restrictions remain metadata
   only in this Explorer. None of the supplied diagnostic sections reports a
   mapped body ECM/SKI for those IDs, so they are not exposed as spawnable
@@ -221,8 +232,10 @@ client. The fresh v268 SizedLists file also reaches exact EOF. v340's
 self-describing SizedLists stream reaches exact EOF across 382 unique blocks
 (IDs 1..383, missing ID 59) and 95,912 rows; v531's MPPC stream reaches exact
 EOF across 419 index/payload blocks and 106,113 indexed rows. Both terminate
-in correctly parsed TALK_PROC sections. v531's row payloads are not
-decompressed and the table-field schema remains unsupported.
+in correctly parsed TALK_PROC sections. Walker now decodes both revisions
+with a catalogue-prefix schema: v340 uses its serialized per-table strides,
+and v531 decompresses each MPPC row with its own record strides. Only the
+Walker-consumed prefix tables are decoded; unrelated tables stay opaque.
 
 v402 and v585 use MPPC-compressed record indexes and separate exporter
 control segments. For v402, and for the Walker-consumed catalogue tables in
@@ -236,6 +249,17 @@ explicit field mappings. These measurements validate the supplied binaries
 only; another regional client with the same header still requires its own
 fingerprint and walk. Body discovery does not depend on these tables: Walker
 checks the selected client's body ECM/SKI paths directly.
+
+A full catalogue inventory across the 12 clients found a few stale shipped
+references that are data gaps in the clients, not parser errors: five
+low-level weapon items (IDs 77, 2866, 2867, 4532, 4720) point at
+`长兵/棍杖/...` or `长鞭/...` paths whose models are absent from every archive
+(only `初始武器/木棍/木棍.ecm` exists for one of them), and the test/reserved
+mounts (ID 39206 and 58782/58783/61627-61630) point at absent `萌萌.ecm` and
+`北美骑宠预留` models. Nine Head-slot armor entries are native head overrides
+(their `realname` 铜盔/布巾 selects a head skin, not a body armor SKI), so they
+are not missing armor models. Walker keeps these gaps visible instead of
+substituting another model.
 
 
 ## Walker diagnostics report
@@ -341,15 +365,12 @@ all, and every starter armor SKI is found under `models2/players/装备/...`.
 
 ### Clients whose `elements.data` revision is not decoded
 
-`pw172_e340_t187` (`elements.data` v340) and `pw180_e531_t198` (v531) pass the
-structure-only probe but have no bundled field schema, so Walker loads their
-models without a catalogue. It still spawns every class and gender: when no
-catalogue armor item is usable, the starter loadout marks the slot as native
-default, and the assembly binds the class/gender default armor SKI from
-`models.pck` or, as in v340, from the moved `models2/players/装备/...` tree.
-Weapons stay empty for these two clients because a weapon model path can only
-come from `WEAPON_ESSENCE`; the Walker shows the catalogue warning instead of
-guessing an ID.
+`pw172_e340_t187` (`elements.data` v340) and `pw180_e531_t198` (v531) are now
+decoded with catalogue-prefix schemas alongside v402 and v585. Their weapons,
+armor, fashion, flights, mounts, face/hair and class tables populate the
+Walker item lists and starter loadouts; no ID or field is guessed outside the
+verified prefix tables. Models still load from the client's archive, with
+the `models2/players/装备/...` fallback where v340 moved that tree.
 
 ### Starter armor and default outfits
 
@@ -371,13 +392,18 @@ uses combined actions such as `火 -> 剑` while its `.smd` has no action of its
 own; the strict player/equipment path would reject the model and leave the
 character's hands empty. Body, face and armor assets stay strict.
 
-Hand-specific weapon hooks `CC_weapon1` (right) and `CC_weapon2` (left) take
-precedence over the generic `CC_weapon` hook: the Edgerunner sword/shield
-models put `CC_weapon` at the blade or shield centre while `CC_weapon1` /
-`CC_weapon2` sit at the grip. Psychic soulspheres are identified by the
-weapon's `CC_qiu` hook and the body's `HH_qiu` hook instead of a fixed
-subtype ID; the soulsphere attaches at body-root `HH_qiu` with its gendered
-stand/run/flight action set, which positions the orb beside the shoulder.
+Weapon attachment follows the native 1.8.4 `GetRight/LeftWeaponHookPos` and
+`GetRight/LeftWeaponOwnHookPos`. The weapon's own hook is always `CC_weapon`
+(with `CC_qiu` as the right-hand fallback); `CC_weapon1`/`CC_weapon2` are
+model GFX hooks, not attachment hooks. The body parent hook depends on the
+weapon major type: Nightshadow scythes (44879), Technician firearms (59831)
+and Edgerunner sword/shield sets (59830) attach the right hand to
+`HH_weapon`, and Edgerunner sword/shield attaches the left hand to
+`HH_weapondun`. Those body hooks offset the model's `CC_weapon` pivot so the
+handle lands at the hand. Psychic soulspheres are identified by the weapon's
+`CC_qiu` hook and the body's `HH_qiu` hook instead of a fixed subtype ID; the
+soulsphere attaches at body-root `HH_qiu` with its gendered stand/run/flight
+action set, which positions the orb beside the shoulder.
 
 ### SD/HD model switch
 
@@ -435,8 +461,7 @@ Measured result over `U:\PW`: 12 clients, 240 rigs, 951 armor skins, 0 assembly
 errors. 237 rigs wear all four armor slots. The three exceptions are authored
 default-armor gaps, not read errors: Wildwalker in v340 and v531 ships no
 default armor set, and Bard Female in v531 has three of the four. Every rig in
-the ten clients with a decoded catalogue carries a weapon; the 52 rigs of v340
-and v531 have none because their `elements.data` revision has no field schema.
+the 12 clients now has a decoded catalogue and carries a starter weapon.
 
 ### Headless read pass over the 12-client corpus
 

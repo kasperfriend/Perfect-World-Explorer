@@ -6,6 +6,7 @@ F|182|PW_1.5.5_v182|2|ID|0|4|I
 F|182|PW_1.5.5_v182|2|action_type|352|4|I
 T|182|PW_1.5.5_v182|3|WEAPON_ESSENCE|0|1556|F
 F|182|PW_1.5.5_v182|3|ID|0|4|I
+F|182|PW_1.5.5_v182|3|id_major_type|4|4|I
 F|182|PW_1.5.5_v182|3|id_sub_type|8|4|I
 F|182|PW_1.5.5_v182|3|Name|12|64|W
 F|182|PW_1.5.5_v182|3|file_model_right|80|128|S
@@ -397,6 +398,7 @@ F|183|PW_1.5.5_v183|2|ID|0|4|I
 F|183|PW_1.5.5_v183|2|action_type|352|4|I
 T|183|PW_1.5.5_v183|3|WEAPON_ESSENCE|0|1556|F
 F|183|PW_1.5.5_v183|3|ID|0|4|I
+F|183|PW_1.5.5_v183|3|id_major_type|4|4|I
 F|183|PW_1.5.5_v183|3|id_sub_type|8|4|I
 F|183|PW_1.5.5_v183|3|Name|12|64|W
 F|183|PW_1.5.5_v183|3|file_model_right|80|128|S
@@ -789,6 +791,7 @@ F|184|PW_1.5.5_v184|2|ID|0|4|I
 F|184|PW_1.5.5_v184|2|action_type|352|4|I
 T|184|PW_1.5.5_v184|3|WEAPON_ESSENCE|0|1556|F
 F|184|PW_1.5.5_v184|3|ID|0|4|I
+F|184|PW_1.5.5_v184|3|id_major_type|4|4|I
 F|184|PW_1.5.5_v184|3|id_sub_type|8|4|I
 F|184|PW_1.5.5_v184|3|Name|12|64|W
 F|184|PW_1.5.5_v184|3|file_model_right|80|128|S
@@ -1181,6 +1184,7 @@ F|190|PW_1.5.6_v190|2|ID|0|4|I
 F|190|PW_1.5.6_v190|2|action_type|352|4|I
 T|190|PW_1.5.6_v190|3|WEAPON_ESSENCE|0|1556|F
 F|190|PW_1.5.6_v190|3|ID|0|4|I
+F|190|PW_1.5.6_v190|3|id_major_type|4|4|I
 F|190|PW_1.5.6_v190|3|id_sub_type|8|4|I
 F|190|PW_1.5.6_v190|3|Name|12|64|W
 F|190|PW_1.5.6_v190|3|file_model_right|80|128|S

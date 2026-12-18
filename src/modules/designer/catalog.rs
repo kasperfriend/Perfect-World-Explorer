@@ -666,6 +666,7 @@ impl ArmorSlot {
 #[derive(Clone, Debug)]
 pub struct WeaponItem {
     pub id: u32,
+    pub major_type: u32,
     pub subtype: u32,
     pub name: String,
     pub right_model: String,
@@ -1027,6 +1028,7 @@ impl Catalog {
             let subtype = record_u32(record, "id_sub_type")?;
             catalog.weapons.push(WeaponItem {
                 id,
+                major_type: record_u32_or(record, "id_major_type", 0),
                 subtype,
                 name: record_text(record, "Name")?,
                 right_model: record_path(record, "file_model_right")?,
@@ -1518,6 +1520,7 @@ fn parse_record(section: usize, record: &[u8], catalog: &mut Catalog) -> Result<
             let subtype = u32_at(record, 4)?;
             catalog.weapons.push(WeaponItem {
                 id,
+                major_type: 0,
                 subtype,
                 name: wide(record, 12, 64),
                 right_model: path(record, 80, 128),
@@ -2551,6 +2554,7 @@ mod tests {
         catalog.weapons = vec![
             WeaponItem {
                 id: 900,
+                major_type: 1,
                 subtype: 1,
                 name: "Seeker starter".into(),
                 right_model: "models/weapon_seeker.ecm".into(),
@@ -2562,6 +2566,7 @@ mod tests {
             },
             WeaponItem {
                 id: 100,
+                major_type: 1,
                 subtype: 1,
                 name: "Too high level".into(),
                 right_model: "models/weapon_bad.ecm".into(),
@@ -2573,6 +2578,7 @@ mod tests {
             },
             WeaponItem {
                 id: 101,
+                major_type: 1,
                 subtype: 1,
                 name: "Wrong class".into(),
                 right_model: "models/weapon_wrong.ecm".into(),

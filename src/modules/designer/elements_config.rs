@@ -563,6 +563,15 @@ fn parse_with_layout(bytes: &[u8], layout: &Layout) -> Result<ParsedTables, Stri
         let context = format!("table {} ({})", table.index, table.name);
         offset = advance(bytes, offset, 1, table.skip_bytes)
             .map_err(|error| format!("{context} padding: {error}"))?;
+        if layout.read_mode == ReadMode::SizedLists
+            && !matches!(table.kind, TableKind::Special20 | TableKind::Special100)
+        {
+            // Sized-list exports can place opaque exporter segments between
+            // table blocks, for example before the SKILLTOME tables. Special
+            // blocks start with their own tag and are handled below.
+            offset = skip_exporter_segments(bytes, offset)
+                .map_err(|error| format!("{context} exporter segment: {error}"))?;
+        }
         match table.kind {
             TableKind::HeaderControl => {
                 offset = skip_header_control(bytes, offset, layout.read_mode)
@@ -1655,13 +1664,15 @@ mod tests {
 
     #[test]
     fn reports_the_real_bundled_schema_coverage() {
-        for version in [7, 10, 12, 13, 27, 70, 85, 127, 156, 159, 268, 402, 585] {
+        for version in [
+            7, 10, 12, 13, 27, 70, 85, 127, 156, 159, 268, 340, 402, 531, 585,
+        ] {
             assert!(
                 has_bundled_layout(version),
                 "expected bundled schema for v{version}"
             );
         }
-        for version in [340, 531, 999] {
+        for version in [999] {
             assert!(
                 !has_bundled_layout(version),
                 "unexpected bundled schema for v{version}"

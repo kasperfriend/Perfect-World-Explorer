@@ -63,33 +63,48 @@ pub struct WeaponModel {
     pub state_actions: bool,
 }
 
-/// Native `CECPlayer::GetRightWeaponHookPos`: Psychic soulspheres hang from
-/// HH_qiu rather than the ordinary right-hand weapon hook. Later clients
-/// changed the soulsphere subtype record, so identify it by the weapon's own
-/// CC_qiu hook instead of a fixed subtype ID.
+/// Native 1.8.4 `CECPlayer::GetRightWeaponHookPos` /
+/// `GetLeftWeaponHookPos`. Psychic soulspheres hang from HH_qiu, and three
+/// newer weapon families use the dedicated body hooks whose offsets match
+/// their models' CC_weapon pivot: Nightshadow scythes (major 44879),
+/// Technician firearms (major 59831) and Edgerunner sword/shield sets
+/// (major 59830, with HH_weapondun on the left). Later clients changed the
+/// soulsphere subtype record, so identify it by the weapon's own CC_qiu hook
+/// instead of a fixed subtype ID.
 fn weapon_parent_hook(
     class: Class,
+    major_type: u32,
     soulsphere: bool,
     right: bool,
     ordinary: &'static str,
 ) -> &'static str {
-    if right && class == Class::Psychic && soulsphere {
-        "HH_qiu"
+    if right {
+        if class == Class::Psychic && soulsphere {
+            "HH_qiu"
+        } else if matches!(
+            (class, major_type),
+            (Class::Duskblade | Class::Stormbringer, 44879)
+                | (Class::Technician, 59831)
+                | (Class::Edgerunner, 59830)
+        ) {
+            "HH_weapon"
+        } else {
+            ordinary
+        }
+    } else if class == Class::Edgerunner && major_type == 59830 {
+        "HH_weapondun"
     } else {
         ordinary
     }
 }
 
-/// Native `GetRight/LeftWeaponOwnHookPos`. Hand-specific hooks take precedence:
-/// later sword/shield models carry CC_weapon1/CC_weapon2 at the grip while the
-/// generic CC_weapon points at the blade centre. Only a right-hand soulsphere
-/// falls back to CC_qiu.
+/// Native `GetRight/LeftWeaponOwnHookPos` only ever returns CC_weapon, with a
+/// CC_qiu fallback for the right hand. CC_weapon1/CC_weapon2 are model GFX
+/// hooks, not native attachment hooks: the body HH_weapon/HH_weapondun offsets
+/// place the model's CC_weapon pivot at the grip.
 fn weapon_child_hook(right: bool, hooks: &[&str]) -> Option<&'static str> {
     let has_hook = |name: &str| hooks.contains(&name);
-    let hand_hook = if right { "CC_weapon1" } else { "CC_weapon2" };
-    if has_hook(hand_hook) {
-        Some(hand_hook)
-    } else if has_hook("CC_weapon") {
+    if has_hook("CC_weapon") {
         Some("CC_weapon")
     } else if right && has_hook("CC_qiu") {
         Some("CC_qiu")
@@ -599,9 +614,26 @@ impl Character {
                     && hook_names.contains(&"CC_qiu")
                     && body.skeleton.hooks.iter().any(|hook| hook.name == "HH_qiu");
                 let child_hook = weapon_child_hook(right, &hook_names);
+                let special_hook = weapon_parent_hook(
+                    design.class,
+                    weapon.major_type,
+                    soulsphere,
+                    right,
+                    ordinary_hook,
+                );
+                let hook = if body
+                    .skeleton
+                    .hooks
+                    .iter()
+                    .any(|hook| hook.name == special_hook)
+                {
+                    special_hook
+                } else {
+                    ordinary_hook
+                };
                 weapons.push(WeaponModel {
                     asset,
-                    hook: weapon_parent_hook(design.class, soulsphere, right, ordinary_hook),
+                    hook,
                     child_hook,
                     state_actions: soulsphere,
                 });
@@ -2191,35 +2223,75 @@ mod tests {
     }
 
     #[test]
-    fn psychic_soulsphere_uses_native_qiu_parent_hook() {
+    fn weapon_parent_hook_matches_native_class_special_cases() {
         assert_eq!(
-            weapon_parent_hook(Class::Psychic, true, true, "HH_righthandweapon"),
+            weapon_parent_hook(Class::Psychic, 0, true, true, "HH_righthandweapon"),
             "HH_qiu"
         );
         assert_eq!(
-            weapon_parent_hook(Class::Psychic, false, true, "HH_righthandweapon"),
+            weapon_parent_hook(Class::Psychic, 0, false, true, "HH_righthandweapon"),
             "HH_righthandweapon"
         );
         assert_eq!(
-            weapon_parent_hook(Class::Wizard, true, true, "HH_righthandweapon"),
+            weapon_parent_hook(Class::Wizard, 0, true, true, "HH_righthandweapon"),
             "HH_righthandweapon"
         );
         assert_eq!(
-            weapon_parent_hook(Class::Psychic, true, false, "HH_lefthandweapon"),
+            weapon_parent_hook(Class::Psychic, 0, true, false, "HH_lefthandweapon"),
             "HH_lefthandweapon"
+        );
+        for class in [Class::Duskblade, Class::Stormbringer] {
+            assert_eq!(
+                weapon_parent_hook(class, 44879, false, true, "HH_righthandweapon"),
+                "HH_weapon"
+            );
+            assert_eq!(
+                weapon_parent_hook(class, 44878, false, true, "HH_righthandweapon"),
+                "HH_righthandweapon"
+            );
+        }
+        assert_eq!(
+            weapon_parent_hook(Class::Technician, 59831, false, true, "HH_righthandweapon"),
+            "HH_weapon"
+        );
+        assert_eq!(
+            weapon_parent_hook(Class::Technician, 1, false, true, "HH_righthandweapon"),
+            "HH_righthandweapon"
+        );
+        assert_eq!(
+            weapon_parent_hook(Class::Edgerunner, 59830, false, true, "HH_righthandweapon"),
+            "HH_weapon"
+        );
+        assert_eq!(
+            weapon_parent_hook(Class::Edgerunner, 59830, false, false, "HH_lefthandweapon"),
+            "HH_weapondun"
+        );
+        assert_eq!(
+            weapon_parent_hook(Class::Edgerunner, 1, false, true, "HH_righthandweapon"),
+            "HH_righthandweapon"
+        );
+        assert_eq!(
+            weapon_parent_hook(Class::Edgerunner, 1, false, false, "HH_lefthandweapon"),
+            "HH_lefthandweapon"
+        );
+        assert_eq!(
+            weapon_parent_hook(Class::Wizard, 59830, false, true, "HH_righthandweapon"),
+            "HH_righthandweapon"
         );
     }
 
     #[test]
-    fn weapon_child_hook_prefers_hand_specific_hooks() {
+    fn weapon_child_hook_uses_native_cc_weapon_not_gfx_hand_hooks() {
         let sword = ["CC_weapon", "CC_weapon1"];
         let shield = ["CC_weapon", "CC_weapon2"];
         let plain = ["CC_weapon"];
         let qi = ["CC_qiu"];
-        assert_eq!(weapon_child_hook(true, &sword), Some("CC_weapon1"));
-        assert_eq!(weapon_child_hook(false, &shield), Some("CC_weapon2"));
+        assert_eq!(weapon_child_hook(true, &sword), Some("CC_weapon"));
+        assert_eq!(weapon_child_hook(false, &shield), Some("CC_weapon"));
         assert_eq!(weapon_child_hook(true, &plain), Some("CC_weapon"));
         assert_eq!(weapon_child_hook(false, &plain), Some("CC_weapon"));
+        assert_eq!(weapon_child_hook(true, &["CC_weapon1"]), None);
+        assert_eq!(weapon_child_hook(false, &["CC_weapon2"]), None);
         assert_eq!(weapon_child_hook(true, &qi), Some("CC_qiu"));
         assert_eq!(weapon_child_hook(false, &qi), None);
         assert_eq!(weapon_child_hook(true, &[]), None);

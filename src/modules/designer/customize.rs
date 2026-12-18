@@ -123,20 +123,124 @@ pub struct PlayerCustomize {
     pub leg_width: u8,
     pub breast_scale: u8,
 }
+impl FaceCustomize {
+    /// Native `LoadDefaultCustomizeData` neutral face: every slider is centred
+    /// at 128 (a zero slider collapses or offsets the face bones) and every
+    /// colour is white (zero multiplies the face shaders to black).
+    pub fn neutral() -> Self {
+        Self {
+            scale_up: 128,
+            scale_middle: 128,
+            scale_down: 128,
+            id_face_shape1: 0,
+            id_face_shape2: 0,
+            blend_face_shape: 128,
+            scale_face_h: 128,
+            scale_face_v: 128,
+            id_face_tex: 0,
+            id_faling_skin: 0,
+            id_faling_tex: 0,
+            offset_forehead_h: 128,
+            offset_forehead_v: 128,
+            offset_forehead_z: 128,
+            rotate_forehead: 128,
+            scale_forehead: 128,
+            offset_yoke_bone_h: 128,
+            offset_yoke_bone_v: 128,
+            offset_yoke_bone_z: 128,
+            rotate_yoke_bone: 128,
+            scale_yoke_bone: 128,
+            offset_cheek_h: 128,
+            offset_cheek_v: 128,
+            offset_cheek_z: 128,
+            scale_cheek: 128,
+            offset_chain_v: 128,
+            offset_chain_z: 128,
+            rotate_chain: 128,
+            scale_chain_h: 128,
+            offset_jaw_h: 128,
+            offset_jaw_v: 128,
+            offset_jaw_z: 128,
+            scale_jaw_special: 128,
+            scale_jaw_h: 128,
+            scale_jaw_v: 128,
+            id_third_eye: 0,
+            id_eye_base_tex: 0,
+            id_eye_high_tex: 0,
+            id_eye_ball_tex: 0,
+            id_eye_shape: 0,
+            scale_eye_h: 128,
+            scale_eye_v: 128,
+            rotate_eye: 128,
+            offset_eye_h: 128,
+            offset_eye_v: 128,
+            offset_eye_z: 128,
+            scale_eye_ball: 128,
+            scale_eye_h2: 128,
+            scale_eye_v2: 128,
+            rotate_eye2: 128,
+            offset_eye_h2: 128,
+            offset_eye_v2: 128,
+            offset_eye_z2: 128,
+            scale_eye_ball2: 128,
+            id_brow_tex: 0,
+            id_brow_shape: 0,
+            scale_brow_h: 128,
+            scale_brow_v: 128,
+            rotate_brow: 128,
+            offset_brow_h: 128,
+            offset_brow_v: 128,
+            offset_brow_z: 128,
+            scale_brow_h2: 128,
+            scale_brow_v2: 128,
+            rotate_brow2: 128,
+            offset_brow_h2: 128,
+            offset_brow_v2: 128,
+            offset_brow_z2: 128,
+            id_nose_tex: 0,
+            id_nose_tip_shape: 0,
+            scale_nose_tip_h: 128,
+            scale_nose_tip_v: 128,
+            scale_nose_tip_z: 128,
+            offset_nose_tip_v: 128,
+            id_nose_bridge_shape: 0,
+            scale_bridge_tip_h: 128,
+            offset_bridge_tip_z: 128,
+            id_mouth_up_lip_line: 0,
+            id_mouth_mid_lip_line: 0,
+            id_mouth_down_lip_line: 0,
+            thick_up_lip: 128,
+            thick_down_lip: 128,
+            scale_mouth_h: 128,
+            offset_mouth_v: 128,
+            offset_mouth_z: 128,
+            id_mouth_tex: 0,
+            offset_corner_of_mouth_special: 128,
+            scale_mouth_h2: 128,
+            offset_corner_of_mouth_special2: 128,
+            id_ear_shape: 0,
+            scale_ear: 128,
+            offset_ear_v: 128,
+            id_hair_model: 0,
+            id_hair_tex: 0,
+            id_moustache_tex: 0,
+            id_moustache_skin: 0,
+            id_goatee_tex: 0,
+            color_hair: u32::MAX,
+            color_face: u32::MAX,
+            color_eye: u32::MAX,
+            color_brow: u32::MAX,
+            color_mouth: u32::MAX,
+            color_eye_ball: u32::MAX,
+            color_moustache: u32::MAX,
+        }
+    }
+}
+
 impl Default for PlayerCustomize {
     fn default() -> Self {
-        let mut face = FaceCustomize::default();
-        // Native LoadDefaultCustomizeData starts from white skin and face
-        // colours. A zero colour multiplies every face shader to black.
-        face.color_hair = u32::MAX;
-        face.color_face = u32::MAX;
-        face.color_eye = u32::MAX;
-        face.color_brow = u32::MAX;
-        face.color_mouth = u32::MAX;
-        face.color_eye_ball = u32::MAX;
-        face.color_moustache = u32::MAX;
         Self {
-            face,
+            face: FaceCustomize::neutral(),
             body_id: 0,
             color_body: u32::MAX,
             head_scale: 128,
@@ -257,6 +361,16 @@ impl CharacterDesign {
         // CDlgCustomizePre::LoadCustomizeData starts with a zeroed structure,
         // unlike LoadDefaultCustomizeData's neutral body scales/white skin.
         let mut preset = PlayerCustomize {
+            face: FaceCustomize {
+                color_hair: u32::MAX,
+                color_face: u32::MAX,
+                color_eye: u32::MAX,
+                color_brow: u32::MAX,
+                color_mouth: u32::MAX,
+                color_eye_ball: u32::MAX,
+                color_moustache: u32::MAX,
+                ..FaceCustomize::default()
+            },
             color_body: 0,
             head_scale: 0,
             up_scale: 0,

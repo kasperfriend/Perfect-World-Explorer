@@ -206,8 +206,18 @@ impl Assets {
         // userdata INIs. The native defaults are neutral values, so retain the
         // actual client rig and use those values instead of rejecting it.
         let path = class.default_ini(gender);
+        let classic_default = format!(
+            "userdata/character/lowpolydefault/character{}{}.ini",
+            class.index(),
+            gender.index()
+        );
         let default_bytes = if self.contains(&path) {
             Some(self.read(&path)?)
+        } else if !self.rig_is_hd(class, gender) && self.contains(&classic_default) {
+            // Newer clients keep the per-class classic defaults in
+            // lowpolydefault/ and only ship root character INIs for user or
+            // newer-class records.
+            Some(self.read(&classic_default)?)
         } else {
             None
         };
