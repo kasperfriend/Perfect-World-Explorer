@@ -259,17 +259,29 @@ fn vs(@builtin(vertex_index) idx: u32) -> VOut {
 }
 
 struct FOut {
+    color: vec4<f32>,
+    depth: f32,
+    normals: vec4<f32>,
+    diffuse_albedo: vec4<f32>,
+    specular_albedo: vec4<f32>,
+    hit_distance: f32,
+    motion: vec4<f32>,
+};
+
+struct FOutPrimary {
     @location(0) color: vec4<f32>,
     @location(1) depth: f32,
     @location(2) normals: vec4<f32>,
     @location(3) diffuse_albedo: vec4<f32>,
-    @location(4) specular_albedo: vec4<f32>,
-    @location(5) hit_distance: f32,
-    @location(6) motion: vec4<f32>,
 };
 
-@fragment
-fn fs(i: VOut) -> FOut {
+struct FOutSecondary {
+    @location(0) specular_albedo: vec4<f32>,
+    @location(1) hit_distance: f32,
+    @location(2) motion: vec4<f32>,
+};
+
+fn eval_prep(i: VOut) -> FOut {
     let depth_dim = vec2<f32>(textureDimensions(src_depth));
     let input_dim = vec2<f32>(textureDimensions(src_colour));
     let mv_scale = input_dim / depth_dim;
@@ -372,6 +384,27 @@ fn fs(i: VOut) -> FOut {
         is_water && prep_u.guide_flags.x > 0.5,
     );
     out.motion = vec4<f32>(mv_px, 0.0, 0.0);
+    return out;
+}
+
+@fragment
+fn fs_primary(i: VOut) -> FOutPrimary {
+    let full = eval_prep(i);
+    var out: FOutPrimary;
+    out.color = full.color;
+    out.depth = full.depth;
+    out.normals = full.normals;
+    out.diffuse_albedo = full.diffuse_albedo;
+    return out;
+}
+
+@fragment
+fn fs_secondary(i: VOut) -> FOutSecondary {
+    let full = eval_prep(i);
+    var out: FOutSecondary;
+    out.specular_albedo = full.specular_albedo;
+    out.hit_distance = full.hit_distance;
+    out.motion = full.motion;
     return out;
 }
 "#;
@@ -559,7 +592,10 @@ mod dlss_rr {
 
     struct PrepPipeline {
         layout: wgpu::BindGroupLayout,
-        pipeline: wgpu::RenderPipeline,
+        // Split the 7 MRT outputs (44 bytes/sample total) into two passes of
+        // 28 and 16 bytes/sample so both stay under wgpu's 32-byte limit.
+        pipeline_primary: wgpu::RenderPipeline,
+        pipeline_secondary: wgpu::RenderPipeline,
         sampler: wgpu::Sampler,
         flags_buf: crate::mem_stats::TrackedGpuBuffer,
     }
@@ -634,35 +670,49 @@ mod dlss_rr {
                     write_mask: wgpu::ColorWrites::ALL,
                 })
             };
-            let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some("raywatcher dlss-rr prep"),
-                layout: Some(&pl),
-                vertex: wgpu::VertexState {
-                    module: &module,
-                    entry_point: Some("vs"),
-                    buffers: &[],
-                    compilation_options: Default::default(),
-                },
-                fragment: Some(wgpu::FragmentState {
-                    module: &module,
-                    entry_point: Some("fs"),
-                    targets: &[
-                        target(wgpu::TextureFormat::Rgba16Float),
-                        target(wgpu::TextureFormat::R32Float),
-                        target(wgpu::TextureFormat::Rgba16Float),
-                        target(wgpu::TextureFormat::Rgba16Float),
-                        target(wgpu::TextureFormat::Rgba16Float),
-                        target(wgpu::TextureFormat::R32Float),
-                        target(wgpu::TextureFormat::Rg16Float),
-                    ],
-                    compilation_options: Default::default(),
-                }),
-                primitive: wgpu::PrimitiveState::default(),
-                depth_stencil: None,
-                multisample: wgpu::MultisampleState::default(),
-                multiview_mask: None,
-                cache: None,
-            });
+            let make_pipeline =
+                |label: &str, entry_point: &str, targets: &[Option<wgpu::ColorTargetState>]| {
+                    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                        label: Some(label),
+                        layout: Some(&pl),
+                        vertex: wgpu::VertexState {
+                            module: &module,
+                            entry_point: Some("vs"),
+                            buffers: &[],
+                            compilation_options: Default::default(),
+                        },
+                        fragment: Some(wgpu::FragmentState {
+                            module: &module,
+                            entry_point: Some(entry_point),
+                            targets,
+                            compilation_options: Default::default(),
+                        }),
+                        primitive: wgpu::PrimitiveState::default(),
+                        depth_stencil: None,
+                        multisample: wgpu::MultisampleState::default(),
+                        multiview_mask: None,
+                        cache: None,
+                    })
+                };
+            let pipeline_primary = make_pipeline(
+                "raywatcher dlss-rr prep primary",
+                "fs_primary",
+                &[
+                    target(wgpu::TextureFormat::Rgba16Float),
+                    target(wgpu::TextureFormat::R32Float),
+                    target(wgpu::TextureFormat::Rgba16Float),
+                    target(wgpu::TextureFormat::Rgba16Float),
+                ],
+            );
+            let pipeline_secondary = make_pipeline(
+                "raywatcher dlss-rr prep secondary",
+                "fs_secondary",
+                &[
+                    target(wgpu::TextureFormat::Rgba16Float),
+                    target(wgpu::TextureFormat::R32Float),
+                    target(wgpu::TextureFormat::Rg16Float),
+                ],
+            );
             let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
                 label: Some("raywatcher dlss-rr linear"),
                 mag_filter: wgpu::FilterMode::Linear,
@@ -680,7 +730,8 @@ mod dlss_rr {
             );
             Self {
                 layout,
-                pipeline,
+                pipeline_primary,
+                pipeline_secondary,
                 sampler,
                 flags_buf,
             }
@@ -1403,12 +1454,26 @@ mod dlss_rr {
             }
             {
                 let mut rp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some("raywatcher dlss-rr prep"),
+                    label: Some("raywatcher dlss-rr prep primary"),
                     color_attachments: &[
                         attach(&self.natives.color_view),
                         attach(&self.natives.depth_view),
                         attach(&self.natives.normals_view),
                         attach(&self.natives.diffuse_view),
+                    ],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+                rp.set_pipeline(&self.prep.pipeline_primary);
+                rp.set_bind_group(0, Some(&*bg), &[]);
+                rp.draw(0..3, 0..1);
+            }
+            {
+                let mut rp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("raywatcher dlss-rr prep secondary"),
+                    color_attachments: &[
                         attach(&self.natives.specular_view),
                         attach(&self.natives.specular_hit_distance_view),
                         attach(&self.natives.mv_view),
@@ -1418,7 +1483,7 @@ mod dlss_rr {
                     occlusion_query_set: None,
                     multiview_mask: None,
                 });
-                rp.set_pipeline(&self.prep.pipeline);
+                rp.set_pipeline(&self.prep.pipeline_secondary);
                 rp.set_bind_group(0, Some(&*bg), &[]);
                 rp.draw(0..3, 0..1);
             }

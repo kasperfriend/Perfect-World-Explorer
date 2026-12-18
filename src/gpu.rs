@@ -9804,6 +9804,12 @@ async fn adapter(
     required_limits.max_buffer_size = adapter_limits
         .max_buffer_size
         .max(required_limits.max_buffer_size);
+    required_limits.max_color_attachments = adapter_limits
+        .max_color_attachments
+        .max(required_limits.max_color_attachments);
+    required_limits.max_color_attachment_bytes_per_sample = adapter_limits
+        .max_color_attachment_bytes_per_sample
+        .max(required_limits.max_color_attachment_bytes_per_sample);
     let (d, q) = a
         .request_device(&wgpu::DeviceDescriptor {
             label: None,
@@ -9827,10 +9833,14 @@ async fn adapter(
     // especially important on D3D12, where an allocation failure can
     // otherwise surface only as a generic resource-creation error.
     d.set_device_lost_callback(|reason, message| {
-        eprintln!("[WGPU] DEVICE LOST reason={reason:?} message={message}");
+        let msg = format!("[WGPU] DEVICE LOST reason={reason:?} message={message}");
+        eprintln!("{msg}");
+        crate::diagnostics::session(msg);
     });
     d.on_uncaptured_error(std::sync::Arc::new(|error| {
-        eprintln!("[WGPU] UNCAPTURED ERROR {error:?}");
+        let msg = format!("[WGPU] UNCAPTURED ERROR {error:?}");
+        eprintln!("{msg}");
+        crate::diagnostics::session(msg);
     }));
 
     Ok((a, d, q))
