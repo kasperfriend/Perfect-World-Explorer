@@ -381,6 +381,11 @@ pub fn prepare_trees_for_scene(
                     tree_type_count
                 );
                 let padded = LEGACY_BRIDGE_TREE_TYPES;
+                // The first extraction already created `data`; clear it before
+                // writing the padded 59-type table into the same temporary
+                // folder, because extract_for_scene refuses an existing path.
+                fs::remove_dir_all(&data)
+                    .map_err(|e| format!("Cannot reset temporary tree source folder: {e}"))?;
                 crate::tree_source::extract_for_scene(element, scene_path, &data, padded)?;
                 let legacy = Command::new(&helper)
                     .arg(element.join("speedtreert.dll"))

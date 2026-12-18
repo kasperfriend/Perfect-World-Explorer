@@ -16,7 +16,7 @@ use crate::{
             Character as Assembly, CharacterMeshes, CharacterPose, TravelAnimation, TravelState,
         },
         assets::Assets,
-        catalog::{ArmorSlot, Class, FlightMode, Gender},
+        catalog::{class_mask_allows_id, ArmorSlot, Class, FlightMode, Gender},
         customize::CharacterDesign,
     },
 };
@@ -223,6 +223,16 @@ impl MountActionSet {
     }
 }
 
+fn find_action_index(actions: &[ecmodel::Action], name: &str) -> Option<usize> {
+    actions
+        .iter()
+        .position(|action| action.name == name)
+        .or_else(|| {
+            let prefixed = format!("ex_{name}");
+            actions.iter().position(|action| action.name == prefixed)
+        })
+}
+
 fn resolve_action(
     combined: &[ecmodel::CombinedAction],
     actions: &[ecmodel::Action],
@@ -234,9 +244,9 @@ fn resolve_action(
         let [base] = combined.bases.as_slice() else {
             return None;
         };
-        return actions.iter().position(|action| action.name == base.name);
+        return find_action_index(actions, &base.name);
     }
-    actions.iter().position(|action| action.name == wanted)
+    find_action_index(actions, wanted)
 }
 
 fn find_action(
@@ -735,12 +745,18 @@ fn starter_loadout(class: Class) -> (u32, [u32; 4]) {
         Assassin => 26331,                    // Bonerazor (Assassin-only record)
         Psychic => 26332,                     // Lesser Soulsphere (Psychic-only record)
         Wizard | Venomancer | Cleric => 2251, // Wand
+        // Classes added after 1.5.2 have no verified PW142 starter record, so
+        // the client's own catalogue supplies the lowest compatible item.
+        Seeker | Mystic | Duskblade | Stormbringer | Technician | Edgerunner | Wildwalker
+        | Bard | BloodSpirit => 0,
     };
     // Heavy, light, and arcane armor respectively: upper, wrist, lower, foot.
     let armor = match class {
         Blademaster | Barbarian => [8451, 8535, 8456, 8459],
         Archer | Assassin => [8453, 8536, 8457, 8460],
         Wizard | Psychic | Venomancer | Cleric => [8455, 8537, 8458, 8461],
+        Seeker | Mystic | Duskblade | Stormbringer | Technician | Edgerunner | Wildwalker
+        | Bard | BloodSpirit => [0; 4],
     };
     (weapon, armor)
 }
@@ -748,56 +764,164 @@ fn starter_loadout(class: Class) -> (u32, [u32; 4]) {
 /// Deterministic Walker preview equipment selected from authentic item-level-0
 /// weapons and level-1 armor in `elements.data`. This is an Explorer loadout,
 /// not a claim to have recovered the server's new-character grant table.
+/// Deterministic Walker preview equipment selected from authentic first-level
+/// weapons and armor in the loaded client's own `elements.data` catalogue.
+/// Preferred IDs preserve the inspected PW142 loadout; other supported classes
+/// and client revisions fall back to the lowest-ID compatible native records.
+/// This is an Explorer loadout, not the server's new-character grant table.
 pub(super) fn starter_design(
     assets: &mut Assets,
     class: Class,
     gender: Gender,
 ) -> Result<CharacterDesign, String> {
-    let (weapon, armor) = starter_loadout(class);
-    let weapon_record = assets
-        .catalog
-        .weapon(weapon)
-        .ok_or_else(|| format!("starter weapon {weapon} is absent from elements.data"))?;
-    if weapon_record.item_level != 0
-        || weapon_record.required_level != 1
-        || weapon_record.class_mask & class.bit() == 0
-    {
-        return Err(format!(
-            "starter weapon {weapon} is not an allowed level-1, item-level-0 weapon for {}",
-            class.name()
-        ));
-    }
-
     let mut design = assets.default_design(class, gender)?;
-    design.equipment.weapon = weapon;
+    let (preferred_weapon, preferred_armor) = starter_loadout(class);
+
+    // Item level 0 is the preferred starter set, but a client can ship its only
+    // level-0 class weapon with a stale model, so item level 1 is the fallback.
+    let meets_weapon_rules = |item: &crate::modules::designer::catalog::WeaponItem| {
+        item.id != 0
+            && item.required_level == 1
+            && item.item_level <= 1
+            && class_mask_allows_id(item.class_mask, class.index() as u32)
+            && !item.right_model.is_empty()
+            && item.right_model != "0"
+    };
+    let mut weapon_candidates = Vec::new();
+    if let Some(item) = assets.catalog.weapon(preferred_weapon) {
+        if meets_weapon_rules(item) {
+            weapon_candidates.push(item.id);
+        }
+    }
+    let mut catalogue_weapons = assets
+        .catalog
+        .weapons
+        .iter()
+        .filter(|item| {
+            item.required_level == 1
+                && item.item_level <= 1
+                && class_mask_allows_id(item.class_mask, class.index() as u32)
+                && !item.right_model.is_empty()
+                && item.right_model != "0"
+        })
+        .map(|item| (item.item_level, item.id))
+        .collect::<Vec<_>>();
+    catalogue_weapons.sort_unstable();
+    catalogue_weapons.dedup();
+    weapon_candidates.extend(catalogue_weapons.into_iter().map(|(_, id)| id));
+    // A catalogue record can point at an ECM whose SMD action is stale; keep
+    // testing candidates until one fully loads, as the Walker otherwise spawns
+    // a character the assembler cannot build.
+    let mut validated_weapons = std::collections::HashSet::new();
+    let mut weapon_id = 0;
+    for id in weapon_candidates {
+        if !validated_weapons.insert(id) {
+            continue;
+        }
+        let Some(item) = assets.catalog.weapon(id).cloned() else {
+            continue;
+        };
+        if !meets_weapon_rules(&item) || !assets.contains(&item.right_model) {
+            continue;
+        }
+        if crate::model_asset::ModelAsset::load_tolerant_with(&item.right_model, |path| {
+            assets.read(path)
+        })
+        .is_ok()
+        {
+            weapon_id = id;
+            break;
+        }
+    }
+    design.equipment.weapon = weapon_id;
     design.equipment.fashion_mode = false;
-    for (slot, id) in [
+
+    for (index, slot) in [
         ArmorSlot::Upper,
         ArmorSlot::Wrist,
         ArmorSlot::Lower,
         ArmorSlot::Foot,
     ]
     .into_iter()
-    .zip(armor)
+    .enumerate()
     {
-        let item = assets
-            .catalog
-            .armor_item(id)
-            .ok_or_else(|| format!("starter armor {id} is absent from elements.data"))?;
-        if item.slot != slot
-            || item.required_level != 1
-            || item.item_level != 0
-            || item.class_mask & class.bit() == 0
-        {
-            return Err(format!(
-                "starter armor {id} is not allowed level-1 {} armor for {}",
-                slot.name(),
-                class.name()
-            ));
+        // Every class ships its own default outfit. Prefer that class-specific
+        // set over the shared catalogue starter items, which otherwise give
+        // many classes the same neutral armour.
+        let default_path = if assets.rig_is_hd(class, gender) {
+            assets.hd_default_armor_skin(class, gender, slot)
+        } else {
+            assets.default_armor_skin_path(class, gender, slot)
+        };
+        if default_path.as_ref().is_some_and(|path| {
+            assets
+                .read(path)
+                .ok()
+                .and_then(|bytes| crate::skin::Skin::parse(&bytes).ok())
+                .is_some()
+        }) {
+            design.equipment.set_armor(slot, 0);
+            design.equipment.set_native_default_armor(slot, true);
+            continue;
         }
-        design.equipment.set_armor(slot, id);
-        design.equipment.set_native_default_armor(slot, false);
+        let preferred_id = preferred_armor[index];
+        let mut candidates = Vec::new();
+        if preferred_id != 0 {
+            candidates.push(preferred_id);
+        }
+        let mut catalogue_armor = assets
+            .catalog
+            .starter_armors_for_class(class, slot)
+            .map(|item| item.id)
+            .collect::<Vec<_>>();
+        catalogue_armor.sort_unstable();
+        catalogue_armor.dedup();
+        candidates.extend(catalogue_armor);
+        let mut skin_paths = std::collections::HashSet::new();
+        let mut chosen = None;
+        for id in candidates {
+            let Some(item) = assets.catalog.armor_item(id).cloned() else {
+                continue;
+            };
+            if item.slot != slot
+                || item.required_level != 1
+                || item.item_level != 0
+                || !class_mask_allows_id(item.class_mask, class.index() as u32)
+                || item.realname.is_empty()
+                || item.realname == "0"
+            {
+                continue;
+            }
+            let path = if assets.rig_is_hd(class, gender) {
+                assets.hd_equipment_skin(class, gender, &item.realname, 0)
+            } else {
+                assets.equipment_skin_path(class, gender, &item.realname, 0)
+            };
+            let Some(path) = path else {
+                continue;
+            };
+            if !skin_paths.insert(path.clone()) {
+                continue;
+            }
+            if assets
+                .read(&path)
+                .ok()
+                .and_then(|bytes| crate::skin::Skin::parse(&bytes).ok())
+                .is_some()
+            {
+                chosen = Some(id);
+                break;
+            }
+        }
+        if let Some(id) = chosen {
+            design.equipment.set_armor(slot, id);
+            design.equipment.set_native_default_armor(slot, false);
+        } else {
+            design.equipment.set_armor(slot, 0);
+            design.equipment.set_native_default_armor(slot, true);
+        }
     }
+
     Ok(design)
 }
 
@@ -1338,7 +1462,7 @@ mod tests {
         Posed {
             pose: CharacterPose {
                 body,
-                face: identity(),
+                face: Some(identity()),
                 weapons: Vec::new(),
                 flight: None,
                 mount: None,
@@ -1479,10 +1603,18 @@ mod tests {
 
     #[test]
     fn starter_loadout_is_nonzero_and_uses_class_specific_authentic_records() {
-        for class in Class::ALL {
+        for class in Class::ALL.into_iter().take(8) {
             let (weapon, armor) = starter_loadout(class);
             assert_ne!(weapon, 0, "{} weapon", class.name());
             assert!(armor.iter().all(|id| *id != 0), "{} armor", class.name());
+        }
+        for class in [
+            Class::Seeker,
+            Class::Mystic,
+            Class::Duskblade,
+            Class::Stormbringer,
+        ] {
+            assert_eq!(starter_loadout(class), (0, [0; 4]));
         }
         assert_eq!(starter_loadout(Class::Assassin).0, 26331);
         assert_eq!(starter_loadout(Class::Psychic).0, 26332);
@@ -1499,7 +1631,7 @@ mod tests {
         }
         let mut assets = Assets::open(element).unwrap();
         let mut count = 0;
-        for class in Class::ALL {
+        for class in Class::ALL.into_iter().take(8) {
             for gender in Gender::ALL {
                 if !class.allows(gender) {
                     continue;
@@ -1517,13 +1649,19 @@ mod tests {
                     ArmorSlot::Foot,
                 ] {
                     let id = design.equipment.armor(slot);
-                    assert_ne!(id, 0);
-                    assert!(!design.equipment.native_default_armor(slot));
-                    let item = assets.catalog.armor_item(id).unwrap();
-                    assert_eq!(item.slot, slot);
-                    assert_eq!(item.required_level, 1);
-                    assert_eq!(item.item_level, 0);
-                    assert_ne!(item.class_mask & class.bit(), 0);
+                    if id == 0 {
+                        assert!(design.equipment.native_default_armor(slot));
+                        assert!(assets
+                            .default_armor_skin_path(class, gender, slot)
+                            .is_some());
+                    } else {
+                        assert!(!design.equipment.native_default_armor(slot));
+                        let item = assets.catalog.armor_item(id).unwrap();
+                        assert_eq!(item.slot, slot);
+                        assert_eq!(item.required_level, 1);
+                        assert_eq!(item.item_level, 0);
+                        assert_ne!(item.class_mask & class.bit(), 0);
+                    }
                 }
                 count += 1;
             }
@@ -1543,8 +1681,9 @@ mod tests {
         design.equipment.set_armor(ArmorSlot::Upper, 0);
         assert!(!design.equipment.native_default_armor(ArmorSlot::Upper));
         for slot in [ArmorSlot::Wrist, ArmorSlot::Lower, ArmorSlot::Foot] {
-            assert_ne!(design.equipment.armor(slot), 0);
-            assert!(!design.equipment.native_default_armor(slot));
+            assert!(
+                design.equipment.armor(slot) != 0 || design.equipment.native_default_armor(slot)
+            );
         }
         let character = Assembly::assemble(design, &mut assets).unwrap();
         assert_eq!(character.equipment.len(), 3);

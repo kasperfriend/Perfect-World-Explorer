@@ -110,10 +110,10 @@ impl CharacterGfx {
             effects: Vec::new(),
             warnings: Vec::new(),
         };
-        let mut models = vec![
-            (Owner::Body, &assembly.body, "body"),
-            (Owner::Face, &assembly.face, "face"),
-        ];
+        let mut models = vec![(Owner::Body, &assembly.body, "body")];
+        if let Some(face) = &assembly.face {
+            models.push((Owner::Face, face, "face"));
+        }
         models.extend(
             assembly
                 .weapons
@@ -252,7 +252,11 @@ fn parent_of(
     {
         let (asset, owner_pose) = match effect.owner {
             Owner::Body => (&assembly.body, Some(&pose.body)),
-            Owner::Face => (&assembly.face, Some(&pose.face)),
+            Owner::Face => match (&assembly.face, &pose.face) {
+                (Some(face), Some(face_pose)) => (face, Some(face_pose)),
+                (Some(_), None) => (&assembly.body, None),
+                (None, _) => return Ok(None),
+            },
             Owner::Weapon(index) if pose.travel != TravelState::Mounted => {
                 match (assembly.weapons.get(index), pose.weapons.get(index)) {
                     (Some(weapon), Some(weapon_pose)) => (&weapon.asset, Some(weapon_pose)),
