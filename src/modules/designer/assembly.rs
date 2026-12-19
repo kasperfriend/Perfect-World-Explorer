@@ -11,7 +11,7 @@ use glam::{Mat4, Vec3};
 
 use super::{
     assets::Assets,
-    catalog::{ArmorSlot, Catalog, Class, ClassSpeeds, FaceTexture, FlightMode, Gender},
+    catalog::{ArmorSlot, Catalog, Class, ClassSpeeds, FaceTexture, FlightKind, FlightMode, Gender},
     customize::CharacterDesign,
     face::{self, FaceConfig, FaceResources},
 };
@@ -160,12 +160,19 @@ fn apply_weapon_material(asset: &mut ModelAsset) {
     apply_armor_reflect_shader(asset);
 }
 
-pub struct FlightModel {
+pub struct FlightPart {
     pub asset: ModelAsset,
     pub model_path: String,
-    pub mode: FlightMode,
     pub parent_hook: &'static str,
     pub child_hook: &'static str,
+}
+
+pub struct FlightModel {
+    /// One part for a wing/fly-sword; two parts for a double-wheel (right and
+    /// left wheel ECMs attached to the same body hanger).
+    pub parts: Vec<FlightPart>,
+    pub mode: FlightMode,
+    pub kind: FlightKind,
     pub normal_speed: (f32, f32),
     pub rush_speed: Option<(f32, f32)>,
 }
@@ -185,11 +192,11 @@ pub enum TravelState {
     Flying,
 }
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct TravelAnimation {
     pub state: TravelState,
     pub mount: Option<(usize, f32)>,
-    pub flight: Option<(usize, f32)>,
+    pub flight: Vec<Option<(usize, f32)>>,
     pub weapon: Option<(usize, f32)>,
 }
 
@@ -218,7 +225,7 @@ pub struct CharacterPose {
     pub body: Pose,
     pub face: Option<Pose>,
     pub weapons: Vec<Pose>,
-    pub flight: Option<Pose>,
+    pub flight: Vec<Pose>,
     pub mount: Option<Pose>,
     pub travel: TravelState,
 }
@@ -227,7 +234,7 @@ pub struct CharacterMeshes {
     pub body: Vec<PosedMesh>,
     pub face: Vec<PosedMesh>,
     pub weapons: Vec<Vec<PosedMesh>>,
-    pub flight: Vec<PosedMesh>,
+    pub flight: Vec<Vec<PosedMesh>>,
     pub mount: Vec<PosedMesh>,
 }
 
@@ -264,6 +271,44 @@ impl Character {
             warnings.push(format!(
                 "body animation unavailable: {warning}; that action will use the bind pose"
             ));
+        }
+        // The extended Nightshade BON lists only three hand/root hooks, while
+        // its flight, mount and weapon attachments still use classic body
+        // hooks (HH_chibang, CC_ride, HH_*handweapon, ...). The extended skeleton
+        // keeps the classic 38-bone prefix, so copy absent classic hooks whose
+        // bound bone name matches.
+        let classic_body_path = design.class.body_model(design.gender);
+        if !hd_rig && body_path != classic_body_path {
+            if let Some(stem) = classic_body_path.strip_suffix(".ecm") {
+                let bon_path = format!("{stem}.bon");
+                let parsed = assets.read(&bon_path).and_then(|bytes| {
+                    crate::skeleton::Skeleton::parse(&bytes)
+                        .map_err(|error| format!("{bon_path}: {error}"))
+                });
+                match parsed {
+                    Ok(classic) => {
+                        for hook in classic.hooks.iter().cloned() {
+                            if body.skeleton.hooks.iter().any(|h| h.name == hook.name) {
+                                continue;
+                            }
+                            if hook.bone >= 0 {
+                                match (
+                                    classic.bones.get(hook.bone as usize),
+                                    body.skeleton.bones.get(hook.bone as usize),
+                                ) {
+                                    (Some(classic_bone), Some(extended_bone))
+                                        if classic_bone.name == extended_bone.name => {}
+                                    _ => continue,
+                                }
+                            }
+                            body.skeleton.hooks.push(hook);
+                        }
+                    }
+                    Err(error) => warnings.push(format!(
+                        "classic body hooks unavailable: {error}; extended body keeps only its own hooks"
+                    )),
+                }
+            }
         }
 
         // SMD owns the skeleton/actions; CECPlayer replaces its skin slots.
@@ -667,41 +712,67 @@ impl Character {
                 return Err(format!("flight item {} has no model", item.id));
             }
             let (parent_hook, child_hook) = match item.mode {
-                FlightMode::FlySword => ("HH_feijian", "CC_feijian"),
-                FlightMode::Wing => ("HH_chibang", "CC_chibang"),
-                FlightMode::DoubleWheel => {
-                    return Err(format!(
-                        "flight item {} uses double-wheel hangers, which have no v27 records",
-                        item.id
-                    ))
-                }
+                FlightMode::FlySword => (
+                    flight_body_hook(&body.skeleton, "HH_feijian", "HH_chibang"),
+                    "CC_feijian",
+                ),
+                FlightMode::Wing => (
+                    flight_body_hook(&body.skeleton, "HH_chibang", "HH_feijian"),
+                    "CC_chibang",
+                ),
+                // Double-wheel rigs hang from the back/wing hanger (the
+                // Nightshade extended rig has no HH_feijian at all). Both wheel
+                // ECMs use the CC_feijian child hook.
+                FlightMode::DoubleWheel => (
+                    flight_body_hook(&body.skeleton, "HH_chibang", "HH_feijian"),
+                    "CC_feijian",
+                ),
             };
-            // ChangeWing loads wings/fly-swords with LSF_UNIQUESKIN. Keep its
-            // native missing-SKI tolerance visible as warnings, not a fatal
-            // equipment error or an unrelated replacement model.
-            let (mut asset, skin_warnings) =
-                ModelAsset::load_unique_with(&item.model, |path| assets.read(path)).map_err(
-                    |error| format!("flight item {} ({}): {error}", item.id, item.model),
-                )?;
-            for warning in skin_warnings {
-                warnings.push(format!(
-                    "flight item {}: {warning}; native unique-skin loading continued without that skin and installed no substitute",
-                    item.id
-                ));
+            let mut model_paths = vec![item.model.clone()];
+            if item.mode == FlightMode::DoubleWheel {
+                if item.secondary_model.is_empty() || item.secondary_model == "0" {
+                    return Err(format!(
+                        "flight item {} uses double-wheel hangers but has no secondary (left) model",
+                        item.id
+                    ));
+                }
+                if item.secondary_model != item.model {
+                    model_paths.push(item.secondary_model.clone());
+                }
             }
-            if asset.skins.is_empty() {
-                warnings.push(format!(
-                    "flight item {} has no drawable skin; its rig and flight movement remain available",
-                    item.id
-                ));
+            let mut parts = Vec::with_capacity(model_paths.len());
+            for model_path in model_paths {
+                // ChangeWing loads wings/fly-swords with LSF_UNIQUESKIN. Keep its
+                // native missing-SKI tolerance visible as warnings, not a fatal
+                // equipment error or an unrelated replacement model.
+                let (mut asset, skin_warnings) =
+                    ModelAsset::load_unique_with(&model_path, |path| assets.read(path)).map_err(
+                        |error| format!("flight item {} ({model_path}): {error}", item.id),
+                    )?;
+                for warning in skin_warnings {
+                    warnings.push(format!(
+                        "flight item {} ({model_path}): {warning}; native unique-skin loading continued without that skin and installed no substitute",
+                        item.id
+                    ));
+                }
+                if asset.skins.is_empty() {
+                    warnings.push(format!(
+                        "flight item {} ({model_path}) has no drawable skin; its rig and flight movement remain available",
+                        item.id
+                    ));
+                }
+                apply_reflect_prefix_shader(&mut asset);
+                parts.push(FlightPart {
+                    asset,
+                    model_path,
+                    parent_hook,
+                    child_hook,
+                });
             }
-            apply_reflect_prefix_shader(&mut asset);
             Some(FlightModel {
-                asset,
-                model_path: item.model,
+                parts,
                 mode: item.mode,
-                parent_hook,
-                child_hook,
+                kind: item.kind_for(design.class),
                 normal_speed: item.normal_speed,
                 rush_speed: item.rush_speed,
             })
@@ -929,25 +1000,28 @@ impl Character {
             };
             weapon_poses.push(evaluate_weapon(&weapon.asset, sample, attached)?);
         }
-        let flight_pose = if travel.state == TravelState::Flying {
+        let mut flight_poses = Vec::new();
+        if travel.state == TravelState::Flying {
             let model = self
                 .flight
                 .as_ref()
                 .ok_or("flying state requires an assembled flight item")?;
-            let reference = evaluate_asset(&model.asset, travel.flight, Mat4::IDENTITY)?;
-            let child =
-                model_asset::hook_matrix(&model.asset.skeleton, &reference, model.child_hook)?;
-            let parent = model_asset::hook_matrix(&self.body.skeleton, &body, model.parent_hook)?;
-            let attached = hanger_world(parent, child)?;
-            Some(evaluate_asset(&model.asset, travel.flight, attached)?)
-        } else {
-            None
-        };
+            for (index, part) in model.parts.iter().enumerate() {
+                let sample = travel.flight.get(index).copied().flatten();
+                let reference = evaluate_asset(&part.asset, sample, Mat4::IDENTITY)?;
+                let child =
+                    model_asset::hook_matrix(&part.asset.skeleton, &reference, part.child_hook)?;
+                let parent =
+                    model_asset::hook_matrix(&self.body.skeleton, &body, part.parent_hook)?;
+                let attached = hanger_world(parent, child)?;
+                flight_poses.push(evaluate_asset(&part.asset, sample, attached)?);
+            }
+        }
         Ok(CharacterPose {
             body,
             face,
             weapons: weapon_poses,
-            flight: flight_pose,
+            flight: flight_poses,
             mount: mount_pose,
             travel: travel.state,
         })
@@ -974,10 +1048,22 @@ impl Character {
                 .map(|(weapon, pose)| weapon.asset.meshes_from_pose(pose))
                 .collect::<Result<Vec<_>, _>>()?
         };
-        let flight = match (&self.flight, &pose.flight) {
-            (Some(model), Some(pose)) => model.asset.meshes_from_pose(pose)?,
-            (None, None) | (Some(_), None) => Vec::new(),
-            (None, Some(_)) => return Err("flight pose has no assembled flight model".into()),
+        let flight = if pose.flight.is_empty() {
+            Vec::new()
+        } else {
+            let model = self
+                .flight
+                .as_ref()
+                .ok_or("flight pose has no assembled flight model")?;
+            if pose.flight.len() != model.parts.len() {
+                return Err("flight pose count does not match the assembled flight model".into());
+            }
+            model
+                .parts
+                .iter()
+                .zip(&pose.flight)
+                .map(|(part, pose)| part.asset.meshes_from_pose(pose))
+                .collect::<Result<Vec<_>, _>>()?
         };
         let mount = match (&self.mount, &pose.mount) {
             (Some(model), Some(pose)) => model.asset.meshes_from_pose(pose)?,
@@ -1068,6 +1154,20 @@ fn hanger_world(parent: Mat4, child: Mat4) -> Result<Mat4, String> {
 
 fn bone_index(skeleton: &Skeleton, name: &str) -> Option<usize> {
     skeleton.bones.iter().position(|bone| bone.name == name)
+}
+
+fn flight_body_hook(
+    skeleton: &Skeleton,
+    preferred: &'static str,
+    fallback: &'static str,
+) -> &'static str {
+    if skeleton.hooks.iter().any(|hook| hook.name == preferred) {
+        preferred
+    } else if skeleton.hooks.iter().any(|hook| hook.name == fallback) {
+        fallback
+    } else {
+        preferred
+    }
 }
 
 /// Whether a loaded separate face rig replaces the classic head SKI. The
@@ -2457,12 +2557,14 @@ mod tests {
             let character = Character::assemble(design, &mut assets)
                 .unwrap_or_else(|error| panic!("flight item {item}: {error}"));
             assert_eq!(character.flight.as_ref().unwrap().mode, mode);
-            let model_path = character.flight.as_ref().unwrap().model_path.clone();
+            let flight = character.flight.as_ref().unwrap();
+            assert_eq!(flight.parts.len(), 1);
+            let part = &flight.parts[0];
+            let model_path = part.model_path.clone();
             let original = ModelAsset::load_with(&model_path, |path| assets.read(path))
                 .unwrap_or_else(|error| panic!("raw flight item {item}: {error}"));
-            let flight = character.flight.as_ref().unwrap();
             for (skin_index, (before, after)) in
-                original.skins.iter().zip(&flight.asset.skins).enumerate()
+                original.skins.iter().zip(&part.asset.skins).enumerate()
             {
                 for (before, after) in before.data.materials.iter().zip(&after.data.materials) {
                     assert_eq!(after.specular, before.specular);
@@ -2474,8 +2576,7 @@ mod tests {
                         .and_then(|texture| before.data.textures.get(texture))
                         .is_some_and(|texture| reflect_prefix_texture(texture));
                     assert_eq!(
-                        flight
-                            .asset
+                        part.asset
                             .diffuse_alpha_meshes
                             .contains(&(skin_index, mesh_index)),
                         expected,
@@ -2503,7 +2604,7 @@ mod tests {
                 .body
                 .iter()
                 .chain(&meshes.face)
-                .chain(&meshes.flight)
+                .chain(meshes.flight.iter().flatten())
                 .flat_map(|mesh| &mesh.vertices)
             {
                 assert!(vertex.position.iter().all(|value| value.is_finite()));

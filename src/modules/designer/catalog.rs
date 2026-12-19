@@ -362,6 +362,17 @@ impl Class {
         };
         format!("models/players/形象/{folder}/躯干/{folder}{suffix}.ski")
     }
+    /// Extended classic body rig shipped beside older bodies in later clients.
+    /// It keeps the base joint order as a prefix and adds extra joints for
+    /// newer fashion and action clips.
+    pub fn extended_body_model(self, gender: Gender) -> String {
+        let folder = self.body_folder(gender);
+        format!("models/players/形象/{folder}/躯干/{folder}ex.ecm")
+    }
+    pub fn extended_body_skin(self, gender: Gender) -> String {
+        let folder = self.body_folder(gender);
+        format!("models/players/形象/{folder}/躯干/{folder}ex.ski")
+    }
     pub fn head_skin(self, gender: Gender, body_id: u16) -> String {
         let folder = self.body_folder(gender);
         let suffix = if self.numbered_head() {
@@ -776,6 +787,29 @@ impl FlightMode {
     }
 }
 
+/// Race-specific flight family shown in the Designer. The `fly_mode` field
+/// groups several races under mode 0, so the race decides whether that mode is
+/// a Human fly-sword, an Earthguard kite or an Untamed flying mount.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FlightKind {
+    FlySword,
+    Wing,
+    Kite,
+    FlyingMount,
+    DoubleWheel,
+}
+impl FlightKind {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::FlySword => "Fly-sword",
+            Self::Wing => "Wing",
+            Self::Kite => "Kite",
+            Self::FlyingMount => "Flying mount",
+            Self::DoubleWheel => "Double-wheel",
+        }
+    }
+}
+
 /// A section-23 flight device or the section-24 Winged-Elf wing. Speeds are
 /// bonuses over the class's native flight speed, not final velocities.
 #[derive(Clone, Debug)]
@@ -803,6 +837,33 @@ impl FlightItem {
     pub fn allows_class_id(&self, class_id: u32) -> bool {
         self.class_mask
             .map_or(true, |mask| class_mask_allows_id(mask, class_id))
+    }
+    /// Flight family for the selected race. Mode 0 combines Human fly-swords,
+    /// Earthguard kites and Untamed flying mounts; mode 1 is a wing for both
+    /// Winged Elves and Tideborn; mode 2 is the Nightshade double-wheel.
+    pub fn kind_for(&self, class: Class) -> FlightKind {
+        match self.mode {
+            FlightMode::Wing => FlightKind::Wing,
+            FlightMode::DoubleWheel => FlightKind::DoubleWheel,
+            FlightMode::FlySword => match class.race() {
+                Race::Earthguard => FlightKind::Kite,
+                Race::Untamed => FlightKind::FlyingMount,
+                _ => FlightKind::FlySword,
+            },
+        }
+    }
+    /// Item name with a model-stem fallback for records whose Name field is
+    /// empty in newer clients.
+    pub fn display_name(&self) -> &str {
+        let name = self.name.trim();
+        if !name.is_empty() {
+            return name;
+        }
+        self.model
+            .rsplit('/')
+            .next()
+            .and_then(|file| file.rsplit_once('.').map(|(stem, _)| stem))
+            .unwrap_or("")
     }
 }
 

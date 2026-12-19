@@ -11,6 +11,8 @@ use std::collections::HashMap;
 pub(crate) struct ControlState {
     searches: HashMap<String, String>,
     open_picker: Option<String>,
+    /// A slider changed during a drag; rebuild once the drag ends.
+    pending_rebuild: bool,
 }
 
 pub(crate) fn show(
@@ -27,12 +29,14 @@ pub(crate) fn show(
         ($ui:ident, $section:literal, $key:literal, $field:ident, $label:literal) => {{
             let range = bounds.range($section, $key);
             let mut value = design.customize.face.$field as i32;
-            if $ui
-                .add(egui::Slider::new(&mut value, range).text($label))
-                .changed()
-            {
+            let response = $ui.add(egui::Slider::new(&mut value, range).text($label));
+            if response.changed() {
                 design.customize.face.$field = value.clamp(0, 255) as u8;
-                changed = true;
+                if response.dragged() {
+                    state.pending_rebuild = true;
+                } else {
+                    changed = true;
+                }
             }
         }};
     }
@@ -40,12 +44,14 @@ pub(crate) fn show(
         ($ui:ident, $key:literal, $field:ident, $label:literal) => {{
             let range = bounds.range("Body", $key);
             let mut value = design.customize.$field as i32;
-            if $ui
-                .add(egui::Slider::new(&mut value, range).text($label))
-                .changed()
-            {
+            let response = $ui.add(egui::Slider::new(&mut value, range).text($label));
+            if response.changed() {
                 design.customize.$field = value.clamp(0, 255) as u8;
-                changed = true;
+                if response.dragged() {
+                    state.pending_rebuild = true;
+                } else {
+                    changed = true;
+                }
             }
         }};
     }
@@ -491,6 +497,10 @@ pub(crate) fn show(
                 .weak(),
             );
         });
+    if state.pending_rebuild && !ui.ctx().input(|input| input.pointer.primary_down()) {
+        state.pending_rebuild = false;
+        changed = true;
+    }
     changed
 }
 
@@ -813,7 +823,14 @@ fn flight_combo(
     let current = *id;
     let selected = catalog.flight(current).map_or_else(
         || format!("{current} — none / not in v27"),
-        |item| format!("{} — {} [{}]", item.id, item.name, item.mode.name()),
+        |item| {
+            format!(
+                "{} — {} [{}]",
+                item.id,
+                item.display_name(),
+                item.kind_for(class).name()
+            )
+        },
     );
     item_combo(
         ui,
@@ -834,8 +851,8 @@ fn flight_combo(
                         format!(
                             "{} — {} [{} • Lv{}]",
                             item.id,
-                            item.name,
-                            item.mode.name(),
+                            item.display_name(),
+                            item.kind_for(class).name(),
                             item.required_level
                         ),
                     )

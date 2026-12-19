@@ -31,7 +31,7 @@ enum Owner {
     Body,
     Face,
     Weapon(usize),
-    Flight,
+    Flight(usize),
     Mount,
 }
 
@@ -122,7 +122,9 @@ impl CharacterGfx {
                 .map(|(index, weapon)| (Owner::Weapon(index), &weapon.asset, "weapon")),
         );
         if let Some(flight) = &assembly.flight {
-            models.push((Owner::Flight, &flight.asset, "flight"));
+            for (index, part) in flight.parts.iter().enumerate() {
+                models.push((Owner::Flight(index), &part.asset, "flight"));
+            }
         }
         if let Some(mount) = &assembly.mount {
             models.push((Owner::Mount, &mount.asset, "mount"));
@@ -264,8 +266,11 @@ fn parent_of(
                 }
             }
             Owner::Weapon(_) => (&assembly.body, None),
-            Owner::Flight => match (&assembly.flight, &pose.flight) {
-                (Some(flight), Some(flight_pose)) => (&flight.asset, Some(flight_pose)),
+            Owner::Flight(index) => match (
+                assembly.flight.as_ref().and_then(|flight| flight.parts.get(index)),
+                pose.flight.get(index),
+            ) {
+                (Some(part), Some(flight_pose)) => (&part.asset, Some(flight_pose)),
                 (Some(_), None) => (&assembly.body, None),
                 _ => return Err(format!("{} lost its flight asset/pose", effect.path)),
             },

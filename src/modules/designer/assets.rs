@@ -304,9 +304,36 @@ impl Assets {
     /// classic rig only when the caller already checked `hd_available`.
     pub fn body_model_path(&self, class: Class, gender: Gender) -> String {
         if self.rig_is_hd(class, gender) {
-            class.hd_body_model(gender)
-        } else {
-            class.body_model(gender)
+            return class.hd_body_model(gender);
+        }
+        let base = class.body_model(gender);
+        if base.ends_with("ex.ecm") || class.numbered_body() {
+            return base;
+        }
+        // Later clients add an extended body rig beside the classic one. Its
+        // skeleton keeps the classic joint order as a prefix, adds extra joints,
+        // and owns the `tcks_<folder>ex` action clips (including clips missing
+        // from the classic track folder). Use it only when the extended skin is
+        // byte-identical to the classic skin, which proves the classic skin can
+        // bind to that skeleton safely.
+        let extended = class.extended_body_model(gender);
+        if !self.contains(&extended) {
+            return base;
+        }
+        let Some(stem) = extended.strip_suffix(".ecm") else {
+            return base;
+        };
+        if !self.contains(&format!("{stem}.smd")) || !self.contains(&format!("{stem}.bon")) {
+            return base;
+        }
+        let base_skin = ecmodel::normalize(&class.body_skin(gender, 0));
+        let extended_skin = ecmodel::normalize(&class.extended_body_skin(gender));
+        match (
+            self.models.read(&base_skin),
+            self.models.read(&extended_skin),
+        ) {
+            (Ok(base), Ok(extended)) if base == extended => class.extended_body_model(gender),
+            _ => base,
         }
     }
     pub fn body_skin_path(&self, class: Class, gender: Gender, body_id: u16) -> String {

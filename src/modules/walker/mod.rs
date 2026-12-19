@@ -26,7 +26,6 @@ mod audio;
 mod character;
 mod collision;
 mod designer;
-mod gallery;
 mod gfx;
 pub(crate) mod physics;
 pub(crate) mod pose;
@@ -257,16 +256,17 @@ fn render_models<'a>(
                 poses: posed,
             }),
     );
-    if !meshes.flight.is_empty() {
-        let flight = assembly
-            .flight
-            .as_ref()
-            .ok_or("flight meshes have no asset")?;
-        models.push(RenderModel {
-            part: ModelPart::Flight,
-            asset: &flight.asset,
-            poses: &meshes.flight,
-        });
+    if let Some(flight) = &assembly.flight {
+        for (part, poses) in flight.parts.iter().zip(&meshes.flight) {
+            if poses.is_empty() {
+                continue;
+            }
+            models.push(RenderModel {
+                part: ModelPart::Flight,
+                asset: &part.asset,
+                poses,
+            });
+        }
     }
     if !meshes.mount.is_empty() {
         let mount = assembly
@@ -317,9 +317,6 @@ pub struct Walker {
     sound_table_error: Option<String>,
     audio: audio::CharacterAudio,
     collision: collision::Collision,
-    /// Free-standing roots from the effect catalogue, placed in the world and
-    /// submitted through the same pass as the character's own effects.
-    gallery: gallery::Gallery,
     diagnostics: diagnostics::Diagnostics,
 }
 
@@ -358,7 +355,6 @@ impl Default for Walker {
             sound_table: std::collections::HashMap::new(),
             sound_table_error: None,
             audio: audio::CharacterAudio::default(),
-            gallery: gallery::Gallery::default(),
             diagnostics: diagnostics::Diagnostics::default(),
             collision: collision::Collision::default(),
         }
@@ -415,7 +411,6 @@ impl Walker {
         }
         let collision = collision::Collision::new(element.clone(), scene, &ornaments);
         Self {
-            gallery: gallery::Gallery::new(element.clone()),
             element: Some(element),
             map: Some(map),
             water,
@@ -769,7 +764,7 @@ impl Walker {
                     .and_then(|character| character.assembly.flight.as_ref())
                     .is_none()
                 {
-                    self.last_error = Some("Select a wing or fly-sword before flying.".into());
+                    self.last_error = Some("Select a flight item before flying.".into());
                     return;
                 }
                 if let Some(body) = &mut self.body {
@@ -1039,16 +1034,6 @@ impl Walker {
         }
 
         ui.separator();
-        ui.heading("Effect gallery");
-        {
-            // Copied out first: the gallery only needs the eye and the look
-            // direction, and taking them keeps its borrow of `self` disjoint.
-            let at = self.camera_position.unwrap_or(Vec3::ZERO);
-            let facing = self.facing;
-            self.gallery.ui(ui, at, facing);
-        }
-
-        ui.separator();
         ui.heading("Mounts and flight");
         ui.horizontal(|ui| {
             let flight = if self.travel == TravelState::Flying {
@@ -1099,7 +1084,7 @@ impl Walker {
                 ui.label(
                     egui::RichText::new(format!(
                         "{} • base {base:.1} m/s • normal bonus +{:.1}–{:.1}{}",
-                        flight.mode.name(),
+                        flight.kind.name(),
                         normal.0,
                         normal.1,
                         rush.map_or_else(
@@ -1575,17 +1560,13 @@ impl Walker {
                 let view = gfx_player::View::from_inverse_view_projection(
                     Mat4::from_cols_array_2d(&frame.matrix).inverse(),
                 );
-                let mut quads = character.gfx.advance(
+                let quads = character.gfx.advance(
                     &character.assembly,
                     &character.posed.pose,
                     &view,
                     dt_ms,
                     map,
                 )?;
-                // The gallery shares this pass: the same draw object, the same
-                // blend buckets and the same texture resolution, so a
-                // free-standing root renders exactly like an attached one.
-                quads.extend(self.gallery.advance(&view, dt_ms, map)?);
                 if let Some(gpu) = self.gpu.as_mut() {
                     // Element 160 is a skin model like any other, so it takes this
                     // frame's `LIGHTINFO` — the same ambient and directional colour
