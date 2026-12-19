@@ -3,7 +3,14 @@
 //! are implied by successfully loading this asset.
 use crate::{animation, ecmodel, skeleton, skeleton_pose, skin, skin_pose};
 use glam::Mat4;
-use std::collections::{HashMap, HashSet};
+use std::{
+    cell::RefCell,
+    collections::{HashMap, HashSet},
+};
+
+thread_local! {
+    static POSE_PALETTE_SCRATCH: RefCell<Vec<Mat4>> = RefCell::new(Vec::new());
+}
 
 pub struct SkinAsset {
     pub path: String,
@@ -962,20 +969,56 @@ impl ModelAsset {
     }
 
     pub fn meshes_from_pose(&self, pose: &skeleton_pose::Pose) -> Result<Vec<PosedMesh>, String> {
+        let mut meshes = Vec::new();
+        self.meshes_from_pose_into(pose, &mut meshes)?;
+        Ok(meshes)
+    }
+
+    /// Refresh caller-owned mesh descriptors in place. Vertex buffers and the
+    /// per-skin palette scratch are reused, so stable characters do not allocate
+    /// per mesh on every animation frame.
+    pub fn meshes_from_pose_into(
+        &self,
+        pose: &skeleton_pose::Pose,
+        meshes: &mut Vec<PosedMesh>,
+    ) -> Result<(), String> {
+        POSE_PALETTE_SCRATCH.with(|scratch| {
+            let mut palette = scratch.borrow_mut();
+            self.meshes_from_pose_into_with_palette(pose, meshes, &mut palette)
+        })
+    }
+
+    fn meshes_from_pose_into_with_palette(
+        &self,
+        pose: &skeleton_pose::Pose,
+        meshes: &mut Vec<PosedMesh>,
+        palette: &mut Vec<Mat4>,
+    ) -> Result<(), String> {
         let total: usize = self.skins.iter().map(|s| s.data.meshes.len()).sum();
-        let mut meshes = Vec::with_capacity(total);
+        meshes.resize_with(total, || PosedMesh {
+            skin: 0,
+            mesh: 0,
+            vertices: Vec::new(),
+            gpu_skin: None,
+        });
+        let mut slot = 0usize;
         for (skin, asset) in self.skins.iter().enumerate() {
             // Bind/validate all SKI names even for a rigid-only skin. Rigid
             // vertices below do not use this remapped weighted palette.
-            let palette = skeleton_pose::palette(&asset.data, &self.skeleton, pose)?;
+            skeleton_pose::palette_into(&asset.data, &self.skeleton, pose, palette)?;
             for (mesh, data) in asset.data.meshes.iter().enumerate() {
                 let rigid = data
                     .rigid_bone
                     .map(|bone| skeleton_pose::rigid_matrix(pose, bone))
                     .transpose()?;
-                let mut vertices = Vec::with_capacity(data.vertices.len());
+                let out = &mut meshes[slot];
+                out.skin = skin;
+                out.mesh = mesh;
+                out.gpu_skin = None;
+                out.vertices.clear();
+                out.vertices.reserve(data.vertices.len());
                 for v in &data.vertices {
-                    vertices.push(if let Some(matrix) = rigid {
+                    out.vertices.push(if let Some(matrix) = rigid {
                         skin_pose::deform_rigid(v.position, v.normal, matrix)?
                     } else if has_nonfinite_weights(v) {
                         // This vertex is not referenced by the retained draw
@@ -996,15 +1039,11 @@ impl ModelAsset {
                         )?
                     });
                 }
-                meshes.push(PosedMesh {
-                    skin,
-                    mesh,
-                    vertices,
-                    gpu_skin: None,
-                });
+                slot += 1;
             }
         }
-        Ok(meshes)
+        meshes.truncate(slot);
+        Ok(())
     }
 }
 

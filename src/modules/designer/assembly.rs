@@ -221,6 +221,7 @@ pub struct Character {
     original_neck: Option<Mat4>,
 }
 
+#[derive(Default)]
 pub struct CharacterPose {
     pub body: Pose,
     pub face: Option<Pose>,
@@ -230,6 +231,7 @@ pub struct CharacterPose {
     pub travel: TravelState,
 }
 
+#[derive(Default)]
 pub struct CharacterMeshes {
     pub body: Vec<PosedMesh>,
     pub face: Vec<PosedMesh>,
@@ -896,7 +898,21 @@ impl Character {
         world: Mat4,
         travel: TravelAnimation,
     ) -> Result<CharacterPose, String> {
-        let evaluate_body = |world| -> Result<Pose, String> {
+        let mut pose = CharacterPose::default();
+        self.sampled_pose_into(sample, world, travel, &mut pose)?;
+        Ok(pose)
+    }
+
+    /// Refresh caller-owned poses in place so their bone matrices and compiled
+    /// skeleton/action plans survive across animation frames.
+    pub fn sampled_pose_into(
+        &self,
+        sample: Option<(usize, f32)>,
+        world: Mat4,
+        travel: TravelAnimation,
+        out: &mut CharacterPose,
+    ) -> Result<(), String> {
+        let evaluate_body_into = |world: Mat4, body_pose: &mut Pose| -> Result<(), String> {
             let (tracks, seconds): (&[crate::animation::BoneTrack], f32) = match sample {
                 Some((action, seconds)) => {
                     let set = self
@@ -924,38 +940,48 @@ impl Character {
                 }
                 None => (&[], 0.0),
             };
-            pose::evaluate_controlled(
+            pose::evaluate_controlled_into(
                 &self.body.skeleton,
                 tracks,
                 seconds,
                 world,
                 &[],
                 &self.body_scales,
+                body_pose,
             )
         };
-        let mut mount_pose = None;
         let body_world = if travel.state == TravelState::Mounted {
             let model = self
                 .mount
                 .as_ref()
                 .ok_or("mounted state requires an assembled Ride pet")?;
-            let mount = evaluate_asset(&model.asset, travel.mount, world)?;
+            evaluate_asset_into(
+                &model.asset,
+                travel.mount,
+                world,
+                out.mount.get_or_insert_with(Pose::default),
+            )?;
             // Native riding hangs the player on the pet, not the pet on the
             // player. Evaluate the rider's animated CC hook at identity first.
-            let rider_reference = evaluate_body(Mat4::IDENTITY)?;
-            let rider = model_asset::hook_matrix(&self.body.skeleton, &rider_reference, "CC_ride")?;
-            let parent = model_asset::hook_matrix(&model.asset.skeleton, &mount, "HH_ride")?;
-            mount_pose = Some(mount);
+            evaluate_body_into(Mat4::IDENTITY, &mut out.body)?;
+            let rider = model_asset::hook_matrix(&self.body.skeleton, &out.body, "CC_ride")?;
+            let parent = model_asset::hook_matrix(
+                &model.asset.skeleton,
+                out.mount.as_ref().expect("mount pose was written above"),
+                "HH_ride",
+            )?;
             hanger_world(parent, rider)?
         } else {
+            out.mount = None;
             world
         };
-        let body = evaluate_body(body_world)?;
+        evaluate_body_into(body_world, &mut out.body)?;
         // CECFace is a separate optional rig. Newer clients can provide a
         // complete body ECM/SKI without the head/face BON/SKI package.
-        let face = match (&self.face, self.body_head, self.original_neck) {
+        match (&self.face, self.body_head, self.original_neck) {
             (Some(face_model), Some(body_head), Some(original_neck)) => {
-                let head = body
+                let head = out
+                    .body
                     .absolute
                     .get(body_head)
                     .ok_or("character head bone is outside the body pose")?;
@@ -965,91 +991,131 @@ impl Character {
                 if !face_world.is_finite() {
                     return Err("non-finite face attachment transform".into());
                 }
-                Some(pose::evaluate_controlled(
+                pose::evaluate_controlled_into(
                     &face_model.skeleton,
                     &[],
                     0.0,
                     face_world,
                     &self.face_controls,
                     &[],
-                )?)
+                    out.face.get_or_insert_with(Pose::default),
+                )?;
             }
-            (None, _, _) => None,
+            (None, _, _) => out.face = None,
             _ => return Err("separate face rig has incomplete body attachment data".into()),
-        };
-        let mut weapon_poses = Vec::with_capacity(self.weapons.len());
-        for weapon in &self.weapons {
-            let parent = model_asset::hook_matrix(&self.body.skeleton, &body, weapon.hook)?;
+        }
+        if out.weapons.len() != self.weapons.len() {
+            out.weapons.resize_with(self.weapons.len(), Pose::default);
+        }
+        for (index, weapon) in self.weapons.iter().enumerate() {
+            let parent = model_asset::hook_matrix(&self.body.skeleton, &out.body, weapon.hook)?;
             let sample = if weapon.state_actions {
                 travel.weapon
             } else {
                 None
             };
-            let attached = if let Some(child_hook) = weapon.child_hook {
+            if let Some(child_hook) = weapon.child_hook {
                 // CECPlayer::AttachWeapon supplies both HH and the weapon's own
                 // CC hook. A3DSkinModelHanger evaluates an animation-driven CC
                 // at identity, then uses its inverse for the final attachment.
                 // This is essential for HH_qiu: it is a body-root hook, while
                 // the soulsphere's authored action supplies its hand-side path.
-                let reference = evaluate_weapon(&weapon.asset, sample, Mat4::IDENTITY)?;
-                let child =
-                    model_asset::hook_matrix(&weapon.asset.skeleton, &reference, child_hook)?;
-                hanger_world(parent, child)?
+                evaluate_weapon_into(
+                    &weapon.asset,
+                    sample,
+                    Mat4::IDENTITY,
+                    &mut out.weapons[index],
+                )?;
+                let child = model_asset::hook_matrix(
+                    &weapon.asset.skeleton,
+                    &out.weapons[index],
+                    child_hook,
+                )?;
+                let attached = hanger_world(parent, child)?;
+                evaluate_weapon_into(
+                    &weapon.asset,
+                    sample,
+                    attached,
+                    &mut out.weapons[index],
+                )?;
             } else {
-                parent
-            };
-            weapon_poses.push(evaluate_weapon(&weapon.asset, sample, attached)?);
+                evaluate_weapon_into(
+                    &weapon.asset,
+                    sample,
+                    parent,
+                    &mut out.weapons[index],
+                )?;
+            }
         }
-        let mut flight_poses = Vec::new();
         if travel.state == TravelState::Flying {
             let model = self
                 .flight
                 .as_ref()
                 .ok_or("flying state requires an assembled flight item")?;
+            if out.flight.len() != model.parts.len() {
+                out.flight.resize_with(model.parts.len(), Pose::default);
+            }
             for (index, part) in model.parts.iter().enumerate() {
                 let sample = travel.flight.get(index).copied().flatten();
-                let reference = evaluate_asset(&part.asset, sample, Mat4::IDENTITY)?;
-                let child =
-                    model_asset::hook_matrix(&part.asset.skeleton, &reference, part.child_hook)?;
+                evaluate_asset_into(&part.asset, sample, Mat4::IDENTITY, &mut out.flight[index])?;
+                let child = model_asset::hook_matrix(
+                    &part.asset.skeleton,
+                    &out.flight[index],
+                    part.child_hook,
+                )?;
                 let parent =
-                    model_asset::hook_matrix(&self.body.skeleton, &body, part.parent_hook)?;
+                    model_asset::hook_matrix(&self.body.skeleton, &out.body, part.parent_hook)?;
                 let attached = hanger_world(parent, child)?;
-                flight_poses.push(evaluate_asset(&part.asset, sample, attached)?);
+                evaluate_asset_into(&part.asset, sample, attached, &mut out.flight[index])?;
             }
+        } else {
+            out.flight.clear();
         }
-        Ok(CharacterPose {
-            body,
-            face,
-            weapons: weapon_poses,
-            flight: flight_poses,
-            mount: mount_pose,
-            travel: travel.state,
-        })
+        out.travel = travel.state;
+        Ok(())
     }
 
     pub fn meshes_from_pose(&self, pose: &CharacterPose) -> Result<CharacterMeshes, String> {
+        let mut meshes = CharacterMeshes::default();
+        self.meshes_from_pose_into(pose, &mut meshes)?;
+        Ok(meshes)
+    }
+
+    /// Refresh caller-owned mesh descriptors in place, keeping every vertex
+    /// buffer allocation alive between frames.
+    pub fn meshes_from_pose_into(
+        &self,
+        pose: &CharacterPose,
+        out: &mut CharacterMeshes,
+    ) -> Result<(), String> {
         if pose.weapons.len() != self.weapons.len() {
             return Err("weapon pose count does not match the assembled character".into());
         }
-        let body = self.body.meshes_from_pose(&pose.body)?;
-        let face = match (&self.face, &pose.face) {
-            (Some(model), Some(pose)) => model.meshes_from_pose(pose)?,
-            (None, None) => Vec::new(),
+        self.body
+            .meshes_from_pose_into(&pose.body, &mut out.body)?;
+        match (&self.face, &pose.face) {
+            (Some(model), Some(pose)) => {
+                model.meshes_from_pose_into(pose, &mut out.face)?
+            }
+            (None, None) => out.face.clear(),
             (Some(_), None) => return Err("separate face asset has no evaluated face pose".into()),
             (None, Some(_)) => return Err("face pose exists without a separate face asset".into()),
-        };
-        let weapons = if pose.travel == TravelState::Mounted {
+        }
+        if pose.travel == TravelState::Mounted {
             // CECPlayer hides hand weapons while riding.
-            Vec::new()
+            out.weapons.clear();
         } else {
-            self.weapons
-                .iter()
-                .zip(&pose.weapons)
-                .map(|(weapon, pose)| weapon.asset.meshes_from_pose(pose))
-                .collect::<Result<Vec<_>, _>>()?
-        };
-        let flight = if pose.flight.is_empty() {
-            Vec::new()
+            if out.weapons.len() != self.weapons.len() {
+                out.weapons.resize_with(self.weapons.len(), Vec::new);
+            }
+            for (index, (weapon, pose)) in self.weapons.iter().zip(&pose.weapons).enumerate() {
+                weapon
+                    .asset
+                    .meshes_from_pose_into(pose, &mut out.weapons[index])?;
+            }
+        }
+        if pose.flight.is_empty() {
+            out.flight.clear();
         } else {
             let model = self
                 .flight
@@ -1058,25 +1124,22 @@ impl Character {
             if pose.flight.len() != model.parts.len() {
                 return Err("flight pose count does not match the assembled flight model".into());
             }
-            model
-                .parts
-                .iter()
-                .zip(&pose.flight)
-                .map(|(part, pose)| part.asset.meshes_from_pose(pose))
-                .collect::<Result<Vec<_>, _>>()?
-        };
-        let mount = match (&self.mount, &pose.mount) {
-            (Some(model), Some(pose)) => model.asset.meshes_from_pose(pose)?,
-            (None, None) | (Some(_), None) => Vec::new(),
+            if out.flight.len() != model.parts.len() {
+                out.flight.resize_with(model.parts.len(), Vec::new);
+            }
+            for (index, (part, pose)) in model.parts.iter().zip(&pose.flight).enumerate() {
+                part.asset
+                    .meshes_from_pose_into(pose, &mut out.flight[index])?;
+            }
+        }
+        match (&self.mount, &pose.mount) {
+            (Some(model), Some(pose)) => model
+                .asset
+                .meshes_from_pose_into(pose, &mut out.mount)?,
+            (None, None) | (Some(_), None) => out.mount.clear(),
             (None, Some(_)) => return Err("mount pose has no assembled Ride pet".into()),
-        };
-        Ok(CharacterMeshes {
-            body,
-            face,
-            weapons,
-            flight,
-            mount,
-        })
+        }
+        Ok(())
     }
 
     pub fn face_neck_bone(&self) -> Option<usize> {
@@ -1084,11 +1147,12 @@ impl Character {
     }
 }
 
-fn evaluate_asset(
+fn evaluate_asset_into(
     asset: &ModelAsset,
     sample: Option<(usize, f32)>,
     world: Mat4,
-) -> Result<Pose, String> {
+    pose: &mut Pose,
+) -> Result<(), String> {
     let (tracks, seconds): (&[crate::animation::BoneTrack], f32) = match sample {
         Some((action, seconds)) => {
             let set = asset
@@ -1109,14 +1173,15 @@ fn evaluate_asset(
     // Player travel rigs use the same fake/flipped and controller-only joints
     // as bodies and weapons. Non-animation joints retain their authored local
     // transforms instead of being misread as animation tracks.
-    pose::evaluate(&asset.skeleton, tracks, seconds, world)
+    pose::evaluate_into(&asset.skeleton, tracks, seconds, world, pose)
 }
 
-fn evaluate_weapon(
+fn evaluate_weapon_into(
     asset: &ModelAsset,
     sample: Option<(usize, f32)>,
     world: Mat4,
-) -> Result<Pose, String> {
+    pose: &mut Pose,
+) -> Result<(), String> {
     let (tracks, seconds): (&[crate::animation::BoneTrack], f32) = match sample {
         Some((action, seconds)) => {
             let set = asset
@@ -1134,7 +1199,15 @@ fn evaluate_weapon(
         }
         None => (&[], 0.0),
     };
-    pose::evaluate_controlled(&asset.skeleton, tracks, seconds, world, &[], &[])
+    pose::evaluate_controlled_into(
+        &asset.skeleton,
+        tracks,
+        seconds,
+        world,
+        &[],
+        &[],
+        pose,
+    )
 }
 
 /// Column-transform equivalent of the native row-vector hanger update
@@ -1514,6 +1587,11 @@ fn body_scales(skeleton: &Skeleton, design: &CharacterDesign) -> Vec<BoneScale> 
     let breast = factor(data.breast_scale);
     let mut result = Vec::new();
     let mut add = |name: &str, kind: ScaleType, factor: Vec3| {
+        // Default sliders produce unit factors. Omitting them lets the ordinary
+        // body rig use its retained compiled pose plan and cached cursors.
+        if factor == Vec3::ONE {
+            return;
+        }
         if let Some(bone) = bone_index(skeleton, name) {
             result.push(BoneScale { bone, kind, factor });
         }

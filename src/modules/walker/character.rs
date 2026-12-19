@@ -1405,9 +1405,20 @@ impl Character {
                 self.soulsphere_player.as_ref().and_then(ClipPlayer::sample)
             },
         };
-        let posed = evaluate_travel(&self.assembly, self.player.sample(), world, animation)?;
-        self.eye = posed.pose.body.model.transform_point3(self.camera_anchor);
-        self.posed = posed;
+        self.assembly.sampled_pose_into(
+            self.player.sample(),
+            world,
+            animation,
+            &mut self.posed.pose,
+        )?;
+        self.assembly
+            .meshes_from_pose_into(&self.posed.pose, &mut self.posed.meshes)?;
+        self.eye = self
+            .posed
+            .pose
+            .body
+            .model
+            .transform_point3(self.camera_anchor);
         Ok(())
     }
 

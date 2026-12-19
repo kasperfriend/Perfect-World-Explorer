@@ -5,7 +5,23 @@
 
 use crate::{animation::BoneTrack, skeleton::Skeleton, skeleton_pose::Pose};
 use glam::{Mat4, Quat, Vec3};
-use std::collections::VecDeque;
+use std::{cell::RefCell, collections::VecDeque};
+
+#[derive(Default)]
+struct ControlledScratch {
+    local: Vec<Mat4>,
+    assigned: Vec<bool>,
+    scale_settings: Vec<Option<BoneScale>>,
+    up_to_root: Vec<Mat4>,
+    accumulated_whole: Vec<Vec3>,
+    children: Vec<Vec<usize>>,
+    queue: VecDeque<usize>,
+}
+
+thread_local! {
+    static CONTROLLED_SCRATCH: RefCell<ControlledScratch> =
+        RefCell::new(ControlledScratch::default());
+}
 
 /// A bone-matrix controller in the same transposed-native matrix convention as
 /// BON and EFACE data. Native `relative * controlled` is `controlled * relative`
@@ -34,39 +50,25 @@ pub struct BoneScale {
     pub factor: Vec3,
 }
 
-fn validate_hierarchy(skeleton: &Skeleton) -> Result<(), String> {
-    let count = skeleton.bones.len();
-    let mut children = vec![Vec::new(); count];
-    let mut queue = VecDeque::new();
-    for (index, bone) in skeleton.bones.iter().enumerate() {
-        if bone.parent == -1 {
-            queue.push_back(index);
-        } else {
-            let parent = usize::try_from(bone.parent)
-                .ok()
-                .filter(|&parent| parent < count && parent != index)
-                .ok_or("invalid character pose hierarchy")?;
-            children[parent].push(index);
-        }
-    }
-    let mut visited = 0;
-    while let Some(index) = queue.pop_front() {
-        visited += 1;
-        queue.extend(children[index].iter().copied());
-    }
-    if visited != count {
-        return Err("cyclic character pose hierarchy".into());
-    }
-    Ok(())
-}
-
 pub fn evaluate(
     skeleton: &Skeleton,
     tracks: &[BoneTrack],
     seconds: f32,
     model: Mat4,
 ) -> Result<Pose, String> {
-    evaluate_controlled(skeleton, tracks, seconds, model, &[], &[])
+    let mut pose = Pose::default();
+    evaluate_into(skeleton, tracks, seconds, model, &mut pose)?;
+    Ok(pose)
+}
+
+pub fn evaluate_into(
+    skeleton: &Skeleton,
+    tracks: &[BoneTrack],
+    seconds: f32,
+    model: Mat4,
+    pose: &mut Pose,
+) -> Result<(), String> {
+    evaluate_controlled_into(skeleton, tracks, seconds, model, &[], &[], pose)
 }
 
 pub fn evaluate_controlled(
@@ -77,27 +79,153 @@ pub fn evaluate_controlled(
     controls: &[BoneControl],
     scales: &[BoneScale],
 ) -> Result<Pose, String> {
-    if controls.is_empty()
-        && scales.is_empty()
-        && skeleton.bones.iter().all(|b| b.flags == 0)
-        && skeleton.joints.iter().all(|j| j.class == 15)
-    {
-        validate_hierarchy(skeleton)?;
-        return crate::skeleton_pose::evaluate(skeleton, tracks, seconds, model);
-    }
+    let mut pose = Pose::default();
+    evaluate_controlled_into(skeleton, tracks, seconds, model, controls, scales, &mut pose)?;
+    Ok(pose)
+}
+
+/// Evaluate into a retained pose so its bone buffers and compiled ordinary-rig
+/// plan can be reused across frames. Custom scale/controller rigs reuse
+/// thread-local scratch buffers and overwrite the pose's absolute/skin slices.
+pub fn evaluate_controlled_into(
+    skeleton: &Skeleton,
+    tracks: &[BoneTrack],
+    seconds: f32,
+    model: Mat4,
+    controls: &[BoneControl],
+    scales: &[BoneScale],
+    pose: &mut Pose,
+) -> Result<(), String> {
     if !seconds.is_finite() || !model.is_finite() {
         return Err("nonfinite character pose input".into());
+    }
+    // Default body sliders produce unit scales. Treat them as absent so the
+    // ordinary rig can use its compiled plan and cached track cursors.
+    let has_scales = scales
+        .iter()
+        .any(|scale| scale.kind != ScaleType::None && scale.factor != Vec3::ONE);
+    let ordinary = controls.is_empty()
+        && !has_scales
+        && skeleton.bones.iter().all(|b| b.flags == 0)
+        && skeleton.joints.iter().all(|j| j.class == 15);
+    if ordinary {
+        if !scales.is_empty() {
+            let mut seen = Vec::with_capacity(scales.len());
+            for scale in scales {
+                if scale.bone >= skeleton.bones.len() {
+                    return Err("character scale references an invalid bone".into());
+                }
+                if seen.contains(&scale.bone) {
+                    return Err("multiple character scales target one bone".into());
+                }
+                if !scale.factor.is_finite() {
+                    return Err("nonfinite character scale factor".into());
+                }
+                seen.push(scale.bone);
+            }
+        }
+        return crate::skeleton_pose::evaluate_into(skeleton, tracks, seconds, model, pose);
     }
     if skeleton.bones.iter().any(|b| b.flags & !0x03 != 0) {
         return Err("unknown character bone flags".into());
     }
+    CONTROLLED_SCRATCH.with(|cell| {
+        let mut scratch = cell.borrow_mut();
+        evaluate_controlled_custom(
+            skeleton,
+            tracks,
+            seconds,
+            model,
+            controls,
+            scales,
+            pose,
+            &mut scratch,
+        )
+    })
+}
+
+fn evaluate_custom_bone(
+    i: usize,
+    skeleton: &Skeleton,
+    scale_settings: &[Option<BoneScale>],
+    local: &mut [Mat4],
+    up_to_root: &mut [Mat4],
+    accumulated_whole: &mut [Vec3],
+    absolute: &mut [Mat4],
+    skin: &mut [Mat4],
+    model: Mat4,
+) -> Result<(), String> {
+    let parent = skeleton.bones[i].parent;
+    let setting = scale_settings[i];
+    let own_whole = match setting {
+        Some(BoneScale {
+            kind: ScaleType::Whole,
+            factor,
+            ..
+        }) => factor,
+        _ => Vec3::ONE,
+    };
+    let own_local = match setting {
+        Some(BoneScale {
+            kind: ScaleType::Local | ScaleType::LocalNoOffset,
+            factor,
+            ..
+        }) => factor,
+        _ => Vec3::ONE,
+    };
+    up_to_root[i] = if parent < 0 {
+        accumulated_whole[i] = own_whole;
+        local[i]
+    } else {
+        let parent = parent as usize;
+        accumulated_whole[i] = own_whole * accumulated_whole[parent];
+        let mut offset_scale = accumulated_whole[parent];
+        if let Some(BoneScale {
+            kind: ScaleType::Local,
+            factor,
+            ..
+        }) = scale_settings[parent]
+        {
+            offset_scale *= factor;
+        }
+        // SCALE_LOCAL_NOOFFSET is deliberately excluded here.
+        local[i].w_axis.x *= offset_scale.x;
+        local[i].w_axis.y *= offset_scale.y;
+        local[i].w_axis.z *= offset_scale.z;
+        up_to_root[parent] * local[i]
+    };
+    let bone_scale = own_local * accumulated_whole[i];
+    let abs_m = if bone_scale == Vec3::ONE {
+        model * up_to_root[i]
+    } else {
+        model * up_to_root[i] * Mat4::from_scale(bone_scale)
+    };
+    absolute[i] = abs_m;
+    skin[i] = abs_m * Mat4::from_cols_array(&skeleton.bones[i].initial);
+    if !abs_m.is_finite() || !skin[i].is_finite() {
+        return Err("nonfinite composed character pose".into());
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn evaluate_controlled_custom(
+    skeleton: &Skeleton,
+    tracks: &[BoneTrack],
+    seconds: f32,
+    model: Mat4,
+    controls: &[BoneControl],
+    scales: &[BoneScale],
+    pose: &mut Pose,
+    scratch: &mut ControlledScratch,
+) -> Result<(), String> {
     let count = skeleton.bones.len();
-    let mut local: Vec<_> = skeleton
-        .bones
-        .iter()
-        .map(|b| Mat4::from_cols_array(&b.relative))
-        .collect();
-    let mut assigned = vec![false; count];
+    scratch.local.clear();
+    scratch
+        .local
+        .extend(skeleton.bones.iter().map(|b| Mat4::from_cols_array(&b.relative)));
+    scratch.assigned.clear();
+    scratch.assigned.resize(count, false);
     for track in tracks {
         let joint = usize::try_from(track.id)
             .ok()
@@ -113,10 +241,10 @@ pub fn evaluate_controlled(
             .ok()
             .filter(|&i| i < count)
             .ok_or("character joint references an invalid child bone")?;
-        if assigned[bone] {
+        if scratch.assigned[bone] {
             return Err("multiple character joints target one bone".into());
         }
-        assigned[bone] = true;
+        scratch.assigned[bone] = true;
         let position = track
             .position
             .sample(seconds)
@@ -125,12 +253,13 @@ pub fn evaluate_controlled(
             .rotation
             .sample(seconds)
             .ok_or("missing/nonfinite character rotation track")?;
-        local[bone] =
+        scratch.local[bone] =
             Mat4::from_rotation_translation(Quat::from_array(rotation), Vec3::from_array(position));
     }
 
     for control in controls {
-        let local = local
+        let local = scratch
+            .local
             .get_mut(control.bone)
             .ok_or("character controller references an invalid bone")?;
         if !control.matrix.is_finite() {
@@ -138,9 +267,11 @@ pub fn evaluate_controlled(
         }
         *local = control.matrix * *local;
     }
-    let mut scale_settings = vec![None; count];
+    scratch.scale_settings.clear();
+    scratch.scale_settings.resize(count, None);
     for scale in scales {
-        let slot = scale_settings
+        let slot = scratch
+            .scale_settings
             .get_mut(scale.bone)
             .ok_or("character scale references an invalid bone")?;
         if slot.is_some() {
@@ -163,106 +294,77 @@ pub fn evaluate_controlled(
                 topo_ordered = false;
             }
         }
-        if !local[index].is_finite() || !Mat4::from_cols_array(&bone.initial).is_finite() {
+        if !scratch.local[index].is_finite() || !Mat4::from_cols_array(&bone.initial).is_finite() {
             return Err("nonfinite character bone matrix".into());
         }
         if bone.flags & 0x02 != 0 {
             // A3DBone::BuildFrameUpToRootMatrix negates _11, _12, _13.
-            local[index].x_axis.x = -local[index].x_axis.x;
-            local[index].y_axis.x = -local[index].y_axis.x;
-            local[index].z_axis.x = -local[index].z_axis.x;
+            scratch.local[index].x_axis.x = -scratch.local[index].x_axis.x;
+            scratch.local[index].y_axis.x = -scratch.local[index].y_axis.x;
+            scratch.local[index].z_axis.x = -scratch.local[index].z_axis.x;
         }
     }
 
-    // Native old-scale evaluation keeps an unscaled up-to-root chain. The
-    // scale matrix is applied only when forming each bone's absolute TM; using
-    // absolute[parent] for children would incorrectly inherit LOCAL scales.
-    let mut up_to_root = vec![Mat4::IDENTITY; count];
-    let mut absolute = vec![Mat4::IDENTITY; count];
-    let mut skin = vec![Mat4::IDENTITY; count];
-    let mut accumulated_whole = vec![Vec3::ONE; count];
-    let mut eval_bone = |i: usize| -> Result<(), String> {
-        let parent = skeleton.bones[i].parent;
-        let setting = scale_settings[i];
-        let own_whole = match setting {
-            Some(BoneScale {
-                kind: ScaleType::Whole,
-                factor,
-                ..
-            }) => factor,
-            _ => Vec3::ONE,
-        };
-        let own_local = match setting {
-            Some(BoneScale {
-                kind: ScaleType::Local | ScaleType::LocalNoOffset,
-                factor,
-                ..
-            }) => factor,
-            _ => Vec3::ONE,
-        };
-        up_to_root[i] = if parent < 0 {
-            accumulated_whole[i] = own_whole;
-            local[i]
-        } else {
-            let parent = parent as usize;
-            accumulated_whole[i] = own_whole * accumulated_whole[parent];
-            let mut offset_scale = accumulated_whole[parent];
-            if let Some(BoneScale {
-                kind: ScaleType::Local,
-                factor,
-                ..
-            }) = scale_settings[parent]
-            {
-                offset_scale *= factor;
-            }
-            // SCALE_LOCAL_NOOFFSET is deliberately excluded here.
-            local[i].w_axis.x *= offset_scale.x;
-            local[i].w_axis.y *= offset_scale.y;
-            local[i].w_axis.z *= offset_scale.z;
-            up_to_root[parent] * local[i]
-        };
-        let bone_scale = own_local * accumulated_whole[i];
-        let abs_m = if bone_scale == Vec3::ONE {
-            model * up_to_root[i]
-        } else {
-            model * up_to_root[i] * Mat4::from_scale(bone_scale)
-        };
-        absolute[i] = abs_m;
-        skin[i] = abs_m * Mat4::from_cols_array(&skeleton.bones[i].initial);
-        if !abs_m.is_finite() || !skin[i].is_finite() {
-            return Err("nonfinite composed character pose".into());
-        }
-        Ok(())
-    };
+    pose.model = model;
+    pose.absolute.resize(count, Mat4::IDENTITY);
+    pose.skin.resize(count, Mat4::IDENTITY);
+    scratch.up_to_root.resize(count, Mat4::IDENTITY);
+    scratch.accumulated_whole.resize(count, Vec3::ONE);
     if topo_ordered {
         for i in 0..count {
-            eval_bone(i)?;
+            evaluate_custom_bone(
+                i,
+                skeleton,
+                &scratch.scale_settings,
+                &mut scratch.local,
+                &mut scratch.up_to_root,
+                &mut scratch.accumulated_whole,
+                &mut pose.absolute,
+                &mut pose.skin,
+                model,
+            )?;
         }
     } else {
-        let mut children = vec![Vec::new(); count];
-        let mut queue = VecDeque::with_capacity(count);
-        for (index, bone) in skeleton.bones.iter().enumerate() {
-            if bone.parent == -1 {
-                queue.push_back(index);
-            } else {
-                children[bone.parent as usize].push(index);
+        scratch.children.clear();
+        scratch.children.resize_with(count, Vec::new);
+        for index in 0..count {
+            let parent = skeleton.bones[index].parent;
+            if parent >= 0 {
+                scratch.children[parent as usize].push(index);
+            }
+        }
+        scratch.queue.clear();
+        for index in 0..count {
+            if skeleton.bones[index].parent == -1 {
+                scratch.queue.push_back(index);
             }
         }
         let mut visited = 0;
-        while let Some(i) = queue.pop_front() {
-            eval_bone(i)?;
-            queue.extend(children[i].iter().copied());
+        while let Some(i) = scratch.queue.pop_front() {
+            evaluate_custom_bone(
+                i,
+                skeleton,
+                &scratch.scale_settings,
+                &mut scratch.local,
+                &mut scratch.up_to_root,
+                &mut scratch.accumulated_whole,
+                &mut pose.absolute,
+                &mut pose.skin,
+                model,
+            )?;
+            let child_start = 0;
+            let child_count = scratch.children[i].len();
+            for child_index in child_start..child_count {
+                let child = scratch.children[i][child_index];
+                scratch.queue.push_back(child);
+            }
             visited += 1;
         }
         if visited != count {
             return Err("cyclic character pose hierarchy".into());
         }
     }
-    let mut pose = Pose::default();
-    pose.absolute = absolute;
-    pose.skin = skin;
-    pose.model = model;
-    Ok(pose)
+    Ok(())
 }
 
 #[cfg(test)]

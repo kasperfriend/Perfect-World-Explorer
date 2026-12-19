@@ -16,11 +16,17 @@ use crate::{
 };
 use glam::{Vec2, Vec3};
 use std::{
+    cell::RefCell,
     collections::{HashMap, HashSet},
     fs::File,
     path::PathBuf,
     sync::mpsc::{self, Receiver, SyncSender},
 };
+
+thread_local! {
+    static CANDIDATE_SCRATCH: RefCell<(Vec<usize>, Vec<usize>)> =
+        RefCell::new((Vec::new(), Vec::new()));
+}
 
 const CELL_SIZE: f32 = 60.0;
 const DIST_EPSILON: f32 = 0.03125;
@@ -308,24 +314,26 @@ impl CollisionWorld {
     /// distant brushes. A query that would span more than
     /// [`MAX_CELLS_PER_QUERY`] cells falls back to the whole world, matching the
     /// original per-sweep behaviour without rebuilding the id lists twice.
-    fn candidates(
+    fn candidates_into(
         &self,
         start: Vec3,
         delta: Vec3,
         extents: Vec3,
         include_trees: bool,
-    ) -> (Vec<usize>, Vec<usize>, Vec3, Vec3) {
+        building_ids: &mut Vec<usize>,
+        tree_ids: &mut Vec<usize>,
+    ) -> (Vec3, Vec3) {
         let end = start + delta;
         let min = start.min(end) - extents;
         let max = start.max(end) + extents;
         let query_center = (min + max) * 0.5;
         let query_extents = (max - min) * 0.5;
-        let mut building_ids = self.large_buildings.clone();
-        let mut tree_ids = if include_trees {
-            self.large_trees.clone()
-        } else {
-            Vec::new()
-        };
+        building_ids.clear();
+        building_ids.extend_from_slice(&self.large_buildings);
+        tree_ids.clear();
+        if include_trees {
+            tree_ids.extend_from_slice(&self.large_trees);
+        }
         let mut cover_all = true;
         if let Some((x0, x1, z0, z1, count)) = cell_count(min, max) {
             if count <= MAX_CELLS_PER_QUERY {
@@ -356,50 +364,54 @@ impl CollisionWorld {
             tree_ids.sort_unstable();
             tree_ids.dedup();
         }
-        (building_ids, tree_ids, query_center, query_extents)
+        (query_center, query_extents)
     }
 
     fn trace(&self, start: Vec3, delta: Vec3, extents: Vec3) -> Option<Trace> {
-        let (building_ids, tree_ids, query_center, query_extents) =
-            self.candidates(start, delta, extents, true);
-        let mut best: Option<Trace> = None;
-        let mut retain = |candidate: Trace| {
-            if best.is_none_or(|old| candidate.fraction < old.fraction) {
-                best = Some(candidate);
-            }
-        };
-        for index in building_ids {
-            let brush = &self.buildings[index];
-            if brush.flags & CHDATA_SKIP_COLLISION != 0 {
-                continue;
-            }
-            let center = Vec3::from_array(brush.center);
-            let brush_extents = Vec3::from_array(brush.extents);
-            if !overlaps(query_center, query_extents, center, brush_extents) {
-                continue;
-            }
-            if let Some(hit) = trace_brush(brush, start, delta, extents) {
-                retain(hit);
-            }
-        }
-        for index in tree_ids {
-            let tree = &self.trees[index];
-            if !overlaps(query_center, query_extents, tree.center, tree.extents) {
-                continue;
-            }
-            let Some(brushes) = self.tree_types[tree.tree_type].as_ref() else {
-                continue;
+        CANDIDATE_SCRATCH.with(|scratch| {
+            let mut scratch = scratch.borrow_mut();
+            let (building_ids, tree_ids) = &mut *scratch;
+            let (query_center, query_extents) =
+                self.candidates_into(start, delta, extents, true, building_ids, tree_ids);
+            let mut best: Option<Trace> = None;
+            let mut retain = |candidate: Trace| {
+                if best.is_none_or(|old| candidate.fraction < old.fraction) {
+                    best = Some(candidate);
+                }
             };
-            // Native CELTree subtracts the instance position before tracing
-            // its shared brushes. Tree hull flags are not filtered there.
-            let local_start = start - tree.position;
-            for brush in brushes {
-                if let Some(hit) = trace_brush(brush, local_start, delta, extents) {
+            for &index in building_ids.iter() {
+                let brush = &self.buildings[index];
+                if brush.flags & CHDATA_SKIP_COLLISION != 0 {
+                    continue;
+                }
+                let center = Vec3::from_array(brush.center);
+                let brush_extents = Vec3::from_array(brush.extents);
+                if !overlaps(query_center, query_extents, center, brush_extents) {
+                    continue;
+                }
+                if let Some(hit) = trace_brush(brush, start, delta, extents) {
                     retain(hit);
                 }
             }
-        }
-        best
+            for &index in tree_ids.iter() {
+                let tree = &self.trees[index];
+                if !overlaps(query_center, query_extents, tree.center, tree.extents) {
+                    continue;
+                }
+                let Some(brushes) = self.tree_types[tree.tree_type].as_ref() else {
+                    continue;
+                };
+                // Native CELTree subtracts the instance position before tracing
+                // its shared brushes. Tree hull flags are not filtered there.
+                let local_start = start - tree.position;
+                for brush in brushes {
+                    if let Some(hit) = trace_brush(brush, local_start, delta, extents) {
+                        retain(hit);
+                    }
+                }
+            }
+            best
+        })
     }
 
     /// The lowest walkable *building* surface at or above `feet`, searching
@@ -447,29 +459,33 @@ impl CollisionWorld {
 
     /// [`Self::trace`] restricted to BMD building brushes.
     fn trace_buildings(&self, start: Vec3, delta: Vec3, extents: Vec3) -> Option<Trace> {
-        let (building_ids, _, query_center, query_extents) =
-            self.candidates(start, delta, extents, false);
-        let mut best: Option<Trace> = None;
-        for index in building_ids {
-            let brush = &self.buildings[index];
-            if brush.flags & CHDATA_SKIP_COLLISION != 0 {
-                continue;
-            }
-            if !overlaps(
-                query_center,
-                query_extents,
-                Vec3::from_array(brush.center),
-                Vec3::from_array(brush.extents),
-            ) {
-                continue;
-            }
-            if let Some(hit) = trace_brush(brush, start, delta, extents) {
-                if best.is_none_or(|old| hit.fraction < old.fraction) {
-                    best = Some(hit);
+        CANDIDATE_SCRATCH.with(|scratch| {
+            let mut scratch = scratch.borrow_mut();
+            let (building_ids, tree_ids) = &mut *scratch;
+            let (query_center, query_extents) =
+                self.candidates_into(start, delta, extents, false, building_ids, tree_ids);
+            let mut best: Option<Trace> = None;
+            for &index in building_ids.iter() {
+                let brush = &self.buildings[index];
+                if brush.flags & CHDATA_SKIP_COLLISION != 0 {
+                    continue;
+                }
+                if !overlaps(
+                    query_center,
+                    query_extents,
+                    Vec3::from_array(brush.center),
+                    Vec3::from_array(brush.extents),
+                ) {
+                    continue;
+                }
+                if let Some(hit) = trace_brush(brush, start, delta, extents) {
+                    if best.is_none_or(|old| hit.fraction < old.fraction) {
+                        best = Some(hit);
+                    }
                 }
             }
-        }
-        best
+            best
+        })
     }
 
     /// Down trace that only accepts an upward-facing building hull. Tree hulls
@@ -477,33 +493,37 @@ impl CollisionWorld {
     /// AABB reports `start_solid` (fraction 0); letting either win made the
     /// whole support query fail and dropped the body off the real floor.
     fn trace_support(&self, start: Vec3, delta: Vec3, extents: Vec3) -> Option<Trace> {
-        let (building_ids, _, query_center, query_extents) =
-            self.candidates(start, delta, extents, false);
-        let mut best: Option<Trace> = None;
-        for index in building_ids {
-            let brush = &self.buildings[index];
-            if brush.flags & CHDATA_SKIP_COLLISION != 0 {
-                continue;
+        CANDIDATE_SCRATCH.with(|scratch| {
+            let mut scratch = scratch.borrow_mut();
+            let (building_ids, tree_ids) = &mut *scratch;
+            let (query_center, query_extents) =
+                self.candidates_into(start, delta, extents, false, building_ids, tree_ids);
+            let mut best: Option<Trace> = None;
+            for &index in building_ids.iter() {
+                let brush = &self.buildings[index];
+                if brush.flags & CHDATA_SKIP_COLLISION != 0 {
+                    continue;
+                }
+                if !overlaps(
+                    query_center,
+                    query_extents,
+                    Vec3::from_array(brush.center),
+                    Vec3::from_array(brush.extents),
+                ) {
+                    continue;
+                }
+                let Some(hit) = trace_brush(brush, start, delta, extents) else {
+                    continue;
+                };
+                if hit.start_solid || hit.normal.y < 0.5 {
+                    continue;
+                }
+                if best.is_none_or(|old| hit.fraction < old.fraction) {
+                    best = Some(hit);
+                }
             }
-            if !overlaps(
-                query_center,
-                query_extents,
-                Vec3::from_array(brush.center),
-                Vec3::from_array(brush.extents),
-            ) {
-                continue;
-            }
-            let Some(hit) = trace_brush(brush, start, delta, extents) else {
-                continue;
-            };
-            if hit.start_solid || hit.normal.y < 0.5 {
-                continue;
-            }
-            if best.is_none_or(|old| hit.fraction < old.fraction) {
-                best = Some(hit);
-            }
-        }
-        best
+            best
+        })
     }
 
     fn support(&self, feet: Vec3, extents: Vec3, max_down: f32) -> Option<Ground> {
