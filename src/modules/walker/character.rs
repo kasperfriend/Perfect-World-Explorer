@@ -1198,6 +1198,7 @@ impl Character {
             .is_some_and(|flight| {
                 !flight.parts.is_empty()
                     && self.flight_bind_meshes.len() == flight.parts.len()
+                    && self.flight_bind_meshes.iter().all(|meshes| !meshes.is_empty())
             })
     }
 
