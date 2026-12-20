@@ -267,7 +267,10 @@ fn parent_of(
             }
             Owner::Weapon(_) => (&assembly.body, None),
             Owner::Flight(index) => match (
-                assembly.flight.as_ref().and_then(|flight| flight.parts.get(index)),
+                assembly
+                    .flight
+                    .as_ref()
+                    .and_then(|flight| flight.parts.get(index)),
                 pose.flight.get(index),
             ) {
                 (Some(part), Some(flight_pose)) => (&part.asset, Some(flight_pose)),
