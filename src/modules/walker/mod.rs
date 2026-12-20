@@ -61,6 +61,9 @@ struct Settings {
     object_collision: bool,
     camera_distance: f32,
     camera_distance_target: f32,
+    /// Optional absolute normal flight speed in m/s. Native item/class speeds
+    /// remain the default; rush flight keeps its authored bonus above this value.
+    flight_speed_override: Option<f32>,
 }
 
 impl Default for Settings {
@@ -72,6 +75,7 @@ impl Default for Settings {
             object_collision: true,
             camera_distance: THIRD_PERSON_DISTANCE,
             camera_distance_target: THIRD_PERSON_DISTANCE,
+            flight_speed_override: None,
         }
     }
 }
@@ -141,6 +145,22 @@ fn first_person_eye(real_camera: bool, animated: Option<Vec3>, stable: Vec3) -> 
         animated.unwrap_or(stable)
     } else {
         stable
+    }
+}
+
+fn effective_flight_speed(
+    native_normal: f32,
+    native_rush: Option<f32>,
+    override_speed: Option<f32>,
+    rushing: bool,
+) -> f32 {
+    let normal = override_speed.unwrap_or(native_normal);
+    if rushing {
+        normal + native_rush
+            .map(|rush| (rush - native_normal).max(0.0))
+            .unwrap_or(0.0)
+    } else {
+        normal
     }
 }
 
@@ -257,10 +277,18 @@ fn render_models<'a>(
             }),
     );
     if let Some(flight) = &assembly.flight {
-        for (part, poses) in flight.parts.iter().zip(&meshes.flight) {
-            if poses.is_empty() {
+        for (index, part) in flight.parts.iter().enumerate() {
+            // Grounded poses intentionally omit flight geometry. Keep a bind
+            // mesh in the draw list anyway, so a later flight toggle only
+            // updates vertex data and never rebuilds GPU pipelines/buffers.
+            let poses = meshes
+                .flight
+                .get(index)
+                .filter(|poses| !poses.is_empty())
+                .or_else(|| character.flight_bind_meshes.get(index));
+            let Some(poses) = poses.filter(|poses| !poses.is_empty()) else {
                 continue;
-            }
+            };
             models.push(RenderModel {
                 part: ModelPart::Flight,
                 asset: &part.asset,
@@ -449,7 +477,10 @@ impl Walker {
         };
         let mut total_tris = 0usize;
         for model in &models {
-            if matches!(model.part, ModelPart::Face) {
+            if matches!(model.part, ModelPart::Face)
+                || (matches!(model.part, ModelPart::Flight)
+                    && character.posed.pose.travel != TravelState::Flying)
+            {
                 continue;
             }
             for posed in model.poses {
@@ -467,7 +498,10 @@ impl Walker {
         out.reserve(total_tris.min(max_tris) * 3);
         let mut tri_idx = 0usize;
         for model in &models {
-            if matches!(model.part, ModelPart::Face) {
+            if matches!(model.part, ModelPart::Face)
+                || (matches!(model.part, ModelPart::Flight)
+                    && character.posed.pose.travel != TravelState::Flying)
+            {
                 continue;
             }
             for posed in model.poses {
@@ -702,12 +736,39 @@ impl Walker {
         if !self.is_active() {
             return;
         }
+        let Some(position) = self.body.as_ref().map(|body| body.position) else {
+            return;
+        };
+        let world = character_transform(position, self.facing);
+        let fast_update = self
+            .character
+            .as_mut()
+            .map(|character| character.apply_body_scale_design(design.clone(), world));
+        match fast_update {
+            Some(Ok(true)) => {
+                if let Some(character) = &self.character {
+                    self.designer.rebuild_succeeded(
+                        character.assembly.equipment.len(),
+                        character.assembly.warnings.len(),
+                    );
+                }
+                self.pose_generation = self.pose_generation.wrapping_add(1);
+                self.last_error = None;
+                return;
+            }
+            Some(Err(error)) => {
+                self.designer.rebuild_failed(&error);
+                self.last_error = Some(format!("Could not customize Walker: {error}"));
+                return;
+            }
+            Some(Ok(false)) | None => {}
+        }
+
         let result = (|| -> Result<Character, String> {
-            let body = self.body.as_ref().ok_or("Walker body is not active")?;
             Character::load(
                 self.assets.as_mut().ok_or("Walker assets are not open")?,
                 design,
-                character_transform(body.position, self.facing),
+                world,
             )
         })();
         match result {
@@ -772,8 +833,16 @@ impl Walker {
                 }
             }
         }
+        let reuse_preloaded_flight = self.travel != TravelState::Mounted
+            && next != TravelState::Mounted
+            && self
+                .character
+                .as_ref()
+                .is_some_and(|character| character.flight_draw_cache_ready());
         self.travel = next;
-        self.gpu = None;
+        if !reuse_preloaded_flight {
+            self.gpu = None;
+        }
         self.gpu_failed = false;
         self.last_error = None;
     }
@@ -875,14 +944,16 @@ impl Walker {
             0.0
         };
         let flight_speed = self.character.as_ref().and_then(|character| {
-            character.assembly.flight.as_ref().map(|flight| {
-                let range = if rushing {
-                    flight.rush_speed.unwrap_or(flight.normal_speed)
-                } else {
-                    flight.normal_speed
-                };
-                character.assembly.class_speeds.fly + range.0
-            })
+            let flight = character.assembly.flight.as_ref()?;
+            let class_speed = character.assembly.class_speeds.fly;
+            let native_normal = class_speed + flight.normal_speed.0;
+            let native_rush = flight.rush_speed.map(|range| class_speed + range.0);
+            Some(effective_flight_speed(
+                native_normal,
+                native_rush,
+                self.settings.flight_speed_override,
+                rushing,
+            ))
         });
         let mount_speed = self
             .character
@@ -1096,6 +1167,27 @@ impl Walker {
                     .weak(),
                 )
                 .on_hover_text("Flight movement uses the selected range's lower bound. Hold Shift for rush flight when the authentic record provides it.");
+
+                let native_speed = base + normal.0;
+                let mut selected_speed = self
+                    .settings
+                    .flight_speed_override
+                    .unwrap_or(native_speed);
+                if ui
+                    .add(
+                        egui::Slider::new(&mut selected_speed, 0.5..=50.0)
+                            .text("Flight speed")
+                            .suffix(" m/s"),
+                    )
+                    .changed()
+                {
+                    self.settings.flight_speed_override = Some(selected_speed);
+                }
+                if self.settings.flight_speed_override.is_some()
+                    && ui.button("Use native flight speed").clicked()
+                {
+                    self.settings.flight_speed_override = None;
+                }
             }
             if let Some(mount) = &character.assembly.mount {
                 ui.label(
@@ -1120,7 +1212,7 @@ impl Walker {
         ui.heading("Movement and camera");
         let mut speed = self.settings.mechanics.move_speed;
         if ui
-            .add(egui::Slider::new(&mut speed, 0.5..=20.0).suffix(" m/s"))
+            .add(egui::Slider::new(&mut speed, 0.5..=50.0).suffix(" m/s"))
             .changed()
         {
             self.settings.mechanics.set_move_speed(speed);
@@ -1660,8 +1752,12 @@ impl Walker {
                 .character
                 .as_ref()
                 .is_some_and(|character| character.soulsphere_hidden());
+            let travel = self.character.as_ref().map(|character| character.posed.pose.travel);
             for (index, (draw, part)) in gpu.draws.iter().zip(&gpu.parts).enumerate() {
-                if gpu.disabled_draws.get(index).copied().unwrap_or(true) {
+                if gpu.disabled_draws.get(index).copied().unwrap_or(true)
+                    || (matches!(part, ModelPart::Flight)
+                        && travel != Some(TravelState::Flying))
+                {
                     continue;
                 }
                 match part_visibility(part, self.settings.first_person, soulsphere_hidden) {
@@ -1732,6 +1828,15 @@ mod tests {
         assert!((eased - 53.0 / 12.0).abs() < 0.000_01);
         assert_eq!(eased_camera_distance(4.5, 3.5, 2.0), 3.5);
         assert_eq!(eased_camera_distance(4.5, 3.5, 0.0), 4.5);
+    }
+
+    #[test]
+    fn flight_speed_override_preserves_native_rush_bonus() {
+        assert_eq!(effective_flight_speed(12.0, Some(18.0), None, false), 12.0);
+        assert_eq!(effective_flight_speed(12.0, Some(18.0), None, true), 18.0);
+        assert_eq!(effective_flight_speed(12.0, Some(18.0), Some(30.0), false), 30.0);
+        assert_eq!(effective_flight_speed(12.0, Some(18.0), Some(30.0), true), 36.0);
+        assert_eq!(effective_flight_speed(12.0, None, Some(30.0), true), 30.0);
     }
 
     #[test]
