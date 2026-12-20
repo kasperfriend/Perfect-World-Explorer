@@ -2340,10 +2340,20 @@ mod tests {
                 crate::modules::designer::catalog::FlightKind::DoubleWheel
             );
             assert_eq!(flight.parts.len(), 2, "right and left wheel models");
+            assert_eq!(
+                flight.parts[0].parent_hook,
+                "HH_左脚",
+                "native first wheel attaches to the left foot"
+            );
+            assert_eq!(
+                flight.parts[1].parent_hook,
+                "HH_右脚",
+                "native second wheel attaches to the right foot"
+            );
             assert!(flight
                 .parts
                 .iter()
-                .all(|part| part.parent_hook == "HH_chibang" && part.child_hook == "CC_feijian"));
+                .all(|part| part.child_hook == "CC_feijian"));
             let mut body = Body::new(Vec3::new(0.0, 10.0, 0.0));
             body.grounded = false;
             character
