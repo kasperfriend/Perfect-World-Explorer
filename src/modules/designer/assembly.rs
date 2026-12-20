@@ -737,47 +737,51 @@ impl Character {
             }
             let (parent_hook, child_hook) = match item.mode {
                 FlightMode::FlySword => (
-                    flight_body_hook(&body.skeleton, "HH_feijian", "HH_chibang"),
+                    Some(flight_body_hook(&body.skeleton, "HH_feijian", "HH_chibang")),
                     "CC_feijian",
                 ),
                 FlightMode::Wing => (
-                    flight_body_hook(&body.skeleton, "HH_chibang", "HH_feijian"),
+                    Some(flight_body_hook(&body.skeleton, "HH_chibang", "HH_feijian")),
                     "CC_chibang",
                 ),
-                // Double-wheel models use their own CC_feijian pivot but hang
-                // from the character's rear/wing attachment HH_chibang. The
-                // extended Nightshade BON can omit that classic hook, so the
-                // transfer above must restore it rather than falling forward to
-                // the separate fly-sword hanger.
-                FlightMode::DoubleWheel => {
-                    if !body
-                        .skeleton
-                        .hooks
-                        .iter()
-                        .any(|hook| hook.name == "HH_chibang")
-                    {
+                // Native CECPlayer::AddChildModel attaches double wheels
+                // independently to HH_左脚 and HH_右脚. Both wheel ECMs use
+                // the CC_feijian pivot, even though the body hooks differ.
+                FlightMode::DoubleWheel => (None, "CC_feijian"),
+            };
+            let model_parts: Vec<(String, &'static str)> =
+                if let Some(parent_hook) = parent_hook {
+                    vec![(item.model.clone(), parent_hook)]
+                } else {
+                    if item.secondary_model.is_empty() || item.secondary_model == "0" {
                         return Err(format!(
-                            "double-wheel flight item {} requires the rear HH_chibang body hanger; the selected rig does not provide it",
+                            "double-wheel flight item {} has no secondary (right-foot) model",
                             item.id
                         ));
                     }
-                    ("HH_chibang", "CC_feijian")
-                },
-            };
-            let mut model_paths = vec![item.model.clone()];
-            if item.mode == FlightMode::DoubleWheel {
-                if item.secondary_model.is_empty() || item.secondary_model == "0" {
-                    return Err(format!(
-                        "flight item {} uses double-wheel hangers but has no secondary (left) model",
-                        item.id
-                    ));
-                }
-                if item.secondary_model != item.model {
-                    model_paths.push(item.secondary_model.clone());
-                }
-            }
-            let mut parts = Vec::with_capacity(model_paths.len());
-            for model_path in model_paths {
+                    for hook_name in ["HH_左脚", "HH_右脚"] {
+                        if !body
+                            .skeleton
+                            .hooks
+                            .iter()
+                            .any(|hook| hook.name == hook_name)
+                        {
+                            return Err(format!(
+                                "double-wheel flight item {} requires the {hook_name} body hanger; the selected rig does not provide it",
+                                item.id
+                            ));
+                        }
+                    }
+                    // Keep two separate model instances even when both records
+                    // name the same ECM: native loads pWing and pWing2 and
+                    // attaches them to opposite feet.
+                    vec![
+                        (item.model.clone(), "HH_左脚"),
+                        (item.secondary_model.clone(), "HH_右脚"),
+                    ]
+                };
+            let mut parts = Vec::with_capacity(model_parts.len());
+            for (model_path, parent_hook) in model_parts {
                 // ChangeWing loads wings/fly-swords with LSF_UNIQUESKIN. Keep its
                 // native missing-SKI tolerance visible as warnings, not a fatal
                 // equipment error or an unrelated replacement model.
