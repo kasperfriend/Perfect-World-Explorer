@@ -178,31 +178,15 @@ impl FlightActionSet {
                         actions,
                         &["起飞", &base_fly, "飞剑静止", "飞剑悬停"],
                     ),
-                    hover: find_action(
-                        combined,
-                        actions,
-                        &["悬停", &base_hover, "飞剑悬停"],
-                    ),
-                    forward: find_action(
-                        combined,
-                        actions,
-                        &["飞行", &base_fly, "飞剑前进"],
-                    ),
-                    descend_high: find_action(
-                        combined,
-                        actions,
-                        &["高空下降", "飞剑高空下降"],
-                    ),
+                    hover: find_action(combined, actions, &["悬停", &base_hover, "飞剑悬停"]),
+                    forward: find_action(combined, actions, &["飞行", &base_fly, "飞剑前进"]),
+                    descend_high: find_action(combined, actions, &["高空下降", "飞剑高空下降"]),
                     descend_low: find_action(
                         combined,
                         actions,
                         &["低空下降", "地空下降", "飞剑低空下降"],
                     ),
-                    land: find_action(
-                        combined,
-                        actions,
-                        &["降落", "落地", "飞剑静止", "飞剑悬停"],
-                    ),
+                    land: find_action(combined, actions, &["降落", "落地", "飞剑静止", "飞剑悬停"]),
                 }
             }
             FlightMode::FlySword => Self {
@@ -1068,12 +1052,8 @@ impl Character {
                     &part.model_path,
                 );
                 travel_warnings.extend(actions.warnings("flight child"));
-                let player = ClipPlayer::new(
-                    &part.asset,
-                    Motion::FlyHover,
-                    actions.hover,
-                    FLIGHT_CHANNEL,
-                )?;
+                let player =
+                    ClipPlayer::new(&part.asset, Motion::FlyHover, actions.hover, FLIGHT_CHANNEL)?;
                 flight_playbacks.push(FlightPlayback { actions, player });
             }
         }
@@ -1132,8 +1112,7 @@ impl Character {
                         &mut bind_pose,
                     )?;
                     let mut posed = Vec::new();
-                    part.asset
-                        .meshes_from_pose_into(&bind_pose, &mut posed)?;
+                    part.asset.meshes_from_pose_into(&bind_pose, &mut posed)?;
                     meshes.push(posed);
                 }
                 Ok(meshes)
@@ -1192,14 +1171,14 @@ impl Character {
     /// Whether every flight part has a CPU bind-pose mesh ready for GPU
     /// preloading. When true, Ground <-> Flying keeps the same draw topology.
     pub(super) fn flight_draw_cache_ready(&self) -> bool {
-        self.assembly
-            .flight
-            .as_ref()
-            .is_some_and(|flight| {
-                !flight.parts.is_empty()
-                    && self.flight_bind_meshes.len() == flight.parts.len()
-                    && self.flight_bind_meshes.iter().all(|meshes| !meshes.is_empty())
-            })
+        self.assembly.flight.as_ref().is_some_and(|flight| {
+            !flight.parts.is_empty()
+                && self.flight_bind_meshes.len() == flight.parts.len()
+                && self
+                    .flight_bind_meshes
+                    .iter()
+                    .all(|meshes| !meshes.is_empty())
+        })
     }
 
     /// Reapply only the six native body-proportion sliders. All models,
@@ -1230,11 +1209,9 @@ impl Character {
         self.assembly.apply_body_scale_design(design);
         let refresh = (|| -> Result<(), String> {
             if let Some(head_bone) = self.head_bone {
-                let reference = self.assembly.sampled_pose(
-                    None,
-                    Mat4::IDENTITY,
-                    TravelAnimation::default(),
-                )?;
+                let reference =
+                    self.assembly
+                        .sampled_pose(None, Mat4::IDENTITY, TravelAnimation::default())?;
                 let head = reference
                     .body
                     .absolute
@@ -2331,7 +2308,9 @@ mod tests {
             }
             let mut assets = Assets::open(&element).unwrap();
             if assets.catalog.flight(45971).is_none()
-                || assets.body_variants(Class::Duskblade, Gender::Male).is_empty()
+                || assets
+                    .body_variants(Class::Duskblade, Gender::Male)
+                    .is_empty()
                 || !assets.contains(&Class::Duskblade.extended_body_model(Gender::Male))
             {
                 continue;
@@ -2387,11 +2366,11 @@ mod tests {
             }
             assert_eq!(character.player.motion, Motion::FlyHover);
             assert_eq!(character.flight_playbacks.len(), 2);
-            assert!(character
-                .flight_playbacks
-                .iter()
-                .all(|playback| playback.actions.hover.is_some()
-                    && playback.player.motion == Motion::FlyHover));
+            assert!(character.flight_playbacks.iter().all(|playback| playback
+                .actions
+                .hover
+                .is_some()
+                && playback.player.motion == Motion::FlyHover));
             assert_eq!(character.posed.meshes.flight.len(), 2);
             assert!(character.posed.meshes.flight.iter().all(|part| !part.is_empty()));
             body.moving = true;
@@ -2399,7 +2378,10 @@ mod tests {
                 .update(0.1, &body, Vec3::NEG_Z, TravelState::Flying, false, 0.0)
                 .unwrap();
             assert_eq!(character.player.motion, Motion::FlyForward);
-            assert!(character.player.action.is_some(), "Nightshade flight forward clip");
+            assert!(
+                character.player.action.is_some(),
+                "Nightshade flight forward clip"
+            );
             checked = true;
             break;
         }
