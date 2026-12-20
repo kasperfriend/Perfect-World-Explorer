@@ -2341,13 +2341,11 @@ mod tests {
             );
             assert_eq!(flight.parts.len(), 2, "right and left wheel models");
             assert_eq!(
-                flight.parts[0].parent_hook,
-                "HH_左脚",
+                flight.parts[0].parent_hook, "HH_左脚",
                 "native first wheel attaches to the left foot"
             );
             assert_eq!(
-                flight.parts[1].parent_hook,
-                "HH_右脚",
+                flight.parts[1].parent_hook, "HH_右脚",
                 "native second wheel attaches to the right foot"
             );
             assert!(flight
