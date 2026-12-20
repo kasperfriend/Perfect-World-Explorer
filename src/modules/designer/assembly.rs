@@ -875,6 +875,14 @@ impl Character {
         })
     }
 
+    /// Apply the inexpensive body-proportion part of a design edit without
+    /// rebuilding body, face, equipment, flight and mount assets. Callers must
+    /// first verify that no field other than the six native body scales changed.
+    pub fn apply_body_scale_design(&mut self, design: CharacterDesign) {
+        self.body_scales = body_scales(&self.body.skeleton, &design);
+        self.design = design;
+    }
+
     /// Evaluate the authored bind pose, including body scales, face-bone
     /// controllers, head attachment, and weapon hooks.
     pub fn bind_pose(&self, world: Mat4) -> Result<CharacterPose, String> {
