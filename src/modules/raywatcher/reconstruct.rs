@@ -1858,6 +1858,529 @@ mod dlss_rr {
             Ok(())
         }
     }
+    #[cfg(test)]
+    mod prep_gpu_tests {
+        use super::PrepPipeline;
+
+        const EXTENT: u32 = 4;
+        const PITCH: u32 = 256;
+
+        fn texture(
+            device: &wgpu::Device,
+            label: &str,
+            format: wgpu::TextureFormat,
+            usage: wgpu::TextureUsages,
+        ) -> wgpu::Texture {
+            device.create_texture(&wgpu::TextureDescriptor {
+                label: Some(label),
+                size: wgpu::Extent3d {
+                    width: EXTENT,
+                    height: EXTENT,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage,
+                view_formats: &[],
+            })
+        }
+
+        fn rows(pixel: &[u8]) -> Vec<u8> {
+            let row = pixel.len() as u32 * EXTENT;
+            let mut data = Vec::with_capacity((row * EXTENT) as usize);
+            for _ in 0..EXTENT {
+                data.extend_from_slice(pixel);
+            }
+            data
+        }
+
+        fn upload(queue: &wgpu::Queue, texture: &wgpu::Texture, data: &[u8], bytes_per_row: u32) {
+            queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                data,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(bytes_per_row),
+                    rows_per_image: Some(EXTENT),
+                },
+                wgpu::Extent3d {
+                    width: EXTENT,
+                    height: EXTENT,
+                    depth_or_array_layers: 1,
+                },
+            );
+        }
+
+        fn rgba16(values: [[u16; 4]; EXTENT as usize]) -> Vec<u8> {
+            let mut out = Vec::with_capacity(EXTENT as usize * 8);
+            for pixel in values {
+                for value in pixel {
+                    out.extend_from_slice(&value.to_le_bytes());
+                }
+            }
+            rows(&out)
+        }
+
+        fn half_to_f32(bits: u16) -> f32 {
+            let sign = if bits & 0x8000 != 0 { -1.0f32 } else { 1.0 };
+            let exponent = (bits >> 10) & 0x1f;
+            let mantissa = (bits & 0x03ff) as f32 / 1024.0;
+            if exponent == 0 {
+                sign * mantissa * 2f32.powi(-14)
+            } else if exponent == 0x1f {
+                if mantissa == 0.0 {
+                    sign * f32::INFINITY
+                } else {
+                    f32::NAN
+                }
+            } else {
+                sign * (1.0 + mantissa) * 2f32.powi(exponent as i32 - 15)
+            }
+        }
+
+        fn rgba16_at(data: &[u8], channel: usize) -> f32 {
+            half_to_f32(u16::from_le_bytes([
+                data[channel * 2],
+                data[channel * 2 + 1],
+            ]))
+        }
+
+        fn read(device: &wgpu::Device, buffer: &wgpu::Buffer) -> Vec<u8> {
+            let slice = buffer.slice(..);
+            let (sender, receiver) = std::sync::mpsc::channel();
+            slice.map_async(wgpu::MapMode::Read, move |result| {
+                let _ = sender.send(result);
+            });
+            device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+            receiver.recv().unwrap().unwrap();
+            let data = slice.get_mapped_range().unwrap().to_vec();
+            buffer.unmap();
+            data
+        }
+
+        #[test]
+        fn the_split_prep_pass_writes_non_black_dlss_rr_guides() {
+            let instance = wgpu::Instance::default();
+            let Ok(adapter) = pollster::block_on(instance.request_adapter(&Default::default()))
+            else {
+                eprintln!("dlss-rr prep GPU test skipped: no WGPU adapter");
+                return;
+            };
+            let adapter_limits = adapter.limits();
+            let mut required_limits =
+                wgpu::Limits::downlevel_defaults().using_resolution(adapter_limits.clone());
+            required_limits.max_color_attachments = adapter_limits
+                .max_color_attachments
+                .max(required_limits.max_color_attachments);
+            required_limits.max_color_attachment_bytes_per_sample = adapter_limits
+                .max_color_attachment_bytes_per_sample
+                .max(required_limits.max_color_attachment_bytes_per_sample);
+            let (device, queue) =
+                pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+                    label: None,
+                    required_features: wgpu::Features::empty(),
+                    required_limits,
+                    experimental_features: wgpu::ExperimentalFeatures::disabled(),
+                    memory_hints: wgpu::MemoryHints::Performance,
+                    trace: wgpu::Trace::Off,
+                }))
+                .expect("dlss-rr prep test device");
+
+            let prep = PrepPipeline::new(&device);
+            let sampled = wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST;
+            let grid_colour = texture(
+                &device,
+                "prep grid colour",
+                wgpu::TextureFormat::Rgba16Float,
+                sampled,
+            );
+            let grid_reflection = texture(
+                &device,
+                "prep grid reflection",
+                wgpu::TextureFormat::Rgba16Float,
+                sampled,
+            );
+            let grid_normals = texture(
+                &device,
+                "prep grid normals",
+                wgpu::TextureFormat::Rgba16Float,
+                sampled,
+            );
+            let grid_albedo = texture(
+                &device,
+                "prep grid albedo",
+                wgpu::TextureFormat::Rgba16Float,
+                sampled,
+            );
+            let depth = texture(
+                &device,
+                "prep depth",
+                wgpu::TextureFormat::Depth32Float,
+                wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::RENDER_ATTACHMENT,
+            );
+            let input_depth_view = depth.create_view(&Default::default());
+            let raster = texture(
+                &device,
+                "prep raster",
+                wgpu::TextureFormat::Rgba16Float,
+                sampled,
+            );
+            let object_mv = texture(
+                &device,
+                "prep object mv",
+                wgpu::TextureFormat::Rg16Float,
+                sampled,
+            );
+            let object_coverage = texture(
+                &device,
+                "prep object coverage",
+                wgpu::TextureFormat::R8Unorm,
+                sampled,
+            );
+
+            // Exact binary values: 0.25=0x3400, 0.5=0x3800, 0.75=0x3a00, 1=0x3c00.
+            let colour_pixel = [0x3400u16, 0x3800, 0x3a00, 0x3c00];
+            let normal_pixel = [0u16, 0, 0x3c00, 0x3800];
+            let albedo_pixel = [0x3a00u16, 0x3800, 0x3400, 0x3400];
+            let raster_pixel = [0x3800u16, 0x3400, 0x3a00, 0x3c00];
+            upload(
+                &queue,
+                &grid_colour,
+                &rgba16([colour_pixel; EXTENT as usize]),
+                32,
+            );
+            upload(
+                &queue,
+                &grid_reflection,
+                &rgba16([[0; 4]; EXTENT as usize]),
+                32,
+            );
+            upload(
+                &queue,
+                &grid_normals,
+                &rgba16([normal_pixel; EXTENT as usize]),
+                32,
+            );
+            upload(
+                &queue,
+                &grid_albedo,
+                &rgba16([albedo_pixel; EXTENT as usize]),
+                32,
+            );
+            upload(
+                &queue,
+                &raster,
+                &rgba16([raster_pixel; EXTENT as usize]),
+                32,
+            );
+            upload(
+                &queue,
+                &object_mv,
+                &vec![0u8; (EXTENT * EXTENT * 4) as usize],
+                16,
+            );
+            upload(
+                &queue,
+                &object_coverage,
+                &vec![0u8; (EXTENT * EXTENT) as usize],
+                4,
+            );
+
+            // layered=0, gain=1, history invalid, far=100, reflections enabled;
+            // identity inverse view-projection keeps linear depth at 0.5.
+            let mut uniform = [0f32; 40];
+            uniform[0..4].copy_from_slice(&[0.0, 1.0, 0.0, 100.0]);
+            uniform[4] = 1.0;
+            for matrix in [8usize, 24usize] {
+                for diagonal in 0..4 {
+                    uniform[matrix + diagonal * 5] = 1.0;
+                }
+            }
+            queue.write_buffer(&prep.flags_buf, 0, bytemuck::cast_slice(&uniform));
+
+            let target_usage =
+                wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC;
+            let out_colour = texture(
+                &device,
+                "prep out colour",
+                wgpu::TextureFormat::Rgba16Float,
+                target_usage,
+            );
+            let out_depth = texture(
+                &device,
+                "prep out depth",
+                wgpu::TextureFormat::R32Float,
+                target_usage,
+            );
+            let out_normals = texture(
+                &device,
+                "prep out normals",
+                wgpu::TextureFormat::Rgba16Float,
+                target_usage,
+            );
+            let out_diffuse = texture(
+                &device,
+                "prep out diffuse",
+                wgpu::TextureFormat::Rgba16Float,
+                target_usage,
+            );
+            let out_specular = texture(
+                &device,
+                "prep out specular",
+                wgpu::TextureFormat::Rgba16Float,
+                target_usage,
+            );
+            let out_hit = texture(
+                &device,
+                "prep out hit distance",
+                wgpu::TextureFormat::R32Float,
+                target_usage,
+            );
+            let out_mv = texture(
+                &device,
+                "prep out motion",
+                wgpu::TextureFormat::Rg16Float,
+                target_usage,
+            );
+
+            let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("dlss-rr prep test"),
+                layout: &prep.layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::TextureView(
+                            &grid_colour.create_view(&Default::default()),
+                        ),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::TextureView(
+                            &grid_reflection.create_view(&Default::default()),
+                        ),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: wgpu::BindingResource::TextureView(
+                            &grid_normals.create_view(&Default::default()),
+                        ),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: wgpu::BindingResource::TextureView(
+                            &grid_albedo.create_view(&Default::default()),
+                        ),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 4,
+                        resource: wgpu::BindingResource::TextureView(&input_depth_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 5,
+                        resource: wgpu::BindingResource::Sampler(&prep.sampler),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 6,
+                        resource: wgpu::BindingResource::TextureView(
+                            &raster.create_view(&Default::default()),
+                        ),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 7,
+                        resource: prep.flags_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 8,
+                        resource: wgpu::BindingResource::TextureView(
+                            &object_mv.create_view(&Default::default()),
+                        ),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 9,
+                        resource: wgpu::BindingResource::TextureView(
+                            &object_coverage.create_view(&Default::default()),
+                        ),
+                    },
+                ],
+            });
+            fn attach(view: &wgpu::TextureView) -> Option<wgpu::RenderPassColorAttachment<'_>> {
+                Some(wgpu::RenderPassColorAttachment {
+                    view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                    depth_slice: None,
+                })
+            }
+            let colour_view = out_colour.create_view(&Default::default());
+            let depth_view = out_depth.create_view(&Default::default());
+            let normals_view = out_normals.create_view(&Default::default());
+            let diffuse_view = out_diffuse.create_view(&Default::default());
+            let specular_view = out_specular.create_view(&Default::default());
+            let hit_view = out_hit.create_view(&Default::default());
+            let mv_view = out_mv.create_view(&Default::default());
+            let mut encoder = device.create_command_encoder(&Default::default());
+            {
+                let _depth_clear = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("dlss-rr prep test depth fill"),
+                    color_attachments: &[],
+                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                        view: &input_depth_view,
+                        depth_ops: Some(wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(0.5),
+                            store: wgpu::StoreOp::Store,
+                        }),
+                        stencil_ops: None,
+                    }),
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+            }
+            {
+                let mut rp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("dlss-rr prep test primary"),
+                    color_attachments: &[
+                        attach(&colour_view),
+                        attach(&depth_view),
+                        attach(&normals_view),
+                        attach(&diffuse_view),
+                    ],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+                rp.set_pipeline(&prep.pipeline_primary);
+                rp.set_bind_group(0, &bind, &[]);
+                rp.draw(0..3, 0..1);
+            }
+            {
+                let mut rp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("dlss-rr prep test secondary"),
+                    color_attachments: &[
+                        attach(&specular_view),
+                        attach(&hit_view),
+                        attach(&mv_view),
+                    ],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+                rp.set_pipeline(&prep.pipeline_secondary);
+                rp.set_bind_group(0, &bind, &[]);
+                rp.draw(0..3, 0..1);
+            }
+            let readback = |device: &wgpu::Device| {
+                device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("dlss-rr prep test readback"),
+                    size: PITCH as u64 * EXTENT as u64,
+                    usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                    mapped_at_creation: false,
+                })
+            };
+            let buffers: Vec<wgpu::Buffer> = (0..7).map(|_| readback(&device)).collect();
+            for (texture, buffer) in [
+                &out_colour,
+                &out_depth,
+                &out_normals,
+                &out_diffuse,
+                &out_specular,
+                &out_hit,
+                &out_mv,
+            ]
+            .into_iter()
+            .zip(&buffers)
+            {
+                encoder.copy_texture_to_buffer(
+                    wgpu::TexelCopyTextureInfo {
+                        texture,
+                        mip_level: 0,
+                        origin: wgpu::Origin3d::ZERO,
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    wgpu::TexelCopyBufferInfo {
+                        buffer,
+                        layout: wgpu::TexelCopyBufferLayout {
+                            offset: 0,
+                            bytes_per_row: Some(PITCH),
+                            rows_per_image: Some(EXTENT),
+                        },
+                    },
+                    wgpu::Extent3d {
+                        width: EXTENT,
+                        height: EXTENT,
+                        depth_or_array_layers: 1,
+                    },
+                );
+            }
+            queue.submit(Some(encoder.finish()));
+
+            let colour = read(&device, &buffers[0]);
+            let depth_out = read(&device, &buffers[1]);
+            let normals = read(&device, &buffers[2]);
+            let diffuse = read(&device, &buffers[3]);
+            let specular = read(&device, &buffers[4]);
+            let hit = read(&device, &buffers[5]);
+            let motion = read(&device, &buffers[6]);
+
+            for (channel, expected) in [0.25f32, 0.5, 0.75, 1.0].into_iter().enumerate() {
+                let actual = rgba16_at(&colour, channel);
+                assert!(
+                    (actual - expected).abs() < 0.01,
+                    "prepared colour guide is wrong/black at channel {channel}: {actual} (expected {expected})"
+                );
+            }
+            for (channel, expected) in [0.0f32, 0.0, 1.0, 0.5].into_iter().enumerate() {
+                let actual = rgba16_at(&normals, channel);
+                assert!(
+                    (actual - expected).abs() < 0.01,
+                    "prepared normal/roughness guide is wrong at channel {channel}: {actual} (expected {expected})"
+                );
+            }
+            for (channel, expected) in [0.75f32, 0.5, 0.25, 1.0].into_iter().enumerate() {
+                let actual = rgba16_at(&diffuse, channel);
+                assert!(
+                    (actual - expected).abs() < 0.01,
+                    "prepared diffuse guide is wrong at channel {channel}: {actual} (expected {expected})"
+                );
+            }
+            for (channel, expected) in [0.25f32, 0.25, 0.25, 1.0].into_iter().enumerate() {
+                let actual = rgba16_at(&specular, channel);
+                assert!(
+                    (actual - expected).abs() < 0.01,
+                    "prepared specular guide is wrong at channel {channel}: {actual} (expected {expected})"
+                );
+            }
+            let linear_depth = f32::from_le_bytes(depth_out[0..4].try_into().unwrap());
+            assert!(
+                linear_depth.is_finite() && (linear_depth - 0.5).abs() < 0.01,
+                "prepared linear depth is wrong: {linear_depth}"
+            );
+            let hit_distance = f32::from_le_bytes(hit[0..4].try_into().unwrap());
+            assert!(
+                hit_distance == 0.0,
+                "non-water hit distance must be zero: {hit_distance}"
+            );
+            let motion_x = u16::from_le_bytes([motion[0], motion[1]]) & 0x7fff;
+            let motion_y = u16::from_le_bytes([motion[2], motion[3]]) & 0x7fff;
+            assert!(
+                motion_x == 0 && motion_y == 0,
+                "still camera motion must be zero: {:?}",
+                &motion[0..4]
+            );
+        }
+    }
 }
 
 #[cfg(windows)]
@@ -1903,8 +2426,8 @@ mod ffi {
     //! point is one of the five `ffx*` functions, and which effect runs is
     //! decided by the header `type` of the descriptor passed in. The denoiser is
     //! effect id `0x00050000`, so a descriptor type is
-    //! `0x00050000 << ... | sub_id` — the same `FFX_API_MAKE_EFFECT_SUB_ID`
-    //! macro the header expands.
+    //! `(effect & 0x00ff0000) | (sub & !0x00ff0000)` — the same
+    //! `FFX_API_MAKE_EFFECT_SUB_ID` macro the header expands.
     #![allow(dead_code)]
 
     use super::Probe;
@@ -1914,9 +2437,11 @@ mod ffi {
 
     pub const FFX_DENOISER_VERSION: u32 = (1 << 22) | (2 << 12) | 1;
     pub const FFX_API_EFFECT_ID_DENOISER: u64 = 0x0005_0000;
-    /// `FFX_API_MAKE_EFFECT_SUB_ID(effect, sub)` = `effect | sub << 16`.
+    pub const FFX_API_EFFECT_MASK: u64 = 0x00ff_0000;
+    /// `FFX_API_MAKE_EFFECT_SUB_ID(effect, sub)` as defined in
+    /// `sdk/include/api/ffx_api.h`.
     pub const fn sub_id(effect: u64, sub: u64) -> u64 {
-        effect | (sub << 16)
+        (effect & FFX_API_EFFECT_MASK) | (sub & !FFX_API_EFFECT_MASK)
     }
     pub const CREATE_DESC_TYPE_DENOISER: u64 = sub_id(FFX_API_EFFECT_ID_DENOISER, 0x01);
     pub const CONFIGURE_DESC_TYPE_DENOISER_KEYVALUE: u64 = sub_id(FFX_API_EFFECT_ID_DENOISER, 0x21);
@@ -2247,16 +2772,16 @@ mod ffi_tests {
 
     #[test]
     fn the_descriptor_types_match_the_sdk_header() {
-        assert_eq!(CREATE_DESC_TYPE_DENOISER, 0x0005_0100);
-        assert_eq!(CONFIGURE_DESC_TYPE_DENOISER_KEYVALUE, 0x0005_2100);
-        assert_eq!(DISPATCH_DESC_TYPE_DENOISER, 0x0005_4100);
-        assert_eq!(DISPATCH_DESC_TYPE_DENOISER_AMBIENT_OCCLUSION, 0x0005_4300);
-        assert_eq!(DISPATCH_DESC_TYPE_DENOISER_DIRECT_DIFFUSE, 0x0005_4400);
-        assert_eq!(DISPATCH_DESC_TYPE_DENOISER_DIRECT_SPECULAR, 0x0005_4500);
-        assert_eq!(DISPATCH_DESC_TYPE_DENOISER_DOMINANT_LIGHT, 0x0005_4600);
-        assert_eq!(DISPATCH_DESC_TYPE_DENOISER_INDIRECT_DIFFUSE, 0x0005_4700);
-        assert_eq!(DISPATCH_DESC_TYPE_DENOISER_INDIRECT_SPECULAR, 0x0005_4800);
-        assert_eq!(DISPATCH_DESC_TYPE_DENOISER_SPECULAR_OCCLUSION, 0x0005_4900);
+        assert_eq!(CREATE_DESC_TYPE_DENOISER, 0x0005_0001);
+        assert_eq!(CONFIGURE_DESC_TYPE_DENOISER_KEYVALUE, 0x0005_0021);
+        assert_eq!(DISPATCH_DESC_TYPE_DENOISER, 0x0005_0041);
+        assert_eq!(DISPATCH_DESC_TYPE_DENOISER_AMBIENT_OCCLUSION, 0x0005_0043);
+        assert_eq!(DISPATCH_DESC_TYPE_DENOISER_DIRECT_DIFFUSE, 0x0005_0044);
+        assert_eq!(DISPATCH_DESC_TYPE_DENOISER_DIRECT_SPECULAR, 0x0005_0045);
+        assert_eq!(DISPATCH_DESC_TYPE_DENOISER_DOMINANT_LIGHT, 0x0005_0046);
+        assert_eq!(DISPATCH_DESC_TYPE_DENOISER_INDIRECT_DIFFUSE, 0x0005_0047);
+        assert_eq!(DISPATCH_DESC_TYPE_DENOISER_INDIRECT_SPECULAR, 0x0005_0048);
+        assert_eq!(DISPATCH_DESC_TYPE_DENOISER_SPECULAR_OCCLUSION, 0x0005_0049);
         assert_eq!(FFX_DENOISER_VERSION, (1 << 22) | (2 << 12) | 1);
     }
 

@@ -40,17 +40,22 @@ struct Vertex {
     directional: [f32; 4],
     /// World-space normal for a skin mesh, zero for a quad.
     normal: [f32; 3],
-    /// `c9` and the Blinn exponent: `xyz` is the material specular colour bound
-    /// against the frame's directional specular light, `w` the material power.
-    /// Zero for a quad, which the client never shades specularly.
-    specular: [f32; 4],
     /// The slot's `m_enumFogFlag`, not a yes/no switch: `0` would mean unfogged,
     /// `1` fades towards the frame's `fog_color` (`GFX_FOG_CURRENT`) and `2`
     /// fades towards black (`GFX_FOG_ZERO`). `A3DGFXRenderSlot.cpp:341` starts
     /// every slot at `CURRENT` and `:349-352` downgrades only an additive slot
     /// (`DestBlend == A3DBLEND_ONE`) to `ZERO`, so an added glow dims into black
     /// with distance while every other sheet dims into the region's fog.
+    ///
+    /// Declared before `specular` so its byte offset (64) matches the packed
+    /// offsets that `wgpu::vertex_attr_array!` assigns sequentially: locations
+    /// 0..4 occupy 0..64, then location 5 (`fog`) and location 6 (`specular`)
+    /// follow with no alignment gap.
     fog: f32,
+    /// `c9` and the Blinn exponent: `xyz` is the material specular colour bound
+    /// against the frame's directional specular light, `w` the material power.
+    /// Zero for a quad, which the client never shades specularly.
+    specular: [f32; 4],
 }
 
 /// One compact storage record per sprite quad. The shader pulls the six
@@ -1149,8 +1154,10 @@ impl Draw {
                 last_pipeline = Some(draw.pipeline_key);
             }
             pass.set_bind_group(0, &bucket.binding, &[]);
+            // The pipeline layout declares both groups for every entry point, so
+            // wgpu 30 requires group 1 even on the mesh path that does not read it.
+            pass.set_bind_group(1, &self.quad_binding, &[]);
             if draw.pull {
-                pass.set_bind_group(1, &self.quad_binding, &[]);
                 pass.draw(0..6, draw.first..draw.first + draw.count);
             } else {
                 pass.set_vertex_buffer(0, self.mesh_buffer.slice(..));
@@ -1198,8 +1205,8 @@ impl Draw {
                 last = Some(draw.pipeline_key);
             }
             pass.set_bind_group(0, &bucket.binding, &[]);
+            pass.set_bind_group(1, &self.quad_binding, &[]);
             if draw.pull {
-                pass.set_bind_group(1, &self.quad_binding, &[]);
                 pass.draw(0..6, draw.first..draw.first + draw.count);
             } else {
                 pass.set_vertex_buffer(0, self.mesh_buffer.slice(..));
@@ -1430,13 +1437,15 @@ fn quad_corner(vertex_index:u32)->u32 {
  if p.fog_range.z>0.5 && v.fog>0.5 {
   let depth=1./max(v.position.w,0.0000001);
   let span=p.fog_range.y-p.fog_range.x;
-  // Use epsilon fallback for division and guard against negative span
-  let safe_span=select(span,max(abs(span),0.001));
   if abs(span)<0.001 || span<=0. {
     keep=select(1.,0.,depth>=p.fog_range.y);
   } else {
-    keep=clamp((p.fog_range.y-depth)/safe_span,0.,1.);
+    keep=clamp((p.fog_range.y-depth)/span,0.,1.);
   }
+ }
+ let fog_rgb=select(p.fog_color.rgb,vec3<f32>(0.),v.fog>1.5);
+ if p.water_fog.z>0.5 && v.fog>0.5 {
+  keep*=model_water_transmittance(v.world,p.camera.xyz,p.water_fog.x,p.water_fog.y);
  }
  rgb=mix(fog_rgb,rgb,keep);
  return vec4<f32>(rgb,opacity);
@@ -1895,19 +1904,19 @@ mod tests {
         let colour = harness.target.create_view(&Default::default());
         let pixels = harness.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("effect motion readback"),
-            size: 256,
+            size: 1024,
             usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
             mapped_at_creation: false,
         });
         let coverage_readback = harness.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("effect coverage readback"),
-            size: 256,
+            size: 1024,
             usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
             mapped_at_creation: false,
         });
         let depths = harness.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("effect motion depth readback"),
-            size: 256,
+            size: 1024,
             usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
             mapped_at_creation: false,
         });
@@ -2027,6 +2036,15 @@ mod tests {
         ([pixel[0], pixel[1], pixel[2], pixel[3]], coverage, value)
     }
 
+    /// True when both RG16Float components are zero, ignoring the sign of zero:
+    /// a stationary sheet's y motion is produced by `+0 * -0.5 * height`, which
+    /// is IEEE negative zero even though its numeric value is zero.
+    fn motion_is_zero(bytes: [u8; 4]) -> bool {
+        let x = u16::from_le_bytes([bytes[0], bytes[1]]) & 0x7fff;
+        let y = u16::from_le_bytes([bytes[2], bytes[3]]) & 0x7fff;
+        x == 0 && y == 0
+    }
+
     /// A blended sheet may not write depth, so the motion pass is the only thing
     /// that can tell the shared motion-vector pass how the sheet moved. It has to
     /// publish the sheet's own vector where the sheet dominates the pixel, leave
@@ -2057,7 +2075,10 @@ mod tests {
             glam::Mat4::IDENTITY.to_cols_array_2d(),
         );
         // Owned, and the vector is zero because the camera has not moved.
-        assert!(still.iter().all(|byte| *byte == 0));
+        assert!(
+            motion_is_zero(still),
+            "still motion pixel must be zero: {still:?}"
+        );
         assert_eq!(still_coverage, 255);
         // And the pass recorded no surface: the depth buffer is still the clear.
         assert!(depth == 0.0);
@@ -2081,7 +2102,10 @@ mod tests {
             &[quad("a.png", 5, 6, 0, true, [1., 1., 1., 0.2])],
             glam::Mat4::IDENTITY.to_cols_array_2d(),
         );
-        assert!(faint.iter().all(|byte| *byte == 0));
+        assert!(
+            motion_is_zero(faint),
+            "faint motion pixel must be zero: {faint:?}"
+        );
         assert_eq!(faint_coverage, 0);
         assert!(depth == 0.0);
     }

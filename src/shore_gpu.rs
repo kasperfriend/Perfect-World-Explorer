@@ -715,7 +715,7 @@ mod tests {
                     usage: None,
                     ..Default::default()
                 });
-                shore.draw(
+                q.submit(Some(shore.draw(
                     &dev,
                     &q,
                     &raw,
@@ -735,7 +735,7 @@ mod tests {
                         [0.; 4]
                     },
                     [0.2, 0.4, 0.6, 1.],
-                );
+                )));
                 let buf = dev.create_buffer(&wgpu::BufferDescriptor {
                     label: None,
                     size: 256 * 32,
