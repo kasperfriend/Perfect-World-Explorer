@@ -80,7 +80,9 @@ pub fn evaluate_controlled(
     scales: &[BoneScale],
 ) -> Result<Pose, String> {
     let mut pose = Pose::default();
-    evaluate_controlled_into(skeleton, tracks, seconds, model, controls, scales, &mut pose)?;
+    evaluate_controlled_into(
+        skeleton, tracks, seconds, model, controls, scales, &mut pose,
+    )?;
     Ok(pose)
 }
 
@@ -221,9 +223,12 @@ fn evaluate_controlled_custom(
 ) -> Result<(), String> {
     let count = skeleton.bones.len();
     scratch.local.clear();
-    scratch
-        .local
-        .extend(skeleton.bones.iter().map(|b| Mat4::from_cols_array(&b.relative)));
+    scratch.local.extend(
+        skeleton
+            .bones
+            .iter()
+            .map(|b| Mat4::from_cols_array(&b.relative)),
+    );
     scratch.assigned.clear();
     scratch.assigned.resize(count, false);
     for track in tracks {
