@@ -1261,11 +1261,17 @@ fn bind_pose_absolute_matrices(skeleton: &crate::skeleton::Skeleton) -> Result<V
             .ok_or_else(|| format!("bone index {index} is out of range"))?;
         let local = Mat4::from_cols_array(&bone.relative);
         if !local.is_finite() {
-            return Err(format!("bone {:?} has a non-finite bind transform", bone.name));
+            return Err(format!(
+                "bone {:?} has a non-finite bind transform",
+                bone.name
+            ));
         }
         let absolute = if bone.parent < 0 {
             if bone.parent != -1 {
-                return Err(format!("bone {:?} has invalid parent {}", bone.name, bone.parent));
+                return Err(format!(
+                    "bone {:?} has invalid parent {}",
+                    bone.name, bone.parent
+                ));
             }
             local
         } else {
