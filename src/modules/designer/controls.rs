@@ -11,7 +11,8 @@ use std::collections::HashMap;
 pub(crate) struct ControlState {
     searches: HashMap<String, String>,
     open_picker: Option<String>,
-    /// A slider changed during a drag; rebuild once the drag ends.
+    /// A face slider changed during a drag; defer its full asset rebuild
+    /// until release. Body-proportion sliders use Walker's in-place pose path.
     pending_rebuild: bool,
 }
 
@@ -47,11 +48,9 @@ pub(crate) fn show(
             let response = $ui.add(egui::Slider::new(&mut value, range).text($label));
             if response.changed() {
                 design.customize.$field = value.clamp(0, 255) as u8;
-                if response.dragged() {
-                    state.pending_rebuild = true;
-                } else {
-                    changed = true;
-                }
+                // Body-scale edits are cheap now: the Walker updates the
+                // retained skeleton pose and vertices without reassembling assets.
+                changed = true;
             }
         }};
     }
