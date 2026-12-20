@@ -2343,7 +2343,7 @@ mod tests {
             assert!(flight
                 .parts
                 .iter()
-                .all(|part| part.parent_hook == "HH_chibang" && part.child_hook == "CC_feijian"));
+                .all(|part| part.parent_hook == "HH_feijian" && part.child_hook == "CC_feijian"));
             let mut body = Body::new(Vec3::new(0.0, 10.0, 0.0));
             body.grounded = false;
             character
@@ -2378,6 +2378,30 @@ mod tests {
                 .flight
                 .iter()
                 .all(|part| !part.is_empty()));
+            for (part, part_pose) in flight.parts.iter().zip(&character.posed.pose.flight) {
+                let body_hanger = crate::model_asset::hook_matrix(
+                    &character.assembly.body.skeleton,
+                    &character.posed.pose.body,
+                    part.parent_hook,
+                )
+                .unwrap();
+                let wheel_pivot = crate::model_asset::hook_matrix(
+                    &part.asset.skeleton,
+                    part_pose,
+                    part.child_hook,
+                )
+                .unwrap();
+                let hanger_point = body_hanger.transform_point3(Vec3::ZERO);
+                let wheel_point = wheel_pivot.transform_point3(Vec3::ZERO);
+                assert!(
+                    (hanger_point - wheel_point).length() < 1.0e-3,
+                    "Nightshade double-wheel {} pivot is not seated on {}: body {:?}, wheel {:?}",
+                    part.model_path,
+                    part.parent_hook,
+                    hanger_point,
+                    wheel_point
+                );
+            }
             body.moving = true;
             character
                 .update(0.1, &body, Vec3::NEG_Z, TravelState::Flying, false, 0.0)
