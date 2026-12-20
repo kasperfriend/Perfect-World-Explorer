@@ -2378,7 +2378,15 @@ mod tests {
                 .flight
                 .iter()
                 .all(|part| !part.is_empty()));
-            for (part, part_pose) in flight.parts.iter().zip(&character.posed.pose.flight) {
+            for (part, part_pose) in character
+                .assembly
+                .flight
+                .as_ref()
+                .unwrap()
+                .parts
+                .iter()
+                .zip(&character.posed.pose.flight)
+            {
                 let body_hanger = crate::model_asset::hook_matrix(
                     &character.assembly.body.skeleton,
                     &character.posed.pose.body,
