@@ -749,37 +749,36 @@ impl Character {
                 // the CC_feijian pivot, even though the body hooks differ.
                 FlightMode::DoubleWheel => (None, "CC_feijian"),
             };
-            let model_parts: Vec<(String, &'static str)> =
-                if let Some(parent_hook) = parent_hook {
-                    vec![(item.model.clone(), parent_hook)]
-                } else {
-                    if item.secondary_model.is_empty() || item.secondary_model == "0" {
+            let model_parts: Vec<(String, &'static str)> = if let Some(parent_hook) = parent_hook {
+                vec![(item.model.clone(), parent_hook)]
+            } else {
+                if item.secondary_model.is_empty() || item.secondary_model == "0" {
+                    return Err(format!(
+                        "double-wheel flight item {} has no secondary (right-foot) model",
+                        item.id
+                    ));
+                }
+                for hook_name in ["HH_左脚", "HH_右脚"] {
+                    if !body
+                        .skeleton
+                        .hooks
+                        .iter()
+                        .any(|hook| hook.name == hook_name)
+                    {
                         return Err(format!(
-                            "double-wheel flight item {} has no secondary (right-foot) model",
+                            "double-wheel flight item {} requires the {hook_name} body hanger; the selected rig does not provide it",
                             item.id
                         ));
                     }
-                    for hook_name in ["HH_左脚", "HH_右脚"] {
-                        if !body
-                            .skeleton
-                            .hooks
-                            .iter()
-                            .any(|hook| hook.name == hook_name)
-                        {
-                            return Err(format!(
-                                "double-wheel flight item {} requires the {hook_name} body hanger; the selected rig does not provide it",
-                                item.id
-                            ));
-                        }
-                    }
-                    // Keep two separate model instances even when both records
-                    // name the same ECM: native loads pWing and pWing2 and
-                    // attaches them to opposite feet.
-                    vec![
-                        (item.model.clone(), "HH_左脚"),
-                        (item.secondary_model.clone(), "HH_右脚"),
-                    ]
-                };
+                }
+                // Keep two separate model instances even when both records
+                // name the same ECM: native loads pWing and pWing2 and
+                // attaches them to opposite feet.
+                vec![
+                    (item.model.clone(), "HH_左脚"),
+                    (item.secondary_model.clone(), "HH_右脚"),
+                ]
+            };
             let mut parts = Vec::with_capacity(model_parts.len());
             for (model_path, parent_hook) in model_parts {
                 // ChangeWing loads wings/fly-swords with LSF_UNIQUESKIN. Keep its
