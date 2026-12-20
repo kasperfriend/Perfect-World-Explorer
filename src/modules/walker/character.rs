@@ -10,7 +10,7 @@ use super::{
 };
 use crate::{
     ecmodel,
-    model_asset::ModelAsset,
+    model_asset::{ModelAsset, PosedMesh},
     modules::designer::{
         assembly::{
             Character as Assembly, CharacterMeshes, CharacterPose, TravelAnimation, TravelState,
@@ -1013,6 +1013,9 @@ pub(super) fn starter_design(
 pub struct Character {
     pub assembly: Assembly,
     pub posed: Posed,
+    /// Bind-pose flight meshes are uploaded once with the character so entering
+    /// flight changes only the existing buffers, never the GPU draw topology.
+    pub(super) flight_bind_meshes: Vec<Vec<PosedMesh>>,
     pub eye: Vec3,
     pub warnings: Vec<String>,
     pub gfx: CharacterGfx,
@@ -1113,6 +1116,35 @@ impl Character {
         } else {
             (None, None)
         };
+        // Precompute the inactive flight parts' bind meshes. The renderer keeps
+        // their draw objects alive while grounded and swaps only posed vertices
+        // when flight starts, avoiding a synchronous GPU rebuild on the toggle.
+        let flight_bind_meshes = if let Some(model) = &assembly.flight {
+            let result = (|| -> Result<Vec<Vec<PosedMesh>>, String> {
+                let mut meshes = Vec::with_capacity(model.parts.len());
+                for part in &model.parts {
+                    let mut bind_pose = crate::skeleton_pose::Pose::default();
+                    evaluate_asset_into(&part.asset, None, Mat4::IDENTITY, &mut bind_pose)?;
+                    let mut posed = Vec::new();
+                    part.asset
+                        .meshes_from_pose_into(&bind_pose, &mut posed)?;
+                    meshes.push(posed);
+                }
+                Ok(meshes)
+            })();
+            match result {
+                Ok(meshes) => meshes,
+                Err(error) => {
+                    travel_warnings.push(format!(
+                        "Flight draw prewarm unavailable ({error}); changing flight mode will rebuild GPU resources."
+                    ));
+                    Vec::new()
+                }
+            }
+        } else {
+            Vec::new()
+        };
+
         // Animation must not feed back into the camera anchor. Keep the
         // reference head's local eye position and transform it by the final
         // body/mount placement, which still follows travel attachment height.
@@ -1131,6 +1163,7 @@ impl Character {
         Ok(Self {
             assembly,
             posed,
+            flight_bind_meshes,
             eye,
             warnings,
             gfx,
@@ -1148,6 +1181,116 @@ impl Character {
             last_landing: 0,
             sound_commands: Vec::new(),
         })
+    }
+
+    /// Whether every flight part has a CPU bind-pose mesh ready for GPU
+    /// preloading. When true, Ground <-> Flying keeps the same draw topology.
+    pub(super) fn flight_draw_cache_ready(&self) -> bool {
+        self.assembly
+            .flight
+            .as_ref()
+            .is_some_and(|flight| {
+                !flight.parts.is_empty()
+                    && self.flight_bind_meshes.len() == flight.parts.len()
+            })
+    }
+
+    /// Reapply only the six native body-proportion sliders. All models,
+    /// textures, equipment and GPU resources remain intact; only the CPU pose
+    /// and existing vertex buffers are refreshed.
+    pub(super) fn apply_body_scale_design(
+        &mut self,
+        design: CharacterDesign,
+        world: Mat4,
+    ) -> Result<bool, String> {
+        let previous = self.assembly.design.clone();
+        if design == previous {
+            return Ok(false);
+        }
+
+        let mut normalized = design.clone();
+        normalized.customize.head_scale = previous.customize.head_scale;
+        normalized.customize.up_scale = previous.customize.up_scale;
+        normalized.customize.waist_scale = previous.customize.waist_scale;
+        normalized.customize.arm_width = previous.customize.arm_width;
+        normalized.customize.leg_width = previous.customize.leg_width;
+        normalized.customize.breast_scale = previous.customize.breast_scale;
+        if normalized != previous {
+            return Ok(false);
+        }
+
+        let previous_anchor = self.camera_anchor;
+        self.assembly.apply_body_scale_design(design);
+        let refresh = (|| -> Result<(), String> {
+            if let Some(head_bone) = self.head_bone {
+                let reference = self.assembly.sampled_pose(
+                    None,
+                    Mat4::IDENTITY,
+                    TravelAnimation::default(),
+                )?;
+                let head = reference
+                    .body
+                    .absolute
+                    .get(head_bone)
+                    .ok_or("character head bone is outside the customized reference pose")?;
+                let anchor = head.transform_point3(Vec3::ZERO) + Vec3::Y * HEAD_EYE_OFFSET;
+                if !anchor.is_finite() {
+                    return Err("non-finite customized camera anchor".into());
+                }
+                self.camera_anchor = anchor;
+            }
+            self.refresh_pose(world)
+        })();
+
+        if let Err(error) = refresh {
+            self.assembly.apply_body_scale_design(previous);
+            self.camera_anchor = previous_anchor;
+            let _ = self.refresh_pose(world);
+            return Err(error);
+        }
+        Ok(true)
+    }
+
+    fn current_travel_animation(&self) -> TravelAnimation {
+        TravelAnimation {
+            state: self.travel,
+            mount: if self.travel == TravelState::Mounted {
+                self.mount_player.as_ref().and_then(ClipPlayer::sample)
+            } else {
+                None
+            },
+            flight: if self.travel == TravelState::Flying {
+                self.flight_playbacks
+                    .iter()
+                    .map(|playback| playback.player.sample())
+                    .collect()
+            } else {
+                Vec::new()
+            },
+            weapon: if self.travel == TravelState::Mounted {
+                None
+            } else {
+                self.soulsphere_player.as_ref().and_then(ClipPlayer::sample)
+            },
+        }
+    }
+
+    fn refresh_pose(&mut self, world: Mat4) -> Result<(), String> {
+        self.assembly.sampled_pose_into(
+            self.player.sample(),
+            world,
+            self.current_travel_animation(),
+            &mut self.posed.pose,
+        )?;
+        self.assembly
+            .meshes_from_pose_into(&self.posed.pose, &mut self.posed.meshes)?;
+        self.eye = self
+            .posed
+            .pose
+            .body
+            .model
+            .transform_point3(self.camera_anchor);
+        Ok(())
     }
 
     pub fn update(
@@ -1384,41 +1527,7 @@ impl Character {
                 .push(SoundCommand::StopChannel(WEAPON_CHANNEL));
         }
         let world = character_transform(body.position, facing);
-        let animation = TravelAnimation {
-            state: travel,
-            mount: if travel == TravelState::Mounted {
-                self.mount_player.as_ref().and_then(ClipPlayer::sample)
-            } else {
-                None
-            },
-            flight: if travel == TravelState::Flying {
-                self.flight_playbacks
-                    .iter()
-                    .map(|playback| playback.player.sample())
-                    .collect()
-            } else {
-                Vec::new()
-            },
-            weapon: if travel == TravelState::Mounted {
-                None
-            } else {
-                self.soulsphere_player.as_ref().and_then(ClipPlayer::sample)
-            },
-        };
-        self.assembly.sampled_pose_into(
-            self.player.sample(),
-            world,
-            animation,
-            &mut self.posed.pose,
-        )?;
-        self.assembly
-            .meshes_from_pose_into(&self.posed.pose, &mut self.posed.meshes)?;
-        self.eye = self
-            .posed
-            .pose
-            .body
-            .model
-            .transform_point3(self.camera_anchor);
+        self.refresh_pose(world)?;
         Ok(())
     }
 
