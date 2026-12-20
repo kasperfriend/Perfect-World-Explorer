@@ -291,21 +291,41 @@ impl Character {
                 });
                 match parsed {
                     Ok(classic) => {
-                        for hook in classic.hooks.iter().cloned() {
-                            if body.skeleton.hooks.iter().any(|h| h.name == hook.name) {
-                                continue;
-                            }
-                            if hook.bone >= 0 {
-                                match (
-                                    classic.bones.get(hook.bone as usize),
-                                    body.skeleton.bones.get(hook.bone as usize),
-                                ) {
-                                    (Some(classic_bone), Some(extended_bone))
-                                        if classic_bone.name == extended_bone.name => {}
-                                    _ => continue,
+                        // Hooks are bone-local, not model-local. The extended
+                        // rig retains the classic bone names, but its bind
+                        // transforms are not guaranteed to be identical. Copying
+                        // the old local hook matrix verbatim can move attachments
+                        // (most visibly the Nightshade double-wheel) into the
+                        // character's body. Rebase each hook so its model-space
+                        // bind-pose transform is preserved on the destination rig.
+                        match (
+                            bind_pose_absolute_matrices(&classic),
+                            bind_pose_absolute_matrices(&body.skeleton),
+                        ) {
+                            (Ok(classic_bind), Ok(extended_bind)) => {
+                                for hook in &classic.hooks {
+                                    if body.skeleton.hooks.iter().any(|h| h.name == hook.name) {
+                                        continue;
+                                    }
+                                    match rebase_hook_for_skeleton(
+                                        hook,
+                                        &classic,
+                                        &body.skeleton,
+                                        &classic_bind,
+                                        &extended_bind,
+                                    ) {
+                                        Ok(Some(hook)) => body.skeleton.hooks.push(hook),
+                                        Ok(None) => {}
+                                        Err(error) => warnings.push(format!(
+                                            "classic body hook {} could not be transferred: {error}",
+                                            hook.name
+                                        )),
+                                    }
                                 }
                             }
-                            body.skeleton.hooks.push(hook);
+                            (Err(error), _) | (_, Err(error)) => warnings.push(format!(
+                                "classic body hook bind transforms unavailable: {error}; extended body keeps only its own hooks"
+                            )),
                         }
                     }
                     Err(error) => warnings.push(format!(
@@ -1214,6 +1234,113 @@ fn hanger_world(parent: Mat4, child: Mat4) -> Result<Mat4, String> {
 
 fn bone_index(skeleton: &Skeleton, name: &str) -> Option<usize> {
     skeleton.bones.iter().position(|bone| bone.name == name)
+}
+
+/// Evaluate the skeleton's unanimated, model-space bone transforms. This
+/// mirrors the bind-local hierarchy accumulation used by the pose evaluator.
+fn bind_pose_absolute_matrices(skeleton: &crate::skeleton::Skeleton) -> Result<Vec<Mat4>, String> {
+    fn visit(
+        index: usize,
+        skeleton: &crate::skeleton::Skeleton,
+        resolved: &mut [Option<Mat4>],
+        visiting: &mut [bool],
+    ) -> Result<Mat4, String> {
+        if let Some(matrix) = resolved.get(index).copied().flatten() {
+            return Ok(matrix);
+        }
+        let Some(active) = visiting.get_mut(index) else {
+            return Err(format!("bone index {index} is out of range"));
+        };
+        if *active {
+            return Err(format!("bone hierarchy cycles at index {index}"));
+        }
+        *active = true;
+        let bone = skeleton
+            .bones
+            .get(index)
+            .ok_or_else(|| format!("bone index {index} is out of range"))?;
+        let local = Mat4::from_cols_array(&bone.relative);
+        if !local.is_finite() {
+            return Err(format!("bone {:?} has a non-finite bind transform", bone.name));
+        }
+        let absolute = if bone.parent < 0 {
+            if bone.parent != -1 {
+                return Err(format!("bone {:?} has invalid parent {}", bone.name, bone.parent));
+            }
+            local
+        } else {
+            visit(bone.parent as usize, skeleton, resolved, visiting)? * local
+        };
+        visiting[index] = false;
+        resolved[index] = Some(absolute);
+        Ok(absolute)
+    }
+
+    let mut resolved = vec![None; skeleton.bones.len()];
+    let mut visiting = vec![false; skeleton.bones.len()];
+    for index in 0..skeleton.bones.len() {
+        visit(index, skeleton, &mut resolved, &mut visiting)?;
+    }
+    resolved
+        .into_iter()
+        .map(|matrix| matrix.ok_or_else(|| "bone bind transform was not resolved".into()))
+        .collect()
+}
+
+/// Convert a hook's local matrix from one bone coordinate frame to another
+/// without changing its model-space bind-pose placement.
+fn rebase_hook_local_matrix(
+    source_bone: Mat4,
+    target_bone: Mat4,
+    source_hook: Mat4,
+) -> Result<Mat4, String> {
+    if !source_bone.is_finite() || !target_bone.is_finite() || !source_hook.is_finite() {
+        return Err("source or target hook transform is non-finite".into());
+    }
+    let determinant = target_bone.determinant();
+    if !determinant.is_finite() || determinant.abs() <= 1.0e-8 {
+        return Err("target bone bind transform is not invertible".into());
+    }
+    let rebased = target_bone.inverse() * source_bone * source_hook;
+    if !rebased.is_finite() {
+        return Err("rebased hook transform is non-finite".into());
+    }
+    Ok(rebased)
+}
+
+fn rebase_hook_for_skeleton(
+    hook: &crate::skeleton::Hook,
+    source: &crate::skeleton::Skeleton,
+    target: &crate::skeleton::Skeleton,
+    source_bind: &[Mat4],
+    target_bind: &[Mat4],
+) -> Result<Option<crate::skeleton::Hook>, String> {
+    if hook.bone < 0 {
+        return Ok((hook.bone == -1).then(|| hook.clone()));
+    }
+    let source_index = hook.bone as usize;
+    let Some(source_bone) = source.bones.get(source_index) else {
+        return Ok(None);
+    };
+    let Some(target_index) = target
+        .bones
+        .iter()
+        .position(|bone| bone.name == source_bone.name)
+    else {
+        return Ok(None);
+    };
+    let (Some(&source_absolute), Some(&target_absolute)) =
+        (source_bind.get(source_index), target_bind.get(target_index))
+    else {
+        return Ok(None);
+    };
+    let local = Mat4::from_cols_array(&hook.matrix);
+    let rebased = rebase_hook_local_matrix(source_absolute, target_absolute, local)?;
+    let mut transferred = hook.clone();
+    transferred.bone =
+        i32::try_from(target_index).map_err(|_| "target hook bone index exceeds i32")?;
+    transferred.matrix = rebased.to_cols_array();
+    Ok(Some(transferred))
 }
 
 fn flight_body_hook(
@@ -2539,6 +2666,36 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn copied_classic_hook_is_rebased_to_the_extended_bone_frame() {
+        let classic_bone = Mat4::from_rotation_translation(
+            glam::Quat::from_rotation_y(0.35),
+            Vec3::new(0.4, 1.2, -0.3),
+        );
+        let extended_bone = Mat4::from_rotation_translation(
+            glam::Quat::from_rotation_x(-0.2) * glam::Quat::from_rotation_y(0.6),
+            Vec3::new(-0.8, 0.7, 0.5),
+        );
+        let classic_hook = Mat4::from_rotation_translation(
+            glam::Quat::from_rotation_z(0.45),
+            Vec3::new(0.1, 0.3, 0.2),
+        );
+        let transferred =
+            rebase_hook_local_matrix(classic_bone, extended_bone, classic_hook).unwrap();
+        let original_world = classic_bone * classic_hook;
+        let transferred_world = extended_bone * transferred;
+        for (expected, actual) in original_world
+            .to_cols_array()
+            .iter()
+            .zip(transferred_world.to_cols_array())
+        {
+            assert!(
+                (expected - actual).abs() < 1.0e-5,
+                "rebasing changed the model-space hook: expected {expected}, got {actual}"
+            );
         }
     }
 
