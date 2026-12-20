@@ -745,13 +745,23 @@ impl Character {
                     "CC_chibang",
                 ),
                 // Double-wheel ECMs expose the same CC_feijian attachment
-                // pivot as fly-swords, so they must use the matching HH_feijian
+                // pivot as fly-swords, so they require the matching HH_feijian
                 // body hanger. Nightshade's extended BON omits that classic hook;
-                // the classic-hook transfer above restores it on the extended rig.
-                FlightMode::DoubleWheel => (
-                    flight_body_hook(&body.skeleton, "HH_feijian", "HH_chibang"),
-                    "CC_feijian",
-                ),
+                // the classic-hook transfer above must restore it on the extended rig.
+                FlightMode::DoubleWheel => {
+                    if !body
+                        .skeleton
+                        .hooks
+                        .iter()
+                        .any(|hook| hook.name == "HH_feijian")
+                    {
+                        return Err(format!(
+                            "double-wheel flight item {} requires the HH_feijian body hanger; the selected rig does not provide it",
+                            item.id
+                        ));
+                    }
+                    ("HH_feijian", "CC_feijian")
+                },
             };
             let mut model_paths = vec![item.model.clone()];
             if item.mode == FlightMode::DoubleWheel {
