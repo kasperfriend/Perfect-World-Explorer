@@ -2343,7 +2343,7 @@ mod tests {
             assert!(flight
                 .parts
                 .iter()
-                .all(|part| part.parent_hook == "HH_feijian" && part.child_hook == "CC_feijian"));
+                .all(|part| part.parent_hook == "HH_chibang" && part.child_hook == "CC_feijian"));
             let mut body = Body::new(Vec3::new(0.0, 10.0, 0.0));
             body.grounded = false;
             character
