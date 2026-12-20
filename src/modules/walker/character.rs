@@ -1124,7 +1124,13 @@ impl Character {
                 let mut meshes = Vec::with_capacity(model.parts.len());
                 for part in &model.parts {
                     let mut bind_pose = crate::skeleton_pose::Pose::default();
-                    evaluate_asset_into(&part.asset, None, Mat4::IDENTITY, &mut bind_pose)?;
+                    super::pose::evaluate_into(
+                        &part.asset.skeleton,
+                        &[],
+                        0.0,
+                        Mat4::IDENTITY,
+                        &mut bind_pose,
+                    )?;
                     let mut posed = Vec::new();
                     part.asset
                         .meshes_from_pose_into(&bind_pose, &mut posed)?;
