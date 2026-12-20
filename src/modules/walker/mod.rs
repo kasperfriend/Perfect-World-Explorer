@@ -156,9 +156,7 @@ fn effective_flight_speed(
 ) -> f32 {
     let normal = override_speed.unwrap_or(native_normal);
     if rushing {
-        normal + native_rush
-            .map(|rush| rush - native_normal)
-            .unwrap_or(0.0)
+        normal + native_rush.map(|rush| rush - native_normal).unwrap_or(0.0)
     } else {
         normal
     }
@@ -1169,10 +1167,8 @@ impl Walker {
                 .on_hover_text("Flight movement uses the selected range's lower bound. Hold Shift for rush flight when the authentic record provides it.");
 
                 let native_speed = base + normal.0;
-                let mut selected_speed = self
-                    .settings
-                    .flight_speed_override
-                    .unwrap_or(native_speed);
+                let mut selected_speed =
+                    self.settings.flight_speed_override.unwrap_or(native_speed);
                 if ui
                     .add(
                         egui::Slider::new(&mut selected_speed, 0.5..=50.0)
@@ -1752,11 +1748,13 @@ impl Walker {
                 .character
                 .as_ref()
                 .is_some_and(|character| character.soulsphere_hidden());
-            let travel = self.character.as_ref().map(|character| character.posed.pose.travel);
+            let travel = self
+                .character
+                .as_ref()
+                .map(|character| character.posed.pose.travel);
             for (index, (draw, part)) in gpu.draws.iter().zip(&gpu.parts).enumerate() {
                 if gpu.disabled_draws.get(index).copied().unwrap_or(true)
-                    || (matches!(part, ModelPart::Flight)
-                        && travel != Some(TravelState::Flying))
+                    || (matches!(part, ModelPart::Flight) && travel != Some(TravelState::Flying))
                 {
                     continue;
                 }
@@ -1834,10 +1832,19 @@ mod tests {
     fn flight_speed_override_preserves_native_rush_bonus() {
         assert_eq!(effective_flight_speed(12.0, Some(18.0), None, false), 12.0);
         assert_eq!(effective_flight_speed(12.0, Some(18.0), None, true), 18.0);
-        assert_eq!(effective_flight_speed(12.0, Some(18.0), Some(30.0), false), 30.0);
-        assert_eq!(effective_flight_speed(12.0, Some(18.0), Some(30.0), true), 36.0);
+        assert_eq!(
+            effective_flight_speed(12.0, Some(18.0), Some(30.0), false),
+            30.0
+        );
+        assert_eq!(
+            effective_flight_speed(12.0, Some(18.0), Some(30.0), true),
+            36.0
+        );
         assert_eq!(effective_flight_speed(12.0, None, Some(30.0), true), 30.0);
-        assert_eq!(effective_flight_speed(18.0, Some(12.0), Some(30.0), true), 24.0);
+        assert_eq!(
+            effective_flight_speed(18.0, Some(12.0), Some(30.0), true),
+            24.0
+        );
     }
 
     #[test]
