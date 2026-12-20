@@ -157,7 +157,7 @@ fn effective_flight_speed(
     let normal = override_speed.unwrap_or(native_normal);
     if rushing {
         normal + native_rush
-            .map(|rush| (rush - native_normal).max(0.0))
+            .map(|rush| rush - native_normal)
             .unwrap_or(0.0)
     } else {
         normal
@@ -1837,6 +1837,7 @@ mod tests {
         assert_eq!(effective_flight_speed(12.0, Some(18.0), Some(30.0), false), 30.0);
         assert_eq!(effective_flight_speed(12.0, Some(18.0), Some(30.0), true), 36.0);
         assert_eq!(effective_flight_speed(12.0, None, Some(30.0), true), 30.0);
+        assert_eq!(effective_flight_speed(18.0, Some(12.0), Some(30.0), true), 24.0);
     }
 
     #[test]
