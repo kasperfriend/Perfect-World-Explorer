@@ -744,11 +744,12 @@ impl Character {
                     flight_body_hook(&body.skeleton, "HH_chibang", "HH_feijian"),
                     "CC_chibang",
                 ),
-                // Double-wheel rigs hang from the back/wing hanger (the
-                // Nightshade extended rig has no HH_feijian at all). Both wheel
-                // ECMs use the CC_feijian child hook.
+                // Double-wheel ECMs expose the same CC_feijian attachment
+                // pivot as fly-swords, so they must use the matching HH_feijian
+                // body hanger. Nightshade's extended BON omits that classic hook;
+                // the classic-hook transfer above restores it on the extended rig.
                 FlightMode::DoubleWheel => (
-                    flight_body_hook(&body.skeleton, "HH_chibang", "HH_feijian"),
+                    flight_body_hook(&body.skeleton, "HH_feijian", "HH_chibang"),
                     "CC_feijian",
                 ),
             };
