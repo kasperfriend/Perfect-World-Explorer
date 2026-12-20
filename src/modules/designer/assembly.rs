@@ -11,7 +11,9 @@ use glam::{Mat4, Vec3};
 
 use super::{
     assets::Assets,
-    catalog::{ArmorSlot, Catalog, Class, ClassSpeeds, FaceTexture, FlightKind, FlightMode, Gender},
+    catalog::{
+        ArmorSlot, Catalog, Class, ClassSpeeds, FaceTexture, FlightKind, FlightMode, Gender,
+    },
     customize::CharacterDesign,
     face::{self, FaceConfig, FaceResources},
 };
@@ -1040,19 +1042,9 @@ impl Character {
                     child_hook,
                 )?;
                 let attached = hanger_world(parent, child)?;
-                evaluate_weapon_into(
-                    &weapon.asset,
-                    sample,
-                    attached,
-                    &mut out.weapons[index],
-                )?;
+                evaluate_weapon_into(&weapon.asset, sample, attached, &mut out.weapons[index])?;
             } else {
-                evaluate_weapon_into(
-                    &weapon.asset,
-                    sample,
-                    parent,
-                    &mut out.weapons[index],
-                )?;
+                evaluate_weapon_into(&weapon.asset, sample, parent, &mut out.weapons[index])?;
             }
         }
         if travel.state == TravelState::Flying {
@@ -1099,12 +1091,9 @@ impl Character {
         if pose.weapons.len() != self.weapons.len() {
             return Err("weapon pose count does not match the assembled character".into());
         }
-        self.body
-            .meshes_from_pose_into(&pose.body, &mut out.body)?;
+        self.body.meshes_from_pose_into(&pose.body, &mut out.body)?;
         match (&self.face, &pose.face) {
-            (Some(model), Some(pose)) => {
-                model.meshes_from_pose_into(pose, &mut out.face)?
-            }
+            (Some(model), Some(pose)) => model.meshes_from_pose_into(pose, &mut out.face)?,
             (None, None) => out.face.clear(),
             (Some(_), None) => return Err("separate face asset has no evaluated face pose".into()),
             (None, Some(_)) => return Err("face pose exists without a separate face asset".into()),
@@ -1141,9 +1130,7 @@ impl Character {
             }
         }
         match (&self.mount, &pose.mount) {
-            (Some(model), Some(pose)) => model
-                .asset
-                .meshes_from_pose_into(pose, &mut out.mount)?,
+            (Some(model), Some(pose)) => model.asset.meshes_from_pose_into(pose, &mut out.mount)?,
             (None, None) | (Some(_), None) => out.mount.clear(),
             (None, Some(_)) => return Err("mount pose has no assembled Ride pet".into()),
         }
@@ -1207,15 +1194,7 @@ fn evaluate_weapon_into(
         }
         None => (&[], 0.0),
     };
-    pose::evaluate_controlled_into(
-        &asset.skeleton,
-        tracks,
-        seconds,
-        world,
-        &[],
-        &[],
-        pose,
-    )
+    pose::evaluate_controlled_into(&asset.skeleton, tracks, seconds, world, &[], &[], pose)
 }
 
 /// Column-transform equivalent of the native row-vector hanger update
