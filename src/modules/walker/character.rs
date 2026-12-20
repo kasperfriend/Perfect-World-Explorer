@@ -2372,7 +2372,12 @@ mod tests {
                 .is_some()
                 && playback.player.motion == Motion::FlyHover));
             assert_eq!(character.posed.meshes.flight.len(), 2);
-            assert!(character.posed.meshes.flight.iter().all(|part| !part.is_empty()));
+            assert!(character
+                .posed
+                .meshes
+                .flight
+                .iter()
+                .all(|part| !part.is_empty()));
             body.moving = true;
             character
                 .update(0.1, &body, Vec3::NEG_Z, TravelState::Flying, false, 0.0)
