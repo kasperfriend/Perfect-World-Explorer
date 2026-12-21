@@ -5620,13 +5620,13 @@ impl RaywatcherGpu {
         }
         let (rw, rh) = self.render_extent;
         encoder.copy_texture_to_texture(
-            wgpu::TexelCopyTextureInfo {
+            wgpu::TexelCopyTextureInfoInfo {
                 texture: depth,
                 mip_level: 0,
                 origin: wgpu::Origin3d::ZERO,
                 aspect: wgpu::TextureAspect::DepthOnly,
             },
-            wgpu::TexelCopyTextureInfo {
+            wgpu::TexelCopyTextureInfoInfo {
                 texture: &self._depth_tex,
                 mip_level: 0,
                 origin: wgpu::Origin3d::ZERO,
@@ -5645,13 +5645,13 @@ impl RaywatcherGpu {
         if (plan.effects.count() == 0 || volumetric_fallback) && settings.volumetrics_active() {
             if has_object_mv {
                 encoder.copy_texture_to_texture(
-                    wgpu::TexelCopyTexture {
+                    wgpu::TexelCopyTextureInfo {
                         texture: motion,
                         mip_level: 0,
                         origin: wgpu::Origin3d::ZERO,
                         aspect: wgpu::TextureAspect::All,
                     },
-                    wgpu::TexelCopyTexture {
+                    wgpu::TexelCopyTextureInfo {
                         texture: &self._motion_tex,
                         mip_level: 0,
                         origin: wgpu::Origin3d::ZERO,
@@ -5664,13 +5664,13 @@ impl RaywatcherGpu {
                     },
                 );
                 encoder.copy_texture_to_texture(
-                    wgpu::TexelCopyTexture {
+                    wgpu::TexelCopyTextureInfo {
                         texture: motion_coverage,
                         mip_level: 0,
                         origin: wgpu::Origin3d::ZERO,
                         aspect: wgpu::TextureAspect::All,
                     },
-                    wgpu::TexelCopyTexture {
+                    wgpu::TexelCopyTextureInfo {
                         texture: &self._motion_coverage_tex,
                         mip_level: 0,
                         origin: wgpu::Origin3d::ZERO,
@@ -6022,13 +6022,13 @@ impl RaywatcherGpu {
             // Both volumetric consumers still need current-frame object vectors.
             let (rw, rh) = self.render_extent;
             encoder.copy_texture_to_texture(
-                wgpu::TexelCopyTextureInfo {
+                wgpu::TexelCopyTextureInfoInfo {
                     texture: motion,
                     mip_level: 0,
                     origin: wgpu::Origin3d::ZERO,
                     aspect: wgpu::TextureAspect::All,
                 },
-                wgpu::TexelCopyTextureInfo {
+                wgpu::TexelCopyTextureInfoInfo {
                     texture: &self._motion_tex,
                     mip_level: 0,
                     origin: wgpu::Origin3d::ZERO,
@@ -6041,13 +6041,13 @@ impl RaywatcherGpu {
                 },
             );
             encoder.copy_texture_to_texture(
-                wgpu::TexelCopyTextureInfo {
+                wgpu::TexelCopyTextureInfoInfo {
                     texture: motion_coverage,
                     mip_level: 0,
                     origin: wgpu::Origin3d::ZERO,
                     aspect: wgpu::TextureAspect::All,
                 },
-                wgpu::TexelCopyTextureInfo {
+                wgpu::TexelCopyTextureInfoInfo {
                     texture: &self._motion_coverage_tex,
                     mip_level: 0,
                     origin: wgpu::Origin3d::ZERO,
@@ -6142,13 +6142,13 @@ impl RaywatcherGpu {
         // Opt #15: Skip full-resolution RGBA16F motion-vector texture copy when no weather/object MVs exist.
         if has_object_mv {
             encoder.copy_texture_to_texture(
-                wgpu::TexelCopyTextureInfo {
+                wgpu::TexelCopyTextureInfoInfo {
                     texture: motion,
                     mip_level: 0,
                     origin: wgpu::Origin3d::ZERO,
                     aspect: wgpu::TextureAspect::All,
                 },
-                wgpu::TexelCopyTextureInfo {
+                wgpu::TexelCopyTextureInfoInfo {
                     texture: &self._motion_tex,
                     mip_level: 0,
                     origin: wgpu::Origin3d::ZERO,
@@ -6161,13 +6161,13 @@ impl RaywatcherGpu {
                 },
             );
             encoder.copy_texture_to_texture(
-                wgpu::TexelCopyTextureInfo {
+                wgpu::TexelCopyTextureInfoInfo {
                     texture: motion_coverage,
                     mip_level: 0,
                     origin: wgpu::Origin3d::ZERO,
                     aspect: wgpu::TextureAspect::All,
                 },
-                wgpu::TexelCopyTextureInfo {
+                wgpu::TexelCopyTextureInfoInfo {
                     texture: &self._motion_coverage_tex,
                     mip_level: 0,
                     origin: wgpu::Origin3d::ZERO,
@@ -6230,13 +6230,13 @@ impl RaywatcherGpu {
             // iteration can overwrite ping-pong plane A.
             if iteration == 0 {
                 encoder.copy_texture_to_texture(
-                    wgpu::TexelCopyTextureInfo {
+                    wgpu::TexelCopyTextureInfoInfo {
                         texture: &self.filter_colour_tex[0],
                         mip_level: 0,
                         origin: wgpu::Origin3d::ZERO,
                         aspect: wgpu::TextureAspect::All,
                     },
-                    wgpu::TexelCopyTextureInfo {
+                    wgpu::TexelCopyTextureInfoInfo {
                         texture: &self._history_colour_tex,
                         mip_level: 0,
                         origin: wgpu::Origin3d::ZERO,
@@ -6249,13 +6249,13 @@ impl RaywatcherGpu {
                     },
                 );
                 encoder.copy_texture_to_texture(
-                    wgpu::TexelCopyTextureInfo {
+                    wgpu::TexelCopyTextureInfoInfo {
                         texture: &self.filter_moments_tex[0],
                         mip_level: 0,
                         origin: wgpu::Origin3d::ZERO,
                         aspect: wgpu::TextureAspect::All,
                     },
-                    wgpu::TexelCopyTextureInfo {
+                    wgpu::TexelCopyTextureInfoInfo {
                         texture: &self._history_moments_tex,
                         mip_level: 0,
                         origin: wgpu::Origin3d::ZERO,
@@ -6273,13 +6273,13 @@ impl RaywatcherGpu {
         // Opt #16: Replace full-screen compose_pass compute shader (4 loads + 2 stores + barrier)
         // with a direct hardware DMA copy from the final à-trous plane to `self.output`.
         encoder.copy_texture_to_texture(
-            wgpu::TexelCopyTextureInfo {
+            wgpu::TexelCopyTextureInfoInfo {
                 texture: &self.filter_colour_tex[final_plane],
                 mip_level: 0,
                 origin: wgpu::Origin3d::ZERO,
                 aspect: wgpu::TextureAspect::All,
             },
-            wgpu::TexelCopyTextureInfo {
+            wgpu::TexelCopyTextureInfoInfo {
                 texture: &self.output,
                 mip_level: 0,
                 origin: wgpu::Origin3d::ZERO,
@@ -6855,13 +6855,13 @@ impl RaywatcherGpu {
         }
         if let Some((_, _, ref tex, _, _)) = self.raster_copy {
             encoder.copy_texture_to_texture(
-                wgpu::TexelCopyTextureInfo {
+                wgpu::TexelCopyTextureInfoInfo {
                     texture: source,
                     mip_level: 0,
                     origin: wgpu::Origin3d::ZERO,
                     aspect: wgpu::TextureAspect::All,
                 },
-                wgpu::TexelCopyTextureInfo {
+                wgpu::TexelCopyTextureInfoInfo {
                     texture: tex,
                     mip_level: 0,
                     origin: wgpu::Origin3d::ZERO,
@@ -6990,10 +6990,12 @@ impl RaywatcherGpu {
                     load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
                     store: wgpu::StoreOp::Store,
                 },
+                depth_slice: None,
             })],
             depth_stencil_attachment: None,
             timestamp_writes: None,
             occlusion_query_set: None,
+            multiview_mask: None,
         });
         pass.set_pipeline(pipeline);
         pass.set_bind_group(0, &bind_group, &[]);
@@ -7140,13 +7142,13 @@ impl RaywatcherGpu {
         }
         if destination.format() == COLOUR_FORMAT {
             encoder.copy_texture_to_texture(
-                wgpu::TexelCopyTextureInfo {
+                wgpu::TexelCopyTextureInfoInfo {
                     texture: &self.output,
                     mip_level: 0,
                     origin: wgpu::Origin3d::ZERO,
                     aspect: wgpu::TextureAspect::All,
                 },
-                wgpu::TexelCopyTextureInfo {
+                wgpu::TexelCopyTextureInfoInfo {
                     texture: destination,
                     mip_level: 0,
                     origin: wgpu::Origin3d::ZERO,
