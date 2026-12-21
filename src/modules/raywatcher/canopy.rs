@@ -1451,7 +1451,7 @@ mod gpu {
             // When no moving geometry exists, leave the previous depth maps
             // untouched and make consumers skip them entirely. The next frame
             // with actors clears before drawing, so stale blockers never leak.
-            if dynamic_vertex_count > 0 {
+            if self.has_dynamic_occluders {
                 if sun_active {
                     self.draw_dynamic_occluder_map(
                         device,
@@ -2239,19 +2239,30 @@ fn temporal_fog(@builtin(global_invocation_id) id: vec3<u32>) {
         let in_bounds = all(source_pixel >= vec2<f32>(0.0))
             && source_pixel.x < f32(rw) && source_pixel.y < f32(rh);
         if in_bounds && !motion_reprojection_rejected(displacement.x, displacement.y) {
-            let old_pixel = clamp(
-                vec2<i32>(source_pixel / vec2<f32>(f32(rw), f32(rh)) * vec2<f32>(f32(fw), f32(fh))),
-                vec2<i32>(0),
-                vec2<i32>(i32(fw) - 1, i32(fh) - 1)
-            );
-            let old_depth = textureLoad(history_depth, old_pixel, 0).x;
-            let relative_depth_error = abs(old_depth - expected_depth) / max(expected_depth, 1e-5);
-            let depth_matches = select(
-                old_depth <= 0.0,
-                old_depth > 0.0 && expected_depth > 0.0 && relative_depth_error <= 0.008,
-                current_depth > 0.0,
-            );
-            if depth_matches {
+            let old_pos = source_pixel / vec2<f32>(f32(rw), f32(rh)) * vec2<f32>(f32(fw), f32(fh)) - vec2<f32>(0.5);
+            let old_base = vec2<i32>(floor(old_pos));
+            let old_frac = fract(old_pos);
+            var hist_sum = vec4<f32>(0.0);
+            var hist_w = 0.0;
+            for (var hy = 0; hy <= 1; hy = hy + 1) {
+                for (var hx = 0; hx <= 1; hx = hx + 1) {
+                    let tap = clamp(old_base + vec2<i32>(hx, hy), vec2<i32>(0), vec2<i32>(i32(fw) - 1, i32(fh) - 1));
+                    let tap_depth = textureLoad(history_depth, tap, 0).x;
+                    let rel_err = abs(tap_depth - expected_depth) / max(expected_depth, 1e-5);
+                    let tap_matches = select(
+                        tap_depth <= 0.0,
+                        tap_depth > 0.0 && expected_depth > 0.0 && rel_err <= 0.008,
+                        current_depth > 0.0,
+                    );
+                    if tap_matches {
+                        let bw = select(1.0 - old_frac.x, old_frac.x, hx == 1)
+                            * select(1.0 - old_frac.y, old_frac.y, hy == 1);
+                        hist_sum += textureLoad(history_fog, tap, 0) * bw;
+                        hist_w += bw;
+                    }
+                }
+            }
+            if hist_w > 1e-4 {
                 var lo = vec4<f32>(1e20);
                 var hi = vec4<f32>(-1e20);
                 for (var dy = -1; dy <= 1; dy = dy + 1) {
@@ -2262,7 +2273,7 @@ fn temporal_fog(@builtin(global_invocation_id) id: vec3<u32>) {
                         hi = max(hi, sample_value);
                     }
                 }
-                let old_value = textureLoad(history_fog, old_pixel, 0);
+                let old_value = hist_sum / hist_w;
                 // React to changing volumetric lighting/occluders independently
                 // of camera motion. Moving Populator characters can alter the
                 // light-space shadow while the receiver remains stationary.
