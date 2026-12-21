@@ -1125,6 +1125,19 @@ impl Objects {
                                             };
                                             let (Some(parts), Some(layout)) = (parts, layout)
                                             else {
+                                                let archive = if mount == 0 {
+                                                    "litmodels.pck"
+                                                } else {
+                                                    "building.pck"
+                                                };
+                                                for (key, _) in archive_jobs {
+                                                    out.push((
+                                                        key,
+                                                        Err(format!(
+                                                            "scenery archive {archive} layout unavailable"
+                                                        )),
+                                                    ));
+                                                }
                                                 continue;
                                             };
                                             let read = {
