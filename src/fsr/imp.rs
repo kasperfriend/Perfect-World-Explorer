@@ -65,7 +65,7 @@ pub(crate) const D3D12_STATE_PIXEL_COMPUTE_READ: u32 =
 /// restore COMMON; every later dispatch must preserve that combined state.
 pub(crate) fn native_output_composite_state(frame_index: u64) -> u32 {
     if frame_index == 0 {
-        D3D12_STATE_COMMON
+        d3d12_ty::D3D12_RESOURCE_STATE_RENDER_TARGET
     } else {
         D3D12_STATE_PIXEL_COMPUTE_READ
     }
@@ -708,6 +708,38 @@ impl NativeTexture2D {
         }
     }
 
+    /// Clears the imported output through wgpu before a vendor SDK writes it.
+    ///
+    /// Wgpu 30 marks HAL-imported textures as uninitialized and cannot clear an
+    /// imported texture with no clear view. A real render-pass clear both gives
+    /// the output a defined initial value and drains wgpu's lazy-init tracker.
+    /// The native dispatch must therefore start from RENDER_TARGET on frame 0.
+    pub(crate) fn clear_for_upscaler(&self, device: &wgpu::Device, queue: &wgpu::Queue) {
+        let view = self.texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("initialize native upscaler output"),
+        });
+        {
+            let _pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("clear native upscaler output"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                    depth_slice: None,
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+        }
+        queue.submit(Some(encoder.finish()));
+    }
+
     /// # Safety
     /// The caller guarantees the wgpu device was created by `raw_device`.
     unsafe fn create_in_heap(
@@ -1175,8 +1207,11 @@ impl FsrNatives {
             format.remove_srgb_suffix(),
             dxgi_output_format(format),
             display_extent,
-            d3d12_ty::D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
-            wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING,
+            d3d12_ty::D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS
+                | d3d12_ty::D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+            wgpu::TextureUsages::STORAGE_BINDING
+                | wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::RENDER_ATTACHMENT,
             D3D12_STATE_COMMON,
             true,
         )?;
@@ -1575,7 +1610,7 @@ impl Drop for FsrUpscaler {
 impl FsrUpscaler {
     pub fn new(
         device: &wgpu::Device,
-        _queue: &wgpu::Queue,
+        queue: &wgpu::Queue,
         sdk_dir: &str,
         render_extent: (u32, u32),
         display_extent: (u32, u32),
@@ -1769,6 +1804,7 @@ impl FsrUpscaler {
                 return Err(error);
             }
         };
+        natives.output.clear_for_upscaler(device, queue);
         let ring = match NativeCommandRing::new(&raw_device, "FSR") {
             Ok(ring) => ring,
             Err(error) => {
@@ -2221,7 +2257,10 @@ mod native_output_state_tests {
 
     #[test]
     fn first_dispatch_restores_the_imported_common_state() {
-        assert_eq!(native_output_composite_state(0), D3D12_STATE_COMMON);
+        assert_eq!(
+            native_output_composite_state(0),
+            d3d12_ty::D3D12_RESOURCE_STATE_RENDER_TARGET
+        );
     }
 
     #[test]
