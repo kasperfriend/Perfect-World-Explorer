@@ -2224,13 +2224,12 @@ pub(crate) fn raw_dx12(
     // live device or queue.
     let raw_device = unsafe {
         d3d12::Device::from_raw(
-            hal_device.raw_device().clone().into_raw() as *mut winapi::um::d3d12::ID3D12Device,
+            hal_device.raw_device().clone().into_raw() as *mut winapi::um::d3d12::ID3D12Device
         )
     };
     let raw_queue = unsafe {
         d3d12::CommandQueue::from_raw(
-            hal_device.raw_queue().clone().into_raw()
-                as *mut winapi::um::d3d12::ID3D12CommandQueue,
+            hal_device.raw_queue().clone().into_raw() as *mut winapi::um::d3d12::ID3D12CommandQueue
         )
     };
     Ok((raw_device, raw_queue))
