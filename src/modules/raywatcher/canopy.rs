@@ -603,6 +603,7 @@ mod gpu {
         /// first time. This is intentionally not part of Raywatcher's boot bundle.
         pub(crate) fn new(device: &wgpu::Device, render_extent: (u32, u32), scale: u32) -> Self {
             let compile_started = Instant::now();
+            let pipeline_cache = super::super::shader_cache::pipeline_cache(device);
             super::super::shader_cache::prewarm_shaders(&[
                 ("raywatcher canopy transmittance shafts", CANOPY_SHADER),
                 (
@@ -762,7 +763,7 @@ mod gpu {
                         module: &shader,
                         entry_point: Some("shaft_map_sun"),
                         compilation_options: Default::default(),
-                        cache: None,
+                        cache: pipeline_cache.as_ref(),
                     })
                 });
                 let moon = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
@@ -771,7 +772,7 @@ mod gpu {
                     module: &shader,
                     entry_point: Some("shaft_map_moon"),
                     compilation_options: Default::default(),
-                    cache: None,
+                    cache: pipeline_cache.as_ref(),
                 });
                 (
                     sun_h
@@ -814,7 +815,7 @@ mod gpu {
                 }),
                 multisample: wgpu::MultisampleState::default(),
                 multiview_mask: None,
-                cache: None,
+                cache: pipeline_cache.as_ref(),
             });
             let dynamic_vertex_capacity = std::mem::size_of::<[f32; 3]>() as u64;
             let dynamic_vertex_buffer = device.create_buffer(&wgpu::BufferDescriptor {
@@ -831,7 +832,7 @@ mod gpu {
                         module: &shader,
                         entry_point: Some("fog_march"),
                         compilation_options: Default::default(),
-                        cache: None,
+                        cache: pipeline_cache.as_ref(),
                     })
                 });
                 let temporal = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
@@ -840,13 +841,14 @@ mod gpu {
                     module: &shader,
                     entry_point: Some("temporal_fog"),
                     compilation_options: Default::default(),
-                    cache: None,
+                    cache: pipeline_cache.as_ref(),
                 });
                 (
                     fog_h.join().expect("canopy fog pipeline worker panicked"),
                     temporal,
                 )
             });
+            super::super::shader_cache::save_pipeline_cache(pipeline_cache.as_ref());
 
             let composite_layout =
                 device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -1601,6 +1603,7 @@ mod gpu {
                         operation: wgpu::BlendOperation::Add,
                     },
                 };
+                let pipeline_cache = super::super::shader_cache::pipeline_cache(device);
                 let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                     label: Some("raywatcher canopy depth-aware fog composite"),
                     layout: Some(&layout),
@@ -1624,9 +1627,10 @@ mod gpu {
                     depth_stencil: None,
                     multisample: wgpu::MultisampleState::default(),
                     multiview_mask: None,
-                    cache: None,
+                    cache: pipeline_cache.as_ref(),
                 });
                 self.composite_pipelines.push((format, pipeline));
+                super::super::shader_cache::save_pipeline_cache(pipeline_cache.as_ref());
                 self.pipeline_compile_ms += pipeline_started.elapsed().as_secs_f64() * 1000.0;
                 eprintln!(
                     "[Raywatcher][Canopy] output_pipeline_created total_pipeline_compile_ms={:.3}",

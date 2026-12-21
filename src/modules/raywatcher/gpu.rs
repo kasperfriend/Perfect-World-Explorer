@@ -3409,6 +3409,7 @@ impl Pipelines {
     }
 
     pub(crate) fn build(device: &wgpu::Device, use_spirv_cache: bool) -> Self {
+        let pipeline_cache = super::shader_cache::pipeline_cache(device);
         if use_spirv_cache {
             let mut all_shaders = vec![
                 ("raywatcher gbuf prep", GBUF_PREP_SHADER),
@@ -3478,7 +3479,7 @@ impl Pipelines {
             module: &gbuf_prep_module,
             entry_point: Some("gbuf_prep"),
             compilation_options: Default::default(),
-            cache: None,
+            cache: pipeline_cache.as_ref(),
         });
         let trace_module = create_camera_space_shader_module("raywatcher trace", RAY_SHADER);
         let denoise_module =
@@ -3600,7 +3601,7 @@ impl Pipelines {
             module: &screen_raster_copy_module,
             entry_point: Some("copy_fullres"),
             compilation_options: Default::default(),
-            cache: None,
+            cache: pipeline_cache.as_ref(),
         });
         let denoise_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("raywatcher denoise"),
@@ -3648,7 +3649,7 @@ impl Pipelines {
                     module: &trace_module,
                     entry_point: Some("trace_pass"),
                     compilation_options: Default::default(),
-                    cache: None,
+                    cache: pipeline_cache.as_ref(),
                 })
             });
             let temporal_handle = scope.spawn(|| {
@@ -3658,7 +3659,7 @@ impl Pipelines {
                     module: &denoise_module,
                     entry_point: Some("temporal_pass"),
                     compilation_options: Default::default(),
-                    cache: None,
+                    cache: pipeline_cache.as_ref(),
                 })
             });
             let atrous = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
@@ -3667,7 +3668,7 @@ impl Pipelines {
                 module: &denoise_module,
                 entry_point: Some("atrous_pass"),
                 compilation_options: Default::default(),
-                cache: None,
+                cache: pipeline_cache.as_ref(),
             });
             (
                 trace_handle.join().expect("trace pipeline worker panicked"),
@@ -3677,6 +3678,7 @@ impl Pipelines {
                 atrous,
             )
         });
+        super::shader_cache::save_pipeline_cache(pipeline_cache.as_ref());
         Self {
             gbuf_prep,
             gbuf_prep_layout,
@@ -4295,6 +4297,7 @@ impl RaywatcherGpu {
             bind_group_layouts: &[Some(&pipelines.blit_layout)],
             immediate_size: 0,
         });
+        let pipeline_cache = super::shader_cache::pipeline_cache(device);
         let blit_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("raywatcher blit"),
             layout: Some(&blit_pipeline_layout),
@@ -4318,7 +4321,7 @@ impl RaywatcherGpu {
             depth_stencil: None,
             multisample: wgpu::MultisampleState::default(),
             multiview_mask: None,
-            cache: None,
+            cache: pipeline_cache.as_ref(),
         });
         // RenderScale's destination can use the adapter's surface format
         // (commonly BGRA8 sRGB), not Raywatcher's internal RGBA16F format.
@@ -4348,7 +4351,7 @@ impl RaywatcherGpu {
                 depth_stencil: None,
                 multisample: wgpu::MultisampleState::default(),
                 multiview_mask: None,
-                cache: None,
+                cache: pipeline_cache.as_ref(),
             })
         });
         // The normal RT composite target uses COLOUR_FORMAT too. Compile its
@@ -4383,7 +4386,7 @@ impl RaywatcherGpu {
             depth_stencil: None,
             multisample: wgpu::MultisampleState::default(),
             multiview_mask: None,
-            cache: None,
+            cache: pipeline_cache.as_ref(),
         });
         let composite_output_pipeline = (output_format != COLOUR_FORMAT).then(|| {
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -4409,9 +4412,10 @@ impl RaywatcherGpu {
                 depth_stencil: None,
                 multisample: wgpu::MultisampleState::default(),
                 multiview_mask: None,
-                cache: None,
+                cache: pipeline_cache.as_ref(),
             })
         });
+        super::shader_cache::save_pipeline_cache(pipeline_cache.as_ref());
         let gbuf_prep_uniforms = crate::mem_stats::TrackedGpuBuffer::new(
             device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("raywatcher gbuf prep params"),
@@ -6934,6 +6938,7 @@ impl RaywatcherGpu {
                 bind_group_layouts: &[Some(&self.pipelines.blit_layout)],
                 immediate_size: 0,
             });
+            let pipeline_cache = super::shader_cache::pipeline_cache(device);
             let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some("raywatcher raster-copy blit"),
                 layout: Some(&layout),
@@ -6957,7 +6962,7 @@ impl RaywatcherGpu {
                 depth_stencil: None,
                 multisample: wgpu::MultisampleState::default(),
                 multiview_mask: None,
-                cache: None,
+                cache: pipeline_cache.as_ref(),
             });
             self.blit_pipeline.push((target_format, pipeline));
         }
@@ -7060,6 +7065,7 @@ impl RaywatcherGpu {
                 bind_group_layouts: &[Some(&self.pipelines.composite_layout)],
                 immediate_size: 0,
             });
+            let pipeline_cache = super::shader_cache::pipeline_cache(device);
             let pipe = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some("raywatcher composite"),
                 layout: Some(&pl),
@@ -7083,7 +7089,7 @@ impl RaywatcherGpu {
                 depth_stencil: None,
                 multisample: wgpu::MultisampleState::default(),
                 multiview_mask: None,
-                cache: None,
+                cache: pipeline_cache.as_ref(),
             });
             self.composite_pipeline.push((target_format, pipe));
         }
@@ -7175,6 +7181,7 @@ impl RaywatcherGpu {
                 bind_group_layouts: &[Some(&self.pipelines.blit_layout)],
                 immediate_size: 0,
             });
+            let pipeline_cache = super::shader_cache::pipeline_cache(device);
             let pipe = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some("raywatcher blit"),
                 layout: Some(&pl),
@@ -7198,7 +7205,7 @@ impl RaywatcherGpu {
                 depth_stencil: None,
                 multisample: wgpu::MultisampleState::default(),
                 multiview_mask: None,
-                cache: None,
+                cache: pipeline_cache.as_ref(),
             });
             self.blit_pipeline.push((target_format, pipe));
         }

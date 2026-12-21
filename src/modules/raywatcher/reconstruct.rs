@@ -18,7 +18,6 @@
 //! denoiser keeps running. Nothing here is on the critical path of a frame that
 //! does not select it.
 
-use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 #[cfg(windows)]
 use std::sync::atomic::AtomicBool;
@@ -29,8 +28,8 @@ static DUMPED_RR_NGX_LOGS: AtomicBool = AtomicBool::new(false);
 
 #[derive(Default)]
 struct OfflineProbeCache {
-    ready: HashMap<PathBuf, (bool, bool)>,
-    pending: HashSet<PathBuf>,
+    ready: ahash::AHashMap<PathBuf, (bool, bool)>,
+    pending: ahash::AHashSet<PathBuf>,
 }
 
 static OFFLINE_PROBES: OnceLock<Mutex<OfflineProbeCache>> = OnceLock::new();
@@ -670,6 +669,7 @@ mod dlss_rr {
                     write_mask: wgpu::ColorWrites::ALL,
                 })
             };
+            let pipeline_cache = super::super::shader_cache::pipeline_cache(device);
             let make_pipeline =
                 |label: &str, entry_point: &str, targets: &[Option<wgpu::ColorTargetState>]| {
                     device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -691,7 +691,7 @@ mod dlss_rr {
                         depth_stencil: None,
                         multisample: wgpu::MultisampleState::default(),
                         multiview_mask: None,
-                        cache: None,
+                        cache: pipeline_cache.as_ref(),
                     })
                 };
             let pipeline_primary = make_pipeline(
@@ -713,6 +713,7 @@ mod dlss_rr {
                     target(wgpu::TextureFormat::Rg16Float),
                 ],
             );
+            super::super::shader_cache::save_pipeline_cache(pipeline_cache.as_ref());
             let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
                 label: Some("raywatcher dlss-rr linear"),
                 mag_filter: wgpu::FilterMode::Linear,

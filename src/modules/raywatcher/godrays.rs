@@ -483,6 +483,7 @@ mod gpu {
             extent: (u32, u32),
             quality: GodRayQuality,
         ) -> Self {
+            let pipeline_cache = super::super::shader_cache::pipeline_cache(device);
             super::super::shader_cache::prewarm_shaders(&[
                 (
                     "raywatcher independent volumetric god-ray march",
@@ -595,7 +596,7 @@ mod gpu {
                         module: &march_module,
                         entry_point: Some("godray_march"),
                         compilation_options: Default::default(),
-                        cache: None,
+                        cache: pipeline_cache.as_ref(),
                     })
                 });
                 let temporal = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
@@ -604,7 +605,7 @@ mod gpu {
                     module: &temporal_module,
                     entry_point: Some("godray_temporal"),
                     compilation_options: Default::default(),
-                    cache: None,
+                    cache: pipeline_cache.as_ref(),
                 });
                 (
                     march_h
@@ -613,6 +614,7 @@ mod gpu {
                     temporal,
                 )
             });
+            super::super::shader_cache::save_pipeline_cache(pipeline_cache.as_ref());
 
             let composite_layout =
                 device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -1070,6 +1072,7 @@ mod gpu {
                     bind_group_layouts: &[Some(&self.composite_layout)],
                     immediate_size: 0,
                 });
+                let pipeline_cache = super::super::shader_cache::pipeline_cache(device);
                 let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                     label: Some("raywatcher additive HDR god-ray composite"),
                     layout: Some(&layout),
@@ -1104,9 +1107,10 @@ mod gpu {
                     depth_stencil: None,
                     multisample: wgpu::MultisampleState::default(),
                     multiview_mask: None,
-                    cache: None,
+                    cache: pipeline_cache.as_ref(),
                 });
                 self.composite_pipelines.push((format, pipeline));
+                super::super::shader_cache::save_pipeline_cache(pipeline_cache.as_ref());
             }
             let Some((_, pipeline)) = self.composite_pipelines.iter().find(|(f, _)| *f == format)
             else {

@@ -9883,7 +9883,8 @@ async fn adapter(
                 & (wgpu::Features::TEXTURE_COMPRESSION_BC
                     | wgpu::Features::empty()
                     | wgpu::Features::INDIRECT_FIRST_INSTANCE
-                    | wgpu::Features::TIMESTAMP_QUERY),
+                    | wgpu::Features::TIMESTAMP_QUERY
+                    | wgpu::Features::PIPELINE_CACHE),
             required_limits,
             experimental_features: wgpu::ExperimentalFeatures::disabled(),
             memory_hints: wgpu::MemoryHints::Performance,

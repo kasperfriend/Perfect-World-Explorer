@@ -17,7 +17,6 @@ use crate::{
 use glam::{Vec2, Vec3};
 use std::{
     cell::RefCell,
-    collections::{HashMap, HashSet},
     fs::File,
     path::PathBuf,
     sync::mpsc::{self, Receiver, SyncSender},
@@ -186,13 +185,13 @@ pub struct PropDeck {
 #[derive(Debug, Default)]
 struct CollisionWorld {
     buildings: Vec<CollisionBrush>,
-    building_grid: HashMap<Cell, Vec<usize>>,
+    building_grid: ahash::AHashMap<Cell, Vec<usize>>,
     large_buildings: Vec<usize>,
     decks: Vec<PropDeck>,
-    deck_grid: HashMap<Cell, Vec<usize>>,
+    deck_grid: ahash::AHashMap<Cell, Vec<usize>>,
     tree_types: Vec<Option<Vec<CollisionBrush>>>,
     trees: Vec<TreeInstance>,
-    tree_grid: HashMap<Cell, Vec<usize>>,
+    tree_grid: ahash::AHashMap<Cell, Vec<usize>>,
     large_trees: Vec<usize>,
 }
 
@@ -701,7 +700,7 @@ fn parse_tbh(data: &[u8]) -> Result<Vec<CollisionBrush>, String> {
 
 fn tree_brushes(world: &mut CollisionWorld, element: &PathBuf, scene: &scene::Scene) -> TreeReport {
     let mut report = TreeReport::default();
-    let result = (|| -> Result<(File, HashMap<String, pck::Entry>), String> {
+    let result = (|| -> Result<(File, ahash::AHashMap<String, pck::Entry>), String> {
         let mut file = File::open(element.join("trees.pck")).map_err(|e| e.to_string())?;
         let entries = pck::directory(&mut file)?
             .into_iter()
@@ -877,7 +876,7 @@ fn building_worker(
         // Opening only the first file made every scenery model stored past the
         // 2 GiB split point unreadable.
         let mut package = pck::Package::open(&element.join("litmodels.pck"))?;
-        let entries: HashMap<_, _> = package
+        let entries: ahash::AHashMap<_, _> = package
             .directory()?
             .into_iter()
             .map(|entry| (normalize(&entry.name), entry))
@@ -986,7 +985,7 @@ impl Collision {
                 world.add_tree(tree.tree_type as usize, Vec3::from_array(tree.position));
             }
         }
-        let mut seen = HashSet::new();
+        let mut seen = ahash::AHashSet::new();
         let building_paths = ornaments
             .iter()
             .map(|ornament| normalize(&ornament.path))

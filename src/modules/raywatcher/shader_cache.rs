@@ -13,7 +13,7 @@ use naga::{
 use sha2::{Digest, Sha256};
 use std::{
     borrow::Cow,
-    collections::{HashMap, HashSet},
+    // Hash tables use ahash below for faster cache-key lookups.
     fs::{self, OpenOptions},
     io::Write,
     path::PathBuf,
@@ -25,8 +25,8 @@ use std::{
 
 #[derive(Default)]
 struct MemoryCache {
-    spirv: HashMap<[u8; 32], Arc<[u32]>>,
-    failed_wgsl_only: HashSet<[u8; 32]>,
+    spirv: ahash::AHashMap<[u8; 32], Arc<[u32]>>,
+    failed_wgsl_only: ahash::AHashSet<[u8; 32]>,
 }
 
 fn memory_cache() -> &'static Mutex<MemoryCache> {
@@ -45,7 +45,7 @@ fn cache_key(source: &str) -> [u8; 32] {
     let mut hash = Sha256::new();
     hash.update(b"Perfect-World-Explorer/Raywatcher/WGSL-to-SPIRV");
     hash.update(FORMAT_VERSION.to_le_bytes());
-    hash.update(b"naga-0.19.2/spv-1.0");
+    hash.update(b"naga-30.0/spv-1.0");
     hash.update((source.len() as u64).to_le_bytes());
     hash.update(source.as_bytes());
     hash.finalize().into()
@@ -119,7 +119,7 @@ fn decode(key: &[u8; 32], bytes: &[u8]) -> Option<Vec<u32>> {
 }
 
 fn validate_spirv(words: &[u32]) -> Result<(), String> {
-    // wgpu 0.19 parses ShaderSource::SpirV with this same Naga front end.
+    // wgpu 30 parses ShaderSource::SpirV with this same Naga front end.
     // Validate the emitted artifact before it reaches create_shader_module:
     // WGSL validation alone cannot catch a writer/reader round-trip mismatch.
     let options = naga::front::spv::Options::default();
@@ -143,8 +143,8 @@ pub(super) fn compile_wgsl_to_spirv(source: &str) -> Result<Vec<u32>, String> {
 }
 
 /// Produce an artifact only when it survives the same Naga SPIR-V import and
-/// validation that wgpu 0.19 performs for ShaderSource::SpirV. Some valid WGSL
-/// constructs currently emitted by Naga 0.19 do not survive this round trip;
+/// validation that wgpu 30 performs for ShaderSource::SpirV. Some valid WGSL
+/// constructs currently emitted by Naga 30 do not survive this round trip;
 /// those shaders must use the original WGSL source path instead.
 pub(super) fn compile_validated_wgsl_to_spirv(source: &str) -> Result<Vec<u32>, String> {
     let words = compile_wgsl_to_spirv(source)?;
@@ -353,6 +353,102 @@ pub(super) fn create_shader_module(
             label: Some(label),
             source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(source)),
         }),
+    }
+}
+
+const PIPELINE_CACHE_MAX_BYTES: usize = 64 * 1024 * 1024;
+
+fn pipeline_cache_path() -> PathBuf {
+    crate::app_paths::cache_root()
+        .join("raywatcher")
+        .join("pipeline-cache-v1")
+        .join("cache.bin")
+}
+
+fn shared_pipeline_cache() -> &'static Mutex<Option<wgpu::PipelineCache>> {
+    static CACHE: OnceLock<Mutex<Option<wgpu::PipelineCache>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(None))
+}
+
+/// Returns a persistent `wgpu::PipelineCache` for Raywatcher pipelines when
+/// the active backend/adapter exposes `wgpu::Features::PIPELINE_CACHE`.
+///
+/// On backends without pipeline-cache support (e.g. DX12 on wgpu 30), returns
+/// `None` so callers fall back cleanly while the SPIR-V disk cache handles
+/// WGSL parse/validation reuse.
+pub(super) fn pipeline_cache(device: &wgpu::Device) -> Option<wgpu::PipelineCache> {
+    if !device.features().contains(wgpu::Features::PIPELINE_CACHE) {
+        return None;
+    }
+    if let Ok(guard) = shared_pipeline_cache().lock() {
+        if let Some(existing) = guard.as_ref() {
+            return Some(existing.clone());
+        }
+    }
+    let path = pipeline_cache_path();
+    let initial = match fs::metadata(&path) {
+        Ok(meta) if meta.len() > 0 && meta.len() <= PIPELINE_CACHE_MAX_BYTES as u64 => {
+            fs::read(&path).ok()
+        }
+        _ => None,
+    };
+    let created = unsafe {
+        device.create_pipeline_cache(&wgpu::PipelineCacheDescriptor {
+            label: Some("raywatcher pipeline cache"),
+            data: initial.as_deref(),
+            fallback: true,
+        })
+    };
+    if let Ok(mut guard) = shared_pipeline_cache().lock() {
+        *guard = Some(created.clone());
+    }
+    Some(created)
+}
+
+/// Persists the shared `wgpu::PipelineCache` blob to disk atomically so future
+/// launches reuse compiled backend pipelines without stalling.
+pub(super) fn save_pipeline_cache(cache: Option<&wgpu::PipelineCache>) {
+    let Some(cache) = cache else {
+        return;
+    };
+    let Some(bytes) = cache.get_data() else {
+        return;
+    };
+    if bytes.is_empty() || bytes.len() > PIPELINE_CACHE_MAX_BYTES {
+        return;
+    }
+    let path = pipeline_cache_path();
+    let Some(parent) = path.parent() else {
+        return;
+    };
+    if let Err(error) = fs::create_dir_all(parent) {
+        eprintln!(
+            "[Raywatcher] could not create pipeline-cache folder {}: {error}",
+            parent.display()
+        );
+        return;
+    }
+    let temp = parent.join(format!(
+        ".cache.{}.{}.tmp",
+        std::process::id(),
+        TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed)
+    ));
+    let result = (|| -> std::io::Result<()> {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp)?;
+        file.write_all(&bytes)?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&temp, &path)
+    })();
+    if let Err(error) = result {
+        remove_cache_file(&temp, "removing temporary pipeline cache");
+        eprintln!(
+            "[Raywatcher] could not write pipeline cache {}: {error}",
+            path.display()
+        );
     }
 }
 
