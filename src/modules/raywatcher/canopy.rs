@@ -2539,7 +2539,7 @@ mod tests {
             gpu::CANOPY_SHADER.contains("let transmittance_delta = abs(current.a - old_value.a)")
         );
         assert!(gpu::CANOPY_SHADER.contains("select(0.0001, current_depth, current_depth > 0.0)"));
-        assert!(gpu::CANOPY_SHADER.contains("old_depth <= 0.0"));
+        assert!(gpu::CANOPY_SHADER.contains("tap_depth <= 0.0"));
         assert!(gpu::CANOPY_SHADER.contains("/ 1024.0"));
     }
 
@@ -2625,7 +2625,7 @@ mod tests {
         assert!(gpu::CANOPY_SHADER.contains("temporal.flags.w != 0u"));
         assert!(gpu::CANOPY_SHADER.contains("source_pixel = center - motion.xy"));
         assert!(gpu::CANOPY_SHADER.contains("previous_vp_times_current_inverse"));
-        assert!(gpu::CANOPY_SHADER.contains("relative_depth_error <= 0.008"));
+        assert!(gpu::CANOPY_SHADER.contains("rel_err <= 0.008"));
         assert!(gpu::CANOPY_SHADER
             .contains("fn motion_reprojection_rejected(delta_x: f32, delta_y: f32) -> bool"));
         assert!(gpu::CANOPY_SHADER
