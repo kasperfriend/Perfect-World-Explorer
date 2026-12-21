@@ -7,7 +7,7 @@ Every place a loader can lose a value without saying so, classified. Generated b
 | named | 9 |
 | unreachable | 0 |
 | probe | 47 |
-| fix | 0 |
+| fix | 1 |
 | ? | 0 |
 
 ## Sites
@@ -53,13 +53,14 @@ Every place a loader can lose a value without saying so, classified. Generated b
 | `src/objects.rs` | 322 | `ok-question` | **probe** | `let metadata = std::fs::metadata(&part).ok()?;` |
 | `src/objects.rs` | 325 | `ok-question` | **probe** | `.ok()?` |
 | `src/objects.rs` | 327 | `ok-question` | **probe** | `.ok()?;` |
+| `src/objects.rs` | 1127 | `else-continue` | **fix** | `} else {` |
 | `src/sky_gpu.rs` | 1559 | `else-continue` | **probe** | `} else {` |
 | `src/speedtree_version.rs` | 62 | `ok-question` | **probe** | `let at = usize::try_from(u32::from_le_bytes(bytes.get(0x3c..0x40)?.try_into().ok()?)).ok()?;` |
 | `src/speedtree_version.rs` | 67 | `ok-question` | **probe** | `bytes.get(at + 4..at + 6)?.try_into().ok()?,` |
 | `src/terrain_store.rs` | 1066 | `let-underscore` | **named** | `let _ = fs::remove_file(&temp);` |
 | `src/terrain_store.rs` | 1086 | `ok-question` | **probe** | `let value = u64::from_le_bytes(bytes.get(*pos..end)?.try_into().ok()?);` |
 | `src/terrain_store.rs` | 1093 | `ok-question` | **probe** | `let value = u32::from_le_bytes(bytes.get(*pos..end)?.try_into().ok()?);` |
-| `src/terrain_store.rs` | 1128 | `ok-question` | **probe** | `.ok()?` |
+| `src/terrain_store.rs` | 1128 | `ok-question` | **probe** | `.ok()?;` |
 | `src/terrain_store.rs` | 1150 | `ok-question` | **probe** | `let crc32 = u32::from_le_bytes(body.get(pos..crc_end)?.try_into().ok()?);` |
 | `src/texture_resolution.rs` | 340 | `else-continue` | **probe** | `} else {` |
 | `src/water.rs` | 496 | `ok-question` | **probe** | `let word = u32::from_le_bytes(b[p..p + 4].try_into().ok()?);` |
@@ -67,6 +68,6 @@ Every place a loader can lose a value without saying so, classified. Generated b
 | `src/windows_setup.rs` | 989 | `ok-question` | **probe** | `.ok()?;` |
 | `src/windows_setup.rs` | 1852 | `let-underscore` | **named** | `let _ = ready_tx.send(());` |
 | `src/windows_setup.rs` | 1886 | `let-underscore` | **named** | `let _ = ready_tx.send(());` |
-| `src/world_catalog.rs` | 286 | `else-continue` | **named** | `else {` |
+| `src/world_catalog.rs` | 286 | `else-continue` | **named** | `} else {` |
 | `src/world_catalog.rs` | 562 | `ok-question` | **probe** | `let number = digits.parse::<u32>().ok()?;` |
 | `src/world_objects.rs` | 131 | `else-continue` | **named** | `} else {` |
