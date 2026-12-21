@@ -2165,12 +2165,18 @@ const MAX_RT_TRIS_PER_PAGE: usize = 262_144;
 
 #[inline]
 fn srgb_to_linear_u8(v: u8) -> f32 {
-    let s = v as f32 / 255.0;
-    if s <= 0.04045 {
-        s / 12.92
-    } else {
-        ((s + 0.055) / 1.055).powf(2.4)
-    }
+    static LUT: std::sync::OnceLock<[f32; 256]> = std::sync::OnceLock::new();
+    let table = LUT.get_or_init(|| {
+        std::array::from_fn(|i| {
+            let s = i as f32 / 255.0;
+            if s <= 0.04045 {
+                s / 12.92
+            } else {
+                ((s + 0.055) / 1.055).powf(2.4)
+            }
+        })
+    });
+    table[v as usize]
 }
 
 fn sample_atlas_rgba(

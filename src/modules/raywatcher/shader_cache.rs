@@ -376,7 +376,7 @@ fn shared_pipeline_cache() -> &'static Mutex<Option<wgpu::PipelineCache>> {
 /// On backends without pipeline-cache support (e.g. DX12 on wgpu 30), returns
 /// `None` so callers fall back cleanly while the SPIR-V disk cache handles
 /// WGSL parse/validation reuse.
-pub(super) fn pipeline_cache(device: &wgpu::Device) -> Option<wgpu::PipelineCache> {
+pub(crate) fn pipeline_cache(device: &wgpu::Device) -> Option<wgpu::PipelineCache> {
     if !device.features().contains(wgpu::Features::PIPELINE_CACHE) {
         return None;
     }
@@ -407,7 +407,7 @@ pub(super) fn pipeline_cache(device: &wgpu::Device) -> Option<wgpu::PipelineCach
 
 /// Persists the shared `wgpu::PipelineCache` blob to disk atomically so future
 /// launches reuse compiled backend pipelines without stalling.
-pub(super) fn save_pipeline_cache(cache: Option<&wgpu::PipelineCache>) {
+pub(crate) fn save_pipeline_cache(cache: Option<&wgpu::PipelineCache>) {
     let Some(cache) = cache else {
         return;
     };

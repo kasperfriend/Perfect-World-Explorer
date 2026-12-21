@@ -45,6 +45,7 @@ pub mod shade;
 
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) mod shader_cache;
+pub(crate) use shader_cache::{pipeline_cache, save_pipeline_cache};
 
 #[cfg(not(target_arch = "wasm32"))]
 pub mod gpu;

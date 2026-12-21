@@ -3982,6 +3982,7 @@ impl Renderer {
                 bind_group_layouts: &[Some(&layout)],
                 immediate_size: 0,
             });
+            let pipeline_cache = crate::modules::raywatcher::pipeline_cache(&device);
             const ATTR: [wgpu::VertexAttribute; 7] = wgpu::vertex_attr_array![0=>Float32x3,1=>Float32x3,2=>Float32x2,3=>Float32x4,4=>Float32,5=>Uint32,7=>Uint32];
             let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some("world GPU pipeline"),
@@ -4019,7 +4020,7 @@ impl Renderer {
                 }),
                 multisample: Default::default(),
                 multiview_mask: None,
-                cache: None,
+                cache: pipeline_cache.as_ref(),
             });
             // Static scenery shares the client's single depth buffer with the
             // terrain, which is submitted first (`terrain_end..local_end`). Under
@@ -4081,7 +4082,7 @@ impl Renderer {
                 }),
                 multisample: Default::default(),
                 multiview_mask: None,
-                cache: None,
+                cache: pipeline_cache.as_ref(),
             });
             // The client's baked-water law, for the one band the cutout above
             // renders wrong. The `.sdr.` water/lava curtains (the downward-scroll
@@ -4147,8 +4148,9 @@ impl Renderer {
                     }),
                     multisample: Default::default(),
                     multiview_mask: None,
-                    cache: None,
+                    cache: pipeline_cache.as_ref(),
                 });
+            crate::modules::raywatcher::save_pipeline_cache(pipeline_cache.as_ref());
             (
                 std::sync::Arc::new(pipeline),
                 std::sync::Arc::new(scenery_pipeline),
@@ -11681,7 +11683,7 @@ pub fn run(
                          memory_monitor.sample();
                          memory_monitor.log("world-load-start");
                          let (tx, rx) = std::sync::mpsc::sync_channel(
-                             if crate::objects::unbounded_textures() { 8 } else { 2 },
+                             if crate::objects::unbounded_textures() { 16 } else { 4 },
                          );
                          let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
                             let c=cancel.clone();let root=whole_element.clone();let ornaments=whole_ornaments.clone();
@@ -11710,10 +11712,15 @@ pub fn run(
                     // streaming cannot consume multiple display intervals.
                     // The first page is always allowed to make progress; raise
                     // PW_WORLD_UPLOAD_BUDGET_MS on machines prioritizing preload speed.
+                    let effective_upload_budget_ms = if world_upload_budget_setting.is_none() {
+                        32
+                    } else {
+                        world_upload_budget_ms
+                    };
                     let upload_deadline = std::time::Instant::now()
-                        + std::time::Duration::from_millis(world_upload_budget_ms);
+                        + std::time::Duration::from_millis(effective_upload_budget_ms);
                     let mut uploaded_this_frame = 0usize;
-                    while uploaded_this_frame < 64
+                    while uploaded_this_frame < 256
                         && (uploaded_this_frame == 0 || std::time::Instant::now() < upload_deadline)
                     {
                         match rx.try_recv() {

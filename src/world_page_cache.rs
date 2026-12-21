@@ -156,7 +156,22 @@ fn write_compressed_section(
         write_hashed(file, hash, &[0])?;
         return write_u64(file, hash, 0);
     }
-    let compressed = zstd::stream::encode_all(std::io::Cursor::new(bytes), 3)?;
+    thread_local! {
+        static COMPRESSOR: std::cell::RefCell<Option<zstd::bulk::Compressor<'static>>> =
+            const { std::cell::RefCell::new(None) };
+    }
+    // Reuse a per-thread zstd CCtx at level 1 instead of allocating a new
+    // streaming encoder per section (100% wire-compatible Zstandard frames).
+    let compressed = COMPRESSOR.with(|cell| {
+        let mut guard = cell.borrow_mut();
+        if guard.is_none() {
+            *guard = zstd::bulk::Compressor::new(1).ok();
+        }
+        match guard.as_mut() {
+            Some(c) => c.compress(bytes),
+            None => zstd::bulk::compress(bytes, 1),
+        }
+    })?;
     if compressed.len() < bytes.len() {
         write_hashed(file, hash, &[1])?;
         write_u64(file, hash, compressed.len() as u64)?;
@@ -637,29 +652,27 @@ fn read_compressed_section_into(
         0 if stored_len == expected_len => read_into_slice(file, hash, out),
         1 => {
             let stored = read_byte_vec(file, hash, stored_len)?;
-            let decoder = zstd::stream::read::Decoder::new(std::io::Cursor::new(stored))
-                .map_err(|e| format!("invalid Zstandard page-cache section: {e}"))?;
-            // Do not let a corrupt compressed section expand beyond its
-            // metadata-declared size plus one sentinel byte.
-            let mut limited = decoder.take(expected_len.saturating_add(1) as u64);
-            let mut filled = 0usize;
-            while filled < expected_len {
-                let n = limited
-                    .read(&mut out[filled..])
-                    .map_err(|e| format!("invalid Zstandard page-cache section: {e}"))?;
-                if n == 0 {
-                    return Err(
-                        "Zstandard page-cache section expanded to an unexpected size".into(),
-                    );
-                }
-                filled += n;
+            thread_local! {
+                static DECOMPRESSOR: std::cell::RefCell<Option<zstd::bulk::Decompressor<'static>>> =
+                    const { std::cell::RefCell::new(None) };
             }
-            let mut sentinel = [0u8; 1];
-            if limited
-                .read(&mut sentinel)
-                .map_err(|e| format!("invalid Zstandard page-cache section: {e}"))?
-                != 0
-            {
+            // Reuse a per-thread zstd DCtx and decode straight into `out`,
+            // avoiding thousands of heap context allocations on cached loads.
+            let written = DECOMPRESSOR
+                .with(|cell| {
+                    let mut guard = cell.borrow_mut();
+                    if guard.is_none() {
+                        *guard = zstd::bulk::Decompressor::new().ok();
+                    }
+                    match guard.as_mut() {
+                        Some(d) => d.decompress_to_buffer(&stored, out),
+                        None => Err(std::io::Error::other(
+                            "could not initialize zstd decompressor",
+                        )),
+                    }
+                })
+                .map_err(|e| format!("invalid Zstandard page-cache section: {e}"))?;
+            if written != expected_len {
                 return Err("Zstandard page-cache section expanded to an unexpected size".into());
             }
             Ok(())

@@ -1421,6 +1421,7 @@ impl FarTrees {
                 shader_location: 6,
             },
         ];
+        let pipeline_cache = crate::modules::raywatcher::pipeline_cache(device);
         let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("instanced far trees"),
             layout: Some(&pl),
@@ -1464,8 +1465,9 @@ impl FarTrees {
             }),
             multisample: Default::default(),
             multiview_mask: None,
-            cache: None,
+            cache: pipeline_cache.as_ref(),
         });
+        crate::modules::raywatcher::save_pipeline_cache(pipeline_cache.as_ref());
         let vertices = crate::mem_stats::TrackedGpuBuffer::new(
             device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("far tree vertices"),
@@ -1651,6 +1653,7 @@ impl FarTrees {
                 },
             ],
         });
+        let pipeline_cache = crate::modules::raywatcher::pipeline_cache(device);
         let lod_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
             label: Some("tree lod selection"),
             layout: Some(
@@ -1663,8 +1666,9 @@ impl FarTrees {
             module: &lod_module,
             entry_point: Some("main"),
             compilation_options: Default::default(),
-            cache: None,
+            cache: pipeline_cache.as_ref(),
         });
+        crate::modules::raywatcher::save_pipeline_cache(pipeline_cache.as_ref());
         let lod_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("tree lod"),
             layout: &lod_layout,

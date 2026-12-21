@@ -1391,6 +1391,7 @@ impl TerrainGpu {
             };
             let targets = colour_targets();
             const ATTR: [wgpu::VertexAttribute; 5] = wgpu::vertex_attr_array![0=>Float32x3,1=>Float32x3,2=>Float32x2,3=>Float32x4,4=>Float32];
+            let pipeline_cache = crate::modules::raywatcher::pipeline_cache(device);
             let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some("layered terrain"),
                 layout: Some(&pl),
@@ -1414,7 +1415,7 @@ impl TerrainGpu {
                 depth_stencil: Some(depth_state()),
                 multisample: Default::default(),
                 multiview_mask: None,
-                cache: None,
+                cache: pipeline_cache.as_ref(),
             });
             const FAR_ATTR: [wgpu::VertexAttribute; 2] =
                 wgpu::vertex_attr_array![0=>Float32x3,1=>Snorm8x4];
@@ -1442,7 +1443,7 @@ impl TerrainGpu {
                 depth_stencil: Some(depth_state()),
                 multisample: Default::default(),
                 multiview_mask: None,
-                cache: None,
+                cache: pipeline_cache.as_ref(),
             });
 
             let cull_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -1509,7 +1510,7 @@ impl TerrainGpu {
                     module: &cull_shader,
                     entry_point: Some("clear"),
                     compilation_options: Default::default(),
-                    cache: None,
+                    cache: pipeline_cache.as_ref(),
                 },
             ));
             let cull_pipeline = std::sync::Arc::new(device.create_compute_pipeline(
@@ -1519,9 +1520,10 @@ impl TerrainGpu {
                     module: &cull_shader,
                     entry_point: Some("cull"),
                     compilation_options: Default::default(),
-                    cache: None,
+                    cache: pipeline_cache.as_ref(),
                 },
             ));
+            crate::modules::raywatcher::save_pipeline_cache(pipeline_cache.as_ref());
             std::sync::Arc::new(TerrainGpuShared {
                 layout: std::sync::Arc::clone(&resources.layout),
                 grass_light_layout: std::sync::Arc::clone(&grass_light_layout),
@@ -3320,13 +3322,14 @@ mod tests {
             bind_group_layouts: &[Some(&layout)],
             immediate_size: 0,
         });
+        let pipeline_cache = crate::modules::raywatcher::pipeline_cache(device);
         let clear = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
             label: Some("terrain culling parity clear"),
             layout: Some(&pipeline_layout),
             module: &shader,
             entry_point: Some("clear"),
             compilation_options: Default::default(),
-            cache: None,
+            cache: pipeline_cache.as_ref(),
         });
         let cull = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
             label: Some("terrain culling parity compact"),
@@ -3334,8 +3337,9 @@ mod tests {
             module: &shader,
             entry_point: Some("cull"),
             compilation_options: Default::default(),
-            cache: None,
+            cache: pipeline_cache.as_ref(),
         });
+        crate::modules::raywatcher::save_pipeline_cache(pipeline_cache.as_ref());
         let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("terrain culling parity resources"),
             layout: &layout,

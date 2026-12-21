@@ -112,22 +112,28 @@ impl TextureStager {
             // Upload straight from the caller's slice with zero extra copy.
             queue.write_buffer(&self.buffer, offset, data);
         } else {
-            // Reuse the staging allocation without clearing bytes that the
-            // payload immediately overwrites. Only row padding must be
-            // initialized because wgpu copies the full 256-byte-aligned pitch.
-            self.scratch.resize(padded_size, 0);
-            for layer in 0..depth {
-                for row in 0..rows_per_image {
-                    let source = layer * source_layer + row * bytes_per_row;
-                    let destination = layer * padded_layer + row * padded_row;
-                    let row_end = destination + bytes_per_row;
-                    let padded_end = destination + padded_row;
-                    self.scratch[destination..row_end]
-                        .copy_from_slice(&data[source..source + bytes_per_row]);
-                    self.scratch[row_end..padded_end].fill(0);
+            let copy_rows = |dst: &mut [u8]| {
+                for layer in 0..depth {
+                    for row in 0..rows_per_image {
+                        let source = layer * source_layer + row * bytes_per_row;
+                        let destination = layer * padded_layer + row * padded_row;
+                        let row_end = destination + bytes_per_row;
+                        let padded_end = destination + padded_row;
+                        dst[destination..row_end]
+                            .copy_from_slice(&data[source..source + bytes_per_row]);
+                        dst[row_end..padded_end].fill(0);
+                    }
                 }
+            };
+            if let Some(mut view) = wgpu::BufferSize::new(padded_size as u64)
+                .and_then(|size| queue.write_buffer_with(&self.buffer, offset, size))
+            {
+                copy_rows(&mut view);
+            } else {
+                self.scratch.resize(padded_size, 0);
+                copy_rows(&mut self.scratch);
+                queue.write_buffer(&self.buffer, offset, &self.scratch);
             }
-            queue.write_buffer(&self.buffer, offset, &self.scratch);
         }
         let encoder = self.encoder.get_or_insert_with(|| {
             device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -289,8 +295,20 @@ pub fn convert_dxt3_payload(source: &[u8]) -> Result<Vec<u8>, String> {
         return Err("terrain DXT3-to-BC1 conversion requires a DXT3 source".into());
     }
 
+    let mut total_blocks = 0usize;
+    for mip in 0..info.authored_mips {
+        let width = (info.width >> mip).max(1) as usize;
+        let height = (info.height >> mip).max(1) as usize;
+        let blocks = width.div_ceil(4) * height.div_ceil(4);
+        total_blocks = total_blocks
+            .checked_add(blocks)
+            .ok_or("terrain DXT3 mip size overflow")?;
+    }
+    let out_len = total_blocks
+        .checked_mul(8)
+        .ok_or("terrain DXT3 payload size overflow")?;
     let mut src_offset = 128usize;
-    let mut output = Vec::new();
+    let mut output = Vec::with_capacity(out_len);
     for mip in 0..info.authored_mips {
         let width = (info.width >> mip).max(1) as usize;
         let height = (info.height >> mip).max(1) as usize;
@@ -304,8 +322,6 @@ pub fn convert_dxt3_payload(source: &[u8]) -> Result<Vec<u8>, String> {
         let mip_bytes = source
             .get(src_offset..src_end)
             .ok_or_else(|| format!("truncated terrain DXT3 mip level {mip}"))?;
-
-        output.reserve(blocks * 8);
         for block in mip_bytes.chunks_exact(16) {
             output.extend_from_slice(&dxt3_color_to_bc1(&block[8..16]));
         }
