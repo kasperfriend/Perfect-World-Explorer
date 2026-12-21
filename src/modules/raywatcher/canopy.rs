@@ -605,7 +605,10 @@ mod gpu {
             let compile_started = Instant::now();
             super::super::shader_cache::prewarm_shaders(&[
                 ("raywatcher canopy transmittance shafts", CANOPY_SHADER),
-                ("raywatcher canopy bilateral composite shader", CANOPY_COMPOSITE_SHADER),
+                (
+                    "raywatcher canopy bilateral composite shader",
+                    CANOPY_COMPOSITE_SHADER,
+                ),
             ]);
             let shader = super::super::shader_cache::create_shader_module(
                 device,
@@ -767,7 +770,9 @@ mod gpu {
                     entry_point: "shaft_map_moon",
                 });
                 (
-                    sun_h.join().expect("canopy sun shaft pipeline worker panicked"),
+                    sun_h
+                        .join()
+                        .expect("canopy sun shaft pipeline worker panicked"),
                     moon,
                 )
             });
@@ -821,13 +826,12 @@ mod gpu {
                         entry_point: "fog_march",
                     })
                 });
-                let temporal =
-                    device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                        label: Some("raywatcher canopy temporal reprojection"),
-                        layout: Some(&temporal_pipeline_layout),
-                        module: &shader,
-                        entry_point: "temporal_fog",
-                    });
+                let temporal = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                    label: Some("raywatcher canopy temporal reprojection"),
+                    layout: Some(&temporal_pipeline_layout),
+                    module: &shader,
+                    entry_point: "temporal_fog",
+                });
                 (
                     fog_h.join().expect("canopy fog pipeline worker panicked"),
                     temporal,
@@ -2430,7 +2434,10 @@ pub(crate) use gpu::CanopyFogGpu;
 pub(crate) fn shader_sources() -> [(&'static str, &'static str); 2] {
     [
         ("raywatcher canopy transmittance shafts", gpu::CANOPY_SHADER),
-        ("raywatcher canopy bilateral composite shader", gpu::CANOPY_COMPOSITE_SHADER),
+        (
+            "raywatcher canopy bilateral composite shader",
+            gpu::CANOPY_COMPOSITE_SHADER,
+        ),
     ]
 }
 
