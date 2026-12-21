@@ -934,12 +934,16 @@ impl WaterGpu {
             super::gpu::depth(device, rw, rh),
             crate::mem_stats::Category::RenderTarget,
         );
+        // Production PostGpu::render calls all disable screen-space fog, and
+        // `fog_scene` is the only post shader that reads `@binding(3) depth`.
+        // Allocate a 1x1 valid Depth32Float placeholder to save 8.3 MiB @ 1080p
+        // / 14.7 MiB @ 1440p / 33.2 MiB @ 4K VRAM on every water map.
         let sample_depth = crate::mem_stats::TrackedGpuTexture::estimated(
             device.create_texture(&wgpu::TextureDescriptor {
-                label: Some("water scene depth copy"),
+                label: Some("water scene depth copy (unused placeholder)"),
                 size: wgpu::Extent3d {
-                    width: w.max(1),
-                    height: h.max(1),
+                    width: 1,
+                    height: 1,
                     depth_or_array_layers: 1,
                 },
                 mip_level_count: 1,
@@ -1221,6 +1225,11 @@ impl WaterGpu {
         queue.write_buffer(&self.uniform, 0, bytemuck::bytes_of(&value));
     }
     pub fn copy_depth(&self, e: &mut wgpu::CommandEncoder, source: &wgpu::Texture) {
+        let dst = self.targets.sample_depth.size();
+        let src = source.size();
+        if dst.width != src.width || dst.height != src.height {
+            return;
+        }
         e.copy_texture_to_texture(
             wgpu::TexelCopyTextureInfo {
                 texture: source,

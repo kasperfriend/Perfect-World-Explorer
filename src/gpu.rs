@@ -10494,8 +10494,6 @@ pub fn run(
         crate::mem_stats::Category::RenderTarget,
     );
     let mut full_map_view = full_map_texture.create_view(&Default::default());
-    let mut full_depth_tex = tracked_depth(&renderer.device, full_map_width, full_map_height);
-    let mut full_map_depth = full_depth_tex.create_view(&Default::default());
     let mut full_map_id = egui_renderer.register_native_texture(
         &renderer.device,
         &full_map_view,
@@ -12549,6 +12547,8 @@ pub fn run(
                               }
                             }
                             if menu_page==MenuPage::WorldMap && settings.world_map_style==MapStyle::Realistic && map_refresh.elapsed()>=std::time::Duration::from_secs(2) {
+                                let full_depth_tex = tracked_depth(&renderer.device, full_map_width, full_map_height);
+                                let full_map_depth = full_depth_tex.create_view(&Default::default());
                                 renderer.render_minimap(&full_map_view,&full_map_depth,&camera,0.,true);
                                 map_refresh=Instant::now();
                             }
@@ -13756,8 +13756,6 @@ if settings.upscaling!=crate::UpscaleMethod::Off || settings.frame_generation!=c
                                         crate::mem_stats::Category::RenderTarget,
                                     );
                                     full_map_view = full_map_texture.create_view(&Default::default());
-                                    full_depth_tex = tracked_depth(&renderer.device, full_map_width, full_map_height);
-                                    full_map_depth = full_depth_tex.create_view(&Default::default());
                                     full_map_id = egui_renderer.register_native_texture(
                                         &renderer.device,
                                         &full_map_view,

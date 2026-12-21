@@ -591,6 +591,12 @@ impl WorldGpuCull {
             contents: input_bytes,
             usage: wgpu::BufferUsages::STORAGE,
         });
+        let any_sdr = commands.iter().any(|cmd| cmd.has_sdr);
+        let sdr_output_size = if any_sdr {
+            output_size
+        } else {
+            std::mem::size_of::<crate::indirect_args::DrawIndexedArgs>() as u64
+        };
         let outputs = std::array::from_fn(|variant| {
             device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some(if variant == 0 {
@@ -598,7 +604,11 @@ impl WorldGpuCull {
                 } else {
                     "world scenery SDR indirect commands"
                 }),
-                size: output_size,
+                size: if variant == 0 {
+                    output_size
+                } else {
+                    sdr_output_size
+                },
                 usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::INDIRECT,
                 mapped_at_creation: false,
             })
