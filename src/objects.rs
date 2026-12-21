@@ -1134,7 +1134,7 @@ impl Objects {
                                                     out.push((
                                                         key,
                                                         Err(format!(
-                                                            "scenery archive {archive} layout unavailable"
+                                                            "scenery archive {archive} layout missing"
                                                         )),
                                                     ));
                                                 }
