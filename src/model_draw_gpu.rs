@@ -480,8 +480,7 @@ impl Draw {
             .collect::<Result<_, _>>()?;
         let mut textures: Vec<std::sync::Arc<model_texture_gpu::TrackedTexture>> =
             Vec::with_capacity(prepared.len());
-        let mut cache: ahash::AHashMap<[String; 2], (usize, bool)> =
-            ahash::AHashMap::new();
+        let mut cache: ahash::AHashMap<[String; 2], (usize, bool)> = ahash::AHashMap::new();
         let mut loaded: Vec<(usize, bool)> = Vec::with_capacity(prepared.len());
         for m in &prepared {
             let (texture, alpha_texture) = if let Some(&index) = cache.get(&m.texture_paths) {
