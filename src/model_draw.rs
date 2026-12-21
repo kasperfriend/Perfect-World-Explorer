@@ -51,7 +51,7 @@ pub fn prepare<'a>(
     if poses.len() != expected {
         return Err("model pose does not cover every retained mesh".into());
     }
-    let mut seen = std::collections::HashSet::with_capacity(expected);
+    let mut seen = ahash::AHashSet::with_capacity(expected);
     let mut result = Vec::with_capacity(expected);
     for pose in poses {
         if !seen.insert((pose.skin, pose.mesh)) {

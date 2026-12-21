@@ -162,19 +162,32 @@ impl FrameGlobalModelData {
         let Ok(mut free) = self.free_records.lock() else {
             return;
         };
+        if let Some((last_start, last_len)) = free.last_mut() {
+            if last_start.checked_add(*last_len) == Some(first) {
+                *last_len += count;
+                return;
+            }
+            if *last_start < first {
+                free.push((first, count));
+                return;
+            }
+        } else {
+            free.push((first, count));
+            return;
+        }
         free.push((first, count));
         free.sort_unstable_by_key(|range| range.0);
-        let mut merged: Vec<(u32, u32)> = Vec::with_capacity(free.len());
-        for (start, length) in free.drain(..) {
-            if let Some((previous_start, previous_length)) = merged.last_mut() {
-                if previous_start.checked_add(*previous_length) == Some(start) {
-                    *previous_length += length;
-                    continue;
-                }
+        let mut write = 0usize;
+        for read in 1..free.len() {
+            let (start, length) = free[read];
+            if free[write].0.checked_add(free[write].1) == Some(start) {
+                free[write].1 += length;
+            } else {
+                write += 1;
+                free[write] = (start, length);
             }
-            merged.push((start, length));
         }
-        *free = merged;
+        free.truncate(write + 1);
     }
     pub fn byte_offset(&self, view: u32, model: u32) -> Result<u64, String> {
         if view >= self.views || model >= self.capacity {

@@ -4453,7 +4453,7 @@ mod static_bvh_tests {
         let planes = box_frustum();
         let mut candidates = Vec::new();
         bvh.query(&planes, &mut candidates);
-        let candidates: std::collections::HashSet<_> = candidates.into_iter().collect();
+        let candidates: ahash::AHashSet<_> = candidates.into_iter().collect();
         for (index, bound) in bounds.iter().enumerate() {
             let Some((center, radius)) = bound else {
                 continue;

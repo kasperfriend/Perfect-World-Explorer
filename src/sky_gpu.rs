@@ -1736,11 +1736,10 @@ fn read_sky_images(element: &Path) -> Vec<String> {
             return defaults();
         }
     };
-    let entries: HashMap<_, _> = dir
-        .into_iter()
-        .map(|e| (e.name.to_lowercase(), e))
-        .collect();
-    match entries.get("configs/element_client.cfg") {
+    match dir
+        .iter()
+        .find(|e| e.name.eq_ignore_ascii_case("configs/element_client.cfg"))
+    {
         Some(entry) => match pck::read_entry(&mut cfg_file, entry) {
             Ok(bytes) => sky_images_from_config(&String::from_utf8_lossy(&bytes)).to_vec(),
             Err(error) => {

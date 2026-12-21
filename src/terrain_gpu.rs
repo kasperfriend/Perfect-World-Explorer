@@ -357,7 +357,7 @@ struct TerrainBlockArena {
     index: crate::mem_stats::TrackedGpuBuffer,
     capacity: usize,
     free_slots: Vec<usize>,
-    resident: std::collections::HashMap<(usize, usize), TerrainArenaEntry>,
+    resident: ahash::AHashMap<(usize, usize), TerrainArenaEntry>,
 }
 
 impl TerrainBlockArena {
@@ -370,7 +370,7 @@ impl TerrainBlockArena {
             index,
             capacity,
             free_slots: (0..capacity).rev().collect(),
-            resident: std::collections::HashMap::new(),
+            resident: ahash::AHashMap::new(),
         }
     }
 
@@ -440,7 +440,7 @@ impl TerrainBlockArena {
         queue: &wgpu::Queue,
         blocks: &[crate::terrain_residency::BlockSnapshot],
     ) -> Result<(usize, usize, Vec<crate::terrain_residency::Span>), String> {
-        let live: std::collections::HashSet<_> = blocks.iter().map(|block| block.block).collect();
+        let live: ahash::AHashSet<_> = blocks.iter().map(|block| block.block).collect();
         let removed: Vec<_> = self
             .resident
             .keys()

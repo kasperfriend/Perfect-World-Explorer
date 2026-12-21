@@ -265,11 +265,15 @@ fn encode_level_pair(width: u32, height: u32, rgba: &[u8]) -> Result<(Vec<u8>, V
     let row_bytes_bc3 = blocks_x * AtlasFormat::Bc3.bytes_per_block();
     let mut bc1 = vec![0u8; row_bytes_bc1 * blocks_y];
     let mut bc3 = vec![0u8; row_bytes_bc3 * blocks_y];
-    let workers = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(1)
-        .min(16)
-        .min(blocks_y.max(1));
+    let workers = if blocks_y < 16 {
+        1
+    } else {
+        std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .min(16)
+            .min(blocks_y)
+    };
     let rows_per_worker = blocks_y.div_ceil(workers);
 
     std::thread::scope(|scope| {
@@ -337,11 +341,15 @@ fn encode_level(
     let block_bytes = format.bytes_per_block();
     let row_bytes = blocks_x * block_bytes;
     let mut output = vec![0u8; row_bytes * blocks_y];
-    let workers = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(1)
-        .min(16)
-        .min(blocks_y.max(1));
+    let workers = if blocks_y < 16 {
+        1
+    } else {
+        std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .min(16)
+            .min(blocks_y)
+    };
     let rows_per_worker = blocks_y.div_ceil(workers);
     std::thread::scope(|scope| {
         for (chunk_index, chunk) in output.chunks_mut(row_bytes * rows_per_worker).enumerate() {

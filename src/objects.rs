@@ -923,7 +923,7 @@ impl Objects {
                             // piece list.
                             let parts = parts;
                             let layout = layout;
-                            s.spawn(move || {
+                            s.spawn(move || crate::pck::with_serial_inflate(|| {
                                 let mut out = Vec::with_capacity(chunk.len());
                                 for batch in chunk.chunks(16) {
                                     let entries: Vec<&pck::Entry> =
@@ -949,7 +949,7 @@ impl Objects {
                                     }
                                 }
                                 out
-                            })
+                            }))
                         })
                         .collect();
                     handles.into_iter().map(|h| h.join().unwrap()).collect()
@@ -1413,10 +1413,10 @@ impl Objects {
     pub fn model_census(&self) -> (usize, usize, Vec<String>) {
         let mut available = 0usize;
         let mut unavailable = 0usize;
-        let mut seen = std::collections::HashSet::new();
+        let mut seen = ahash::AHashSet::new();
         for ornament in self.ornaments.iter() {
             let name = litmodel_key(&ornament.path);
-            if !seen.insert(name.clone()) {
+            if seen.contains(&name) {
                 continue;
             }
             if self.models.contains_key(&name) {
@@ -1424,6 +1424,7 @@ impl Objects {
             } else {
                 unavailable += 1;
             }
+            seen.insert(name);
         }
         (available, unavailable, self.unavailable_examples.clone())
     }

@@ -13149,7 +13149,7 @@ if settings.upscaling!=crate::UpscaleMethod::Off || settings.frame_generation!=c
                                             ui.separator();
                                             ui.add(egui::TextEdit::singleline(&mut teleport_query).hint_text("Search locations or ID...").desired_width(f32::INFINITY));
                                             match &destinations {Ok(list)=>{
-                                                let q=teleport_query.trim().to_lowercase();let filtered=list.iter().filter(|p|q.is_empty() || p.name.to_lowercase().contains(&q) || p.id.to_string().contains(&q)).collect::<Vec<_>>();
+                                                let q=teleport_query.trim().to_lowercase();let q_num=!q.is_empty() && q.bytes().all(|b|b.is_ascii_digit());let filtered=list.iter().filter(|p|q.is_empty() || p.name.to_lowercase().contains(&q) || (q_num && p.id.to_string().contains(&q))).collect::<Vec<_>>();
                                                 ui.label(format!("{} of {} destinations",filtered.len(),list.len()));ui.separator();
                                                 egui::ScrollArea::vertical().max_height((ui.available_height()-42.).max(100.)).show(ui,|ui|{for place in filtered {
                                                     ui.horizontal(|ui| {ui.vertical(|ui|{ui.label(egui::RichText::new(&place.name).strong());ui.label(egui::RichText::new(format!("ID {}  •  x {:.0}   y {:.0}   z {:.0}",place.id,place.position[0],place.position[1],place.position[2])).small().weak());});

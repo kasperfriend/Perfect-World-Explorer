@@ -1,10 +1,10 @@
 //! Lossless terrain paging: XOR byte planes on disk, a bounded decoded hot set
 //! in RAM. Source floats are never quantized. Navigation and mesh workers share
 //! one cache, and cursors pin just their current block outside the hot set.
-use flate2::{read::ZlibDecoder, write::ZlibEncoder, Compression};
+use flate2::{write::ZlibEncoder, Compression, Decompress, FlushDecompress, Status};
 use sha2::{Digest, Sha256};
+use ahash::AHashMap as HashMap;
 use std::{
-    collections::HashMap,
     fs::{self, File, OpenOptions},
     io::{BufWriter, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
@@ -362,13 +362,24 @@ impl Reader {
         read_exact_at(&file, record.offset, &mut packed)
             .map_err(|error| format!("terrain cache {}: {error}", path.display()))?;
         let cells = side * side;
-        let mut bytes = Vec::with_capacity(cells * 7);
-        ZlibDecoder::new(&packed[..])
-            .take((cells * 7 + 1) as u64)
-            .read_to_end(&mut bytes)
-            .map_err(|error| {
-                format!("terrain cache block {id}: {error}; restart to rebuild cache")
-            })?;
+        let expected = cells * 7;
+        let mut bytes = Vec::with_capacity(expected + 1);
+        thread_local! {
+            static PAGE_DECOMP: std::cell::RefCell<Decompress> =
+                std::cell::RefCell::new(Decompress::new(true));
+        }
+        let status = PAGE_DECOMP.with(|cell| {
+            let mut decomp = cell.borrow_mut();
+            decomp.reset(true);
+            decomp.decompress_vec(&packed, &mut bytes, FlushDecompress::Finish)
+        }).map_err(|error| {
+            format!("terrain cache block {id}: {error}; restart to rebuild cache")
+        })?;
+        if status != Status::StreamEnd {
+            return Err(format!(
+                "corrupt terrain cache block {id}: truncated zlib stream; restart to rebuild cache"
+            ));
+        }
         if bytes.len() != cells * 7 || page_crc32(&bytes) != record.crc32 {
             return Err(format!(
                 "corrupt terrain cache block {id}; restart to rebuild cache"

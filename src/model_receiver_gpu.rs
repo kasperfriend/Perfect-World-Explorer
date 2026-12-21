@@ -1340,7 +1340,7 @@ pub struct Receiver {
     pose_pipeline: wgpu::ComputePipeline,
     animation_layout: wgpu::BindGroupLayout,
     animation_pipeline: wgpu::ComputePipeline,
-    animation_streams: Mutex<std::collections::HashMap<u64, std::sync::Weak<GpuAnimationStream>>>,
+    animation_streams: Mutex<ahash::AHashMap<u64, std::sync::Weak<GpuAnimationStream>>>,
     cluster_layout: wgpu::BindGroupLayout,
     empty_cluster_lighting: std::sync::Arc<ClusterLightingBuffers>,
     instance_cull_layout: wgpu::BindGroupLayout,
@@ -1898,7 +1898,7 @@ impl Receiver {
             pose_pipeline,
             animation_layout,
             animation_pipeline,
-            animation_streams: Mutex::new(std::collections::HashMap::new()),
+            animation_streams: Mutex::new(ahash::AHashMap::new()),
             cluster_layout,
             empty_cluster_lighting,
             instance_cull_layout,
@@ -2659,7 +2659,7 @@ impl Receiver {
     ) -> Result<Vec<wgpu::RenderBundle>, String> {
         // Avoid creating worker threads for a tiny command list; the common
         // multi-mesh character/world-model path benefits from parallel copies.
-        if meshes.len() < 4 {
+        if meshes.len() < 16 {
             return Ok((0..VIEW_UNIFORM_SLOTS)
                 .map(|slot| self.opaque_bundle_for_slot(device, meshes, slot, 1))
                 .collect());

@@ -187,8 +187,8 @@ const MAX_VARIANT_CACHE_BYTES: usize = 64 * 1024 * 1024;
 
 #[derive(Default)]
 pub struct Residency {
-    blocks: std::collections::HashMap<(usize, usize), Block>,
-    variants: std::collections::HashMap<VariantKey, Block>,
+    blocks: ahash::AHashMap<(usize, usize), Block>,
+    variants: ahash::AHashMap<VariantKey, Block>,
     variant_order: std::collections::VecDeque<VariantKey>,
     variant_bytes: usize,
     // Maintained incrementally so the diagnostic is O(1) between rebuilds.
@@ -197,7 +197,7 @@ pub struct Residency {
 
 fn geometry_fingerprint(vertices: &[Vertex], indices: &[u32]) -> u64 {
     use std::hash::{Hash, Hasher};
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    let mut hasher = ahash::AHasher::default();
     bytemuck::cast_slice::<Vertex, u8>(vertices).hash(&mut hasher);
     indices.hash(&mut hasher);
     hasher.finish()

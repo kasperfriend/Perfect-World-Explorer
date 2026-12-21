@@ -251,7 +251,7 @@ struct WaterNormalPoolEntry {
 
 #[derive(Default)]
 struct WaterNormalPoolState {
-    entries: std::collections::HashMap<[u8; 32], WaterNormalPoolEntry>,
+    entries: ahash::AHashMap<[u8; 32], WaterNormalPoolEntry>,
     lru: std::collections::BTreeSet<(u64, [u8; 32])>,
     bytes: u64,
     clock: u64,
