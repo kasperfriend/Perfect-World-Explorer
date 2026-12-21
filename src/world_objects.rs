@@ -3148,9 +3148,15 @@ impl GpuPage {
             .iter()
             .position(|entry| entry.frustum == frustum && entry.sdr_only == sdr_only)
         {
-            let mut entry = list.visible_cache.remove(index);
-            entry.stable_frames = entry.stable_frames.saturating_add(1).min(3);
-            list.visible_cache.push(entry);
+            let last = list.visible_cache.len() - 1;
+            if index != last {
+                let mut entry = list.visible_cache.remove(index);
+                entry.stable_frames = entry.stable_frames.saturating_add(1).min(3);
+                list.visible_cache.push(entry);
+            } else {
+                let entry = &mut list.visible_cache[index];
+                entry.stable_frames = entry.stable_frames.saturating_add(1).min(3);
+            }
             return;
         }
         let mut runs = Vec::new();
@@ -3409,6 +3415,10 @@ impl GpuPage {
         }
     }
 
+    pub fn has_sdr(&self) -> bool {
+        self.page_has_sdr
+    }
+
     pub fn prepare_selected_culled(
         &mut self,
         device: &wgpu::Device,
@@ -3416,14 +3426,23 @@ impl GpuPage {
         frustum: &[[f32; 4]; 6],
         sdr_only: bool,
     ) {
+        if sdr_only && !self.page_has_sdr {
+            return;
+        }
         use wgpu::util::DeviceExt;
         let frustum = cached_culling_frustum(*frustum);
         if let Some(index) = self.visible_cache.iter().position(|entry| {
             entry.frustum == frustum && entry.view == view && entry.sdr_only == sdr_only
         }) {
-            let mut entry = self.visible_cache.remove(index);
-            entry.stable_frames = entry.stable_frames.saturating_add(1).min(3);
-            self.visible_cache.push(entry);
+            let last = self.visible_cache.len() - 1;
+            if index != last {
+                let mut entry = self.visible_cache.remove(index);
+                entry.stable_frames = entry.stable_frames.saturating_add(1).min(3);
+                self.visible_cache.push(entry);
+            } else {
+                let entry = &mut self.visible_cache[index];
+                entry.stable_frames = entry.stable_frames.saturating_add(1).min(3);
+            }
             return;
         }
         let mut runs = Vec::new();
@@ -3497,6 +3516,9 @@ impl GpuPage {
         sdr_only: bool,
         reflected: bool,
     ) {
+        if sdr_only && !self.page_has_sdr {
+            return;
+        }
         let frustum = cached_culling_frustum(*frustum);
         let Some(index) = self.visible_cache.iter().rposition(|entry| {
             entry.frustum == frustum && entry.view == view && entry.sdr_only == sdr_only

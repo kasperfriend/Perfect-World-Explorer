@@ -1924,10 +1924,12 @@ fn local_page_source_key(
         let page_meshes: Vec<_> = model
             .meshes
             .iter()
-            .filter(|mesh| {
+            .filter_map(|mesh| {
+                let texture = mesh.texture.to_lowercase();
                 texture_slots
-                    .get(&mesh.texture.to_lowercase())
+                    .get(&texture)
                     .is_some_and(|(index, _)| *index == page_index)
+                    .then_some((mesh, texture))
             })
             .collect();
         if page_meshes.is_empty() {
@@ -1953,11 +1955,10 @@ fn local_page_source_key(
             key.bytes(&value.to_bits().to_le_bytes());
         }
         key.usize(page_meshes.len());
-        for mesh in page_meshes {
+        for (mesh, texture) in page_meshes {
             key.bytes(mesh.name.as_bytes());
             key.byte(0xfd);
             key.usize(mesh.version as usize);
-            let texture = mesh.texture.to_lowercase();
             key.bytes(texture.as_bytes());
             key.byte(0xfc);
             key.byte(u8::from(
@@ -5154,17 +5155,19 @@ impl Renderer {
                     false,
                     reflected,
                 );
-                page.prepare_selected_culled(device, pass_kind, frustum, true);
-                page.prepare_selected_culled_bundles(
-                    device,
-                    format,
-                    regular_pipeline,
-                    sdr_pipeline,
-                    pass_kind,
-                    frustum,
-                    true,
-                    reflected,
-                );
+                if page.has_sdr() {
+                    page.prepare_selected_culled(device, pass_kind, frustum, true);
+                    page.prepare_selected_culled_bundles(
+                        device,
+                        format,
+                        regular_pipeline,
+                        sdr_pipeline,
+                        pass_kind,
+                        frustum,
+                        true,
+                        reflected,
+                    );
+                }
             }
         }
     }
@@ -8360,11 +8363,13 @@ impl Renderer {
                 continue;
             }
             if rt_water_reflections {
-                // Above-water refraction is already rendered. Keep the exact
-                // existing water geometry/shader and skip only the old mirrored scene.
-                let mut water_encoder = self.device.create_command_encoder(&Default::default());
+                // Above-water refraction is already rendered. Batch the water
+                // surface draw into `simple_encoder` so we skip redundant
+                // per-batch command encoders and queue submissions.
+                let e = simple_encoder
+                    .get_or_insert_with(|| self.device.create_command_encoder(&Default::default()));
                 self.water.draw_water(
-                    &mut water_encoder,
+                    e,
                     scene_target,
                     &scene_depth,
                     &self.vertex,
@@ -8372,16 +8377,16 @@ impl Renderer {
                     batch.start,
                     batch.end,
                 );
-                self.queue.submit(Some(water_encoder.finish()));
                 continue;
             }
             if skip_reflection_update {
                 // Only one static plane is visible and the reflected camera is
-                // unchanged. Keep the last half-resolution reflection while
-                // still drawing this frame's freshly rendered water surface.
-                let mut water_encoder = self.device.create_command_encoder(&Default::default());
+                // unchanged. Keep the last half-resolution reflection and batch
+                // this frame's water surface draw without a separate submit.
+                let e = simple_encoder
+                    .get_or_insert_with(|| self.device.create_command_encoder(&Default::default()));
                 self.water.draw_water(
-                    &mut water_encoder,
+                    e,
                     scene_target,
                     &scene_depth,
                     &self.vertex,
@@ -8389,7 +8394,6 @@ impl Renderer {
                     batch.start,
                     batch.end,
                 );
-                self.queue.submit(Some(water_encoder.finish()));
                 continue;
             }
             let flip = Mat4::from_translation(Vec3::new(0., 2. * plane, 0.))
