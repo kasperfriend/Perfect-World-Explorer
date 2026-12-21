@@ -483,10 +483,16 @@ mod gpu {
             extent: (u32, u32),
             quality: GodRayQuality,
         ) -> Self {
-            let march_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some("raywatcher independent volumetric god-ray march"),
-                source: wgpu::ShaderSource::Wgsl(MARCH_SHADER.into()),
-            });
+            super::super::shader_cache::prewarm_shaders(&[
+                ("raywatcher independent volumetric god-ray march", MARCH_SHADER),
+                ("raywatcher god-ray temporal reprojection", TEMPORAL_SHADER),
+                ("raywatcher god-ray additive HDR composite", COMPOSITE_SHADER),
+            ]);
+            let march_module = super::super::shader_cache::create_shader_module(
+                device,
+                "raywatcher independent volumetric god-ray march",
+                MARCH_SHADER,
+            );
             let march_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
                 label: Some("raywatcher god-ray march bindings"),
                 entries: &[
@@ -532,10 +538,11 @@ mod gpu {
                 entry_point: "godray_march",
             });
 
-            let temporal_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some("raywatcher god-ray temporal reprojection"),
-                source: wgpu::ShaderSource::Wgsl(TEMPORAL_SHADER.into()),
-            });
+            let temporal_module = super::super::shader_cache::create_shader_module(
+                device,
+                "raywatcher god-ray temporal reprojection",
+                TEMPORAL_SHADER,
+            );
             let temporal_layout =
                 device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
                     label: Some("raywatcher god-ray temporal bindings"),
@@ -610,10 +617,11 @@ mod gpu {
                         ),
                     ],
                 });
-            let composite_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some("raywatcher god-ray additive HDR composite"),
-                source: wgpu::ShaderSource::Wgsl(COMPOSITE_SHADER.into()),
-            });
+            let composite_module = super::super::shader_cache::create_shader_module(
+                device,
+                "raywatcher god-ray additive HDR composite",
+                COMPOSITE_SHADER,
+            );
             let (targets, march_extent) = make_targets(device, extent, quality);
             Self {
                 march_layout,

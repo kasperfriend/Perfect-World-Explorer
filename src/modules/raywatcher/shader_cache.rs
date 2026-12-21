@@ -13,11 +13,26 @@ use naga::{
 use sha2::{Digest, Sha256};
 use std::{
     borrow::Cow,
+    collections::{HashMap, HashSet},
     fs::{self, OpenOptions},
     io::Write,
     path::PathBuf,
-    sync::atomic::{AtomicU64, Ordering},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, Mutex, OnceLock,
+    },
 };
+
+#[derive(Default)]
+struct MemoryCache {
+    spirv: HashMap<[u8; 32], Arc<[u32]>>,
+    failed_wgsl_only: HashSet<[u8; 32]>,
+}
+
+fn memory_cache() -> &'static Mutex<MemoryCache> {
+    static CACHE: OnceLock<Mutex<MemoryCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(MemoryCache::default()))
+}
 
 const MAGIC: &[u8; 8] = b"PWERSPV1";
 const FORMAT_VERSION: u32 = 1;
@@ -179,17 +194,12 @@ fn load(key: &[u8; 32]) -> Option<Vec<u32>> {
         }
     };
     match decode(key, &bytes) {
-        Some(words) => match validate_spirv(&words) {
-            Ok(()) => Some(words),
-            Err(error) => {
-                eprintln!(
-                    "[Raywatcher] cached SPIR-V failed validation for {}: {error}; rebuilding",
-                    path.display()
-                );
-                remove_cache_file(&path, "removing invalid shader cache");
-                None
-            }
-        },
+        // decode() already verifies the SHA-256 digest of both the source key
+        // and payload. Skipping a redundant Naga SPIR-V parse+ValidationFlags::all()
+        // here avoids parsing every cached shader three times at startup
+        // (validate_spirv + wgpu create_shader_module + driver compile).
+        // Cold entries are still round-trip validated before store().
+        Some(words) => Some(words),
         None => {
             remove_cache_file(&path, "removing invalid shader cache");
             None
@@ -247,42 +257,78 @@ fn store(key: &[u8; 32], words: &[u32]) {
     }
 }
 
+fn resolve_spirv(label: &'static str, source: &'static str) -> Option<(Arc<[u32]>, &'static str)> {
+    let key = cache_key(source);
+    if let Ok(guard) = memory_cache().lock() {
+        if let Some(words) = guard.spirv.get(&key) {
+            return Some((Arc::clone(words), "memory hit"));
+        }
+        if guard.failed_wgsl_only.contains(&key) {
+            return None;
+        }
+    }
+    if let Some(words) = load(&key) {
+        let arc: Arc<[u32]> = Arc::from(words);
+        if let Ok(mut guard) = memory_cache().lock() {
+            guard.spirv.insert(key, Arc::clone(&arc));
+        }
+        return Some((arc, "cache hit"));
+    }
+    match compile_validated_wgsl_to_spirv(source) {
+        Ok(words) => {
+            store(&key, &words);
+            let arc: Arc<[u32]> = Arc::from(words);
+            if let Ok(mut guard) = memory_cache().lock() {
+                guard.spirv.insert(key, Arc::clone(&arc));
+            }
+            Some((arc, "compiled and cached"))
+        }
+        Err(error) => {
+            eprintln!("[Raywatcher] {label}: SPIR-V cache compilation failed; using WGSL path: {error}");
+            if let Ok(mut guard) = memory_cache().lock() {
+                guard.failed_wgsl_only.insert(key);
+            }
+            None
+        }
+    }
+}
+
+/// Load or compile multiple shader modules in parallel across CPU cores so
+/// cold or warm pipeline setup overlaps Naga compilation and disk I/O.
+pub(super) fn prewarm_shaders(shaders: &[(&'static str, &'static str)]) {
+    if shaders.len() <= 1 {
+        if let Some(&(label, source)) = shaders.first() {
+            let _ = resolve_spirv(label, source);
+        }
+        return;
+    }
+    std::thread::scope(|scope| {
+        for &(label, source) in shaders {
+            scope.spawn(move || {
+                let _ = resolve_spirv(label, source);
+            });
+        }
+    });
+}
+
 pub(super) fn create_shader_module(
     device: &wgpu::Device,
     label: &'static str,
     source: &'static str,
 ) -> wgpu::ShaderModule {
-    let key = cache_key(source);
-    let (words, hit) = match load(&key) {
-        Some(words) => (words, true),
-        None => match compile_validated_wgsl_to_spirv(source) {
-            Ok(words) => {
-                store(&key, &words);
-                (words, false)
-            }
-            Err(error) => {
-                eprintln!("[Raywatcher] {label}: SPIR-V cache compilation failed; using WGSL path: {error}");
-                return device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                    label: Some(label),
-                    source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(source)),
-                });
-            }
-        },
-    };
-    eprintln!(
-        "[Raywatcher] shader {}: {} ({})",
-        if hit {
-            "cache hit"
-        } else {
-            "compiled and cached"
-        },
-        label,
-        cache_path(&key).display()
-    );
-    device.create_shader_module(wgpu::ShaderModuleDescriptor {
-        label: Some(label),
-        source: wgpu::ShaderSource::SpirV(Cow::Owned(words)),
-    })
+    match resolve_spirv(label, source) {
+        Some((words, status)) => {
+            eprintln!("[Raywatcher] shader {status}: {label}");
+            device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some(label),
+                source: wgpu::ShaderSource::SpirV(Cow::Borrowed(&words)),
+            })
+        }
+        None => device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some(label),
+            source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(source)),
+        }),
+    }
 }
 
 #[cfg(test)]

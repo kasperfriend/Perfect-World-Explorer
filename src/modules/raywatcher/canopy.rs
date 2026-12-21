@@ -603,10 +603,15 @@ mod gpu {
         /// first time. This is intentionally not part of Raywatcher's boot bundle.
         pub(crate) fn new(device: &wgpu::Device, render_extent: (u32, u32), scale: u32) -> Self {
             let compile_started = Instant::now();
-            let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some("raywatcher canopy transmittance shafts"),
-                source: wgpu::ShaderSource::Wgsl(CANOPY_SHADER.into()),
-            });
+            super::super::shader_cache::prewarm_shaders(&[
+                ("raywatcher canopy transmittance shafts", CANOPY_SHADER),
+                ("raywatcher canopy bilateral composite shader", CANOPY_COMPOSITE_SHADER),
+            ]);
+            let shader = super::super::shader_cache::create_shader_module(
+                device,
+                "raywatcher canopy transmittance shafts",
+                CANOPY_SHADER,
+            );
             // Shaft-map dispatches get layouts that contain only their storage
             // output and BVH inputs. They must not also bind the same map as a
             // sampled texture: wgpu forbids RESOURCE + STORAGE usage for one
@@ -836,10 +841,11 @@ mod gpu {
                         ),
                     ],
                 });
-            let composite_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some("raywatcher canopy bilateral composite shader"),
-                source: wgpu::ShaderSource::Wgsl(CANOPY_COMPOSITE_SHADER.into()),
-            });
+            let composite_module = super::super::shader_cache::create_shader_module(
+                device,
+                "raywatcher canopy bilateral composite shader",
+                CANOPY_COMPOSITE_SHADER,
+            );
             let pipeline_compile_ms = compile_started.elapsed().as_secs_f64() * 1000.0;
 
             let allocation_scale = if matches!(scale, 1 | 2 | 4 | 8) {

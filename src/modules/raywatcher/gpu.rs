@@ -3349,6 +3349,16 @@ impl Pipelines {
     }
 
     pub(crate) fn build(device: &wgpu::Device, use_spirv_cache: bool) -> Self {
+        if use_spirv_cache {
+            super::shader_cache::prewarm_shaders(&[
+                ("raywatcher gbuf prep", GBUF_PREP_SHADER),
+                ("raywatcher trace", RAY_SHADER),
+                ("raywatcher denoise", DENOISE_SHADER),
+                ("raywatcher full-resolution raster copy", SCREEN_RASTER_COPY_SHADER),
+                ("raywatcher blit", BLIT_SHADER),
+                ("raywatcher composite", COMPOSITE_SHADER),
+            ]);
+        }
         let create_shader_module = |label, source| {
             if use_spirv_cache {
                 super::shader_cache::create_shader_module(device, label, source)
