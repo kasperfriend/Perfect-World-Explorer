@@ -58,11 +58,11 @@ pub(crate) const D3D12_STATE_UNORDERED_ACCESS: u32 =
 pub(crate) const D3D12_STATE_PIXEL_COMPUTE_READ: u32 =
     d3d12_ty::D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE
         | d3d12_ty::D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
-/// State to which FFX must restore its output before wgpu composites it.
-/// wgpu registers an imported HAL texture as UNINITIALIZED, which maps to COMMON
-/// on D3D12. Its generic TEXTURE_BINDING use maps to both pixel and non-pixel
-/// shader-resource states, so only the first dispatch must restore COMMON;
-/// every later dispatch must preserve that combined state.
+/// State to which a native upscaler must restore its output before wgpu
+/// composites it. Wgpu registers an imported HAL texture as UNINITIALIZED,
+/// which maps to COMMON on D3D12. Its generic TEXTURE_BINDING use maps to both
+/// pixel and non-pixel shader-resource states, so the first dispatch must
+/// restore COMMON; every later dispatch must preserve that combined state.
 pub(crate) fn native_output_composite_state(frame_index: u64) -> u32 {
     if frame_index == 0 {
         D3D12_STATE_COMMON
@@ -2216,7 +2216,7 @@ impl FsrUpscaler {
 }
 
 #[cfg(test)]
-mod fsr_output_state_tests {
+mod native_output_state_tests {
     use super::{native_output_composite_state, D3D12_STATE_COMMON, D3D12_STATE_PIXEL_COMPUTE_READ};
 
     #[test]
