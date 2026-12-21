@@ -601,8 +601,8 @@ impl XessUpscaler {
         let barrier = |resource: &d3d12::Resource, before: u32, after: u32| {
             d3d12::ResourceBarrier::transition(resource.clone(), subresource, before, after, none)
         };
-        // The output resource starts in COMMON on frame 0; afterwards the
-        // restore barrier below parks it in PIXEL_COMPUTE_READ.
+        // The constructor's WGPU clear leaves the output in RENDER_TARGET
+        // for the first dispatch; later frames start in PIXEL_COMPUTE_READ.
         let output_composite_state = native_output_composite_state(self.frame_index);
         let output_before = output_composite_state;
         let barriers = [
