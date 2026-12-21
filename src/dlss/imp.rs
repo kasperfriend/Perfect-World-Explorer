@@ -233,7 +233,8 @@ impl DlssNatives {
         )?;
         // DLSS writes its result with a compute dispatch, so the output needs
         // UAV access — and a UAV cannot be an sRGB format, hence the plain
-        // UNORM twin the FSR and XeSS outputs use as well.
+        // UNORM twin the FSR and XeSS outputs use as well. RENDER_ATTACHMENT
+        // is also required for the one-time WGPU initialization clear.
         let output = NativeTexture2D::create(
             device,
             raw_device,
