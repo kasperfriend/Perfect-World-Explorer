@@ -1162,13 +1162,69 @@ mod dlss_rr {
                 let output_y = (out_height.saturating_mul(grid_y) / 4).min(out_height - 1);
 
                 for (texture, origin, slot) in [
-                    (&self.natives.color.texture, wgpu::Origin3d { x: input_x, y: input_y, z: 0 }, 0u64),
-                    (&self.natives.output.texture, wgpu::Origin3d { x: output_x, y: output_y, z: 0 }, 1u64),
-                    (&self.natives.normals.texture, wgpu::Origin3d { x: input_x, y: input_y, z: 0 }, 2u64),
-                    (&self.natives.diffuse_albedo.texture, wgpu::Origin3d { x: input_x, y: input_y, z: 0 }, 3u64),
-                    (&self.natives.specular_albedo.texture, wgpu::Origin3d { x: input_x, y: input_y, z: 0 }, 4u64),
-                    (&self.natives.depth.texture, wgpu::Origin3d { x: input_x, y: input_y, z: 0 }, 5u64),
-                    (&self.natives.mv.texture, wgpu::Origin3d { x: input_x, y: input_y, z: 0 }, 6u64),
+                    (
+                        &self.natives.color.texture,
+                        wgpu::Origin3d {
+                            x: input_x,
+                            y: input_y,
+                            z: 0,
+                        },
+                        0u64,
+                    ),
+                    (
+                        &self.natives.output.texture,
+                        wgpu::Origin3d {
+                            x: output_x,
+                            y: output_y,
+                            z: 0,
+                        },
+                        1u64,
+                    ),
+                    (
+                        &self.natives.normals.texture,
+                        wgpu::Origin3d {
+                            x: input_x,
+                            y: input_y,
+                            z: 0,
+                        },
+                        2u64,
+                    ),
+                    (
+                        &self.natives.diffuse_albedo.texture,
+                        wgpu::Origin3d {
+                            x: input_x,
+                            y: input_y,
+                            z: 0,
+                        },
+                        3u64,
+                    ),
+                    (
+                        &self.natives.specular_albedo.texture,
+                        wgpu::Origin3d {
+                            x: input_x,
+                            y: input_y,
+                            z: 0,
+                        },
+                        4u64,
+                    ),
+                    (
+                        &self.natives.depth.texture,
+                        wgpu::Origin3d {
+                            x: input_x,
+                            y: input_y,
+                            z: 0,
+                        },
+                        5u64,
+                    ),
+                    (
+                        &self.natives.mv.texture,
+                        wgpu::Origin3d {
+                            x: input_x,
+                            y: input_y,
+                            z: 0,
+                        },
+                        6u64,
+                    ),
                 ] {
                     encoder.copy_texture_to_buffer(
                         wgpu::TexelCopyTextureInfo {
@@ -1258,16 +1314,20 @@ mod dlss_rr {
                 let motion = [read_half(6, sample, 0), read_half(6, sample, 1)];
                 format!("n={normals:04x?} da={diffuse:04x?} sa={specular:04x?} d={depth:.4} mv={motion:04x?}")
             }).collect();
-            let guide_valid = (0..SAMPLE_COUNT).filter(|&sample| {
-                let depth_at = (5 * SAMPLE_COUNT + sample) * ROW_PITCH as usize;
-                let depth = f32::from_ne_bytes(bytes[depth_at..depth_at + 4].try_into().unwrap());
-                let normals_alpha = read_half(2, sample, 3);
-                let diffuse_alpha = read_half(3, sample, 3);
-                let specular_alpha = read_half(4, sample, 3);
-                let guide_alpha_valid = diffuse_alpha != 0 && specular_alpha != 0
-                    && (depth >= 65504.0 || normals_alpha != 0);
-                depth.is_finite() && depth > 0.0 && depth <= 65504.0 && guide_alpha_valid
-            }).count();
+            let guide_valid = (0..SAMPLE_COUNT)
+                .filter(|&sample| {
+                    let depth_at = (5 * SAMPLE_COUNT + sample) * ROW_PITCH as usize;
+                    let depth =
+                        f32::from_ne_bytes(bytes[depth_at..depth_at + 4].try_into().unwrap());
+                    let normals_alpha = read_half(2, sample, 3);
+                    let diffuse_alpha = read_half(3, sample, 3);
+                    let specular_alpha = read_half(4, sample, 3);
+                    let guide_alpha_valid = diffuse_alpha != 0
+                        && specular_alpha != 0
+                        && (depth >= 65504.0 || normals_alpha != 0);
+                    depth.is_finite() && depth > 0.0 && depth <= 65504.0 && guide_alpha_valid
+                })
+                .count();
             let output_written = output_samples
                 .iter()
                 .enumerate()
