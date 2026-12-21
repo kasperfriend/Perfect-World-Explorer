@@ -10722,7 +10722,7 @@ pub fn run(
                 }
                 // egui must receive focus changes even while the menu is closed;
                 // otherwise it believes the window is unfocused and ignores clicks.
-                if menu_page.is_open() || matches!(event,WindowEvent::Focused(_)) {
+                if menu_page.is_open() || matches!(event,WindowEvent::Focused(_) | WindowEvent::MouseInput{state:ElementState::Released,..}) {
                     let response=egui_state.on_window_event(&window,&event);
                     if menu_page.is_open() && (response.consumed || matches!(event,WindowEvent::KeyboardInput{..})) && !matches!(event, WindowEvent::RedrawRequested | WindowEvent::Resized(_) | WindowEvent::CloseRequested | WindowEvent::Focused(_)) {return;}
                 }

@@ -2218,14 +2218,19 @@ pub(crate) fn raw_dx12(
 ) -> Result<(d3d12::Device, d3d12::CommandQueue), String> {
     let hal_device = unsafe { device.as_hal::<wgpu_hal::dx12::Api>() }
         .ok_or_else(|| "the wgpu device is not a DX12 device".to_string())?;
+    // `raw_device()` / `raw_queue()` return borrowed COM pointers owned by wgpu.
+    // Clone first to AddRef, then transfer that owned reference into `d3d12`'s
+    // `ComPtr` via `into_raw()` so dropping the clone never releases wgpu's
+    // live device or queue.
     let raw_device = unsafe {
         d3d12::Device::from_raw(
-            hal_device.raw_device().as_raw() as *mut winapi::um::d3d12::ID3D12Device
+            hal_device.raw_device().clone().into_raw() as *mut winapi::um::d3d12::ID3D12Device,
         )
     };
     let raw_queue = unsafe {
         d3d12::CommandQueue::from_raw(
-            hal_device.raw_queue().as_raw() as *mut winapi::um::d3d12::ID3D12CommandQueue
+            hal_device.raw_queue().clone().into_raw()
+                as *mut winapi::um::d3d12::ID3D12CommandQueue,
         )
     };
     Ok((raw_device, raw_queue))
