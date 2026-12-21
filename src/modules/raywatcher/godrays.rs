@@ -1502,6 +1502,15 @@ struct VOut{@builtin(position) pos:vec4<f32>};
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use gpu::GodRaysGpu;
 
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn shader_sources() -> [(&'static str, &'static str); 3] {
+    [
+        ("raywatcher independent volumetric god-ray march", gpu::MARCH_SHADER),
+        ("raywatcher god-ray temporal reprojection", gpu::TEMPORAL_SHADER),
+        ("raywatcher god-ray additive HDR composite", gpu::COMPOSITE_SHADER),
+    ]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

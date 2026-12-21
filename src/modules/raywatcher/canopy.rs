@@ -2426,6 +2426,14 @@ fn fs(input: VOut) -> @location(0) vec4<f32> {
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use gpu::CanopyFogGpu;
 
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn shader_sources() -> [(&'static str, &'static str); 2] {
+    [
+        ("raywatcher canopy transmittance shafts", gpu::CANOPY_SHADER),
+        ("raywatcher canopy bilateral composite shader", gpu::CANOPY_COMPOSITE_SHADER),
+    ]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

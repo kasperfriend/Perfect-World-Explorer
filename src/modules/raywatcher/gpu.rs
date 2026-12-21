@@ -3350,14 +3350,17 @@ impl Pipelines {
 
     pub(crate) fn build(device: &wgpu::Device, use_spirv_cache: bool) -> Self {
         if use_spirv_cache {
-            super::shader_cache::prewarm_shaders(&[
+            let mut all_shaders = vec![
                 ("raywatcher gbuf prep", GBUF_PREP_SHADER),
                 ("raywatcher trace", RAY_SHADER),
                 ("raywatcher denoise", DENOISE_SHADER),
                 ("raywatcher full-resolution raster copy", SCREEN_RASTER_COPY_SHADER),
                 ("raywatcher blit", BLIT_SHADER),
                 ("raywatcher composite", COMPOSITE_SHADER),
-            ]);
+            ];
+            all_shaders.extend_from_slice(&super::canopy::shader_sources());
+            all_shaders.extend_from_slice(&super::godrays::shader_sources());
+            super::shader_cache::prewarm_shaders(&all_shaders);
         }
         let create_shader_module = |label, source| {
             if use_spirv_cache {
@@ -4524,6 +4527,24 @@ impl RaywatcherGpu {
             &temporal_moments,
         );
         let blit_bind_group = Self::blit_binding(device, &pipelines, &output_view);
+        // Pre-compile volumetric pipelines alongside the core renderer bundle so
+        // enabling canopy fog or god rays on any frame never stalls on shader/PSO creation.
+        let (prewarmed_canopy, prewarmed_godrays) = std::thread::scope(|scope| {
+            let canopy_h = scope.spawn(|| {
+                super::canopy::CanopyFogGpu::new(device, render_extent, 2)
+            });
+            let godrays = super::godrays::GodRaysGpu::new(
+                device,
+                render_extent,
+                super::godrays::GodRayQuality::Medium,
+            );
+            (
+                canopy_h
+                    .join()
+                    .expect("canopy precompile worker panicked"),
+                godrays,
+            )
+        });
         Self {
             device: device_handle,
             pipelines,
@@ -4604,8 +4625,8 @@ impl RaywatcherGpu {
             frames: 0,
             traced_last_frame: false,
             last_traced_hardware: None,
-            canopy: None,
-            godrays: None,
+            canopy: Some(prewarmed_canopy),
+            godrays: Some(prewarmed_godrays),
             volumetrics_only_last_frame: false,
         }
     }
