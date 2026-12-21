@@ -4,10 +4,10 @@ Every place a loader can lose a value without saying so, classified. Generated b
 
 | category | sites |
 |---|---|
-| named | 9 |
+| named | 10 |
 | unreachable | 0 |
 | probe | 47 |
-| fix | 1 |
+| fix | 0 |
 | ? | 0 |
 
 ## Sites
@@ -53,6 +53,7 @@ Every place a loader can lose a value without saying so, classified. Generated b
 | `src/objects.rs` | 322 | `ok-question` | **probe** | `let metadata = std::fs::metadata(&part).ok()?;` |
 | `src/objects.rs` | 325 | `ok-question` | **probe** | `.ok()?` |
 | `src/objects.rs` | 327 | `ok-question` | **probe** | `.ok()?;` |
+| `src/objects.rs` | 1127 | `else-continue` | **named** | `} else {` |
 | `src/objects.rs` | 1127 | `else-continue` | **fix** | `} else {` |
 | `src/sky_gpu.rs` | 1559 | `else-continue` | **probe** | `} else {` |
 | `src/speedtree_version.rs` | 62 | `ok-question` | **probe** | `let at = usize::try_from(u32::from_le_bytes(bytes.get(0x3c..0x40)?.try_into().ok()?)).ok()?;` |
