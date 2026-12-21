@@ -243,7 +243,9 @@ impl DlssNatives {
             display_extent,
             d3d12_ty::D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET
                 | d3d12_ty::D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
-            wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING,
+            wgpu::TextureUsages::STORAGE_BINDING
+                | wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::RENDER_ATTACHMENT,
             D3D12_STATE_COMMON,
             true,
         )?;
@@ -410,7 +412,7 @@ fn write_evaluate_parameters(
 impl DlssUpscaler {
     pub fn new(
         device: &wgpu::Device,
-        _queue: &wgpu::Queue,
+        queue: &wgpu::Queue,
         sdk_dir: &str,
         requested_extent: (u32, u32),
         display_extent: (u32, u32),
@@ -571,6 +573,7 @@ impl DlssUpscaler {
         let natives = unsafe {
             DlssNatives::create(device, &raw_device, render_extent, display_extent, format)?
         };
+        natives.output.clear_for_upscaler(device, queue);
         let mv_pass = FsrMotionVectorPass::new(device);
         let composite = FsrComposite::new(device, format);
 
