@@ -43,9 +43,9 @@ Every place a loader can lose a value without saying so, classified. Generated b
 | `src/modules/raywatcher/dxr.rs` | 106 | `ok-question` | **probe** | `\|\| u32::from_le_bytes(bytes[8..12].try_into().ok()?) != DXR_PSO_CACHE_VERSION` |
 | `src/modules/raywatcher/dxr.rs` | 107 | `ok-question` | **probe** | `\|\| u64::from_le_bytes(bytes[12..20].try_into().ok()?) != key` |
 | `src/modules/raywatcher/dxr.rs` | 111 | `ok-question` | **probe** | `let payload_len = usize::try_from(u64::from_le_bytes(bytes[20..28].try_into().ok()?)).ok()?;` |
-| `src/modules/raywatcher/shader_cache.rs` | 86 | `ok-question` | **probe** | `\|\| u32::from_le_bytes(bytes[8..12].try_into().ok()?) != FORMAT_VERSION` |
-| `src/modules/raywatcher/shader_cache.rs` | 91 | `ok-question` | **probe** | `let words = u32::from_le_bytes(bytes[44..48].try_into().ok()?) as usize;` |
-| `src/modules/raywatcher/shader_cache.rs` | 101 | `ok-question` | **probe** | `output.push(u32::from_le_bytes(chunk.try_into().ok()?));` |
+| `src/modules/raywatcher/shader_cache.rs` | 101 | `ok-question` | **probe** | `\|\| u32::from_le_bytes(bytes[8..12].try_into().ok()?) != FORMAT_VERSION` |
+| `src/modules/raywatcher/shader_cache.rs` | 106 | `ok-question` | **probe** | `let words = u32::from_le_bytes(bytes[44..48].try_into().ok()?) as usize;` |
+| `src/modules/raywatcher/shader_cache.rs` | 116 | `ok-question` | **probe** | `output.push(u32::from_le_bytes(chunk.try_into().ok()?));` |
 | `src/modules/walker/mod.rs` | 1526 | `else-continue` | **named** | `} else {` |
 | `src/music.rs` | 42 | `ok-question` | **probe** | `.ok()?;` |
 | `src/objects.rs` | 296 | `ok-question` | **probe** | `let canonical = path.canonicalize().ok()?;` |
