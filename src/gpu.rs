@@ -5,15 +5,12 @@ use crate::scenery_visibility::{
     NATIVE_DEFAULT_WATER_EFFECT,
 };
 use crate::Terrain;
+use ahash::AHashMap as HashMap;
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Vec3, Vec4};
 #[cfg(windows)]
 use raw_window_handle::{RawWindowHandle, Win32WindowHandle};
-use ahash::{AHashMap as HashMap, AHashSet as HashSet};
-use std::{
-    sync::Arc,
-    time::Instant,
-};
+use std::{collections::HashSet, sync::Arc, time::Instant};
 use wgpu::util::DeviceExt;
 use winit::window::CursorGrabMode;
 #[cfg(not(windows))]
@@ -8490,7 +8487,11 @@ impl Renderer {
                 batch_idx + 1,
                 true,
                 None,
-                Some(((matrix * flip).to_cols_array_2d(), reflection_extent.0, reflection_extent.1)),
+                Some((
+                    (matrix * flip).to_cols_array_2d(),
+                    reflection_extent.0,
+                    reflection_extent.1,
+                )),
             );
             self.draw_opaque(
                 &mut e,

@@ -923,33 +923,41 @@ impl Objects {
                             // piece list.
                             let parts = parts;
                             let layout = layout;
-                            s.spawn(move || crate::pck::with_serial_inflate(|| {
-                                let mut out = Vec::with_capacity(chunk.len());
-                                for batch in chunk.chunks(16) {
-                                    let entries: Vec<&pck::Entry> =
-                                        batch.iter().map(|(_, _, entry)| entry).collect();
-                                    match pck::read_entries_in(parts, layout, &entries) {
-                                        Ok(data) => {
-                                            for ((index, name, _), data) in batch.iter().zip(data) {
-                                                let result = bmd::Model::parse(&data)
-                                                    .map_err(|error| format!("{name}: {error}"));
-                                                out.push((*index, name.clone(), result));
+                            s.spawn(move || {
+                                crate::pck::with_serial_inflate(|| {
+                                    let mut out = Vec::with_capacity(chunk.len());
+                                    for batch in chunk.chunks(16) {
+                                        let entries: Vec<&pck::Entry> =
+                                            batch.iter().map(|(_, _, entry)| entry).collect();
+                                        match pck::read_entries_in(parts, layout, &entries) {
+                                            Ok(data) => {
+                                                for ((index, name, _), data) in
+                                                    batch.iter().zip(data)
+                                                {
+                                                    let result =
+                                                        bmd::Model::parse(&data).map_err(|error| {
+                                                            format!("{name}: {error}")
+                                                        });
+                                                    out.push((*index, name.clone(), result));
+                                                }
                                             }
-                                        }
-                                        Err(error) => {
-                                            let error = error.to_string();
-                                            for (index, name, _) in batch {
-                                                out.push((
-                                                    *index,
-                                                    name.clone(),
-                                                    Err(format!("archive read failed: {error}")),
-                                                ));
+                                            Err(error) => {
+                                                let error = error.to_string();
+                                                for (index, name, _) in batch {
+                                                    out.push((
+                                                        *index,
+                                                        name.clone(),
+                                                        Err(format!(
+                                                            "archive read failed: {error}"
+                                                        )),
+                                                    ));
+                                                }
                                             }
                                         }
                                     }
-                                }
-                                out
-                            }))
+                                    out
+                                })
+                            })
                         })
                         .collect();
                     handles.into_iter().map(|h| h.join().unwrap()).collect()
@@ -1071,98 +1079,104 @@ impl Objects {
                     let handles: Vec<_> = jobs
                         .chunks(chunk_size)
                         .map(|chunk| {
-                            s.spawn(move || crate::pck::with_serial_inflate(|| {
-                                let mut out = Vec::with_capacity(chunk.len());
-                                for jobs_batch in chunk.chunks(16) {
-                                    let mut lit_jobs: Vec<(String, pck::Entry)> = Vec::new();
-                                    let mut tex_jobs: Vec<(String, pck::Entry)> = Vec::new();
-                                    for job in jobs_batch {
-                                        if let ResolvedJob::Archive { key, mount, entry } = job {
-                                            let available = if *mount == 0 {
-                                                lit_available
-                                            } else {
-                                                tex_available
-                                            };
-                                            if !available {
-                                                let archive = if *mount == 0 {
-                                                    "litmodels.pck"
+                            s.spawn(move || {
+                                crate::pck::with_serial_inflate(|| {
+                                    let mut out = Vec::with_capacity(chunk.len());
+                                    for jobs_batch in chunk.chunks(16) {
+                                        let mut lit_jobs: Vec<(String, pck::Entry)> = Vec::new();
+                                        let mut tex_jobs: Vec<(String, pck::Entry)> = Vec::new();
+                                        for job in jobs_batch {
+                                            if let ResolvedJob::Archive { key, mount, entry } = job
+                                            {
+                                                let available = if *mount == 0 {
+                                                    lit_available
                                                 } else {
-                                                    "building.pck"
+                                                    tex_available
                                                 };
-                                                out.push((
-                                                    key.clone(),
-                                                    Err(format!(
-                                                        "scenery archive {archive} unavailable"
-                                                    )),
-                                                ));
-                                            } else if *mount == 0 {
-                                                lit_jobs.push((key.clone(), entry.clone()));
-                                            } else {
-                                                tex_jobs.push((key.clone(), entry.clone()));
-                                            }
-                                        }
-                                    }
-                                    for (mount, archive_jobs) in
-                                        [(0usize, lit_jobs), (1usize, tex_jobs)]
-                                    {
-                                        if archive_jobs.is_empty() {
-                                            continue;
-                                        }
-                                        let (parts, layout) = if mount == 0 {
-                                            (lit_parts.as_ref(), lit_layout.as_ref())
-                                        } else {
-                                            (tex_parts.as_ref(), tex_layout.as_ref())
-                                        };
-                                        let (Some(parts), Some(layout)) = (parts, layout) else {
-                                            continue;
-                                        };
-                                        let read = {
-                                            let entries: Vec<&pck::Entry> = archive_jobs
-                                                .iter()
-                                                .map(|(_, entry)| entry)
-                                                .collect();
-                                            pck::read_entries_in(parts, layout, &entries)
-                                        };
-                                        match read {
-                                            Ok(bytes) => {
-                                                for ((key, _), data) in
-                                                    archive_jobs.into_iter().zip(bytes)
-                                                {
+                                                if !available {
+                                                    let archive = if *mount == 0 {
+                                                        "litmodels.pck"
+                                                    } else {
+                                                        "building.pck"
+                                                    };
                                                     out.push((
                                                         key.clone(),
-                                                        decode_texture_bytes(&key, &data),
-                                                    ));
-                                                }
-                                            }
-                                            Err(error) => {
-                                                let error = error.to_string();
-                                                for (key, _) in archive_jobs {
-                                                    out.push((
-                                                        key,
                                                         Err(format!(
-                                                            "archive read failed: {error}"
+                                                            "scenery archive {archive} unavailable"
                                                         )),
                                                     ));
+                                                } else if *mount == 0 {
+                                                    lit_jobs.push((key.clone(), entry.clone()));
+                                                } else {
+                                                    tex_jobs.push((key.clone(), entry.clone()));
                                                 }
                                             }
                                         }
-                                    }
-                                    for job in jobs_batch {
-                                        if let ResolvedJob::Disk { key, path } = job {
-                                            let result = std::fs::read(path)
-                                                .map_err(|error| {
-                                                    format!(
-                                                        "disk texture {}: {error}",
-                                                        path.display()
-                                                    )
-                                                })
-                                                .and_then(|data| decode_texture_bytes(key, &data));
-                                            out.push((key.clone(), result));
+                                        for (mount, archive_jobs) in
+                                            [(0usize, lit_jobs), (1usize, tex_jobs)]
+                                        {
+                                            if archive_jobs.is_empty() {
+                                                continue;
+                                            }
+                                            let (parts, layout) = if mount == 0 {
+                                                (lit_parts.as_ref(), lit_layout.as_ref())
+                                            } else {
+                                                (tex_parts.as_ref(), tex_layout.as_ref())
+                                            };
+                                            let (Some(parts), Some(layout)) = (parts, layout)
+                                            else {
+                                                continue;
+                                            };
+                                            let read = {
+                                                let entries: Vec<&pck::Entry> = archive_jobs
+                                                    .iter()
+                                                    .map(|(_, entry)| entry)
+                                                    .collect();
+                                                pck::read_entries_in(parts, layout, &entries)
+                                            };
+                                            match read {
+                                                Ok(bytes) => {
+                                                    for ((key, _), data) in
+                                                        archive_jobs.into_iter().zip(bytes)
+                                                    {
+                                                        out.push((
+                                                            key.clone(),
+                                                            decode_texture_bytes(&key, &data),
+                                                        ));
+                                                    }
+                                                }
+                                                Err(error) => {
+                                                    let error = error.to_string();
+                                                    for (key, _) in archive_jobs {
+                                                        out.push((
+                                                            key,
+                                                            Err(format!(
+                                                                "archive read failed: {error}"
+                                                            )),
+                                                        ));
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        for job in jobs_batch {
+                                            if let ResolvedJob::Disk { key, path } = job {
+                                                let result = std::fs::read(path)
+                                                    .map_err(|error| {
+                                                        format!(
+                                                            "disk texture {}: {error}",
+                                                            path.display()
+                                                        )
+                                                    })
+                                                    .and_then(|data| {
+                                                        decode_texture_bytes(key, &data)
+                                                    });
+                                                out.push((key.clone(), result));
+                                            }
                                         }
                                     }
-                                }
-                                out
-                            }))
+                                    out
+                                })
+                            })
                         })
                         .collect();
                     handles.into_iter().map(|h| h.join().unwrap()).collect()
@@ -1413,7 +1427,7 @@ impl Objects {
     pub fn model_census(&self) -> (usize, usize, Vec<String>) {
         let mut available = 0usize;
         let mut unavailable = 0usize;
-        let mut seen = ahash::AHashSet::new();
+        let mut seen = std::collections::HashSet::new();
         for ornament in self.ornaments.iter() {
             let name = litmodel_key(&ornament.path);
             if seen.contains(&name) {

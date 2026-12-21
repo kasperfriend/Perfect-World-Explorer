@@ -6,8 +6,8 @@ use crate::{
     scene::Ornament,
     scenery_visibility::{allows_with_context, Pass, RenderContext, Visibility},
 };
-use glam::Vec3;
 use ahash::AHashMap as HashMap;
+use glam::Vec3;
 use std::{
     // Use aHash for faster internal atlas, tile, and mesh-reuse lookups.
     // Callers sort before deterministic output.
