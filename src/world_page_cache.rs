@@ -715,7 +715,7 @@ fn read_pod_vec<T: bytemuck::Pod + bytemuck::Zeroable + Copy>(
     hash: &mut Sha256,
     count: usize,
 ) -> Result<Vec<T>, String> {
-    let _ = count
+    let _byte_len = count
         .checked_mul(std::mem::size_of::<T>())
         .ok_or("page-cache vector size overflow")?;
     let mut out = vec![<T as bytemuck::Zeroable>::zeroed(); count];
