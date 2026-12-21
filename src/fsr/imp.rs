@@ -715,7 +715,9 @@ impl NativeTexture2D {
     /// the output a defined initial value and drains wgpu's lazy-init tracker.
     /// The native dispatch must therefore start from RENDER_TARGET on frame 0.
     pub(crate) fn clear_for_upscaler(&self, device: &wgpu::Device, queue: &wgpu::Queue) {
-        let view = self.texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let view = self
+            .texture
+            .create_view(&wgpu::TextureViewDescriptor::default());
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("initialize native upscaler output"),
         });
@@ -2258,10 +2260,7 @@ mod native_output_state_tests {
 
     #[test]
     fn first_dispatch_restores_the_initialized_render_target_state() {
-        assert_eq!(
-            native_output_composite_state(0),
-            D3D12_STATE_RENDER_TARGET
-        );
+        assert_eq!(native_output_composite_state(0), D3D12_STATE_RENDER_TARGET);
     }
 
     #[test]
