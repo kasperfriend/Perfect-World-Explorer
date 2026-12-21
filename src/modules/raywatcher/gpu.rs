@@ -3354,7 +3354,10 @@ impl Pipelines {
                 ("raywatcher gbuf prep", GBUF_PREP_SHADER),
                 ("raywatcher trace", RAY_SHADER),
                 ("raywatcher denoise", DENOISE_SHADER),
-                ("raywatcher full-resolution raster copy", SCREEN_RASTER_COPY_SHADER),
+                (
+                    "raywatcher full-resolution raster copy",
+                    SCREEN_RASTER_COPY_SHADER,
+                ),
                 ("raywatcher blit", BLIT_SHADER),
                 ("raywatcher composite", COMPOSITE_SHADER),
             ];
@@ -4530,18 +4533,15 @@ impl RaywatcherGpu {
         // Pre-compile volumetric pipelines alongside the core renderer bundle so
         // enabling canopy fog or god rays on any frame never stalls on shader/PSO creation.
         let (prewarmed_canopy, prewarmed_godrays) = std::thread::scope(|scope| {
-            let canopy_h = scope.spawn(|| {
-                super::canopy::CanopyFogGpu::new(device, render_extent, 2)
-            });
+            let canopy_h =
+                scope.spawn(|| super::canopy::CanopyFogGpu::new(device, render_extent, 2));
             let godrays = super::godrays::GodRaysGpu::new(
                 device,
                 render_extent,
                 super::godrays::GodRayQuality::Medium,
             );
             (
-                canopy_h
-                    .join()
-                    .expect("canopy precompile worker panicked"),
+                canopy_h.join().expect("canopy precompile worker panicked"),
                 godrays,
             )
         });
