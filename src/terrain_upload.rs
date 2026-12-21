@@ -128,7 +128,7 @@ impl TextureStager {
             if let Some(mut view) = wgpu::BufferSize::new(padded_size as u64)
                 .and_then(|size| queue.write_buffer_with(&self.buffer, offset, size))
             {
-                copy_rows(&mut view);
+                copy_rows(&mut *view);
             } else {
                 self.scratch.resize(padded_size, 0);
                 copy_rows(&mut self.scratch);
