@@ -751,20 +751,26 @@ mod gpu {
                     push_constant_ranges: &[],
                 });
 
-            let shaft_sun_pipeline =
-                device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                    label: Some("raywatcher canopy sun shaft map"),
-                    layout: Some(&shaft_sun_pipeline_layout),
-                    module: &shader,
-                    entry_point: "shaft_map_sun",
+            let (shaft_sun_pipeline, shaft_moon_pipeline) = std::thread::scope(|scope| {
+                let sun_h = scope.spawn(|| {
+                    device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                        label: Some("raywatcher canopy sun shaft map"),
+                        layout: Some(&shaft_sun_pipeline_layout),
+                        module: &shader,
+                        entry_point: "shaft_map_sun",
+                    })
                 });
-            let shaft_moon_pipeline =
-                device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                let moon = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
                     label: Some("raywatcher canopy moon shaft map"),
                     layout: Some(&shaft_moon_pipeline_layout),
                     module: &shader,
                     entry_point: "shaft_map_moon",
                 });
+                (
+                    sun_h.join().expect("canopy sun shaft pipeline worker panicked"),
+                    moon,
+                )
+            });
             let dynamic_pipeline_layout =
                 device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                     label: Some("raywatcher canopy dynamic occluder pipeline layout"),
@@ -806,19 +812,27 @@ mod gpu {
                 usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             });
-            let fog_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                label: Some("raywatcher canopy quarter-resolution fog march"),
-                layout: Some(&fog_pipeline_layout),
-                module: &shader,
-                entry_point: "fog_march",
-            });
-            let temporal_pipeline =
-                device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                    label: Some("raywatcher canopy temporal reprojection"),
-                    layout: Some(&temporal_pipeline_layout),
-                    module: &shader,
-                    entry_point: "temporal_fog",
+            let (fog_pipeline, temporal_pipeline) = std::thread::scope(|scope| {
+                let fog_h = scope.spawn(|| {
+                    device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                        label: Some("raywatcher canopy quarter-resolution fog march"),
+                        layout: Some(&fog_pipeline_layout),
+                        module: &shader,
+                        entry_point: "fog_march",
+                    })
                 });
+                let temporal =
+                    device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                        label: Some("raywatcher canopy temporal reprojection"),
+                        layout: Some(&temporal_pipeline_layout),
+                        module: &shader,
+                        entry_point: "temporal_fog",
+                    });
+                (
+                    fog_h.join().expect("canopy fog pipeline worker panicked"),
+                    temporal,
+                )
+            });
 
             let composite_layout =
                 device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {

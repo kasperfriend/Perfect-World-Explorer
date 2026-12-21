@@ -531,13 +531,6 @@ mod gpu {
                     bind_group_layouts: &[&march_layout],
                     push_constant_ranges: &[],
                 });
-            let march_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                label: Some("raywatcher quality-scaled god-ray march"),
-                layout: Some(&march_pipeline_layout),
-                module: &march_module,
-                entry_point: "godray_march",
-            });
-
             let temporal_module = super::super::shader_cache::create_shader_module(
                 device,
                 "raywatcher god-ray temporal reprojection",
@@ -588,13 +581,27 @@ mod gpu {
                     bind_group_layouts: &[&temporal_layout],
                     push_constant_ranges: &[],
                 });
-            let temporal_pipeline =
-                device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                    label: Some("raywatcher god-ray temporal reprojection"),
-                    layout: Some(&temporal_pipeline_layout),
-                    module: &temporal_module,
-                    entry_point: "godray_temporal",
+            let (march_pipeline, temporal_pipeline) = std::thread::scope(|scope| {
+                let march_h = scope.spawn(|| {
+                    device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                        label: Some("raywatcher quality-scaled god-ray march"),
+                        layout: Some(&march_pipeline_layout),
+                        module: &march_module,
+                        entry_point: "godray_march",
+                    })
                 });
+                let temporal =
+                    device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                        label: Some("raywatcher god-ray temporal reprojection"),
+                        layout: Some(&temporal_pipeline_layout),
+                        module: &temporal_module,
+                        entry_point: "godray_temporal",
+                    });
+                (
+                    march_h.join().expect("godray march pipeline worker panicked"),
+                    temporal,
+                )
+            });
 
             let composite_layout =
                 device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {

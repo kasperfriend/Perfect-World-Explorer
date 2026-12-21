@@ -3560,23 +3560,39 @@ impl Pipelines {
             bind_group_layouts: &[&denoise_layout],
             push_constant_ranges: &[],
         });
-        let trace = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("raywatcher trace"),
-            layout: Some(&trace_pipeline),
-            module: &trace_module,
-            entry_point: "trace_pass",
-        });
-        let temporal = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("raywatcher temporal"),
-            layout: Some(&denoise_pipeline),
-            module: &denoise_module,
-            entry_point: "temporal_pass",
-        });
-        let atrous = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("raywatcher atrous"),
-            layout: Some(&denoise_pipeline),
-            module: &denoise_module,
-            entry_point: "atrous_pass",
+        // Driver-side shader compilation inside create_compute_pipeline dominates
+        // pipeline preparation time (especially for the large trace shader). Compile
+        // independent compute pipelines concurrently across CPU cores.
+        let (trace, temporal, atrous) = std::thread::scope(|scope| {
+            let trace_handle = scope.spawn(|| {
+                device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                    label: Some("raywatcher trace"),
+                    layout: Some(&trace_pipeline),
+                    module: &trace_module,
+                    entry_point: "trace_pass",
+                })
+            });
+            let temporal_handle = scope.spawn(|| {
+                device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                    label: Some("raywatcher temporal"),
+                    layout: Some(&denoise_pipeline),
+                    module: &denoise_module,
+                    entry_point: "temporal_pass",
+                })
+            });
+            let atrous = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some("raywatcher atrous"),
+                layout: Some(&denoise_pipeline),
+                module: &denoise_module,
+                entry_point: "atrous_pass",
+            });
+            (
+                trace_handle.join().expect("trace pipeline worker panicked"),
+                temporal_handle
+                    .join()
+                    .expect("temporal pipeline worker panicked"),
+                atrous,
+            )
         });
         Self {
             gbuf_prep,
