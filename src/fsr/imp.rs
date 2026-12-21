@@ -59,13 +59,13 @@ pub(crate) const D3D12_STATE_PIXEL_COMPUTE_READ: u32 =
     d3d12_ty::D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE
         | d3d12_ty::D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
 /// State to which a native upscaler must restore its output before wgpu
-/// composites it. Wgpu registers an imported HAL texture as UNINITIALIZED,
-/// which maps to COMMON on D3D12. Its generic TEXTURE_BINDING use maps to both
-/// pixel and non-pixel shader-resource states, so the first dispatch must
-/// restore COMMON; every later dispatch must preserve that combined state.
+/// composites it. The initial WGPU render-pass clear moves the imported
+/// resource from COMMON to RENDER_TARGET and marks it initialized. Wgpu's
+/// TEXTURE_BINDING use then maps to both pixel and non-pixel shader-resource
+/// states, which later dispatches must preserve.
 pub(crate) fn native_output_composite_state(frame_index: u64) -> u32 {
     if frame_index == 0 {
-        d3d12_ty::D3D12_RESOURCE_STATE_RENDER_TARGET
+        D3D12_STATE_RENDER_TARGET
     } else {
         D3D12_STATE_PIXEL_COMPUTE_READ
     }
@@ -1195,11 +1195,10 @@ impl FsrNatives {
             false,
         )?;
         // The UAV flag forbids _UNORM_SRGB formats (E_INVALIDARG), so the
-        // output resource is created with the plain UNORM twins, imported
-        // with the matching non-sRGB wgpu format, and starts life in
-        // COMMON (the one initial state D3D12 accepts for UAV resources
-        // besides UNORDERED_ACCESS itself). The first dispatch barrier
-        // promotes it to UNORDERED_ACCESS; steady state is unchanged.
+        // output resource uses the matching plain-UNORM WGPU/DXGI format.
+        // It starts in COMMON, is cleared once through WGPU as a render target
+        // (which also marks the imported texture initialized), and the first
+        // native dispatch transitions it from RENDER_TARGET to UNORDERED_ACCESS.
         let output = NativeTexture2D::create(
             device,
             raw_device,
@@ -2253,13 +2252,15 @@ impl FsrUpscaler {
 
 #[cfg(test)]
 mod native_output_state_tests {
-    use super::{native_output_composite_state, D3D12_STATE_COMMON, D3D12_STATE_PIXEL_COMPUTE_READ};
+    use super::{
+        native_output_composite_state, D3D12_STATE_PIXEL_COMPUTE_READ, D3D12_STATE_RENDER_TARGET,
+    };
 
     #[test]
-    fn first_dispatch_restores_the_imported_common_state() {
+    fn first_dispatch_restores_the_initialized_render_target_state() {
         assert_eq!(
             native_output_composite_state(0),
-            d3d12_ty::D3D12_RESOURCE_STATE_RENDER_TARGET
+            D3D12_STATE_RENDER_TARGET
         );
     }
 
