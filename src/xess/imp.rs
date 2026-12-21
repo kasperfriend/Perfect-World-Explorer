@@ -12,7 +12,7 @@ use crate::fsr::{
     NativeTexture2D,
 };
 use crate::fsr::{
-    raw_dx12, D3D12_STATE_COMMON, D3D12_STATE_COPY_DEST, D3D12_STATE_PIXEL_COMPUTE_READ,
+    raw_dx12, native_output_composite_state, D3D12_STATE_COMMON, D3D12_STATE_COPY_DEST, D3D12_STATE_PIXEL_COMPUTE_READ,
     D3D12_STATE_RENDER_TARGET, D3D12_STATE_UNORDERED_ACCESS,
 };
 use glam::Mat4;
@@ -600,11 +600,8 @@ impl XessUpscaler {
         };
         // The output resource starts in COMMON on frame 0; afterwards the
         // restore barrier below parks it in PIXEL_COMPUTE_READ.
-        let output_before = if self.frame_index == 0 {
-            D3D12_STATE_COMMON
-        } else {
-            D3D12_STATE_PIXEL_COMPUTE_READ
-        };
+        let output_composite_state = native_output_composite_state(self.frame_index);
+        let output_before = output_composite_state;
         let barriers = [
             barrier(
                 &self.natives.color.resource,
@@ -683,7 +680,7 @@ impl XessUpscaler {
             barrier(
                 &self.natives.output.resource,
                 D3D12_STATE_UNORDERED_ACCESS,
-                D3D12_STATE_PIXEL_COMPUTE_READ,
+                output_composite_state,
             ),
         ];
         list.resource_barrier(&restore);
