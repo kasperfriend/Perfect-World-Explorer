@@ -2058,6 +2058,28 @@ pub struct RtMeshTriangle {
     pub alpha_mask: u64,
 }
 
+fn retain_rt_triangle(
+    out: &mut Vec<RtMeshTriangle>,
+    replaceable_translucent: &mut Vec<usize>,
+    next_replaceable: &mut usize,
+    triangle: RtMeshTriangle,
+    capacity: usize,
+) {
+    let solid =
+        triangle.alpha_mask == 0 && triangle.opacity.is_finite() && triangle.opacity >= 0.99;
+    if out.len() < capacity {
+        let slot = out.len();
+        out.push(triangle);
+        if !solid {
+            replaceable_translucent.push(slot);
+        }
+    } else if solid && *next_replaceable < replaceable_translucent.len() {
+        let slot = replaceable_translucent[*next_replaceable];
+        *next_replaceable += 1;
+        out[slot] = triangle;
+    }
+}
+
 /// Hard per-page cap on retained CPU triangles so whole-world preloads across
 /// hundreds of pages stay within a few megabytes of RAM while near-camera
 /// buildings and props retain real mesh silhouettes for shadows & reflections.
@@ -2141,9 +2163,18 @@ fn extract_rt_triangles(
         return (Vec::new(), diag);
     }
     // Never stride individual triangles (step > 1 deletes every 2nd triangle of quads!).
+    // Keep a bounded per-page result, but do not let early alpha-cutout foliage
+    // consume every slot before opaque building triangles later in the index stream.
     let mut out = Vec::with_capacity(tri_count.min(MAX_RT_TRIS_PER_PAGE));
+    let mut replaceable_translucent = Vec::new();
+    let mut next_replaceable = 0usize;
     let mut t = 0usize;
-    while t < tri_count && out.len() < MAX_RT_TRIS_PER_PAGE {
+    while t < tri_count {
+        if out.len() >= MAX_RT_TRIS_PER_PAGE && next_replaceable >= replaceable_translucent.len() {
+            // The bounded set is now entirely opaque; no later triangle can
+            // improve it, so stop without scanning the rest of a huge page.
+            break;
+        }
         let i0 = indices[t * 3] as usize;
         let i1 = indices[t * 3 + 1] as usize;
         let i2 = indices[t * 3 + 2] as usize;
@@ -2362,7 +2393,7 @@ fn extract_rt_triangles(
                 } else {
                     diag.semi_unmasked_tris += 1;
                 }
-                out.push(RtMeshTriangle {
+                let triangle = RtMeshTriangle {
                     a,
                     b,
                     c,
@@ -2370,7 +2401,14 @@ fn extract_rt_triangles(
                     albedo,
                     opacity,
                     alpha_mask,
-                });
+                };
+                retain_rt_triangle(
+                    &mut out,
+                    &mut replaceable_translucent,
+                    &mut next_replaceable,
+                    triangle,
+                    MAX_RT_TRIS_PER_PAGE,
+                );
             } else {
                 diag.degenerate_tris += 1;
             }
@@ -3771,6 +3809,68 @@ fn world_culled_commands_from_meta(pages: &[WorldPageMeta]) -> [WorldDrawList; W
 #[cfg(test)]
 mod page_tests {
     use super::*;
+
+    #[test]
+    fn bounded_rt_page_retention_replaces_translucent_cards_with_solid_faces() {
+        let triangle = |opacity: f32, alpha_mask: u64, x: f32| RtMeshTriangle {
+            a: [x, 0.0, 0.0],
+            b: [x + 1.0, 0.0, 0.0],
+            c: [x, 1.0, 0.0],
+            normal: [0.0, 0.0, 1.0],
+            albedo: [0.5, 0.5, 0.5],
+            opacity,
+            alpha_mask,
+        };
+        let mut retained = Vec::new();
+        let mut replaceable = Vec::new();
+        let mut cursor = 0;
+        retain_rt_triangle(
+            &mut retained,
+            &mut replaceable,
+            &mut cursor,
+            triangle(0.6, 0, 0.0),
+            2,
+        );
+        retain_rt_triangle(
+            &mut retained,
+            &mut replaceable,
+            &mut cursor,
+            triangle(1.0, 1, 2.0),
+            2,
+        );
+        retain_rt_triangle(
+            &mut retained,
+            &mut replaceable,
+            &mut cursor,
+            triangle(1.0, 0, 4.0),
+            2,
+        );
+        retain_rt_triangle(
+            &mut retained,
+            &mut replaceable,
+            &mut cursor,
+            triangle(1.0, 0, 6.0),
+            2,
+        );
+        retain_rt_triangle(
+            &mut retained,
+            &mut replaceable,
+            &mut cursor,
+            triangle(0.4, 0, 8.0),
+            2,
+        );
+
+        assert_eq!(
+            retained.len(),
+            2,
+            "the per-page memory budget stays bounded"
+        );
+        assert!(retained
+            .iter()
+            .all(|triangle| triangle.alpha_mask == 0 && triangle.opacity >= 0.99));
+        assert!(retained.iter().any(|triangle| triangle.a[0] == 4.0));
+        assert!(retained.iter().any(|triangle| triangle.a[0] == 6.0));
+    }
 
     #[test]
     fn world_scenery_compute_cull_shader_parses_and_validates() {
