@@ -5645,13 +5645,13 @@ impl RaywatcherGpu {
         if (plan.effects.count() == 0 || volumetric_fallback) && settings.volumetrics_active() {
             if has_object_mv {
                 encoder.copy_texture_to_texture(
-                    wgpu::ImageCopyTexture {
+                    wgpu::TexelCopyTexture {
                         texture: motion,
                         mip_level: 0,
                         origin: wgpu::Origin3d::ZERO,
                         aspect: wgpu::TextureAspect::All,
                     },
-                    wgpu::ImageCopyTexture {
+                    wgpu::TexelCopyTexture {
                         texture: &self._motion_tex,
                         mip_level: 0,
                         origin: wgpu::Origin3d::ZERO,
@@ -5664,13 +5664,13 @@ impl RaywatcherGpu {
                     },
                 );
                 encoder.copy_texture_to_texture(
-                    wgpu::ImageCopyTexture {
+                    wgpu::TexelCopyTexture {
                         texture: motion_coverage,
                         mip_level: 0,
                         origin: wgpu::Origin3d::ZERO,
                         aspect: wgpu::TextureAspect::All,
                     },
-                    wgpu::ImageCopyTexture {
+                    wgpu::TexelCopyTexture {
                         texture: &self._motion_coverage_tex,
                         mip_level: 0,
                         origin: wgpu::Origin3d::ZERO,
@@ -6929,30 +6929,33 @@ impl RaywatcherGpu {
         {
             let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some("raywatcher raster-copy blit"),
-                bind_group_layouts: &[&self.pipelines.blit_layout],
-                push_constant_ranges: &[],
+                bind_group_layouts: &[Some(&self.pipelines.blit_layout)],
+                immediate_size: 0,
             });
             let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some("raywatcher raster-copy blit"),
                 layout: Some(&layout),
                 vertex: wgpu::VertexState {
                     module: &self.pipelines.blit_module,
-                    entry_point: "vs",
+                    entry_point: Some("vs"),
                     buffers: &[],
+                    compilation_options: Default::default(),
                 },
                 fragment: Some(wgpu::FragmentState {
                     module: &self.pipelines.blit_module,
-                    entry_point: "fs",
+                    entry_point: Some("fs"),
                     targets: &[Some(wgpu::ColorTargetState {
                         format: target_format,
                         blend: None,
                         write_mask: wgpu::ColorWrites::ALL,
                     })],
+                    compilation_options: Default::default(),
                 }),
                 primitive: wgpu::PrimitiveState::default(),
                 depth_stencil: None,
                 multisample: wgpu::MultisampleState::default(),
-                multiview: None,
+                multiview_mask: None,
+                cache: None,
             });
             self.blit_pipeline.push((target_format, pipeline));
         }

@@ -566,7 +566,7 @@ impl Raywatcher {
         );
         ui.horizontal(|ui| {
             ui.label("God-ray quality");
-            egui::ComboBox::from_id_source("raywatcher_godrays_quality")
+            egui::ComboBox::from_id_salt("raywatcher_godrays_quality")
                 .selected_text(settings.godrays_quality.label())
                 .show_ui(ui, |ui| {
                     for quality in godrays::GodRayQuality::ALL {

@@ -534,8 +534,8 @@ mod gpu {
             let march_pipeline_layout =
                 device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                     label: Some("raywatcher god-ray march pipeline layout"),
-                    bind_group_layouts: &[&march_layout],
-                    push_constant_ranges: &[],
+                    bind_group_layouts: &[Some(&march_layout)],
+                    immediate_size: 0,
                 });
             let temporal_module = super::super::shader_cache::create_shader_module(
                 device,
@@ -584,8 +584,8 @@ mod gpu {
             let temporal_pipeline_layout =
                 device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                     label: Some("raywatcher god-ray temporal pipeline layout"),
-                    bind_group_layouts: &[&temporal_layout],
-                    push_constant_ranges: &[],
+                    bind_group_layouts: &[Some(&temporal_layout)],
+                    immediate_size: 0,
                 });
             let (march_pipeline, temporal_pipeline) = std::thread::scope(|scope| {
                 let march_h = scope.spawn(|| {
@@ -593,14 +593,18 @@ mod gpu {
                         label: Some("raywatcher quality-scaled god-ray march"),
                         layout: Some(&march_pipeline_layout),
                         module: &march_module,
-                        entry_point: "godray_march",
+                        entry_point: Some("godray_march"),
+                        compilation_options: Default::default(),
+                        cache: None,
                     })
                 });
                 let temporal = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
                     label: Some("raywatcher god-ray temporal reprojection"),
                     layout: Some(&temporal_pipeline_layout),
                     module: &temporal_module,
-                    entry_point: "godray_temporal",
+                    entry_point: Some("godray_temporal"),
+                        compilation_options: Default::default(),
+                        cache: None,
                 });
                 (
                     march_h
@@ -1063,20 +1067,21 @@ mod gpu {
             if !self.composite_pipelines.iter().any(|(f, _)| *f == format) {
                 let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                     label: Some("raywatcher god-ray composite layout"),
-                    bind_group_layouts: &[&self.composite_layout],
-                    push_constant_ranges: &[],
+                    bind_group_layouts: &[Some(&self.composite_layout)],
+                    immediate_size: 0,
                 });
                 let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                     label: Some("raywatcher additive HDR god-ray composite"),
                     layout: Some(&layout),
                     vertex: wgpu::VertexState {
                         module: &self.composite_module,
-                        entry_point: "vs",
+                        entry_point: Some("vs"),
                         buffers: &[],
+                        compilation_options: Default::default(),
                     },
                     fragment: Some(wgpu::FragmentState {
                         module: &self.composite_module,
-                        entry_point: "fs",
+                        entry_point: Some("fs"),
                         targets: &[Some(wgpu::ColorTargetState {
                             format,
                             blend: Some(wgpu::BlendState {
@@ -1097,7 +1102,8 @@ mod gpu {
                     primitive: wgpu::PrimitiveState::default(),
                     depth_stencil: None,
                     multisample: wgpu::MultisampleState::default(),
-                    multiview: None,
+                    multiview_mask: None,
+                    cache: None,
                 });
                 self.composite_pipelines.push((format, pipeline));
             }
@@ -1137,10 +1143,12 @@ mod gpu {
                         load: wgpu::LoadOp::Load,
                         store: wgpu::StoreOp::Store,
                     },
+                    depth_slice: None,
                 })],
                 depth_stencil_attachment: None,
                 timestamp_writes: None,
                 occlusion_query_set: None,
+                multiview_mask: None,
             });
             pass.set_pipeline(pipeline);
             pass.set_bind_group(0, &bg, &[]);
