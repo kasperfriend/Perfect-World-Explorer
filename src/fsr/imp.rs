@@ -63,7 +63,7 @@ pub(crate) const D3D12_STATE_PIXEL_COMPUTE_READ: u32 =
 /// on D3D12. Its generic TEXTURE_BINDING use maps to both pixel and non-pixel
 /// shader-resource states, so only the first dispatch must restore COMMON;
 /// every later dispatch must preserve that combined state.
-fn fsr_output_composite_state(frame_index: u64) -> u32 {
+pub(crate) fn native_output_composite_state(frame_index: u64) -> u32 {
     if frame_index == 0 {
         D3D12_STATE_COMMON
     } else {
@@ -2008,7 +2008,7 @@ impl FsrUpscaler {
         // The imported texture begins UNINITIALIZED/COMMON, so the first
         // composite needs FFX to restore COMMON before wgpu performs its initial
         // transition. After that, wgpu tracks TEXTURE_BINDING as PIXEL_COMPUTE_READ.
-        let output_composite_state = fsr_output_composite_state(self.frame_index);
+        let output_composite_state = native_output_composite_state(self.frame_index);
         let output_before = output_composite_state;
         let barriers = [
             barrier(
@@ -2217,21 +2217,21 @@ impl FsrUpscaler {
 
 #[cfg(test)]
 mod fsr_output_state_tests {
-    use super::{fsr_output_composite_state, D3D12_STATE_COMMON, D3D12_STATE_PIXEL_COMPUTE_READ};
+    use super::{native_output_composite_state, D3D12_STATE_COMMON, D3D12_STATE_PIXEL_COMPUTE_READ};
 
     #[test]
     fn first_dispatch_restores_the_imported_common_state() {
-        assert_eq!(fsr_output_composite_state(0), D3D12_STATE_COMMON);
+        assert_eq!(native_output_composite_state(0), D3D12_STATE_COMMON);
     }
 
     #[test]
     fn later_dispatches_preserve_wgpu_texture_binding_state() {
         assert_eq!(
-            fsr_output_composite_state(1),
+            native_output_composite_state(1),
             D3D12_STATE_PIXEL_COMPUTE_READ
         );
         assert_eq!(
-            fsr_output_composite_state(u64::MAX),
+            native_output_composite_state(u64::MAX),
             D3D12_STATE_PIXEL_COMPUTE_READ
         );
     }
