@@ -1703,8 +1703,9 @@ fn inflate_entries_parallel(entries: &[&Entry], raw: Vec<Vec<u8>>) -> Result<Vec
     let workers = std::thread::available_parallelism()
         .map(usize::from)
         .unwrap_or(1)
-        .min(compressed_count)
-        .min(8);
+        .saturating_sub(1)
+        .clamp(1, 16)
+        .min(compressed_count);
     let chunk_size = raw.len().div_ceil(workers);
     let mut decoded: Vec<Option<Result<Vec<u8>, String>>> =
         raw.into_iter().map(|bytes| Some(Ok(bytes))).collect();

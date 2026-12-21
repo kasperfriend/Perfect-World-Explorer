@@ -707,7 +707,7 @@ fn asset_worker_count(tasks: usize) -> usize {
         .ok()
         .and_then(|value| value.parse::<usize>().ok())
         .map(|value| value.clamp(1, 16))
-        .unwrap_or(available.min(8).max(1));
+        .unwrap_or(available.saturating_sub(1).clamp(1, 16));
     #[cfg(windows)]
     let configured = if pck::direct_storage::compiled_in() {
         configured.min(4)
@@ -1071,7 +1071,7 @@ impl Objects {
                     let handles: Vec<_> = jobs
                         .chunks(chunk_size)
                         .map(|chunk| {
-                            s.spawn(move || {
+                            s.spawn(move || crate::pck::with_serial_inflate(|| {
                                 let mut out = Vec::with_capacity(chunk.len());
                                 for jobs_batch in chunk.chunks(16) {
                                     let mut lit_jobs: Vec<(String, pck::Entry)> = Vec::new();
@@ -1162,7 +1162,7 @@ impl Objects {
                                     }
                                 }
                                 out
-                            })
+                            }))
                         })
                         .collect();
                     handles.into_iter().map(|h| h.join().unwrap()).collect()

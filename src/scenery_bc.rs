@@ -271,7 +271,8 @@ fn encode_level_pair(width: u32, height: u32, rgba: &[u8]) -> Result<(Vec<u8>, V
         std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(1)
-            .min(16)
+            .saturating_sub(1)
+            .clamp(1, 16)
             .min(blocks_y)
     };
     let rows_per_worker = blocks_y.div_ceil(workers);
@@ -347,7 +348,8 @@ fn encode_level(
         std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(1)
-            .min(16)
+            .saturating_sub(1)
+            .clamp(1, 16)
             .min(blocks_y)
     };
     let rows_per_worker = blocks_y.div_ceil(workers);

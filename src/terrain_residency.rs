@@ -50,8 +50,8 @@ impl StitchPool {
         let workers = std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(1)
-            .max(1)
-            .min(16);
+            .saturating_sub(1)
+            .clamp(1, 16);
         let shared = std::sync::Arc::new((
             std::sync::Mutex::new(StitchQueue {
                 tasks: std::collections::VecDeque::new(),
