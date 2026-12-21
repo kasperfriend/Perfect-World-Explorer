@@ -436,6 +436,11 @@ fn occluded(aabb_min: vec3<f32>, aabb_max: vec3<f32>) -> bool {
         || pixel_min.y >= f32(params.hiz_info.y) {
         return false;
     }
+    if params.counts.z != 0u && params.counts.w != 0u
+        && (pixel_max.x - pixel_min.x) < 1.0
+        && (pixel_max.y - pixel_min.y) < 1.0 {
+        return true;
+    }
     let min_pixel = vec2<i32>(
         i32(max(0.0, floor(pixel_min.x) - 2.0)),
         i32(max(0.0, floor(pixel_min.y) - 2.0))
@@ -477,6 +482,49 @@ fn occluded(aabb_min: vec3<f32>, aabb_max: vec3<f32>) -> bool {
     return true;
 }
 
+// Conservative screen-space sub-pixel footprint culling. Keeps any object
+// whose projected AABB spans at least 1 pixel in either axis or crosses the
+// near plane / invalid clip bounds.
+fn subpixel_culled(aabb_min: vec3<f32>, aabb_max: vec3<f32>, viewport_w: u32, viewport_h: u32) -> bool {
+    var pixel_min = vec2<f32>(1.0e20, 1.0e20);
+    var pixel_max = vec2<f32>(-1.0e20, -1.0e20);
+    let vw = f32(viewport_w);
+    let vh = f32(viewport_h);
+    for (var corner = 0u; corner < 8u; corner += 1u) {
+        let use_max = vec3<bool>(
+            (corner & 1u) != 0u,
+            (corner & 2u) != 0u,
+            (corner & 4u) != 0u
+        );
+        let point = select(aabb_min, aabb_max, use_max);
+        let clip = params.view_projection * vec4<f32>(point, 1.0);
+        if !finite_f32(clip.w) || clip.w <= 0.001 {
+            return false;
+        }
+        let ndc = clip.xyz / clip.w;
+        if !finite_f32(ndc.x) || !finite_f32(ndc.y) || !finite_f32(ndc.z)
+            || ndc.x < -2.0 || ndc.x > 2.0 || ndc.y < -2.0 || ndc.y > 2.0
+            || ndc.z < 0.0 || ndc.z >= 1.0 {
+            return false;
+        }
+        let pixel = vec2<f32>(
+            (ndc.x * 0.5 + 0.5) * vw,
+            (0.5 - ndc.y * 0.5) * vh
+        );
+        if !finite_f32(pixel.x) || !finite_f32(pixel.y) {
+            return false;
+        }
+        pixel_min = min(pixel_min, pixel);
+        pixel_max = max(pixel_max, pixel);
+    }
+    if pixel_max.x < 0.0 || pixel_max.y < 0.0
+        || pixel_min.x >= vw || pixel_min.y >= vh {
+        return false;
+    }
+    let span = pixel_max - pixel_min;
+    return span.x < 1.0 && span.y < 1.0;
+}
+
 @compute @workgroup_size(64)
 fn cull(@builtin(global_invocation_id) id: vec3<u32>) {
     let index = id.x;
@@ -485,15 +533,26 @@ fn cull(@builtin(global_invocation_id) id: vec3<u32>) {
     }
     let command = commands[index];
     var visible = !(params.counts.y != 0u && command.draw.z == 0u);
-    for (var plane_index = 0u; plane_index < 6u; plane_index += 1u) {
-        let plane = params.planes[plane_index];
-        let support = select(command.min.xyz, command.max.xyz, plane.xyz >= vec3<f32>(0.0));
-        if (dot(plane.xyz, support) + plane.w < 0.0) {
-            visible = false;
+    if visible {
+        for (var plane_index = 0u; plane_index < 6u; plane_index += 1u) {
+            let plane = params.planes[plane_index];
+            let support = select(command.min.xyz, command.max.xyz, plane.xyz >= vec3<f32>(0.0));
+            if (dot(plane.xyz, support) + plane.w < 0.0) {
+                visible = false;
+                break;
+            }
         }
     }
-    if visible && occluded(command.min.xyz, command.max.xyz) {
-        visible = false;
+    if visible {
+        if params.hiz_info.w != 0u && params.hiz_info.z != 0u {
+            if occluded(command.min.xyz, command.max.xyz) {
+                visible = false;
+            }
+        } else if params.counts.z != 0u && params.counts.w != 0u {
+            if subpixel_culled(command.min.xyz, command.max.xyz, params.counts.z, params.counts.w) {
+                visible = false;
+            }
+        }
     }
     let index_count = select(0u, command.draw.y - command.draw.x, visible);
     let instance_count = select(0u, 1u, visible);
@@ -653,9 +712,11 @@ impl WorldGpuCull {
         count: usize,
         cull_slot: usize,
         hiz: Option<(&crate::hiz::Pyramid, [[f32; 4]; 4])>,
+        subpixel: Option<([[f32; 4]; 4], u32, u32)>,
     ) {
         let variant = usize::from(sdr_only);
         self.prepared[variant] = false;
+        let (viewport_w, viewport_h) = subpixel.map_or((0, 0), |(_, vw, vh)| (vw, vh));
         let (view_projection, hiz_info, hiz_view, hiz_view_id) =
             if let Some((pyramid, matrix)) = hiz {
                 let (width, height) = pyramid.extent();
@@ -665,6 +726,8 @@ impl WorldGpuCull {
                     pyramid.view(),
                     pyramid.view_id(),
                 )
+            } else if let Some((matrix, _, _)) = subpixel {
+                (matrix, [1, 1, 1, 0], &self.dummy_hiz_view, 0)
             } else {
                 (
                     glam::Mat4::IDENTITY.to_cols_array_2d(),
@@ -677,7 +740,7 @@ impl WorldGpuCull {
             planes: frustum,
             view_projection,
             hiz_info,
-            counts: [count as u32, u32::from(sdr_only), 0, 0],
+            counts: [count as u32, u32::from(sdr_only), viewport_w, viewport_h],
         };
 
         if self.slots.len() <= cull_slot {
@@ -3120,6 +3183,7 @@ impl GpuPage {
         sdr_only: bool,
         cull_slot: usize,
         hiz: Option<(&crate::hiz::Pyramid, [[f32; 4]; 4])>,
+        subpixel: Option<([[f32; 4]; 4], u32, u32)>,
     ) {
         if sdr_only && !list.any_sdr {
             return;
@@ -3139,6 +3203,7 @@ impl GpuPage {
                     list.cmds.len(),
                     cull_slot,
                     hiz,
+                    subpixel,
                 );
                 return;
             }

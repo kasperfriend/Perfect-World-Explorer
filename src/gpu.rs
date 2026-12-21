@@ -3382,6 +3382,7 @@ struct Renderer {
     index_capacity: u64,
     count: u32,
     depth: crate::mem_stats::TrackedGpuTexture,
+    depth_view: wgpu::TextureView,
     /// Previous-frame conservative depth pyramid for static scenery occlusion.
     hiz: Option<crate::hiz::Pyramid>,
     hiz_view_projection: Option<[[f32; 4]; 4]>,
@@ -3567,6 +3568,7 @@ pub fn ten_class_placements(t: &Terrain) -> Vec<crate::scenery_visibility::Place
 /// intermediates stay at the full window size and are resized separately.
 fn resize_world_targets(renderer: &mut Renderer, w: u32, h: u32) {
     renderer.depth = tracked_depth(&renderer.device, w, h);
+    renderer.depth_view = renderer.depth.create_view(&Default::default());
     renderer.hiz = create_world_hiz(&renderer.device, &renderer.depth, w, h);
     renderer.hiz_view_projection = None;
     renderer.reflection_cached_view = None;
@@ -4430,6 +4432,7 @@ impl Renderer {
             count,
             hiz,
             hiz_view_projection: None,
+            depth_view: d.create_view(&Default::default()),
             depth: d,
             object_mv,
             object_mv_view,
@@ -5106,12 +5109,13 @@ impl Renderer {
         cull_slot: usize,
         reflected: bool,
         hiz: Option<(&crate::hiz::Pyramid, [[f32; 4]; 4])>,
+        subpixel: Option<([[f32; 4]; 4], u32, u32)>,
     ) {
         let slot = crate::world_objects::GpuPage::world_view_slot(pass_kind);
         if world_done {
             let list = &mut world_draw_cmds[slot];
             crate::world_objects::GpuPage::prepare_world_culled(
-                device, queue, encoder, list, frustum, false, cull_slot, hiz,
+                device, queue, encoder, list, frustum, false, cull_slot, hiz, subpixel,
             );
             crate::world_objects::GpuPage::prepare_world_culled_bundles(
                 device,
@@ -5128,7 +5132,7 @@ impl Renderer {
             // compute dispatch; the draw path has the same early-out.
             if list.any_sdr {
                 crate::world_objects::GpuPage::prepare_world_culled(
-                    device, queue, encoder, list, frustum, true, cull_slot, hiz,
+                    device, queue, encoder, list, frustum, true, cull_slot, hiz, subpixel,
                 );
                 crate::world_objects::GpuPage::prepare_world_culled_bundles(
                     device,
@@ -5659,6 +5663,7 @@ impl Renderer {
             &frustum,
             1,
             false,
+            None,
             None,
         );
         self.draw_opaque(
@@ -7660,7 +7665,7 @@ impl Renderer {
         let reflect_depth = self.water.depth();
         let refraction = self.water.refraction();
         let scene_color = self.water.scene();
-        let scene_depth = self.depth.create_view(&Default::default());
+        let scene_depth = self.depth_view.clone();
         let resident_bounds = self.resident_bounds();
         // The main view's unjittered view-projection. `matrix` carries the
         // upscaler's sub-pixel jitter, and a motion vector must not: it describes
@@ -7756,7 +7761,6 @@ impl Renderer {
                 .is_some_and(|world| world.has_dynamic_occluders())
             && self.far_trees.batch_count() == 0
             && self.cloud.is_none()
-            && visible.is_empty()
             && !camera.world_effects
             && !self.modules.walker_active()
             && !self.modules.populator_active();
@@ -7781,6 +7785,7 @@ impl Renderer {
             0,
             false,
             main_hiz,
+            Some((hiz_matrix, w, h)),
         );
         self.draw_opaque(
             &mut e,
@@ -7864,12 +7869,13 @@ impl Renderer {
             true,
             reset_history,
         );
+        // Water renders after pyramid.encode(), so visible water planes do not
+        // contaminate the opaque depth pyramid used for static occlusion.
         let hiz_frame_is_static = crate::indirect_args::multi_draw(&self.device)
             && self.world_done
             && self.models.is_none()
             && self.far_trees.batch_count() == 0
             && self.cloud.is_none()
-            && visible.is_empty()
             && !camera.world_effects
             && !self.modules.walker_active()
             && !self.modules.populator_active();
@@ -8188,6 +8194,7 @@ impl Renderer {
                     batch_idx + 1,
                     true,
                     None,
+                    Some((matrix.to_cols_array_2d(), w, h)),
                 );
                 self.draw_opaque(
                     &mut re,
@@ -8270,6 +8277,7 @@ impl Renderer {
                     batch_idx + 1,
                     true,
                     None,
+                    Some((matrix.to_cols_array_2d(), w, h)),
                 );
                 self.draw_opaque(
                     &mut re,
@@ -8477,6 +8485,7 @@ impl Renderer {
                 batch_idx + 1,
                 true,
                 None,
+                Some(((matrix * flip).to_cols_array_2d(), reflection_extent.0, reflection_extent.1)),
             );
             self.draw_opaque(
                 &mut e,
