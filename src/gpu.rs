@@ -1105,7 +1105,7 @@ fn gpu_timestamp_delta_ms(start: u64, end: u64, period_ns: f64) -> Option<f64> {
 /// Raywatcher, temporal upscaler, frame-generation preparation, UI/minimap,
 /// and the finishing/present path. Samples are deliberately sparse and never
 /// wait for the GPU on the render thread.
-const GPU_FRAME_QUERY_COUNT: u32 = 15;
+const GPU_FRAME_QUERY_COUNT: u32 = 17;
 const GPU_FRAME_READBACK_SIZE: u64 = GPU_FRAME_QUERY_COUNT as u64 * 8;
 const GPU_QUERY_QUEUE_START: u32 = 0;
 const GPU_QUERY_SCENE_START: u32 = 1;
@@ -1122,6 +1122,8 @@ pub(crate) const GPU_QUERY_CANOPY_SHAFT_START: u32 = 11;
 pub(crate) const GPU_QUERY_CANOPY_SHAFT_END: u32 = 12;
 pub(crate) const GPU_QUERY_CANOPY_FOG_START: u32 = 13;
 pub(crate) const GPU_QUERY_CANOPY_FOG_END: u32 = 14;
+pub(crate) const GPU_QUERY_GODRAYS_START: u32 = 15;
+pub(crate) const GPU_QUERY_GODRAYS_END: u32 = 16;
 
 #[derive(Clone, Copy, Debug)]
 struct GpuFrameDurations {
@@ -1134,6 +1136,7 @@ struct GpuFrameDurations {
     fg_finish_ms: f64,
     canopy_shaft_ms: Option<f64>,
     canopy_fog_ms: Option<f64>,
+    godrays_ms: Option<f64>,
 }
 
 fn gpu_frame_durations(
@@ -1155,6 +1158,11 @@ fn gpu_frame_durations(
         },
         canopy_fog_ms: if timestamps[13] > timestamps[0] && timestamps[14] > timestamps[0] {
             gpu_timestamp_delta_ms(timestamps[13], timestamps[14], period_ns)
+        } else {
+            None
+        },
+        godrays_ms: if timestamps[15] > timestamps[0] && timestamps[16] > timestamps[0] {
+            gpu_timestamp_delta_ms(timestamps[15], timestamps[16], period_ns)
         } else {
             None
         },
@@ -1184,6 +1192,7 @@ struct GpuFrameProfiler {
     fg_finish_samples_ms: Vec<f64>,
     canopy_shaft_samples_ms: Vec<f64>,
     canopy_fog_samples_ms: Vec<f64>,
+    godrays_samples_ms: Vec<f64>,
     skipped_samples: u32,
     failed_samples: u32,
     since: Instant,
@@ -1245,6 +1254,7 @@ impl GpuFrameProfiler {
             fg_finish_samples_ms: Vec::with_capacity(64),
             canopy_shaft_samples_ms: Vec::with_capacity(64),
             canopy_fog_samples_ms: Vec::with_capacity(64),
+            godrays_samples_ms: Vec::with_capacity(64),
             skipped_samples: 0,
             failed_samples: 0,
             since: Instant::now(),
@@ -1282,6 +1292,9 @@ impl GpuFrameProfiler {
                     }
                     if let Some(ms) = sample.canopy_fog_ms {
                         self.canopy_fog_samples_ms.push(ms);
+                    }
+                    if let Some(ms) = sample.godrays_ms {
+                        self.godrays_samples_ms.push(ms);
                     }
                 } else {
                     self.failed_samples = self.failed_samples.saturating_add(1);
@@ -1419,6 +1432,7 @@ impl GpuFrameProfiler {
             self.fg_finish_samples_ms.sort_by(f64::total_cmp);
             self.canopy_shaft_samples_ms.sort_by(f64::total_cmp);
             self.canopy_fog_samples_ms.sort_by(f64::total_cmp);
+            self.godrays_samples_ms.sort_by(f64::total_cmp);
             let average =
                 |samples: &[f64]| samples.iter().sum::<f64>() / samples.len().max(1) as f64;
             let mut canopy_timing = String::new();
@@ -1426,7 +1440,7 @@ impl GpuFrameProfiler {
                 use std::fmt::Write;
                 write!(
                     canopy_timing,
-                    "; canopy shaft maps {:.2} avg / {:.2} p95 / {:.2} max",
+                    "; celestial visibility maps {:.2} avg / {:.2} p95 / {:.2} max",
                     average(&self.canopy_shaft_samples_ms),
                     frame_percentile(&self.canopy_shaft_samples_ms, 0.95),
                     self.canopy_shaft_samples_ms
@@ -1447,6 +1461,19 @@ impl GpuFrameProfiler {
                         .expect("non-empty after branch check"),
                 )
                 .expect("writing canopy timing diagnostic is infallible");
+            }
+            if !self.godrays_samples_ms.is_empty() {
+                use std::fmt::Write;
+                write!(
+                    canopy_timing,
+                    "; god rays march+temporal {:.2} avg / {:.2} p95 / {:.2} max",
+                    average(&self.godrays_samples_ms),
+                    frame_percentile(&self.godrays_samples_ms, 0.95),
+                    self.godrays_samples_ms
+                        .last()
+                        .expect("non-empty after branch check"),
+                )
+                .expect("writing god-ray timing diagnostic is infallible");
             }
             crate::diag!(
                 TimingFrame,
@@ -1494,6 +1521,7 @@ impl GpuFrameProfiler {
         self.fg_finish_samples_ms.clear();
         self.canopy_shaft_samples_ms.clear();
         self.canopy_fog_samples_ms.clear();
+        self.godrays_samples_ms.clear();
         self.skipped_samples = 0;
         self.failed_samples = 0;
         self.since = Instant::now();
@@ -6191,9 +6219,14 @@ impl Renderer {
             .raywatcher_gpu
             .as_ref()
             .is_some_and(|gpu| gpu.hardware_failed());
-        // Canopy shafts still need the compute BVH for their fixed light-space
-        // transmittance maps when the main transport uses DXR.
-        let skip_cpu_bvh = hardware_mode && !hardware_failed && !settings.canopy_fog_enabled;
+        // Both canopy fog and independent god rays consume the shared
+        // compute-BVH light-visibility maps, even when the main transport uses
+        // DXR. Keep the CPU BVH whenever either volumetric consumer is enabled.
+        let skip_cpu_bvh = crate::modules::raywatcher::plan::should_skip_cpu_bvh_for_hardware(
+            hardware_mode,
+            hardware_failed,
+            settings.volumetrics_active(),
+        );
         let content_hash = (active_pages_len << 16)
             ^ (self.water_batches.len() as u64)
             ^ (u64::from(skip_cpu_bvh) << 61)
@@ -6340,11 +6373,10 @@ impl Renderer {
         ) && !self.raywatcher_harvest.is_building_in_background()
         {
             use crate::modules::raywatcher::harvest::{MeshTriangle, WaterSurface};
-            // Keep a focused nearest-first real-mesh bubble around the camera
-            // (covering both on-screen and off-screen reflected buildings) with a
-            // bounded triangle budget so BLAS/BVH rebuilds stay hitch-free while
-            // moving; distant scenery beyond `detail_radius` uses compact proxies.
-            let detail_radius = view_distance.clamp(512.0, 1024.0);
+            // The shared map is a 2048-unit square; its corners lie about
+            // 1448 units from the camera. Include that diagonal in the page
+            // candidate radius while the worker retains a strict triangle cap.
+            let detail_radius = view_distance.clamp(512.0, 1448.2);
             let detail_radius_sq = detail_radius * detail_radius;
             const REAL_MESH_TRI_BUDGET: usize = 900_000;
 
@@ -6794,15 +6826,27 @@ impl Renderer {
                         state.moon_elevation,
                     );
                 crate::modules::raywatcher::frame::CelestialShafts {
-                    sun_direction: Vec3::from_array(crate::sky_celestial::direction(
-                        state.sun_elevation,
-                        state.azimuth,
-                    ))
+                    sun_direction: Vec3::from_array(
+                        crate::sky_celestial::center_direction(
+                            crate::sky_celestial::DiscKind::Sun,
+                            &state,
+                            state.night_strength,
+                        )
+                        .unwrap_or_else(|_| {
+                            crate::sky_celestial::direction(state.sun_elevation, state.azimuth)
+                        }),
+                    )
                     .normalize_or_zero(),
-                    moon_direction: Vec3::from_array(crate::sky_celestial::direction(
-                        state.moon_elevation,
-                        state.azimuth,
-                    ))
+                    moon_direction: Vec3::from_array(
+                        crate::sky_celestial::center_direction(
+                            crate::sky_celestial::DiscKind::Moon,
+                            &state,
+                            state.night_strength,
+                        )
+                        .unwrap_or_else(|_| {
+                            crate::sky_celestial::direction(state.moon_elevation, state.azimuth)
+                        }),
+                    )
                     .normalize_or_zero(),
                     sun_visible,
                     moon_visible,
@@ -16098,7 +16142,7 @@ mod gpu_timestamp_tests {
     #[test]
     fn stage_timestamps_decode_in_queue_order() {
         let timestamps = [
-            10, 30, 50, 60, 90, 100, 130, 140, 180, 210, 250, 260, 280, 300, 330,
+            10, 30, 50, 60, 90, 100, 130, 140, 180, 210, 250, 260, 280, 300, 330, 340, 360,
         ];
         let sample = gpu_frame_durations(&timestamps, 1.0).expect("valid timestamp set");
         assert_eq!(sample.queue_span_ms, 0.00024);
@@ -16110,6 +16154,7 @@ mod gpu_timestamp_tests {
         assert_eq!(sample.fg_finish_ms, 0.00004);
         assert_eq!(sample.canopy_shaft_ms, Some(0.00002));
         assert_eq!(sample.canopy_fog_ms, Some(0.00003));
+        assert_eq!(sample.godrays_ms, Some(0.00002));
     }
 
     #[test]

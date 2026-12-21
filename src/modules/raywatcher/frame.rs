@@ -594,8 +594,17 @@ pub fn tracked_celestial_light(
     };
     let sun_horizon = crate::sky_celestial::SUN_CENTER_HORIZON_RADIANS;
     if state.sun_elevation > sun_horizon {
-        let raw = crate::sky_celestial::direction(state.sun_elevation, state.azimuth);
-        let dir = Vec3::from_array(raw).normalize_or_zero();
+        let dir = Vec3::from_array(
+            crate::sky_celestial::center_direction(
+                crate::sky_celestial::DiscKind::Sun,
+                &state,
+                state.night_strength,
+            )
+            .unwrap_or_else(|_| {
+                crate::sky_celestial::direction(state.sun_elevation, state.azimuth)
+            }),
+        )
+        .normalize_or_zero();
         let elev_fade = ((state.sun_elevation - sun_horizon) / 0.14).clamp(0.0, 1.0);
         let elev_norm = ((state.sun_elevation - sun_horizon) / 0.85).clamp(0.0, 1.0);
         let noon_t = (elev_norm / 0.55).clamp(0.0, 1.0);
@@ -612,8 +621,17 @@ pub fn tracked_celestial_light(
             return (dir, sun_col, intensity, false);
         }
     } else if state.moon_elevation > 0.03 {
-        let raw = crate::sky_celestial::direction(state.moon_elevation, state.azimuth);
-        let dir = Vec3::from_array(raw).normalize_or_zero();
+        let dir = Vec3::from_array(
+            crate::sky_celestial::center_direction(
+                crate::sky_celestial::DiscKind::Moon,
+                &state,
+                state.night_strength,
+            )
+            .unwrap_or_else(|_| {
+                crate::sky_celestial::direction(state.moon_elevation, state.azimuth)
+            }),
+        )
+        .normalize_or_zero();
         let elev_fade = ((state.moon_elevation - 0.03) / 0.14).clamp(0.0, 1.0);
         // Cool silvery moonlight: casts real directional moon shadows while
         // shadowed/unlit regions stay pitch black (and daytime GI stays off).
@@ -631,8 +649,9 @@ pub fn tracked_celestial_light(
     )
 }
 
-/// Independently tracked sun/moon directions for effects that need both shafts.
-/// The moon is suppressed whenever the sun is above its horizon threshold.
+/// Independently tracked directions to the native Sun/Moon billboard centres.
+/// These include each disc's recovered template hang, rather than pointing at
+/// the top-edge anchor used to emit the sky quad.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub struct CelestialShafts {
     pub sun_direction: Vec3,
@@ -652,11 +671,12 @@ impl Default for CelestialShafts {
     }
 }
 
-/// Moon-source horizon threshold. Solar sources use the billboard-centre
-/// horizon in `sky_celestial`, derived from the native 10-unit top-edge hang.
+/// Moon-source anchor-elevation threshold from the tracked sky clock.
 pub const CELESTIAL_SHAFT_HORIZON_RADIANS: f32 = 0.03;
-pub const CELESTIAL_SHAFT_MIN_DIRECTION_Y: f32 = 0.029_995_5;
-pub const SUN_SHAFT_MIN_DIRECTION_Y: f32 = 0.099_503_72;
+/// Centre-direction numerical horizon epsilon after the native disc hang.
+pub const CELESTIAL_SHAFT_MIN_DIRECTION_Y: f32 = 0.001;
+/// Centre-direction numerical horizon epsilon after the native sun-disc hang.
+pub const SUN_SHAFT_MIN_DIRECTION_Y: f32 = 0.001;
 
 /// Resolve independently tracked shaft sources from their actual elevations.
 /// The solar term stops once the Sun's visible billboard centre has set.
@@ -698,7 +718,7 @@ pub struct FrameParams {
     /// resize.
     pub history_valid: u32,
     pub sun: Sun,
-    /// Actual ephemeris directions, not an inferred opposite-sun direction.
+    /// Native celestial billboard-centre directions, not inferred from the active light.
     pub celestial_shafts: CelestialShafts,
     /// Un-dimmed environment radiance for isotropic volumetric fog scattering.
     /// Surface ambient may be darkened independently for night-time GI/shading.

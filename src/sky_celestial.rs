@@ -277,6 +277,53 @@ fn normalize(v: [f32; 3]) -> Option<[f32; 3]> {
     }
 }
 
+fn billboard_basis(dir: [f32; 3]) -> Result<([f32; 3], [f32; 3]), CelestialError> {
+    // Match the native screen-aligned quad basis exactly: the positive Y axis
+    // supplies its horizontal reference, with an X-axis fallback at the pole.
+    let right = normalize(cross([0.0, 1.0, 0.0], dir))
+        .or_else(|| normalize(cross([1.0, 0.0, 0.0], dir)))
+        .ok_or(CelestialError::NotFinite("celestial basis"))?;
+    Ok((right, cross(dir, right)))
+}
+
+/// Direction from the world towards the visible centre of the native disc.
+///
+/// The sky direction is the native top-edge anchor, not its centre. The
+/// billboard template hangs below that anchor by the disc's half-height, so
+/// volumetric shafts must use this centre vector or originate above the disk.
+pub fn center_direction(
+    kind: DiscKind,
+    state: &SunMoon,
+    night_strength: f32,
+) -> Result<[f32; 3], CelestialError> {
+    if !state.azimuth.is_finite() || !night_strength.is_finite() {
+        return Err(CelestialError::NotFinite("celestial centre inputs"));
+    }
+    let elevation = state.elevation(kind == DiscKind::Sun);
+    if !elevation.is_finite() {
+        return Err(CelestialError::NotFinite("celestial elevation"));
+    }
+    if elevation <= 0.0 {
+        return Err(CelestialError::BelowHorizon {
+            kind: kind.name(),
+            elevation_degrees: elevation.to_degrees(),
+        });
+    }
+    let anchor = direction(elevation, state.azimuth);
+    let (_, up) = billboard_basis(anchor)?;
+    let half = match kind {
+        DiscKind::Sun => sun_half_extent(night_strength),
+        DiscKind::Moon => MOON_HALF_EXTENT,
+    };
+    let hang = template_hang(half);
+    let center = [
+        anchor[0] * DISTANCE - up[0] * hang,
+        anchor[1] * DISTANCE - up[1] * hang,
+        anchor[2] * DISTANCE - up[2] * hang,
+    ];
+    normalize(center).ok_or(CelestialError::NotFinite("celestial centre direction"))
+}
+
 /// Build the native billboard for one object.
 ///
 /// `fade` is the 0..1 ramp from [`crate::client_sun::Visibility`]; `asset_loaded`
@@ -312,13 +359,9 @@ pub fn disc(
         });
     }
     let dir = direction(elevation, state.azimuth);
-    // Screen-aligned billboard: the native path builds the quad in view space,
-    // which for a camera-anchored sky equals a basis perpendicular to the disc
-    // direction. The fallback handles an exactly vertical disc.
-    let right = normalize(cross([0.0, 1.0, 0.0], dir))
-        .or_else(|| normalize(cross([1.0, 0.0, 0.0], dir)))
-        .ok_or(CelestialError::NotFinite("celestial basis"))?;
-    let up = cross(dir, right);
+    // Use the same native billboard basis as center_direction so effects and
+    // the rendered disk cannot drift apart as the light approaches the pole.
+    let (right, up) = billboard_basis(dir)?;
     let half = match kind {
         DiscKind::Sun => sun_half_extent(night_strength),
         DiscKind::Moon => MOON_HALF_EXTENT,
@@ -486,6 +529,42 @@ mod tests {
         let moon = disc(DiscKind::Moon, &moonrise, 1.0, true, 0.0).expect("rising moon");
         assert!(emitted_point(&moon)[1].abs() < 1e-3);
         assert!(moon.center[1] < 0.0);
+    }
+
+    #[test]
+    fn center_direction_matches_native_billboard_center_for_each_disc_size() {
+        let noon = state(12.0);
+        let night = state(23.0);
+        for (kind, sky_state, night_strength) in [
+            (DiscKind::Sun, &noon, 0.0),
+            (DiscKind::Sun, &noon, 1.0),
+            (DiscKind::Moon, &night, 1.0),
+        ] {
+            let rendered = disc(kind, sky_state, 1.0, true, night_strength).unwrap();
+            let expected = normalize(rendered.center).unwrap();
+            let actual = center_direction(kind, sky_state, night_strength).unwrap();
+            for axis in 0..3 {
+                assert!((actual[axis] - expected[axis]).abs() < 1e-6);
+            }
+        }
+    }
+
+    #[test]
+    fn center_direction_accounts_for_native_sun_and_moon_template_hang() {
+        let noon = state(12.0);
+        let raw_sun = direction(noon.sun_elevation, noon.azimuth);
+        let night = state(23.0);
+        let raw_moon = direction(night.moon_elevation, night.azimuth);
+        let sun = center_direction(DiscKind::Sun, &noon, 0.0).unwrap();
+        let swollen_sun = center_direction(DiscKind::Sun, &noon, 1.0).unwrap();
+        let moon = center_direction(DiscKind::Moon, &night, 1.0).unwrap();
+        let angle = |a: [f32; 3], b: [f32; 3]| {
+            let dot = a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+            dot.clamp(-1.0, 1.0).acos()
+        };
+        assert!((angle(raw_sun, sun) - (10.0_f32 / DISTANCE).atan()).abs() < 1e-5);
+        assert!((angle(raw_moon, moon) - (20.0_f32 / DISTANCE).atan()).abs() < 1e-5);
+        assert!(angle(raw_sun, swollen_sun) > angle(raw_sun, sun));
     }
 
     #[test]
