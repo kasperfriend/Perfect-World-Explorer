@@ -1684,7 +1684,7 @@ mod tests {
         assert!(gpu::MARCH_SHADER
             .contains("let distance_softening=smoothstep(max_dist*0.15,max_dist*0.90,t)"));
         assert!(gpu::MARCH_SHADER.contains("let primary_weight=mix(0.76,0.62,softening)"));
-        assert!(gpu::MARCH_SHADER.contains("lunar_illumination*("));
+        assert!(gpu::MARCH_SHADER.contains("let moon_scattering=lunar_illumination*vis*("));
         assert_eq!(
             gpu::MARCH_SHADER
                 .matches("var static_data=vec3<f32>(0.0,0.0,0.0);")
