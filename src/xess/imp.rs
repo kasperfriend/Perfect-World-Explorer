@@ -253,7 +253,8 @@ impl XessNatives {
             false,
         )?;
         // UAV-friendly copy of the display image (same reasoning as the FSR
-        // output: no _UNORM_SRGB twins allowed on UAV resources).
+        // output: no _UNORM_SRGB twins allowed on UAV resources). It also has
+        // render-attachment usage for the one-time WGPU initialization clear.
         let output = NativeTexture2D::create(
             device,
             raw_device,
