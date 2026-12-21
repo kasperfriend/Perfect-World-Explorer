@@ -7909,7 +7909,12 @@ impl Renderer {
         if !camera.water_reflections && has_visible_complex_water {
             self.water.copy_scene_to_refraction(&mut e);
         }
-        if use_post {
+        // All production PostGpu::render calls disable screen-space fog, and
+        // `fog_scene` is the only post shader that reads `@binding(3) depth`.
+        // Skip the full-resolution Depth32Float copy (8.3 MiB @ 1080p /
+        // 33.2 MiB @ 4K per frame) unless a caller enables screen-space fog.
+        let post_reads_depth = false;
+        if use_post && post_reads_depth {
             self.water.copy_depth(&mut e, &self.depth);
         }
         self.water.blit(&mut e, scene_target);

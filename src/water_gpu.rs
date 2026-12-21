@@ -200,6 +200,14 @@ struct Targets {
     reflect_depth: crate::mem_stats::TrackedGpuTexture,
     sample_depth: crate::mem_stats::TrackedGpuTexture,
     terrain_depth: crate::mem_stats::TrackedGpuTexture,
+    reflection_view: wgpu::TextureView,
+    reflection_raw_view: wgpu::TextureView,
+    refraction_view: wgpu::TextureView,
+    refraction_raw_view: wgpu::TextureView,
+    scene_view: wgpu::TextureView,
+    scene_raw_view: wgpu::TextureView,
+    reflect_depth_view: wgpu::TextureView,
+    sample_depth_view: wgpu::TextureView,
     width: u32,
     height: u32,
     reflection_width: u32,
@@ -974,9 +982,13 @@ impl WaterGpu {
             usage: None,
             ..Default::default()
         };
-        let reflect_view = reflection.create_view(&raw_view);
-        let refract_view = refraction.create_view(&raw_view);
-        let scene_view = scene.create_view(&raw_view);
+        let reflection_view = reflection.create_view(&Default::default());
+        let reflection_raw_view = reflection.create_view(&raw_view);
+        let refraction_view = refraction.create_view(&Default::default());
+        let refraction_raw_view = refraction.create_view(&raw_view);
+        let scene_view = scene.create_view(&Default::default());
+        let scene_raw_view = scene.create_view(&raw_view);
+        let reflect_depth_view = reflect_depth.create_view(&Default::default());
         let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("water maps"),
             layout,
@@ -987,15 +999,15 @@ impl WaterGpu {
                 },
                 wgpu::BindGroupEntry {
                     binding: 1,
-                    resource: wgpu::BindingResource::TextureView(&reflect_view),
+                    resource: wgpu::BindingResource::TextureView(&reflection_raw_view),
                 },
                 wgpu::BindGroupEntry {
                     binding: 2,
-                    resource: wgpu::BindingResource::TextureView(&refract_view),
+                    resource: wgpu::BindingResource::TextureView(&refraction_raw_view),
                 },
                 wgpu::BindGroupEntry {
                     binding: 8,
-                    resource: wgpu::BindingResource::TextureView(&scene_view),
+                    resource: wgpu::BindingResource::TextureView(&scene_raw_view),
                 },
                 wgpu::BindGroupEntry {
                     binding: 3,
@@ -1026,6 +1038,14 @@ impl WaterGpu {
             reflect_depth,
             sample_depth,
             terrain_depth,
+            reflection_view,
+            reflection_raw_view,
+            refraction_view,
+            refraction_raw_view,
+            scene_view,
+            scene_raw_view,
+            reflect_depth_view,
+            sample_depth_view,
             width: w.max(1),
             height: h.max(1),
             reflection_width: rw,
@@ -1072,15 +1092,15 @@ impl WaterGpu {
             usage: None,
             ..Default::default()
         };
-        let reflect_view = self.targets.reflection.create_view(&raw_view);
-        let refract_view = self.targets.refraction.create_view(&raw_view);
-        let scene_view = self.targets.scene.create_view(&raw_view);
+        self.targets.reflection_view = self.targets.reflection.create_view(&Default::default());
+        self.targets.reflection_raw_view = self.targets.reflection.create_view(&raw_view);
+        self.targets.reflect_depth_view =
+            self.targets.reflect_depth.create_view(&Default::default());
         let normal_view = self.normal.create_view(&wgpu::TextureViewDescriptor {
             dimension: Some(wgpu::TextureViewDimension::D2Array),
             usage: None,
             ..Default::default()
         });
-        let sample_depth_view = self.targets.sample_depth.create_view(&Default::default());
         let terrain_depth_view = self.targets.terrain_depth.create_view(&Default::default());
         self.targets.bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("water maps"),
@@ -1092,15 +1112,15 @@ impl WaterGpu {
                 },
                 wgpu::BindGroupEntry {
                     binding: 1,
-                    resource: wgpu::BindingResource::TextureView(&reflect_view),
+                    resource: wgpu::BindingResource::TextureView(&self.targets.reflection_raw_view),
                 },
                 wgpu::BindGroupEntry {
                     binding: 2,
-                    resource: wgpu::BindingResource::TextureView(&refract_view),
+                    resource: wgpu::BindingResource::TextureView(&self.targets.refraction_raw_view),
                 },
                 wgpu::BindGroupEntry {
                     binding: 8,
-                    resource: wgpu::BindingResource::TextureView(&scene_view),
+                    resource: wgpu::BindingResource::TextureView(&self.targets.scene_raw_view),
                 },
                 wgpu::BindGroupEntry {
                     binding: 3,
@@ -1116,7 +1136,7 @@ impl WaterGpu {
                 },
                 wgpu::BindGroupEntry {
                     binding: 6,
-                    resource: wgpu::BindingResource::TextureView(&sample_depth_view),
+                    resource: wgpu::BindingResource::TextureView(&self.targets.sample_depth_view),
                 },
                 wgpu::BindGroupEntry {
                     binding: 7,
@@ -1144,40 +1164,22 @@ impl WaterGpu {
         );
     }
     pub fn sample_depth(&self) -> wgpu::TextureView {
-        self.targets.sample_depth.create_view(&Default::default())
+        self.targets.sample_depth_view.clone()
     }
     pub fn is_srgb(&self) -> bool {
         self.format.is_srgb()
     }
     pub fn scene(&self) -> wgpu::TextureView {
-        self.targets.scene.create_view(&Default::default())
+        self.targets.scene_view.clone()
     }
     pub fn reflection_raw(&self) -> wgpu::TextureView {
-        self.targets
-            .reflection
-            .create_view(&wgpu::TextureViewDescriptor {
-                format: Some(self.format.remove_srgb_suffix()),
-                usage: None,
-                ..Default::default()
-            })
+        self.targets.reflection_raw_view.clone()
     }
     pub fn refraction_raw(&self) -> wgpu::TextureView {
-        self.targets
-            .refraction
-            .create_view(&wgpu::TextureViewDescriptor {
-                format: Some(self.format.remove_srgb_suffix()),
-                usage: None,
-                ..Default::default()
-            })
+        self.targets.refraction_raw_view.clone()
     }
     pub fn scene_raw(&self) -> wgpu::TextureView {
-        self.targets
-            .scene
-            .create_view(&wgpu::TextureViewDescriptor {
-                format: Some(self.format.remove_srgb_suffix()),
-                usage: None,
-                ..Default::default()
-            })
+        self.targets.scene_raw_view.clone()
     }
     pub fn copy_scene_to_refraction(&self, e: &mut wgpu::CommandEncoder) {
         e.copy_texture_to_texture(
@@ -1201,17 +1203,17 @@ impl WaterGpu {
         );
     }
     pub fn reflection(&self) -> wgpu::TextureView {
-        self.targets.reflection.create_view(&Default::default())
+        self.targets.reflection_view.clone()
     }
     #[allow(dead_code)]
     pub fn refraction_texture(&self) -> &wgpu::Texture {
         &self.targets.refraction
     }
     pub fn refraction(&self) -> wgpu::TextureView {
-        self.targets.refraction.create_view(&Default::default())
+        self.targets.refraction_view.clone()
     }
     pub fn depth(&self) -> wgpu::TextureView {
-        self.targets.reflect_depth.create_view(&Default::default())
+        self.targets.reflect_depth_view.clone()
     }
     pub fn update(&self, queue: &wgpu::Queue, u: &WaterUniform) {
         let mut value = *u;

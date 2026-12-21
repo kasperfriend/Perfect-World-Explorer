@@ -933,7 +933,7 @@ pub struct WorldDrawList {
     /// GPU frustum culling of static scenery; initialized on the first capable view.
     gpu_cull: Option<WorldGpuCull>,
     /// CPU fallback visibility for adapters without multi-draw indirect support.
-    visible_cache: Vec<WorldVisibleRuns>,
+    visible_cache: std::collections::VecDeque<WorldVisibleRuns>,
 }
 
 /// These bundles target the same single-colour, Depth32Float opaque pass used by
@@ -2540,7 +2540,7 @@ pub struct GpuPage {
     rt_diag: RtPageDiag,
     /// Static placement bounds are re-tested only when this page's view changes.
     /// Separate cached visibility for ordinary and SDR-only replays.
-    visible_cache: Vec<PageVisibleRuns>,
+    visible_cache: std::collections::VecDeque<PageVisibleRuns>,
 }
 #[derive(Clone)]
 struct WorldPageMeta {
@@ -3045,7 +3045,7 @@ impl GpuPage {
             page_has_sdr: page.page_has_sdr,
             rt_triangles,
             rt_diag,
-            visible_cache: Vec::new(),
+            visible_cache: std::collections::VecDeque::new(),
         }
     }
     pub fn index_bytes_saved(&self) -> u64 {
@@ -3217,9 +3217,9 @@ impl GpuPage {
         {
             let last = list.visible_cache.len() - 1;
             if index != last {
-                let mut entry = list.visible_cache.remove(index);
+                let mut entry = list.visible_cache.remove(index).expect("cache index valid");
                 entry.stable_frames = entry.stable_frames.saturating_add(1).min(3);
-                list.visible_cache.push(entry);
+                list.visible_cache.push_back(entry);
             } else {
                 let entry = &mut list.visible_cache[index];
                 entry.stable_frames = entry.stable_frames.saturating_add(1).min(3);
@@ -3261,7 +3261,7 @@ impl GpuPage {
             }
         }
         if list.visible_cache.len() == WORLD_VISIBLE_CACHE_LIMIT {
-            list.visible_cache.remove(0);
+            list.visible_cache.pop_front();
         }
         // Compare only with the most recent preparation for this pipeline
         // variant. Returning A -> B -> A restarts the warm-up rather than
@@ -3274,7 +3274,7 @@ impl GpuPage {
             .map_or(1, |entry| {
                 next_stable_visibility(&entry.runs, &runs, entry.stable_frames)
             });
-        list.visible_cache.push(WorldVisibleRuns {
+        list.visible_cache.push_back(WorldVisibleRuns {
             frustum,
             sdr_only,
             runs,
@@ -3503,9 +3503,9 @@ impl GpuPage {
         }) {
             let last = self.visible_cache.len() - 1;
             if index != last {
-                let mut entry = self.visible_cache.remove(index);
+                let mut entry = self.visible_cache.remove(index).expect("cache index valid");
                 entry.stable_frames = entry.stable_frames.saturating_add(1).min(3);
-                self.visible_cache.push(entry);
+                self.visible_cache.push_back(entry);
             } else {
                 let entry = &mut self.visible_cache[index];
                 entry.stable_frames = entry.stable_frames.saturating_add(1).min(3);
@@ -3546,7 +3546,7 @@ impl GpuPage {
             None
         };
         if self.visible_cache.len() == PAGE_VISIBLE_CACHE_LIMIT {
-            self.visible_cache.remove(0);
+            self.visible_cache.pop_front();
         }
         // Only the most recently prepared signature for this view/variant
         // contributes to stability; older cached entries cannot satisfy the
@@ -3559,7 +3559,7 @@ impl GpuPage {
             .map_or(1, |entry| {
                 next_stable_visibility(&entry.runs, &runs, entry.stable_frames)
             });
-        self.visible_cache.push(PageVisibleRuns {
+        self.visible_cache.push_back(PageVisibleRuns {
             frustum,
             view,
             sdr_only,
@@ -3859,7 +3859,7 @@ fn world_culled_commands_from_meta(pages: &[WorldPageMeta]) -> [WorldDrawList; W
             groups,
             any_sdr,
             gpu_cull: None,
-            visible_cache: Vec::new(),
+            visible_cache: std::collections::VecDeque::new(),
         }
     };
     [
@@ -4136,7 +4136,7 @@ mod page_tests {
             groups: Vec::new(),
             any_sdr: true,
             gpu_cull: None,
-            visible_cache: Vec::new(),
+            visible_cache: std::collections::VecDeque::new(),
         };
         assert_eq!(
             world_visible_runs(&list, &frustum, false),
@@ -4218,7 +4218,7 @@ mod page_tests {
             groups: Vec::new(),
             any_sdr: true,
             gpu_cull: None,
-            visible_cache: Vec::new(),
+            visible_cache: std::collections::VecDeque::new(),
         };
         let mut runs = Vec::with_capacity(2);
         let allocation = runs.as_ptr();
