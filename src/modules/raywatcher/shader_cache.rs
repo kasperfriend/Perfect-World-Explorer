@@ -298,14 +298,18 @@ fn resolve_spirv(label: &'static str, source: &'static str) -> Option<(Arc<[u32]
 pub(super) fn prewarm_shaders(shaders: &[(&'static str, &'static str)]) {
     if shaders.len() <= 1 {
         if let Some(&(label, source)) = shaders.first() {
-            let _ = resolve_spirv(label, source);
+            // Prewarming is best-effort: resolve_spirv logs compilation errors,
+            // and create_shader_module later uses the WGSL fallback on a miss.
+            let _prewarm_result = resolve_spirv(label, source);
         }
         return;
     }
     std::thread::scope(|scope| {
         for &(label, source) in shaders {
             scope.spawn(move || {
-                let _ = resolve_spirv(label, source);
+                // The cache warm-up is a side effect; failures are logged by
+                // resolve_spirv and leave the normal WGSL path available.
+                let _prewarm_result = resolve_spirv(label, source);
             });
         }
     });
