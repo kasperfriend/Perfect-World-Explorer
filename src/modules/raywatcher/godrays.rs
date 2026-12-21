@@ -1098,6 +1098,7 @@ mod gpu {
                             }),
                             write_mask: wgpu::ColorWrites::ALL,
                         })],
+                        compilation_options: Default::default(),
                     }),
                     primitive: wgpu::PrimitiveState::default(),
                     depth_stencil: None,
