@@ -261,8 +261,11 @@ impl XessNatives {
             format.remove_srgb_suffix(),
             dxgi_output_format(format),
             display_extent,
-            d3d12_ty::D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
-            wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING,
+            d3d12_ty::D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS
+                | d3d12_ty::D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+            wgpu::TextureUsages::STORAGE_BINDING
+                | wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::RENDER_ATTACHMENT,
             D3D12_STATE_COMMON,
             true,
         )?;
@@ -317,7 +320,7 @@ impl Drop for XessUpscaler {
 impl XessUpscaler {
     pub fn new(
         device: &wgpu::Device,
-        _queue: &wgpu::Queue,
+        queue: &wgpu::Queue,
         sdk_dir: &str,
         render_extent: (u32, u32),
         display_extent: (u32, u32),
@@ -401,6 +404,7 @@ impl XessUpscaler {
                 return Err(error);
             }
         };
+        natives.output.clear_for_upscaler(device, queue);
         let ring = match NativeCommandRing::new(&raw_device, "XeSS") {
             Ok(ring) => ring,
             Err(error) => return Err(error),
