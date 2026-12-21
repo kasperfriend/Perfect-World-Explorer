@@ -14,7 +14,7 @@ use super::loader::{NgxApi, NGX_FEATURE_SUPER_SAMPLING, NGX_VERSION_API};
 use super::params::NgxParams;
 use crate::fsr::{
     dxgi_output_format, raw_dx12, FsrComposite, FsrMotionVectorPass, FsrMvParams,
-    NativeCommandRing, NativeTexture2D, D3D12_STATE_COMMON, D3D12_STATE_COPY_DEST,
+    NativeCommandRing, NativeTexture2D, native_output_composite_state, D3D12_STATE_COMMON, D3D12_STATE_COPY_DEST,
     D3D12_STATE_PIXEL_COMPUTE_READ, D3D12_STATE_RENDER_TARGET, D3D12_STATE_UNORDERED_ACCESS,
 };
 use glam::Mat4;
@@ -782,11 +782,8 @@ impl DlssUpscaler {
         };
         // The output starts in COMMON on frame 0; afterwards the restore
         // barrier below parks it in PIXEL_COMPUTE_READ.
-        let output_before = if self.frame_index == 0 {
-            D3D12_STATE_COMMON
-        } else {
-            D3D12_STATE_PIXEL_COMPUTE_READ
-        };
+        let output_composite_state = native_output_composite_state(self.frame_index);
+        let output_before = output_composite_state;
         let barriers = [
             barrier(
                 &self.natives.color.resource,
@@ -979,7 +976,7 @@ impl DlssUpscaler {
             barrier(
                 &self.natives.output.resource,
                 D3D12_STATE_UNORDERED_ACCESS,
-                D3D12_STATE_PIXEL_COMPUTE_READ,
+                output_composite_state,
             ),
         ];
         list.resource_barrier(&restore);
