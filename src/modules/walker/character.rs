@@ -10,13 +10,13 @@ use super::{
 };
 use crate::{
     ecmodel,
-    model_asset::ModelAsset,
+    model_asset::{ModelAsset, PosedMesh},
     modules::designer::{
         assembly::{
             Character as Assembly, CharacterMeshes, CharacterPose, TravelAnimation, TravelState,
         },
         assets::Assets,
-        catalog::{ArmorSlot, Class, FlightMode, Gender},
+        catalog::{class_mask_allows_id, ArmorSlot, Class, FlightMode, Gender},
         customize::CharacterDesign,
     },
 };
@@ -60,6 +60,21 @@ struct FlightActionSet {
     land: Option<usize>,
 }
 
+fn flight_model_stem(model_path: &str) -> &str {
+    match std::path::Path::new(model_path)
+        .file_stem()
+        .and_then(|name| name.to_str())
+    {
+        Some(stem) => stem,
+        None => {
+            eprintln!(
+                "[Walker] flight model path {model_path:?} has no usable file stem; trying generic action names"
+            );
+            ""
+        }
+    }
+}
+
 impl FlightActionSet {
     fn body(
         combined: &[ecmodel::CombinedAction],
@@ -70,40 +85,39 @@ impl FlightActionSet {
             FlightMode::Wing => "翅膀",
             FlightMode::FlySword | FlightMode::DoubleWheel => "飞剑",
         };
+        let named = |name: &str| resolve_action_first_base(combined, actions, name);
+        let pick = |suffixes: &[&str], generic: &[&str]| {
+            suffixes
+                .iter()
+                .find_map(|suffix| named(&format!("{prefix}{suffix}")))
+                .or_else(|| generic.iter().find_map(|suffix| named(suffix)))
+        };
         Self {
-            takeoff: find_prefixed(combined, actions, &[prefix], &["起飞_通用", "起飞"]),
-            hover: find_prefixed(combined, actions, &[prefix], &["悬停_通用", "悬停"]),
-            forward: find_prefixed(combined, actions, &[prefix], &["前进_通用", "前进"]),
-            descend_high: find_prefixed(
-                combined,
-                actions,
-                &[prefix],
+            takeoff: pick(&["起飞_通用", "起飞"], &["起飞_通用", "起飞"]),
+            hover: pick(&["悬停_通用", "悬停"], &["悬停_通用", "悬停"]),
+            forward: pick(&["前进_通用", "前进"], &["前进_通用", "前进"]),
+            descend_high: pick(
+                &["高空下降_通用", "高空下降"],
                 &["高空下降_通用", "高空下降"],
             ),
-            descend_low: find_prefixed(
-                combined,
-                actions,
-                &[prefix],
+            descend_low: pick(
+                &["低空下降_通用", "低空下降"],
                 &["低空下降_通用", "低空下降"],
             ),
-            land: find_prefixed(combined, actions, &[prefix], &["落地_通用", "落地"]),
+            land: pick(&["落地_通用", "落地"], &["落地_通用", "落地"]),
         }
     }
 
-    fn child(actions: &[ecmodel::Action], mode: FlightMode, model_path: &str) -> Self {
+    fn child(
+        combined: &[ecmodel::CombinedAction],
+        actions: &[ecmodel::Action],
+        mode: FlightMode,
+        model_path: &str,
+    ) -> Self {
         let no_combined = &[];
         match mode {
             FlightMode::Wing => {
-                let stem = match std::path::Path::new(model_path)
-                    .file_stem()
-                    .and_then(|name| name.to_str())
-                {
-                    Some(stem) => stem,
-                    None => {
-                        eprintln!("[Walker] flight model path {model_path:?} has no usable file stem; trying generic action names");
-                        ""
-                    }
-                };
+                let stem = flight_model_stem(model_path);
                 let prefixes = &[stem, ""];
                 Self {
                     takeoff: find_prefixed(
@@ -151,7 +165,31 @@ impl FlightActionSet {
                     ),
                 }
             }
-            FlightMode::FlySword | FlightMode::DoubleWheel => Self {
+            FlightMode::DoubleWheel => {
+                // Double-wheel feet rename their base clips per foot
+                // (右脚飞行 / 左脚悬停) and expose the shared combined names
+                // 飞行/悬停/起飞/降落 in the ECM action namespace.
+                let stem = flight_model_stem(model_path);
+                let base_fly = format!("{stem}飞行");
+                let base_hover = format!("{stem}悬停");
+                Self {
+                    takeoff: find_action(
+                        combined,
+                        actions,
+                        &["起飞", &base_fly, "飞剑静止", "飞剑悬停"],
+                    ),
+                    hover: find_action(combined, actions, &["悬停", &base_hover, "飞剑悬停"]),
+                    forward: find_action(combined, actions, &["飞行", &base_fly, "飞剑前进"]),
+                    descend_high: find_action(combined, actions, &["高空下降", "飞剑高空下降"]),
+                    descend_low: find_action(
+                        combined,
+                        actions,
+                        &["低空下降", "地空下降", "飞剑低空下降"],
+                    ),
+                    land: find_action(combined, actions, &["降落", "落地", "飞剑静止", "飞剑悬停"]),
+                }
+            }
+            FlightMode::FlySword => Self {
                 takeoff: find_action(no_combined, actions, &["飞剑静止", "飞剑悬停"]),
                 hover: find_action(no_combined, actions, &["飞剑悬停"]),
                 forward: find_action(no_combined, actions, &["飞剑前进"]),
@@ -213,14 +251,29 @@ impl MountActionSet {
         let resolve = |name| {
             find_action(combined, actions, &[name]).or_else(|| find_action(&[], actions, &[name]))
         };
+        let stand = resolve("站立");
+        let run = resolve("快速移动");
+        let jump_start = resolve("跳跃起").or(stand).or(run);
+        let jump_loop = resolve("跳跃循环").or(run).or(stand);
+        let land = resolve("跳跃落").or(stand).or(run);
         Self {
-            stand: resolve("站立"),
-            run: resolve("快速移动"),
-            jump_start: resolve("跳跃起"),
-            jump_loop: resolve("跳跃循环"),
-            land: resolve("跳跃落"),
+            stand,
+            run,
+            jump_start,
+            jump_loop,
+            land,
         }
     }
+}
+
+fn find_action_index(actions: &[ecmodel::Action], name: &str) -> Option<usize> {
+    actions
+        .iter()
+        .position(|action| action.name == name)
+        .or_else(|| {
+            let prefixed = format!("ex_{name}");
+            actions.iter().position(|action| action.name == prefixed)
+        })
 }
 
 fn resolve_action(
@@ -234,9 +287,24 @@ fn resolve_action(
         let [base] = combined.bases.as_slice() else {
             return None;
         };
-        return actions.iter().position(|action| action.name == base.name);
+        return find_action_index(actions, &base.name);
     }
-    actions.iter().position(|action| action.name == wanted)
+    find_action_index(actions, wanted)
+}
+
+/// Flight loops can layer a second base clip (for example a leg-kick overlay)
+/// onto the main loop. The first base is the looping body clip; play that
+/// instead of rejecting the whole flight action and falling back to bind pose.
+fn resolve_action_first_base(
+    combined: &[ecmodel::CombinedAction],
+    actions: &[ecmodel::Action],
+    wanted: &str,
+) -> Option<usize> {
+    if let Some(combined) = combined.iter().find(|action| action.name == wanted) {
+        let base = combined.bases.first()?;
+        return find_action_index(actions, &base.name);
+    }
+    find_action_index(actions, wanted)
 }
 
 fn find_action(
@@ -288,7 +356,7 @@ impl ActionSet {
         combined: &[ecmodel::CombinedAction],
         actions: &[ecmodel::Action],
     ) -> (Self, Vec<String>) {
-        let set = Self {
+        let mut set = Self {
             stand: find_action(
                 combined,
                 actions,
@@ -339,6 +407,12 @@ impl ActionSet {
             wing: FlightActionSet::body(combined, actions, FlightMode::Wing),
             sword: FlightActionSet::body(combined, actions, FlightMode::FlySword),
         };
+        // Nightshade and several newer rigs omit the dedicated `*_骑乘` jump
+        // clips. Fall back to their authored unarmed jump clips instead of
+        // forcing the bind pose (T-pose) while jumping on a mount.
+        set.ride_jump_start = set.ride_jump_start.or(set.jump_start);
+        set.ride_jump_loop = set.ride_jump_loop.or(set.jump_loop);
+        set.ride_land = set.ride_land.or(set.land);
         let mut warnings = Vec::new();
         for (name, present) in [
             ("stand", set.stand),
@@ -415,6 +489,11 @@ impl SoulsphereActionSet {
             },
         }
     }
+}
+
+struct FlightPlayback {
+    actions: FlightActionSet,
+    player: ClipPlayer,
 }
 
 #[derive(Clone, Debug)]
@@ -735,12 +814,18 @@ fn starter_loadout(class: Class) -> (u32, [u32; 4]) {
         Assassin => 26331,                    // Bonerazor (Assassin-only record)
         Psychic => 26332,                     // Lesser Soulsphere (Psychic-only record)
         Wizard | Venomancer | Cleric => 2251, // Wand
+        // Classes added after 1.5.2 have no verified PW142 starter record, so
+        // the client's own catalogue supplies the lowest compatible item.
+        Seeker | Mystic | Duskblade | Stormbringer | Technician | Edgerunner | Wildwalker
+        | Bard | BloodSpirit => 0,
     };
     // Heavy, light, and arcane armor respectively: upper, wrist, lower, foot.
     let armor = match class {
         Blademaster | Barbarian => [8451, 8535, 8456, 8459],
         Archer | Assassin => [8453, 8536, 8457, 8460],
         Wizard | Psychic | Venomancer | Cleric => [8455, 8537, 8458, 8461],
+        Seeker | Mystic | Duskblade | Stormbringer | Technician | Edgerunner | Wildwalker
+        | Bard | BloodSpirit => [0; 4],
     };
     (weapon, armor)
 }
@@ -748,69 +833,179 @@ fn starter_loadout(class: Class) -> (u32, [u32; 4]) {
 /// Deterministic Walker preview equipment selected from authentic item-level-0
 /// weapons and level-1 armor in `elements.data`. This is an Explorer loadout,
 /// not a claim to have recovered the server's new-character grant table.
+/// Deterministic Walker preview equipment selected from authentic first-level
+/// weapons and armor in the loaded client's own `elements.data` catalogue.
+/// Preferred IDs preserve the inspected PW142 loadout; other supported classes
+/// and client revisions fall back to the lowest-ID compatible native records.
+/// This is an Explorer loadout, not the server's new-character grant table.
 pub(super) fn starter_design(
     assets: &mut Assets,
     class: Class,
     gender: Gender,
 ) -> Result<CharacterDesign, String> {
-    let (weapon, armor) = starter_loadout(class);
-    let weapon_record = assets
-        .catalog
-        .weapon(weapon)
-        .ok_or_else(|| format!("starter weapon {weapon} is absent from elements.data"))?;
-    if weapon_record.item_level != 0
-        || weapon_record.required_level != 1
-        || weapon_record.class_mask & class.bit() == 0
-    {
-        return Err(format!(
-            "starter weapon {weapon} is not an allowed level-1, item-level-0 weapon for {}",
-            class.name()
-        ));
-    }
-
     let mut design = assets.default_design(class, gender)?;
-    design.equipment.weapon = weapon;
+    let (preferred_weapon, preferred_armor) = starter_loadout(class);
+
+    // Item level 0 is the preferred starter set, but a client can ship its only
+    // level-0 class weapon with a stale model, so item level 1 is the fallback.
+    let meets_weapon_rules = |item: &crate::modules::designer::catalog::WeaponItem| {
+        item.id != 0
+            && item.required_level == 1
+            && item.item_level <= 1
+            && class_mask_allows_id(item.class_mask, class.index() as u32)
+            && !item.right_model.is_empty()
+            && item.right_model != "0"
+    };
+    let mut weapon_candidates = Vec::new();
+    if let Some(item) = assets.catalog.weapon(preferred_weapon) {
+        if meets_weapon_rules(item) {
+            weapon_candidates.push(item.id);
+        }
+    }
+    let mut catalogue_weapons = assets
+        .catalog
+        .weapons
+        .iter()
+        .filter(|item| {
+            item.required_level == 1
+                && item.item_level <= 1
+                && class_mask_allows_id(item.class_mask, class.index() as u32)
+                && !item.right_model.is_empty()
+                && item.right_model != "0"
+        })
+        .map(|item| (item.item_level, item.id))
+        .collect::<Vec<_>>();
+    catalogue_weapons.sort_unstable();
+    catalogue_weapons.dedup();
+    weapon_candidates.extend(catalogue_weapons.into_iter().map(|(_, id)| id));
+    // A catalogue record can point at an ECM whose SMD action is stale; keep
+    // testing candidates until one fully loads, as the Walker otherwise spawns
+    // a character the assembler cannot build.
+    let mut validated_weapons = std::collections::HashSet::new();
+    let mut weapon_id = 0;
+    for id in weapon_candidates {
+        if !validated_weapons.insert(id) {
+            continue;
+        }
+        let Some(item) = assets.catalog.weapon(id).cloned() else {
+            continue;
+        };
+        if !meets_weapon_rules(&item) || !assets.contains(&item.right_model) {
+            continue;
+        }
+        if crate::model_asset::ModelAsset::load_tolerant_with(&item.right_model, |path| {
+            assets.read(path)
+        })
+        .is_ok()
+        {
+            weapon_id = id;
+            break;
+        }
+    }
+    design.equipment.weapon = weapon_id;
     design.equipment.fashion_mode = false;
-    for (slot, id) in [
+
+    for (index, slot) in [
         ArmorSlot::Upper,
         ArmorSlot::Wrist,
         ArmorSlot::Lower,
         ArmorSlot::Foot,
     ]
     .into_iter()
-    .zip(armor)
+    .enumerate()
     {
-        let item = assets
-            .catalog
-            .armor_item(id)
-            .ok_or_else(|| format!("starter armor {id} is absent from elements.data"))?;
-        if item.slot != slot
-            || item.required_level != 1
-            || item.item_level != 0
-            || item.class_mask & class.bit() == 0
-        {
-            return Err(format!(
-                "starter armor {id} is not allowed level-1 {} armor for {}",
-                slot.name(),
-                class.name()
-            ));
+        // Every class ships its own default outfit. Prefer that class-specific
+        // set over the shared catalogue starter items, which otherwise give
+        // many classes the same neutral armour.
+        let default_path = if assets.rig_is_hd(class, gender) {
+            assets.hd_default_armor_skin(class, gender, slot)
+        } else {
+            assets.default_armor_skin_path(class, gender, slot)
+        };
+        if default_path.as_ref().is_some_and(|path| {
+            assets
+                .read(path)
+                .ok()
+                .and_then(|bytes| crate::skin::Skin::parse(&bytes).ok())
+                .is_some()
+        }) {
+            design.equipment.set_armor(slot, 0);
+            design.equipment.set_native_default_armor(slot, true);
+            continue;
         }
-        design.equipment.set_armor(slot, id);
-        design.equipment.set_native_default_armor(slot, false);
+        let preferred_id = preferred_armor[index];
+        let mut candidates = Vec::new();
+        if preferred_id != 0 {
+            candidates.push(preferred_id);
+        }
+        let mut catalogue_armor = assets
+            .catalog
+            .starter_armors_for_class(class, slot)
+            .map(|item| item.id)
+            .collect::<Vec<_>>();
+        catalogue_armor.sort_unstable();
+        catalogue_armor.dedup();
+        candidates.extend(catalogue_armor);
+        let mut skin_paths = std::collections::HashSet::new();
+        let mut chosen = None;
+        for id in candidates {
+            let Some(item) = assets.catalog.armor_item(id).cloned() else {
+                continue;
+            };
+            if item.slot != slot
+                || item.required_level != 1
+                || item.item_level != 0
+                || !class_mask_allows_id(item.class_mask, class.index() as u32)
+                || item.realname.is_empty()
+                || item.realname == "0"
+            {
+                continue;
+            }
+            let path = if assets.rig_is_hd(class, gender) {
+                assets.hd_equipment_skin(class, gender, &item.realname, 0)
+            } else {
+                assets.equipment_skin_path(class, gender, &item.realname, 0)
+            };
+            let Some(path) = path else {
+                continue;
+            };
+            if !skin_paths.insert(path.clone()) {
+                continue;
+            }
+            if assets
+                .read(&path)
+                .ok()
+                .and_then(|bytes| crate::skin::Skin::parse(&bytes).ok())
+                .is_some()
+            {
+                chosen = Some(id);
+                break;
+            }
+        }
+        if let Some(id) = chosen {
+            design.equipment.set_armor(slot, id);
+            design.equipment.set_native_default_armor(slot, false);
+        } else {
+            design.equipment.set_armor(slot, 0);
+            design.equipment.set_native_default_armor(slot, true);
+        }
     }
+
     Ok(design)
 }
 
 pub struct Character {
     pub assembly: Assembly,
     pub posed: Posed,
+    /// Bind-pose flight meshes are uploaded once with the character so entering
+    /// flight changes only the existing buffers, never the GPU draw topology.
+    pub(super) flight_bind_meshes: Vec<Vec<PosedMesh>>,
     pub eye: Vec3,
     pub warnings: Vec<String>,
     pub gfx: CharacterGfx,
     actions: ActionSet,
     player: ClipPlayer,
-    flight_actions: FlightActionSet,
-    flight_player: Option<ClipPlayer>,
+    flight_playbacks: Vec<FlightPlayback>,
     mount_actions: MountActionSet,
     mount_player: Option<ClipPlayer>,
     soulsphere_actions: Option<SoulsphereActionSet>,
@@ -847,20 +1042,21 @@ impl Character {
                 })
             });
         let mut travel_warnings = Vec::new();
-        let (flight_actions, flight_player) = if let Some(model) = &assembly.flight {
-            let actions =
-                FlightActionSet::child(&model.asset.model.actions, model.mode, &model.model_path);
-            travel_warnings.extend(actions.warnings("flight child"));
-            let player = ClipPlayer::new(
-                &model.asset,
-                Motion::FlyHover,
-                actions.hover,
-                FLIGHT_CHANNEL,
-            )?;
-            (actions, Some(player))
-        } else {
-            (FlightActionSet::default(), None)
-        };
+        let mut flight_playbacks = Vec::new();
+        if let Some(model) = &assembly.flight {
+            for part in &model.parts {
+                let actions = FlightActionSet::child(
+                    &part.asset.descriptor.actions,
+                    &part.asset.model.actions,
+                    model.mode,
+                    &part.model_path,
+                );
+                travel_warnings.extend(actions.warnings("flight child"));
+                let player =
+                    ClipPlayer::new(&part.asset, Motion::FlyHover, actions.hover, FLIGHT_CHANNEL)?;
+                flight_playbacks.push(FlightPlayback { actions, player });
+            }
+        }
         let (mount_actions, mount_player) = if let Some(model) = &assembly.mount {
             let actions =
                 MountActionSet::new(&model.asset.descriptor.actions, &model.asset.model.actions);
@@ -900,6 +1096,40 @@ impl Character {
         } else {
             (None, None)
         };
+        // Precompute the inactive flight parts' bind meshes. The renderer keeps
+        // their draw objects alive while grounded and swaps only posed vertices
+        // when flight starts, avoiding a synchronous GPU rebuild on the toggle.
+        let flight_bind_meshes = if let Some(model) = &assembly.flight {
+            let result = (|| -> Result<Vec<Vec<PosedMesh>>, String> {
+                let mut meshes = Vec::with_capacity(model.parts.len());
+                for part in &model.parts {
+                    let mut bind_pose = crate::skeleton_pose::Pose::default();
+                    super::pose::evaluate_into(
+                        &part.asset.skeleton,
+                        &[],
+                        0.0,
+                        Mat4::IDENTITY,
+                        &mut bind_pose,
+                    )?;
+                    let mut posed = Vec::new();
+                    part.asset.meshes_from_pose_into(&bind_pose, &mut posed)?;
+                    meshes.push(posed);
+                }
+                Ok(meshes)
+            })();
+            match result {
+                Ok(meshes) => meshes,
+                Err(error) => {
+                    travel_warnings.push(format!(
+                        "Flight draw prewarm unavailable ({error}); changing flight mode will rebuild GPU resources."
+                    ));
+                    Vec::new()
+                }
+            }
+        } else {
+            Vec::new()
+        };
+
         // Animation must not feed back into the camera anchor. Keep the
         // reference head's local eye position and transform it by the final
         // body/mount placement, which still follows travel attachment height.
@@ -918,13 +1148,13 @@ impl Character {
         Ok(Self {
             assembly,
             posed,
+            flight_bind_meshes,
             eye,
             warnings,
             gfx,
             actions,
             player,
-            flight_actions,
-            flight_player,
+            flight_playbacks,
             mount_actions,
             mount_player,
             soulsphere_actions,
@@ -936,6 +1166,115 @@ impl Character {
             last_landing: 0,
             sound_commands: Vec::new(),
         })
+    }
+
+    /// Whether every flight part has a CPU bind-pose mesh ready for GPU
+    /// preloading. When true, Ground <-> Flying keeps the same draw topology.
+    pub(super) fn flight_draw_cache_ready(&self) -> bool {
+        self.assembly.flight.as_ref().is_some_and(|flight| {
+            !flight.parts.is_empty()
+                && self.flight_bind_meshes.len() == flight.parts.len()
+                && self
+                    .flight_bind_meshes
+                    .iter()
+                    .all(|meshes| !meshes.is_empty())
+        })
+    }
+
+    /// Reapply only the six native body-proportion sliders. All models,
+    /// textures, equipment and GPU resources remain intact; only the CPU pose
+    /// and existing vertex buffers are refreshed.
+    pub(super) fn apply_body_scale_design(
+        &mut self,
+        design: CharacterDesign,
+        world: Mat4,
+    ) -> Result<bool, String> {
+        let previous = self.assembly.design.clone();
+        if design == previous {
+            return Ok(false);
+        }
+
+        let mut normalized = design.clone();
+        normalized.customize.head_scale = previous.customize.head_scale;
+        normalized.customize.up_scale = previous.customize.up_scale;
+        normalized.customize.waist_scale = previous.customize.waist_scale;
+        normalized.customize.arm_width = previous.customize.arm_width;
+        normalized.customize.leg_width = previous.customize.leg_width;
+        normalized.customize.breast_scale = previous.customize.breast_scale;
+        if normalized != previous {
+            return Ok(false);
+        }
+
+        let previous_anchor = self.camera_anchor;
+        self.assembly.apply_body_scale_design(design);
+        let refresh = (|| -> Result<(), String> {
+            if let Some(head_bone) = self.head_bone {
+                let reference =
+                    self.assembly
+                        .sampled_pose(None, Mat4::IDENTITY, TravelAnimation::default())?;
+                let head = reference
+                    .body
+                    .absolute
+                    .get(head_bone)
+                    .ok_or("character head bone is outside the customized reference pose")?;
+                let anchor = head.transform_point3(Vec3::ZERO) + Vec3::Y * HEAD_EYE_OFFSET;
+                if !anchor.is_finite() {
+                    return Err("non-finite customized camera anchor".into());
+                }
+                self.camera_anchor = anchor;
+            }
+            self.refresh_pose(world)
+        })();
+
+        if let Err(error) = refresh {
+            self.assembly.apply_body_scale_design(previous);
+            self.camera_anchor = previous_anchor;
+            let _ = self.refresh_pose(world);
+            return Err(error);
+        }
+        Ok(true)
+    }
+
+    fn current_travel_animation(&self) -> TravelAnimation {
+        TravelAnimation {
+            state: self.travel,
+            mount: if self.travel == TravelState::Mounted {
+                self.mount_player.as_ref().and_then(ClipPlayer::sample)
+            } else {
+                None
+            },
+            flight: if self.travel == TravelState::Flying {
+                self.flight_playbacks
+                    .iter()
+                    .map(|playback| playback.player.sample())
+                    .collect()
+            } else {
+                Vec::new()
+            },
+            weapon: if self.travel == TravelState::Mounted {
+                None
+            } else {
+                self.soulsphere_player.as_ref().and_then(ClipPlayer::sample)
+            },
+        }
+    }
+
+    fn refresh_pose(&mut self, world: Mat4) -> Result<(), String> {
+        self.assembly.sampled_pose_into(
+            self.player.sample(),
+            world,
+            self.current_travel_animation(),
+            &mut self.posed.pose,
+        )?;
+        self.assembly
+            .meshes_from_pose_into(&self.posed.pose, &mut self.posed.meshes)?;
+        self.eye = self
+            .posed
+            .pose
+            .body
+            .model
+            .transform_point3(self.camera_anchor);
+        Ok(())
     }
 
     pub fn update(
@@ -1031,9 +1370,9 @@ impl Character {
                 }
                 if let Some(model) = &self.assembly.flight {
                     let motion = self.player.motion;
-                    let action = self.flight_actions.get(motion);
-                    if let Some(player) = &mut self.flight_player {
-                        player.set(&model.asset, motion, action, entering)?;
+                    for (part, playback) in model.parts.iter().zip(&mut self.flight_playbacks) {
+                        let action = playback.actions.get(motion);
+                        playback.player.set(&part.asset, motion, action, entering)?;
                     }
                 }
             }
@@ -1137,8 +1476,8 @@ impl Character {
             }
         }
         if travel == TravelState::Flying {
-            if let Some(player) = &mut self.flight_player {
-                player.tick(delta_ms);
+            for playback in &mut self.flight_playbacks {
+                playback.player.tick(delta_ms);
             }
         }
         if travel != TravelState::Mounted {
@@ -1156,8 +1495,8 @@ impl Character {
                 .push(SoundCommand::StopChannel(MOUNT_CHANNEL));
         }
         if travel == TravelState::Flying {
-            if let Some(player) = &mut self.flight_player {
-                self.sound_commands.extend(player.drain_sounds());
+            for playback in &mut self.flight_playbacks {
+                self.sound_commands.extend(playback.player.drain_sounds());
             }
         } else if previous == TravelState::Flying {
             self.sound_commands
@@ -1172,27 +1511,7 @@ impl Character {
                 .push(SoundCommand::StopChannel(WEAPON_CHANNEL));
         }
         let world = character_transform(body.position, facing);
-        let animation = TravelAnimation {
-            state: travel,
-            mount: if travel == TravelState::Mounted {
-                self.mount_player.as_ref().and_then(ClipPlayer::sample)
-            } else {
-                None
-            },
-            flight: if travel == TravelState::Flying {
-                self.flight_player.as_ref().and_then(ClipPlayer::sample)
-            } else {
-                None
-            },
-            weapon: if travel == TravelState::Mounted {
-                None
-            } else {
-                self.soulsphere_player.as_ref().and_then(ClipPlayer::sample)
-            },
-        };
-        let posed = evaluate_travel(&self.assembly, self.player.sample(), world, animation)?;
-        self.eye = posed.pose.body.model.transform_point3(self.camera_anchor);
-        self.posed = posed;
+        self.refresh_pose(world)?;
         Ok(())
     }
 
@@ -1338,9 +1657,9 @@ mod tests {
         Posed {
             pose: CharacterPose {
                 body,
-                face: identity(),
+                face: Some(identity()),
                 weapons: Vec::new(),
-                flight: None,
+                flight: Vec::new(),
                 mount: None,
                 travel: TravelState::Ground,
             },
@@ -1475,14 +1794,40 @@ mod tests {
         assert_eq!(mount.jump_start, Some(0));
         assert_eq!(mount.jump_loop, Some(1));
         assert_eq!(mount.land, Some(2));
+
+        // Nightshade has no dedicated *_骑乘 jump clips: fall back to the
+        // authored unarmed jump clips instead of forcing the bind pose.
+        let (fallback, _) = ActionSet::new(
+            &[],
+            &[
+                action("起跳_通用"),
+                action("跳跃空中循环_通用"),
+                action("跳跃落地_通用"),
+            ],
+        );
+        assert_eq!(fallback.ride_jump_start, Some(0));
+        assert_eq!(fallback.ride_jump_loop, Some(1));
+        assert_eq!(fallback.ride_land, Some(2));
+        let pet = MountActionSet::new(&[], &[action("站立")]);
+        assert_eq!(pet.jump_start, Some(0));
+        assert_eq!(pet.jump_loop, Some(0));
+        assert_eq!(pet.land, Some(0));
     }
 
     #[test]
     fn starter_loadout_is_nonzero_and_uses_class_specific_authentic_records() {
-        for class in Class::ALL {
+        for class in Class::ALL.into_iter().take(8) {
             let (weapon, armor) = starter_loadout(class);
             assert_ne!(weapon, 0, "{} weapon", class.name());
             assert!(armor.iter().all(|id| *id != 0), "{} armor", class.name());
+        }
+        for class in [
+            Class::Seeker,
+            Class::Mystic,
+            Class::Duskblade,
+            Class::Stormbringer,
+        ] {
+            assert_eq!(starter_loadout(class), (0, [0; 4]));
         }
         assert_eq!(starter_loadout(Class::Assassin).0, 26331);
         assert_eq!(starter_loadout(Class::Psychic).0, 26332);
@@ -1499,7 +1844,7 @@ mod tests {
         }
         let mut assets = Assets::open(element).unwrap();
         let mut count = 0;
-        for class in Class::ALL {
+        for class in Class::ALL.into_iter().take(8) {
             for gender in Gender::ALL {
                 if !class.allows(gender) {
                     continue;
@@ -1517,13 +1862,19 @@ mod tests {
                     ArmorSlot::Foot,
                 ] {
                     let id = design.equipment.armor(slot);
-                    assert_ne!(id, 0);
-                    assert!(!design.equipment.native_default_armor(slot));
-                    let item = assets.catalog.armor_item(id).unwrap();
-                    assert_eq!(item.slot, slot);
-                    assert_eq!(item.required_level, 1);
-                    assert_eq!(item.item_level, 0);
-                    assert_ne!(item.class_mask & class.bit(), 0);
+                    if id == 0 {
+                        assert!(design.equipment.native_default_armor(slot));
+                        assert!(assets
+                            .default_armor_skin_path(class, gender, slot)
+                            .is_some());
+                    } else {
+                        assert!(!design.equipment.native_default_armor(slot));
+                        let item = assets.catalog.armor_item(id).unwrap();
+                        assert_eq!(item.slot, slot);
+                        assert_eq!(item.required_level, 1);
+                        assert_eq!(item.item_level, 0);
+                        assert_ne!(item.class_mask & class.bit(), 0);
+                    }
                 }
                 count += 1;
             }
@@ -1543,8 +1894,9 @@ mod tests {
         design.equipment.set_armor(ArmorSlot::Upper, 0);
         assert!(!design.equipment.native_default_armor(ArmorSlot::Upper));
         for slot in [ArmorSlot::Wrist, ArmorSlot::Lower, ArmorSlot::Foot] {
-            assert_ne!(design.equipment.armor(slot), 0);
-            assert!(!design.equipment.native_default_armor(slot));
+            assert!(
+                design.equipment.armor(slot) != 0 || design.equipment.native_default_armor(slot)
+            );
         }
         let character = Assembly::assemble(design, &mut assets).unwrap();
         assert_eq!(character.equipment.len(), 3);
@@ -1922,13 +2274,166 @@ mod tests {
                 character.player.end,
                 character.player.speed
             );
-            assert_eq!(
-                character.flight_player.as_ref().unwrap().motion,
-                Motion::FlyHover
-            );
+            assert!(character
+                .flight_playbacks
+                .iter()
+                .all(|playback| playback.player.motion == Motion::FlyHover));
             assert_eq!(character.posed.pose.travel, TravelState::Flying);
             assert!(!character.posed.meshes.flight.is_empty());
         }
+    }
+
+    #[test]
+    #[ignore = "reads the staged client corpus; run with --ignored"]
+    fn nightshade_extended_rig_plays_double_wheel_without_body_warnings() {
+        let root = std::env::var_os("PWE_WALKER_CORPUS")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::path::PathBuf::from("U:\\PW"));
+        if !root.is_dir() {
+            crate::pck::corpus_file_absent(&root);
+            return;
+        }
+        let mut clients = std::fs::read_dir(&root)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .filter(|path| path.is_dir())
+            .collect::<Vec<_>>();
+        clients.sort();
+        let mut checked = false;
+        for client in clients {
+            let element = client.join("element");
+            if !element.join("models.pck").is_file() {
+                continue;
+            }
+            let mut assets = Assets::open(&element).unwrap();
+            if assets.catalog.flight(45971).is_none()
+                || assets
+                    .body_variants(Class::Duskblade, Gender::Male)
+                    .is_empty()
+                || !assets.contains(&Class::Duskblade.extended_body_model(Gender::Male))
+            {
+                continue;
+            }
+            let mut design = starter_design(&mut assets, Class::Duskblade, Gender::Male).unwrap();
+            design.equipment.flight = 45971;
+            let mut character = Character::load(&mut assets, design, Mat4::IDENTITY)
+                .unwrap_or_else(|error| panic!("{}: Nightshade flight: {error}", client.display()));
+            assert!(
+                character.assembly.body.skeleton.bones.len() >= 132,
+                "{}: Nightshade did not use its extended body rig",
+                client.display()
+            );
+            assert!(
+                !character
+                    .assembly
+                    .warnings
+                    .iter()
+                    .any(|warning| warning.contains("body animation unavailable")),
+                "{}: Nightshade body warnings: {:?}",
+                client.display(),
+                character.assembly.warnings
+            );
+            let flight = character.assembly.flight.as_ref().unwrap();
+            assert_eq!(
+                flight.kind,
+                crate::modules::designer::catalog::FlightKind::DoubleWheel
+            );
+            assert_eq!(flight.parts.len(), 2, "right and left wheel models");
+            assert_eq!(
+                flight.parts[0].parent_hook, "HH_左脚",
+                "native first wheel attaches to the left foot"
+            );
+            assert_eq!(
+                flight.parts[1].parent_hook, "HH_右脚",
+                "native second wheel attaches to the right foot"
+            );
+            assert!(flight
+                .parts
+                .iter()
+                .all(|part| part.child_hook == "CC_feijian"));
+            let mut body = Body::new(Vec3::new(0.0, 10.0, 0.0));
+            body.grounded = false;
+            character
+                .update(
+                    1.0 / 60.0,
+                    &body,
+                    Vec3::NEG_Z,
+                    TravelState::Flying,
+                    false,
+                    0.0,
+                )
+                .unwrap();
+            for _ in 0..40 {
+                character
+                    .update(0.25, &body, Vec3::NEG_Z, TravelState::Flying, false, 0.0)
+                    .unwrap();
+                if character.player.motion == Motion::FlyHover {
+                    break;
+                }
+            }
+            assert_eq!(character.player.motion, Motion::FlyHover);
+            assert_eq!(character.flight_playbacks.len(), 2);
+            assert!(character.flight_playbacks.iter().all(|playback| playback
+                .actions
+                .hover
+                .is_some()
+                && playback.player.motion == Motion::FlyHover));
+            assert_eq!(character.posed.meshes.flight.len(), 2);
+            assert!(character
+                .posed
+                .meshes
+                .flight
+                .iter()
+                .all(|part| !part.is_empty()));
+            for (part, part_pose) in character
+                .assembly
+                .flight
+                .as_ref()
+                .unwrap()
+                .parts
+                .iter()
+                .zip(&character.posed.pose.flight)
+            {
+                let body_hanger = crate::model_asset::hook_matrix(
+                    &character.assembly.body.skeleton,
+                    &character.posed.pose.body,
+                    part.parent_hook,
+                )
+                .unwrap();
+                let wheel_pivot = crate::model_asset::hook_matrix(
+                    &part.asset.skeleton,
+                    part_pose,
+                    part.child_hook,
+                )
+                .unwrap();
+                let hanger_point = body_hanger.transform_point3(Vec3::ZERO);
+                let wheel_point = wheel_pivot.transform_point3(Vec3::ZERO);
+                assert!(
+                    (hanger_point - wheel_point).length() < 1.0e-3,
+                    "Nightshade double-wheel {} pivot is not seated on {}: body {:?}, wheel {:?}",
+                    part.model_path,
+                    part.parent_hook,
+                    hanger_point,
+                    wheel_point
+                );
+            }
+            body.moving = true;
+            character
+                .update(0.1, &body, Vec3::NEG_Z, TravelState::Flying, false, 0.0)
+                .unwrap();
+            assert_eq!(character.player.motion, Motion::FlyForward);
+            assert!(
+                character.player.action.is_some(),
+                "Nightshade flight forward clip"
+            );
+            checked = true;
+            break;
+        }
+        assert!(
+            checked,
+            "no client with Nightshade flight 45971 was found under the corpus"
+        );
     }
 
     fn test_sound(start: u32, end: Option<u32>, once: bool, event: u64) -> ActionSound {

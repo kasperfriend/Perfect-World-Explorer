@@ -14562,10 +14562,12 @@ mod water_batch_tests {
         let range = 256.0;
         let eye = Vec3::new(120., 10000., -70.);
         let view = ::glam::camera::rh::view::look_to_mat4(eye, Vec3::NEG_Y, Vec3::Z);
-        let legacy = ::glam::camera::rh::proj::opengl::orthographic(range, -range, -range, range, 20000., 1.) * view;
-        let directx =
-            ::glam::camera::rh::proj::directx::orthographic(range, -range, -range, range, 20000., 1.)
-                * view;
+        let legacy = ::glam::camera::rh::proj::opengl::orthographic(
+            range, -range, -range, range, 20000., 1.,
+        ) * view;
+        let directx = ::glam::camera::rh::proj::directx::orthographic(
+            range, -range, -range, range, 20000., 1.,
+        ) * view;
         let sample = [
             Vec3::new(eye.x + 30., 20., eye.z + 10.),
             Vec3::new(eye.x - 30., 100., eye.z - 10.),
@@ -14583,10 +14585,15 @@ mod water_batch_tests {
             let wb = ndc(directx, *b).2;
             // Same ordering under both conventions, and the DX variant stays
             // inside the [0, 1] clip window the Greater comparison expects.
-            assert_eq!(za.total_cmp(&zb), wa.total_cmp(&wb),
-                "minimap projection must not reorder depths under Greater");
-            assert!(wa >= 0. && wa <= 1. && wb >= 0. && wb <= 1.,
-                "minimap clip window shifted out of [0, 1]");
+            assert_eq!(
+                za.total_cmp(&zb),
+                wa.total_cmp(&wb),
+                "minimap projection must not reorder depths under Greater"
+            );
+            assert!(
+                wa >= 0. && wa <= 1. && wb >= 0. && wb <= 1.,
+                "minimap clip window shifted out of [0, 1]"
+            );
         }
     }
 

@@ -4710,7 +4710,7 @@ fn draw_one(
             if upload.is_some() {
                 asset.gpu_meshes_from_pose_into(&posed.pose, &mut posed.meshes)?;
             } else {
-                posed.meshes = asset.meshes_from_pose(&posed.pose)?;
+                asset.meshes_from_pose_into(&posed.pose, &mut posed.meshes)?;
             }
             posed.meshes_ready = true;
         }
