@@ -9,8 +9,8 @@ use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Vec3, Vec4};
 #[cfg(windows)]
 use raw_window_handle::{RawWindowHandle, Win32WindowHandle};
+use ahash::{AHashMap as HashMap, AHashSet as HashSet};
 use std::{
-    collections::{HashMap, HashSet},
     sync::Arc,
     time::Instant,
 };
@@ -1896,19 +1896,19 @@ fn local_page_source_key(
     let mut page_textures: Vec<_> = texture_slots
         .iter()
         .filter(|(_, (index, _))| *index == page_index)
-        .map(|(name, (_, slot))| (name.clone(), *slot))
+        .map(|(name, (_, slot))| (name.as_str(), *slot))
         .collect();
-    page_textures.sort_by(|a, b| a.0.cmp(&b.0));
+    page_textures.sort_by(|a, b| a.0.cmp(b.0));
     key.usize(page_textures.len());
     for (name, slot) in page_textures {
-        key.slot(&name, slot);
-        if let Some(content) = t.objects.texture_key(&name) {
+        key.slot(name, slot);
+        if let Some(content) = t.objects.texture_key(name) {
             key.byte(1);
             key.bytes(&content.to_le_bytes());
         } else {
             key.byte(0);
         }
-        if let Some(image) = t.objects.texture(&name) {
+        if let Some(image) = t.objects.texture(name) {
             key.usize(image.width);
             key.usize(image.height);
         }

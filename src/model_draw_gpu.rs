@@ -294,10 +294,10 @@ pub struct Draw {
 /// compile and retain the same opaque/alpha pipelines.
 #[derive(Default)]
 pub struct ReceiverCache {
-    pipelines: std::collections::HashMap<String, std::sync::Arc<raster::Receiver>>,
+    pipelines: ahash::AHashMap<String, std::sync::Arc<raster::Receiver>>,
     frame_model_data: Vec<std::sync::Arc<crate::model_frame_gpu::FrameGlobalModelData>>,
     /// Texture arrays shared by retained draws; source Arcs prevent pointer-key reuse.
-    shared_texture_layers: std::collections::HashMap<usize, SharedTextureLayer>,
+    shared_texture_layers: ahash::AHashMap<usize, SharedTextureLayer>,
 }
 struct SharedTextureLayer {
     source: std::sync::Arc<model_texture_gpu::TrackedTexture>,
@@ -363,7 +363,7 @@ impl ReceiverCache {
         // Arc per distinct array. Drop all layer/source references once no Draw
         // retains that array, keeping region streaming from growing this cache
         // without bound.
-        let mut array_entries = std::collections::HashMap::<usize, (usize, usize)>::new();
+        let mut array_entries = ahash::AHashMap::<usize, (usize, usize)>::new();
         for shared in self.shared_texture_layers.values() {
             let identity = std::sync::Arc::as_ptr(&shared.array) as usize;
             let entry = array_entries
@@ -458,7 +458,7 @@ impl Draw {
         // `prepare` is free to drop meshes, so record which pose each surviving
         // mesh came from while the correspondence is still known.
         let pose_of: Vec<usize> = {
-            let mut lookup = std::collections::HashMap::with_capacity(poses.len());
+            let mut lookup = ahash::AHashMap::with_capacity(poses.len());
             for (index, pose) in poses.iter().enumerate() {
                 lookup.insert((pose.skin, pose.mesh), index);
             }
@@ -480,8 +480,8 @@ impl Draw {
             .collect::<Result<_, _>>()?;
         let mut textures: Vec<std::sync::Arc<model_texture_gpu::TrackedTexture>> =
             Vec::with_capacity(prepared.len());
-        let mut cache: std::collections::HashMap<[String; 2], (usize, bool)> =
-            std::collections::HashMap::new();
+        let mut cache: ahash::AHashMap<[String; 2], (usize, bool)> =
+            ahash::AHashMap::new();
         let mut loaded: Vec<(usize, bool)> = Vec::with_capacity(prepared.len());
         for m in &prepared {
             let (texture, alpha_texture) = if let Some(&index) = cache.get(&m.texture_paths) {
@@ -527,7 +527,7 @@ impl Draw {
             };
             loaded.push((texture, alpha_texture));
         }
-        let mut highlight_cache = std::collections::HashMap::<String, usize>::new();
+        let mut highlight_cache = ahash::AHashMap::<String, usize>::new();
         let mut highlights = Vec::with_capacity(prepared.len());
         for m in &prepared {
             let index = match m.face_shader.and_then(|shader| shader.highlight()) {
@@ -563,7 +563,7 @@ impl Draw {
             };
             highlights.push(index);
         }
-        let mut gloss_cache = std::collections::HashMap::<String, usize>::new();
+        let mut gloss_cache = ahash::AHashMap::<String, usize>::new();
         let mut glosses = Vec::with_capacity(prepared.len());
         for m in &prepared {
             let index = match m.face_shader.and_then(|shader| shader.gloss()) {
@@ -851,7 +851,7 @@ impl Draw {
         ));
         let mut alpha_meshes = Vec::new();
         let mut shared_skin_palettes =
-            std::collections::HashMap::<usize, std::sync::Arc<raster::SkinPaletteBuffer>>::new();
+            ahash::AHashMap::<usize, std::sync::Arc<raster::SkinPaletteBuffer>>::new();
         for index in 0..prepared.len() {
             let m = &prepared[index];
             let state = states[index];

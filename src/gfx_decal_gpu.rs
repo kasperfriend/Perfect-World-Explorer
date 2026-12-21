@@ -5,7 +5,7 @@
 //! alpha testing default off in that manager; neither is invented here.
 
 use crate::{gfx_decal, model_queue, model_texture_gpu};
-use std::collections::HashMap;
+use ahash::AHashMap as HashMap;
 use wgpu::util::DeviceExt;
 
 #[repr(C)]
