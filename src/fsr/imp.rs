@@ -715,9 +715,10 @@ impl NativeTexture2D {
     /// the output a defined initial value and drains wgpu's lazy-init tracker.
     /// The native dispatch must therefore start from RENDER_TARGET on frame 0.
     pub(crate) fn clear_for_upscaler(&self, device: &wgpu::Device, queue: &wgpu::Queue) {
-        let view = self
-            .texture
-            .create_view(&wgpu::TextureViewDescriptor::default());
+        let view = self.texture.create_view(&wgpu::TextureViewDescriptor {
+            usage: Some(wgpu::TextureUsages::RENDER_ATTACHMENT),
+            ..Default::default()
+        });
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("initialize native upscaler output"),
         });
@@ -1082,7 +1083,10 @@ impl FsrComposite {
                 0.0f32,
             ]),
         );
-        let view = source.create_view(&wgpu::TextureViewDescriptor::default());
+        let view = source.create_view(&wgpu::TextureViewDescriptor {
+            usage: Some(wgpu::TextureUsages::TEXTURE_BINDING),
+            ..Default::default()
+        });
         let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("fsr composite source"),
             layout: &self.layout,
@@ -1210,9 +1214,7 @@ impl FsrNatives {
             display_extent,
             d3d12_ty::D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS
                 | d3d12_ty::D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
-            wgpu::TextureUsages::STORAGE_BINDING
-                | wgpu::TextureUsages::TEXTURE_BINDING
-                | wgpu::TextureUsages::RENDER_ATTACHMENT,
+            wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::RENDER_ATTACHMENT,
             D3D12_STATE_COMMON,
             true,
         )?;

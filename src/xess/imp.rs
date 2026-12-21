@@ -263,9 +263,7 @@ impl XessNatives {
             display_extent,
             d3d12_ty::D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS
                 | d3d12_ty::D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
-            wgpu::TextureUsages::STORAGE_BINDING
-                | wgpu::TextureUsages::TEXTURE_BINDING
-                | wgpu::TextureUsages::RENDER_ATTACHMENT,
+            wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::RENDER_ATTACHMENT,
             D3D12_STATE_COMMON,
             true,
         )?;
