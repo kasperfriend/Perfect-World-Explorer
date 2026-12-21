@@ -284,7 +284,9 @@ fn resolve_spirv(label: &'static str, source: &'static str) -> Option<(Arc<[u32]
             Some((arc, "compiled and cached"))
         }
         Err(error) => {
-            eprintln!("[Raywatcher] {label}: SPIR-V cache compilation failed; using WGSL path: {error}");
+            eprintln!(
+                "[Raywatcher] {label}: SPIR-V cache compilation failed; using WGSL path: {error}"
+            );
             if let Ok(mut guard) = memory_cache().lock() {
                 guard.failed_wgsl_only.insert(key);
             }
