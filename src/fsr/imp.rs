@@ -2040,9 +2040,9 @@ impl FsrUpscaler {
             d3d12::ResourceBarrier::transition(resource.clone(), subresource, before, after, none)
         };
         // Keep the native D3D12 state in lockstep with wgpu's texture tracker.
-        // The imported texture begins UNINITIALIZED/COMMON, so the first
-        // composite needs FFX to restore COMMON before wgpu performs its initial
-        // transition. After that, wgpu tracks TEXTURE_BINDING as PIXEL_COMPUTE_READ.
+        // The constructor clears the imported output through WGPU, leaving it in
+        // RENDER_TARGET for the first native dispatch and marking it initialized.
+        // After the first composite, WGPU tracks TEXTURE_BINDING as PIXEL_COMPUTE_READ.
         let output_composite_state = native_output_composite_state(self.frame_index);
         let output_before = output_composite_state;
         let barriers = [
