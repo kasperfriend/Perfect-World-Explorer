@@ -484,9 +484,15 @@ mod gpu {
             quality: GodRayQuality,
         ) -> Self {
             super::super::shader_cache::prewarm_shaders(&[
-                ("raywatcher independent volumetric god-ray march", MARCH_SHADER),
+                (
+                    "raywatcher independent volumetric god-ray march",
+                    MARCH_SHADER,
+                ),
                 ("raywatcher god-ray temporal reprojection", TEMPORAL_SHADER),
-                ("raywatcher god-ray additive HDR composite", COMPOSITE_SHADER),
+                (
+                    "raywatcher god-ray additive HDR composite",
+                    COMPOSITE_SHADER,
+                ),
             ]);
             let march_module = super::super::shader_cache::create_shader_module(
                 device,
@@ -590,15 +596,16 @@ mod gpu {
                         entry_point: "godray_march",
                     })
                 });
-                let temporal =
-                    device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                        label: Some("raywatcher god-ray temporal reprojection"),
-                        layout: Some(&temporal_pipeline_layout),
-                        module: &temporal_module,
-                        entry_point: "godray_temporal",
-                    });
+                let temporal = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                    label: Some("raywatcher god-ray temporal reprojection"),
+                    layout: Some(&temporal_pipeline_layout),
+                    module: &temporal_module,
+                    entry_point: "godray_temporal",
+                });
                 (
-                    march_h.join().expect("godray march pipeline worker panicked"),
+                    march_h
+                        .join()
+                        .expect("godray march pipeline worker panicked"),
                     temporal,
                 )
             });
@@ -1505,9 +1512,18 @@ pub(crate) use gpu::GodRaysGpu;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn shader_sources() -> [(&'static str, &'static str); 3] {
     [
-        ("raywatcher independent volumetric god-ray march", gpu::MARCH_SHADER),
-        ("raywatcher god-ray temporal reprojection", gpu::TEMPORAL_SHADER),
-        ("raywatcher god-ray additive HDR composite", gpu::COMPOSITE_SHADER),
+        (
+            "raywatcher independent volumetric god-ray march",
+            gpu::MARCH_SHADER,
+        ),
+        (
+            "raywatcher god-ray temporal reprojection",
+            gpu::TEMPORAL_SHADER,
+        ),
+        (
+            "raywatcher god-ray additive HDR composite",
+            gpu::COMPOSITE_SHADER,
+        ),
     ]
 }
 
@@ -1612,9 +1628,10 @@ mod tests {
         assert!(gpu::MARCH_SHADER.contains("p.scattering.z"));
         assert!(gpu::MARCH_SHADER.contains("p.scattering.w"));
         assert!(gpu::MARCH_SHADER.contains("smoothstep(d.y-0.5,d.y+1.0,sample_depth)"));
-        assert!(gpu::MARCH_SHADER.contains("smoothstep(blocker_depth-0.5,blocker_depth+1.0,sample_depth)"));
+        assert!(gpu::MARCH_SHADER
+            .contains("smoothstep(blocker_depth-0.5,blocker_depth+1.0,sample_depth)"));
         assert!(gpu::MARCH_SHADER.contains("fn static_tap_visibility("));
-        
+
         assert!(!gpu::MARCH_SHADER.contains("diagonal_disagreement"));
         assert!(!gpu::MARCH_SHADER.contains("for(var y=-1;y<=1;y=y+1)"));
         assert!(!gpu::MARCH_SHADER.contains("lowest<=1e-4"));
@@ -1636,16 +1653,11 @@ mod tests {
         assert!(!gpu::MARCH_SHADER.contains("lowest<=1e-4"));
         assert!(!gpu::MARCH_SHADER.contains("mix(filtered_average,nearest"));
 
-
         assert!(
             !gpu::MARCH_SHADER.contains("diagonal_disagreement"),
             "visibility filtering uses the stable local range without a checkerboard penalty"
         );
 
-
-
-        
-        
         assert!(gpu::MARCH_SHADER.contains("hg(sun_cos,0.68)"));
         assert!(gpu::MARCH_SHADER.contains("hg(sun_cos,0.45)"));
         assert!(gpu::MARCH_SHADER.contains("hg(moon_cos,0.72)"));
@@ -1712,7 +1724,7 @@ mod tests {
             .contains("if(all(full==half)){return vec4<f32>(textureLoad(rays,pixel,0).rgb,0.0);}"));
         assert!(gpu::COMPOSITE_SHADER.contains("exp(-0.5*dot(offset,offset))"));
         assert!(gpu::COMPOSITE_SHADER.contains("let base=vec2<i32>(round(pos));"));
-        
+
         assert!(gpu::TEMPORAL_SHADER
             .contains("let relative_change=length(current.rgb-old_unclamped.rgb)"));
         assert!(gpu::TEMPORAL_SHADER.contains("if(clip.w>1e-5)"));
