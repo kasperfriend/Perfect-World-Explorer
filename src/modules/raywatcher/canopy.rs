@@ -774,7 +774,9 @@ mod gpu {
                     cache: None,
                 });
                 (
-                    sun_h.join().expect("canopy sun shaft pipeline worker panicked"),
+                    sun_h
+                        .join()
+                        .expect("canopy sun shaft pipeline worker panicked"),
                     moon,
                 )
             });

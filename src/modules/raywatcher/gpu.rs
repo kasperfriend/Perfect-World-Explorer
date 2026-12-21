@@ -3671,7 +3671,9 @@ impl Pipelines {
             });
             (
                 trace_handle.join().expect("trace pipeline worker panicked"),
-                temporal_handle.join().expect("temporal pipeline worker panicked"),
+                temporal_handle
+                    .join()
+                    .expect("temporal pipeline worker panicked"),
                 atrous,
             )
         });

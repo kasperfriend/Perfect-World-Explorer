@@ -603,8 +603,8 @@ mod gpu {
                     layout: Some(&temporal_pipeline_layout),
                     module: &temporal_module,
                     entry_point: Some("godray_temporal"),
-                        compilation_options: Default::default(),
-                        cache: None,
+                    compilation_options: Default::default(),
+                    cache: None,
                 });
                 (
                     march_h
