@@ -1631,10 +1631,17 @@ impl TexturePool {
         alpha: bool,
     ) {
         let size = texture.size();
-        let bytes = (size.width as u64)
-            .saturating_mul(size.height as u64)
-            .saturating_mul(size.depth_or_array_layers as u64)
-            .saturating_mul(4);
+        // Account for actual GPU format (BC1/BC2/BC3 vs RGBA8) and mip chain
+        // instead of assuming uncompressed 4 B/px RGBA8, which overcounted
+        // BC1 by ~8x and BC2/BC3 by ~4x and evicted deduplicated textures early.
+        let bytes = crate::mem_stats::texture_allocation_bytes(
+            texture.format(),
+            size.width,
+            size.height,
+            size.depth_or_array_layers,
+            texture.mip_level_count(),
+            texture.sample_count(),
+        );
         if bytes == 0 || bytes > MODEL_TEXTURE_POOL_BUDGET {
             return;
         }
