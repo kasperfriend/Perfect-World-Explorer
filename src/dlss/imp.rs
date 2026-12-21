@@ -13,9 +13,10 @@
 use super::loader::{NgxApi, NGX_FEATURE_SUPER_SAMPLING, NGX_VERSION_API};
 use super::params::NgxParams;
 use crate::fsr::{
-    dxgi_output_format, raw_dx12, FsrComposite, FsrMotionVectorPass, FsrMvParams,
-    NativeCommandRing, NativeTexture2D, native_output_composite_state, D3D12_STATE_COMMON, D3D12_STATE_COPY_DEST,
-    D3D12_STATE_PIXEL_COMPUTE_READ, D3D12_STATE_RENDER_TARGET, D3D12_STATE_UNORDERED_ACCESS,
+    dxgi_output_format, native_output_composite_state, raw_dx12, D3D12_STATE_COMMON,
+    D3D12_STATE_COPY_DEST, D3D12_STATE_PIXEL_COMPUTE_READ, D3D12_STATE_RENDER_TARGET,
+    D3D12_STATE_UNORDERED_ACCESS, FsrComposite, FsrMotionVectorPass, FsrMvParams,
+    NativeCommandRing, NativeTexture2D,
 };
 use glam::Mat4;
 use std::ffi::c_void;
