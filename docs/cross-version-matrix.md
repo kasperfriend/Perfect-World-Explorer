@@ -40,8 +40,140 @@ A dash means that file was not staged in the measured corpus, **not** that the
 reader fails on it. `elements.data`/`tasks.data` rows are the revisions declared
 in their headers. For `elements.data`, the displayed version is the low 16-bit
 revision (for example, v27); the full header word also carries a separate family
-marker. The Librarian and Character Designer report that revision honestly,
-then read the v27 layout and stop on anything else.
+marker. Walker's Character Designer reads the native v27 layout, dedicated
+v7/v156/v159 layouts, and schema-driven layouts for selected revisions through
+v190. The Librarian's own record-table reader remains v27-only. Every bundled
+Character Designer layout is exercised against a synthetic fixture. The
+Walker diagnostic corpus now includes real client files for v10/v12/v13/v70/
+v85/v127, v159 and v268-v585.
+
+Three new raw binaries validate additional list encodings and catalogue fields:
+
+- **v268:** all 337 sections, including TALK_PROC, consumed to exact EOF. This
+  client uses size-prefixed uncompressed lists; each list's serialized record
+  stride is read from the file rather than assumed from the schema. The sample
+  check covers the first, middle and last IDs in Walker's weapon, armor,
+  fashion, face, flight, mount, NPC, monster and class tables.
+- **v402:** all 403 fixed tables plus TALK_PROC consumed to exact EOF. The file
+  uses MPPC-compressed record lists after two exporter control segments. The
+  first, middle and last entries in each of Walker's catalogue tables were
+  decoded, and each decoded ID matched the six-byte compressed-list index
+  (688 sampled records).
+- **v585:** all 437 fixed list blocks plus TALK_PROC consumed to exact EOF.
+  This is also MPPC, but its exporter control payload differs from v402. Walker
+  decodes only the catalogue tables whose field layouts were checked against
+  this raw file; the remaining lists are skipped using their compressed index
+  sizes and payload lengths, not guessed record strides. The key-table sample
+  verifies the decoded IDs in the 18 selected catalogue tables (54 sampled records). This
+  is a verified Walker catalogue subset, not a claim that the entire v585
+  DataTranslator schema is bundled.
+
+The newly supplied **v10 raw binary** is now verified end to end. Its 119
+count-prefixed sections, including the variable `TALK_PROC` section, consume
+the file to exact EOF (18,385,362 bytes). The walk contains 3,325 `TALK_PROC`
+entries, 13 `SKILLTOME_SUB_TYPE` rows (68-byte records) after the Special20
+block, and 2 `NPC_WAR_TOWERBUILD_SERVICE` rows (148-byte records) after the
+Special100 block. The selected catalogue tables produce 1,544 weapons, 1,124
+armor pieces, 163 fashion items, 117 face textures, 78 face shapes, 138 hair
+entries, 247 flight entries and 45 mounts; the class table contains IDs 0–7.
+The v10 diagnostic's catalogue counts are therefore backed by a raw-file walk,
+not just a synthetic schema fixture. The raw file SHA-256 is
+`25cb1e09e5518012eac6c7aa635d963dad6348ff9b0d6ab0736cc615c6f938f7`.
+
+The older v12 and v70 raw binaries also pass full walks to exact EOF. They
+contain the same two serialized arrays after special blocks: 68-byte
+`SKILLTOME_SUB_TYPE` rows and 148-byte `NPC_WAR_TOWERBUILD_SERVICE` rows.
+v70 has two structural candidates for the same numeric revision; the names-only
+candidate has no explicit field mappings, so the parser selects the field-rich
+candidate and continues to reject disagreements between equally informative
+candidates. v159 remains a previously verified complete catalogue.
+The newly supplied raw files have now been walked directly, not merely
+fingerprinted. The v13, v85 and v127 CountOnly layouts are each revision-
+specific (119, 169 and 197 tables); all three files consume exactly to EOF,
+including their special blocks and variable TALK_PROC sections. The fresh
+v268 file also passes its dedicated SizedLists layout: all 337 blocks and its
+TALK_PROC section consume exactly to EOF. Its TALK_PROC begins at byte
+89,761,802 and ends at byte 93,089,502; there are no trailing bytes.
+
+The uploaded v340 file has no bundled table-field schema, but its self-
+describing SizedLists framing is now independently verified. After the
+994,547-byte initial header payload, the file contains 382 unique list blocks
+with IDs 1..383 (only ID 59 is absent), 95,912 rows and 3 empty lists. Two
+interleaved exporter controls are handled: 0xAB7689DD with a 15-byte payload
+and trailing timestamp, and 0xEE35679F with an 81-byte payload. The terminal
+TALK_PROC contains 3,411 entries and consumes the final 3,325,560 bytes to
+exact EOF (103,555,171 bytes total). Table IDs, row counts and strides are
+now observed from the stream itself; no field offsets have been inferred.
+
+The uploaded v531 file's MPPC directory framing is also independently verified.
+After the 1,237,473-byte header payload and two exporter controls
+(0xAB7689DD: 15 bytes plus timestamp; 0xEE35679F: 80 bytes), Walker's
+self-describing directory walk finds 419 list blocks, 106,113 indexed rows,
+7 empty lists and 16,550,914 packed payload bytes. For every list, the sum of
+the six-byte index entries' packed sizes equals the list's declared payload
+length. Its terminal TALK_PROC contains 3,422 entries and consumes the final
+3,346,396 bytes to exact EOF (21,774,912 bytes total). The MPPC payloads are
+not decompressed by this structural probe; table field layouts and catalogue
+IDs remain unverified.
+
+The v340 and v531 probes are deliberately separate from catalogue parsing.
+They validate the actual self-describing list directory, recognized control
+blocks, TALK_PROC structure and exact EOF, but never enable catalogue fields,
+item masks, or character class IDs. Revisions without independently verified
+field mappings remain reported as unsupported rather than guessed.
+
+The v340 IDs were also compared against v268's measured marker-to-table-index
+relationship (v268 marker = table index + 1). On that conditional comparison,
+only 74 of the 336 overlapping IDs retain the same record stride; 262 differ,
+and v340 adds 46 IDs beyond the v268 range. Equal stride is not proof of equal
+field meanings, but this mismatch demonstrates that copying v268 record
+offsets into v340 would be unsafe. v531's 419 MPPC blocks also differ from
+v402's 403 and v585's 437; its index/payload stream is checked independently
+rather than borrowing another revision's table ordering.
+
+
+### Additional raw files supplied for direct validation
+
+The six uploads were checked against their actual little-endian header words,
+SHA-256 digests and raw structure. v13/v85/v127/v268 are complete table walks
+to exact EOF. v340/v531 are complete self-describing directory/TALK_PROC walks
+to exact EOF, without claiming catalogue field validation.
+
+| Header revision | Bytes | SHA-256 | Available schema / framing |
+|---:|---:|---|---|
+| v13 (0x3000000d) | 20,469,000 | 3bbfe401ac3b362d3771cb6fadd427207c59a026b9f39e0853e4ed1f5acfea99 | CountOnly, 119 tables; exact EOF |
+| v85 (0x30000055) | 40,052,722 | 800de7fce3361cd9f10523e0d39f9a33c4500bed60b3d2671cadeff85f901399 | CountOnly, 169 tables; exact EOF |
+| v127 (0x3000007f) | 48,765,563 | 030bf3dc462e05c3100609977fecbed1e360c76ef5aa64200792b8635f10e6b3 | CountOnly, 197 tables; exact EOF |
+| v268 (0x3000010c) | 93,089,502 | 968da6f89938908b3dc509883e339821afd4fb77c0b8aa462a8919e181d329d2 | SizedLists, 337 tables; exact EOF |
+| v340 (0x30000154) | 103,555,171 | d4a78c1eb0833fb4b81345f99150a38e018411f7e694c36930da060bf2181efa | 382 self-describing SizedLists blocks; exact EOF; fields unknown |
+| v531 (0x30000213) | 21,774,912 | 25373fdf90f8098d6f3ee6b42fc1277e9fb6673511da76c3c3db1a536f4e3388 | 419 MPPC directory blocks; exact EOF; rows not decompressed |
+
+The v13/v85/v127 layouts are not interchangeable despite sharing the older
+count-prefixed framing. Their own table ordering, record sizes, special blocks
+and TALK_PROC positions are selected by each revision's schema. For v340 and
+v531, the complete list-directory stream is now verified, but the underlying
+field schemas and decoded row values remain deliberately unavailable.
+
+### Walker catalogue results from the 12-client diagnostics
+
+These are the records actually exposed by Walker's Character Designer in the supplied diagnostic corpus. They compare catalogue growth but do not replace raw-binary validation of table layouts. The executable identities are mostly unverified; the `elements.data` revision is the reliable data label.
+
+| `elements.data` | Weapons | Armor | Fashion | Face textures | Face shapes | Hair | Flights | Mounts | Class IDs read |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| v10 | 1,544 | 1,124 | 163 | 117 | 78 | 138 | 247 | 45 | 0–7 |
+| v12 | 1,622 | 1,292 | 207 | 117 | 78 | 138 | 297 | 50 | 0–7 |
+| v13 | 1,622 | 1,292 | 207 | 117 | 78 | 138 | 297 | 50 | 0–7 |
+| v70 | 2,321 | 2,160 | 1,958 | 358 | 78 | 340 | 574 | 108 | 0–9 |
+| v85 | 2,327 | 2,196 | 2,074 | 364 | 78 | 348 | 624 | 111 | 0–9 |
+| v127 | 2,611 | 2,509 | 2,474 | 426 | 157 | 402 | 1,010 | 132 | 0–11 |
+| v159 | 2,742 | 2,532 | 2,714 | 458 | 157 | 435 | 1,114 | 175 | 0–11 |
+| v268 | 2,888 | 2,661 | 3,473 | 573 | 157 | 567 | 1,400 | 268 | 0–13 |
+| v340 | — | — | — | — | — | — | — | — | no readable class table |
+| v402 | 3,028 | 2,723 | 4,056 | 687 | 157 | 685 | 1,923 | 381 | 0–14 |
+| v531 | — | — | — | — | — | — | — | — | no readable class table |
+| v585 | 3,114 | 2,812 | 4,338 | 789 | 162 | 773 | 1,989 | 397 | 0–16 |
+
+A dash means that the Character Designer could not extract a catalogue for that revision, not that the client contains zero such assets. v340 and v531 have no bundled Walker schema; their model diagnostics independently confirm that the 22 mapped legacy body combinations can still spawn. Class IDs above 11 are catalogue metadata only and do not establish working player rigs.
 
 ### Package revisions
 
@@ -401,10 +533,11 @@ mislabelled as an unsupported version.
 - **`elementclient.exe` version resources** identify 1.4.2 exactly. The 1.5.2
   binary has no `RT_VERSION` resource at all, so it is reported as an unverified
   build with its hash rather than assigned a version.
-- **Interface limits are not versions.** Elements/tasks data above v27 are
-  reported with their version and the sections that need the v27 layout stop
-  there; that is a viewer limitation, and the matrix says so rather than
-  pretending the file is unreadable.
+- **Interface limits are not versions.** Elements-data revisions not
+  represented by a bundled schema remain named and their catalog-dependent
+  sections stop; `tasks.data` beyond its separately supported header remains
+  unparsed. That is a viewer limitation, not evidence that the client file is
+  unreadable.
 
 ## Map matrix (`matrix-maps`, 18 November 2026)
 
