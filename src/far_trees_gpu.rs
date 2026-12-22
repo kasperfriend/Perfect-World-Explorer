@@ -2035,7 +2035,7 @@ impl FarTrees {
         encoder: &mut wgpu::CommandEncoder,
         frustum: [[f32; 4]; 6],
     ) {
-        let Some((camera, scale, bounds, _)) = self.last_resident_update else {
+        let Some((camera, scale, bounds, _)) = self.last_resident_update[0] else {
             return;
         };
         self.update_resident_lods(queue, encoder, camera, scale, bounds, frustum);
