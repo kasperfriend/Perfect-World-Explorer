@@ -8618,9 +8618,6 @@ impl Renderer {
                 fog_color: frame.fog_color,
                 lod: [0., 1., 0., 0.],
             };
-            if !frame_commands.is_empty() {
-                self.queue.submit(frame_commands.drain(..));
-            }
             self.queue
                 .write_buffer(&self.reflected_uniform, 0, bytemuck::bytes_of(&reflected));
             let reflection_extent = self.water.reflection_extent();
@@ -8638,7 +8635,7 @@ impl Renderer {
             // water plane and advance tree LOD boundaries sooner to avoid
             // spending main-view geometry on half-resolution targets.
             let reflection_camera = [camera.pos.x, 2. * plane - camera.pos.y, camera.pos.z];
-            self.far_trees.update_resident_lods(
+            self.far_trees.update_resident_lods_for_view(
                 &self.queue,
                 &mut e,
                 reflection_camera,
@@ -8647,6 +8644,7 @@ impl Renderer {
                     * 0.7,
                 resident_bounds,
                 reflection_frustum,
+                true,
             );
             Self::prepare_opaque_culling(
                 &self.device,
@@ -8759,7 +8757,7 @@ impl Renderer {
                 self.reflection_cached_view = Some(reflection_view_key);
                 self.reflection_cached_plane = reflection_plane_key;
             }
-            self.queue.submit(Some(e.finish()));
+            frame_commands.push(e.finish());
         }
         if let Some(e) = simple_encoder {
             frame_commands.push(e.finish());
