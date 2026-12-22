@@ -1198,12 +1198,76 @@ struct GpuFrameProfiler {
     since: Instant,
 }
 
+struct UncapturedErrorEntry {
+    suppressed: u64,
+    last_reported: Instant,
+    preview: String,
+}
+
+#[derive(Default)]
+struct UncapturedErrorDeduper {
+    entries: std::collections::HashMap<u64, UncapturedErrorEntry>,
+}
+
+impl UncapturedErrorDeduper {
+    const MAX_KEYS: usize = 64;
+    const REPEAT_INTERVAL: std::time::Duration = std::time::Duration::from_secs(10);
+    const REPEAT_COUNT: u64 = 100;
+
+    fn record(&mut self, error_text: &str, now: Instant) -> Option<String> {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        error_text.hash(&mut hasher);
+        let key = hasher.finish();
+        if let Some(entry) = self.entries.get_mut(&key) {
+            entry.suppressed = entry.suppressed.saturating_add(1);
+            if entry.suppressed >= Self::REPEAT_COUNT
+                || now.duration_since(entry.last_reported) >= Self::REPEAT_INTERVAL
+            {
+                let count = entry.suppressed;
+                entry.suppressed = 0;
+                entry.last_reported = now;
+                return Some(format!(
+                    "[WGPU] UNCAPTURED ERROR (suppressed {count} repeated occurrence(s)): {}",
+                    entry.preview
+                ));
+            }
+            return None;
+        }
+        if self.entries.len() >= Self::MAX_KEYS {
+            if let Some(oldest_key) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, entry)| entry.last_reported)
+                .map(|(&k, _)| k)
+            {
+                self.entries.remove(&oldest_key);
+            }
+        }
+        let preview = error_text.chars().take(160).collect::<String>();
+        self.entries.insert(
+            key,
+            UncapturedErrorEntry {
+                suppressed: 0,
+                last_reported: now,
+                preview,
+            },
+        );
+        Some(format!("[WGPU] UNCAPTURED ERROR {error_text}"))
+    }
+}
+
+fn supports_encoder_timestamps(features: wgpu::Features) -> bool {
+    features
+        .contains(wgpu::Features::TIMESTAMP_QUERY | wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS)
+}
+
 impl GpuFrameProfiler {
     const SLOT_COUNT: usize = 4;
     const SAMPLE_EVERY: u64 = 4;
 
     fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> Option<Self> {
-        if !device.features().contains(wgpu::Features::TIMESTAMP_QUERY) {
+        if !supports_encoder_timestamps(device.features()) {
             return None;
         }
         let (completed_tx, completed_rx) = std::sync::mpsc::channel();
@@ -9888,6 +9952,7 @@ async fn adapter(
                     | wgpu::Features::empty()
                     | wgpu::Features::INDIRECT_FIRST_INSTANCE
                     | wgpu::Features::TIMESTAMP_QUERY
+                    | wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS
                     | wgpu::Features::PIPELINE_CACHE),
             required_limits,
             experimental_features: wgpu::ExperimentalFeatures::disabled(),
@@ -9905,10 +9970,17 @@ async fn adapter(
         eprintln!("{msg}");
         crate::diagnostics::session(msg);
     });
-    d.on_uncaptured_error(std::sync::Arc::new(|error| {
-        let msg = format!("[WGPU] UNCAPTURED ERROR {error:?}");
-        eprintln!("{msg}");
-        crate::diagnostics::session(msg);
+    let error_deduper =
+        std::sync::Arc::new(std::sync::Mutex::new(UncapturedErrorDeduper::default()));
+    d.on_uncaptured_error(std::sync::Arc::new(move |error| {
+        let raw = format!("{error:?}");
+        let mut deduper = error_deduper
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(msg) = deduper.record(&raw, Instant::now()) {
+            eprintln!("{msg}");
+            crate::diagnostics::session(msg);
+        }
     }));
 
     Ok((a, d, q))
@@ -10166,7 +10238,7 @@ pub fn run(
     if gpu_frame_profiler.is_none() {
         crate::diag!(
             TimingFrame,
-            "GPU timestamp queries unavailable on this adapter; CPU frame timings remain active"
+            "GPU encoder timestamp queries unavailable on this adapter (requires TIMESTAMP_QUERY and TIMESTAMP_QUERY_INSIDE_ENCODERS); CPU frame timings remain active"
         );
     }
     memory_monitor.sample();
@@ -10451,11 +10523,8 @@ pub fn run(
     let mut element_dir = t.element.clone();
     let (mut request_tx, mut result_rx) = start_world_streamer(t, vegetation_authored_mips)?;
     let egui_ctx = egui::Context::default();
-    // Prevent stuck drag-text-selection across static labels/headings while
-    // keeping TextEdit inputs fully selectable and copyable.
-    egui_ctx.all_styles_mut(|style| {
-        style.interaction.selectable_labels = false;
-    });
+    // Keep egui label text selectable/copyable; stuck drags when leaving the
+    // window are prevented by forwarding WindowEvent::CursorLeft below.
     let mut egui_tessellation_cache = EguiTessellationCache::default();
     // The interface is drawn with egui's built-in Latin faces, and a zone name,
     // an item name or a message straight out of the client is Chinese. Without
@@ -16236,5 +16305,60 @@ mod raywatcher_canopy_lifecycle_tests {
             invalidation < retention_check,
             "Canopy must be invalidated before deciding whether GPU state can be dropped"
         );
+    }
+}
+
+#[cfg(test)]
+mod gpu_profiler_and_error_tests {
+    use super::{supports_encoder_timestamps, UncapturedErrorDeduper};
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn encoder_timestamps_require_both_timestamp_features() {
+        assert!(!supports_encoder_timestamps(wgpu::Features::empty()));
+        assert!(!supports_encoder_timestamps(
+            wgpu::Features::TIMESTAMP_QUERY
+        ));
+        assert!(!supports_encoder_timestamps(
+            wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS
+        ));
+        assert!(supports_encoder_timestamps(
+            wgpu::Features::TIMESTAMP_QUERY | wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS
+        ));
+    }
+
+    #[test]
+    fn uncaptured_error_deduper_suppresses_repeats_and_reports_summary() {
+        let mut deduper = UncapturedErrorDeduper::default();
+        let start = Instant::now();
+        let first = deduper.record("Validation Error A", start);
+        assert!(first
+            .as_deref()
+            .unwrap_or("")
+            .contains("Validation Error A"));
+
+        for _ in 0..99 {
+            assert!(deduper.record("Validation Error A", start).is_none());
+        }
+        let summary = deduper.record("Validation Error A", start);
+        assert!(
+            summary
+                .as_deref()
+                .unwrap_or("")
+                .contains("suppressed 100 repeated occurrence(s)"),
+            "expected summary after repeat threshold, got {summary:?}"
+        );
+
+        let distinct = deduper.record("Validation Error B", start);
+        assert!(distinct
+            .as_deref()
+            .unwrap_or("")
+            .contains("Validation Error B"));
+
+        let after_interval = deduper.record("Validation Error A", start + Duration::from_secs(11));
+        assert!(after_interval
+            .as_deref()
+            .unwrap_or("")
+            .contains("suppressed 1 repeated occurrence(s)"));
     }
 }
