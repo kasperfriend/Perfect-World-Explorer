@@ -112,26 +112,37 @@ impl TextureStager {
             // Upload straight from the caller's slice with zero extra copy.
             queue.write_buffer(&self.buffer, offset, data);
         } else {
-            let copy_rows = |dst: &mut [u8]| {
+            const ZERO_PAD: [u8; wgpu::COPY_BYTES_PER_ROW_ALIGNMENT as usize] =
+                [0u8; wgpu::COPY_BYTES_PER_ROW_ALIGNMENT as usize];
+            if let Some(mut view) = wgpu::BufferSize::new(padded_size as u64)
+                .and_then(|size| queue.write_buffer_with(&self.buffer, offset, size))
+            {
+                let mut dst = view.slice(..);
                 for layer in 0..depth {
                     for row in 0..rows_per_image {
                         let source = layer * source_layer + row * bytes_per_row;
                         let destination = layer * padded_layer + row * padded_row;
                         let row_end = destination + bytes_per_row;
                         let padded_end = destination + padded_row;
-                        dst[destination..row_end]
+                        dst.slice(destination..row_end)
                             .copy_from_slice(&data[source..source + bytes_per_row]);
-                        dst[row_end..padded_end].fill(0);
+                        dst.slice(row_end..padded_end)
+                            .copy_from_slice(&ZERO_PAD[..padded_end - row_end]);
                     }
                 }
-            };
-            if let Some(mut view) = wgpu::BufferSize::new(padded_size as u64)
-                .and_then(|size| queue.write_buffer_with(&self.buffer, offset, size))
-            {
-                copy_rows(&mut *view);
             } else {
                 self.scratch.resize(padded_size, 0);
-                copy_rows(&mut self.scratch);
+                for layer in 0..depth {
+                    for row in 0..rows_per_image {
+                        let source = layer * source_layer + row * bytes_per_row;
+                        let destination = layer * padded_layer + row * padded_row;
+                        let row_end = destination + bytes_per_row;
+                        let padded_end = destination + padded_row;
+                        self.scratch[destination..row_end]
+                            .copy_from_slice(&data[source..source + bytes_per_row]);
+                        self.scratch[row_end..padded_end].fill(0);
+                    }
+                }
                 queue.write_buffer(&self.buffer, offset, &self.scratch);
             }
         }
