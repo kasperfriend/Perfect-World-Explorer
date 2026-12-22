@@ -1103,14 +1103,17 @@ impl Draw {
         // Bounds and candidates are compared exactly (including float bit
         // patterns), so a cache hit cannot hide a light-selection change.
         let bounds_key = [bounds.min.map(f32::to_bits), bounds.max.map(f32::to_bits)];
-        {
+        if self.cluster_lighting_bounds.get() == Some(bounds_key) {
             let cached = self.cluster_lighting_candidates.borrow();
+            if cached.is_empty() && candidates.is_empty() {
+                return Ok(());
+            }
             let same_candidates = cached.len() == candidates.len()
                 && cached
                     .iter()
                     .zip(candidates)
                     .all(|(left, right)| bytemuck::bytes_of(left) == bytemuck::bytes_of(right));
-            if self.cluster_lighting_bounds.get() == Some(bounds_key) && same_candidates {
+            if same_candidates {
                 return Ok(());
             }
         }

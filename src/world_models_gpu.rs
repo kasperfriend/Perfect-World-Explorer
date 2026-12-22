@@ -3740,8 +3740,10 @@ impl World {
                 let sample = slots[representative]
                     .interpolated_sample
                     .map(|(action, time)| (action, f32::from_bits(time)));
+                let timing_enabled =
+                    crate::diagnostics::enabled(crate::diagnostics::Channel::TimingFrame);
                 let staged_before = timing.model_staged_upload_ms;
-                let prepare_started = std::time::Instant::now();
+                let prepare_started = timing_enabled.then(std::time::Instant::now);
                 let outcome = draw_one(
                     device,
                     queue,
@@ -3759,9 +3761,11 @@ impl World {
                     upload.as_mut(),
                     &mut timing.model_staged_upload_ms,
                 );
-                let elapsed_ms = prepare_started.elapsed().as_secs_f64() * 1000.0;
-                let staged_ms = timing.model_staged_upload_ms - staged_before;
-                timing.model_prepare_ms += (elapsed_ms - staged_ms).max(0.0);
+                if let Some(started) = prepare_started {
+                    let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+                    let staged_ms = timing.model_staged_upload_ms - staged_before;
+                    timing.model_prepare_ms += (elapsed_ms - staged_ms).max(0.0);
+                }
                 if slots[representative].draw_generation != previous_generation {
                     alpha_changed = true;
                 }
@@ -3889,8 +3893,10 @@ impl World {
             let sample = slot
                 .interpolated_sample
                 .map(|(action, time)| (action, f32::from_bits(time)));
+            let timing_enabled =
+                crate::diagnostics::enabled(crate::diagnostics::Channel::TimingFrame);
             let staged_before = timing.model_staged_upload_ms;
-            let prepare_started = std::time::Instant::now();
+            let prepare_started = timing_enabled.then(std::time::Instant::now);
             let outcome = draw_one(
                 device,
                 queue,
@@ -3908,9 +3914,11 @@ impl World {
                 upload.as_mut(),
                 &mut timing.model_staged_upload_ms,
             );
-            let elapsed_ms = prepare_started.elapsed().as_secs_f64() * 1000.0;
-            let staged_ms = timing.model_staged_upload_ms - staged_before;
-            timing.model_prepare_ms += (elapsed_ms - staged_ms).max(0.0);
+            if let Some(started) = prepare_started {
+                let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+                let staged_ms = timing.model_staged_upload_ms - staged_before;
+                timing.model_prepare_ms += (elapsed_ms - staged_ms).max(0.0);
+            }
             if slot.draw_generation != previous_generation {
                 alpha_changed = true;
             }
@@ -4773,9 +4781,13 @@ fn draw_one(
             slot.geometry_dirty = false;
             slot.vertex_fog = Some(f.vertex_fog);
         } else if let Some(upload) = upload.as_deref_mut() {
-            let upload_started = std::time::Instant::now();
-            draw.update_constants_staged(upload, asset, f)?;
-            *staged_upload_ms += upload_started.elapsed().as_secs_f64() * 1000.0;
+            if crate::diagnostics::enabled(crate::diagnostics::Channel::TimingFrame) {
+                let upload_started = std::time::Instant::now();
+                draw.update_constants_staged(upload, asset, f)?;
+                *staged_upload_ms += upload_started.elapsed().as_secs_f64() * 1000.0;
+            } else {
+                draw.update_constants_staged(upload, asset, f)?;
+            }
         } else {
             draw.update_constants(queue, asset, f)?;
         }

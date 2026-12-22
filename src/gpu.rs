@@ -232,6 +232,7 @@ struct EguiTessellationCache {
     size_in_pixels: [u32; 2],
     consecutive_misses: u8,
     bypass_frames_left: u8,
+    bypass_window_frames: u8,
     hits: u64,
     misses: u64,
     bypass_frames: u64,
@@ -264,6 +265,7 @@ impl EguiTessellationCache {
         if unchanged {
             self.hits = self.hits.saturating_add(1);
             self.consecutive_misses = 0;
+            self.bypass_window_frames = EGUI_MISS_BYPASS_FRAMES;
             self.report_if_due();
             return &self.jobs;
         }
@@ -272,11 +274,14 @@ impl EguiTessellationCache {
         if !force_refresh && !bypass_compare {
             self.consecutive_misses = self.consecutive_misses.saturating_add(1);
             if self.consecutive_misses >= EGUI_MISS_BYPASS_AFTER {
-                self.bypass_frames_left = EGUI_MISS_BYPASS_FRAMES;
+                let window = self.bypass_window_frames.max(EGUI_MISS_BYPASS_FRAMES);
+                self.bypass_frames_left = window;
+                self.bypass_window_frames = window.saturating_mul(2).min(240);
                 self.consecutive_misses = 0;
             }
         } else if !bypass_compare {
             self.consecutive_misses = 0;
+            self.bypass_window_frames = EGUI_MISS_BYPASS_FRAMES;
         }
 
         if bypass_compare {
@@ -3391,8 +3396,10 @@ struct Renderer {
     world_spacing: f32,
     uniform: crate::mem_stats::TrackedGpuBuffer,
     reflected_uniform: crate::mem_stats::TrackedGpuBuffer,
+    refraction_uniform: crate::mem_stats::TrackedGpuBuffer,
     bind: wgpu::BindGroup,
     reflected_bind: wgpu::BindGroup,
+    refraction_bind: wgpu::BindGroup,
     water: crate::water_gpu::WaterGpu,
     simple_water: crate::simple_water_gpu::SimpleWaterGpu,
     shore: Option<crate::shore_gpu::ShoreGpu>,
@@ -3803,6 +3810,31 @@ impl Renderer {
             }),
             crate::mem_stats::Category::Other,
         );
+        let refraction_uniform = crate::mem_stats::TrackedGpuBuffer::new(
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("refraction camera"),
+                contents: bytemuck::bytes_of(&Uniform {
+                    matrix: Mat4::IDENTITY.to_cols_array_2d(),
+                    direction: [0., 0., -1., 0.],
+                    clip: [0.; 4],
+                    bounds: [0.; 4],
+                    tree_bounds: [0.; 4],
+                    sun: [-0.32, 0.82, 0.46, 0.],
+                    light: [0.55, 0.45, 1., 1.],
+                    region_ambient: [0.; 4],
+                    region_diffuse: [0.; 4],
+                    region_direction: [0.; 4],
+                    grass_eye: [0.; 4],
+                    grass_wind: [0.; 4],
+                    grass_history: [[0.; 4]; 80],
+                    fog_range: [0.; 4],
+                    fog_color: [0.; 4],
+                    lod: [0., 1., 0., 0.],
+                }),
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            }),
+            crate::mem_stats::Category::Other,
+        );
         let atlas = crate::mem_stats::TrackedGpuTexture::estimated(
             device.create_texture(&wgpu::TextureDescriptor {
                 label: Some("world material atlas with grass mips"),
@@ -3895,6 +3927,24 @@ impl Renderer {
                 wgpu::BindGroupEntry {
                     binding: 0,
                     resource: reflected_uniform.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::Sampler(&sampler),
+                },
+            ],
+        });
+        let refraction_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("refraction world bindings"),
+            layout: &layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: refraction_uniform.as_entire_binding(),
                 },
                 wgpu::BindGroupEntry {
                     binding: 1,
@@ -4474,8 +4524,10 @@ impl Renderer {
             shared,
             uniform,
             reflected_uniform,
+            refraction_uniform,
             bind,
             reflected_bind,
+            refraction_bind,
             post,
             water,
             simple_water,
@@ -7848,8 +7900,15 @@ impl Renderer {
         // When there is no mirrored scene view, camera uniforms are stable for
         // every command buffer in this frame. Collect the main scene, water
         // surfaces, shoreline and post chain and submit them together.
-        let defer_frame_submit =
-            ui_test() || !camera.water_reflections || visible.iter().all(|batch| batch.simple);
+        let complex_water_count = visible.iter().filter(|batch| !batch.simple).count();
+        let defer_frame_submit = ui_test()
+            || !camera.water_reflections
+            || complex_water_count == 0
+            || (complex_water_count == 1
+                && visible
+                    .iter()
+                    .find(|batch| !batch.simple)
+                    .is_some_and(|batch| camera.pos.y > batch.height));
 
         // The main depth is copied into the water's `terrain_depth` for the edge
         // reconstruction, which only the water surface reads (and only when it is
@@ -8267,8 +8326,11 @@ impl Renderer {
                 );
                 refracted.fog_range = pass_fog.range();
                 refracted.fog_color = pass_fog.color4();
-                self.queue
-                    .write_buffer(&self.reflected_uniform, 0, bytemuck::bytes_of(&refracted));
+                self.queue.write_buffer(
+                    &self.refraction_uniform,
+                    0,
+                    bytemuck::bytes_of(&refracted),
+                );
                 let water_is_srgb = self.water.is_srgb();
                 let linear = |x: f32| -> f64 {
                     let x = x.clamp(0., 1.);
@@ -8282,16 +8344,10 @@ impl Renderer {
                     }
                 };
                 let fog = camera.underwater_fog.color;
+                // Main pass already populated far_trees LOD args for this exact
+                // camera position, LOD scale, resident bounds, and a superset
+                // frustum; the refraction scissor/clip plane discard the rest.
                 let mut re = self.device.create_command_encoder(&Default::default());
-                self.far_trees.update_resident_lods(
-                    &self.queue,
-                    &mut re,
-                    camera.pos.to_array(),
-                    self.detail.tree_lod_scale
-                        * lod_scale(self.detail.scenery_quality, Class::Trees),
-                    resident_bounds,
-                    refraction_frustum,
-                );
                 Self::prepare_opaque_culling(
                     &self.device,
                     &self.queue,
@@ -8315,7 +8371,7 @@ impl Renderer {
                     "underwater refraction",
                     &refraction,
                     &reflect_depth,
-                    &self.reflected_bind,
+                    &self.refraction_bind,
                     true,
                     false,
                     // Queued as `refracted = normal`: the main matrix, so the
@@ -8359,7 +8415,7 @@ impl Renderer {
                     &self.water_far_terrain_runs,
                     &self.water_terrain_runs,
                 );
-                self.queue.submit(Some(re.finish()));
+                frame_commands.push(re.finish());
             } else {
                 // Client 0x7cca50 renders the sky and the scene above this
                 // water height into its refraction target, using air fog.
@@ -8556,6 +8612,9 @@ impl Renderer {
                 fog_color: frame.fog_color,
                 lod: [0., 1., 0., 0.],
             };
+            if !frame_commands.is_empty() {
+                self.queue.submit(frame_commands.drain(..));
+            }
             self.queue
                 .write_buffer(&self.reflected_uniform, 0, bytemuck::bytes_of(&reflected));
             let reflection_extent = self.water.reflection_extent();
