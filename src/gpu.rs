@@ -10451,6 +10451,11 @@ pub fn run(
     let mut element_dir = t.element.clone();
     let (mut request_tx, mut result_rx) = start_world_streamer(t, vegetation_authored_mips)?;
     let egui_ctx = egui::Context::default();
+    // Prevent stuck drag-text-selection across static labels/headings while
+    // keeping TextEdit inputs fully selectable and copyable.
+    egui_ctx.all_styles_mut(|style| {
+        style.interaction.selectable_labels = false;
+    });
     let mut egui_tessellation_cache = EguiTessellationCache::default();
     // The interface is drawn with egui's built-in Latin faces, and a zone name,
     // an item name or a message straight out of the client is Chinese. Without
@@ -10727,7 +10732,7 @@ pub fn run(
                 }
                 // egui must receive focus changes even while the menu is closed;
                 // otherwise it believes the window is unfocused and ignores clicks.
-                if menu_page.is_open() || matches!(event,WindowEvent::Focused(_) | WindowEvent::MouseInput{state:ElementState::Released,..}) {
+                if menu_page.is_open() || matches!(event,WindowEvent::Focused(_) | WindowEvent::CursorLeft{..} | WindowEvent::MouseInput{state:ElementState::Released,..}) {
                     let response=egui_state.on_window_event(&window,&event);
                     if menu_page.is_open() && (response.consumed || matches!(event,WindowEvent::KeyboardInput{..})) && !matches!(event, WindowEvent::RedrawRequested | WindowEvent::Resized(_) | WindowEvent::CloseRequested | WindowEvent::Focused(_)) {return;}
                 }
