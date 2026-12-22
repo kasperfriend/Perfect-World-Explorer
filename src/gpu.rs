@@ -10588,10 +10588,10 @@ pub fn run(
     let mut element_dir = t.element.clone();
     let (mut request_tx, mut result_rx) = start_world_streamer(t, vegetation_authored_mips)?;
     let egui_ctx = egui::Context::default();
-    // Prevent stuck drag-text-selection across static labels/headings while
-    // keeping TextEdit inputs fully selectable and copyable.
+    // Keep individual labels and TextEdit inputs selectable/copyable while
+    // disabling egui's glitchy cross-widget drag selection.
     egui_ctx.all_styles_mut(|style| {
-        style.interaction.selectable_labels = false;
+        style.interaction.selectable_labels = true;
         style.interaction.multi_widget_text_select = false;
     });
     let mut egui_tessellation_cache = EguiTessellationCache::default();
