@@ -86,8 +86,24 @@ fn write_persisted_stamp(path: &Path, stamp: VerifiedPagesStamp) {
     buf[20..52].copy_from_slice(&stamp.3);
     let sidecar = verified_sidecar_path(path);
     let tmp = sidecar.with_extension("verified.tmp");
-    if fs::write(&tmp, &buf).is_ok() {
-        let _ = fs::rename(&tmp, &sidecar);
+    if let Err(error) = fs::write(&tmp, &buf) {
+        eprintln!(
+            "[TerrainCache] could not write verified stamp {}: {error}",
+            tmp.display()
+        );
+        return;
+    }
+    if let Err(error) = fs::rename(&tmp, &sidecar) {
+        eprintln!(
+            "[TerrainCache] could not publish verified stamp {}: {error}",
+            sidecar.display()
+        );
+        if let Err(rm_err) = fs::remove_file(&tmp) {
+            eprintln!(
+                "[TerrainCache] could not clean up temp stamp {}: {rm_err}",
+                tmp.display()
+            );
+        }
     }
 }
 
