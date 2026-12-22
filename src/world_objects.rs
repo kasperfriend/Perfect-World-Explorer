@@ -1402,7 +1402,6 @@ impl Builder {
             page_max: [f32::NEG_INFINITY; 3],
             page_has_sdr: false,
             rt_triangles: None,
-            rt_triangles: None,
         }
         .finish()
     }
@@ -4552,7 +4551,6 @@ mod page_tests {
             page_max: [f32::NEG_INFINITY; 3],
             page_has_sdr: false,
             rt_triangles: None,
-            rt_triangles: None,
         }
         .finish();
         assert_eq!(page.mips.len(), 7);
@@ -4582,7 +4580,6 @@ mod page_tests {
             page_min: [f32::INFINITY; 3],
             page_max: [f32::NEG_INFINITY; 3],
             page_has_sdr: false,
-            rt_triangles: None,
             rt_triangles: None,
         }
         .finish();
@@ -4616,7 +4613,6 @@ mod page_tests {
             page_min: [f32::INFINITY; 3],
             page_max: [f32::NEG_INFINITY; 3],
             page_has_sdr: false,
-            rt_triangles: None,
             rt_triangles: None,
         }
         .finish();
