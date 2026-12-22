@@ -619,6 +619,7 @@ impl Reader {
             page_min,
             page_max,
             page_has_sdr,
+            rt_triangles: None,
         };
         self.next_page += 1;
         Ok(page)
@@ -780,6 +781,7 @@ mod tests {
             page_min: [f32::INFINITY; 3],
             page_max: [f32::NEG_INFINITY; 3],
             page_has_sdr: false,
+            rt_triangles: None,
         }
         .finish();
         let mut page = page;

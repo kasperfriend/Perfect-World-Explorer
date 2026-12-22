@@ -1015,10 +1015,30 @@ pub struct Page {
     pub page_min: [f32; 3],
     pub page_max: [f32; 3],
     pub page_has_sdr: bool,
+    /// Optional Raywatcher triangles pre-extracted off the render thread.
+    pub rt_triangles: Option<(Arc<[RtMeshTriangle]>, RtPageDiag)>,
 }
 impl Page {
     /// Encode all atlas levels off the render thread. RGBA remains owned until
     /// CPU ray-tracing albedo extraction has consumed the original pixels.
+    /// Extract Raywatcher triangles off the render thread when this page owns
+    /// its RGBA atlas (shared-atlas pages still extract lazily from the owner).
+    pub fn prepare_rt_triangles(&mut self) {
+        if self.rt_triangles.is_some() || self.shared_atlas.is_some() || self.atlas.is_empty() {
+            return;
+        }
+        let atlas_h = self.atlas.len() / (SIDE * 4);
+        let (tris, diag) = extract_rt_triangles(
+            &self.vertices,
+            &self.indices,
+            &self.atlas,
+            SIDE,
+            atlas_h,
+            false,
+        );
+        self.rt_triangles = Some((tris.into(), diag));
+    }
+
     pub fn prepare_compressed_atlas(&mut self) -> Result<(), String> {
         if self.compressed_atlas.is_some() {
             return Ok(());
@@ -1381,6 +1401,8 @@ impl Builder {
             page_min: [f32::INFINITY; 3],
             page_max: [f32::NEG_INFINITY; 3],
             page_has_sdr: false,
+            rt_triangles: None,
+            rt_triangles: None,
         }
         .finish()
     }
@@ -1558,6 +1580,7 @@ fn emit_page(
     if let Err(error) = page.prepare_compressed_atlas() {
         eprintln!("Whole-world atlas BC compression unavailable; using RGBA8: {error}");
     }
+    page.prepare_rt_triangles();
     if let Some(compressed) = &page.compressed_atlas {
         *atlas_compressed_bytes += compressed.total_bytes;
         match compressed.format {
@@ -1642,11 +1665,30 @@ fn run(
                 }
                 valid = false;
             }
-            for index in 0..reader.page_count() {
-                match reader.read_page(index) {
-                    Ok(page) => {
-                        if page.shared_atlas.is_some_and(|source| source >= index) {
-                            eprintln!("Whole-world cache rejected: forward/shared atlas reference at page {index}");
+            let total_pages = reader.page_count();
+            let prep_workers = std::thread::available_parallelism()
+                .map(|n| n.get().clamp(1, 8))
+                .unwrap_or(1);
+            let mut next_index = 0usize;
+            while next_index < total_pages && valid {
+                let batch_end = (next_index + prep_workers).min(total_pages);
+                let mut batch = Vec::with_capacity(batch_end - next_index);
+                for index in next_index..batch_end {
+                    match reader.read_page(index) {
+                        Ok(page) => {
+                            if page.shared_atlas.is_some_and(|source| source >= index) {
+                                eprintln!("Whole-world cache rejected: forward/shared atlas reference at page {index}");
+                                reader.invalidate();
+                                if !send_message(tx, Message::CacheInvalid, "cache invalidation") {
+                                    return Ok(());
+                                }
+                                valid = false;
+                                break;
+                            }
+                            batch.push(page);
+                        }
+                        Err(error) => {
+                            eprintln!("Whole-world cache rejected at page {index}: {error}");
                             reader.invalidate();
                             if !send_message(tx, Message::CacheInvalid, "cache invalidation") {
                                 return Ok(());
@@ -1654,34 +1696,46 @@ fn run(
                             valid = false;
                             break;
                         }
-                        metadata.push(WorldPageMeta::from_page(&page));
-                        let mut page = page;
-                        if let Err(error) = page.prepare_compressed_atlas() {
-                            eprintln!("Cached whole-world atlas BC compression unavailable; using RGBA8: {error}");
-                        }
-                        if let Some(compressed) = &page.compressed_atlas {
-                            atlas_compressed_bytes += compressed.total_bytes;
-                            match compressed.format {
-                                crate::scenery_bc::AtlasFormat::Bc1 => atlas_bc1_pages += 1,
-                                crate::scenery_bc::AtlasFormat::Bc3 => atlas_bc3_pages += 1,
-                            }
-                        } else if !page.atlas.is_empty() {
-                            atlas_fallback_bytes += atlas_mip_bytes(page.used_height);
-                        }
-                        page.placements = Vec::new();
-                        page.bounds = Vec::new();
-                        if !send_message(tx, Message::Page(page), "cached page upload") {
-                            return Ok(());
-                        }
                     }
-                    Err(error) => {
-                        eprintln!("Whole-world cache rejected at page {index}: {error}");
-                        reader.invalidate();
-                        if !send_message(tx, Message::CacheInvalid, "cache invalidation") {
-                            return Ok(());
+                }
+                if !valid {
+                    break;
+                }
+                next_index = batch_end;
+                // Prepare BC atlas fallback and Raywatcher RT triangles in
+                // parallel across CPU cores so the render thread only uploads.
+                if batch.len() > 1 {
+                    std::thread::scope(|scope| {
+                        for page in &mut batch {
+                            scope.spawn(move || {
+                                if let Err(error) = page.prepare_compressed_atlas() {
+                                    eprintln!("Cached whole-world atlas BC compression unavailable; using RGBA8: {error}");
+                                }
+                                page.prepare_rt_triangles();
+                            });
                         }
-                        valid = false;
-                        break;
+                    });
+                } else if let Some(page) = batch.first_mut() {
+                    if let Err(error) = page.prepare_compressed_atlas() {
+                        eprintln!("Cached whole-world atlas BC compression unavailable; using RGBA8: {error}");
+                    }
+                    page.prepare_rt_triangles();
+                }
+                for mut page in batch {
+                    metadata.push(WorldPageMeta::from_page(&page));
+                    if let Some(compressed) = &page.compressed_atlas {
+                        atlas_compressed_bytes += compressed.total_bytes;
+                        match compressed.format {
+                            crate::scenery_bc::AtlasFormat::Bc1 => atlas_bc1_pages += 1,
+                            crate::scenery_bc::AtlasFormat::Bc3 => atlas_bc3_pages += 1,
+                        }
+                    } else if !page.atlas.is_empty() {
+                        atlas_fallback_bytes += atlas_mip_bytes(page.used_height);
+                    }
+                    page.placements = Vec::new();
+                    page.bounds = Vec::new();
+                    if !send_message(tx, Message::Page(page), "cached page upload") {
+                        return Ok(());
                     }
                 }
             }
@@ -2953,27 +3007,30 @@ impl GpuPage {
         atlas_allocation: std::sync::Arc<crate::mem_stats::Allocation>,
     ) -> Self {
         use wgpu::util::DeviceExt;
-        let (rt_vec, rt_diag) = if !page.atlas.is_empty() {
+        let (rt_triangles, rt_diag) = if let Some(precomputed) = page.rt_triangles.take() {
+            precomputed
+        } else if !page.atlas.is_empty() {
             let atlas_h = page.atlas.len() / (SIDE * 4);
-            extract_rt_triangles(
+            let (rt_vec, rt_diag) = extract_rt_triangles(
                 &page.vertices,
                 &page.indices,
                 &page.atlas,
                 SIDE,
                 atlas_h,
                 false,
-            )
+            );
+            (rt_vec.into(), rt_diag)
         } else {
-            extract_rt_triangles(
+            let (rt_vec, rt_diag) = extract_rt_triangles(
                 &page.vertices,
                 &page.indices,
                 &atlas_thumb.2,
                 atlas_thumb.0,
                 atlas_thumb.1,
                 true,
-            )
+            );
+            (rt_vec.into(), rt_diag)
         };
-        let rt_triangles: Arc<[RtMeshTriangle]> = rt_vec.into();
         if atlas_thumb.2.is_empty() && !page.atlas.is_empty() {
             let saved = page.atlas.len();
             atlas_thumb = Arc::new((SIDE, page.used_height, std::mem::take(&mut page.atlas)));
@@ -4494,6 +4551,8 @@ mod page_tests {
             page_min: [f32::INFINITY; 3],
             page_max: [f32::NEG_INFINITY; 3],
             page_has_sdr: false,
+            rt_triangles: None,
+            rt_triangles: None,
         }
         .finish();
         assert_eq!(page.mips.len(), 7);
@@ -4523,6 +4582,8 @@ mod page_tests {
             page_min: [f32::INFINITY; 3],
             page_max: [f32::NEG_INFINITY; 3],
             page_has_sdr: false,
+            rt_triangles: None,
+            rt_triangles: None,
         }
         .finish();
         assert_eq!(page.atlas.len(), SIDE * rows * 4);
@@ -4555,6 +4616,8 @@ mod page_tests {
             page_min: [f32::INFINITY; 3],
             page_max: [f32::NEG_INFINITY; 3],
             page_has_sdr: false,
+            rt_triangles: None,
+            rt_triangles: None,
         }
         .finish();
         assert_eq!(page.atlas.len(), SIDE * rows * 4);
