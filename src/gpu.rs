@@ -8343,10 +8343,16 @@ impl Renderer {
                     }
                 };
                 let fog = camera.underwater_fog.color;
-                // Main pass already populated far_trees LOD args for this exact
-                // camera position, LOD scale, resident bounds, and a superset
-                // frustum; the refraction scissor/clip plane discard the rest.
                 let mut re = self.device.create_command_encoder(&Default::default());
+                self.far_trees.update_resident_lods(
+                    &self.queue,
+                    &mut re,
+                    camera.pos.to_array(),
+                    self.detail.tree_lod_scale
+                        * lod_scale(self.detail.scenery_quality, Class::Trees),
+                    resident_bounds,
+                    refraction_frustum,
+                );
                 Self::prepare_opaque_culling(
                     &self.device,
                     &self.queue,
@@ -10586,6 +10592,7 @@ pub fn run(
     // keeping TextEdit inputs fully selectable and copyable.
     egui_ctx.all_styles_mut(|style| {
         style.interaction.selectable_labels = false;
+        style.interaction.multi_widget_text_select = false;
     });
     let mut egui_tessellation_cache = EguiTessellationCache::default();
     // The interface is drawn with egui's built-in Latin faces, and a zone name,

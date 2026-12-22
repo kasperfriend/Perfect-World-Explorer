@@ -236,20 +236,6 @@ struct WorldDrawGroup {
     has_sdr: bool,
 }
 
-/// Coarse hierarchical cluster over consecutive `WorldDrawGroup` records so
-/// CPU submission can reject off-screen or non-SDR batches with one AABB test
-/// while preserving authored draw order.
-const WORLD_DRAW_REGION_GROUPS: usize = 16;
-
-#[derive(Clone, Copy, Debug)]
-struct WorldDrawRegion {
-    first_group: usize,
-    group_count: usize,
-    min: [f32; 3],
-    max: [f32; 3],
-    has_sdr: bool,
-}
-
 const WORLD_VISIBLE_CACHE_LIMIT: usize = 8;
 const PAGE_VISIBLE_CACHE_LIMIT: usize = 12;
 
@@ -952,7 +938,6 @@ pub struct WorldDrawList {
     pub cmds: Vec<WorldDrawCmd>,
     pub chunks: Vec<WorldDrawChunk>,
     groups: Vec<WorldDrawGroup>,
-    regions: Vec<WorldDrawRegion>,
     /// True when any command in this view can contribute to the SDR curtain pass.
     pub any_sdr: bool,
     /// GPU frustum culling of static scenery; initialized on the first capable view.
@@ -3527,42 +3512,29 @@ impl GpuPage {
         let variant = usize::from(sdr_only);
         if let Some(cull) = list.gpu_cull.as_ref() {
             if cull.prepared[variant] {
-                let mut bound_page: Option<usize> = None;
-                for region in &list.regions {
-                    if (sdr_only && !region.has_sdr)
-                        || !aabb_in_frustum(&frustum, region.min, region.max)
+                for group in &list.groups {
+                    if (sdr_only && !group.has_sdr)
+                        || !aabb_in_frustum(&frustum, group.min, group.max)
                     {
                         continue;
                     }
-                    for group in
-                        &list.groups[region.first_group..region.first_group + region.group_count]
-                    {
-                        if (sdr_only && !group.has_sdr)
-                            || !aabb_in_frustum(&frustum, group.min, group.max)
-                        {
-                            continue;
-                        }
-                        if bound_page != Some(group.page) {
-                            let page = &pages[group.page];
-                            pass.set_bind_group(
-                                0,
-                                if reflected {
-                                    page.reflected.as_ref()
-                                } else {
-                                    page.normal.as_ref()
-                                },
-                                &[],
-                            );
-                            pass.set_vertex_buffer(0, page.vertex.slice(..));
-                            pass.set_index_buffer(page.index.slice(..), page.index_format);
-                            bound_page = Some(group.page);
-                        }
-                        pass.multi_draw_indexed_indirect(
-                            &cull.outputs[variant],
-                            group.first_cmd as u64 * crate::indirect_args::DRAW_ARGS,
-                            group.count,
-                        );
-                    }
+                    let page = &pages[group.page];
+                    pass.set_bind_group(
+                        0,
+                        if reflected {
+                            page.reflected.as_ref()
+                        } else {
+                            page.normal.as_ref()
+                        },
+                        &[],
+                    );
+                    pass.set_vertex_buffer(0, page.vertex.slice(..));
+                    pass.set_index_buffer(page.index.slice(..), page.index_format);
+                    pass.multi_draw_indexed_indirect(
+                        &cull.outputs[variant],
+                        group.first_cmd as u64 * crate::indirect_args::DRAW_ARGS,
+                        group.count,
+                    );
                 }
                 return;
             }
@@ -3991,31 +3963,10 @@ fn world_culled_commands_from_meta(pages: &[WorldPageMeta]) -> [WorldDrawList; W
                 end,
             });
         }
-        let mut regions = Vec::with_capacity(groups.len().div_ceil(WORLD_DRAW_REGION_GROUPS));
-        for (region_idx, slice) in groups.chunks(WORLD_DRAW_REGION_GROUPS).enumerate() {
-            let mut min = slice[0].min;
-            let mut max = slice[0].max;
-            let mut has_sdr = slice[0].has_sdr;
-            for group in &slice[1..] {
-                for axis in 0..3 {
-                    min[axis] = min[axis].min(group.min[axis]);
-                    max[axis] = max[axis].max(group.max[axis]);
-                }
-                has_sdr |= group.has_sdr;
-            }
-            regions.push(WorldDrawRegion {
-                first_group: region_idx * WORLD_DRAW_REGION_GROUPS,
-                group_count: slice.len(),
-                min,
-                max,
-                has_sdr,
-            });
-        }
         WorldDrawList {
             cmds: out,
             chunks,
             groups,
-            regions,
             any_sdr,
             gpu_cull: None,
             visible_cache: std::collections::VecDeque::new(),
@@ -4355,7 +4306,6 @@ mod page_tests {
                 end: 4,
             }],
             groups: Vec::new(),
-            regions: Vec::new(),
             any_sdr: true,
             gpu_cull: None,
             visible_cache: std::collections::VecDeque::new(),
@@ -4438,7 +4388,6 @@ mod page_tests {
                 end: 1,
             }],
             groups: Vec::new(),
-            regions: Vec::new(),
             any_sdr: true,
             gpu_cull: None,
             visible_cache: std::collections::VecDeque::new(),
