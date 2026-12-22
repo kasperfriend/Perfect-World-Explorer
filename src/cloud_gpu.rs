@@ -306,6 +306,8 @@ fn srgb_to_linear(c: vec3<f32>) -> vec3<f32> { return select(c/12.92, pow((c+vec
 }
 "#;
 
+const CLOUD_UNIFORM_SLOTS: usize = 4;
+
 pub struct CloudGpu {
     pipeline: wgpu::RenderPipeline,
     tri_pipeline: wgpu::RenderPipeline,
@@ -313,9 +315,10 @@ pub struct CloudGpu {
     /// discard rules, `depth_write_enabled` on and no colour writes.
     cover_pipeline: wgpu::RenderPipeline,
     tri_cover_pipeline: wgpu::RenderPipeline,
-    bind: wgpu::BindGroup,
-    tri_bind: wgpu::BindGroup,
-    params: crate::mem_stats::TrackedGpuBuffer,
+    bind_ring: [wgpu::BindGroup; CLOUD_UNIFORM_SLOTS],
+    tri_bind_ring: [wgpu::BindGroup; CLOUD_UNIFORM_SLOTS],
+    params_ring: [crate::mem_stats::TrackedGpuBuffer; CLOUD_UNIFORM_SLOTS],
+    next_slot: std::cell::Cell<usize>,
     _instances: crate::mem_stats::TrackedGpuBuffer,
     _texture: crate::mem_stats::TrackedGpuTexture,
     _sampler: wgpu::Sampler,
@@ -387,22 +390,30 @@ impl CloudGpu {
             mipmap_filter: wgpu::MipmapFilterMode::Linear,
             ..Default::default()
         });
-        let params = crate::mem_stats::TrackedGpuBuffer::new(
-            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("cloud camera and fog"),
-                contents: bytemuck::bytes_of(&Params {
-                    matrix: Mat4::IDENTITY.to_cols_array_2d(),
-                    right: [1., 0., 0., 0.],
-                    up: [0., 1., 0., 0.],
-                    fog_range: [0., 1., 0., 0.],
-                    fog_color: [0., 0., 0., 1.],
-                    clip: [0.; 4],
-                    scene: [1., 0.8, 0., 0.],
-                }),
-                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            }),
-            crate::mem_stats::Category::Other,
-        );
+        let initial_params = Params {
+            matrix: Mat4::IDENTITY.to_cols_array_2d(),
+            right: [1., 0., 0., 0.],
+            up: [0., 1., 0., 0.],
+            fog_range: [0., 1., 0., 0.],
+            fog_color: [0., 0., 0., 1.],
+            clip: [0.; 4],
+            scene: [1., 0.8, 0., 0.],
+        };
+        let params_ring: [crate::mem_stats::TrackedGpuBuffer; CLOUD_UNIFORM_SLOTS] =
+            std::array::from_fn(|slot| {
+                crate::mem_stats::TrackedGpuBuffer::new(
+                    device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                        label: Some(if slot == 0 {
+                            "cloud camera and fog"
+                        } else {
+                            "cloud camera and fog (ring)"
+                        }),
+                        contents: bytemuck::bytes_of(&initial_params),
+                        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                    }),
+                    crate::mem_stats::Category::Other,
+                )
+            });
         let instance_buffer = crate::mem_stats::TrackedGpuBuffer::new(
             device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("MOXB cloud elements"),
@@ -452,27 +463,29 @@ impl CloudGpu {
                 },
             ],
         });
-        let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("cloud billboard bindings"),
-            layout: &layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: params.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: instance_buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::TextureView(&view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: wgpu::BindingResource::Sampler(&sampler),
-                },
-            ],
+        let bind_ring: [wgpu::BindGroup; CLOUD_UNIFORM_SLOTS] = std::array::from_fn(|slot| {
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("cloud billboard bindings"),
+                layout: &layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: params_ring[slot].as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: instance_buffer.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: wgpu::BindingResource::TextureView(&view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: wgpu::BindingResource::Sampler(&sampler),
+                    },
+                ],
+            })
         });
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("native cloud surface billboards"),
@@ -632,23 +645,25 @@ impl CloudGpu {
                 },
             ],
         });
-        let tri_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("cloud triangle bindings"),
-            layout: &tri_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: params.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(&view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::Sampler(&sampler),
-                },
-            ],
+        let tri_bind_ring: [wgpu::BindGroup; CLOUD_UNIFORM_SLOTS] = std::array::from_fn(|slot| {
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("cloud triangle bindings"),
+                layout: &tri_layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: params_ring[slot].as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::TextureView(&view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: wgpu::BindingResource::Sampler(&sampler),
+                    },
+                ],
+            })
         });
         let tri_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("native cloud triangle mesh"),
@@ -742,9 +757,10 @@ impl CloudGpu {
             tri_pipeline,
             cover_pipeline,
             tri_cover_pipeline,
-            bind,
-            tri_bind,
-            params,
+            bind_ring,
+            tri_bind_ring,
+            params_ring,
+            next_slot: std::cell::Cell::new(0),
             _instances: instance_buffer,
             _texture: texture,
             _sampler: sampler,
@@ -787,7 +803,9 @@ impl CloudGpu {
             clip,
             scene: [daylight.clamp(0., 1.), 0.8, 0., 0.],
         };
-        queue.write_buffer(&self.params, 0, bytemuck::bytes_of(&params));
+        let slot = self.next_slot.get();
+        self.next_slot.set((slot + 1) % CLOUD_UNIFORM_SLOTS);
+        queue.write_buffer(&self.params_ring[slot], 0, bytemuck::bytes_of(&params));
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("world cloud surface"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -817,13 +835,13 @@ impl CloudGpu {
             // `0x646720` atlas UVs. Replaces the provisional billboard once the
             // secondary water view beside `0x799f88` is classified.
             pass.set_pipeline(&self.tri_pipeline);
-            pass.set_bind_group(0, &self.tri_bind, &[]);
+            pass.set_bind_group(0, &self.tri_bind_ring[slot], &[]);
             pass.set_vertex_buffer(0, self.tri_vertices.slice(..));
             pass.set_index_buffer(self.tri_indices.slice(..), wgpu::IndexFormat::Uint32);
             pass.draw_indexed(0..self.tri_count, 0, 0..1);
         } else {
             pass.set_pipeline(&self.pipeline);
-            pass.set_bind_group(0, &self.bind, &[]);
+            pass.set_bind_group(0, &self.bind_ring[slot], &[]);
             pass.draw(0..6, 0..self.instance_count);
         }
         drop(pass);
@@ -858,13 +876,13 @@ impl CloudGpu {
         });
         if self.tri_count > 0 {
             pass.set_pipeline(&self.tri_cover_pipeline);
-            pass.set_bind_group(0, &self.tri_bind, &[]);
+            pass.set_bind_group(0, &self.tri_bind_ring[slot], &[]);
             pass.set_vertex_buffer(0, self.tri_vertices.slice(..));
             pass.set_index_buffer(self.tri_indices.slice(..), wgpu::IndexFormat::Uint32);
             pass.draw_indexed(0..self.tri_count, 0, 0..1);
         } else {
             pass.set_pipeline(&self.cover_pipeline);
-            pass.set_bind_group(0, &self.bind, &[]);
+            pass.set_bind_group(0, &self.bind_ring[slot], &[]);
             pass.draw(0..6, 0..self.instance_count);
         }
     }

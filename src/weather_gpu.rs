@@ -385,14 +385,17 @@ fn weather_images(element: &Path) -> [image::RgbaImage; 2] {
     ]
 }
 
+const WEATHER_UNIFORM_SLOTS: usize = 4;
+
 pub struct WeatherGpu {
     pipeline: wgpu::RenderPipeline,
     /// Motion twin of `pipeline`: same particles, same effective-alpha and depth
     /// tests, writing a motion vector into the object-motion attachment instead of
     /// colour, and never writing depth.
     motion_pipeline: wgpu::RenderPipeline,
-    bind: wgpu::BindGroup,
-    uniform: crate::mem_stats::TrackedGpuBuffer,
+    bind_ring: [wgpu::BindGroup; WEATHER_UNIFORM_SLOTS],
+    uniform_ring: [crate::mem_stats::TrackedGpuBuffer; WEATHER_UNIFORM_SLOTS],
+    next_slot: usize,
     _texture: crate::mem_stats::TrackedGpuTexture,
     _sampler: wgpu::Sampler,
     _water_areas: crate::mem_stats::TrackedGpuBuffer,
@@ -522,15 +525,22 @@ impl WeatherGpu {
                 },
             ],
         });
-        let uniform = crate::mem_stats::TrackedGpuBuffer::new(
-            device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("world weather parameters"),
-                size: std::mem::size_of::<Params>() as u64,
-                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            }),
-            crate::mem_stats::Category::Other,
-        );
+        let uniform_ring: [crate::mem_stats::TrackedGpuBuffer; WEATHER_UNIFORM_SLOTS] =
+            std::array::from_fn(|slot| {
+                crate::mem_stats::TrackedGpuBuffer::new(
+                    device.create_buffer(&wgpu::BufferDescriptor {
+                        label: Some(if slot == 0 {
+                            "world weather parameters"
+                        } else {
+                            "world weather parameters (ring)"
+                        }),
+                        size: std::mem::size_of::<Params>() as u64,
+                        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                        mapped_at_creation: false,
+                    }),
+                    crate::mem_stats::Category::Other,
+                )
+            });
         let (water_area_data, water_mask_data) = pack_water_masks(water_areas);
         let water_areas_buffer = crate::mem_stats::TrackedGpuBuffer::new(
             device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -548,31 +558,33 @@ impl WeatherGpu {
             }),
             crate::mem_stats::Category::Other,
         );
-        let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("world weather particle bindings"),
-            layout: &layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: uniform.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(&view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::Sampler(&sampler),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: water_areas_buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: water_mask_buffer.as_entire_binding(),
-                },
-            ],
+        let bind_ring: [wgpu::BindGroup; WEATHER_UNIFORM_SLOTS] = std::array::from_fn(|slot| {
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("world weather particle bindings"),
+                layout: &layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: uniform_ring[slot].as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::TextureView(&view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: wgpu::BindingResource::Sampler(&sampler),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: water_areas_buffer.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 4,
+                        resource: water_mask_buffer.as_entire_binding(),
+                    },
+                ],
+            })
         });
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("world weather particle shader"),
@@ -676,8 +688,9 @@ impl WeatherGpu {
         Self {
             pipeline,
             motion_pipeline,
-            bind,
-            uniform,
+            bind_ring,
+            uniform_ring,
+            next_slot: 0,
             _texture: texture,
             _sampler: sampler,
             _water_areas: water_areas_buffer,
@@ -783,7 +796,9 @@ impl WeatherGpu {
             prev_right: [prev_right.x, prev_right.y, prev_right.z, 0.],
             prev_forward: [prev_forward.x, prev_forward.y, prev_forward.z, 0.],
         };
-        queue.write_buffer(&self.uniform, 0, bytemuck::bytes_of(&params));
+        let slot = self.next_slot;
+        self.next_slot = (self.next_slot + 1) % WEATHER_UNIFORM_SLOTS;
+        queue.write_buffer(&self.uniform_ring[slot], 0, bytemuck::bytes_of(&params));
         if coverage {
             // Only the main view advances the history: the refraction and mirror
             // passes reuse this uniform for their own matrices, and a frame that
@@ -815,7 +830,7 @@ impl WeatherGpu {
             multiview_mask: None,
         });
         pass.set_pipeline(&self.pipeline);
-        pass.set_bind_group(0, &self.bind, &[]);
+        pass.set_bind_group(0, &self.bind_ring[slot], &[]);
         pass.draw(0..6, 0..480);
         drop(pass);
         if !coverage {
@@ -859,7 +874,7 @@ impl WeatherGpu {
             multiview_mask: None,
         });
         pass.set_pipeline(&self.motion_pipeline);
-        pass.set_bind_group(0, &self.bind, &[]);
+        pass.set_bind_group(0, &self.bind_ring[slot], &[]);
         pass.draw(0..6, 0..480);
     }
 }
