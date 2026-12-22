@@ -3342,6 +3342,9 @@ struct Renderer {
     /// Last frame's sky parameters and blend sets, reused by Raywatcher to
     /// render the real `SkyGpu` + `CloudGpu` reflection environment atlas.
     last_sky_frame: Option<(crate::sky_gpu::SkyFrame, (i32, i32, f32))>,
+    /// True when an upscaler, TAA, frame generator, or Raywatcher reads the
+    /// motion-vector/coverage attachments or cloud depth coverage this frame.
+    motion_consumers_active: bool,
     /// This frame's ray plan, decided before the world pass and consumed after
     /// it. `Plan::OFF` on a frame the module is not tracing.
     raywatcher_frame_plan: crate::modules::raywatcher::plan::Plan,
@@ -4498,6 +4501,7 @@ impl Renderer {
             raywatcher_active_point_lights: Vec::with_capacity(129),
             raywatcher_dyn_rt_verts: Vec::new(),
             last_sky_frame: None,
+            motion_consumers_active: true,
             raywatcher_frame_plan: crate::modules::raywatcher::plan::Plan::OFF,
             raywatcher_hw_probe: None,
             raywatcher_hw_probe_init: None,
@@ -7852,7 +7856,9 @@ impl Renderer {
         // The object-motion attachment is cleared here, before any pass that may
         // write it, so a frame with no producer still hands the motion-vector
         // pass a zeroed surface instead of the previous frame's vectors.
-        {
+        // Skip both full-resolution attachment clears when no temporal upscaler,
+        // TAA, frame generator, or Raywatcher pass reads them this frame.
+        if self.motion_consumers_active {
             let _pass = e.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("object motion clear"),
                 color_attachments: &[
@@ -8010,9 +8016,9 @@ impl Renderer {
                 daylight,
                 camera.active_fog(),
                 normal.clip,
-                // This depth is the one the motion-vector pass and every
-                // upscaler read, so the clouds owe it their real distance.
-                true,
+                // Write cloud depth coverage only when a motion-vector,
+                // temporal upscaler, frame-gen, or Raywatcher pass reads it.
+                self.motion_consumers_active,
             );
         }
         self.weather.draw(
@@ -8034,7 +8040,7 @@ impl Renderer {
             camera.active_fog(),
             normal.clip,
             main_weather,
-            true,
+            self.motion_consumers_active,
             reset_history,
         );
         // Water renders after pyramid.encode(), so visible water planes do not
@@ -12442,6 +12448,14 @@ pub fn run(
                             let gpu_timestamp_queries = gpu_frame_profiler
                                 .as_ref()
                                 .and_then(|profiler| profiler.query_set(gpu_timestamp_slot));
+                            renderer.motion_consumers_active = fsr_upscaler.is_some()
+                                || xess_upscaler.is_some()
+                                || dlss_upscaler.is_some()
+                                || taa_active
+                                || framegen.is_some()
+                                || dlss_framegen.is_some()
+                                || xess_framegen.is_some()
+                                || renderer.raywatcher_frame_plan.trace;
                             let scene_cpu_started = timing_enabled.then(Instant::now);
                             renderer.render(
                                 &world_view,

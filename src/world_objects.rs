@@ -3512,24 +3512,28 @@ impl GpuPage {
         let variant = usize::from(sdr_only);
         if let Some(cull) = list.gpu_cull.as_ref() {
             if cull.prepared[variant] {
+                let mut bound_page: Option<usize> = None;
                 for group in &list.groups {
                     if (sdr_only && !group.has_sdr)
                         || !aabb_in_frustum(&frustum, group.min, group.max)
                     {
                         continue;
                     }
-                    let page = &pages[group.page];
-                    pass.set_bind_group(
-                        0,
-                        if reflected {
-                            page.reflected.as_ref()
-                        } else {
-                            page.normal.as_ref()
-                        },
-                        &[],
-                    );
-                    pass.set_vertex_buffer(0, page.vertex.slice(..));
-                    pass.set_index_buffer(page.index.slice(..), page.index_format);
+                    if bound_page != Some(group.page) {
+                        let page = &pages[group.page];
+                        pass.set_bind_group(
+                            0,
+                            if reflected {
+                                page.reflected.as_ref()
+                            } else {
+                                page.normal.as_ref()
+                            },
+                            &[],
+                        );
+                        pass.set_vertex_buffer(0, page.vertex.slice(..));
+                        pass.set_index_buffer(page.index.slice(..), page.index_format);
+                        bound_page = Some(group.page);
+                    }
                     pass.multi_draw_indexed_indirect(
                         &cull.outputs[variant],
                         group.first_cmd as u64 * crate::indirect_args::DRAW_ARGS,
