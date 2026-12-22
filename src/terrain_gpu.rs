@@ -3322,7 +3322,7 @@ mod tests {
             bind_group_layouts: &[Some(&layout)],
             immediate_size: 0,
         });
-        let pipeline_cache = crate::modules::raywatcher::pipeline_cache(device);
+        let pipeline_cache = crate::modules::raywatcher::pipeline_cache(&device);
         let clear = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
             label: Some("terrain culling parity clear"),
             layout: Some(&pipeline_layout),
