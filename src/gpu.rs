@@ -7906,15 +7906,8 @@ impl Renderer {
         // When there is no mirrored scene view, camera uniforms are stable for
         // every command buffer in this frame. Collect the main scene, water
         // surfaces, shoreline and post chain and submit them together.
-        let complex_water_count = visible.iter().filter(|batch| !batch.simple).count();
-        let defer_frame_submit = ui_test()
-            || !camera.water_reflections
-            || complex_water_count == 0
-            || (complex_water_count == 1
-                && visible
-                    .iter()
-                    .find(|batch| !batch.simple)
-                    .is_some_and(|batch| camera.pos.y > batch.height));
+        let defer_frame_submit =
+            ui_test() || !camera.water_reflections || visible.iter().all(|batch| batch.simple);
 
         // The main depth is copied into the water's `terrain_depth` for the edge
         // reconstruction, which only the water surface reads (and only when it is
@@ -8421,7 +8414,7 @@ impl Renderer {
                     &self.water_far_terrain_runs,
                     &self.water_terrain_runs,
                 );
-                frame_commands.push(re.finish());
+                self.queue.submit(Some(re.finish()));
             } else {
                 // Client 0x7cca50 renders the sky and the scene above this
                 // water height into its refraction target, using air fog.
@@ -8618,6 +8611,9 @@ impl Renderer {
                 fog_color: frame.fog_color,
                 lod: [0., 1., 0., 0.],
             };
+            if !frame_commands.is_empty() {
+                self.queue.submit(frame_commands.drain(..));
+            }
             self.queue
                 .write_buffer(&self.reflected_uniform, 0, bytemuck::bytes_of(&reflected));
             let reflection_extent = self.water.reflection_extent();
@@ -8757,7 +8753,7 @@ impl Renderer {
                 self.reflection_cached_view = Some(reflection_view_key);
                 self.reflection_cached_plane = reflection_plane_key;
             }
-            frame_commands.push(e.finish());
+            self.queue.submit(Some(e.finish()));
         }
         if let Some(e) = simple_encoder {
             frame_commands.push(e.finish());
@@ -10586,8 +10582,11 @@ pub fn run(
     let mut element_dir = t.element.clone();
     let (mut request_tx, mut result_rx) = start_world_streamer(t, vegetation_authored_mips)?;
     let egui_ctx = egui::Context::default();
-    // Keep egui label text selectable/copyable; stuck drags when leaving the
-    // window are prevented by forwarding WindowEvent::CursorLeft below.
+    // Prevent stuck drag-text-selection across static labels/headings while
+    // keeping TextEdit inputs fully selectable and copyable.
+    egui_ctx.all_styles_mut(|style| {
+        style.interaction.selectable_labels = false;
+    });
     let mut egui_tessellation_cache = EguiTessellationCache::default();
     // The interface is drawn with egui's built-in Latin faces, and a zone name,
     // an item name or a message straight out of the client is Chinese. Without

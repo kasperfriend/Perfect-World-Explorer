@@ -557,14 +557,15 @@ fn cull(@builtin(global_invocation_id) id: vec3<u32>) {
             }
         }
     }
-    if visible && params.hiz_info.w != 0u && params.hiz_info.z != 0u {
-        if occluded(command.min.xyz, command.max.xyz) {
-            visible = false;
-        }
-    }
-    if visible && params.counts.z != 0u && params.counts.w != 0u {
-        if subpixel_culled(command.min.xyz, command.max.xyz, params.counts.z, params.counts.w) {
-            visible = false;
+    if visible {
+        if params.hiz_info.w != 0u && params.hiz_info.z != 0u {
+            if occluded(command.min.xyz, command.max.xyz) {
+                visible = false;
+            }
+        } else if params.counts.z != 0u && params.counts.w != 0u {
+            if subpixel_culled(command.min.xyz, command.max.xyz, params.counts.z, params.counts.w) {
+                visible = false;
+            }
         }
     }
     let index_count = select(0u, command.draw.y - command.draw.x, visible);
