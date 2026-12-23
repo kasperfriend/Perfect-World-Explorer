@@ -282,9 +282,9 @@ pub fn run(authored_mips: bool) {
         );
         queue.submit(Some(encoder.finish()));
         let (count, bytes) = renderer.residency_stats();
-        // The instance buffer keeps every (group, level) slice: two `vec4`s per
-        // record, three levels per group.
-        assert_eq!(bytes, (count.max(1) * 32) as u64);
+        // The instance buffer is double-buffered (main/refraction + reflection),
+        // keeping every (group, level) slice: two `vec4`s per record, three levels per group.
+        assert_eq!(bytes, (count.max(1) * 32 * 2) as u64);
         // The selection itself now happens in the compute pass. Compare the
         // counts it produced against `tree_lod::select` for this frame's
         // distance and cutoff — the CPU half of the equivalence.
