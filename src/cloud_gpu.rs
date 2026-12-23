@@ -306,6 +306,8 @@ fn srgb_to_linear(c: vec3<f32>) -> vec3<f32> { return select(c/12.92, pow((c+vec
 }
 "#;
 
+const CLOUD_UNIFORM_SLOTS: usize = 4;
+
 pub struct CloudGpu {
     pipeline: wgpu::RenderPipeline,
     tri_pipeline: wgpu::RenderPipeline,
@@ -313,9 +315,10 @@ pub struct CloudGpu {
     /// discard rules, `depth_write_enabled` on and no colour writes.
     cover_pipeline: wgpu::RenderPipeline,
     tri_cover_pipeline: wgpu::RenderPipeline,
-    bind: wgpu::BindGroup,
-    tri_bind: wgpu::BindGroup,
-    params: crate::mem_stats::TrackedGpuBuffer,
+    bind_ring: [wgpu::BindGroup; CLOUD_UNIFORM_SLOTS],
+    tri_bind_ring: [wgpu::BindGroup; CLOUD_UNIFORM_SLOTS],
+    params_ring: [crate::mem_stats::TrackedGpuBuffer; CLOUD_UNIFORM_SLOTS],
+    next_slot: std::cell::Cell<usize>,
     _instances: crate::mem_stats::TrackedGpuBuffer,
     _texture: crate::mem_stats::TrackedGpuTexture,
     _sampler: wgpu::Sampler,
@@ -359,14 +362,14 @@ impl CloudGpu {
             crate::mem_stats::Category::Other,
         );
         queue.write_texture(
-            wgpu::ImageCopyTexture {
+            wgpu::TexelCopyTextureInfo {
                 texture: &texture,
                 mip_level: 0,
                 origin: wgpu::Origin3d::ZERO,
                 aspect: wgpu::TextureAspect::All,
             },
             image.as_raw(),
-            wgpu::ImageDataLayout {
+            wgpu::TexelCopyBufferLayout {
                 offset: 0,
                 bytes_per_row: Some(width * 4),
                 rows_per_image: Some(height),
@@ -384,25 +387,33 @@ impl CloudGpu {
             address_mode_v: wgpu::AddressMode::ClampToEdge,
             mag_filter: wgpu::FilterMode::Linear,
             min_filter: wgpu::FilterMode::Linear,
-            mipmap_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Linear,
             ..Default::default()
         });
-        let params = crate::mem_stats::TrackedGpuBuffer::new(
-            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("cloud camera and fog"),
-                contents: bytemuck::bytes_of(&Params {
-                    matrix: Mat4::IDENTITY.to_cols_array_2d(),
-                    right: [1., 0., 0., 0.],
-                    up: [0., 1., 0., 0.],
-                    fog_range: [0., 1., 0., 0.],
-                    fog_color: [0., 0., 0., 1.],
-                    clip: [0.; 4],
-                    scene: [1., 0.8, 0., 0.],
-                }),
-                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            }),
-            crate::mem_stats::Category::Other,
-        );
+        let initial_params = Params {
+            matrix: Mat4::IDENTITY.to_cols_array_2d(),
+            right: [1., 0., 0., 0.],
+            up: [0., 1., 0., 0.],
+            fog_range: [0., 1., 0., 0.],
+            fog_color: [0., 0., 0., 1.],
+            clip: [0.; 4],
+            scene: [1., 0.8, 0., 0.],
+        };
+        let params_ring: [crate::mem_stats::TrackedGpuBuffer; CLOUD_UNIFORM_SLOTS] =
+            std::array::from_fn(|slot| {
+                crate::mem_stats::TrackedGpuBuffer::new(
+                    device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                        label: Some(if slot == 0 {
+                            "cloud camera and fog"
+                        } else {
+                            "cloud camera and fog (ring)"
+                        }),
+                        contents: bytemuck::bytes_of(&initial_params),
+                        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                    }),
+                    crate::mem_stats::Category::Other,
+                )
+            });
         let instance_buffer = crate::mem_stats::TrackedGpuBuffer::new(
             device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("MOXB cloud elements"),
@@ -452,27 +463,29 @@ impl CloudGpu {
                 },
             ],
         });
-        let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("cloud billboard bindings"),
-            layout: &layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: params.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: instance_buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::TextureView(&view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: wgpu::BindingResource::Sampler(&sampler),
-                },
-            ],
+        let bind_ring: [wgpu::BindGroup; CLOUD_UNIFORM_SLOTS] = std::array::from_fn(|slot| {
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("cloud billboard bindings"),
+                layout: &layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: params_ring[slot].as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: instance_buffer.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: wgpu::BindingResource::TextureView(&view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: wgpu::BindingResource::Sampler(&sampler),
+                    },
+                ],
+            })
         });
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("native cloud surface billboards"),
@@ -480,25 +493,27 @@ impl CloudGpu {
         });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("cloud billboard pipeline layout"),
-            bind_group_layouts: &[&layout],
-            push_constant_ranges: &[],
+            bind_group_layouts: &[Some(&layout)],
+            immediate_size: 0,
         });
         let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("native cloud billboard pipeline"),
             layout: Some(&pipeline_layout),
             vertex: wgpu::VertexState {
                 module: &module,
-                entry_point: "vs",
+                entry_point: Some("vs"),
                 buffers: &[],
+                compilation_options: Default::default(),
             },
             fragment: Some(wgpu::FragmentState {
                 module: &module,
-                entry_point: "fs",
+                entry_point: Some("fs"),
                 targets: &[Some(wgpu::ColorTargetState {
                     format,
                     blend: Some(wgpu::BlendState::ALPHA_BLENDING),
                     write_mask: wgpu::ColorWrites::ALL,
                 })],
+                compilation_options: Default::default(),
             }),
             primitive: wgpu::PrimitiveState {
                 topology: wgpu::PrimitiveTopology::TriangleList,
@@ -507,13 +522,14 @@ impl CloudGpu {
             },
             depth_stencil: Some(wgpu::DepthStencilState {
                 format: wgpu::TextureFormat::Depth32Float,
-                depth_write_enabled: false,
-                depth_compare: wgpu::CompareFunction::GreaterEqual,
+                depth_write_enabled: Some(false),
+                depth_compare: Some(wgpu::CompareFunction::GreaterEqual),
                 stencil: Default::default(),
                 bias: Default::default(),
             }),
             multisample: Default::default(),
-            multiview: None,
+            multiview_mask: None,
+            cache: None,
         });
         // The same billboards again, writing depth and nothing else. The colour
         // target stays bound with an empty write mask so the fragment stage has
@@ -523,17 +539,19 @@ impl CloudGpu {
             layout: Some(&pipeline_layout),
             vertex: wgpu::VertexState {
                 module: &module,
-                entry_point: "vs",
+                entry_point: Some("vs"),
                 buffers: &[],
+                compilation_options: Default::default(),
             },
             fragment: Some(wgpu::FragmentState {
                 module: &module,
-                entry_point: "cover",
+                entry_point: Some("cover"),
                 targets: &[Some(wgpu::ColorTargetState {
                     format,
                     blend: None,
                     write_mask: wgpu::ColorWrites::empty(),
                 })],
+                compilation_options: Default::default(),
             }),
             primitive: wgpu::PrimitiveState {
                 topology: wgpu::PrimitiveTopology::TriangleList,
@@ -544,13 +562,14 @@ impl CloudGpu {
                 format: wgpu::TextureFormat::Depth32Float,
                 // Reverse-Z: only a cloud nearer than what is already there
                 // writes, so the depth stays the nearest contributor.
-                depth_write_enabled: true,
-                depth_compare: wgpu::CompareFunction::GreaterEqual,
+                depth_write_enabled: Some(true),
+                depth_compare: Some(wgpu::CompareFunction::GreaterEqual),
                 stencil: Default::default(),
                 bias: Default::default(),
             }),
             multisample: Default::default(),
-            multiview: None,
+            multiview_mask: None,
+            cache: None,
         });
         // Indexed triangle path: native MOXB vertices + `0x646450` DrawIndexed.
         // Re-uses the same uniform/texture; vertex buffer carries world pos
@@ -626,23 +645,25 @@ impl CloudGpu {
                 },
             ],
         });
-        let tri_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("cloud triangle bindings"),
-            layout: &tri_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: params.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(&view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::Sampler(&sampler),
-                },
-            ],
+        let tri_bind_ring: [wgpu::BindGroup; CLOUD_UNIFORM_SLOTS] = std::array::from_fn(|slot| {
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("cloud triangle bindings"),
+                layout: &tri_layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: params_ring[slot].as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::TextureView(&view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: wgpu::BindingResource::Sampler(&sampler),
+                    },
+                ],
+            })
         });
         let tri_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("native cloud triangle mesh"),
@@ -650,29 +671,31 @@ impl CloudGpu {
         });
         let tri_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("cloud triangle pipeline layout"),
-            bind_group_layouts: &[&tri_layout],
-            push_constant_ranges: &[],
+            bind_group_layouts: &[Some(&tri_layout)],
+            immediate_size: 0,
         });
         let tri_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("native cloud triangle pipeline"),
             layout: Some(&tri_pipeline_layout),
             vertex: wgpu::VertexState {
                 module: &tri_module,
-                entry_point: "vs",
-                buffers: &[wgpu::VertexBufferLayout {
+                entry_point: Some("vs"),
+                buffers: &[Some(wgpu::VertexBufferLayout {
                     array_stride: std::mem::size_of::<TriVertex>() as u64,
                     step_mode: wgpu::VertexStepMode::Vertex,
                     attributes: &wgpu::vertex_attr_array![0=>Float32x3, 1=>Float32x2, 2=>Float32x4, 3=>Float32x4],
-                }],
+                })],
+                compilation_options: Default::default(),
             },
             fragment: Some(wgpu::FragmentState {
                 module: &tri_module,
-                entry_point: "fs",
+                entry_point: Some("fs"),
                 targets: &[Some(wgpu::ColorTargetState {
                     format,
                     blend: Some(wgpu::BlendState::ALPHA_BLENDING),
                     write_mask: wgpu::ColorWrites::ALL,
                 })],
+                compilation_options: Default::default(),
             }),
             primitive: wgpu::PrimitiveState {
                 topology: wgpu::PrimitiveTopology::TriangleList,
@@ -681,34 +704,37 @@ impl CloudGpu {
             },
             depth_stencil: Some(wgpu::DepthStencilState {
                 format: wgpu::TextureFormat::Depth32Float,
-                depth_write_enabled: false,
-                depth_compare: wgpu::CompareFunction::GreaterEqual,
+                depth_write_enabled: Some(false),
+                depth_compare: Some(wgpu::CompareFunction::GreaterEqual),
                 stencil: Default::default(),
                 bias: Default::default(),
             }),
             multisample: Default::default(),
-            multiview: None,
+            multiview_mask: None,
+            cache: None,
         });
         let tri_cover_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("native cloud triangle coverage"),
             layout: Some(&tri_pipeline_layout),
             vertex: wgpu::VertexState {
                 module: &tri_module,
-                entry_point: "vs",
-                buffers: &[wgpu::VertexBufferLayout {
+                entry_point: Some("vs"),
+                buffers: &[Some(wgpu::VertexBufferLayout {
                     array_stride: std::mem::size_of::<TriVertex>() as u64,
                     step_mode: wgpu::VertexStepMode::Vertex,
                     attributes: &wgpu::vertex_attr_array![0=>Float32x3, 1=>Float32x2, 2=>Float32x4, 3=>Float32x4],
-                }],
+                })],
+                compilation_options: Default::default(),
             },
             fragment: Some(wgpu::FragmentState {
                 module: &tri_module,
-                entry_point: "cover",
+                entry_point: Some("cover"),
                 targets: &[Some(wgpu::ColorTargetState {
                     format,
                     blend: None,
                     write_mask: wgpu::ColorWrites::empty(),
                 })],
+                compilation_options: Default::default(),
             }),
             primitive: wgpu::PrimitiveState {
                 topology: wgpu::PrimitiveTopology::TriangleList,
@@ -717,22 +743,24 @@ impl CloudGpu {
             },
             depth_stencil: Some(wgpu::DepthStencilState {
                 format: wgpu::TextureFormat::Depth32Float,
-                depth_write_enabled: true,
-                depth_compare: wgpu::CompareFunction::GreaterEqual,
+                depth_write_enabled: Some(true),
+                depth_compare: Some(wgpu::CompareFunction::GreaterEqual),
                 stencil: Default::default(),
                 bias: Default::default(),
             }),
             multisample: Default::default(),
-            multiview: None,
+            multiview_mask: None,
+            cache: None,
         });
         Ok(Self {
             pipeline,
             tri_pipeline,
             cover_pipeline,
             tri_cover_pipeline,
-            bind,
-            tri_bind,
-            params,
+            bind_ring,
+            tri_bind_ring,
+            params_ring,
+            next_slot: std::cell::Cell::new(0),
             _instances: instance_buffer,
             _texture: texture,
             _sampler: sampler,
@@ -775,7 +803,9 @@ impl CloudGpu {
             clip,
             scene: [daylight.clamp(0., 1.), 0.8, 0., 0.],
         };
-        queue.write_buffer(&self.params, 0, bytemuck::bytes_of(&params));
+        let slot = self.next_slot.get();
+        self.next_slot.set((slot + 1) % CLOUD_UNIFORM_SLOTS);
+        queue.write_buffer(&self.params_ring[slot], 0, bytemuck::bytes_of(&params));
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("world cloud surface"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -785,6 +815,7 @@ impl CloudGpu {
                     load: wgpu::LoadOp::Load,
                     store: wgpu::StoreOp::Store,
                 },
+                depth_slice: None,
             })],
             depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                 view: depth,
@@ -796,6 +827,7 @@ impl CloudGpu {
             }),
             timestamp_writes: None,
             occlusion_query_set: None,
+            multiview_mask: None,
         });
         if self.tri_count > 0 {
             // Native indexed triangle lists (`0x646450`): world-space
@@ -803,13 +835,13 @@ impl CloudGpu {
             // `0x646720` atlas UVs. Replaces the provisional billboard once the
             // secondary water view beside `0x799f88` is classified.
             pass.set_pipeline(&self.tri_pipeline);
-            pass.set_bind_group(0, &self.tri_bind, &[]);
+            pass.set_bind_group(0, &self.tri_bind_ring[slot], &[]);
             pass.set_vertex_buffer(0, self.tri_vertices.slice(..));
             pass.set_index_buffer(self.tri_indices.slice(..), wgpu::IndexFormat::Uint32);
             pass.draw_indexed(0..self.tri_count, 0, 0..1);
         } else {
             pass.set_pipeline(&self.pipeline);
-            pass.set_bind_group(0, &self.bind, &[]);
+            pass.set_bind_group(0, &self.bind_ring[slot], &[]);
             pass.draw(0..6, 0..self.instance_count);
         }
         drop(pass);
@@ -828,6 +860,7 @@ impl CloudGpu {
                     load: wgpu::LoadOp::Load,
                     store: wgpu::StoreOp::Store,
                 },
+                depth_slice: None,
             })],
             depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                 view: depth,
@@ -839,16 +872,17 @@ impl CloudGpu {
             }),
             timestamp_writes: None,
             occlusion_query_set: None,
+            multiview_mask: None,
         });
         if self.tri_count > 0 {
             pass.set_pipeline(&self.tri_cover_pipeline);
-            pass.set_bind_group(0, &self.tri_bind, &[]);
+            pass.set_bind_group(0, &self.tri_bind_ring[slot], &[]);
             pass.set_vertex_buffer(0, self.tri_vertices.slice(..));
             pass.set_index_buffer(self.tri_indices.slice(..), wgpu::IndexFormat::Uint32);
             pass.draw_indexed(0..self.tri_count, 0, 0..1);
         } else {
             pass.set_pipeline(&self.cover_pipeline);
-            pass.set_bind_group(0, &self.bind, &[]);
+            pass.set_bind_group(0, &self.bind_ring[slot], &[]);
             pass.draw(0..6, 0..self.instance_count);
         }
     }

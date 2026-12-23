@@ -1651,15 +1651,42 @@ pub fn read_entries_in(
 /// one bounded/coalesced batch. Preserve the caller's entry order and cap the
 /// number of workers so a very large scenery directory cannot create a thread
 /// per archive member.
+thread_local! {
+    static SERIAL_INFLATE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Run `f` with `inflate_entries_parallel` forced onto the calling thread.
+/// Outer worker pools use this so per-batch reads do not spawn nested OS threads.
+pub(crate) fn with_serial_inflate<T>(f: impl FnOnce() -> T) -> T {
+    struct Guard(bool);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            SERIAL_INFLATE.with(|flag| flag.set(self.0));
+        }
+    }
+    let previous = SERIAL_INFLATE.with(|flag| {
+        let prev = flag.get();
+        flag.set(true);
+        prev
+    });
+    let _guard = Guard(previous);
+    f()
+}
+
 fn inflate_entries_parallel(entries: &[&Entry], raw: Vec<Vec<u8>>) -> Result<Vec<Vec<u8>>, String> {
     if entries.len() != raw.len() {
         return Err("PCK batch entry/data count mismatch".into());
     }
-    let compressed_count = entries
+    let (compressed_count, compressed_bytes) = entries
         .iter()
         .filter(|entry| entry.compressed < entry.size)
-        .count();
-    if compressed_count < 4 {
+        .fold((0usize, 0usize), |(count, bytes), entry| {
+            (count + 1, bytes.saturating_add(entry.compressed as usize))
+        });
+    if compressed_count < 4
+        || compressed_bytes < 64 * 1024
+        || SERIAL_INFLATE.with(|flag| flag.get())
+    {
         return entries
             .iter()
             .zip(raw)
@@ -1676,8 +1703,9 @@ fn inflate_entries_parallel(entries: &[&Entry], raw: Vec<Vec<u8>>) -> Result<Vec
     let workers = std::thread::available_parallelism()
         .map(usize::from)
         .unwrap_or(1)
-        .min(compressed_count)
-        .min(8);
+        .saturating_sub(1)
+        .clamp(1, 16)
+        .min(compressed_count);
     let chunk_size = raw.len().div_ceil(workers);
     let mut decoded: Vec<Option<Result<Vec<u8>, String>>> =
         raw.into_iter().map(|bytes| Some(Ok(bytes))).collect();

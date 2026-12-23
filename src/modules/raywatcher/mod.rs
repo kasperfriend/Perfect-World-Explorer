@@ -45,6 +45,7 @@ pub mod shade;
 
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) mod shader_cache;
+pub(crate) use shader_cache::{pipeline_cache, save_pipeline_cache};
 
 #[cfg(not(target_arch = "wasm32"))]
 pub mod gpu;
@@ -441,7 +442,7 @@ impl Raywatcher {
                     || (self.hardware_rays && !self.hardware_probing);
                 let response = ui.add_enabled(
                     enabled,
-                    egui::SelectableLabel::new(settings.mode == mode, mode.label()),
+                    egui::Button::new(mode.label()).selected(settings.mode == mode),
                 );
                 if response.clicked() {
                     settings.mode = mode;
@@ -566,7 +567,7 @@ impl Raywatcher {
         );
         ui.horizontal(|ui| {
             ui.label("God-ray quality");
-            egui::ComboBox::from_id_source("raywatcher_godrays_quality")
+            egui::ComboBox::from_id_salt("raywatcher_godrays_quality")
                 .selected_text(settings.godrays_quality.label())
                 .show_ui(ui, |ui| {
                     for quality in godrays::GodRayQuality::ALL {
@@ -589,7 +590,7 @@ impl Raywatcher {
         );
         ui.horizontal(|ui| {
             ui.label("Sun shaft quality");
-            egui::ComboBox::from_id_source("raywatcher_canopy_quality")
+            egui::ComboBox::from_id_salt("raywatcher_canopy_quality")
                 .selected_text(settings.canopy_sun_quality.label())
                 .show_ui(ui, |ui| {
                     for quality in canopy::ShaftQuality::ALL {
@@ -649,7 +650,7 @@ impl Raywatcher {
         );
         ui.horizontal(|ui| {
             ui.label("Fog resolution");
-            egui::ComboBox::from_id_source("raywatcher_canopy_resolution")
+            egui::ComboBox::from_id_salt("raywatcher_canopy_resolution")
                 .selected_text(match settings.canopy_resolution_scale {
                     1 => "Full (1:1)",
                     2 => "Half (1/2)",
@@ -732,10 +733,8 @@ impl Raywatcher {
                 let available = self.availability.get(provider);
                 let response = ui.add_enabled(
                     available || provider == RayReconstruction::Off,
-                    egui::SelectableLabel::new(
-                        settings.reconstruction == provider,
-                        provider.label(),
-                    ),
+                    egui::Button::new(provider.label())
+                        .selected(settings.reconstruction == provider),
                 );
                 if response.clicked() {
                     settings.reconstruction = provider;

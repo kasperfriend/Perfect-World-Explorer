@@ -9,13 +9,14 @@ use crate::{
     model_draw_gpu, model_texture_gpu,
 };
 use sha2::Digest;
-use std::{collections::HashMap, sync::Arc};
+use std::sync::Arc;
 
 pub struct Renderer {
     sampler: wgpu::Sampler,
     receivers: model_draw_gpu::ReceiverCache,
-    textures: HashMap<String, (Arc<model_texture_gpu::TrackedTexture>, bool)>,
-    content_textures: HashMap<[u8; 32], (std::sync::Weak<model_texture_gpu::TrackedTexture>, bool)>,
+    textures: ahash::AHashMap<String, (Arc<model_texture_gpu::TrackedTexture>, bool)>,
+    content_textures:
+        ahash::AHashMap<[u8; 32], (std::sync::Weak<model_texture_gpu::TrackedTexture>, bool)>,
 }
 
 impl Renderer {
@@ -26,15 +27,15 @@ impl Renderer {
             address_mode_v: wgpu::AddressMode::Repeat,
             mag_filter: wgpu::FilterMode::Linear,
             min_filter: wgpu::FilterMode::Linear,
-            mipmap_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Linear,
             anisotropy_clamp: crate::terrain_upload::anisotropy(),
             ..Default::default()
         });
         Self {
             sampler,
             receivers: model_draw_gpu::ReceiverCache::default(),
-            textures: HashMap::new(),
-            content_textures: HashMap::new(),
+            textures: ahash::AHashMap::new(),
+            content_textures: ahash::AHashMap::new(),
         }
     }
 

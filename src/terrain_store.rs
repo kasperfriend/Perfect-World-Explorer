@@ -1,10 +1,10 @@
 //! Lossless terrain paging: XOR byte planes on disk, a bounded decoded hot set
 //! in RAM. Source floats are never quantized. Navigation and mesh workers share
 //! one cache, and cursors pin just their current block outside the hot set.
-use flate2::{read::ZlibDecoder, write::ZlibEncoder, Compression};
+use ahash::AHashMap as HashMap;
+use flate2::{write::ZlibEncoder, Compression, Decompress, FlushDecompress, Status};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::HashMap,
     fs::{self, File, OpenOptions},
     io::{BufWriter, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
@@ -60,15 +60,77 @@ fn verified_pages_stamp(path: &Path, file: &File, digest: &[u8; 32]) -> Option<V
         *digest,
     ))
 }
+fn verified_sidecar_path(path: &Path) -> PathBuf {
+    let mut name = path.as_os_str().to_os_string();
+    name.push(".verified");
+    PathBuf::from(name)
+}
+
+fn read_persisted_stamp(path: &Path) -> Option<VerifiedPagesStamp> {
+    let raw = fs::read(verified_sidecar_path(path)).ok()?;
+    if raw.len() != 52 {
+        return None;
+    }
+    let len = u64::from_le_bytes(raw[0..8].try_into().ok()?);
+    let secs = u64::from_le_bytes(raw[8..16].try_into().ok()?);
+    let nanos = u32::from_le_bytes(raw[16..20].try_into().ok()?);
+    let digest: [u8; 32] = raw[20..52].try_into().ok()?;
+    Some((len, secs, nanos, digest))
+}
+
+fn write_persisted_stamp(path: &Path, stamp: VerifiedPagesStamp) {
+    let mut buf = [0u8; 52];
+    buf[0..8].copy_from_slice(&stamp.0.to_le_bytes());
+    buf[8..16].copy_from_slice(&stamp.1.to_le_bytes());
+    buf[16..20].copy_from_slice(&stamp.2.to_le_bytes());
+    buf[20..52].copy_from_slice(&stamp.3);
+    let sidecar = verified_sidecar_path(path);
+    let tmp = sidecar.with_extension("verified.tmp");
+    if let Err(error) = fs::write(&tmp, &buf) {
+        eprintln!(
+            "[TerrainCache] could not write verified stamp {}: {error}",
+            tmp.display()
+        );
+        return;
+    }
+    if let Err(error) = fs::rename(&tmp, &sidecar) {
+        eprintln!(
+            "[TerrainCache] could not publish verified stamp {}: {error}",
+            sidecar.display()
+        );
+        if let Err(rm_err) = fs::remove_file(&tmp) {
+            eprintln!(
+                "[TerrainCache] could not clean up temp stamp {}: {rm_err}",
+                tmp.display()
+            );
+        }
+    }
+}
+
 fn pages_verified_this_session(path: &Path, file: &File, digest: &[u8; 32]) -> bool {
     let Some(stamp) = verified_pages_stamp(path, file, digest) else {
         return false;
     };
-    VERIFIED_PAGES
+    let in_memory = VERIFIED_PAGES
         .get_or_init(|| Mutex::new(HashMap::new()))
         .lock()
         .map(|verified| verified.get(path) == Some(&stamp))
-        .unwrap_or(false)
+        .unwrap_or(false);
+    if in_memory {
+        return true;
+    }
+    // Check persisted sidecar so fresh launches skip reading and SHA-256
+    // hashing the full terrain cache file when size, mtime, and digest match.
+    if read_persisted_stamp(path) == Some(stamp) {
+        if let Ok(mut verified) = VERIFIED_PAGES
+            .get_or_init(|| Mutex::new(HashMap::new()))
+            .lock()
+        {
+            verified.insert(path.to_path_buf(), stamp);
+        }
+        return true;
+    }
+    false
 }
 fn remember_verified_pages(path: &Path, file: &File, digest: &[u8; 32]) {
     if let Some(stamp) = verified_pages_stamp(path, file, digest) {
@@ -78,6 +140,7 @@ fn remember_verified_pages(path: &Path, file: &File, digest: &[u8; 32]) {
         {
             verified.insert(path.to_path_buf(), stamp);
         }
+        write_persisted_stamp(path, stamp);
     }
 }
 
@@ -362,13 +425,26 @@ impl Reader {
         read_exact_at(&file, record.offset, &mut packed)
             .map_err(|error| format!("terrain cache {}: {error}", path.display()))?;
         let cells = side * side;
-        let mut bytes = Vec::with_capacity(cells * 7);
-        ZlibDecoder::new(&packed[..])
-            .take((cells * 7 + 1) as u64)
-            .read_to_end(&mut bytes)
+        let expected = cells * 7;
+        let mut bytes = Vec::with_capacity(expected + 1);
+        thread_local! {
+            static PAGE_DECOMP: std::cell::RefCell<Decompress> =
+                std::cell::RefCell::new(Decompress::new(true));
+        }
+        let status = PAGE_DECOMP
+            .with(|cell| {
+                let mut decomp = cell.borrow_mut();
+                decomp.reset(true);
+                decomp.decompress_vec(&packed, &mut bytes, FlushDecompress::Finish)
+            })
             .map_err(|error| {
                 format!("terrain cache block {id}: {error}; restart to rebuild cache")
             })?;
+        if status != Status::StreamEnd {
+            return Err(format!(
+                "corrupt terrain cache block {id}: truncated zlib stream; restart to rebuild cache"
+            ));
+        }
         if bytes.len() != cells * 7 || page_crc32(&bytes) != record.crc32 {
             return Err(format!(
                 "corrupt terrain cache block {id}; restart to rebuild cache"
@@ -1305,7 +1381,7 @@ pub fn restore(
     let pages_digest: [u8; 32] = pages_digest.as_slice().try_into().unwrap();
     if !pages_verified_this_session(&pages_path, &file, &pages_digest) {
         let mut hasher = Sha256::new();
-        let mut buf = vec![0u8; 65536];
+        let mut buf = vec![0u8; 1024 * 1024];
         loop {
             match file.read(&mut buf) {
                 Ok(0) => break,

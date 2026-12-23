@@ -1,0 +1,14 @@
+---- gpu::frame_snapshot_tests::pass_kinds_are_submitted_from_production_call_sites-
+---- gpu::handoff_exit_tests::a_failed_handoff_brings_the_old_window_back-
+---- gpu::handoff_exit_tests::the_replacement_reuses_the_host_and_hands_off_after_its_first_frame-
+---- gpu::raywatcher_camera_cut_tests::temporal_history_reset_does_not_toggle_raster_replacement-
+---- modules::raywatcher::gpu::reflection_sampling_regression_tests::full_resolution_raster_surface_aliases_the_later_output-
+---- modules::raywatcher::gpu::reflection_sampling_regression_tests::temporal_history_copies_first_atrous_output_before_later_ping_pong_writes-
+---- gfx_effect_gpu::tests::gpu_effect_applies_the_element_alpha_as_material_transparency-
+---- gfx_effect_gpu::tests::motion_publishes_the_sheets_own_vector_and_never_a_surface-
+---- gfx_effect_gpu::tests::gpu_effect_adds_the_model_blinn_term-
+---- gfx_effect_gpu::tests::gpu_effect_fogs_every_slot_towards_its_own_fog_colour-
+---- gfx_effect_gpu::tests::gpu_effect_shades_a_model_mesh_against_the_directional_light-
+---- modules::raywatcher::reconstruct::dlss_rr_guide_contract_tests::rr_output_import_state_matches_the_native_first_frame_state-
+---- modules::raywatcher::reconstruct::ffi_tests::the_descriptor_types_match_the_sdk_header-
+---- shore_gpu::tests::gpu_shoreline_shader_draws-

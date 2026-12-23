@@ -881,7 +881,7 @@ pub(super) fn starter_design(
     // A catalogue record can point at an ECM whose SMD action is stale; keep
     // testing candidates until one fully loads, as the Walker otherwise spawns
     // a character the assembler cannot build.
-    let mut validated_weapons = std::collections::HashSet::new();
+    let mut validated_weapons = ahash::AHashSet::new();
     let mut weapon_id = 0;
     for id in weapon_candidates {
         if !validated_weapons.insert(id) {
@@ -946,7 +946,7 @@ pub(super) fn starter_design(
         catalogue_armor.sort_unstable();
         catalogue_armor.dedup();
         candidates.extend(catalogue_armor);
-        let mut skin_paths = std::collections::HashSet::new();
+        let mut skin_paths = ahash::AHashSet::new();
         let mut chosen = None;
         for id in candidates {
             let Some(item) = assets.catalog.armor_item(id).cloned() else {
@@ -2154,7 +2154,7 @@ mod tests {
         }
         let mut assets = Assets::open(element).unwrap();
         let mounts = assets.catalog.mounts.clone();
-        let mut seen = std::collections::HashSet::new();
+        let mut seen = ahash::AHashSet::new();
         let mut checked = 0;
         let mut lobster_checked = false;
         let mut failures = Vec::new();

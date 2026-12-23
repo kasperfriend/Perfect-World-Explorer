@@ -433,7 +433,7 @@ impl Diagnostics {
             self.folders.len()
         ));
         egui::ScrollArea::vertical()
-            .id_source("walker_diagnostics_client_folders")
+            .id_salt("walker_diagnostics_client_folders")
             .max_height(170.0)
             .auto_shrink([false, true])
             .show(ui, |ui| {
@@ -520,7 +520,7 @@ impl Diagnostics {
                     .weak(),
             );
             egui::ScrollArea::vertical()
-                .id_source("walker_diagnostics_summary")
+                .id_salt("walker_diagnostics_summary")
                 .max_height(210.0)
                 .show(ui, |ui| {
                     for (index, summary) in report.summaries.iter().enumerate() {

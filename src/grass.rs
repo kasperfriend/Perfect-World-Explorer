@@ -652,6 +652,8 @@ impl Grass {
             std::thread::available_parallelism()
                 .map(|n| n.get())
                 .unwrap_or(1)
+                .saturating_sub(1)
+                .clamp(1, 16)
                 .min(groups.len())
         } else {
             1
@@ -766,6 +768,8 @@ impl Grass {
             let workers = std::thread::available_parallelism()
                 .map(|n| n.get())
                 .unwrap_or(1)
+                .saturating_sub(1)
+                .clamp(1, 16)
                 .min(scene.grass_types.len());
             let chunk_size = scene.grass_types.len().div_ceil(workers);
             let chunks: Vec<Vec<_>> = std::thread::scope(|s| {

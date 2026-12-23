@@ -952,16 +952,10 @@ impl NgxCore {
             } else {
                 None
             };
-            if super::params::is_writable(parameters) {
+            if let Some(map) = NgxMap::through_vtable(parameters, destroy) {
                 super::diag(&format!(
-                    "[NGX] parameter map: NGX's own, from {name} (written through its vtable)"
+                    "[NGX] parameter map: NGX-owned map from {name}; runtime vtable verified"
                 ));
-                let mut map = NgxMap::through_vtable(parameters, destroy);
-                // The declared slot is only a starting point: ask the map which
-                // overload it answers on and start the ladder there.
-                if let Some(slot) = map.measured_pointer_slot() {
-                    map.set_resource_set_slot(slot);
-                }
                 return NgxParams::from_ngx(map);
             }
             if self.set_u32.is_some() {
@@ -980,9 +974,6 @@ impl NgxCore {
                     self.get_u32,
                     self.get_void,
                 );
-                if let Some(slot) = map.measured_pointer_slot() {
-                    map.set_resource_set_slot(slot);
-                }
                 return NgxParams::from_ngx(map);
             }
             super::diag(&format!(

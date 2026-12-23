@@ -450,14 +450,16 @@ fn main() {
     }
 
     // 6. Upload the fitted BGRA bytes to a GPU texture and read them back.
-    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+    let instance_descriptor = wgpu::InstanceDescriptor {
         backends: wgpu::Backends::all(),
-        ..Default::default()
-    });
+        ..wgpu::InstanceDescriptor::new_without_display_handle()
+    };
+    let instance = wgpu::Instance::new(instance_descriptor);
     let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
         power_preference: wgpu::PowerPreference::LowPower,
         compatible_surface: None,
         force_fallback_adapter: false,
+        apply_limit_buckets: false,
     }))
     .expect("a GPU adapter for the readback check");
     // The 4K surface below is 3840 pixels wide, past
@@ -467,14 +469,14 @@ fn main() {
     // shrinking the test would stop it covering the size that matters.
     let limits = wgpu::Limits::downlevel_defaults().using_resolution(adapter.limits());
     let max_texture = limits.max_texture_dimension_2d;
-    let (device, queue) = pollster::block_on(adapter.request_device(
-        &wgpu::DeviceDescriptor {
-            label: Some("loading screen check"),
-            required_features: wgpu::Features::empty(),
-            required_limits: limits,
-        },
-        None,
-    ))
+    let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+        label: Some("loading screen check"),
+        required_features: wgpu::Features::empty(),
+        required_limits: limits,
+        experimental_features: wgpu::ExperimentalFeatures::disabled(),
+        memory_hints: wgpu::MemoryHints::Performance,
+        trace: wgpu::Trace::Off,
+    }))
     .expect("a device for the readback check");
     let mut uploaded = 0usize;
     for (width, height, bgra) in &surfaces {
@@ -517,9 +519,9 @@ fn main() {
         let mut encoder = device.create_command_encoder(&Default::default());
         encoder.copy_texture_to_buffer(
             texture.as_image_copy(),
-            wgpu::ImageCopyBuffer {
+            wgpu::TexelCopyBufferInfo {
                 buffer: &buffer,
-                layout: wgpu::ImageDataLayout {
+                layout: wgpu::TexelCopyBufferLayout {
                     offset: 0,
                     bytes_per_row: Some(padded),
                     rows_per_image: Some(*height),
@@ -539,9 +541,14 @@ fn main() {
         slice.map_async(wgpu::MapMode::Read, move |result| {
             let _ = tx.send(result);
         });
-        device.poll(wgpu::Maintain::Wait);
+        device
+            .poll(wgpu::PollType::Wait {
+                submission_index: None,
+                timeout: None,
+            })
+            .unwrap();
         rx.recv().expect("the mapping callback runs").unwrap();
-        let view = slice.get_mapped_range();
+        let view = slice.get_mapped_range().expect("mapped buffer range");
         let row = (*width * 4) as usize;
         let mut mismatches = 0usize;
         for y in 0..*height as usize {

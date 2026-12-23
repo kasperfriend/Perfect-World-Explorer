@@ -1301,48 +1301,79 @@ pub(crate) fn terrain(
     // ECWLD and the optional MOXB cloud grid are independent files. Parse both
     // concurrently after terrain pages are ready instead of serializing their
     // filesystem latency and CPU work.
-    let (world_scene, cloud_surface) = std::thread::scope(|scope| {
-        let scene_task = scope.spawn(|| scene::Scene::load_cached(&scene_path));
-        let cloud_task = scope.spawn(|| -> Result<Option<std::sync::Arc<cloud_surface::CloudSurface>>, String> {
-            let cloud = cloud_surface::CloudSurface::load_cached(&cloud_path)
-                .map_err(|error| format!("{}: {error}", cloud_path.display()))?;
-            if let Some(cloud) = cloud.as_ref() {
-                let (cell_count, vertex_count, group_count, index_count) =
-                    cloud.cells.iter().flatten().fold(
-                        (0usize, 0usize, 0usize, 0usize),
-                        |(cells, vertices, groups, indices), cell| {
-                            (
-                                cells + usize::from(!cell.vertices.is_empty()),
-                                vertices + cell.vertices.len(),
-                                groups + cell.groups.len(),
-                                indices + cell.groups.iter().map(|g| g.indices.len()).sum::<usize>(),
-                            )
-                        },
+    eprintln!("Loading world scene, terrain materials, and water assets...");
+    #[cfg(windows)]
+    windows_setup::loading_progress("Loading terrain materials and masks...".into());
+    // Wave A: overlap ECWLD, MOXB cloud, terrain materials/masks, and water
+    // animation frames immediately — none of them depend on each other.
+    let (world_scene, cloud_surface, materials, (water_normals, water_simple_frames)) =
+        std::thread::scope(|scope| {
+            let scene_task = scope.spawn(|| {
+                timed_load_task("ECWLD scene", || scene::Scene::load_cached(&scene_path))
+            });
+            let cloud_task = scope.spawn(|| -> Result<Option<std::sync::Arc<cloud_surface::CloudSurface>>, String> {
+                let cloud = cloud_surface::CloudSurface::load_cached(&cloud_path)
+                    .map_err(|error| format!("{}: {error}", cloud_path.display()))?;
+                if let Some(cloud) = cloud.as_ref() {
+                    let (cell_count, vertex_count, group_count, index_count) =
+                        cloud.cells.iter().flatten().fold(
+                            (0usize, 0usize, 0usize, 0usize),
+                            |(cells, vertices, groups, indices), cell| {
+                                (
+                                    cells + usize::from(!cell.vertices.is_empty()),
+                                    vertices + cell.vertices.len(),
+                                    groups + cell.groups.len(),
+                                    indices + cell.groups.iter().map(|g| g.indices.len()).sum::<usize>(),
+                                )
+                            },
+                        );
+                    eprintln!("Loaded native MOXB cloud grid {}x{}: {cell_count} populated cells, {vertex_count} vertices, {group_count} groups, {index_count} indices", cloud.width, cloud.height);
+                } else {
+                    eprintln!(
+                        "{} unavailable; native cloud surface omitted",
+                        cloud_path.display()
                     );
-                eprintln!("Loaded native MOXB cloud grid {}x{}: {cell_count} populated cells, {vertex_count} vertices, {group_count} groups, {index_count} indices", cloud.width, cloud.height);
-            } else {
-                eprintln!(
-                    "{} unavailable; native cloud surface omitted",
-                    cloud_path.display()
-                );
-            }
-            Ok(cloud)
-        });
-        let scene = scene_task
-            .join()
-            .map_err(|_| "ECWLD loader panicked".to_string())??;
-        let cloud = cloud_task
-            .join()
-            .map_err(|_| "MOXB cloud loader panicked".to_string())??;
-        Ok::<_, String>((scene, cloud))
-    })?;
+                }
+                Ok(cloud)
+            });
+            let materials_task = scope.spawn(|| {
+                timed_load_task("terrain materials and masks", || {
+                    material::Materials::load(&dir, &t, &names, w, h, grid_spacing)
+                        .map_err(|e| e.to_string())
+                })
+            });
+            let water_frames_task = scope.spawn(|| {
+                timed_load_task(
+                    "water textures and animation frames",
+                    || -> Result<_, String> {
+                        Ok((
+                            water::load_normals(element).map_err(|e| e.to_string())?,
+                            water::load_simple_frames(element).map_err(|e| e.to_string())?,
+                        ))
+                    },
+                )
+            });
+            let scene = scene_task
+                .join()
+                .map_err(|_| "ECWLD loader panicked".to_string())??;
+            let cloud = cloud_task
+                .join()
+                .map_err(|_| "MOXB cloud loader panicked".to_string())??;
+            let materials = materials_task
+                .join()
+                .map_err(|_| "terrain materials loader panicked".to_string())??;
+            let water_frames = water_frames_task
+                .join()
+                .map_err(|_| "water frame loader panicked".to_string())??;
+            Ok::<_, String>((scene, cloud, materials, water_frames))
+        })?;
     if (world_scene.width - w as f32 * grid_spacing).abs() > 0.1
         || (world_scene.length - h as f32 * grid_spacing).abs() > 0.1
     {
         return Err("ECWLD and TRN2 world dimensions differ".into());
     }
     let ornaments = world_scene.load_ornaments_cached(&world_catalog::ecbsd_path(&dir))?;
-    load_mark!("ECWLD, cloud, and EC-BSD placements");
+    load_mark!("ECWLD, cloud, materials, water frames, and EC-BSD placements");
     eprintln!(
         "Loaded {} unique world ornament placements; nearby BMD meshes will stream during flight",
         ornaments.len()
@@ -1350,174 +1381,80 @@ pub(crate) fn terrain(
     let count_trees: usize = world_scene.blocks.iter().map(|b| b.trees.len()).sum();
     let count_models: usize = world_scene.blocks.iter().map(|b| b.models.len()).sum();
     eprintln!("Loaded scene placements: {count_trees} trees, {count_models} EC models");
-    eprintln!("Loading world terrain textures and masks...");
-    #[cfg(windows)]
-    windows_setup::loading_progress("Loading terrain materials and masks...".into());
-    // Shared PCK archives stay rooted at the owning `element` folder, while
-    // terrain, scene and object data come from the selected map directory.
+    // Wave B: run all remaining independent loaders in one parallel scope
+    // (including grass, trees, environment, and scene lights) regardless of
+    // residency mode so fewer threads sit idle behind earlier waves.
     let tree_cache_override = std::env::var_os("PW_TREE_CACHE").map(PathBuf::from);
-    let (water, materials, (water_normals, water_simple_frames), objects, grass, trees) =
-        if all_to_vram {
-            std::thread::scope(|s| {
-                let water_task = s.spawn(|| {
-                    timed_load_task("water areas", || {
-                        water::load(&world_scene, &dir).map_err(|e| e.to_string())
-                    })
-                });
-                let materials_task = s.spawn(|| {
-                    timed_load_task("terrain materials and masks", || {
-                        material::Materials::load(&dir, &t, &names, w, h, grid_spacing)
-                            .map_err(|e| e.to_string())
-                    })
-                });
-                let water_frames_task = s.spawn(|| {
-                    timed_load_task(
-                        "water textures and animation frames",
-                        || -> Result<_, String> {
-                            Ok((
-                                water::load_normals(element).map_err(|e| e.to_string())?,
-                                water::load_simple_frames(element).map_err(|e| e.to_string())?,
-                            ))
-                        },
-                    )
-                });
-                let objects_task = s.spawn(|| {
-                    timed_load_task("object archive/index open", || {
-                        objects::Objects::open(element, ornaments).map_err(|e| e.to_string())
-                    })
-                });
-                let grass_task = s.spawn(|| {
-                    timed_load_task("grass records and textures", || {
-                        grass::Grass::load(&world_scene, &dir, element).map_err(|e| e.to_string())
-                    })
-                });
-                let trees_task = s.spawn(|| {
-                    timed_load_task("tree cache preparation and textures", || {
-                        load_map_trees(
-                            element,
-                            &scene_path,
-                            &world_scene,
-                            tree_cache_override.clone(),
-                        )
-                    })
-                });
-
-                Ok::<_, String>((
-                    water_task.join().unwrap()?,
-                    materials_task.join().unwrap()?,
-                    water_frames_task.join().unwrap()?,
-                    objects_task.join().unwrap()?,
-                    grass_task.join().unwrap()?,
-                    trees_task.join().unwrap()?,
-                ))
-            })?
-        } else {
-            let (water, materials, (water_normals, water_simple_frames), objects) =
-                std::thread::scope(|s| {
-                    let water_task = s.spawn(|| {
-                        timed_load_task("water areas", || {
-                            water::load(&world_scene, &dir).map_err(|e| e.to_string())
-                        })
-                    });
-                    let materials_task = s.spawn(|| {
-                        timed_load_task("terrain materials and masks", || {
-                            material::Materials::load(&dir, &t, &names, w, h, grid_spacing)
-                                .map_err(|e| e.to_string())
-                        })
-                    });
-                    let water_frames_task = s.spawn(|| {
-                        timed_load_task(
-                            "water textures and animation frames",
-                            || -> Result<_, String> {
-                                Ok((
-                                    water::load_normals(element).map_err(|e| e.to_string())?,
-                                    water::load_simple_frames(element)
-                                        .map_err(|e| e.to_string())?,
-                                ))
-                            },
-                        )
-                    });
-                    let objects_task = s.spawn(|| {
-                        timed_load_task("object archive/index open", || {
-                            objects::Objects::open(element, ornaments).map_err(|e| e.to_string())
-                        })
-                    });
-
-                    Ok::<_, String>((
-                        water_task.join().unwrap()?,
-                        materials_task.join().unwrap()?,
-                        water_frames_task.join().unwrap()?,
-                        objects_task.join().unwrap()?,
-                    ))
-                })?;
-            let (grass, trees) = std::thread::scope(|s| {
-                let grass_task = s.spawn(|| {
-                    timed_load_task("grass records and textures", || {
-                        grass::Grass::load(&world_scene, &dir, element).map_err(|e| e.to_string())
-                    })
-                });
-                let trees_task = s.spawn(|| {
-                    timed_load_task("tree cache preparation and textures", || {
-                        load_map_trees(
-                            element,
-                            &scene_path,
-                            &world_scene,
-                            tree_cache_override.clone(),
-                        )
-                    })
-                });
-
-                Ok::<_, String>((grass_task.join().unwrap()?, trees_task.join().unwrap()?))
-            })?;
-            (
-                water,
-                materials,
-                (water_normals, water_simple_frames),
-                objects,
-                grass,
-                trees,
-            )
-        };
-    load_mark!("parallel water, materials, objects, grass, and trees");
+    let (water, objects, grass, trees, environments, scene_lights) = std::thread::scope(|s| {
+        let water_task = s.spawn(|| {
+            timed_load_task("water areas", || {
+                water::load(&world_scene, &dir).map_err(|e| e.to_string())
+            })
+        });
+        let objects_task = s.spawn(|| {
+            timed_load_task("object archive/index open", || {
+                objects::Objects::open(element, ornaments).map_err(|e| e.to_string())
+            })
+        });
+        let grass_task = s.spawn(|| {
+            timed_load_task("grass records and textures", || {
+                grass::Grass::load(&world_scene, &dir, element).map_err(|e| e.to_string())
+            })
+        });
+        let trees_task = s.spawn(|| {
+            timed_load_task("tree cache preparation and textures", || {
+                load_map_trees(
+                    element,
+                    &scene_path,
+                    &world_scene,
+                    tree_cache_override.clone(),
+                )
+            })
+        });
+        let environment_task = s.spawn(|| {
+            timed_load_task("environment definitions", || {
+                environment::Environments::load(&world_scene, &dir)
+            })
+        });
+        let lights_task = s.spawn(|| {
+            timed_load_task("scene lights", || {
+                match scene_lights::SceneLights::load(&world_catalog::named_file(
+                    &dir,
+                    "scenelights.dat",
+                )) {
+                    Ok(lights) => {
+                        eprintln!(
+                            "Loaded {} client scene lights (static query only)",
+                            lights.lights.len()
+                        );
+                        lights
+                    }
+                    Err(error) => {
+                        eprintln!("Scene lights unavailable: {error}");
+                        scene_lights::SceneLights::default()
+                    }
+                }
+            })
+        });
+        Ok::<_, String>((
+            water_task.join().unwrap()?,
+            objects_task.join().unwrap()?,
+            grass_task.join().unwrap()?,
+            trees_task.join().unwrap()?,
+            environment_task
+                .join()
+                .map_err(|_| "environment loader panicked".to_string())??,
+            lights_task
+                .join()
+                .map_err(|_| "scene-light loader panicked".to_string())?,
+        ))
+    })?;
+    load_mark!("parallel water, objects, grass, trees, environment, and scene lights");
     eprintln!(
         "Loaded {} water areas from client BSData grids",
         water.len()
     );
     eprintln!("EC model parsing and GPU upload are deferred off the first-frame path");
-    // Environment and static scene-light files are independent. Read and parse
-    // them concurrently after the scene/material data is available.
-    let (environments, scene_lights) = std::thread::scope(|scope| {
-        let environment_task = scope.spawn(|| environment::Environments::load(&world_scene, &dir));
-        // Ordinary world-model receivers query these actual client records.
-        // Do not also add them to static baked BMDs or terrain: those surfaces
-        // use their separately traced baked-light paths.
-        let lights_task = scope.spawn(|| {
-            match scene_lights::SceneLights::load(&world_catalog::named_file(
-                &dir,
-                "scenelights.dat",
-            )) {
-                Ok(lights) => {
-                    eprintln!(
-                        "Loaded {} client scene lights (static query only)",
-                        lights.lights.len()
-                    );
-                    lights
-                }
-                Err(error) => {
-                    eprintln!("Scene lights unavailable: {error}");
-                    scene_lights::SceneLights::default()
-                }
-            }
-        });
-        let environments = environment_task
-            .join()
-            .map_err(|_| "environment loader panicked".to_string())??;
-        let scene_lights = lights_task
-            .join()
-            .map_err(|_| "scene-light loader panicked".to_string())?;
-        Ok::<_, String>((environments, scene_lights))
-    })?;
-    load_mark!("environment and scene lights");
     eprintln!(
         "[LoadTiming][{}] terrain() total: {:.3}s",
         timing_map,
@@ -4618,7 +4555,9 @@ fn diagnose_adapter() -> Option<GpuFacts> {
         power_preference: wgpu::PowerPreference::HighPerformance,
         compatible_surface: None,
         force_fallback_adapter: false,
-    }))?;
+        apply_limit_buckets: false,
+    }))
+    .ok()?;
     let info = adapter.get_info();
     Some(GpuFacts::from_parts(
         info.vendor,
@@ -5473,9 +5412,15 @@ mod ram_export_tests {
             std::env::temp_dir().join(format!("pw-streamed-export-{}.png", std::process::id()));
         let heights = vec![0.; 12].into();
         super::export_height_png(4, 3, &heights, &path).unwrap();
-        let decoder = png::Decoder::new(std::fs::File::open(&path).unwrap());
+        let decoder =
+            png::Decoder::new(std::io::BufReader::new(std::fs::File::open(&path).unwrap()));
         let mut reader = decoder.read_info().unwrap();
-        let mut pixels = vec![0; reader.output_buffer_size()];
+        let mut pixels = vec![
+            0;
+            reader
+                .output_buffer_size()
+                .expect("PNG output buffer size is representable")
+        ];
         let frame = reader.next_frame(&mut pixels).unwrap();
         assert_eq!((frame.width, frame.height), (4, 3));
         assert_eq!(frame.color_type, png::ColorType::Rgb);

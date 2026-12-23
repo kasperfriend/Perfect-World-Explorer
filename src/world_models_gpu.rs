@@ -1295,6 +1295,114 @@ unsafe fn run_pose_batch_worker(context: usize, worker_index: usize) {
     *batch.stats.add(worker_index) = stats;
 }
 
+/// Pure CPU pose refresh and mesh palette extraction for one visible model slot.
+/// Safe to execute on persistent render workers for disjoint slot indices.
+fn prepare_slot_pose_and_meshes(
+    slot: &mut Slot,
+    asset: &crate::model_asset::ModelAsset,
+    gpu_skin: bool,
+) {
+    if slot.failed {
+        return;
+    }
+    let sample = slot
+        .interpolated_sample
+        .map(|(action, time)| (action, f32::from_bits(time)));
+    let needs_cpu_pose = !gpu_skin
+        && matches!(&slot.posed, Some(Ok(posed)) if !posed.pose.has_cpu_composed_matrices());
+    if slot.pose_stale || slot.posed.is_none() || needs_cpu_pose {
+        let (mut pose, mut meshes) = match slot.posed.take() {
+            Some(Ok(previous)) => (previous.pose, previous.meshes),
+            _ => (crate::skeleton_pose::Pose::default(), Vec::new()),
+        };
+        meshes.clear();
+        let refreshed = (|| -> Result<SlotPose, String> {
+            let transform = *slot.transform.as_ref().map_err(Clone::clone)?;
+            match (sample, gpu_skin) {
+                (Some((action, time)), true) => {
+                    asset.gpu_action_pose_into(action, time, transform, &mut pose)?
+                }
+                (Some((action, time)), false) => {
+                    asset.action_pose_into(action, time, transform, &mut pose)?
+                }
+                (None, true) => asset.gpu_bind_pose_into(transform, &mut pose)?,
+                (None, false) => asset.bind_pose_into(transform, &mut pose)?,
+            }
+            Ok(SlotPose {
+                sample,
+                pose,
+                meshes,
+                meshes_ready: false,
+            })
+        })();
+        slot.posed = Some(refreshed);
+        slot.pose_stale = false;
+        slot.geometry_dirty = true;
+    }
+    let mesh_err = if let Some(Ok(posed)) = slot.posed.as_mut() {
+        if !posed.meshes_ready {
+            let result = if gpu_skin {
+                asset.gpu_meshes_from_pose_into(&posed.pose, &mut posed.meshes)
+            } else {
+                asset.meshes_from_pose_into(&posed.pose, &mut posed.meshes)
+            };
+            match result {
+                Ok(()) => {
+                    posed.meshes_ready = true;
+                    None
+                }
+                Err(error) => Some(error),
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    if let Some(error) = mesh_err {
+        slot.posed = Some(Err(error));
+    }
+}
+
+#[derive(Clone, Copy)]
+struct DrawPrepBatchContext {
+    instances: *const crate::world_models::Instance,
+    slots: *mut Slot,
+    assets: *const std::sync::Arc<crate::model_asset::ModelAsset>,
+    indices: *const usize,
+    index_count: usize,
+    next_chunk: *const AtomicUsize,
+    gpu_skin: bool,
+}
+
+unsafe fn run_draw_prep_batch_worker(context: usize, _worker_index: usize) {
+    let batch = *(context as *const DrawPrepBatchContext);
+    let next_chunk = &*batch.next_chunk;
+    loop {
+        let start = next_chunk.fetch_add(PERSISTENT_WORK_CHUNK, Ordering::Relaxed);
+        if start >= batch.index_count {
+            break;
+        }
+        let end = (start + PERSISTENT_WORK_CHUNK).min(batch.index_count);
+        for position in start..end {
+            let index = *batch.indices.add(position);
+            let instance = &*batch.instances.add(index);
+            let slot = &mut *batch.slots.add(index);
+            let asset = &*batch.assets.add(instance.asset);
+            prepare_slot_pose_and_meshes(slot, asset.as_ref(), batch.gpu_skin);
+        }
+    }
+}
+
+fn draw_prep_worker_count(models: usize) -> usize {
+    let available = PersistentWorkerPool::shared().senders.len();
+    if models < 16 || available <= 1 {
+        1
+    } else {
+        models.div_ceil(PERSISTENT_WORK_CHUNK).min(available).max(1)
+    }
+}
+
 struct Slot {
     draw: Option<Draw>,
     /// Previous fixed-step playhead state, retained for display interpolation.
@@ -1631,10 +1739,17 @@ impl TexturePool {
         alpha: bool,
     ) {
         let size = texture.size();
-        let bytes = (size.width as u64)
-            .saturating_mul(size.height as u64)
-            .saturating_mul(size.depth_or_array_layers as u64)
-            .saturating_mul(4);
+        // Account for actual GPU format (BC1/BC2/BC3 vs RGBA8) and mip chain
+        // instead of assuming uncompressed 4 B/px RGBA8, which overcounted
+        // BC1 by ~8x and BC2/BC3 by ~4x and evicted deduplicated textures early.
+        let bytes = crate::mem_stats::texture_allocation_bytes(
+            texture.format(),
+            size.width,
+            size.height,
+            size.depth_or_array_layers,
+            texture.mip_level_count(),
+            texture.sample_count(),
+        );
         if bytes == 0 || bytes > MODEL_TEXTURE_POOL_BUDGET {
             return;
         }
@@ -1996,7 +2111,7 @@ impl World {
             address_mode_v: wgpu::AddressMode::Repeat,
             mag_filter: wgpu::FilterMode::Linear,
             min_filter: wgpu::FilterMode::Linear,
-            mipmap_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Linear,
             anisotropy_clamp: ANISOTROPY.load(Ordering::Relaxed).clamp(1, 16) as u16,
             ..Default::default()
         });
@@ -2015,7 +2130,7 @@ impl World {
             textures: ahash::AHashMap::new(),
             content_textures,
             receivers: Default::default(),
-            upload_belt: wgpu::util::StagingBelt::new(256 * 1024),
+            upload_belt: wgpu::util::StagingBelt::new((*device).clone(), 256 * 1024),
             sampler,
             format: format.remove_srgb_suffix(),
             grid: StaticGrid::default(),
@@ -3639,6 +3754,27 @@ impl World {
                 ));
             }
         }
+        // Pre-compute CPU pose refresh and mesh palette extraction for all
+        // visible draw candidates across persistent workers before draw_one
+        // performs GPU buffer uploads and constant updates on the render thread.
+        let prep_workers = draw_prep_worker_count(current_draw_indices.len());
+        if prep_workers > 1 {
+            let next_chunk = AtomicUsize::new(0);
+            let prep_batch = DrawPrepBatchContext {
+                instances: assets.instances.as_ptr(),
+                slots: slots.as_mut_ptr(),
+                assets: assets.assets.as_ptr(),
+                indices: current_draw_indices.as_ptr(),
+                index_count: current_draw_indices.len(),
+                next_chunk: &next_chunk,
+                gpu_skin: upload.is_some(),
+            };
+            run_persistent_tasks(
+                &prep_batch as *const DrawPrepBatchContext as usize,
+                run_draw_prep_batch_worker,
+                prep_workers,
+            );
+        }
         // Group opaque placements that share the same asset, interpolated
         // animation sample, and point-light uniforms. The hash narrows candidates;
         // exact uniform equality below is required before a batch is submitted.
@@ -3733,8 +3869,10 @@ impl World {
                 let sample = slots[representative]
                     .interpolated_sample
                     .map(|(action, time)| (action, f32::from_bits(time)));
+                let timing_enabled =
+                    crate::diagnostics::enabled(crate::diagnostics::Channel::TimingFrame);
                 let staged_before = timing.model_staged_upload_ms;
-                let prepare_started = std::time::Instant::now();
+                let prepare_started = timing_enabled.then(std::time::Instant::now);
                 let outcome = draw_one(
                     device,
                     queue,
@@ -3752,9 +3890,11 @@ impl World {
                     upload.as_mut(),
                     &mut timing.model_staged_upload_ms,
                 );
-                let elapsed_ms = prepare_started.elapsed().as_secs_f64() * 1000.0;
-                let staged_ms = timing.model_staged_upload_ms - staged_before;
-                timing.model_prepare_ms += (elapsed_ms - staged_ms).max(0.0);
+                if let Some(started) = prepare_started {
+                    let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+                    let staged_ms = timing.model_staged_upload_ms - staged_before;
+                    timing.model_prepare_ms += (elapsed_ms - staged_ms).max(0.0);
+                }
                 if slots[representative].draw_generation != previous_generation {
                     alpha_changed = true;
                 }
@@ -3882,8 +4022,10 @@ impl World {
             let sample = slot
                 .interpolated_sample
                 .map(|(action, time)| (action, f32::from_bits(time)));
+            let timing_enabled =
+                crate::diagnostics::enabled(crate::diagnostics::Channel::TimingFrame);
             let staged_before = timing.model_staged_upload_ms;
-            let prepare_started = std::time::Instant::now();
+            let prepare_started = timing_enabled.then(std::time::Instant::now);
             let outcome = draw_one(
                 device,
                 queue,
@@ -3901,9 +4043,11 @@ impl World {
                 upload.as_mut(),
                 &mut timing.model_staged_upload_ms,
             );
-            let elapsed_ms = prepare_started.elapsed().as_secs_f64() * 1000.0;
-            let staged_ms = timing.model_staged_upload_ms - staged_before;
-            timing.model_prepare_ms += (elapsed_ms - staged_ms).max(0.0);
+            if let Some(started) = prepare_started {
+                let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+                let staged_ms = timing.model_staged_upload_ms - staged_before;
+                timing.model_prepare_ms += (elapsed_ms - staged_ms).max(0.0);
+            }
             if slot.draw_generation != previous_generation {
                 alpha_changed = true;
             }
@@ -4200,7 +4344,7 @@ impl World {
             }
         }
         for candidate in &self.alpha {
-            if let Some(Some(draw)) = self.slots.get(candidate.slot).map(|s| &s.draw) {
+            if let Some(draw) = self.slots.get(candidate.slot).and_then(|s| s.draw.as_ref()) {
                 draw.draw_alpha_mesh(pass, candidate.mesh);
             }
         }
@@ -4453,7 +4597,7 @@ mod static_bvh_tests {
         let planes = box_frustum();
         let mut candidates = Vec::new();
         bvh.query(&planes, &mut candidates);
-        let candidates: std::collections::HashSet<_> = candidates.into_iter().collect();
+        let candidates: ahash::AHashSet<_> = candidates.into_iter().collect();
         for (index, bound) in bounds.iter().enumerate() {
             let Some((center, radius)) = bound else {
                 continue;
@@ -4766,9 +4910,13 @@ fn draw_one(
             slot.geometry_dirty = false;
             slot.vertex_fog = Some(f.vertex_fog);
         } else if let Some(upload) = upload.as_deref_mut() {
-            let upload_started = std::time::Instant::now();
-            draw.update_constants_staged(upload, asset, f)?;
-            *staged_upload_ms += upload_started.elapsed().as_secs_f64() * 1000.0;
+            if crate::diagnostics::enabled(crate::diagnostics::Channel::TimingFrame) {
+                let upload_started = std::time::Instant::now();
+                draw.update_constants_staged(upload, asset, f)?;
+                *staged_upload_ms += upload_started.elapsed().as_secs_f64() * 1000.0;
+            } else {
+                draw.update_constants_staged(upload, asset, f)?;
+            }
         } else {
             draw.update_constants(queue, asset, f)?;
         }

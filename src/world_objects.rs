@@ -6,9 +6,11 @@ use crate::{
     scene::Ornament,
     scenery_visibility::{allows_with_context, Pass, RenderContext, Visibility},
 };
+use ahash::AHashMap as HashMap;
 use glam::Vec3;
 use std::{
-    collections::HashMap,
+    // Use aHash for faster internal atlas, tile, and mesh-reuse lookups.
+    // Callers sort before deterministic output.
     path::PathBuf,
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -434,6 +436,11 @@ fn occluded(aabb_min: vec3<f32>, aabb_max: vec3<f32>) -> bool {
         || pixel_min.y >= f32(params.hiz_info.y) {
         return false;
     }
+    if params.counts.z != 0u && params.counts.w != 0u
+        && (pixel_max.x - pixel_min.x) < 1.0
+        && (pixel_max.y - pixel_min.y) < 1.0 {
+        return true;
+    }
     let min_pixel = vec2<i32>(
         i32(max(0.0, floor(pixel_min.x) - 2.0)),
         i32(max(0.0, floor(pixel_min.y) - 2.0))
@@ -475,6 +482,49 @@ fn occluded(aabb_min: vec3<f32>, aabb_max: vec3<f32>) -> bool {
     return true;
 }
 
+// Conservative screen-space sub-pixel footprint culling. Keeps any object
+// whose projected AABB spans at least 1 pixel in either axis or crosses the
+// near plane / invalid clip bounds.
+fn subpixel_culled(aabb_min: vec3<f32>, aabb_max: vec3<f32>, viewport_w: u32, viewport_h: u32) -> bool {
+    var pixel_min = vec2<f32>(1.0e20, 1.0e20);
+    var pixel_max = vec2<f32>(-1.0e20, -1.0e20);
+    let vw = f32(viewport_w);
+    let vh = f32(viewport_h);
+    for (var corner = 0u; corner < 8u; corner += 1u) {
+        let use_max = vec3<bool>(
+            (corner & 1u) != 0u,
+            (corner & 2u) != 0u,
+            (corner & 4u) != 0u
+        );
+        let point = select(aabb_min, aabb_max, use_max);
+        let clip = params.view_projection * vec4<f32>(point, 1.0);
+        if !finite_f32(clip.w) || clip.w <= 0.001 {
+            return false;
+        }
+        let ndc = clip.xyz / clip.w;
+        if !finite_f32(ndc.x) || !finite_f32(ndc.y) || !finite_f32(ndc.z)
+            || ndc.x < -2.0 || ndc.x > 2.0 || ndc.y < -2.0 || ndc.y > 2.0
+            || ndc.z < 0.0 || ndc.z >= 1.0 {
+            return false;
+        }
+        let pixel = vec2<f32>(
+            (ndc.x * 0.5 + 0.5) * vw,
+            (0.5 - ndc.y * 0.5) * vh
+        );
+        if !finite_f32(pixel.x) || !finite_f32(pixel.y) {
+            return false;
+        }
+        pixel_min = min(pixel_min, pixel);
+        pixel_max = max(pixel_max, pixel);
+    }
+    if pixel_max.x < 0.0 || pixel_max.y < 0.0
+        || pixel_min.x >= vw || pixel_min.y >= vh {
+        return false;
+    }
+    let span = pixel_max - pixel_min;
+    return span.x < 1.0 && span.y < 1.0;
+}
+
 @compute @workgroup_size(64)
 fn cull(@builtin(global_invocation_id) id: vec3<u32>) {
     let index = id.x;
@@ -483,15 +533,26 @@ fn cull(@builtin(global_invocation_id) id: vec3<u32>) {
     }
     let command = commands[index];
     var visible = !(params.counts.y != 0u && command.draw.z == 0u);
-    for (var plane_index = 0u; plane_index < 6u; plane_index += 1u) {
-        let plane = params.planes[plane_index];
-        let support = select(command.min.xyz, command.max.xyz, plane.xyz >= vec3<f32>(0.0));
-        if (dot(plane.xyz, support) + plane.w < 0.0) {
-            visible = false;
+    if visible {
+        for (var plane_index = 0u; plane_index < 6u; plane_index += 1u) {
+            let plane = params.planes[plane_index];
+            let support = select(command.min.xyz, command.max.xyz, plane.xyz >= vec3<f32>(0.0));
+            if (dot(plane.xyz, support) + plane.w < 0.0) {
+                visible = false;
+                break;
+            }
         }
     }
-    if visible && occluded(command.min.xyz, command.max.xyz) {
-        visible = false;
+    if visible {
+        if params.hiz_info.w != 0u && params.hiz_info.z != 0u {
+            if occluded(command.min.xyz, command.max.xyz) {
+                visible = false;
+            }
+        } else if params.counts.z != 0u && params.counts.w != 0u {
+            if subpixel_culled(command.min.xyz, command.max.xyz, params.counts.z, params.counts.w) {
+                visible = false;
+            }
+        }
     }
     let index_count = select(0u, command.draw.y - command.draw.x, visible);
     let instance_count = select(0u, 1u, visible);
@@ -530,6 +591,12 @@ impl WorldGpuCull {
             contents: input_bytes,
             usage: wgpu::BufferUsages::STORAGE,
         });
+        let any_sdr = commands.iter().any(|cmd| cmd.has_sdr);
+        let sdr_output_size = if any_sdr {
+            output_size
+        } else {
+            std::mem::size_of::<crate::indirect_args::DrawIndexedArgs>() as u64
+        };
         let outputs = std::array::from_fn(|variant| {
             device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some(if variant == 0 {
@@ -537,7 +604,11 @@ impl WorldGpuCull {
                 } else {
                     "world scenery SDR indirect commands"
                 }),
-                size: output_size,
+                size: if variant == 0 {
+                    output_size
+                } else {
+                    sdr_output_size
+                },
                 usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::INDIRECT,
                 mapped_at_creation: false,
             })
@@ -593,14 +664,16 @@ impl WorldGpuCull {
         });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("world scenery compute culling pipeline layout"),
-            bind_group_layouts: &[&layout],
-            push_constant_ranges: &[],
+            bind_group_layouts: &[Some(&layout)],
+            immediate_size: 0,
         });
         let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
             label: Some("world scenery compute frustum culling"),
             layout: Some(&pipeline_layout),
             module: &shader,
-            entry_point: "cull",
+            entry_point: Some("cull"),
+            compilation_options: Default::default(),
+            cache: None,
         });
         let dummy_hiz_texture = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("world scenery disabled Hi-Z fallback"),
@@ -625,6 +698,7 @@ impl WorldGpuCull {
             mip_level_count: Some(1),
             base_array_layer: 0,
             array_layer_count: Some(1),
+            usage: None,
         });
         Some(Self {
             pipeline,
@@ -648,9 +722,11 @@ impl WorldGpuCull {
         count: usize,
         cull_slot: usize,
         hiz: Option<(&crate::hiz::Pyramid, [[f32; 4]; 4])>,
+        subpixel: Option<([[f32; 4]; 4], u32, u32)>,
     ) {
         let variant = usize::from(sdr_only);
         self.prepared[variant] = false;
+        let (viewport_w, viewport_h) = subpixel.map_or((0, 0), |(_, vw, vh)| (vw, vh));
         let (view_projection, hiz_info, hiz_view, hiz_view_id) =
             if let Some((pyramid, matrix)) = hiz {
                 let (width, height) = pyramid.extent();
@@ -660,6 +736,8 @@ impl WorldGpuCull {
                     pyramid.view(),
                     pyramid.view_id(),
                 )
+            } else if let Some((matrix, _, _)) = subpixel {
+                (matrix, [1, 1, 1, 0], &self.dummy_hiz_view, 0)
             } else {
                 (
                     glam::Mat4::IDENTITY.to_cols_array_2d(),
@@ -672,7 +750,7 @@ impl WorldGpuCull {
             planes: frustum,
             view_projection,
             hiz_info,
-            counts: [count as u32, u32::from(sdr_only), 0, 0],
+            counts: [count as u32, u32::from(sdr_only), viewport_w, viewport_h],
         };
 
         if self.slots.len() <= cull_slot {
@@ -865,7 +943,7 @@ pub struct WorldDrawList {
     /// GPU frustum culling of static scenery; initialized on the first capable view.
     gpu_cull: Option<WorldGpuCull>,
     /// CPU fallback visibility for adapters without multi-draw indirect support.
-    visible_cache: Vec<WorldVisibleRuns>,
+    visible_cache: std::collections::VecDeque<WorldVisibleRuns>,
 }
 
 /// These bundles target the same single-colour, Depth32Float opaque pass used by
@@ -937,10 +1015,30 @@ pub struct Page {
     pub page_min: [f32; 3],
     pub page_max: [f32; 3],
     pub page_has_sdr: bool,
+    /// Optional Raywatcher triangles pre-extracted off the render thread.
+    pub rt_triangles: Option<(Arc<[RtMeshTriangle]>, RtPageDiag)>,
 }
 impl Page {
     /// Encode all atlas levels off the render thread. RGBA remains owned until
     /// CPU ray-tracing albedo extraction has consumed the original pixels.
+    /// Extract Raywatcher triangles off the render thread when this page owns
+    /// its RGBA atlas (shared-atlas pages still extract lazily from the owner).
+    pub fn prepare_rt_triangles(&mut self) {
+        if self.rt_triangles.is_some() || self.shared_atlas.is_some() || self.atlas.is_empty() {
+            return;
+        }
+        let atlas_h = self.atlas.len() / (SIDE * 4);
+        let (tris, diag) = extract_rt_triangles(
+            &self.vertices,
+            &self.indices,
+            &self.atlas,
+            SIDE,
+            atlas_h,
+            false,
+        );
+        self.rt_triangles = Some((tris.into(), diag));
+    }
+
     pub fn prepare_compressed_atlas(&mut self) -> Result<(), String> {
         if self.compressed_atlas.is_some() {
             return Ok(());
@@ -1303,6 +1401,7 @@ impl Builder {
             page_min: [f32::INFINITY; 3],
             page_max: [f32::NEG_INFINITY; 3],
             page_has_sdr: false,
+            rt_triangles: None,
         }
         .finish()
     }
@@ -1480,6 +1579,7 @@ fn emit_page(
     if let Err(error) = page.prepare_compressed_atlas() {
         eprintln!("Whole-world atlas BC compression unavailable; using RGBA8: {error}");
     }
+    page.prepare_rt_triangles();
     if let Some(compressed) = &page.compressed_atlas {
         *atlas_compressed_bytes += compressed.total_bytes;
         match compressed.format {
@@ -1564,11 +1664,30 @@ fn run(
                 }
                 valid = false;
             }
-            for index in 0..reader.page_count() {
-                match reader.read_page(index) {
-                    Ok(page) => {
-                        if page.shared_atlas.is_some_and(|source| source >= index) {
-                            eprintln!("Whole-world cache rejected: forward/shared atlas reference at page {index}");
+            let total_pages = reader.page_count();
+            let prep_workers = std::thread::available_parallelism()
+                .map(|n| n.get().clamp(1, 8))
+                .unwrap_or(1);
+            let mut next_index = 0usize;
+            while next_index < total_pages && valid {
+                let batch_end = (next_index + prep_workers).min(total_pages);
+                let mut batch = Vec::with_capacity(batch_end - next_index);
+                for index in next_index..batch_end {
+                    match reader.read_page(index) {
+                        Ok(page) => {
+                            if page.shared_atlas.is_some_and(|source| source >= index) {
+                                eprintln!("Whole-world cache rejected: forward/shared atlas reference at page {index}");
+                                reader.invalidate();
+                                if !send_message(tx, Message::CacheInvalid, "cache invalidation") {
+                                    return Ok(());
+                                }
+                                valid = false;
+                                break;
+                            }
+                            batch.push(page);
+                        }
+                        Err(error) => {
+                            eprintln!("Whole-world cache rejected at page {index}: {error}");
                             reader.invalidate();
                             if !send_message(tx, Message::CacheInvalid, "cache invalidation") {
                                 return Ok(());
@@ -1576,34 +1695,46 @@ fn run(
                             valid = false;
                             break;
                         }
-                        metadata.push(WorldPageMeta::from_page(&page));
-                        let mut page = page;
-                        if let Err(error) = page.prepare_compressed_atlas() {
-                            eprintln!("Cached whole-world atlas BC compression unavailable; using RGBA8: {error}");
-                        }
-                        if let Some(compressed) = &page.compressed_atlas {
-                            atlas_compressed_bytes += compressed.total_bytes;
-                            match compressed.format {
-                                crate::scenery_bc::AtlasFormat::Bc1 => atlas_bc1_pages += 1,
-                                crate::scenery_bc::AtlasFormat::Bc3 => atlas_bc3_pages += 1,
-                            }
-                        } else if !page.atlas.is_empty() {
-                            atlas_fallback_bytes += atlas_mip_bytes(page.used_height);
-                        }
-                        page.placements = Vec::new();
-                        page.bounds = Vec::new();
-                        if !send_message(tx, Message::Page(page), "cached page upload") {
-                            return Ok(());
-                        }
                     }
-                    Err(error) => {
-                        eprintln!("Whole-world cache rejected at page {index}: {error}");
-                        reader.invalidate();
-                        if !send_message(tx, Message::CacheInvalid, "cache invalidation") {
-                            return Ok(());
+                }
+                if !valid {
+                    break;
+                }
+                next_index = batch_end;
+                // Prepare BC atlas fallback and Raywatcher RT triangles in
+                // parallel across CPU cores so the render thread only uploads.
+                if batch.len() > 1 {
+                    std::thread::scope(|scope| {
+                        for page in &mut batch {
+                            scope.spawn(move || {
+                                if let Err(error) = page.prepare_compressed_atlas() {
+                                    eprintln!("Cached whole-world atlas BC compression unavailable; using RGBA8: {error}");
+                                }
+                                page.prepare_rt_triangles();
+                            });
                         }
-                        valid = false;
-                        break;
+                    });
+                } else if let Some(page) = batch.first_mut() {
+                    if let Err(error) = page.prepare_compressed_atlas() {
+                        eprintln!("Cached whole-world atlas BC compression unavailable; using RGBA8: {error}");
+                    }
+                    page.prepare_rt_triangles();
+                }
+                for mut page in batch {
+                    metadata.push(WorldPageMeta::from_page(&page));
+                    if let Some(compressed) = &page.compressed_atlas {
+                        atlas_compressed_bytes += compressed.total_bytes;
+                        match compressed.format {
+                            crate::scenery_bc::AtlasFormat::Bc1 => atlas_bc1_pages += 1,
+                            crate::scenery_bc::AtlasFormat::Bc3 => atlas_bc3_pages += 1,
+                        }
+                    } else if !page.atlas.is_empty() {
+                        atlas_fallback_bytes += atlas_mip_bytes(page.used_height);
+                    }
+                    page.placements = Vec::new();
+                    page.bounds = Vec::new();
+                    if !send_message(tx, Message::Page(page), "cached page upload") {
+                        return Ok(());
                     }
                 }
             }
@@ -2087,12 +2218,18 @@ const MAX_RT_TRIS_PER_PAGE: usize = 262_144;
 
 #[inline]
 fn srgb_to_linear_u8(v: u8) -> f32 {
-    let s = v as f32 / 255.0;
-    if s <= 0.04045 {
-        s / 12.92
-    } else {
-        ((s + 0.055) / 1.055).powf(2.4)
-    }
+    static LUT: std::sync::OnceLock<[f32; 256]> = std::sync::OnceLock::new();
+    let table = LUT.get_or_init(|| {
+        std::array::from_fn(|i| {
+            let s = i as f32 / 255.0;
+            if s <= 0.04045 {
+                s / 12.92
+            } else {
+                ((s + 0.055) / 1.055).powf(2.4)
+            }
+        })
+    });
+    table[v as usize]
 }
 
 fn sample_atlas_rgba(
@@ -2510,7 +2647,7 @@ pub struct GpuPage {
     rt_diag: RtPageDiag,
     /// Static placement bounds are re-tested only when this page's view changes.
     /// Separate cached visibility for ordinary and SDR-only replays.
-    visible_cache: Vec<PageVisibleRuns>,
+    visible_cache: std::collections::VecDeque<PageVisibleRuns>,
 }
 #[derive(Clone)]
 struct WorldPageMeta {
@@ -2693,14 +2830,14 @@ impl GpuPage {
                 let blocks_x = width.div_ceil(4);
                 let blocks_y = height.div_ceil(4);
                 queue.write_texture(
-                    wgpu::ImageCopyTexture {
+                    wgpu::TexelCopyTextureInfo {
                         texture: &image,
                         mip_level: mip_level as u32,
                         origin: wgpu::Origin3d::ZERO,
                         aspect: wgpu::TextureAspect::All,
                     },
                     level,
-                    wgpu::ImageDataLayout {
+                    wgpu::TexelCopyBufferLayout {
                         offset: 0,
                         bytes_per_row: Some(blocks_x * block_bytes),
                         rows_per_image: Some(blocks_y),
@@ -2722,14 +2859,14 @@ impl GpuPage {
                     &page.mips[(mip - 1) as usize]
                 };
                 queue.write_texture(
-                    wgpu::ImageCopyTexture {
+                    wgpu::TexelCopyTextureInfo {
                         texture: &image,
                         mip_level: mip,
                         origin: wgpu::Origin3d::ZERO,
                         aspect: wgpu::TextureAspect::All,
                     },
                     level,
-                    wgpu::ImageDataLayout {
+                    wgpu::TexelCopyBufferLayout {
                         offset: 0,
                         bytes_per_row: Some((width * 4) as u32),
                         rows_per_image: Some(height as u32),
@@ -2869,27 +3006,30 @@ impl GpuPage {
         atlas_allocation: std::sync::Arc<crate::mem_stats::Allocation>,
     ) -> Self {
         use wgpu::util::DeviceExt;
-        let (rt_vec, rt_diag) = if !page.atlas.is_empty() {
+        let (rt_triangles, rt_diag) = if let Some(precomputed) = page.rt_triangles.take() {
+            precomputed
+        } else if !page.atlas.is_empty() {
             let atlas_h = page.atlas.len() / (SIDE * 4);
-            extract_rt_triangles(
+            let (rt_vec, rt_diag) = extract_rt_triangles(
                 &page.vertices,
                 &page.indices,
                 &page.atlas,
                 SIDE,
                 atlas_h,
                 false,
-            )
+            );
+            (rt_vec.into(), rt_diag)
         } else {
-            extract_rt_triangles(
+            let (rt_vec, rt_diag) = extract_rt_triangles(
                 &page.vertices,
                 &page.indices,
                 &atlas_thumb.2,
                 atlas_thumb.0,
                 atlas_thumb.1,
                 true,
-            )
+            );
+            (rt_vec.into(), rt_diag)
         };
-        let rt_triangles: Arc<[RtMeshTriangle]> = rt_vec.into();
         if atlas_thumb.2.is_empty() && !page.atlas.is_empty() {
             let saved = page.atlas.len();
             atlas_thumb = Arc::new((SIDE, page.used_height, std::mem::take(&mut page.atlas)));
@@ -2973,10 +3113,11 @@ impl GpuPage {
             fold_page_spans(&page.placements, Pass::Reflection),
             fold_page_spans(&page.placements, Pass::Refraction),
         ];
-        let draw_args = if device
-            .features()
-            .contains(wgpu::Features::MULTI_DRAW_INDIRECT)
-        {
+        // Multi-draw indirect is core on wgpu 30; the commands built below use
+        // `first_instance: 0`, so the optional `INDIRECT_FIRST_INSTANCE`
+        // feature is not required here (see crate::indirect_args). Gating on it
+        // silently dropped batching on adapters lacking the feature.
+        let draw_args = if crate::indirect_args::multi_draw(device) {
             std::array::from_fn(|index| {
                 let commands = page_draw_args(&draw_spans[index]);
                 (!commands.is_empty()).then(|| {
@@ -3014,7 +3155,7 @@ impl GpuPage {
             page_has_sdr: page.page_has_sdr,
             rt_triangles,
             rt_diag,
-            visible_cache: Vec::new(),
+            visible_cache: std::collections::VecDeque::new(),
         }
     }
     pub fn index_bytes_saved(&self) -> u64 {
@@ -3033,9 +3174,9 @@ impl GpuPage {
         pass.set_bind_group(
             0,
             if reflected {
-                &self.reflected
+                self.reflected.as_ref()
             } else {
-                &self.normal
+                self.normal.as_ref()
             },
             &[],
         );
@@ -3118,7 +3259,15 @@ impl GpuPage {
         for cmd in cmds {
             let p = &pages[cmd.page];
             if bound != Some(cmd.page) {
-                pass.set_bind_group(0, if reflected { &p.reflected } else { &p.normal }, &[]);
+                pass.set_bind_group(
+                    0,
+                    if reflected {
+                        p.reflected.as_ref()
+                    } else {
+                        p.normal.as_ref()
+                    },
+                    &[],
+                );
                 pass.set_vertex_buffer(0, p.vertex.slice(..));
                 pass.set_index_buffer(p.index.slice(..), p.index_format);
                 bound = Some(cmd.page);
@@ -3144,6 +3293,7 @@ impl GpuPage {
         sdr_only: bool,
         cull_slot: usize,
         hiz: Option<(&crate::hiz::Pyramid, [[f32; 4]; 4])>,
+        subpixel: Option<([[f32; 4]; 4], u32, u32)>,
     ) {
         if sdr_only && !list.any_sdr {
             return;
@@ -3163,6 +3313,7 @@ impl GpuPage {
                     list.cmds.len(),
                     cull_slot,
                     hiz,
+                    subpixel,
                 );
                 return;
             }
@@ -3174,9 +3325,15 @@ impl GpuPage {
             .iter()
             .position(|entry| entry.frustum == frustum && entry.sdr_only == sdr_only)
         {
-            let mut entry = list.visible_cache.remove(index);
-            entry.stable_frames = entry.stable_frames.saturating_add(1).min(3);
-            list.visible_cache.push(entry);
+            let last = list.visible_cache.len() - 1;
+            if index != last {
+                let mut entry = list.visible_cache.remove(index).expect("cache index valid");
+                entry.stable_frames = entry.stable_frames.saturating_add(1).min(3);
+                list.visible_cache.push_back(entry);
+            } else {
+                let entry = &mut list.visible_cache[index];
+                entry.stable_frames = entry.stable_frames.saturating_add(1).min(3);
+            }
             return;
         }
         let mut runs = Vec::new();
@@ -3214,7 +3371,7 @@ impl GpuPage {
             }
         }
         if list.visible_cache.len() == WORLD_VISIBLE_CACHE_LIMIT {
-            list.visible_cache.remove(0);
+            list.visible_cache.pop_front();
         }
         // Compare only with the most recent preparation for this pipeline
         // variant. Returning A -> B -> A restarts the warm-up rather than
@@ -3227,7 +3384,7 @@ impl GpuPage {
             .map_or(1, |entry| {
                 next_stable_visibility(&entry.runs, &runs, entry.stable_frames)
             });
-        list.visible_cache.push(WorldVisibleRuns {
+        list.visible_cache.push_back(WorldVisibleRuns {
             frustum,
             sdr_only,
             runs,
@@ -3317,9 +3474,9 @@ impl GpuPage {
                     encoder.set_bind_group(
                         0,
                         if reflected {
-                            &page.reflected
+                            page.reflected.as_ref()
                         } else {
-                            &page.normal
+                            page.normal.as_ref()
                         },
                         &[],
                     );
@@ -3365,9 +3522,9 @@ impl GpuPage {
                     pass.set_bind_group(
                         0,
                         if reflected {
-                            &page.reflected
+                            page.reflected.as_ref()
                         } else {
-                            &page.normal
+                            page.normal.as_ref()
                         },
                         &[],
                     );
@@ -3402,9 +3559,9 @@ impl GpuPage {
                 pass.set_bind_group(
                     0,
                     if reflected {
-                        &page.reflected
+                        page.reflected.as_ref()
                     } else {
-                        &page.normal
+                        page.normal.as_ref()
                     },
                     &[],
                 );
@@ -3420,9 +3577,9 @@ impl GpuPage {
                     pass.set_bind_group(
                         0,
                         if reflected {
-                            &page.reflected
+                            page.reflected.as_ref()
                         } else {
-                            &page.normal
+                            page.normal.as_ref()
                         },
                         &[],
                     );
@@ -3435,6 +3592,10 @@ impl GpuPage {
         }
     }
 
+    pub fn has_sdr(&self) -> bool {
+        self.page_has_sdr
+    }
+
     pub fn prepare_selected_culled(
         &mut self,
         device: &wgpu::Device,
@@ -3442,14 +3603,23 @@ impl GpuPage {
         frustum: &[[f32; 4]; 6],
         sdr_only: bool,
     ) {
+        if sdr_only && !self.page_has_sdr {
+            return;
+        }
         use wgpu::util::DeviceExt;
         let frustum = cached_culling_frustum(*frustum);
         if let Some(index) = self.visible_cache.iter().position(|entry| {
             entry.frustum == frustum && entry.view == view && entry.sdr_only == sdr_only
         }) {
-            let mut entry = self.visible_cache.remove(index);
-            entry.stable_frames = entry.stable_frames.saturating_add(1).min(3);
-            self.visible_cache.push(entry);
+            let last = self.visible_cache.len() - 1;
+            if index != last {
+                let mut entry = self.visible_cache.remove(index).expect("cache index valid");
+                entry.stable_frames = entry.stable_frames.saturating_add(1).min(3);
+                self.visible_cache.push_back(entry);
+            } else {
+                let entry = &mut self.visible_cache[index];
+                entry.stable_frames = entry.stable_frames.saturating_add(1).min(3);
+            }
             return;
         }
         let mut runs = Vec::new();
@@ -3486,7 +3656,7 @@ impl GpuPage {
             None
         };
         if self.visible_cache.len() == PAGE_VISIBLE_CACHE_LIMIT {
-            self.visible_cache.remove(0);
+            self.visible_cache.pop_front();
         }
         // Only the most recently prepared signature for this view/variant
         // contributes to stability; older cached entries cannot satisfy the
@@ -3499,7 +3669,7 @@ impl GpuPage {
             .map_or(1, |entry| {
                 next_stable_visibility(&entry.runs, &runs, entry.stable_frames)
             });
-        self.visible_cache.push(PageVisibleRuns {
+        self.visible_cache.push_back(PageVisibleRuns {
             frustum,
             view,
             sdr_only,
@@ -3523,6 +3693,9 @@ impl GpuPage {
         sdr_only: bool,
         reflected: bool,
     ) {
+        if sdr_only && !self.page_has_sdr {
+            return;
+        }
         let frustum = cached_culling_frustum(*frustum);
         let Some(index) = self.visible_cache.iter().rposition(|entry| {
             entry.frustum == frustum && entry.view == view && entry.sdr_only == sdr_only
@@ -3577,9 +3750,9 @@ impl GpuPage {
             encoder.set_bind_group(
                 0,
                 if reflected {
-                    &self.reflected
+                    self.reflected.as_ref()
                 } else {
-                    &self.normal
+                    self.normal.as_ref()
                 },
                 &[],
             );
@@ -3623,9 +3796,9 @@ impl GpuPage {
         pass.set_bind_group(
             0,
             if reflected {
-                &self.reflected
+                self.reflected.as_ref()
             } else {
-                &self.normal
+                self.normal.as_ref()
             },
             &[],
         );
@@ -3796,7 +3969,7 @@ fn world_culled_commands_from_meta(pages: &[WorldPageMeta]) -> [WorldDrawList; W
             groups,
             any_sdr,
             gpu_cull: None,
-            visible_cache: Vec::new(),
+            visible_cache: std::collections::VecDeque::new(),
         }
     };
     [
@@ -4135,7 +4308,7 @@ mod page_tests {
             groups: Vec::new(),
             any_sdr: true,
             gpu_cull: None,
-            visible_cache: Vec::new(),
+            visible_cache: std::collections::VecDeque::new(),
         };
         assert_eq!(
             world_visible_runs(&list, &frustum, false),
@@ -4217,7 +4390,7 @@ mod page_tests {
             groups: Vec::new(),
             any_sdr: true,
             gpu_cull: None,
-            visible_cache: Vec::new(),
+            visible_cache: std::collections::VecDeque::new(),
         };
         let mut runs = Vec::with_capacity(2);
         let allocation = runs.as_ptr();
@@ -4377,6 +4550,7 @@ mod page_tests {
             page_min: [f32::INFINITY; 3],
             page_max: [f32::NEG_INFINITY; 3],
             page_has_sdr: false,
+            rt_triangles: None,
         }
         .finish();
         assert_eq!(page.mips.len(), 7);
@@ -4406,6 +4580,7 @@ mod page_tests {
             page_min: [f32::INFINITY; 3],
             page_max: [f32::NEG_INFINITY; 3],
             page_has_sdr: false,
+            rt_triangles: None,
         }
         .finish();
         assert_eq!(page.atlas.len(), SIDE * rows * 4);
@@ -4438,6 +4613,7 @@ mod page_tests {
             page_min: [f32::INFINITY; 3],
             page_max: [f32::NEG_INFINITY; 3],
             page_has_sdr: false,
+            rt_triangles: None,
         }
         .finish();
         assert_eq!(page.atlas.len(), SIDE * rows * 4);

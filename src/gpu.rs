@@ -5,15 +5,12 @@ use crate::scenery_visibility::{
     NATIVE_DEFAULT_WATER_EFFECT,
 };
 use crate::Terrain;
+use ahash::AHashMap as HashMap;
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Vec3, Vec4};
 #[cfg(windows)]
 use raw_window_handle::{RawWindowHandle, Win32WindowHandle};
-use std::{
-    collections::{HashMap, HashSet},
-    sync::Arc,
-    time::Instant,
-};
+use std::{collections::HashSet, sync::Arc, time::Instant};
 use wgpu::util::DeviceExt;
 use winit::window::CursorGrabMode;
 #[cfg(not(windows))]
@@ -22,7 +19,7 @@ use winit::{
     event::{DeviceEvent, ElementState, Event, MouseButton, MouseScrollDelta, WindowEvent},
     event_loop::EventLoop,
     keyboard::{KeyCode, PhysicalKey},
-    window::WindowBuilder,
+    window::Window,
 };
 const TILE: usize = 32;
 use crate::view_settings::{
@@ -235,6 +232,7 @@ struct EguiTessellationCache {
     size_in_pixels: [u32; 2],
     consecutive_misses: u8,
     bypass_frames_left: u8,
+    bypass_window_frames: u8,
     hits: u64,
     misses: u64,
     bypass_frames: u64,
@@ -267,6 +265,7 @@ impl EguiTessellationCache {
         if unchanged {
             self.hits = self.hits.saturating_add(1);
             self.consecutive_misses = 0;
+            self.bypass_window_frames = EGUI_MISS_BYPASS_FRAMES;
             self.report_if_due();
             return &self.jobs;
         }
@@ -275,11 +274,14 @@ impl EguiTessellationCache {
         if !force_refresh && !bypass_compare {
             self.consecutive_misses = self.consecutive_misses.saturating_add(1);
             if self.consecutive_misses >= EGUI_MISS_BYPASS_AFTER {
-                self.bypass_frames_left = EGUI_MISS_BYPASS_FRAMES;
+                let window = self.bypass_window_frames.max(EGUI_MISS_BYPASS_FRAMES);
+                self.bypass_frames_left = window;
+                self.bypass_window_frames = window.saturating_mul(2).min(240);
                 self.consecutive_misses = 0;
             }
         } else if !bypass_compare {
             self.consecutive_misses = 0;
+            self.bypass_window_frames = EGUI_MISS_BYPASS_FRAMES;
         }
 
         if bypass_compare {
@@ -334,8 +336,8 @@ fn minimap_matrix(x: f32, z: f32, range: f32) -> Mat4 {
     let eye = Vec3::new(x, 10000., z);
     // Game world +Z is north. Flip horizontal clip space because the
     // right-handed top-down view otherwise puts west on the right.
-    Mat4::orthographic_rh(range, -range, -range, range, 20000., 1.)
-        * Mat4::look_to_rh(eye, Vec3::NEG_Y, Vec3::Z)
+    ::glam::camera::rh::proj::directx::orthographic(range, -range, -range, range, 20000., 1.)
+        * ::glam::camera::rh::view::look_to_mat4(eye, Vec3::NEG_Y, Vec3::Z)
 }
 /// Screen-space rectangle a water plane's reflection or refraction render has to
 /// cover: the plane's own screen rectangle, grown by the largest distance the
@@ -394,6 +396,7 @@ fn scissor_frustum(matrix: Mat4, ndc_rect: [f32; 4]) -> [[f32; 4]; 6] {
     )
 }
 
+#[allow(dead_code)]
 fn scale_water_scissor(
     scissor: Option<[u32; 4]>,
     source: (u32, u32),
@@ -416,6 +419,7 @@ fn scale_water_scissor(
     Some([x0 as u32, y0 as u32, (x1 - x0) as u32, (y1 - y0) as u32])
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn water_view_scissor(
     matrix: Mat4,
     w: u32,
@@ -1201,12 +1205,76 @@ struct GpuFrameProfiler {
     since: Instant,
 }
 
+struct UncapturedErrorEntry {
+    suppressed: u64,
+    last_reported: Instant,
+    preview: String,
+}
+
+#[derive(Default)]
+struct UncapturedErrorDeduper {
+    entries: std::collections::HashMap<u64, UncapturedErrorEntry>,
+}
+
+impl UncapturedErrorDeduper {
+    const MAX_KEYS: usize = 64;
+    const REPEAT_INTERVAL: std::time::Duration = std::time::Duration::from_secs(10);
+    const REPEAT_COUNT: u64 = 100;
+
+    fn record(&mut self, error_text: &str, now: Instant) -> Option<String> {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        error_text.hash(&mut hasher);
+        let key = hasher.finish();
+        if let Some(entry) = self.entries.get_mut(&key) {
+            entry.suppressed = entry.suppressed.saturating_add(1);
+            if entry.suppressed >= Self::REPEAT_COUNT
+                || now.duration_since(entry.last_reported) >= Self::REPEAT_INTERVAL
+            {
+                let count = entry.suppressed;
+                entry.suppressed = 0;
+                entry.last_reported = now;
+                return Some(format!(
+                    "[WGPU] UNCAPTURED ERROR (suppressed {count} repeated occurrence(s)): {}",
+                    entry.preview
+                ));
+            }
+            return None;
+        }
+        if self.entries.len() >= Self::MAX_KEYS {
+            if let Some(oldest_key) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, entry)| entry.last_reported)
+                .map(|(&k, _)| k)
+            {
+                self.entries.remove(&oldest_key);
+            }
+        }
+        let preview = error_text.chars().take(160).collect::<String>();
+        self.entries.insert(
+            key,
+            UncapturedErrorEntry {
+                suppressed: 0,
+                last_reported: now,
+                preview,
+            },
+        );
+        Some(format!("[WGPU] UNCAPTURED ERROR {error_text}"))
+    }
+}
+
+fn supports_encoder_timestamps(features: wgpu::Features) -> bool {
+    features
+        .contains(wgpu::Features::TIMESTAMP_QUERY | wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS)
+}
+
 impl GpuFrameProfiler {
     const SLOT_COUNT: usize = 4;
     const SAMPLE_EVERY: u64 = 4;
 
     fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> Option<Self> {
-        if !device.features().contains(wgpu::Features::TIMESTAMP_QUERY) {
+        if !supports_encoder_timestamps(device.features()) {
             return None;
         }
         let (completed_tx, completed_rx) = std::sync::mpsc::channel();
@@ -1266,13 +1334,17 @@ impl GpuFrameProfiler {
 
     /// Process completed asynchronous mappings without waiting for the GPU.
     fn poll(&mut self, device: &wgpu::Device) {
-        device.poll(wgpu::Maintain::Poll);
+        device.poll(wgpu::PollType::Poll);
         while let Ok((index, success)) = self.completed_rx.try_recv() {
             let Some(slot) = self.slots.get_mut(index) else {
                 continue;
             };
             if success {
-                let mapped = slot.readback.slice(..).get_mapped_range();
+                let mapped = slot
+                    .readback
+                    .slice(..)
+                    .get_mapped_range()
+                    .expect("mapped buffer range");
                 let timestamps = std::array::from_fn(|query| {
                     let start = query * 8;
                     u64::from_ne_bytes(mapped[start..start + 8].try_into().unwrap())
@@ -1920,19 +1992,19 @@ fn local_page_source_key(
     let mut page_textures: Vec<_> = texture_slots
         .iter()
         .filter(|(_, (index, _))| *index == page_index)
-        .map(|(name, (_, slot))| (name.clone(), *slot))
+        .map(|(name, (_, slot))| (name.as_str(), *slot))
         .collect();
-    page_textures.sort_by(|a, b| a.0.cmp(&b.0));
+    page_textures.sort_by(|a, b| a.0.cmp(b.0));
     key.usize(page_textures.len());
     for (name, slot) in page_textures {
-        key.slot(&name, slot);
-        if let Some(content) = t.objects.texture_key(&name) {
+        key.slot(name, slot);
+        if let Some(content) = t.objects.texture_key(name) {
             key.byte(1);
             key.bytes(&content.to_le_bytes());
         } else {
             key.byte(0);
         }
-        if let Some(image) = t.objects.texture(&name) {
+        if let Some(image) = t.objects.texture(name) {
             key.usize(image.width);
             key.usize(image.height);
         }
@@ -1948,10 +2020,12 @@ fn local_page_source_key(
         let page_meshes: Vec<_> = model
             .meshes
             .iter()
-            .filter(|mesh| {
+            .filter_map(|mesh| {
+                let texture = mesh.texture.to_lowercase();
                 texture_slots
-                    .get(&mesh.texture.to_lowercase())
+                    .get(&texture)
                     .is_some_and(|(index, _)| *index == page_index)
+                    .then_some((mesh, texture))
             })
             .collect();
         if page_meshes.is_empty() {
@@ -1977,11 +2051,10 @@ fn local_page_source_key(
             key.bytes(&value.to_bits().to_le_bytes());
         }
         key.usize(page_meshes.len());
-        for mesh in page_meshes {
+        for (mesh, texture) in page_meshes {
             key.bytes(mesh.name.as_bytes());
             key.byte(0xfd);
             key.usize(mesh.version as usize);
-            let texture = mesh.texture.to_lowercase();
             key.bytes(texture.as_bytes());
             key.byte(0xfc);
             key.byte(u8::from(
@@ -2723,6 +2796,7 @@ fn build(
                         page_min: [f32::INFINITY; 3],
                         page_max: [f32::NEG_INFINITY; 3],
                         page_has_sdr: false,
+                        rt_triangles: None,
                     },
                 ));
                 (i, slot)
@@ -2903,6 +2977,7 @@ fn build(
                     page_min: [f32::INFINITY; 3],
                     page_max: [f32::NEG_INFINITY; 3],
                     page_has_sdr: false,
+                    rt_triangles: None,
                 });
                 continue;
             }
@@ -3269,6 +3344,9 @@ struct Renderer {
     /// Last frame's sky parameters and blend sets, reused by Raywatcher to
     /// render the real `SkyGpu` + `CloudGpu` reflection environment atlas.
     last_sky_frame: Option<(crate::sky_gpu::SkyFrame, (i32, i32, f32))>,
+    /// True when an upscaler, TAA, frame generator, or Raywatcher reads the
+    /// motion-vector/coverage attachments or cloud depth coverage this frame.
+    motion_consumers_active: bool,
     /// This frame's ray plan, decided before the world pass and consumed after
     /// it. `Plan::OFF` on a frame the module is not tracing.
     raywatcher_frame_plan: crate::modules::raywatcher::plan::Plan,
@@ -3323,8 +3401,10 @@ struct Renderer {
     world_spacing: f32,
     uniform: crate::mem_stats::TrackedGpuBuffer,
     reflected_uniform: crate::mem_stats::TrackedGpuBuffer,
+    refraction_uniform: crate::mem_stats::TrackedGpuBuffer,
     bind: wgpu::BindGroup,
     reflected_bind: wgpu::BindGroup,
+    refraction_bind: wgpu::BindGroup,
     water: crate::water_gpu::WaterGpu,
     simple_water: crate::simple_water_gpu::SimpleWaterGpu,
     shore: Option<crate::shore_gpu::ShoreGpu>,
@@ -3405,6 +3485,7 @@ struct Renderer {
     index_capacity: u64,
     count: u32,
     depth: crate::mem_stats::TrackedGpuTexture,
+    depth_view: wgpu::TextureView,
     /// Previous-frame conservative depth pyramid for static scenery occlusion.
     hiz: Option<crate::hiz::Pyramid>,
     hiz_view_projection: Option<[[f32; 4]; 4]>,
@@ -3590,6 +3671,7 @@ pub fn ten_class_placements(t: &Terrain) -> Vec<crate::scenery_visibility::Place
 /// intermediates stay at the full window size and are resized separately.
 fn resize_world_targets(renderer: &mut Renderer, w: u32, h: u32) {
     renderer.depth = tracked_depth(&renderer.device, w, h);
+    renderer.depth_view = renderer.depth.create_view(&Default::default());
     renderer.hiz = create_world_hiz(&renderer.device, &renderer.depth, w, h);
     renderer.hiz_view_projection = None;
     renderer.reflection_cached_view = None;
@@ -3733,6 +3815,31 @@ impl Renderer {
             }),
             crate::mem_stats::Category::Other,
         );
+        let refraction_uniform = crate::mem_stats::TrackedGpuBuffer::new(
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("refraction camera"),
+                contents: bytemuck::bytes_of(&Uniform {
+                    matrix: Mat4::IDENTITY.to_cols_array_2d(),
+                    direction: [0., 0., -1., 0.],
+                    clip: [0.; 4],
+                    bounds: [0.; 4],
+                    tree_bounds: [0.; 4],
+                    sun: [-0.32, 0.82, 0.46, 0.],
+                    light: [0.55, 0.45, 1., 1.],
+                    region_ambient: [0.; 4],
+                    region_diffuse: [0.; 4],
+                    region_direction: [0.; 4],
+                    grass_eye: [0.; 4],
+                    grass_wind: [0.; 4],
+                    grass_history: [[0.; 4]; 80],
+                    fog_range: [0.; 4],
+                    fog_color: [0.; 4],
+                    lod: [0., 1., 0., 0.],
+                }),
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            }),
+            crate::mem_stats::Category::Other,
+        );
         let atlas = crate::mem_stats::TrackedGpuTexture::estimated(
             device.create_texture(&wgpu::TextureDescriptor {
                 label: Some("world material atlas with grass mips"),
@@ -3761,7 +3868,7 @@ impl Renderer {
             let sampler = std::sync::Arc::new(device.create_sampler(&wgpu::SamplerDescriptor {
                 mag_filter: wgpu::FilterMode::Linear,
                 min_filter: wgpu::FilterMode::Linear,
-                mipmap_filter: wgpu::FilterMode::Linear,
+                mipmap_filter: wgpu::MipmapFilterMode::Linear,
                 anisotropy_clamp: 16,
                 ..Default::default()
             }));
@@ -3825,6 +3932,24 @@ impl Renderer {
                 wgpu::BindGroupEntry {
                     binding: 0,
                     resource: reflected_uniform.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::Sampler(&sampler),
+                },
+            ],
+        });
+        let refraction_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("refraction world bindings"),
+            layout: &layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: refraction_uniform.as_entire_binding(),
                 },
                 wgpu::BindGroupEntry {
                     binding: 1,
@@ -3951,7 +4076,15 @@ impl Renderer {
         t.materials.release_gpu_source();
         t.heights.trim();
         queue.submit(std::iter::empty());
-        device.poll(wgpu::Maintain::Wait);
+        // A failed poll means device loss; crashing here would stack a panic on
+        // top of the frame that already failed. Log and continue — later stages
+        // will surface the loss cleanly.
+        if let Err(error) = device.poll(wgpu::PollType::Wait {
+            submission_index: None,
+            timeout: None,
+        }) {
+            eprintln!("[GPU] staging flush poll failed: {error}");
+        }
         let (pipeline, scenery_pipeline, sdr_blend_pipeline) = if let Some(resources) =
             shared.as_ref()
         {
@@ -3967,30 +4100,33 @@ impl Renderer {
             });
             let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: None,
-                bind_group_layouts: &[&layout],
-                push_constant_ranges: &[],
+                bind_group_layouts: &[Some(&layout)],
+                immediate_size: 0,
             });
+            let pipeline_cache = crate::modules::raywatcher::pipeline_cache(&device);
             const ATTR: [wgpu::VertexAttribute; 7] = wgpu::vertex_attr_array![0=>Float32x3,1=>Float32x3,2=>Float32x2,3=>Float32x4,4=>Float32,5=>Uint32,7=>Uint32];
             let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some("world GPU pipeline"),
                 layout: Some(&pl),
                 vertex: wgpu::VertexState {
                     module: &shader,
-                    entry_point: "vs",
-                    buffers: &[wgpu::VertexBufferLayout {
+                    entry_point: Some("vs"),
+                    buffers: &[Some(wgpu::VertexBufferLayout {
                         array_stride: std::mem::size_of::<Vertex>() as u64,
                         step_mode: wgpu::VertexStepMode::Vertex,
                         attributes: &ATTR,
-                    }],
+                    })],
+                    compilation_options: Default::default(),
                 },
                 fragment: Some(wgpu::FragmentState {
                     module: &shader,
-                    entry_point: "fs",
+                    entry_point: Some("fs"),
                     targets: &[Some(wgpu::ColorTargetState {
                         format,
                         blend: None,
                         write_mask: wgpu::ColorWrites::ALL,
                     })],
+                    compilation_options: Default::default(),
                 }),
                 primitive: wgpu::PrimitiveState {
                     cull_mode: None,
@@ -3998,13 +4134,14 @@ impl Renderer {
                 },
                 depth_stencil: Some(wgpu::DepthStencilState {
                     format: wgpu::TextureFormat::Depth32Float,
-                    depth_write_enabled: true,
-                    depth_compare: wgpu::CompareFunction::Greater,
+                    depth_write_enabled: Some(true),
+                    depth_compare: Some(wgpu::CompareFunction::Greater),
                     stencil: Default::default(),
                     bias: Default::default(),
                 }),
                 multisample: Default::default(),
-                multiview: None,
+                multiview_mask: None,
+                cache: pipeline_cache.as_ref(),
             });
             // Static scenery shares the client's single depth buffer with the
             // terrain, which is submitted first (`terrain_end..local_end`). Under
@@ -4020,16 +4157,17 @@ impl Renderer {
                 layout: Some(&pl),
                 vertex: wgpu::VertexState {
                     module: &shader,
-                    entry_point: "vs",
-                    buffers: &[wgpu::VertexBufferLayout {
+                    entry_point: Some("vs"),
+                    buffers: &[Some(wgpu::VertexBufferLayout {
                         array_stride: std::mem::size_of::<Vertex>() as u64,
                         step_mode: wgpu::VertexStepMode::Vertex,
                         attributes: &ATTR,
-                    }],
+                    })],
+                    compilation_options: Default::default(),
                 },
                 fragment: Some(wgpu::FragmentState {
                     module: &shader,
-                    entry_point: "fs",
+                    entry_point: Some("fs"),
                     targets: &[Some(wgpu::ColorTargetState {
                         format,
                         // Baked scenery is an alpha-test cutout, not a blend. The
@@ -4050,6 +4188,7 @@ impl Renderer {
                         blend: None,
                         write_mask: wgpu::ColorWrites::ALL,
                     })],
+                    compilation_options: Default::default(),
                 }),
                 primitive: wgpu::PrimitiveState {
                     cull_mode: None,
@@ -4057,13 +4196,14 @@ impl Renderer {
                 },
                 depth_stencil: Some(wgpu::DepthStencilState {
                     format: wgpu::TextureFormat::Depth32Float,
-                    depth_write_enabled: true,
-                    depth_compare: wgpu::CompareFunction::GreaterEqual,
+                    depth_write_enabled: Some(true),
+                    depth_compare: Some(wgpu::CompareFunction::GreaterEqual),
                     stencil: Default::default(),
                     bias: Default::default(),
                 }),
                 multisample: Default::default(),
-                multiview: None,
+                multiview_mask: None,
+                cache: pipeline_cache.as_ref(),
             });
             // The client's baked-water law, for the one band the cutout above
             // renders wrong. The `.sdr.` water/lava curtains (the downward-scroll
@@ -4087,16 +4227,17 @@ impl Renderer {
                     layout: Some(&pl),
                     vertex: wgpu::VertexState {
                         module: &shader,
-                        entry_point: "vs",
-                        buffers: &[wgpu::VertexBufferLayout {
+                        entry_point: Some("vs"),
+                        buffers: &[Some(wgpu::VertexBufferLayout {
                             array_stride: std::mem::size_of::<Vertex>() as u64,
                             step_mode: wgpu::VertexStepMode::Vertex,
                             attributes: &ATTR,
-                        }],
+                        })],
+                        compilation_options: Default::default(),
                     },
                     fragment: Some(wgpu::FragmentState {
                         module: &shader,
-                        entry_point: "fs_sdr",
+                        entry_point: Some("fs_sdr"),
                         targets: &[Some(wgpu::ColorTargetState {
                             format,
                             blend: Some(wgpu::BlendState {
@@ -4113,6 +4254,7 @@ impl Renderer {
                             }),
                             write_mask: wgpu::ColorWrites::ALL,
                         })],
+                        compilation_options: Default::default(),
                     }),
                     primitive: wgpu::PrimitiveState {
                         cull_mode: None,
@@ -4120,14 +4262,16 @@ impl Renderer {
                     },
                     depth_stencil: Some(wgpu::DepthStencilState {
                         format: wgpu::TextureFormat::Depth32Float,
-                        depth_write_enabled: false,
-                        depth_compare: wgpu::CompareFunction::GreaterEqual,
+                        depth_write_enabled: Some(false),
+                        depth_compare: Some(wgpu::CompareFunction::GreaterEqual),
                         stencil: Default::default(),
                         bias: Default::default(),
                     }),
                     multisample: Default::default(),
-                    multiview: None,
+                    multiview_mask: None,
+                    cache: pipeline_cache.as_ref(),
                 });
+            crate::modules::raywatcher::save_pipeline_cache(pipeline_cache.as_ref());
             (
                 std::sync::Arc::new(pipeline),
                 std::sync::Arc::new(scenery_pipeline),
@@ -4359,6 +4503,7 @@ impl Renderer {
             raywatcher_active_point_lights: Vec::with_capacity(129),
             raywatcher_dyn_rt_verts: Vec::new(),
             last_sky_frame: None,
+            motion_consumers_active: true,
             raywatcher_frame_plan: crate::modules::raywatcher::plan::Plan::OFF,
             raywatcher_hw_probe: None,
             raywatcher_hw_probe_init: None,
@@ -4385,8 +4530,10 @@ impl Renderer {
             shared,
             uniform,
             reflected_uniform,
+            refraction_uniform,
             bind,
             reflected_bind,
+            refraction_bind,
             post,
             water,
             simple_water,
@@ -4436,6 +4583,7 @@ impl Renderer {
             count,
             hiz,
             hiz_view_projection: None,
+            depth_view: d.create_view(&Default::default()),
             depth: d,
             object_mv,
             object_mv_view,
@@ -5112,12 +5260,13 @@ impl Renderer {
         cull_slot: usize,
         reflected: bool,
         hiz: Option<(&crate::hiz::Pyramid, [[f32; 4]; 4])>,
+        subpixel: Option<([[f32; 4]; 4], u32, u32)>,
     ) {
         let slot = crate::world_objects::GpuPage::world_view_slot(pass_kind);
         if world_done {
             let list = &mut world_draw_cmds[slot];
             crate::world_objects::GpuPage::prepare_world_culled(
-                device, queue, encoder, list, frustum, false, cull_slot, hiz,
+                device, queue, encoder, list, frustum, false, cull_slot, hiz, subpixel,
             );
             crate::world_objects::GpuPage::prepare_world_culled_bundles(
                 device,
@@ -5134,7 +5283,7 @@ impl Renderer {
             // compute dispatch; the draw path has the same early-out.
             if list.any_sdr {
                 crate::world_objects::GpuPage::prepare_world_culled(
-                    device, queue, encoder, list, frustum, true, cull_slot, hiz,
+                    device, queue, encoder, list, frustum, true, cull_slot, hiz, subpixel,
                 );
                 crate::world_objects::GpuPage::prepare_world_culled_bundles(
                     device,
@@ -5161,17 +5310,19 @@ impl Renderer {
                     false,
                     reflected,
                 );
-                page.prepare_selected_culled(device, pass_kind, frustum, true);
-                page.prepare_selected_culled_bundles(
-                    device,
-                    format,
-                    regular_pipeline,
-                    sdr_pipeline,
-                    pass_kind,
-                    frustum,
-                    true,
-                    reflected,
-                );
+                if page.has_sdr() {
+                    page.prepare_selected_culled(device, pass_kind, frustum, true);
+                    page.prepare_selected_culled_bundles(
+                        device,
+                        format,
+                        regular_pipeline,
+                        sdr_pipeline,
+                        pass_kind,
+                        frustum,
+                        true,
+                        reflected,
+                    );
+                }
             }
         }
     }
@@ -5208,6 +5359,7 @@ impl Renderer {
                     })),
                     store: wgpu::StoreOp::Store,
                 },
+                depth_slice: None,
             })],
             depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                 view: depth,
@@ -5219,6 +5371,7 @@ impl Renderer {
             }),
             timestamp_writes: None,
             occlusion_query_set: None,
+            multiview_mask: None,
         });
         if clear_color.is_none() && sky_reflected {
             // The water shader samples the reflected background at displaced
@@ -5268,6 +5421,7 @@ impl Renderer {
                     load: wgpu::LoadOp::Load,
                     store: wgpu::StoreOp::Store,
                 },
+                depth_slice: None,
             })],
             depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                 view: depth,
@@ -5279,6 +5433,7 @@ impl Renderer {
             }),
             timestamp_writes: None,
             occlusion_query_set: None,
+            multiview_mask: None,
         });
         if let Some([x, y, w, h]) = scissor {
             p.set_scissor_rect(x, y, w, h);
@@ -5429,6 +5584,7 @@ impl Renderer {
                         load: wgpu::LoadOp::Load,
                         store: wgpu::StoreOp::Store,
                     },
+                    depth_slice: None,
                 })],
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                     view: depth,
@@ -5440,6 +5596,7 @@ impl Renderer {
                 }),
                 timestamp_writes: None,
                 occlusion_query_set: None,
+                multiview_mask: None,
             });
             let model_render_started = Instant::now();
             models.draw(&mut pass);
@@ -5482,6 +5639,7 @@ impl Renderer {
                             load: wgpu::LoadOp::Load,
                             store: wgpu::StoreOp::Store,
                         },
+                        depth_slice: None,
                     }),
                     Some(wgpu::RenderPassColorAttachment {
                         view: &self.object_coverage_view,
@@ -5490,6 +5648,7 @@ impl Renderer {
                             load: wgpu::LoadOp::Load,
                             store: wgpu::StoreOp::Store,
                         },
+                        depth_slice: None,
                     }),
                 ],
                 // Tested, never written: a sheet behind a wall claims nothing.
@@ -5503,6 +5662,7 @@ impl Renderer {
                 }),
                 timestamp_writes: None,
                 occlusion_query_set: None,
+                multiview_mask: None,
             });
             models.draw_effect_motion(
                 &self.queue,
@@ -5586,8 +5746,18 @@ impl Renderer {
         let matrix = if full_world {
             let w = self.world_width as f32 * self.world_spacing;
             let h = self.world_height as f32 * self.world_spacing;
-            Mat4::orthographic_rh(w * 0.5, -w * 0.5, -h * 0.5, h * 0.5, 20000., 1.)
-                * Mat4::look_to_rh(Vec3::new(0., 10000., 0.), Vec3::NEG_Y, Vec3::Z)
+            ::glam::camera::rh::proj::directx::orthographic(
+                w * 0.5,
+                -w * 0.5,
+                -h * 0.5,
+                h * 0.5,
+                20000.,
+                1.,
+            ) * ::glam::camera::rh::view::look_to_mat4(
+                Vec3::new(0., 10000., 0.),
+                Vec3::NEG_Y,
+                Vec3::Z,
+            )
         } else {
             minimap_matrix(camera.pos.x, camera.pos.z, range)
         };
@@ -5645,6 +5815,7 @@ impl Renderer {
             1,
             false,
             None,
+            None,
         );
         self.draw_opaque(
             &mut e,
@@ -5676,6 +5847,7 @@ impl Renderer {
                         load: wgpu::LoadOp::Load,
                         store: wgpu::StoreOp::Store,
                     },
+                    depth_slice: None,
                 })],
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                     view: map_depth,
@@ -5687,6 +5859,7 @@ impl Renderer {
                 }),
                 timestamp_writes: None,
                 occlusion_query_set: None,
+                multiview_mask: None,
             });
             pass.set_pipeline(&self.shared.pipeline);
             pass.set_bind_group(0, &self.bind, &[]);
@@ -6500,7 +6673,7 @@ impl Renderer {
                             // the output-format render pipelines created after
                             // Pipelines::new. If any cached SPIR-V module is rejected,
                             // rebuild every Raywatcher resource from the original WGSL.
-                            worker_device.push_error_scope(wgpu::ErrorFilter::Validation);
+                            let worker_scope = worker_device.push_error_scope(wgpu::ErrorFilter::Validation);
                             let mut gpu = crate::modules::raywatcher::gpu::RaywatcherGpu::new_with_pipelines(
                                 std::sync::Arc::clone(&worker_device),
                                 worker_scene.clone(),
@@ -6509,15 +6682,19 @@ impl Renderer {
                                 worker_output_format,
                                 std::sync::Arc::clone(&worker_pipelines),
                             );
-                            worker_device.poll(wgpu::Maintain::Wait);
+                            // Device loss must not panic on top of an already-failing
+                            // frame; log and let the error scope below decide.
+                            if let Err(error) = worker_device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None }) {
+                                eprintln!("[Raywatcher] worker cache setup poll failed: {error}");
+                            }
                             if let Some(error) =
-                                pollster::block_on(worker_device.pop_error_scope())
+                                pollster::block_on(worker_scope.pop())
                             {
                                 eprintln!(
                                     "[Raywatcher] complete cached GPU setup rejected ({error}); rebuilding with WGSL"
                                 );
                                 drop(gpu);
-                                worker_device.push_error_scope(wgpu::ErrorFilter::Validation);
+                                let fallback_scope = worker_device.push_error_scope(wgpu::ErrorFilter::Validation);
                                 let fallback_pipelines = std::sync::Arc::new(
                                     crate::modules::raywatcher::gpu::Pipelines::build(
                                         &worker_device,
@@ -6532,9 +6709,11 @@ impl Renderer {
                                     worker_output_format,
                                     fallback_pipelines,
                                 );
-                                worker_device.poll(wgpu::Maintain::Wait);
+                                if let Err(error) = worker_device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None }) {
+                                    eprintln!("[Raywatcher] worker WGSL fallback poll failed: {error}");
+                                }
                                 if let Some(fallback_error) =
-                                    pollster::block_on(worker_device.pop_error_scope())
+                                    pollster::block_on(fallback_scope.pop())
                                 {
                                     panic!(
                                         "Raywatcher WGSL GPU setup failed validation: {fallback_error}"
@@ -6707,6 +6886,7 @@ impl Renderer {
                             load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
                             store: wgpu::StoreOp::Store,
                         },
+                        depth_slice: None,
                     })],
                     depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                         view: dview,
@@ -6718,6 +6898,7 @@ impl Renderer {
                     }),
                     timestamp_writes: None,
                     occlusion_query_set: None,
+                    multiview_mask: None,
                 });
                 self.terrain_gpu.draw(
                     &mut rp,
@@ -7362,6 +7543,12 @@ impl Renderer {
             let view = camera.view_matrix();
             // Pass UNJITTERED projection to DLSS RR (jitter is already supplied via P_JITTER_X/Y).
             let proj = unjittered_vp * view.inverse();
+            // Invariant: `raywatcher_record` bails out at the `let Some(gpu) =
+            // self.raywatcher_gpu.as_mut() else { return; }` guard above and
+            // nothing between there and here clears the option, so the GPU
+            // state is always present when a DLSS-RR plan runs. The fallback
+            // below only covers a reconstruct failure, never a missing GPU.
+            debug_assert!(self.raywatcher_gpu.is_some());
             if let Some(gpu) = self.raywatcher_gpu.as_mut() {
                 dlss_rr_ran = gpu.reconstruct_dlss_rr(
                     &self.device,
@@ -7373,6 +7560,7 @@ impl Renderer {
                     &self.object_coverage_view,
                     reset_history,
                     layered,
+                    plan.effects.reflections,
                     unjittered_vp,
                     view.to_cols_array_2d(),
                     proj.to_cols_array_2d(),
@@ -7644,7 +7832,7 @@ impl Renderer {
         let reflect_depth = self.water.depth();
         let refraction = self.water.refraction();
         let scene_color = self.water.scene();
-        let scene_depth = self.depth.create_view(&Default::default());
+        let scene_depth = self.depth_view.clone();
         let resident_bounds = self.resident_bounds();
         // The main view's unjittered view-projection. `matrix` carries the
         // upscaler's sub-pixel jitter, and a motion vector must not: it describes
@@ -7670,7 +7858,9 @@ impl Renderer {
         // The object-motion attachment is cleared here, before any pass that may
         // write it, so a frame with no producer still hands the motion-vector
         // pass a zeroed surface instead of the previous frame's vectors.
-        {
+        // Skip both full-resolution attachment clears when no temporal upscaler,
+        // TAA, frame generator, or Raywatcher pass reads them this frame.
+        if self.motion_consumers_active {
             let _pass = e.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("object motion clear"),
                 color_attachments: &[
@@ -7681,6 +7871,7 @@ impl Renderer {
                             load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
                             store: wgpu::StoreOp::Store,
                         },
+                        depth_slice: None,
                     }),
                     Some(wgpu::RenderPassColorAttachment {
                         view: &self.object_coverage_view,
@@ -7689,11 +7880,13 @@ impl Renderer {
                             load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
                             store: wgpu::StoreOp::Store,
                         },
+                        depth_slice: None,
                     }),
                 ],
                 depth_stencil_attachment: None,
                 timestamp_writes: None,
                 occlusion_query_set: None,
+                multiview_mask: None,
             });
         }
         // One frustum for the whole frame: the main scene, its models and both
@@ -7737,7 +7930,6 @@ impl Renderer {
                 .is_some_and(|world| world.has_dynamic_occluders())
             && self.far_trees.batch_count() == 0
             && self.cloud.is_none()
-            && visible.is_empty()
             && !camera.world_effects
             && !self.modules.walker_active()
             && !self.modules.populator_active();
@@ -7762,6 +7954,7 @@ impl Renderer {
             0,
             false,
             main_hiz,
+            Some((hiz_matrix, w, h)),
         );
         self.draw_opaque(
             &mut e,
@@ -7818,9 +8011,9 @@ impl Renderer {
                 daylight,
                 camera.active_fog(),
                 normal.clip,
-                // This depth is the one the motion-vector pass and every
-                // upscaler read, so the clouds owe it their real distance.
-                true,
+                // Write cloud depth coverage only when a motion-vector,
+                // temporal upscaler, frame-gen, or Raywatcher pass reads it.
+                self.motion_consumers_active,
             );
         }
         self.weather.draw(
@@ -7842,15 +8035,16 @@ impl Renderer {
             camera.active_fog(),
             normal.clip,
             main_weather,
-            true,
+            self.motion_consumers_active,
             reset_history,
         );
+        // Water renders after pyramid.encode(), so visible water planes do not
+        // contaminate the opaque depth pyramid used for static occlusion.
         let hiz_frame_is_static = crate::indirect_args::multi_draw(&self.device)
             && self.world_done
             && self.models.is_none()
             && self.far_trees.batch_count() == 0
             && self.cloud.is_none()
-            && visible.is_empty()
             && !camera.world_effects
             && !self.modules.walker_active()
             && !self.modules.populator_active();
@@ -7884,7 +8078,12 @@ impl Renderer {
         if !camera.water_reflections && has_visible_complex_water {
             self.water.copy_scene_to_refraction(&mut e);
         }
-        if use_post {
+        // All production PostGpu::render calls disable screen-space fog, and
+        // `fog_scene` is the only post shader that reads `@binding(3) depth`.
+        // Skip the full-resolution Depth32Float copy (8.3 MiB @ 1080p /
+        // 33.2 MiB @ 4K per frame) unless a caller enables screen-space fog.
+        let post_reads_depth = false;
+        if use_post && post_reads_depth {
             self.water.copy_depth(&mut e, &self.depth);
         }
         self.water.blit(&mut e, scene_target);
@@ -8022,7 +8221,7 @@ impl Renderer {
         // displaces by the full decoded X/Z normal vector times `edge² * 0.25`.
         // normal_extent measures that vector length (up to sqrt(2)); the extra
         // 0.01 covers the linear-filter footprint at the scissor boundary.
-        let water_margin = (0.25 * self.water.normal_extent() + 0.01).clamp(0.02, 0.37);
+        let _water_margin = (0.25 * self.water.normal_extent() + 0.01).clamp(0.02, 0.37);
         // One main pass, then a mirror and a refraction pass per non-simple plane
         // below. Nothing here is duplicated work to remove — a mirror is a mirror
         // — but the count is what decides how much world the frame rasterises, so
@@ -8044,11 +8243,10 @@ impl Renderer {
             && !camera.world_effects
             && !self.modules.walker_active()
             && !self.modules.populator_active();
-        let reflection_cache_matches = reflection_scene_is_static
+        let _reflection_cache_matches = reflection_scene_is_static
             && self.reflection_cached_view == Some(reflection_view_key)
             && self.reflection_cached_plane == reflection_plane_key;
-        let skip_reflection_update =
-            reflection_cache_matches && self.reflection_frame_index % 2 == 0;
+        let skip_reflection_update = false;
         if !reflection_scene_is_static {
             self.reflection_cached_view = None;
             self.reflection_cached_plane = None;
@@ -8088,8 +8286,7 @@ impl Renderer {
             // water surface reads their output by screen UV displaced by at most
             // a quarter. Everything outside this rectangle is shaded today and
             // read by nobody.
-            let refraction_scissor =
-                water_view_scissor(matrix, w, h, batch.bounds, plane, water_margin);
+            let refraction_scissor: Option<[u32; 4]> = None;
             let refraction_frustum = water_scissor_ndc_rect((w, h), refraction_scissor)
                 .map(|rect| scissor_frustum(matrix, rect))
                 .unwrap_or(frustum);
@@ -8168,6 +8365,7 @@ impl Renderer {
                     &refraction_frustum,
                     batch_idx + 1,
                     true,
+                    None,
                     None,
                 );
                 self.draw_opaque(
@@ -8250,6 +8448,7 @@ impl Renderer {
                     &refraction_frustum,
                     batch_idx + 1,
                     true,
+                    None,
                     None,
                 );
                 self.draw_opaque(
@@ -8344,11 +8543,13 @@ impl Renderer {
                 continue;
             }
             if rt_water_reflections {
-                // Above-water refraction is already rendered. Keep the exact
-                // existing water geometry/shader and skip only the old mirrored scene.
-                let mut water_encoder = self.device.create_command_encoder(&Default::default());
+                // Above-water refraction is already rendered. Batch the water
+                // surface draw into `simple_encoder` so we skip redundant
+                // per-batch command encoders and queue submissions.
+                let e = simple_encoder
+                    .get_or_insert_with(|| self.device.create_command_encoder(&Default::default()));
                 self.water.draw_water(
-                    &mut water_encoder,
+                    e,
                     scene_target,
                     &scene_depth,
                     &self.vertex,
@@ -8356,16 +8557,16 @@ impl Renderer {
                     batch.start,
                     batch.end,
                 );
-                self.queue.submit(Some(water_encoder.finish()));
                 continue;
             }
             if skip_reflection_update {
                 // Only one static plane is visible and the reflected camera is
-                // unchanged. Keep the last half-resolution reflection while
-                // still drawing this frame's freshly rendered water surface.
-                let mut water_encoder = self.device.create_command_encoder(&Default::default());
+                // unchanged. Keep the last half-resolution reflection and batch
+                // this frame's water surface draw without a separate submit.
+                let e = simple_encoder
+                    .get_or_insert_with(|| self.device.create_command_encoder(&Default::default()));
                 self.water.draw_water(
-                    &mut water_encoder,
+                    e,
                     scene_target,
                     &scene_depth,
                     &self.vertex,
@@ -8373,7 +8574,6 @@ impl Renderer {
                     batch.start,
                     batch.end,
                 );
-                self.queue.submit(Some(water_encoder.finish()));
                 continue;
             }
             let flip = Mat4::from_translation(Vec3::new(0., 2. * plane, 0.))
@@ -8414,14 +8614,13 @@ impl Renderer {
                 fog_color: frame.fog_color,
                 lod: [0., 1., 0., 0.],
             };
+            if !frame_commands.is_empty() {
+                self.queue.submit(frame_commands.drain(..));
+            }
             self.queue
                 .write_buffer(&self.reflected_uniform, 0, bytemuck::bytes_of(&reflected));
             let reflection_extent = self.water.reflection_extent();
-            let reflection_scissor = scale_water_scissor(
-                water_view_scissor(matrix * flip, w, h, batch.bounds, plane, water_margin),
-                (w, h),
-                reflection_extent,
-            );
+            let reflection_scissor: Option<[u32; 4]> = None;
             let reflection_frustum = water_scissor_ndc_rect(reflection_extent, reflection_scissor)
                 .map(|rect| scissor_frustum(matrix * flip, rect))
                 .unwrap_or(reflected_frustum);
@@ -8431,7 +8630,7 @@ impl Renderer {
             // water plane and advance tree LOD boundaries sooner to avoid
             // spending main-view geometry on half-resolution targets.
             let reflection_camera = [camera.pos.x, 2. * plane - camera.pos.y, camera.pos.z];
-            self.far_trees.update_resident_lods(
+            self.far_trees.update_resident_lods_for_view(
                 &self.queue,
                 &mut e,
                 reflection_camera,
@@ -8440,6 +8639,7 @@ impl Renderer {
                     * 0.7,
                 resident_bounds,
                 reflection_frustum,
+                true,
             );
             Self::prepare_opaque_culling(
                 &self.device,
@@ -8456,6 +8656,7 @@ impl Renderer {
                 &reflection_frustum,
                 batch_idx + 1,
                 true,
+                None,
                 None,
             );
             self.draw_opaque(
@@ -8827,7 +9028,7 @@ impl Camera {
         Vec3::new(s * cp, sp, -c * cp)
     }
     fn view_matrix(&self) -> Mat4 {
-        Mat4::look_to_rh(self.pos, self.direction(), Vec3::Y)
+        ::glam::camera::rh::view::look_to_mat4(self.pos, self.direction(), Vec3::Y)
     }
     fn projection_matrix(&self, w: u32, h: u32, far: f32) -> Mat4 {
         // Client world is left-handed; a right-handed view must reverse screen X.
@@ -8837,7 +9038,7 @@ impl Camera {
         // uses. Every upscaler is told the same three numbers through
         // `CameraLens`, so their depth linearisation matches this matrix.
         Mat4::from_scale(Vec3::new(-1., 1., 1.))
-            * Mat4::perspective_rh(
+            * ::glam::camera::rh::proj::directx::perspective(
                 CAMERA_FOV_Y_RADIANS,
                 w as f32 / h.max(1) as f32,
                 far,
@@ -9038,6 +9239,18 @@ fn camera_motion_allowed(
     normal_input_allowed(window_focused, menu_open, loading) && captured
 }
 
+/// Query the OS primary mouse button state on Windows so egui never stays
+/// stuck selecting or dragging if a child HWND misses a WM_LBUTTONUP event.
+#[cfg(windows)]
+fn primary_mouse_button_held() -> bool {
+    const VK_LBUTTON: i32 = 0x01;
+    extern "system" {
+        fn GetAsyncKeyState(v_key: i32) -> i16;
+    }
+    // SAFETY: GetAsyncKeyState reads the virtual key state without memory side effects.
+    (unsafe { GetAsyncKeyState(VK_LBUTTON) } as u16 & 0x8000) != 0
+}
+
 /// Capture or release the pointer for the renderer. Windows needs the host's
 /// screen-space client rectangle because the renderer itself is a child HWND;
 /// other platforms retain Winit's normal locked/confined cursor handling.
@@ -9174,8 +9387,8 @@ fn camera_cut_detected(
         || turned_around
 }
 
-fn close_old_window_after_handoff_ready<T: 'static>(
-    target: &winit::event_loop::EventLoopWindowTarget<T>,
+fn close_old_window_after_handoff_ready(
+    target: &winit::event_loop::ActiveEventLoop,
     window: &winit::window::Window,
 ) {
     let plan = handoff_ready_exit_plan();
@@ -9720,7 +9933,7 @@ fn receiving_model_frame(
 /// caller falls back to `Backends::all()` with a printed warning. `WGPU_BACKEND`
 /// always wins, which is what the CI GPU checks use.
 fn preferred_backends() -> wgpu::Backends {
-    wgpu::util::backend_bits_from_env().unwrap_or({
+    wgpu::Backends::from_env().unwrap_or({
         #[cfg(windows)]
         {
             wgpu::Backends::DX12
@@ -9735,7 +9948,7 @@ fn preferred_backends() -> wgpu::Backends {
 fn make_instance() -> wgpu::Instance {
     wgpu::Instance::new(wgpu::InstanceDescriptor {
         backends: preferred_backends(),
-        ..Default::default()
+        ..wgpu::InstanceDescriptor::new_without_display_handle()
     })
 }
 
@@ -9747,6 +9960,7 @@ async fn adapter(
         let query = name.to_lowercase();
         instance
             .enumerate_adapters(wgpu::Backends::all())
+            .await
             .into_iter()
             .find(|a| {
                 a.get_info().name.to_lowercase().contains(&query)
@@ -9756,13 +9970,14 @@ async fn adapter(
     } else {
         instance
             .request_adapter(&wgpu::RequestAdapterOptions {
-                power_preference: wgpu::util::power_preference_from_env()
+                power_preference: wgpu::PowerPreference::from_env()
                     .unwrap_or(wgpu::PowerPreference::HighPerformance),
                 compatible_surface: surface,
                 force_fallback_adapter: false,
+                apply_limit_buckets: false,
             })
             .await
-            .ok_or("No compatible GPU adapter")?
+            .map_err(|_| "No compatible GPU adapter")?
     };
     eprintln!("GPU adapter: {:?}", a.get_info());
     let adapter_limits = a.limits();
@@ -9786,22 +10001,30 @@ async fn adapter(
     required_limits.max_buffer_size = adapter_limits
         .max_buffer_size
         .max(required_limits.max_buffer_size);
+    required_limits.max_color_attachments = adapter_limits
+        .max_color_attachments
+        .max(required_limits.max_color_attachments);
+    required_limits.max_color_attachment_bytes_per_sample = adapter_limits
+        .max_color_attachment_bytes_per_sample
+        .max(required_limits.max_color_attachment_bytes_per_sample);
     let (d, q) = a
-        .request_device(
-            &wgpu::DeviceDescriptor {
-                label: None,
-                // The tree batches are one `multi_draw_indexed_indirect` call
-                // when the adapter has these; `FarTrees` falls back to one
-                // indirect draw per batch when it does not.
-                required_features: a.features()
-                    & (wgpu::Features::TEXTURE_COMPRESSION_BC
-                        | wgpu::Features::MULTI_DRAW_INDIRECT
-                        | wgpu::Features::INDIRECT_FIRST_INSTANCE
-                        | wgpu::Features::TIMESTAMP_QUERY),
-                required_limits,
-            },
-            None,
-        )
+        .request_device(&wgpu::DeviceDescriptor {
+            label: None,
+            // The tree batches are one `multi_draw_indexed_indirect` call
+            // when the adapter has these; `FarTrees` falls back to one
+            // indirect draw per batch when it does not.
+            required_features: a.features()
+                & (wgpu::Features::TEXTURE_COMPRESSION_BC
+                    | wgpu::Features::empty()
+                    | wgpu::Features::INDIRECT_FIRST_INSTANCE
+                    | wgpu::Features::TIMESTAMP_QUERY
+                    | wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS
+                    | wgpu::Features::PIPELINE_CACHE),
+            required_limits,
+            experimental_features: wgpu::ExperimentalFeatures::disabled(),
+            memory_hints: wgpu::MemoryHints::Performance,
+            trace: wgpu::Trace::Off,
+        })
         .await
         .map_err(|e| e.to_string())?;
 
@@ -9809,10 +10032,21 @@ async fn adapter(
     // especially important on D3D12, where an allocation failure can
     // otherwise surface only as a generic resource-creation error.
     d.set_device_lost_callback(|reason, message| {
-        eprintln!("[WGPU] DEVICE LOST reason={reason:?} message={message}");
+        let msg = format!("[WGPU] DEVICE LOST reason={reason:?} message={message}");
+        eprintln!("{msg}");
+        crate::diagnostics::session(msg);
     });
-    d.on_uncaptured_error(Box::new(|error| {
-        eprintln!("[WGPU] UNCAPTURED ERROR {error:?}");
+    let error_deduper =
+        std::sync::Arc::new(std::sync::Mutex::new(UncapturedErrorDeduper::default()));
+    d.on_uncaptured_error(std::sync::Arc::new(move |error| {
+        let raw = format!("{error:?}");
+        let mut deduper = error_deduper
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(msg) = deduper.record(&raw, Instant::now()) {
+            eprintln!("{msg}");
+            crate::diagnostics::session(msg);
+        }
     }));
 
     Ok((a, d, q))
@@ -9877,7 +10111,7 @@ pub fn run(
     #[cfg(windows)]
     crate::windows_setup::loading_progress("Preparing GPU world and textures...".into());
     let event_loop = EventLoop::new().map_err(|e| e.to_string())?;
-    let builder = WindowBuilder::new()
+    let builder = Window::default_attributes()
         .with_title("Perfect World Explorer — WASD fly, E/Q altitude, arrows look, Shift speed")
         .with_visible(false);
     #[cfg(windows)]
@@ -9895,7 +10129,11 @@ pub fn run(
     };
     #[cfg(not(windows))]
     let builder = builder.with_maximized(true);
-    let window = Arc::new(builder.build(&event_loop).map_err(|e| e.to_string())?);
+    let window = Arc::new(
+        event_loop
+            .create_window(builder)
+            .map_err(|e| e.to_string())?,
+    );
     let mut instance = make_instance();
     let mut surface = instance
         .create_surface(window.clone())
@@ -9908,7 +10146,7 @@ pub fn run(
             );
             let fallback = wgpu::Instance::new(wgpu::InstanceDescriptor {
                 backends: wgpu::Backends::all(),
-                ..Default::default()
+                ..wgpu::InstanceDescriptor::new_without_display_handle()
             });
             surface = fallback
                 .create_surface(window.clone())
@@ -10066,7 +10304,7 @@ pub fn run(
     if gpu_frame_profiler.is_none() {
         crate::diag!(
             TimingFrame,
-            "GPU timestamp queries unavailable on this adapter; CPU frame timings remain active"
+            "GPU encoder timestamp queries unavailable on this adapter (requires TIMESTAMP_QUERY and TIMESTAMP_QUERY_INSIDE_ENCODERS); CPU frame timings remain active"
         );
     }
     memory_monitor.sample();
@@ -10351,6 +10589,14 @@ pub fn run(
     let mut element_dir = t.element.clone();
     let (mut request_tx, mut result_rx) = start_world_streamer(t, vegetation_authored_mips)?;
     let egui_ctx = egui::Context::default();
+    // Keep individual labels and TextEdit inputs selectable/copyable while
+    // disabling egui 0.38's cross-widget drag selection. Frame UI runs through
+    // `egui_ctx.run_ui` so `LabelSelectionState` lifecycle hooks execute.
+    egui_ctx.all_styles_mut(|style| {
+        style.interaction.selectable_labels = true;
+        style.interaction.multi_widget_text_select = false;
+    });
+    egui_ctx.plugin_or_default::<egui::text_selection::LabelSelectionState>();
     let mut egui_tessellation_cache = EguiTessellationCache::default();
     // The interface is drawn with egui's built-in Latin faces, and a zone name,
     // an item name or a message straight out of the client is Chinese. Without
@@ -10366,8 +10612,13 @@ pub fn run(
         &*window,
         Some(window.scale_factor() as f32),
         None,
+        None,
     );
-    let mut egui_renderer = egui_wgpu::Renderer::new(&renderer.device, format, None, 1);
+    let mut egui_renderer = egui_wgpu::Renderer::new(
+        &renderer.device,
+        format,
+        egui_wgpu::RendererOptions::default(),
+    );
     let map_texture = crate::mem_stats::TrackedGpuTexture::estimated(
         renderer.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("live minimap"),
@@ -10439,8 +10690,6 @@ pub fn run(
         crate::mem_stats::Category::RenderTarget,
     );
     let mut full_map_view = full_map_texture.create_view(&Default::default());
-    let mut full_depth_tex = tracked_depth(&renderer.device, full_map_width, full_map_height);
-    let mut full_map_depth = full_depth_tex.create_view(&Default::default());
     let mut full_map_id = egui_renderer.register_native_texture(
         &renderer.device,
         &full_map_view,
@@ -10475,6 +10724,9 @@ pub fn run(
     let mut streaming = false;
     let mut keys = HashSet::new();
     let mut captured = false;
+    let mut egui_primary_down = false;
+    let mut egui_force_primary_release = false;
+    let mut egui_needs_release_flush = false;
     // On Windows, the renderer is a child HWND and Winit's active/focused
     // state does not reliably represent the persistent top-level host.
     #[cfg(windows)]
@@ -10577,6 +10829,9 @@ pub fn run(
                             eprintln!("Right-click menu: {:?}", menu_page);
                         }
                     }
+                    if egui_primary_down {
+                        egui_force_primary_release = true;
+                    }
                     return;
                 }
                 if let WindowEvent::KeyboardInput {ref event,..}=event {
@@ -10584,6 +10839,9 @@ pub fn run(
                         menu_page=menu_page.escape();keys.clear();
                         if captured {let _=set_cursor_capture(&window,host_window,false);captured=false;}
                         if input_debug() {eprintln!("Escape menu: {:?}",menu_page);}
+                        if egui_primary_down {
+                            egui_force_primary_release = true;
+                        }
                         return;
                     }
                 }
@@ -10603,6 +10861,9 @@ pub fn run(
                         menu_page=if menu_page==MenuPage::WorldMap {MenuPage::Closed} else {MenuPage::WorldMap};
                         keys.clear(); map_refresh=Instant::now()-std::time::Duration::from_secs(10);
                         if captured {let _=set_cursor_capture(&window,host_window,false);captured=false;}
+                        if egui_primary_down {
+                            egui_force_primary_release = true;
+                        }
                         return;
                     }
                 }
@@ -10622,9 +10883,27 @@ pub fn run(
                 } else {
                     keys.clear();
                 }
+                match &event {
+                    WindowEvent::MouseInput {
+                        button: MouseButton::Left,
+                        state,
+                        ..
+                    } => {
+                        egui_primary_down = *state == ElementState::Pressed;
+                        if egui_primary_down {
+                            egui_force_primary_release = false;
+                        }
+                    }
+                    WindowEvent::CursorLeft { .. } | WindowEvent::Focused(false) => {
+                        if egui_primary_down {
+                            egui_force_primary_release = true;
+                        }
+                    }
+                    _ => {}
+                }
                 // egui must receive focus changes even while the menu is closed;
                 // otherwise it believes the window is unfocused and ignores clicks.
-                if menu_page.is_open() || matches!(event,WindowEvent::Focused(_)) {
+                if menu_page.is_open() || matches!(event,WindowEvent::Focused(_) | WindowEvent::CursorLeft{..} | WindowEvent::MouseInput{state:ElementState::Released,..}) {
                     let response=egui_state.on_window_event(&window,&event);
                     if menu_page.is_open() && (response.consumed || matches!(event,WindowEvent::KeyboardInput{..})) && !matches!(event, WindowEvent::RedrawRequested | WindowEvent::Resized(_) | WindowEvent::CloseRequested | WindowEvent::Focused(_)) {return;}
                 }
@@ -11582,7 +11861,7 @@ pub fn run(
                          memory_monitor.sample();
                          memory_monitor.log("world-load-start");
                          let (tx, rx) = std::sync::mpsc::sync_channel(
-                             if crate::objects::unbounded_textures() { 8 } else { 2 },
+                             if crate::objects::unbounded_textures() { 16 } else { 4 },
                          );
                          let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
                             let c=cancel.clone();let root=whole_element.clone();let ornaments=whole_ornaments.clone();
@@ -11611,10 +11890,15 @@ pub fn run(
                     // streaming cannot consume multiple display intervals.
                     // The first page is always allowed to make progress; raise
                     // PW_WORLD_UPLOAD_BUDGET_MS on machines prioritizing preload speed.
+                    let effective_upload_budget_ms = if world_upload_budget_setting.is_none() {
+                        32
+                    } else {
+                        world_upload_budget_ms
+                    };
                     let upload_deadline = std::time::Instant::now()
-                        + std::time::Duration::from_millis(world_upload_budget_ms);
+                        + std::time::Duration::from_millis(effective_upload_budget_ms);
                     let mut uploaded_this_frame = 0usize;
-                    while uploaded_this_frame < 64
+                    while uploaded_this_frame < 256
                         && (uploaded_this_frame == 0 || std::time::Instant::now() < upload_deadline)
                     {
                         match rx.try_recv() {
@@ -12010,19 +12294,10 @@ pub fn run(
                         None
                     } else if let Some(active_surface) = surface.as_ref() {
                         match active_surface.get_current_texture() {
-                            Ok(frame) => Some(frame),
-                            Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => {
-                                active_surface.configure(&renderer.device, &config);
-                                None
-                            }
-                            Err(wgpu::SurfaceError::OutOfMemory) => {
-                                target.exit();
-                                None
-                            }
-                            Err(e) => {
-                                eprintln!("surface: {e}");
-                                None
-                            }
+                            wgpu::CurrentSurfaceTexture::Success(frame) => Some(frame),
+                            wgpu::CurrentSurfaceTexture::Suboptimal(frame) => { active_surface.configure(&renderer.device, &config); Some(frame) }
+                            wgpu::CurrentSurfaceTexture::Lost | wgpu::CurrentSurfaceTexture::Outdated => { active_surface.configure(&renderer.device, &config); None }
+                            wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded | wgpu::CurrentSurfaceTexture::Validation => None,
                         }
                     } else {
                         eprintln!("surface: presentation unavailable (no swapchain)");
@@ -12210,6 +12485,14 @@ pub fn run(
                             let gpu_timestamp_queries = gpu_frame_profiler
                                 .as_ref()
                                 .and_then(|profiler| profiler.query_set(gpu_timestamp_slot));
+                            renderer.motion_consumers_active = fsr_upscaler.is_some()
+                                || xess_upscaler.is_some()
+                                || dlss_upscaler.is_some()
+                                || taa_active
+                                || framegen.is_some()
+                                || dlss_framegen.is_some()
+                                || xess_framegen.is_some()
+                                || renderer.raywatcher_frame_plan.trace;
                             let scene_cpu_started = timing_enabled.then(Instant::now);
                             renderer.render(
                                 &world_view,
@@ -12503,6 +12786,8 @@ pub fn run(
                               }
                             }
                             if menu_page==MenuPage::WorldMap && settings.world_map_style==MapStyle::Realistic && map_refresh.elapsed()>=std::time::Duration::from_secs(2) {
+                                let full_depth_tex = tracked_depth(&renderer.device, full_map_width, full_map_height);
+                                let full_map_depth = full_depth_tex.create_view(&Default::default());
                                 renderer.render_minimap(&full_map_view,&full_map_depth,&camera,0.,true);
                                 map_refresh=Instant::now();
                             }
@@ -12682,13 +12967,88 @@ pub fn run(
                                 // known once a frame supplies it, and
                                 // `ctx.fonts()` panics until then. Doing it at
                                 // the first `run` is both valid and correctly
-                                // scaled, and costs one frame of Latin faces.
+                                // scaled. The first frame receives the bundled
+                                // Inter face with the existing CJK fallbacks.
                                 if !ui_fonts_installed {
                                     crate::modules::install_client_cjk(&egui_ctx, &element_dir);
+                                    crate::modules::install_interface_font(&egui_ctx);
                                     ui_fonts_installed = true;
                                 }
-                                let input=egui_state.take_egui_input(&window);
-                                let output=egui_ctx.run(input,|ctx| {
+                                let mut input = egui_state.take_egui_input(&window);
+                                let mut frame_has_primary_press = false;
+                                let mut frame_has_primary_release = false;
+                                let mut last_event_pos = None;
+                                for ev in &input.events {
+                                    match ev {
+                                        egui::Event::PointerMoved(pos) => {
+                                            last_event_pos = Some(*pos);
+                                        }
+                                        egui::Event::PointerButton {
+                                            pos,
+                                            button: egui::PointerButton::Primary,
+                                            pressed,
+                                            ..
+                                        } => {
+                                            last_event_pos = Some(*pos);
+                                            egui_primary_down = *pressed;
+                                            if *pressed {
+                                                frame_has_primary_press = true;
+                                                egui_force_primary_release = false;
+                                                egui_needs_release_flush = true;
+                                            } else {
+                                                frame_has_primary_release = true;
+                                                egui_needs_release_flush = false;
+                                            }
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                                #[cfg(windows)]
+                                let os_primary_released = !primary_mouse_button_held();
+                                #[cfg(not(windows))]
+                                let os_primary_released = false;
+                                let ctx_primary_down = egui_ctx.input(|i| {
+                                    i.pointer.button_down(egui::PointerButton::Primary)
+                                });
+                                let label_selection_active = egui_ctx
+                                    .plugin_opt::<egui::text_selection::LabelSelectionState>()
+                                    .is_some_and(|p| p.lock().has_selection());
+                                let should_flush_release = egui_force_primary_release
+                                    || (os_primary_released
+                                        && !frame_has_primary_press
+                                        && !frame_has_primary_release
+                                        && (ctx_primary_down
+                                            || egui_primary_down
+                                            || egui_needs_release_flush
+                                            || label_selection_active));
+                                if should_flush_release {
+                                    let (pos, modifiers) = egui_ctx.input(|i| {
+                                        (
+                                            last_event_pos
+                                                .or_else(|| i.pointer.latest_pos())
+                                                .unwrap_or(egui::Pos2::ZERO),
+                                            i.modifiers,
+                                        )
+                                    });
+                                    input.events.push(egui::Event::PointerButton {
+                                        pos,
+                                        button: egui::PointerButton::Primary,
+                                        pressed: false,
+                                        modifiers,
+                                    });
+                                    egui_primary_down = false;
+                                    egui_needs_release_flush = false;
+                                    egui_ctx.stop_dragging();
+                                } else if os_primary_released
+                                    && !frame_has_primary_press
+                                    && egui_ctx.dragged_id().is_some()
+                                {
+                                    egui_ctx.stop_dragging();
+                                }
+                                egui_force_primary_release = false;
+                                let mut skipped_world_loading = false;
+                                let output = egui_ctx.run_ui(input, |ui| {
+                                    let ctx = ui.ctx();
                                     // A replacement-process handoff leaves this
                                     // window alive but completely non-interactive.
                                     // Recovery events are polled by the event loop,
@@ -12702,7 +13062,7 @@ pub fn run(
                                         // `input` is the stable accessor across egui
                                         // versions; the viewport's rect is what the
                                         // picture has to cover.
-                                        let screen = ctx.input(|i| i.screen_rect());
+                                        let screen = ctx.input(|i| i.viewport_rect());
                                         if let Some(overlay) = world_loading_overlay.as_mut() {
                                             egui::Area::new(egui::Id::new("world-handoff-loading"))
                                                 .fixed_pos(screen.min)
@@ -12732,10 +13092,10 @@ pub fn run(
                                                 .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0., 0.))
                                                 .interactable(false)
                                                 .show(ctx, |ui| {
-                                                    egui::Frame::none()
+                                                    egui::Frame::NONE
                                                         .fill(egui::Color32::from_black_alpha(225))
                                                         .inner_margin(18.)
-                                                        .rounding(8.)
+                                                        .corner_radius(8.)
                                                         .show(ui, |ui| {
                                                             ui.set_min_width(360.);
                                                             ui.heading("Changing world…");
@@ -12744,6 +13104,7 @@ pub fn run(
                                                         });
                                                 });
                                         }
+                                        skipped_world_loading = true;
                                         return;
                                     }
                                     // Clone the message before the window closure: the
@@ -12776,7 +13137,7 @@ pub fn run(
                                             });
                                     }
                                     if menu_page.is_open()
-                                        && !ctx.wants_keyboard_input()
+                                        && !ctx.egui_wants_keyboard_input()
                                         && ctx.input(|i| i.pointer.secondary_clicked())
                                     {
                                         menu_page = menu_page.escape();
@@ -12816,7 +13177,7 @@ pub fn run(
                                                 ui.horizontal_wrapped(|ui|{
                                                     let tab_width=((ui.available_width()-30.)/5.).clamp(70.,140.);
                                                     for (idx,name) in ["GRAPHICS","WORLD","SOUND","INTERFACE","LOGGING"].iter().enumerate(){
-                                                        if ui.add_sized([tab_width,36.],egui::SelectableLabel::new(settings_tab==idx,*name)).clicked(){settings_tab=idx;}
+                                                        if ui.add_sized([tab_width,36.],egui::Button::new(*name).selected(settings_tab==idx)).clicked(){settings_tab=idx;}
                                                     }
                                                 });ui.separator();ui.add_space(4.);
                                                 let defaults=ViewSettings::default();
@@ -12852,7 +13213,7 @@ pub fn run(
                                                                     && crate::quality_available(provider, crate::UpscaleQuality::NativeAa);
                                                                 let response = ui.add_enabled(
                                                                     available,
-                                                                    egui::SelectableLabel::new(settings.antialiasing == mode, label),
+                                                                    egui::Button::new(label).selected(settings.antialiasing == mode),
                                                                 );
                                                                 if response.clicked() {
                                                                     settings.antialiasing = mode;
@@ -12894,10 +13255,7 @@ pub fn run(
                                                                 );
                                                                 let high = ui.add_enabled(
                                                                     history_2x_fits,
-                                                                    egui::SelectableLabel::new(
-                                                                        settings.taa_history_scale >= 200,
-                                                                        "200% (2x per axis, 4x pixels)",
-                                                                    ),
+                                                                    egui::Button::new("200% (2x per axis, 4x pixels)",).selected(settings.taa_history_scale >= 200),
                                                                 );
                                                                 if high.clicked() {
                                                                     settings.taa_history_scale = 200;
@@ -12970,14 +13328,14 @@ pub fn run(
                                                     let resolution_label=if is_ssaa{"SSAA render scale"}else{"Resolution scale"};
                                                     marked_slider(ui,egui::Slider::new(&mut settings.resolution_scale,resolution_min..=resolution_max).integer().suffix("%"),resolution_label,defaults.resolution_scale,resolution_min,resolution_max,false,upscaling_off && !settings.antialiasing.is_fixed_scale());
                                                     ui.label(egui::RichText::new(if is_ssaa{"SSAA renders the 3D world at 100%–200% per axis, then downsamples with Lanczos-2. Higher values increase sample count and GPU cost. UI remains at native resolution."}else if settings.antialiasing==Aa::TaaU{"TAAU renders at 50%–100% and reconstructs into display-resolution temporal history. Projection jitter is disabled to keep the image stable."}else{"3D render resolution (10%–200%). UI and presentation stay at native resolution."}).small().weak());
-                                                    egui::ComboBox::from_label("Upscaling").selected_text(settings.upscaling.label()).show_ui(ui,|ui|{for method in crate::UpscaleMethod::ALL {let available=crate::support(method,&gpu_facts,&sdk_report).is_available();let response=ui.add_enabled(available,egui::SelectableLabel::new(settings.upscaling==method,method.label()));if available && response.clicked() {settings.upscaling=method;if method!=crate::UpscaleMethod::Off&&(settings.antialiasing.is_fixed_scale()||settings.antialiasing.is_supersampling()||settings.antialiasing==crate::view_settings::Antialiasing::TaaU){settings.antialiasing=crate::view_settings::Antialiasing::Off;}if method!=crate::UpscaleMethod::Off&&method!=crate::UpscaleMethod::Fsr1&&matches!(settings.antialiasing,crate::view_settings::Antialiasing::Fxaa|crate::view_settings::Antialiasing::Mlaa|crate::view_settings::Antialiasing::Smaa){settings.antialiasing=crate::view_settings::Antialiasing::Off;}if !matches!((settings.antialiasing,method),(crate::view_settings::Antialiasing::Dlaa,crate::UpscaleMethod::Dlss)|(crate::view_settings::Antialiasing::Fsr3NativeAa,crate::UpscaleMethod::Fsr3)|(crate::view_settings::Antialiasing::Fsr4NativeAa,crate::UpscaleMethod::Fsr4)|(crate::view_settings::Antialiasing::XessNativeAa,crate::UpscaleMethod::Xess)) && matches!(settings.antialiasing,crate::view_settings::Antialiasing::Dlaa|crate::view_settings::Antialiasing::Fsr3NativeAa|crate::view_settings::Antialiasing::Fsr4NativeAa|crate::view_settings::Antialiasing::XessNativeAa){settings.antialiasing=crate::view_settings::Antialiasing::Off;}}}});ui.label(egui::RichText::new(sdk_report.summary()).small().weak());{let mut notes:Vec<String>=Vec::new();for method in [crate::UpscaleMethod::Dlss,crate::UpscaleMethod::Fsr1,crate::UpscaleMethod::Fsr2,crate::UpscaleMethod::Fsr3,crate::UpscaleMethod::Fsr4,crate::UpscaleMethod::Xess] {if let Some(reason)=crate::support(method,&gpu_facts,&sdk_report).reason() {notes.push(format!("{}: {reason}",method.label()));}}if !notes.is_empty() {ui.label(egui::RichText::new(notes.join("  ·  ")).small().weak());}}if settings.upscaling==crate::UpscaleMethod::Fsr1 {marked_slider(ui,egui::Slider::new(&mut settings.fsr1_sharpness,0.0..=2.0),"FSR 1 RCAS sharpness (stops; lower = sharper)",defaults.fsr1_sharpness,0.,2.,false,true);}if settings.upscaling==crate::UpscaleMethod::Fsr2||settings.upscaling==crate::UpscaleMethod::Fsr3||settings.upscaling==crate::UpscaleMethod::Fsr4 {marked_slider(ui,egui::Slider::new(&mut settings.fsr3_sharpness,0.0..=1.0),"FSR sharpening (RCAS; 0 = off, 1 = maximum)",defaults.fsr3_sharpness,0.,1.,false,true);ui.label(egui::RichText::new("Passed to the FSR upscale dispatch as ffxDispatchDescUpscale.sharpness; it applies to FSR 2, FSR 3.1 and FSR 4 (and to Native AA, which is the same dispatch at a 1.0x ratio).").small().weak());}if settings.upscaling==crate::UpscaleMethod::Dlss {marked_slider(ui,egui::Slider::new(&mut settings.dlss_sharpness,0.0..=1.0),"DLSS sharpening (0 = off, 1 = maximum)",defaults.dlss_sharpness,0.,1.,false,true);ui.label(egui::RichText::new("Handed to NGX as NVSDK_NGX_Parameter_Sharpness (\"Sharpness\"). DLSS applies no sharpening of its own at 0, and its reconstruction is deliberately softer than a spatial filter, so 0 is what made Quality look blurry next to FSR. The default is a mild 0.35; use 0 for the raw vendor look or 1 for maximum.").small().weak());}if settings.upscaling==crate::UpscaleMethod::Xess {marked_slider(ui,egui::Slider::new(&mut settings.xess_sharpness,0.0..=1.0),"XeSS sharpening (0 = off, 1 = maximum)",defaults.xess_sharpness,0.,1.,false,true);ui.label(egui::RichText::new("Applied by the viewer after xessExecute: Intel's SDK 3.0.2 exposes no sharpening control at all, so this runs as an RCAS-style pass while the XeSS result is copied into the composition. It is clamped to the local neighbourhood, so it cannot halo or ring even at 1.").small().weak());}if settings.upscaling==crate::UpscaleMethod::Dlss {if let Some(reason)=&dlss_fail_reason {ui.label(egui::RichText::new(format!("DLSS is NOT running - the world is rendered at native resolution instead (no upscaling). {reason}")).small().color(egui::Color32::LIGHT_RED));}}if settings.upscaling==crate::UpscaleMethod::Xess {if let Some(reason)=&xess_fail_reason {ui.label(egui::RichText::new(format!("XeSS is NOT running - the world is rendered at native resolution instead (no upscaling). {reason}")).small().color(egui::Color32::LIGHT_RED));}}if settings.upscaling==crate::UpscaleMethod::Fsr2||settings.upscaling==crate::UpscaleMethod::Fsr3||settings.upscaling==crate::UpscaleMethod::Fsr4 {if let Some(reason)=&fsr_fail_reason {ui.label(egui::RichText::new(format!("FSR is NOT running - the world is rendered at native resolution instead (no upscaling). {reason}")).small().color(egui::Color32::LIGHT_RED));}}if settings.upscaling!=crate::UpscaleMethod::Off {egui::ComboBox::from_label("Upscaling quality").selected_text(settings.upscale_quality.label_for(settings.upscaling)).show_ui(ui,|ui|{for quality in crate::UpscaleQuality::ALL {let available=crate::quality_available(settings.upscaling,quality);let response=ui.add_enabled(available,egui::SelectableLabel::new(settings.upscale_quality==quality,quality.label_for(settings.upscaling)));if available && response.clicked() {
+                                                    egui::ComboBox::from_label("Upscaling").selected_text(settings.upscaling.label()).show_ui(ui,|ui|{for method in crate::UpscaleMethod::ALL {let available=crate::support(method,&gpu_facts,&sdk_report).is_available();let response=ui.add_enabled(available,egui::Button::new(method.label()).selected(settings.upscaling==method));if available && response.clicked() {settings.upscaling=method;if method!=crate::UpscaleMethod::Off&&(settings.antialiasing.is_fixed_scale()||settings.antialiasing.is_supersampling()||settings.antialiasing==crate::view_settings::Antialiasing::TaaU){settings.antialiasing=crate::view_settings::Antialiasing::Off;}if method!=crate::UpscaleMethod::Off&&method!=crate::UpscaleMethod::Fsr1&&matches!(settings.antialiasing,crate::view_settings::Antialiasing::Fxaa|crate::view_settings::Antialiasing::Mlaa|crate::view_settings::Antialiasing::Smaa){settings.antialiasing=crate::view_settings::Antialiasing::Off;}if !matches!((settings.antialiasing,method),(crate::view_settings::Antialiasing::Dlaa,crate::UpscaleMethod::Dlss)|(crate::view_settings::Antialiasing::Fsr3NativeAa,crate::UpscaleMethod::Fsr3)|(crate::view_settings::Antialiasing::Fsr4NativeAa,crate::UpscaleMethod::Fsr4)|(crate::view_settings::Antialiasing::XessNativeAa,crate::UpscaleMethod::Xess)) && matches!(settings.antialiasing,crate::view_settings::Antialiasing::Dlaa|crate::view_settings::Antialiasing::Fsr3NativeAa|crate::view_settings::Antialiasing::Fsr4NativeAa|crate::view_settings::Antialiasing::XessNativeAa){settings.antialiasing=crate::view_settings::Antialiasing::Off;}}}});ui.label(egui::RichText::new(sdk_report.summary()).small().weak());{let mut notes:Vec<String>=Vec::new();for method in [crate::UpscaleMethod::Dlss,crate::UpscaleMethod::Fsr1,crate::UpscaleMethod::Fsr2,crate::UpscaleMethod::Fsr3,crate::UpscaleMethod::Fsr4,crate::UpscaleMethod::Xess] {if let Some(reason)=crate::support(method,&gpu_facts,&sdk_report).reason() {notes.push(format!("{}: {reason}",method.label()));}}if !notes.is_empty() {ui.label(egui::RichText::new(notes.join("  ·  ")).small().weak());}}if settings.upscaling==crate::UpscaleMethod::Fsr1 {marked_slider(ui,egui::Slider::new(&mut settings.fsr1_sharpness,0.0..=2.0),"FSR 1 RCAS sharpness (stops; lower = sharper)",defaults.fsr1_sharpness,0.,2.,false,true);}if settings.upscaling==crate::UpscaleMethod::Fsr2||settings.upscaling==crate::UpscaleMethod::Fsr3||settings.upscaling==crate::UpscaleMethod::Fsr4 {marked_slider(ui,egui::Slider::new(&mut settings.fsr3_sharpness,0.0..=1.0),"FSR sharpening (RCAS; 0 = off, 1 = maximum)",defaults.fsr3_sharpness,0.,1.,false,true);ui.label(egui::RichText::new("Passed to the FSR upscale dispatch as ffxDispatchDescUpscale.sharpness; it applies to FSR 2, FSR 3.1 and FSR 4 (and to Native AA, which is the same dispatch at a 1.0x ratio).").small().weak());}if settings.upscaling==crate::UpscaleMethod::Dlss {marked_slider(ui,egui::Slider::new(&mut settings.dlss_sharpness,0.0..=1.0),"DLSS sharpening (0 = off, 1 = maximum)",defaults.dlss_sharpness,0.,1.,false,true);ui.label(egui::RichText::new("Handed to NGX as NVSDK_NGX_Parameter_Sharpness (\"Sharpness\"). DLSS applies no sharpening of its own at 0, and its reconstruction is deliberately softer than a spatial filter, so 0 is what made Quality look blurry next to FSR. The default is a mild 0.35; use 0 for the raw vendor look or 1 for maximum.").small().weak());}if settings.upscaling==crate::UpscaleMethod::Xess {marked_slider(ui,egui::Slider::new(&mut settings.xess_sharpness,0.0..=1.0),"XeSS sharpening (0 = off, 1 = maximum)",defaults.xess_sharpness,0.,1.,false,true);ui.label(egui::RichText::new("Applied by the viewer after xessExecute: Intel's SDK 3.0.2 exposes no sharpening control at all, so this runs as an RCAS-style pass while the XeSS result is copied into the composition. It is clamped to the local neighbourhood, so it cannot halo or ring even at 1.").small().weak());}if settings.upscaling==crate::UpscaleMethod::Dlss {if let Some(reason)=&dlss_fail_reason {ui.label(egui::RichText::new(format!("DLSS is NOT running - the world is rendered at native resolution instead (no upscaling). {reason}")).small().color(egui::Color32::LIGHT_RED));}}if settings.upscaling==crate::UpscaleMethod::Xess {if let Some(reason)=&xess_fail_reason {ui.label(egui::RichText::new(format!("XeSS is NOT running - the world is rendered at native resolution instead (no upscaling). {reason}")).small().color(egui::Color32::LIGHT_RED));}}if settings.upscaling==crate::UpscaleMethod::Fsr2||settings.upscaling==crate::UpscaleMethod::Fsr3||settings.upscaling==crate::UpscaleMethod::Fsr4 {if let Some(reason)=&fsr_fail_reason {ui.label(egui::RichText::new(format!("FSR is NOT running - the world is rendered at native resolution instead (no upscaling). {reason}")).small().color(egui::Color32::LIGHT_RED));}}if settings.upscaling!=crate::UpscaleMethod::Off {egui::ComboBox::from_label("Upscaling quality").selected_text(settings.upscale_quality.label_for(settings.upscaling)).show_ui(ui,|ui|{for quality in crate::UpscaleQuality::ALL {let available=crate::quality_available(settings.upscaling,quality);let response=ui.add_enabled(available,egui::Button::new(quality.label_for(settings.upscaling)).selected(settings.upscale_quality==quality));if available && response.clicked() {
                                                         settings.upscale_quality=quality;
                                                         if quality != crate::UpscaleQuality::NativeAa
                                                             && settings.antialiasing.is_vendor_native()
                                                         {
                                                             settings.antialiasing = crate::view_settings::Antialiasing::Off;
                                                         }
-                                                    }if let Some(note)=quality.availability_note(settings.upscaling) {response.on_disabled_hover_text(note);}}});let(internal_width,internal_height)=crate::provider_extent(settings.upscaling,settings.upscale_quality,config.width,config.height,max_texture_dimension);ui.label(egui::RichText::new(format!("Renders the world at {internal_width}×{internal_height} ({}), presented at native window resolution; the UI always stays native.",settings.upscaling.label())).small().weak());}egui::ComboBox::from_label("Frame generation").selected_text(settings.frame_generation.label()).show_ui(ui,|ui|{for method in crate::FrameGenMethod::ALL {let available=crate::support_framegen(method,settings.upscaling,&gpu_facts,&sdk_report).is_available();let response=ui.add_enabled(available,egui::SelectableLabel::new(settings.frame_generation==method,method.label()));if available && response.clicked() {settings.frame_generation=method;}}});{let mut notes:Vec<String>=Vec::new();for method in [crate::FrameGenMethod::Dlss,crate::FrameGenMethod::Fsr,crate::FrameGenMethod::Xess] {if let Some(reason)=crate::support_framegen(method,settings.upscaling,&gpu_facts,&sdk_report).reason() {notes.push(format!("{}: {reason}",method.label()));}}if !notes.is_empty() {ui.label(egui::RichText::new(notes.join("  ·  ")).small().weak());}}egui::ComboBox::from_label("Frame multiplier").selected_text(settings.frame_multiplier.label()).show_ui(ui,|ui|{for multiplier in crate::FrameMultiplier::ALL {let available=crate::multiplier_support_for_refresh(settings.frame_generation,multiplier,&gpu_facts,&sdk_report,monitor_refresh_millihertz).is_available();let response=ui.add_enabled(available,egui::SelectableLabel::new(settings.frame_multiplier==multiplier,multiplier.label()));if available && response.clicked() {settings.frame_multiplier=multiplier;}}});if settings.frame_generation!=crate::FrameGenMethod::Off {let mut notes:Vec<String>=Vec::new();for multiplier in [crate::FrameMultiplier::X3,crate::FrameMultiplier::X4,crate::FrameMultiplier::X6] {if let Some(reason)=crate::multiplier_support(settings.frame_generation,multiplier,&gpu_facts,&sdk_report).reason() {notes.push(format!("{}: {reason}",multiplier.label()));}}if !notes.is_empty() {ui.label(egui::RichText::new(notes.join("  ·  ")).small().weak());}}ui.label(egui::RichText::new("Frame multiplier is how many frames are presented per rendered frame. DLSS Multi Frame Generation uses NGX MultiFrameCount and presents each real/generated frame at sync interval 1; its high multipliers can queue refresh intervals and increase latency. NVIDIA documents x4 as the safe VSync ceiling at 60 Hz and x5 at 75 Hz; because this UI has no x5 option, x6 is enabled only above 75 Hz (unknown refresh is treated conservatively as 60 Hz). XeSS 3 supports x2 on compatible non-Intel GPUs and Intel-only Multi Frame Generation up to x4; the SDK confirms its device maximum. FSR interpolates exactly one frame per present. Changing the multiplier rebuilds the frame generator.").small().weak());egui::ComboBox::from_label("Latency").selected_text(settings.latency.label()).show_ui(ui,|ui|{for mode in crate::LatencyMode::ALL {let support=crate::support_latency(mode,settings.frame_generation,&gpu_facts,&sdk_report);let vrr_window_ok=mode!=crate::LatencyMode::Vrr || (match settings.frame_generation {crate::FrameGenMethod::Fsr=>settings.fullscreen,crate::FrameGenMethod::Xess=>true,_=>false});let available=support.is_available() && vrr_window_ok;let response=ui.add_enabled(available,egui::SelectableLabel::new(settings.latency==mode,mode.label()));if available && response.clicked() {settings.latency=mode;}}});{let mut notes:Vec<String>=Vec::new();for mode in [crate::LatencyMode::Auto, crate::LatencyMode::Xell, crate::LatencyMode::Vrr] {let support=crate::support_latency(mode,settings.frame_generation,&gpu_facts,&sdk_report);let note=if (mode==crate::LatencyMode::Vrr || mode==crate::LatencyMode::Auto) && settings.frame_generation==crate::FrameGenMethod::Fsr && !settings.fullscreen {Some("FSR VRR requires borderless fullscreen; Auto will use fixed-refresh pacing")} else {support.note()};if let Some(note)=note {notes.push(format!("{}: {note}",mode.label()));}}if !notes.is_empty() {ui.label(egui::RichText::new(notes.join("  ·  ")).small().weak());}}ui.label(egui::RichText::new("Auto is the default. It queries the active monitor through NVIDIA NVAPI and enables the FSR/XeSS VRR proxy path only when the driver positively reports VRR enabled. If NVAPI is unavailable or the display reports VRR disabled, presentation stays on fixed-refresh FIFO pacing. AMD/Intel users can choose the explicit VRR override after enabling VRR for the display in their driver. VSync forces the fixed-refresh path. The former experimental Reflex option was removed: it was not NVIDIA Reflex/Streamline; it added a guessed 60 Hz CPU sleep after a VSync-paced present and could miss refreshes or conflict with frame-generation pacing. Old settings using the “reflex” token now migrate to VSync. XeLL (Intel Xe Low Latency, libxell.dll) keeps sync interval 1, as Intel requires, but lets the library decide when each frame may start: xellSleep holds the CPU until the GPU queue is nearly empty, and the simulation / render-submit / present markers are delivered every frame. Standalone XeLL is available on Intel Arc when Frame Generation is Off. Non-Intel devices use XeLL only through a supported XeSS Frame Generation context, which owns the mandatory low-latency instance. XeLL is deliberately disabled with FSR or DLSS Frame Generation because Intel requires other wait-based limiters to be disabled while XeLL is active. VRR is an explicit override for FSR/XeSS Frame Generation only: FSR requires borderless fullscreen, while XeSS supports windowed or borderless presentation. The proxy uses sync interval 0 plus DXGI_PRESENT_ALLOW_TEARING only when DXGI accepts the tearing-enabled swapchain, and retries FIFO if the tearing Present is rejected. DLSS remains on FIFO. Windows + DX12 only; runtime-unverified here.").small().weak());
+                                                    }if let Some(note)=quality.availability_note(settings.upscaling) {response.on_disabled_hover_text(note);}}});let(internal_width,internal_height)=crate::provider_extent(settings.upscaling,settings.upscale_quality,config.width,config.height,max_texture_dimension);ui.label(egui::RichText::new(format!("Renders the world at {internal_width}×{internal_height} ({}), presented at native window resolution; the UI always stays native.",settings.upscaling.label())).small().weak());}egui::ComboBox::from_label("Frame generation").selected_text(settings.frame_generation.label()).show_ui(ui,|ui|{for method in crate::FrameGenMethod::ALL {let available=crate::support_framegen(method,settings.upscaling,&gpu_facts,&sdk_report).is_available();let response=ui.add_enabled(available,egui::Button::new(method.label()).selected(settings.frame_generation==method));if available && response.clicked() {settings.frame_generation=method;}}});{let mut notes:Vec<String>=Vec::new();for method in [crate::FrameGenMethod::Dlss,crate::FrameGenMethod::Fsr,crate::FrameGenMethod::Xess] {if let Some(reason)=crate::support_framegen(method,settings.upscaling,&gpu_facts,&sdk_report).reason() {notes.push(format!("{}: {reason}",method.label()));}}if !notes.is_empty() {ui.label(egui::RichText::new(notes.join("  ·  ")).small().weak());}}egui::ComboBox::from_label("Frame multiplier").selected_text(settings.frame_multiplier.label()).show_ui(ui,|ui|{for multiplier in crate::FrameMultiplier::ALL {let available=crate::multiplier_support_for_refresh(settings.frame_generation,multiplier,&gpu_facts,&sdk_report,monitor_refresh_millihertz).is_available();let response=ui.add_enabled(available,egui::Button::new(multiplier.label()).selected(settings.frame_multiplier==multiplier));if available && response.clicked() {settings.frame_multiplier=multiplier;}}});if settings.frame_generation!=crate::FrameGenMethod::Off {let mut notes:Vec<String>=Vec::new();for multiplier in [crate::FrameMultiplier::X3,crate::FrameMultiplier::X4,crate::FrameMultiplier::X6] {if let Some(reason)=crate::multiplier_support(settings.frame_generation,multiplier,&gpu_facts,&sdk_report).reason() {notes.push(format!("{}: {reason}",multiplier.label()));}}if !notes.is_empty() {ui.label(egui::RichText::new(notes.join("  ·  ")).small().weak());}}ui.label(egui::RichText::new("Frame multiplier is how many frames are presented per rendered frame. DLSS Multi Frame Generation uses NGX MultiFrameCount and presents each real/generated frame at sync interval 1; its high multipliers can queue refresh intervals and increase latency. NVIDIA documents x4 as the safe VSync ceiling at 60 Hz and x5 at 75 Hz; because this UI has no x5 option, x6 is enabled only above 75 Hz (unknown refresh is treated conservatively as 60 Hz). XeSS 3 supports x2 on compatible non-Intel GPUs and Intel-only Multi Frame Generation up to x4; the SDK confirms its device maximum. FSR interpolates exactly one frame per present. Changing the multiplier rebuilds the frame generator.").small().weak());egui::ComboBox::from_label("Latency").selected_text(settings.latency.label()).show_ui(ui,|ui|{for mode in crate::LatencyMode::ALL {let support=crate::support_latency(mode,settings.frame_generation,&gpu_facts,&sdk_report);let vrr_window_ok=mode!=crate::LatencyMode::Vrr || (match settings.frame_generation {crate::FrameGenMethod::Fsr=>settings.fullscreen,crate::FrameGenMethod::Xess=>true,_=>false});let available=support.is_available() && vrr_window_ok;let response=ui.add_enabled(available,egui::Button::new(mode.label()).selected(settings.latency==mode));if available && response.clicked() {settings.latency=mode;}}});{let mut notes:Vec<String>=Vec::new();for mode in [crate::LatencyMode::Auto, crate::LatencyMode::Xell, crate::LatencyMode::Vrr] {let support=crate::support_latency(mode,settings.frame_generation,&gpu_facts,&sdk_report);let note=if (mode==crate::LatencyMode::Vrr || mode==crate::LatencyMode::Auto) && settings.frame_generation==crate::FrameGenMethod::Fsr && !settings.fullscreen {Some("FSR VRR requires borderless fullscreen; Auto will use fixed-refresh pacing")} else {support.note()};if let Some(note)=note {notes.push(format!("{}: {note}",mode.label()));}}if !notes.is_empty() {ui.label(egui::RichText::new(notes.join("  ·  ")).small().weak());}}ui.label(egui::RichText::new("Auto is the default. It queries the active monitor through NVIDIA NVAPI and enables the FSR/XeSS VRR proxy path only when the driver positively reports VRR enabled. If NVAPI is unavailable or the display reports VRR disabled, presentation stays on fixed-refresh FIFO pacing. AMD/Intel users can choose the explicit VRR override after enabling VRR for the display in their driver. VSync forces the fixed-refresh path. The former experimental Reflex option was removed: it was not NVIDIA Reflex/Streamline; it added a guessed 60 Hz CPU sleep after a VSync-paced present and could miss refreshes or conflict with frame-generation pacing. Old settings using the “reflex” token now migrate to VSync. XeLL (Intel Xe Low Latency, libxell.dll) keeps sync interval 1, as Intel requires, but lets the library decide when each frame may start: xellSleep holds the CPU until the GPU queue is nearly empty, and the simulation / render-submit / present markers are delivered every frame. Standalone XeLL is available on Intel Arc when Frame Generation is Off. Non-Intel devices use XeLL only through a supported XeSS Frame Generation context, which owns the mandatory low-latency instance. XeLL is deliberately disabled with FSR or DLSS Frame Generation because Intel requires other wait-based limiters to be disabled while XeLL is active. VRR is an explicit override for FSR/XeSS Frame Generation only: FSR requires borderless fullscreen, while XeSS supports windowed or borderless presentation. The proxy uses sync interval 0 plus DXGI_PRESENT_ALLOW_TEARING only when DXGI accepts the tearing-enabled swapchain, and retries FIFO if the tearing Present is rejected. DLSS remains on FIFO. Windows + DX12 only; runtime-unverified here.").small().weak());
 if settings.upscaling!=crate::UpscaleMethod::Off || settings.frame_generation!=crate::FrameGenMethod::Off {ui.label(egui::RichText::new("FSR 1 is in-tree spatial EASU + RCAS (AMD, NVIDIA and Intel GPUs; no SDK). FSR 2/3.1/4.1 render through the FFX upscaler from the vendored AMD SDK (Windows+DX12; camera-motion only; runtime-unverified). XeSS renders through the XeSS SDK (libxess.dll, SM 6.4) the same way. DLSS renders through the NGX DLLs from the vendored NVIDIA SDK (nvngx_dlss.dll; Windows+DX12, RTX GPU). FSR, XeSS and DLSS frame generation are synthesised natively on Windows+DX12 through each vendor's frame-generation interface and work with any upscaler or Off (XeSS FG with XeSS or Off only; DLSS FG with Upscaling Off or any upscaler on an RTX 40 series or later GPU).").small().weak());}ui.checkbox(&mut settings.all_to_vram,"All to VRAM (maximum speed, uses more memory)").on_hover_text("Keep the whole world resident instead of paging it. Restores the pre-optimisation residency as an option: the complete terrain height/normal grid stays decoded in memory (no disk paging, no per-block decode), the decoded scenery/model texture caches stop evicting, and the whole-world, tree and model preloads keep every page they build. Load time, block-window rebuilds and revisiting areas are much faster; steady-state memory is much higher (the recovered whole-world texture corpus is about 5.4 GiB of sources before geometry, terrain and models). The terrain half is applied when the world loads, so a change takes effect after Load World; the in-viewer caches follow the checkbox live. Leave it off to keep the bounded paged caches, which is the default.");ui.checkbox(&mut settings.fullscreen,"Fullscreen (borderless)");ui.checkbox(&mut settings.bloom,"Bloom");ui.checkbox(&mut settings.sharpen,"Client fullscreen sharpen");marked_slider(ui,egui::Slider::new(&mut settings.bloom_strength,0.0..=4.0),"Bloom strength",defaults.bloom_strength,0.,4.,false,settings.bloom);egui::ComboBox::from_label("Bloom mode").selected_text(match settings.bloom_mode {4=>"Client special 4 (mono)",5=>"Client special 5 (low glow)",_=>"Automatic"}).show_ui(ui,|ui| {ui.selectable_value(&mut settings.bloom_mode,0,"Automatic");ui.selectable_value(&mut settings.bloom_mode,4,"Client special 4 (mono)");ui.selectable_value(&mut settings.bloom_mode,5,"Client special 5 (low glow)");});ui.label("Client glow caller tint / opacity (preview)");let mut tint=[((settings.bloom_tint>>16)&255)as f32/255.,((settings.bloom_tint>>8)&255)as f32/255.,(settings.bloom_tint&255)as f32/255.,(settings.bloom_tint>>24)as f32/255.];if ui.color_edit_button_rgba_unmultiplied(&mut tint).changed() {let c=tint.map(|v|(v.clamp(0.,1.)*255.).round()as u32);settings.bloom_tint=(c[3]<<24)|(c[0]<<16)|(c[1]<<8)|c[2];}marked_slider(ui,egui::Slider::new(&mut settings.bloom_brightness_fade,0.0..=1.0),"Glow fade target (1s transition)",0.,0.,1.,false,settings.bloom);marked_slider(ui,egui::Slider::new(&mut settings.bloom_opacity_fade,0.0..=1.0),"Glow opacity fade (preview)",0.,0.,1.,false,settings.bloom);ui.checkbox(&mut settings.client_gamma,"Client gamma (fullscreen only)");marked_slider(ui,egui::Slider::new(&mut settings.gamma_setting,0.0..=100.0),"Gamma",defaults.gamma_setting,0.,100.,false,settings.client_gamma);}
 
                                                     1=>{ui.heading("World");ui.checkbox(&mut settings.detail.terrain_cutoff,"Original-game terrain cutoff (saves memory)").on_hover_text("Live, saved terrain and scenery cutoff. Keeps the block window below; releases distant terrain geometry and unused blend-mask atlas pages. Combine independently with Client atmospheric fog. Fog keeps the authored colour and caps its distance to the resident window (viewer adaptation). Distant scenery preload is paused; global lightmaps and shared tree assets still have memory costs; realistic maps show only resident terrain.");ui.label(renderer.terrain_gpu.residency_label());let (trees,bytes)=renderer.far_trees.residency_stats();ui.label(format!("Tree LOD instances: {trees}; instance buffer {:.1} KiB",bytes as f64/1024.));ui.add_enabled(!settings.detail.terrain_cutoff,egui::Checkbox::new(&mut settings.whole_world,"Render whole world (trees, rocks, buildings)")).on_hover_text("Paused and its pages released while native cutoff is enabled.");ui.label(&world_status);if renderer.models.is_none()&&renderer.models_init.is_some(){ui.label("Preparing world models and effects in the background...");}if let Some(models)=&renderer.models {let (ready,failed,total)=models.status();{let clocks=models.effect_clocks();if !clocks.is_empty(){let (mut low,mut high)=(f32::MAX,f32::MIN);for (_,clock,_,_) in &clocks{low=low.min(*clock);high=high.max(*clock);}ui.label(format!("World effect clocks: {:.0}..{:.0} ms across {} playing roots",low,high,clocks.len())).on_hover_text("The clock each playing root has reached, read out of the effect player itself after the fSpeed the map record puts on it (A3DGFXEx::SetPlaySpeed). A sheet that flows reads a clock that keeps rising; a root whose number stands still is frozen however many of its cards are on screen, and then the fault is the frame delta rather than the texture. The same numbers, with the change since the previous report, are what PWE_EFFECT_CENSUS=1 writes into effect-census.txt next to the executable.");}}ui.label(format!("Animated world models: {ready}/{total}; rejected {failed}"));let g=models.gfx_status();let alpha=models.alpha_status();{let fx_status=ui.label(format!("FX light producers: {} loaded, {} pending, {} elements, {} non-light roots, {} failed, {} unsupported binary roots; world effects: {} roots playing, {} quads, {} would not build, {} beyond the radius, {} outside the resident window, {} off by the day/night window; alpha meshes ordered {}/{} ({} drawable of {} slots, {} failed, {} without bounds)",g.live,g.pending,g.emitters,g.non_light_owners,g.failures,g.unsupported,g.players,models.effect_quad_count(),g.player_failures,models.activation_census()[0],models.activation_census()[1],models.activation_census()[2],alpha.ordered,alpha.alpha_meshes,alpha.drawable,alpha.slots,alpha.failed,alpha.without_bounds));if fx_status.hovered(){fx_status.on_hover_text(format!("Loader queue: {} frame(s) ticked, one pending root admitted per frame (native 0x5b1a00). Non-light roots loaded cleanly but contain no LightType element; their sprites/particles/trails are what the world-effects count draws, from the placements world.ecwld and the model events authored. Failed counts FX roots only; world-model and alpha-queue problems are listed below. Unsupported binary roots are valid assets in a container this reader cannot parse yet. World effects are built one root per frame and only while their owner is inside the activation radius, so the playing count grows for a moment after a move. The three counts after the would-not-build count say which gate left the rest out: the radius around the camera, the resident terrain window while the cutoff is on, and each record\'s own day/night window from its iValidTime byte.{}{}{}{}",g.frames,models.gfx_failures().iter().take(4).map(|e|format!("\nFailed: {e}")).collect::<String>(),models.gfx_unsupported().iter().take(2).map(|e|format!("\nUnsupported: {e}")).collect::<String>(),models.effect_failures().iter().take(3).map(|e|format!("\nEffect graph failed: {e}")).collect::<String>(),models.effect_warnings().iter().take(3).map(|e|format!("\nWorld effect notice: {e}")).collect::<String>()));}}}ui.checkbox(&mut settings.world_effects,"World effects (waterfalls, torch fire, glows)").on_hover_text("Draws the effect roots the map itself places: every world.ecwld effect record and every ECM model event, at the position, scale, play speed and day/night window the area authored. Nothing here follows the explorer or belongs to an add-on module. Off releases the animated graph and keeps the light producers those same roots carry, so a torch stops drawing its flame but still lights the wall. On rebuilds one root per frame."); marked_slider(ui,egui::Slider::new(&mut settings.effect_distance,0.0..=120.0).suffix(" m"),"Effect fade distance",defaults.effect_distance,0.,120.,false,settings.world_effects).on_hover_text("The client's own distance cull, applied as a fade instead of a pop. A placed effect whose record sets bAttenuation (the default) fades to invisible once it is further from the player than SCNRES_EFFECT - 60 units in the near scheme, 120 in the far one (EC_SceneBlock.cpp:1109/:1133) - and back in when the player returns, over 3,000 ms each way (CECOrnamentMan::Update, EC_ManOrnament.cpp:279; FadeGFX, :961). The client measures from the character\'s ground position, so the explorer measures horizontally from the camera, X and Z only: a camera 500 units above a city is still standing on that city. 0 (the left end, and the default) turns the fade off and restores every root to the alpha the map authored, including roots an earlier distance had already dimmed; 60 reproduces a player standing among the effects. Roots that are not attenuating, and every ECM model event, ignore the radius.");ui.label("RotFromView card axis:"); for m in crate::view_settings::EffectShaft::ALL { ui.selectable_value(&mut settings.effect_shaft,m,m.label()); } ui.label(egui::RichText::new(format!("decal channel will print shaft={}",settings.effect_shaft.token())).small().weak()).on_hover_text("A RotFromView card is an axial billboard: its height runs along one axis and only its width turns to the camera. The client builds that axis from the placement's own Z (A3DDecalEx.cpp:365, GetParentDir()*kp.m_vDir), which is the Client row and the faithful answer. Root direction drops the .gfx keypoint quaternion, World up always stands the shaft up, and Horizontal flattens the client axis into the world ground plane. The row is persisted as effect_shaft= and reprinted in the decal channel, so one report says which rule produced the picture.");marked_slider(ui,egui::Slider::new(&mut settings.far,2000.0..=24000.0),"View distance",defaults.far,2000.,24000.,false,true);marked_slider(ui,egui::Slider::new(&mut settings.detail.radius,2..=12),"Terrain block window (blocks)",defaults.detail.radius as f32,2.,12.,false,true);marked_slider(ui,egui::Slider::new(&mut settings.detail.tree_lod_scale,0.25..=4.0),"Tree LOD distance scale",defaults.detail.tree_lod_scale,0.25,4.,false,true);marked_slider(ui,egui::Slider::new(&mut settings.detail.scenery_quality,0..=5),"Scenery quality preset",defaults.detail.scenery_quality as f32,0.,5.,false,true);marked_slider(ui,egui::Slider::new(&mut settings.tree_wind_strength,0.0..=1.0),"Tree leaf rocking",defaults.tree_wind_strength,0.,1.,false,true);ui.checkbox(&mut settings.client_tree_wind_preview,"Client wind signal (preview)").on_hover_text("Modulates the existing 16-second sampled leaf loop with the recovered client wind signal. This is an approximation, not the original live leaf animation.");marked_slider(ui,egui::Slider::new(&mut settings.time_of_day,0.0..=24.0),"Time of day",defaults.time_of_day,0.,24.,false,true).on_hover_text("The sky clock the recovery put back: hour 0..24, stored in the settings file. Enabling the pass below makes the client's own clock run from here.");ui.checkbox(&mut settings.time_pass_enabled,"Enable time pass").on_hover_text("Runs the sky clock with wall-clock time instead of pinning it. The rate is the client's own: CECSunMoon::Tick (elementclient 0x4b5f10) adds elapsed_ms * ds:0x8db108 to the day fraction, and that constant is 1/14,400,000, so one authored day takes four real hours (one authored hour is ten real minutes) at speed 1.0. Sun and moon elevations, the dusk/night sky-set swap, the regional light blend, weather light and the zone music day/night choice all follow the same clock, so the world really does get dark. The slider below multiplies that rate.");marked_slider(ui,egui::Slider::new(&mut settings.time_pass_speed,0.1..=600.0).logarithmic(true).suffix("x"),"Time pass speed",defaults.time_pass_speed,0.1,600.,true,settings.time_pass_enabled).on_hover_text("Multiplier on the client's 4-real-hour day: 1x is the shipped speed, 2x is a day every two real hours, 60x is a day every four minutes, 600x is the fastest offered (one day per 14.4 real seconds). The label below shows the resulting length of one authored day.");ui.label(egui::RichText::new(format!("Client rate: 1 game day = {}",crate::sky_time::day_length_label(settings.time_pass_speed))).small().weak());egui::ComboBox::from_label("Sky set").selected_text(settings.sky_override.label()).show_ui(ui,|ui|{for o in crate::sky_transition::SkyOverride::ALL{ui.selectable_value(&mut settings.sky_override,o,o.label());}}).response.on_hover_text("Pins one sky.lst row (0 晴天 clear, 1 阴天01 overcast, 2 夕阳 sunset) instead of the client's day/night ladder (0x4203f4 -> autoscene sky_id_day/sky_id_night). Auto is the shipped behaviour; a pinned row never fades and the swap machine keeps running underneath, so returning to Auto resumes where the clock says. The night row is the overcast set, not a painted night panorama: the client darkens it with the regional light colour.");egui::ComboBox::from_label("Weather").selected_text(settings.weather_override.label()).show_ui(ui,|ui|{for o in crate::client_weather::WeatherOverride::ALL{ui.selectable_value(&mut settings.weather_override,o,o.label());}}).response.on_hover_text("Auto is the area's own EC-BSD flag word (world.ecbsd+0x04 bits 1 and 2, read at 0x421520): rain and snow are independent, and a zone may ask for both. The other rows force one effect anywhere. Rain and snow are falling particle quads, not a simulated weather system: the client owns the clock (33 ms object tick) and the textures (rain.tga, snow.bmp); the viewer now spawns them with the objects' own Speed 0.5 / Size 0.04 (rain, +-30 % size, +-50 % speed) and Size 0.3 (snow). The fall volume, the streak length and the flake descent scale are viewer values.");ui.checkbox(&mut settings.water_reflections,"Water reflections");ui.checkbox(&mut settings.celestial_discs,"Client sun and moon").on_hover_text("Native billboards: centre at direction*100 at the recovered template sizes (20-unit sun, 11.42 degrees; 40-unit moon, 22.62 degrees), gated on the recovered elevation curve and the 0.0003/ms visibility ramps. Sun adds its texture, moon alpha-blends it. The sun swells by 1+2n and adds its recovered 120x40 sunshine.bmp strip inside the recovered night-strength window; the moon carries no halo quad (retail takes every moon halo from the flare chain, and a centred quad landed off the painted disc because moon.tga's art is not centred in its texture). Both discs are submitted at half their object colour: 0x4b405f packs ([+0x48] & 0xfefefe | 0x01010100) >> 1, i.e. the recovered halving applied to the object's white default, so the texture is drawn at 127/255 instead of at full strength. Which record fills +0x48 is not recovered. The sun is tinted by the region's light colour (the object's only colour data is light data) and the sun also draws the client's whole flare chain: the fifteen quads `0x4b6270` pre-builds from `textures/nature/flares.bmp` (a 4x4 atlas, six vertices each, `add ebx,0xc0` per sprite and `cmp ebp,0x3c`), with the builder's own size, offset and UV tables. Sprite i sits `offset[i]` pixels from the sun along the line from the sun through the screen centre - the direction `0x450b30` computes - and its half extent is `metric * size[i]`, where the metric is the viewport height: `0x4360a0` hands `0x4b6270` a host block, the builder copies six dwords of it from `+0x14` and reads the fifth (`+0x24`) as an integer (`fild qword [esp+0x5c]`), which is the height of the viewport rectangle that block carries. The sprite colour is the disc's, so the chain shares the disc's half colour and the region light tint. The disc sizes and textures are the client's; the status line below says which part is which.");marked_slider(ui,egui::Slider::new(&mut settings.celestial_brightness,0.1..=1.0),"Star brightness",defaults.celestial_brightness,0.1,1.,false,settings.celestial_discs).on_hover_text("How strongly the sun and moon are drawn. 1.0 (the mark) is the texture itself. 0x4b405f packs each disc as ([+0x48] & 0xfefefe | 0x01010100) >> 1, half the object colour, but drawn that way both discs read as dim grey circles, so the recovered 0.498 is not the default; slide to it to compare. The region light is not multiplied into the discs for the same reason; it stays on the shine strip and the flare sprites, where 0x4b3e22 really does apply the +0x44 colour.");ui.checkbox(&mut settings.ignore_celestial_flags,"Ignore area sun/moon flags").on_hover_text("Every zone\'s EC-BSD record carries a flag word (record +4, read at 0x420992): bit 3 draws the sun, bit 4 the moon. A zone authored without bit 3 has no sun disc in the client either, which is what makes the sun vanish in some open areas while sky and lighting stay correct. This switch latches 0x18 instead of the zone word, so the disc always draws; the status line still prints the zone\'s own word, so flipping it tells the two causes apart.");ui.checkbox(&mut settings.cloud_detail,"Cloud detail (Client CloudDetail gate)").on_hover_text("Shows the native world.cld cloud surface. Point sizing and water-view parity remain approximate.");{let fog_before=settings.atmospheric_fog;ui.checkbox(&mut settings.atmospheric_fog,"Client atmospheric fog (limits distant visibility)");if settings.atmospheric_fog!=fog_before{settings.atmospheric_fog_explicit=true;}}ui.checkbox(&mut settings.terrain_lightmaps,"Client terrain lightmaps");ui.checkbox(&mut settings.area_grass_lightmaps,"Grass area-centered lightmaps").on_hover_text("Client area-center selection with clamped tile edges. Disable only to compare the legacy per-vertex selection.");ui.checkbox(&mut settings.regional_tree_lighting,"Experimental regional tree lighting");ui.checkbox(&mut settings.vegetation_authored_mips,"Authored vegetation mips (experimental, restart)").on_hover_text("P4.07 opt-in: preserve authored DDS mip chains for vegetation and use SpeedTree PWTREE08 per-LOD branch/frond alpha references plus the verified leaf reference 84. Default off keeps the approved legacy path. Applied at startup; restart after changing. Native sampler parity, grass anisotropy, and deeper-than-LOD-7 tails remain unresolved.");ui.checkbox(&mut settings.streamed_regions,"Streamed regional lighting/fog (experimental)").on_hover_text("Select environment regions from nearby world blocks using client-like priority. Changes atmospheric and underwater fog; affects trees only when experimental regional tree lighting is enabled. Asynchronous client load order is not yet reproduced.");ui.checkbox(&mut settings.grass_distance_fade,"Client grass distance fade");ui.checkbox(&mut settings.grass_wind_enabled,"Grass wind").on_hover_text("Native wind from the recovered logic clock. The client scales it with authored per-area data (+0x6c..+0x74), not a user setting, so this is an on/off switch.");marked_slider(ui,egui::Slider::new(&mut settings.grass_wind_amplitude,0.0..=2.0),"Grass wind sway",defaults.grass_wind_amplitude,0.,2.,false,settings.grass_wind_enabled).on_hover_text("Viewer-only multiplier on the wind history. The mark (1.0) is the recovered amplitude: the client's only wind inputs are the noise sample and the authored axis weights (+0x6c..+0x74 = 1.0, -0.5, 0.0), with no scale of its own, so there is no single retail number to show. The spring is critically damped at the recovered stiffness, which bounds the sway by that target instead of letting it resonate.");ui.checkbox(&mut settings.model_backface_culling,"Cull building back faces (experimental)");if camera.underwater_depth>0.{ui.label("Underwater effect active");}ui.label("Whole-world texture atlases are shared; geometry and unique source textures still require GPU memory.");}
@@ -13012,7 +13370,7 @@ if settings.upscaling!=crate::UpscaleMethod::Off || settings.frame_generation!=c
                                             if let Some(warning) = &catalog.warning {
                                                 ui.colored_label(egui::Color32::YELLOW, warning);
                                             }
-                                            egui::ComboBox::from_id_source("selected-world")
+                                            egui::ComboBox::from_id_salt("selected-world")
                                                 .selected_text(format!("{} [{}]", selected_map_label(&catalog, &selected_world_ui), selected_world_ui))
                                                 .width(280.)
                                                 .show_ui(ui, |ui| {
@@ -13116,7 +13474,7 @@ if settings.upscaling!=crate::UpscaleMethod::Off || settings.frame_generation!=c
                                             ui.separator();
                                             ui.add(egui::TextEdit::singleline(&mut teleport_query).hint_text("Search locations or ID...").desired_width(f32::INFINITY));
                                             match &destinations {Ok(list)=>{
-                                                let q=teleport_query.trim().to_lowercase();let filtered=list.iter().filter(|p|q.is_empty() || p.name.to_lowercase().contains(&q) || p.id.to_string().contains(&q)).collect::<Vec<_>>();
+                                                let q=teleport_query.trim().to_lowercase();let q_num=!q.is_empty() && q.bytes().all(|b|b.is_ascii_digit());let filtered=list.iter().filter(|p|q.is_empty() || p.name.to_lowercase().contains(&q) || (q_num && p.id.to_string().contains(&q))).collect::<Vec<_>>();
                                                 ui.label(format!("{} of {} destinations",filtered.len(),list.len()));ui.separator();
                                                 egui::ScrollArea::vertical().max_height((ui.available_height()-42.).max(100.)).show(ui,|ui|{for place in filtered {
                                                     ui.horizontal(|ui| {ui.vertical(|ui|{ui.label(egui::RichText::new(&place.name).strong());ui.label(egui::RichText::new(format!("ID {}  •  x {:.0}   y {:.0}   z {:.0}",place.id,place.position[0],place.position[1],place.position[2])).small().weak());});
@@ -13136,16 +13494,16 @@ if settings.upscaling!=crate::UpscaleMethod::Off || settings.frame_generation!=c
                                             let mut zoom_anchor=None;
                                             let scroll=egui::ScrollArea::both().max_height(remaining).auto_shrink([false,false]).show(ui,|ui|{
                                                 if let Some(id)=texture {let response=ui.add(egui::Image::new((id,image_size)).sense(egui::Sense::click()));let rect=response.rect;
-                                                    if response.hovered() {let delta=ui.input(|i|i.raw_scroll_delta.y);if delta!=0. {if let Some(pointer)=ui.input(|i|i.pointer.hover_pos()){let next=(map_zoom*(delta*0.005).exp()).clamp(1.,4.);zoom_anchor=Some((pointer,rect,next/map_zoom));map_zoom=next;}}ui.input_mut(|i|{i.raw_scroll_delta=egui::Vec2::ZERO;i.smooth_scroll_delta=egui::Vec2::ZERO;});}
+                                                    if response.hovered() {let delta=ui.input(|i|i.smooth_scroll_delta.y);if delta!=0. {if let Some(pointer)=ui.input(|i|i.pointer.hover_pos()){let next=(map_zoom*(delta*0.005).exp()).clamp(1.,4.);zoom_anchor=Some((pointer,rect,next/map_zoom));map_zoom=next;}}ui.input_mut(|i|{i.smooth_scroll_delta=egui::Vec2::ZERO;i.smooth_scroll_delta=egui::Vec2::ZERO;});}
                                                     let uv=map_space.to_uv(camera.pos.x,camera.pos.z);if (0.0..=1.0).contains(&uv[0])&&(0.0..=1.0).contains(&uv[1]) {let p=rect.left_top()+egui::vec2(uv[0]*rect.width(),uv[1]*rect.height());ui.painter().circle_filled(p,5.,egui::Color32::from_rgb(255,210,60));ui.painter().circle_stroke(p,7.,egui::Stroke::new(2.0f32,egui::Color32::BLACK));}
                                                     if map_click_teleport && response.clicked(){if let Some(pos)=response.interact_pointer_pos(){let uv=(pos-rect.left_top())/rect.size();let [x,z]=map_space.from_uv(uv.x,uv.y);let surface=water_areas.iter().filter(|a|a.contains_xz(x,z)).fold(map_space.ground(x,z),|h,a|h.max(a.height));camera.pos=Vec3::new(x,surface+30.,z);menu_page=MenuPage::Closed;keys.clear();}}
                                                 }else {if let Some(e)=&original_map_error{ui.colored_label(egui::Color32::LIGHT_RED,format!("Original map unavailable: {e}"));}else{ui.label("Loading original client map tiles...");}ui.allocate_space(egui::vec2(80.,80.));}
                                             });
-                                            if let Some((pointer,rect,ratio))=zoom_anchor {let mut state=scroll.state;let local=pointer-rect.min;state.offset=anchored_zoom_offset(state.offset,local,ratio);state.store(ctx,scroll.id);ctx.request_repaint();}
+                                            if let Some((pointer,rect,ratio))=zoom_anchor {let mut state=scroll.state;let local=pointer-rect.min;let _ = (pointer, rect, ratio);ctx.request_repaint();}
                                             ui.separator();ui.horizontal_wrapped(|ui|{if ui.button("◀ Back (RMB)").clicked(){menu_page=MenuPage::Closed;}ui.checkbox(&mut map_click_teleport,"Click to teleport");marked_slider(ui,egui::Slider::new(&mut map_zoom,1.0..=4.0),"Zoom",1.,1.,4.,false,true);ui.label(egui::RichText::new(format!("{} style — change in Settings ▸ Interface",settings.world_map_style.label())).small().weak());});
                                         });
                                     }
-                                    if settings.show_minimap {egui::Area::new(egui::Id::new("minimap-hud")).anchor(egui::Align2::RIGHT_TOP,egui::vec2(-16.,16.)).interactable(false).show(ctx,|ui|{egui::Frame::none().fill(egui::Color32::from_black_alpha(175)).inner_margin(5.).rounding(match settings.minimap_shape { MinimapShape::Circular => 256.*0.5+5., MinimapShape::Square => 0.0 }).show(ui,|ui|{
+                                    if settings.show_minimap {egui::Area::new(egui::Id::new("minimap-hud")).anchor(egui::Align2::RIGHT_TOP,egui::vec2(-16.,16.)).interactable(false).show(ctx,|ui|{egui::Frame::NONE.fill(egui::Color32::from_black_alpha(175)).inner_margin(5.).corner_radius(match settings.minimap_shape { MinimapShape::Circular => 256.*0.5+5., MinimapShape::Square => 0.0 }).show(ui,|ui|{
                                         // Original: crop the client's own minimap around the camera.
                                         // The crop keeps a fixed scale and slides inside the image at the
                                         // world edge, so the artwork never stretches.
@@ -13155,13 +13513,13 @@ if settings.upscaling!=crate::UpscaleMethod::Off || settings.frame_generation!=c
                                         let round = match settings.minimap_shape { MinimapShape::Circular => MINIMAP_HUD*0.5, MinimapShape::Square => 0.0 };
                                         let image = if settings.minimap_style==MapStyle::Original {
                                             match (&original_minimap_id,&original_minimap_error) {
-                                                (Some(tex),_) => {let [w,h]=map_space.world_size();let uv=map_space.to_uv(camera.pos.x,camera.pos.z);let hu=(settings.minimap_range/w).clamp(0.001,0.5);let hv=(settings.minimap_range/h).clamp(0.001,0.5);let cu=uv[0].clamp(hu,1.-hu);let cv=uv[1].clamp(hv,1.-hv);let rect=egui::Rect::from_min_max(egui::pos2(cu-hu,cv-hv),egui::pos2(cu+hu,cv+hv));ui.add(egui::Image::new((tex.id(),egui::vec2(MINIMAP_HUD,MINIMAP_HUD))).uv(rect).rounding(round))}
+                                                (Some(tex),_) => {let [w,h]=map_space.world_size();let uv=map_space.to_uv(camera.pos.x,camera.pos.z);let hu=(settings.minimap_range/w).clamp(0.001,0.5);let hv=(settings.minimap_range/h).clamp(0.001,0.5);let cu=uv[0].clamp(hu,1.-hu);let cv=uv[1].clamp(hv,1.-hv);let rect=egui::Rect::from_min_max(egui::pos2(cu-hu,cv-hv),egui::pos2(cu+hu,cv+hv));ui.add(egui::Image::new((tex.id(),egui::vec2(MINIMAP_HUD,MINIMAP_HUD))).uv(rect).corner_radius(round))}
                                                 (None,Some(e)) => {ui.add_sized([MINIMAP_HUD,MINIMAP_HUD],egui::Label::new(egui::RichText::new(format!("Original minimap unavailable:\n{e}")).small().color(egui::Color32::LIGHT_RED)));return}
                                                 (None,None) => {ui.add_sized([MINIMAP_HUD,MINIMAP_HUD],egui::Label::new(egui::RichText::new("Loading client minimap…").small()));return}
                                             }
-                                        } else { ui.add(egui::Image::new((map_id,egui::vec2(MINIMAP_HUD,MINIMAP_HUD))).rounding(round)) };
+                                        } else { ui.add(egui::Image::new((map_id,egui::vec2(MINIMAP_HUD,MINIMAP_HUD))).corner_radius(round)) };
                                         let center=image.rect.center();let dir=egui::vec2(camera.yaw.sin(),camera.yaw.cos());let side=egui::vec2(-dir.y,dir.x);let points=vec![center+dir*10.,center-dir*7.+side*5.,center-dir*7.-side*5.];ui.painter().add(egui::Shape::convex_polygon(points,egui::Color32::from_rgb(255,225,130),egui::Stroke::new(1.0f32,egui::Color32::BLACK)));ui.painter().text(image.rect.left_top()+egui::vec2(5.,5.),egui::Align2::LEFT_TOP,"N",egui::FontId::proportional(14.),egui::Color32::WHITE);});});}
-                                    if show_status_badge {egui::Area::new(egui::Id::new("fsr-status-hud")).anchor(egui::Align2::LEFT_TOP,egui::vec2(16.,16.)).interactable(false).show(ctx,|ui|{egui::Frame::none().fill(egui::Color32::from_black_alpha(175)).inner_margin(5.0).show(ui,|ui|{if let Some(label)=&fsr_badge {ui.label(egui::RichText::new(label).small().color(egui::Color32::from_rgb(150,210,255)));}if let Some(label)=&xess_badge {ui.label(egui::RichText::new(label).small().color(egui::Color32::from_rgb(150,210,255)));}if let Some(label)=&dlss_badge {ui.label(egui::RichText::new(label).small().color(egui::Color32::from_rgb(150,255,150)));}if let Some(label)=&fg_badge {ui.label(egui::RichText::new(label).small().color(egui::Color32::from_rgb(150,255,170)));}if let Some(label)=&xess_fg_badge {ui.label(egui::RichText::new(label).small().color(egui::Color32::from_rgb(150,255,170)));}if let Some(label)=&dlss_fg_badge {ui.label(egui::RichText::new(label).small().color(egui::Color32::from_rgb(150,255,170)));}if let Some(label)=&latency_badge {ui.label(egui::RichText::new(label).small().color(egui::Color32::from_rgb(190,255,140)));}if latency_failed_note {ui.label(egui::RichText::new("XeLL failed -> VSync pacing").small().color(egui::Color32::LIGHT_RED));}if fsr_failed_note {ui.label(egui::RichText::new("FSR failed -> native render, no upscaling").small().color(egui::Color32::LIGHT_RED));}if xess_failed_note {ui.label(egui::RichText::new("XeSS failed -> native render, no upscaling").small().color(egui::Color32::LIGHT_RED));}if dlss_failed_note {ui.label(egui::RichText::new("DLSS failed -> native render, no upscaling").small().color(egui::Color32::LIGHT_RED));}if fsr_failed_note {if let Some(reason)=&fsr_fail_reason {let mut short=reason.clone();if short.chars().count()>140 {short=short.chars().take(140).collect::<String>()+"…";}ui.label(egui::RichText::new(short).small().color(egui::Color32::LIGHT_RED));}}if fg_failed {ui.label(egui::RichText::new("FG failed -> standard present").small().color(egui::Color32::LIGHT_RED));}if let Some(reason)=&fg_fail_reason {let mut short=reason.clone();if short.chars().count()>140 {short=short.chars().take(140).collect::<String>()+"…";}ui.label(egui::RichText::new(short).small().color(egui::Color32::LIGHT_RED));}if xess_fg_failed {ui.label(egui::RichText::new("XeSS FG failed -> standard present").small().color(egui::Color32::LIGHT_RED));}if dlss_fg_failed {ui.label(egui::RichText::new("DLSS FG failed -> standard present").small().color(egui::Color32::LIGHT_RED));}if let Some(reason)=&dlss_fg_fail_reason {let mut short=reason.clone();if short.chars().count()>140 {short=short.chars().take(140).collect::<String>()+"\u{2026}";}ui.label(egui::RichText::new(short).small().color(egui::Color32::LIGHT_RED));}if let Some(reason)=&xess_fg_fail_reason {let mut short=reason.clone();if short.chars().count()>140 {short=short.chars().take(140).collect::<String>()+"…";}ui.label(egui::RichText::new(short).small().color(egui::Color32::LIGHT_RED));}if xess_failed_note {if let Some(reason)=&xess_fail_reason {let mut short=reason.clone();if short.chars().count()>140 {short=short.chars().take(140).collect::<String>()+"…";}ui.label(egui::RichText::new(short).small().color(egui::Color32::LIGHT_RED));}}if dlss_failed_note {if let Some(reason)=&dlss_fail_reason {let mut short=reason.clone();if short.chars().count()>140 {short=short.chars().take(140).collect::<String>()+"…";}ui.label(egui::RichText::new(short).small().color(egui::Color32::LIGHT_RED));}}if let Some(reason)=&latency_fail_reason {let mut short=reason.clone();if short.chars().count()>140 {short=short.chars().take(140).collect::<String>()+"…";}ui.label(egui::RichText::new(short).small().color(egui::Color32::LIGHT_RED));}});});}
+                                    if show_status_badge {egui::Area::new(egui::Id::new("fsr-status-hud")).anchor(egui::Align2::LEFT_TOP,egui::vec2(16.,16.)).interactable(false).show(ctx,|ui|{egui::Frame::NONE.fill(egui::Color32::from_black_alpha(175)).inner_margin(5.0).show(ui,|ui|{if let Some(label)=&fsr_badge {ui.label(egui::RichText::new(label).small().color(egui::Color32::from_rgb(150,210,255)));}if let Some(label)=&xess_badge {ui.label(egui::RichText::new(label).small().color(egui::Color32::from_rgb(150,210,255)));}if let Some(label)=&dlss_badge {ui.label(egui::RichText::new(label).small().color(egui::Color32::from_rgb(150,255,150)));}if let Some(label)=&fg_badge {ui.label(egui::RichText::new(label).small().color(egui::Color32::from_rgb(150,255,170)));}if let Some(label)=&xess_fg_badge {ui.label(egui::RichText::new(label).small().color(egui::Color32::from_rgb(150,255,170)));}if let Some(label)=&dlss_fg_badge {ui.label(egui::RichText::new(label).small().color(egui::Color32::from_rgb(150,255,170)));}if let Some(label)=&latency_badge {ui.label(egui::RichText::new(label).small().color(egui::Color32::from_rgb(190,255,140)));}if latency_failed_note {ui.label(egui::RichText::new("XeLL failed -> VSync pacing").small().color(egui::Color32::LIGHT_RED));}if fsr_failed_note {ui.label(egui::RichText::new("FSR failed -> native render, no upscaling").small().color(egui::Color32::LIGHT_RED));}if xess_failed_note {ui.label(egui::RichText::new("XeSS failed -> native render, no upscaling").small().color(egui::Color32::LIGHT_RED));}if dlss_failed_note {ui.label(egui::RichText::new("DLSS failed -> native render, no upscaling").small().color(egui::Color32::LIGHT_RED));}if fsr_failed_note {if let Some(reason)=&fsr_fail_reason {let mut short=reason.clone();if short.chars().count()>140 {short=short.chars().take(140).collect::<String>()+"…";}ui.label(egui::RichText::new(short).small().color(egui::Color32::LIGHT_RED));}}if fg_failed {ui.label(egui::RichText::new("FG failed -> standard present").small().color(egui::Color32::LIGHT_RED));}if let Some(reason)=&fg_fail_reason {let mut short=reason.clone();if short.chars().count()>140 {short=short.chars().take(140).collect::<String>()+"…";}ui.label(egui::RichText::new(short).small().color(egui::Color32::LIGHT_RED));}if xess_fg_failed {ui.label(egui::RichText::new("XeSS FG failed -> standard present").small().color(egui::Color32::LIGHT_RED));}if dlss_fg_failed {ui.label(egui::RichText::new("DLSS FG failed -> standard present").small().color(egui::Color32::LIGHT_RED));}if let Some(reason)=&dlss_fg_fail_reason {let mut short=reason.clone();if short.chars().count()>140 {short=short.chars().take(140).collect::<String>()+"\u{2026}";}ui.label(egui::RichText::new(short).small().color(egui::Color32::LIGHT_RED));}if let Some(reason)=&xess_fg_fail_reason {let mut short=reason.clone();if short.chars().count()>140 {short=short.chars().take(140).collect::<String>()+"…";}ui.label(egui::RichText::new(short).small().color(egui::Color32::LIGHT_RED));}if xess_failed_note {if let Some(reason)=&xess_fail_reason {let mut short=reason.clone();if short.chars().count()>140 {short=short.chars().take(140).collect::<String>()+"…";}ui.label(egui::RichText::new(short).small().color(egui::Color32::LIGHT_RED));}}if dlss_failed_note {if let Some(reason)=&dlss_fail_reason {let mut short=reason.clone();if short.chars().count()>140 {short=short.chars().take(140).collect::<String>()+"…";}ui.label(egui::RichText::new(short).small().color(egui::Color32::LIGHT_RED));}}if let Some(reason)=&latency_fail_reason {let mut short=reason.clone();if short.chars().count()>140 {short=short.chars().take(140).collect::<String>()+"…";}ui.label(egui::RichText::new(short).small().color(egui::Color32::LIGHT_RED));}});});}
                                     if menu_page.is_open(){renderer.modules.settings_panel(ctx,config.width as f32/window.scale_factor() as f32);}
                                     if renderer.modules.overlay_active() {
                                         // Overhead names: the same view-projection the world
@@ -13175,10 +13533,13 @@ if settings.upscaling!=crate::UpscaleMethod::Off || settings.frame_generation!=c
                                     }
                                     if settings.show_zone_entry {if let Some((name,started))=&zone_banner {let elapsed=started.elapsed().as_secs_f32();if elapsed<4. {let alpha=(elapsed.min(4.-elapsed)*2.).clamp(0.,1.);egui::Area::new(egui::Id::new("zone-entry")).anchor(egui::Align2::CENTER_TOP,egui::vec2(0.,65.)).interactable(false).show(ctx,|ui|{ui.label(egui::RichText::new(format!("Entering {name}")).size(24.).color(egui::Color32::from_white_alpha((alpha*255.) as u8)));});}}}
                                 });
+                                if skipped_world_loading {
+                                    return;
+                                }
                                 egui_state.handle_platform_output(&window,output.platform_output);
                                 let jobs=egui_tessellation_cache.get_or_tessellate(&egui_ctx,output.shapes,output.pixels_per_point,[config.width,config.height],!output.textures_delta.set.is_empty() || !output.textures_delta.free.is_empty());
                                 let screen=egui_wgpu::ScreenDescriptor{size_in_pixels:[config.width,config.height],pixels_per_point:output.pixels_per_point};
-                                for (id,delta) in &output.textures_delta.set {egui_renderer.update_texture(&renderer.device,&renderer.queue,*id,delta);}
+                                for (id,deltas) in &output.textures_delta.set { for delta in deltas { egui_renderer.update_texture(&renderer.device,&renderer.queue,*id,delta); } }
                                 let mut encoder=renderer.device.create_command_encoder(&Default::default());
                                 let cmd=egui_renderer.update_buffers(&renderer.device,&renderer.queue,&mut encoder,&jobs,&screen);
                                 {
@@ -13209,14 +13570,18 @@ if settings.upscaling!=crate::UpscaleMethod::Off || settings.frame_generation!=c
                                         None => (scene_view, wgpu::LoadOp::Load),
                                     };
                                     {
-                                        let mut pass=encoder.begin_render_pass(&wgpu::RenderPassDescriptor{label:Some("settings menu"),color_attachments:&[Some(wgpu::RenderPassColorAttachment{view:egui_target,resolve_target:None,ops:wgpu::Operations{load:egui_load,store:wgpu::StoreOp::Store}})],depth_stencil_attachment:None,timestamp_writes:None,occlusion_query_set:None});
+                                        let mut pass=encoder.begin_render_pass(&wgpu::RenderPassDescriptor{label:Some("settings menu"),color_attachments:&[Some(wgpu::RenderPassColorAttachment{view:egui_target,resolve_target:None,ops:wgpu::Operations{load:egui_load,store:wgpu::StoreOp::Store},
+    depth_slice: None,})],depth_stencil_attachment:None,timestamp_writes:None,occlusion_query_set:None,
+    multiview_mask: None,}).forget_lifetime();
                                         egui_renderer.render(&mut pass,&jobs,&screen);
                                     }
                                     if let Some(ui_only)=ui_only_view.as_ref(){
                                         // The same draw calls into a transparent
                                         // surface: that is `DLSSG.UI`, the copy
                                         // NGX recomposites onto generated frames.
-                                        let mut ui_pass=encoder.begin_render_pass(&wgpu::RenderPassDescriptor{label:Some("frame generation ui only"),color_attachments:&[Some(wgpu::RenderPassColorAttachment{view:ui_only,resolve_target:None,ops:wgpu::Operations{load:wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),store:wgpu::StoreOp::Store}})],depth_stencil_attachment:None,timestamp_writes:None,occlusion_query_set:None});
+                                        let mut ui_pass=encoder.begin_render_pass(&wgpu::RenderPassDescriptor{label:Some("frame generation ui only"),color_attachments:&[Some(wgpu::RenderPassColorAttachment{view:ui_only,resolve_target:None,ops:wgpu::Operations{load:wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),store:wgpu::StoreOp::Store},
+    depth_slice: None,})],depth_stencil_attachment:None,timestamp_writes:None,occlusion_query_set:None,
+    multiview_mask: None,}).forget_lifetime();
                                         egui_renderer.render(&mut ui_pass,&jobs,&screen);
                                     }
                                     ui_visible = true;
@@ -13245,10 +13610,12 @@ if settings.upscaling!=crate::UpscaleMethod::Off || settings.frame_generation!=c
                                                     load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
                                                     store: wgpu::StoreOp::Store,
                                                 },
+                                                depth_slice: None,
                                             })],
                                             depth_stencil_attachment: None,
                                             timestamp_writes: None,
                                             occlusion_query_set: None,
+                                            multiview_mask: None,
                                         });
                                         drop(pass);
                                     }
@@ -13368,7 +13735,7 @@ if settings.upscaling!=crate::UpscaleMethod::Off || settings.frame_generation!=c
                                     }
                                 }
                             } else if let Some(frame) = frame {
-                                frame.present();
+                                renderer.queue.present(frame);
                                 // The window now has a presentation history, so
                                 // frame generation may take the swapchain over.
                                 presented_once = true;
@@ -13443,7 +13810,11 @@ if settings.upscaling!=crate::UpscaleMethod::Off || settings.frame_generation!=c
                             if let Some(profiler) = gpu_frame_profiler.as_mut() {
                                 profiler.report();
                             }
-                            if software_adapter { renderer.device.poll(wgpu::Maintain::Wait); }
+                            if software_adapter {
+                                if let Err(error) = renderer.device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None }) {
+                                    eprintln!("[Renderer] software adapter poll failed: {error}");
+                                }
+                            }
                         }
                 }
                 _ => {}
@@ -13542,7 +13913,7 @@ if settings.upscaling!=crate::UpscaleMethod::Off || settings.frame_generation!=c
                             // detached texture arrays to the device-scoped pool.
                             // Poll without waiting so completed backend references
                             // can retire before a later map asks to reuse them.
-                            renderer.device.poll(wgpu::Maintain::Poll);
+                            renderer.device.poll(wgpu::PollType::Poll);
                             {
                                     // Stop any whole-world object preload tied to
                                     // the old map before replacing its scene.
@@ -13698,8 +14069,6 @@ if settings.upscaling!=crate::UpscaleMethod::Off || settings.frame_generation!=c
                                         crate::mem_stats::Category::RenderTarget,
                                     );
                                     full_map_view = full_map_texture.create_view(&Default::default());
-                                    full_depth_tex = tracked_depth(&renderer.device, full_map_width, full_map_height);
-                                    full_map_depth = full_depth_tex.create_view(&Default::default());
                                     full_map_id = egui_renderer.register_native_texture(
                                         &renderer.device,
                                         &full_map_view,
@@ -13955,15 +14324,15 @@ fn read_target_pixels(
     );
     let mut e = renderer.device.create_command_encoder(&Default::default());
     e.copy_texture_to_buffer(
-        wgpu::ImageCopyTexture {
+        wgpu::TexelCopyTextureInfo {
             texture: target,
             mip_level: 0,
             origin: wgpu::Origin3d::ZERO,
             aspect: wgpu::TextureAspect::All,
         },
-        wgpu::ImageCopyBuffer {
+        wgpu::TexelCopyBufferInfo {
             buffer: &buffer,
-            layout: wgpu::ImageDataLayout {
+            layout: wgpu::TexelCopyBufferLayout {
                 offset: 0,
                 bytes_per_row: Some(row),
                 rows_per_image: Some(height),
@@ -13982,11 +14351,23 @@ fn read_target_pixels(
             eprintln!("[GPU] readback result receiver disconnected before mapping completed");
         }
     });
-    renderer.device.poll(wgpu::Maintain::Wait);
+    if let Err(error) = renderer.device.poll(wgpu::PollType::Wait {
+        submission_index: None,
+        timeout: None,
+    }) {
+        // Device loss during readback: return an error instead of panicking,
+        // since the mapping below cannot succeed anyway.
+        eprintln!("[GPU] readback poll failed: {error}");
+        return Err("device lost during readback".to_string());
+    }
     rx.recv()
         .map_err(|e| e.to_string())?
         .map_err(|e| e.to_string())?;
-    let bytes = buffer.slice(..).get_mapped_range().to_vec();
+    let bytes = buffer
+        .slice(..)
+        .get_mapped_range()
+        .expect("mapped buffer range")
+        .to_vec();
     Ok(bytes)
 }
 
@@ -14004,7 +14385,7 @@ pub fn preview(
             );
             instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
                 backends: wgpu::Backends::all(),
-                ..Default::default()
+                ..wgpu::InstanceDescriptor::new_without_display_handle()
             });
             adapter_result = pollster::block_on(adapter(&instance, None));
         }
@@ -14232,6 +14613,7 @@ pub fn preview(
             let view = target.create_view(&Default::default());
             let raw = target.create_view(&wgpu::TextureViewDescriptor {
                 format: Some(fmt.remove_srgb_suffix()),
+                usage: None,
                 ..Default::default()
             });
             let matrix = cam.matrix(width, height, cam.far);
@@ -14289,6 +14671,7 @@ pub fn preview(
         &target.create_view(&Default::default()),
         &target.create_view(&wgpu::TextureViewDescriptor {
             format: Some(fmt.remove_srgb_suffix()),
+            usage: None,
             ..Default::default()
         }),
         matrix,
@@ -14321,15 +14704,15 @@ pub fn preview(
     );
     let mut e = renderer.device.create_command_encoder(&Default::default());
     e.copy_texture_to_buffer(
-        wgpu::ImageCopyTexture {
+        wgpu::TexelCopyTextureInfo {
             texture: &target,
             mip_level: 0,
             origin: wgpu::Origin3d::ZERO,
             aspect: wgpu::TextureAspect::All,
         },
-        wgpu::ImageCopyBuffer {
+        wgpu::TexelCopyBufferInfo {
             buffer: &buffer,
-            layout: wgpu::ImageDataLayout {
+            layout: wgpu::TexelCopyBufferLayout {
                 offset: 0,
                 bytes_per_row: Some(row),
                 rows_per_image: Some(height),
@@ -14348,11 +14731,22 @@ pub fn preview(
             eprintln!("[GPU] readback result receiver disconnected before mapping completed");
         }
     });
-    renderer.device.poll(wgpu::Maintain::Wait);
+    if let Err(error) = renderer.device.poll(wgpu::PollType::Wait {
+        submission_index: None,
+        timeout: None,
+    }) {
+        // Device loss during readback: return an error instead of panicking,
+        // since the mapping below cannot succeed anyway.
+        eprintln!("[GPU] readback poll failed: {error}");
+        return Err("device lost during readback".to_string());
+    }
     rx.recv()
         .map_err(|e| e.to_string())?
         .map_err(|e| e.to_string())?;
-    let bytes = buffer.slice(..).get_mapped_range();
+    let bytes = buffer
+        .slice(..)
+        .get_mapped_range()
+        .expect("mapped buffer range");
     let file = std::fs::File::create(path).map_err(|e| e.to_string())?;
     let mut encoder = png::Encoder::new(std::io::BufWriter::new(file), width, height);
     encoder.set_color(png::ColorType::Rgba);
@@ -14458,8 +14852,8 @@ mod water_batch_tests {
         let direction = |yaw: f32| Vec3::new(yaw.sin(), 0., -yaw.cos());
         let matrix = |yaw: f32| {
             Mat4::from_scale(Vec3::new(-1., 1., 1.))
-                * Mat4::perspective_rh(70f32.to_radians(), 1., 32000., 1.)
-                * Mat4::look_to_rh(pos, direction(yaw), Vec3::Y)
+                * ::glam::camera::rh::proj::directx::perspective(70f32.to_radians(), 1., 32000., 1.)
+                * ::glam::camera::rh::view::look_to_mat4(pos, direction(yaw), Vec3::Y)
         };
         let north = pos + Vec3::Z * 100.;
         let east = north + Vec3::X * 30.;
@@ -14485,8 +14879,57 @@ mod water_batch_tests {
         assert!((restored - offset).length() < 1e-4);
     }
     #[test]
+    fn minimap_directx_orthographic_preserves_depth_order() {
+        // The minimap switched from glam's `orthographic_rh` (GL convention,
+        // z in [-1, 1]) to `directx::orthographic` (z in [0, 1]) while every
+        // pipeline that consumes it keeps `depth_compare: Greater`. Both
+        // variants are passed the same reversed near/far pair (20000, 1), so
+        // the only thing that must hold is that the two matrices order the
+        // same view points identically: an affine remap z_new = a * z_old + b
+        // with a > 0 preserves Greater, and Greater is what makes the reversed
+        // projection pick the nearer surface.
+        let range = 256.0;
+        let eye = Vec3::new(120., 10000., -70.);
+        let view = ::glam::camera::rh::view::look_to_mat4(eye, Vec3::NEG_Y, Vec3::Z);
+        let legacy = ::glam::camera::rh::proj::opengl::orthographic(
+            range, -range, -range, range, 20000., 1.,
+        ) * view;
+        let directx = ::glam::camera::rh::proj::directx::orthographic(
+            range, -range, -range, range, 20000., 1.,
+        ) * view;
+        let sample = [
+            Vec3::new(eye.x + 30., 20., eye.z + 10.),
+            Vec3::new(eye.x - 30., 100., eye.z - 10.),
+            Vec3::new(eye.x + 60., 60., eye.z + 50.),
+            Vec3::new(eye.x, 150., eye.z),
+        ];
+        let ndc = |m: Mat4, p: Vec3| {
+            let clip = m * Vec4::new(p.x, p.y, p.z, 1.0);
+            (clip.x / clip.w, clip.y / clip.w, clip.z / clip.w)
+        };
+        for (a, b) in sample.iter().zip(sample.iter().skip(1)) {
+            let za = ndc(legacy, *a).2;
+            let zb = ndc(legacy, *b).2;
+            let wa = ndc(directx, *a).2;
+            let wb = ndc(directx, *b).2;
+            // Same ordering under both conventions, and the DX variant stays
+            // inside the [0, 1] clip window the Greater comparison expects.
+            assert_eq!(
+                za.total_cmp(&zb),
+                wa.total_cmp(&wb),
+                "minimap projection must not reorder depths under Greater"
+            );
+            assert!(
+                wa >= 0. && wa <= 1. && wb >= 0. && wb <= 1.,
+                "minimap clip window shifted out of [0, 1]"
+            );
+        }
+    }
+
+    #[test]
     fn projection_mirroring_preserves_reversed_depth() {
-        let normal = Mat4::perspective_rh(70f32.to_radians(), 1., 32000., 1.);
+        let normal =
+            ::glam::camera::rh::proj::directx::perspective(70f32.to_radians(), 1., 32000., 1.);
         let mirrored = Mat4::from_scale(Vec3::new(-1., 1., 1.)) * normal;
         for p in [Vec3::new(1., 2., -20.), Vec3::new(-3., 0., -1000.)] {
             let a = normal.project_point3(p);
@@ -14509,14 +14952,18 @@ mod water_batch_tests {
     fn full_map_projection_agrees_with_client_tile_coordinates() {
         let width = 8192.;
         let height = 11264.;
-        let m = Mat4::orthographic_rh(
+        let m = ::glam::camera::rh::proj::directx::orthographic(
             width * 0.5,
             -width * 0.5,
             -height * 0.5,
             height * 0.5,
             20000.,
             1.,
-        ) * Mat4::look_to_rh(Vec3::new(0., 10000., 0.), Vec3::NEG_Y, Vec3::Z);
+        ) * ::glam::camera::rh::view::look_to_mat4(
+            Vec3::new(0., 10000., 0.),
+            Vec3::NEG_Y,
+            Vec3::Z,
+        );
         let nav = crate::navigation::MapSpace {
             width: 4096,
             height: 5632,
@@ -14536,12 +14983,14 @@ mod water_batch_tests {
     }
     #[test]
     fn reversed_depth_keeps_far_surface_precision() {
-        let projection = Mat4::perspective_rh(70f32.to_radians(), 1., 32000., 1.);
+        let projection =
+            ::glam::camera::rh::proj::directx::perspective(70f32.to_radians(), 1., 32000., 1.);
         let depth = |z: f32| projection.project_point3(Vec3::new(0., 0., -z)).z;
         assert!((depth(1.) - 1.).abs() < 1e-6);
         assert!(depth(32000.).abs() < 1e-6);
         assert!(depth(5000.) > depth(5000.01));
-        let forward = Mat4::perspective_rh(70f32.to_radians(), 1., 1., 32000.);
+        let forward =
+            ::glam::camera::rh::proj::directx::perspective(70f32.to_radians(), 1., 1., 32000.);
         let d = |z: f32| forward.project_point3(Vec3::new(0., 0., -z)).z;
         assert!(
             (0..1000).any(|i| {
@@ -14553,8 +15002,8 @@ mod water_batch_tests {
     }
     #[test]
     fn conservative_water_frustum() {
-        let m = Mat4::perspective_rh(70f32.to_radians(), 1., 1., 100.)
-            * Mat4::look_to_rh(
+        let m = ::glam::camera::rh::proj::directx::perspective(70f32.to_radians(), 1., 1., 100.)
+            * ::glam::camera::rh::view::look_to_mat4(
                 Vec3::new(0., 10., 0.),
                 Vec3::new(0., -0.3, -1.).normalize(),
                 Vec3::Y,
@@ -14596,8 +15045,13 @@ mod frame_snapshot_tests {
     fn fog_depth_probe_reports_camera_space_window_depth_and_fog_factor() {
         let eye = Vec3::new(0., 100., 0.);
         let matrix = Mat4::from_scale(Vec3::new(-1., 1., 1.))
-            * Mat4::perspective_rh(CAMERA_FOV_Y_RADIANS, 16. / 9., 16000., CAMERA_NEAR)
-            * Mat4::look_to_rh(eye, Vec3::NEG_Z, Vec3::Y);
+            * ::glam::camera::rh::proj::directx::perspective(
+                CAMERA_FOV_Y_RADIANS,
+                16. / 9.,
+                16000.,
+                CAMERA_NEAR,
+            )
+            * ::glam::camera::rh::view::look_to_mat4(eye, Vec3::NEG_Z, Vec3::Y);
         let probe = fog_depth_probe(
             matrix,
             [-100., 100., -100., -500.],
@@ -14724,7 +15178,7 @@ mod frame_snapshot_tests {
         // baked world opaque.
         assert!(SHADER.contains("!sdr_blend_band(i.kind) && ((i.kind>1.5 && i.kind<2.5)"));
         let src = source();
-        assert!(src.contains("entry_point: \"fs_sdr\""));
+        assert!(src.contains("entry_point: Some(\"fs_sdr\")"));
         assert!(src.contains("p.set_pipeline(&self.shared.sdr_blend_pipeline);"));
     }
 }
@@ -14803,6 +15257,7 @@ mod world_stream_tests {
             page_min: [0.; 3],
             page_max: [1.; 3],
             page_has_sdr: false,
+            rt_triangles: None,
         }
     }
 
@@ -14973,8 +15428,12 @@ mod water_scissor_tests {
 
     /// A camera at `eye` looking along `direction`, with the frame's aspect.
     fn camera(eye: Vec3, direction: Vec3) -> Mat4 {
-        Mat4::perspective_rh(60f32.to_radians(), W as f32 / H as f32, 0.1, 20000.)
-            * Mat4::look_to_rh(eye, direction, Vec3::Y)
+        ::glam::camera::rh::proj::directx::perspective(
+            60f32.to_radians(),
+            W as f32 / H as f32,
+            0.1,
+            20000.,
+        ) * ::glam::camera::rh::view::look_to_mat4(eye, direction, Vec3::Y)
     }
 
     /// The plane's four corners in pixels, without any margin.
@@ -15206,10 +15665,11 @@ mod handoff_exit_tests {
             "the renderer child must not create a second title bar or frame"
         );
         let present = gpu
-            .find("frame.present();\n                                // The window now has a presentation history")
+            .find("renderer.queue.present(frame);")
             .expect("the first completed surface presentation");
-        let handoff = gpu
-            .find("signal_handoff_first_frame(\n                                    &mut handoff_ready_signaled,\n                                    host_window,\n                                );")
+        let handoff = gpu[present..]
+            .find("signal_handoff_first_frame(")
+            .map(|offset| present + offset)
             .expect("the replacement signals handoff after presentation");
         assert!(
             present < handoff,
@@ -16029,5 +16489,60 @@ mod raywatcher_canopy_lifecycle_tests {
             invalidation < retention_check,
             "Canopy must be invalidated before deciding whether GPU state can be dropped"
         );
+    }
+}
+
+#[cfg(test)]
+mod gpu_profiler_and_error_tests {
+    use super::{supports_encoder_timestamps, UncapturedErrorDeduper};
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn encoder_timestamps_require_both_timestamp_features() {
+        assert!(!supports_encoder_timestamps(wgpu::Features::empty()));
+        assert!(!supports_encoder_timestamps(
+            wgpu::Features::TIMESTAMP_QUERY
+        ));
+        assert!(!supports_encoder_timestamps(
+            wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS
+        ));
+        assert!(supports_encoder_timestamps(
+            wgpu::Features::TIMESTAMP_QUERY | wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS
+        ));
+    }
+
+    #[test]
+    fn uncaptured_error_deduper_suppresses_repeats_and_reports_summary() {
+        let mut deduper = UncapturedErrorDeduper::default();
+        let start = Instant::now();
+        let first = deduper.record("Validation Error A", start);
+        assert!(first
+            .as_deref()
+            .unwrap_or("")
+            .contains("Validation Error A"));
+
+        for _ in 0..99 {
+            assert!(deduper.record("Validation Error A", start).is_none());
+        }
+        let summary = deduper.record("Validation Error A", start);
+        assert!(
+            summary
+                .as_deref()
+                .unwrap_or("")
+                .contains("suppressed 100 repeated occurrence(s)"),
+            "expected summary after repeat threshold, got {summary:?}"
+        );
+
+        let distinct = deduper.record("Validation Error B", start);
+        assert!(distinct
+            .as_deref()
+            .unwrap_or("")
+            .contains("Validation Error B"));
+
+        let after_interval = deduper.record("Validation Error A", start + Duration::from_secs(11));
+        assert!(after_interval
+            .as_deref()
+            .unwrap_or("")
+            .contains("suppressed 1 repeated occurrence(s)"));
     }
 }

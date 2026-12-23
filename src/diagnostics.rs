@@ -2237,7 +2237,7 @@ pub fn ui(ui: &mut egui::Ui, mask: &mut u64, directory: &mut String) -> bool {
             if ui
                 .add_sized(
                     [width, 30.],
-                    egui::SelectableLabel::new(page == index, option.label()),
+                    egui::Button::new(option.label()).selected(page == index),
                 )
                 .clicked()
             {
@@ -2290,7 +2290,7 @@ pub fn ui(ui: &mut egui::Ui, mask: &mut u64, directory: &mut String) -> bool {
     });
     ui.separator();
     egui::ScrollArea::vertical()
-        .id_source("logging-channels")
+        .id_salt("logging-channels")
         .max_height(220.)
         .auto_shrink([false, false])
         .show(ui, |ui| {
@@ -2421,7 +2421,7 @@ pub fn ui(ui: &mut egui::Ui, mask: &mut u64, directory: &mut String) -> bool {
             .on_hover_text("The tail alone, one line per entry.")
             .clicked()
         {
-            ui.output_mut(|output| output.copied_text = tail(TAIL_LINES));
+            ui.ctx().copy_text(tail(TAIL_LINES));
         }
         if ui
             .button("Copy report")
@@ -2431,7 +2431,7 @@ pub fn ui(ui: &mut egui::Ui, mask: &mut u64, directory: &mut String) -> bool {
             )
             .clicked()
         {
-            ui.output_mut(|output| output.copied_text = report());
+            ui.ctx().copy_text(report());
         }
         if ui
             .button("Summary")
@@ -2455,7 +2455,7 @@ pub fn ui(ui: &mut egui::Ui, mask: &mut u64, directory: &mut String) -> bool {
         ui.label(egui::RichText::new(note).small().monospace());
     }
     egui::ScrollArea::vertical()
-        .id_source("logging-tail")
+        .id_salt("logging-tail")
         .max_height(180.)
         .auto_shrink([false, false])
         .stick_to_bottom(UI_FOLLOW.load(Ordering::Relaxed))

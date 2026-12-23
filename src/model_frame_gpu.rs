@@ -162,19 +162,32 @@ impl FrameGlobalModelData {
         let Ok(mut free) = self.free_records.lock() else {
             return;
         };
+        if let Some((last_start, last_len)) = free.last_mut() {
+            if last_start.checked_add(*last_len) == Some(first) {
+                *last_len += count;
+                return;
+            }
+            if *last_start < first {
+                free.push((first, count));
+                return;
+            }
+        } else {
+            free.push((first, count));
+            return;
+        }
         free.push((first, count));
         free.sort_unstable_by_key(|range| range.0);
-        let mut merged: Vec<(u32, u32)> = Vec::with_capacity(free.len());
-        for (start, length) in free.drain(..) {
-            if let Some((previous_start, previous_length)) = merged.last_mut() {
-                if previous_start.checked_add(*previous_length) == Some(start) {
-                    *previous_length += length;
-                    continue;
-                }
+        let mut write = 0usize;
+        for read in 1..free.len() {
+            let (start, length) = free[read];
+            if free[write].0.checked_add(free[write].1) == Some(start) {
+                free[write].1 += length;
+            } else {
+                write += 1;
+                free[write] = (start, length);
             }
-            merged.push((start, length));
         }
-        *free = merged;
+        free.truncate(write + 1);
     }
     pub fn byte_offset(&self, view: u32, model: u32) -> Result<u64, String> {
         if view >= self.views || model >= self.capacity {
@@ -287,6 +300,7 @@ impl ModelTextureArray {
             dimension: Some(wgpu::TextureViewDimension::D2Array),
             base_array_layer: 0,
             array_layer_count: Some(layers),
+            usage: None,
             ..Default::default()
         });
         Ok(Self {
@@ -327,13 +341,13 @@ impl ModelTextureArray {
         let layer = self.next_layer;
         for mip in 0..self.mip_count {
             encoder.copy_texture_to_texture(
-                wgpu::ImageCopyTexture {
+                wgpu::TexelCopyTextureInfo {
                     texture: &**source,
                     mip_level: mip,
                     origin: wgpu::Origin3d::ZERO,
                     aspect: wgpu::TextureAspect::All,
                 },
-                wgpu::ImageCopyTexture {
+                wgpu::TexelCopyTextureInfo {
                     texture: &self.texture,
                     mip_level: mip,
                     origin: wgpu::Origin3d {
@@ -407,7 +421,7 @@ impl ModelTextureArray {
                 return Err("decoded mip byte count does not match texture format".into());
             }
             queue.write_texture(
-                wgpu::ImageCopyTexture {
+                wgpu::TexelCopyTextureInfo {
                     texture: &self.texture,
                     mip_level: level as u32,
                     origin: wgpu::Origin3d {
@@ -418,7 +432,7 @@ impl ModelTextureArray {
                     aspect: wgpu::TextureAspect::All,
                 },
                 &mip.bytes,
-                wgpu::ImageDataLayout {
+                wgpu::TexelCopyBufferLayout {
                     offset: 0,
                     bytes_per_row: Some(row_bytes),
                     rows_per_image: Some(blocks_y),
@@ -653,14 +667,16 @@ impl GpuAnimationSampler {
         });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("GPU keyframe interpolation pipeline layout"),
-            bind_group_layouts: &[&layout],
-            push_constant_ranges: &[],
+            bind_group_layouts: &[Some(&layout)],
+            immediate_size: 0,
         });
         let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
             label: Some("GPU keyframe interpolation pipeline"),
             layout: Some(&pipeline_layout),
             module: &shader,
-            entry_point: "sample",
+            entry_point: Some("sample"),
+            compilation_options: Default::default(),
+            cache: None,
         });
         Self {
             pipeline,

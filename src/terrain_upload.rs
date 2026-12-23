@@ -105,32 +105,56 @@ impl TextureStager {
             self.flush(device, queue);
         }
 
-        // Reuse the staging allocation without clearing bytes that the
-        // payload immediately overwrites. Only row padding must be initialized
-        // because wgpu copies the full 256-byte-aligned row pitch.
-        self.scratch.resize(padded_size, 0);
-        for layer in 0..depth {
-            for row in 0..rows_per_image {
-                let source = layer * source_layer + row * bytes_per_row;
-                let destination = layer * padded_layer + row * padded_row;
-                let row_end = destination + bytes_per_row;
-                let padded_end = destination + padded_row;
-                self.scratch[destination..row_end]
-                    .copy_from_slice(&data[source..source + bytes_per_row]);
-                self.scratch[row_end..padded_end].fill(0);
+        let offset = self.offset;
+        if padded_row == bytes_per_row {
+            // Rows already satisfy wgpu's 256-byte alignment (true for all
+            // standard 256/512/1024 BC1, BC2, and RGBA8 terrain textures).
+            // Upload straight from the caller's slice with zero extra copy.
+            queue.write_buffer(&self.buffer, offset, data);
+        } else {
+            const ZERO_PAD: [u8; wgpu::COPY_BYTES_PER_ROW_ALIGNMENT as usize] =
+                [0u8; wgpu::COPY_BYTES_PER_ROW_ALIGNMENT as usize];
+            if let Some(mut view) = wgpu::BufferSize::new(padded_size as u64)
+                .and_then(|size| queue.write_buffer_with(&self.buffer, offset, size))
+            {
+                let mut dst = view.slice(..);
+                for layer in 0..depth {
+                    for row in 0..rows_per_image {
+                        let source = layer * source_layer + row * bytes_per_row;
+                        let destination = layer * padded_layer + row * padded_row;
+                        let row_end = destination + bytes_per_row;
+                        let padded_end = destination + padded_row;
+                        dst.slice(destination..row_end)
+                            .copy_from_slice(&data[source..source + bytes_per_row]);
+                        dst.slice(row_end..padded_end)
+                            .copy_from_slice(&ZERO_PAD[..padded_end - row_end]);
+                    }
+                }
+            } else {
+                self.scratch.resize(padded_size, 0);
+                for layer in 0..depth {
+                    for row in 0..rows_per_image {
+                        let source = layer * source_layer + row * bytes_per_row;
+                        let destination = layer * padded_layer + row * padded_row;
+                        let row_end = destination + bytes_per_row;
+                        let padded_end = destination + padded_row;
+                        self.scratch[destination..row_end]
+                            .copy_from_slice(&data[source..source + bytes_per_row]);
+                        self.scratch[row_end..padded_end].fill(0);
+                    }
+                }
+                queue.write_buffer(&self.buffer, offset, &self.scratch);
             }
         }
-        let offset = self.offset;
-        queue.write_buffer(&self.buffer, offset, &self.scratch);
         let encoder = self.encoder.get_or_insert_with(|| {
             device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("terrain texture upload batch"),
             })
         });
         encoder.copy_buffer_to_texture(
-            wgpu::ImageCopyBuffer {
+            wgpu::TexelCopyBufferInfo {
                 buffer: &self.buffer,
-                layout: wgpu::ImageDataLayout {
+                layout: wgpu::TexelCopyBufferLayout {
                     offset,
                     bytes_per_row: Some(
                         u32::try_from(padded_row)
@@ -142,7 +166,7 @@ impl TextureStager {
                     ),
                 },
             },
-            wgpu::ImageCopyTexture {
+            wgpu::TexelCopyTextureInfo {
                 texture,
                 mip_level,
                 origin,
@@ -169,7 +193,12 @@ impl TextureStager {
     /// the final batch, never between those batches.
     pub fn finish(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
         self.flush(device, queue);
-        device.poll(wgpu::Maintain::Wait);
+        device
+            .poll(wgpu::PollType::Wait {
+                submission_index: None,
+                timeout: None,
+            })
+            .unwrap();
     }
 }
 
@@ -181,7 +210,7 @@ pub fn color_sampler(device: &wgpu::Device) -> wgpu::Sampler {
         address_mode_v: wgpu::AddressMode::Repeat,
         mag_filter: wgpu::FilterMode::Linear,
         min_filter: wgpu::FilterMode::Linear,
-        mipmap_filter: wgpu::FilterMode::Linear,
+        mipmap_filter: wgpu::MipmapFilterMode::Linear,
         anisotropy_clamp: anisotropy(),
         ..Default::default()
     })
@@ -277,8 +306,20 @@ pub fn convert_dxt3_payload(source: &[u8]) -> Result<Vec<u8>, String> {
         return Err("terrain DXT3-to-BC1 conversion requires a DXT3 source".into());
     }
 
+    let mut total_blocks = 0usize;
+    for mip in 0..info.authored_mips {
+        let width = (info.width >> mip).max(1) as usize;
+        let height = (info.height >> mip).max(1) as usize;
+        let blocks = width.div_ceil(4) * height.div_ceil(4);
+        total_blocks = total_blocks
+            .checked_add(blocks)
+            .ok_or("terrain DXT3 mip size overflow")?;
+    }
+    let out_len = total_blocks
+        .checked_mul(8)
+        .ok_or("terrain DXT3 payload size overflow")?;
     let mut src_offset = 128usize;
-    let mut output = Vec::new();
+    let mut output = Vec::with_capacity(out_len);
     for mip in 0..info.authored_mips {
         let width = (info.width >> mip).max(1) as usize;
         let height = (info.height >> mip).max(1) as usize;
@@ -292,8 +333,6 @@ pub fn convert_dxt3_payload(source: &[u8]) -> Result<Vec<u8>, String> {
         let mip_bytes = source
             .get(src_offset..src_end)
             .ok_or_else(|| format!("truncated terrain DXT3 mip level {mip}"))?;
-
-        output.reserve(blocks * 8);
         for block in mip_bytes.chunks_exact(16) {
             output.extend_from_slice(&dxt3_color_to_bc1(&block[8..16]));
         }

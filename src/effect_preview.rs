@@ -67,13 +67,28 @@ fn clear_color() -> wgpu::Color {
 fn preview_device() -> Option<(wgpu::Device, wgpu::Queue)> {
     let options = wgpu::RequestAdapterOptions::default();
     let instance = wgpu::Instance::default();
-    let adapter = pollster::block_on(instance.request_adapter(&options))?;
+    let adapter = match pollster::block_on(instance.request_adapter(&options)) {
+        Ok(adapter) => adapter,
+        Err(error) => {
+            eprintln!("effect-preview adapter request failed: {error:?}");
+            return None;
+        }
+    };
     let descriptor = wgpu::DeviceDescriptor {
         label: Some("effect preview"),
         required_features: wgpu::Features::empty(),
         required_limits: adapter.limits(),
+        experimental_features: wgpu::ExperimentalFeatures::disabled(),
+        memory_hints: wgpu::MemoryHints::Performance,
+        trace: wgpu::Trace::Off,
     };
-    pollster::block_on(adapter.request_device(&descriptor, None)).ok()
+    match pollster::block_on(adapter.request_device(&descriptor)) {
+        Ok(device_queue) => Some(device_queue),
+        Err(error) => {
+            eprintln!("effect-preview device request failed: {error:?}");
+            None
+        }
+    }
 }
 
 fn empty_scene() -> Scene {
@@ -141,10 +156,15 @@ struct Shot {
 impl Shot {
     fn matrix(self) -> [[f32; 4]; 4] {
         let aspect = self.width as f32 / self.height.max(1) as f32;
-        let projection = glam::Mat4::perspective_rh(45f32.to_radians(), aspect, 0.05, 20_000.);
+        let projection = ::glam::camera::rh::proj::directx::perspective(
+            45f32.to_radians(),
+            aspect,
+            0.05,
+            20_000.,
+        );
         let eye = glam::Vec3::from_array(self.eye);
         let target = glam::Vec3::from_array(self.target);
-        let view = glam::Mat4::look_at_rh(eye, target, glam::Vec3::Y);
+        let view = ::glam::camera::rh::view::look_at_mat4(eye, target, glam::Vec3::Y);
         (projection * view).to_cols_array_2d()
     }
 }
@@ -567,8 +587,8 @@ fn ruler(device: &wgpu::Device, queue: &wgpu::Queue, shot: Shot, stats: &Stats) 
     });
     let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
         label: Some("effect preview ruler pipeline layout"),
-        bind_group_layouts: &[&layout],
-        push_constant_ranges: &[],
+        bind_group_layouts: &[Some(&layout)],
+        immediate_size: 0,
     });
     let attributes = [
         wgpu::VertexAttribute {
@@ -587,21 +607,23 @@ fn ruler(device: &wgpu::Device, queue: &wgpu::Queue, shot: Shot, stats: &Stats) 
         layout: Some(&pipeline_layout),
         vertex: wgpu::VertexState {
             module: &module,
-            entry_point: "vs",
-            buffers: &[wgpu::VertexBufferLayout {
+            entry_point: Some("vs"),
+            buffers: &[Some(wgpu::VertexBufferLayout {
                 array_stride: std::mem::size_of::<LineVertex>() as u64,
                 step_mode: wgpu::VertexStepMode::Vertex,
                 attributes: &attributes,
-            }],
+            })],
+            compilation_options: Default::default(),
         },
         fragment: Some(wgpu::FragmentState {
             module: &module,
-            entry_point: "fs",
+            entry_point: Some("fs"),
             targets: &[Some(wgpu::ColorTargetState {
                 format: PREVIEW_FORMAT,
                 blend: Some(wgpu::BlendState::REPLACE),
                 write_mask: wgpu::ColorWrites::ALL,
             })],
+            compilation_options: Default::default(),
         }),
         primitive: wgpu::PrimitiveState {
             topology: wgpu::PrimitiveTopology::LineList,
@@ -613,13 +635,14 @@ fn ruler(device: &wgpu::Device, queue: &wgpu::Queue, shot: Shot, stats: &Stats) 
         // punching one-pixel holes in a sheet.
         depth_stencil: Some(wgpu::DepthStencilState {
             format: wgpu::TextureFormat::Depth32Float,
-            depth_write_enabled: false,
-            depth_compare: wgpu::CompareFunction::Always,
+            depth_write_enabled: Some(false),
+            depth_compare: Some(wgpu::CompareFunction::Always),
             stencil: Default::default(),
             bias: Default::default(),
         }),
         multisample: Default::default(),
-        multiview: None,
+        multiview_mask: None,
+        cache: None,
     };
     let pipeline = device.create_render_pipeline(&pipeline_descriptor);
     let buffer = crate::mem_stats::TrackedGpuBuffer::new(
@@ -704,6 +727,7 @@ fn capture(
             load: wgpu::LoadOp::Clear(clear_color()),
             store: wgpu::StoreOp::Store,
         },
+        depth_slice: None,
     };
     let depth_attachment = wgpu::RenderPassDepthStencilAttachment {
         view: &depth_view,
@@ -719,6 +743,7 @@ fn capture(
         depth_stencil_attachment: Some(depth_attachment),
         occlusion_query_set: None,
         timestamp_writes: None,
+        multiview_mask: None,
     };
     // The yardstick is built from the measured box, so it frames exactly what
     // was submitted rather than a guess at the root's size.
@@ -745,15 +770,15 @@ fn capture(
         device.create_buffer(&readback_descriptor),
         crate::mem_stats::Category::Other,
     );
-    let source = wgpu::ImageCopyTexture {
+    let source = wgpu::TexelCopyTextureInfo {
         texture: &color,
         mip_level: 0,
         origin: wgpu::Origin3d::ZERO,
         aspect: wgpu::TextureAspect::All,
     };
-    let destination = wgpu::ImageCopyBuffer {
+    let destination = wgpu::TexelCopyBufferInfo {
         buffer: &readback,
-        layout: wgpu::ImageDataLayout {
+        layout: wgpu::TexelCopyBufferLayout {
             offset: 0,
             bytes_per_row: Some(padded),
             rows_per_image: Some(shot.height),
@@ -768,10 +793,17 @@ fn capture(
             eprintln!("[EffectPreview] readback receiver disconnected before mapping completed");
         }
     });
-    device.poll(wgpu::Maintain::Wait);
+    device
+        .poll(wgpu::PollType::Wait {
+            submission_index: None,
+            timeout: None,
+        })
+        .unwrap();
     let mapped = receiver.recv().map_err(|error| error.to_string())?;
     mapped.map_err(|error| format!("preview readback failed: {error}"))?;
-    let bytes = slice.get_mapped_range();
+    let bytes = slice
+        .get_mapped_range()
+        .expect("effect preview mapped readback");
     let row_bytes = (shot.width * 4) as usize;
     let mut pixels = Vec::with_capacity(row_bytes * shot.height as usize);
     for row in 0..shot.height as usize {

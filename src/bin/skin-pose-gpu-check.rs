@@ -9,14 +9,14 @@ use glam::{Mat4, Vec3};
 fn main() {
     let inst = wgpu::Instance::default();
     let adapter = pollster::block_on(inst.request_adapter(&Default::default())).unwrap();
-    let (dev, q) = pollster::block_on(adapter.request_device(
-        &wgpu::DeviceDescriptor {
-            label: None,
-            required_features: wgpu::Features::empty(),
-            required_limits: wgpu::Limits::downlevel_defaults(),
-        },
-        None,
-    ))
+    let (dev, q) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+        label: None,
+        required_features: wgpu::Features::empty(),
+        required_limits: wgpu::Limits::downlevel_defaults(),
+        experimental_features: wgpu::ExperimentalFeatures::disabled(),
+        memory_hints: wgpu::MemoryHints::Performance,
+        trace: wgpu::Trace::Off,
+    }))
     .unwrap();
     let out = dev.create_buffer(&wgpu::BufferDescriptor {
         label: None,
@@ -57,7 +57,9 @@ fn main() {
         label: None,
         layout: None,
         module: &sh,
-        entry_point: "main",
+        entry_point: Some("main"),
+        compilation_options: Default::default(),
+        cache: None,
     });
     let bind = dev.create_bind_group(&wgpu::BindGroupDescriptor {
         label: None,
@@ -82,9 +84,13 @@ fn main() {
     let s = read.slice(..);
     let (tx, rx) = std::sync::mpsc::channel();
     s.map_async(wgpu::MapMode::Read, move |r| tx.send(r).unwrap());
-    dev.poll(wgpu::Maintain::Wait);
+    dev.poll(wgpu::PollType::Wait {
+        submission_index: None,
+        timeout: None,
+    })
+    .unwrap();
     rx.recv().unwrap().unwrap();
-    let bytes = s.get_mapped_range();
+    let bytes = s.get_mapped_range().expect("mapped buffer range");
     let vals: &[f32] = bytemuck::cast_slice(&bytes);
     let matrices = [
         Mat4::from_translation(Vec3::new(4., 0., 0.)),

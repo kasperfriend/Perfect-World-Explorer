@@ -200,6 +200,14 @@ struct Targets {
     reflect_depth: crate::mem_stats::TrackedGpuTexture,
     sample_depth: crate::mem_stats::TrackedGpuTexture,
     terrain_depth: crate::mem_stats::TrackedGpuTexture,
+    reflection_view: wgpu::TextureView,
+    reflection_raw_view: wgpu::TextureView,
+    refraction_view: wgpu::TextureView,
+    refraction_raw_view: wgpu::TextureView,
+    scene_view: wgpu::TextureView,
+    scene_raw_view: wgpu::TextureView,
+    reflect_depth_view: wgpu::TextureView,
+    sample_depth_view: wgpu::TextureView,
     width: u32,
     height: u32,
     reflection_width: u32,
@@ -251,7 +259,7 @@ struct WaterNormalPoolEntry {
 
 #[derive(Default)]
 struct WaterNormalPoolState {
-    entries: std::collections::HashMap<[u8; 32], WaterNormalPoolEntry>,
+    entries: ahash::AHashMap<[u8; 32], WaterNormalPoolEntry>,
     lru: std::collections::BTreeSet<(u64, [u8; 32])>,
     bytes: u64,
     clock: u64,
@@ -332,7 +340,7 @@ impl WaterNormalPool {
             for (mip_level, image) in levels.iter().enumerate() {
                 let (mip_width, mip_height) = image.dimensions();
                 queue.write_texture(
-                    wgpu::ImageCopyTexture {
+                    wgpu::TexelCopyTextureInfo {
                         texture: &texture,
                         mip_level: mip_level as u32,
                         origin: wgpu::Origin3d {
@@ -343,7 +351,7 @@ impl WaterNormalPool {
                         aspect: wgpu::TextureAspect::All,
                     },
                     image.as_raw(),
-                    wgpu::ImageDataLayout {
+                    wgpu::TexelCopyBufferLayout {
                         offset: 0,
                         bytes_per_row: Some(mip_width * 4),
                         rows_per_image: Some(mip_height),
@@ -567,7 +575,7 @@ impl WaterGpu {
                 address_mode_v: wgpu::AddressMode::Repeat,
                 mag_filter: wgpu::FilterMode::Linear,
                 min_filter: wgpu::FilterMode::Linear,
-                mipmap_filter: wgpu::FilterMode::Linear,
+                mipmap_filter: wgpu::MipmapFilterMode::Linear,
                 ..Default::default()
             }))
         };
@@ -683,8 +691,8 @@ impl WaterGpu {
             });
             let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some("water pipeline layout"),
-                bind_group_layouts: &[&layout],
-                push_constant_ranges: &[],
+                bind_group_layouts: &[Some(&layout)],
+                immediate_size: 0,
             });
             const ATTR: [wgpu::VertexAttribute; 5] = wgpu::vertex_attr_array![0=>Float32x3,1=>Float32x3,2=>Float32x2,3=>Float32x4,4=>Float32];
             let water_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -692,21 +700,23 @@ impl WaterGpu {
                 layout: Some(&pl),
                 vertex: wgpu::VertexState {
                     module: &shader,
-                    entry_point: "water_vs",
-                    buffers: &[wgpu::VertexBufferLayout {
+                    entry_point: Some("water_vs"),
+                    buffers: &[Some(wgpu::VertexBufferLayout {
                         array_stride: std::mem::size_of::<crate::gpu::Vertex>() as u64,
                         step_mode: wgpu::VertexStepMode::Vertex,
                         attributes: &ATTR,
-                    }],
+                    })],
+                    compilation_options: Default::default(),
                 },
                 fragment: Some(wgpu::FragmentState {
                     module: &shader,
-                    entry_point: "water_fs",
+                    entry_point: Some("water_fs"),
                     targets: &[Some(wgpu::ColorTargetState {
                         format,
                         blend: None,
                         write_mask: wgpu::ColorWrites::ALL,
                     })],
+                    compilation_options: Default::default(),
                 }),
                 primitive: wgpu::PrimitiveState {
                     cull_mode: None,
@@ -714,35 +724,39 @@ impl WaterGpu {
                 },
                 depth_stencil: Some(wgpu::DepthStencilState {
                     format: wgpu::TextureFormat::Depth32Float,
-                    depth_write_enabled: true,
-                    depth_compare: wgpu::CompareFunction::GreaterEqual,
+                    depth_write_enabled: Some(true),
+                    depth_compare: Some(wgpu::CompareFunction::GreaterEqual),
                     stencil: Default::default(),
                     bias: Default::default(),
                 }),
                 multisample: Default::default(),
-                multiview: None,
+                multiview_mask: None,
+                cache: None,
             });
             let blit_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some("water background"),
                 layout: Some(&pl),
                 vertex: wgpu::VertexState {
                     module: &shader,
-                    entry_point: "blit_vs",
+                    entry_point: Some("blit_vs"),
                     buffers: &[],
+                    compilation_options: Default::default(),
                 },
                 fragment: Some(wgpu::FragmentState {
                     module: &shader,
-                    entry_point: "blit_fs",
+                    entry_point: Some("blit_fs"),
                     targets: &[Some(wgpu::ColorTargetState {
                         format,
                         blend: None,
                         write_mask: wgpu::ColorWrites::ALL,
                     })],
+                    compilation_options: Default::default(),
                 }),
                 primitive: Default::default(),
                 depth_stencil: None,
                 multisample: Default::default(),
-                multiview: None,
+                multiview_mask: None,
+                cache: None,
             });
             // The water edge alpha layout/pipelines are format-independent.
             let edge_layout = std::sync::Arc::new(device.create_bind_group_layout(
@@ -766,8 +780,8 @@ impl WaterGpu {
             });
             let edge_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some("water edge pipeline layout"),
-                bind_group_layouts: &[&edge_layout],
-                push_constant_ranges: &[],
+                bind_group_layouts: &[Some(&edge_layout)],
+                immediate_size: 0,
             });
             let make_edge = |stride, entry| {
                 device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -775,8 +789,8 @@ impl WaterGpu {
                     layout: Some(&edge_pl),
                     vertex: wgpu::VertexState {
                         module: &edge_shader,
-                        entry_point: entry,
-                        buffers: &[wgpu::VertexBufferLayout {
+                        entry_point: Some(entry),
+                        buffers: &[Some(wgpu::VertexBufferLayout {
                             array_stride: stride,
                             step_mode: wgpu::VertexStepMode::Vertex,
                             attributes: &[wgpu::VertexAttribute {
@@ -784,16 +798,18 @@ impl WaterGpu {
                                 offset: 0,
                                 shader_location: 0,
                             }],
-                        }],
+                        })],
+                        compilation_options: Default::default(),
                     },
                     fragment: Some(wgpu::FragmentState {
                         module: &edge_shader,
-                        entry_point: "fs",
+                        entry_point: Some("fs"),
                         targets: &[Some(wgpu::ColorTargetState {
                             format,
                             blend: None,
                             write_mask: wgpu::ColorWrites::ALPHA,
                         })],
+                        compilation_options: Default::default(),
                     }),
                     primitive: wgpu::PrimitiveState {
                         cull_mode: None,
@@ -801,13 +817,14 @@ impl WaterGpu {
                     },
                     depth_stencil: Some(wgpu::DepthStencilState {
                         format: wgpu::TextureFormat::Depth32Float,
-                        depth_write_enabled: false,
-                        depth_compare: wgpu::CompareFunction::GreaterEqual,
+                        depth_write_enabled: Some(false),
+                        depth_compare: Some(wgpu::CompareFunction::GreaterEqual),
                         stencil: Default::default(),
                         bias: Default::default(),
                     }),
                     multisample: Default::default(),
-                    multiview: None,
+                    multiview_mask: None,
+                    cache: None,
                 })
             };
             let edge_near = make_edge(std::mem::size_of::<crate::gpu::Vertex>() as u64, "near_vs");
@@ -917,12 +934,16 @@ impl WaterGpu {
             super::gpu::depth(device, rw, rh),
             crate::mem_stats::Category::RenderTarget,
         );
+        // Production PostGpu::render calls all disable screen-space fog, and
+        // `fog_scene` is the only post shader that reads `@binding(3) depth`.
+        // Allocate a 1x1 valid Depth32Float placeholder to save 8.3 MiB @ 1080p
+        // / 14.7 MiB @ 1440p / 33.2 MiB @ 4K VRAM on every water map.
         let sample_depth = crate::mem_stats::TrackedGpuTexture::estimated(
             device.create_texture(&wgpu::TextureDescriptor {
-                label: Some("water scene depth copy"),
+                label: Some("water scene depth copy (unused placeholder)"),
                 size: wgpu::Extent3d {
-                    width: w.max(1),
-                    height: h.max(1),
+                    width: 1,
+                    height: 1,
                     depth_or_array_layers: 1,
                 },
                 mip_level_count: 1,
@@ -955,17 +976,23 @@ impl WaterGpu {
         let sample_depth_view = sample_depth.create_view(&Default::default());
         let normal_view = normal.create_view(&wgpu::TextureViewDescriptor {
             dimension: Some(wgpu::TextureViewDimension::D2Array),
+            usage: None,
             ..Default::default()
         });
         // Retail water PS filters and combines encoded A8R8G8B8 colors.
         // Reinterpret the rendered sRGB targets as UNORM for those operations.
         let raw_view = wgpu::TextureViewDescriptor {
             format: Some(format.remove_srgb_suffix()),
+            usage: None,
             ..Default::default()
         };
-        let reflect_view = reflection.create_view(&raw_view);
-        let refract_view = refraction.create_view(&raw_view);
-        let scene_view = scene.create_view(&raw_view);
+        let reflection_view = reflection.create_view(&Default::default());
+        let reflection_raw_view = reflection.create_view(&raw_view);
+        let refraction_view = refraction.create_view(&Default::default());
+        let refraction_raw_view = refraction.create_view(&raw_view);
+        let scene_view = scene.create_view(&Default::default());
+        let scene_raw_view = scene.create_view(&raw_view);
+        let reflect_depth_view = reflect_depth.create_view(&Default::default());
         let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("water maps"),
             layout,
@@ -976,15 +1003,15 @@ impl WaterGpu {
                 },
                 wgpu::BindGroupEntry {
                     binding: 1,
-                    resource: wgpu::BindingResource::TextureView(&reflect_view),
+                    resource: wgpu::BindingResource::TextureView(&reflection_raw_view),
                 },
                 wgpu::BindGroupEntry {
                     binding: 2,
-                    resource: wgpu::BindingResource::TextureView(&refract_view),
+                    resource: wgpu::BindingResource::TextureView(&refraction_raw_view),
                 },
                 wgpu::BindGroupEntry {
                     binding: 8,
-                    resource: wgpu::BindingResource::TextureView(&scene_view),
+                    resource: wgpu::BindingResource::TextureView(&scene_raw_view),
                 },
                 wgpu::BindGroupEntry {
                     binding: 3,
@@ -1015,6 +1042,14 @@ impl WaterGpu {
             reflect_depth,
             sample_depth,
             terrain_depth,
+            reflection_view,
+            reflection_raw_view,
+            refraction_view,
+            refraction_raw_view,
+            scene_view,
+            scene_raw_view,
+            reflect_depth_view,
+            sample_depth_view,
             width: w.max(1),
             height: h.max(1),
             reflection_width: rw,
@@ -1058,16 +1093,18 @@ impl WaterGpu {
         );
         let raw_view = wgpu::TextureViewDescriptor {
             format: Some(self.format.remove_srgb_suffix()),
+            usage: None,
             ..Default::default()
         };
-        let reflect_view = self.targets.reflection.create_view(&raw_view);
-        let refract_view = self.targets.refraction.create_view(&raw_view);
-        let scene_view = self.targets.scene.create_view(&raw_view);
+        self.targets.reflection_view = self.targets.reflection.create_view(&Default::default());
+        self.targets.reflection_raw_view = self.targets.reflection.create_view(&raw_view);
+        self.targets.reflect_depth_view =
+            self.targets.reflect_depth.create_view(&Default::default());
         let normal_view = self.normal.create_view(&wgpu::TextureViewDescriptor {
             dimension: Some(wgpu::TextureViewDimension::D2Array),
+            usage: None,
             ..Default::default()
         });
-        let sample_depth_view = self.targets.sample_depth.create_view(&Default::default());
         let terrain_depth_view = self.targets.terrain_depth.create_view(&Default::default());
         self.targets.bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("water maps"),
@@ -1079,15 +1116,15 @@ impl WaterGpu {
                 },
                 wgpu::BindGroupEntry {
                     binding: 1,
-                    resource: wgpu::BindingResource::TextureView(&reflect_view),
+                    resource: wgpu::BindingResource::TextureView(&self.targets.reflection_raw_view),
                 },
                 wgpu::BindGroupEntry {
                     binding: 2,
-                    resource: wgpu::BindingResource::TextureView(&refract_view),
+                    resource: wgpu::BindingResource::TextureView(&self.targets.refraction_raw_view),
                 },
                 wgpu::BindGroupEntry {
                     binding: 8,
-                    resource: wgpu::BindingResource::TextureView(&scene_view),
+                    resource: wgpu::BindingResource::TextureView(&self.targets.scene_raw_view),
                 },
                 wgpu::BindGroupEntry {
                     binding: 3,
@@ -1103,7 +1140,7 @@ impl WaterGpu {
                 },
                 wgpu::BindGroupEntry {
                     binding: 6,
-                    resource: wgpu::BindingResource::TextureView(&sample_depth_view),
+                    resource: wgpu::BindingResource::TextureView(&self.targets.sample_depth_view),
                 },
                 wgpu::BindGroupEntry {
                     binding: 7,
@@ -1131,47 +1168,32 @@ impl WaterGpu {
         );
     }
     pub fn sample_depth(&self) -> wgpu::TextureView {
-        self.targets.sample_depth.create_view(&Default::default())
+        self.targets.sample_depth_view.clone()
     }
     pub fn is_srgb(&self) -> bool {
         self.format.is_srgb()
     }
     pub fn scene(&self) -> wgpu::TextureView {
-        self.targets.scene.create_view(&Default::default())
+        self.targets.scene_view.clone()
     }
     pub fn reflection_raw(&self) -> wgpu::TextureView {
-        self.targets
-            .reflection
-            .create_view(&wgpu::TextureViewDescriptor {
-                format: Some(self.format.remove_srgb_suffix()),
-                ..Default::default()
-            })
+        self.targets.reflection_raw_view.clone()
     }
     pub fn refraction_raw(&self) -> wgpu::TextureView {
-        self.targets
-            .refraction
-            .create_view(&wgpu::TextureViewDescriptor {
-                format: Some(self.format.remove_srgb_suffix()),
-                ..Default::default()
-            })
+        self.targets.refraction_raw_view.clone()
     }
     pub fn scene_raw(&self) -> wgpu::TextureView {
-        self.targets
-            .scene
-            .create_view(&wgpu::TextureViewDescriptor {
-                format: Some(self.format.remove_srgb_suffix()),
-                ..Default::default()
-            })
+        self.targets.scene_raw_view.clone()
     }
     pub fn copy_scene_to_refraction(&self, e: &mut wgpu::CommandEncoder) {
         e.copy_texture_to_texture(
-            wgpu::ImageCopyTexture {
+            wgpu::TexelCopyTextureInfo {
                 texture: &self.targets.scene,
                 mip_level: 0,
                 origin: wgpu::Origin3d::ZERO,
                 aspect: wgpu::TextureAspect::All,
             },
-            wgpu::ImageCopyTexture {
+            wgpu::TexelCopyTextureInfo {
                 texture: &self.targets.refraction,
                 mip_level: 0,
                 origin: wgpu::Origin3d::ZERO,
@@ -1185,17 +1207,17 @@ impl WaterGpu {
         );
     }
     pub fn reflection(&self) -> wgpu::TextureView {
-        self.targets.reflection.create_view(&Default::default())
+        self.targets.reflection_view.clone()
     }
     #[allow(dead_code)]
     pub fn refraction_texture(&self) -> &wgpu::Texture {
         &self.targets.refraction
     }
     pub fn refraction(&self) -> wgpu::TextureView {
-        self.targets.refraction.create_view(&Default::default())
+        self.targets.refraction_view.clone()
     }
     pub fn depth(&self) -> wgpu::TextureView {
-        self.targets.reflect_depth.create_view(&Default::default())
+        self.targets.reflect_depth_view.clone()
     }
     pub fn update(&self, queue: &wgpu::Queue, u: &WaterUniform) {
         let mut value = *u;
@@ -1203,14 +1225,19 @@ impl WaterGpu {
         queue.write_buffer(&self.uniform, 0, bytemuck::bytes_of(&value));
     }
     pub fn copy_depth(&self, e: &mut wgpu::CommandEncoder, source: &wgpu::Texture) {
+        let dst = self.targets.sample_depth.size();
+        let src = source.size();
+        if dst.width != src.width || dst.height != src.height {
+            return;
+        }
         e.copy_texture_to_texture(
-            wgpu::ImageCopyTexture {
+            wgpu::TexelCopyTextureInfo {
                 texture: source,
                 mip_level: 0,
                 origin: wgpu::Origin3d::ZERO,
                 aspect: wgpu::TextureAspect::DepthOnly,
             },
-            wgpu::ImageCopyTexture {
+            wgpu::TexelCopyTextureInfo {
                 texture: &self.targets.sample_depth,
                 mip_level: 0,
                 origin: wgpu::Origin3d::ZERO,
@@ -1225,13 +1252,13 @@ impl WaterGpu {
     }
     pub fn copy_terrain_depth(&self, e: &mut wgpu::CommandEncoder, source: &wgpu::Texture) {
         e.copy_texture_to_texture(
-            wgpu::ImageCopyTexture {
+            wgpu::TexelCopyTextureInfo {
                 texture: source,
                 mip_level: 0,
                 origin: wgpu::Origin3d::ZERO,
                 aspect: wgpu::TextureAspect::DepthOnly,
             },
-            wgpu::ImageCopyTexture {
+            wgpu::TexelCopyTextureInfo {
                 texture: &self.targets.terrain_depth,
                 mip_level: 0,
                 origin: wgpu::Origin3d::ZERO,
@@ -1255,10 +1282,12 @@ impl WaterGpu {
                         load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
                         store: wgpu::StoreOp::Store,
                     },
+                    depth_slice: None,
                 })],
                 depth_stencil_attachment: None,
                 timestamp_writes: None,
                 occlusion_query_set: None,
+                multiview_mask: None,
             });
             p.set_pipeline(&self.blit_pipeline);
             p.set_bind_group(0, &self.targets.bind, &[]);
@@ -1303,6 +1332,7 @@ impl WaterGpu {
                         load: wgpu::LoadOp::Load,
                         store: wgpu::StoreOp::Store,
                     },
+                    depth_slice: None,
                 })],
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                     view: depth,
@@ -1314,6 +1344,7 @@ impl WaterGpu {
                 }),
                 timestamp_writes: None,
                 occlusion_query_set: None,
+                multiview_mask: None,
             });
             if let Some([x, y, width, height]) = scissor {
                 pass.set_scissor_rect(x, y, width, height);
@@ -1360,6 +1391,7 @@ impl WaterGpu {
                         load: wgpu::LoadOp::Load,
                         store: wgpu::StoreOp::Store,
                     },
+                    depth_slice: None,
                 })],
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                     view: depth,
@@ -1371,6 +1403,7 @@ impl WaterGpu {
                 }),
                 timestamp_writes: None,
                 occlusion_query_set: None,
+                multiview_mask: None,
             });
             p.set_pipeline(&self.water_pipeline);
             p.set_bind_group(0, &self.targets.bind, &[]);

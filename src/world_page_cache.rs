@@ -7,7 +7,7 @@ use crate::{
 use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File, OpenOptions},
-    io::{Read, Write},
+    io::{BufReader, BufWriter, Read, Write},
     path::{Path, PathBuf},
     time::UNIX_EPOCH,
 };
@@ -34,6 +34,7 @@ const MAX_CACHED_VERTICES: usize = 16_000_000;
 const MAX_CACHED_INDICES: usize = 100_000_000;
 const MAX_CACHED_PLACEMENTS: usize = 10_000_000;
 const IO_CHUNK: usize = 4 * 1024 * 1024;
+const STREAM_BUFFER_BYTES: usize = 256 * 1024;
 
 fn hex(bytes: &[u8]) -> String {
     const DIGITS: &[u8; 16] = b"0123456789abcdef";
@@ -128,18 +129,18 @@ fn cache_root() -> PathBuf {
 fn final_dir(key: &[u8; 32]) -> PathBuf {
     cache_root().join(hex(key))
 }
-fn write_hashed(file: &mut File, hash: &mut Sha256, bytes: &[u8]) -> std::io::Result<()> {
+fn write_hashed(file: &mut impl Write, hash: &mut Sha256, bytes: &[u8]) -> std::io::Result<()> {
     file.write_all(bytes)?;
     hash.update(bytes);
     Ok(())
 }
-fn write_u64(file: &mut File, hash: &mut Sha256, value: u64) -> std::io::Result<()> {
+fn write_u64(file: &mut impl Write, hash: &mut Sha256, value: u64) -> std::io::Result<()> {
     write_hashed(file, hash, &value.to_le_bytes())
 }
-fn write_u32(file: &mut File, hash: &mut Sha256, value: u32) -> std::io::Result<()> {
+fn write_u32(file: &mut impl Write, hash: &mut Sha256, value: u32) -> std::io::Result<()> {
     write_hashed(file, hash, &value.to_le_bytes())
 }
-fn write_f32(file: &mut File, hash: &mut Sha256, value: f32) -> std::io::Result<()> {
+fn write_f32(file: &mut impl Write, hash: &mut Sha256, value: f32) -> std::io::Result<()> {
     write_u32(file, hash, value.to_bits())
 }
 
@@ -147,11 +148,30 @@ fn write_f32(file: &mut File, hash: &mut Sha256, value: f32) -> std::io::Result<
 /// the source, retain the original bytes instead of growing incompressible BC
 /// payloads. The raw length is already carried by each page's metadata.
 fn write_compressed_section(
-    file: &mut File,
+    file: &mut impl Write,
     hash: &mut Sha256,
     bytes: &[u8],
 ) -> std::io::Result<()> {
-    let compressed = zstd::stream::encode_all(std::io::Cursor::new(bytes), 3)?;
+    if bytes.is_empty() {
+        write_hashed(file, hash, &[0])?;
+        return write_u64(file, hash, 0);
+    }
+    thread_local! {
+        static COMPRESSOR: std::cell::RefCell<Option<zstd::bulk::Compressor<'static>>> =
+            const { std::cell::RefCell::new(None) };
+    }
+    // Reuse a per-thread zstd CCtx at level 1 instead of allocating a new
+    // streaming encoder per section (100% wire-compatible Zstandard frames).
+    let compressed = COMPRESSOR.with(|cell| {
+        let mut guard = cell.borrow_mut();
+        if guard.is_none() {
+            *guard = zstd::bulk::Compressor::new(1).ok();
+        }
+        match guard.as_mut() {
+            Some(c) => c.compress(bytes),
+            None => zstd::bulk::compress(bytes, 1),
+        }
+    })?;
     if compressed.len() < bytes.len() {
         write_hashed(file, hash, &[1])?;
         write_u64(file, hash, compressed.len() as u64)?;
@@ -167,7 +187,7 @@ pub(crate) struct Writer {
     key: [u8; 32],
     temp: PathBuf,
     final_dir: PathBuf,
-    pages_file: Option<File>,
+    pages_file: Option<BufWriter<File>>,
     pages: usize,
     published: bool,
 }
@@ -198,7 +218,7 @@ impl Writer {
             key,
             temp,
             final_dir,
-            pages_file: Some(pages_file),
+            pages_file: Some(BufWriter::with_capacity(STREAM_BUFFER_BYTES, pages_file)),
             pages: 0,
             published: false,
         })
@@ -279,7 +299,7 @@ impl Writer {
     ) -> std::io::Result<()> {
         let mut pages_file = self.pages_file.take().expect("page cache file open");
         pages_file.flush()?;
-        pages_file.sync_all()?;
+        pages_file.get_ref().sync_all()?;
         drop(pages_file);
         let manifest_tmp = self.temp.join("manifest.tmp");
         let mut file = File::create(&manifest_tmp)?;
@@ -323,7 +343,7 @@ impl Drop for Writer {
 
 pub(crate) struct Reader {
     dir: PathBuf,
-    pages_file: Option<File>,
+    pages_file: Option<BufReader<File>>,
     pages: usize,
     next_page: usize,
     pub(crate) processed: usize,
@@ -401,7 +421,7 @@ impl Reader {
         )?;
         Some(Self {
             dir,
-            pages_file: Some(pages_file),
+            pages_file: Some(BufReader::with_capacity(STREAM_BUFFER_BYTES, pages_file)),
             pages,
             next_page: 0,
             processed,
@@ -599,6 +619,7 @@ impl Reader {
             page_min,
             page_max,
             page_has_sdr,
+            rt_triangles: None,
         };
         self.next_page += 1;
         Ok(page)
@@ -612,80 +633,107 @@ fn checked_count(value: u64, max: usize) -> Result<usize, String> {
     }
     Ok(value)
 }
-fn read_hashed(file: &mut File, hash: &mut Sha256, bytes: &mut [u8]) -> Result<(), String> {
+fn read_hashed(file: &mut impl Read, hash: &mut Sha256, bytes: &mut [u8]) -> Result<(), String> {
     file.read_exact(bytes).map_err(|e| e.to_string())?;
     hash.update(bytes);
     Ok(())
 }
-fn read_compressed_section(
-    file: &mut File,
+fn read_compressed_section_into(
+    file: &mut impl Read,
     hash: &mut Sha256,
-    expected_len: usize,
-) -> Result<Vec<u8>, String> {
+    out: &mut [u8],
+) -> Result<(), String> {
+    let expected_len = out.len();
     let mut tag = [0u8; 1];
     read_hashed(file, hash, &mut tag)?;
     // The writer only chooses Zstandard when it is smaller than the original.
     // This bounds allocations for corrupt or untrusted cache records.
     let stored_len = checked_count(read_u64(file, hash)?, expected_len)?;
-    let stored = read_byte_vec(file, hash, stored_len)?;
     match tag[0] {
-        0 if stored_len == expected_len => Ok(stored),
+        0 if stored_len == expected_len => read_into_slice(file, hash, out),
         1 => {
-            let decoder = zstd::stream::read::Decoder::new(std::io::Cursor::new(stored))
+            let stored = read_byte_vec(file, hash, stored_len)?;
+            thread_local! {
+                static DECOMPRESSOR: std::cell::RefCell<Option<zstd::bulk::Decompressor<'static>>> =
+                    const { std::cell::RefCell::new(None) };
+            }
+            // Reuse a per-thread zstd DCtx and decode straight into `out`,
+            // avoiding thousands of heap context allocations on cached loads.
+            let written = DECOMPRESSOR
+                .with(|cell| {
+                    let mut guard = cell.borrow_mut();
+                    if guard.is_none() {
+                        *guard = zstd::bulk::Decompressor::new().ok();
+                    }
+                    match guard.as_mut() {
+                        Some(d) => d.decompress_to_buffer(&stored, out),
+                        None => Err(std::io::Error::other(
+                            "could not initialize zstd decompressor",
+                        )),
+                    }
+                })
                 .map_err(|e| format!("invalid Zstandard page-cache section: {e}"))?;
-            // Do not let a corrupt compressed section expand beyond its
-            // metadata-declared size plus one sentinel byte.
-            let mut limited = decoder.take(expected_len.saturating_add(1) as u64);
-            let mut decoded = Vec::with_capacity(expected_len);
-            limited
-                .read_to_end(&mut decoded)
-                .map_err(|e| format!("invalid Zstandard page-cache section: {e}"))?;
-            if decoded.len() != expected_len {
+            if written != expected_len {
                 return Err("Zstandard page-cache section expanded to an unexpected size".into());
             }
-            Ok(decoded)
+            Ok(())
         }
         0 => Err("raw page-cache section has an unexpected size".into()),
         _ => Err("unknown page-cache section encoding".into()),
     }
 }
+fn read_compressed_section(
+    file: &mut impl Read,
+    hash: &mut Sha256,
+    expected_len: usize,
+) -> Result<Vec<u8>, String> {
+    if expected_len == 0 {
+        let mut empty = [];
+        read_compressed_section_into(file, hash, &mut empty)?;
+        return Ok(Vec::new());
+    }
+    let mut out = vec![0u8; expected_len];
+    read_compressed_section_into(file, hash, &mut out)?;
+    Ok(out)
+}
 
-fn read_u64(file: &mut File, hash: &mut Sha256) -> Result<u64, String> {
+fn read_u64(file: &mut impl Read, hash: &mut Sha256) -> Result<u64, String> {
     let mut b = [0; 8];
     read_hashed(file, hash, &mut b)?;
     Ok(u64::from_le_bytes(b))
 }
-fn read_u32(file: &mut File, hash: &mut Sha256) -> Result<u32, String> {
+fn read_u32(file: &mut impl Read, hash: &mut Sha256) -> Result<u32, String> {
     let mut b = [0; 4];
     read_hashed(file, hash, &mut b)?;
     Ok(u32::from_le_bytes(b))
 }
-fn read_f32(file: &mut File, hash: &mut Sha256) -> Result<f32, String> {
+fn read_f32(file: &mut impl Read, hash: &mut Sha256) -> Result<f32, String> {
     Ok(f32::from_bits(read_u32(file, hash)?))
 }
-fn read_byte_vec(file: &mut File, hash: &mut Sha256, len: usize) -> Result<Vec<u8>, String> {
-    let mut out = Vec::with_capacity(len);
-    let mut scratch = vec![0; IO_CHUNK.min(len.max(1))];
-    let mut left = len;
-    while left != 0 {
-        let n = left.min(scratch.len());
-        read_hashed(file, hash, &mut scratch[..n])?;
-        out.extend_from_slice(&scratch[..n]);
-        left -= n;
+fn read_into_slice(file: &mut impl Read, hash: &mut Sha256, out: &mut [u8]) -> Result<(), String> {
+    let mut pos = 0usize;
+    while pos < out.len() {
+        let end = (pos + IO_CHUNK).min(out.len());
+        read_hashed(file, hash, &mut out[pos..end])?;
+        pos = end;
     }
+    Ok(())
+}
+fn read_byte_vec(file: &mut impl Read, hash: &mut Sha256, len: usize) -> Result<Vec<u8>, String> {
+    let mut out = vec![0u8; len];
+    read_into_slice(file, hash, &mut out)?;
     Ok(out)
 }
 fn read_pod_vec<T: bytemuck::Pod + bytemuck::Zeroable + Copy>(
-    file: &mut File,
+    file: &mut impl Read,
     hash: &mut Sha256,
     count: usize,
 ) -> Result<Vec<T>, String> {
-    let total = count
+    let _byte_len = count
         .checked_mul(std::mem::size_of::<T>())
         .ok_or("page-cache vector size overflow")?;
-    let bytes = read_compressed_section(file, hash, total)?;
     let mut out = vec![<T as bytemuck::Zeroable>::zeroed(); count];
-    bytemuck::cast_slice_mut(&mut out).copy_from_slice(&bytes);
+    read_compressed_section_into(file, hash, bytemuck::cast_slice_mut(&mut out))?;
     Ok(out)
 }
 
@@ -733,6 +781,7 @@ mod tests {
             page_min: [f32::INFINITY; 3],
             page_max: [f32::NEG_INFINITY; 3],
             page_has_sdr: false,
+            rt_triangles: None,
         }
         .finish();
         let mut page = page;

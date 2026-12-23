@@ -179,27 +179,58 @@ fn texture(
         crate::mem_stats::texture_allocation_bytes(format, w, h, 1, 1, 1),
     )
 }
+struct CachedTarget {
+    texture: crate::mem_stats::TrackedGpuTexture,
+    view: wgpu::TextureView,
+}
+impl CachedTarget {
+    fn new(texture: crate::mem_stats::TrackedGpuTexture) -> Self {
+        let view = texture.create_view(&Default::default());
+        Self { texture, view }
+    }
+}
+struct CachedScene {
+    texture: crate::mem_stats::TrackedGpuTexture,
+    view: wgpu::TextureView,
+    raw_view: wgpu::TextureView,
+}
+impl CachedScene {
+    fn new(texture: crate::mem_stats::TrackedGpuTexture, format: wgpu::TextureFormat) -> Self {
+        let view = texture.create_view(&Default::default());
+        let raw_view = texture.create_view(&wgpu::TextureViewDescriptor {
+            format: Some(format.remove_srgb_suffix()),
+            usage: None,
+            ..Default::default()
+        });
+        Self {
+            texture,
+            view,
+            raw_view,
+        }
+    }
+}
 pub struct PostGpu {
     modulation: [f32; 4],
     sharpen: bool,
     /// Lazily allocated only when sharpen is enabled; dropped when disabled
     /// (saves 8.3 MiB at 1080p / 33 MiB at 4K VRAM).
-    composite_target: std::sync::Mutex<Option<crate::mem_stats::TrackedGpuTexture>>,
+    composite_target: std::sync::Mutex<Option<CachedTarget>>,
     encoded_finish: wgpu::RenderPipeline,
     sharpen_finish: wgpu::RenderPipeline,
     format: wgpu::TextureFormat,
     /// Lazily retained only while `use_post` is active; initialized `Some(...)`
     /// in `PostGpu::new` so standalone checks (`post-gpu-check`, `bloom-gpu-check`)
     /// continue to work without calling `set_scene_active`.
-    scene: std::sync::Mutex<Option<crate::mem_stats::TrackedGpuTexture>>,
+    scene: std::sync::Mutex<Option<CachedScene>>,
     /// One full-size transient shared by serial fog and warp passes. Both use
     /// the same format/extent and never attach it at the same time.
-    intermediate: std::sync::Mutex<Option<crate::mem_stats::TrackedGpuTexture>>,
+    intermediate: std::sync::Mutex<Option<CachedTarget>>,
     /// Quarter-res glow targets; allocated only when `plan.glow`.
-    downsample: std::sync::Mutex<Option<crate::mem_stats::TrackedGpuTexture>>,
-    blur: std::sync::Mutex<Option<crate::mem_stats::TrackedGpuTexture>>,
+    downsample: std::sync::Mutex<Option<CachedTarget>>,
+    blur: std::sync::Mutex<Option<CachedTarget>>,
     /// 1x1 stand-in bound at `@binding(1)` when `!plan.glow`.
     blur_dummy: crate::mem_stats::TrackedGpuTexture,
+    blur_dummy_view: wgpu::TextureView,
     layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
     uniform: crate::mem_stats::TrackedGpuBuffer,
@@ -211,11 +242,15 @@ pub struct PostGpu {
 }
 impl PostGpu {
     pub fn new(device: &wgpu::Device, format: wgpu::TextureFormat, w: u32, h: u32) -> Self {
-        let scene = std::sync::Mutex::new(Some(texture(device, format, w, h, "post scene")));
+        let scene = std::sync::Mutex::new(Some(CachedScene::new(
+            texture(device, format, w, h, "post scene"),
+            format,
+        )));
         let intermediate = std::sync::Mutex::new(None);
         let downsample = std::sync::Mutex::new(None);
         let blur = std::sync::Mutex::new(None);
         let blur_dummy = texture(device, format.remove_srgb_suffix(), 1, 1, "glow blur dummy");
+        let blur_dummy_view = blur_dummy.create_view(&Default::default());
         let uniform = crate::mem_stats::TrackedGpuBuffer::new(
             device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("post parameters"),
@@ -287,8 +322,8 @@ impl PostGpu {
         });
         let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("post pipeline"),
-            bind_group_layouts: &[&layout],
-            push_constant_ranges: &[],
+            bind_group_layouts: &[Some(&layout)],
+            immediate_size: 0,
         });
         let make = |entry, target_format| {
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -296,22 +331,25 @@ impl PostGpu {
                 layout: Some(&pl),
                 vertex: wgpu::VertexState {
                     module: &shader,
-                    entry_point: "vs",
+                    entry_point: Some("vs"),
                     buffers: &[],
+                    compilation_options: Default::default(),
                 },
                 fragment: Some(wgpu::FragmentState {
                     module: &shader,
-                    entry_point: entry,
+                    entry_point: Some(entry),
                     targets: &[Some(wgpu::ColorTargetState {
                         format: target_format,
                         blend: None,
                         write_mask: wgpu::ColorWrites::ALL,
                     })],
+                    compilation_options: Default::default(),
                 }),
                 primitive: Default::default(),
                 depth_stencil: None,
                 multisample: Default::default(),
-                multiview: None,
+                multiview_mask: None,
+                cache: None,
             })
         };
         Self {
@@ -326,6 +364,7 @@ impl PostGpu {
             downsample,
             blur,
             blur_dummy,
+            blur_dummy_view,
             layout,
             sampler,
             uniform,
@@ -350,7 +389,7 @@ impl PostGpu {
         }
     }
     fn ensure_target(
-        slot: &std::sync::Mutex<Option<crate::mem_stats::TrackedGpuTexture>>,
+        slot: &std::sync::Mutex<Option<CachedTarget>>,
         device: &wgpu::Device,
         format: wgpu::TextureFormat,
         w: u32,
@@ -361,16 +400,16 @@ impl PostGpu {
         let tw = w.max(1);
         let th = h.max(1);
         let need_alloc = match guard.as_ref() {
-            Some(tex) => {
-                let sz = tex.size();
+            Some(entry) => {
+                let sz = entry.texture.size();
                 sz.width != tw || sz.height != th
             }
             None => true,
         };
         if need_alloc {
-            *guard = Some(texture(device, format, tw, th, label));
+            *guard = Some(CachedTarget::new(texture(device, format, tw, th, label)));
         }
-        guard.as_ref().unwrap().create_view(&Default::default())
+        guard.as_ref().unwrap().view.clone()
     }
     /// Allocate or release the post-processing `scene` target (and any
     /// transient post intermediates when inactive) based on `use_post`.
@@ -380,14 +419,17 @@ impl PostGpu {
             let tw = w.max(1);
             let th = h.max(1);
             let need_alloc = match guard.as_ref() {
-                Some(tex) => {
-                    let sz = tex.size();
+                Some(entry) => {
+                    let sz = entry.texture.size();
                     sz.width != tw || sz.height != th
                 }
                 None => true,
             };
             if need_alloc {
-                *guard = Some(texture(device, self.format, tw, th, "post scene"));
+                *guard = Some(CachedScene::new(
+                    texture(device, self.format, tw, th, "post scene"),
+                    self.format,
+                ));
             }
         } else {
             *guard = None;
@@ -408,7 +450,10 @@ impl PostGpu {
     pub fn resize(&mut self, device: &wgpu::Device, w: u32, h: u32) {
         if let Ok(mut guard) = self.scene.lock() {
             if guard.is_some() {
-                *guard = Some(texture(device, self.format, w, h, "post scene"));
+                *guard = Some(CachedScene::new(
+                    texture(device, self.format, w, h, "post scene"),
+                    self.format,
+                ));
             }
         }
         if let Ok(mut guard) = self.composite_target.lock() {
@@ -430,7 +475,8 @@ impl PostGpu {
             .unwrap()
             .as_ref()
             .expect("post scene texture must be active")
-            .create_view(&Default::default())
+            .view
+            .clone()
     }
     /// Raw view permits legacy encoded-space alpha blending for shoreline waves.
     pub fn scene_raw_view(&self) -> wgpu::TextureView {
@@ -439,10 +485,8 @@ impl PostGpu {
             .unwrap()
             .as_ref()
             .expect("post scene texture must be active")
-            .create_view(&wgpu::TextureViewDescriptor {
-                format: Some(self.format.remove_srgb_suffix()),
-                ..Default::default()
-            })
+            .raw_view
+            .clone()
     }
     pub fn render(
         &self,
@@ -563,7 +607,7 @@ impl PostGpu {
             if let Ok(mut g) = self.blur.lock() {
                 *g = None;
             }
-            (None, self.blur_dummy.create_view(&Default::default()))
+            (None, self.blur_dummy_view.clone())
         };
         // Separate horizontal and composite bind groups avoid binding the blur texture
         // as both render target and shader resource in the same pass.
@@ -609,10 +653,12 @@ impl PostGpu {
                         load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
                         store: wgpu::StoreOp::Store,
                     },
+                    depth_slice: None,
                 })],
                 depth_stencil_attachment: None,
                 timestamp_writes: None,
                 occlusion_query_set: None,
+                multiview_mask: None,
             });
             pass.set_pipeline(&self.fog_pipeline);
             pass.set_bind_group(0, &group, &[]);
@@ -635,10 +681,12 @@ impl PostGpu {
                         load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
                         store: wgpu::StoreOp::Store,
                     },
+                    depth_slice: None,
                 })],
                 depth_stencil_attachment: None,
                 timestamp_writes: None,
                 occlusion_query_set: None,
+                multiview_mask: None,
             });
             pass.set_pipeline(&self.warp_pipeline);
             pass.set_bind_group(0, &group, &[]);
@@ -659,10 +707,12 @@ impl PostGpu {
                             load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
                             store: wgpu::StoreOp::Store,
                         },
+                        depth_slice: None,
                     })],
                     depth_stencil_attachment: None,
                     timestamp_writes: None,
                     occlusion_query_set: None,
+                    multiview_mask: None,
                 });
                 pass.set_pipeline(&self.downsample_pipeline);
                 pass.set_bind_group(0, &group, &[]);
@@ -678,10 +728,12 @@ impl PostGpu {
                         load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
                         store: wgpu::StoreOp::Store,
                     },
+                    depth_slice: None,
                 })],
                 depth_stencil_attachment: None,
                 timestamp_writes: None,
                 occlusion_query_set: None,
+                multiview_mask: None,
             });
             pass.set_pipeline(&self.horizontal);
             pass.set_bind_group(0, &group, &[]);
@@ -713,10 +765,12 @@ impl PostGpu {
                         load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
                         store: wgpu::StoreOp::Store,
                     },
+                    depth_slice: None,
                 })],
                 depth_stencil_attachment: None,
                 timestamp_writes: None,
                 occlusion_query_set: None,
+                multiview_mask: None,
             });
             pass.set_pipeline(if plan.sharpen {
                 &self.encoded_finish
@@ -738,10 +792,12 @@ impl PostGpu {
                         load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
                         store: wgpu::StoreOp::Store,
                     },
+                    depth_slice: None,
                 })],
                 depth_stencil_attachment: None,
                 timestamp_writes: None,
                 occlusion_query_set: None,
+                multiview_mask: None,
             });
             pass.set_pipeline(&self.sharpen_finish);
             pass.set_bind_group(0, &group, &[]);

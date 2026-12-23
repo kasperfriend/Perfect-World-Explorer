@@ -724,7 +724,9 @@ impl Scene {
                 let extra = u32at(bytes, offset + 36)?;
                 let mut cursor = offset + 40;
                 let model_path = string(bytes, &mut cursor)?;
-                if model_path.is_empty() || !model_path.to_lowercase().ends_with(".bmd") {
+                if model_path.len() < 4
+                    || !model_path.as_bytes()[model_path.len() - 4..].eq_ignore_ascii_case(b".bmd")
+                {
                     return Err(format!(
                         "ornament {} has unexpected BMD path {model_path:?}",
                         reference.export_id
@@ -861,9 +863,8 @@ mod tests {
                 .unwrap_or_else(|e| panic!("{ecbsd}: {e}"));
             assert_eq!(ornaments.len(), want_ornaments, "{ecbsd}: ornament count");
             assert!(
-                ornaments
-                    .iter()
-                    .all(|o| o.path.to_lowercase().ends_with(".bmd")),
+                ornaments.iter().all(|o| o.path.len() >= 4
+                    && o.path.as_bytes()[o.path.len() - 4..].eq_ignore_ascii_case(b".bmd")),
                 "{ecbsd}: every ornament names a BMD"
             );
             checked += 1;

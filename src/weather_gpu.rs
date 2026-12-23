@@ -385,14 +385,17 @@ fn weather_images(element: &Path) -> [image::RgbaImage; 2] {
     ]
 }
 
+const WEATHER_UNIFORM_SLOTS: usize = 4;
+
 pub struct WeatherGpu {
     pipeline: wgpu::RenderPipeline,
     /// Motion twin of `pipeline`: same particles, same effective-alpha and depth
     /// tests, writing a motion vector into the object-motion attachment instead of
     /// colour, and never writing depth.
     motion_pipeline: wgpu::RenderPipeline,
-    bind: wgpu::BindGroup,
-    uniform: crate::mem_stats::TrackedGpuBuffer,
+    bind_ring: [wgpu::BindGroup; WEATHER_UNIFORM_SLOTS],
+    uniform_ring: [crate::mem_stats::TrackedGpuBuffer; WEATHER_UNIFORM_SLOTS],
+    next_slot: usize,
     _texture: crate::mem_stats::TrackedGpuTexture,
     _sampler: wgpu::Sampler,
     _water_areas: crate::mem_stats::TrackedGpuBuffer,
@@ -439,14 +442,14 @@ impl WeatherGpu {
             crate::mem_stats::Category::Other,
         );
         queue.write_texture(
-            wgpu::ImageCopyTexture {
+            wgpu::TexelCopyTextureInfo {
                 texture: &texture,
                 mip_level: 0,
                 origin: wgpu::Origin3d::ZERO,
                 aspect: wgpu::TextureAspect::All,
             },
             &pixels,
-            wgpu::ImageDataLayout {
+            wgpu::TexelCopyBufferLayout {
                 offset: 0,
                 bytes_per_row: Some(64 * 4),
                 rows_per_image: Some(64),
@@ -460,6 +463,7 @@ impl WeatherGpu {
         let view = texture.create_view(&wgpu::TextureViewDescriptor {
             label: Some("client rain and snow texture array"),
             dimension: Some(wgpu::TextureViewDimension::D2Array),
+            usage: None,
             ..Default::default()
         });
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
@@ -521,15 +525,22 @@ impl WeatherGpu {
                 },
             ],
         });
-        let uniform = crate::mem_stats::TrackedGpuBuffer::new(
-            device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("world weather parameters"),
-                size: std::mem::size_of::<Params>() as u64,
-                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            }),
-            crate::mem_stats::Category::Other,
-        );
+        let uniform_ring: [crate::mem_stats::TrackedGpuBuffer; WEATHER_UNIFORM_SLOTS] =
+            std::array::from_fn(|slot| {
+                crate::mem_stats::TrackedGpuBuffer::new(
+                    device.create_buffer(&wgpu::BufferDescriptor {
+                        label: Some(if slot == 0 {
+                            "world weather parameters"
+                        } else {
+                            "world weather parameters (ring)"
+                        }),
+                        size: std::mem::size_of::<Params>() as u64,
+                        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                        mapped_at_creation: false,
+                    }),
+                    crate::mem_stats::Category::Other,
+                )
+            });
         let (water_area_data, water_mask_data) = pack_water_masks(water_areas);
         let water_areas_buffer = crate::mem_stats::TrackedGpuBuffer::new(
             device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -547,31 +558,33 @@ impl WeatherGpu {
             }),
             crate::mem_stats::Category::Other,
         );
-        let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("world weather particle bindings"),
-            layout: &layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: uniform.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(&view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::Sampler(&sampler),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: water_areas_buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: water_mask_buffer.as_entire_binding(),
-                },
-            ],
+        let bind_ring: [wgpu::BindGroup; WEATHER_UNIFORM_SLOTS] = std::array::from_fn(|slot| {
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("world weather particle bindings"),
+                layout: &layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: uniform_ring[slot].as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::TextureView(&view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: wgpu::BindingResource::Sampler(&sampler),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: water_areas_buffer.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 4,
+                        resource: water_mask_buffer.as_entire_binding(),
+                    },
+                ],
+            })
         });
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("world weather particle shader"),
@@ -579,25 +592,27 @@ impl WeatherGpu {
         });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("world weather particle pipeline layout"),
-            bind_group_layouts: &[&layout],
-            push_constant_ranges: &[],
+            bind_group_layouts: &[Some(&layout)],
+            immediate_size: 0,
         });
         let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("world weather particle pipeline"),
             layout: Some(&pipeline_layout),
             vertex: wgpu::VertexState {
                 module: &module,
-                entry_point: "vs",
+                entry_point: Some("vs"),
                 buffers: &[],
+                compilation_options: Default::default(),
             },
             fragment: Some(wgpu::FragmentState {
                 module: &module,
-                entry_point: "fs",
+                entry_point: Some("fs"),
                 targets: &[Some(wgpu::ColorTargetState {
                     format,
                     blend: Some(wgpu::BlendState::ALPHA_BLENDING),
                     write_mask: wgpu::ColorWrites::ALL,
                 })],
+                compilation_options: Default::default(),
             }),
             primitive: wgpu::PrimitiveState {
                 topology: wgpu::PrimitiveTopology::TriangleList,
@@ -606,16 +621,17 @@ impl WeatherGpu {
             },
             depth_stencil: Some(wgpu::DepthStencilState {
                 format: wgpu::TextureFormat::Depth32Float,
-                depth_write_enabled: false,
+                depth_write_enabled: Some(false),
                 // The world camera uses a reversed-Z projection and clears
                 // depth to 0, so translucent world particles must pass when
                 // their depth is GREATER than the opaque depth in front.
-                depth_compare: wgpu::CompareFunction::GreaterEqual,
+                depth_compare: Some(wgpu::CompareFunction::GreaterEqual),
                 stencil: Default::default(),
                 bias: Default::default(),
             }),
             multisample: Default::default(),
-            multiview: None,
+            multiview_mask: None,
+            cache: None,
         });
         // The same particles again, into the object-motion attachment.
         //
@@ -630,12 +646,13 @@ impl WeatherGpu {
             layout: Some(&pipeline_layout),
             vertex: wgpu::VertexState {
                 module: &module,
-                entry_point: "vs",
+                entry_point: Some("vs"),
                 buffers: &[],
+                compilation_options: Default::default(),
             },
             fragment: Some(wgpu::FragmentState {
                 module: &module,
-                entry_point: "cover",
+                entry_point: Some("cover"),
                 targets: &[
                     Some(wgpu::ColorTargetState {
                         format: wgpu::TextureFormat::Rg16Float,
@@ -648,6 +665,7 @@ impl WeatherGpu {
                         write_mask: wgpu::ColorWrites::ALL,
                     }),
                 ],
+                compilation_options: Default::default(),
             }),
             primitive: wgpu::PrimitiveState {
                 topology: wgpu::PrimitiveTopology::TriangleList,
@@ -658,19 +676,21 @@ impl WeatherGpu {
                 format: wgpu::TextureFormat::Depth32Float,
                 // Test, never write: a flake behind a wall must not claim the
                 // pixel, and a flake in front of one must not hide it.
-                depth_write_enabled: false,
-                depth_compare: wgpu::CompareFunction::GreaterEqual,
+                depth_write_enabled: Some(false),
+                depth_compare: Some(wgpu::CompareFunction::GreaterEqual),
                 stencil: Default::default(),
                 bias: Default::default(),
             }),
             multisample: Default::default(),
-            multiview: None,
+            multiview_mask: None,
+            cache: None,
         });
         Self {
             pipeline,
             motion_pipeline,
-            bind,
-            uniform,
+            bind_ring,
+            uniform_ring,
+            next_slot: 0,
             _texture: texture,
             _sampler: sampler,
             _water_areas: water_areas_buffer,
@@ -776,7 +796,9 @@ impl WeatherGpu {
             prev_right: [prev_right.x, prev_right.y, prev_right.z, 0.],
             prev_forward: [prev_forward.x, prev_forward.y, prev_forward.z, 0.],
         };
-        queue.write_buffer(&self.uniform, 0, bytemuck::bytes_of(&params));
+        let slot = self.next_slot;
+        self.next_slot = (self.next_slot + 1) % WEATHER_UNIFORM_SLOTS;
+        queue.write_buffer(&self.uniform_ring[slot], 0, bytemuck::bytes_of(&params));
         if coverage {
             // Only the main view advances the history: the refraction and mirror
             // passes reuse this uniform for their own matrices, and a frame that
@@ -793,6 +815,7 @@ impl WeatherGpu {
                     load: wgpu::LoadOp::Load,
                     store: wgpu::StoreOp::Store,
                 },
+                depth_slice: None,
             })],
             depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                 view: depth,
@@ -804,9 +827,10 @@ impl WeatherGpu {
             }),
             timestamp_writes: None,
             occlusion_query_set: None,
+            multiview_mask: None,
         });
         pass.set_pipeline(&self.pipeline);
-        pass.set_bind_group(0, &self.bind, &[]);
+        pass.set_bind_group(0, &self.bind_ring[slot], &[]);
         pass.draw(0..6, 0..480);
         drop(pass);
         if !coverage {
@@ -825,6 +849,7 @@ impl WeatherGpu {
                         load: wgpu::LoadOp::Load,
                         store: wgpu::StoreOp::Store,
                     },
+                    depth_slice: None,
                 }),
                 Some(wgpu::RenderPassColorAttachment {
                     view: object_coverage,
@@ -833,6 +858,7 @@ impl WeatherGpu {
                         load: wgpu::LoadOp::Load,
                         store: wgpu::StoreOp::Store,
                     },
+                    depth_slice: None,
                 }),
             ],
             depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
@@ -845,9 +871,10 @@ impl WeatherGpu {
             }),
             timestamp_writes: None,
             occlusion_query_set: None,
+            multiview_mask: None,
         });
         pass.set_pipeline(&self.motion_pipeline);
-        pass.set_bind_group(0, &self.bind, &[]);
+        pass.set_bind_group(0, &self.bind_ring[slot], &[]);
         pass.draw(0..6, 0..480);
     }
 }
