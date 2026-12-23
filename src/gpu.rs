@@ -8326,7 +8326,7 @@ impl Renderer {
                 refracted.fog_range = pass_fog.range();
                 refracted.fog_color = pass_fog.color4();
                 self.queue.write_buffer(
-                    &self.refraction_uniform,
+                    &self.reflected_uniform,
                     0,
                     bytemuck::bytes_of(&refracted),
                 );
@@ -8376,7 +8376,7 @@ impl Renderer {
                     "underwater refraction",
                     &refraction,
                     &reflect_depth,
-                    &self.refraction_bind,
+                    &self.reflected_bind,
                     true,
                     false,
                     // Queued as `refracted = normal`: the main matrix, so the
@@ -13025,6 +13025,12 @@ pub fn run(
                                         modifiers,
                                     });
                                     egui_primary_down = false;
+                                    egui_ctx.stop_dragging();
+                                } else if os_primary_released
+                                    && !frame_has_primary_press
+                                    && egui_ctx.dragged_id().is_some()
+                                {
+                                    egui_ctx.stop_dragging();
                                 }
                                 egui_force_primary_release = false;
                                 egui_ctx.begin_pass(input);
