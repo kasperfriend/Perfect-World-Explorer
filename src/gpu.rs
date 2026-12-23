@@ -8325,11 +8325,8 @@ impl Renderer {
                 );
                 refracted.fog_range = pass_fog.range();
                 refracted.fog_color = pass_fog.color4();
-                self.queue.write_buffer(
-                    &self.reflected_uniform,
-                    0,
-                    bytemuck::bytes_of(&refracted),
-                );
+                self.queue
+                    .write_buffer(&self.reflected_uniform, 0, bytemuck::bytes_of(&refracted));
                 let water_is_srgb = self.water.is_srgb();
                 let linear = |x: f32| -> f64 {
                     let x = x.clamp(0., 1.);
@@ -10728,6 +10725,7 @@ pub fn run(
     let mut captured = false;
     let mut egui_primary_down = false;
     let mut egui_force_primary_release = false;
+    let mut egui_needs_release_flush = false;
     // On Windows, the renderer is a child HWND and Winit's active/focused
     // state does not reliably represent the persistent top-level host.
     #[cfg(windows)]
@@ -12977,6 +12975,7 @@ pub fn run(
                                 }
                                 let mut input = egui_state.take_egui_input(&window);
                                 let mut frame_has_primary_press = false;
+                                let mut frame_has_primary_release = false;
                                 let mut last_event_pos = None;
                                 for ev in &input.events {
                                     match ev {
@@ -12994,6 +12993,10 @@ pub fn run(
                                             if *pressed {
                                                 frame_has_primary_press = true;
                                                 egui_force_primary_release = false;
+                                                egui_needs_release_flush = true;
+                                            } else {
+                                                frame_has_primary_release = true;
+                                                egui_needs_release_flush = false;
                                             }
                                         }
                                         _ => {}
@@ -13006,10 +13009,14 @@ pub fn run(
                                 let ctx_primary_down = egui_ctx.input(|i| {
                                     i.pointer.button_down(egui::PointerButton::Primary)
                                 });
-                                if (egui_force_primary_release
-                                    || (os_primary_released && !frame_has_primary_press))
-                                    && (ctx_primary_down || egui_primary_down)
-                                {
+                                let should_flush_release = egui_force_primary_release
+                                    || (os_primary_released
+                                        && !frame_has_primary_press
+                                        && !frame_has_primary_release
+                                        && (ctx_primary_down
+                                            || egui_primary_down
+                                            || egui_needs_release_flush));
+                                if should_flush_release {
                                     let (pos, modifiers) = egui_ctx.input(|i| {
                                         (
                                             last_event_pos
@@ -13025,6 +13032,7 @@ pub fn run(
                                         modifiers,
                                     });
                                     egui_primary_down = false;
+                                    egui_needs_release_flush = false;
                                     egui_ctx.stop_dragging();
                                 } else if os_primary_released
                                     && !frame_has_primary_press
