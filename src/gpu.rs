@@ -10596,6 +10596,7 @@ pub fn run(
         style.interaction.selectable_labels = true;
         style.interaction.multi_widget_text_select = false;
     });
+    egui_ctx.plugin_or_default::<egui::text_selection::LabelSelectionState>();
     let mut egui_tessellation_cache = EguiTessellationCache::default();
     // The interface is drawn with egui's built-in Latin faces, and a zone name,
     // an item name or a message straight out of the client is Chinese. Without
@@ -13009,13 +13010,17 @@ pub fn run(
                                 let ctx_primary_down = egui_ctx.input(|i| {
                                     i.pointer.button_down(egui::PointerButton::Primary)
                                 });
+                                let label_selection_active = egui_ctx
+                                    .plugin_opt::<egui::text_selection::LabelSelectionState>()
+                                    .is_some_and(|p| p.lock().has_selection());
                                 let should_flush_release = egui_force_primary_release
                                     || (os_primary_released
                                         && !frame_has_primary_press
                                         && !frame_has_primary_release
                                         && (ctx_primary_down
                                             || egui_primary_down
-                                            || egui_needs_release_flush));
+                                            || egui_needs_release_flush
+                                            || label_selection_active));
                                 if should_flush_release {
                                     let (pos, modifiers) = egui_ctx.input(|i| {
                                         (
