@@ -269,6 +269,7 @@ pub struct Draw {
     instance_culling_enabled: std::cell::Cell<bool>,
     /// Last submitted transforms; static instance groups upload only on change.
     instance_cache: std::cell::RefCell<Vec<raster::InstanceData>>,
+    instance_cull_bounds_cache: std::cell::RefCell<Vec<[u32; 4]>>,
     /// Reused uniform payloads avoid per-frame allocations on camera turns.
     constant_scratch: std::cell::RefCell<Vec<raster::Params>>,
     /// Exact Frame key per view ring slot; immutable Draw materials need no rebuild on a hit.
@@ -1038,6 +1039,9 @@ impl Draw {
             instance_cull_mesh_count,
             instance_culling_enabled: std::cell::Cell::new(false),
             instance_cache: std::cell::RefCell::new(Vec::with_capacity(
+                raster::InstanceData::CAPACITY,
+            )),
+            instance_cull_bounds_cache: std::cell::RefCell::new(Vec::with_capacity(
                 raster::InstanceData::CAPACITY,
             )),
             constant_scratch: std::cell::RefCell::new(Vec::with_capacity(prepared.len())),
@@ -2034,7 +2038,18 @@ impl Draw {
         {
             return Err("static model instance culling bounds are incomplete or invalid".into());
         }
-        queue.write_buffer(&self.instance_cull_bounds, 0, bytemuck::cast_slice(bounds));
+        let mut cached_bounds = self.instance_cull_bounds_cache.borrow_mut();
+        let bounds_unchanged = cached_bounds.len() == bounds.len()
+            && cached_bounds
+                .iter()
+                .zip(bounds)
+                .all(|(cached, next)| *cached == next.sphere.map(f32::to_bits));
+        if !bounds_unchanged {
+            queue.write_buffer(&self.instance_cull_bounds, 0, bytemuck::cast_slice(bounds));
+            cached_bounds.clear();
+            cached_bounds.extend(bounds.iter().map(|next| next.sphere.map(f32::to_bits)));
+        }
+        drop(cached_bounds);
         let params = raster::InstanceCullParams {
             planes: *frustum,
             counts: [instance_count as u32, self.instance_cull_mesh_count, 0, 0],

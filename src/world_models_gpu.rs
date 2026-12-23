@@ -165,6 +165,25 @@ pub(crate) fn persistent_worker_count(work_items: usize) -> usize {
         .max(1)
 }
 
+/// Effect emitters are often few in number (e.g. 4-16 active roots) while
+/// producing tens of thousands of quads; use finer scheduling so heavy scenes
+/// spread across workers instead of stalling on one core.
+pub(crate) fn effect_worker_count(work_items: usize) -> usize {
+    if work_items < 2 {
+        return 1;
+    }
+    let pool_size = PersistentWorkerPool::shared().senders.len();
+    if pool_size <= 1 {
+        return 1;
+    }
+    let chunk = if work_items <= 32 {
+        1
+    } else {
+        PERSISTENT_WORK_CHUNK
+    };
+    work_items.div_ceil(chunk).min(pool_size).max(1)
+}
+
 pub(crate) fn run_persistent_tasks(context: usize, task: PersistentTask, workers: usize) {
     let pool = PersistentWorkerPool::shared();
     let workers = workers.min(pool.senders.len());

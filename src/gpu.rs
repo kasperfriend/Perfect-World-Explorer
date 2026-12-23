@@ -11891,7 +11891,7 @@ pub fn run(
                     // The first page is always allowed to make progress; raise
                     // PW_WORLD_UPLOAD_BUDGET_MS on machines prioritizing preload speed.
                     let effective_upload_budget_ms = if world_upload_budget_setting.is_none() {
-                        32
+                        4
                     } else {
                         world_upload_budget_ms
                     };
