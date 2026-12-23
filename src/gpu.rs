@@ -396,6 +396,7 @@ fn scissor_frustum(matrix: Mat4, ndc_rect: [f32; 4]) -> [[f32; 4]; 6] {
     )
 }
 
+#[allow(dead_code)]
 fn scale_water_scissor(
     scissor: Option<[u32; 4]>,
     source: (u32, u32),
@@ -418,6 +419,7 @@ fn scale_water_scissor(
     Some([x0 as u32, y0 as u32, (x1 - x0) as u32, (y1 - y0) as u32])
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn water_view_scissor(
     matrix: Mat4,
     w: u32,
@@ -8219,7 +8221,7 @@ impl Renderer {
         // displaces by the full decoded X/Z normal vector times `edge² * 0.25`.
         // normal_extent measures that vector length (up to sqrt(2)); the extra
         // 0.01 covers the linear-filter footprint at the scissor boundary.
-        let water_margin = (0.25 * self.water.normal_extent() + 0.01).clamp(0.02, 0.37);
+        let _water_margin = (0.25 * self.water.normal_extent() + 0.01).clamp(0.02, 0.37);
         // One main pass, then a mirror and a refraction pass per non-simple plane
         // below. Nothing here is duplicated work to remove — a mirror is a mirror
         // — but the count is what decides how much world the frame rasterises, so
@@ -8285,8 +8287,7 @@ impl Renderer {
             // water surface reads their output by screen UV displaced by at most
             // a quarter. Everything outside this rectangle is shaded today and
             // read by nobody.
-            let refraction_scissor =
-                water_view_scissor(matrix, w, h, batch.bounds, plane, water_margin);
+            let refraction_scissor: Option<[u32; 4]> = None;
             let refraction_frustum = water_scissor_ndc_rect((w, h), refraction_scissor)
                 .map(|rect| scissor_frustum(matrix, rect))
                 .unwrap_or(frustum);
@@ -8623,11 +8624,7 @@ impl Renderer {
             self.queue
                 .write_buffer(&self.reflected_uniform, 0, bytemuck::bytes_of(&reflected));
             let reflection_extent = self.water.reflection_extent();
-            let reflection_scissor = scale_water_scissor(
-                water_view_scissor(matrix * flip, w, h, batch.bounds, plane, water_margin),
-                (w, h),
-                reflection_extent,
-            );
+            let reflection_scissor: Option<[u32; 4]> = None;
             let reflection_frustum = water_scissor_ndc_rect(reflection_extent, reflection_scissor)
                 .map(|rect| scissor_frustum(matrix * flip, rect))
                 .unwrap_or(reflected_frustum);
@@ -10588,10 +10585,10 @@ pub fn run(
     let mut element_dir = t.element.clone();
     let (mut request_tx, mut result_rx) = start_world_streamer(t, vegetation_authored_mips)?;
     let egui_ctx = egui::Context::default();
-    // Keep individual labels and TextEdit inputs selectable/copyable while
-    // disabling egui's glitchy cross-widget drag selection.
+    // Prevent stuck drag-text-selection across static labels/headings while
+    // keeping TextEdit inputs fully selectable and copyable.
     egui_ctx.all_styles_mut(|style| {
-        style.interaction.selectable_labels = true;
+        style.interaction.selectable_labels = false;
         style.interaction.multi_widget_text_select = false;
     });
     let mut egui_tessellation_cache = EguiTessellationCache::default();
