@@ -8243,11 +8243,10 @@ impl Renderer {
             && !camera.world_effects
             && !self.modules.walker_active()
             && !self.modules.populator_active();
-        let reflection_cache_matches = reflection_scene_is_static
+        let _reflection_cache_matches = reflection_scene_is_static
             && self.reflection_cached_view == Some(reflection_view_key)
             && self.reflection_cached_plane == reflection_plane_key;
-        let skip_reflection_update =
-            reflection_cache_matches && self.reflection_frame_index % 2 == 0;
+        let skip_reflection_update = false;
         if !reflection_scene_is_static {
             self.reflection_cached_view = None;
             self.reflection_cached_plane = None;
@@ -8370,7 +8369,7 @@ impl Renderer {
                     batch_idx + 1,
                     true,
                     None,
-                    Some((matrix.to_cols_array_2d(), w, h)),
+                    None,
                 );
                 self.draw_opaque(
                     &mut re,
@@ -8453,7 +8452,7 @@ impl Renderer {
                     batch_idx + 1,
                     true,
                     None,
-                    Some((matrix.to_cols_array_2d(), w, h)),
+                    None,
                 );
                 self.draw_opaque(
                     &mut re,
@@ -8661,11 +8660,7 @@ impl Renderer {
                 batch_idx + 1,
                 true,
                 None,
-                Some((
-                    (matrix * flip).to_cols_array_2d(),
-                    reflection_extent.0,
-                    reflection_extent.1,
-                )),
+                None,
             );
             self.draw_opaque(
                 &mut e,
@@ -9245,6 +9240,18 @@ fn camera_motion_allowed(
     loading: bool,
 ) -> bool {
     normal_input_allowed(window_focused, menu_open, loading) && captured
+}
+
+/// Query the OS primary mouse button state on Windows so egui never stays
+/// stuck selecting or dragging if a child HWND misses a WM_LBUTTONUP event.
+#[cfg(windows)]
+fn primary_mouse_button_held() -> bool {
+    const VK_LBUTTON: i32 = 0x01;
+    extern "system" {
+        fn GetAsyncKeyState(v_key: i32) -> i16;
+    }
+    // SAFETY: GetAsyncKeyState reads the virtual key state without memory side effects.
+    (unsafe { GetAsyncKeyState(VK_LBUTTON) } as u16 & 0x8000) != 0
 }
 
 /// Capture or release the pointer for the renderer. Windows needs the host's
@@ -10585,10 +10592,11 @@ pub fn run(
     let mut element_dir = t.element.clone();
     let (mut request_tx, mut result_rx) = start_world_streamer(t, vegetation_authored_mips)?;
     let egui_ctx = egui::Context::default();
-    // Prevent stuck drag-text-selection across static labels/headings while
-    // keeping TextEdit inputs fully selectable and copyable.
+    // Keep individual labels and TextEdit inputs selectable/copyable while
+    // disabling egui 0.38's cross-widget drag selection. Any missed button-up
+    // event is cleared before `egui_ctx.begin_pass`.
     egui_ctx.all_styles_mut(|style| {
-        style.interaction.selectable_labels = false;
+        style.interaction.selectable_labels = true;
         style.interaction.multi_widget_text_select = false;
     });
     let mut egui_tessellation_cache = EguiTessellationCache::default();
@@ -10718,6 +10726,8 @@ pub fn run(
     let mut streaming = false;
     let mut keys = HashSet::new();
     let mut captured = false;
+    let mut egui_primary_down = false;
+    let mut egui_force_primary_release = false;
     // On Windows, the renderer is a child HWND and Winit's active/focused
     // state does not reliably represent the persistent top-level host.
     #[cfg(windows)]
@@ -10820,6 +10830,9 @@ pub fn run(
                             eprintln!("Right-click menu: {:?}", menu_page);
                         }
                     }
+                    if egui_primary_down {
+                        egui_force_primary_release = true;
+                    }
                     return;
                 }
                 if let WindowEvent::KeyboardInput {ref event,..}=event {
@@ -10827,6 +10840,9 @@ pub fn run(
                         menu_page=menu_page.escape();keys.clear();
                         if captured {let _=set_cursor_capture(&window,host_window,false);captured=false;}
                         if input_debug() {eprintln!("Escape menu: {:?}",menu_page);}
+                        if egui_primary_down {
+                            egui_force_primary_release = true;
+                        }
                         return;
                     }
                 }
@@ -10846,6 +10862,9 @@ pub fn run(
                         menu_page=if menu_page==MenuPage::WorldMap {MenuPage::Closed} else {MenuPage::WorldMap};
                         keys.clear(); map_refresh=Instant::now()-std::time::Duration::from_secs(10);
                         if captured {let _=set_cursor_capture(&window,host_window,false);captured=false;}
+                        if egui_primary_down {
+                            egui_force_primary_release = true;
+                        }
                         return;
                     }
                 }
@@ -10864,6 +10883,24 @@ pub fn run(
                     }
                 } else {
                     keys.clear();
+                }
+                match &event {
+                    WindowEvent::MouseInput {
+                        button: MouseButton::Left,
+                        state,
+                        ..
+                    } => {
+                        egui_primary_down = *state == ElementState::Pressed;
+                        if egui_primary_down {
+                            egui_force_primary_release = false;
+                        }
+                    }
+                    WindowEvent::CursorLeft { .. } | WindowEvent::Focused(false) => {
+                        if egui_primary_down {
+                            egui_force_primary_release = true;
+                        }
+                    }
+                    _ => {}
                 }
                 // egui must receive focus changes even while the menu is closed;
                 // otherwise it believes the window is unfocused and ignores clicks.
@@ -12938,7 +12975,53 @@ pub fn run(
                                     crate::modules::install_interface_font(&egui_ctx);
                                     ui_fonts_installed = true;
                                 }
-                                let input=egui_state.take_egui_input(&window);
+                                let mut input = egui_state.take_egui_input(&window);
+                                let mut frame_has_primary_press = false;
+                                let mut last_event_pos = None;
+                                for ev in &input.events {
+                                    match ev {
+                                        egui::Event::PointerMoved(pos) => {
+                                            last_event_pos = Some(*pos);
+                                        }
+                                        egui::Event::PointerButton {
+                                            pos,
+                                            button: egui::PointerButton::Primary,
+                                            pressed,
+                                            ..
+                                        } => {
+                                            last_event_pos = Some(*pos);
+                                            egui_primary_down = *pressed;
+                                            if *pressed {
+                                                frame_has_primary_press = true;
+                                                egui_force_primary_release = false;
+                                            }
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                                #[cfg(windows)]
+                                let os_primary_released = !primary_mouse_button_held();
+                                #[cfg(not(windows))]
+                                let os_primary_released = false;
+                                let ctx_primary_down = egui_ctx.input(|i| {
+                                    i.pointer.button_down(egui::PointerButton::Primary)
+                                });
+                                if (egui_force_primary_release
+                                    || (os_primary_released && !frame_has_primary_press))
+                                    && (ctx_primary_down || egui_primary_down)
+                                {
+                                    let pos = last_event_pos
+                                        .or_else(|| egui_ctx.input(|i| i.pointer.latest_pos()))
+                                        .unwrap_or(egui::Pos2::ZERO);
+                                    input.events.push(egui::Event::PointerButton {
+                                        pos,
+                                        button: egui::PointerButton::Primary,
+                                        pressed: false,
+                                        modifiers: input.modifiers,
+                                    });
+                                    egui_primary_down = false;
+                                }
+                                egui_force_primary_release = false;
                                 egui_ctx.begin_pass(input);
                                 let ctx = &egui_ctx;
                                 {
