@@ -10590,8 +10590,8 @@ pub fn run(
     let (mut request_tx, mut result_rx) = start_world_streamer(t, vegetation_authored_mips)?;
     let egui_ctx = egui::Context::default();
     // Keep individual labels and TextEdit inputs selectable/copyable while
-    // disabling egui 0.38's cross-widget drag selection. Any missed button-up
-    // event is cleared before `egui_ctx.begin_pass`.
+    // disabling egui 0.38's cross-widget drag selection. Frame UI runs through
+    // `egui_ctx.run_ui` so `LabelSelectionState` lifecycle hooks execute.
     egui_ctx.all_styles_mut(|style| {
         style.interaction.selectable_labels = true;
         style.interaction.multi_widget_text_select = false;
@@ -13041,9 +13041,9 @@ pub fn run(
                                     egui_ctx.stop_dragging();
                                 }
                                 egui_force_primary_release = false;
-                                egui_ctx.begin_pass(input);
-                                let ctx = &egui_ctx;
-                                {
+                                let mut skipped_world_loading = false;
+                                let output = egui_ctx.run_ui(input, |ui| {
+                                    let ctx = ui.ctx();
                                     // A replacement-process handoff leaves this
                                     // window alive but completely non-interactive.
                                     // Recovery events are polled by the event loop,
@@ -13099,6 +13099,7 @@ pub fn run(
                                                         });
                                                 });
                                         }
+                                        skipped_world_loading = true;
                                         return;
                                     }
                                     // Clone the message before the window closure: the
@@ -13526,8 +13527,10 @@ if settings.upscaling!=crate::UpscaleMethod::Off || settings.frame_generation!=c
                                         );
                                     }
                                     if settings.show_zone_entry {if let Some((name,started))=&zone_banner {let elapsed=started.elapsed().as_secs_f32();if elapsed<4. {let alpha=(elapsed.min(4.-elapsed)*2.).clamp(0.,1.);egui::Area::new(egui::Id::new("zone-entry")).anchor(egui::Align2::CENTER_TOP,egui::vec2(0.,65.)).interactable(false).show(ctx,|ui|{ui.label(egui::RichText::new(format!("Entering {name}")).size(24.).color(egui::Color32::from_white_alpha((alpha*255.) as u8)));});}}}
+                                });
+                                if skipped_world_loading {
+                                    return;
                                 }
-                                let output = egui_ctx.end_pass();
                                 egui_state.handle_platform_output(&window,output.platform_output);
                                 let jobs=egui_tessellation_cache.get_or_tessellate(&egui_ctx,output.shapes,output.pixels_per_point,[config.width,config.height],!output.textures_delta.set.is_empty() || !output.textures_delta.free.is_empty());
                                 let screen=egui_wgpu::ScreenDescriptor{size_in_pixels:[config.width,config.height],pixels_per_point:output.pixels_per_point};
