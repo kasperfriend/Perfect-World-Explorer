@@ -13010,14 +13010,19 @@ pub fn run(
                                     || (os_primary_released && !frame_has_primary_press))
                                     && (ctx_primary_down || egui_primary_down)
                                 {
-                                    let pos = last_event_pos
-                                        .or_else(|| egui_ctx.input(|i| i.pointer.latest_pos()))
-                                        .unwrap_or(egui::Pos2::ZERO);
+                                    let (pos, modifiers) = egui_ctx.input(|i| {
+                                        (
+                                            last_event_pos
+                                                .or_else(|| i.pointer.latest_pos())
+                                                .unwrap_or(egui::Pos2::ZERO),
+                                            i.modifiers,
+                                        )
+                                    });
                                     input.events.push(egui::Event::PointerButton {
                                         pos,
                                         button: egui::PointerButton::Primary,
                                         pressed: false,
-                                        modifiers: input.modifiers,
+                                        modifiers,
                                     });
                                     egui_primary_down = false;
                                 }
