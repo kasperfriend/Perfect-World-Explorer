@@ -234,7 +234,7 @@ struct DrawOrder {
 
 /// How many distinct (layer, state, texture) groups are cached before the pass
 /// drops them all. Retail roots reuse a few hundred at most.
-const BUCKET_CACHE_LIMIT: usize = 1024;
+const BUCKET_CACHE_LIMIT: usize = 4096;
 
 pub struct Draw {
     device_format: wgpu::TextureFormat,
@@ -256,6 +256,8 @@ pub struct Draw {
     pipelines: Vec<(PipelineKey, wgpu::RenderPipeline)>,
     pipeline_indices: FastMap<PipelineKey, usize>,
     textures: FastMap<u32, TextureEntry>,
+    /// Texture IDs that failed to load or upload; skip retrying disk/PCK I/O every frame.
+    failed_textures: ahash::AHashSet<u32>,
     /// Paths are resolved only once per process-wide texture ID, never per quad.
     texture_paths: Vec<String>,
     buckets: Vec<(BucketKey, Bucket)>,
@@ -587,6 +589,7 @@ impl Draw {
             pipelines: Vec::new(),
             pipeline_indices: FastMap::default(),
             textures: FastMap::default(),
+            failed_textures: ahash::AHashSet::default(),
             texture_paths: Vec::new(),
             buckets: Vec::new(),
             bucket_indices: FastMap::default(),
@@ -785,7 +788,10 @@ impl Draw {
         groups.clear();
         self.quad_upload.clear();
         self.mesh_upload.clear();
-        self.quad_next.resize(quads.len(), usize::MAX);
+        if self.quad_next.len() < quads.len() {
+            self.quad_next.resize(quads.len(), usize::MAX);
+        }
+        #[cfg(debug_assertions)]
         self.quad_next[..quads.len()].fill(usize::MAX);
         self.scratch_index.clear();
 
@@ -928,13 +934,17 @@ impl Draw {
 
         for group in &groups {
             let key = &group.key;
-            let texture_path = self
-                .texture_paths
-                .get(key.texture as usize)
-                .filter(|path| !path.is_empty())
-                .cloned()
-                .ok_or_else(|| format!("effect bucket has unknown texture ID {}", key.texture))?;
-            if !self.textures.contains_key(&key.texture) {
+            if !self.textures.contains_key(&key.texture)
+                && !self.failed_textures.contains(&key.texture)
+            {
+                let texture_path = self
+                    .texture_paths
+                    .get(key.texture as usize)
+                    .filter(|path| !path.is_empty())
+                    .cloned()
+                    .ok_or_else(|| {
+                        format!("effect bucket has unknown texture ID {}", key.texture)
+                    })?;
                 match read(&texture_path) {
                     Ok(bytes) => match model_texture_gpu::upload(
                         device,
@@ -954,11 +964,17 @@ impl Draw {
                                 },
                             );
                         }
-                        Err(error) => self.note_failure(&texture_path, &error),
+                        Err(error) => {
+                            self.failed_textures.insert(key.texture);
+                            self.note_failure(&texture_path, &error);
+                        }
                     },
                     // Missing textures retain the original draw and bind the white
                     // stand-in, rather than deleting the whole element.
-                    Err(error) => self.note_failure(&texture_path, &error),
+                    Err(error) => {
+                        self.failed_textures.insert(key.texture);
+                        self.note_failure(&texture_path, &error);
+                    }
                 }
             }
             let (entry, loaded) = match self.textures.get(&key.texture) {
@@ -1141,7 +1157,14 @@ impl Draw {
     }
 
     pub fn draw<'a>(&'a self, pass: &mut wgpu::RenderPass<'a>) {
+        if self.order.is_empty() {
+            return;
+        }
         let mut last_pipeline = None;
+        let mut mesh_vb_bound = false;
+        // The pipeline layout declares both groups for every entry point, and
+        // group 1 (compact quad storage buffer) is invariant across the pass.
+        pass.set_bind_group(1, &self.quad_binding, &[]);
         for draw in &self.order {
             let Some((_, bucket)) = self.buckets.get(draw.bucket_index) else {
                 continue;
@@ -1154,13 +1177,13 @@ impl Draw {
                 last_pipeline = Some(draw.pipeline_key);
             }
             pass.set_bind_group(0, &bucket.binding, &[]);
-            // The pipeline layout declares both groups for every entry point, so
-            // wgpu 30 requires group 1 even on the mesh path that does not read it.
-            pass.set_bind_group(1, &self.quad_binding, &[]);
             if draw.pull {
                 pass.draw(0..6, draw.first..draw.first + draw.count);
             } else {
-                pass.set_vertex_buffer(0, self.mesh_buffer.slice(..));
+                if !mesh_vb_bound {
+                    pass.set_vertex_buffer(0, self.mesh_buffer.slice(..));
+                    mesh_vb_bound = true;
+                }
                 pass.draw(draw.first..draw.first + draw.count, 0..1);
             }
         }

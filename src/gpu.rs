@@ -221,8 +221,8 @@ impl FrameSnapshot {
 /// exactly the same clipped shapes. The UI still runs every frame (so input,
 /// animation and game-state changes are observed), but static menus and HUD
 /// geometry do not need to be tessellated repeatedly.
-const EGUI_MISS_BYPASS_AFTER: u8 = 30;
-const EGUI_MISS_BYPASS_FRAMES: u8 = 60;
+const EGUI_MISS_BYPASS_AFTER: u8 = 4;
+const EGUI_MISS_BYPASS_FRAMES: u8 = 120;
 
 #[derive(Default)]
 struct EguiTessellationCache {
@@ -8243,10 +8243,10 @@ impl Renderer {
             && !camera.world_effects
             && !self.modules.walker_active()
             && !self.modules.populator_active();
-        let _reflection_cache_matches = reflection_scene_is_static
+        let reflection_cache_matches = reflection_scene_is_static
             && self.reflection_cached_view == Some(reflection_view_key)
             && self.reflection_cached_plane == reflection_plane_key;
-        let skip_reflection_update = false;
+        let skip_reflection_update = reflection_cache_matches;
         if !reflection_scene_is_static {
             self.reflection_cached_view = None;
             self.reflection_cached_plane = None;
