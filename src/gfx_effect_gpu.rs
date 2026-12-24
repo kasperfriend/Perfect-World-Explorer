@@ -787,6 +787,9 @@ impl Draw {
         // The previous update returns only empty groups to this scratch vector.
         groups.clear();
         self.quad_upload.clear();
+        if self.quad_upload.capacity() < quads.len() {
+            self.quad_upload.reserve(quads.len() - self.quad_upload.capacity());
+        }
         self.mesh_upload.clear();
         if self.quad_next.len() < quads.len() {
             self.quad_next.resize(quads.len(), usize::MAX);
@@ -916,10 +919,12 @@ impl Draw {
                     .then_with(|| a.tile.cmp(&b.tile))
             });
         }
-        self.group_order_keys.clear();
-        self.group_order_keys.reserve(groups.len());
-        self.group_order_keys
-            .extend(groups.iter().map(|group| group.key.clone()));
+        if !order_is_unchanged {
+            self.group_order_keys.clear();
+            self.group_order_keys.reserve(groups.len());
+            self.group_order_keys
+                .extend(groups.iter().map(|group| group.key.clone()));
+        }
 
         let segment_count = groups
             .iter()

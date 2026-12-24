@@ -3806,7 +3806,9 @@ impl World {
             instanced_members,
             preupdated_slots,
         );
-        instance_candidates.sort_unstable();
+        if instance_candidates.len() >= 2 {
+            instance_candidates.sort_unstable();
+        }
         let mut start = 0;
         while start < instance_candidates.len() {
             let batch_key = (
