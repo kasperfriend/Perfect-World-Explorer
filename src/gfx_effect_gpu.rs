@@ -60,28 +60,45 @@ struct Vertex {
 
 /// One compact storage record per sprite quad. The shader pulls the six
 /// vertices in the client's exact [0, 1, 3, 0, 3, 2] order.
+#[inline]
+fn pack_rgba8unorm(c: [f32; 4]) -> u32 {
+    let r = (c[0].clamp(0.0, 1.0) * 255.0 + 0.5) as u32;
+    let g = (c[1].clamp(0.0, 1.0) * 255.0 + 0.5) as u32;
+    let b = (c[2].clamp(0.0, 1.0) * 255.0 + 0.5) as u32;
+    let a = (c[3].clamp(0.0, 1.0) * 255.0 + 0.5) as u32;
+    r | (g << 8) | (b << 16) | (a << 24)
+}
+
 #[repr(C, align(16))]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 struct QuadRecord {
+    /// World positions in `.xyz`; `positions[0].w` packs the fog flag.
     positions: [[f32; 4]; 4],
     uvs: [[f32; 2]; 4],
-    colors: [[f32; 4]; 4],
-    fog: [f32; 4],
+    /// Corner RGBA colours packed as RGBA8 unorm (matches `unpack4x8unorm`).
+    colors: [u32; 4],
 }
 
 impl From<&EffectQuad> for QuadRecord {
     fn from(quad: &EffectQuad) -> Self {
         let fog = if quad.destination_blend == 2 { 2. } else { 1. };
+        let mut positions = quad
+            .positions
+            .map(|position| [position[0], position[1], position[2], 0.]);
+        positions[0][3] = fog;
+        let colors = match quad.vertex_colors {
+            Some(c) => [
+                pack_rgba8unorm(c[0]),
+                pack_rgba8unorm(c[1]),
+                pack_rgba8unorm(c[2]),
+                pack_rgba8unorm(c[3]),
+            ],
+            None => [pack_rgba8unorm(quad.color); 4],
+        };
         Self {
-            positions: quad
-                .positions
-                .map(|position| [position[0], position[1], position[2], 1.]),
+            positions,
             uvs: quad.uv,
-            colors: std::array::from_fn(|corner| {
-                quad.vertex_colors
-                    .map_or(quad.color, |colors| colors[corner])
-            }),
-            fog: [fog, 0., 0., 0.],
+            colors,
         }
     }
 }
@@ -1053,7 +1070,6 @@ impl Draw {
                 let (first, count) = match segment {
                     GroupSegment::Quads { first, count, .. } => {
                         let first_upload = self.quad_upload.len() as u32;
-                        self.quad_upload.reserve(*count);
                         let mut quad_index = *first;
                         for record_index in 0..*count {
                             let quad = &quads[quad_index];
@@ -1381,8 +1397,8 @@ struct Params { matrix:mat4x4<f32>, clip_plane:vec4<f32>, camera:vec4<f32>, ligh
 // Keep the storage binding flat. Naga/wgpu 0.19 requires dynamic indices
 // to address the runtime-sized storage array itself; dynamically indexing a
 // fixed-size array nested inside a storage struct is rejected by validation.
-// Each CPU QuadRecord is exactly eleven vec4 words: four positions, two packed
-// UV pairs, four colours and one fog word.
+// Each CPU QuadRecord is exactly seven vec4 words: four positions (with fog
+// packed in word 0 `.w`), two packed UV pairs, and one word of four RGBA8 colours.
 @group(1) @binding(0) var<storage,read> quad_words:array<vec4<f32>>;
 struct Input {
  @location(0) position:vec3<f32>,
@@ -1433,12 +1449,12 @@ fn quad_corner(vertex_index:u32)->u32 {
 }
 @vertex fn vs_quad(@builtin(vertex_index) vertex_index:u32,@builtin(instance_index) instance_index:u32)->Output {
  let corner=quad_corner(vertex_index);
- let base=instance_index*11u;
+ let base=instance_index*7u;
  let position=quad_words[base+corner].xyz;
  let uv_pair=quad_words[base+4u+(corner/2u)];
  let uv=select(uv_pair.xy,uv_pair.zw,(corner%2u)==1u);
- let colour=quad_words[base+6u+corner];
- let fog=quad_words[base+10u].x;
+ let colour=unpack4x8unorm(bitcast<u32>(quad_words[base+6u][corner]));
+ let fog=quad_words[base].w;
  var o:Output;
  o.position=p.matrix*vec4<f32>(position,1.);
  o.world=position;

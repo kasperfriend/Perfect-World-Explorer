@@ -222,7 +222,7 @@ impl FrameSnapshot {
 /// animation and game-state changes are observed), but static menus and HUD
 /// geometry do not need to be tessellated repeatedly.
 const EGUI_MISS_BYPASS_AFTER: u8 = 4;
-const EGUI_MISS_BYPASS_FRAMES: u8 = 30;
+const EGUI_MISS_BYPASS_FRAMES: u8 = 120;
 
 #[derive(Default)]
 struct EguiTessellationCache {
@@ -276,7 +276,7 @@ impl EguiTessellationCache {
             if self.consecutive_misses >= EGUI_MISS_BYPASS_AFTER {
                 let window = self.bypass_window_frames.max(EGUI_MISS_BYPASS_FRAMES);
                 self.bypass_frames_left = window;
-                self.bypass_window_frames = window.saturating_mul(2).min(60);
+                self.bypass_window_frames = window.saturating_mul(2).min(240);
                 self.consecutive_misses = 0;
             }
         } else if !bypass_compare {
@@ -2601,13 +2601,7 @@ fn build(
     let grass_atlas_key = grass_layout.value();
     let grass_atlas_changed = grass_atlas_key != grass_atlas_hint;
     let (atlas, grass_mips) = if grass_atlas_changed {
-        let used_rows = grass_copies
-            .iter()
-            .map(|(slot, _, _)| slot.y + slot.h)
-            .max()
-            .unwrap_or(1)
-            .clamp(1, ATLAS);
-        let mut atlas = vec![0u8; ATLAS * used_rows * 4];
+        let mut atlas = vec![0u8; ATLAS * ATLAS * 4];
         for (slot, texture, authored) in &grass_copies {
             let Some(img) = t.grass.textures.get(texture) else {
                 continue;
@@ -5507,9 +5501,7 @@ impl Renderer {
             if has_page_sdr {
                 if !self.world_done {
                     for page in &self.local_pages {
-                        page.draw_selected_culled(
-                            &mut p, reflected, pass_kind, frustum, true, true,
-                        );
+                        page.draw_selected_culled(&mut p, reflected, pass_kind, frustum, true, true);
                     }
                 } else {
                     let slot = crate::world_objects::GpuPage::world_view_slot(pass_kind);
@@ -8110,11 +8102,13 @@ impl Renderer {
         if let Some(queries) = gpu_timestamps {
             e.write_timestamp(queries, GPU_QUERY_SCENE_END);
         }
-        if defer_frame_submit {
-            frame_commands.push(e.finish());
-        } else {
-            self.queue.submit(Some(e.finish()));
-        }
+        // Always defer the main scene command buffer into `frame_commands` so
+        // it submits in the same driver batch as the next water pass instead of
+        // stalling STAGE_ATMOSPHERE with an extra mid-frame queue.submit().
+        // The main scene uses `self.uniform`, so subsequent writes to
+        // `self.reflected_uniform` do not alias it.
+        let _ = defer_frame_submit;
+        frame_commands.push(e.finish());
         lap(STAGE_ATMOSPHERE, &mut stage_ms, &mut lap_at);
         // Diagnostic mode for exercising window/input UI on memory-limited software GPUs.
         if ui_test() {
@@ -8437,7 +8431,8 @@ impl Renderer {
                     &self.water_far_terrain_runs,
                     &self.water_terrain_runs,
                 );
-                self.queue.submit(Some(re.finish()));
+                self.queue
+                    .submit(frame_commands.drain(..).chain(std::iter::once(re.finish())));
             } else {
                 // Client 0x7cca50 renders the sky and the scene above this
                 // water height into its refraction target, using air fog.
@@ -8559,7 +8554,8 @@ impl Renderer {
                     batch.start,
                     batch.end,
                 );
-                self.queue.submit(Some(re.finish()));
+                self.queue
+                    .submit(frame_commands.drain(..).chain(std::iter::once(re.finish())));
                 continue;
             }
             if rt_water_reflections {
