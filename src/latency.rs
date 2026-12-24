@@ -108,6 +108,7 @@ mod imp {
         frames: u64,
         /// Guards against a marker pair being delivered out of order when a
         /// frame is abandoned early (surface lost, frame generation failure).
+        frame_open: bool,
         render_open: bool,
         present_open: bool,
         version: String,
@@ -139,6 +140,7 @@ mod imp {
                 xell,
                 frame_id: 0,
                 frames: 0,
+                frame_open: false,
                 render_open: false,
                 present_open: false,
                 version,
@@ -161,6 +163,7 @@ mod imp {
         pub fn begin_frame(&mut self) {
             self.frame_id = self.frame_id.wrapping_add(1).max(1);
             self.frames += 1;
+            self.frame_open = true;
             self.render_open = false;
             self.present_open = false;
             let id = self.frame_id;
@@ -171,9 +174,32 @@ mod imp {
             self.xell.marker(id, XELL_SIMULATION_END);
         }
 
+        /// Close an open frame when swapchain acquire failed (`Lost`/`Outdated`/
+        /// `Timeout`/`Occluded`) so the current `frame_id` is never left orphaned
+        /// in XeLL's marker state machine.
+        pub fn abort_frame(&mut self) {
+            if !self.frame_open {
+                return;
+            }
+            let id = self.frame_id;
+            if !self.render_open {
+                self.xell.marker(id, XELL_RENDERSUBMIT_START);
+                self.xell.marker(id, XELL_RENDERSUBMIT_END);
+            } else {
+                self.render_submit_end();
+            }
+            if !self.present_open {
+                self.xell.marker(id, XELL_PRESENT_START);
+                self.xell.marker(id, XELL_PRESENT_END);
+            } else {
+                self.present_end();
+            }
+            self.frame_open = false;
+        }
+
         /// Before the first command list of the frame is submitted.
         pub fn render_submit_start(&mut self) {
-            if self.render_open {
+            if !self.frame_open || self.render_open {
                 return;
             }
             self.render_open = true;
@@ -194,7 +220,7 @@ mod imp {
 
         /// Immediately before `Present`.
         pub fn present_start(&mut self) {
-            if self.present_open {
+            if !self.frame_open || self.present_open {
                 return;
             }
             // A frame that never opened the submit phase (e.g. the surface was
@@ -211,6 +237,7 @@ mod imp {
                 return;
             }
             self.present_open = false;
+            self.frame_open = false;
             let id = self.frame_id;
             self.xell.marker(id, XELL_PRESENT_END);
         }
@@ -240,6 +267,8 @@ mod imp_stub {
         }
 
         pub fn begin_frame(&mut self) {}
+
+        pub fn abort_frame(&mut self) {}
 
         pub fn render_submit_start(&mut self) {}
 
