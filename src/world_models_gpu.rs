@@ -4841,7 +4841,8 @@ fn draw_one(
     let point = slot.light_cache;
     let needs_cpu_pose = upload.is_none()
         && matches!(&slot.posed, Some(Ok(posed)) if !posed.pose.has_cpu_composed_matrices());
-    if slot.pose_stale || slot.posed.is_none() || needs_cpu_pose {
+    let posed_refreshed = slot.pose_stale || slot.posed.is_none() || needs_cpu_pose;
+    if posed_refreshed {
         let (mut pose, mut meshes) = match slot.posed.take() {
             Some(Ok(previous)) => (previous.pose, previous.meshes),
             _ => (crate::skeleton_pose::Pose::default(), Vec::new()),
@@ -4902,12 +4903,15 @@ fn draw_one(
         f.point_position = point.position;
         f.attenuation = point.attenuation;
     }
-    let animation_changed = slot
-        .draw
-        .as_ref()
-        .map(|draw| draw.requires_rebuild_for_pose_animations(&posed.meshes))
-        .transpose()?
-        .unwrap_or(false);
+    let animation_changed = if posed_refreshed {
+        slot.draw
+            .as_ref()
+            .map(|draw| draw.requires_rebuild_for_pose_animations(&posed.meshes))
+            .transpose()?
+            .unwrap_or(false)
+    } else {
+        false
+    };
     if animation_changed {
         // Changing from one action clip to another changes the immutable GPU
         // keyframe stream and its SKI binding. Recreate this one retained draw;

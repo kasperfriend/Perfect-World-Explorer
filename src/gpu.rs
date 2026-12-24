@@ -5483,27 +5483,39 @@ impl Renderer {
         // never drawn twice. Order is terrain/streamed, then pages, exactly as
         // the unblended pass above — the sheet blends over the whole world
         // once, the client's visible result for a curtain.
-        p.set_pipeline(&self.shared.sdr_blend_pipeline);
-        p.set_bind_group(0, bind, &[]);
-        p.set_vertex_buffer(0, self.vertex.slice(..));
-        p.set_index_buffer(self.index.slice(..), wgpu::IndexFormat::Uint32);
-        p.draw_indexed(self.terrain_end..local_end, 0, 0..1);
-        if !self.world_done {
-            for page in &self.local_pages {
-                page.draw_selected_culled(&mut p, reflected, pass_kind, frustum, true, true);
-            }
-        }
-        if self.world_done {
+        let has_local_sdr = self.terrain_end < local_end;
+        let has_page_sdr = if self.world_done {
             let slot = crate::world_objects::GpuPage::world_view_slot(pass_kind);
-            crate::world_objects::GpuPage::draw_world_culled(
-                &self.world_pages,
-                &self.world_draw_cmds[slot],
-                &mut p,
-                reflected,
-                frustum,
-                true,
-                true,
-            );
+            self.world_draw_cmds[slot].any_sdr
+        } else {
+            self.local_pages.iter().any(|page| page.has_sdr())
+        };
+        if has_local_sdr || has_page_sdr {
+            p.set_pipeline(&self.shared.sdr_blend_pipeline);
+            if has_local_sdr {
+                p.set_bind_group(0, bind, &[]);
+                p.set_vertex_buffer(0, self.vertex.slice(..));
+                p.set_index_buffer(self.index.slice(..), wgpu::IndexFormat::Uint32);
+                p.draw_indexed(self.terrain_end..local_end, 0, 0..1);
+            }
+            if has_page_sdr {
+                if !self.world_done {
+                    for page in &self.local_pages {
+                        page.draw_selected_culled(&mut p, reflected, pass_kind, frustum, true, true);
+                    }
+                } else {
+                    let slot = crate::world_objects::GpuPage::world_view_slot(pass_kind);
+                    crate::world_objects::GpuPage::draw_world_culled(
+                        &self.world_pages,
+                        &self.world_draw_cmds[slot],
+                        &mut p,
+                        reflected,
+                        frustum,
+                        true,
+                        true,
+                    );
+                }
+            }
         }
     }
     fn draw_models(
