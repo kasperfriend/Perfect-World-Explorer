@@ -24,7 +24,7 @@
 //! count next to an explicit "no placement source" note instead of inventing
 //! coordinates.
 
-use super::patrol::Route;
+use super::patrol::{Route, Waypoint};
 use crate::modules::designer::catalog::Catalog;
 use std::{fs, path::Path};
 
@@ -146,6 +146,12 @@ pub struct Spawn {
     pub anchor: [f32; 2],
     /// Authored absolute height, or `None` when the placement says "terrain".
     pub height: Option<f32>,
+    /// Server-authored offset above the sampled terrain/floor.
+    pub height_offset: f32,
+    /// Box areas clamp their sampled Y to at least the terrain height.
+    pub clamp_height_to_terrain: bool,
+    /// Server-authored area direction. None means the source has no facing data.
+    pub direction: Option<[f32; 3]>,
     pub task_count: u16,
     /// Index into [`Population::routes`], or `None` for a standing actor. The
     /// client's own placement table carries no waypoints, so this is always
@@ -166,6 +172,9 @@ pub struct Population {
     pub routes: Vec<Route>,
     pub npc_templates: usize,
     pub monster_templates: usize,
+    pub server_npc_placements: usize,
+    pub server_monster_placements: usize,
+    pub server_unresolved_templates: usize,
     pub table_size: u32,
     pub table_timestamp: u32,
     /// Why no mob placement exists, shown verbatim in the settings window.
@@ -229,6 +238,9 @@ impl Population {
                 model: npc.model.clone(),
                 anchor: [entry.x as f32, entry.z as f32],
                 height: (entry.height > 0).then_some(entry.height as f32),
+                height_offset: 0.0,
+                clamp_height_to_terrain: false,
+                direction: None,
                 task_count: entry.task_count,
                 route: None,
             });
@@ -249,16 +261,190 @@ impl Population {
             routes: Vec::new(),
             npc_templates: catalog.npcs.len(),
             monster_templates: catalog.monsters.len(),
+            server_npc_placements: 0,
+            server_monster_placements: 0,
+            server_unresolved_templates: 0,
             table_size: table.declared_size,
             table_timestamp: table.timestamp,
-            mob_placement: "MONSTER_ESSENCE templates are loaded, but mob placement is \
-                            server-authoritative: the client ships no npcgen.data. Point the \
-                            module at a server gamedata/npcgen.data to populate mobs."
+            mob_placement: "Client task-NPC placements are active. Select or import a server \
+                            placement release in Populator settings to add authoritative NPC \
+                            and monster locations."
                 .to_string(),
             route_source: "no patrol route exists in the client data; routes arrive with the \
                            server npcgen.data"
                 .to_string(),
         }
+    }
+
+    /// Load the selected converted server dataset on top of the client's own
+    /// task-NPC placements. The selected release directory is explicit; no
+    /// fallback to another server version is ever attempted.
+    pub fn open_with_server(
+        element: &Path,
+        map_dir: &Path,
+        release_dir: Option<&Path>,
+    ) -> Result<Self, String> {
+        let mut population = Self::open(element)?;
+        let Some(release_dir) = release_dir else {
+            return Ok(population);
+        };
+        let map_id = map_dir
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or_else(|| format!("cannot determine map id from {}", map_dir.display()))?;
+        let Some(placement_file) = super::server_import::converted_map_file(release_dir, map_id)
+        else {
+            population.mob_placement = format!(
+                "Selected placement release has no converted map {}; client placements remain active.",
+                map_id
+            );
+            return Ok(population);
+        };
+        let elements_path = element.join("data/elements.data");
+        let bytes = fs::read(&elements_path)
+            .map_err(|error| format!("{}: {error}", elements_path.display()))?;
+        let catalog = Catalog::parse_v27(&bytes)
+            .map_err(|error| format!("{}: {error}", elements_path.display()))?;
+        let (npcgen_version, imported, imported_routes) =
+            super::server_import::read_map(&placement_file)?;
+        let mut route_indices = std::collections::HashMap::<(i32, i32), usize>::new();
+        let mut unresolved = 0usize;
+        let mut server_npc_placements = 0usize;
+        let mut server_monster_placements = 0usize;
+        let mut appended = 0usize;
+        let client_spawn_count = population.spawns.len();
+        let mut matched_client_spawns = std::collections::HashSet::new();
+        for record in imported {
+            let template = if record.template_id >= 10_000 {
+                catalog
+                    .npc(record.template_id)
+                    .filter(|item| item.is_spawnable())
+                    .map(|item| (TemplateKind::Npc, item.name.clone(), item.model.clone()))
+            } else {
+                catalog
+                    .monster(record.template_id)
+                    .filter(|item| item.is_spawnable())
+                    .map(|item| (TemplateKind::Monster, item.name.clone(), item.model.clone()))
+            };
+            let Some((kind, name, model)) = template else {
+                unresolved += 1;
+                continue;
+            };
+            if record.model_fingerprint == 0
+                || super::server_import::model_fingerprint(&model) != record.model_fingerprint
+            {
+                unresolved += 1;
+                continue;
+            }
+            let route = if record.path_id > 0 {
+                let key = (record.path_id, record.path_loop);
+                if let Some(index) = route_indices.get(&key).copied() {
+                    Some(index)
+                } else if let Some(points) = imported_routes.get(&record.path_id) {
+                    let mut points = points.clone();
+                    if record.path_loop == 1 && points.len() > 2 {
+                        let reverse: Vec<_> = points.iter().rev().skip(1).copied().collect();
+                        points.extend(reverse);
+                    }
+                    if points.len() >= 2 {
+                        let looping = record.path_loop != 0;
+                        let waypoints = points
+                            .into_iter()
+                            .map(|position| Waypoint {
+                                position,
+                                wait: 0.0,
+                            })
+                            .collect();
+                        let index = population.routes.len();
+                        population.routes.push(Route {
+                            waypoints,
+                            speed: 8.0,
+                            looping,
+                        });
+                        route_indices.insert(key, index);
+                        Some(index)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            match kind {
+                TemplateKind::Npc => server_npc_placements += 1,
+                TemplateKind::Monster => server_monster_placements += 1,
+            }
+            let matched_client = if kind == TemplateKind::Npc {
+                let radius = record.area_extents[0]
+                    .abs()
+                    .hypot(record.area_extents[2].abs())
+                    * 0.5
+                    + 2.0;
+                population
+                    .spawns
+                    .iter()
+                    .take(client_spawn_count)
+                    .enumerate()
+                    .filter(|(index, spawn)| {
+                        !matched_client_spawns.contains(index)
+                            && spawn.kind == TemplateKind::Npc
+                            && spawn.id == record.template_id
+                    })
+                    .map(|(index, spawn)| {
+                        let dx = spawn.anchor[0] - record.area_center[0];
+                        let dz = spawn.anchor[1] - record.area_center[2];
+                        (index, dx * dx + dz * dz)
+                    })
+                    .filter(|(_, distance2)| *distance2 <= radius * radius)
+                    .min_by(|a, b| a.1.total_cmp(&b.1))
+                    .map(|(index, _)| index)
+            } else {
+                None
+            };
+            if let Some(index) = matched_client {
+                matched_client_spawns.insert(index);
+                let existing = &mut population.spawns[index];
+                existing.anchor = [record.position[0], record.position[2]];
+                existing.height = (record.area_type == 1).then_some(record.position[1]);
+                existing.height_offset = record.ground_offset;
+                existing.clamp_height_to_terrain = record.area_type == 1;
+                existing.direction = Some(record.direction);
+                existing.route = route;
+            } else {
+                population.spawns.push(Spawn {
+                    kind,
+                    id: record.template_id,
+                    name,
+                    model,
+                    anchor: [record.position[0], record.position[2]],
+                    height: (record.area_type == 1).then_some(record.position[1]),
+                    height_offset: record.ground_offset,
+                    clamp_height_to_terrain: record.area_type == 1,
+                    direction: Some(record.direction),
+                    task_count: 0,
+                    route,
+                });
+            }
+            appended += 1;
+        }
+        population.skipped += unresolved;
+        population.server_npc_placements = server_npc_placements;
+        population.server_monster_placements = server_monster_placements;
+        population.server_unresolved_templates = unresolved;
+        population.provenance.push(format!(
+            "{}: npcgen format v{}, {} placements joined, {} unresolved templates",
+            placement_file.display(),
+            npcgen_version,
+            appended,
+            unresolved
+        ));
+        population.mob_placement = format!(
+            "Server placements from selected release: {} NPC/monster instances loaded; {} templates could not be matched to this client. Patrol routes are decoded from path.sev and attached where the referenced curve exists.",
+            appended, unresolved
+        );
+        Ok(population)
     }
 
     /// Number of real placements within `radius` of `camera`, for the status
@@ -415,6 +601,9 @@ mod tests {
             model: "models/npcs/npc/example/example.ecm".into(),
             anchor,
             height: None,
+            height_offset: 0.0,
+            clamp_height_to_terrain: false,
+            direction: None,
             task_count: 0,
             route: None,
         }
