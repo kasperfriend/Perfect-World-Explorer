@@ -222,7 +222,7 @@ impl FrameSnapshot {
 /// animation and game-state changes are observed), but static menus and HUD
 /// geometry do not need to be tessellated repeatedly.
 const EGUI_MISS_BYPASS_AFTER: u8 = 4;
-const EGUI_MISS_BYPASS_FRAMES: u8 = 120;
+const EGUI_MISS_BYPASS_FRAMES: u8 = 30;
 
 #[derive(Default)]
 struct EguiTessellationCache {
@@ -276,7 +276,7 @@ impl EguiTessellationCache {
             if self.consecutive_misses >= EGUI_MISS_BYPASS_AFTER {
                 let window = self.bypass_window_frames.max(EGUI_MISS_BYPASS_FRAMES);
                 self.bypass_frames_left = window;
-                self.bypass_window_frames = window.saturating_mul(2).min(240);
+                self.bypass_window_frames = window.saturating_mul(2).min(60);
                 self.consecutive_misses = 0;
             }
         } else if !bypass_compare {
@@ -2601,7 +2601,13 @@ fn build(
     let grass_atlas_key = grass_layout.value();
     let grass_atlas_changed = grass_atlas_key != grass_atlas_hint;
     let (atlas, grass_mips) = if grass_atlas_changed {
-        let mut atlas = vec![0u8; ATLAS * ATLAS * 4];
+        let used_rows = grass_copies
+            .iter()
+            .map(|(slot, _, _)| slot.y + slot.h)
+            .max()
+            .unwrap_or(1)
+            .clamp(1, ATLAS);
+        let mut atlas = vec![0u8; ATLAS * used_rows * 4];
         for (slot, texture, authored) in &grass_copies {
             let Some(img) = t.grass.textures.get(texture) else {
                 continue;
@@ -5501,7 +5507,9 @@ impl Renderer {
             if has_page_sdr {
                 if !self.world_done {
                     for page in &self.local_pages {
-                        page.draw_selected_culled(&mut p, reflected, pass_kind, frustum, true, true);
+                        page.draw_selected_culled(
+                            &mut p, reflected, pass_kind, frustum, true, true,
+                        );
                     }
                 } else {
                     let slot = crate::world_objects::GpuPage::world_view_slot(pass_kind);
