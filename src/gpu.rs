@@ -11075,7 +11075,12 @@ pub fn run(
                         && (framegen.is_some()
                             || xess_framegen.is_some()
                             || dlss_framegen.is_some());
+                    // XeSS Frame Generation owns a mandatory Intel XeLL context
+                    // whose `xellSleep` paces the CPU directly; Intel requires
+                    // competing wait-based limiters to be disabled while XeLL is
+                    // active or the two sleeps beat against each other.
                     let target_base_fps = if frame_generation_running
+                        && xess_framegen.is_none()
                         && settings.latency.automatic_frame_pacing()
                     {
                         monitor_refresh_millihertz.map(|refresh_millihz| {
@@ -11462,8 +11467,12 @@ pub fn run(
                                 effective_multiplier.generated(),
                                 prefer_vrr,
                             ) {
-                                Ok(fg) => {
+                                Ok(mut fg) => {
                                     crate::xess::diag("XeSS frame generation active (proxy swapchain on the HWND)");
+                                    // `begin_frame()` already ran earlier this frame while
+                                    // `xess_framegen` was `None`; open frame 1 now so XeLL
+                                    // markers stay balanced from the very first present.
+                                    fg.begin_frame();
                                     xess_framegen = Some(fg);
                                 }
                                 Err(error) => {
@@ -11639,7 +11648,13 @@ pub fn run(
                             &renderer.device,
                             &settings.upscale_sdk_dir,
                         ) {
-                            Ok(session) => latency = Some(session),
+                            Ok(mut session) => {
+                                // `begin_frame()` already ran earlier this frame while
+                                // `latency` was `None`; open frame 1 now so XeLL never
+                                // receives render/present markers for frame_id 0.
+                                session.begin_frame();
+                                latency = Some(session);
+                            }
                             Err(error) => {
                                 crate::latency::diag(&format!(
                                     "XeLL unavailable, presenting with VSync pacing instead: {error}"
@@ -13815,6 +13830,8 @@ if settings.upscaling!=crate::UpscaleMethod::Off || settings.frame_generation!=c
                                     eprintln!("[Renderer] software adapter poll failed: {error}");
                                 }
                             }
+                        } else if let Some(session) = latency.as_mut() {
+                            session.abort_frame();
                         }
                 }
                 _ => {}

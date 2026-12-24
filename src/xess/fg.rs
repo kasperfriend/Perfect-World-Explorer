@@ -476,6 +476,10 @@ pub struct XessFrameGeneration {
     frame_id: u64,
     /// Number of frames presented through the proxy.
     frames: u64,
+    /// Tracks whether `begin_frame` opened XeLL markers for `frame_id`.
+    frame_open: bool,
+    /// Tracks whether `XELL_RENDERSUBMIT_START` was emitted for `frame_id`.
+    render_submit_open: bool,
     /// Suppress the SDK's expected "too few frames" warm-up warning until the
     /// first proxy Present has completed successfully.
     suppress_initial_frame_warning: Box<AtomicBool>,
@@ -952,6 +956,8 @@ impl XessFrameGeneration {
             prev_view_proj: None,
             frame_id: 1,
             frames: 0,
+            frame_open: false,
+            render_submit_open: false,
             suppress_initial_frame_warning,
             last_timing_status: std::time::Instant::now(),
             ui_composed_by_proxy: ui_in_composition,
@@ -1053,6 +1059,11 @@ impl XessFrameGeneration {
     /// Sleep until this frame may start and deliver the simulation
     /// markers. Call once per frame before any other XeSS-FG / XeLL work.
     pub fn begin_frame(&mut self) {
+        if self.frame_open {
+            return;
+        }
+        self.frame_open = true;
+        self.render_submit_open = true;
         let id = self.current_frame_id();
         if let Some(xell) = self.xell.as_mut() {
             xell.sleep(id);
@@ -1290,6 +1301,10 @@ impl XessFrameGeneration {
 
     /// Deliver the render-submit-end marker (call after the UI pass submits).
     pub fn render_submit_end(&mut self) {
+        if !self.render_submit_open {
+            return;
+        }
+        self.render_submit_open = false;
         let id = self.current_frame_id();
         if let Some(xell) = self.xell.as_mut() {
             xell.marker(id, XELL_RENDERSUBMIT_END);
@@ -1456,13 +1471,19 @@ impl XessFrameGeneration {
         // --- Present id and markers.
         // Intel's XeSS-FG integration sequence opens the present marker before
         // setting the present id, then performs Present and closes the marker.
-        if let Some(xell) = self.xell.as_mut() {
-            xell.marker(id, XELL_PRESENT_START);
+        let marker_frame = self.frame_open;
+        if marker_frame {
+            if let Some(xell) = self.xell.as_mut() {
+                xell.marker(id, XELL_PRESENT_START);
+            }
         }
         let rc = unsafe { (self.loader.set_present_id)(self.loader.context, id) };
         if rc < 0 {
-            if let Some(xell) = self.xell.as_mut() {
-                xell.marker(id, XELL_PRESENT_END);
+            if marker_frame {
+                if let Some(xell) = self.xell.as_mut() {
+                    xell.marker(id, XELL_PRESENT_END);
+                }
+                self.frame_open = false;
             }
             return Err(format!(
                 "xefgSwapChainSetPresentId failed ({})",
@@ -1492,8 +1513,11 @@ impl XessFrameGeneration {
             self.allow_tearing = false;
             hr = unsafe { (*sc).Present(1, 0) };
         }
-        if let Some(xell) = self.xell.as_mut() {
-            xell.marker(id, XELL_PRESENT_END);
+        if marker_frame {
+            if let Some(xell) = self.xell.as_mut() {
+                xell.marker(id, XELL_PRESENT_END);
+            }
+            self.frame_open = false;
         }
         if hr < 0 {
             drop(backbuffer);

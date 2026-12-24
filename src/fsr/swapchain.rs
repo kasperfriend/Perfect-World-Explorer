@@ -363,14 +363,12 @@ pub(crate) fn prepare(
     }
 
     let fullscreen = windowed_fullscreen();
-    let tearing_supported = prefer_tearing
-        && factories
-            .iter()
-            .any(|(_, factory)| unsafe { factory_supports_tearing(*factory) });
-    let mut list = candidates(width, height, backbuffer_format, preferred_buffer_count);
-    if tearing_supported {
-        // Probe the VRR-capable descriptors first only after DXGI's documented
-        // CheckFeatureSupport query confirms tearing is supported.
+    let factory_tearing: Vec<bool> = factories
+        .iter()
+        .map(|(_, factory)| prefer_tearing && unsafe { factory_supports_tearing(*factory) })
+        .collect();
+    let tearing_candidates = {
+        let mut list = candidates(width, height, backbuffer_format, preferred_buffer_count);
         list.sort_by_key(|candidate| {
             if candidate.desc.Flags & DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING != 0 {
                 0
@@ -378,16 +376,27 @@ pub(crate) fn prepare(
                 1
             }
         });
-    }
+        list
+    };
+    let fifo_candidates = candidates(width, height, backbuffer_format, preferred_buffer_count);
     let mut report = String::new();
-    if prefer_tearing && !tearing_supported {
+    if prefer_tearing && !factory_tearing.iter().any(|&supported| supported) {
         report.push_str("DXGI tearing capability unavailable; using FIFO descriptors; ");
     }
     let mut attempts = 0u32;
     let mut last_hr: Option<i32> = None;
 
     for round in 0..ROUNDS {
-        for (factory_name, factory) in factories.iter() {
+        for ((factory_name, factory), &supports_tearing) in
+            factories.iter().zip(factory_tearing.iter())
+        {
+            // Only prioritize ALLOW_TEARING descriptors on factories that
+            // actually reported DXGI_FEATURE_PRESENT_ALLOW_TEARING.
+            let list = if supports_tearing {
+                &tearing_candidates
+            } else {
+                &fifo_candidates
+            };
             for candidate in list.iter() {
                 let (hr, swapchain4) =
                     unsafe { attempt(*factory, queue_ptr, hwnd, &candidate.desc, &fullscreen) };
