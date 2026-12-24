@@ -19,7 +19,7 @@ use crate::fsr::{
 };
 use glam::Mat4;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use winapi::shared::dxgiformat::{DXGI_FORMAT_R16G16_FLOAT, DXGI_FORMAT_R32_FLOAT};
 use winapi::um::d3d12 as d3d12_ty;
 
@@ -27,6 +27,10 @@ use winapi::um::d3d12 as d3d12_ty;
 /// copy is enough: the refusal repeats every frame, and each line would only
 /// push the first frame's evidence out of the report.
 static DUMPED_NGX_LOGS: AtomicBool = AtomicBool::new(false);
+/// Cached winning `NVSDK_NGX_Parameter::Set` resource slot across DLSS
+/// recreates (`usize::MAX` = not yet discovered). Avoids re-running the full
+/// diagnostic slot matrix every time DLSS is toggled or resized.
+static CACHED_PARAM_SLOT: AtomicUsize = AtomicUsize::new(usize::MAX);
 
 /// `D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE` — the state NGX wants its
 /// inputs in (DLSS and DLSS-G both dispatch compute).
@@ -66,6 +70,16 @@ const P_VISIBILITY_NODE_MASK: &str = "VisibilityNodeMask";
 /// wrapper also always writes. The viewer upscales the whole frame, so subrect
 /// output stays off.
 const P_OUTPUT_SUBRECTS: &str = "DLSS.Enable.Output.Subrects";
+// DLSS 4 Transformer render preset hints (`nvsdk_ngx_defs.h`).
+// Leaving these unset (Default = 0) can fall back to older, softer CNN presets.
+const P_HINT_PRESET_DLAA: &str = "DLSS.Hint.Render.Preset.DLAA";
+const P_HINT_PRESET_QUALITY: &str = "DLSS.Hint.Render.Preset.Quality";
+const P_HINT_PRESET_BALANCED: &str = "DLSS.Hint.Render.Preset.Balanced";
+const P_HINT_PRESET_PERFORMANCE: &str = "DLSS.Hint.Render.Preset.Performance";
+const P_HINT_PRESET_ULTRA_PERFORMANCE: &str = "DLSS.Hint.Render.Preset.UltraPerformance";
+const NGX_DLSS_PRESET_K: u32 = 11; // Transformer default for DLAA / Quality / Balanced
+const NGX_DLSS_PRESET_L: u32 = 12; // Transformer default for Ultra Performance
+const NGX_DLSS_PRESET_M: u32 = 13; // Transformer default for Performance
 const P_COLOR: &str = "Color";
 const P_DEPTH: &str = "Depth";
 const P_MOTION_VECTORS: &str = "MotionVectors";
@@ -513,6 +527,13 @@ impl DlssUpscaler {
         params.set_u32(P_CREATION_NODE_MASK, 1);
         params.set_u32(P_VISIBILITY_NODE_MASK, 1);
         params.set_i32(P_OUTPUT_SUBRECTS, 0);
+        // Request DLSS 4 Transformer presets so image clarity matches modern
+        // titles instead of falling back to older CNN presets.
+        params.set_u32(P_HINT_PRESET_DLAA, NGX_DLSS_PRESET_K);
+        params.set_u32(P_HINT_PRESET_QUALITY, NGX_DLSS_PRESET_K);
+        params.set_u32(P_HINT_PRESET_BALANCED, NGX_DLSS_PRESET_K);
+        params.set_u32(P_HINT_PRESET_PERFORMANCE, NGX_DLSS_PRESET_M);
+        params.set_u32(P_HINT_PRESET_ULTRA_PERFORMANCE, NGX_DLSS_PRESET_L);
 
         crate::dlss::diag(&format!(
             "[DLSS] create: {quality_name} (PerfQualityValue {quality_setting}), {}x{} -> {}x{}, flags 0x{flags:02x}, node masks 1/1, output subrects off",
@@ -579,7 +600,12 @@ impl DlssUpscaler {
         let phase_count = ((8.0 * ratio * ratio).ceil() as u64).clamp(16, 64);
         // The slot the map's own pointer round-trip reports, so the first
         // evaluate uses the measured overload rather than the declared one.
-        let param_slot = params.resource_set_slot();
+        let cached_slot = CACHED_PARAM_SLOT.load(Ordering::Relaxed);
+        let param_slot = if cached_slot != usize::MAX {
+            cached_slot
+        } else {
+            params.resource_set_slot()
+        };
         Ok(Self {
             api,
             params,
@@ -855,7 +881,8 @@ impl DlssUpscaler {
         // resource one — and the log prints the address that went in, so the
         // address that comes back can be compared with it (`docs/blockers.md`
         // B-27).
-        if self.frame_index == 0 {
+        let slot_cached = CACHED_PARAM_SLOT.load(Ordering::Relaxed) != usize::MAX;
+        if self.frame_index == 0 && !slot_cached {
             // The numeric half first: it identifies where this core's readers
             // sit, which is what the pointer half is then read against.
             crate::dlss::diag("[DLSS] numeric slot matrix: 0x123456789abcdef0 through every Set");
@@ -886,7 +913,7 @@ impl DlssUpscaler {
                 ),
             }
         }
-        let ladder: Vec<usize> = if self.frame_index == 0 {
+        let ladder: Vec<usize> = if self.frame_index == 0 && !slot_cached {
             crate::dlss::params::resource_slot_ladder(self.param_slot)
         } else {
             vec![self.param_slot]
@@ -956,6 +983,7 @@ impl DlssUpscaler {
                 self.params = map;
             }
             self.param_slot = winning_slot;
+            CACHED_PARAM_SLOT.store(winning_slot, Ordering::Relaxed);
             self.params.set_resource_set_slot(winning_slot);
         }
 

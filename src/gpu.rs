@@ -11075,7 +11075,12 @@ pub fn run(
                         && (framegen.is_some()
                             || xess_framegen.is_some()
                             || dlss_framegen.is_some());
+                    // XeSS Frame Generation owns a mandatory Intel XeLL context
+                    // whose `xellSleep` paces the CPU directly; Intel requires
+                    // competing wait-based limiters to be disabled while XeLL is
+                    // active or the two sleeps beat against each other.
                     let target_base_fps = if frame_generation_running
+                        && xess_framegen.is_none()
                         && settings.latency.automatic_frame_pacing()
                     {
                         monitor_refresh_millihertz.map(|refresh_millihz| {
