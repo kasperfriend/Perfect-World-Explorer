@@ -788,7 +788,8 @@ impl Draw {
         groups.clear();
         self.quad_upload.clear();
         if self.quad_upload.capacity() < quads.len() {
-            self.quad_upload.reserve(quads.len() - self.quad_upload.capacity());
+            self.quad_upload
+                .reserve(quads.len() - self.quad_upload.capacity());
         }
         self.mesh_upload.clear();
         if self.quad_next.len() < quads.len() {
