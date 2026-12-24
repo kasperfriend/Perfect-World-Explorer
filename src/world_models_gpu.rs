@@ -176,7 +176,12 @@ pub(crate) fn effect_worker_count(work_items: usize) -> usize {
     if pool_size <= 1 {
         return 1;
     }
-    work_items.min(pool_size).max(1)
+    let chunk = if work_items <= 32 {
+        1
+    } else {
+        PERSISTENT_WORK_CHUNK
+    };
+    work_items.div_ceil(chunk).min(pool_size).max(1)
 }
 
 pub(crate) fn run_persistent_tasks(context: usize, task: PersistentTask, workers: usize) {
@@ -4007,10 +4012,11 @@ impl World {
                     }
                     for &(_, _, _, index) in &batch[1..] {
                         instanced_members[index] = marker_generation;
+                        // Keep any existing Draw retained in VRAM so instances
+                        // that leave a batch next frame don't rebuild GPU
+                        // buffers, bind groups, and textures from scratch.
                         slots[index].geometry_dirty = true;
-                        // The representative owns the shared GPU-skinned mesh
-                        // buffers; release duplicate per-instance Draws now.
-                        if slots[index].draw.take().is_some() {
+                        if slots[index].draw.is_some() {
                             alpha_changed = true;
                         }
                     }
@@ -4141,6 +4147,12 @@ impl World {
         let mut unready = 0usize;
         let mut missing_bounds = 0usize;
         for &slot in &self.current_draw_indices {
+            if self.draw_marker_generation != 0
+                && self.instanced_members.get(slot).copied().unwrap_or(0)
+                    == self.draw_marker_generation
+            {
+                continue;
+            }
             let entry = &self.slots[slot];
             let Some(draw) = &entry.draw else {
                 unready += 1;

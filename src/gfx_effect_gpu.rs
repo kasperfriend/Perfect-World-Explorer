@@ -472,7 +472,7 @@ impl Draw {
                 count: None,
             }],
         });
-        let quad_capacity = 8192usize;
+        let quad_capacity = 1024usize;
         let quad_buffer = crate::mem_stats::TrackedGpuBuffer::new(
             device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("GFX effect compact quad records"),
@@ -490,7 +490,7 @@ impl Draw {
                 resource: quad_buffer.as_entire_binding(),
             }],
         });
-        let mesh_capacity = 8192usize;
+        let mesh_capacity = 2048usize;
         let mesh_buffer = crate::mem_stats::TrackedGpuBuffer::new(
             device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("GFX effect mesh vertex stream"),
@@ -1053,6 +1053,7 @@ impl Draw {
                 let (first, count) = match segment {
                     GroupSegment::Quads { first, count, .. } => {
                         let first_upload = self.quad_upload.len() as u32;
+                        self.quad_upload.reserve(*count);
                         let mut quad_index = *first;
                         for record_index in 0..*count {
                             let quad = &quads[quad_index];
