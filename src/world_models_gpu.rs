@@ -176,12 +176,7 @@ pub(crate) fn effect_worker_count(work_items: usize) -> usize {
     if pool_size <= 1 {
         return 1;
     }
-    let chunk = if work_items <= 32 {
-        1
-    } else {
-        PERSISTENT_WORK_CHUNK
-    };
-    work_items.div_ceil(chunk).min(pool_size).max(1)
+    work_items.min(pool_size).max(1)
 }
 
 pub(crate) fn run_persistent_tasks(context: usize, task: PersistentTask, workers: usize) {
