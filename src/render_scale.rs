@@ -226,8 +226,11 @@ fn luma(c: vec3<f32>) -> f32 { return dot(c, vec3<f32>(0.2126, 0.7152, 0.0722));
     let low = min(center, min(min(left, right), min(top, bottom)));
     let high = max(center, max(max(left, right), max(top, bottom)));
     let threshold = max(0.045, (high - low) * 0.12);
-    let vertical_edge = max(abs(center - left), abs(center - right));
-    let horizontal_edge = max(abs(center - top), abs(center - bottom));
+    // Store one-sided right/bottom differences so MLAA_BLEND_SHADER's
+    // neighbor lookups (left_p.r / p.r and top_p.g / p.g) align symmetrically
+    // on the true edge between adjacent pixels instead of smearing one pixel.
+    let vertical_edge = abs(center - right);
+    let horizontal_edge = abs(center - bottom);
     return vec4<f32>(
         smoothstep(threshold, threshold * 2.5, vertical_edge),
         smoothstep(threshold, threshold * 2.5, horizontal_edge),

@@ -88,7 +88,7 @@ use crate::xess::loader::load_sdk_dll;
 use std::ffi::{c_char, c_void, CStr};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 use winapi::shared::minwindef::HMODULE;
 
 /// `NVSDK_NGX_VERSION_API_MACRO` from the vendored `nvsdk_ngx_defs.h`
@@ -193,12 +193,10 @@ impl Default for NgxFeatureCommonInfo {
             internal_data: std::ptr::null_mut(),
             logging_info: NgxLoggingInfo {
                 logging_callback: Some(ngx_log),
-                // `NVSDK_NGX_LOGGING_LEVEL_VERBOSE`. `ON` (1) is not enough:
-                // the lines that explain a refused `EvaluateFeature` — the
-                // offending parameter name and its value — are only emitted at
-                // VERBOSE (§3.19 of the programming guide). This is a floor, not
-                // a ceiling: NGX itself may log less.
-                minimum_logging_level: 2,
+                // Verbose NGX logging causes heavy synchronous disk I/O during
+                // feature creation; enable it only when TimingFrame diagnostics
+                // or PW_NGX_VERBOSE=1 are explicitly requested.
+                minimum_logging_level: if verbose_ngx_logging() { 2 } else { 0 },
                 disable_other_logging_sinks: 0,
             },
         }
@@ -595,7 +593,14 @@ impl NgxCore {
                 )
             },
         };
-        let exports = init_exports(path);
+        // Parse the candidate PE export directory once instead of reading the
+        // entire driver module from disk twice.
+        let all_exports = exported_names(path);
+        let exports: Vec<&str> = all_exports
+            .iter()
+            .map(String::as_str)
+            .filter(|name| name.starts_with("NVSDK_NGX_D3D12_Init"))
+            .collect();
         super::diag(&format!(
             "[NGX] candidate {} {}, exports: {}",
             path.display(),
@@ -609,7 +614,11 @@ impl NgxCore {
                 exports.join(", ")
             }
         ));
-        let surface = parameter_exports(path);
+        let surface: Vec<&str> = all_exports
+            .iter()
+            .map(String::as_str)
+            .filter(|name| name.starts_with("NVSDK_NGX_Parameter_") || name.ends_with("Parameters"))
+            .collect();
         super::diag(&format!(
             "[NGX] parameter surface of this core: {}",
             if surface.is_empty() {
@@ -644,9 +653,10 @@ impl NgxCore {
         // says nothing (§3.19). Both are best-effort: NGX ignores a path it
         // cannot write and never reports that.
         let log_dir = ngx_app_dir();
+        let ngx_level = if verbose_ngx_logging() { "3" } else { "1" };
         for (name, value) in [
-            ("__NGX_LOG_LEVEL", "3"),
-            ("NVNGX_LOG_LEVEL", "3"),
+            ("__NGX_LOG_LEVEL", ngx_level),
+            ("NVNGX_LOG_LEVEL", ngx_level),
             ("__NGX_LOG_PATH_OVERRIDE", log_dir.as_str()),
         ] {
             std::env::set_var(name, value);
@@ -1007,7 +1017,25 @@ const NGX_VERSIONS: [i32; 3] = [NGX_VERSION_API, 0x0f, 0x03];
 /// one thing that silently changes how the whole bootstrap behaves, so it is
 /// named in the log together with the parameter surface it does or does not
 /// export.
+fn verbose_ngx_logging() -> bool {
+    crate::diagnostics::enabled(crate::diagnostics::Channel::TimingFrame)
+        || std::env::var("PW_NGX_VERBOSE").is_ok_and(|value| value == "1")
+}
+
+/// Cache which feature DLL paths have already had their version and PE export
+/// table logged. `nvngx_dlss.dll` is ~59 MB; re-reading it from disk on every
+/// DLSS enable/resize caused a multi-second render-thread hitch.
+static LOGGED_FEATURE_MODULES: OnceLock<Mutex<Vec<String>>> = OnceLock::new();
+
 fn log_feature_module(path: &Path) {
+    let key = path.to_string_lossy().to_ascii_lowercase();
+    let seen = LOGGED_FEATURE_MODULES.get_or_init(|| Mutex::new(Vec::new()));
+    if let Ok(mut list) = seen.lock() {
+        if list.contains(&key) {
+            return;
+        }
+        list.push(key);
+    }
     let version = module_version(path);
     let major = version
         .as_deref()
@@ -1171,14 +1199,6 @@ fn exported_names(path: &Path) -> Vec<String> {
     names.sort();
     names.dedup();
     names
-}
-
-/// The `NVSDK_NGX_D3D12_Init*` entries of [`exported_names`].
-fn init_exports(path: &Path) -> Vec<String> {
-    exported_names(path)
-        .into_iter()
-        .filter(|name| name.starts_with("NVSDK_NGX_D3D12_Init"))
-        .collect()
 }
 
 /// The `NVSDK_NGX_Parameter_*` helpers and the parameter-map allocators of
@@ -1680,7 +1700,13 @@ pub(crate) fn last_missing_parameter() -> Option<String> {
     newest.map(|(_, line)| line)
 }
 
+static NGX_APP_DIR: OnceLock<String> = OnceLock::new();
+
 fn ngx_app_dir() -> String {
+    NGX_APP_DIR.get_or_init(resolve_ngx_app_dir).clone()
+}
+
+fn resolve_ngx_app_dir() -> String {
     let root = crate::app_paths::ngx_logs_dir();
     #[cfg(windows)]
     if let Some(local) = std::env::var_os("LOCALAPPDATA") {

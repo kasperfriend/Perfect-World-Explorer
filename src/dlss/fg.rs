@@ -816,11 +816,16 @@ impl DlssFrameGeneration {
         let sc3 = self.swapchain as *mut IDXGISwapChain3;
         let index = unsafe { (*sc3).GetCurrentBackBufferIndex() };
         let count = self.buffer_count.max(2);
-        let mut real = self.backbuffer(index)?;
+        // DXGI flip-model presents backbuffers in ring order starting at
+        // `index`. Interpolated frames lie temporally *between* frame N-1 and
+        // frame N, so they must occupy the leading slots `index..index+k` and
+        // the real frame N must occupy `(index + k) % count` so the display
+        // sees `N-1 -> gen1 -> ... -> genN -> N` instead of jumping backwards.
         let mut generated = Vec::with_capacity(self.generated_frames as usize);
-        for step in 1..=self.generated_frames {
+        for step in 0..self.generated_frames {
             generated.push(self.backbuffer((index + step) % count)?);
         }
+        let mut real = self.backbuffer((index + self.generated_frames) % count)?;
 
         let slot_index = self.ring.acquire("DLSS FG")?;
         let subresource = d3d12_ty::D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
@@ -1029,42 +1034,65 @@ impl DlssFrameGeneration {
         list.resource_barrier(&restore);
         self.ring.retire(slot_index, &self.queue, "DLSS FG")?;
 
-        // Keep the NGX/DXGI order unchanged until vendor documentation is
-        // checked; one startup sample makes the exact buffer sequence observable.
-        if self.presents == 0 {
-            crate::dlss::diag(&format!(
-                "[DLSS FG] present order (unchanged): real backbuffer {index}, generated backbuffers [{}]",
-                (1..=generated.len())
-                    .map(|step| ((index as usize + step) % count as usize).to_string())
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            ));
-        }
-        // Every frame in the group flips on its own vblank. Presenting the
-        // generated frames with sync interval 0 instead lets the app queue the
-        // next group's real frame on the same vblank, so the generated frames
-        // get coalesced away and the result judders — which is exactly what
-        // "stutters when frame generation is on" looks like.
-        let sc = self.swapchain as *mut IDXGISwapChain;
-        let timing_enabled = crate::diagnostics::enabled(crate::diagnostics::Channel::TimingFrame);
-        let real_present_started = timing_enabled.then(std::time::Instant::now);
-        let hr = unsafe { (*sc).Present(1, 0) };
-        if let Some(started) = real_present_started {
-            let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
-            self.real_present_cpu_ms += elapsed_ms;
-            self.real_present_calls += 1;
-            self.max_present_cpu_ms = self.max_present_cpu_ms.max(elapsed_ms);
-        }
-        if hr < 0 {
-            return Err(format!("DLSS FG Present(real) failed (HRESULT 0x{hr:08x})"));
-        }
-        self.frame_index += 1;
         if failure != 0 {
+            // Do not flip uninitialized or stale generated backbuffers when
+            // EvaluateFeature failed. Copy the real frame into the current
+            // flip slot `index` and present only it before returning the error.
+            let mut fallback = self.backbuffer(index)?;
+            let fallback_slot = self.ring.acquire("DLSS FG")?;
+            {
+                let list = &mut self.ring.slot_mut(fallback_slot).list;
+                list.resource_barrier(&[
+                    barrier(
+                        &self.present.resource,
+                        D3D12_STATE_RENDER_TARGET,
+                        D3D12_STATE_COPY_SRC,
+                    ),
+                    barrier(&fallback, D3D12_STATE_PRESENT, D3D12_STATE_COPY_DEST),
+                ]);
+                unsafe {
+                    (*list.as_mut_ptr())
+                        .CopyResource(fallback.as_mut_ptr(), self.present.resource.as_mut_ptr());
+                }
+                list.resource_barrier(&[
+                    barrier(
+                        &self.present.resource,
+                        D3D12_STATE_COPY_SRC,
+                        D3D12_STATE_RENDER_TARGET,
+                    ),
+                    barrier(&fallback, D3D12_STATE_COPY_DEST, D3D12_STATE_PRESENT),
+                ]);
+            }
+            self.ring.retire(fallback_slot, &self.queue, "DLSS FG")?;
+            let sc = self.swapchain as *mut IDXGISwapChain;
+            let hr = unsafe { (*sc).Present(1, 0) };
+            self.frame_index += 1;
+            if hr < 0 {
+                return Err(format!(
+                    "NVSDK_NGX_D3D12_EvaluateFeature(DLSS-G) failed ({}) and fallback Present failed (HRESULT 0x{hr:08x})",
+                    crate::dlss::result_name(failure)
+                ));
+            }
             return Err(format!(
                 "NVSDK_NGX_D3D12_EvaluateFeature(DLSS-G) failed ({})",
                 crate::dlss::result_name(failure)
             ));
         }
+
+        if self.presents == 0 {
+            crate::dlss::diag(&format!(
+                "[DLSS FG] present order: generated backbuffers [{}], then real backbuffer {}",
+                (0..generated.len())
+                    .map(|step| ((index as usize + step) % count as usize).to_string())
+                    .collect::<Vec<_>>()
+                    .join(", "),
+                (index as usize + generated.len()) % count as usize,
+            ));
+        }
+        // Every frame in the group flips on its own vblank in chronological
+        // order: interpolated frames `1..N` first, then the real frame N.
+        let sc = self.swapchain as *mut IDXGISwapChain;
+        let timing_enabled = crate::diagnostics::enabled(crate::diagnostics::Channel::TimingFrame);
         for step in 0..generated.len() {
             let generated_present_started = timing_enabled.then(std::time::Instant::now);
             let hr = unsafe { (*sc).Present(1, 0) };
@@ -1081,6 +1109,18 @@ impl DlssFrameGeneration {
                 ));
             }
         }
+        let real_present_started = timing_enabled.then(std::time::Instant::now);
+        let hr = unsafe { (*sc).Present(1, 0) };
+        if let Some(started) = real_present_started {
+            let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+            self.real_present_cpu_ms += elapsed_ms;
+            self.real_present_calls += 1;
+            self.max_present_cpu_ms = self.max_present_cpu_ms.max(elapsed_ms);
+        }
+        if hr < 0 {
+            return Err(format!("DLSS FG Present(real) failed (HRESULT 0x{hr:08x})"));
+        }
+        self.frame_index += 1;
         if timing_enabled
             && self.last_present_timing_report.elapsed() >= std::time::Duration::from_secs(1)
         {
