@@ -1703,12 +1703,7 @@ pub(crate) fn last_missing_parameter() -> Option<String> {
 static NGX_APP_DIR: OnceLock<String> = OnceLock::new();
 
 fn ngx_app_dir() -> String {
-    if let Some(cached) = NGX_APP_DIR.get() {
-        return cached.clone();
-    }
-    let resolved = resolve_ngx_app_dir();
-    let _ = NGX_APP_DIR.set(resolved.clone());
-    resolved
+    NGX_APP_DIR.get_or_init(resolve_ngx_app_dir).clone()
 }
 
 fn resolve_ngx_app_dir() -> String {
