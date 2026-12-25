@@ -3784,6 +3784,25 @@ fn apply_uv_flips(uv: &mut [[f32; 2]; 4], common: &Common) {
     }
 }
 
+/// Bilinearly interpolate a flipbook quad `uv[tl, tr, bl, br]` so `UReverse`,
+/// `VReverse`, and `UVExchg` all preserve full texture span instead of
+/// collapsing to a 1-texel stripe.
+#[inline]
+fn bilerp_uv(uv: &[[f32; 2]; 4], s: f32, t: f32) -> [f32; 2] {
+    let top = [
+        uv[0][0] + (uv[1][0] - uv[0][0]) * s,
+        uv[0][1] + (uv[1][1] - uv[0][1]) * s,
+    ];
+    let bot = [
+        uv[2][0] + (uv[3][0] - uv[2][0]) * s,
+        uv[2][1] + (uv[3][1] - uv[2][1]) * s,
+    ];
+    [
+        top[0] + (bot[0] - top[0]) * t,
+        top[1] + (bot[1] - top[1]) * t,
+    ]
+}
+
 /// The static decal path proved this gate: before version 76 the client always
 /// depth tests, from 76 on `ZEnable` decides.
 fn depth_test(common: &Common, version: u32) -> bool {
@@ -4588,9 +4607,7 @@ fn drape_sprite(
         let y = height_at(x, z)? + GROUND_DRAPE_LIFT;
         let fi = i as f32 / rows as f32;
         let fj = j as f32 / cols as f32;
-        let u = uv[0][0] + (uv[1][0] - uv[0][0]) * fj;
-        let v = uv[0][1] + (uv[2][1] - uv[0][1]) * fi;
-        Some(([x, y, z], [u, v]))
+        Some(([x, y, z], bilerp_uv(&uv, fj, fi)))
     };
     // Sample the whole lattice before emitting anything, so a miss under one
     // corner cannot leave the rest of the sheet drawn over a hole.
@@ -5443,10 +5460,7 @@ fn emit_paraboloid(curve: &Curve, context: &ElementContext, out: &mut Vec<Effect
         return;
     }
     let uv = flipbook_uv(context.common, context.clock);
-    let (u_base, u_span) = (uv[0][0], uv[1][0] - uv[0][0]);
-    let (v_base, v_span) = (uv[0][1], uv[2][1] - uv[0][1]);
-    let tex_x_step = u_span * 0.5 / circles as f32;
-    let tex_y_step = v_span * 0.5 / circles as f32;
+    let ring_step = 0.5 / circles as f32;
     // `A3DParaboloid::FillVertexBuffer` builds `mat * GetTranMatrix(kp) *
     // GetParentTM()` (A3DParaboloid.cpp:201), and the default spin axis is
     // `_unit_z` — the bowl's own axis, since its surface of revolution runs
@@ -5457,11 +5471,9 @@ fn emit_paraboloid(curve: &Curve, context: &ElementContext, out: &mut Vec<Effect
         let radius = (coefficient * ring as f32 * grid).max(0.).sqrt();
         let height = grid * ring as f32;
         let point = Vec3::new(radius * angle.cos(), radius * angle.sin(), height) * local_scale;
-        let uv = [
-            u_base + u_span * 0.5 + tex_x_step * ring as f32 * angle.cos(),
-            v_base + v_span * 0.5 - tex_y_step * ring as f32 * angle.sin(),
-        ];
-        (point, uv)
+        let s = 0.5 + ring_step * ring as f32 * angle.cos();
+        let t = 0.5 - ring_step * ring as f32 * angle.sin();
+        (point, bilerp_uv(&uv, s, t))
     };
     for ring in 0..circles {
         for seg in 0..PARABOLOID_SEGMENTS {
@@ -5754,12 +5766,12 @@ fn emit_particles(
         particle.scale_max.max(particle.scale_min),
         sized_scale,
         context.placement.x_axis.truncate().length(),
-        2. * particle.width.max(particle.height)
+        2. * particle.width
             * particle.scale_max.max(particle.scale_min)
             * sized_scale
             * context.placement.x_axis.truncate().length(),
-        2. * particle.width.max(particle.height)
-            * particle.scale_min.min(particle.scale_max)
+        2. * particle.height
+            * particle.scale_max.max(particle.scale_min)
             * sized_scale
             * context.placement.x_axis.truncate().length()
     );
@@ -7008,7 +7020,12 @@ fn emit_ribbon(
         }
         let u = (a0.age / life).clamp(0., 1.);
         let v = (b0.age / life).clamp(0., 1.);
-        let strip = [[uv[0][0], u], [uv[1][0], u], [uv[2][0], v], [uv[3][0], v]];
+        let strip = [
+            bilerp_uv(&uv, 0., u),
+            bilerp_uv(&uv, 1., u),
+            bilerp_uv(&uv, 1., v),
+            bilerp_uv(&uv, 0., v),
+        ];
         push_quad(
             out,
             context,
@@ -7674,7 +7691,7 @@ fn emit_bolts(
             context,
             &texture,
             positions,
-            uv,
+            [uv[0], uv[1], uv[3], uv[2]],
             [color[0], color[1], color[2], alpha],
         );
     }
