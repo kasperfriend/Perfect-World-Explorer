@@ -899,19 +899,23 @@ mod draw_visibility_cache_tests {
     fn producer_activation_cache_key_tracks_all_activation_inputs() {
         let view = Some((10.0, 20.0, 120.0));
         let bounds = Some([-50.0, 50.0, -50.0, 50.0]);
-        let key = ProducerActivationKey::new(view, bounds, 0.25, 128);
-        assert_eq!(key, ProducerActivationKey::new(view, bounds, 0.25, 128));
-        assert_ne!(
+        let key = ProducerActivationKey::new(view, bounds, 0.25, 128, false);
+        assert_eq!(
             key,
-            ProducerActivationKey::new(Some((11.0, 20.0, 120.0)), bounds, 0.25, 128)
+            ProducerActivationKey::new(view, bounds, 0.25, 128, false)
         );
         assert_ne!(
             key,
-            ProducerActivationKey::new(Some((10.0, 20.0, 121.0)), bounds, 0.25, 128)
+            ProducerActivationKey::new(Some((11.0, 20.0, 120.0)), bounds, 0.25, 128, false)
         );
-        assert_ne!(key, ProducerActivationKey::new(view, None, 0.25, 128));
-        assert_ne!(key, ProducerActivationKey::new(view, bounds, 0.75, 128));
-        assert_ne!(key, ProducerActivationKey::new(view, bounds, 0.25, 129));
+        assert_ne!(
+            key,
+            ProducerActivationKey::new(Some((10.0, 20.0, 121.0)), bounds, 0.25, 128, false)
+        );
+        assert_ne!(key, ProducerActivationKey::new(view, None, 0.25, 128, false));
+        assert_ne!(key, ProducerActivationKey::new(view, bounds, 0.75, 128, false));
+        assert_ne!(key, ProducerActivationKey::new(view, bounds, 0.25, 129, false));
+        assert_ne!(key, ProducerActivationKey::new(view, bounds, 0.25, 128, true));
     }
 
     #[test]
