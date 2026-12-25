@@ -8372,10 +8372,10 @@ impl Renderer {
                 continue;
             }
             let plane = batch.height;
-            let same_plane_height = last_complex_plane_height
-                .is_some_and(|prev| (plane - prev).abs() < 0.75);
-            let beyond_water_fog = water_fog_cull_sq
-                .is_some_and(|max_sq| batch.distance_squared(camera.pos) > max_sq);
+            let same_plane_height =
+                last_complex_plane_height.is_some_and(|prev| (plane - prev).abs() < 0.75);
+            let beyond_water_fog =
+                water_fog_cull_sq.is_some_and(|max_sq| batch.distance_squared(camera.pos) > max_sq);
             if same_plane_height || beyond_water_fog {
                 let e = simple_encoder
                     .get_or_insert_with(|| self.device.create_command_encoder(&Default::default()));
