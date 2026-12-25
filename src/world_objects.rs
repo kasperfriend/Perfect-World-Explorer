@@ -543,15 +543,14 @@ fn cull(@builtin(global_invocation_id) id: vec3<u32>) {
             }
         }
     }
-    if visible {
-        if params.hiz_info.w != 0u && params.hiz_info.z != 0u {
-            if occluded(command.min.xyz, command.max.xyz) {
-                visible = false;
-            }
-        } else if params.counts.z != 0u && params.counts.w != 0u {
-            if subpixel_culled(command.min.xyz, command.max.xyz, params.counts.z, params.counts.w) {
-                visible = false;
-            }
+    if visible && params.counts.z != 0u && params.counts.w != 0u {
+        if subpixel_culled(command.min.xyz, command.max.xyz, params.counts.z, params.counts.w) {
+            visible = false;
+        }
+    }
+    if visible && params.hiz_info.w != 0u && params.hiz_info.z != 0u {
+        if occluded(command.min.xyz, command.max.xyz) {
+            visible = false;
         }
     }
     let index_count = select(0u, command.draw.y - command.draw.x, visible);
@@ -996,6 +995,14 @@ pub fn aabb_in_frustum(planes: &[[f32; 4]; 6], min: [f32; 3], max: [f32; 3]) -> 
         }
     }
     true
+}
+
+#[inline]
+fn aabb_min_dist_sq(origin: [f32; 3], min: [f32; 3], max: [f32; 3]) -> f32 {
+    let dx = (min[0] - origin[0]).max(0.0).max(origin[0] - max[0]);
+    let dy = (min[1] - origin[1]).max(0.0).max(origin[1] - max[1]);
+    let dz = (min[2] - origin[2]).max(0.0).max(origin[2] - max[2]);
+    dx * dx + dy * dy + dz * dz
 }
 
 pub struct Page {
@@ -3502,6 +3509,7 @@ impl GpuPage {
         frustum: &[[f32; 4]; 6],
         sdr_only: bool,
         execute_bundle: bool,
+        distance_cull: Option<([f32; 3], f32)>,
     ) {
         if sdr_only && !list.any_sdr {
             // Do not fall through to the CPU visible-cache path: no SDR geometry
@@ -3510,6 +3518,7 @@ impl GpuPage {
         }
         let frustum = cached_culling_frustum(*frustum);
         let variant = usize::from(sdr_only);
+        let max_dist_sq = distance_cull.map(|(_, d)| d * d);
         if let Some(cull) = list.gpu_cull.as_ref() {
             if cull.prepared[variant] {
                 let mut bound = None;
@@ -3518,6 +3527,11 @@ impl GpuPage {
                         || !aabb_in_frustum(&frustum, group.min, group.max)
                     {
                         continue;
+                    }
+                    if let (Some((origin, _)), Some(limit_sq)) = (distance_cull, max_dist_sq) {
+                        if aabb_min_dist_sq(origin, group.min, group.max) > limit_sq {
+                            continue;
+                        }
                     }
                     if bound != Some(group.page) {
                         let page = &pages[group.page];
@@ -3844,10 +3858,10 @@ fn world_culled_commands_from_meta(pages: &[WorldPageMeta]) -> [WorldDrawList; W
     let mut order = Vec::new();
     for (page_idx, page) in pages.iter().enumerate() {
         if page.placements.is_empty() {
-            order.push((u64::MAX, page_idx, usize::MAX));
+            order.push((page_idx, u64::MAX, usize::MAX));
         } else {
             for (range_idx, range) in page.placements.iter().enumerate() {
-                order.push((range.order, page_idx, range_idx));
+                order.push((page_idx, range.order, range_idx));
             }
         }
     }
@@ -3855,7 +3869,7 @@ fn world_culled_commands_from_meta(pages: &[WorldPageMeta]) -> [WorldDrawList; W
     let build = |view: Pass| -> WorldDrawList {
         let mut out: Vec<WorldDrawCmd> = Vec::new();
         let mut counters = PlacementCounters::default();
-        for &(_, page_idx, range_idx) in &order {
+        for &(page_idx, _, range_idx) in &order {
             let page = &pages[page_idx];
             if page.count == 0 {
                 counters.empty_page += 1;

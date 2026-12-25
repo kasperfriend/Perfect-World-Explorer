@@ -5350,6 +5350,7 @@ impl Renderer {
         // The water's extra views are read only by the water surface, inside
         // `water_view_scissor`'s rectangle. `None` draws the whole attachment.
         scissor: Option<[u32; 4]>,
+        distance_cull: Option<([f32; 3], f32)>,
     ) {
         let mut p = e.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some(label),
@@ -5480,6 +5481,7 @@ impl Renderer {
                 frustum,
                 false,
                 true,
+                distance_cull,
             );
         }
         // The `.sdr.` water/lava curtains draw in their own blended pass over
@@ -5521,6 +5523,7 @@ impl Renderer {
                         frustum,
                         true,
                         true,
+                        distance_cull,
                     );
                 }
             }
@@ -5855,6 +5858,7 @@ impl Renderer {
             None,
             &frustum,
             // The map image is read as a whole, so there is nothing to scissor.
+            None,
             None,
         );
         {
@@ -7994,6 +7998,10 @@ impl Renderer {
             None,
             &frustum,
             None,
+            {
+                let f = camera.active_fog();
+                (f.enabled && f.end > 0.0).then(|| (camera.pos.to_array(), f.end * 1.15))
+            },
         );
         lap(STAGE_OPAQUE, &mut stage_ms, &mut lap_at);
         let model_target = self.water.scene_raw();
@@ -8386,7 +8394,7 @@ impl Renderer {
                     batch_idx + 1,
                     true,
                     None,
-                    None,
+                    Some((matrix.to_cols_array_2d(), w, h)),
                 );
                 self.draw_opaque(
                     &mut re,
@@ -8409,6 +8417,7 @@ impl Renderer {
                     }),
                     &refraction_frustum,
                     refraction_scissor,
+                    Some((camera.pos.to_array(), fog_range[1].max(16.0) + 16.0)),
                 );
                 let model_view = self.water.refraction_raw();
                 self.draw_addons(
@@ -8469,7 +8478,7 @@ impl Renderer {
                     batch_idx + 1,
                     true,
                     None,
-                    None,
+                    Some((matrix.to_cols_array_2d(), w, h)),
                 );
                 self.draw_opaque(
                     &mut re,
@@ -8486,6 +8495,8 @@ impl Renderer {
                     None,
                     &refraction_frustum,
                     refraction_scissor,
+                    (above_fog.enabled && above_fog.end > 0.0)
+                        .then(|| (camera.pos.to_array(), above_fog.end * 1.15)),
                 );
                 if let Some(cloud) = &self.cloud {
                     cloud.draw(
@@ -8677,8 +8688,21 @@ impl Renderer {
                 batch_idx + 1,
                 true,
                 None,
-                None,
+                Some((
+                    (matrix * flip).to_cols_array_2d(),
+                    reflection_extent.0,
+                    reflection_extent.1,
+                )),
             );
+            let reflection_fog = camera.active_fog();
+            let reflection_dist_cull = Some((
+                reflection_camera,
+                if reflection_fog.enabled && reflection_fog.end > 0.0 {
+                    reflection_fog.end.min(1024.0) * 1.1
+                } else {
+                    1024.0
+                },
+            ));
             self.draw_opaque(
                 &mut e,
                 "reflection",
@@ -8697,6 +8721,7 @@ impl Renderer {
                 // The mirror is read at `screen ± 0.25` by the same surface, so
                 // the same rectangle applies through the mirrored matrix.
                 reflection_scissor,
+                reflection_dist_cull,
             );
             if let Some(cloud) = &self.cloud {
                 cloud.draw(
