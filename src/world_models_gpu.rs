@@ -3179,7 +3179,10 @@ impl World {
                     wgpu::CompareFunction::GreaterEqual,
                 )),
             ) {
-                Ok(draw) => *effects = Some(draw),
+                Ok(mut draw) => {
+                    draw.set_texture_upload_budget(1, std::time::Duration::from_micros(1500));
+                    *effects = Some(draw);
+                }
                 Err(error) => {
                     counters
                         .effect_runtime_errors

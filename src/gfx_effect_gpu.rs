@@ -262,11 +262,15 @@ pub struct Draw {
     quad_binding: wgpu::BindGroup,
     quad_capacity: usize,
     quad_upload: Vec<QuadRecord>,
+    last_quad_len: usize,
+    last_quad_hash: u64,
     /// Reused next-index links for quads, grouped without per-bucket payload Vecs.
     quad_next: Vec<usize>,
     mesh_buffer: crate::mem_stats::TrackedGpuBuffer,
     mesh_capacity: usize,
     mesh_upload: Vec<Vertex>,
+    last_mesh_len: usize,
+    last_mesh_hash: u64,
     pipeline_layout: wgpu::PipelineLayout,
     shader: wgpu::ShaderModule,
     /// Draw records cache indices so the render pass performs no hash lookups.
@@ -275,6 +279,8 @@ pub struct Draw {
     textures: FastMap<u32, TextureEntry>,
     /// Texture IDs that failed to load or upload; skip retrying disk/PCK I/O every frame.
     failed_textures: ahash::AHashSet<u32>,
+    /// Optional per-frame cap on synchronous effect texture reads/uploads (count, elapsed budget).
+    texture_upload_budget: Option<(usize, std::time::Duration)>,
     /// Paths are resolved only once per process-wide texture ID, never per quad.
     texture_paths: Vec<String>,
     buckets: Vec<(BucketKey, Bucket)>,
@@ -597,16 +603,21 @@ impl Draw {
             quad_binding,
             quad_capacity,
             quad_upload: Vec::with_capacity(quad_capacity),
+            last_quad_len: usize::MAX,
+            last_quad_hash: 0,
             quad_next: Vec::new(),
             mesh_buffer,
             mesh_capacity,
             mesh_upload: Vec::new(),
+            last_mesh_len: usize::MAX,
+            last_mesh_hash: 0,
             pipeline_layout,
             shader,
             pipelines: Vec::new(),
             pipeline_indices: FastMap::default(),
             textures: FastMap::default(),
             failed_textures: ahash::AHashSet::default(),
+            texture_upload_budget: None,
             texture_paths: Vec::new(),
             buckets: Vec::new(),
             bucket_indices: FastMap::default(),
@@ -624,6 +635,16 @@ impl Draw {
             segment_scratch_pool: Vec::new(),
             failed: Vec::new(),
         })
+    }
+
+    /// Cap synchronous texture disk reads/uploads per `update_with_meshes` call.
+    /// Remaining uncached textures bind the white fallback until subsequent frames.
+    pub fn set_texture_upload_budget(
+        &mut self,
+        max_textures: usize,
+        max_duration: std::time::Duration,
+    ) {
+        self.texture_upload_budget = Some((max_textures.max(1), max_duration));
     }
 
     /// Textures that failed to load, for the status line.
@@ -955,11 +976,19 @@ impl Draw {
         self.order.clear();
         self.order.reserve(segment_count);
 
+        let mut uploaded_textures = 0usize;
+        let texture_upload_started = std::time::Instant::now();
         for group in &groups {
             let key = &group.key;
-            if !self.textures.contains_key(&key.texture)
+            let budget_exhausted = self.texture_upload_budget.is_some_and(|(max_n, max_dur)| {
+                uploaded_textures >= max_n
+                    || (uploaded_textures > 0 && texture_upload_started.elapsed() >= max_dur)
+            });
+            if !budget_exhausted
+                && !self.textures.contains_key(&key.texture)
                 && !self.failed_textures.contains(&key.texture)
             {
+                uploaded_textures += 1;
                 let texture_path = self
                     .texture_paths
                     .get(key.texture as usize)
@@ -1140,13 +1169,19 @@ impl Draw {
                     resource: self.quad_buffer.as_entire_binding(),
                 }],
             });
+            self.last_quad_len = usize::MAX;
         }
         if !self.quad_upload.is_empty() {
-            queue.write_buffer(
-                &self.quad_buffer,
-                0,
-                bytemuck::cast_slice(&self.quad_upload),
-            );
+            use std::hash::Hasher;
+            let bytes: &[u8] = bytemuck::cast_slice(&self.quad_upload);
+            let mut hasher = ahash::AHasher::default();
+            hasher.write(bytes);
+            let hash = hasher.finish();
+            if self.quad_upload.len() != self.last_quad_len || hash != self.last_quad_hash {
+                queue.write_buffer(&self.quad_buffer, 0, bytes);
+                self.last_quad_len = self.quad_upload.len();
+                self.last_quad_hash = hash;
+            }
         }
 
         let required_meshes = self.mesh_upload.len().max(1);
@@ -1161,13 +1196,19 @@ impl Draw {
                 }),
                 crate::mem_stats::Category::Other,
             );
+            self.last_mesh_len = usize::MAX;
         }
         if !self.mesh_upload.is_empty() {
-            queue.write_buffer(
-                &self.mesh_buffer,
-                0,
-                bytemuck::cast_slice(&self.mesh_upload),
-            );
+            use std::hash::Hasher;
+            let bytes: &[u8] = bytemuck::cast_slice(&self.mesh_upload);
+            let mut hasher = ahash::AHasher::default();
+            hasher.write(bytes);
+            let hash = hasher.finish();
+            if self.mesh_upload.len() != self.last_mesh_len || hash != self.last_mesh_hash {
+                queue.write_buffer(&self.mesh_buffer, 0, bytes);
+                self.last_mesh_len = self.mesh_upload.len();
+                self.last_mesh_hash = hash;
+            }
         }
         Ok(())
     }

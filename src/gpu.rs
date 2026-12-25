@@ -284,10 +284,10 @@ impl EguiTessellationCache {
             self.bypass_window_frames = EGUI_MISS_BYPASS_FRAMES;
         }
 
-        if bypass_compare {
+        if bypass_compare || force_refresh {
             // Dynamic HUDs commonly change a few glyphs every frame. During
-            // bypass, skip both the O(shape-tree) equality walk and the retained
-            // deep clone; the next cache window starts with a fresh comparison.
+            // bypass or forced texture refreshes, skip the O(shape-tree) equality
+            // walk and retained deep clone.
             self.jobs = context.tessellate(shapes, pixels_per_point);
             self.shapes = None;
         } else {
@@ -11958,7 +11958,7 @@ pub fn run(
                     let upload_deadline = std::time::Instant::now()
                         + std::time::Duration::from_millis(effective_upload_budget_ms);
                     let mut uploaded_this_frame = 0usize;
-                    while uploaded_this_frame < 256
+                    while uploaded_this_frame < 64
                         && (uploaded_this_frame == 0 || std::time::Instant::now() < upload_deadline)
                     {
                         match rx.try_recv() {

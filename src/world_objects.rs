@@ -3100,7 +3100,8 @@ impl GpuPage {
         drop(page.compressed_atlas);
         let released = vertex_bytes + index_bytes + atlas_bytes;
         if released >= 1024 * 1024 {
-            eprintln!(
+            crate::diag!(
+                TimingLoad,
                 "[MEM] scenery CPU upload sources released {:.2} MiB",
                 released as f64 / (1024.0 * 1024.0)
             );
