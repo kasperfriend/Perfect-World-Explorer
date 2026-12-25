@@ -6022,8 +6022,7 @@ impl Renderer {
                 .unwrap_or(matrix);
             self.terrain_gpu
                 .prepare_gpu_culled_near(&self.queue, encoder, &self.spans, culling_matrix);
-            self.terrain_gpu
-                .prepare_gpu_culled_far(&self.queue, encoder, culling_matrix);
+            self.terrain_gpu.prepare_gpu_culled_far(&self.queue, encoder, culling_matrix);
         } else {
             self.terrain_gpu.prepare_runs(
                 &self.device,
