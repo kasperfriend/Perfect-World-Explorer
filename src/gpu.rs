@@ -6022,7 +6022,8 @@ impl Renderer {
                 .unwrap_or(matrix);
             self.terrain_gpu
                 .prepare_gpu_culled_near(&self.queue, encoder, &self.spans, culling_matrix);
-            self.terrain_gpu.prepare_gpu_culled_far(&self.queue, encoder, culling_matrix);
+            self.terrain_gpu
+                .prepare_gpu_culled_far(&self.queue, encoder, culling_matrix);
         } else {
             self.terrain_gpu.prepare_runs(
                 &self.device,
@@ -8143,11 +8144,16 @@ impl Renderer {
         if let Some(queries) = gpu_timestamps {
             e.write_timestamp(queries, GPU_QUERY_SCENE_END);
         }
-        if defer_frame_submit {
-            frame_commands.push(e.finish());
+        let mut frame_encoder = if defer_frame_submit && !ui_test() && camera.water_reflections {
+            Some(e)
         } else {
-            self.queue.submit(Some(e.finish()));
-        }
+            if defer_frame_submit {
+                frame_commands.push(e.finish());
+            } else {
+                self.queue.submit(Some(e.finish()));
+            }
+            None
+        };
         lap(STAGE_ATMOSPHERE, &mut stage_ms, &mut lap_at);
         // Diagnostic mode for exercising window/input UI on memory-limited software GPUs.
         if ui_test() {
@@ -8315,16 +8321,151 @@ impl Renderer {
         let reflected_uniform_size = std::mem::size_of::<Uniform>() as u64;
         let reflected_staging_stride = reflected_uniform_size.next_multiple_of(256);
         let mut reflected_stage_slot = 0usize;
-        let mut simple_encoder: Option<wgpu::CommandEncoder> = None;
+        self.visible_water_batches = visible;
+            self.end_frame(stage_ms, lap_at);
+            return;
+        }
+
+        // The reflection texture is reused only after its previous water draw is
+        // submitted. Each distinct height gets its own mirror and clip plane.
+        visible.sort_by(|a, b| {
+            b.distance_squared(camera.pos)
+                .total_cmp(&a.distance_squared(camera.pos))
+        });
+        if water_debug() {
+            static LOG_ONCE: std::sync::Once = std::sync::Once::new();
+            LOG_ONCE.call_once(|| {
+                eprintln!(
+                    "Visible water reflection planes: {:?}",
+                    visible.iter().map(|b| b.height).collect::<Vec<_>>()
+                );
+            });
+        }
+        if !camera.water_reflections {
+            let mut e = self.device.create_command_encoder(&Default::default());
+            for batch in &visible {
+                if batch.simple {
+                    self.simple_water.draw(
+                        &mut e,
+                        scene_target_raw,
+                        &scene_depth,
+                        &self.vertex,
+                        &self.index,
+                        batch.start,
+                        batch.end,
+                    );
+                    continue;
+                }
+                self.water.draw_water(
+                    &mut e,
+                    scene_target,
+                    &scene_depth,
+                    &self.vertex,
+                    &self.index,
+                    batch.start,
+                    batch.end,
+                );
+            }
+            frame_commands.push(e.finish());
+            lap(STAGE_EXTRA_VIEWS, &mut stage_ms, &mut lap_at);
+            if let Some(shore) = &self.shore {
+                frame_commands.push(shore.draw(
+                    &self.device,
+                    &self.queue,
+                    scene_target_raw,
+                    &scene_depth,
+                    matrix,
+                    camera.pos,
+                    1. - daylight,
+                    frame.elapsed,
+                    self.resident_bounds(),
+                    frame.fog_range,
+                    frame.fog_color,
+                ));
+            }
+            if use_post {
+                if let Some(command) = self.post.render(
+                    &self.device,
+                    &self.queue,
+                    target,
+                    &self.water.sample_depth(),
+                    w,
+                    h,
+                    frame.elapsed,
+                    camera.far,
+                    camera.underwater_depth,
+                    camera.active_environment_fog(),
+                    false, // no screen-space fog; scene geometry uses material fog
+                    false,
+                    camera.bloom,
+                    camera.bloom_strength,
+                    glow_parameters,
+                    camera.client_gamma,
+                    camera.gamma_setting,
+                ) {
+                    frame_commands.push(command);
+                }
+            }
+            if !frame_commands.is_empty() {
+                self.queue.submit(frame_commands.drain(..));
+            }
+            self.visible_water_batches = visible;
+            lap(STAGE_POST, &mut stage_ms, &mut lap_at);
+            self.end_frame(stage_ms, lap_at);
+            return;
+        }
+        // How far the water surface samples away from itself, in UV: the shader
+        // displaces by the full decoded X/Z normal vector times `edge² * 0.25`.
+        // normal_extent measures that vector length (up to sqrt(2)); the extra
+        // 0.01 covers the linear-filter footprint at the scissor boundary.
+        let _water_margin = (0.25 * self.water.normal_extent() + 0.01).clamp(0.02, 0.37);
+        // One main pass, then a mirror and a refraction pass per non-simple plane
+        // below. Nothing here is duplicated work to remove — a mirror is a mirror
+        // — but the count is what decides how much world the frame rasterises, so
+        // it goes into the `TimingFrame` line rather than staying invisible.
+        self.reflection_frame_index = self.reflection_frame_index.wrapping_add(1);
+        let reflection_view_key = matrix.to_cols_array_2d();
+        let reflection_plane_key = visible.first().map(|batch| batch.height);
+        let reflection_scene_is_static = camera.water_reflections
+            && !rt_water_reflections
+            && camera.underwater_depth <= 0.0
+            && visible.len() == 1
+            && !visible[0].simple
+            && !self
+                .models
+                .as_ref()
+                .is_some_and(|world| world.has_dynamic_occluders())
+            && self.far_trees.batch_count() == 0
+            && self.cloud.is_none()
+            && !camera.world_effects
+            && !self.modules.walker_active()
+            && !self.modules.populator_active();
+        let reflection_cache_matches = reflection_scene_is_static
+            && self.reflection_cached_view == Some(reflection_view_key)
+            && self.reflection_cached_plane == reflection_plane_key;
+        let skip_reflection_update = reflection_cache_matches;
+        if !reflection_scene_is_static {
+            self.reflection_cached_view = None;
+            self.reflection_cached_plane = None;
+        }
+        self.scene_passes = 1 + visible
+            .iter()
+            .filter(|batch| !batch.simple)
+            .map(|_| if rt_water_reflections { 1 } else { 2 })
+            .sum::<u32>();
+        if skip_reflection_update {
+            self.scene_passes = self.scene_passes.saturating_sub(1);
+        }
+        let reflected_uniform_size = std::mem::size_of::<Uniform>() as u64;
+        let reflected_staging_stride = reflected_uniform_size.next_multiple_of(256);
+        let mut reflected_stage_slot = 0usize;
+        let mut frame_enc = frame_encoder
+            .take()
+            .unwrap_or_else(|| self.device.create_command_encoder(&Default::default()));
         for (batch_idx, batch) in visible.iter().enumerate() {
             if batch.simple {
-                if simple_encoder.is_none() {
-                    let enc = self.device.create_command_encoder(&Default::default());
-                    simple_encoder = Some(enc);
-                }
-                let e = simple_encoder.as_mut().unwrap();
                 self.simple_water.draw(
-                    e,
+                    &mut frame_enc,
                     scene_target_raw,
                     &scene_depth,
                     &self.vertex,
@@ -8333,9 +8474,6 @@ impl Renderer {
                     batch.end,
                 );
                 continue;
-            }
-            if let Some(e) = simple_encoder.take() {
-                frame_commands.push(e.finish());
             }
             let plane = batch.height;
             // Both refraction branches draw through the main matrix, and the
@@ -8354,11 +8492,16 @@ impl Renderer {
             // A screen-space copy of the main scene is not an equivalent
             // refraction source: its sky/fog and above/below-water clipping
             // differ from the native water view. The scissor bounds the work.
-            if !self.terrain_gpu.gpu_culling_enabled() && !frame_commands.is_empty() {
+            if !self.terrain_gpu.gpu_culling_enabled() {
+                let done = std::mem::replace(
+                    &mut frame_enc,
+                    self.device.create_command_encoder(&Default::default()),
+                );
+                frame_commands.push(done.finish());
                 self.queue.submit(frame_commands.drain(..));
             }
-            let mut re = self.device.create_command_encoder(&Default::default());
-            self.queue_water_main_runs(matrix, (w, h), refraction_scissor, batch_idx, &mut re);
+            let re = &mut frame_enc;
+            self.queue_water_main_runs(matrix, (w, h), refraction_scissor, batch_idx, re);
             if camera.pos.y > plane {
                 // Client 0x7cc6ac-0x7cc8b5: render below this plane into
                 // refraction, cleared to the region's water fog color. Fog
@@ -8386,9 +8529,12 @@ impl Renderer {
                 refracted.fog_range = pass_fog.range();
                 refracted.fog_color = pass_fog.color4();
                 if reflected_stage_slot >= 16 {
-                    if !frame_commands.is_empty() {
-                        self.queue.submit(frame_commands.drain(..));
-                    }
+                    let done = std::mem::replace(
+                        &mut frame_enc,
+                        self.device.create_command_encoder(&Default::default()),
+                    );
+                    frame_commands.push(done.finish());
+                    self.queue.submit(frame_commands.drain(..));
                     reflected_stage_slot = 0;
                 }
                 let reflected_offset = reflected_stage_slot as u64 * reflected_staging_stride;
@@ -8411,7 +8557,7 @@ impl Renderer {
                     }
                 };
                 let fog = camera.underwater_fog.color;
-                re.copy_buffer_to_buffer(
+                frame_enc.copy_buffer_to_buffer(
                     &self.reflected_staging,
                     reflected_offset,
                     &self.reflected_uniform,
@@ -8420,7 +8566,7 @@ impl Renderer {
                 );
                 self.far_trees.update_resident_lods(
                     &self.queue,
-                    &mut re,
+                    &mut frame_enc,
                     camera.pos.to_array(),
                     self.detail.tree_lod_scale
                         * lod_scale(self.detail.scenery_quality, Class::Trees),
@@ -8437,7 +8583,7 @@ impl Renderer {
                     self.world_done,
                     &mut self.world_draw_cmds,
                     &mut self.local_pages,
-                    &mut re,
+                    &mut frame_enc,
                     Pass::Refraction,
                     &refraction_frustum,
                     1 + batch_idx * 2,
@@ -8446,7 +8592,7 @@ impl Renderer {
                     Some((matrix.to_cols_array_2d(), w, h)),
                 );
                 self.draw_opaque(
-                    &mut re,
+                    &mut frame_enc,
                     "underwater refraction",
                     &refraction,
                     &reflect_depth,
@@ -8470,7 +8616,7 @@ impl Renderer {
                 );
                 let model_view = self.water.refraction_raw();
                 self.draw_addons(
-                    &mut re,
+                    &mut frame_enc,
                     &model_view,
                     &reflect_depth,
                     &refracted,
@@ -8482,7 +8628,7 @@ impl Renderer {
                 // after the clipped scene, so a separate queue submission is
                 // unnecessary; command order within this encoder is sufficient.
                 self.water.render_edge(
-                    &mut re,
+                    &mut frame_enc,
                     &self.queue,
                     matrix,
                     plane,
@@ -8495,7 +8641,6 @@ impl Renderer {
                     &self.water_far_terrain_runs,
                     &self.water_terrain_runs,
                 );
-                frame_commands.push(re.finish());
             } else {
                 // Client 0x7cca50 renders the sky and the scene above this
                 // water height into its refraction target, using air fog.
@@ -8507,9 +8652,12 @@ impl Renderer {
                 above.fog_range = above_fog.range();
                 above.fog_color = above_fog.color4();
                 if reflected_stage_slot >= 16 {
-                    if !frame_commands.is_empty() {
-                        self.queue.submit(frame_commands.drain(..));
-                    }
+                    let done = std::mem::replace(
+                        &mut frame_enc,
+                        self.device.create_command_encoder(&Default::default()),
+                    );
+                    frame_commands.push(done.finish());
+                    self.queue.submit(frame_commands.drain(..));
                     reflected_stage_slot = 0;
                 }
                 let reflected_offset = reflected_stage_slot as u64 * reflected_staging_stride;
@@ -8519,7 +8667,7 @@ impl Renderer {
                     reflected_offset,
                     bytemuck::bytes_of(&above),
                 );
-                re.copy_buffer_to_buffer(
+                frame_enc.copy_buffer_to_buffer(
                     &self.reflected_staging,
                     reflected_offset,
                     &self.reflected_uniform,
@@ -8527,7 +8675,7 @@ impl Renderer {
                     reflected_uniform_size,
                 );
                 self.far_trees
-                    .update_resident_frustum(&self.queue, &mut re, refraction_frustum);
+                    .update_resident_frustum(&self.queue, &mut frame_enc, refraction_frustum);
                 Self::prepare_opaque_culling(
                     &self.device,
                     &self.queue,
@@ -8538,7 +8686,7 @@ impl Renderer {
                     self.world_done,
                     &mut self.world_draw_cmds,
                     &mut self.local_pages,
-                    &mut re,
+                    &mut frame_enc,
                     Pass::Refraction,
                     &refraction_frustum,
                     1 + batch_idx * 2,
@@ -8547,7 +8695,7 @@ impl Renderer {
                     Some((matrix.to_cols_array_2d(), w, h)),
                 );
                 self.draw_opaque(
-                    &mut re,
+                    &mut frame_enc,
                     "above-water refraction",
                     &refraction,
                     &reflect_depth,
@@ -8567,7 +8715,7 @@ impl Renderer {
                 if let Some(cloud) = &self.cloud {
                     cloud.draw(
                         &self.queue,
-                        &mut re,
+                        &mut frame_enc,
                         &refraction,
                         &reflect_depth,
                         matrix,
@@ -8584,7 +8732,7 @@ impl Renderer {
                 }
                 self.weather.draw(
                     &self.queue,
-                    &mut re,
+                    &mut frame_enc,
                     &refraction,
                     &reflect_depth,
                     &self.object_mv_view,
@@ -8608,7 +8756,7 @@ impl Renderer {
                 let model_view = self.water.refraction_raw();
                 if camera.underwater_depth > 0. {
                     self.draw_models(
-                        &mut re,
+                        &mut frame_enc,
                         &model_view,
                         &reflect_depth,
                         &above,
@@ -8620,7 +8768,7 @@ impl Renderer {
                     );
                 }
                 self.draw_addons(
-                    &mut re,
+                    &mut frame_enc,
                     &model_view,
                     &reflect_depth,
                     &above,
@@ -8628,7 +8776,7 @@ impl Renderer {
                     Pass::Refraction,
                 );
                 self.water.draw_water(
-                    &mut re,
+                    &mut frame_enc,
                     scene_target,
                     &scene_depth,
                     &self.vertex,
@@ -8636,17 +8784,14 @@ impl Renderer {
                     batch.start,
                     batch.end,
                 );
-                frame_commands.push(re.finish());
                 continue;
             }
             if rt_water_reflections {
                 // Above-water refraction is already rendered. Batch the water
-                // surface draw into `simple_encoder` so we skip redundant
+                // surface draw into `frame_enc` so we skip redundant
                 // per-batch command encoders and queue submissions.
-                let e = simple_encoder
-                    .get_or_insert_with(|| self.device.create_command_encoder(&Default::default()));
                 self.water.draw_water(
-                    e,
+                    &mut frame_enc,
                     scene_target,
                     &scene_depth,
                     &self.vertex,
@@ -8660,10 +8805,8 @@ impl Renderer {
                 // Only one static plane is visible and the reflected camera is
                 // unchanged. Keep the last half-resolution reflection and batch
                 // this frame's water surface draw without a separate submit.
-                let e = simple_encoder
-                    .get_or_insert_with(|| self.device.create_command_encoder(&Default::default()));
                 self.water.draw_water(
-                    e,
+                    &mut frame_enc,
                     scene_target,
                     &scene_depth,
                     &self.vertex,
@@ -8712,9 +8855,12 @@ impl Renderer {
                 lod: [0., 1., 0., 0.],
             };
             if reflected_stage_slot >= 16 {
-                if !frame_commands.is_empty() {
-                    self.queue.submit(frame_commands.drain(..));
-                }
+                let done = std::mem::replace(
+                    &mut frame_enc,
+                    self.device.create_command_encoder(&Default::default()),
+                );
+                frame_commands.push(done.finish());
+                self.queue.submit(frame_commands.drain(..));
                 reflected_stage_slot = 0;
             }
             let reflected_offset = reflected_stage_slot as u64 * reflected_staging_stride;
@@ -8729,22 +8875,26 @@ impl Renderer {
             let reflection_frustum = water_scissor_ndc_rect(reflection_extent, reflection_scissor)
                 .map(|rect| scissor_frustum(matrix * flip, rect))
                 .unwrap_or(reflected_frustum);
-            let mut e = self.device.create_command_encoder(&Default::default());
-            e.copy_buffer_to_buffer(
+            frame_enc.copy_buffer_to_buffer(
                 &self.reflected_staging,
                 reflected_offset,
                 &self.reflected_uniform,
                 0,
                 reflected_uniform_size,
             );
-            self.queue_reflected_runs(matrix * flip, reflection_extent, reflection_scissor, &mut e);
+            self.queue_reflected_runs(
+                matrix * flip,
+                reflection_extent,
+                reflection_scissor,
+                &mut frame_enc,
+            );
             // Reflections are a lower-detail view: mirror the camera across the
             // water plane and advance tree LOD boundaries sooner to avoid
             // spending main-view geometry on half-resolution targets.
             let reflection_camera = [camera.pos.x, 2. * plane - camera.pos.y, camera.pos.z];
             self.far_trees.update_resident_lods_for_view(
                 &self.queue,
-                &mut e,
+                &mut frame_enc,
                 reflection_camera,
                 self.detail.tree_lod_scale
                     * lod_scale(self.detail.scenery_quality, Class::Trees)
@@ -8763,7 +8913,7 @@ impl Renderer {
                 self.world_done,
                 &mut self.world_draw_cmds,
                 &mut self.local_pages,
-                &mut e,
+                &mut frame_enc,
                 Pass::Reflection,
                 &reflection_frustum,
                 2 + batch_idx * 2,
@@ -8785,7 +8935,7 @@ impl Renderer {
                 },
             ));
             self.draw_opaque(
-                &mut e,
+                &mut frame_enc,
                 "reflection",
                 &reflection,
                 &reflect_depth,
@@ -8807,7 +8957,7 @@ impl Renderer {
             if let Some(cloud) = &self.cloud {
                 cloud.draw(
                     &self.queue,
-                    &mut e,
+                    &mut frame_enc,
                     &reflection,
                     &reflect_depth,
                     matrix * flip,
@@ -8823,7 +8973,7 @@ impl Renderer {
             }
             self.weather.draw(
                 &self.queue,
-                &mut e,
+                &mut frame_enc,
                 &reflection,
                 &reflect_depth,
                 &self.object_mv_view,
@@ -8843,7 +8993,7 @@ impl Renderer {
             );
             let model_view = self.water.reflection_raw();
             self.draw_models(
-                &mut e,
+                &mut frame_enc,
                 &model_view,
                 &reflect_depth,
                 &reflected,
@@ -8854,7 +9004,7 @@ impl Renderer {
                 unjittered_vp,
             );
             self.draw_addons(
-                &mut e,
+                &mut frame_enc,
                 &model_view,
                 &reflect_depth,
                 &reflected,
@@ -8862,7 +9012,7 @@ impl Renderer {
                 Pass::Reflection,
             );
             self.water.draw_water(
-                &mut e,
+                &mut frame_enc,
                 scene_target,
                 &scene_depth,
                 &self.vertex,
@@ -8874,16 +9024,12 @@ impl Renderer {
                 self.reflection_cached_view = Some(reflection_view_key);
                 self.reflection_cached_plane = reflection_plane_key;
             }
-            frame_commands.push(e.finish());
-        }
-        if let Some(e) = simple_encoder {
-            frame_commands.push(e.finish());
         }
         self.visible_water_batches = visible;
         lap(STAGE_EXTRA_VIEWS, &mut stage_ms, &mut lap_at);
         if let Some(shore) = &self.shore {
-            frame_commands.push(shore.draw(
-                &self.device,
+            shore.draw_into(
+                &mut frame_enc,
                 &self.queue,
                 scene_target_raw,
                 &scene_depth,
@@ -8894,12 +9040,13 @@ impl Renderer {
                 self.resident_bounds(),
                 frame.fog_range,
                 frame.fog_color,
-            ));
+            );
         }
         if use_post {
-            if let Some(command) = self.post.render(
+            self.post.render_into(
                 &self.device,
                 &self.queue,
+                &mut frame_enc,
                 target,
                 &self.water.sample_depth(),
                 w,
@@ -8915,13 +9062,10 @@ impl Renderer {
                 glow_parameters,
                 camera.client_gamma,
                 camera.gamma_setting,
-            ) {
-                frame_commands.push(command);
-            }
+            );
         }
-        if !frame_commands.is_empty() {
-            self.queue.submit(frame_commands.drain(..));
-        }
+        frame_commands.push(frame_enc.finish());
+        self.queue.submit(frame_commands.drain(..));
         lap(STAGE_POST, &mut stage_ms, &mut lap_at);
         self.end_frame(stage_ms, lap_at);
     }

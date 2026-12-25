@@ -508,6 +508,54 @@ impl PostGpu {
         client_gamma: bool,
         gamma_setting: f32,
     ) -> Option<wgpu::CommandBuffer> {
+        let mut encoder = device.create_command_encoder(&Default::default());
+        if self.render_into(
+            device,
+            queue,
+            &mut encoder,
+            target,
+            depth,
+            w,
+            h,
+            time,
+            far,
+            underwater,
+            fog,
+            atmospheric_fog,
+            screen_fog,
+            bloom,
+            bloom_strength,
+            glow_parameters,
+            client_gamma,
+            gamma_setting,
+        ) {
+            Some(encoder.finish())
+        } else {
+            None
+        }
+    }
+
+    pub fn render_into(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        target: &wgpu::TextureView,
+        depth: &wgpu::TextureView,
+        w: u32,
+        h: u32,
+        time: f32,
+        far: f32,
+        underwater: f32,
+        fog: crate::environment::Fog,
+        atmospheric_fog: bool,
+        screen_fog: bool,
+        bloom: bool,
+        bloom_strength: f32,
+        glow_parameters: [f32; 6],
+        client_gamma: bool,
+        gamma_setting: f32,
+    ) -> bool {
         // Resolve every enable/disable rule in one audited place.
         let plan = post_plan::plan(post_plan::Inputs {
             bloom,
@@ -532,7 +580,7 @@ impl PostGpu {
             if let Ok(mut g) = self.composite_target.lock() {
                 *g = None;
             }
-            return None;
+            return false;
         }
         queue.write_buffer(
             &self.uniform,
@@ -639,7 +687,7 @@ impl PostGpu {
                 ],
             })
         };
-        let mut encoder = device.create_command_encoder(&Default::default());
+        // Reuse the caller-supplied command encoder to avoid an extra submit/finish.
         let mut input: &wgpu::TextureView = &scene;
         if plan.fog {
             let output = intermediate.as_ref().unwrap();
@@ -803,6 +851,6 @@ impl PostGpu {
             pass.set_bind_group(0, &group, &[]);
             pass.draw(0..3, 0..1);
         }
-        Some(encoder.finish())
+        true
     }
 }

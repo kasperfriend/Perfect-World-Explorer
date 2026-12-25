@@ -482,9 +482,9 @@ impl ShoreGpu {
             count: idx.len() as u32,
         }
     }
-    pub fn draw(
+    pub fn draw_into(
         &self,
-        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
         queue: &wgpu::Queue,
         target: &wgpu::TextureView,
         depth: &wgpu::TextureView,
@@ -495,7 +495,7 @@ impl ShoreGpu {
         bounds: Option<[f32; 4]>,
         fog_range: [f32; 4],
         fog_color: [f32; 4],
-    ) -> wgpu::CommandBuffer {
+    ) {
         let u = Uniform {
             matrix: matrix.to_cols_array_2d(),
             eye_night: [eye.x, eye.y, eye.z, night],
@@ -518,37 +518,54 @@ impl ShoreGpu {
             fog_color,
         };
         queue.write_buffer(&self.uniform, 0, bytemuck::bytes_of(&u));
-        let mut e = device.create_command_encoder(&Default::default());
-        {
-            let mut pass = e.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("shoreline waves"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: target,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Load,
-                        store: wgpu::StoreOp::Store,
-                    },
-                    depth_slice: None,
-                })],
-                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                    view: depth,
-                    depth_ops: Some(wgpu::Operations {
-                        load: wgpu::LoadOp::Load,
-                        store: wgpu::StoreOp::Store,
-                    }),
-                    stencil_ops: None,
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("shoreline waves"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: target,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Load,
+                    store: wgpu::StoreOp::Store,
+                },
+                depth_slice: None,
+            })],
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: depth,
+                depth_ops: Some(wgpu::Operations {
+                    load: wgpu::LoadOp::Load,
+                    store: wgpu::StoreOp::Store,
                 }),
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
-            pass.set_pipeline(&self.pipeline);
-            pass.set_bind_group(0, &self.bind, &[]);
-            pass.set_vertex_buffer(0, self.vertices.slice(..));
-            pass.set_index_buffer(self.indices.slice(..), wgpu::IndexFormat::Uint32);
-            pass.draw_indexed(0..self.count, 0, 0..1);
-        }
+                stencil_ops: None,
+            }),
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        pass.set_pipeline(&self.pipeline);
+        pass.set_bind_group(0, &self.bind, &[]);
+        pass.set_vertex_buffer(0, self.vertices.slice(..));
+        pass.set_index_buffer(self.indices.slice(..), wgpu::IndexFormat::Uint32);
+        pass.draw_indexed(0..self.count, 0, 0..1);
+    }
+
+    pub fn draw(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        target: &wgpu::TextureView,
+        depth: &wgpu::TextureView,
+        matrix: Mat4,
+        eye: Vec3,
+        night: f32,
+        seconds: f32,
+        bounds: Option<[f32; 4]>,
+        fog_range: [f32; 4],
+        fog_color: [f32; 4],
+    ) -> wgpu::CommandBuffer {
+        let mut e = device.create_command_encoder(&Default::default());
+        self.draw_into(
+            &mut e, queue, target, depth, matrix, eye, night, seconds, bounds, fog_range, fog_color,
+        );
         e.finish()
     }
 }
