@@ -431,8 +431,8 @@ pub struct WaterGpu {
     targets: Targets,
     water_pipeline: std::sync::Arc<wgpu::RenderPipeline>,
     blit_pipeline: std::sync::Arc<wgpu::RenderPipeline>,
-    edge_uniform: crate::mem_stats::TrackedGpuBuffer,
-    edge_bind: wgpu::BindGroup,
+    edge_uniform_ring: Vec<(crate::mem_stats::TrackedGpuBuffer, wgpu::BindGroup)>,
+    edge_uniform_cursor: std::cell::Cell<usize>,
     edge_near: std::sync::Arc<wgpu::RenderPipeline>,
     edge_far: std::sync::Arc<wgpu::RenderPipeline>,
     shared: std::sync::Arc<WaterGpuShared>,
@@ -838,27 +838,36 @@ impl WaterGpu {
             )
         };
         // Edge uniforms/bind groups are map-specific even though the binding
-        // layout and pipelines are shared at device lifetime.
-        let edge_uniform = crate::mem_stats::TrackedGpuBuffer::new(
-            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("water edge uniforms"),
-                contents: bytemuck::bytes_of(&EdgeUniform {
-                    matrix: glam::Mat4::IDENTITY.to_cols_array_2d(),
-                    bounds: [0.; 4],
-                    params: [0.; 4],
-                }),
-                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            }),
-            crate::mem_stats::Category::Other,
-        );
-        let edge_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("water edge bind"),
-            layout: &edge_layout,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: edge_uniform.as_entire_binding(),
-            }],
-        });
+        // layout and pipelines are shared at device lifetime. Keep a small ring
+        // so multiple refraction passes recorded in one frame submit never
+        // overwrite an earlier pass's matrix or water height.
+        const EDGE_UNIFORM_RING_SLOTS: usize = 8;
+        let edge_uniform_ring: Vec<(crate::mem_stats::TrackedGpuBuffer, wgpu::BindGroup)> = (0
+            ..EDGE_UNIFORM_RING_SLOTS)
+            .map(|slot| {
+                let buf = crate::mem_stats::TrackedGpuBuffer::new(
+                    device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                        label: Some(&format!("water edge uniforms #{slot}")),
+                        contents: bytemuck::bytes_of(&EdgeUniform {
+                            matrix: glam::Mat4::IDENTITY.to_cols_array_2d(),
+                            bounds: [0.; 4],
+                            params: [0.; 4],
+                        }),
+                        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                    }),
+                    crate::mem_stats::Category::Other,
+                );
+                let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some(&format!("water edge bind #{slot}")),
+                    layout: &edge_layout,
+                    entries: &[wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: buf.as_entire_binding(),
+                    }],
+                });
+                (buf, bind)
+            })
+            .collect();
         let reflections_enabled = true;
         let targets = Self::targets(
             device,
@@ -894,8 +903,8 @@ impl WaterGpu {
             targets,
             water_pipeline,
             blit_pipeline,
-            edge_uniform,
-            edge_bind,
+            edge_uniform_ring,
+            edge_uniform_cursor: std::cell::Cell::new(0),
             edge_near,
             edge_far,
             format,
@@ -1320,7 +1329,10 @@ impl WaterGpu {
             bounds,
             params: [plane, 1. / 0.66, 0., 0.],
         };
-        queue.write_buffer(&self.edge_uniform, 0, bytemuck::bytes_of(&params));
+        let edge_slot = self.edge_uniform_cursor.get() % self.edge_uniform_ring.len();
+        self.edge_uniform_cursor.set(edge_slot + 1);
+        let (edge_uniform, edge_bind) = &self.edge_uniform_ring[edge_slot];
+        queue.write_buffer(edge_uniform, 0, bytemuck::bytes_of(&params));
         let target = self.refraction();
         {
             let mut pass = e.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -1349,7 +1361,7 @@ impl WaterGpu {
             if let Some([x, y, width, height]) = scissor {
                 pass.set_scissor_rect(x, y, width, height);
             }
-            pass.set_bind_group(0, &self.edge_bind, &[]);
+            pass.set_bind_group(0, edge_bind, &[]);
             if let Some(far) = far {
                 pass.set_pipeline(&self.edge_far);
                 pass.set_vertex_buffer(0, far.0.slice(..));
