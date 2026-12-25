@@ -349,6 +349,7 @@ struct WorldCullParams {
 /// one page are submitted as one multi-draw call, preserving authored order.
 struct WorldCullBindingSlot {
     params: wgpu::Buffer,
+    outputs: wgpu::Buffer,
     bind_group: Option<wgpu::BindGroup>,
     hiz_view_id: u64,
 }
@@ -358,11 +359,12 @@ struct WorldGpuCull {
     // Retained because the bind groups reference the immutable input data.
     _input: wgpu::Buffer,
     layout: wgpu::BindGroupLayout,
-    outputs: [wgpu::Buffer; 2],
+    output_sizes: [u64; 2],
     _dummy_hiz_texture: wgpu::Texture,
     dummy_hiz_view: wgpu::TextureView,
-    /// Each water plane and SDR variant owns stable parameters until its submit.
+    /// Each view slot and SDR variant owns isolated parameters and indirect outputs.
     slots: Vec<[Option<WorldCullBindingSlot>; 2]>,
+    active_slot: [usize; 2],
     prepared: [bool; 2],
 }
 
@@ -596,22 +598,7 @@ impl WorldGpuCull {
         } else {
             std::mem::size_of::<crate::indirect_args::DrawIndexedArgs>() as u64
         };
-        let outputs = std::array::from_fn(|variant| {
-            device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some(if variant == 0 {
-                    "world scenery indirect commands"
-                } else {
-                    "world scenery SDR indirect commands"
-                }),
-                size: if variant == 0 {
-                    output_size
-                } else {
-                    sdr_output_size
-                },
-                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::INDIRECT,
-                mapped_at_creation: false,
-            })
-        });
+        let output_sizes = [output_size, sdr_output_size];
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("world scenery compute frustum culling"),
             source: wgpu::ShaderSource::Wgsl(WORLD_CULL_SHADER.into()),
@@ -703,10 +690,11 @@ impl WorldGpuCull {
             pipeline,
             _input: input,
             layout,
-            outputs,
+            output_sizes,
             _dummy_hiz_texture: dummy_hiz_texture,
             dummy_hiz_view,
             slots: Vec::new(),
+            active_slot: [0, 0],
             prepared: [false, false],
         })
     }
@@ -757,6 +745,16 @@ impl WorldGpuCull {
                 .resize_with(cull_slot + 1, || std::array::from_fn(|_| None));
         }
         if self.slots[cull_slot][variant].is_none() {
+            let outputs = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(if variant == 0 {
+                    "world scenery indirect commands"
+                } else {
+                    "world scenery SDR indirect commands"
+                }),
+                size: self.output_sizes[variant],
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::INDIRECT,
+                mapped_at_creation: false,
+            });
             self.slots[cull_slot][variant] = Some(WorldCullBindingSlot {
                 params: device.create_buffer(&wgpu::BufferDescriptor {
                     label: Some("persistent world scenery culling parameters"),
@@ -764,10 +762,12 @@ impl WorldGpuCull {
                     usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
                     mapped_at_creation: false,
                 }),
+                outputs,
                 bind_group: None,
                 hiz_view_id: u64::MAX,
             });
         }
+        self.active_slot[variant] = cull_slot;
         let binding_slot = self.slots[cull_slot][variant]
             .as_mut()
             .expect("world culling slot was just initialized");
@@ -786,7 +786,7 @@ impl WorldGpuCull {
                     },
                     wgpu::BindGroupEntry {
                         binding: 2,
-                        resource: self.outputs[variant].as_entire_binding(),
+                        resource: binding_slot.outputs.as_entire_binding(),
                     },
                     wgpu::BindGroupEntry {
                         binding: 3,
@@ -3522,6 +3522,14 @@ impl GpuPage {
         let max_dist_sq = distance_cull.map(|(_, d)| d * d);
         if let Some(cull) = list.gpu_cull.as_ref() {
             if cull.prepared[variant] {
+                let Some(outputs) = cull
+                    .slots
+                    .get(cull.active_slot[variant])
+                    .and_then(|pair| pair[variant].as_ref())
+                    .map(|slot| &slot.outputs)
+                else {
+                    return;
+                };
                 let mut bound = None;
                 for group in &list.groups {
                     if (sdr_only && !group.has_sdr)
@@ -3550,7 +3558,7 @@ impl GpuPage {
                         bound = Some(group.page);
                     }
                     pass.multi_draw_indexed_indirect(
-                        &cull.outputs[variant],
+                        outputs,
                         group.first_cmd as u64 * crate::indirect_args::DRAW_ARGS,
                         group.count,
                     );

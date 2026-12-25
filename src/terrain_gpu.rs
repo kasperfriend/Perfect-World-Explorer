@@ -308,12 +308,16 @@ pub struct TerrainGpu {
     gpu_culled_far: bool,
     near_cull_spans: crate::mem_stats::TrackedGpuBuffer,
     near_cull_uniform: crate::mem_stats::TrackedGpuBuffer,
+    near_cull_staging: crate::mem_stats::TrackedGpuBuffer,
+    near_cull_stage_slot: usize,
     near_cull_counter: crate::mem_stats::TrackedGpuBuffer,
     near_cull_capacity: u32,
     near_cull_span_count: u32,
     near_cull_bind: Option<wgpu::BindGroup>,
     far_cull_spans: crate::mem_stats::TrackedGpuBuffer,
     far_cull_uniform: crate::mem_stats::TrackedGpuBuffer,
+    far_cull_staging: crate::mem_stats::TrackedGpuBuffer,
+    far_cull_stage_slot: usize,
     far_cull_counter: crate::mem_stats::TrackedGpuBuffer,
     far_cull_capacity: u32,
     far_cull_span_count: u32,
@@ -1589,6 +1593,26 @@ impl TerrainGpu {
             }),
             crate::mem_stats::Category::Other,
         );
+        let cull_uniform_stride =
+            (std::mem::size_of::<TerrainCullUniform>() as u64).next_multiple_of(256);
+        let near_cull_staging = crate::mem_stats::TrackedGpuBuffer::new(
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("near terrain culling uniform staging ring"),
+                size: cull_uniform_stride * 16,
+                usage: wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }),
+            crate::mem_stats::Category::Other,
+        );
+        let far_cull_staging = crate::mem_stats::TrackedGpuBuffer::new(
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("far terrain culling uniform staging ring"),
+                size: cull_uniform_stride * 16,
+                usage: wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }),
+            crate::mem_stats::Category::Other,
+        );
         let far_cull_spans = cull_span_buffer();
         let far_cull_uniform = crate::mem_stats::TrackedGpuBuffer::new(
             device.create_buffer(&wgpu::BufferDescriptor {
@@ -1634,12 +1658,16 @@ impl TerrainGpu {
             gpu_culled_far: false,
             near_cull_spans: cull_span_buffer(),
             near_cull_uniform: cull_uniform,
+            near_cull_staging,
+            near_cull_stage_slot: 0,
             near_cull_counter: cull_counter,
             near_cull_capacity: 256,
             near_cull_span_count: 0,
             near_cull_bind: None,
             far_cull_spans,
             far_cull_uniform,
+            far_cull_staging,
+            far_cull_stage_slot: 0,
             far_cull_counter,
             far_cull_capacity: 256,
             far_cull_span_count: 0,
@@ -2024,7 +2052,18 @@ impl TerrainGpu {
             matrix: matrix.to_cols_array_2d(),
             params: [count as u32, 0, 0, 0],
         };
-        queue.write_buffer(&self.near_cull_uniform, 0, bytemuck::bytes_of(&uniform));
+        let uniform_size = std::mem::size_of::<TerrainCullUniform>() as u64;
+        let uniform_stride = uniform_size.next_multiple_of(256);
+        let stage_offset = (self.near_cull_stage_slot % 16) as u64 * uniform_stride;
+        self.near_cull_stage_slot = self.near_cull_stage_slot.wrapping_add(1);
+        queue.write_buffer(&self.near_cull_staging, stage_offset, bytemuck::bytes_of(&uniform));
+        encoder.copy_buffer_to_buffer(
+            &self.near_cull_staging,
+            stage_offset,
+            &self.near_cull_uniform,
+            0,
+            uniform_size,
+        );
 
         let Some(bind) = self.near_cull_bind.as_ref() else {
             self.gpu_culled_near = false;
@@ -2077,7 +2116,18 @@ impl TerrainGpu {
             matrix: matrix.to_cols_array_2d(),
             params: [count as u32, 0, 0, 0],
         };
-        queue.write_buffer(&self.far_cull_uniform, 0, bytemuck::bytes_of(&uniform));
+        let uniform_size = std::mem::size_of::<TerrainCullUniform>() as u64;
+        let uniform_stride = uniform_size.next_multiple_of(256);
+        let stage_offset = (self.far_cull_stage_slot % 16) as u64 * uniform_stride;
+        self.far_cull_stage_slot = self.far_cull_stage_slot.wrapping_add(1);
+        queue.write_buffer(&self.far_cull_staging, stage_offset, bytemuck::bytes_of(&uniform));
+        encoder.copy_buffer_to_buffer(
+            &self.far_cull_staging,
+            stage_offset,
+            &self.far_cull_uniform,
+            0,
+            uniform_size,
+        );
         let Some(bind) = self.far_cull_bind.as_ref() else {
             self.gpu_culled_far = false;
             return false;

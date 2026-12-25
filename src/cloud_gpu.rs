@@ -306,7 +306,7 @@ fn srgb_to_linear(c: vec3<f32>) -> vec3<f32> { return select(c/12.92, pow((c+vec
 }
 "#;
 
-const CLOUD_UNIFORM_SLOTS: usize = 4;
+const CLOUD_UNIFORM_SLOTS: usize = 16;
 
 pub struct CloudGpu {
     pipeline: wgpu::RenderPipeline,
