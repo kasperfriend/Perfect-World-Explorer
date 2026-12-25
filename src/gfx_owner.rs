@@ -423,6 +423,11 @@ pub struct Manager {
     /// native value is copied from an authored scene/environment byte; this
     /// reader defaults to "no suppression" instead of inventing one.
     priority_limit: i32,
+    /// Per-frame admission limits for loading/building owners. Defaults to 1
+    /// (native 0x5b1a00); world runtime raises this under a tight time budget
+    /// so moving into dense zones or showing all effects does not stall.
+    admit_max_per_frame: usize,
+    admit_time_budget_ms: f64,
     failures: Vec<String>,
     unsupported: Vec<String>,
     next_serial: u64,
@@ -625,6 +630,8 @@ impl Manager {
             failure_scratch: Vec::new(),
             census_scratch: Vec::new(),
             priority_limit: i32::MAX,
+            admit_max_per_frame: 1,
+            admit_time_budget_ms: 0.0,
             failures: Vec::new(),
             unsupported: Vec::new(),
             next_serial: 1,
@@ -775,6 +782,17 @@ impl Manager {
         self.priority_limit = limit;
     }
 
+    /// Configure how many pending owners may be loaded and built per frame,
+    /// bounded by a soft wall-clock time budget in milliseconds.
+    pub fn set_admit_budget(&mut self, max_per_frame: usize, time_budget_ms: f64) {
+        self.admit_max_per_frame = max_per_frame.max(1);
+        self.admit_time_budget_ms = if time_budget_ms.is_finite() {
+            time_budget_ms.max(0.0)
+        } else {
+            0.0
+        };
+    }
+
     pub fn priority_limit(&self) -> i32 {
         self.priority_limit
     }
@@ -899,14 +917,18 @@ impl Manager {
                 self.players_waiting.push_back(owner.request.identity);
             }
         }
+        let mut needs_reindex = false;
         for identity in finished {
             if let Some(index) = self.position_of(identity) {
                 self.unregister(&self.owners[index], publications);
                 self.owners.remove(index);
                 self.removed += 1;
-                // An authored lifetime ended: the indices past it moved down.
-                self.reindex();
+                needs_reindex = true;
             }
+        }
+        if needs_reindex {
+            // Reindex once after all removals rather than O(k * n).
+            self.reindex();
         }
         for (identity, error) in failed {
             if let Some(index) = self.position_of(identity) {
@@ -916,11 +938,30 @@ impl Manager {
                 self.failures.push(format!("{origin}: {error}"));
             }
         }
-        self.load_one();
-        // One animated root per frame, the same budget the loader has. Only
-        // owners that are visible right now are admitted, so a world with
+        let admit_started = std::time::Instant::now();
+        let max_per_frame = self.admit_max_per_frame.max(1);
+        let budget_ms = self.admit_time_budget_ms;
+        for i in 0..max_per_frame {
+            if i > 0 && admit_started.elapsed().as_secs_f64() * 1000.0 >= budget_ms {
+                break;
+            }
+            let before = self.loads;
+            self.load_one();
+            if self.loads == before {
+                break;
+            }
+        }
+        // Only owners that are visible right now are admitted, so a world with
         // thousands of installed effects builds the handful inside the radius.
-        self.build_one_player();
+        for i in 0..max_per_frame {
+            if i > 0 && admit_started.elapsed().as_secs_f64() * 1000.0 >= budget_ms {
+                break;
+            }
+            if self.players_waiting.is_empty() {
+                break;
+            }
+            self.build_one_player();
+        }
     }
 
     /// Gate the animated effect graph: the sprites, particles, ribbons, trails

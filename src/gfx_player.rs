@@ -5347,13 +5347,19 @@ fn emit_cylinder(cylinder: &Cylinder, context: &ElementContext, out: &mut Vec<Ef
         }
         // `tu = i * m_fTexWid / nSects + m_fTexU`, and the lower row of the
         // strip carries `tv = m_fTexV + m_fTexHei` while the upper carries
-        // `m_fTexV`.
-        let u_start = uv[0][0];
-        let u_span = uv[1][0] - uv[0][0];
-        let u0 = u_start + u_span * index as f32 / sections as f32;
-        let u1 = u_start + u_span * (index + 1) as f32 / sections as f32;
-        let (v_low, v_high) = (uv[2][1], uv[0][1]);
-        let strip = [[u0, v_low], [u1, v_low], [u1, v_high], [u0, v_high]];
+        // `m_fTexV`. Bilinearly interpolate so `UVExchg` never collapses a ring
+        // into a flat 1-texel stripe.
+        let s0 = index as f32 / sections as f32;
+        let s1 = (index + 1) as f32 / sections as f32;
+        let lerp_uv = |a: [f32; 2], b: [f32; 2], t: f32| -> [f32; 2] {
+            [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t]
+        };
+        let strip = [
+            lerp_uv(uv[2], uv[3], s0),
+            lerp_uv(uv[2], uv[3], s1),
+            lerp_uv(uv[0], uv[1], s1),
+            lerp_uv(uv[0], uv[1], s0),
+        ];
         push_quad(out, context, &texture, positions, strip, color);
     }
 }
@@ -5522,8 +5528,22 @@ fn emit_grid(grid: &Grid, context: &ElementContext, out: &mut Vec<EffectQuad>) {
     // image three times down its height and restarted the `TexSpeed` scroll at
     // every row boundary, which reads as three stacked copies sliding over each
     // other rather than one sheet flowing.
-    let (u_start, v_start) = (rect[0][0], rect[0][1]);
-    let (u_span, v_span) = (rect[1][0] - rect[0][0], rect[2][1] - rect[0][1]);
+    // Bilinearly interpolate `rect[0..4]` so `UVExchg` (which swaps U and V
+    // across corners) keeps full span instead of collapsing to a flat stripe.
+    let bilerp_uv = |s: f32, t: f32| -> [f32; 2] {
+        let top = [
+            rect[0][0] + (rect[1][0] - rect[0][0]) * s,
+            rect[0][1] + (rect[1][1] - rect[0][1]) * s,
+        ];
+        let bot = [
+            rect[2][0] + (rect[3][0] - rect[2][0]) * s,
+            rect[2][1] + (rect[3][1] - rect[2][1]) * s,
+        ];
+        [
+            top[0] + (bot[0] - top[0]) * t,
+            top[1] + (bot[1] - top[1]) * t,
+        ]
+    };
     for row in 0..span_z {
         for col in 0..span_x {
             let index = (row * grid.columns + col) as usize;
@@ -5584,11 +5604,16 @@ fn emit_grid(grid: &Grid, context: &ElementContext, out: &mut Vec<EffectQuad>) {
             for (slot, corner) in corners.into_iter().enumerate() {
                 positions[slot] = matrix.transform_point3(corner).to_array();
             }
-            let ua = u_start + u_span * col as f32 / span_x as f32;
-            let ub = u_start + u_span * (col + 1) as f32 / span_x as f32;
-            let va = v_start + v_span * row as f32 / span_z as f32;
-            let vb = v_start + v_span * (row + 1) as f32 / span_z as f32;
-            let uv = [[ua, va], [ub, va], [ua, vb], [ub, vb]];
+            let sa = col as f32 / span_x as f32;
+            let sb = (col + 1) as f32 / span_x as f32;
+            let ta = row as f32 / span_z as f32;
+            let tb = (row + 1) as f32 / span_z as f32;
+            let uv = [
+                bilerp_uv(sa, ta),
+                bilerp_uv(sb, ta),
+                bilerp_uv(sa, tb),
+                bilerp_uv(sb, tb),
+            ];
             let start = out.len();
             push_quad(out, context, &texture, positions, uv, color);
             if out.len() > start {
