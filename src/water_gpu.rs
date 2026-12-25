@@ -1342,7 +1342,13 @@ impl WaterGpu {
             % 16;
         let offset = slot as u64 * edge_stride;
         queue.write_buffer(&self.edge_staging, offset, bytemuck::bytes_of(&params));
-        e.copy_buffer_to_buffer(&self.edge_staging, offset, &self.edge_uniform, 0, edge_size);
+        e.copy_buffer_to_buffer(
+            &self.edge_staging,
+            offset,
+            &self.edge_uniform,
+            0,
+            edge_size,
+        );
         let target = self.refraction();
         {
             let mut pass = e.begin_render_pass(&wgpu::RenderPassDescriptor {

@@ -2056,7 +2056,11 @@ impl TerrainGpu {
         let uniform_stride = uniform_size.next_multiple_of(256);
         let stage_offset = (self.near_cull_stage_slot % 16) as u64 * uniform_stride;
         self.near_cull_stage_slot = self.near_cull_stage_slot.wrapping_add(1);
-        queue.write_buffer(&self.near_cull_staging, stage_offset, bytemuck::bytes_of(&uniform));
+        queue.write_buffer(
+            &self.near_cull_staging,
+            stage_offset,
+            bytemuck::bytes_of(&uniform),
+        );
         encoder.copy_buffer_to_buffer(
             &self.near_cull_staging,
             stage_offset,
@@ -2120,7 +2124,11 @@ impl TerrainGpu {
         let uniform_stride = uniform_size.next_multiple_of(256);
         let stage_offset = (self.far_cull_stage_slot % 16) as u64 * uniform_stride;
         self.far_cull_stage_slot = self.far_cull_stage_slot.wrapping_add(1);
-        queue.write_buffer(&self.far_cull_staging, stage_offset, bytemuck::bytes_of(&uniform));
+        queue.write_buffer(
+            &self.far_cull_staging,
+            stage_offset,
+            bytemuck::bytes_of(&uniform),
+        );
         encoder.copy_buffer_to_buffer(
             &self.far_cull_staging,
             stage_offset,

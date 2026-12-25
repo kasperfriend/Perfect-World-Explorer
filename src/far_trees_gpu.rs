@@ -2119,7 +2119,11 @@ impl FarTrees {
             0,
             self.lod_args_reset.len() as u64,
         );
-        queue.write_buffer(&self.lod_params_staging, stage_offset, bytemuck::bytes_of(&params));
+        queue.write_buffer(
+            &self.lod_params_staging,
+            stage_offset,
+            bytemuck::bytes_of(&params),
+        );
         encoder.copy_buffer_to_buffer(
             &self.lod_params_staging,
             stage_offset,
