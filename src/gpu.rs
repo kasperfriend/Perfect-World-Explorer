@@ -8110,13 +8110,11 @@ impl Renderer {
         if let Some(queries) = gpu_timestamps {
             e.write_timestamp(queries, GPU_QUERY_SCENE_END);
         }
-        // Always defer the main scene command buffer into `frame_commands` so
-        // it submits in the same driver batch as the next water pass instead of
-        // stalling STAGE_ATMOSPHERE with an extra mid-frame queue.submit().
-        // The main scene uses `self.uniform`, so subsequent writes to
-        // `self.reflected_uniform` do not alias it.
-        let _ = defer_frame_submit;
-        frame_commands.push(e.finish());
+        if defer_frame_submit {
+            frame_commands.push(e.finish());
+        } else {
+            self.queue.submit(Some(e.finish()));
+        }
         lap(STAGE_ATMOSPHERE, &mut stage_ms, &mut lap_at);
         // Diagnostic mode for exercising window/input UI on memory-limited software GPUs.
         if ui_test() {
@@ -8439,8 +8437,7 @@ impl Renderer {
                     &self.water_far_terrain_runs,
                     &self.water_terrain_runs,
                 );
-                self.queue
-                    .submit(frame_commands.drain(..).chain(std::iter::once(re.finish())));
+                self.queue.submit(Some(re.finish()));
             } else {
                 // Client 0x7cca50 renders the sky and the scene above this
                 // water height into its refraction target, using air fog.
@@ -8562,8 +8559,7 @@ impl Renderer {
                     batch.start,
                     batch.end,
                 );
-                self.queue
-                    .submit(frame_commands.drain(..).chain(std::iter::once(re.finish())));
+                self.queue.submit(Some(re.finish()));
                 continue;
             }
             if rt_water_reflections {
