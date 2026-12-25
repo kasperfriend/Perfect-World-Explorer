@@ -5981,6 +5981,7 @@ impl Renderer {
         extent: (u32, u32),
         scissor: Option<[u32; 4]>,
         cache_index: usize,
+        encoder: &mut wgpu::CommandEncoder,
     ) {
         let rect = water_scissor_ndc_rect(extent, scissor);
         let key = (matrix.to_cols_array(), rect);
@@ -6012,12 +6013,25 @@ impl Renderer {
         }
         self.water_terrain_runs.clone_from(&cache.near);
         self.water_far_terrain_runs.clone_from(&cache.far);
-        self.terrain_gpu.prepare_runs(
-            &self.device,
-            &self.queue,
-            Some(&self.water_terrain_runs),
-            Some(&self.water_far_terrain_runs),
-        );
+        if self.terrain_gpu.gpu_culling_enabled() {
+            // Re-run GPU culling on the refraction encoder so near_args and
+            // far_args are written in command-buffer order rather than via
+            // queue.write_buffer (which runs before the whole frame submit).
+            let culling_matrix = rect
+                .map(|rect| scissor_crop_matrix(rect) * matrix)
+                .unwrap_or(matrix);
+            self.terrain_gpu
+                .prepare_gpu_culled_near(&self.queue, encoder, &self.spans, culling_matrix);
+            self.terrain_gpu
+                .prepare_gpu_culled_far(&self.queue, encoder, culling_matrix);
+        } else {
+            self.terrain_gpu.prepare_runs(
+                &self.device,
+                &self.queue,
+                Some(&self.water_terrain_runs),
+                Some(&self.water_far_terrain_runs),
+            );
+        }
     }
 
     /// Culls both terrain meshes for the water reflection's mirrored view
@@ -8341,7 +8355,11 @@ impl Renderer {
             // A screen-space copy of the main scene is not an equivalent
             // refraction source: its sky/fog and above/below-water clipping
             // differ from the native water view. The scissor bounds the work.
-            self.queue_water_main_runs(matrix, (w, h), refraction_scissor, batch_idx);
+            if !self.terrain_gpu.gpu_culling_enabled() && !frame_commands.is_empty() {
+                self.queue.submit(frame_commands.drain(..));
+            }
+            let mut re = self.device.create_command_encoder(&Default::default());
+            self.queue_water_main_runs(matrix, (w, h), refraction_scissor, batch_idx, &mut re);
             if camera.pos.y > plane {
                 // Client 0x7cc6ac-0x7cc8b5: render below this plane into
                 // refraction, cleared to the region's water fog color. Fog
@@ -8394,7 +8412,6 @@ impl Renderer {
                     }
                 };
                 let fog = camera.underwater_fog.color;
-                let mut re = self.device.create_command_encoder(&Default::default());
                 re.copy_buffer_to_buffer(
                     &self.reflected_staging,
                     reflected_offset,
@@ -8503,7 +8520,6 @@ impl Renderer {
                     reflected_offset,
                     bytemuck::bytes_of(&above),
                 );
-                let mut re = self.device.create_command_encoder(&Default::default());
                 re.copy_buffer_to_buffer(
                     &self.reflected_staging,
                     reflected_offset,
@@ -15274,7 +15290,7 @@ mod frame_snapshot_tests {
         assert_eq!(
             src.matches(concat!(
                 "self.queue_water_main_runs(matrix, (w, h), ",
-                "refraction_scissor, batch_idx);"
+                "refraction_scissor, batch_idx, &mut re);"
             ))
             .count(),
             1
