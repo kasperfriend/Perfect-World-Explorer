@@ -3985,7 +3985,7 @@ impl Renderer {
             region_direction: [0.; 4],
             grass_eye: [0.; 4],
             grass_wind: [0.; 4],
-            grass_history: [0.; 4],
+            grass_history: [[0.; 4]; 80],
             fog_range: [0.; 4],
             fog_color: [0.; 4],
             lod: [0., 1., 0., 0.],
