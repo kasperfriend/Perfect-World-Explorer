@@ -3411,10 +3411,6 @@ struct Renderer {
     bind: wgpu::BindGroup,
     reflected_bind: wgpu::BindGroup,
     refraction_bind: wgpu::BindGroup,
-    /// Per-pass uniform ring for water refraction and reflection draws so
-    /// every view in a frame can record into a single `queue.submit()`.
-    water_pass_uniforms: Vec<(crate::mem_stats::TrackedGpuBuffer, wgpu::BindGroup)>,
-    water_pass_uniform_cursor: usize,
     water: crate::water_gpu::WaterGpu,
     simple_water: crate::simple_water_gpu::SimpleWaterGpu,
     shore: Option<crate::shore_gpu::ShoreGpu>,
@@ -3971,57 +3967,6 @@ impl Renderer {
                 },
             ],
         });
-        const WATER_PASS_UNIFORM_SLOTS: usize = 16;
-        let default_water_uniform = Uniform {
-            matrix: Mat4::IDENTITY.to_cols_array_2d(),
-            direction: [0., 0., -1., 0.],
-            clip: [0.; 4],
-            bounds: [0.; 4],
-            tree_bounds: [0.; 4],
-            sun: [-0.32, 0.82, 0.46, 0.],
-            light: [0.55, 0.45, 1., 1.],
-            region_ambient: [0.; 4],
-            region_diffuse: [0.; 4],
-            region_direction: [0.; 4],
-            grass_eye: [0.; 4],
-            grass_wind: [0.; 4],
-            grass_history: [[0.; 4]; 80],
-            fog_range: [0.; 4],
-            fog_color: [0.; 4],
-            lod: [0., 1., 0., 0.],
-        };
-        let water_pass_uniforms: Vec<(crate::mem_stats::TrackedGpuBuffer, wgpu::BindGroup)> = (0
-            ..WATER_PASS_UNIFORM_SLOTS)
-            .map(|slot| {
-                let buf = crate::mem_stats::TrackedGpuBuffer::new(
-                    device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                        label: Some(&format!("water pass uniform #{slot}")),
-                        contents: bytemuck::bytes_of(&default_water_uniform),
-                        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-                    }),
-                    crate::mem_stats::Category::Other,
-                );
-                let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some(&format!("water pass bindings #{slot}")),
-                    layout: &layout,
-                    entries: &[
-                        wgpu::BindGroupEntry {
-                            binding: 0,
-                            resource: buf.as_entire_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 1,
-                            resource: wgpu::BindingResource::TextureView(&view),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 2,
-                            resource: wgpu::BindingResource::Sampler(&sampler),
-                        },
-                    ],
-                });
-                (buf, bind_group)
-            })
-            .collect();
         let depth_tex = tracked_depth(&device, w, h);
         let sky = crate::sky_gpu::SkyGpu::new(&device, &queue, format, &t.element)?;
         let weather =
@@ -4595,8 +4540,6 @@ impl Renderer {
             bind,
             reflected_bind,
             refraction_bind,
-            water_pass_uniforms,
-            water_pass_uniform_cursor: 0,
             post,
             water,
             simple_water,
@@ -7699,7 +7642,6 @@ impl Renderer {
     ) {
         // Where this frame's CPU time goes, stage by stage. One line a second on
         // the `TimingFrame` channel; see `FrameBudget`.
-        self.water_pass_uniform_cursor = 0;
         let mut stage_ms = [0f64; STAGE_COUNT];
         let mut lap_at = crate::diagnostics::enabled(crate::diagnostics::Channel::TimingFrame)
             .then(Instant::now);
@@ -7990,7 +7932,8 @@ impl Renderer {
         // When there is no mirrored scene view, camera uniforms are stable for
         // every command buffer in this frame. Collect the main scene, water
         // surfaces, shoreline and post chain and submit them together.
-        let defer_frame_submit = true;
+        let defer_frame_submit =
+            ui_test() || !camera.water_reflections || visible.iter().all(|batch| batch.simple);
 
         // The main depth is copied into the water's `terrain_depth` for the edge
         // reconstruction, which only the water surface reads (and only when it is
@@ -8345,14 +8288,6 @@ impl Renderer {
             self.scene_passes = self.scene_passes.saturating_sub(1);
         }
         let mut simple_encoder: Option<wgpu::CommandEncoder> = None;
-        let mut last_complex_plane_height: Option<f32> = None;
-        let water_active_fog = camera.active_fog();
-        let water_fog_cull_sq = if water_active_fog.enabled && water_active_fog.end > 0.0 {
-            let max_d = water_active_fog.end * 1.15;
-            Some(max_d * max_d)
-        } else {
-            None
-        };
         for (batch_idx, batch) in visible.iter().enumerate() {
             if batch.simple {
                 if simple_encoder.is_none() {
@@ -8371,28 +8306,10 @@ impl Renderer {
                 );
                 continue;
             }
-            let plane = batch.height;
-            let same_plane_height =
-                last_complex_plane_height.is_some_and(|prev| (plane - prev).abs() < 0.75);
-            let beyond_water_fog =
-                water_fog_cull_sq.is_some_and(|max_sq| batch.distance_squared(camera.pos) > max_sq);
-            if same_plane_height || beyond_water_fog {
-                let e = simple_encoder
-                    .get_or_insert_with(|| self.device.create_command_encoder(&Default::default()));
-                self.water.draw_water(
-                    e,
-                    scene_target,
-                    &scene_depth,
-                    &self.vertex,
-                    &self.index,
-                    batch.start,
-                    batch.end,
-                );
-                continue;
-            }
             if let Some(e) = simple_encoder.take() {
-                frame_commands.push(e.finish());
+                self.queue.submit(Some(e.finish()));
             }
+            let plane = batch.height;
             // Both refraction branches draw through the main matrix, and the
             // water surface reads their output by screen UV displaced by at most
             // a quarter. Everything outside this rectangle is shaded today and
@@ -8436,13 +8353,8 @@ impl Renderer {
                 );
                 refracted.fog_range = pass_fog.range();
                 refracted.fog_color = pass_fog.color4();
-                let uwr_slot = self.water_pass_uniform_cursor % self.water_pass_uniforms.len();
-                self.water_pass_uniform_cursor += 1;
-                self.queue.write_buffer(
-                    &self.water_pass_uniforms[uwr_slot].0,
-                    0,
-                    bytemuck::bytes_of(&refracted),
-                );
+                self.queue
+                    .write_buffer(&self.reflected_uniform, 0, bytemuck::bytes_of(&refracted));
                 let water_is_srgb = self.water.is_srgb();
                 let linear = |x: f32| -> f64 {
                     let x = x.clamp(0., 1.);
@@ -8489,7 +8401,7 @@ impl Renderer {
                     "underwater refraction",
                     &refraction,
                     &reflect_depth,
-                    &self.water_pass_uniforms[uwr_slot].1,
+                    &self.reflected_bind,
                     true,
                     false,
                     // Queued as `refracted = normal`: the main matrix, so the
@@ -8534,7 +8446,7 @@ impl Renderer {
                     &self.water_far_terrain_runs,
                     &self.water_terrain_runs,
                 );
-                frame_commands.push(re.finish());
+                self.queue.submit(Some(re.finish()));
             } else {
                 // Client 0x7cca50 renders the sky and the scene above this
                 // water height into its refraction target, using air fog.
@@ -8545,13 +8457,8 @@ impl Renderer {
                 let above_fog = crate::fog_matrix::below_surface_fog(camera.outdoor_fog());
                 above.fog_range = above_fog.range();
                 above.fog_color = above_fog.color4();
-                let awr_slot = self.water_pass_uniform_cursor % self.water_pass_uniforms.len();
-                self.water_pass_uniform_cursor += 1;
-                self.queue.write_buffer(
-                    &self.water_pass_uniforms[awr_slot].0,
-                    0,
-                    bytemuck::bytes_of(&above),
-                );
+                self.queue
+                    .write_buffer(&self.reflected_uniform, 0, bytemuck::bytes_of(&above));
                 let mut re = self.device.create_command_encoder(&Default::default());
                 self.far_trees
                     .update_resident_frustum(&self.queue, &mut re, refraction_frustum);
@@ -8578,7 +8485,7 @@ impl Renderer {
                     "above-water refraction",
                     &refraction,
                     &reflect_depth,
-                    &self.water_pass_uniforms[awr_slot].1,
+                    &self.reflected_bind,
                     true,
                     false,
                     // Queued as `above = normal`: the main matrix again.
@@ -8663,8 +8570,7 @@ impl Renderer {
                     batch.start,
                     batch.end,
                 );
-                last_complex_plane_height = Some(plane);
-                frame_commands.push(re.finish());
+                self.queue.submit(Some(re.finish()));
                 continue;
             }
             if rt_water_reflections {
@@ -8739,13 +8645,11 @@ impl Renderer {
                 fog_color: frame.fog_color,
                 lod: [0., 1., 0., 0.],
             };
-            let ref_slot = self.water_pass_uniform_cursor % self.water_pass_uniforms.len();
-            self.water_pass_uniform_cursor += 1;
-            self.queue.write_buffer(
-                &self.water_pass_uniforms[ref_slot].0,
-                0,
-                bytemuck::bytes_of(&reflected),
-            );
+            if !frame_commands.is_empty() {
+                self.queue.submit(frame_commands.drain(..));
+            }
+            self.queue
+                .write_buffer(&self.reflected_uniform, 0, bytemuck::bytes_of(&reflected));
             let reflection_extent = self.water.reflection_extent();
             let reflection_scissor: Option<[u32; 4]> = None;
             let reflection_frustum = water_scissor_ndc_rect(reflection_extent, reflection_scissor)
@@ -8804,7 +8708,7 @@ impl Renderer {
                 "reflection",
                 &reflection,
                 &reflect_depth,
-                &self.water_pass_uniforms[ref_slot].1,
+                &self.reflected_bind,
                 true,
                 true,
                 // `matrix * flip` mirrors the view, so this submit draws the
@@ -8889,8 +8793,7 @@ impl Renderer {
                 self.reflection_cached_view = Some(reflection_view_key);
                 self.reflection_cached_plane = reflection_plane_key;
             }
-            last_complex_plane_height = Some(plane);
-            frame_commands.push(e.finish());
+            self.queue.submit(Some(e.finish()));
         }
         if let Some(e) = simple_encoder {
             frame_commands.push(e.finish());
