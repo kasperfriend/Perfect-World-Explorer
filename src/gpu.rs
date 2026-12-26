@@ -15295,7 +15295,7 @@ mod frame_snapshot_tests {
         assert_eq!(
             src.matches(concat!(
                 "self.queue_water_main_runs(matrix, (w, h), ",
-                "refraction_scissor, batch_idx, &mut re);"
+                "refraction_scissor, batch_idx, re);"
             ))
             .count(),
             1
