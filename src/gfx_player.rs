@@ -3874,6 +3874,22 @@ fn push_quad(
         );
         return;
     }
+    let edge = |a: [f32; 3], b: [f32; 3]| [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+    let cross_len_sq = |a: [f32; 3], b: [f32; 3]| {
+        let c = [
+            a[1] * b[2] - a[2] * b[1],
+            a[2] * b[0] - a[0] * b[2],
+            a[0] * b[1] - a[1] * b[0],
+        ];
+        c[0] * c[0] + c[1] * c[1] + c[2] * c[2]
+    };
+    let e01 = edge(positions[0], positions[1]);
+    let e03 = edge(positions[0], positions[3]);
+    let e02 = edge(positions[0], positions[2]);
+    // `vs_quad` emits triangles (0, 1, 3) and (0, 3, 2); drop quads where both have zero area.
+    if cross_len_sq(e01, e03) <= 1e-12 && cross_len_sq(e03, e02) <= 1e-12 {
+        return;
+    }
     // Every card texture was interned while its containing GFX root was
     // loaded. A missing ID is a violated load-time invariant, never a reason
     // to allocate an Arc/string in the per-quad hot path.
@@ -5349,14 +5365,14 @@ fn emit_cylinder(cylinder: &Cylinder, context: &ElementContext, out: &mut Vec<Ef
             Vec3::new(a0.cos() * lower_radius, base_y, a0.sin() * lower_radius),
             Vec3::new(a1.cos() * lower_radius, base_y, a1.sin() * lower_radius),
             Vec3::new(
-                a1.cos() * upper_radius,
-                base_y + height,
-                a1.sin() * upper_radius,
-            ),
-            Vec3::new(
                 a0.cos() * upper_radius,
                 base_y + height,
                 a0.sin() * upper_radius,
+            ),
+            Vec3::new(
+                a1.cos() * upper_radius,
+                base_y + height,
+                a1.sin() * upper_radius,
             ),
         ];
         for (slot, corner) in corners.into_iter().enumerate() {
@@ -5374,8 +5390,8 @@ fn emit_cylinder(cylinder: &Cylinder, context: &ElementContext, out: &mut Vec<Ef
         let strip = [
             lerp_uv(uv[2], uv[3], s0),
             lerp_uv(uv[2], uv[3], s1),
-            lerp_uv(uv[0], uv[1], s1),
             lerp_uv(uv[0], uv[1], s0),
+            lerp_uv(uv[0], uv[1], s1),
         ];
         push_quad(out, context, &texture, positions, strip, color);
     }
@@ -7012,7 +7028,7 @@ fn emit_ribbon(
         if alpha < ALPHA_CUTOFF {
             continue;
         }
-        for (slot, point) in [a0.position, a1.position, b1.position, b0.position]
+        for (slot, point) in [a0.position, a1.position, b0.position, b1.position]
             .into_iter()
             .enumerate()
         {
@@ -7023,8 +7039,8 @@ fn emit_ribbon(
         let strip = [
             bilerp_uv(&uv, 0., u),
             bilerp_uv(&uv, 1., u),
-            bilerp_uv(&uv, 1., v),
             bilerp_uv(&uv, 0., v),
+            bilerp_uv(&uv, 1., v),
         ];
         push_quad(
             out,
@@ -7126,11 +7142,11 @@ fn emit_ltn_trail(
         if alpha < ALPHA_CUTOFF {
             continue;
         }
-        for (slot, point) in [a.rail1, a.rail2, b.rail2, b.rail1].into_iter().enumerate() {
+        for (slot, point) in [a.rail1, a.rail2, b.rail1, b.rail2].into_iter().enumerate() {
             positions[slot] = point.to_array();
         }
         // `tu` is the cross-section's own `U` on both rails; `tv` spans them.
-        let strip = [[a.u, 0.], [a.u, 1.], [b.u, 1.], [b.u, 0.]];
+        let strip = [[a.u, 0.], [a.u, 1.], [b.u, 0.], [b.u, 1.]];
         push_quad(
             out,
             context,
@@ -7583,8 +7599,8 @@ fn emit_fractal(
         let corners = [
             a - normal * width0,
             a + normal * width0,
-            b + normal * width1,
             b - normal * width1,
+            b + normal * width1,
         ];
         for (slot, corner) in corners.into_iter().enumerate() {
             positions[slot] = corner.to_array();
@@ -7600,12 +7616,12 @@ fn emit_fractal(
         } else {
             win_v
         };
-        // Corner 0/3 are the `-vViewUp` vertices, 1/2 the `+vViewUp` ones.
+        // Corner 0/2 are the `-vViewUp` vertices, 1/3 the `+vViewUp` ones.
         let mut strip = [
             [u_at(t0), v_minus],
             [u_at(t0), v_plus],
-            [u_at(t1), v_plus],
             [u_at(t1), v_minus],
+            [u_at(t1), v_plus],
         ];
         if context.common.exchange_uv {
             for point in strip.iter_mut() {
@@ -7683,7 +7699,7 @@ fn emit_bolts(
         let a1 = *start + right * half;
         let b0 = *end - right * half;
         let b1 = *end + right * half;
-        for (slot, point) in [a0, a1, b1, b0].into_iter().enumerate() {
+        for (slot, point) in [a0, a1, b0, b1].into_iter().enumerate() {
             positions[slot] = point.to_array();
         }
         push_quad(
@@ -7691,7 +7707,7 @@ fn emit_bolts(
             context,
             &texture,
             positions,
-            [uv[0], uv[1], uv[3], uv[2]],
+            uv,
             [color[0], color[1], color[2], alpha],
         );
     }
