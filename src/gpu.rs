@@ -6020,8 +6020,12 @@ impl Renderer {
             let culling_matrix = rect
                 .map(|rect| scissor_crop_matrix(rect) * matrix)
                 .unwrap_or(matrix);
-            self.terrain_gpu
-                .prepare_gpu_culled_near(&self.queue, encoder, &self.spans, culling_matrix);
+            self.terrain_gpu.prepare_gpu_culled_near(
+                &self.queue,
+                encoder,
+                &self.spans,
+                culling_matrix,
+            );
             self.terrain_gpu
                 .prepare_gpu_culled_far(&self.queue, encoder, culling_matrix);
         } else {
@@ -8536,8 +8540,11 @@ impl Renderer {
                     0,
                     reflected_uniform_size,
                 );
-                self.far_trees
-                    .update_resident_frustum(&self.queue, &mut frame_enc, refraction_frustum);
+                self.far_trees.update_resident_frustum(
+                    &self.queue,
+                    &mut frame_enc,
+                    refraction_frustum,
+                );
                 Self::prepare_opaque_culling(
                     &self.device,
                     &self.queue,
