@@ -321,15 +321,16 @@ unsafe fn advance_owner_chunk(context: usize, _worker_index: usize) {
     let context = &*(context as *const OwnerAdvanceContext<'_>);
     let next_chunk = &*context.next_chunk;
     loop {
-        let start = next_chunk.fetch_add(
-            crate::world_models_gpu::PERSISTENT_WORK_CHUNK,
-            std::sync::atomic::Ordering::Relaxed,
-        );
+        let chunk = if context.advance_count <= 32 {
+            1
+        } else {
+            crate::world_models_gpu::PERSISTENT_WORK_CHUNK
+        };
+        let start = next_chunk.fetch_add(chunk, std::sync::atomic::Ordering::Relaxed);
         if start >= context.advance_count {
             break;
         }
-        let end =
-            (start + crate::world_models_gpu::PERSISTENT_WORK_CHUNK).min(context.advance_count);
+        let end = (start + chunk).min(context.advance_count);
         for advance_index in start..end {
             let advance = *context.advances.add(advance_index);
             let owner = &mut *context.owners.add(advance.owner_index);
@@ -1137,7 +1138,7 @@ impl Manager {
 
         self.last_advance_count = advances.len();
         if !advances.is_empty() {
-            let worker_count = crate::world_models_gpu::persistent_worker_count(advances.len());
+            let worker_count = crate::world_models_gpu::effect_worker_count(advances.len());
             self.last_worker_count = worker_count;
             if worker_count > 1 {
                 crate::perf_timing::owner_dispatch(advances.len() as u64);

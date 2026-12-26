@@ -60,28 +60,45 @@ struct Vertex {
 
 /// One compact storage record per sprite quad. The shader pulls the six
 /// vertices in the client's exact [0, 1, 3, 0, 3, 2] order.
+#[inline]
+fn pack_rgba8unorm(c: [f32; 4]) -> u32 {
+    let r = (c[0].clamp(0.0, 1.0) * 255.0 + 0.5) as u32;
+    let g = (c[1].clamp(0.0, 1.0) * 255.0 + 0.5) as u32;
+    let b = (c[2].clamp(0.0, 1.0) * 255.0 + 0.5) as u32;
+    let a = (c[3].clamp(0.0, 1.0) * 255.0 + 0.5) as u32;
+    r | (g << 8) | (b << 16) | (a << 24)
+}
+
 #[repr(C, align(16))]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 struct QuadRecord {
+    /// World positions in `.xyz`; `positions[0].w` packs the fog flag.
     positions: [[f32; 4]; 4],
     uvs: [[f32; 2]; 4],
-    colors: [[f32; 4]; 4],
-    fog: [f32; 4],
+    /// Corner RGBA colours packed as RGBA8 unorm (matches `unpack4x8unorm`).
+    colors: [u32; 4],
 }
 
 impl From<&EffectQuad> for QuadRecord {
     fn from(quad: &EffectQuad) -> Self {
         let fog = if quad.destination_blend == 2 { 2. } else { 1. };
+        let mut positions = quad
+            .positions
+            .map(|position| [position[0], position[1], position[2], 0.]);
+        positions[0][3] = fog;
+        let colors = match quad.vertex_colors {
+            Some(c) => [
+                pack_rgba8unorm(c[0]),
+                pack_rgba8unorm(c[1]),
+                pack_rgba8unorm(c[2]),
+                pack_rgba8unorm(c[3]),
+            ],
+            None => [pack_rgba8unorm(quad.color); 4],
+        };
         Self {
-            positions: quad
-                .positions
-                .map(|position| [position[0], position[1], position[2], 1.]),
+            positions,
             uvs: quad.uv,
-            colors: std::array::from_fn(|corner| {
-                quad.vertex_colors
-                    .map_or(quad.color, |colors| colors[corner])
-            }),
-            fog: [fog, 0., 0., 0.],
+            colors,
         }
     }
 }
@@ -234,7 +251,7 @@ struct DrawOrder {
 
 /// How many distinct (layer, state, texture) groups are cached before the pass
 /// drops them all. Retail roots reuse a few hundred at most.
-const BUCKET_CACHE_LIMIT: usize = 1024;
+const BUCKET_CACHE_LIMIT: usize = 4096;
 
 pub struct Draw {
     device_format: wgpu::TextureFormat,
@@ -245,17 +262,25 @@ pub struct Draw {
     quad_binding: wgpu::BindGroup,
     quad_capacity: usize,
     quad_upload: Vec<QuadRecord>,
+    last_quad_len: usize,
+    last_quad_hash: u64,
     /// Reused next-index links for quads, grouped without per-bucket payload Vecs.
     quad_next: Vec<usize>,
     mesh_buffer: crate::mem_stats::TrackedGpuBuffer,
     mesh_capacity: usize,
     mesh_upload: Vec<Vertex>,
+    last_mesh_len: usize,
+    last_mesh_hash: u64,
     pipeline_layout: wgpu::PipelineLayout,
     shader: wgpu::ShaderModule,
     /// Draw records cache indices so the render pass performs no hash lookups.
     pipelines: Vec<(PipelineKey, wgpu::RenderPipeline)>,
     pipeline_indices: FastMap<PipelineKey, usize>,
     textures: FastMap<u32, TextureEntry>,
+    /// Texture IDs that failed to load or upload; skip retrying disk/PCK I/O every frame.
+    failed_textures: ahash::AHashSet<u32>,
+    /// Optional per-frame cap on synchronous effect texture reads/uploads (count, elapsed budget).
+    texture_upload_budget: Option<(usize, std::time::Duration)>,
     /// Paths are resolved only once per process-wide texture ID, never per quad.
     texture_paths: Vec<String>,
     buckets: Vec<(BucketKey, Bucket)>,
@@ -470,7 +495,7 @@ impl Draw {
                 count: None,
             }],
         });
-        let quad_capacity = 1usize;
+        let quad_capacity = 1024usize;
         let quad_buffer = crate::mem_stats::TrackedGpuBuffer::new(
             device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("GFX effect compact quad records"),
@@ -488,7 +513,7 @@ impl Draw {
                 resource: quad_buffer.as_entire_binding(),
             }],
         });
-        let mesh_capacity = 1usize;
+        let mesh_capacity = 2048usize;
         let mesh_buffer = crate::mem_stats::TrackedGpuBuffer::new(
             device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("GFX effect mesh vertex stream"),
@@ -577,16 +602,22 @@ impl Draw {
             quad_buffer,
             quad_binding,
             quad_capacity,
-            quad_upload: Vec::new(),
+            quad_upload: Vec::with_capacity(quad_capacity),
+            last_quad_len: usize::MAX,
+            last_quad_hash: 0,
             quad_next: Vec::new(),
             mesh_buffer,
             mesh_capacity,
             mesh_upload: Vec::new(),
+            last_mesh_len: usize::MAX,
+            last_mesh_hash: 0,
             pipeline_layout,
             shader,
             pipelines: Vec::new(),
             pipeline_indices: FastMap::default(),
             textures: FastMap::default(),
+            failed_textures: ahash::AHashSet::default(),
+            texture_upload_budget: None,
             texture_paths: Vec::new(),
             buckets: Vec::new(),
             bucket_indices: FastMap::default(),
@@ -604,6 +635,16 @@ impl Draw {
             segment_scratch_pool: Vec::new(),
             failed: Vec::new(),
         })
+    }
+
+    /// Cap synchronous texture disk reads/uploads per `update_with_meshes` call.
+    /// Remaining uncached textures bind the white fallback until subsequent frames.
+    pub fn set_texture_upload_budget(
+        &mut self,
+        max_textures: usize,
+        max_duration: std::time::Duration,
+    ) {
+        self.texture_upload_budget = Some((max_textures.max(1), max_duration));
     }
 
     /// Textures that failed to load, for the status line.
@@ -784,8 +825,15 @@ impl Draw {
         // The previous update returns only empty groups to this scratch vector.
         groups.clear();
         self.quad_upload.clear();
+        if self.quad_upload.capacity() < quads.len() {
+            self.quad_upload
+                .reserve(quads.len() - self.quad_upload.capacity());
+        }
         self.mesh_upload.clear();
-        self.quad_next.resize(quads.len(), usize::MAX);
+        if self.quad_next.len() < quads.len() {
+            self.quad_next.resize(quads.len(), usize::MAX);
+        }
+        #[cfg(debug_assertions)]
         self.quad_next[..quads.len()].fill(usize::MAX);
         self.scratch_index.clear();
 
@@ -910,10 +958,12 @@ impl Draw {
                     .then_with(|| a.tile.cmp(&b.tile))
             });
         }
-        self.group_order_keys.clear();
-        self.group_order_keys.reserve(groups.len());
-        self.group_order_keys
-            .extend(groups.iter().map(|group| group.key.clone()));
+        if !order_is_unchanged {
+            self.group_order_keys.clear();
+            self.group_order_keys.reserve(groups.len());
+            self.group_order_keys
+                .extend(groups.iter().map(|group| group.key.clone()));
+        }
 
         let segment_count = groups
             .iter()
@@ -926,15 +976,27 @@ impl Draw {
         self.order.clear();
         self.order.reserve(segment_count);
 
+        let mut uploaded_textures = 0usize;
+        let texture_upload_started = std::time::Instant::now();
         for group in &groups {
             let key = &group.key;
-            let texture_path = self
-                .texture_paths
-                .get(key.texture as usize)
-                .filter(|path| !path.is_empty())
-                .cloned()
-                .ok_or_else(|| format!("effect bucket has unknown texture ID {}", key.texture))?;
-            if !self.textures.contains_key(&key.texture) {
+            let budget_exhausted = self.texture_upload_budget.is_some_and(|(max_n, max_dur)| {
+                uploaded_textures >= max_n
+                    || (uploaded_textures > 0 && texture_upload_started.elapsed() >= max_dur)
+            });
+            if !budget_exhausted
+                && !self.textures.contains_key(&key.texture)
+                && !self.failed_textures.contains(&key.texture)
+            {
+                uploaded_textures += 1;
+                let texture_path = self
+                    .texture_paths
+                    .get(key.texture as usize)
+                    .filter(|path| !path.is_empty())
+                    .cloned()
+                    .ok_or_else(|| {
+                        format!("effect bucket has unknown texture ID {}", key.texture)
+                    })?;
                 match read(&texture_path) {
                     Ok(bytes) => match model_texture_gpu::upload(
                         device,
@@ -954,11 +1016,17 @@ impl Draw {
                                 },
                             );
                         }
-                        Err(error) => self.note_failure(&texture_path, &error),
+                        Err(error) => {
+                            self.failed_textures.insert(key.texture);
+                            self.note_failure(&texture_path, &error);
+                        }
                     },
                     // Missing textures retain the original draw and bind the white
                     // stand-in, rather than deleting the whole element.
-                    Err(error) => self.note_failure(&texture_path, &error),
+                    Err(error) => {
+                        self.failed_textures.insert(key.texture);
+                        self.note_failure(&texture_path, &error);
+                    }
                 }
             }
             let (entry, loaded) = match self.textures.get(&key.texture) {
@@ -1101,13 +1169,19 @@ impl Draw {
                     resource: self.quad_buffer.as_entire_binding(),
                 }],
             });
+            self.last_quad_len = usize::MAX;
         }
         if !self.quad_upload.is_empty() {
-            queue.write_buffer(
-                &self.quad_buffer,
-                0,
-                bytemuck::cast_slice(&self.quad_upload),
-            );
+            use std::hash::Hasher;
+            let bytes: &[u8] = bytemuck::cast_slice(&self.quad_upload);
+            let mut hasher = ahash::AHasher::default();
+            hasher.write(bytes);
+            let hash = hasher.finish();
+            if self.quad_upload.len() != self.last_quad_len || hash != self.last_quad_hash {
+                queue.write_buffer(&self.quad_buffer, 0, bytes);
+                self.last_quad_len = self.quad_upload.len();
+                self.last_quad_hash = hash;
+            }
         }
 
         let required_meshes = self.mesh_upload.len().max(1);
@@ -1122,13 +1196,19 @@ impl Draw {
                 }),
                 crate::mem_stats::Category::Other,
             );
+            self.last_mesh_len = usize::MAX;
         }
         if !self.mesh_upload.is_empty() {
-            queue.write_buffer(
-                &self.mesh_buffer,
-                0,
-                bytemuck::cast_slice(&self.mesh_upload),
-            );
+            use std::hash::Hasher;
+            let bytes: &[u8] = bytemuck::cast_slice(&self.mesh_upload);
+            let mut hasher = ahash::AHasher::default();
+            hasher.write(bytes);
+            let hash = hasher.finish();
+            if self.mesh_upload.len() != self.last_mesh_len || hash != self.last_mesh_hash {
+                queue.write_buffer(&self.mesh_buffer, 0, bytes);
+                self.last_mesh_len = self.mesh_upload.len();
+                self.last_mesh_hash = hash;
+            }
         }
         Ok(())
     }
@@ -1141,7 +1221,14 @@ impl Draw {
     }
 
     pub fn draw<'a>(&'a self, pass: &mut wgpu::RenderPass<'a>) {
+        if self.order.is_empty() {
+            return;
+        }
         let mut last_pipeline = None;
+        let mut mesh_vb_bound = false;
+        // The pipeline layout declares both groups for every entry point, and
+        // group 1 (compact quad storage buffer) is invariant across the pass.
+        pass.set_bind_group(1, &self.quad_binding, &[]);
         for draw in &self.order {
             let Some((_, bucket)) = self.buckets.get(draw.bucket_index) else {
                 continue;
@@ -1154,13 +1241,13 @@ impl Draw {
                 last_pipeline = Some(draw.pipeline_key);
             }
             pass.set_bind_group(0, &bucket.binding, &[]);
-            // The pipeline layout declares both groups for every entry point, so
-            // wgpu 30 requires group 1 even on the mesh path that does not read it.
-            pass.set_bind_group(1, &self.quad_binding, &[]);
             if draw.pull {
                 pass.draw(0..6, draw.first..draw.first + draw.count);
             } else {
-                pass.set_vertex_buffer(0, self.mesh_buffer.slice(..));
+                if !mesh_vb_bound {
+                    pass.set_vertex_buffer(0, self.mesh_buffer.slice(..));
+                    mesh_vb_bound = true;
+                }
                 pass.draw(draw.first..draw.first + draw.count, 0..1);
             }
         }
@@ -1351,8 +1438,8 @@ struct Params { matrix:mat4x4<f32>, clip_plane:vec4<f32>, camera:vec4<f32>, ligh
 // Keep the storage binding flat. Naga/wgpu 0.19 requires dynamic indices
 // to address the runtime-sized storage array itself; dynamically indexing a
 // fixed-size array nested inside a storage struct is rejected by validation.
-// Each CPU QuadRecord is exactly eleven vec4 words: four positions, two packed
-// UV pairs, four colours and one fog word.
+// Each CPU QuadRecord is exactly seven vec4 words: four positions (with fog
+// packed in word 0 `.w`), two packed UV pairs, and one word of four RGBA8 colours.
 @group(1) @binding(0) var<storage,read> quad_words:array<vec4<f32>>;
 struct Input {
  @location(0) position:vec3<f32>,
@@ -1403,12 +1490,12 @@ fn quad_corner(vertex_index:u32)->u32 {
 }
 @vertex fn vs_quad(@builtin(vertex_index) vertex_index:u32,@builtin(instance_index) instance_index:u32)->Output {
  let corner=quad_corner(vertex_index);
- let base=instance_index*11u;
+ let base=instance_index*7u;
  let position=quad_words[base+corner].xyz;
  let uv_pair=quad_words[base+4u+(corner/2u)];
  let uv=select(uv_pair.xy,uv_pair.zw,(corner%2u)==1u);
- let colour=quad_words[base+6u+corner];
- let fog=quad_words[base+10u].x;
+ let colour=unpack4x8unorm(bitcast<u32>(quad_words[base+6u][corner]));
+ let fog=quad_words[base].w;
  var o:Output;
  o.position=p.matrix*vec4<f32>(position,1.);
  o.world=position;

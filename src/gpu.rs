@@ -221,8 +221,8 @@ impl FrameSnapshot {
 /// exactly the same clipped shapes. The UI still runs every frame (so input,
 /// animation and game-state changes are observed), but static menus and HUD
 /// geometry do not need to be tessellated repeatedly.
-const EGUI_MISS_BYPASS_AFTER: u8 = 30;
-const EGUI_MISS_BYPASS_FRAMES: u8 = 60;
+const EGUI_MISS_BYPASS_AFTER: u8 = 4;
+const EGUI_MISS_BYPASS_FRAMES: u8 = 30;
 
 #[derive(Default)]
 struct EguiTessellationCache {
@@ -276,7 +276,7 @@ impl EguiTessellationCache {
             if self.consecutive_misses >= EGUI_MISS_BYPASS_AFTER {
                 let window = self.bypass_window_frames.max(EGUI_MISS_BYPASS_FRAMES);
                 self.bypass_frames_left = window;
-                self.bypass_window_frames = window.saturating_mul(2).min(240);
+                self.bypass_window_frames = window.saturating_mul(2).min(60);
                 self.consecutive_misses = 0;
             }
         } else if !bypass_compare {
@@ -284,10 +284,10 @@ impl EguiTessellationCache {
             self.bypass_window_frames = EGUI_MISS_BYPASS_FRAMES;
         }
 
-        if bypass_compare {
+        if bypass_compare || force_refresh {
             // Dynamic HUDs commonly change a few glyphs every frame. During
-            // bypass, skip both the O(shape-tree) equality walk and the retained
-            // deep clone; the next cache window starts with a fresh comparison.
+            // bypass or forced texture refreshes, skip the O(shape-tree) equality
+            // walk and retained deep clone.
             self.jobs = context.tessellate(shapes, pixels_per_point);
             self.shapes = None;
         } else {
@@ -2352,26 +2352,6 @@ fn build(
     // it identical.
     let mut grass_copies: Vec<(crate::texture_atlas::Slot, String, bool)> = Vec::new();
     let mut grass_layout = crate::texture_atlas::LayoutKey::new();
-    // Reserve at least one 128px slot for every distinct nearby material, so
-    // a few large textures cannot starve all later grass types.
-    let mut grass_pending = HashSet::new();
-    for area in &t.grass.areas {
-        const RANGE: f32 = 200.0;
-        if (area.center[0] - cx).abs() > area.width as f32 * area.grid * 0.5 + RANGE
-            || (area.center[2] - cz).abs() > area.height as f32 * area.grid * 0.5 + RANGE
-        {
-            continue;
-        }
-        if let Some(Some(model)) = t.grass.models.get(area.type_id) {
-            // CELGrassType initialization overrides the serialized value.
-            let alpha = 84u8;
-            for mesh in &model.meshes {
-                if t.grass.textures.contains_key(&mesh.texture) {
-                    grass_pending.insert((mesh.texture.clone(), alpha));
-                }
-            }
-        }
-    }
     // `0x653a30`: the resident grass grid is rebuilt at
     // `step = 5 - ftol(cam[+0x678]*4 + 0.5)` cells and the native early-out
     // drops every block when the budget yields 5. `cam[+0x678]` is the *first
@@ -2386,6 +2366,98 @@ fn build(
     // than inventing a depth; `density_step` stays the single place that will
     // consume the recovered value.
     let grass_step = crate::grass_wind::density_step(None);
+    // Collect active grass materials strictly from the placement radius in
+    // canonical sorted order so camera motion and area ordering do not churn
+    // slot assignments or force full 4096^2 grass atlas re-uploads.
+    let mut grass_keys = std::collections::BTreeSet::new();
+    if grass_step.is_some() {
+        for area in &t.grass.areas {
+            let half_x = area.width as f32 * area.grid * 0.5;
+            let half_z = area.height as f32 * area.grid * 0.5;
+            if (area.center[0] - cx).abs() > half_x + t.scene.block_size
+                || (area.center[2] - cz).abs() > half_z + t.scene.block_size
+            {
+                continue;
+            }
+            if let Some(Some(model)) = t.grass.models.get(area.type_id) {
+                // CELGrassType initialization overrides the serialized value.
+                let alpha = 84u8;
+                for mesh in &model.meshes {
+                    if t.grass.textures.contains_key(&mesh.texture) {
+                        grass_keys.insert((mesh.texture.clone(), alpha));
+                    }
+                }
+            }
+        }
+    }
+    // Allocate atlas slots once in deterministic sorted order, reserving at
+    // least one 128px slot for every remaining distinct active material.
+    let grass_key_count = grass_keys.len();
+    for (idx, material_key) in grass_keys.into_iter().enumerate() {
+        let (texture, alpha_ref) = &material_key;
+        let Some(img) = t.grass.textures.get(texture) else {
+            continue;
+        };
+        let mut authored = if vegetation_authored_mips {
+            t.grass.texture_mips.get(texture).and_then(|mips| {
+                if mips.len() > 7 {
+                    eprintln!(
+                        "P4.07 grass {}: {} authored tail mip(s) beyond atlas LOD 7 retained in cache but not separately uploadable",
+                        texture,
+                        mips.len() - 7
+                    );
+                }
+                crate::grass_mips::authored_chain(mips, img.width(), img.height(), 7).ok()
+            })
+        } else {
+            None
+        };
+        let reserve = grass_key_count
+            .saturating_sub(idx + 1)
+            .min((ATLAS / TEX).pow(2) - 1);
+        // Exact authored chains reserve a padded power-of-two rectangle
+        // but keep the source pixels at native size in its upper-left
+        // corner. This supports rectangular and non-power-of-two DDS
+        // chains without resampling either level 0 or the lower mips.
+        let authored_slot = authored.as_ref().and_then(|_| {
+            let w = img.width() as usize;
+            let h = img.height() as usize;
+            (w <= ATLAS && h <= ATLAS)
+                .then(|| atlas_allocator.allocate(w, h, reserve, false))
+                .flatten()
+        });
+        if authored.is_some() && authored_slot.is_none() {
+            eprintln!(
+                "P4.07 grass {}: native-size authored rectangle does not fit; using the approved generated-mip fallback",
+                texture
+            );
+            authored = None;
+        }
+        let slot = if let Some(slot) = authored_slot {
+            slot
+        } else {
+            let n = (img.width().max(img.height()) as usize)
+                .next_power_of_two()
+                .clamp(TEX, ATLAS);
+            let Some(slot) = atlas_allocator.allocate(n, n, reserve, true) else {
+                eprintln!("Grass atlas full: {}", texture);
+                continue;
+            };
+            slot
+        };
+        grass_copies.push((slot, texture.clone(), authored.is_some()));
+        grass_layout.slot(texture, slot);
+        grass_layout.usize(authored.as_ref().map_or(0, |chain| chain.len()));
+        if let Some(chain) = authored {
+            if !chain.is_empty() {
+                grass_authored.insert(material_key.clone());
+            }
+            grass_mips.push((slot, *alpha_ref, Some(chain)));
+        } else {
+            grass_mips.push((slot, *alpha_ref, None));
+        }
+        grass_slots.insert(material_key, slot);
+    }
     // Grass placement heights use the same paged/resident terrain reader as the
     // terrain mesh builder. The pooled stitching refactor moved that reader into
     // its worker closure; keep a separate reader for this sequential grass pass.
@@ -2414,77 +2486,8 @@ fn build(
             };
             let alpha_ref = 84u8;
             let material_key = (mesh.texture.clone(), alpha_ref);
-            let slot = if let Some(&slot) = grass_slots.get(&material_key) {
-                slot
-            } else {
-                let mut authored = if vegetation_authored_mips {
-                    t.grass
-                        .texture_mips
-                        .get(&mesh.texture)
-                        .and_then(|mips| {
-                            if mips.len() > 7 {
-                                eprintln!(
-                                    "P4.07 grass {}: {} authored tail mip(s) beyond atlas LOD 7 retained in cache but not separately uploadable",
-                                    mesh.texture,
-                                    mips.len() - 7
-                                );
-                            }
-                            crate::grass_mips::authored_chain(
-                                mips,
-                                img.width(),
-                                img.height(),
-                                7,
-                            )
-                            .ok()
-                        })
-                } else {
-                    None
-                };
-                grass_pending.remove(&material_key);
-                let reserve = grass_pending.len().min((ATLAS / TEX).pow(2) - 1);
-                // Exact authored chains reserve a padded power-of-two rectangle
-                // but keep the source pixels at native size in its upper-left
-                // corner. This supports rectangular and non-power-of-two DDS
-                // chains without resampling either level 0 or the lower mips.
-                let authored_slot = authored.as_ref().and_then(|_| {
-                    let w = img.width() as usize;
-                    let h = img.height() as usize;
-                    (w <= ATLAS && h <= ATLAS)
-                        .then(|| atlas_allocator.allocate(w, h, reserve, false))
-                        .flatten()
-                });
-                if authored.is_some() && authored_slot.is_none() {
-                    eprintln!(
-                        "P4.07 grass {}: native-size authored rectangle does not fit; using the approved generated-mip fallback",
-                        mesh.texture
-                    );
-                    authored = None;
-                }
-                let slot = if let Some(slot) = authored_slot {
-                    slot
-                } else {
-                    let n = (img.width().max(img.height()) as usize)
-                        .next_power_of_two()
-                        .clamp(TEX, ATLAS);
-                    let Some(slot) = atlas_allocator.allocate(n, n, reserve, true) else {
-                        eprintln!("Grass atlas full: {}", mesh.texture);
-                        continue;
-                    };
-                    slot
-                };
-                grass_copies.push((slot, mesh.texture.clone(), authored.is_some()));
-                grass_layout.slot(&mesh.texture, slot);
-                grass_layout.usize(authored.as_ref().map_or(0, |chain| chain.len()));
-                if let Some(chain) = authored {
-                    if !chain.is_empty() {
-                        grass_authored.insert(material_key.clone());
-                    }
-                    grass_mips.push((slot, alpha_ref, Some(chain)));
-                } else {
-                    grass_mips.push((slot, alpha_ref, None));
-                }
-                grass_slots.insert(material_key.clone(), slot);
-                slot
+            let Some(&slot) = grass_slots.get(&material_key) else {
+                continue;
             };
             let ox = slot.x as f32 / ATLAS as f32;
             let oy = slot.y as f32 / ATLAS as f32;
@@ -2601,7 +2604,13 @@ fn build(
     let grass_atlas_key = grass_layout.value();
     let grass_atlas_changed = grass_atlas_key != grass_atlas_hint;
     let (atlas, grass_mips) = if grass_atlas_changed {
-        let mut atlas = vec![0u8; ATLAS * ATLAS * 4];
+        let used_rows = grass_copies
+            .iter()
+            .map(|(slot, _, _)| slot.y + slot.h)
+            .max()
+            .unwrap_or(1)
+            .clamp(1, ATLAS);
+        let mut atlas = vec![0u8; ATLAS * used_rows * 4];
         for (slot, texture, authored) in &grass_copies {
             let Some(img) = t.grass.textures.get(texture) else {
                 continue;
@@ -3401,6 +3410,7 @@ struct Renderer {
     world_spacing: f32,
     uniform: crate::mem_stats::TrackedGpuBuffer,
     reflected_uniform: crate::mem_stats::TrackedGpuBuffer,
+    reflected_staging: crate::mem_stats::TrackedGpuBuffer,
     refraction_uniform: crate::mem_stats::TrackedGpuBuffer,
     bind: wgpu::BindGroup,
     reflected_bind: wgpu::BindGroup,
@@ -3812,6 +3822,17 @@ impl Renderer {
                     lod: [0., 1., 0., 0.],
                 }),
                 usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            }),
+            crate::mem_stats::Category::Other,
+        );
+        let reflected_staging_stride =
+            (std::mem::size_of::<Uniform>() as u64).next_multiple_of(256);
+        let reflected_staging = crate::mem_stats::TrackedGpuBuffer::new(
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("reflected camera staging ring"),
+                size: reflected_staging_stride * 16,
+                usage: wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
             }),
             crate::mem_stats::Category::Other,
         );
@@ -4530,6 +4551,7 @@ impl Renderer {
             shared,
             uniform,
             reflected_uniform,
+            reflected_staging,
             refraction_uniform,
             bind,
             reflected_bind,
@@ -5344,6 +5366,7 @@ impl Renderer {
         // The water's extra views are read only by the water surface, inside
         // `water_view_scissor`'s rectangle. `None` draws the whole attachment.
         scissor: Option<[u32; 4]>,
+        distance_cull: Option<([f32; 3], f32)>,
     ) {
         let mut p = e.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some(label),
@@ -5474,6 +5497,7 @@ impl Renderer {
                 frustum,
                 false,
                 true,
+                distance_cull,
             );
         }
         // The `.sdr.` water/lava curtains draw in their own blended pass over
@@ -5483,27 +5507,42 @@ impl Renderer {
         // never drawn twice. Order is terrain/streamed, then pages, exactly as
         // the unblended pass above — the sheet blends over the whole world
         // once, the client's visible result for a curtain.
-        p.set_pipeline(&self.shared.sdr_blend_pipeline);
-        p.set_bind_group(0, bind, &[]);
-        p.set_vertex_buffer(0, self.vertex.slice(..));
-        p.set_index_buffer(self.index.slice(..), wgpu::IndexFormat::Uint32);
-        p.draw_indexed(self.terrain_end..local_end, 0, 0..1);
-        if !self.world_done {
-            for page in &self.local_pages {
-                page.draw_selected_culled(&mut p, reflected, pass_kind, frustum, true, true);
-            }
-        }
-        if self.world_done {
+        let has_local_sdr = self.terrain_end < local_end;
+        let has_page_sdr = if self.world_done {
             let slot = crate::world_objects::GpuPage::world_view_slot(pass_kind);
-            crate::world_objects::GpuPage::draw_world_culled(
-                &self.world_pages,
-                &self.world_draw_cmds[slot],
-                &mut p,
-                reflected,
-                frustum,
-                true,
-                true,
-            );
+            self.world_draw_cmds[slot].any_sdr
+        } else {
+            self.local_pages.iter().any(|page| page.has_sdr())
+        };
+        if has_local_sdr || has_page_sdr {
+            p.set_pipeline(&self.shared.sdr_blend_pipeline);
+            if has_local_sdr {
+                p.set_bind_group(0, bind, &[]);
+                p.set_vertex_buffer(0, self.vertex.slice(..));
+                p.set_index_buffer(self.index.slice(..), wgpu::IndexFormat::Uint32);
+                p.draw_indexed(self.terrain_end..local_end, 0, 0..1);
+            }
+            if has_page_sdr {
+                if !self.world_done {
+                    for page in &self.local_pages {
+                        page.draw_selected_culled(
+                            &mut p, reflected, pass_kind, frustum, true, true,
+                        );
+                    }
+                } else {
+                    let slot = crate::world_objects::GpuPage::world_view_slot(pass_kind);
+                    crate::world_objects::GpuPage::draw_world_culled(
+                        &self.world_pages,
+                        &self.world_draw_cmds[slot],
+                        &mut p,
+                        reflected,
+                        frustum,
+                        true,
+                        true,
+                        distance_cull,
+                    );
+                }
+            }
         }
     }
     fn draw_models(
@@ -5836,6 +5875,7 @@ impl Renderer {
             &frustum,
             // The map image is read as a whole, so there is nothing to scissor.
             None,
+            None,
         );
         {
             let mut pass = e.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -5944,6 +5984,7 @@ impl Renderer {
         extent: (u32, u32),
         scissor: Option<[u32; 4]>,
         cache_index: usize,
+        encoder: &mut wgpu::CommandEncoder,
     ) {
         let rect = water_scissor_ndc_rect(extent, scissor);
         let key = (matrix.to_cols_array(), rect);
@@ -5975,12 +6016,29 @@ impl Renderer {
         }
         self.water_terrain_runs.clone_from(&cache.near);
         self.water_far_terrain_runs.clone_from(&cache.far);
-        self.terrain_gpu.prepare_runs(
-            &self.device,
-            &self.queue,
-            Some(&self.water_terrain_runs),
-            Some(&self.water_far_terrain_runs),
-        );
+        if self.terrain_gpu.gpu_culling_enabled() {
+            // Re-run GPU culling on the refraction encoder so near_args and
+            // far_args are written in command-buffer order rather than via
+            // queue.write_buffer (which runs before the whole frame submit).
+            let culling_matrix = rect
+                .map(|rect| scissor_crop_matrix(rect) * matrix)
+                .unwrap_or(matrix);
+            self.terrain_gpu.prepare_gpu_culled_near(
+                &self.queue,
+                encoder,
+                &self.spans,
+                culling_matrix,
+            );
+            self.terrain_gpu
+                .prepare_gpu_culled_far(&self.queue, encoder, culling_matrix);
+        } else {
+            self.terrain_gpu.prepare_runs(
+                &self.device,
+                &self.queue,
+                Some(&self.water_terrain_runs),
+                Some(&self.water_far_terrain_runs),
+            );
+        }
     }
 
     /// Culls both terrain meshes for the water reflection's mirrored view
@@ -7621,7 +7679,7 @@ impl Renderer {
         let mut stage_ms = [0f64; STAGE_COUNT];
         let mut lap_at = crate::diagnostics::enabled(crate::diagnostics::Channel::TimingFrame)
             .then(Instant::now);
-        let mut frame_commands = Vec::with_capacity(8);
+        let mut frame_commands: Vec<FinishedCommand> = Vec::with_capacity(8);
         let mut e = self.device.create_command_encoder(&Default::default());
         self.scene_passes = 1;
         self.water_scissored = 0;
@@ -7908,8 +7966,7 @@ impl Renderer {
         // When there is no mirrored scene view, camera uniforms are stable for
         // every command buffer in this frame. Collect the main scene, water
         // surfaces, shoreline and post chain and submit them together.
-        let defer_frame_submit =
-            ui_test() || !camera.water_reflections || visible.iter().all(|batch| batch.simple);
+        let defer_frame_submit = true;
 
         // The main depth is copied into the water's `terrain_depth` for the edge
         // reconstruction, which only the water surface reads (and only when it is
@@ -7974,6 +8031,10 @@ impl Renderer {
             None,
             &frustum,
             None,
+            {
+                let f = camera.active_fog();
+                (f.enabled && f.end > 0.0).then(|| (camera.pos.to_array(), f.end * 1.15))
+            },
         );
         lap(STAGE_OPAQUE, &mut stage_ms, &mut lap_at);
         let model_target = self.water.scene_raw();
@@ -8091,7 +8152,7 @@ impl Renderer {
             e.write_timestamp(queries, GPU_QUERY_SCENE_END);
         }
         if defer_frame_submit {
-            frame_commands.push(e.finish());
+            frame_commands.push(FinishedCommand::from_encoder(e));
         } else {
             self.queue.submit(Some(e.finish()));
         }
@@ -8118,12 +8179,10 @@ impl Renderer {
                     camera.client_gamma,
                     camera.gamma_setting,
                 ) {
-                    frame_commands.push(command);
+                    frame_commands.push(FinishedCommand::Ready(command));
                 }
             }
-            if !frame_commands.is_empty() {
-                self.queue.submit(frame_commands.drain(..));
-            }
+            submit_finished_commands(&self.queue, &mut frame_commands);
             self.visible_water_batches = visible;
             self.end_frame(stage_ms, lap_at);
             return;
@@ -8169,11 +8228,12 @@ impl Renderer {
                     batch.end,
                 );
             }
-            frame_commands.push(e.finish());
+            frame_commands.push(FinishedCommand::from_encoder(e));
             lap(STAGE_EXTRA_VIEWS, &mut stage_ms, &mut lap_at);
             if let Some(shore) = &self.shore {
-                frame_commands.push(shore.draw(
-                    &self.device,
+                let mut shore_enc = self.device.create_command_encoder(&Default::default());
+                shore.draw_into(
+                    &mut shore_enc,
                     &self.queue,
                     scene_target_raw,
                     &scene_depth,
@@ -8184,12 +8244,19 @@ impl Renderer {
                     self.resident_bounds(),
                     frame.fog_range,
                     frame.fog_color,
-                ));
+                );
+                if use_post {
+                    frame_commands.push(FinishedCommand::from_encoder(shore_enc));
+                } else {
+                    frame_commands.push(FinishedCommand::Ready(shore_enc.finish()));
+                }
             }
             if use_post {
-                if let Some(command) = self.post.render(
+                let mut post_enc = self.device.create_command_encoder(&Default::default());
+                self.post.render_into(
                     &self.device,
                     &self.queue,
+                    &mut post_enc,
                     target,
                     &self.water.sample_depth(),
                     w,
@@ -8205,13 +8272,10 @@ impl Renderer {
                     glow_parameters,
                     camera.client_gamma,
                     camera.gamma_setting,
-                ) {
-                    frame_commands.push(command);
-                }
+                );
+                frame_commands.push(FinishedCommand::Ready(post_enc.finish()));
             }
-            if !frame_commands.is_empty() {
-                self.queue.submit(frame_commands.drain(..));
-            }
+            submit_finished_commands(&self.queue, &mut frame_commands);
             self.visible_water_batches = visible;
             lap(STAGE_POST, &mut stage_ms, &mut lap_at);
             self.end_frame(stage_ms, lap_at);
@@ -8243,10 +8307,10 @@ impl Renderer {
             && !camera.world_effects
             && !self.modules.walker_active()
             && !self.modules.populator_active();
-        let _reflection_cache_matches = reflection_scene_is_static
+        let reflection_cache_matches = reflection_scene_is_static
             && self.reflection_cached_view == Some(reflection_view_key)
             && self.reflection_cached_plane == reflection_plane_key;
-        let skip_reflection_update = false;
+        let skip_reflection_update = reflection_cache_matches;
         if !reflection_scene_is_static {
             self.reflection_cached_view = None;
             self.reflection_cached_plane = None;
@@ -8259,6 +8323,9 @@ impl Renderer {
         if skip_reflection_update {
             self.scene_passes = self.scene_passes.saturating_sub(1);
         }
+        let reflected_uniform_size = std::mem::size_of::<Uniform>() as u64;
+        let reflected_staging_stride = reflected_uniform_size.next_multiple_of(256);
+        let mut reflected_stage_slot = 0usize;
         let mut simple_encoder: Option<wgpu::CommandEncoder> = None;
         for (batch_idx, batch) in visible.iter().enumerate() {
             if batch.simple {
@@ -8279,7 +8346,7 @@ impl Renderer {
                 continue;
             }
             if let Some(e) = simple_encoder.take() {
-                self.queue.submit(Some(e.finish()));
+                frame_commands.push(FinishedCommand::from_encoder(e));
             }
             let plane = batch.height;
             // Both refraction branches draw through the main matrix, and the
@@ -8298,7 +8365,11 @@ impl Renderer {
             // A screen-space copy of the main scene is not an equivalent
             // refraction source: its sky/fog and above/below-water clipping
             // differ from the native water view. The scissor bounds the work.
-            self.queue_water_main_runs(matrix, (w, h), refraction_scissor, batch_idx);
+            if !self.terrain_gpu.gpu_culling_enabled() && !frame_commands.is_empty() {
+                submit_finished_commands(&self.queue, &mut frame_commands);
+            }
+            let mut re = self.device.create_command_encoder(&Default::default());
+            self.queue_water_main_runs(matrix, (w, h), refraction_scissor, batch_idx, &mut re);
             if camera.pos.y > plane {
                 // Client 0x7cc6ac-0x7cc8b5: render below this plane into
                 // refraction, cleared to the region's water fog color. Fog
@@ -8325,8 +8396,19 @@ impl Renderer {
                 );
                 refracted.fog_range = pass_fog.range();
                 refracted.fog_color = pass_fog.color4();
-                self.queue
-                    .write_buffer(&self.reflected_uniform, 0, bytemuck::bytes_of(&refracted));
+                if reflected_stage_slot >= 16 {
+                    if !frame_commands.is_empty() {
+                        submit_finished_commands(&self.queue, &mut frame_commands);
+                    }
+                    reflected_stage_slot = 0;
+                }
+                let reflected_offset = reflected_stage_slot as u64 * reflected_staging_stride;
+                reflected_stage_slot += 1;
+                self.queue.write_buffer(
+                    &self.reflected_staging,
+                    reflected_offset,
+                    bytemuck::bytes_of(&refracted),
+                );
                 let water_is_srgb = self.water.is_srgb();
                 let linear = |x: f32| -> f64 {
                     let x = x.clamp(0., 1.);
@@ -8340,7 +8422,13 @@ impl Renderer {
                     }
                 };
                 let fog = camera.underwater_fog.color;
-                let mut re = self.device.create_command_encoder(&Default::default());
+                re.copy_buffer_to_buffer(
+                    &self.reflected_staging,
+                    reflected_offset,
+                    &self.reflected_uniform,
+                    0,
+                    reflected_uniform_size,
+                );
                 self.far_trees.update_resident_lods(
                     &self.queue,
                     &mut re,
@@ -8363,10 +8451,10 @@ impl Renderer {
                     &mut re,
                     Pass::Refraction,
                     &refraction_frustum,
-                    batch_idx + 1,
+                    1 + batch_idx * 2,
                     true,
                     None,
-                    None,
+                    Some((matrix.to_cols_array_2d(), w, h)),
                 );
                 self.draw_opaque(
                     &mut re,
@@ -8389,6 +8477,7 @@ impl Renderer {
                     }),
                     &refraction_frustum,
                     refraction_scissor,
+                    Some((camera.pos.to_array(), fog_range[1].max(16.0) + 16.0)),
                 );
                 let model_view = self.water.refraction_raw();
                 self.draw_addons(
@@ -8417,7 +8506,7 @@ impl Renderer {
                     &self.water_far_terrain_runs,
                     &self.water_terrain_runs,
                 );
-                self.queue.submit(Some(re.finish()));
+                frame_commands.push(FinishedCommand::from_encoder(re));
             } else {
                 // Client 0x7cca50 renders the sky and the scene above this
                 // water height into its refraction target, using air fog.
@@ -8428,9 +8517,26 @@ impl Renderer {
                 let above_fog = crate::fog_matrix::below_surface_fog(camera.outdoor_fog());
                 above.fog_range = above_fog.range();
                 above.fog_color = above_fog.color4();
-                self.queue
-                    .write_buffer(&self.reflected_uniform, 0, bytemuck::bytes_of(&above));
-                let mut re = self.device.create_command_encoder(&Default::default());
+                if reflected_stage_slot >= 16 {
+                    if !frame_commands.is_empty() {
+                        submit_finished_commands(&self.queue, &mut frame_commands);
+                    }
+                    reflected_stage_slot = 0;
+                }
+                let reflected_offset = reflected_stage_slot as u64 * reflected_staging_stride;
+                reflected_stage_slot += 1;
+                self.queue.write_buffer(
+                    &self.reflected_staging,
+                    reflected_offset,
+                    bytemuck::bytes_of(&above),
+                );
+                re.copy_buffer_to_buffer(
+                    &self.reflected_staging,
+                    reflected_offset,
+                    &self.reflected_uniform,
+                    0,
+                    reflected_uniform_size,
+                );
                 self.far_trees
                     .update_resident_frustum(&self.queue, &mut re, refraction_frustum);
                 Self::prepare_opaque_culling(
@@ -8446,10 +8552,10 @@ impl Renderer {
                     &mut re,
                     Pass::Refraction,
                     &refraction_frustum,
-                    batch_idx + 1,
+                    1 + batch_idx * 2,
                     true,
                     None,
-                    None,
+                    Some((matrix.to_cols_array_2d(), w, h)),
                 );
                 self.draw_opaque(
                     &mut re,
@@ -8466,6 +8572,8 @@ impl Renderer {
                     None,
                     &refraction_frustum,
                     refraction_scissor,
+                    (above_fog.enabled && above_fog.end > 0.0)
+                        .then(|| (camera.pos.to_array(), above_fog.end * 1.15)),
                 );
                 if let Some(cloud) = &self.cloud {
                     cloud.draw(
@@ -8539,7 +8647,7 @@ impl Renderer {
                     batch.start,
                     batch.end,
                 );
-                self.queue.submit(Some(re.finish()));
+                frame_commands.push(FinishedCommand::from_encoder(re));
                 continue;
             }
             if rt_water_reflections {
@@ -8614,17 +8722,32 @@ impl Renderer {
                 fog_color: frame.fog_color,
                 lod: [0., 1., 0., 0.],
             };
-            if !frame_commands.is_empty() {
-                self.queue.submit(frame_commands.drain(..));
+            if reflected_stage_slot >= 16 {
+                if !frame_commands.is_empty() {
+                    submit_finished_commands(&self.queue, &mut frame_commands);
+                }
+                reflected_stage_slot = 0;
             }
-            self.queue
-                .write_buffer(&self.reflected_uniform, 0, bytemuck::bytes_of(&reflected));
+            let reflected_offset = reflected_stage_slot as u64 * reflected_staging_stride;
+            reflected_stage_slot += 1;
+            self.queue.write_buffer(
+                &self.reflected_staging,
+                reflected_offset,
+                bytemuck::bytes_of(&reflected),
+            );
             let reflection_extent = self.water.reflection_extent();
             let reflection_scissor: Option<[u32; 4]> = None;
             let reflection_frustum = water_scissor_ndc_rect(reflection_extent, reflection_scissor)
                 .map(|rect| scissor_frustum(matrix * flip, rect))
                 .unwrap_or(reflected_frustum);
             let mut e = self.device.create_command_encoder(&Default::default());
+            e.copy_buffer_to_buffer(
+                &self.reflected_staging,
+                reflected_offset,
+                &self.reflected_uniform,
+                0,
+                reflected_uniform_size,
+            );
             self.queue_reflected_runs(matrix * flip, reflection_extent, reflection_scissor, &mut e);
             // Reflections are a lower-detail view: mirror the camera across the
             // water plane and advance tree LOD boundaries sooner to avoid
@@ -8654,11 +8777,24 @@ impl Renderer {
                 &mut e,
                 Pass::Reflection,
                 &reflection_frustum,
-                batch_idx + 1,
+                2 + batch_idx * 2,
                 true,
                 None,
-                None,
+                Some((
+                    (matrix * flip).to_cols_array_2d(),
+                    reflection_extent.0,
+                    reflection_extent.1,
+                )),
             );
+            let reflection_fog = camera.active_fog();
+            let reflection_dist_cull = Some((
+                reflection_camera,
+                if reflection_fog.enabled && reflection_fog.end > 0.0 {
+                    reflection_fog.end.min(1024.0) * 1.1
+                } else {
+                    1024.0
+                },
+            ));
             self.draw_opaque(
                 &mut e,
                 "reflection",
@@ -8677,6 +8813,7 @@ impl Renderer {
                 // The mirror is read at `screen ± 0.25` by the same surface, so
                 // the same rectangle applies through the mirrored matrix.
                 reflection_scissor,
+                reflection_dist_cull,
             );
             if let Some(cloud) = &self.cloud {
                 cloud.draw(
@@ -8748,16 +8885,17 @@ impl Renderer {
                 self.reflection_cached_view = Some(reflection_view_key);
                 self.reflection_cached_plane = reflection_plane_key;
             }
-            self.queue.submit(Some(e.finish()));
+            frame_commands.push(FinishedCommand::from_encoder(e));
         }
         if let Some(e) = simple_encoder {
-            frame_commands.push(e.finish());
+            frame_commands.push(FinishedCommand::from_encoder(e));
         }
         self.visible_water_batches = visible;
         lap(STAGE_EXTRA_VIEWS, &mut stage_ms, &mut lap_at);
         if let Some(shore) = &self.shore {
-            frame_commands.push(shore.draw(
-                &self.device,
+            let mut shore_enc = self.device.create_command_encoder(&Default::default());
+            shore.draw_into(
+                &mut shore_enc,
                 &self.queue,
                 scene_target_raw,
                 &scene_depth,
@@ -8768,12 +8906,19 @@ impl Renderer {
                 self.resident_bounds(),
                 frame.fog_range,
                 frame.fog_color,
-            ));
+            );
+            if use_post {
+                frame_commands.push(FinishedCommand::from_encoder(shore_enc));
+            } else {
+                frame_commands.push(FinishedCommand::Ready(shore_enc.finish()));
+            }
         }
         if use_post {
-            if let Some(command) = self.post.render(
+            let mut post_enc = self.device.create_command_encoder(&Default::default());
+            self.post.render_into(
                 &self.device,
                 &self.queue,
+                &mut post_enc,
                 target,
                 &self.water.sample_depth(),
                 w,
@@ -8789,13 +8934,10 @@ impl Renderer {
                 glow_parameters,
                 camera.client_gamma,
                 camera.gamma_setting,
-            ) {
-                frame_commands.push(command);
-            }
+            );
+            frame_commands.push(FinishedCommand::Ready(post_enc.finish()));
         }
-        if !frame_commands.is_empty() {
-            self.queue.submit(frame_commands.drain(..));
-        }
+        submit_finished_commands(&self.queue, &mut frame_commands);
         lap(STAGE_POST, &mut stage_ms, &mut lap_at);
         self.end_frame(stage_ms, lap_at);
     }
@@ -9081,7 +9223,7 @@ fn recreate_surface(
         .get_default_config(adapter, config.width.max(1), config.height.max(1))
         .ok_or("surface configuration unavailable")?;
     cfg.format = surface_format;
-    cfg.desired_maximum_frame_latency = 1;
+    cfg.desired_maximum_frame_latency = 2;
     if surface_format.is_srgb() {
         cfg.view_formats.push(surface_format.remove_srgb_suffix());
     }
@@ -9945,6 +10087,110 @@ fn preferred_backends() -> wgpu::Backends {
     })
 }
 
+struct EncoderFinishJob {
+    encoder: wgpu::CommandEncoder,
+    tx: std::sync::mpsc::Sender<wgpu::CommandBuffer>,
+}
+
+struct ParallelEncoderPool {
+    state: std::sync::Arc<(
+        std::sync::Mutex<std::collections::VecDeque<EncoderFinishJob>>,
+        std::sync::Condvar,
+    )>,
+}
+
+impl ParallelEncoderPool {
+    fn global() -> Option<&'static Self> {
+        static POOL: std::sync::OnceLock<Option<ParallelEncoderPool>> = std::sync::OnceLock::new();
+        POOL.get_or_init(|| {
+            let workers = std::thread::available_parallelism()
+                .map(|n| n.get().saturating_sub(1).clamp(1, 6))
+                .unwrap_or(0);
+            if workers < 2 {
+                return None;
+            }
+            let state = std::sync::Arc::new((
+                std::sync::Mutex::new(std::collections::VecDeque::<EncoderFinishJob>::new()),
+                std::sync::Condvar::new(),
+            ));
+            for i in 0..workers {
+                let shared = std::sync::Arc::clone(&state);
+                let _ = std::thread::Builder::new()
+                    .name(format!("pwe-enc-finish-{i}"))
+                    .spawn(move || loop {
+                        let job = {
+                            let (lock, cv) = &*shared;
+                            let mut queue = match lock.lock() {
+                                Ok(g) => g,
+                                Err(_) => return,
+                            };
+                            while queue.is_empty() {
+                                queue = match cv.wait(queue) {
+                                    Ok(g) => g,
+                                    Err(_) => return,
+                                };
+                            }
+                            queue.pop_front()
+                        };
+                        if let Some(job) = job {
+                            let _ = job.tx.send(job.encoder.finish());
+                        }
+                    });
+            }
+            Some(Self { state })
+        })
+        .as_ref()
+    }
+
+    fn dispatch(
+        &self,
+        encoder: wgpu::CommandEncoder,
+    ) -> std::sync::mpsc::Receiver<wgpu::CommandBuffer> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (lock, cv) = &*self.state;
+        if let Ok(mut queue) = lock.lock() {
+            queue.push_back(EncoderFinishJob { encoder, tx });
+            cv.notify_one();
+        } else {
+            panic!("parallel encoder finisher mutex poisoned");
+        }
+        rx
+    }
+}
+
+enum FinishedCommand {
+    Ready(wgpu::CommandBuffer),
+    Pending(std::sync::mpsc::Receiver<wgpu::CommandBuffer>),
+}
+
+impl FinishedCommand {
+    fn from_encoder(encoder: wgpu::CommandEncoder) -> Self {
+        if let Some(pool) = ParallelEncoderPool::global() {
+            Self::Pending(pool.dispatch(encoder))
+        } else {
+            Self::Ready(encoder.finish())
+        }
+    }
+
+    fn resolve(self) -> wgpu::CommandBuffer {
+        match self {
+            Self::Ready(buf) => buf,
+            Self::Pending(rx) => rx
+                .recv()
+                .expect("parallel encoder finisher worker exited before finishing encoder"),
+        }
+    }
+}
+
+fn submit_finished_commands(queue: &wgpu::Queue, commands: &mut Vec<FinishedCommand>) {
+    if commands.is_empty() {
+        return;
+    }
+    let resolved: Vec<wgpu::CommandBuffer> =
+        commands.drain(..).map(FinishedCommand::resolve).collect();
+    queue.submit(resolved);
+}
+
 fn make_instance() -> wgpu::Instance {
     wgpu::Instance::new(wgpu::InstanceDescriptor {
         backends: preferred_backends(),
@@ -10196,7 +10442,7 @@ pub fn run(
     // interval 1. Start with FIFO rather than selecting Mailbox/Immediate here
     // and reconfiguring the surface on the first redraw.
     config.present_mode = wgpu::PresentMode::Fifo;
-    config.desired_maximum_frame_latency = 1;
+    config.desired_maximum_frame_latency = 2;
     if surface_format.is_srgb() {
         config
             .view_formats
@@ -11906,14 +12152,14 @@ pub fn run(
                     // The first page is always allowed to make progress; raise
                     // PW_WORLD_UPLOAD_BUDGET_MS on machines prioritizing preload speed.
                     let effective_upload_budget_ms = if world_upload_budget_setting.is_none() {
-                        32
+                        2
                     } else {
                         world_upload_budget_ms
                     };
                     let upload_deadline = std::time::Instant::now()
                         + std::time::Duration::from_millis(effective_upload_budget_ms);
                     let mut uploaded_this_frame = 0usize;
-                    while uploaded_this_frame < 256
+                    while uploaded_this_frame < 64
                         && (uploaded_this_frame == 0 || std::time::Instant::now() < upload_deadline)
                     {
                         match rx.try_recv() {
@@ -15163,7 +15409,7 @@ mod frame_snapshot_tests {
         assert_eq!(
             src.matches(concat!(
                 "self.queue_water_main_runs(matrix, (w, h), ",
-                "refraction_scissor, batch_idx);"
+                "refraction_scissor, batch_idx, &mut re);"
             ))
             .count(),
             1

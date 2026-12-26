@@ -165,6 +165,25 @@ pub(crate) fn persistent_worker_count(work_items: usize) -> usize {
         .max(1)
 }
 
+/// Effect emitters are often few in number (e.g. 4-16 active roots) while
+/// producing tens of thousands of quads; use finer scheduling so heavy scenes
+/// spread across workers instead of stalling on one core.
+pub(crate) fn effect_worker_count(work_items: usize) -> usize {
+    if work_items < 2 {
+        return 1;
+    }
+    let pool_size = PersistentWorkerPool::shared().senders.len();
+    if pool_size <= 1 {
+        return 1;
+    }
+    let chunk = if work_items <= 32 {
+        1
+    } else {
+        PERSISTENT_WORK_CHUNK
+    };
+    work_items.div_ceil(chunk).min(pool_size).max(1)
+}
+
 pub(crate) fn run_persistent_tasks(context: usize, task: PersistentTask, workers: usize) {
     let pool = PersistentWorkerPool::shared();
     let workers = workers.min(pool.senders.len());
@@ -3160,7 +3179,10 @@ impl World {
                     wgpu::CompareFunction::GreaterEqual,
                 )),
             ) {
-                Ok(draw) => *effects = Some(draw),
+                Ok(mut draw) => {
+                    draw.set_texture_upload_budget(1, std::time::Duration::from_micros(1500));
+                    *effects = Some(draw);
+                }
                 Err(error) => {
                     counters
                         .effect_runtime_errors
@@ -3787,7 +3809,9 @@ impl World {
             instanced_members,
             preupdated_slots,
         );
-        instance_candidates.sort_unstable();
+        if instance_candidates.len() >= 2 {
+            instance_candidates.sort_unstable();
+        }
         let mut start = 0;
         while start < instance_candidates.len() {
             let batch_key = (
@@ -3991,10 +4015,11 @@ impl World {
                     }
                     for &(_, _, _, index) in &batch[1..] {
                         instanced_members[index] = marker_generation;
+                        // Keep any existing Draw retained in VRAM so instances
+                        // that leave a batch next frame don't rebuild GPU
+                        // buffers, bind groups, and textures from scratch.
                         slots[index].geometry_dirty = true;
-                        // The representative owns the shared GPU-skinned mesh
-                        // buffers; release duplicate per-instance Draws now.
-                        if slots[index].draw.take().is_some() {
+                        if slots[index].draw.is_some() {
                             alpha_changed = true;
                         }
                     }
@@ -4125,6 +4150,12 @@ impl World {
         let mut unready = 0usize;
         let mut missing_bounds = 0usize;
         for &slot in &self.current_draw_indices {
+            if self.draw_marker_generation != 0
+                && self.instanced_members.get(slot).copied().unwrap_or(0)
+                    == self.draw_marker_generation
+            {
+                continue;
+            }
             let entry = &self.slots[slot];
             let Some(draw) = &entry.draw else {
                 unready += 1;
@@ -4820,7 +4851,8 @@ fn draw_one(
     let point = slot.light_cache;
     let needs_cpu_pose = upload.is_none()
         && matches!(&slot.posed, Some(Ok(posed)) if !posed.pose.has_cpu_composed_matrices());
-    if slot.pose_stale || slot.posed.is_none() || needs_cpu_pose {
+    let posed_refreshed = slot.pose_stale || slot.posed.is_none() || needs_cpu_pose;
+    if posed_refreshed {
         let (mut pose, mut meshes) = match slot.posed.take() {
             Some(Ok(previous)) => (previous.pose, previous.meshes),
             _ => (crate::skeleton_pose::Pose::default(), Vec::new()),
@@ -4881,12 +4913,15 @@ fn draw_one(
         f.point_position = point.position;
         f.attenuation = point.attenuation;
     }
-    let animation_changed = slot
-        .draw
-        .as_ref()
-        .map(|draw| draw.requires_rebuild_for_pose_animations(&posed.meshes))
-        .transpose()?
-        .unwrap_or(false);
+    let animation_changed = if posed_refreshed {
+        slot.draw
+            .as_ref()
+            .map(|draw| draw.requires_rebuild_for_pose_animations(&posed.meshes))
+            .transpose()?
+            .unwrap_or(false)
+    } else {
+        false
+    };
     if animation_changed {
         // Changing from one action clip to another changes the immutable GPU
         // keyframe stream and its SKI binding. Recreate this one retained draw;

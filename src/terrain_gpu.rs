@@ -308,12 +308,18 @@ pub struct TerrainGpu {
     gpu_culled_far: bool,
     near_cull_spans: crate::mem_stats::TrackedGpuBuffer,
     near_cull_uniform: crate::mem_stats::TrackedGpuBuffer,
+    near_cull_staging: crate::mem_stats::TrackedGpuBuffer,
+    near_cull_stage_slot: usize,
+    last_near_cull_matrix: Option<[[f32; 4]; 4]>,
     near_cull_counter: crate::mem_stats::TrackedGpuBuffer,
     near_cull_capacity: u32,
     near_cull_span_count: u32,
     near_cull_bind: Option<wgpu::BindGroup>,
     far_cull_spans: crate::mem_stats::TrackedGpuBuffer,
     far_cull_uniform: crate::mem_stats::TrackedGpuBuffer,
+    far_cull_staging: crate::mem_stats::TrackedGpuBuffer,
+    far_cull_stage_slot: usize,
+    last_far_cull_matrix: Option<[[f32; 4]; 4]>,
     far_cull_counter: crate::mem_stats::TrackedGpuBuffer,
     far_cull_capacity: u32,
     far_cull_span_count: u32,
@@ -1589,6 +1595,26 @@ impl TerrainGpu {
             }),
             crate::mem_stats::Category::Other,
         );
+        let cull_uniform_stride =
+            (std::mem::size_of::<TerrainCullUniform>() as u64).next_multiple_of(256);
+        let near_cull_staging = crate::mem_stats::TrackedGpuBuffer::new(
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("near terrain culling uniform staging ring"),
+                size: cull_uniform_stride * 16,
+                usage: wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }),
+            crate::mem_stats::Category::Other,
+        );
+        let far_cull_staging = crate::mem_stats::TrackedGpuBuffer::new(
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("far terrain culling uniform staging ring"),
+                size: cull_uniform_stride * 16,
+                usage: wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }),
+            crate::mem_stats::Category::Other,
+        );
         let far_cull_spans = cull_span_buffer();
         let far_cull_uniform = crate::mem_stats::TrackedGpuBuffer::new(
             device.create_buffer(&wgpu::BufferDescriptor {
@@ -1634,12 +1660,18 @@ impl TerrainGpu {
             gpu_culled_far: false,
             near_cull_spans: cull_span_buffer(),
             near_cull_uniform: cull_uniform,
+            near_cull_staging,
+            near_cull_stage_slot: 0,
+            last_near_cull_matrix: None,
             near_cull_counter: cull_counter,
             near_cull_capacity: 256,
             near_cull_span_count: 0,
             near_cull_bind: None,
             far_cull_spans,
             far_cull_uniform,
+            far_cull_staging,
+            far_cull_stage_slot: 0,
+            last_far_cull_matrix: None,
             far_cull_counter,
             far_cull_capacity: 256,
             far_cull_span_count: 0,
@@ -1735,6 +1767,7 @@ impl TerrainGpu {
             self.near_cull_bind = None;
         }
         self.near_cull_span_count = count as u32;
+        self.last_near_cull_matrix = None;
 
         // The far mesh's patches share one vertex/index buffer, so their
         // indirect records use base_vertex=0. Cache their bounds and binding
@@ -1804,6 +1837,7 @@ impl TerrainGpu {
             self.far_cull_bind = None;
         }
         self.far_cull_span_count = far_count as u32;
+        self.last_far_cull_matrix = None;
     }
 
     /// Whether this adapter and the persisted environment switch select the
@@ -1906,6 +1940,7 @@ impl TerrainGpu {
     ) {
         if let Some(runs) = runs {
             self.gpu_culled_near = false;
+            self.last_near_cull_matrix = None;
             self.near_records = runs.len() as u32;
             if self.last_near_runs.as_slice() != runs {
                 self.last_near_runs.clear();
@@ -1928,6 +1963,7 @@ impl TerrainGpu {
         }
         if let Some(far_runs) = far_runs {
             self.gpu_culled_far = false;
+            self.last_far_cull_matrix = None;
             if self.last_far_runs.as_slice() != far_runs {
                 self.last_far_runs.clear();
                 self.last_far_runs.extend_from_slice(far_runs);
@@ -2020,11 +2056,30 @@ impl TerrainGpu {
             self.gpu_culled_near = true;
             return true;
         }
+        let matrix_arr = matrix.to_cols_array_2d();
+        if self.gpu_culled_near && self.last_near_cull_matrix == Some(matrix_arr) {
+            return true;
+        }
         let uniform = TerrainCullUniform {
-            matrix: matrix.to_cols_array_2d(),
+            matrix: matrix_arr,
             params: [count as u32, 0, 0, 0],
         };
-        queue.write_buffer(&self.near_cull_uniform, 0, bytemuck::bytes_of(&uniform));
+        let uniform_size = std::mem::size_of::<TerrainCullUniform>() as u64;
+        let uniform_stride = uniform_size.next_multiple_of(256);
+        let stage_offset = (self.near_cull_stage_slot % 16) as u64 * uniform_stride;
+        self.near_cull_stage_slot = self.near_cull_stage_slot.wrapping_add(1);
+        queue.write_buffer(
+            &self.near_cull_staging,
+            stage_offset,
+            bytemuck::bytes_of(&uniform),
+        );
+        encoder.copy_buffer_to_buffer(
+            &self.near_cull_staging,
+            stage_offset,
+            &self.near_cull_uniform,
+            0,
+            uniform_size,
+        );
 
         let Some(bind) = self.near_cull_bind.as_ref() else {
             self.gpu_culled_near = false;
@@ -2051,6 +2106,7 @@ impl TerrainGpu {
         }
         self.near_records = count as u32;
         self.gpu_culled_near = true;
+        self.last_near_cull_matrix = Some(matrix_arr);
         true
     }
 
@@ -2073,11 +2129,30 @@ impl TerrainGpu {
             self.gpu_culled_far = true;
             return true;
         }
+        let matrix_arr = matrix.to_cols_array_2d();
+        if self.gpu_culled_far && self.last_far_cull_matrix == Some(matrix_arr) {
+            return true;
+        }
         let uniform = TerrainCullUniform {
-            matrix: matrix.to_cols_array_2d(),
+            matrix: matrix_arr,
             params: [count as u32, 0, 0, 0],
         };
-        queue.write_buffer(&self.far_cull_uniform, 0, bytemuck::bytes_of(&uniform));
+        let uniform_size = std::mem::size_of::<TerrainCullUniform>() as u64;
+        let uniform_stride = uniform_size.next_multiple_of(256);
+        let stage_offset = (self.far_cull_stage_slot % 16) as u64 * uniform_stride;
+        self.far_cull_stage_slot = self.far_cull_stage_slot.wrapping_add(1);
+        queue.write_buffer(
+            &self.far_cull_staging,
+            stage_offset,
+            bytemuck::bytes_of(&uniform),
+        );
+        encoder.copy_buffer_to_buffer(
+            &self.far_cull_staging,
+            stage_offset,
+            &self.far_cull_uniform,
+            0,
+            uniform_size,
+        );
         let Some(bind) = self.far_cull_bind.as_ref() else {
             self.gpu_culled_far = false;
             return false;
@@ -2103,6 +2178,7 @@ impl TerrainGpu {
         }
         self.far_records = count as u32;
         self.gpu_culled_far = true;
+        self.last_far_cull_matrix = Some(matrix_arr);
         true
     }
 

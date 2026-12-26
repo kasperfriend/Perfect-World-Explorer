@@ -385,7 +385,7 @@ fn weather_images(element: &Path) -> [image::RgbaImage; 2] {
     ]
 }
 
-const WEATHER_UNIFORM_SLOTS: usize = 4;
+const WEATHER_UNIFORM_SLOTS: usize = 16;
 
 pub struct WeatherGpu {
     pipeline: wgpu::RenderPipeline,
