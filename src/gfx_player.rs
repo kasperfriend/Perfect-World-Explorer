@@ -2465,8 +2465,8 @@ fn advance_element(
         color: apply_color_offset(color, &runtime.state.color_offset),
         span,
         color_scale,
-        scale: if scale.is_finite() && scale > 0. {
-            scale
+        scale: if scale.is_finite() {
+            scale.max(0.)
         } else {
             1.
         },
@@ -4798,6 +4798,8 @@ fn quad_corners(
     // complement of the origin split, not the split itself. Only a pivot away
     // from the centre shows the difference, and 704 corpus OrgPt lines are off
     // centre.
+    let width = width.abs();
+    let height = height.abs();
     let w0 = width * 2. * origin[0];
     let w1 = width * 2. - w0;
     let h0 = height * 2. * origin[1];
@@ -5782,11 +5784,11 @@ fn emit_particles(
         particle.scale_max.max(particle.scale_min),
         sized_scale,
         context.placement.x_axis.truncate().length(),
-        2. * particle.width
+        2. * particle.width.abs()
             * particle.scale_max.max(particle.scale_min)
             * sized_scale
             * context.placement.x_axis.truncate().length(),
-        2. * particle.height
+        2. * particle.height.abs()
             * particle.scale_max.max(particle.scale_min)
             * sized_scale
             * context.placement.x_axis.truncate().length()
@@ -5810,11 +5812,14 @@ fn emit_particles(
         if color[3] < ALPHA_CUTOFF {
             continue;
         }
-        let scale = if state.scale.is_finite() && state.scale > 0. {
-            state.scale + state.scale_noise
+        let scale = if state.scale.is_finite() {
+            (state.scale + state.scale_noise).max(0.)
         } else {
-            1.
+            0.
         };
+        if scale <= 1e-6 {
+            continue;
+        }
         let (right, up) = if billboard {
             (context.view.right, context.view.up)
         } else {
@@ -7272,7 +7277,7 @@ fn update_trail(
     // `Segs * LightNum + 1` (`A3DGFXLightning::InitBuf`), not `Segs`. A zero step
     // means the author asked for more vertices than the element has milliseconds;
     // `TickAdd` returns without laying anything down, so the refill above stands.
-    let pairs = segments.max(1) * trail.fractal.light_number as usize + 1;
+    let pairs = segments.max(1) * trail.fractal.light_number.max(1) as usize + 1;
     let interval = match element.duration_ms() {
         Some(interval) if interval > 0. => interval,
         // A forever keypoint has no `TimeSpan` to divide, and `TickAdd` would
@@ -7293,7 +7298,7 @@ fn update_trail(
     // `0x713e90` ages the ring and runs the expiry pass afterwards whatever the
     // append did, so a fully laid trail still fades away.
     ring.accumulator += dt_ms;
-    if ring.laid < pairs && ring.accumulator > step {
+    if ring.laid < pairs && ring.accumulator >= step {
         // As many vertices as the accumulated time covers, clamped to the
         // authored count, with the remainder kept, so a long frame lays several
         // vertices instead of one.
@@ -7376,32 +7381,39 @@ fn emit_fractal(
         return;
     }
     stats.ribbons += 1;
-    crate::diag_keyed!(
-        EffectTrails,
-        format!("{} fractal", at(context)),
-        1000,
-        "{} id={} fractal/trail records={} laid={} offsets={} colour={:#010x} alpha={:.3} \
-         clock={:.0}ms",
-        context.root,
-        context.id,
-        fractal.trail.records.len(),
-        fractal.trail.laid,
-        fractal.offsets.len(),
-        context.color,
-        context.rgba()[3],
-        context.clock
-    );
-    let color = context.rgba();
-    if color[3] < ALPHA_CUTOFF {
-        return;
-    }
-    let Ok(texture) = texture_path(&context.common.texture) else {
-        return;
-    };
     let (spec, trail) = match &element.spec {
         Spec::Fractal(spec) => (spec, None),
         Spec::Trail(spec) => (&spec.fractal, Some(spec)),
         _ => return,
+    };
+    let segments = spec.segments.max(2) as usize;
+    let color = context.rgba();
+    if color[3] < ALPHA_CUTOFF {
+        if let Some(trail) = trail {
+            update_trail(fractal, trail, element, dt * 1000., segments);
+        }
+        crate::diag_keyed!(
+            EffectTrails,
+            format!("{} fractal", at(context)),
+            1000,
+            "{} id={} fractal/trail records={} laid={} offsets={} colour={:#010x} alpha={:.3} \
+             clock={:.0}ms",
+            context.root,
+            context.id,
+            fractal.trail.records.len(),
+            fractal.trail.laid,
+            fractal.offsets.len(),
+            context.color,
+            color[3],
+            context.clock
+        );
+        return;
+    }
+    let Ok(texture) = texture_path(&context.common.texture) else {
+        if let Some(trail) = trail {
+            update_trail(fractal, trail, element, dt * 1000., segments);
+        }
+        return;
     };
     // `Segs` counts cross-sections, not quads. The client's strip builder
     // divides the draw index by `+0x2b0` (which the loader fills from `Segs`)
@@ -7409,7 +7421,6 @@ fn emit_fractal(
     // counter stops `jl` — so a `Segs: 10` ribbon is 9 quads spanning the full
     // axis, each one `1/10` of the length. Using `Segs` quads here drew one
     // extra section past the authored end.
-    let segments = spec.segments.max(2) as usize;
     let quad_count = segments - 1;
     let interval = spec.interval.max(1) as f32;
     // `A3DGFXLightning::FillVertexBuffer` places the strip with
@@ -7494,6 +7505,21 @@ fn emit_fractal(
     if let Some(trail) = trail {
         update_trail(fractal, trail, element, dt * 1000., segments);
     }
+    crate::diag_keyed!(
+        EffectTrails,
+        format!("{} fractal", at(context)),
+        1000,
+        "{} id={} fractal/trail records={} laid={} offsets={} colour={:#010x} alpha={:.3} \
+         clock={:.0}ms",
+        context.root,
+        context.id,
+        fractal.trail.records.len(),
+        fractal.trail.laid,
+        fractal.offsets.len(),
+        context.color,
+        color[3],
+        context.clock
+    );
     let start = matrix.transform_point3(spec.start_position);
     let end = matrix.transform_point3(spec.end_position);
     let mut axis = end - start;
