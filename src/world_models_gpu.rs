@@ -333,6 +333,7 @@ struct ProducerActivationKey {
     resident_bounds: Option<[u32; 4]>,
     night: u32,
     producers: usize,
+    show_all_effects: bool,
 }
 
 impl ProducerActivationKey {
@@ -341,6 +342,7 @@ impl ProducerActivationKey {
         resident_bounds: Option<[f32; 4]>,
         night: f32,
         producers: usize,
+        show_all_effects: bool,
     ) -> Self {
         let (x, z, radius) = view.unwrap_or((0., 0., -1.));
         Self {
@@ -348,6 +350,7 @@ impl ProducerActivationKey {
             resident_bounds: resident_bounds.map(|bounds| bounds.map(f32::to_bits)),
             night: night.to_bits(),
             producers,
+            show_all_effects,
         }
     }
 }
@@ -896,19 +899,23 @@ mod draw_visibility_cache_tests {
     fn producer_activation_cache_key_tracks_all_activation_inputs() {
         let view = Some((10.0, 20.0, 120.0));
         let bounds = Some([-50.0, 50.0, -50.0, 50.0]);
-        let key = ProducerActivationKey::new(view, bounds, 0.25, 128);
-        assert_eq!(key, ProducerActivationKey::new(view, bounds, 0.25, 128));
-        assert_ne!(
+        let key = ProducerActivationKey::new(view, bounds, 0.25, 128, false);
+        assert_eq!(
             key,
-            ProducerActivationKey::new(Some((11.0, 20.0, 120.0)), bounds, 0.25, 128)
+            ProducerActivationKey::new(view, bounds, 0.25, 128, false)
         );
         assert_ne!(
             key,
-            ProducerActivationKey::new(Some((10.0, 20.0, 121.0)), bounds, 0.25, 128)
+            ProducerActivationKey::new(Some((11.0, 20.0, 120.0)), bounds, 0.25, 128, false)
         );
-        assert_ne!(key, ProducerActivationKey::new(view, None, 0.25, 128));
-        assert_ne!(key, ProducerActivationKey::new(view, bounds, 0.75, 128));
-        assert_ne!(key, ProducerActivationKey::new(view, bounds, 0.25, 129));
+        assert_ne!(
+            key,
+            ProducerActivationKey::new(Some((10.0, 20.0, 121.0)), bounds, 0.25, 128, false)
+        );
+        assert_ne!(key, ProducerActivationKey::new(view, None, 0.25, 128, false));
+        assert_ne!(key, ProducerActivationKey::new(view, bounds, 0.75, 128, false));
+        assert_ne!(key, ProducerActivationKey::new(view, bounds, 0.25, 129, false));
+        assert_ne!(key, ProducerActivationKey::new(view, bounds, 0.25, 128, true));
     }
 
     #[test]
@@ -1870,6 +1877,9 @@ pub struct World {
     /// Retail `SCNRES_EFFECT` distance in world units; 0 disables the fade and
     /// leaves every root at its authored alpha (the explorer default).
     effect_distance: f32,
+    /// When true, ignores activation radius, terrain cutoff bounds, and
+    /// distance fade so every installed world effect renders at any distance.
+    show_all_effects: bool,
     /// Why the last activation pass left producers out, so a zone that draws
     /// nothing can say which gate closed on it: beyond the activation radius,
     /// outside the resident terrain window, or outside its day/night window.
@@ -2135,7 +2145,11 @@ impl World {
             format: format.remove_srgb_suffix(),
             grid: StaticGrid::default(),
             publications: LightPublications::default(),
-            owners: gfx_owner::Manager::new(),
+            owners: {
+                let mut owners = gfx_owner::Manager::new();
+                owners.set_admit_budget(8, 2.0);
+                owners
+            },
             terrain: None,
             producers: Vec::new(),
             has_hooked_producers: false,
@@ -2153,6 +2167,7 @@ impl World {
             catalog_spawns: 0,
             view: None,
             effect_distance: 0.,
+            show_all_effects: false,
             census: [0; 4],
             producer_static_census: [0; 4],
             resident_bounds: None,
@@ -2687,6 +2702,24 @@ impl World {
             0.
         };
     }
+    /// Show every installed world effect regardless of distance, activation
+    /// radius, or terrain cutoff bounds, disabling distance fade while active.
+    pub fn set_show_all_effects(&mut self, show_all: bool) {
+        if self.show_all_effects == show_all {
+            return;
+        }
+        self.show_all_effects = show_all;
+        self.producer_activation_key = None;
+        self.attenuation_settled = false;
+        if show_all {
+            self.owners.set_admit_budget(32, 4.0);
+        } else {
+            self.owners.set_admit_budget(8, 2.0);
+        }
+    }
+    pub fn show_all_effects(&self) -> bool {
+        self.show_all_effects
+    }
     /// Manager light-priority limit (native `[[0x9b3eec]+0x28]+0x134`, written
     /// from an authored scene/environment byte at `0x40dc97`/`0x40e394`).
     /// Elements above the limit stop publishing but keep their keypoint clocks,
@@ -2748,11 +2781,13 @@ impl World {
         if self.producers.is_empty() {
             return;
         }
+        let show_all = self.show_all_effects;
         let key = ProducerActivationKey::new(
             self.view,
             self.resident_bounds,
             night,
             self.producers.len(),
+            show_all,
         );
         let (x, z, radius) = self.view.unwrap_or((0., 0., -1.));
         let bounds = self.resident_bounds;
@@ -2777,8 +2812,8 @@ impl World {
             {
                 let dx = producer.position[0] - x;
                 let dz = producer.position[2] - z;
-                let near = dx * dx + dz * dz <= radius * radius;
-                let resident = cutoff_residency::contains(bounds, producer.position);
+                let near = show_all || (dx * dx + dz * dz <= radius * radius);
+                let resident = show_all || cutoff_residency::contains(bounds, producer.position);
                 let visible = match producer.valid_time {
                     Some(mode) => crate::scene::effect_visible(mode, night),
                     None => true,
@@ -2801,8 +2836,8 @@ impl World {
             let producer = &mut producers[index];
             let dx = producer.position[0] - x;
             let dz = producer.position[2] - z;
-            let near = dx * dx + dz * dz <= radius * radius;
-            let resident = cutoff_residency::contains(bounds, producer.position);
+            let near = show_all || (dx * dx + dz * dz <= radius * radius);
+            let resident = show_all || cutoff_residency::contains(bounds, producer.position);
             let visible = match producer.valid_time {
                 Some(mode) => crate::scene::effect_visible(mode, night),
                 None => true,
@@ -2840,7 +2875,11 @@ impl World {
     /// stored, and nothing else in the frame writes it back, so returning early
     /// here would hold that root invisible for the rest of the session.
     fn apply_attenuation(&mut self, delta_ms: u32, eye: [f32; 3]) {
-        let distance = self.effect_distance;
+        let distance = if self.show_all_effects {
+            0.
+        } else {
+            self.effect_distance
+        };
         let key = ProducerAttenuationKey::new(eye, distance, self.attenuating_producers.len());
         let off = distance <= 0.;
         if self.attenuation_settled && self.attenuation_key == Some(key) {
@@ -4323,6 +4362,14 @@ impl World {
     /// main view alone: the mirror and refraction depth feeds the water, and the
     /// motion vectors never read it.
     pub fn draw<'a>(&'a self, pass: &mut wgpu::RenderPass<'a>) {
+        self.draw_models_only(pass);
+        self.draw_effects(pass);
+    }
+
+    /// Draw opaque and alpha world models without blended GFX effects so the
+    /// main view can render water (and write water depth) before blending
+    /// world effects cleanly over the water surface.
+    pub fn draw_models_only<'a>(&'a self, pass: &mut wgpu::RenderPass<'a>) {
         self.counters.draw_invisible_skips.fetch_add(
             self.slots
                 .len()
@@ -4348,10 +4395,20 @@ impl World {
                 draw.draw_alpha_mesh(pass, candidate.mesh);
             }
         }
-        // Blended effect quads last, after the opaque models and the alpha meshes,
-        // with their own render-layer sort inside the draw object.
+    }
+
+    /// Draw the blended effect quads and effect meshes.
+    pub fn draw_effects<'a>(&'a self, pass: &mut wgpu::RenderPass<'a>) {
         if let Some(effects) = &self.effects {
             effects.draw(pass);
+        }
+    }
+
+    /// Restore main-view uniform constants on the effect renderer after
+    /// secondary water reflection/refraction views have drawn.
+    pub fn restore_main_effect_frame(&self, queue: &wgpu::Queue) {
+        if let Some(effects) = &self.effects {
+            effects.restore_main_frame(queue);
         }
     }
 

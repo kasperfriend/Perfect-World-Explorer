@@ -234,7 +234,7 @@ struct DrawOrder {
 
 /// How many distinct (layer, state, texture) groups are cached before the pass
 /// drops them all. Retail roots reuse a few hundred at most.
-const BUCKET_CACHE_LIMIT: usize = 1024;
+const BUCKET_CACHE_LIMIT: usize = 4096;
 
 pub struct Draw {
     device_format: wgpu::TextureFormat,
@@ -661,6 +661,14 @@ impl Draw {
         self.write_frame(queue, matrix, clip_plane, camera, light, true)
     }
 
+    /// Restore the saved main-view frame constants after secondary water views
+    /// have overwritten the shared uniform buffer.
+    pub fn restore_main_frame(&self, queue: &wgpu::Queue) {
+        if let Some(params) = self.last_params {
+            queue.write_buffer(&self.uniform, 0, bytemuck::bytes_of(&params));
+        }
+    }
+
     /// Update a secondary view without replacing the main-view motion snapshot.
     pub fn update_view_frame(
         &mut self,
@@ -919,7 +927,7 @@ impl Draw {
             .iter()
             .map(|group| group.segments.len())
             .sum::<usize>();
-        if self.buckets.len() + segment_count > BUCKET_CACHE_LIMIT {
+        if self.buckets.len() > BUCKET_CACHE_LIMIT {
             self.buckets.clear();
             self.bucket_indices.clear();
         }
