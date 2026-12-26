@@ -5682,35 +5682,44 @@ fn emit_particles(
     } else {
         MAX_PARTICLES
     };
-    if particle.emission_rate > 0. && dt > 0. {
-        *carry += particle.emission_rate * dt;
-        let mut count = carry.trunc() as usize;
-        *carry -= count as f32;
-        let room = quota.saturating_sub(particles.len());
-        if count > room {
-            count = room;
-        }
+    if dt > 0. {
+        // Sub-step large frame deltas so short-TTL emitters (e.g. 0.25 s flames
+        // under a 250 ms or speed-scaled 500 ms tick) don't spawn and kill all
+        // particles on the same frame or emit them in blinking clumps.
+        const MAX_PARTICLE_STEP_S: f32 = 1. / 30.;
+        const MAX_PARTICLE_SUBSTEPS: usize = 8;
+        let steps = ((dt / MAX_PARTICLE_STEP_S).ceil() as usize).clamp(1, MAX_PARTICLE_SUBSTEPS);
+        let step_dt = dt / steps as f32;
         let path = generation.and_then(|key| {
             key.controls.iter().find_map(|control| match &control.data {
                 ControlData::Path { points, .. } if points.len() > 1 => Some(points.as_slice()),
                 _ => None,
             })
         });
-        for _ in 0..count {
-            particles.push(spawn(particle, path, rng, average, context));
-        }
-    }
-    if dt > 0. {
-        // `age >= ttl` unlinks the node (0x71a247).
-        particles.retain_mut(|state| {
-            state.age += dt;
-            state.previous = state.position;
-            if particle.ttl > 0. && state.age >= particle.ttl {
-                return false;
+        for _ in 0..steps {
+            if particle.emission_rate > 0. {
+                *carry += particle.emission_rate * step_dt;
+                let mut count = carry.trunc() as usize;
+                *carry -= count as f32;
+                let room = quota.saturating_sub(particles.len());
+                if count > room {
+                    count = room;
+                }
+                for _ in 0..count {
+                    particles.push(spawn(particle, path, rng, average, context));
+                }
             }
-            integrate(state, particle, affectors, ramps, dt);
-            true
-        });
+            // `age >= ttl` unlinks the node (0x71a247).
+            particles.retain_mut(|state| {
+                state.age += step_dt;
+                state.previous = state.position;
+                if particle.ttl > 0. && state.age >= particle.ttl {
+                    return false;
+                }
+                integrate(state, particle, affectors, ramps, step_dt);
+                true
+            });
+        }
     }
     stats.particles += particles.len();
     let billboard = !particle.is_3d;
@@ -15231,6 +15240,27 @@ mod tests {
     /// `A3DGFXCtrlCurveMove` drives `fRatio = time_in_keypoint /
     /// keypoint_span` into the client's `GenPath` curve: cubic Bezier segments
     /// with `(P[i+1] - P[i-1]) / 6` end tangents, the ratio clamped at 1 (A4).
+    #[test]
+    fn emit_particles_substeps_large_dt_so_short_ttl_survives() {
+        let emitter = "GFXELEMENTID: 121\r\nName: flame\r\nSrcBlend: 5\r\nDestBlend: 2\r\n\
+             TexFile: 烟火\\fire.dds\r\nQuota: 1024\r\nParticleWidth: 1.0\r\n\
+             ParticleHeight: 1.0\r\nEmissionRate: 50\r\nSpeed: 0.1\r\nTTL: 0.25\r\n\
+             ColorMin: -1\r\nColorMax: -1\r\nScaleMin: 1.0\r\nScaleMax: 1.0\r\n\
+             RotMin: 0\r\nRotMax: 0\r\nIsSurface: 0\r\nIsBind: 1\r\n\
+             AreaSize: 0.35, 0.2, 0.35\r\nAffectorCount: 0\r\nStartTime: 0\r\n\
+             KEYPOINTCOUNT: 1\r\nInterpolateMode: 0\r\nTimeSpan: -1\r\n\
+             Position: 0, 0, 0\r\nColor: -1\r\nScale: 1\r\n\
+             Direction: 0, 0, 0, 1\r\nRad_2D: 0\r\nCtrlMethodCount: 0\r\n";
+        let mut player = build(&(header37(1) + emitter));
+        // Under a single 250 ms tick (matching effect-clock.log), a 0.25 s TTL
+        // emitter would kill 100% of its newly spawned particles without substepping.
+        step(&mut player, 250.);
+        assert!(
+            !player.quads().is_empty(),
+            "short-TTL particles must survive a 250 ms clamped frame delta"
+        );
+    }
+
     #[test]
     fn curve_move_walks_bezier_segments_and_holds_the_last_point() {
         let line = vec![
