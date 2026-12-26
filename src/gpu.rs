@@ -2352,26 +2352,6 @@ fn build(
     // it identical.
     let mut grass_copies: Vec<(crate::texture_atlas::Slot, String, bool)> = Vec::new();
     let mut grass_layout = crate::texture_atlas::LayoutKey::new();
-    // Reserve at least one 128px slot for every distinct nearby material, so
-    // a few large textures cannot starve all later grass types.
-    let mut grass_pending = HashSet::new();
-    for area in &t.grass.areas {
-        const RANGE: f32 = 200.0;
-        if (area.center[0] - cx).abs() > area.width as f32 * area.grid * 0.5 + RANGE
-            || (area.center[2] - cz).abs() > area.height as f32 * area.grid * 0.5 + RANGE
-        {
-            continue;
-        }
-        if let Some(Some(model)) = t.grass.models.get(area.type_id) {
-            // CELGrassType initialization overrides the serialized value.
-            let alpha = 84u8;
-            for mesh in &model.meshes {
-                if t.grass.textures.contains_key(&mesh.texture) {
-                    grass_pending.insert((mesh.texture.clone(), alpha));
-                }
-            }
-        }
-    }
     // `0x653a30`: the resident grass grid is rebuilt at
     // `step = 5 - ftol(cam[+0x678]*4 + 0.5)` cells and the native early-out
     // drops every block when the budget yields 5. `cam[+0x678]` is the *first
@@ -2386,6 +2366,98 @@ fn build(
     // than inventing a depth; `density_step` stays the single place that will
     // consume the recovered value.
     let grass_step = crate::grass_wind::density_step(None);
+    // Collect active grass materials strictly from the placement radius in
+    // canonical sorted order so camera motion and area ordering do not churn
+    // slot assignments or force full 4096^2 grass atlas re-uploads.
+    let mut grass_keys = std::collections::BTreeSet::new();
+    if grass_step.is_some() {
+        for area in &t.grass.areas {
+            let half_x = area.width as f32 * area.grid * 0.5;
+            let half_z = area.height as f32 * area.grid * 0.5;
+            if (area.center[0] - cx).abs() > half_x + t.scene.block_size
+                || (area.center[2] - cz).abs() > half_z + t.scene.block_size
+            {
+                continue;
+            }
+            if let Some(Some(model)) = t.grass.models.get(area.type_id) {
+                // CELGrassType initialization overrides the serialized value.
+                let alpha = 84u8;
+                for mesh in &model.meshes {
+                    if t.grass.textures.contains_key(&mesh.texture) {
+                        grass_keys.insert((mesh.texture.clone(), alpha));
+                    }
+                }
+            }
+        }
+    }
+    // Allocate atlas slots once in deterministic sorted order, reserving at
+    // least one 128px slot for every remaining distinct active material.
+    let grass_key_count = grass_keys.len();
+    for (idx, material_key) in grass_keys.into_iter().enumerate() {
+        let (texture, alpha_ref) = &material_key;
+        let Some(img) = t.grass.textures.get(texture) else {
+            continue;
+        };
+        let mut authored = if vegetation_authored_mips {
+            t.grass.texture_mips.get(texture).and_then(|mips| {
+                if mips.len() > 7 {
+                    eprintln!(
+                        "P4.07 grass {}: {} authored tail mip(s) beyond atlas LOD 7 retained in cache but not separately uploadable",
+                        texture,
+                        mips.len() - 7
+                    );
+                }
+                crate::grass_mips::authored_chain(mips, img.width(), img.height(), 7).ok()
+            })
+        } else {
+            None
+        };
+        let reserve = grass_key_count
+            .saturating_sub(idx + 1)
+            .min((ATLAS / TEX).pow(2) - 1);
+        // Exact authored chains reserve a padded power-of-two rectangle
+        // but keep the source pixels at native size in its upper-left
+        // corner. This supports rectangular and non-power-of-two DDS
+        // chains without resampling either level 0 or the lower mips.
+        let authored_slot = authored.as_ref().and_then(|_| {
+            let w = img.width() as usize;
+            let h = img.height() as usize;
+            (w <= ATLAS && h <= ATLAS)
+                .then(|| atlas_allocator.allocate(w, h, reserve, false))
+                .flatten()
+        });
+        if authored.is_some() && authored_slot.is_none() {
+            eprintln!(
+                "P4.07 grass {}: native-size authored rectangle does not fit; using the approved generated-mip fallback",
+                texture
+            );
+            authored = None;
+        }
+        let slot = if let Some(slot) = authored_slot {
+            slot
+        } else {
+            let n = (img.width().max(img.height()) as usize)
+                .next_power_of_two()
+                .clamp(TEX, ATLAS);
+            let Some(slot) = atlas_allocator.allocate(n, n, reserve, true) else {
+                eprintln!("Grass atlas full: {}", texture);
+                continue;
+            };
+            slot
+        };
+        grass_copies.push((slot, texture.clone(), authored.is_some()));
+        grass_layout.slot(texture, slot);
+        grass_layout.usize(authored.as_ref().map_or(0, |chain| chain.len()));
+        if let Some(chain) = authored {
+            if !chain.is_empty() {
+                grass_authored.insert(material_key.clone());
+            }
+            grass_mips.push((slot, *alpha_ref, Some(chain)));
+        } else {
+            grass_mips.push((slot, *alpha_ref, None));
+        }
+        grass_slots.insert(material_key, slot);
+    }
     // Grass placement heights use the same paged/resident terrain reader as the
     // terrain mesh builder. The pooled stitching refactor moved that reader into
     // its worker closure; keep a separate reader for this sequential grass pass.
@@ -2414,77 +2486,8 @@ fn build(
             };
             let alpha_ref = 84u8;
             let material_key = (mesh.texture.clone(), alpha_ref);
-            let slot = if let Some(&slot) = grass_slots.get(&material_key) {
-                slot
-            } else {
-                let mut authored = if vegetation_authored_mips {
-                    t.grass
-                        .texture_mips
-                        .get(&mesh.texture)
-                        .and_then(|mips| {
-                            if mips.len() > 7 {
-                                eprintln!(
-                                    "P4.07 grass {}: {} authored tail mip(s) beyond atlas LOD 7 retained in cache but not separately uploadable",
-                                    mesh.texture,
-                                    mips.len() - 7
-                                );
-                            }
-                            crate::grass_mips::authored_chain(
-                                mips,
-                                img.width(),
-                                img.height(),
-                                7,
-                            )
-                            .ok()
-                        })
-                } else {
-                    None
-                };
-                grass_pending.remove(&material_key);
-                let reserve = grass_pending.len().min((ATLAS / TEX).pow(2) - 1);
-                // Exact authored chains reserve a padded power-of-two rectangle
-                // but keep the source pixels at native size in its upper-left
-                // corner. This supports rectangular and non-power-of-two DDS
-                // chains without resampling either level 0 or the lower mips.
-                let authored_slot = authored.as_ref().and_then(|_| {
-                    let w = img.width() as usize;
-                    let h = img.height() as usize;
-                    (w <= ATLAS && h <= ATLAS)
-                        .then(|| atlas_allocator.allocate(w, h, reserve, false))
-                        .flatten()
-                });
-                if authored.is_some() && authored_slot.is_none() {
-                    eprintln!(
-                        "P4.07 grass {}: native-size authored rectangle does not fit; using the approved generated-mip fallback",
-                        mesh.texture
-                    );
-                    authored = None;
-                }
-                let slot = if let Some(slot) = authored_slot {
-                    slot
-                } else {
-                    let n = (img.width().max(img.height()) as usize)
-                        .next_power_of_two()
-                        .clamp(TEX, ATLAS);
-                    let Some(slot) = atlas_allocator.allocate(n, n, reserve, true) else {
-                        eprintln!("Grass atlas full: {}", mesh.texture);
-                        continue;
-                    };
-                    slot
-                };
-                grass_copies.push((slot, mesh.texture.clone(), authored.is_some()));
-                grass_layout.slot(&mesh.texture, slot);
-                grass_layout.usize(authored.as_ref().map_or(0, |chain| chain.len()));
-                if let Some(chain) = authored {
-                    if !chain.is_empty() {
-                        grass_authored.insert(material_key.clone());
-                    }
-                    grass_mips.push((slot, alpha_ref, Some(chain)));
-                } else {
-                    grass_mips.push((slot, alpha_ref, None));
-                }
-                grass_slots.insert(material_key.clone(), slot);
-                slot
+            let Some(&slot) = grass_slots.get(&material_key) else {
+                continue;
             };
             let ox = slot.x as f32 / ATLAS as f32;
             let oy = slot.y as f32 / ATLAS as f32;
