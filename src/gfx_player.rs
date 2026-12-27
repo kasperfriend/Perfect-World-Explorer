@@ -15300,9 +15300,9 @@ mod tests {
             header79(1),
         );
         let parent_parsed = crate::gfx_file::parse(&parent_text).expect("parse parent");
-        let mut child_loader = |name: &str| -> Result<String, String> {
+        let mut child_loader = |name: &str| -> Result<Root, String> {
             if name.ends_with("child.gfx") {
-                Ok(child_text.clone())
+                crate::gfx_file::parse(&child_text)
             } else {
                 Err(format!("unexpected child {name}"))
             }
