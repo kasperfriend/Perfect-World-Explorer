@@ -2471,11 +2471,7 @@ fn advance_element(
         color: apply_color_offset(color, &runtime.state.color_offset),
         span,
         color_scale,
-        scale: if scale.is_finite() {
-            scale.max(0.)
-        } else {
-            1.
-        },
+        scale: if scale.is_finite() { scale.max(0.) } else { 1. },
         emission_scale: sampled.scale * play_speed,
         // `Rad_2D` is the authored 2D spin of this keypoint; ctrl 101
         // integrates its `Vel`/`Acc` into the same angle (node+0x08 is a
@@ -3878,22 +3874,6 @@ fn push_quad(
             ALPHA_CUTOFF,
             texture
         );
-        return;
-    }
-    let edge = |a: [f32; 3], b: [f32; 3]| [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
-    let cross_len_sq = |a: [f32; 3], b: [f32; 3]| {
-        let c = [
-            a[1] * b[2] - a[2] * b[1],
-            a[2] * b[0] - a[0] * b[2],
-            a[0] * b[1] - a[1] * b[0],
-        ];
-        c[0] * c[0] + c[1] * c[1] + c[2] * c[2]
-    };
-    let e01 = edge(positions[0], positions[1]);
-    let e03 = edge(positions[0], positions[3]);
-    let e02 = edge(positions[0], positions[2]);
-    // `vs_quad` emits triangles (0, 1, 3) and (0, 3, 2); drop quads where both have zero area.
-    if cross_len_sq(e01, e03) <= 1e-12 && cross_len_sq(e03, e02) <= 1e-12 {
         return;
     }
     // Every card texture was interned while its containing GFX root was
@@ -5694,7 +5674,12 @@ fn emit_particles(
         // particles on the same frame or emit them in blinking clumps.
         const MAX_PARTICLE_STEP_S: f32 = 1. / 30.;
         const MAX_PARTICLE_SUBSTEPS: usize = 8;
-        let steps = ((dt / MAX_PARTICLE_STEP_S).ceil() as usize).clamp(1, MAX_PARTICLE_SUBSTEPS);
+        let needs_substep = particle.ttl > 0. && dt >= particle.ttl;
+        let steps = if needs_substep {
+            ((dt / MAX_PARTICLE_STEP_S).ceil() as usize).clamp(1, MAX_PARTICLE_SUBSTEPS)
+        } else {
+            1
+        };
         let step_dt = dt / steps as f32;
         let path = generation.and_then(|key| {
             key.controls.iter().find_map(|control| match &control.data {
@@ -7326,7 +7311,7 @@ fn update_trail(
     // `0x713e90` ages the ring and runs the expiry pass afterwards whatever the
     // append did, so a fully laid trail still fades away.
     ring.accumulator += dt_ms;
-    if ring.laid < pairs && ring.accumulator >= step {
+    if ring.laid < pairs && ring.accumulator > step {
         // As many vertices as the accumulated time covers, clamped to the
         // authored count, with the remainder kept, so a long frame lays several
         // vertices instead of one.
@@ -15318,10 +15303,13 @@ mod tests {
             0,
             "parent has no element-160 of its own"
         );
-        let child_models = player.elements.iter().find_map(|element| match &element.runtime {
-            Runtime::Child(child) => Some(child.player.models().len()),
-            _ => None,
-        });
+        let child_models = player
+            .elements
+            .iter()
+            .find_map(|element| match &element.runtime {
+                Runtime::Child(child) => Some(child.player.models().len()),
+                _ => None,
+            });
         assert_eq!(
             child_models,
             Some(1),
@@ -15336,10 +15324,13 @@ mod tests {
         // A 250ms hitch frame exceeds SegLife=200ms. Previously every newly
         // emitted pair was aged by 250ms immediately and wiped out completely.
         step(&mut player, 250.);
-        let verts = player.elements.iter().find_map(|element| match &element.runtime {
-            Runtime::Ribbon(state) => Some(&state.vertices),
-            _ => None,
-        });
+        let verts = player
+            .elements
+            .iter()
+            .find_map(|element| match &element.runtime {
+                Runtime::Ribbon(state) => Some(&state.vertices),
+                _ => None,
+            });
         let verts = verts.expect("ribbon runtime present");
         assert!(
             verts.len() >= 4,

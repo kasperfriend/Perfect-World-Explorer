@@ -931,10 +931,22 @@ mod draw_visibility_cache_tests {
             key,
             ProducerActivationKey::new(Some((10.0, 20.0, 121.0)), bounds, 0.25, 128, false)
         );
-        assert_ne!(key, ProducerActivationKey::new(view, None, 0.25, 128, false));
-        assert_ne!(key, ProducerActivationKey::new(view, bounds, 0.75, 128, false));
-        assert_ne!(key, ProducerActivationKey::new(view, bounds, 0.25, 129, false));
-        assert_ne!(key, ProducerActivationKey::new(view, bounds, 0.25, 128, true));
+        assert_ne!(
+            key,
+            ProducerActivationKey::new(view, None, 0.25, 128, false)
+        );
+        assert_ne!(
+            key,
+            ProducerActivationKey::new(view, bounds, 0.75, 128, false)
+        );
+        assert_ne!(
+            key,
+            ProducerActivationKey::new(view, bounds, 0.25, 129, false)
+        );
+        assert_ne!(
+            key,
+            ProducerActivationKey::new(view, bounds, 0.25, 128, true)
+        );
     }
 
     #[test]
