@@ -7321,6 +7321,10 @@ fn update_trail(
     // `0x713e90` ages the ring and runs the expiry pass afterwards whatever the
     // append did, so a fully laid trail still fades away.
     ring.accumulator += dt_ms;
+    let stagger_new = life > 0. && dt_ms >= life;
+    if stagger_new {
+        ring.age(dt_ms);
+    }
     if ring.laid < pairs && ring.accumulator > step {
         // As many vertices as the accumulated time covers, clamped to the
         // authored count, with the remainder kept, so a long frame lays several
@@ -7330,14 +7334,22 @@ fn update_trail(
         ring.laid = (ring.laid + steps).min(pairs);
         ring.accumulator %= step;
         for index in before..ring.laid {
+            let age = if stagger_new {
+                let remaining_steps = (ring.laid - 1 - index) as f32;
+                (remaining_steps * step + ring.accumulator).min(dt_ms)
+            } else {
+                0.
+            };
             ring.push(TrailVertex {
                 index: index as u32,
                 life,
-                age: 0.,
+                age,
             });
         }
     }
-    ring.age(dt_ms);
+    if !stagger_new {
+        ring.age(dt_ms);
+    }
     if trail.is_tail_disappear {
         ring.drop_expired();
     }
@@ -15324,6 +15336,18 @@ mod tests {
             child_models,
             Some(1),
             "child element-160 slot must be stored on child.player.models"
+        );
+    }
+
+    #[test]
+    fn update_trail_staggers_ages_on_large_dt_so_short_life_survives() {
+        let mut player = build(&trail(4, true, true, 150., 100.));
+        // A 250ms hitch frame exceeds vertices_life=150ms. Previously every newly
+        // pushed vertex was aged by 250ms immediately and dropped in the same tick.
+        let quads = trail_quads(&mut player, 250.);
+        assert!(
+            quads > 0,
+            "trail vertices must survive a 250ms hitch frame when life=150ms, got {quads}"
         );
     }
 
