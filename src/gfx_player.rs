@@ -402,7 +402,11 @@ impl ModelInstance {
             return &self.bind;
         };
         if !self.dirty {
-            return &self.posed;
+            return if self.posed.is_empty() {
+                &self.bind
+            } else {
+                &self.posed
+            };
         }
         let Some(asset) = self.asset.as_ref() else {
             return &self.bind;
@@ -1887,9 +1891,11 @@ impl Player {
         }
         for element in &mut self.elements {
             if let Runtime::Child(child) = &mut element.runtime {
+                let mut child_models = std::mem::take(&mut child.player.models);
                 child
                     .player
-                    .collect_models(out, parent, read, depth + 1, assets);
+                    .collect_models(&mut child_models, parent, read, depth + 1, assets);
+                child.player.models = child_models;
             }
         }
     }
@@ -7000,20 +7006,30 @@ fn emit_ribbon(
     let dt_ms = dt * 1000.;
     ribbon.carry += dt_ms;
     let mut emitted = 0;
+    let mut aged_ms = 0.;
+    // `A3DTrail.cpp:560-565` builds `matTran = GetTranMatrix(kpSelf) *
+    // GetTranMatrix(kp)` and `A3DLtnTrail.cpp:172` `GetTranMatrix(kp) *
+    // GetParentTM()`, so the pair of rails a frame emits is spun with the
+    // keypoint's 2D rotation (default `_unit_z`) before it is world space.
+    let matrix = context.element_matrix(Vec3::Z);
+    let p0 = matrix.transform_point3(rails.0);
+    let p1 = matrix.transform_point3(rails.1);
     while ribbon.carry >= interval && emitted < MAX_SEGMENTS {
         ribbon.carry -= interval;
         emitted += 1;
-        // `A3DTrail.cpp:560-565` builds `matTran = GetTranMatrix(kpSelf) *
-        // GetTranMatrix(kp)` and `A3DLtnTrail.cpp:172` `GetTranMatrix(kp) *
-        // GetParentTM()`, so the pair of rails a frame emits is spun with the
-        // keypoint's 2D rotation (default `_unit_z`) before it is world space.
-        let matrix = context.element_matrix(Vec3::Z);
+        // Age existing vertices before pushing the new pair so a large frame
+        // delta (250ms/500ms) staggers ages instead of instantly expiring
+        // newly emitted cross-sections on short-SegLife ribbons.
+        for vertex in &mut ribbon.vertices {
+            vertex.age += interval;
+        }
+        aged_ms += interval;
         ribbon.vertices.push(RibbonVertex {
-            position: matrix.transform_point3(rails.0),
+            position: p0,
             age: 0.,
         });
         ribbon.vertices.push(RibbonVertex {
-            position: matrix.transform_point3(rails.1),
+            position: p1,
             age: 0.,
         });
         if ribbon.vertices.len() > MAX_SEGMENTS * 2 {
@@ -7021,8 +7037,11 @@ fn emit_ribbon(
             ribbon.vertices.drain(0..excess);
         }
     }
-    for vertex in &mut ribbon.vertices {
-        vertex.age += dt_ms;
+    let remainder_ms = (dt_ms - aged_ms).max(0.);
+    if remainder_ms > 0. {
+        for vertex in &mut ribbon.vertices {
+            vertex.age += remainder_ms;
+        }
     }
     ribbon.vertices.retain(|vertex| vertex.age < life);
     if ribbon.vertices.len() < 4 {
@@ -7133,7 +7152,7 @@ fn emit_ltn_trail(
     for point in &mut state.points {
         point.life -= dt_ms;
     }
-    if let Some(index) = state.points.iter().position(|point| point.life <= 0.) {
+    if let Some(index) = state.points.iter().rposition(|point| point.life <= 0.) {
         state.points.drain(0..=index);
     }
     // `while (dwTickTime > _inner_tick) InnerTick(_inner_tick)`, then the
@@ -15240,6 +15259,99 @@ mod tests {
     /// `A3DGFXCtrlCurveMove` drives `fRatio = time_in_keypoint /
     /// keypoint_span` into the client's `GenPath` curve: cubic Bezier segments
     /// with `(P[i+1] - P[i-1]) / 6` end tangents, the ratio clamped at 1 (A4).
+    #[test]
+    fn model_instance_frame_falls_back_to_bind_when_unposed() {
+        let mut instance = ModelInstance::empty();
+        instance.bind.push(EffectMesh {
+            texture_id: 1,
+            vertices: std::sync::Arc::from(vec![
+                EffectVertex {
+                    position: [0., 0., 0.],
+                    uv: [0., 0.],
+                    normal: [0., 1., 0.],
+                },
+                EffectVertex {
+                    position: [1., 0., 0.],
+                    uv: [1., 0.],
+                    normal: [0., 1., 0.],
+                },
+                EffectVertex {
+                    position: [0., 1., 0.],
+                    uv: [0., 1.],
+                    normal: [0., 1., 0.],
+                },
+            ]),
+            write_depth: false,
+            material: None,
+        });
+        assert!(!instance.dirty);
+        assert!(instance.posed.is_empty());
+        assert_eq!(instance.frame(0.5).len(), 1);
+    }
+
+    #[test]
+    fn child_models_load_into_child_player_not_parent() {
+        let child_text = format!(
+            "{}GFXELEMENTID: 160\r\nName: crystal\r\nSrcBlend: 5\r\nDestBlend: 2\r\n             RepeatCount: 1\r\nRepeatDelay: 0\r\nTexFile: \r\nBindEle: \r\nZEnable: 0\r\n             MatchGrnd: 0\r\nTexRow: 1\r\nTexCol: 1\r\nTexInterval: 50\r\nPriority: 0\r\n             IsDummy: 0\r\nDummyEle: \r\nWarp: 0\r\nTileMode: 0\r\nTexSpeed: 0\r\n             TexSpeed: 0\r\nUReverse: 0\r\nVReverse: 0\r\nUVExchg: 0\r\nRenderLayer: 0\r\n             NoDownSample: 0\r\nResetLoopEnd: 0\r\nTexAnimMaxTime: 0\r\n             ModelPath: missing.smd\r\nModelActName: \r\nLoops: 1\r\nAlphaCmp: 0\r\n             WriteZ: 1\r\nUse3DCam: 0\r\nStartTime: 0\r\nKEYPOINTCOUNT: 1\r\n             InterpolateMode: 0\r\nTimeSpan: -1\r\nPosition: 0, 0, 0\r\nColor: -1\r\n             Scale: 1.000000\r\nDirection: 0, 0, 0, 1\r\nRad_2D: 0\r\nCtrlMethodCount: 0\r\n",
+            header79(1),
+        );
+        let parent_text = format!(
+            "{}GFXELEMENTID: 200\r\nName: sub\r\nSrcBlend: 5\r\nDestBlend: 2\r\n             GfxPath: child.gfx\r\nOutColor: 0\r\nLoopFlag: 1\r\nPlaySpeed: 1.000000\r\n             StartTime: 0\r\nKEYPOINTCOUNT: 1\r\nInterpolateMode: 0\r\nTimeSpan: -1\r\n             Position: 0, 0, 0\r\nColor: -1\r\nScale: 1\r\nDirection: 0, 0, 0, 1\r\n             Rad_2D: 0\r\nCtrlMethodCount: 0\r\n",
+            header79(1),
+        );
+        let parent_parsed = crate::gfx_file::parse(&parent_text).expect("parse parent");
+        let mut child_loader = |name: &str| -> Result<String, String> {
+            if name.ends_with("child.gfx") {
+                Ok(child_text.clone())
+            } else {
+                Err(format!("unexpected child {name}"))
+            }
+        };
+        let mut player = Player::new(parent_parsed, 1, &mut child_loader).expect("build parent");
+        let mut missing_model =
+            |name: &str| -> Result<Vec<u8>, String> { Err(format!("{name}: missing")) };
+        player
+            .load_models("gfx/parent.gfx", &mut missing_model)
+            .expect("load_models");
+        assert_eq!(
+            player.models().len(),
+            0,
+            "parent has no element-160 of its own"
+        );
+        let child_models = player.elements.iter().find_map(|element| match &element.runtime {
+            Runtime::Child(child) => Some(child.player.models().len()),
+            _ => None,
+        });
+        assert_eq!(
+            child_models,
+            Some(1),
+            "child element-160 slot must be stored on child.player.models"
+        );
+    }
+
+    #[test]
+    fn emit_ribbon_staggers_ages_on_large_dt_so_short_life_survives() {
+        let ribbon = "GFXELEMENTID: 110\r\nName: rib\r\nSrcBlend: 5\r\nDestBlend: 2\r\n             TexFile: 烟火\\rib.dds\r\nOrgPos1: 0, 0, 0\r\nOrgPos2: 0, 1, 0\r\n             SegLife: 200\r\nBind: 0\r\nStartTime: 0\r\nKEYPOINTCOUNT: 1\r\n             InterpolateMode: 0\r\nTimeSpan: -1\r\nPosition: 0, 0, 0\r\nColor: -1\r\n             Scale: 1\r\nDirection: 0, 0, 0, 1\r\nRad_2D: 0\r\nCtrlMethodCount: 0\r\n";
+        let mut player = build(&(header37(1) + ribbon));
+        // A 250ms hitch frame exceeds SegLife=200ms. Previously every newly
+        // emitted pair was aged by 250ms immediately and wiped out completely.
+        step(&mut player, 250.);
+        let verts = player.elements.iter().find_map(|element| match &element.runtime {
+            Runtime::Ribbon(state) => Some(&state.vertices),
+            _ => None,
+        });
+        let verts = verts.expect("ribbon runtime present");
+        assert!(
+            verts.len() >= 4,
+            "ribbon vertices must survive a 250ms clamped frame when SegLife=200ms, got {}",
+            verts.len()
+        );
+        assert!(
+            verts.iter().any(|v| v.age < 100.),
+            "newest ribbon cross-section should stay young after sub-stepped aging"
+        );
+    }
+
     #[test]
     fn emit_particles_substeps_large_dt_so_short_ttl_survives() {
         let emitter = "GFXELEMENTID: 121\r\nName: flame\r\nSrcBlend: 5\r\nDestBlend: 2\r\n\
