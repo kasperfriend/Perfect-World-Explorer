@@ -2210,9 +2210,13 @@ impl Player {
         // The clock channel: the whole root once a frame. This is the line that
         // answers "is it running at all, and at what rate", which is the first
         // question for anything that looks frozen.
+        let clock_origin = base.transform_point3(Vec3::ZERO);
         crate::diag_keyed!(
             EffectClock,
-            root_name,
+            format!(
+                "{root_name}@{:.1},{:.1},{:.1}",
+                clock_origin.x, clock_origin.y, clock_origin.z
+            ),
             1000,
             "{} t={:.1}ms dt={:.1}ms play_speed={:.3} finished={} loops={loops} \
              elements={} quads={} particles={} emitters={} ribbons={} models={} \
@@ -6964,11 +6968,11 @@ fn emit_ribbon(
         context.clock
     );
     let color = context.rgba();
-    if color[3] < ALPHA_CUTOFF {
-        return;
-    }
-    let Ok(texture) = texture_path(&context.common.texture) else {
-        return;
+    let visible = color[3] >= ALPHA_CUTOFF;
+    let texture = if visible {
+        texture_path(&context.common.texture).ok()
+    } else {
+        None
     };
     let (life, rails) = match &element.spec {
         Spec::Ribbon(spec) => (spec.segment_life, (spec.origin_1, spec.origin_2)),
@@ -7029,6 +7033,9 @@ fn emit_ribbon(
         }
     }
     ribbon.vertices.retain(|vertex| vertex.age < life);
+    let Some(texture) = texture else {
+        return;
+    };
     if ribbon.vertices.len() < 4 {
         return;
     }
@@ -7124,11 +7131,11 @@ fn emit_ltn_trail(
         return;
     };
     let color = context.rgba();
-    if color[3] < ALPHA_CUTOFF {
-        return;
-    }
-    let Ok(texture) = texture_path(&context.common.texture) else {
-        return;
+    let visible = color[3] >= ALPHA_CUTOFF;
+    let texture = if visible {
+        texture_path(&context.common.texture).ok()
+    } else {
+        None
     };
     let life = spec.segment_life.max(1.);
     let dt_ms = dt * 1000.;
@@ -7149,6 +7156,9 @@ fn emit_ltn_trail(
         guard += 1;
         ltn_trail_add_point(state, spec, context);
     }
+    let Some(texture) = texture else {
+        return;
+    };
     if state.points.len() < 2 {
         return;
     }
