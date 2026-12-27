@@ -306,7 +306,7 @@ fn srgb_to_linear(c: vec3<f32>) -> vec3<f32> { return select(c/12.92, pow((c+vec
 }
 "#;
 
-const CLOUD_UNIFORM_SLOTS: usize = 4;
+const CLOUD_UNIFORM_SLOTS: usize = 16;
 
 pub struct CloudGpu {
     pipeline: wgpu::RenderPipeline,
@@ -844,36 +844,12 @@ impl CloudGpu {
             pass.set_bind_group(0, &self.bind_ring[slot], &[]);
             pass.draw(0..6, 0..self.instance_count);
         }
-        drop(pass);
         if !coverage {
             return;
         }
         // Depth-only coverage, so the shared motion-vector pass sees the cloud
-        // instead of the far plane behind it. Colour writes are masked off; the
-        // target is bound only because the fragment stage returns a value.
-        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("world cloud coverage"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: target,
-                resolve_target: None,
-                ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Load,
-                    store: wgpu::StoreOp::Store,
-                },
-                depth_slice: None,
-            })],
-            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                view: depth,
-                depth_ops: Some(wgpu::Operations {
-                    load: wgpu::LoadOp::Load,
-                    store: wgpu::StoreOp::Store,
-                }),
-                stencil_ops: None,
-            }),
-            timestamp_writes: None,
-            occlusion_query_set: None,
-            multiview_mask: None,
-        });
+        // instead of the far plane behind it. Reuse the open render pass since
+        // color and depth attachments are identical; colour writes are masked off.
         if self.tri_count > 0 {
             pass.set_pipeline(&self.tri_cover_pipeline);
             pass.set_bind_group(0, &self.tri_bind_ring[slot], &[]);

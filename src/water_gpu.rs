@@ -432,6 +432,8 @@ pub struct WaterGpu {
     water_pipeline: std::sync::Arc<wgpu::RenderPipeline>,
     blit_pipeline: std::sync::Arc<wgpu::RenderPipeline>,
     edge_uniform: crate::mem_stats::TrackedGpuBuffer,
+    edge_staging: crate::mem_stats::TrackedGpuBuffer,
+    edge_stage_slot: std::sync::atomic::AtomicUsize,
     edge_bind: wgpu::BindGroup,
     edge_near: std::sync::Arc<wgpu::RenderPipeline>,
     edge_far: std::sync::Arc<wgpu::RenderPipeline>,
@@ -851,6 +853,16 @@ impl WaterGpu {
             }),
             crate::mem_stats::Category::Other,
         );
+        let edge_stride = (std::mem::size_of::<EdgeUniform>() as u64).next_multiple_of(256);
+        let edge_staging = crate::mem_stats::TrackedGpuBuffer::new(
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("water edge uniform staging ring"),
+                size: edge_stride * 16,
+                usage: wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }),
+            crate::mem_stats::Category::Other,
+        );
         let edge_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("water edge bind"),
             layout: &edge_layout,
@@ -895,6 +907,8 @@ impl WaterGpu {
             water_pipeline,
             blit_pipeline,
             edge_uniform,
+            edge_staging,
+            edge_stage_slot: std::sync::atomic::AtomicUsize::new(0),
             edge_bind,
             edge_near,
             edge_far,
@@ -1320,7 +1334,15 @@ impl WaterGpu {
             bounds,
             params: [plane, 1. / 0.66, 0., 0.],
         };
-        queue.write_buffer(&self.edge_uniform, 0, bytemuck::bytes_of(&params));
+        let edge_size = std::mem::size_of::<EdgeUniform>() as u64;
+        let edge_stride = edge_size.next_multiple_of(256);
+        let slot = self
+            .edge_stage_slot
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            % 16;
+        let offset = slot as u64 * edge_stride;
+        queue.write_buffer(&self.edge_staging, offset, bytemuck::bytes_of(&params));
+        e.copy_buffer_to_buffer(&self.edge_staging, offset, &self.edge_uniform, 0, edge_size);
         let target = self.refraction();
         {
             let mut pass = e.begin_render_pass(&wgpu::RenderPassDescriptor {

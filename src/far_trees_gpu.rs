@@ -622,6 +622,8 @@ pub struct FarTrees {
     lod_pipeline: wgpu::ComputePipeline,
     lod_bind: [wgpu::BindGroup; 2],
     lod_params: [crate::mem_stats::TrackedGpuBuffer; 2],
+    lod_params_staging: crate::mem_stats::TrackedGpuBuffer,
+    lod_params_stage_slot: usize,
     placements: u32,
     /// Why no trees are drawn, copied from the loader so the panel and the log
     /// say the same sentence.
@@ -630,6 +632,7 @@ pub struct FarTrees {
     /// static part of each record with `instance_count` zeroed.
     lod_args: [crate::mem_stats::TrackedGpuBuffer; 2],
     lod_args_reset: Vec<u8>,
+    lod_args_reset_buf: crate::mem_stats::TrackedGpuBuffer,
     /// `multi_draw_indexed_indirect` + `first_instance` are optional device
     /// features; when they are present the whole batch list is one call.
     multi_draw: bool,
@@ -1595,6 +1598,24 @@ impl FarTrees {
             args.push(record(0..0, 0..0));
         }
         let lod_args_reset = bytemuck::cast_slice::<DrawIndexedArgs, u8>(&args).to_vec();
+        let lod_args_reset_buf = crate::mem_stats::TrackedGpuBuffer::new(
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("tree lod indirect args reset template"),
+                contents: &lod_args_reset,
+                usage: wgpu::BufferUsages::COPY_SRC,
+            }),
+            crate::mem_stats::Category::Other,
+        );
+        let lod_params_stride = (std::mem::size_of::<LodParams>() as u64).next_multiple_of(256);
+        let lod_params_staging = crate::mem_stats::TrackedGpuBuffer::new(
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("tree lod params staging ring"),
+                size: lod_params_stride * 16,
+                usage: wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }),
+            crate::mem_stats::Category::Other,
+        );
         let lod_args: [crate::mem_stats::TrackedGpuBuffer; 2] = std::array::from_fn(|slot| {
             crate::mem_stats::TrackedGpuBuffer::new(
                 device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -1785,10 +1806,13 @@ impl FarTrees {
             lod_pipeline,
             lod_bind,
             lod_params,
+            lod_params_staging,
+            lod_params_stage_slot: 0,
             placements: placement_count,
             off_reason: trees.off_reason.clone(),
             lod_args,
             lod_args_reset,
+            lod_args_reset_buf,
             multi_draw: one_call,
             bundle,
             reflected_bundle,
@@ -2082,9 +2106,31 @@ impl FarTrees {
             ],
             frustum,
         };
-        // Zero the per-batch instance counts, keep the static draw spans.
-        queue.write_buffer(&self.lod_args[slot], 0, &self.lod_args_reset);
-        queue.write_buffer(&self.lod_params[slot], 0, bytemuck::bytes_of(&params));
+        // Zero the per-batch instance counts and upload params in command order
+        // so multiple water passes sharing a slot can stay in one queue submit.
+        let lod_params_size = std::mem::size_of::<LodParams>() as u64;
+        let lod_params_stride = lod_params_size.next_multiple_of(256);
+        let stage_offset = (self.lod_params_stage_slot % 16) as u64 * lod_params_stride;
+        self.lod_params_stage_slot = self.lod_params_stage_slot.wrapping_add(1);
+        encoder.copy_buffer_to_buffer(
+            &self.lod_args_reset_buf,
+            0,
+            &self.lod_args[slot],
+            0,
+            self.lod_args_reset.len() as u64,
+        );
+        queue.write_buffer(
+            &self.lod_params_staging,
+            stage_offset,
+            bytemuck::bytes_of(&params),
+        );
+        encoder.copy_buffer_to_buffer(
+            &self.lod_params_staging,
+            stage_offset,
+            &self.lod_params[slot],
+            0,
+            lod_params_size,
+        );
         {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some(if reflected {
