@@ -244,6 +244,7 @@ fn effect_frame(
         alpha_compare: 5,
         alpha_reference: 84. / 255.,
         lod_bias: 0.,
+        view_slot: None,
     }
 }
 

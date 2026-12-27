@@ -5598,6 +5598,14 @@ impl Renderer {
             // Water passes reuse the sampled pose; never tick again per view.
             let delta = if advance { camera.logic_delta_ms } else { 0 };
             let frame = receiving_model_frame(uniform, camera, light);
+            // Deferred single-submit frames keep each pass's effect constants in
+            // its own ring slot so a later pass cannot overwrite an earlier one.
+            let view_slot = match view {
+                Pass::Main => 0,
+                Pass::Reflection => 1,
+                Pass::Refraction => 2,
+                _ => 3,
+            };
             models.set_frustum(Some(*frustum));
             // The advancing main view has supplied the union of every active
             // mirror/refraction frustum. Hook parents remain exempt in World.
@@ -5613,6 +5621,7 @@ impl Renderer {
                 crate::environment::night_factor(camera.time_of_day),
                 delta,
                 advance,
+                view_slot,
             );
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("world receiving-model pass"),
@@ -5746,6 +5755,15 @@ impl Renderer {
         {
             let light = camera.regional_light.or(self.retained_regional_light);
             let frame = receiving_model_frame(uniform, camera, light);
+            // Each view pass owns one constant ring slot; the frame's passes are
+            // recorded into deferred encoders and submitted together, so a shared
+            // slot would let the last pass's matrix/clip overwrite the others.
+            let view_slot = match view {
+                Pass::Main => 0,
+                Pass::Reflection => 1,
+                Pass::Refraction => 2,
+                _ => 3,
+            };
             if walker {
                 self.modules.render_walker(
                     &self.device,
@@ -5755,6 +5773,7 @@ impl Renderer {
                     target,
                     depth,
                     frame,
+                    view_slot,
                 );
             }
             if population && matches!(view, Pass::Main) {
@@ -10056,6 +10075,7 @@ fn receiving_model_frame_with(
         alpha_compare: 5,
         alpha_reference: 84. / 255.,
         lod_bias: crate::render_scale::mip_bias(),
+        view_slot: None,
     }
 }
 fn receiving_model_frame(

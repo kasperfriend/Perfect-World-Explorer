@@ -652,9 +652,11 @@ impl Modules {
         target: &wgpu::TextureView,
         depth: &wgpu::TextureView,
         frame: model_draw_gpu::Frame,
+        view_slot: u8,
     ) {
-        self.walker
-            .render(device, queue, format, encoder, target, depth, frame);
+        self.walker.render(
+            device, queue, format, encoder, target, depth, frame, view_slot,
+        );
     }
 
     #[allow(clippy::too_many_arguments)]

@@ -5080,7 +5080,7 @@ impl RaywatcherGpu {
             if self
                 .dlss_rr
                 .as_ref()
-                .is_some_and(|rr| rr.extents() != (self.grid_extent, self.render_extent))
+                .is_some_and(|rr| rr.extents() != (self.render_extent, self.render_extent))
             {
                 self.dlss_rr = None;
             } else if let Some(rr) = self.dlss_rr.as_mut() {
@@ -5209,7 +5209,7 @@ impl RaywatcherGpu {
             &temporal_moments,
         );
         if let Some(rr) = self.dlss_rr.as_mut() {
-            if rr.extents() != (self.grid_extent, (w, h)) {
+            if rr.extents() != ((w, h), (w, h)) {
                 self.dlss_rr = None;
             } else {
                 // Grid or depth views were recreated; rebuild cached prep bindings.
@@ -6330,10 +6330,14 @@ impl RaywatcherGpu {
             return false;
         }
         if self.dlss_rr.is_none() {
+            // RR runs at the render extent (input == output) with the full-
+            // resolution raster color/depth/motion guides; the ray grid is only
+            // sampled into those guides. Feeding RR the low-resolution ray grid
+            // as its color input made every RR frame softer than the raster.
             match super::reconstruct::DlssRayReconstructor::new(
                 device,
                 sdk_dir,
-                self.grid_extent,
+                self.render_extent,
                 self.render_extent,
             ) {
                 Ok(rr) => self.dlss_rr = Some(rr),

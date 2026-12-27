@@ -1313,6 +1313,7 @@ impl Walker {
         target: &wgpu::TextureView,
         depth: &wgpu::TextureView,
         frame: model_draw_gpu::Frame,
+        view_slot: u8,
     ) {
         if !self.is_active() || self.gpu_failed {
             return;
@@ -1320,10 +1321,16 @@ impl Walker {
         // Walker equipment must keep its specular-variant diffuse/alpha path,
         // but not the added directional Blinn reflection. Zero only the model
         // coefficient; attached GFX effects retain their independent lighting.
+        // The host records main, refraction and reflection into deferred
+        // encoders submitted together, so each pass writes its own constant
+        // ring slot instead of relying on the matrix hash (a collision let the
+        // reflection/refraction constants overwrite the main walker matrix).
         let model_frame = model_draw_gpu::Frame {
             directional_specular: [0.; 4],
+            view_slot: Some(view_slot),
             ..frame
         };
+        let effect_slot = usize::from(view_slot);
         if self.gpu.is_none() {
             let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
                 label: Some("Walker character sampler"),
@@ -1551,7 +1558,13 @@ impl Walker {
                         .quads(&character.assembly, &character.posed.pose)
                     {
                         Ok(next) => {
-                            match gfx.update(queue, frame.matrix, frame.clip_plane, &next) {
+                            match gfx.update_in_slot(
+                                queue,
+                                effect_slot,
+                                frame.matrix,
+                                frame.clip_plane,
+                                &next,
+                            ) {
                                 Ok(()) => Some(next),
                                 Err(error) => {
                                     update_warnings.push(format!(
@@ -1583,7 +1596,13 @@ impl Walker {
             }
             if pose_uploaded {
                 let gfx_update = gpu.gfx.as_ref().map(|gfx| {
-                    gfx.update(queue, frame.matrix, frame.clip_plane, gpu.quads.as_slice())
+                    gfx.update_in_slot(
+                        queue,
+                        effect_slot,
+                        frame.matrix,
+                        frame.clip_plane,
+                        gpu.quads.as_slice(),
+                    )
                 });
                 if let Some(Err(error)) = gfx_update {
                     update_warnings.push(format!(
@@ -1595,13 +1614,17 @@ impl Walker {
             Ok(quads)
         })();
         match update {
-            Ok(Some(quads)) => {
+            Ok(quads) => {
                 if let Some(gpu) = self.gpu.as_mut() {
-                    gpu.quads = quads;
+                    if let Some(quads) = quads {
+                        gpu.quads = quads;
+                    }
+                    // Mark the pose uploaded even when there are no static decals
+                    // (`Ok(None)`): otherwise every later pass of this frame re-
+                    // uploads the whole skeleton and advances the effects again.
                     gpu.pose_generation = self.pose_generation;
                 }
             }
-            Ok(None) => {}
             Err(error) => {
                 self.last_error = Some(format!("Walker rendering: {error}"));
                 self.gpu_failed = true;
@@ -1669,9 +1692,10 @@ impl Walker {
                         eye_direction: frame.eye_direction,
                     };
                     if let Some(effects) = gpu.effects.as_mut() {
-                        effects.update(
+                        effects.update_in_slot(
                             device,
                             queue,
+                            effect_slot,
                             &quads,
                             frame.matrix,
                             frame.clip_plane,
@@ -1705,8 +1729,9 @@ impl Walker {
             };
             if let Some(gpu) = self.gpu.as_mut() {
                 if let Some(effects) = gpu.effects.as_mut() {
-                    if let Err(error) = effects.update_view_frame(
+                    if let Err(error) = effects.update_view_frame_in_slot(
                         queue,
+                        effect_slot,
                         frame.matrix,
                         frame.clip_plane,
                         [

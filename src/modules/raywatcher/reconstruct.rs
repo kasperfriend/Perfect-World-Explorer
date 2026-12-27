@@ -281,9 +281,12 @@ struct FOutSecondary {
 };
 
 fn eval_prep(i: VOut) -> FOut {
+    // DLSS RR runs at the render extent (input == output), not at the lower
+    // ray-grid extent: the color input carries the full-resolution raster plus
+    // the bilinearly sampled ray grid, and motion/depth are render pixels.
     let depth_dim = vec2<f32>(textureDimensions(src_depth));
-    let input_dim = vec2<f32>(textureDimensions(src_colour));
-    let mv_scale = input_dim / depth_dim;
+    let input_dim = depth_dim;
+    let mv_scale = vec2<f32>(1.0, 1.0);
     let dcoord = vec2<i32>(clamp(i.uv * depth_dim, vec2<f32>(0.0), depth_dim - vec2<f32>(1.0)));
     let d = textureLoad(src_depth, dcoord, 0);
 
@@ -331,16 +334,13 @@ fn eval_prep(i: VOut) -> FOut {
         return out;
     }
 
-    // Nearest texel fetch on ray-grid buffers prevents GI irradiance, shadow
-    // light-factor, and surface normals from smearing across building silhouettes.
-    // Opt #19: Removed redundant unused `src_albedo` load and dummy bilinear sample
-    // (saves 2 full-screen RGBA16F texture fetches per pixel in DLSS RR prep).
-    let gdim = vec2<f32>(textureDimensions(src_colour));
-    let gcoord = vec2<i32>(clamp(i.uv * gdim, vec2<f32>(0.0), gdim - vec2<f32>(1.0)));
-    let c = textureLoad(src_colour, gcoord, 0);
-    let r = textureLoad(src_reflection, gcoord, 0);
-    let n = textureLoad(src_normals, gcoord, 0);
-    let material = textureLoad(src_albedo, gcoord, 0);
+    // The ray grid is traced below render resolution. Sample its guides with
+    // the linear sampler so RR still receives render-resolution color, depth,
+    // motion and guides instead of a blocky nearest-magnified grid.
+    let c = textureSampleLevel(src_colour, lin_samp, i.uv, 0.0);
+    let r = textureSampleLevel(src_reflection, lin_samp, i.uv, 0.0);
+    let n = textureSampleLevel(src_normals, lin_samp, i.uv, 0.0);
+    let material = textureSampleLevel(src_albedo, lin_samp, i.uv, 0.0);
 
     let layered = prep_u.flags.x > 0.5;
     let scene_gain = clamp(prep_u.flags.y, 1.0, 9.0);
@@ -1720,9 +1720,10 @@ mod dlss_rr {
                     params.set_d3d12_resource(P_SPECULAR_ALBEDO, rt_inputs[4] as *mut c_void);
                     params.set_d3d12_resource(P_SPECULAR_HIT_DISTANCE, rt_inputs[5] as *mut c_void);
                 }
-                // NGX expects the inverse of the renderer's projection jitter.
-                params.set_f32(P_JITTER_X, -inputs.jitter.0);
-                params.set_f32(P_JITTER_Y, -inputs.jitter.1);
+                // Same convention as the DLSS SR path (`docs/dlss-fidelity.md`):
+                // report the projection jitter the world was rendered with.
+                params.set_f32(P_JITTER_X, inputs.jitter.0);
+                params.set_f32(P_JITTER_Y, inputs.jitter.1);
                 params.set_i32(P_RESET, i32::from(inputs.reset || self.frame_index == 0));
                 params.set_f32(P_FRAME_TIME_MS, frame_time_ms);
                 params.set_void_pointer(P_WORLD_TO_VIEW, w2v.as_mut_ptr() as *mut c_void);
@@ -2901,7 +2902,8 @@ mod dlss_rr_guide_tests {
 
     #[test]
     fn diffuse_and_specular_guides_come_from_primary_material() {
-        assert!(PREP_SHADER.contains("let material = textureLoad(src_albedo, gcoord, 0);"));
+        assert!(PREP_SHADER
+            .contains("let material = textureSampleLevel(src_albedo, lin_samp, i.uv, 0.0);"));
         assert!(PREP_SHADER.contains("clamp(material.rgb, vec3<f32>(0.0), vec3<f32>(1.0))"));
         assert!(PREP_SHADER.contains("let spec_f0 = clamp(material.a, 0.0, 1.0);"));
         assert!(!PREP_SHADER.contains("out.diffuse_albedo = vec4<f32>(full_albedo, 1.0);"));
@@ -2920,7 +2922,8 @@ mod dlss_rr_guide_contract_tests {
 
     #[test]
     fn rr_uses_real_material_guides_and_the_dedicated_specular_hit_distance() {
-        assert!(PREP_SHADER.contains("let material = textureLoad(src_albedo, gcoord, 0);"));
+        assert!(PREP_SHADER
+            .contains("let material = textureSampleLevel(src_albedo, lin_samp, i.uv, 0.0);"));
         assert!(PREP_SHADER.contains("clamp(material.rgb, vec3<f32>(0.0), vec3<f32>(1.0))"));
         assert!(PREP_SHADER.contains("is_water && prep_u.guide_flags.x > 0.5"));
         assert!(include_str!("reconstruct.rs").contains("const P_SPECULAR_HIT_DISTANCE"));
@@ -2928,7 +2931,7 @@ mod dlss_rr_guide_contract_tests {
 
     #[test]
     fn rr_motion_vectors_are_scaled_into_input_resolution_pixels() {
-        assert!(PREP_SHADER.contains("let input_dim = vec2<f32>(textureDimensions(src_colour));"));
+        assert!(PREP_SHADER.contains("let input_dim = depth_dim;"));
         assert!(PREP_SHADER.contains("mv_px = obj_mv.xy * mv_scale;"));
         assert!(PREP_SHADER.contains("mv_px = (prev_uv - uv_c) * input_dim;"));
     }
@@ -2962,8 +2965,8 @@ mod dlss_rr_guide_contract_tests {
         assert!(source.contains(
             "params.set_d3d12_resource(P_GBUFFER_ROUGHNESS, rt_inputs[2] as *mut c_void);"
         ));
-        assert!(source.contains("params.set_f32(P_JITTER_X, -inputs.jitter.0);"));
-        assert!(source.contains("params.set_f32(P_JITTER_Y, -inputs.jitter.1);"));
+        assert!(source.contains("params.set_f32(P_JITTER_X, inputs.jitter.0);"));
+        assert!(source.contains("params.set_f32(P_JITTER_Y, inputs.jitter.1);"));
         assert!(source.contains("TextureFormat::Rg16Float"));
         assert!(source.contains("DXGI_FORMAT_R16G16_FLOAT"));
         assert!(source.contains("size: 160,"));
