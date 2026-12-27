@@ -396,7 +396,6 @@ fn scissor_frustum(matrix: Mat4, ndc_rect: [f32; 4]) -> [[f32; 4]; 6] {
     )
 }
 
-#[allow(dead_code)]
 fn scale_water_scissor(
     scissor: Option<[u32; 4]>,
     source: (u32, u32),
@@ -419,7 +418,6 @@ fn scale_water_scissor(
     Some([x0 as u32, y0 as u32, (x1 - x0) as u32, (y1 - y0) as u32])
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 fn water_view_scissor(
     matrix: Mat4,
     w: u32,
@@ -465,6 +463,46 @@ fn water_view_scissor(
         return None;
     }
     Some([px0 as u32, py0 as u32, rw.max(1), rh.max(1)])
+}
+
+/// One scissor for every water view pass of the frame: the union of the
+/// rectangles of all visible non-simple water planes. The reflection and
+/// refraction targets are shared by every plane; a per-plane scissor left the
+/// rest of the target holding the last pass's clear colour for the other
+/// plane's surface to sample (the blue-edge overlap that disabled scissoring).
+/// Unioning keeps every pass covering every texel any surface can read, exactly
+/// as the full-target clears did, and is still a large fill-rate saving when
+/// the visible water covers only part of the view.
+fn water_view_scissor_union(
+    matrix: Mat4,
+    w: u32,
+    h: u32,
+    batches: &[WaterBatch],
+    margin: f32,
+) -> Option<[u32; 4]> {
+    const COVER_LIMIT: f32 = 0.75;
+    let mut union: Option<[u32; 4]> = None;
+    for batch in batches.iter().filter(|batch| !batch.simple) {
+        // Any plane that cannot be scissored (runs past the eye, fills most of
+        // the view, is tiny or off screen) keeps the whole-target behaviour.
+        let rect = water_view_scissor(matrix, w, h, batch.bounds, batch.height, margin)?;
+        union = Some(match union {
+            None => rect,
+            Some(u) => {
+                let x0 = u[0].min(rect[0]);
+                let y0 = u[1].min(rect[1]);
+                let x1 = (u[0] + u[2]).max(rect[0] + rect[2]);
+                let y1 = (u[1] + u[3]).max(rect[1] + rect[3]);
+                [x0, y0, x1 - x0, y1 - y0]
+            }
+        });
+    }
+    let rect = union?;
+    let (wf, hf) = (w.max(1) as f32, h.max(1) as f32);
+    if rect[2] as f32 * rect[3] as f32 >= wf * hf * COVER_LIMIT {
+        return None;
+    }
+    Some(rect)
 }
 
 /// A compact prediction of fragment fog factors across the resident terrain window.
@@ -5396,18 +5434,15 @@ impl Renderer {
             occlusion_query_set: None,
             multiview_mask: None,
         });
-        if clear_color.is_none() && sky_reflected {
-            // The water shader samples the reflected background at displaced
-            // screen UVs. Draw that sky over the whole target so no sampled sky
-            // texel can fall into the clear colour; keep expensive world geometry
-            // restricted to the conservative water scissor below.
-            self.sky.draw(&mut p, true);
-        }
         if let Some([x, y, w, h]) = scissor {
             p.set_scissor_rect(x, y, w, h);
         }
-        if clear_color.is_none() && !sky_reflected {
-            self.sky.draw(&mut p, false);
+        if clear_color.is_none() {
+            // The water shader samples the reflected background at displaced
+            // screen UVs, all inside the water scissor rectangle, so the sky
+            // shares that scissor with the world geometry instead of shading
+            // the whole target for nobody.
+            self.sky.draw(&mut p, sky_reflected);
         }
         // Each pass submits only the blocks its own matrix keeps (`block+0x74`);
         // the caller has queued the matching records for this submit.
@@ -5735,6 +5770,9 @@ impl Renderer {
         uniform: &Uniform,
         camera: &Camera,
         view: Pass,
+        // Restrict a water view's add-on pass to the rectangle the water reads;
+        // `None` draws over the whole target as before.
+        scissor: Option<[u32; 4]>,
     ) {
         let walker = match view {
             Pass::Reflection => self
@@ -5774,6 +5812,7 @@ impl Renderer {
                     depth,
                     frame,
                     view_slot,
+                    scissor,
                 );
             }
             if population && matches!(view, Pass::Main) {
@@ -8076,6 +8115,7 @@ impl Renderer {
             &normal,
             camera,
             Pass::Main,
+            None,
         );
         lap(STAGE_ADDONS, &mut stage_ms, &mut lap_at);
         if let Some(cloud) = &self.cloud {
@@ -8094,6 +8134,7 @@ impl Renderer {
                 // Write cloud depth coverage only when a motion-vector,
                 // temporal upscaler, frame-gen, or Raywatcher pass reads it.
                 self.motion_consumers_active,
+                None,
             );
         }
         self.weather.draw(
@@ -8117,6 +8158,7 @@ impl Renderer {
             main_weather,
             self.motion_consumers_active,
             reset_history,
+            None,
         );
         // Water renders after pyramid.encode(), so visible water planes do not
         // contaminate the opaque depth pyramid used for static occlusion.
@@ -8304,7 +8346,11 @@ impl Renderer {
         // displaces by the full decoded X/Z normal vector times `edge² * 0.25`.
         // normal_extent measures that vector length (up to sqrt(2)); the extra
         // 0.01 covers the linear-filter footprint at the scissor boundary.
-        let _water_margin = (0.25 * self.water.normal_extent() + 0.01).clamp(0.02, 0.37);
+        let water_margin = (0.25 * self.water.normal_extent() + 0.01).clamp(0.02, 0.37);
+        // One scissor rectangle for all water passes of this frame, so the shared
+        // reflection/refraction targets are written over every texel any visible
+        // water surface can sample. `None` keeps the full target as before.
+        let water_scissor = water_view_scissor_union(matrix, w, h, &visible, water_margin);
         // One main pass, then a mirror and a refraction pass per non-simple plane
         // below. Nothing here is duplicated work to remove — a mirror is a mirror
         // — but the count is what decides how much world the frame rasterises, so
@@ -8372,7 +8418,7 @@ impl Renderer {
             // water surface reads their output by screen UV displaced by at most
             // a quarter. Everything outside this rectangle is shaded today and
             // read by nobody.
-            let refraction_scissor: Option<[u32; 4]> = None;
+            let refraction_scissor: Option<[u32; 4]> = water_scissor;
             let refraction_frustum = water_scissor_ndc_rect((w, h), refraction_scissor)
                 .map(|rect| scissor_frustum(matrix, rect))
                 .unwrap_or(frustum);
@@ -8506,6 +8552,7 @@ impl Renderer {
                     &refracted,
                     camera,
                     Pass::Refraction,
+                    refraction_scissor,
                 );
                 // Append edge-alpha rendering to the refraction command
                 // buffer. It targets the same refraction image and must run
@@ -8610,6 +8657,7 @@ impl Renderer {
                         // The refraction view's depth is not a motion-vector
                         // input; leave it untouched.
                         false,
+                        refraction_scissor,
                     );
                 }
                 self.weather.draw(
@@ -8632,6 +8680,7 @@ impl Renderer {
                     // motion vectors.
                     false,
                     false,
+                    refraction_scissor,
                 );
                 // Ornamental EC models enter refraction only from underwater;
                 // the host player follows its own AABB gate in either view.
@@ -8656,6 +8705,7 @@ impl Renderer {
                     &above,
                     camera,
                     Pass::Refraction,
+                    refraction_scissor,
                 );
                 self.water.draw_water(
                     &mut re,
@@ -8755,7 +8805,7 @@ impl Renderer {
                 bytemuck::bytes_of(&reflected),
             );
             let reflection_extent = self.water.reflection_extent();
-            let reflection_scissor: Option<[u32; 4]> = None;
+            let reflection_scissor = scale_water_scissor(water_scissor, (w, h), reflection_extent);
             let reflection_frustum = water_scissor_ndc_rect(reflection_extent, reflection_scissor)
                 .map(|rect| scissor_frustum(matrix * flip, rect))
                 .unwrap_or(reflected_frustum);
@@ -8849,6 +8899,7 @@ impl Renderer {
                     reflected.clip,
                     // The mirror's depth feeds the water, not the upscalers.
                     false,
+                    reflection_scissor,
                 );
             }
             self.weather.draw(
@@ -8870,6 +8921,7 @@ impl Renderer {
                 // The mirror's depth feeds the water, not the motion vectors.
                 false,
                 false,
+                reflection_scissor,
             );
             let model_view = self.water.reflection_raw();
             self.draw_models(
@@ -8890,6 +8942,7 @@ impl Renderer {
                 &reflected,
                 camera,
                 Pass::Reflection,
+                reflection_scissor,
             );
             self.water.draw_water(
                 &mut e,
@@ -15839,6 +15892,72 @@ mod water_scissor_tests {
         let matrix = camera(Vec3::new(0., 30., 0.), Vec3::new(0., -0.5, -0.866));
         assert_eq!(
             water_view_scissor(matrix, W, H, [-40., 40., 60., 160.], 0., 0.12),
+            None
+        );
+    }
+
+    fn non_simple(bounds: [f32; 4], height: f32) -> WaterBatch {
+        WaterBatch {
+            simple: false,
+            start: 0,
+            end: 0,
+            height,
+            bounds,
+        }
+    }
+
+    /// Two visible water planes share one reflection and one refraction target,
+    /// so the frame's scissor must contain the rectangles of both: a per-plane
+    /// scissor left the other plane's pixels sampling the clear colour.
+    #[test]
+    fn the_union_covers_every_visible_plane() {
+        let matrix = camera(Vec3::new(0., 60., 0.), Vec3::new(0., -0.6, -0.8));
+        let margin = 0.12;
+        let a = [-60., 60., -220., -80.];
+        let b = [-30., 30., -70., -20.];
+        let ra = water_view_scissor(matrix, W, H, a, 0., margin).expect("first pond");
+        let rb = water_view_scissor(matrix, W, H, b, 0., margin).expect("second pond");
+        let union = water_view_scissor_union(
+            matrix,
+            W,
+            H,
+            &[non_simple(a, 0.), non_simple(b, 0.)],
+            margin,
+        )
+        .expect("the union is still a scissor");
+        for rect in [ra, rb] {
+            assert!(union[0] <= rect[0] && union[1] <= rect[1]);
+            assert!(union[0] + union[2] >= rect[0] + rect[2]);
+            assert!(union[1] + union[3] >= rect[1] + rect[3]);
+        }
+    }
+
+    /// One plane that cannot be scissored (it runs past the eye) keeps the whole
+    /// target for the frame, so the shared texture stays valid for all planes.
+    #[test]
+    fn one_unscissorable_plane_keeps_the_whole_target() {
+        let matrix = camera(Vec3::new(0., 30., 0.), Vec3::new(0., -0.5, -0.866));
+        let batches = [
+            non_simple([-40., 40., -160., -60.], 0.),
+            non_simple([-400., 400., -400., 400.], 0.),
+        ];
+        assert_eq!(water_view_scissor_union(matrix, W, H, &batches, 0.12), None);
+    }
+
+    /// Simple water does not read the reflection/refraction targets, so it does
+    /// not force a scissor or widen one.
+    #[test]
+    fn simple_water_does_not_force_a_scissor() {
+        let matrix = camera(Vec3::new(0., 60., 0.), Vec3::new(0., -0.6, -0.8));
+        let simple = WaterBatch {
+            simple: true,
+            start: 0,
+            end: 0,
+            height: 0.,
+            bounds: [-60., 60., -220., -80.],
+        };
+        assert_eq!(
+            water_view_scissor_union(matrix, W, H, &[simple], 0.12),
             None
         );
     }

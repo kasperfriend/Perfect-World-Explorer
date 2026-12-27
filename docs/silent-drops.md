@@ -47,7 +47,7 @@ Every place a loader can lose a value without saying so, classified. Generated b
 | `src/modules/raywatcher/shader_cache.rs` | 101 | `ok-question` | **probe** | `\|\| u32::from_le_bytes(bytes[8..12].try_into().ok()?) != FORMAT_VERSION` |
 | `src/modules/raywatcher/shader_cache.rs` | 106 | `ok-question` | **probe** | `let words = u32::from_le_bytes(bytes[44..48].try_into().ok()?) as usize;` |
 | `src/modules/raywatcher/shader_cache.rs` | 116 | `ok-question` | **probe** | `output.push(u32::from_le_bytes(chunk.try_into().ok()?));` |
-| `src/modules/walker/mod.rs` | 1533 | `else-continue` | **named** | `} else {` |
+| `src/modules/walker/mod.rs` | 1536 | `else-continue` | **named** | `} else {` |
 | `src/music.rs` | 42 | `ok-question` | **probe** | `.ok()?;` |
 | `src/objects.rs` | 296 | `ok-question` | **probe** | `let canonical = path.canonicalize().ok()?;` |
 | `src/objects.rs` | 322 | `ok-question` | **probe** | `let metadata = std::fs::metadata(&part).ok()?;` |

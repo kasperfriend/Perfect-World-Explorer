@@ -653,9 +653,10 @@ impl Modules {
         depth: &wgpu::TextureView,
         frame: model_draw_gpu::Frame,
         view_slot: u8,
+        scissor: Option<[u32; 4]>,
     ) {
         self.walker.render(
-            device, queue, format, encoder, target, depth, frame, view_slot,
+            device, queue, format, encoder, target, depth, frame, view_slot, scissor,
         );
     }
 

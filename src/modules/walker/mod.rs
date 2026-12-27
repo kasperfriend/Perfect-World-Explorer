@@ -1314,6 +1314,9 @@ impl Walker {
         depth: &wgpu::TextureView,
         frame: model_draw_gpu::Frame,
         view_slot: u8,
+        // Restrict a water view's walker pass to the rectangle the water reads;
+        // `None` draws over the whole target as before.
+        scissor: Option<[u32; 4]>,
     ) {
         if !self.is_active() || self.gpu_failed {
             return;
@@ -1770,6 +1773,9 @@ impl Walker {
             occlusion_query_set: None,
             multiview_mask: None,
         });
+        if let Some([x, y, w, h]) = scissor {
+            pass.set_scissor_rect(x, y, w, h);
+        }
         if let Some(gpu) = &self.gpu {
             let soulsphere_hidden = self
                 .character

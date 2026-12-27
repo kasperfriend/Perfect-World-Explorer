@@ -785,6 +785,9 @@ impl CloudGpu {
         fog: crate::fog_matrix::Fog,
         clip: [f32; 4],
         coverage: bool,
+        // Restrict the pass to the region a water view reads; `None` draws the
+        // whole target as before.
+        scissor: Option<[u32; 4]>,
     ) {
         if !enabled || (self.instance_count == 0 && self.tri_count == 0) {
             return;
@@ -829,6 +832,9 @@ impl CloudGpu {
             occlusion_query_set: None,
             multiview_mask: None,
         });
+        if let Some([x, y, w, h]) = scissor {
+            pass.set_scissor_rect(x, y, w, h);
+        }
         if self.tri_count > 0 {
             // Native indexed triangle lists (`0x646450`): world-space
             // `D3DPT_TRIANGLELIST` with per-vertex day/night colors and

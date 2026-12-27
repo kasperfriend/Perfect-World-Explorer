@@ -6749,6 +6749,7 @@ impl RaywatcherGpu {
                     fog,
                     [0.0; 4],
                     false,
+                    None,
                 );
             }
             let col = face % 3;
