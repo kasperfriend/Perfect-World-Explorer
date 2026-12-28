@@ -7208,12 +7208,23 @@ impl Renderer {
                 skip_cpu_bvh,
             );
         }
+        let scene_building = self.raywatcher_harvest.is_building_in_background();
         self.modules
             .raywatcher_mut()
-            .set_scene_building(self.raywatcher_harvest.is_building_in_background());
+            .set_scene_building(scene_building);
+        if scene_building
+            && hardware_mode
+            && self.raywatcher_pipelines.is_some()
+        {
+            self.modules.raywatcher_mut().set_init_progress(Some((
+                0.45,
+                "Building the ray-tracing scene from loaded terrain, models and foliage; the original raster world remains visible…"
+                    .into(),
+            )));
+        }
         let Some(scene) = self.raywatcher_harvest.cached().cloned() else {
-            // Initial BVH build is still running on the background worker; leave
-            // the untouched 1:1 raster world visible until it finishes.
+            // Initial BVH/scene build is still running on the background worker;
+            // leave the untouched 1:1 raster world visible until it finishes.
             return false;
         };
         if raywatcher_gpu_retry_suppressed(
