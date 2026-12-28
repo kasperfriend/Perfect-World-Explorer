@@ -351,6 +351,9 @@ struct CachedPageGeometry {
     // Keep the source allocation alive so its pointer identity cannot be reused.
     _source: std::sync::Arc<[crate::world_objects::RtMeshTriangle]>,
     converted: std::sync::Arc<[MeshTriangle]>,
+    /// Horizontal bounds let later builds reject an entire immutable page
+    /// without walking its triangle records one by one.
+    bounds_xz: [f32; 4],
 }
 
 struct PageGeometryCache {
@@ -376,6 +379,22 @@ impl PageGeometryCache {
         Self { max_triangles, ..Self::default() }
     }
 
+    /// Return the cached horizontal bounds for an immutable page and refresh
+    /// its LRU position. This makes page-level frustum rejection O(1) on
+    /// subsequent scene builds instead of rescanning every triangle.
+    fn cached_bounds_xz(
+        &mut self,
+        source: &std::sync::Arc<[crate::world_objects::RtMeshTriangle]>,
+    ) -> Option<[f32; 4]> {
+        let key = std::sync::Arc::as_ptr(source) as *const crate::world_objects::RtMeshTriangle as usize;
+        let bounds = self.entries.get(&key)?.bounds_xz;
+        if let Some(position) = self.lru.iter().position(|&candidate| candidate == key) {
+            self.lru.remove(position);
+        }
+        self.lru.push_back(key);
+        Some(bounds)
+    }
+
     /// Return cached converted geometry for a page, or populate it on first use.
     /// Oversized pages bypass the cache rather than exceeding its memory budget.
     fn get_or_convert(
@@ -393,7 +412,25 @@ impl PageGeometryCache {
             self.lru.push_back(key);
             return (Some(std::sync::Arc::clone(&entry.converted)), true);
         }
-        let converted: std::sync::Arc<[MeshTriangle]> = source.iter().map(page_triangle_to_mesh).collect::<Vec<_>>().into();
+        let mut bounds_xz = [
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+        ];
+        let converted: std::sync::Arc<[MeshTriangle]> = source
+            .iter()
+            .map(|triangle| {
+                for point in [triangle.a, triangle.b, triangle.c] {
+                    bounds_xz[0] = bounds_xz[0].min(point[0]);
+                    bounds_xz[1] = bounds_xz[1].max(point[0]);
+                    bounds_xz[2] = bounds_xz[2].min(point[2]);
+                    bounds_xz[3] = bounds_xz[3].max(point[2]);
+                }
+                page_triangle_to_mesh(triangle)
+            })
+            .collect::<Vec<_>>()
+            .into();
         while self.cached_triangles.saturating_add(converted.len()) > self.max_triangles {
             let Some(oldest) = self.lru.pop_front() else { break; };
             if let Some(removed) = self.entries.remove(&oldest) {
@@ -401,7 +438,14 @@ impl PageGeometryCache {
             }
         }
         self.cached_triangles = self.cached_triangles.saturating_add(converted.len());
-        self.entries.insert(key, CachedPageGeometry { _source: source, converted: std::sync::Arc::clone(&converted) });
+        self.entries.insert(
+            key,
+            CachedPageGeometry {
+                _source: source,
+                converted: std::sync::Arc::clone(&converted),
+                bounds_xz,
+            },
+        );
         self.lru.push_back(key);
         (Some(converted), false)
     }
@@ -770,6 +814,7 @@ impl Harvester {
                 let mut page_cache = page_geometry_cache.lock().unwrap_or_else(|p| p.into_inner());
                 let mut page_cache_hits = 0usize;
                 let mut page_cache_misses = 0usize;
+                let mut page_bounds_culled = 0usize;
                 // Bound the converted pages retained by this build as well as
                 // the persistent LRU. Evicted entries may still be referenced by
                 // this worker until its secondary-triangle pass completes.
@@ -777,6 +822,19 @@ impl Harvester {
                 'pages: for (page_index, tris) in page_tris.iter().enumerate() {
                     if page_added >= eff_page_budget {
                         break;
+                    }
+                    // Page allocations are immutable and retained by the LRU,
+                    // so cached bounds are safe to use as a conservative broad
+                    // phase. Pages outside the harvest square cannot contribute
+                    // a selected triangle and need no per-triangle scan.
+                    if page_cache.cached_bounds_xz(tris).is_some_and(
+                        |bounds| bounds[1] < min_x
+                            || bounds[0] > max_x
+                            || bounds[3] < min_z
+                            || bounds[2] > max_z,
+                    ) {
+                        page_bounds_culled += 1;
+                        continue;
                     }
                     let (converted, hit) = if worker_cached_triangles
                         .saturating_add(tris.len())
@@ -948,7 +1006,7 @@ impl Harvester {
                         }
                     }
                     eprintln!(
-                        "[Raywatcher] bg_build: kinds(water={k_water}, terrain_lod={k_terrain}, real_mesh={k_mesh}, tree_proxy={k_proxy}) page_tris={page_added}/{eff_page_budget} solid_page_tris={page_added_solid} page_cache_hits={page_cache_hits} page_cache_misses={page_cache_misses} trees(instances={real_tree_instances}, tris={real_tree_tris}, budget_skips={tree_budget_skips}, harvest_ms={tree_harvest_ms:.1}) lod_terrain_tris=[near:{}, mid:{}, far:{}, vfar:{}] real_mesh_tris={real_mesh_tris} proxy_tris={proxy_tris} total_tris={total_tris} bvh_build_ms={bvh_ms:.2} total_ms={total_ms:.2}",
+                        "[Raywatcher] bg_build: kinds(water={k_water}, terrain_lod={k_terrain}, real_mesh={k_mesh}, tree_proxy={k_proxy}) page_tris={page_added}/{eff_page_budget} solid_page_tris={page_added_solid} page_cache_hits={page_cache_hits} page_cache_misses={page_cache_misses} page_bounds_culled={page_bounds_culled} trees(instances={real_tree_instances}, tris={real_tree_tris}, budget_skips={tree_budget_skips}, harvest_ms={tree_harvest_ms:.1}) lod_terrain_tris=[near:{}, mid:{}, far:{}, vfar:{}] real_mesh_tris={real_mesh_tris} proxy_tris={proxy_tris} total_tris={total_tris} bvh_build_ms={bvh_ms:.2} total_ms={total_ms:.2}",
                         terrain_lod_tris[0],
                         terrain_lod_tris[1],
                         terrain_lod_tris[2],
