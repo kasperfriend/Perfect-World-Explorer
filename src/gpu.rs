@@ -6684,7 +6684,25 @@ impl Renderer {
                     .raywatcher_mut()
                     .set_hardware_initializing(false);
             }
-            Some(Err(std::sync::mpsc::TryRecvError::Empty)) | None => {}
+            Some(Err(std::sync::mpsc::TryRecvError::Empty)) | None => {
+                // Pipeline prewarming starts before the user enables Raywatcher.
+                // If Hardware is selected while that shared worker is already
+                // running, the start-only progress update above happened while
+                // the module was Off. Re-publish the pending stage every frame
+                // so the settings tab catches up regardless of enable timing.
+                if self.modules.raywatcher().settings().mode.enabled()
+                    && self.raywatcher_pipelines.is_none()
+                    && self.shared.raywatcher_pipelines_initializing.load(
+                        std::sync::atomic::Ordering::Acquire,
+                    )
+                {
+                    self.modules.raywatcher_mut().set_init_progress(Some((
+                        0.15,
+                        "Compiling Raywatcher GPU pipelines in the background (shared device prewarm)…"
+                            .into(),
+                    )));
+                }
+            }
         }
     }
 
