@@ -4111,8 +4111,11 @@ impl SceneBuffers {
         // Grow by 25% to absorb nearby resident-set changes without another
         // allocation. Keep the requested size if the growth headroom would
         // exceed the adapter's maximum storage-buffer size.
-        let max_size = device.limits().max_buffer_size;
-        let grown = required.saturating_add(required / 4);
+        let limits = device.limits();
+        let max_size = limits
+            .max_buffer_size
+            .min(u64::from(limits.max_storage_buffer_binding_size));
+        let grown = required.saturating_add(required / 4).saturating_add(3) & !3;
         let capacity = if grown <= max_size { grown } else { required };
         let replacement = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some(label),
