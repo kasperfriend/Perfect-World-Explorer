@@ -420,6 +420,21 @@ impl crate::modules::populator::FloorSource for PopulationFloors<'_> {
     }
 }
 
+/// Deterministic proportional sampling keeps the entire assembled character represented
+/// when the dynamic RT geometry budget is smaller than its source meshes.
+fn sample_rt_triangle(index: usize, total: usize, samples: usize) -> bool {
+    if samples == 0 || total == 0 || index >= total {
+        return false;
+    }
+    if samples >= total {
+        return true;
+    }
+    let index = index as u128;
+    let total = total as u128;
+    let samples = samples as u128;
+    ((index + 1) * samples / total) > (index * samples / total)
+}
+
 impl Walker {
     pub fn with_host(
         element: PathBuf,
@@ -468,21 +483,6 @@ impl Walker {
         self.character.as_ref()?;
         Some((body.position, self.travel == TravelState::Flying))
     }
-
-/// Deterministic proportional sampling keeps the entire assembled character represented
-/// when the dynamic RT geometry budget is smaller than its source meshes.
-fn sample_rt_triangle(index: usize, total: usize, samples: usize) -> bool {
-    if samples == 0 || total == 0 || index >= total {
-        return false;
-    }
-    if samples >= total {
-        return true;
-    }
-    let index = index as u128;
-    let total = total as u128;
-    let samples = samples as u128;
-    ((index + 1) * samples / total) > (index * samples / total)
-}
 
     /// Collect posed world-space triangle vertices (`[a, b, c]` per triangle) of the active
     /// Walker character (body, weapons, flight wings/sword, mount) for real-time RT shadows
