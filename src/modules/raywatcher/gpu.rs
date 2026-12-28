@@ -6399,6 +6399,8 @@ impl RaywatcherGpu {
             motion,
             motion_coverage,
             prev_vp_inv_vp,
+            prev_unjittered_vp: prev_vp.to_cols_array_2d(),
+            inv_unjittered_vp: unjittered_vp.inverse().to_cols_array_2d(),
             history_valid,
             jitter: params.jitter,
             reset,
