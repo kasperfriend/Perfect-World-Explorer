@@ -7554,7 +7554,7 @@ mod canopy_lifecycle_tests {
 #[cfg(test)]
 mod software_trace_startup_policy_tests {
     #[test]
-    fn expensive_software_trace_pso_is_deferred_from_hardware_prewarm() {
+    fn unused_software_and_in_house_fallback_psos_are_deferred_from_rr_prewarm() {
         let source = include_str!("gpu.rs");
         let build = source
             .split("pub(crate) fn build(device: &wgpu::Device, use_spirv_cache: bool)")
@@ -7564,9 +7564,13 @@ mod software_trace_startup_policy_tests {
             .next()
             .expect("lazy software trace pipeline method");
         assert!(!build.contains("RAY_SHADER"));
+        assert!(!build.contains("DENOISE_SHADER"));
         assert!(!build.contains("label: Some(\"raywatcher trace\")"));
+        assert!(!build.contains("label: Some(\"raywatcher temporal\")"));
         assert!(source.contains("trace: std::sync::Mutex::new(None)"));
+        assert!(source.contains("denoise: std::sync::Mutex::new(None)"));
         assert!(source.contains("fn software_trace_pipeline("));
+        assert!(source.contains("fn denoise_pipelines("));
     }
 }
 
