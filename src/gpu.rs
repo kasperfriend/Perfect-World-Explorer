@@ -7291,14 +7291,17 @@ impl Renderer {
                                     );
                                 }
                             }
-                            if worker_hardware {
-                                gpu.initialize_hardware();
-                            }
+                            // Publish the validated bundle before building the
+                            // scene acceleration structures; a world swap during a
+                            // long DXR build can already reuse these device PSOs.
                             *worker_shared
                                 .raywatcher_pipelines
                                 .lock()
                                 .unwrap_or_else(|poisoned| poisoned.into_inner()) =
                                 Some(std::sync::Arc::clone(&active_pipelines));
+                            if worker_hardware {
+                                gpu.initialize_hardware();
+                            }
                             (gpu, active_pipelines)
                         }))
                         .map_err(|payload| {
