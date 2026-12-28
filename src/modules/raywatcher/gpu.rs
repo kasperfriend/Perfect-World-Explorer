@@ -6429,13 +6429,22 @@ impl RaywatcherGpu {
         }
         self.ensure_rr_output(device, display_extent);
         if self.dlss_rr.is_none() {
-            match super::reconstruct::DlssRayReconstructor::new(
+            #[cfg(windows)]
+            let rr_result = super::reconstruct::DlssRayReconstructor::new(
                 device,
                 sdk_dir,
                 self.render_extent,
                 display_extent,
                 Arc::clone(&self.pipelines.dlss_rr_prep),
-            ) {
+            );
+            #[cfg(not(windows))]
+            let rr_result = super::reconstruct::DlssRayReconstructor::new(
+                device,
+                sdk_dir,
+                self.render_extent,
+                display_extent,
+            );
+            match rr_result {
                 Ok(rr) => self.dlss_rr = Some(rr),
                 Err(err) => {
                     let nvngx = if super::reconstruct::driver_store_has_nvngx() {
