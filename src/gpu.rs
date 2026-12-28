@@ -7272,7 +7272,7 @@ impl Renderer {
         let depth_extent = (self.depth.width().max(1), self.depth.height().max(1));
         if !same_world {
             if let Some(gpu) = self.raywatcher_gpu.as_mut() {
-                gpu.set_scene(&self.device, scene.clone());
+                gpu.set_scene(&self.device, &self.queue, scene.clone());
                 self.raywatcher_scene = Some(scene.clone());
             } else if self.raywatcher_gpu_init.is_some() {
                 // First-use GPU/DXR initialization is tied to the previous
@@ -7472,7 +7472,7 @@ impl Renderer {
                         // The worker finished an obsolete scene. Reuse its
                         // expensive GPU/DXR state and queue one serialized
                         // scene rebuild for the current world snapshot.
-                        gpu.set_scene(&self.device, scene.clone());
+                        gpu.set_scene(&self.device, &self.queue, scene.clone());
                     }
                     gpu.resize(&self.device, depth_extent, plan.grid);
                     let still_initializing = gpu.hardware_initializing();
