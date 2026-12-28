@@ -113,6 +113,8 @@ pub struct Raywatcher {
     hardware_initializing: bool,
     /// Last first-use GPU setup error, shown in the Raywatcher settings tab.
     gpu_init_error: Option<String>,
+    /// Current background initialization stage, with a coarse user-facing progress estimate.
+    init_progress: Option<(f32, String)>,
     /// Optional note when `PW_UPSCALER_SDK_DIR` lacked `nvngx_dlssd.dll` and fell back to `<exe>/sdk`.
     sdk_fallback_note: Option<String>,
     /// Last runtime NGX DLSS Ray Reconstruction error reported by the GPU runner.
@@ -136,6 +138,7 @@ impl Default for Raywatcher {
             scene_building: false,
             hardware_initializing: false,
             gpu_init_error: None,
+            init_progress: None,
             sdk_fallback_note: None,
             dlss_rr_error: None,
             last: Status::inactive(None),
@@ -219,6 +222,17 @@ impl Raywatcher {
 
     pub fn set_gpu_init_error(&mut self, error: Option<String>) {
         self.gpu_init_error = error;
+        if error.is_some() {
+            self.init_progress = None;
+        }
+    }
+
+    /// Update the visible initialization stage. Progress is a phase estimate,
+    /// not a measured percentage; it helps distinguish pipeline, scene and DXR work.
+    pub fn set_init_progress(&mut self, progress: Option<(f32, String)>) {
+        self.init_progress = progress.map(|(fraction, label)| {
+            (fraction.clamp(0.0, 1.0), label)
+        });
     }
 
     /// Record or clear the runtime DLSS Ray Reconstruction failure diagnostic
@@ -782,11 +796,21 @@ impl Raywatcher {
                 "Checking DXR 1.1 hardware support in the background…",
             );
         }
-        if self.hardware_initializing {
-            ui.colored_label(
-                egui::Color32::YELLOW,
-                "Preparing Raywatcher GPU pipelines and hardware acceleration structures in the background…",
+        if let Some((fraction, label)) = &self.init_progress {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label(egui::RichText::new(label).strong());
+            });
+            ui.add(
+                egui::ProgressBar::new(*fraction)
+                    .desired_width(ui.available_width())
+                    .show_percentage(),
             );
+        } else if self.hardware_initializing {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label("Preparing Raywatcher hardware acceleration structures…");
+            });
         }
         if let Some(error) = &self.gpu_init_error {
             ui.colored_label(
