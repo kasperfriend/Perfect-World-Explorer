@@ -1618,12 +1618,9 @@ fn emit_page(
         eprintln!("Whole-world cache write disabled: {error}");
         *cache = None;
     }
-    metadata.push(WorldPageMeta::from_page(&page));
-    // The worker has frozen all world draw/cull commands from this metadata.
-    // Whole-world GPU pages need only the buffers afterward; avoid retaining a
-    // second copy of every placement and bound until the Done message arrives.
-    page.placements = Vec::new();
-    page.bounds = Vec::new();
+    // Move placements/bounds out without cloning; whole-world GPU pages only
+    // need their buffers once draw/cull commands are frozen from this metadata.
+    metadata.push(WorldPageMeta::take_from_page(&mut page));
     if tx.send(Message::Page(page)).is_err() {
         eprintln!("[WorldObjects] page receiver disconnected; cancelling world build");
         false
@@ -1781,7 +1778,7 @@ fn run(
                     page.prepare_narrow_indices();
                 }
                 for mut page in batch {
-                    metadata.push(WorldPageMeta::from_page(&page));
+                    metadata.push(WorldPageMeta::take_from_page(&mut page));
                     if let Some(compressed) = &page.compressed_atlas {
                         atlas_compressed_bytes += compressed.total_bytes;
                         match compressed.format {
@@ -1791,8 +1788,7 @@ fn run(
                     } else if !page.atlas.is_empty() {
                         atlas_fallback_bytes += atlas_mip_bytes(page.used_height);
                     }
-                    page.placements = Vec::new();
-                    page.bounds = Vec::new();
+
                     if !send_message(tx, Message::Page(page), "cached page upload") {
                         return Ok(());
                     }
@@ -2828,11 +2824,11 @@ struct WorldPageMeta {
     page_has_sdr: bool,
 }
 impl WorldPageMeta {
-    fn from_page(page: &Page) -> Self {
+    fn take_from_page(page: &mut Page) -> Self {
         Self {
             count: page.indices.len() as u32,
-            placements: page.placements.clone(),
-            bounds: page.bounds.clone(),
+            placements: std::mem::take(&mut page.placements),
+            bounds: std::mem::take(&mut page.bounds),
             page_min: page.page_min,
             page_max: page.page_max,
             page_has_sdr: page.page_has_sdr,
@@ -2947,7 +2943,7 @@ impl GpuPage {
         sampler: &wgpu::Sampler,
         normal: &wgpu::Buffer,
         reflected: &wgpu::Buffer,
-        page: Page,
+        mut page: Page,
         mut pool: Option<&mut AtlasPagePool>,
     ) -> Self {
         assert!(
@@ -3086,7 +3082,7 @@ impl GpuPage {
         // shared-atlas RT texture & 7x7 alpha cutout extraction. Only ~22 base atlases
         // exist across the whole world, so mip 2 keeps foliage cutouts razor-sharp
         // instead of smearing transparent leaf margins into solid quads at mip 4.
-        let atlas_thumb: AtlasThumb = if let Some(mip2) = page.mips.get(1) {
+        let atlas_thumb: AtlasThumb = if let Some(mip2) = page.mips.get_mut(1) {
             let saved = page.atlas.len().saturating_sub(mip2.len());
             eprintln!(
                 "[MEM] thumb saved {:.1} MiB (mip-2 atlas thumbnail)",
@@ -3095,7 +3091,7 @@ impl GpuPage {
             Arc::new((
                 (SIDE / 4).max(1),
                 (page.used_height / 4).max(1),
-                mip2.clone(),
+                std::mem::take(mip2),
             ))
         } else {
             // The RT cutout extractor still needs the authored atlas. Move it only

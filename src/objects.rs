@@ -26,11 +26,8 @@ use crate::{
         Resolution, TextureResolver,
     },
 };
-use std::{
-    collections::{BTreeSet, HashMap, HashSet},
-    path::Path,
-    sync::Arc,
-};
+use ahash::{AHashMap as HashMap, AHashSet as HashSet};
+use std::{collections::BTreeSet, path::Path, sync::Arc};
 pub struct Texture {
     pub width: usize,
     pub height: usize,
@@ -461,7 +458,7 @@ pub struct Objects {
     litmodel_map_id: String,
     litentries: HashMap<String, pck::Entry>,
     litentry_names: Vec<String>,
-    litbasenames: HashMap<String, Vec<String>>,
+    litbasenames: std::collections::HashMap<String, Vec<String>>,
     texentries: HashMap<String, pck::Entry>,
     /// Missing or unparsable BMDs are skipped once and negative-cached, so a
     /// single bad placement cannot abort the whole world or retry every frame.
@@ -1442,7 +1439,7 @@ impl Objects {
     pub fn model_census(&self) -> (usize, usize, Vec<String>) {
         let mut available = 0usize;
         let mut unavailable = 0usize;
-        let mut seen = std::collections::HashSet::new();
+        let mut seen = HashSet::new();
         for ornament in self.ornaments.iter() {
             let name = litmodel_key(&ornament.path);
             if seen.contains(&name) {
