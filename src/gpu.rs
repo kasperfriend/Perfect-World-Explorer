@@ -7223,11 +7223,30 @@ impl Renderer {
                     .into(),
             )));
         }
-        let Some(scene) = self.raywatcher_harvest.cached().cloned() else {
-            // Initial BVH/scene build is still running on the background worker;
-            // leave the untouched 1:1 raster world visible until it finishes.
+        let harvested_scene = self.raywatcher_harvest.cached().cloned();
+        let scene_ready = harvested_scene.is_some();
+        if !scene_ready && self.raywatcher_gpu.is_some() {
+            // The backend is already prepared; keep raster visible until the
+            // real scene snapshot arrives. Do not rebuild against an empty or
+            // stale placeholder while the harvester is still working.
             return false;
-        };
+        }
+        // Start GPU/DXR preparation while the CPU scene harvester is still
+        // building the real world. The empty bootstrap scene is never traced
+        // or presented; once harvesting completes, set_scene() uploads the
+        // real geometry and reuses the prepared DXR pipeline/resources.
+        let scene = harvested_scene.unwrap_or_else(|| {
+            self.raywatcher_gpu_init_scene
+                .clone()
+                .unwrap_or_else(|| {
+                    std::sync::Arc::new(
+                        crate::modules::raywatcher::bvh::SceneGeometry::build(
+                            Vec::new(),
+                            Vec::new(),
+                        ),
+                    )
+                })
+        });
         if raywatcher_gpu_retry_suppressed(
             self.raywatcher_gpu_init_failed,
             self.raywatcher_gpu_init_failed_hardware,
@@ -7525,6 +7544,11 @@ impl Renderer {
             }
         } else if let Some(gpu) = self.raywatcher_gpu.as_mut() {
             gpu.resize(&self.device, depth_extent, plan.grid);
+        }
+        // Never dispatch against the temporary bootstrap scene. The raster
+        // world remains authoritative until the harvester publishes real data.
+        if !scene_ready {
+            return false;
         }
         // Refresh the 512x512 top-down real textured terrain albedo map whenever
         // the camera moves to a new 192u snap anchor (once on load, then ~0 ms/frame).
