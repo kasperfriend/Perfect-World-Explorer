@@ -926,7 +926,7 @@ impl Objects {
                             s.spawn(move || {
                                 crate::pck::with_serial_inflate(|| {
                                     let mut out = Vec::with_capacity(chunk.len());
-                                    for batch in chunk.chunks(16) {
+                                    for batch in chunk.chunks(64) {
                                         let entries: Vec<&pck::Entry> =
                                             batch.iter().map(|(_, _, entry)| entry).collect();
                                         match pck::read_entries_in(parts, layout, &entries) {
@@ -1082,7 +1082,7 @@ impl Objects {
                             s.spawn(move || {
                                 crate::pck::with_serial_inflate(|| {
                                     let mut out = Vec::with_capacity(chunk.len());
-                                    for jobs_batch in chunk.chunks(16) {
+                                    for jobs_batch in chunk.chunks(64) {
                                         let mut lit_jobs: Vec<(String, pck::Entry)> = Vec::new();
                                         let mut tex_jobs: Vec<(String, pck::Entry)> = Vec::new();
                                         for job in jobs_batch {

@@ -158,30 +158,35 @@ fn write_compressed_section(
         return write_u64(file, hash, 0);
     }
     thread_local! {
-        static COMPRESSOR: std::cell::RefCell<Option<zstd::bulk::Compressor<'static>>> =
-            const { std::cell::RefCell::new(None) };
+        static COMPRESSOR: std::cell::RefCell<(Option<zstd::bulk::Compressor<'static>>, Vec<u8>)> =
+            const { std::cell::RefCell::new((None, Vec::new())) };
     }
-    // Reuse a per-thread zstd CCtx at level 1 instead of allocating a new
-    // streaming encoder per section (100% wire-compatible Zstandard frames).
-    let compressed = COMPRESSOR.with(|cell| {
+    // Reuse both the zstd CCtx and output scratch buffer per thread to avoid
+    // 18+ multi-MiB heap allocations per cached world page.
+    let bound = zstd::zstd_safe::compress_bound(bytes.len());
+    COMPRESSOR.with(|cell| {
         let mut guard = cell.borrow_mut();
-        if guard.is_none() {
-            *guard = zstd::bulk::Compressor::new(1).ok();
+        let (compressor, scratch) = &mut *guard;
+        if compressor.is_none() {
+            *compressor = zstd::bulk::Compressor::new(1).ok();
         }
-        match guard.as_mut() {
-            Some(c) => c.compress(bytes),
-            None => zstd::bulk::compress(bytes, 1),
+        if scratch.len() < bound {
+            scratch.resize(bound, 0);
         }
-    })?;
-    if compressed.len() < bytes.len() {
-        write_hashed(file, hash, &[1])?;
-        write_u64(file, hash, compressed.len() as u64)?;
-        write_hashed(file, hash, &compressed)
-    } else {
-        write_hashed(file, hash, &[0])?;
-        write_u64(file, hash, bytes.len() as u64)?;
-        write_hashed(file, hash, bytes)
-    }
+        let written = match compressor.as_mut() {
+            Some(c) => c.compress_to_buffer(bytes, scratch),
+            None => zstd::bulk::compress_to_buffer(bytes, scratch, 1),
+        }?;
+        if written < bytes.len() {
+            write_hashed(file, hash, &[1])?;
+            write_u64(file, hash, written as u64)?;
+            write_hashed(file, hash, &scratch[..written])
+        } else {
+            write_hashed(file, hash, &[0])?;
+            write_u64(file, hash, bytes.len() as u64)?;
+            write_hashed(file, hash, bytes)
+        }
+    })
 }
 
 pub(crate) struct Writer {
@@ -832,27 +837,30 @@ fn read_compressed_section_into(
     match tag[0] {
         0 if stored_len == expected_len => read_into_slice(file, hash, out),
         1 => {
-            let stored = read_byte_vec(file, hash, stored_len)?;
             thread_local! {
-                static DECOMPRESSOR: std::cell::RefCell<Option<zstd::bulk::Decompressor<'static>>> =
-                    const { std::cell::RefCell::new(None) };
+                static DECOMPRESSOR: std::cell::RefCell<(Option<zstd::bulk::Decompressor<'static>>, Vec<u8>)> =
+                    const { std::cell::RefCell::new((None, Vec::new())) };
             }
-            // Reuse a per-thread zstd DCtx and decode straight into `out`,
-            // avoiding thousands of heap context allocations on cached loads.
-            let written = DECOMPRESSOR
-                .with(|cell| {
-                    let mut guard = cell.borrow_mut();
-                    if guard.is_none() {
-                        *guard = zstd::bulk::Decompressor::new().ok();
-                    }
-                    match guard.as_mut() {
-                        Some(d) => d.decompress_to_buffer(&stored, out),
-                        None => Err(std::io::Error::other(
-                            "could not initialize zstd decompressor",
-                        )),
-                    }
-                })
-                .map_err(|e| format!("invalid Zstandard page-cache section: {e}"))?;
+            // Reuse both the zstd DCtx and compressed input scratch buffer per
+            // thread, decoding straight into `out` with zero extra allocations.
+            let written = DECOMPRESSOR.with(|cell| -> Result<usize, String> {
+                let mut guard = cell.borrow_mut();
+                let (decompressor, scratch) = &mut *guard;
+                if scratch.len() < stored_len {
+                    scratch.resize(stored_len, 0);
+                }
+                read_into_slice(file, hash, &mut scratch[..stored_len])?;
+                if decompressor.is_none() {
+                    *decompressor = zstd::bulk::Decompressor::new().ok();
+                }
+                match decompressor.as_mut() {
+                    Some(d) => d.decompress_to_buffer(&scratch[..stored_len], out),
+                    None => Err(std::io::Error::other(
+                        "could not initialize zstd decompressor",
+                    )),
+                }
+                .map_err(|e| format!("invalid Zstandard page-cache section: {e}"))
+            })?;
             if written != expected_len {
                 return Err("Zstandard page-cache section expanded to an unexpected size".into());
             }
@@ -898,11 +906,6 @@ fn read_into_slice(file: &mut impl Read, hash: &mut Sha256, out: &mut [u8]) -> R
         pos = end;
     }
     Ok(())
-}
-fn read_byte_vec(file: &mut impl Read, hash: &mut Sha256, len: usize) -> Result<Vec<u8>, String> {
-    let mut out = vec![0u8; len];
-    read_into_slice(file, hash, &mut out)?;
-    Ok(out)
 }
 fn read_pod_vec<T: bytemuck::Pod + bytemuck::Zeroable + Copy>(
     file: &mut impl Read,

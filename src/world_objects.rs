@@ -1875,32 +1875,77 @@ fn run(
         rgba: vec![160, 160, 160, 255],
     };
     let batch_size = if crate::objects::unbounded_textures() {
-        64
+        128
     } else {
-        24
+        64
     };
-    let (emit_tx, emit_rx) = std::sync::mpsc::sync_channel::<Page>(4);
+    // Ordered parallel finalizer pool: moves mip generation (Builder::page),
+    // BC1/BC3 compression, and RT triangle extraction completely off the main
+    // PCK-read/atlas-pack thread while strictly preserving page emission order
+    // for shared_atlas indices.
+    let finalizer_workers = std::thread::available_parallelism()
+        .map(|n| n.get().saturating_sub(1).clamp(1, 4))
+        .unwrap_or(1);
+    let (job_tx, job_rx) = std::sync::mpsc::sync_channel::<(usize, Builder, usize)>(
+        finalizer_workers.saturating_mul(2),
+    );
+    let job_rx = std::sync::Arc::new(std::sync::Mutex::new(job_rx));
+    let (done_tx, done_rx) =
+        std::sync::mpsc::sync_channel::<(usize, Page)>(finalizer_workers.saturating_mul(2));
     let pipeline_result: Result<_, String> = std::thread::scope(|scope| {
-        let finalizer = scope.spawn(move || {
+        let mut worker_handles = Vec::with_capacity(finalizer_workers);
+        for _ in 0..finalizer_workers {
+            let rx = std::sync::Arc::clone(&job_rx);
+            let out_tx = done_tx.clone();
+            worker_handles.push(scope.spawn(move || loop {
+                let job = match rx.lock() {
+                    Ok(guard) => guard.recv(),
+                    Err(_) => break,
+                };
+                let Ok((seq, builder, processed)) = job else {
+                    break;
+                };
+                let mut page = builder.page(processed);
+                if let Err(error) = page.prepare_compressed_atlas() {
+                    eprintln!("Whole-world atlas BC compression unavailable; using RGBA8: {error}");
+                }
+                page.prepare_rt_triangles();
+                if out_tx.send((seq, page)).is_err() {
+                    break;
+                }
+            }));
+        }
+        drop(done_tx);
+        let emitter = scope.spawn(move || {
             let mut cache = cache;
             let mut world_metadata = world_metadata;
             let mut atlas_compressed_bytes = atlas_compressed_bytes;
             let mut atlas_fallback_bytes = atlas_fallback_bytes;
             let mut atlas_bc1_pages = atlas_bc1_pages;
             let mut atlas_bc3_pages = atlas_bc3_pages;
+            let mut pending: std::collections::BTreeMap<usize, Page> =
+                std::collections::BTreeMap::new();
+            let mut next_seq = 0usize;
             let mut ok = true;
-            for page in emit_rx {
-                if !emit_page(
-                    tx,
-                    &mut cache,
-                    &mut world_metadata,
-                    &mut atlas_compressed_bytes,
-                    &mut atlas_fallback_bytes,
-                    &mut atlas_bc1_pages,
-                    &mut atlas_bc3_pages,
-                    page,
-                ) {
-                    ok = false;
+            for (seq, page) in done_rx {
+                pending.insert(seq, page);
+                while let Some(ready_page) = pending.remove(&next_seq) {
+                    next_seq += 1;
+                    if !emit_page(
+                        tx,
+                        &mut cache,
+                        &mut world_metadata,
+                        &mut atlas_compressed_bytes,
+                        &mut atlas_fallback_bytes,
+                        &mut atlas_bc1_pages,
+                        &mut atlas_bc3_pages,
+                        ready_page,
+                    ) {
+                        ok = false;
+                        break;
+                    }
+                }
+                if !ok {
                     break;
                 }
             }
@@ -1914,7 +1959,12 @@ fn run(
                 ok,
             )
         });
-        let enqueue = |page: Page| -> bool { emit_tx.send(page).is_ok() };
+        let mut next_job_seq = 0usize;
+        let mut enqueue = |builder: Builder, processed: usize| -> bool {
+            let seq = next_job_seq;
+            next_job_seq += 1;
+            job_tx.send((seq, builder, processed)).is_ok()
+        };
         let mut build_cancelled = false;
         let mut build_err: Option<String> = None;
         for start in (first..limit).step_by(batch_size) {
@@ -2011,7 +2061,7 @@ fn run(
                         atlas_bytes += atlas_mip_bytes(finished.used_height);
                         remember_atlas(&finished, pages, &mut shared_slots);
                         pages += 1;
-                        if !enqueue(finished.page(id)) {
+                        if !enqueue(finished, id) {
                             build_cancelled = true;
                             break;
                         }
@@ -2034,7 +2084,7 @@ fn run(
                                 Builder::shared(shared.source, shared.height),
                             );
                             pages += 1;
-                            if !enqueue(ready.page(id)) {
+                            if !enqueue(ready, id) {
                                 build_cancelled = true;
                                 break;
                             }
@@ -2058,7 +2108,7 @@ fn run(
                             atlas_bytes += atlas_mip_bytes(finished.used_height);
                             remember_atlas(&finished, pages, &mut shared_slots);
                             pages += 1;
-                            if !enqueue(finished.page(id)) {
+                            if !enqueue(finished, id) {
                                 build_cancelled = true;
                                 break;
                             }
@@ -2120,7 +2170,7 @@ fn run(
             for (_, builder) in ready {
                 if !builder.indices.is_empty() {
                     pages += 1;
-                    if !enqueue(builder.page(end)) {
+                    if !enqueue(builder, end) {
                         build_cancelled = true;
                         break;
                     }
@@ -2134,11 +2184,16 @@ fn run(
             atlas_pages += 1;
             atlas_bytes += atlas_mip_bytes(page.used_height);
             pages += 1;
-            if !enqueue(page.page(limit)) {
+            if !enqueue(page, limit) {
                 build_cancelled = true;
             }
         }
-        drop(emit_tx);
+        drop(job_tx);
+        for handle in worker_handles {
+            if handle.join().is_err() {
+                build_err.get_or_insert_with(|| "world page finalizer worker panicked".into());
+            }
+        }
         let (
             cache,
             world_metadata,
@@ -2147,7 +2202,7 @@ fn run(
             atlas_bc1_pages,
             atlas_bc3_pages,
             ok,
-        ) = finalizer.join().expect("world page finalizer thread");
+        ) = emitter.join().expect("world page emitter thread");
         if let Some(err) = build_err {
             return Err(err);
         }
