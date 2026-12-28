@@ -29,7 +29,8 @@ struct Params {
     float4 point_light_bvh_max[63];
     uint4 point_light_order[32];        // four original light indices per vector
     float4 terrain_map_bounds;          // x: min_x, y: max_z, z: inv_diameter, w: valid (>0.5)
-    column_major float4x4 prev_vp;
+    // Maps current-vp clip coordinates into the previous frame's clip space.
+    column_major float4x4 restir_prev_clip_from_current;
     float4 restir; // x=reservoir buffer enabled, y=max adaptive samples, z=spatial reuse count, w=history parity
 };
 
@@ -979,7 +980,10 @@ void restir_reuse_history(
     inout uint state
 ) {
     if (params.frame.w <= 0.5) return;
-    float4 clip = mul(params.prev_vp, float4(receiver_position, 1.0));
+    // Apply the f64-built clip-space delta rather than multiplying the old VP
+    // by large world coordinates, which loses precision during camera motion.
+    float4 current_clip = mul(params.vp, float4(receiver_position, 1.0));
+    float4 clip = mul(params.restir_prev_clip_from_current, current_clip);
     if (clip.w <= 1e-5) return;
     float2 ndc = clip.xy / clip.w;
     float2 uv = float2(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);

@@ -70,8 +70,8 @@ pub struct RayParams {
     pub point_light_order: [[u32; 4]; 32],
     /// Top-down real textured terrain albedo map bounds: `[min_x, max_z, inv_diameter, valid]`.
     pub terrain_map_bounds: [f32; 4],
-    /// Previous frame's view-projection matrix, used to reproject GI reservoirs.
-    pub prev_view_projection: [[f32; 4]; 4],
+    /// f64-evaluated transform from current clip space to previous clip space for GI reservoirs.
+    pub restir_prev_clip_from_current: [[f32; 4]; 4],
     /// x=ReSTIR GI enabled, y=max adaptive samples, z=spatial reuse count, w=history ping-pong parity.
     pub restir: [f32; 4],
 }
@@ -331,7 +331,7 @@ impl RayParams {
             point_light_bvh_max: light_bvh_max,
             point_light_order: light_order,
             terrain_map_bounds: [0.0; 4],
-            prev_view_projection: [[0.0; 4]; 4],
+            restir_prev_clip_from_current: [[0.0; 4]; 4],
             restir: [
                 if plan.effects.global_illumination {
                     1.0
@@ -725,7 +725,8 @@ struct Params {
     point_light_bvh_max: array<vec4<f32>, 63>,
     point_light_order: array<vec4<u32>, 32>,
     terrain_map_bounds: vec4<f32>,
-    prev_vp: mat4x4<f32>,
+    // Maps current-vp clip coordinates into the previous frame's clip space.
+    restir_prev_clip_from_current: mat4x4<f32>,
     restir: vec4<f32>,
 };
 
@@ -1567,7 +1568,11 @@ fn restir_reuse_history(
     state: ptr<function, u32>
 ) {
     if (params.frame.w <= 0.5) { return; }
-    let clip = params.prev_vp * vec4<f32>(point, 1.0);
+    // Reproject from current clip space using the f64-built delta. Applying the
+    // previous VP directly to large world coordinates loses precision as the
+    // camera turns or moves far from the world origin.
+    let current_clip = params.vp * vec4<f32>(point, 1.0);
+    let clip = params.restir_prev_clip_from_current * current_clip;
     if (clip.w <= 1e-5) { return; }
     let ndc = clip.xy / clip.w;
     let uv = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
@@ -5833,10 +5838,10 @@ impl RaywatcherGpu {
             ],
             point_lights,
         );
-        packed.prev_view_projection = self
-            .prev_view_projection
-            .unwrap_or(unjittered_vp)
-            .to_cols_array_2d();
+        let previous_vp = self.prev_view_projection.unwrap_or(unjittered_vp);
+        packed.restir_prev_clip_from_current =
+            crate::reprojection::clip_to_prev_clip(params.view_projection, previous_vp)
+                .to_cols_array_2d();
         packed.frame[3] = if restir_history_valid_for_frame(
             params.history_valid,
             self.frames,
@@ -8165,6 +8170,23 @@ mod shader_optimization_regression_tests {
         ));
         assert!(dxr.contains("dot(reprojection_delta, reprojection_delta) >"));
         assert!(dxr.contains("MAX_HISTORY_REPROJECTION_PIXELS * MAX_HISTORY_REPROJECTION_PIXELS"));
+    }
+
+    #[test]
+    fn restir_history_uses_precision_safe_clip_delta_in_both_backends() {
+        let dxr = include_str!("dxr_trace.hlsl");
+        assert!(RAY_SHADER.contains(
+            "let current_clip = params.vp * vec4<f32>(point, 1.0);"
+        ));
+        assert!(RAY_SHADER.contains(
+            "let clip = params.restir_prev_clip_from_current * current_clip;"
+        ));
+        assert!(dxr.contains(
+            "float4 current_clip = mul(params.vp, float4(receiver_position, 1.0));"
+        ));
+        assert!(dxr.contains(
+            "float4 clip = mul(params.restir_prev_clip_from_current, current_clip);"
+        ));
     }
 
     #[test]
