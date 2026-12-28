@@ -4832,13 +4832,17 @@ impl RaywatcherGpu {
         );
         let blit_bind_group = Self::blit_binding(device, &pipelines, &output_view);
         // Pre-compile volumetric pipelines alongside the core renderer bundle so
-        // enabling canopy fog or god rays on any frame never stalls on shader/PSO creation.
+        // enabling either effect never stalls on shader/PSO creation. Their
+        // full-resolution targets are not needed until the first active frame:
+        // start with 1x1 placeholders and let record() grow them to the real
+        // extent. This keeps the PSOs warm without reserving two full-screen
+        // volumetric target sets for effects the user may never enable.
         let (prewarmed_canopy, prewarmed_godrays) = std::thread::scope(|scope| {
             let canopy_h =
-                scope.spawn(|| super::canopy::CanopyFogGpu::new(device, render_extent, 2));
+                scope.spawn(|| super::canopy::CanopyFogGpu::new(device, (1, 1), 2));
             let godrays = super::godrays::GodRaysGpu::new(
                 device,
-                render_extent,
+                (1, 1),
                 super::godrays::GodRayQuality::Medium,
             );
             (
