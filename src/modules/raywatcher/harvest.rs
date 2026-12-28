@@ -684,21 +684,6 @@ impl Harvester {
                 let page_candidate_triangles = page_tris
                     .iter()
                     .fold(0usize, |total, page| total.saturating_add(page.len()));
-                // Reuse converted geometry for immutable resident pages. Oversized
-                // pages bypass the cache and convert only the selected triangles.
-                let (page_meshes, page_cache_hits, page_cache_misses) = {
-                    let mut cache = page_geometry_cache.lock().unwrap_or_else(|p| p.into_inner());
-                    let mut converted_pages = Vec::with_capacity(page_tris.len());
-                    let mut hits = 0usize;
-                    let mut misses = 0usize;
-                    for page in &page_tris {
-                        let (converted, hit) = cache.get_or_convert(std::sync::Arc::clone(page));
-                        if hit { hits += 1; }
-                        else if !page.is_empty() && page.len() <= MAX_CACHED_PAGE_GEOMETRY_TRIANGLES { misses += 1; }
-                        converted_pages.push(converted);
-                    }
-                    (converted_pages, hits, misses)
-                };
                 let triangle_capacity = scene_triangle_capacity_hint(
                     real_meshes.len(),
                     page_candidate_triangles,
@@ -777,7 +762,26 @@ impl Harvester {
                 // solid-first, nearest-page-first selection and the same budget.
                 let mut secondary_page_tris: Vec<(usize, usize)> =
                     Vec::with_capacity(eff_page_budget.min(page_candidate_triangles).min(65_536));
+                // Convert/cache only pages the existing solid-first selection
+                // actually reaches. Keep the lock local to this single worker;
+                // page data is immutable and the render thread never waits on it.
+                let mut page_meshes: Vec<Option<std::sync::Arc<[MeshTriangle]>>> =
+                    vec![None; page_tris.len()];
+                let mut page_cache = page_geometry_cache.lock().unwrap_or_else(|p| p.into_inner());
+                let mut page_cache_hits = 0usize;
+                let mut page_cache_misses = 0usize;
                 'pages: for (page_index, tris) in page_tris.iter().enumerate() {
+                    if page_added >= eff_page_budget {
+                        break;
+                    }
+                    let (converted, hit) =
+                        page_cache.get_or_convert(std::sync::Arc::clone(tris));
+                    if hit {
+                        page_cache_hits += 1;
+                    } else if converted.is_some() {
+                        page_cache_misses += 1;
+                    }
+                    page_meshes[page_index] = converted;
                     let converted_page = page_meshes[page_index].as_deref();
                     if worker_cancel.load(Ordering::Relaxed) {
                         return;
@@ -817,6 +821,7 @@ impl Harvester {
                         }
                     }
                 }
+                drop(page_cache);
                 let secondary_budget = eff_page_budget.saturating_sub(page_added);
                 for (page_index, triangle_index) in secondary_page_tris.into_iter().take(secondary_budget) {
                     if worker_cancel.load(Ordering::Relaxed) { return; }
