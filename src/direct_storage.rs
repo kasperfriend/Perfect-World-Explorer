@@ -135,6 +135,14 @@ mod enabled {
         unsafe { pwe_dstorage_clear_file_cache() };
     }
 
+    pub fn read_batch_to_d3d12(
+        path: *const u16,
+        ranges: *const DirectStorageGpuRange,
+        count: u32,
+    ) -> bool {
+        unsafe { pwe_dstorage_read_batch_to_d3d12(path, ranges, count) != 0 }
+    }
+
     pub fn set_d3d12_device(device: *mut core::ffi::c_void) {
         configure_runtime_directory();
         unsafe { pwe_dstorage_set_d3d12_device(device) };
@@ -380,13 +388,11 @@ pub fn read_batch_to_d3d12(file: &std::fs::File, requests: &[GpuReadRequest]) ->
         };
         if written > 0 && (written as usize) < stack_path.len() {
             stack_path[written as usize] = 0;
-            return unsafe {
-                pwe_dstorage_read_batch_to_d3d12(
-                    stack_path.as_ptr(),
-                    descriptors.as_ptr(),
-                    descriptors.len() as u32,
-                ) != 0
-            };
+            return enabled::read_batch_to_d3d12(
+                stack_path.as_ptr(),
+                descriptors.as_ptr(),
+                descriptors.len() as u32,
+            );
         }
         false
     }

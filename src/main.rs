@@ -56,6 +56,8 @@ mod diagnostics;
 mod sound_key;
 // The effect activation census: which gate leaves a root out, as a partition.
 mod direct_storage_readout;
+#[cfg(windows)]
+pub(crate) use crate::pck::direct_storage;
 mod effect_census;
 // A preview is a test-only harness. The skip is on the module: its literals
 // are authored GFX text and its tables are read top to bottom, neither of

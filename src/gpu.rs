@@ -10596,6 +10596,7 @@ pub fn run(
         });
     #[cfg(all(windows, pwe_directstorage))]
     unsafe {
+        use windows::core::Interface as _;
         if let Some(dx12_dev) = device.as_hal::<wgpu_hal::api::Dx12>() {
             let raw = dx12_dev.raw_device().as_raw().cast::<core::ffi::c_void>();
             crate::direct_storage::set_d3d12_device(raw);
