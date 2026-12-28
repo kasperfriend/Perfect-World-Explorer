@@ -1254,6 +1254,46 @@ pub fn triangle_normal(tri: &RayTriangle) -> Vec3 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn sah_partition_returns_conservative_bounds_for_its_exact_sides() {
+        use super::*;
+
+        let mut tri_bounds = Vec::new();
+        let mut centroids = Vec::new();
+        for i in 0..257u32 {
+            let x = ((i * 37) % 257) as f32 * 0.37 - 40.0;
+            let y = ((i * 71) % 113) as f32 * 0.19 - 8.0;
+            let z = ((i * 97) % 191) as f32 * 0.23 - 20.0;
+            let lo = Vec3::new(x - 0.3, y - 0.2, z - 0.1);
+            let hi = Vec3::new(x + 0.4, y + 0.5, z + 0.6);
+            tri_bounds.push((lo, hi));
+            centroids.push((lo + hi) * 0.5);
+        }
+        let mut bounds = Bounds::EMPTY;
+        for &(lo, hi) in &tri_bounds {
+            bounds.extend(lo);
+            bounds.extend(hi);
+        }
+        let mut indices: Vec<u32> = (0..tri_bounds.len() as u32).collect();
+        let split = partition_sah(&tri_bounds, &centroids, &mut indices, bounds, None)
+            .expect("partition");
+        assert!(split.mid > 0 && split.mid < indices.len());
+
+        for (side, range, child_bounds) in [
+            (0, &indices[..split.mid], split.left_bounds),
+            (1, &indices[split.mid..], split.right_bounds),
+        ] {
+            assert!(!range.is_empty(), "side {side} must contain triangles");
+            for &index in range {
+                let (lo, hi) = tri_bounds[index as usize];
+                for axis in 0..3 {
+                    assert!(lo[axis] >= child_bounds.min[axis] - 1e-5);
+                    assert!(hi[axis] <= child_bounds.max[axis] + 1e-5);
+                }
+            }
+        }
+    }
+
     use super::*;
 
     /// A deterministic scatter of triangles plus one big quad: an easy way to
