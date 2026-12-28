@@ -361,7 +361,7 @@ fn depth_aware_grid_coord(uv: vec2<f32>, target_distance: f32) -> vec3<i32> {
 fn fs_primary(i: VOut) -> FOutPrimary {
     // DLSS RR runs at the render extent (input == output), not at the lower
     // ray-grid extent: the color input carries the full-resolution raster plus
-    // the bilinearly sampled ray grid, and depth is in render pixels.
+    // a depth-matched ray-grid sample, and depth is in render pixels.
     let depth_dim = vec2<f32>(textureDimensions(src_depth));
     let dcoord = vec2<i32>(clamp(i.uv * depth_dim, vec2<f32>(0.0), depth_dim - vec2<f32>(1.0)));
     let d = textureLoad(src_depth, dcoord, 0);
@@ -393,7 +393,7 @@ fn fs_primary(i: VOut) -> FOutPrimary {
     let depth_uv = (vec2<f32>(dcoord) + vec2<f32>(0.5)) / depth_dim;
     let depth_ndc = vec2<f32>(depth_uv.x * 2.0 - 1.0, 1.0 - depth_uv.y * 2.0);
     let view_position = prep_u.inv_view_to_clip * vec4<f32>(depth_ndc, d, 1.0);
-    let view_w = max(abs(view_position.w), 1e-6) * sign(view_position.w);
+    let view_w = select(max(abs(view_position.w), 1e-6), -max(abs(view_position.w), 1e-6), view_position.w < 0.0);
     let linear_depth = clamp(
         abs(view_position.z) / max(abs(view_position.w), 1e-6),
         1e-3,
@@ -465,7 +465,7 @@ fn fs_secondary(i: VOut) -> FOutSecondary {
     let depth_uv = (vec2<f32>(dcoord) + vec2<f32>(0.5)) / depth_dim;
     let depth_ndc = vec2<f32>(depth_uv.x * 2.0 - 1.0, 1.0 - depth_uv.y * 2.0);
     let view_position = prep_u.inv_view_to_clip * vec4<f32>(depth_ndc, d, 1.0);
-    let view_w = max(abs(view_position.w), 1e-6) * sign(view_position.w);
+    let view_w = select(max(abs(view_position.w), 1e-6), -max(abs(view_position.w), 1e-6), view_position.w < 0.0);
     let ray_distance = length(view_position.xyz / view_w);
     let selected = depth_aware_grid_coord(i.uv, ray_distance);
     if (selected.z == 0) {
