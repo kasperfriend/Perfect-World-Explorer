@@ -3322,7 +3322,12 @@ fn copy_fullres(@builtin(global_invocation_id) id: vec3<u32>) {
 pub(crate) struct Pipelines {
     gbuf_prep: wgpu::ComputePipeline,
     gbuf_prep_layout: wgpu::BindGroupLayout,
-    trace: wgpu::ComputePipeline,
+    /// Software BVH tracing is only needed when hardware DXR is unavailable.
+    /// Its very large shader is compiled on first software use, not during the
+    /// normal hardware-DXR startup/prewarm path.
+    trace: std::sync::Mutex<Option<wgpu::ComputePipeline>>,
+    trace_pipeline_layout: wgpu::PipelineLayout,
+    use_spirv_cache: bool,
     temporal: wgpu::ComputePipeline,
     atrous: wgpu::ComputePipeline,
     trace_layout: wgpu::BindGroupLayout,
@@ -3389,7 +3394,6 @@ impl Pipelines {
         if use_spirv_cache {
             let mut all_shaders = vec![
                 ("raywatcher gbuf prep", GBUF_PREP_SHADER),
-                ("raywatcher trace", RAY_SHADER),
                 ("raywatcher denoise", DENOISE_SHADER),
                 (
                     "raywatcher full-resolution raster copy",
@@ -3457,7 +3461,6 @@ impl Pipelines {
             compilation_options: Default::default(),
             cache: pipeline_cache.as_ref(),
         });
-        let trace_module = create_camera_space_shader_module("raywatcher trace", RAY_SHADER);
         let denoise_module =
             create_camera_space_shader_module("raywatcher denoise", DENOISE_SHADER);
         let screen_raster_copy_module = create_camera_space_shader_module(
@@ -3615,19 +3618,11 @@ impl Pipelines {
             bind_group_layouts: &[Some(&denoise_layout)],
             immediate_size: 0,
         });
-        // Driver-side shader compilation dominates preparation time. Compile
-        // independent pipelines concurrently while retaining the wgpu 30 API.
-        let (trace, temporal, atrous) = std::thread::scope(|scope| {
-            let trace_handle = scope.spawn(|| {
-                device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                    label: Some("raywatcher trace"),
-                    layout: Some(&trace_pipeline),
-                    module: &trace_module,
-                    entry_point: Some("trace_pass"),
-                    compilation_options: Default::default(),
-                    cache: pipeline_cache.as_ref(),
-                })
-            });
+        // The software BVH trace shader is substantially more expensive to
+        // compile than the rest of Raywatcher and is not used on a working DXR
+        // adapter. Defer its module + PSO until hardware tracing actually falls
+        // back to Software; keep the two denoiser PSOs in the startup bundle.
+        let (temporal, atrous) = std::thread::scope(|scope| {
             let temporal_handle = scope.spawn(|| {
                 device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
                     label: Some("raywatcher temporal"),
@@ -3647,7 +3642,6 @@ impl Pipelines {
                 cache: pipeline_cache.as_ref(),
             });
             (
-                trace_handle.join().expect("trace pipeline worker panicked"),
                 temporal_handle
                     .join()
                     .expect("temporal pipeline worker panicked"),
@@ -3658,7 +3652,9 @@ impl Pipelines {
         Self {
             gbuf_prep,
             gbuf_prep_layout,
-            trace,
+            trace: std::sync::Mutex::new(None),
+            trace_pipeline_layout: trace_pipeline,
+            use_spirv_cache,
             temporal,
             atrous,
             trace_layout,
@@ -3786,6 +3782,64 @@ impl Pipelines {
             #[cfg(windows)]
             dlss_rr_prep: Arc::new(super::reconstruct::DlssRrPrepPipelines::new(device)),
         }
+    }
+
+    /// Return the cached software-BVH trace PSO, compiling it only if DXR
+    /// is unavailable or has failed. Hardware-DXR users never pay this shader's
+    /// multi-minute driver compilation cost.
+    fn software_trace_pipeline(
+        &self,
+        device: &wgpu::Device,
+    ) -> Result<wgpu::ComputePipeline, String> {
+        let mut cached = self.trace.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(pipeline) = cached.as_ref() {
+            return Ok(pipeline.clone());
+        }
+
+        let create = |use_spirv_cache: bool| -> Result<wgpu::ComputePipeline, String> {
+            let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+            let module = if use_spirv_cache {
+                super::shader_cache::create_shader_module(device, "raywatcher trace", RAY_SHADER)
+            } else {
+                super::shader_cache::create_wgsl_shader_module(device, "raywatcher trace", RAY_SHADER)
+            };
+            let pipeline_cache = super::shader_cache::pipeline_cache(device);
+            let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some("raywatcher trace"),
+                layout: Some(&self.trace_pipeline_layout),
+                module: &module,
+                entry_point: Some("trace_pass"),
+                compilation_options: Default::default(),
+                cache: pipeline_cache.as_ref(),
+            });
+            let poll_error = device
+                .poll(wgpu::PollType::Wait { submission_index: None, timeout: None })
+                .err();
+            let validation_error = pollster::block_on(scope.pop());
+            if let Some(error) = validation_error {
+                return Err(format!("pipeline validation failed: {error}"));
+            }
+            if let Some(error) = poll_error {
+                return Err(format!("GPU poll failed: {error}"));
+            }
+            Ok(pipeline)
+        };
+
+        let pipeline = if self.use_spirv_cache {
+            match create(true) {
+                Ok(pipeline) => pipeline,
+                Err(error) => {
+                    eprintln!("[Raywatcher] cached software trace shader rejected ({error}); retrying original WGSL");
+                    create(false)?
+                }
+            }
+        } else {
+            create(false)?
+        };
+        super::shader_cache::save_pipeline_cache(super::shader_cache::pipeline_cache(device).as_ref());
+        eprintln!("[Raywatcher] software BVH trace pipeline compiled on demand");
+        *cached = Some(pipeline.clone());
+        Ok(pipeline)
     }
 
     fn blit_render_pipeline(
@@ -5988,12 +6042,21 @@ impl RaywatcherGpu {
         }
 
         if !traced_hw {
+            let trace_pipeline = match self.pipelines.software_trace_pipeline(device) {
+                Ok(pipeline) => pipeline,
+                Err(error) => {
+                    eprintln!("[Raywatcher] software trace fallback could not be prepared: {error}");
+                    self.last_traced_hardware = None;
+                    self.traced_last_frame = false;
+                    return;
+                }
+            };
             queue.write_buffer(&self.uniforms, 0, bytemuck::bytes_of(&packed));
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("raywatcher trace"),
                 timestamp_writes: None,
             });
-            pass.set_pipeline(&self.pipelines.trace);
+            pass.set_pipeline(&trace_pipeline);
             pass.set_bind_group(0, &self.trace_bind_group, &[]);
             pass.set_bind_group(1, &self.screen_raster_bind_group, &[]);
             let (w, h) = plan.grid;
