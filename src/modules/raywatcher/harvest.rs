@@ -3288,6 +3288,29 @@ mod tests {
     }
 
     #[test]
+    fn page_geometry_cache_reuses_horizontal_bounds_for_whole_page_culling() {
+        let source: std::sync::Arc<[crate::world_objects::RtMeshTriangle]> =
+            vec![test_page_triangle(3.0), test_page_triangle(8.0)].into();
+        let mut cache = PageGeometryCache::with_capacity(8);
+
+        assert!(cache.cached_bounds_xz(&source).is_none());
+        let (converted, hit) = cache.get_or_convert(std::sync::Arc::clone(&source));
+        assert!(!hit);
+        assert_eq!(
+            cache.cached_bounds_xz(&source),
+            Some([3.0, 9.0, 0.0, 0.0])
+        );
+
+        // A bounds lookup is also an LRU use, so it keeps the page resident.
+        let (again, hit) = cache.get_or_convert(source);
+        assert!(hit);
+        assert!(std::sync::Arc::ptr_eq(
+            &converted.expect("first conversion"),
+            &again.expect("cached conversion")
+        ));
+    }
+
+    #[test]
     fn page_geometry_cache_evicts_least_recently_used_pages_within_budget() {
         let page_a: std::sync::Arc<[crate::world_objects::RtMeshTriangle]> =
             vec![test_page_triangle(1.0)].into();
