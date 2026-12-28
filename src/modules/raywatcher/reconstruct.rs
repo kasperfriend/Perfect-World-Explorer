@@ -2130,7 +2130,7 @@ mod dlss_rr {
 
             let prep = PrepPipeline::new(
                 &device,
-                std::sync::Arc::new(super::DlssRrPrepPipelines::new(&device)),
+                std::sync::Arc::new(super::super::DlssRrPrepPipelines::new(&device)),
             );
             let sampled = wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST;
             let grid_colour = texture(
