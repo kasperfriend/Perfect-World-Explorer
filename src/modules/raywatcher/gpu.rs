@@ -4170,7 +4170,7 @@ impl SceneBuffers {
             device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("raywatcher bvh"),
                 contents: bytemuck::cast_slice(node_slice),
-                usage: wgpu::BufferUsages::STORAGE,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
             }),
             crate::mem_stats::Category::Other,
         );
@@ -4178,7 +4178,7 @@ impl SceneBuffers {
             device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("raywatcher order"),
                 contents: bytemuck::cast_slice(ord_slice),
-                usage: wgpu::BufferUsages::STORAGE,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
             }),
             crate::mem_stats::Category::Other,
         );
@@ -4186,7 +4186,7 @@ impl SceneBuffers {
             device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("raywatcher materials"),
                 contents: bytemuck::cast_slice(mat_slice),
-                usage: wgpu::BufferUsages::STORAGE,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
             }),
             crate::mem_stats::Category::Other,
         );
