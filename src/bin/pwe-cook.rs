@@ -7,6 +7,8 @@
 
 #[path = "../cooked_archive.rs"]
 mod cooked_archive;
+#[path = "../direct_storage.rs"]
+mod direct_storage;
 
 use std::{
     env, fs,

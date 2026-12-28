@@ -2,8 +2,16 @@
 #[path = "../angelica_pck.rs"]
 #[allow(dead_code)]
 mod angelica_pck;
+#[path = "../app_paths.rs"]
+mod app_paths;
+#[path = "../asset_disk_cache.rs"]
+mod asset_disk_cache;
 #[path = "../bmd.rs"]
 mod bmd;
+#[path = "../cooked_archive.rs"]
+mod cooked_archive;
+#[path = "../direct_storage.rs"]
+mod direct_storage;
 #[path = "../objects.rs"]
 mod objects;
 #[path = "../pck.rs"]

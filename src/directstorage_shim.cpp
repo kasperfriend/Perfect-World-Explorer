@@ -1,6 +1,9 @@
 // Thin, optional bridge to Microsoft's DirectStorage system-memory queue.
 // SDK headers/runtime are supplied by the developer, not redistributed here.
 #define WIN32_LEAN_AND_MEAN
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
 #include <windows.h>
 #include <d3d12.h>
 #include <dstorage.h>
@@ -32,6 +35,13 @@ ID3D12Device* g_d3d12_device = nullptr;
 IDStorageQueue1* g_gpu_queue = nullptr;
 HANDLE g_gpu_event = nullptr;
 
+unsigned int chosen_queue_capacity() {
+    return std::max(
+        static_cast<unsigned int>(DSTORAGE_MIN_QUEUE_CAPACITY),
+        std::min(static_cast<unsigned int>(DSTORAGE_MAX_QUEUE_CAPACITY),
+                 PWE_TARGET_QUEUE_CAPACITY));
+}
+
 bool ensure_gpu_queue(IDStorageFactory* factory) {
     if (g_gpu_queue && g_gpu_event) return true;
     if (!g_d3d12_device || !factory) return false;
@@ -58,13 +68,6 @@ bool ensure_gpu_queue(IDStorageFactory* factory) {
         return false;
     }
     return true;
-}
-
-unsigned int chosen_queue_capacity() {
-    return std::max(
-        static_cast<unsigned int>(DSTORAGE_MIN_QUEUE_CAPACITY),
-        std::min(static_cast<unsigned int>(DSTORAGE_MAX_QUEUE_CAPACITY),
-                 PWE_TARGET_QUEUE_CAPACITY));
 }
 
 bool initialize_factory() {
