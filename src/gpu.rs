@@ -10817,11 +10817,37 @@ pub fn run(
             }
             Err(error) => Err(error),
         };
-    let mut world_rx: Option<std::sync::mpsc::Receiver<crate::world_objects::Message>> = None;
-    let mut world_cancel: Option<Arc<std::sync::atomic::AtomicBool>> = None;
-    let mut world_enabled = false;
-    let mut world_started_at: Option<std::time::Instant> = None;
-    let mut world_status = String::from("Off");
+    // Kick off whole-world object building before entering the render loop so
+    // the first frame presents terrain progressively while pages stream in.
+    let (mut world_rx, mut world_cancel, mut world_enabled, mut world_started_at, mut world_status) =
+        if settings.whole_world
+            && !settings.detail.terrain_cutoff
+            && !renderer.detail.terrain_cutoff
+        {
+            crate::mem_stats::report("world-load-start");
+            let (tx, rx) = std::sync::mpsc::sync_channel(if crate::objects::unbounded_textures() {
+                16
+            } else {
+                4
+            });
+            let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let c = cancel.clone();
+            let root = whole_element.clone();
+            let ornaments = whole_ornaments.clone();
+            std::thread::Builder::new()
+                .name("whole-world-objects".into())
+                .spawn(move || crate::world_objects::build(root, ornaments, tx, c))
+                .expect("world preload thread");
+            (
+                Some(rx),
+                Some(cancel),
+                true,
+                Some(std::time::Instant::now()),
+                String::from("Loading world objects..."),
+            )
+        } else {
+            (None, None, false, None, String::from("Off"))
+        };
     let mut world_last_log_at = std::time::Instant::now();
     let mut world_last_logged_pages = 0usize;
     let world_upload_budget_setting = std::env::var("PW_WORLD_UPLOAD_BUDGET_MS").ok();

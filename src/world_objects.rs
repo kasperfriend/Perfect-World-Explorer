@@ -2007,132 +2007,99 @@ fn run(
                 build_err = Some(err);
                 break;
             }
-            for &id in ids {
-                if cancel.load(Ordering::Relaxed) {
-                    build_cancelled = true;
-                    break;
-                }
-                let Some(model) = objects.get(id) else {
-                    names_not_resolved += 1;
-                    continue;
-                };
-                let mut model_emitted_mesh = false;
-                // EC-BSD record +36 low bytes, recovered at 0x489f0b/0x489f12.
-                // Keep the flags with every index range so a hidden placement is
-                // never submitted just because its page is resident.
-                let visibility = Visibility::from_extra(objects.ornaments[id].extra);
-                let mut model_mesh_signatures = Vec::new();
-                let z = basis(model.direction);
-                let y = basis(model.up);
-                let x = y.cross(z).normalize_or_zero();
-                for (mesh_index, mesh) in model.meshes.iter().enumerate() {
-                    if mesh.texture_lossy_gbk || mesh.name_lossy_gbk {
-                        lossy_gbk_names += 1;
+            // Double-buffer: kick off read-only BMD prefetch for the next batch
+            // on a sibling thread while this batch packs atlases & emits pages.
+            let next_start = end;
+            let next_end = (next_start + batch_size).min(limit);
+            let prefetch_ids = if next_start < next_end && !cancel.load(Ordering::Relaxed) {
+                Some(&order[next_start..next_end])
+            } else {
+                None
+            };
+            let objects_ref = &objects;
+            std::thread::scope(|pf_scope| {
+                let _prefetch_task = prefetch_ids.map(|next_ids| {
+                    pf_scope.spawn(move || objects_ref.prefetch_bmd_batch(next_ids))
+                });
+                for &id in ids {
+                    if cancel.load(Ordering::Relaxed) {
+                        build_cancelled = true;
+                        break;
                     }
-                    if crate::bmd::colour_log_enabled() {
-                        crate::diag!(
-                            SceneOrnaments,
-                            "{}",
-                            mesh.colour_log_line(&objects.ornaments[id].path, mesh_index)
-                        );
-                    }
-                    // Stage, culling and alpha state come from the single recovered
-                    // table, not from per-asset guesses.
-                    let mut kind = match crate::bmd_baked::classify(
-                        mesh.version,
-                        !mesh.texture.trim().is_empty(),
-                        mesh.material.as_ref().is_some_and(|m| m.two_sided),
-                    ) {
-                        Ok(state) => state.kind,
-                        Err(e) => {
-                            // Refuse this mesh by version and keep loading the rest
-                            // of the world's buildings instead of aborting the
-                            // entire preload on a single v2/v3 mesh.
-                            refused_mesh_messages
-                                .push(format!("unsupported baked mesh {}: {e}", mesh.name));
-                            continue;
-                        }
+                    let Some(model) = objects.get(id) else {
+                        names_not_resolved += 1;
+                        continue;
                     };
-                    model_emitted_mesh = true;
-                    if geometry_survey {
-                        let signature = mesh_geometry_signature(mesh);
-                        let entry = mesh_reuse.entry(signature).or_insert((
-                            0,
-                            mesh.vertices.len(),
-                            mesh.indices.len(),
-                        ));
-                        entry.0 += 1;
-                        model_mesh_signatures.push(signature);
-                    }
-                    if crate::objects::SdrUvAnim::from_texture_path(&mesh.texture)
-                        .is_some_and(|a| a.tc_scroll[1] < 0.0)
-                    {
-                        kind += 0.02;
-                    }
-                    // Content-keyed slot sharing (P3.08 cross-name dedup):
-                    // references with identical pixels collapse onto one atlas
-                    // slot regardless of how many names point at them.
-                    let key = objects
-                        .texture_key(&mesh.texture)
-                        .map(TextureKey::Content)
-                        .unwrap_or(TextureKey::Missing);
-                    let tex = if let Some(t) = objects.texture(&mesh.texture) {
-                        t
-                    } else {
-                        skipped += 1;
-                        &fallback
-                    };
-                    if page.vertices.len() + mesh.vertices.len() > max_vertices
-                        && !page.indices.is_empty()
-                    {
-                        let finished = std::mem::replace(&mut page, Builder::new());
-                        atlas_pages += 1;
-                        atlas_bytes += atlas_mip_bytes(finished.used_height);
-                        remember_atlas(&finished, pages, &mut shared_slots);
-                        pages += 1;
-                        if !enqueue(finished, id) {
-                            build_cancelled = true;
-                            break;
+                    let mut model_emitted_mesh = false;
+                    // EC-BSD record +36 low bytes, recovered at 0x489f0b/0x489f12.
+                    // Keep the flags with every index range so a hidden placement is
+                    // never submitted just because its page is resident.
+                    let visibility = Visibility::from_extra(objects.ornaments[id].extra);
+                    let mut model_mesh_signatures = Vec::new();
+                    let z = basis(model.direction);
+                    let y = basis(model.up);
+                    let x = y.cross(z).normalize_or_zero();
+                    for (mesh_index, mesh) in model.meshes.iter().enumerate() {
+                        if mesh.texture_lossy_gbk || mesh.name_lossy_gbk {
+                            lossy_gbk_names += 1;
                         }
-                    }
-                    let (page, slot) = if let Some(shared) = shared_slots.get(&key).copied() {
-                        // The atlas pixels already live on the earlier source page;
-                        // this placement adds geometry but no second atlas tile.
-                        tile_dedup_stats.duplicate_tiles += 1;
-                        tile_dedup_stats.rgba_mip_bytes_saved = tile_dedup_stats
-                            .rgba_mip_bytes_saved
-                            .saturating_add(atlas_tile_mip_bytes(shared.slot.w, shared.slot.h));
-                        let target = shared_geometry
-                            .entry(shared.source)
-                            .or_insert_with(|| Builder::shared(shared.source, shared.height));
-                        if target.vertices.len() + mesh.vertices.len() > max_vertices
-                            && !target.indices.is_empty()
-                        {
-                            let ready = std::mem::replace(
-                                target,
-                                Builder::shared(shared.source, shared.height),
+                        if crate::bmd::colour_log_enabled() {
+                            crate::diag!(
+                                SceneOrnaments,
+                                "{}",
+                                mesh.colour_log_line(&objects.ornaments[id].path, mesh_index)
                             );
-                            pages += 1;
-                            if !enqueue(ready, id) {
-                                build_cancelled = true;
-                                break;
-                            }
                         }
-                        (target, shared.slot)
-                    } else {
-                        let (slot, turned) = match allocate_slot_impl(
-                            &mut page,
-                            key,
-                            tex,
-                            Some(&mut tile_dedup_stats),
+                        // Stage, culling and alpha state come from the single recovered
+                        // table, not from per-asset guesses.
+                        let mut kind = match crate::bmd_baked::classify(
+                            mesh.version,
+                            !mesh.texture.trim().is_empty(),
+                            mesh.material.as_ref().is_some_and(|m| m.two_sided),
                         ) {
-                            Ok(value) => value,
-                            Err(err) => {
-                                build_err = Some(err);
-                                break;
+                            Ok(state) => state.kind,
+                            Err(e) => {
+                                // Refuse this mesh by version and keep loading the rest
+                                // of the world's buildings instead of aborting the
+                                // entire preload on a single v2/v3 mesh.
+                                refused_mesh_messages
+                                    .push(format!("unsupported baked mesh {}: {e}", mesh.name));
+                                continue;
                             }
                         };
-                        if let Some(finished) = turned {
+                        model_emitted_mesh = true;
+                        if geometry_survey {
+                            let signature = mesh_geometry_signature(mesh);
+                            let entry = mesh_reuse.entry(signature).or_insert((
+                                0,
+                                mesh.vertices.len(),
+                                mesh.indices.len(),
+                            ));
+                            entry.0 += 1;
+                            model_mesh_signatures.push(signature);
+                        }
+                        if crate::objects::SdrUvAnim::from_texture_path(&mesh.texture)
+                            .is_some_and(|a| a.tc_scroll[1] < 0.0)
+                        {
+                            kind += 0.02;
+                        }
+                        // Content-keyed slot sharing (P3.08 cross-name dedup):
+                        // references with identical pixels collapse onto one atlas
+                        // slot regardless of how many names point at them.
+                        let key = objects
+                            .texture_key(&mesh.texture)
+                            .map(TextureKey::Content)
+                            .unwrap_or(TextureKey::Missing);
+                        let tex = if let Some(t) = objects.texture(&mesh.texture) {
+                            t
+                        } else {
+                            skipped += 1;
+                            &fallback
+                        };
+                        if page.vertices.len() + mesh.vertices.len() > max_vertices
+                            && !page.indices.is_empty()
+                        {
+                            let finished = std::mem::replace(&mut page, Builder::new());
                             atlas_pages += 1;
                             atlas_bytes += atlas_mip_bytes(finished.used_height);
                             remember_atlas(&finished, pages, &mut shared_slots);
@@ -2142,53 +2109,101 @@ fn run(
                                 break;
                             }
                         }
-                        (&mut page, slot)
-                    };
-                    let base = page.vertices.len() as u32;
-                    let range_start = page.indices.len() as u32;
-                    let ox = slot.x as f32 / SIDE as f32;
-                    let oy = slot.y as f32 / SIDE as f32;
-                    let sx = slot.w as f32 / SIDE as f32;
-                    let sy = slot.h as f32 / SIDE as f32;
-                    for v in &mesh.vertices {
-                        let pos = Vec3::from_array(model.position)
-                            + x * (v.position[0] * model.scale[0])
-                            + y * (v.position[1] * model.scale[1])
-                            + z * (v.position[2] * model.scale[2]);
-                        let normal = (x * v.normal[0] + y * v.normal[1] + z * v.normal[2])
-                            .normalize_or_zero();
-                        page.vertices.push(Vertex {
-                            pos: pos.to_array(),
-                            normal: normal.to_array(),
-                            uv: [ox + v.uv[0] * sx, oy + v.uv[1] * sy],
-                            color: [ox, oy, sx, sy],
-                            kind,
-                            diffuse: v.day_diffuse,
-                            night_diffuse: v.night_diffuse,
-                        });
+                        let (page, slot) = if let Some(shared) = shared_slots.get(&key).copied() {
+                            // The atlas pixels already live on the earlier source page;
+                            // this placement adds geometry but no second atlas tile.
+                            tile_dedup_stats.duplicate_tiles += 1;
+                            tile_dedup_stats.rgba_mip_bytes_saved = tile_dedup_stats
+                                .rgba_mip_bytes_saved
+                                .saturating_add(atlas_tile_mip_bytes(shared.slot.w, shared.slot.h));
+                            let target = shared_geometry
+                                .entry(shared.source)
+                                .or_insert_with(|| Builder::shared(shared.source, shared.height));
+                            if target.vertices.len() + mesh.vertices.len() > max_vertices
+                                && !target.indices.is_empty()
+                            {
+                                let ready = std::mem::replace(
+                                    target,
+                                    Builder::shared(shared.source, shared.height),
+                                );
+                                pages += 1;
+                                if !enqueue(ready, id) {
+                                    build_cancelled = true;
+                                    break;
+                                }
+                            }
+                            (target, shared.slot)
+                        } else {
+                            let (slot, turned) = match allocate_slot_impl(
+                                &mut page,
+                                key,
+                                tex,
+                                Some(&mut tile_dedup_stats),
+                            ) {
+                                Ok(value) => value,
+                                Err(err) => {
+                                    build_err = Some(err);
+                                    break;
+                                }
+                            };
+                            if let Some(finished) = turned {
+                                atlas_pages += 1;
+                                atlas_bytes += atlas_mip_bytes(finished.used_height);
+                                remember_atlas(&finished, pages, &mut shared_slots);
+                                pages += 1;
+                                if !enqueue(finished, id) {
+                                    build_cancelled = true;
+                                    break;
+                                }
+                            }
+                            (&mut page, slot)
+                        };
+                        let base = page.vertices.len() as u32;
+                        let range_start = page.indices.len() as u32;
+                        let ox = slot.x as f32 / SIDE as f32;
+                        let oy = slot.y as f32 / SIDE as f32;
+                        let sx = slot.w as f32 / SIDE as f32;
+                        let sy = slot.h as f32 / SIDE as f32;
+                        for v in &mesh.vertices {
+                            let pos = Vec3::from_array(model.position)
+                                + x * (v.position[0] * model.scale[0])
+                                + y * (v.position[1] * model.scale[1])
+                                + z * (v.position[2] * model.scale[2]);
+                            let normal = (x * v.normal[0] + y * v.normal[1] + z * v.normal[2])
+                                .normalize_or_zero();
+                            page.vertices.push(Vertex {
+                                pos: pos.to_array(),
+                                normal: normal.to_array(),
+                                uv: [ox + v.uv[0] * sx, oy + v.uv[1] * sy],
+                                color: [ox, oy, sx, sy],
+                                kind,
+                                diffuse: v.day_diffuse,
+                                night_diffuse: v.night_diffuse,
+                            });
+                        }
+                        page.indices
+                            .extend(mesh.indices.iter().map(|&n| base + n as u32));
+                        let range_end = page.indices.len() as u32;
+                        if range_end > range_start {
+                            page.placements.push(PlacementRange {
+                                start: range_start,
+                                end: range_end,
+                                export_id: objects.ornaments[id].export_id,
+                                order: ((id as u64) << 32) | mesh_index as u64,
+                                visibility,
+                            });
+                        }
                     }
-                    page.indices
-                        .extend(mesh.indices.iter().map(|&n| base + n as u32));
-                    let range_end = page.indices.len() as u32;
-                    if range_end > range_start {
-                        page.placements.push(PlacementRange {
-                            start: range_start,
-                            end: range_end,
-                            export_id: objects.ornaments[id].export_id,
-                            order: ((id as u64) << 32) | mesh_index as u64,
-                            visibility,
-                        });
+                    if model_emitted_mesh {
+                        drawn_placements += 1;
+                        if geometry_survey {
+                            *model_reuse
+                                .entry(model_geometry_signature(&model_mesh_signatures))
+                                .or_insert(0) += 1;
+                        }
                     }
                 }
-                if model_emitted_mesh {
-                    drawn_placements += 1;
-                    if geometry_survey {
-                        *model_reuse
-                            .entry(model_geometry_signature(&model_mesh_signatures))
-                            .or_insert(0) += 1;
-                    }
-                }
-            }
+            });
             if build_cancelled || build_err.is_some() {
                 break;
             }

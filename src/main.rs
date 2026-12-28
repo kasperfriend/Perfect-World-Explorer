@@ -35,8 +35,10 @@ fn read_string(b: &[u8], pos: &mut usize) -> Result<String, String> {
 mod angelica_pck;
 mod animation;
 mod app_paths;
+mod asset_disk_cache;
 mod bmd;
 mod bmd_baked;
+mod cooked_archive;
 // The folder scan is filesystem + byte reading only, so `--diagnose-client`
 // works on any host with a client staged. It does read `pck`/`angelica_pck`,
 // and those are Windows-only in this binary, so the module follows them; the
@@ -153,6 +155,7 @@ mod scene;
 #[allow(dead_code)]
 mod scene_lights;
 mod scenery_bc;
+mod scenery_bc_gpu;
 mod scenery_visibility;
 mod shore_gpu;
 mod simple_water_gpu;

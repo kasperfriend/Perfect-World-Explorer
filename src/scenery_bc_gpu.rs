@@ -1,0 +1,234 @@
+//! GPU compute BC1/BC3 encoder backed by `src/shaders/bc_encode.wgsl`.
+//!
+//! Offloads scenery atlas block compression onto the GPU compute queue whenever
+//! a `wgpu::Device` is active, keeping `src/scenery_bc.rs` as the CPU fallback
+//! for offline cache builds and headless tests.
+
+use bytemuck::{Pod, Zeroable};
+
+pub const BC_ENCODE_WGSL: &str = include_str!("shaders/bc_encode.wgsl");
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GpuBcFormat {
+    Bc1,
+    Bc1Punch,
+    Bc3,
+}
+
+impl GpuBcFormat {
+    pub fn bytes_per_block(self) -> u64 {
+        match self {
+            Self::Bc1 | Self::Bc1Punch => 8,
+            Self::Bc3 => 16,
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct Params {
+    width: u32,
+    height: u32,
+    blocks_x: u32,
+    punch_alpha: u32,
+}
+
+#[allow(dead_code)]
+pub struct GpuBcEncoder {
+    bind_group_layout: wgpu::BindGroupLayout,
+    bc1_pipeline: wgpu::ComputePipeline,
+    bc3_pipeline: wgpu::ComputePipeline,
+}
+
+#[allow(dead_code)]
+impl GpuBcEncoder {
+    pub fn new(device: &wgpu::Device) -> Self {
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("scenery-bc-encode-wgsl"),
+            source: wgpu::ShaderSource::Wgsl(BC_ENCODE_WGSL.into()),
+        });
+        let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("scenery-bc-encode-bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: false },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+            ],
+        });
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("scenery-bc-encode-pl"),
+            bind_group_layouts: &[Some(&bind_group_layout)],
+            immediate_size: 0,
+        });
+        let bc1_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("scenery-bc1-encode"),
+            layout: Some(&pipeline_layout),
+            module: &shader,
+            entry_point: Some("encode_bc1_main"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
+        let bc3_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("scenery-bc3-encode"),
+            layout: Some(&pipeline_layout),
+            module: &shader,
+            entry_point: Some("encode_bc3_main"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
+        Self {
+            bind_group_layout,
+            bc1_pipeline,
+            bc3_pipeline,
+        }
+    }
+
+    /// Dispatch GPU BC compression for one RGBA8 mip level and return the
+    /// encoded output storage buffer (ready for `copy_buffer_to_texture` or readback).
+    pub fn encode_to_buffer(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        width: u32,
+        height: u32,
+        rgba: &[u8],
+        format: GpuBcFormat,
+    ) -> Result<(wgpu::Buffer, u64), String> {
+        let expected = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|n| n.checked_mul(4))
+            .ok_or_else(|| "image dimensions overflow".to_string())?;
+        if rgba.len() != expected || width == 0 || height == 0 {
+            return Err(format!(
+                "invalid RGBA input for GPU BC encode: {}x{}, {} bytes (expected {})",
+                width,
+                height,
+                rgba.len(),
+                expected
+            ));
+        }
+        let blocks_x = width.div_ceil(4);
+        let blocks_y = height.div_ceil(4);
+        let out_bytes = (blocks_x as u64) * (blocks_y as u64) * format.bytes_per_block();
+        let params = Params {
+            width,
+            height,
+            blocks_x,
+            punch_alpha: u32::from(matches!(format, GpuBcFormat::Bc1Punch)),
+        };
+
+        let params_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("scenery-bc-params"),
+            size: std::mem::size_of::<Params>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        queue.write_buffer(&params_buf, 0, bytemuck::bytes_of(&params));
+
+        let src_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("scenery-bc-src"),
+            size: rgba.len() as u64,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        queue.write_buffer(&src_buf, 0, rgba);
+
+        let dst_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("scenery-bc-dst"),
+            size: out_bytes,
+            usage: wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_SRC
+                | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
+        let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("scenery-bc-bg"),
+            layout: &self.bind_group_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: params_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: src_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: dst_buf.as_entire_binding(),
+                },
+            ],
+        });
+
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("scenery-bc-encode-cmd"),
+        });
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("scenery-bc-encode-pass"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(match format {
+                GpuBcFormat::Bc1 | GpuBcFormat::Bc1Punch => &self.bc1_pipeline,
+                GpuBcFormat::Bc3 => &self.bc3_pipeline,
+            });
+            pass.set_bind_group(0, &bg, &[]);
+            pass.dispatch_workgroups(blocks_x.div_ceil(8), blocks_y.div_ceil(8), 1);
+        }
+        queue.submit(Some(encoder.finish()));
+        Ok((dst_buf, out_bytes))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bc_encode_wgsl_parses_and_validates_with_naga() {
+        let module =
+            naga::front::wgsl::parse_str(BC_ENCODE_WGSL).expect("bc_encode.wgsl must parse");
+        let mut validator = naga::valid::Validator::new(
+            naga::valid::ValidationFlags::all(),
+            naga::valid::Capabilities::all(),
+        );
+        validator
+            .validate(&module)
+            .expect("bc_encode.wgsl must pass naga validation");
+        let entry_names: Vec<&str> = module
+            .entry_points
+            .iter()
+            .map(|ep| ep.name.as_str())
+            .collect();
+        assert!(entry_names.contains(&"encode_bc1_main"));
+        assert!(entry_names.contains(&"encode_bc3_main"));
+    }
+}

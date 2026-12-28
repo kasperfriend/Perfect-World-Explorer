@@ -2,6 +2,7 @@
 // SDK headers/runtime are supplied by the developer, not redistributed here.
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <d3d12.h>
 #include <dstorage.h>
 #include <algorithm>
 #include <string>
@@ -23,6 +24,41 @@ std::wstring g_sdk_runtime_directory;
 // repeated OpenFile/Release kernel transitions on every archive batch read.
 SRWLOCK g_file_cache_lock = SRWLOCK_INIT;
 std::unordered_map<std::wstring, IDStorageFile*> g_file_cache;
+
+// Optional DX12 ID3D12Device-backed queue for direct-to-VRAM GPU decompression
+// of cooked GDeflate / Zstd payloads.
+SRWLOCK g_gpu_queue_lock = SRWLOCK_INIT;
+ID3D12Device* g_d3d12_device = nullptr;
+IDStorageQueue1* g_gpu_queue = nullptr;
+HANDLE g_gpu_event = nullptr;
+
+bool ensure_gpu_queue(IDStorageFactory* factory) {
+    if (g_gpu_queue && g_gpu_event) return true;
+    if (!g_d3d12_device || !factory) return false;
+    DSTORAGE_QUEUE_DESC desc{};
+    desc.SourceType = DSTORAGE_REQUEST_SOURCE_FILE;
+    desc.Capacity = static_cast<UINT16>(chosen_queue_capacity());
+    desc.Priority = DSTORAGE_PRIORITY_HIGH;
+    desc.Device = g_d3d12_device;
+    desc.Name = "Perfect World Explorer GPU decompression queue";
+    if (FAILED(factory->CreateQueue(&desc, __uuidof(IDStorageQueue1),
+                                    reinterpret_cast<void**>(&g_gpu_queue)))) {
+        desc.Capacity = DSTORAGE_MIN_QUEUE_CAPACITY;
+        desc.Priority = DSTORAGE_PRIORITY_NORMAL;
+        if (FAILED(factory->CreateQueue(&desc, __uuidof(IDStorageQueue1),
+                                        reinterpret_cast<void**>(&g_gpu_queue)))) {
+            g_gpu_queue = nullptr;
+            return false;
+        }
+    }
+    g_gpu_event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    if (!g_gpu_event) {
+        g_gpu_queue->Release();
+        g_gpu_queue = nullptr;
+        return false;
+    }
+    return true;
+}
 
 unsigned int chosen_queue_capacity() {
     return std::max(
@@ -231,6 +267,100 @@ extern "C" __declspec(dllexport) int __cdecl pwe_dstorage_read_batch(
     }
     file->Release();
     return succeeded ? 1 : 0;
+}
+
+extern "C" __declspec(dllexport) void __cdecl pwe_dstorage_set_d3d12_device(
+    void* d3d12_device) {
+    AcquireSRWLockExclusive(&g_gpu_queue_lock);
+    auto* dev = reinterpret_cast<ID3D12Device*>(d3d12_device);
+    if (dev != g_d3d12_device) {
+        if (g_gpu_queue) {
+            g_gpu_queue->Release();
+            g_gpu_queue = nullptr;
+        }
+        if (g_gpu_event) {
+            CloseHandle(g_gpu_event);
+            g_gpu_event = nullptr;
+        }
+        if (g_d3d12_device) {
+            g_d3d12_device->Release();
+            g_d3d12_device = nullptr;
+        }
+        if (dev) {
+            dev->AddRef();
+            g_d3d12_device = dev;
+        }
+    }
+    ReleaseSRWLockExclusive(&g_gpu_queue_lock);
+}
+
+extern "C" __declspec(dllexport) int __cdecl pwe_dstorage_gpu_queue_ready() {
+    AcquireSRWLockExclusive(&g_gpu_queue_lock);
+    IDStorageFactory* factory = get_factory();
+    const bool ready = ensure_gpu_queue(factory);
+    ReleaseSRWLockExclusive(&g_gpu_queue_lock);
+    return ready ? 1 : 0;
+}
+
+extern "C" __declspec(dllexport) int __cdecl pwe_dstorage_read_to_d3d12_buffer(
+    const wchar_t* path,
+    unsigned long long offset,
+    unsigned int compressed_size,
+    unsigned int uncompressed_size,
+    unsigned int compression_format,
+    void* dst_resource,
+    unsigned long long dst_offset) {
+    if (!path || !dst_resource || compressed_size == 0 || uncompressed_size == 0) return 0;
+
+    AcquireSRWLockExclusive(&g_gpu_queue_lock);
+    IDStorageFactory* factory = get_factory();
+    if (!ensure_gpu_queue(factory)) {
+        ReleaseSRWLockExclusive(&g_gpu_queue_lock);
+        return 0;
+    }
+    IDStorageFile* file = acquire_file(factory, path);
+    if (!file) {
+        ReleaseSRWLockExclusive(&g_gpu_queue_lock);
+        return 0;
+    }
+
+    DSTORAGE_REQUEST request{};
+    request.Options.SourceType = DSTORAGE_REQUEST_SOURCE_FILE;
+    request.Options.DestinationType = DSTORAGE_REQUEST_DESTINATION_BUFFER;
+    if (compression_format == 1) {
+        request.Options.CompressionFormat = DSTORAGE_COMPRESSION_FORMAT_GDEFLATE;
+    } else if (compression_format == 2) {
+#ifdef DSTORAGE_COMPRESSION_FORMAT_ZSTD
+        request.Options.CompressionFormat = DSTORAGE_COMPRESSION_FORMAT_ZSTD;
+#else
+        file->Release();
+        ReleaseSRWLockExclusive(&g_gpu_queue_lock);
+        return 0;
+#endif
+    } else {
+        request.Options.CompressionFormat = DSTORAGE_COMPRESSION_FORMAT_NONE;
+    }
+    request.Source.File.Source = file;
+    request.Source.File.Offset = offset;
+    request.Source.File.Size = compressed_size;
+    request.Destination.Buffer.Resource = reinterpret_cast<ID3D12Resource*>(dst_resource);
+    request.Destination.Buffer.Offset = dst_offset;
+    request.Destination.Buffer.Size = uncompressed_size;
+    request.UncompressedSize = uncompressed_size;
+
+    g_gpu_queue->EnqueueRequest(&request);
+    g_gpu_queue->EnqueueSetEvent(g_gpu_event);
+    g_gpu_queue->Submit();
+    const bool completed = WaitForSingleObject(g_gpu_event, INFINITE) == WAIT_OBJECT_0;
+    bool ok = false;
+    if (completed) {
+        DSTORAGE_ERROR_RECORD errors{};
+        g_gpu_queue->RetrieveErrorRecord(&errors);
+        ok = errors.FailureCount == 0;
+    }
+    file->Release();
+    ReleaseSRWLockExclusive(&g_gpu_queue_lock);
+    return ok ? 1 : 0;
 }
 
 extern "C" __declspec(dllexport) int __cdecl pwe_dstorage_read(

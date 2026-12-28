@@ -822,6 +822,70 @@ impl Objects {
         self.load_ids(&ids)?;
         Ok(ids)
     }
+    /// Read-only prefetch of the next batch's BMDs into the shared in-memory
+    /// and persistent disk caches so the next `load_ids` call hits warm memory.
+    pub fn prefetch_bmd_batch(&self, ids: &[usize]) {
+        let (Some(litfile), Some(namespace)) =
+            (self.litfile.as_ref(), self.model_cache_namespace.as_deref())
+        else {
+            return;
+        };
+        if self.lit_archive_error.is_some() {
+            return;
+        }
+        let mut to_load: Vec<(String, pck::Entry)> = Vec::new();
+        let mut seen = HashSet::new();
+        for &i in ids {
+            let Some(name) = self.model_names.get(i) else {
+                continue;
+            };
+            if self.unavailable_models.contains(name)
+                || self.models.contains_key(name)
+                || !seen.insert(name.clone())
+            {
+                continue;
+            }
+            let key = format!("{namespace}|{name}");
+            if parsed_model_cache_get(&key).is_some() {
+                continue;
+            }
+            if let Some(disk_model) = crate::asset_disk_cache::load_model(&key) {
+                parsed_model_cache_insert(key, Arc::new(disk_model));
+                continue;
+            }
+            let Ok(entry_key) = litmodel_entry_key(
+                name,
+                &self.litmodel_map_id,
+                &self.litentry_names,
+                &self.litbasenames,
+            ) else {
+                continue;
+            };
+            if let Some(entry) = self.litentries.get(&entry_key) {
+                to_load.push((name.clone(), entry.clone()));
+            }
+        }
+        if to_load.is_empty() {
+            return;
+        }
+        let parts = litfile.parts();
+        let layout = litfile.package().layout();
+        crate::pck::with_serial_inflate(|| {
+            for batch in to_load.chunks(64) {
+                let entries: Vec<&pck::Entry> = batch.iter().map(|(_, entry)| entry).collect();
+                if let Ok(data_list) = pck::read_entries_in(parts, layout, &entries) {
+                    for ((name, _), data) in batch.iter().zip(data_list) {
+                        if let Ok(model) = bmd::Model::parse(&data) {
+                            let key = format!("{namespace}|{name}");
+                            crate::asset_disk_cache::store_model(&key, &model);
+                            parsed_model_cache_insert(key, Arc::new(model));
+                        }
+                    }
+                }
+            }
+        });
+    }
+
     /// Loads a small explicit batch for the independent world preload worker.
     pub fn load_ids(&mut self, ids: &[usize]) -> Result<(), String> {
         let mut active = HashSet::with_capacity(ids.len());
@@ -890,10 +954,15 @@ impl Objects {
                 let key = format!("{namespace}|{name}");
                 if let Some(model) = parsed_model_cache_get(&key) {
                     self.models.insert(name.clone(), model);
-                    false
-                } else {
-                    true
+                    return false;
                 }
+                if let Some(disk_model) = crate::asset_disk_cache::load_model(&key) {
+                    let model = Arc::new(disk_model);
+                    parsed_model_cache_insert(key, Arc::clone(&model));
+                    self.models.insert(name.clone(), model);
+                    return false;
+                }
+                true
             });
         }
         if !missing_models.is_empty() {
@@ -969,6 +1038,7 @@ impl Objects {
                             let model = Arc::new(model);
                             if let Some(namespace) = self.model_cache_namespace.as_deref() {
                                 let key = format!("{namespace}|{name}");
+                                crate::asset_disk_cache::store_model(&key, &model);
                                 parsed_model_cache_insert(key, Arc::clone(&model));
                             }
                             self.models.insert(name, model);
