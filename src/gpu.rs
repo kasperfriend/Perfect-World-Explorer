@@ -3444,6 +3444,9 @@ struct Renderer {
     visible_water_batches: Vec<WaterBatch>,
     started: Instant,
     wind_last: Instant,
+    /// Accumulated simulation time excludes pauses in Photographer.
+    simulation_elapsed: f64,
+    simulation_last: Instant,
     /// Snapshot computed once by `render()`; secondary views reuse it.
     frame: FrameSnapshot,
     /// This second's frame CPU samples, reported on the `TimingFrame` channel.
@@ -4576,6 +4579,8 @@ impl Renderer {
             water_batches: m.water_batches,
             visible_water_batches: Vec::new(),
             started: Instant::now(),
+            simulation_elapsed: 0.0,
+            simulation_last: Instant::now(),
             frame: FrameSnapshot::default(),
             frame_budget: FrameBudget::default(),
             scene_passes: 1,
@@ -4731,10 +4736,16 @@ impl Renderer {
     }
     fn begin_frame(&mut self, camera: &Camera, w: u32, h: u32) -> FrameSnapshot {
         let now = Instant::now();
-        let dt = now.duration_since(self.wind_last).as_secs_f32();
+        let wall_dt = now.duration_since(self.wind_last).as_secs_f32();
+        let dt = if camera.logic_delta_ms > 0 { wall_dt } else { 0.0 };
         self.grass_wind_state.update(dt);
         self.wind_last = now;
+        if camera.logic_delta_ms > 0 {
+            self.simulation_elapsed += now.duration_since(self.simulation_last).as_secs_f64();
+        }
+        self.simulation_last = now;
         self.post.set_sharpen(camera.sharpen);
+        self.post.set_photographer_filter(camera.photo_filter, camera.photo_filter_strength);
         self.world_glow.select(
             camera.bloom,
             crate::environment::daylight(camera.time_of_day),
@@ -4759,8 +4770,8 @@ impl Renderer {
             self.world_glow.brightness_fade(),
             camera.bloom_opacity_fade,
         );
-        let elapsed = self.started.elapsed().as_secs_f32();
-        let elapsed64 = self.started.elapsed().as_secs_f64();
+        let elapsed = self.simulation_elapsed as f32;
+        let elapsed64 = self.simulation_elapsed;
         let direction = camera.direction();
         let daylight = crate::environment::daylight(camera.time_of_day);
         let angle = (camera.time_of_day - 6.0) * std::f32::consts::PI / 12.0;
@@ -7159,6 +7170,7 @@ impl Renderer {
         let need_point_lights = plan.effects.lighting
             || plan.point_light_shadows
             || !layered
+            || self.modules.photographer_light_count() > 0
             || plan.debug_view == crate::modules::raywatcher::plan::DebugView::PointLights;
         let point_lights = &mut self.raywatcher_point_light_candidates;
         point_lights.clear();
@@ -7216,6 +7228,10 @@ impl Renderer {
                         colour,
                         intensity,
                         casts_shadow: true,
+                        direction: glam::Vec3::ZERO,
+                        cone_angle_degrees: 180.0,
+                        smoothness: 0.0,
+                        source_size: 0.0,
                     },
                 ));
             }
@@ -7260,7 +7276,11 @@ impl Renderer {
                             radius,
                             colour,
                             intensity,
-                            casts_shadow: true,
+                        casts_shadow: true,
+                        direction: glam::Vec3::ZERO,
+                        cone_angle_degrees: 180.0,
+                        smoothness: 0.0,
+                        source_size: 0.0,
                         },
                     ));
                 }
@@ -7273,7 +7293,9 @@ impl Renderer {
                 point_lights.select_nth_unstable_by(48, |a, b| a.0.total_cmp(&b.0));
                 point_lights.truncate(48);
             }
-            let eff_slots = 128usize.saturating_sub(point_lights.len());
+            let photo_slots = self.modules.photographer_light_count();
+            let camera_light_slots = usize::from(settings.camera_light_enabled);
+            let eff_slots = 128usize.saturating_sub(point_lights.len()).saturating_sub(photo_slots).saturating_sub(camera_light_slots);
             if eff_slots > 0 {
                 if let Some(models) = &self.models {
                     // Cluster value: (pos_sum, bmin, bmax, weighted_col_sum, col_w_sum, max_radius, max_lum, count)
@@ -7493,7 +7515,11 @@ impl Renderer {
                                 radius: c.radius,
                                 colour: c.colour,
                                 intensity: c.intensity,
-                                casts_shadow: true,
+                        casts_shadow: true,
+                        direction: glam::Vec3::ZERO,
+                        cone_angle_degrees: 180.0,
+                        smoothness: 0.0,
+                        source_size: 0.0,
                             },
                         ))
                     }));
@@ -7503,6 +7529,9 @@ impl Renderer {
                 }
             }
             active_point_lights.extend(point_lights.drain(..).map(|(_, light)| light));
+            for light in self.modules.photographer_lights().iter().copied().filter(|light| light.enabled) {
+                active_point_lights.push(light.raytracer_light());
+            }
             // Dynamic RT Camera Light (Hotkey: L): always placed at slot 0 so it never gets culled.
             if settings.camera_light_enabled {
                 let cam_int = settings.camera_light_intensity.clamp(0.5, 100.0);
@@ -7522,6 +7551,10 @@ impl Renderer {
                     ),
                     intensity: cam_int,
                     casts_shadow: true,
+                    direction: glam::Vec3::ZERO,
+                    cone_angle_degrees: 180.0,
+                    smoothness: 0.0,
+                    source_size: 0.0,
                 };
                 active_point_lights.insert(0, cam_light);
             }
@@ -7761,6 +7794,7 @@ impl Renderer {
             camera.sharpen,
             camera.underwater_depth > 0.,
             camera.client_gamma,
+            camera.photo_filter > 0 && camera.photo_filter_strength > 0.0,
         );
         let post_view = if use_post {
             Some(self.post.scene_view())
@@ -8990,6 +9024,9 @@ struct Camera {
     yaw: f32,
     pitch: f32,
     far: f32,
+    fov_y_radians: f32,
+    photo_filter: u32,
+    photo_filter_strength: f32,
     time_of_day: f32,
     water_reflections: bool,
     /// World-tab switch for the map's own animated effects. The light producers
@@ -9052,6 +9089,9 @@ impl Camera {
             yaw: 0.,
             pitch: -0.15,
             far: 16000.,
+            fov_y_radians: CAMERA_FOV_Y_RADIANS,
+            photo_filter: 0,
+            photo_filter_strength: 0.0,
             time_of_day: 12.,
             water_reflections: true,
             world_effects: true,
@@ -9181,7 +9221,7 @@ impl Camera {
         // `CameraLens`, so their depth linearisation matches this matrix.
         Mat4::from_scale(Vec3::new(-1., 1., 1.))
             * ::glam::camera::rh::proj::directx::perspective(
-                CAMERA_FOV_Y_RADIANS,
+                self.fov_y_radians,
                 w as f32 / h.max(1) as f32,
                 far,
                 CAMERA_NEAR,
@@ -9193,7 +9233,7 @@ impl Camera {
         crate::fsr::CameraLens {
             near: CAMERA_NEAR,
             far: self.far,
-            fov_y_radians: CAMERA_FOV_Y_RADIANS,
+            fov_y_radians: self.fov_y_radians,
         }
     }
     fn matrix(&self, w: u32, h: u32, far: f32) -> Mat4 {
@@ -11080,6 +11120,26 @@ pub fn run(
                     }
                     return;
                 }
+                if let WindowEvent::KeyboardInput { ref event, .. } = event {
+                    if let PhysicalKey::Code(key) = event.physical_key {
+                        if event.state == ElementState::Pressed && !event.repeat {
+                            let allow_toggle = !menu_page.is_open() && !world_loading_active;
+                            if renderer.modules.photographer_key_pressed(
+                                key, camera.pos, camera.direction(), allow_toggle,
+                            ) {
+                                keys.clear();
+                                if captured {
+                                    let _ = set_cursor_capture(&window, host_window, false);
+                                    captured = false;
+                                }
+                                if egui_primary_down {
+                                    egui_force_primary_release = true;
+                                }
+                                return;
+                            }
+                        }
+                    }
+                }
                 if let WindowEvent::KeyboardInput {ref event,..}=event {
                     if event.physical_key == PhysicalKey::Code(KeyCode::Escape) && event.state == ElementState::Pressed && !event.repeat && !world_loading_active {
                         menu_page=menu_page.escape();keys.clear();
@@ -11149,9 +11209,9 @@ pub fn run(
                 }
                 // egui must receive focus changes even while the menu is closed;
                 // otherwise it believes the window is unfocused and ignores clicks.
-                if menu_page.is_open() || matches!(event,WindowEvent::Focused(_) | WindowEvent::CursorLeft{..} | WindowEvent::MouseInput{state:ElementState::Released,..}) {
+                if menu_page.is_open() || renderer.modules.photographer_active() || matches!(event,WindowEvent::Focused(_) | WindowEvent::CursorLeft{..} | WindowEvent::MouseInput{state:ElementState::Released,..}) {
                     let response=egui_state.on_window_event(&window,&event);
-                    if menu_page.is_open() && (response.consumed || matches!(event,WindowEvent::KeyboardInput{..})) && !matches!(event, WindowEvent::RedrawRequested | WindowEvent::Resized(_) | WindowEvent::CloseRequested | WindowEvent::Focused(_)) {return;}
+                    if (menu_page.is_open() || renderer.modules.photographer_active()) && (response.consumed || matches!(event,WindowEvent::KeyboardInput{..})) && !matches!(event, WindowEvent::RedrawRequested | WindowEvent::Resized(_) | WindowEvent::CloseRequested | WindowEvent::Focused(_)) {return;}
                 }
                 match event {
                 WindowEvent::CloseRequested => { if let Err(e)=settings.save(){eprintln!("Settings save: {e}");} target.exit(); },
@@ -11167,7 +11227,7 @@ pub fn run(
                     state: ElementState::Pressed,
                     button: MouseButton::Left,
                     ..
-                } if normal_input_allowed(window_focused, menu_page.is_open(), world_loading_active) && !captured => {
+                } if normal_input_allowed(window_focused, menu_page.is_open(), world_loading_active) && !renderer.modules.photographer_active() && !captured => {
                     match set_cursor_capture(&window, host_window, true) {
                         Ok(()) => {
                             captured = true;
@@ -11935,7 +11995,7 @@ pub fn run(
                     let active_keys: &HashSet<KeyCode> =
                         if input_allowed { &keys } else { &empty_keys };
                     fsr_framegen_stage_diag(framegen.as_ref(), "before add-on update");
-                    let addon_camera = renderer.modules.update(dt, input_allowed, active_keys, camera.yaw, camera.pitch, camera.pos);
+                    let addon_camera = renderer.modules.update(if renderer.modules.photographer_freezes_world() { 0.0 } else { dt }, input_allowed, active_keys, camera.yaw, camera.pitch, camera.pos);
                     fsr_framegen_stage_diag(framegen.as_ref(), "add-on update completed");
                     renderer.modules.update_walker_audio(settings.effects_enabled, settings.effects_volume);
                     fsr_framegen_stage_diag(framegen.as_ref(), "walker audio update completed");
@@ -12448,11 +12508,15 @@ pub fn run(
                 fsr_framegen_stage_diag(framegen.as_ref(), "whole-world upload queue processing completed");
                 let world_upload_cpu_ms = elapsed_ms(world_upload_started);
                     camera.far = if world_enabled {settings.far.max(32000.)} else {settings.far};
+                    camera.fov_y_radians = renderer.modules.photographer_fov_y_radians().unwrap_or(CAMERA_FOV_Y_RADIANS);
+                    let (photo_filter, photo_filter_strength) = renderer.modules.photographer_filter();
+                    camera.photo_filter = photo_filter;
+                    camera.photo_filter_strength = photo_filter_strength;
                     // Time pass: the client's own clock, replayed on wall-clock
                     // time. `sky_time::advance` is 1/600 authored hour per real
                     // second at 1x, which is `CECSunMoon::Tick`'s
                     // 1/14,400,000-per-millisecond day fraction.
-                    if settings.time_pass_enabled {
+                    if settings.time_pass_enabled && !renderer.modules.photographer_freezes_world() {
                         settings.time_of_day = crate::sky_time::advance(
                             settings.time_of_day,
                             dt,
@@ -12508,11 +12572,11 @@ pub fn run(
                     let region_tick = renderer.started.elapsed().as_millis().min(u64::MAX as u128) as u64;
                     let region_delta = crate::environment::frame_ms(region_tick.saturating_sub(region_tick_ms));
                     region_tick_ms = region_tick;
-                    camera.logic_delta_ms = region_delta;
+                    camera.logic_delta_ms = if renderer.modules.photographer_freezes_world() { 0 } else { region_delta };
                     fsr_framegen_stage_diag(framegen.as_ref(), "camera and regional clock state prepared");
-                    let legacy_fog=fog_transition.update_ms(&environments,camera.pos.to_array(),camera.time_of_day,region_delta);
+                    let legacy_fog=fog_transition.update_ms(&environments,camera.pos.to_array(),camera.time_of_day,camera.logic_delta_ms);
                     let streamed_fog=match (streamed_transition.as_mut(),regional_streaming.as_mut()) {
-                        (Some(transition),Some(active))=>Some(transition.update_streamed_ms(&environments,active,camera.pos.to_array(),camera.time_of_day,region_delta)),
+                        (Some(transition),Some(active))=>Some(transition.update_streamed_ms(&environments,active,camera.pos.to_array(),camera.time_of_day,camera.logic_delta_ms)),
                         _=>None,
                     };
                     if settings.streamed_regions && streamed_fog.is_some() {
@@ -13220,7 +13284,7 @@ pub fn run(
                                 || fg_failed
                                 || xess_fg_failed
                                 || dlss_fg_failed;
-                            if menu_page.is_open() || settings.show_minimap || renderer.modules.overlay_active() || show_status_badge || world_loading_active || world_change_error.is_some() || world_change_notice.is_some() || zone_banner.as_ref().is_some_and(|(_,t)|t.elapsed().as_secs_f32()<4.) {
+                            if menu_page.is_open() || renderer.modules.photographer_active() || settings.show_minimap || renderer.modules.overlay_active() || show_status_badge || world_loading_active || world_change_error.is_some() || world_change_notice.is_some() || zone_banner.as_ref().is_some_and(|(_,t)|t.elapsed().as_secs_f32()<4.) {
                                 // The interface font is installed here, on the
                                 // first frame, and not next to
                                 // `Context::default()`: `ctx.set_fonts` keys its
@@ -13782,6 +13846,24 @@ if settings.upscaling!=crate::UpscaleMethod::Off || settings.frame_generation!=c
                                         let center=image.rect.center();let dir=egui::vec2(camera.yaw.sin(),camera.yaw.cos());let side=egui::vec2(-dir.y,dir.x);let points=vec![center+dir*10.,center-dir*7.+side*5.,center-dir*7.-side*5.];ui.painter().add(egui::Shape::convex_polygon(points,egui::Color32::from_rgb(255,225,130),egui::Stroke::new(1.0f32,egui::Color32::BLACK)));ui.painter().text(image.rect.left_top()+egui::vec2(5.,5.),egui::Align2::LEFT_TOP,"N",egui::FontId::proportional(14.),egui::Color32::WHITE);});});}
                                     if show_status_badge {egui::Area::new(egui::Id::new("fsr-status-hud")).anchor(egui::Align2::LEFT_TOP,egui::vec2(16.,16.)).interactable(false).show(ctx,|ui|{egui::Frame::NONE.fill(egui::Color32::from_black_alpha(175)).inner_margin(5.0).show(ui,|ui|{if let Some(label)=&fsr_badge {ui.label(egui::RichText::new(label).small().color(egui::Color32::from_rgb(150,210,255)));}if let Some(label)=&xess_badge {ui.label(egui::RichText::new(label).small().color(egui::Color32::from_rgb(150,210,255)));}if let Some(label)=&dlss_badge {ui.label(egui::RichText::new(label).small().color(egui::Color32::from_rgb(150,255,150)));}if let Some(label)=&fg_badge {ui.label(egui::RichText::new(label).small().color(egui::Color32::from_rgb(150,255,170)));}if let Some(label)=&xess_fg_badge {ui.label(egui::RichText::new(label).small().color(egui::Color32::from_rgb(150,255,170)));}if let Some(label)=&dlss_fg_badge {ui.label(egui::RichText::new(label).small().color(egui::Color32::from_rgb(150,255,170)));}if let Some(label)=&latency_badge {ui.label(egui::RichText::new(label).small().color(egui::Color32::from_rgb(190,255,140)));}if latency_failed_note {ui.label(egui::RichText::new("XeLL failed -> VSync pacing").small().color(egui::Color32::LIGHT_RED));}if fsr_failed_note {ui.label(egui::RichText::new("FSR failed -> native render, no upscaling").small().color(egui::Color32::LIGHT_RED));}if xess_failed_note {ui.label(egui::RichText::new("XeSS failed -> native render, no upscaling").small().color(egui::Color32::LIGHT_RED));}if dlss_failed_note {ui.label(egui::RichText::new("DLSS failed -> native render, no upscaling").small().color(egui::Color32::LIGHT_RED));}if fsr_failed_note {if let Some(reason)=&fsr_fail_reason {let mut short=reason.clone();if short.chars().count()>140 {short=short.chars().take(140).collect::<String>()+"…";}ui.label(egui::RichText::new(short).small().color(egui::Color32::LIGHT_RED));}}if fg_failed {ui.label(egui::RichText::new("FG failed -> standard present").small().color(egui::Color32::LIGHT_RED));}if let Some(reason)=&fg_fail_reason {let mut short=reason.clone();if short.chars().count()>140 {short=short.chars().take(140).collect::<String>()+"…";}ui.label(egui::RichText::new(short).small().color(egui::Color32::LIGHT_RED));}if xess_fg_failed {ui.label(egui::RichText::new("XeSS FG failed -> standard present").small().color(egui::Color32::LIGHT_RED));}if dlss_fg_failed {ui.label(egui::RichText::new("DLSS FG failed -> standard present").small().color(egui::Color32::LIGHT_RED));}if let Some(reason)=&dlss_fg_fail_reason {let mut short=reason.clone();if short.chars().count()>140 {short=short.chars().take(140).collect::<String>()+"\u{2026}";}ui.label(egui::RichText::new(short).small().color(egui::Color32::LIGHT_RED));}if let Some(reason)=&xess_fg_fail_reason {let mut short=reason.clone();if short.chars().count()>140 {short=short.chars().take(140).collect::<String>()+"…";}ui.label(egui::RichText::new(short).small().color(egui::Color32::LIGHT_RED));}if xess_failed_note {if let Some(reason)=&xess_fail_reason {let mut short=reason.clone();if short.chars().count()>140 {short=short.chars().take(140).collect::<String>()+"…";}ui.label(egui::RichText::new(short).small().color(egui::Color32::LIGHT_RED));}}if dlss_failed_note {if let Some(reason)=&dlss_fail_reason {let mut short=reason.clone();if short.chars().count()>140 {short=short.chars().take(140).collect::<String>()+"…";}ui.label(egui::RichText::new(short).small().color(egui::Color32::LIGHT_RED));}}if let Some(reason)=&latency_fail_reason {let mut short=reason.clone();if short.chars().count()>140 {short=short.chars().take(140).collect::<String>()+"…";}ui.label(egui::RichText::new(short).small().color(egui::Color32::LIGHT_RED));}});});}
                                     if menu_page.is_open(){renderer.modules.settings_panel(ctx,config.width as f32/window.scale_factor() as f32);}
+                                    if renderer.modules.photographer_active() {
+                                        let scale = window.scale_factor() as f32;
+                                        let screen = egui::Rect::from_min_size(
+                                            egui::Pos2::ZERO,
+                                            egui::vec2(config.width as f32 / scale, config.height as f32 / scale),
+                                        );
+                                        let direction = camera.direction();
+                                        let right = direction.cross(Vec3::Y).normalize_or_zero();
+                                        let up = right.cross(direction).normalize_or_zero();
+                                        renderer.modules.photographer_ui(
+                                            ctx,
+                                            camera.matrix(config.width, config.height, camera.far),
+                                            screen,
+                                            camera.pos,
+                                            right,
+                                            up,
+                                        );
+                                    }
                                     if renderer.modules.overlay_active() {
                                         // Overhead names: the same view-projection the world
                                         // pass used, so a label sits exactly over its actor.

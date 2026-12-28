@@ -5,6 +5,7 @@
 mod designer;
 mod librarian;
 mod package;
+mod photographer;
 mod populator;
 pub mod raywatcher;
 mod walker;
@@ -12,6 +13,8 @@ mod walker;
 use crate::{model_draw_gpu, navigation::MapSpace, water::WaterArea};
 use glam::Vec3;
 use package::{Package, Registry};
+use photographer::Photographer;
+pub use photographer::PhotoLight;
 use populator::Populator;
 use raywatcher::Raywatcher;
 use std::{collections::HashSet, path::PathBuf};
@@ -74,6 +77,7 @@ pub struct Modules {
     walker: Walker,
     librarian: librarian::Librarian,
     populator: Populator,
+    photographer: Photographer,
     packages: Registry,
     selected: usize,
     walker_subtab: WalkerSubtab,
@@ -95,6 +99,7 @@ impl Default for Modules {
             walker: Walker::default(),
             librarian: librarian::Librarian::new(PathBuf::new()),
             populator: Populator::default(),
+            photographer: Photographer::default(),
             packages: Registry::discover(package::default_root()),
             selected: 0,
             walker_subtab: WalkerSubtab::Overview,
@@ -131,6 +136,7 @@ impl Modules {
             walker: Walker::with_host(element.clone(), map, water, scene, ornaments),
             librarian: librarian::Librarian::new(element),
             populator,
+            photographer: Photographer::default(),
             packages: Registry::discover(package::default_root()),
             selected: 0,
             walker_subtab: WalkerSubtab::Overview,
@@ -168,6 +174,7 @@ impl Modules {
             "populator" => self.populator.is_active(),
             "librarian" => self.librarian.active(),
             "raywatcher" => self.raywatcher.settings().mode.enabled(),
+            "photographer" => self.photographer.is_active(),
             _ => false,
         }
     }
@@ -199,6 +206,61 @@ impl Modules {
 
     pub fn walker_zoom(&mut self, steps: f32) {
         self.walker.zoom(steps);
+    }
+
+    pub fn photographer_active(&self) -> bool {
+        self.photographer.is_active()
+    }
+
+    pub fn photographer_freezes_world(&self) -> bool {
+        self.photographer.freezes_world()
+    }
+
+    pub fn photographer_key_pressed(
+        &mut self,
+        key: KeyCode,
+        camera_pos: Vec3,
+        camera_direction: Vec3,
+        allow_toggle: bool,
+    ) -> bool {
+        self.photographer.key_pressed(key, camera_pos, camera_direction, allow_toggle)
+    }
+
+    pub fn photographer_fov_y_radians(&self) -> Option<f32> {
+        self.photographer.fov_y_radians()
+    }
+
+    pub fn photographer_filter(&self) -> (u32, f32) {
+        self.photographer.filter()
+    }
+
+    pub fn photographer_lights(&self) -> &[PhotoLight; 3] {
+        self.photographer.lights()
+    }
+
+    pub fn photographer_light_count(&self) -> usize {
+        self.photographer.light_count()
+    }
+
+    pub fn photographer_ui(
+        &mut self,
+        ctx: &egui::Context,
+        view_projection: glam::Mat4,
+        screen: egui::Rect,
+        camera_pos: Vec3,
+        camera_right: Vec3,
+        camera_up: Vec3,
+    ) {
+        let raywatcher_enabled = self.raywatcher.settings().mode.enabled();
+        self.photographer.floating_ui(
+            ctx,
+            view_projection,
+            screen,
+            camera_pos,
+            camera_right,
+            camera_up,
+            raywatcher_enabled,
+        );
     }
 
     pub fn walker_visible_in_water_pass(&self, plane: f32, reflection: bool) -> bool {
@@ -365,6 +427,7 @@ impl Modules {
                 ui.label(self.librarian.status());
             }
             "raywatcher" => self.raywatcher.settings_ui(ui),
+            "photographer" => self.photographer.module_description_ui(ui, spawn, yaw),
             _ => {
                 ui.label(
                     egui::RichText::new(format!(

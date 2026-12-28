@@ -38,6 +38,8 @@ pub struct Inputs {
     pub fog_enabled: bool,
     /// Display ramp inside the scene chain (windowed approximation only).
     pub display_gamma: bool,
+    /// Photographer colour grading is applied to the captured world image.
+    pub photographer_filter: bool,
     /// The composite target is an sRGB format, which encodes on write.
     pub srgb_target: bool,
 }
@@ -51,19 +53,21 @@ pub enum Stage {
     Downsample,
     BlurHorizontal,
     Composite,
+    PhotographerFilter,
     Sharpen,
     DisplayRamp,
     OutputEncode,
 }
 
 /// Every stage executes in exactly this relative order.
-pub const ORDER: [Stage; 9] = [
+pub const ORDER: [Stage; 10] = [
     Stage::Capture,
     Stage::ScreenFog,
     Stage::Warp,
     Stage::Downsample,
     Stage::BlurHorizontal,
     Stage::Composite,
+    Stage::PhotographerFilter,
     Stage::Sharpen,
     Stage::DisplayRamp,
     Stage::OutputEncode,
@@ -77,6 +81,7 @@ pub struct Plan {
     pub warp: bool,
     pub glow: bool,
     pub sharpen: bool,
+    pub photographer_filter: bool,
     pub display_gamma: bool,
     /// Exactly one output encode happens for an sRGB target and none for a
     /// UNORM target (the encoded bytes are then already final).
@@ -93,6 +98,7 @@ impl Plan {
                 Stage::ScreenFog => self.fog,
                 Stage::Warp => self.warp,
                 Stage::Downsample | Stage::BlurHorizontal => self.glow,
+                Stage::PhotographerFilter => self.photographer_filter,
                 Stage::Sharpen => self.sharpen,
                 Stage::DisplayRamp => self.display_gamma,
                 Stage::OutputEncode => self.output_encode,
@@ -107,7 +113,7 @@ impl Plan {
     /// True when any stage touches the frame. When false the viewer renders
     /// straight into the presentation target with no copy or quantization.
     pub fn active(&self) -> bool {
-        self.capture || self.warp || self.glow || self.sharpen || self.display_gamma
+        self.capture || self.warp || self.glow || self.sharpen || self.photographer_filter || self.display_gamma
     }
 }
 
@@ -116,7 +122,7 @@ pub fn plan(input: Inputs) -> Plan {
     // The scene capture exists for any stage that reads the composed scene back
     // (`0x40fce0`). The diagnostic fog needs it too; nothing else does.
     let capture =
-        input.bloom || input.sharpen || input.underwater || input.screen_fog || input.display_gamma;
+        input.bloom || input.sharpen || input.underwater || input.screen_fog || input.display_gamma || input.photographer_filter;
     Plan {
         capture,
         fog: capture && input.screen_fog && input.fog_enabled,
@@ -127,6 +133,7 @@ pub fn plan(input: Inputs) -> Plan {
         // the recovered passes because the composite is then an identity.
         glow: capture && input.bloom,
         sharpen: capture && input.sharpen,
+        photographer_filter: capture && input.photographer_filter,
         // The scene-chain ramp is the windowed approximation only. The
         // whole-frame presenter ramp owns retail fullscreen gamma, so the
         // caller must never request both (`color_chain::ramp_stages`).
@@ -153,7 +160,7 @@ mod tests {
 
     fn all_inputs() -> Vec<Inputs> {
         let mut out = Vec::new();
-        for bits in 0u32..128 {
+        for bits in 0u32..256 {
             out.push(Inputs {
                 bloom: bits & 1 != 0,
                 sharpen: bits & 2 != 0,
@@ -162,6 +169,7 @@ mod tests {
                 fog_enabled: bits & 16 != 0,
                 display_gamma: bits & 32 != 0,
                 srgb_target: bits & 64 != 0,
+                photographer_filter: bits & 128 != 0,
             });
         }
         out
@@ -262,6 +270,13 @@ mod tests {
             ),
             (
                 Inputs {
+                    photographer_filter: true,
+                    ..Inputs::default()
+                },
+                Stage::PhotographerFilter,
+            ),
+            (
+                Inputs {
                     underwater: true,
                     ..Inputs::default()
                 },
@@ -281,6 +296,22 @@ mod tests {
             assert!(resolved.stages().contains(&stage), "{input:?}");
             assert!(required(input));
         }
+    }
+
+    #[test]
+    fn photographer_filter_triggers_scene_capture_without_other_effects() {
+        let input = Inputs {
+            photographer_filter: true,
+            srgb_target: true,
+            ..Inputs::default()
+        };
+        let resolved = plan(input);
+        assert!(resolved.capture);
+        assert!(resolved.photographer_filter);
+        assert!(!resolved.glow);
+        assert!(!resolved.sharpen);
+        assert!(required(input));
+        assert!(resolved.stages().contains(&Stage::PhotographerFilter));
     }
 
     #[test]

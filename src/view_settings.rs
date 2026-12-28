@@ -9,7 +9,7 @@ mod post_plan;
 /// scene effect, not only when bloom happens to be enabled. The retained
 /// screen-space fog is a diagnostic route and is deliberately not an input:
 /// production shading is fogged per material (`fog_matrix`).
-pub fn post_required(bloom: bool, sharpen: bool, underwater: bool, gamma: bool) -> bool {
+pub fn post_required(bloom: bool, sharpen: bool, underwater: bool, gamma: bool, photographer_filter: bool) -> bool {
     post_plan::required(post_plan::Inputs {
         bloom,
         sharpen,
@@ -17,6 +17,7 @@ pub fn post_required(bloom: bool, sharpen: bool, underwater: bool, gamma: bool) 
         screen_fog: false,
         fog_enabled: false,
         display_gamma: gamma,
+        photographer_filter,
         srgb_target: true,
     })
 }

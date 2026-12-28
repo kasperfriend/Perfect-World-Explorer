@@ -61,6 +61,10 @@ pub struct RayParams {
     pub point_lights_pos_rad: [[f32; 4]; 128],
     /// Matching light colours: `rgb` colour, `w` intensity.
     pub point_lights_col_int: [[f32; 4]; 128],
+    /// XYZ spot axis and outer-cone cosine in W; negative W denotes an omni light.
+    pub point_lights_direction_cone: [[f32; 4]; 128],
+    /// X is cone-edge softness; Y is emitter source radius.
+    pub point_lights_shape: [[f32; 4]; 128],
     /// Conservative world-space point-light BVH metadata: `x` active node count,
     /// `w` regional underwater fog end for native water Fresnel parity.
     pub point_light_bvh_meta: [f32; 4],
@@ -235,6 +239,8 @@ impl RayParams {
         let fog = config.lighting.fog_range;
         let mut pl_pos_rad = [[0.0f32; 4]; MAX_RAY_LIGHTS];
         let mut pl_col_int = [[0.0f32; 4]; MAX_RAY_LIGHTS];
+        let mut pl_direction_cone = [[0.0f32, 0.0, 0.0, -1.0]; MAX_RAY_LIGHTS];
+        let mut pl_shape = [[0.0f32; 4]; MAX_RAY_LIGHTS];
         // A light can affect a visible receiver only when its influence sphere intersects
         // the camera's far-distance sphere. This conservative test removes no contributing light.
         let far = params.far.max(0.0);
@@ -253,6 +259,19 @@ impl RayParams {
             }
             pl_pos_rad[pl_count] = [l.position.x, l.position.y, l.position.z, radius];
             pl_col_int[pl_count] = [l.colour.x, l.colour.y, l.colour.z, l.intensity.max(0.0)];
+            let direction = l.direction.normalize_or_zero();
+            if direction.length_squared() > 0.5 {
+                pl_direction_cone[pl_count] = [
+                    direction.x, direction.y, direction.z,
+                    (l.cone_angle_degrees.clamp(5.0, 175.0).to_radians() * 0.5).cos(),
+                ];
+            }
+            pl_shape[pl_count] = [
+                l.smoothness.clamp(0.0, 1.0),
+                l.source_size.clamp(0.0, 1.35),
+                if l.casts_shadow { 1.0 } else { 0.0 },
+                0.0,
+            ];
             pl_count += 1;
         }
         let (light_bvh_nodes, light_bvh_order) = build_point_light_bvh(&pl_pos_rad, pl_count);
@@ -321,6 +340,8 @@ impl RayParams {
             ],
             point_lights_pos_rad: pl_pos_rad,
             point_lights_col_int: pl_col_int,
+            point_lights_direction_cone: pl_direction_cone,
+            point_lights_shape: pl_shape,
             point_light_bvh_meta: [
                 light_bvh_nodes.len() as f32,
                 0.0,
@@ -717,6 +738,8 @@ struct Params {
     point_light_meta: vec4<f32>,
     point_lights_pos_rad: array<vec4<f32>, 128>,
     point_lights_col_int: array<vec4<f32>, 128>,
+    point_lights_direction_cone: array<vec4<f32>, 128>,
+    point_lights_shape: array<vec4<f32>, 128>,
     point_light_bvh_meta: vec4<f32>,
     point_light_bvh_min: array<vec4<f32>, 63>,
     point_light_bvh_max: array<vec4<f32>, 63>,
@@ -1101,6 +1124,18 @@ fn point_light_node_contains(node_index: u32, point: vec3<f32>) -> bool {
     return all(point >= minimum) && all(point <= maximum);
 }
 
+fn point_light_spot_factor(index: u32, receiver: vec3<f32>) -> f32 {
+    let dc = params.point_lights_direction_cone[index];
+    if (dc.w < -0.5) { return 1.0; }
+    let to_receiver = normalize(receiver - params.point_lights_pos_rad[index].xyz);
+    let cosine = dot(normalize(dc.xyz), to_receiver);
+    let outer = clamp(dc.w, -1.0, 1.0);
+    let softness = clamp(params.point_lights_shape[index].x, 0.0, 1.0);
+    let inner = outer + (1.0 - outer) * softness;
+    let t = clamp((cosine - outer) / max(inner - outer, 0.00001), 0.0, 1.0);
+    return t * t * (3.0 - 2.0 * t);
+}
+
 fn point_light_falloff(dist: f32, radius: f32) -> f32 {
     if (radius <= 1e-4 || dist >= radius) {
         return 0.0;
@@ -1356,7 +1391,7 @@ fn trace_effect_light_reflections(origin: vec3<f32>, dir: vec3<f32>, max_t: f32,
                     let u = clamp(d2 / max(r2_out, 0.1), 0.0, 1.0);
                     let win = 1.0 - u;
                     let orb = (win * win * win) * exp(-u * 3.5) / (1.0 + t_proj * 0.014);
-                    glow_sum = glow_sum + ci.rgb * (ci.w * orb * 0.28);
+                    glow_sum = glow_sum + ci.rgb * (ci.w * orb * 0.28 * point_light_spot_factor(li, origin));
                 }
             }
         } else {
@@ -2003,7 +2038,7 @@ fn trace_pass(@builtin(global_invocation_id) id: vec3<u32>) {
                             let d_l = sqrt(d2);
                             let att = point_light_falloff(d_l, pr.w);
                             let ci = params.point_lights_col_int[pli];
-                            gi_pl_direct = gi_pl_direct + ci.rgb * (ci.w * att * (r_ndl / d_l) * 2.0);
+                            gi_pl_direct = gi_pl_direct + ci.rgb * (ci.w * att * (r_ndl / d_l) * 2.0 * point_light_spot_factor(pli, bhit_world));
                         }
                         gi_pl_direct = min(gi_pl_direct, vec3<f32>(2.8));
                     }
@@ -2324,7 +2359,7 @@ fn trace_pass(@builtin(global_invocation_id) id: vec3<u32>) {
                         continue;
                     }
                     let pl_ci = params.point_lights_col_int[li];
-                    let w = pl_ci.w * atten * pl_ndl;
+                    let w = pl_ci.w * atten * pl_ndl * point_light_spot_factor(li, point);
                     let p_hat = max(luminance(pl_ci.rgb), 0.05) * w;
                     if (p_hat <= 1e-6) {
                         continue;
@@ -2370,8 +2405,8 @@ fn trace_pass(@builtin(global_invocation_id) id: vec3<u32>) {
                 let pl_dist = pl_d2 * inv_pl_dist;
                 let l_dir = to_l * inv_pl_dist;
                 var pl_vis = 1.0;
-                if (bits_shadows && pl_dist > 1.8 && exact_ws[ci] > 0.025) {
-                    let r_emit = clamp(pl_pr.w * 0.032, 0.16, 1.35);
+                if (bits_shadows && params.point_lights_shape[idx].z > 0.5 && pl_dist > 1.8 && exact_ws[ci] > 0.025) {
+                    let r_emit = clamp(max(pl_pr.w * 0.032, params.point_lights_shape[idx].y), 0.16, 1.35);
                     let l_onb = orthonormal_basis(l_dir);
                     let ang = rot_angle + f32(ci) * 2.39996323;
                     let jitter_pt = pl_pr.xyz + l_onb * vec3<f32>(cos(ang), sin(ang), 0.0) * (r_emit * sqrt(next_f32(&state)));
@@ -2406,8 +2441,8 @@ fn trace_pass(@builtin(global_invocation_id) id: vec3<u32>) {
                 let pl_dist = pl_d2 * inv_pl_dist;
                 let l_dir = to_l * inv_pl_dist;
                 var pl_vis = 1.0;
-                if (bits_shadows && pl_dist > 1.8) {
-                    let r_emit = clamp(pl_pr.w * 0.032, 0.16, 1.35);
+                if (bits_shadows && params.point_lights_shape[idx].z > 0.5 && pl_dist > 1.8) {
+                    let r_emit = clamp(max(pl_pr.w * 0.032, params.point_lights_shape[idx].y), 0.16, 1.35);
                     let l_onb = orthonormal_basis(l_dir);
                     let ang = rot_angle + f32(ri) * 2.39996323 + 1.1;
                     let jitter_pt = pl_pr.xyz + l_onb * vec3<f32>(cos(ang), sin(ang), 0.0) * (r_emit * sqrt(next_f32(&state)));
@@ -7450,6 +7485,10 @@ mod phase_r1_tests {
                 radius: 20.0,
                 intensity: 3.0,
                 casts_shadow: true,
+                direction: glam::Vec3::ZERO,
+                cone_angle_degrees: 180.0,
+                smoothness: 0.0,
+                source_size: 0.0,
             })
             .collect();
         let settings = super::super::plan::Settings::default();
@@ -7708,6 +7747,10 @@ mod phase_r1_tests {
                 radius: 10.0,
                 intensity: 1.0,
                 casts_shadow: true,
+                direction: glam::Vec3::ZERO,
+                cone_angle_degrees: 180.0,
+                smoothness: 0.0,
+                source_size: 0.0,
             },
             super::super::frame::PointLight {
                 position: glam::Vec3::new(50.0, 0.0, 0.0),
@@ -7715,6 +7758,10 @@ mod phase_r1_tests {
                 radius: 5.0,
                 intensity: 2.0,
                 casts_shadow: true,
+                direction: glam::Vec3::ZERO,
+                cone_angle_degrees: 180.0,
+                smoothness: 0.0,
+                source_size: 0.0,
             },
             super::super::frame::PointLight {
                 position: glam::Vec3::new(108.0, 0.0, 0.0),
@@ -7722,6 +7769,10 @@ mod phase_r1_tests {
                 radius: 10.0,
                 intensity: 3.0,
                 casts_shadow: true,
+                direction: glam::Vec3::ZERO,
+                cone_angle_degrees: 180.0,
+                smoothness: 0.0,
+                source_size: 0.0,
             },
         ];
         let plan = super::super::plan::Plan::decide(

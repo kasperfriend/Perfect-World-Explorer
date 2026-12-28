@@ -210,6 +210,11 @@ pub struct PointLight {
     pub colour: Vec3,
     pub intensity: f32,
     pub casts_shadow: bool,
+    /// Zero vector denotes an omnidirectional source.
+    pub direction: Vec3,
+    pub cone_angle_degrees: f32,
+    pub smoothness: f32,
+    pub source_size: f32,
 }
 
 /// Phase 7 smooth windowed inverse-square falloff for local point lights:
@@ -226,6 +231,16 @@ pub fn point_light_shadow_modulation(point_vis: f32, light_weight: f32) -> f32 {
     let vis = point_vis.clamp(0.0, 1.0);
     let influence = light_weight.clamp(0.0, 0.5);
     1.0 - influence * (1.0 - vis)
+}
+
+pub fn point_light_spot_factor(direction: Vec3, cone_angle_degrees: f32, smoothness: f32, source_to_receiver: Vec3) -> f32 {
+    let axis = direction.normalize_or_zero();
+    if axis.length_squared() <= 0.5 { return 1.0; }
+    let outer = (cone_angle_degrees.clamp(5.0, 175.0).to_radians() * 0.5).cos();
+    let inner = outer + (1.0 - outer) * smoothness.clamp(0.0, 1.0);
+    let cosine = axis.dot(source_to_receiver.normalize_or_zero());
+    let t = ((cosine - outer) / (inner - outer).max(1e-5)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
 }
 
 pub fn point_light_falloff(distance: f32, radius: f32) -> f32 {
@@ -1372,6 +1387,17 @@ mod tests {
         assert!(occluded_mod < 1.0 && occluded_mod >= 0.5);
         assert!((base * occluded_mod).x < base.x);
         assert_eq!(point_light_shadow_modulation(0.0, 0.0), 1.0);
+    }
+
+    #[test]
+    fn spot_cone_has_a_feathered_edge_and_zero_direction_is_omni() {
+        let axis = Vec3::NEG_Z;
+        let center = point_light_spot_factor(axis, 70.0, 0.65, Vec3::NEG_Z);
+        let outside = point_light_spot_factor(axis, 70.0, 0.65, Vec3::X);
+        let omni = point_light_spot_factor(Vec3::ZERO, 70.0, 0.65, Vec3::X);
+        assert!(center > 0.99);
+        assert!(outside < 0.01);
+        assert_eq!(omni, 1.0);
     }
 
     #[test]

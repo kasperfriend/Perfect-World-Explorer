@@ -24,6 +24,8 @@ struct Params {
     float4 point_light_meta;            // x: active light count (<= 128), y: pl_shadows, z: write_albedo, w: write_guide
     float4 point_lights_pos_rad[128];   // xyz: world pos, w: radius
     float4 point_lights_col_int[128];   // rgb: colour, w: intensity
+    float4 point_lights_direction_cone[128]; // xyz: spot axis, w: outer cone cosine; negative = omni
+    float4 point_lights_shape[128]; // x: cone softness, y: emitter radius
     float4 point_light_bvh_meta;        // x: active node count, w: underwater fog end for native water Fresnel
     float4 point_light_bvh_min[63];
     float4 point_light_bvh_max[63];
@@ -494,6 +496,18 @@ uint point_light_order_at(uint index) {
     return packed[index & 3u];
 }
 
+float point_light_spot_factor(uint index, float3 receiver) {
+    float4 dc = params.point_lights_direction_cone[index];
+    if (dc.w < -0.5) return 1.0;
+    float3 to_receiver = normalize(receiver - params.point_lights_pos_rad[index].xyz);
+    float cosine = dot(normalize(dc.xyz), to_receiver);
+    float outer = clamp(dc.w, -1.0, 1.0);
+    float softness = saturate(params.point_lights_shape[index].x);
+    float inner = outer + (1.0 - outer) * softness;
+    float t = saturate((cosine - outer) / max(inner - outer, 0.00001));
+    return t * t * (3.0 - 2.0 * t);
+}
+
 float point_light_falloff(float dist, float radius) {
     if (radius <= 1e-4 || dist >= radius) {
         return 0.0;
@@ -781,7 +795,7 @@ float3 trace_effect_light_reflections(float3 origin, float3 dir, float max_t, ui
                 float u = saturate(d2 / max(r2_out, 0.1));
                 float win = 1.0 - u;
                 float orb = (win * win * win) / ((1.0 + u * 3.5 + u * u * 6.0) * (1.0 + t_proj * 0.014));
-                glow_sum += ci.rgb * (ci.w * orb * 0.28);
+                glow_sum += ci.rgb * (ci.w * orb * 0.28 * point_light_spot_factor(li, origin));
             }
         } else {
             stack[stack_len++] = (uint)node_max.w;
@@ -1492,7 +1506,7 @@ void trace_pass(uint3 id : SV_DispatchThreadID) {
                             float d_l = d2 * inv_d;
                             float att = point_light_falloff(d_l, pr.w);
                             float4 ci = params.point_lights_col_int[pli];
-                            gi_pl_direct += ci.rgb * (ci.w * att * (r_ndl * inv_d) * 2.15);
+                            gi_pl_direct += ci.rgb * (ci.w * att * (r_ndl * inv_d) * 2.15 * point_light_spot_factor(pli, bhit_world));
                         }
                         gi_pl_direct = min(gi_pl_direct, float3(3.2, 3.2, 3.2));
                     }
@@ -1853,7 +1867,7 @@ void trace_pass(uint3 id : SV_DispatchThreadID) {
                 continue;
             }
             float4 pl_ci = params.point_lights_col_int[li];
-            float w = pl_ci.w * atten * pl_ndl;
+            float w = pl_ci.w * atten * pl_ndl * point_light_spot_factor(li, world_pos);
             float p_hat = max(luma(pl_ci.rgb), 0.05) * w;
             if (p_hat <= 1e-6) {
                 continue;
@@ -1897,11 +1911,11 @@ void trace_pass(uint3 id : SV_DispatchThreadID) {
                 float pl_dist = pl_d2 * inv_pl_dist;
                 float3 l_dir = to_l * inv_pl_dist;
                 float pl_vis = 1.0;
-                if (bits_shadows && pl_dist > 1.8 && exact_ws[ci] > 0.025) {
+                if (bits_shadows && params.point_lights_shape[idx].z > 0.5 && pl_dist > 1.8 && exact_ws[ci] > 0.025) {
                     // Feature #8: Large world effects & portals (`radius >= 14u`) use 3D area emitter
                     // disc/column sampling with 2 stratified taps for soft multi-directional penumbrae.
                     bool is_area = pl_pr.w >= 14.0;
-                    float r_emit = is_area ? clamp(pl_pr.w * 0.12, 0.80, 3.60) : clamp(pl_pr.w * 0.032, 0.16, 1.35);
+                    float r_emit = is_area ? clamp(pl_pr.w * 0.12, 0.80, 3.60) : clamp(max(pl_pr.w * 0.032, params.point_lights_shape[idx].y), 0.16, 1.35);
                     float y_spread = is_area ? clamp(pl_pr.w * 0.08, 0.50, 2.60) : 0.0;
                     float3 l_up = abs(l_dir.y) < 0.99 ? float3(0.0, 1.0, 0.0) : float3(1.0, 0.0, 0.0);
                     float3 l_t = normalize(cross(l_up, l_dir));
@@ -1950,8 +1964,8 @@ void trace_pass(uint3 id : SV_DispatchThreadID) {
                 float pl_dist = pl_d2 * inv_pl_dist;
                 float3 l_dir = to_l * inv_pl_dist;
                 float pl_vis = 1.0;
-                if (bits_shadows && pl_dist > 1.8) {
-                    float r_emit = clamp(pl_pr.w * 0.032, 0.16, 1.35);
+                if (bits_shadows && params.point_lights_shape[idx].z > 0.5 && pl_dist > 1.8) {
+                    float r_emit = clamp(max(pl_pr.w * 0.032, params.point_lights_shape[idx].y), 0.16, 1.35);
                     float3 l_up = abs(l_dir.y) < 0.99 ? float3(0.0, 1.0, 0.0) : float3(1.0, 0.0, 0.0);
                     float3 l_t = normalize(cross(l_up, l_dir));
                     float3 l_b = cross(l_dir, l_t);
