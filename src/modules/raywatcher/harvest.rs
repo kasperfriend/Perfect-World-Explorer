@@ -386,7 +386,8 @@ impl PageGeometryCache {
         &mut self,
         source: &std::sync::Arc<[crate::world_objects::RtMeshTriangle]>,
     ) -> Option<[f32; 4]> {
-        let key = std::sync::Arc::as_ptr(source) as *const crate::world_objects::RtMeshTriangle as usize;
+        let key = std::sync::Arc::as_ptr(source)
+            as *const crate::world_objects::RtMeshTriangle as usize;
         // Do not refresh LRU here: a broad-phase-only lookup is not a
         // geometry-cache use. An in-range page refreshes its entry when
         // get_or_convert() is called below.
