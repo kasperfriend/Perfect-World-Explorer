@@ -3466,6 +3466,11 @@ struct RendererShared {
     terrain_pipelines: std::sync::Arc<crate::terrain_gpu::TerrainGpuShared>,
     /// Device-lifetime water layouts and pipelines; screen targets remain map-specific.
     water_pipelines: std::sync::Arc<crate::water_gpu::WaterGpuShared>,
+    /// Raywatcher PSOs survive map-specific Renderer replacement on this device.
+    raywatcher_pipelines:
+        std::sync::Mutex<Option<std::sync::Arc<crate::modules::raywatcher::gpu::Pipelines>>>,
+    /// Prevent overlapping prewarm workers when a world is swapped mid-compile.
+    raywatcher_pipelines_initializing: std::sync::atomic::AtomicBool,
 }
 
 struct Renderer {
@@ -4502,6 +4507,8 @@ impl Renderer {
                 )),
                 terrain_pipelines: terrain_gpu.shared_pipelines(),
                 water_pipelines: water.shared_pipelines(),
+                raywatcher_pipelines: std::sync::Mutex::new(None),
+                raywatcher_pipelines_initializing: std::sync::atomic::AtomicBool::new(false),
             })
         });
         // Only non-terrain geometry (such as streamed water) lives in these
@@ -4687,7 +4694,11 @@ impl Renderer {
         Ok(Self {
             modules: crate::modules::Modules::default(),
             raywatcher_gpu: None,
-            raywatcher_pipelines: None,
+            raywatcher_pipelines: shared
+                .raywatcher_pipelines
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone(),
             raywatcher_pipelines_init: None,
             raywatcher_pipelines_init_failed: false,
             raywatcher_gpu_init: None,
@@ -6524,11 +6535,34 @@ impl Renderer {
     /// module. The shader SPIR-V cache removes front-end compilation; retaining
     /// this bundle also removes lazy native pipeline creation from the enable path.
     fn prewarm_raywatcher_pipelines(&mut self) {
+        // The device-lifetime cache outlives each map-specific Renderer. If a
+        // world swap happened while prewarm was running, the replacement
+        // Renderer can immediately adopt the bundle instead of compiling again.
+        if self.raywatcher_pipelines.is_none() && self.raywatcher_pipelines_init.is_none() {
+            self.raywatcher_pipelines = self
+                .shared
+                .raywatcher_pipelines
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone();
+        }
         if self.raywatcher_pipelines.is_some() || self.raywatcher_pipelines_init_failed {
             return;
         }
-        if self.raywatcher_pipelines_init.is_none() {
+        if self.raywatcher_pipelines_init.is_none()
+            && self
+                .shared
+                .raywatcher_pipelines_initializing
+                .compare_exchange(
+                    false,
+                    true,
+                    std::sync::atomic::Ordering::AcqRel,
+                    std::sync::atomic::Ordering::Acquire,
+                )
+                .is_ok()
+        {
             let worker_device = std::sync::Arc::clone(&self.device);
+            let worker_shared = std::sync::Arc::clone(&self.shared);
             let (tx, rx) = std::sync::mpsc::channel();
             let spawn = std::thread::Builder::new()
                 .name("pwe-raywatcher-pipeline-prewarm".to_string())
@@ -6547,18 +6581,31 @@ impl Renderer {
                             .unwrap_or("unknown panic");
                         format!("Raywatcher pipeline prewarm panicked: {detail}")
                     });
+                    if let Ok(pipelines) = &result {
+                        *worker_shared
+                            .raywatcher_pipelines
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+                            Some(std::sync::Arc::clone(pipelines));
+                    }
+                    worker_shared
+                        .raywatcher_pipelines_initializing
+                        .store(false, std::sync::atomic::Ordering::Release);
                     eprintln!(
                         "[Raywatcher] background pipeline prewarm took {:.2}s (success={})",
                         started.elapsed().as_secs_f32(),
                         result.is_ok()
                     );
                     if tx.send(result).is_err() {
-                        eprintln!("[Raywatcher] pipeline prewarm receiver was dropped");
+                        eprintln!("[Raywatcher] pipeline prewarm receiver was dropped; shared cache remains available");
                     }
                 });
             match spawn {
                 Ok(_) => self.raywatcher_pipelines_init = Some(rx),
                 Err(error) => {
+                    self.shared
+                        .raywatcher_pipelines_initializing
+                        .store(false, std::sync::atomic::Ordering::Release);
                     self.raywatcher_pipelines_init_failed = true;
                     self.modules
                         .raywatcher_mut()
@@ -6575,9 +6622,14 @@ impl Renderer {
             .map(|rx| rx.try_recv())
         {
             Some(Ok(Ok(pipelines))) => {
-                self.raywatcher_pipelines = Some(pipelines);
+                self.raywatcher_pipelines = Some(std::sync::Arc::clone(&pipelines));
+                *self
+                    .shared
+                    .raywatcher_pipelines
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(pipelines);
                 self.raywatcher_pipelines_init = None;
-                eprintln!("[Raywatcher] background pipeline bundle is ready for instant reuse");
+                eprintln!("[Raywatcher] device-lifetime pipeline bundle is ready for reuse");
             }
             Some(Ok(Err(error))) => {
                 self.raywatcher_pipelines_init = None;
