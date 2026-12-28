@@ -3335,6 +3335,11 @@ pub(crate) struct Pipelines {
     blit_sampler: wgpu::Sampler,
     composite_module: wgpu::ShaderModule,
     composite_layout: wgpu::BindGroupLayout,
+    // Device-specific PSOs belong to the long-lived bundle, not each scene
+    // instance. Rebuilding RaywatcherGpu can now reuse the already-compiled
+    // render pipelines instead of compiling the same format variants again.
+    blit_render_pipelines: std::sync::Mutex<Vec<(wgpu::TextureFormat, wgpu::RenderPipeline)>>,
+    composite_render_pipelines: std::sync::Mutex<Vec<(wgpu::TextureFormat, wgpu::RenderPipeline)>>,
 }
 
 impl Pipelines {
@@ -3774,7 +3779,101 @@ impl Pipelines {
                     },
                 ],
             }),
+            blit_render_pipelines: std::sync::Mutex::new(Vec::new()),
+            composite_render_pipelines: std::sync::Mutex::new(Vec::new()),
         }
+    }
+
+    fn blit_render_pipeline(
+        &self,
+        device: &wgpu::Device,
+        target_format: wgpu::TextureFormat,
+    ) -> wgpu::RenderPipeline {
+        let mut cached = self.blit_render_pipelines
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some((_, pipeline)) = cached.iter().find(|(format, _)| *format == target_format) {
+            return pipeline.clone();
+        }
+        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("raywatcher blit"),
+            bind_group_layouts: &[Some(&self.blit_layout)],
+            immediate_size: 0,
+        });
+        let pipeline_cache = super::shader_cache::pipeline_cache(device);
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("raywatcher blit"),
+            layout: Some(&layout),
+            vertex: wgpu::VertexState {
+                module: &self.blit_module,
+                entry_point: Some("vs"),
+                buffers: &[],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &self.blit_module,
+                entry_point: Some("fs"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: target_format,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview_mask: None,
+            cache: pipeline_cache.as_ref(),
+        });
+        cached.push((target_format, pipeline.clone()));
+        pipeline
+    }
+
+    fn composite_render_pipeline(
+        &self,
+        device: &wgpu::Device,
+        target_format: wgpu::TextureFormat,
+    ) -> wgpu::RenderPipeline {
+        let mut cached = self.composite_render_pipelines
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some((_, pipeline)) = cached.iter().find(|(format, _)| *format == target_format) {
+            return pipeline.clone();
+        }
+        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("raywatcher composite"),
+            bind_group_layouts: &[Some(&self.composite_layout)],
+            immediate_size: 0,
+        });
+        let pipeline_cache = super::shader_cache::pipeline_cache(device);
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("raywatcher composite"),
+            layout: Some(&layout),
+            vertex: wgpu::VertexState {
+                module: &self.composite_module,
+                entry_point: Some("vs"),
+                buffers: &[],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &self.composite_module,
+                entry_point: Some("fs"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: target_format,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview_mask: None,
+            cache: pipeline_cache.as_ref(),
+        });
+        cached.push((target_format, pipeline.clone()));
+        pipeline
     }
 }
 
@@ -4276,133 +4375,16 @@ impl RaywatcherGpu {
         pipelines: Arc<Pipelines>,
     ) -> Self {
         let device = device_handle.as_ref();
-        // The terrain-map and sky-environment blits both target COLOUR_FORMAT.
-        // Build this shared PSO during renderer construction so neither path
-        // pays pipeline compilation on its first visible frame.
-        let blit_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("raywatcher blit"),
-            bind_group_layouts: &[Some(&pipelines.blit_layout)],
-            immediate_size: 0,
-        });
-        let pipeline_cache = super::shader_cache::pipeline_cache(device);
-        let blit_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("raywatcher blit"),
-            layout: Some(&blit_pipeline_layout),
-            vertex: wgpu::VertexState {
-                module: &pipelines.blit_module,
-                entry_point: Some("vs"),
-                buffers: &[],
-                compilation_options: Default::default(),
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &pipelines.blit_module,
-                entry_point: Some("fs"),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: COLOUR_FORMAT,
-                    blend: None,
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-                compilation_options: Default::default(),
-            }),
-            primitive: wgpu::PrimitiveState::default(),
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            multiview_mask: None,
-            cache: pipeline_cache.as_ref(),
-        });
-        // RenderScale's destination can use the adapter's surface format
-        // (commonly BGRA8 sRGB), not Raywatcher's internal RGBA16F format.
-        // Build that exact variant here on the initialization worker so the
-        // first traced frame never creates a render pipeline synchronously.
-        let blit_output_pipeline = (output_format != COLOUR_FORMAT).then(|| {
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some("raywatcher blit output format"),
-                layout: Some(&blit_pipeline_layout),
-                vertex: wgpu::VertexState {
-                    module: &pipelines.blit_module,
-                    entry_point: Some("vs"),
-                    buffers: &[],
-                    compilation_options: Default::default(),
-                },
-                fragment: Some(wgpu::FragmentState {
-                    module: &pipelines.blit_module,
-                    entry_point: Some("fs"),
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format: output_format,
-                        blend: None,
-                        write_mask: wgpu::ColorWrites::ALL,
-                    })],
-                    compilation_options: Default::default(),
-                }),
-                primitive: wgpu::PrimitiveState::default(),
-                depth_stencil: None,
-                multisample: wgpu::MultisampleState::default(),
-                multiview_mask: None,
-                cache: pipeline_cache.as_ref(),
-            })
-        });
-        // The normal RT composite target uses COLOUR_FORMAT too. Compile its
-        // PSO alongside the other first-use pipelines on the initialization
-        // worker, rather than stalling the render thread on the first frame.
-        let composite_pipeline_layout =
-            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some("raywatcher composite"),
-                bind_group_layouts: &[Some(&pipelines.composite_layout)],
-                immediate_size: 0,
-            });
-        let composite_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("raywatcher composite"),
-            layout: Some(&composite_pipeline_layout),
-            vertex: wgpu::VertexState {
-                module: &pipelines.composite_module,
-                entry_point: Some("vs"),
-                buffers: &[],
-                compilation_options: Default::default(),
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &pipelines.composite_module,
-                entry_point: Some("fs"),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: COLOUR_FORMAT,
-                    blend: None,
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-                compilation_options: Default::default(),
-            }),
-            primitive: wgpu::PrimitiveState::default(),
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            multiview_mask: None,
-            cache: pipeline_cache.as_ref(),
-        });
-        let composite_output_pipeline = (output_format != COLOUR_FORMAT).then(|| {
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some("raywatcher composite output format"),
-                layout: Some(&composite_pipeline_layout),
-                vertex: wgpu::VertexState {
-                    module: &pipelines.composite_module,
-                    entry_point: Some("vs"),
-                    buffers: &[],
-                    compilation_options: Default::default(),
-                },
-                fragment: Some(wgpu::FragmentState {
-                    module: &pipelines.composite_module,
-                    entry_point: Some("fs"),
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format: output_format,
-                        blend: None,
-                        write_mask: wgpu::ColorWrites::ALL,
-                    })],
-                    compilation_options: Default::default(),
-                }),
-                primitive: wgpu::PrimitiveState::default(),
-                depth_stencil: None,
-                multisample: wgpu::MultisampleState::default(),
-                multiview_mask: None,
-                cache: pipeline_cache.as_ref(),
-            })
-        });
-        super::shader_cache::save_pipeline_cache(pipeline_cache.as_ref());
+        // Resolve render-pipeline variants through the shared device bundle.
+        // The first instance compiles each format; later scene/GPU instances
+        // receive cloned handles to the same native PSOs.
+        let blit_pipeline = pipelines.blit_render_pipeline(device, COLOUR_FORMAT);
+        let blit_output_pipeline = (output_format != COLOUR_FORMAT)
+            .then(|| pipelines.blit_render_pipeline(device, output_format));
+        let composite_pipeline = pipelines.composite_render_pipeline(device, COLOUR_FORMAT);
+        let composite_output_pipeline = (output_format != COLOUR_FORMAT)
+            .then(|| pipelines.composite_render_pipeline(device, output_format));
+        super::shader_cache::save_pipeline_cache(super::shader_cache::pipeline_cache(device).as_ref());
         let gbuf_prep_uniforms = crate::mem_stats::TrackedGpuBuffer::new(
             device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("raywatcher gbuf prep params"),
@@ -6980,32 +6962,7 @@ impl RaywatcherGpu {
                 bind_group_layouts: &[Some(&self.pipelines.blit_layout)],
                 immediate_size: 0,
             });
-            let pipeline_cache = super::shader_cache::pipeline_cache(device);
-            let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some("raywatcher raster-copy blit"),
-                layout: Some(&layout),
-                vertex: wgpu::VertexState {
-                    module: &self.pipelines.blit_module,
-                    entry_point: Some("vs"),
-                    buffers: &[],
-                    compilation_options: Default::default(),
-                },
-                fragment: Some(wgpu::FragmentState {
-                    module: &self.pipelines.blit_module,
-                    entry_point: Some("fs"),
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format: target_format,
-                        blend: None,
-                        write_mask: wgpu::ColorWrites::ALL,
-                    })],
-                    compilation_options: Default::default(),
-                }),
-                primitive: wgpu::PrimitiveState::default(),
-                depth_stencil: None,
-                multisample: wgpu::MultisampleState::default(),
-                multiview_mask: None,
-                cache: pipeline_cache.as_ref(),
-            });
+            let pipeline = self.pipelines.blit_render_pipeline(device, target_format);
             self.blit_pipeline.push((target_format, pipeline));
         }
         let Some((_, pipeline)) = self
@@ -7132,37 +7089,7 @@ impl RaywatcherGpu {
         {
             return;
         }
-        let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("raywatcher composite"),
-            bind_group_layouts: &[Some(&self.pipelines.composite_layout)],
-            immediate_size: 0,
-        });
-        let pipeline_cache = super::shader_cache::pipeline_cache(device);
-        let pipe = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("raywatcher composite"),
-            layout: Some(&pl),
-            vertex: wgpu::VertexState {
-                module: &self.pipelines.composite_module,
-                entry_point: Some("vs"),
-                buffers: &[],
-                compilation_options: Default::default(),
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &self.pipelines.composite_module,
-                entry_point: Some("fs"),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: target_format,
-                    blend: None,
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-                compilation_options: Default::default(),
-            }),
-            primitive: wgpu::PrimitiveState::default(),
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            multiview_mask: None,
-            cache: pipeline_cache.as_ref(),
-        });
+        let pipe = self.pipelines.composite_render_pipeline(device, target_format);
         self.composite_pipeline.push((target_format, pipe));
     }
 
@@ -7442,37 +7369,7 @@ impl RaywatcherGpu {
             .iter()
             .any(|(fmt, _)| *fmt == target_format)
         {
-            let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some("raywatcher blit"),
-                bind_group_layouts: &[Some(&self.pipelines.blit_layout)],
-                immediate_size: 0,
-            });
-            let pipeline_cache = super::shader_cache::pipeline_cache(device);
-            let pipe = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some("raywatcher blit"),
-                layout: Some(&pl),
-                vertex: wgpu::VertexState {
-                    module: &self.pipelines.blit_module,
-                    entry_point: Some("vs"),
-                    buffers: &[],
-                    compilation_options: Default::default(),
-                },
-                fragment: Some(wgpu::FragmentState {
-                    module: &self.pipelines.blit_module,
-                    entry_point: Some("fs"),
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format: target_format,
-                        blend: None,
-                        write_mask: wgpu::ColorWrites::ALL,
-                    })],
-                    compilation_options: Default::default(),
-                }),
-                primitive: wgpu::PrimitiveState::default(),
-                depth_stencil: None,
-                multisample: wgpu::MultisampleState::default(),
-                multiview_mask: None,
-                cache: pipeline_cache.as_ref(),
-            });
+            let pipe = self.pipelines.blit_render_pipeline(device, target_format);
             self.blit_pipeline.push((target_format, pipe));
         }
         let Some((_, pipe)) = self
