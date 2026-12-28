@@ -387,12 +387,10 @@ impl PageGeometryCache {
         source: &std::sync::Arc<[crate::world_objects::RtMeshTriangle]>,
     ) -> Option<[f32; 4]> {
         let key = std::sync::Arc::as_ptr(source) as *const crate::world_objects::RtMeshTriangle as usize;
-        let bounds = self.entries.get(&key)?.bounds_xz;
-        if let Some(position) = self.lru.iter().position(|&candidate| candidate == key) {
-            self.lru.remove(position);
-        }
-        self.lru.push_back(key);
-        Some(bounds)
+        // Do not refresh LRU here: a broad-phase-only lookup is not a
+        // geometry-cache use. An in-range page refreshes its entry when
+        // get_or_convert() is called below.
+        self.entries.get(&key).map(|entry| entry.bounds_xz)
     }
 
     /// Return cached converted geometry for a page, or populate it on first use.
