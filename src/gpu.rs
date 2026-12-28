@@ -6788,6 +6788,14 @@ impl Renderer {
         // flag to avoid creating/submitting an empty Raywatcher command encoder.
         self.raywatcher_frame_plan = plan;
         if !plan.trace {
+            if self.modules.raywatcher().settings().mode.enabled() {
+                self.modules.raywatcher_mut().set_init_progress(Some((
+                    0.0,
+                    "Hardware mode is selected, but no ray-traced effect is enabled. Enable Shadows, Lighting, Reflections, AO or GI to start tracing.".into(),
+                )));
+            } else {
+                self.modules.raywatcher_mut().set_init_progress(None);
+            }
             // The GPU object may have to stay alive while a detached DXR worker
             // finishes. Invalidate Canopy regardless, so re-enabling Raywatcher
             // cannot composite stale fog or reuse light maps from the old session.
