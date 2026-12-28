@@ -435,21 +435,74 @@ impl SceneGeometry {
             return Some(geometry);
         }
         let n = geometry.triangles.len();
-        let mut tri_bounds = Vec::with_capacity(n);
-        let mut centroids = Vec::with_capacity(n);
-        for (i, tri) in geometry.triangles.iter().enumerate() {
-            if i & 0x3ff == 0 && is_cancelled(cancel) {
-                return None;
+        let mut tri_bounds = vec![(Vec3::ZERO, Vec3::ZERO); n];
+        let mut centroids = vec![Vec3::ZERO; n];
+
+        // Bounds/centroid preparation is a purely independent per-triangle
+        // pass. For large resident sets, split the pre-sized output arrays into
+        // disjoint slices and fill them on four workers. This avoids serializing
+        // the first O(n) pass before the already-parallel subtree build, while
+        // avoiding per-worker result vectors and their later concatenation.
+        if n >= 16_384 {
+            const WORKERS: usize = 4;
+            let chunk_size = n.div_ceil(WORKERS);
+            let mut bounds_chunks = tri_bounds.chunks_mut(chunk_size);
+            let mut centroid_chunks = centroids.chunks_mut(chunk_size);
+            let mut triangle_chunks = geometry.triangles.chunks(chunk_size);
+            let mut handles = Vec::with_capacity(WORKERS);
+            std::thread::scope(|scope| {
+                while let (Some(bounds_out), Some(centroids_out), Some(triangles_in)) = (
+                    bounds_chunks.next(),
+                    centroid_chunks.next(),
+                    triangle_chunks.next(),
+                ) {
+                    handles.push(scope.spawn(move || {
+                        let mut local_bounds = Bounds::EMPTY;
+                        for (i, ((tri, bounds_out), centroid_out)) in triangles_in
+                            .iter()
+                            .zip(bounds_out.iter_mut())
+                            .zip(centroids_out.iter_mut())
+                            .enumerate()
+                        {
+                            if i & 0x3ff == 0 && is_cancelled(cancel) {
+                                return None;
+                            }
+                            let a = Vec3::new(tri.a[0], tri.a[1], tri.a[2]);
+                            let b = Vec3::new(tri.b[0], tri.b[1], tri.b[2]);
+                            let c = Vec3::new(tri.c[0], tri.c[1], tri.c[2]);
+                            let min = a.min(b).min(c);
+                            let max = a.max(b).max(c);
+                            local_bounds.extend(min);
+                            local_bounds.extend(max);
+                            *bounds_out = (min, max);
+                            *centroid_out = (a + b + c) * (1.0 / 3.0);
+                        }
+                        Some(local_bounds)
+                    }));
+                }
+                for handle in handles {
+                    let Some(worker_bounds) = handle.join().expect("BVH bounds worker panicked") else {
+                        return None;
+                    };
+                    geometry.bounds.union(&worker_bounds);
+                }
+                Some(())
+            })?;
+        } else {
+            for (i, tri) in geometry.triangles.iter().enumerate() {
+                if i & 0x3ff == 0 && is_cancelled(cancel) {
+                    return None;
+                }
+                let a = Vec3::new(tri.a[0], tri.a[1], tri.a[2]);
+                let b = Vec3::new(tri.b[0], tri.b[1], tri.b[2]);
+                let c = Vec3::new(tri.c[0], tri.c[1], tri.c[2]);
+                let min = a.min(b).min(c);
+                let max = a.max(b).max(c);
+                geometry.bounds.extend(min);
+                geometry.bounds.extend(max);
+                tri_bounds[i] = (min, max);
+                centroids[i] = (a + b + c) * (1.0 / 3.0);
             }
-            let a = Vec3::new(tri.a[0], tri.a[1], tri.a[2]);
-            let b = Vec3::new(tri.b[0], tri.b[1], tri.b[2]);
-            let c = Vec3::new(tri.c[0], tri.c[1], tri.c[2]);
-            let min = a.min(b).min(c);
-            let max = a.max(b).max(c);
-            geometry.bounds.extend(min);
-            geometry.bounds.extend(max);
-            tri_bounds.push((min, max));
-            centroids.push((a + b + c) * (1.0 / 3.0));
         }
         let mut index: Vec<u32> = (0..n as u32).collect();
         // Opt #26: Parallel four-way top-level BVH build for large scenes.
