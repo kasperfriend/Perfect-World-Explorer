@@ -1467,7 +1467,7 @@ pub fn read_entries_in(
     #[cfg(windows)]
     {
         const DIRECT_STORAGE_MIN: usize = 64 * 1024;
-        const BATCH_CAPACITY: usize = 64;
+        const BATCH_CAPACITY: usize = 256;
         let mut ranges = Vec::with_capacity(BATCH_CAPACITY);
         let mut range_indices = Vec::with_capacity(BATCH_CAPACITY);
         for (index, (entry, bytes)) in entries.iter().zip(raw.iter_mut()).enumerate() {

@@ -836,7 +836,7 @@ fn parse_world_upload_budget_ms(value: Option<&str>) -> u64 {
     value
         .and_then(|value| value.parse::<u64>().ok())
         .map(|value| value.clamp(1, 250))
-        .unwrap_or(4)
+        .unwrap_or(8)
 }
 
 /// End-to-end CPU-side frame ledger. Unlike `FrameBudget`, this spans the
@@ -12151,11 +12151,7 @@ pub fn run(
                     // streaming cannot consume multiple display intervals.
                     // The first page is always allowed to make progress; raise
                     // PW_WORLD_UPLOAD_BUDGET_MS on machines prioritizing preload speed.
-                    let effective_upload_budget_ms = if world_upload_budget_setting.is_none() {
-                        2
-                    } else {
-                        world_upload_budget_ms
-                    };
+                    let effective_upload_budget_ms = world_upload_budget_ms;
                     let upload_deadline = std::time::Instant::now()
                         + std::time::Duration::from_millis(effective_upload_budget_ms);
                     let mut uploaded_this_frame = 0usize;
@@ -16498,11 +16494,11 @@ mod frame_pacing_budget_tests {
 
     #[test]
     fn whole_world_upload_budget_defaults_to_a_small_frame_slice() {
-        assert_eq!(parse_world_upload_budget_ms(None), 4);
-        assert_eq!(parse_world_upload_budget_ms(Some("8")), 8);
+        assert_eq!(parse_world_upload_budget_ms(None), 8);
+        assert_eq!(parse_world_upload_budget_ms(Some("4")), 4);
         assert_eq!(parse_world_upload_budget_ms(Some("0")), 1);
         assert_eq!(parse_world_upload_budget_ms(Some("999")), 250);
-        assert_eq!(parse_world_upload_budget_ms(Some("invalid")), 4);
+        assert_eq!(parse_world_upload_budget_ms(Some("invalid")), 8);
     }
 
     #[test]

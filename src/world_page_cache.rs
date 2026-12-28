@@ -14,6 +14,7 @@ use std::{
 
 const CACHE_MAGIC: &[u8; 8] = b"PWWPAGE1";
 const PAGE_MAGIC: &[u8; 8] = b"PWWPG001";
+const INDEX_MAGIC: &[u8; 8] = b"PWWIDX01";
 const FORMAT: u64 = 12;
 const MAX_CACHED_PAGES: usize = 100_000;
 
@@ -188,6 +189,8 @@ pub(crate) struct Writer {
     temp: PathBuf,
     final_dir: PathBuf,
     pages_file: Option<BufWriter<File>>,
+    offsets: Vec<(u64, u64)>,
+    written_bytes: u64,
     pages: usize,
     published: bool,
 }
@@ -219,12 +222,20 @@ impl Writer {
             temp,
             final_dir,
             pages_file: Some(BufWriter::with_capacity(STREAM_BUFFER_BYTES, pages_file)),
+            offsets: Vec::new(),
+            written_bytes: 0,
             pages: 0,
             published: false,
         })
     }
     pub(crate) fn write_page(&mut self, page: &Page) -> std::io::Result<()> {
         let file = self.pages_file.as_mut().expect("page cache file open");
+        let record_start = self.written_bytes;
+        let mut counted = CountingWriter {
+            inner: file,
+            bytes: 0,
+        };
+        let file = &mut counted;
         let mut hash = Sha256::new();
         write_hashed(file, &mut hash, PAGE_MAGIC)?;
         for value in [
@@ -287,6 +298,9 @@ impl Writer {
             write_hashed(file, &mut hash, &[u8::from(bound.has_sdr)])?;
         }
         file.write_all(&hash.finalize())?;
+        let record_len = file.bytes;
+        self.written_bytes = self.written_bytes.saturating_add(record_len);
+        self.offsets.push((record_start, record_len));
         self.pages += 1;
         Ok(())
     }
@@ -301,6 +315,23 @@ impl Writer {
         pages_file.flush()?;
         pages_file.get_ref().sync_all()?;
         drop(pages_file);
+        // Sidecar offset table enables parallel random-access warm-cache reads
+        // (including DirectStorage range reads on Windows) while staying 100%
+        // compatible with legacy sequential readers.
+        let index_tmp = self.temp.join("pages.idx.tmp");
+        let mut index_file = BufWriter::new(File::create(&index_tmp)?);
+        let mut index_hash = Sha256::new();
+        write_hashed(&mut index_file, &mut index_hash, INDEX_MAGIC)?;
+        write_u64(&mut index_file, &mut index_hash, self.offsets.len() as u64)?;
+        for &(offset, len) in &self.offsets {
+            write_u64(&mut index_file, &mut index_hash, offset)?;
+            write_u64(&mut index_file, &mut index_hash, len)?;
+        }
+        index_file.write_all(&index_hash.finalize())?;
+        index_file.flush()?;
+        index_file.get_ref().sync_all()?;
+        drop(index_file);
+        fs::rename(&index_tmp, self.temp.join("pages.idx"))?;
         let manifest_tmp = self.temp.join("manifest.tmp");
         let mut file = File::create(&manifest_tmp)?;
         let mut bytes = Vec::with_capacity(88);
@@ -341,9 +372,90 @@ impl Drop for Writer {
     }
 }
 
+struct CountingWriter<'a, W> {
+    inner: &'a mut W,
+    bytes: u64,
+}
+impl<W: Write> Write for CountingWriter<'_, W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let written = self.inner.write(buf)?;
+        self.bytes = self.bytes.saturating_add(written as u64);
+        Ok(written)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+fn read_page_index(dir: &Path, expected_pages: usize, file_len: u64) -> Option<Vec<(u64, u64)>> {
+    let idx_path = dir.join("pages.idx");
+    let bytes = cache_io("reading page index", &idx_path, fs::read(&idx_path))?;
+    let expected_len = 8 + 8 + expected_pages.checked_mul(16)? + 32;
+    if bytes.len() != expected_len || &bytes[..8] != INDEX_MAGIC {
+        return None;
+    }
+    let split = bytes.len() - 32;
+    if Sha256::digest(&bytes[..split]).as_slice() != &bytes[split..] {
+        return None;
+    }
+    let count = usize::try_from(u64::from_le_bytes(bytes[8..16].try_into().ok()?)).ok()?;
+    if count != expected_pages {
+        return None;
+    }
+    let mut offsets = Vec::with_capacity(count);
+    let mut cursor = 16usize;
+    let mut expected_offset = 0u64;
+    for _ in 0..count {
+        let offset = u64::from_le_bytes(bytes[cursor..cursor + 8].try_into().ok()?);
+        let len = u64::from_le_bytes(bytes[cursor + 8..cursor + 16].try_into().ok()?);
+        cursor += 16;
+        if offset != expected_offset || offset.checked_add(len)? > file_len {
+            return None;
+        }
+        expected_offset = offset.checked_add(len)?;
+        offsets.push((offset, len));
+    }
+    if expected_offset != file_len {
+        return None;
+    }
+    Some(offsets)
+}
+
+fn read_exact_at(file: &File, offset: u64, buf: &mut [u8]) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        if buf.len() >= 64 * 1024 && crate::direct_storage::read_range(file, offset, buf) {
+            return Ok(());
+        }
+        use std::os::windows::fs::FileExt;
+        let mut pos = 0usize;
+        while pos < buf.len() {
+            let n = file
+                .seek_read(&mut buf[pos..], offset + pos as u64)
+                .map_err(|e| e.to_string())?;
+            if n == 0 {
+                return Err("unexpected EOF reading cached world page".into());
+            }
+            pos += n;
+        }
+        Ok(())
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileExt;
+        file.read_exact_at(buf, offset).map_err(|e| e.to_string())
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
+        let _ = (file, offset, buf);
+        Err("positioned cache reads unavailable on this platform".into())
+    }
+}
+
 pub(crate) struct Reader {
     dir: PathBuf,
     pages_file: Option<BufReader<File>>,
+    offsets: Option<Vec<(u64, u64)>>,
     pages: usize,
     next_page: usize,
     pub(crate) processed: usize,
@@ -419,9 +531,14 @@ impl Reader {
             &pages_path,
             File::open(&pages_path),
         )?;
+        let offsets = pages_file
+            .metadata()
+            .ok()
+            .and_then(|meta| read_page_index(&dir, pages, meta.len()));
         Some(Self {
             dir,
             pages_file: Some(BufReader::with_capacity(STREAM_BUFFER_BYTES, pages_file)),
+            offsets,
             pages,
             next_page: 0,
             processed,
@@ -432,6 +549,60 @@ impl Reader {
     }
     pub(crate) fn page_count(&self) -> usize {
         self.pages
+    }
+    /// Parallel random-access batch read using the `pages.idx` offset table
+    /// (with DirectStorage range reads on Windows for records >= 64 KiB).
+    /// Returns `None` if the cache lacks a valid sidecar index so the caller
+    /// transparently falls back to sequential `read_page`.
+    pub(crate) fn read_batch_parallel(
+        &mut self,
+        start: usize,
+        end: usize,
+    ) -> Option<Result<Vec<Page>, String>> {
+        let offsets = self.offsets.as_ref()?;
+        if start != self.next_page || start >= end || end > self.pages {
+            return Some(Err("page-cache parallel batch range mismatch".into()));
+        }
+        let file = match self.pages_file.as_ref().map(|r| r.get_ref()) {
+            Some(f) => f,
+            None => return Some(Err("page cache file closed".into())),
+        };
+        let slice = &offsets[start..end];
+        let results: Vec<Result<Page, String>> = std::thread::scope(|scope| {
+            let handles: Vec<_> = slice
+                .iter()
+                .map(|&(offset, len)| {
+                    scope.spawn(move || {
+                        let byte_len =
+                            usize::try_from(len).map_err(|_| "cached page length overflow")?;
+                        let mut raw = vec![0u8; byte_len];
+                        read_exact_at(file, offset, &mut raw)?;
+                        let mut cursor = std::io::Cursor::new(raw.as_slice());
+                        let page = decode_page_record(&mut cursor)?;
+                        if cursor.position() as usize != byte_len {
+                            return Err("trailing bytes in indexed cached page record".into());
+                        }
+                        Ok(page)
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| {
+                    h.join()
+                        .unwrap_or_else(|_| Err("page cache worker panicked".into()))
+                })
+                .collect()
+        });
+        let mut pages = Vec::with_capacity(results.len());
+        for result in results {
+            match result {
+                Ok(page) => pages.push(page),
+                Err(error) => return Some(Err(error)),
+            }
+        }
+        self.next_page = end;
+        Some(Ok(pages))
     }
     pub(crate) fn invalidate(&mut self) {
         self.pages_file = None;
@@ -447,6 +618,10 @@ impl Reader {
     pub(crate) fn complete(&mut self) -> Result<(), String> {
         if self.next_page != self.pages {
             return Err("incomplete page-cache traversal".into());
+        }
+        if self.offsets.is_some() {
+            // Index validation already confirmed exact end-of-file coverage.
+            return Ok(());
         }
         let mut trailing = [0; 1];
         if self
@@ -466,164 +641,169 @@ impl Reader {
             return Err("page-cache read order mismatch".into());
         }
         let file = self.pages_file.as_mut().ok_or("page cache file closed")?;
-        let mut hash = Sha256::new();
-        let mut magic = [0; 8];
-        read_hashed(file, &mut hash, &mut magic)?;
-        if &magic != PAGE_MAGIC {
-            return Err("bad page-cache record magic".into());
-        }
-        let processed =
-            usize::try_from(read_u64(file, &mut hash)?).map_err(|_| "processed count overflow")?;
-        let used_height =
-            usize::try_from(read_u64(file, &mut hash)?).map_err(|_| "page height overflow")?;
-        let shared = read_u64(file, &mut hash)?;
-        let vertex_count = checked_count(read_u64(file, &mut hash)?, MAX_CACHED_VERTICES)?;
-        let index_count = checked_count(read_u64(file, &mut hash)?, MAX_CACHED_INDICES)?;
-        let atlas_len = checked_count(
-            read_u64(file, &mut hash)?,
-            crate::world_objects::SIDE * crate::world_objects::SIDE * 4,
-        )?;
-        let mip_count = checked_count(read_u64(file, &mut hash)?, 7)?;
-        let placement_count = checked_count(read_u64(file, &mut hash)?, MAX_CACHED_PLACEMENTS)?;
-        let bounds_count = checked_count(read_u64(file, &mut hash)?, MAX_CACHED_PLACEMENTS)?;
-        if !(128..=crate::world_objects::SIDE).contains(&used_height)
-            || mip_count != if shared == u64::MAX { 7 } else { 0 }
-            || bounds_count != placement_count
-        {
-            return Err("invalid cached page dimensions".into());
-        }
-        let mut byte = [0; 1];
-        read_hashed(file, &mut hash, &mut byte)?;
-        let page_has_sdr = byte[0] != 0;
-        let mut page_min = [0.; 3];
-        let mut page_max = [0.; 3];
-        for value in page_min.iter_mut().chain(page_max.iter_mut()) {
-            *value = read_f32(file, &mut hash)?;
-        }
-        let vertices = read_pod_vec::<crate::gpu::Vertex>(file, &mut hash, vertex_count)?;
-        let indices = read_pod_vec::<u32>(file, &mut hash, index_count)?;
-        if indices.iter().any(|&index| index as usize >= vertex_count) {
-            return Err("cached page contains an out-of-range vertex index".into());
-        }
-        let atlas = read_compressed_section(file, &mut hash, atlas_len)?;
-        let mut mips = Vec::with_capacity(mip_count);
-        for level in 1..=mip_count {
-            let expected = (crate::world_objects::SIDE >> level) * (used_height >> level) * 4;
-            let len = checked_count(read_u64(file, &mut hash)?, expected)?;
-            if len != expected {
-                return Err("invalid cached mip size".into());
-            }
-            mips.push(read_compressed_section(file, &mut hash, len)?);
-        }
-        let mut compressed_tag = [0u8; 1];
-        read_hashed(file, &mut hash, &mut compressed_tag)?;
-        let compressed_count = checked_count(read_u64(file, &mut hash)?, 8)?;
-        let compressed_atlas = match compressed_tag[0] {
-            0 if compressed_count == 0 => None,
-            1 | 2 if compressed_count == 8 => {
-                let format = if compressed_tag[0] == 1 {
-                    crate::scenery_bc::AtlasFormat::Bc1
-                } else {
-                    crate::scenery_bc::AtlasFormat::Bc3
-                };
-                let block_bytes = format.bytes_per_block();
-                let mut levels = Vec::with_capacity(8);
-                let mut total_bytes = 0usize;
-                for level in 0..8u32 {
-                    let width = (crate::world_objects::SIDE as u32 >> level).max(1);
-                    let height = (used_height as u32 >> level).max(1);
-                    let expected =
-                        width.div_ceil(4) as usize * height.div_ceil(4) as usize * block_bytes;
-                    let len = checked_count(read_u64(file, &mut hash)?, expected)?;
-                    if len != expected {
-                        return Err("invalid cached compressed atlas mip size".into());
-                    }
-                    total_bytes = total_bytes
-                        .checked_add(len)
-                        .ok_or("cached compressed atlas size overflow")?;
-                    levels.push(read_compressed_section(file, &mut hash, len)?);
-                }
-                Some(crate::scenery_bc::CompressedAtlas {
-                    format,
-                    levels,
-                    total_bytes,
-                })
-            }
-            _ => return Err("invalid cached compressed atlas marker/level count".into()),
-        };
-        let mut placements = Vec::with_capacity(placement_count);
-        for _ in 0..placement_count {
-            let start = read_u32(file, &mut hash)?;
-            let end = read_u32(file, &mut hash)?;
-            let export_id = read_u32(file, &mut hash)?;
-            let order = read_u64(file, &mut hash)?;
-            let mut flags = [0; 2];
-            read_hashed(file, &mut hash, &mut flags)?;
-            if start > end || end as usize > index_count {
-                return Err("invalid cached placement index range".into());
-            }
-            placements.push(PlacementRange {
-                start,
-                end,
-                export_id,
-                order,
-                visibility: crate::scenery_visibility::Visibility {
-                    reflect: flags[0] != 0,
-                    refract: flags[1] != 0,
-                },
-            });
-        }
-        let mut bounds = Vec::with_capacity(bounds_count);
-        for _ in 0..bounds_count {
-            let mut min = [0.; 3];
-            let mut max = [0.; 3];
-            for value in min.iter_mut().chain(max.iter_mut()) {
-                *value = read_f32(file, &mut hash)?;
-            }
-            read_hashed(file, &mut hash, &mut byte)?;
-            bounds.push(PlacementBounds {
-                min,
-                max,
-                has_sdr: byte[0] != 0,
-            });
-        }
-        let mut expected_hash = [0; 32];
-        file.read_exact(&mut expected_hash)
-            .map_err(|e| e.to_string())?;
-        let actual_hash = hash.finalize();
-        if expected_hash.as_slice() != actual_hash.as_slice() {
-            return Err("cached world page checksum mismatch".into());
-        }
-        if shared == u64::MAX && atlas.len() != crate::world_objects::SIDE * used_height * 4 {
-            return Err("cached atlas size mismatch".into());
-        }
-        if shared != u64::MAX && atlas_len != 0 {
-            return Err("shared page contains an atlas copy".into());
-        }
-        let shared_atlas = if shared == u64::MAX {
-            None
-        } else {
-            Some(usize::try_from(shared).map_err(|_| "shared atlas index overflow")?)
-        };
-        let page = Page {
-            vertices,
-            indices,
-            atlas,
-            compressed_atlas,
-            shared_atlas,
-            processed,
-            used_height,
-            mips,
-            placements,
-            bounds,
-            page_min,
-            page_max,
-            page_has_sdr,
-            rt_triangles: None,
-        };
+        let page = decode_page_record(file)?;
         self.next_page += 1;
         Ok(page)
     }
+}
+
+fn decode_page_record(file: &mut impl Read) -> Result<Page, String> {
+    let mut hash = Sha256::new();
+    let mut magic = [0; 8];
+    read_hashed(file, &mut hash, &mut magic)?;
+    if &magic != PAGE_MAGIC {
+        return Err("bad page-cache record magic".into());
+    }
+    let processed =
+        usize::try_from(read_u64(file, &mut hash)?).map_err(|_| "processed count overflow")?;
+    let used_height =
+        usize::try_from(read_u64(file, &mut hash)?).map_err(|_| "page height overflow")?;
+    let shared = read_u64(file, &mut hash)?;
+    let vertex_count = checked_count(read_u64(file, &mut hash)?, MAX_CACHED_VERTICES)?;
+    let index_count = checked_count(read_u64(file, &mut hash)?, MAX_CACHED_INDICES)?;
+    let atlas_len = checked_count(
+        read_u64(file, &mut hash)?,
+        crate::world_objects::SIDE * crate::world_objects::SIDE * 4,
+    )?;
+    let mip_count = checked_count(read_u64(file, &mut hash)?, 7)?;
+    let placement_count = checked_count(read_u64(file, &mut hash)?, MAX_CACHED_PLACEMENTS)?;
+    let bounds_count = checked_count(read_u64(file, &mut hash)?, MAX_CACHED_PLACEMENTS)?;
+    if !(128..=crate::world_objects::SIDE).contains(&used_height)
+        || mip_count != if shared == u64::MAX { 7 } else { 0 }
+        || bounds_count != placement_count
+    {
+        return Err("invalid cached page dimensions".into());
+    }
+    let mut byte = [0; 1];
+    read_hashed(file, &mut hash, &mut byte)?;
+    let page_has_sdr = byte[0] != 0;
+    let mut page_min = [0.; 3];
+    let mut page_max = [0.; 3];
+    for value in page_min.iter_mut().chain(page_max.iter_mut()) {
+        *value = read_f32(file, &mut hash)?;
+    }
+    let vertices = read_pod_vec::<crate::gpu::Vertex>(file, &mut hash, vertex_count)?;
+    let indices = read_pod_vec::<u32>(file, &mut hash, index_count)?;
+    if indices.iter().any(|&index| index as usize >= vertex_count) {
+        return Err("cached page contains an out-of-range vertex index".into());
+    }
+    let atlas = read_compressed_section(file, &mut hash, atlas_len)?;
+    let mut mips = Vec::with_capacity(mip_count);
+    for level in 1..=mip_count {
+        let expected = (crate::world_objects::SIDE >> level) * (used_height >> level) * 4;
+        let len = checked_count(read_u64(file, &mut hash)?, expected)?;
+        if len != expected {
+            return Err("invalid cached mip size".into());
+        }
+        mips.push(read_compressed_section(file, &mut hash, len)?);
+    }
+    let mut compressed_tag = [0u8; 1];
+    read_hashed(file, &mut hash, &mut compressed_tag)?;
+    let compressed_count = checked_count(read_u64(file, &mut hash)?, 8)?;
+    let compressed_atlas = match compressed_tag[0] {
+        0 if compressed_count == 0 => None,
+        1 | 2 if compressed_count == 8 => {
+            let format = if compressed_tag[0] == 1 {
+                crate::scenery_bc::AtlasFormat::Bc1
+            } else {
+                crate::scenery_bc::AtlasFormat::Bc3
+            };
+            let block_bytes = format.bytes_per_block();
+            let mut levels = Vec::with_capacity(8);
+            let mut total_bytes = 0usize;
+            for level in 0..8u32 {
+                let width = (crate::world_objects::SIDE as u32 >> level).max(1);
+                let height = (used_height as u32 >> level).max(1);
+                let expected =
+                    width.div_ceil(4) as usize * height.div_ceil(4) as usize * block_bytes;
+                let len = checked_count(read_u64(file, &mut hash)?, expected)?;
+                if len != expected {
+                    return Err("invalid cached compressed atlas mip size".into());
+                }
+                total_bytes = total_bytes
+                    .checked_add(len)
+                    .ok_or("cached compressed atlas size overflow")?;
+                levels.push(read_compressed_section(file, &mut hash, len)?);
+            }
+            Some(crate::scenery_bc::CompressedAtlas {
+                format,
+                levels,
+                total_bytes,
+            })
+        }
+        _ => return Err("invalid cached compressed atlas marker/level count".into()),
+    };
+    let mut placements = Vec::with_capacity(placement_count);
+    for _ in 0..placement_count {
+        let start = read_u32(file, &mut hash)?;
+        let end = read_u32(file, &mut hash)?;
+        let export_id = read_u32(file, &mut hash)?;
+        let order = read_u64(file, &mut hash)?;
+        let mut flags = [0; 2];
+        read_hashed(file, &mut hash, &mut flags)?;
+        if start > end || end as usize > index_count {
+            return Err("invalid cached placement index range".into());
+        }
+        placements.push(PlacementRange {
+            start,
+            end,
+            export_id,
+            order,
+            visibility: crate::scenery_visibility::Visibility {
+                reflect: flags[0] != 0,
+                refract: flags[1] != 0,
+            },
+        });
+    }
+    let mut bounds = Vec::with_capacity(bounds_count);
+    for _ in 0..bounds_count {
+        let mut min = [0.; 3];
+        let mut max = [0.; 3];
+        for value in min.iter_mut().chain(max.iter_mut()) {
+            *value = read_f32(file, &mut hash)?;
+        }
+        read_hashed(file, &mut hash, &mut byte)?;
+        bounds.push(PlacementBounds {
+            min,
+            max,
+            has_sdr: byte[0] != 0,
+        });
+    }
+    let mut expected_hash = [0; 32];
+    file.read_exact(&mut expected_hash)
+        .map_err(|e| e.to_string())?;
+    let actual_hash = hash.finalize();
+    if expected_hash.as_slice() != actual_hash.as_slice() {
+        return Err("cached world page checksum mismatch".into());
+    }
+    if shared == u64::MAX && atlas.len() != crate::world_objects::SIDE * used_height * 4 {
+        return Err("cached atlas size mismatch".into());
+    }
+    if shared != u64::MAX && atlas_len != 0 {
+        return Err("shared page contains an atlas copy".into());
+    }
+    let shared_atlas = if shared == u64::MAX {
+        None
+    } else {
+        Some(usize::try_from(shared).map_err(|_| "shared atlas index overflow")?)
+    };
+    let page = Page {
+        vertices,
+        indices,
+        atlas,
+        compressed_atlas,
+        shared_atlas,
+        processed,
+        used_height,
+        mips,
+        placements,
+        bounds,
+        page_min,
+        page_max,
+        page_has_sdr,
+        rt_triangles: None,
+    };
+    Ok(page)
 }
 
 fn checked_count(value: u64, max: usize) -> Result<usize, String> {
@@ -799,6 +979,71 @@ mod tests {
             restored.compressed_atlas.as_ref().unwrap().format,
             crate::scenery_bc::AtlasFormat::Bc1
         );
+        reader.invalidate();
+    }
+
+    #[test]
+    fn page_cache_parallel_indexed_reader_round_trips() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let digest = Sha256::digest((nonce ^ 0x55aa_1234).to_le_bytes());
+        let mut key = [0; 32];
+        key.copy_from_slice(&digest);
+        let make_page = |export_id: u32, order: u64| {
+            let mut p = Page {
+                vertices: vec![Vertex {
+                    pos: [export_id as f32, 2., 3.],
+                    normal: [0., 1., 0.],
+                    uv: [0.1, 0.2],
+                    color: [0.; 4],
+                    kind: 2.,
+                    diffuse: 7,
+                    night_diffuse: 9,
+                }],
+                indices: vec![0],
+                atlas: vec![export_id as u8; crate::world_objects::SIDE * 128 * 4],
+                compressed_atlas: None,
+                shared_atlas: None,
+                processed: export_id as usize,
+                used_height: 128,
+                mips: Vec::new(),
+                placements: vec![PlacementRange {
+                    start: 0,
+                    end: 1,
+                    export_id,
+                    order,
+                    visibility: crate::scenery_visibility::Visibility {
+                        reflect: true,
+                        refract: false,
+                    },
+                }],
+                bounds: Vec::new(),
+                page_min: [f32::INFINITY; 3],
+                page_max: [f32::NEG_INFINITY; 3],
+                page_has_sdr: false,
+                rt_triangles: None,
+            }
+            .finish();
+            p.prepare_compressed_atlas().unwrap();
+            p
+        };
+        let mut writer = Writer::new(key).unwrap();
+        writer.write_page(&make_page(1, 10)).unwrap();
+        writer.write_page(&make_page(2, 20)).unwrap();
+        writer.write_page(&make_page(3, 30)).unwrap();
+        writer.finish(3, 0, 3, 0).unwrap();
+        let mut reader = Reader::open(&key).unwrap();
+        let batch = reader
+            .read_batch_parallel(0, 3)
+            .expect("indexed parallel reader should be active")
+            .unwrap();
+        reader.complete().unwrap();
+        assert_eq!(batch.len(), 3);
+        assert_eq!(batch[0].placements[0].export_id, 1);
+        assert_eq!(batch[1].placements[0].export_id, 2);
+        assert_eq!(batch[2].placements[0].export_id, 3);
         reader.invalidate();
     }
 

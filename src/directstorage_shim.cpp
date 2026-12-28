@@ -3,16 +3,33 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <dstorage.h>
+#include <algorithm>
 #include <string>
+#include <unordered_map>
 
 using DStorageGetFactoryFn = HRESULT(WINAPI*)(REFIID, void**);
 
 namespace {
+constexpr unsigned int PWE_TARGET_QUEUE_CAPACITY = 1024;
+constexpr unsigned int PWE_MAX_CACHED_FILES = 64;
+
 SRWLOCK g_factory_lock = SRWLOCK_INIT;
 HMODULE g_runtime = nullptr;
 IDStorageFactory* g_factory = nullptr;
 bool g_factory_attempted = false;
 std::wstring g_sdk_runtime_directory;
+
+// Persistent IDStorageFile* cache keyed by canonical wide path. Eliminates
+// repeated OpenFile/Release kernel transitions on every archive batch read.
+SRWLOCK g_file_cache_lock = SRWLOCK_INIT;
+std::unordered_map<std::wstring, IDStorageFile*> g_file_cache;
+
+unsigned int chosen_queue_capacity() {
+    return std::max(
+        static_cast<unsigned int>(DSTORAGE_MIN_QUEUE_CAPACITY),
+        std::min(static_cast<unsigned int>(DSTORAGE_MAX_QUEUE_CAPACITY),
+                 PWE_TARGET_QUEUE_CAPACITY));
+}
 
 bool initialize_factory() {
     if (g_factory_attempted) return g_factory != nullptr;
@@ -56,31 +73,79 @@ IDStorageFactory* get_factory() {
     return factory;
 }
 
-// Each calling thread owns its own queue. This keeps request completion/error
-// records isolated while allowing independent asset-loader threads to issue
-// and wait for reads concurrently; a process-global queue lock must never be
-// held across a storage wait.
+IDStorageFile* acquire_file(IDStorageFactory* factory, const wchar_t* path) {
+    const std::wstring key(path);
+    AcquireSRWLockShared(&g_file_cache_lock);
+    auto it = g_file_cache.find(key);
+    if (it != g_file_cache.end() && it->second) {
+        it->second->AddRef();
+        IDStorageFile* cached = it->second;
+        ReleaseSRWLockShared(&g_file_cache_lock);
+        return cached;
+    }
+    ReleaseSRWLockShared(&g_file_cache_lock);
+
+    IDStorageFile* opened = nullptr;
+    if (FAILED(factory->OpenFile(path, __uuidof(IDStorageFile),
+                                 reinterpret_cast<void**>(&opened)))) {
+        return nullptr;
+    }
+
+    AcquireSRWLockExclusive(&g_file_cache_lock);
+    auto inserted = g_file_cache.find(key);
+    if (inserted != g_file_cache.end() && inserted->second) {
+        inserted->second->AddRef();
+        IDStorageFile* winner = inserted->second;
+        ReleaseSRWLockExclusive(&g_file_cache_lock);
+        opened->Release();
+        return winner;
+    }
+    if (g_file_cache.size() >= PWE_MAX_CACHED_FILES) {
+        auto victim = g_file_cache.begin();
+        if (victim->second) victim->second->Release();
+        g_file_cache.erase(victim);
+    }
+    opened->AddRef();
+    g_file_cache.emplace(key, opened);
+    ReleaseSRWLockExclusive(&g_file_cache_lock);
+    return opened;
+}
+
+// Each calling thread owns its own high-depth queue. This keeps request
+// completion/error records isolated while allowing independent asset-loader
+// threads to issue and wait for deep NVMe batches concurrently.
 struct ThreadQueue {
     IDStorageQueue1* queue = nullptr;
     HANDLE event = nullptr;
+    unsigned int capacity = 0;
 
     bool initialize(IDStorageFactory* factory) {
         if (queue && event) return true;
+        capacity = chosen_queue_capacity();
         DSTORAGE_QUEUE_DESC desc{};
         desc.SourceType = DSTORAGE_REQUEST_SOURCE_FILE;
-        desc.Capacity = DSTORAGE_MIN_QUEUE_CAPACITY;
-        desc.Priority = DSTORAGE_PRIORITY_NORMAL;
+        desc.Capacity = static_cast<UINT16>(capacity);
+        desc.Priority = DSTORAGE_PRIORITY_HIGH;
         desc.Name = "Perfect World Explorer CPU reads";
         // A null device selects the DirectStorage system-memory destination queue.
         if (FAILED(factory->CreateQueue(&desc, __uuidof(IDStorageQueue1),
                                         reinterpret_cast<void**>(&queue)))) {
-            queue = nullptr;
-            return false;
+            // Fall back to minimum capacity if a runtime rejects the larger queue.
+            desc.Capacity = DSTORAGE_MIN_QUEUE_CAPACITY;
+            desc.Priority = DSTORAGE_PRIORITY_NORMAL;
+            capacity = DSTORAGE_MIN_QUEUE_CAPACITY;
+            if (FAILED(factory->CreateQueue(&desc, __uuidof(IDStorageQueue1),
+                                            reinterpret_cast<void**>(&queue)))) {
+                queue = nullptr;
+                capacity = 0;
+                return false;
+            }
         }
         event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
         if (!event) {
             queue->Release();
             queue = nullptr;
+            capacity = 0;
             return false;
         }
         return true;
@@ -108,47 +173,61 @@ extern "C" __declspec(dllexport) void __cdecl pwe_dstorage_set_runtime_dir(
     ReleaseSRWLockExclusive(&g_factory_lock);
 }
 
-// Submit several independent ranges before waiting. The caller groups entries
-// from one archive, so one file open and one queue submit cover the whole batch.
+extern "C" __declspec(dllexport) void __cdecl pwe_dstorage_clear_file_cache() {
+    AcquireSRWLockExclusive(&g_file_cache_lock);
+    for (auto& entry : g_file_cache) {
+        if (entry.second) entry.second->Release();
+    }
+    g_file_cache.clear();
+    ReleaseSRWLockExclusive(&g_file_cache_lock);
+}
+
+// Submit up to queue capacity independent ranges per DirectStorage submit/wait.
+// Uses the persistent IDStorageFile* cache so repeated archive batches skip
+// OpenFile/Release overhead.
 extern "C" __declspec(dllexport) int __cdecl pwe_dstorage_read_batch(
     const wchar_t* path, const PweDStorageRange* ranges, unsigned int count) {
-    if (!path || !ranges || count == 0 || count > DSTORAGE_MIN_QUEUE_CAPACITY) return 0;
+    if (!path || !ranges || count == 0) return 0;
 
     IDStorageFactory* factory = get_factory();
     if (!factory || !g_thread_queue.initialize(factory)) return 0;
 
-    IDStorageFile* file = nullptr;
-    if (FAILED(factory->OpenFile(path, __uuidof(IDStorageFile),
-                                 reinterpret_cast<void**>(&file)))) {
-        return 0;
-    }
+    IDStorageFile* file = acquire_file(factory, path);
+    if (!file) return 0;
 
-    for (unsigned int i = 0; i < count; ++i) {
-        if (!ranges[i].output || ranges[i].size == 0) {
-            file->Release();
-            return 0;
+    const unsigned int max_chunk = g_thread_queue.capacity;
+    bool succeeded = true;
+    for (unsigned int start = 0; start < count && succeeded; start += max_chunk) {
+        const unsigned int chunk = std::min(max_chunk, count - start);
+        for (unsigned int i = 0; i < chunk; ++i) {
+            const auto& r = ranges[start + i];
+            if (!r.output || r.size == 0) {
+                file->Release();
+                return 0;
+            }
+            DSTORAGE_REQUEST request{};
+            request.Options.SourceType = DSTORAGE_REQUEST_SOURCE_FILE;
+            request.Options.DestinationType = DSTORAGE_REQUEST_DESTINATION_MEMORY;
+            request.Options.CompressionFormat = DSTORAGE_COMPRESSION_FORMAT_NONE;
+            request.Source.File.Source = file;
+            request.Source.File.Offset = r.offset;
+            request.Source.File.Size = r.size;
+            request.Destination.Memory.Buffer = r.output;
+            request.Destination.Memory.Size = r.size;
+            request.UncompressedSize = r.size;
+            g_thread_queue.queue->EnqueueRequest(&request);
         }
-        DSTORAGE_REQUEST request{};
-        request.Options.SourceType = DSTORAGE_REQUEST_SOURCE_FILE;
-        request.Options.DestinationType = DSTORAGE_REQUEST_DESTINATION_MEMORY;
-        request.Options.CompressionFormat = DSTORAGE_COMPRESSION_FORMAT_NONE;
-        request.Source.File.Source = file;
-        request.Source.File.Offset = ranges[i].offset;
-        request.Source.File.Size = ranges[i].size;
-        request.Destination.Memory.Buffer = ranges[i].output;
-        request.Destination.Memory.Size = ranges[i].size;
-        request.UncompressedSize = ranges[i].size;
-        g_thread_queue.queue->EnqueueRequest(&request);
-    }
-    g_thread_queue.queue->EnqueueSetEvent(g_thread_queue.event);
-    g_thread_queue.queue->Submit();
-    const bool completed = WaitForSingleObject(g_thread_queue.event, INFINITE) == WAIT_OBJECT_0;
-
-    bool succeeded = false;
-    if (completed) {
-        DSTORAGE_ERROR_RECORD errors{};
-        g_thread_queue.queue->RetrieveErrorRecord(&errors);
-        succeeded = errors.FailureCount == 0;
+        g_thread_queue.queue->EnqueueSetEvent(g_thread_queue.event);
+        g_thread_queue.queue->Submit();
+        const bool completed =
+            WaitForSingleObject(g_thread_queue.event, INFINITE) == WAIT_OBJECT_0;
+        if (completed) {
+            DSTORAGE_ERROR_RECORD errors{};
+            g_thread_queue.queue->RetrieveErrorRecord(&errors);
+            succeeded = errors.FailureCount == 0;
+        } else {
+            succeeded = false;
+        }
     }
     file->Release();
     return succeeded ? 1 : 0;

@@ -416,6 +416,38 @@ pub fn encode_levels(levels: &[(u32, u32, &[u8])]) -> Result<CompressedAtlas, St
         total_bytes,
     })
 }
+/// Fast content hash of a large power-of-two atlas tile's source RGBA pixels.
+///
+/// Because `encode_level_pair` and the 2x2 rounded box reduction are pure
+/// deterministic functions of the RGBA source, identical source hashes guarantee
+/// identical BC1/BC3 encodings and mip chains without paying for a discarded
+/// dual-format full-mip-chain encode during atlas packing.
+pub fn source_tile_hash(rgba: &[u8], width: u32, height: u32) -> Result<[u8; 32], String> {
+    use sha2::{Digest, Sha256};
+
+    if width < 512 || height < 512 || !width.is_power_of_two() || !height.is_power_of_two() {
+        return Err(format!(
+            "BC tile dimensions must be powers of two >= 512, got {width}x{height}"
+        ));
+    }
+    let expected = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|n| n.checked_mul(4))
+        .ok_or("BC tile byte length overflow")?;
+    if rgba.len() != expected {
+        return Err(format!(
+            "BC tile has {} bytes, expected {expected}",
+            rgba.len()
+        ));
+    }
+    let mut source_hash = Sha256::new();
+    source_hash.update(b"PWE-source-atlas-tile-v1");
+    source_hash.update(width.to_le_bytes());
+    source_hash.update(height.to_le_bytes());
+    source_hash.update(rgba);
+    Ok(source_hash.finalize().into())
+}
+
 /// Hash a large atlas tile after encoding its full mip chain in both BC formats.
 ///
 /// Keep only the previous mip while producing the next one. A 4096² RGBA tile

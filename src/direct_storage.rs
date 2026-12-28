@@ -96,11 +96,16 @@ mod enabled {
 
     extern "C" {
         fn pwe_dstorage_set_runtime_dir(directory: *const u16);
+        fn pwe_dstorage_clear_file_cache();
         fn pwe_dstorage_read_batch(
             path: *const u16,
             ranges: *const DirectStorageRange,
             count: u32,
         ) -> i32;
+    }
+
+    pub fn clear_file_cache() {
+        unsafe { pwe_dstorage_clear_file_cache() };
     }
 
     fn configure_runtime_directory() {
@@ -120,7 +125,7 @@ mod enabled {
     }
 
     pub fn read_ranges(file: &File, ranges: &mut [(u64, &mut [u8])]) -> bool {
-        if ranges.is_empty() || ranges.len() > 64 {
+        if ranges.is_empty() || ranges.len() > 1024 {
             return false;
         }
         configure_runtime_directory();
@@ -139,14 +144,26 @@ mod enabled {
             });
         }
         let handle = file.as_raw_handle();
-        // First query the required capacity, then obtain the canonical path
-        // from the already-open handle. Never reconstruct a path from archive
-        // metadata or trust an entry name for filesystem access.
-        let needed = unsafe { GetFinalPathNameByHandleW(handle, core::ptr::null_mut(), 0, 0) };
-        if needed == 0 || needed > 32767 {
+        // Fast path: resolve the canonical handle path into a stack buffer in a
+        // single syscall, falling back to a heap query only for long paths.
+        let mut stack_path = [0u16; 512];
+        let written = unsafe {
+            GetFinalPathNameByHandleW(handle, stack_path.as_mut_ptr(), stack_path.len() as u32, 0)
+        };
+        if written > 0 && (written as usize) < stack_path.len() {
+            stack_path[written as usize] = 0;
+            return unsafe {
+                pwe_dstorage_read_batch(
+                    stack_path.as_ptr(),
+                    descriptors.as_ptr(),
+                    descriptors.len() as u32,
+                ) != 0
+            };
+        }
+        if written == 0 || written > 32767 {
             return false;
         }
-        let mut path = vec![0u16; needed as usize + 1];
+        let mut path = vec![0u16; written as usize + 1];
         let written =
             unsafe { GetFinalPathNameByHandleW(handle, path.as_mut_ptr(), path.len() as u32, 0) };
         if written == 0 || written as usize >= path.len() {
@@ -173,7 +190,7 @@ pub fn read_ranges(file: &std::fs::File, ranges: &mut [(u64, &mut [u8])]) -> boo
         if ranges.is_empty() {
             return false;
         }
-        if ranges.len() > 64 {
+        if ranges.len() > 1024 {
             return false;
         }
         let bytes = ranges.iter().map(|(_, output)| output.len() as u64).sum();
@@ -195,6 +212,14 @@ pub fn read_ranges(file: &std::fs::File, ranges: &mut [(u64, &mut [u8])]) -> boo
         drop((file, ranges));
         false
     }
+}
+
+/// Release cached `IDStorageFile*` handles (e.g., when switching clients).
+#[cfg(windows)]
+#[allow(dead_code)]
+pub fn clear_file_cache() {
+    #[cfg(pwe_directstorage)]
+    enabled::clear_file_cache();
 }
 
 /// Convenience wrapper for callers with one large range.
