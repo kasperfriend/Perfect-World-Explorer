@@ -37,12 +37,12 @@ Every place a loader can lose a value without saying so, classified. Generated b
 | `src/modules/librarian/icons.rs` | 81 | `ok-question` | **probe** | `let dds_height = u32::from_le_bytes(dds[12..16].try_into().ok()?);` |
 | `src/modules/librarian/icons.rs` | 82 | `ok-question` | **probe** | `let dds_width = u32::from_le_bytes(dds[16..20].try_into().ok()?);` |
 | `src/modules/librarian/icons.rs` | 83 | `ok-question` | **probe** | `let fourcc: &[u8; 4] = dds[84..88].try_into().ok()?;` |
-| `src/modules/raywatcher/dxr.rs` | 61 | `ok-question` | **probe** | `\|\| u32::from_le_bytes(bytes[8..12].try_into().ok()?) != PIPELINE_LIBRARY_VERSION` |
-| `src/modules/raywatcher/dxr.rs` | 63 | `ok-question` | **probe** | `\|\| u64::from_le_bytes(bytes[20..28].try_into().ok()?) != driver_version` |
-| `src/modules/raywatcher/dxr.rs` | 67 | `ok-question` | **probe** | `let payload_len = usize::try_from(u64::from_le_bytes(bytes[28..36].try_into().ok()?)).ok()?;` |
-| `src/modules/raywatcher/dxr.rs` | 115 | `ok-question` | **probe** | `\|\| u32::from_le_bytes(bytes[8..12].try_into().ok()?) != DXR_PSO_CACHE_VERSION` |
-| `src/modules/raywatcher/dxr.rs` | 116 | `ok-question` | **probe** | `\|\| u64::from_le_bytes(bytes[12..20].try_into().ok()?) != key` |
-| `src/modules/raywatcher/dxr.rs` | 120 | `ok-question` | **probe** | `let payload_len = usize::try_from(u64::from_le_bytes(bytes[20..28].try_into().ok()?)).ok()?;` |
+| `src/modules/raywatcher/dxr.rs` | 71 | `ok-question` | **probe** | `\|\| u32::from_le_bytes(bytes[8..12].try_into().ok()?) != PIPELINE_LIBRARY_VERSION` |
+| `src/modules/raywatcher/dxr.rs` | 73 | `ok-question` | **probe** | `\|\| u64::from_le_bytes(bytes[20..28].try_into().ok()?) != driver_version` |
+| `src/modules/raywatcher/dxr.rs` | 77 | `ok-question` | **probe** | `let payload_len = usize::try_from(u64::from_le_bytes(bytes[28..36].try_into().ok()?)).ok()?;` |
+| `src/modules/raywatcher/dxr.rs` | 125 | `ok-question` | **probe** | `\|\| u32::from_le_bytes(bytes[8..12].try_into().ok()?) != DXR_PSO_CACHE_VERSION` |
+| `src/modules/raywatcher/dxr.rs` | 126 | `ok-question` | **probe** | `\|\| u64::from_le_bytes(bytes[12..20].try_into().ok()?) != key` |
+| `src/modules/raywatcher/dxr.rs` | 130 | `ok-question` | **probe** | `let payload_len = usize::try_from(u64::from_le_bytes(bytes[20..28].try_into().ok()?)).ok()?;` |
 | `src/modules/raywatcher/reconstruct.rs` | 1252 | `let-underscore` | **named** | `let _ = sender.send(result);` |
 | `src/modules/raywatcher/shader_cache.rs` | 101 | `ok-question` | **probe** | `\|\| u32::from_le_bytes(bytes[8..12].try_into().ok()?) != FORMAT_VERSION` |
 | `src/modules/raywatcher/shader_cache.rs` | 106 | `ok-question` | **probe** | `let words = u32::from_le_bytes(bytes[44..48].try_into().ok()?) as usize;` |
@@ -76,3 +76,4 @@ Every place a loader can lose a value without saying so, classified. Generated b
 | `src/world_catalog.rs` | 286 | `else-continue` | **named** | `else {` |
 | `src/world_catalog.rs` | 562 | `ok-question` | **probe** | `let number = digits.parse::<u32>().ok()?;` |
 | `src/world_objects.rs` | 133 | `else-continue` | **named** | `} else {` |
+
