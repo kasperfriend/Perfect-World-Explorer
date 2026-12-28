@@ -3816,7 +3816,7 @@ impl Pipelines {
 
     /// Return the cached software-BVH trace PSO, compiling it only if DXR
     /// is unavailable or has failed. Hardware-DXR users never pay this shader's
-    /// multi-minute driver compilation cost.
+    /// multi-minute driver compilation cost unless the hardware path falls back.
     fn software_trace_pipeline(
         &self,
         device: &wgpu::Device,
