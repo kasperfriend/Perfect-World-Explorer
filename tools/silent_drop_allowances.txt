@@ -16,3 +16,19 @@ src/objects.rs probe modified timestamp unavailable disables only cache-key gene
 src/objects.rs probe pre-epoch timestamp disables only cache-key generation code code: .ok()?;
 # Timestamp lookup failures only disable cross-map cache identity; no asset read is skipped.
 # Cache audit allowances describe expected cache misses, not skipped world assets.
+src/asset_disk_cache.rs probe best-effort async texture cache write; failure only disables reuse on next launch code: let _ = store_texture_at(&cache_root(), key, texture);
+src/direct_storage.rs unreachable non-DirectStorage cfg stub parameter silence code: let _ = device;
+src/direct_storage.rs unreachable non-DirectStorage cfg stub parameter silence code: let _ = (file, requests);
+src/direct_storage.rs unreachable non-DirectStorage cfg stub parameter silence code: let _ = (
+src/objects.rs unreachable best-effort prefetch worker thread join during drop/teardown code: let _ = h.join();
+src/terrain_store.rs:1416 unreachable double-buffered terrain hash ring priming before reader thread starts
+src/terrain_store.rs:1417 unreachable double-buffered terrain hash ring priming before reader thread starts
+src/terrain_store.rs unreachable consumer dropped before receiving terrain hash read error code: let _ = filled_tx.send(Err(error));
+src/terrain_store.rs unreachable reader thread already exited so recycled terrain hash buffer is unused code: let _ = free_tx.send(buf);
+src/terrain_store.rs unreachable reader thread join after terrain hash verification loop completes code: let _ = reader.join();
+src/world_page_cache.rs unreachable cfg fallback parameter silence for non-unix/windows pread helper code: let _ = (file, offset, buf);
+src/asset_disk_cache.rs probe best-effort temp file cleanup on cache write failure code: let _ = fs::remove_file(&tmp_path);
+src/asset_disk_cache.rs probe optional disk cache miss falls back to archive loading code: let mut file = File::open(path).ok()?;
+src/asset_disk_cache.rs probe truncated optional disk cache payload falls back to archive loading code: file.read_exact(&mut compressed).ok()?;
+src/asset_disk_cache.rs probe corrupt optional disk cache payload falls back to archive loading code: let raw = zstd::bulk::decompress(&compressed, raw_len).ok()?;
+src/objects.rs probe best-effort parallel texture prefetch join; missing textures still load on demand code: let tex_out = tex_handle.join().unwrap_or_default();
