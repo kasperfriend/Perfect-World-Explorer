@@ -1182,15 +1182,36 @@ impl Page {
                                 for x in 0..nw {
                                     let x0 = x * 8;
                                     let dst = dst_row + x * 4;
-                                    for c in 0..4 {
-                                        out_chunk[dst + c] = ((source[row0 + x0 + c] as u32
-                                            + source[row0 + x0 + 4 + c] as u32
-                                            + source[row1 + x0 + c] as u32
-                                            + source[row1 + x0 + 4 + c] as u32
-                                            + 2)
-                                            >> 2)
-                                            as u8;
-                                    }
+                                    let r0 = row0 + x0;
+                                    let r1 = row1 + x0;
+                                    out_chunk[dst] = ((source[r0] as u32
+                                        + source[r0 + 4] as u32
+                                        + source[r1] as u32
+                                        + source[r1 + 4] as u32
+                                        + 2)
+                                        >> 2)
+                                        as u8;
+                                    out_chunk[dst + 1] = ((source[r0 + 1] as u32
+                                        + source[r0 + 5] as u32
+                                        + source[r1 + 1] as u32
+                                        + source[r1 + 5] as u32
+                                        + 2)
+                                        >> 2)
+                                        as u8;
+                                    out_chunk[dst + 2] = ((source[r0 + 2] as u32
+                                        + source[r0 + 6] as u32
+                                        + source[r1 + 2] as u32
+                                        + source[r1 + 6] as u32
+                                        + 2)
+                                        >> 2)
+                                        as u8;
+                                    out_chunk[dst + 3] = ((source[r0 + 3] as u32
+                                        + source[r0 + 7] as u32
+                                        + source[r1 + 3] as u32
+                                        + source[r1 + 7] as u32
+                                        + 2)
+                                        >> 2)
+                                        as u8;
                                 }
                             }
                         });
@@ -1202,14 +1223,30 @@ impl Page {
                         let a = (2 * y * w + 2 * x) * 4;
                         let b = a + w * 4;
                         let dst = (y * nw + x) * 4;
-                        for c in 0..4 {
-                            out[dst + c] = ((source[a + c] as u32
-                                + source[a + 4 + c] as u32
-                                + source[b + c] as u32
-                                + source[b + 4 + c] as u32
-                                + 2)
-                                >> 2) as u8;
-                        }
+                        out[dst] = ((source[a] as u32
+                            + source[a + 4] as u32
+                            + source[b] as u32
+                            + source[b + 4] as u32
+                            + 2)
+                            >> 2) as u8;
+                        out[dst + 1] = ((source[a + 1] as u32
+                            + source[a + 5] as u32
+                            + source[b + 1] as u32
+                            + source[b + 5] as u32
+                            + 2)
+                            >> 2) as u8;
+                        out[dst + 2] = ((source[a + 2] as u32
+                            + source[a + 6] as u32
+                            + source[b + 2] as u32
+                            + source[b + 6] as u32
+                            + 2)
+                            >> 2) as u8;
+                        out[dst + 3] = ((source[a + 3] as u32
+                            + source[a + 7] as u32
+                            + source[b + 3] as u32
+                            + source[b + 7] as u32
+                            + 2)
+                            >> 2) as u8;
                     }
                 }
             }
@@ -1923,9 +1960,10 @@ fn run(
     );
     let job_rx = std::sync::Arc::new(std::sync::Mutex::new(job_rx));
     let cache_enabled = cache.is_some();
-    let (done_tx, done_rx) = std::sync::mpsc::sync_channel::<(usize, Page, Option<Vec<u8>>)>(
-        finalizer_workers.saturating_mul(2),
-    );
+    // Bound output channel to `finalizer_workers` to cap peak memory held in
+    // the emitter's reorder BTreeMap when a slow page stalls `next_seq`.
+    let (done_tx, done_rx) =
+        std::sync::mpsc::sync_channel::<(usize, Page, Option<Vec<u8>>)>(finalizer_workers);
     let pipeline_result: Result<_, String> = std::thread::scope(|scope| {
         let mut worker_handles = Vec::with_capacity(finalizer_workers);
         for _ in 0..finalizer_workers {

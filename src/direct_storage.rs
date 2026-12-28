@@ -113,6 +113,22 @@ mod enabled {
             dst_resource: *mut core::ffi::c_void,
             dst_offset: u64,
         ) -> i32;
+        fn pwe_dstorage_read_batch_to_d3d12(
+            path: *const u16,
+            ranges: *const DirectStorageGpuRange,
+            count: u32,
+        ) -> i32;
+    }
+
+    #[repr(C)]
+    pub struct DirectStorageGpuRange {
+        pub src_offset: u64,
+        pub compressed_size: u32,
+        pub uncompressed_size: u32,
+        pub compression_format: u32,
+        pub reserved: u32,
+        pub dst_resource: *mut core::ffi::c_void,
+        pub dst_offset: u64,
     }
 
     pub fn clear_file_cache() {
@@ -305,6 +321,78 @@ pub fn gpu_queue_ready() -> bool {
     }
     #[cfg(not(pwe_directstorage))]
     {
+        false
+    }
+}
+
+/// Batched GPU decompression descriptor for `read_batch_to_d3d12`.
+#[cfg(windows)]
+#[allow(dead_code)]
+pub struct GpuReadRequest {
+    pub src_offset: u64,
+    pub compressed_size: u32,
+    pub uncompressed_size: u32,
+    pub compression: crate::cooked_archive::CompressionKind,
+    pub dst_resource: *mut core::ffi::c_void,
+    pub dst_offset: u64,
+}
+
+/// Submit a batch of cooked payloads straight into `ID3D12Resource*` buffers
+/// in a single DirectStorage GPU queue `Submit()` + wait.
+#[cfg(windows)]
+#[allow(dead_code)]
+pub fn read_batch_to_d3d12(file: &std::fs::File, requests: &[GpuReadRequest]) -> bool {
+    #[cfg(pwe_directstorage)]
+    {
+        if requests.is_empty() || requests.len() > 1024 {
+            return false;
+        }
+        let descriptors: Vec<enabled::DirectStorageGpuRange> = requests
+            .iter()
+            .map(|r| enabled::DirectStorageGpuRange {
+                src_offset: r.src_offset,
+                compressed_size: r.compressed_size,
+                uncompressed_size: r.uncompressed_size,
+                compression_format: r.compression as u32,
+                reserved: 0,
+                dst_resource: r.dst_resource,
+                dst_offset: r.dst_offset,
+            })
+            .collect();
+        use std::os::windows::io::AsRawHandle;
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetFinalPathNameByHandleW(
+                file: *mut core::ffi::c_void,
+                path: *mut u16,
+                size: u32,
+                flags: u32,
+            ) -> u32;
+        }
+        let mut stack_path = [0u16; 512];
+        let written = unsafe {
+            GetFinalPathNameByHandleW(
+                file.as_raw_handle(),
+                stack_path.as_mut_ptr(),
+                stack_path.len() as u32,
+                0,
+            )
+        };
+        if written > 0 && (written as usize) < stack_path.len() {
+            stack_path[written as usize] = 0;
+            return unsafe {
+                pwe_dstorage_read_batch_to_d3d12(
+                    stack_path.as_ptr(),
+                    descriptors.as_ptr(),
+                    descriptors.len() as u32,
+                ) != 0
+            };
+        }
+        false
+    }
+    #[cfg(not(pwe_directstorage))]
+    {
+        let _ = (file, requests);
         false
     }
 }

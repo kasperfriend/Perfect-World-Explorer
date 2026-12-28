@@ -252,6 +252,128 @@ impl GpuBcEncoder {
         queue.submit(Some(encoder.finish()));
         Ok(())
     }
+
+    /// Encode and copy an entire mip chain straight into `target` in one
+    /// GPU `CommandEncoder` submit with zero CPU readback.
+    pub fn encode_mips_to_texture(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        levels: &[(u32, u32, &[u8])],
+        format: GpuBcFormat,
+        target: &wgpu::Texture,
+    ) -> Result<(), String> {
+        if levels.is_empty() {
+            return Err("no mip levels provided for GPU BC encode".into());
+        }
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("scenery-bc-mip-chain"),
+        });
+        let mut keep_alive: Vec<(wgpu::Buffer, wgpu::Buffer, wgpu::Buffer, wgpu::BindGroup)> =
+            Vec::with_capacity(levels.len());
+        let mut copy_ops: Vec<(usize, u32, u32, u32)> = Vec::with_capacity(levels.len());
+
+        for (mip_level, &(width, height, rgba)) in levels.iter().enumerate() {
+            let expected = (width as usize)
+                .checked_mul(height as usize)
+                .and_then(|n| n.checked_mul(4))
+                .ok_or_else(|| "mip dimensions overflow".to_string())?;
+            if width == 0 || height == 0 || rgba.len() != expected {
+                return Err(format!("invalid mip {mip_level}: {width}x{height}"));
+            }
+            let blocks_x = width.div_ceil(4);
+            let blocks_y = height.div_ceil(4);
+            let out_bytes = (blocks_x as u64) * (blocks_y as u64) * format.bytes_per_block();
+            let params = Params {
+                width,
+                height,
+                blocks_x,
+                punch_alpha: u32::from(matches!(format, GpuBcFormat::Bc1Punch)),
+            };
+            let params_buf = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("scenery-bc-mip-params"),
+                size: std::mem::size_of::<Params>() as u64,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            queue.write_buffer(&params_buf, 0, bytemuck::bytes_of(&params));
+            let src_buf = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("scenery-bc-mip-src"),
+                size: rgba.len() as u64,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            queue.write_buffer(&src_buf, 0, rgba);
+            let dst_buf = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("scenery-bc-mip-dst"),
+                size: out_bytes,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+                mapped_at_creation: false,
+            });
+            let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("scenery-bc-mip-bg"),
+                layout: &self.bind_group_layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: params_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: src_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: dst_buf.as_entire_binding(),
+                    },
+                ],
+            });
+            let idx = keep_alive.len();
+            keep_alive.push((params_buf, src_buf, dst_buf, bg));
+            copy_ops.push((idx, mip_level as u32, blocks_x, blocks_y));
+        }
+
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("scenery-bc-mip-pass"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(match format {
+                GpuBcFormat::Bc1 | GpuBcFormat::Bc1Punch => &self.bc1_pipeline,
+                GpuBcFormat::Bc3 => &self.bc3_pipeline,
+            });
+            for &(idx, _mip, blocks_x, blocks_y) in &copy_ops {
+                pass.set_bind_group(0, &keep_alive[idx].3, &[]);
+                pass.dispatch_workgroups(blocks_x.div_ceil(8), blocks_y.div_ceil(8), 1);
+            }
+        }
+        for &(idx, mip_level, blocks_x, blocks_y) in &copy_ops {
+            let bytes_per_row = blocks_x * (format.bytes_per_block() as u32);
+            encoder.copy_buffer_to_texture(
+                wgpu::TexelCopyBufferInfo {
+                    buffer: &keep_alive[idx].2,
+                    layout: wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(bytes_per_row),
+                        rows_per_image: Some(blocks_y),
+                    },
+                },
+                wgpu::TexelCopyTextureInfo {
+                    texture: target,
+                    mip_level,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                wgpu::Extent3d {
+                    width: blocks_x * 4,
+                    height: blocks_y * 4,
+                    depth_or_array_layers: 1,
+                },
+            );
+        }
+        queue.submit(Some(encoder.finish()));
+        Ok(())
+    }
 }
 
 #[cfg(test)]

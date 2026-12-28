@@ -832,6 +832,43 @@ struct FrameBudget {
 /// Parse the optional whole-world upload slice. The default is deliberately
 /// small because page uploads run on the redraw thread; users can raise it when
 /// faster preload matters more than frame pacing.
+/// Load a persistent `wgpu::PipelineCache` from disk when the adapter supports
+/// `Features::PIPELINE_CACHE`, cutting shader/PSO compile cost across launches.
+fn load_pipeline_cache(
+    device: &wgpu::Device,
+    path: &std::path::Path,
+) -> Option<wgpu::PipelineCache> {
+    if !device.features().contains(wgpu::Features::PIPELINE_CACHE) {
+        return None;
+    }
+    let data = std::fs::read(path).ok();
+    let cache = unsafe {
+        device.create_pipeline_cache(&wgpu::PipelineCacheDescriptor {
+            label: Some("pwe-persistent-pipeline-cache"),
+            data: data.as_deref(),
+            fallback: true,
+        })
+    };
+    Some(cache)
+}
+
+/// Persist an active `wgpu::PipelineCache` back to disk atomically.
+#[allow(dead_code)]
+fn save_pipeline_cache(cache: &wgpu::PipelineCache, path: &std::path::Path) {
+    let Some(data) = cache.get_data() else {
+        return;
+    };
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
+    if std::fs::write(&tmp, &data).is_ok() {
+        if std::fs::rename(&tmp, path).is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+    }
+}
+
 fn parse_world_upload_budget_ms(value: Option<&str>) -> u64 {
     value
         .and_then(|value| value.parse::<u64>().ok())
@@ -10541,6 +10578,8 @@ pub fn run(
             .features()
             .contains(wgpu::Features::TEXTURE_COMPRESSION_BC),
     );
+    let _pipeline_cache_path = crate::app_paths::cache_root().join("wgpu-pipeline-cache-v1.bin");
+    let _pipeline_cache = load_pipeline_cache(&device, &_pipeline_cache_path);
     #[cfg(all(windows, pwe_directstorage))]
     unsafe {
         if let Some(dx12_dev) = device.as_hal::<wgpu_hal::api::Dx12>() {

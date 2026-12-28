@@ -491,6 +491,17 @@ static UNBOUNDED_TEXTURES: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
 /// Keep every decoded texture resident instead of evicting to the budget.
+/// Open an optional `PWECOOK1` sidecar archive beside a retail `.pck` file
+/// (e.g., `litmodels.cook`) when present and valid.
+#[allow(dead_code)]
+pub fn open_cook_sidecar(pck_path: &Path) -> Option<crate::cooked_archive::Reader> {
+    let cook_path = pck_path.with_extension("cook");
+    if !cook_path.is_file() {
+        return None;
+    }
+    crate::cooked_archive::Reader::open(&cook_path).ok()
+}
+
 pub fn set_unbounded_textures(on: bool) {
     UNBOUNDED_TEXTURES.store(on, std::sync::atomic::Ordering::Relaxed);
 }
@@ -835,6 +846,9 @@ impl Objects {
         }
         let mut to_load: Vec<(String, pck::Entry)> = Vec::new();
         let mut seen = HashSet::new();
+        let mut key_buf = String::with_capacity(namespace.len() + 96);
+        let mut prefetched_tex_refs: Vec<String> = Vec::new();
+        let mut seen_tex_refs = HashSet::new();
         for &i in ids {
             let Some(name) = self.model_names.get(i) else {
                 continue;
@@ -845,12 +859,25 @@ impl Objects {
             {
                 continue;
             }
-            let key = format!("{namespace}|{name}");
-            if parsed_model_cache_get(&key).is_some() {
+            key_buf.clear();
+            key_buf.push_str(namespace);
+            key_buf.push('|');
+            key_buf.push_str(name);
+            if let Some(cached) = parsed_model_cache_get(&key_buf) {
+                for mesh in &cached.meshes {
+                    if seen_tex_refs.insert(mesh.texture.clone()) {
+                        prefetched_tex_refs.push(mesh.texture.clone());
+                    }
+                }
                 continue;
             }
-            if let Some(disk_model) = crate::asset_disk_cache::load_model(&key) {
-                parsed_model_cache_insert(key, Arc::new(disk_model));
+            if let Some(disk_model) = crate::asset_disk_cache::load_model(&key_buf) {
+                for mesh in &disk_model.meshes {
+                    if seen_tex_refs.insert(mesh.texture.clone()) {
+                        prefetched_tex_refs.push(mesh.texture.clone());
+                    }
+                }
+                parsed_model_cache_insert(key_buf.clone(), Arc::new(disk_model));
                 continue;
             }
             let Ok(entry_key) = litmodel_entry_key(
@@ -876,18 +903,104 @@ impl Objects {
                 if let Ok(data_list) = pck::read_entries_in(parts, layout, &entries) {
                     for ((name, _), data) in batch.iter().zip(data_list) {
                         if let Ok(model) = bmd::Model::parse(&data) {
-                            let key = format!("{namespace}|{name}");
+                            for mesh in &model.meshes {
+                                if seen_tex_refs.insert(mesh.texture.clone()) {
+                                    prefetched_tex_refs.push(mesh.texture.clone());
+                                }
+                            }
+                            key_buf.clear();
+                            key_buf.push_str(namespace);
+                            key_buf.push('|');
+                            key_buf.push_str(name);
                             let model = Arc::new(model);
                             crate::asset_disk_cache::store_model_async(
-                                key.clone(),
+                                key_buf.clone(),
                                 (*model).clone(),
                             );
-                            parsed_model_cache_insert(key, model);
+                            parsed_model_cache_insert(key_buf.clone(), model);
                         }
                     }
                 }
             }
         });
+        if !prefetched_tex_refs.is_empty() {
+            let mut lit_tex: Vec<(String, pck::Entry)> = Vec::new();
+            let mut bld_tex: Vec<(String, pck::Entry)> = Vec::new();
+            let mut queued = HashSet::new();
+            let mut gk_buf = String::with_capacity(namespace.len() + 96);
+            for raw in prefetched_tex_refs {
+                let norm = normalize(&raw);
+                if norm.is_empty() || !queued.insert(norm.clone()) {
+                    continue;
+                }
+                gk_buf.clear();
+                gk_buf.push_str(namespace);
+                gk_buf.push('|');
+                gk_buf.push_str(&norm);
+                if global_texture_get(&gk_buf).is_some() {
+                    continue;
+                }
+                if let Some(entry) = self.litentries.get(&norm) {
+                    lit_tex.push((norm, entry.clone()));
+                } else if let Some(entry) = self.texentries.get(&norm) {
+                    bld_tex.push((norm, entry.clone()));
+                }
+            }
+            let decode_and_cache = |mount: usize, items: Vec<(String, pck::Entry)>| {
+                if items.is_empty() {
+                    return;
+                }
+                let archive = if mount == 0 {
+                    self.litfile.as_ref()
+                } else {
+                    self.texfile.as_ref()
+                };
+                let Some(archive) = archive else {
+                    return;
+                };
+                let parts = archive.parts();
+                let layout = archive.package().layout();
+                let mut local_gk = String::with_capacity(namespace.len() + 96);
+                crate::pck::with_serial_inflate(|| {
+                    for chunk in items.chunks(64) {
+                        let entries: Vec<&pck::Entry> = chunk.iter().map(|(_, e)| e).collect();
+                        if let Ok(bytes) = pck::read_entries_in(parts, layout, &entries) {
+                            for ((key, _), data) in chunk.iter().zip(bytes) {
+                                if let Ok(tex) = decode_texture_bytes(key, &data) {
+                                    let tex = Arc::new(tex);
+                                    local_gk.clear();
+                                    local_gk.push_str(namespace);
+                                    local_gk.push('|');
+                                    local_gk.push_str(key);
+                                    crate::asset_disk_cache::store_texture_async(
+                                        local_gk.clone(),
+                                        crate::asset_disk_cache::CachedTexture {
+                                            width: tex.width as u32,
+                                            height: tex.height as u32,
+                                            mip_count: 1,
+                                            format:
+                                                crate::asset_disk_cache::TexturePayloadFormat::Rgba8,
+                                            bytes: tex.rgba.clone(),
+                                        },
+                                    );
+                                    global_texture_insert(local_gk.clone(), tex);
+                                }
+                            }
+                        }
+                    }
+                });
+            };
+            if !lit_tex.is_empty() && !bld_tex.is_empty() {
+                std::thread::scope(|ts| {
+                    let h = ts.spawn(|| decode_and_cache(1, bld_tex));
+                    decode_and_cache(0, lit_tex);
+                    let _ = h.join();
+                });
+            } else {
+                decode_and_cache(0, lit_tex);
+                decode_and_cache(1, bld_tex);
+            }
+        }
     }
 
     /// Loads a small explicit batch for the independent world preload worker.

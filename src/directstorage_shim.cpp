@@ -363,6 +363,88 @@ extern "C" __declspec(dllexport) int __cdecl pwe_dstorage_read_to_d3d12_buffer(
     return ok ? 1 : 0;
 }
 
+struct PweDStorageGpuRange {
+    unsigned long long src_offset;
+    unsigned int compressed_size;
+    unsigned int uncompressed_size;
+    unsigned int compression_format;
+    unsigned int reserved;
+    void* dst_resource;
+    unsigned long long dst_offset;
+};
+
+// Batched NVMe -> DX12 GPU decompression: submits up to queue capacity
+// requests in a single Submit() + WaitForSingleObject round-trip.
+extern "C" __declspec(dllexport) int __cdecl pwe_dstorage_read_batch_to_d3d12(
+    const wchar_t* path,
+    const PweDStorageGpuRange* ranges,
+    unsigned int count) {
+    if (!path || !ranges || count == 0) return 0;
+
+    AcquireSRWLockExclusive(&g_gpu_queue_lock);
+    IDStorageFactory* factory = get_factory();
+    if (!ensure_gpu_queue(factory)) {
+        ReleaseSRWLockExclusive(&g_gpu_queue_lock);
+        return 0;
+    }
+    IDStorageFile* file = acquire_file(factory, path);
+    if (!file) {
+        ReleaseSRWLockExclusive(&g_gpu_queue_lock);
+        return 0;
+    }
+
+    const unsigned int max_chunk = chosen_queue_capacity();
+    bool ok = true;
+    for (unsigned int start = 0; start < count && ok; start += max_chunk) {
+        const unsigned int chunk = std::min(max_chunk, count - start);
+        for (unsigned int i = 0; i < chunk; ++i) {
+            const auto& r = ranges[start + i];
+            if (!r.dst_resource || r.compressed_size == 0 || r.uncompressed_size == 0) {
+                ok = false;
+                break;
+            }
+            DSTORAGE_REQUEST request{};
+            request.Options.SourceType = DSTORAGE_REQUEST_SOURCE_FILE;
+            request.Options.DestinationType = DSTORAGE_REQUEST_DESTINATION_BUFFER;
+            if (r.compression_format == 1) {
+                request.Options.CompressionFormat = DSTORAGE_COMPRESSION_FORMAT_GDEFLATE;
+            } else if (r.compression_format == 2) {
+#ifdef DSTORAGE_COMPRESSION_FORMAT_ZSTD
+                request.Options.CompressionFormat = DSTORAGE_COMPRESSION_FORMAT_ZSTD;
+#else
+                ok = false;
+                break;
+#endif
+            } else {
+                request.Options.CompressionFormat = DSTORAGE_COMPRESSION_FORMAT_NONE;
+            }
+            request.Source.File.Source = file;
+            request.Source.File.Offset = r.src_offset;
+            request.Source.File.Size = r.compressed_size;
+            request.Destination.Buffer.Resource =
+                reinterpret_cast<ID3D12Resource*>(r.dst_resource);
+            request.Destination.Buffer.Offset = r.dst_offset;
+            request.Destination.Buffer.Size = r.uncompressed_size;
+            request.UncompressedSize = r.uncompressed_size;
+            g_gpu_queue->EnqueueRequest(&request);
+        }
+        if (!ok) break;
+        g_gpu_queue->EnqueueSetEvent(g_gpu_event);
+        g_gpu_queue->Submit();
+        const bool completed = WaitForSingleObject(g_gpu_event, INFINITE) == WAIT_OBJECT_0;
+        if (completed) {
+            DSTORAGE_ERROR_RECORD errors{};
+            g_gpu_queue->RetrieveErrorRecord(&errors);
+            ok = errors.FailureCount == 0;
+        } else {
+            ok = false;
+        }
+    }
+    file->Release();
+    ReleaseSRWLockExclusive(&g_gpu_queue_lock);
+    return ok ? 1 : 0;
+}
+
 extern "C" __declspec(dllexport) int __cdecl pwe_dstorage_read(
     const wchar_t* path, unsigned long long offset, unsigned int size, void* output) {
     const PweDStorageRange range{offset, size, output};
