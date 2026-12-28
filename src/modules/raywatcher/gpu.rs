@@ -117,24 +117,46 @@ pub fn compute_scene_albedo_gain(
 /// spheres and reflected-glow tubes. Each node bounds the largest required
 /// direct or reflected influence cube of every descendant light, so point and
 /// ray queries can prune subtrees without dropping any contribution.
+struct PointLightBvh {
+    nodes: [BvhNode; 63],
+    node_count: usize,
+    order: [u32; MAX_RAY_LIGHTS],
+    order_count: usize,
+}
+
+impl PointLightBvh {
+    fn nodes(&self) -> &[BvhNode] {
+        &self.nodes[..self.node_count]
+    }
+
+    fn order(&self) -> &[u32] {
+        &self.order[..self.order_count]
+    }
+}
+
+/// Build the point-light BVH in fixed-size stack storage.
+///
+/// There can be at most 128 lights and the four-light leaf size therefore
+/// needs at most 63 nodes. Keeping this tiny structure inline avoids creating
+/// and freeing three heap allocations every frame.
 fn build_point_light_bvh(
     positions: &[[f32; 4]; MAX_RAY_LIGHTS],
     count: usize,
-) -> (Vec<BvhNode>, Vec<u32>) {
+) -> PointLightBvh {
     fn build(
         indices: &mut [u32],
         positions: &[[f32; 4]; MAX_RAY_LIGHTS],
-        nodes: &mut Vec<BvhNode>,
-        order: &mut Vec<u32>,
+        nodes: &mut [BvhNode; 63],
+        node_count: &mut usize,
+        order: &mut [u32; MAX_RAY_LIGHTS],
+        order_count: &mut usize,
     ) -> u32 {
+        debug_assert!(!indices.is_empty());
         let mut minimum = Vec3::splat(f32::INFINITY);
         let mut maximum = Vec3::splat(f32::NEG_INFINITY);
         for &index in indices.iter() {
             let light = positions[index as usize];
             let center = Vec3::new(light[0], light[1], light[2]);
-            // Cover both direct-light spheres and the wider reflected-glow
-            // tube around a reflection ray. The small pad covers CPU/GPU
-            // float-rounding differences at strict influence boundaries.
             let direct_radius = light[3].max(0.0);
             let reflection_radius = (direct_radius * 0.11).clamp(0.5, 3.2) * 6.0f32.sqrt();
             let padding = (direct_radius.abs() * 1e-5).max(1e-4);
@@ -142,19 +164,19 @@ fn build_point_light_bvh(
             minimum = minimum.min(center - radius);
             maximum = maximum.max(center + radius);
         }
-        let node_index = nodes.len() as u32;
-        nodes.push(BvhNode {
-            min: [minimum.x, minimum.y, minimum.z, -1.0],
-            max: [maximum.x, maximum.y, maximum.z, 0.0],
-        });
+
+        let node_index = *node_count;
+        *node_count += 1;
         if indices.len() <= 4 {
-            let first = order.len() as u32;
-            order.extend_from_slice(indices);
-            nodes[node_index as usize] = BvhNode {
-                min: [minimum.x, minimum.y, minimum.z, indices.len() as f32],
+            let first = *order_count;
+            let count = indices.len();
+            order[first..first + count].copy_from_slice(indices);
+            *order_count += count;
+            nodes[node_index] = BvhNode {
+                min: [minimum.x, minimum.y, minimum.z, count as f32],
                 max: [maximum.x, maximum.y, maximum.z, first as f32],
             };
-            return node_index;
+            return node_index as u32;
         }
 
         let extent = maximum - minimum;
@@ -172,23 +194,40 @@ fn build_point_light_bvh(
                 .unwrap_or(std::cmp::Ordering::Equal)
         });
         let (left, right) = indices.split_at_mut(midpoint);
-        build(left, positions, nodes, order);
-        let right_child = build(right, positions, nodes, order);
-        nodes[node_index as usize] = BvhNode {
+        build(left, positions, nodes, node_count, order, order_count);
+        let right_child = build(right, positions, nodes, node_count, order, order_count);
+        nodes[node_index] = BvhNode {
             min: [minimum.x, minimum.y, minimum.z, -1.0],
             max: [maximum.x, maximum.y, maximum.z, right_child as f32],
         };
-        node_index
+        node_index as u32
     }
 
-    if count == 0 {
-        return (Vec::new(), Vec::new());
+    let mut result = PointLightBvh {
+        nodes: [BvhNode {
+            min: [0.0; 4],
+            max: [0.0; 4],
+        }; 63],
+        node_count: 0,
+        order: [0; MAX_RAY_LIGHTS],
+        order_count: 0,
+    };
+    let count = count.min(MAX_RAY_LIGHTS);
+    if count > 0 {
+        let mut indices = [0u32; MAX_RAY_LIGHTS];
+        for (index, value) in indices.iter_mut().take(count).enumerate() {
+            *value = index as u32;
+        }
+        build(
+            &mut indices[..count],
+            positions,
+            &mut result.nodes,
+            &mut result.node_count,
+            &mut result.order,
+            &mut result.order_count,
+        );
     }
-    let mut indices: Vec<u32> = (0..count.min(MAX_RAY_LIGHTS) as u32).collect();
-    let mut nodes = Vec::with_capacity(63);
-    let mut order = Vec::with_capacity(indices.len());
-    build(&mut indices, positions, &mut nodes, &mut order);
-    (nodes, order)
+    result
 }
 
 impl RayParams {
@@ -255,15 +294,15 @@ impl RayParams {
             pl_col_int[pl_count] = [l.colour.x, l.colour.y, l.colour.z, l.intensity.max(0.0)];
             pl_count += 1;
         }
-        let (light_bvh_nodes, light_bvh_order) = build_point_light_bvh(&pl_pos_rad, pl_count);
+        let light_bvh = build_point_light_bvh(&pl_pos_rad, pl_count);
         let mut light_bvh_min = [[0.0f32; 4]; 63];
         let mut light_bvh_max = [[0.0f32; 4]; 63];
         let mut light_order = [[0u32; 4]; 32];
-        for (i, node) in light_bvh_nodes.iter().enumerate() {
+        for (i, node) in light_bvh.nodes().iter().enumerate() {
             light_bvh_min[i] = node.min;
             light_bvh_max[i] = node.max;
         }
-        for (i, &light_index) in light_bvh_order.iter().enumerate() {
+        for (i, &light_index) in light_bvh.order().iter().enumerate() {
             light_order[i / 4][i % 4] = light_index;
         }
         Self {
@@ -322,7 +361,7 @@ impl RayParams {
             point_lights_pos_rad: pl_pos_rad,
             point_lights_col_int: pl_col_int,
             point_light_bvh_meta: [
-                light_bvh_nodes.len() as f32,
+                light_bvh.nodes().len() as f32,
                 0.0,
                 0.0,
                 params.water_fog_end.max(1e-6),
@@ -7788,7 +7827,9 @@ mod phase_r1_tests {
             let radius = 2.0 + (i % 11) as f32 * 1.75;
             *light = [x, y, z, radius];
         }
-        let (nodes, order) = build_point_light_bvh(&positions, MAX_RAY_LIGHTS);
+        let bvh = build_point_light_bvh(&positions, MAX_RAY_LIGHTS);
+        let nodes = bvh.nodes();
+        let order = bvh.order();
         assert_eq!(order.len(), MAX_RAY_LIGHTS);
         assert!(nodes.len() <= 63);
         let mut seen = [false; MAX_RAY_LIGHTS];
@@ -7883,7 +7924,9 @@ mod phase_r1_tests {
                 0.2 + (i % 17) as f32 * 1.2,
             ];
         }
-        let (nodes, order) = build_point_light_bvh(&positions, MAX_RAY_LIGHTS);
+        let bvh = build_point_light_bvh(&positions, MAX_RAY_LIGHTS);
+        let nodes = bvh.nodes();
+        let order = bvh.order();
         let mut seed = 0x91e1_0da5u32;
         let mut next = || {
             seed ^= seed << 13;
