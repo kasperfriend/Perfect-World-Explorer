@@ -5564,11 +5564,22 @@ impl RaywatcherGpu {
         // Keep the temporal reprojection state across scene swaps. The depth
         // validation rejects disoccluded pixels; camera cuts still reset history
         // through the explicit camera_jumped path.
-        // Keep the current tracer live while a replacement is built in the
-        // background; it continues tracing the current camera against its last
-        // complete scene snapshot until the new acceleration structure is ready.
-        if self.dxr.is_some() && self.dxr_init.is_none() {
-            self.begin_dxr_scene_rebuild(None, scene);
+        // Keep a previously useful tracer live while a replacement scene is
+        // built in the background. During first-use bootstrap, however, the
+        // tracer has never produced a frame and is backed only by the temporary
+        // empty scene: move that tracer into the worker and rebuild its AS in
+        // place, reusing its already-compiled DXR PSO, command ring, targets,
+        // and grow-only scratch/instance buffers instead of creating a second
+        // complete DxrTracer.
+        if self.dxr_init.is_none() {
+            let reusable = if !self.traced_last_frame {
+                self.dxr.take()
+            } else {
+                None
+            };
+            if reusable.is_some() || self.dxr.is_some() {
+                self.begin_dxr_scene_rebuild(reusable, scene);
+            }
         }
         self.trace_bind_group = Self::trace_bindings(
             device,
