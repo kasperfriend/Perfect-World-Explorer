@@ -1035,8 +1035,6 @@ fn partition_sah(
     let mut best_axis = 0usize;
     let mut best_split = 0usize;
     let mut best_cost = f32::INFINITY;
-    let mut best_left_bounds = Bounds::EMPTY;
-    let mut best_right_bounds = Bounds::EMPTY;
 
     for axis in 0..3 {
         if is_cancelled(cancel) {
@@ -1066,8 +1064,6 @@ fn partition_sah(
 
         let mut left_area = [0.0f32; BINS - 1];
         let mut left_cnt = [0u32; BINS - 1];
-        let mut left_min = [Vec3::splat(f32::INFINITY); BINS - 1];
-        let mut left_max = [Vec3::splat(f32::NEG_INFINITY); BINS - 1];
         let mut cur_min = Vec3::splat(f32::INFINITY);
         let mut cur_max = Vec3::splat(f32::NEG_INFINITY);
         let mut cur_cnt = 0u32;
@@ -1078,8 +1074,6 @@ fn partition_sah(
                 cur_cnt += bin_cnt[i];
             }
             left_cnt[i] = cur_cnt;
-            left_min[i] = cur_min;
-            left_max[i] = cur_max;
             let d = (cur_max - cur_min).max(Vec3::ZERO);
             left_area[i] = d.x * (d.y + d.z) + d.y * d.z;
         }
@@ -1104,14 +1098,6 @@ fn partition_sah(
                 best_cost = cost;
                 best_axis = axis;
                 best_split = i;
-                best_left_bounds = Bounds {
-                    min: left_min[i - 1],
-                    max: left_max[i - 1],
-                };
-                best_right_bounds = Bounds {
-                    min: cur_min,
-                    max: cur_max,
-                };
             }
         }
     }
