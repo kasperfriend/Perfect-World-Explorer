@@ -197,6 +197,22 @@ impl Modules {
         self.populator.rt_triangles(eye, out, max_tris);
     }
 
+    pub fn walker_actor_motion(&self) -> &[[f32; 6]] {
+        self.walker.actor_motion()
+    }
+
+    pub fn populator_actor_motion(&self) -> &[[f32; 6]] {
+        self.populator.actor_motion()
+    }
+
+    pub fn walker_effect_quads(&self) -> &[crate::gfx_player::EffectQuad] {
+        self.walker.effect_quads()
+    }
+
+    pub fn walker_static_effect_quads(&self) -> &[crate::gfx_decal::Quad] {
+        self.walker.static_effect_quads()
+    }
+
     pub fn walker_zoom(&mut self, steps: f32) {
         self.walker.zoom(steps);
     }

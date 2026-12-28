@@ -90,6 +90,137 @@ type EffectLightCluster = (
     u32,
 );
 
+/// Add one quad/decal/mesh sample to the clustered effect-light grid.
+#[allow(clippy::too_many_arguments)]
+fn add_effect_light_sample(
+    camera_pos: glam::Vec3,
+    max_eff_d_sq: f32,
+    grid: &mut ahash::AHashMap<(i32, i32, i32), EffectLightCluster>,
+    center: glam::Vec3,
+    extent: f32,
+    vert_rgba: [f32; 4],
+    tex_rgb: glam::Vec3,
+    mat_emissive: glam::Vec3,
+    is_mesh: bool,
+    is_additive: bool,
+) {
+    if !center.is_finite() {
+        return;
+    }
+    if center.distance_squared(camera_pos) > max_eff_d_sq {
+        return;
+    }
+    let a = if is_mesh {
+        vert_rgba[3].clamp(0.45, 1.0)
+    } else {
+        vert_rgba[3].clamp(0.0, 1.0)
+    };
+    if !is_mesh && a < (if is_additive { 0.02 } else { 0.03 }) {
+        return;
+    }
+    let v_rgb = glam::Vec3::new(
+        vert_rgba[0].max(0.0),
+        vert_rgba[1].max(0.0),
+        vert_rgba[2].max(0.0),
+    );
+    let mut col = v_rgb * tex_rgb * a.max(0.35) + mat_emissive * tex_rgb;
+    if is_mesh && col.x.max(col.y).max(col.z) < 0.05 {
+        col += tex_rgb * 0.55;
+    }
+    let peak = col.x.max(col.y).max(col.z);
+    let min_peak = if is_additive || is_mesh { 0.015 } else { 0.025 };
+    if peak < min_peak {
+        return;
+    }
+    if !is_additive {
+        col *= 0.85;
+    }
+    let lum = peak;
+    let radius = (extent * 4.2).clamp(18.0, 60.0);
+    let cell = (
+        (center.x / 8.0).floor() as i32,
+        (center.y / 8.0).floor() as i32,
+        (center.z / 8.0).floor() as i32,
+    );
+    let entry = grid.entry(cell).or_insert((
+        glam::Vec3::ZERO,
+        glam::Vec3::splat(f32::INFINITY),
+        glam::Vec3::splat(f32::NEG_INFINITY),
+        glam::Vec3::ZERO,
+        0.0,
+        0.0,
+        0.0,
+        0,
+    ));
+    let w_col = lum * extent.sqrt();
+    entry.0 += center;
+    entry.1 = entry.1.min(center);
+    entry.2 = entry.2.max(center);
+    entry.3 += col * w_col;
+    entry.4 += w_col;
+    entry.5 = entry.5.max(radius);
+    entry.6 = entry.6.max(lum);
+    entry.7 += 1;
+}
+
+/// Rasterises moving actors' world-space triangles into the shared object-motion
+/// attachments so temporal upscalers and Raywatcher stop ghosting them.
+const ACTOR_MOTION_SHADER: &str = r#"
+struct ActorMotionParams {
+    cur_vp: mat4x4<f32>,
+    prev_vp: mat4x4<f32>,
+    mv_size: vec4<f32>,
+};
+@group(0) @binding(0) var<uniform> p: ActorMotionParams;
+struct In {
+    @location(0) cur: vec3<f32>,
+    @location(1) prev: vec3<f32>,
+};
+struct Out {
+    @builtin(position) pos: vec4<f32>,
+    @location(0) motion: vec2<f32>,
+    @location(1) coverage: f32,
+};
+@vertex fn vs(v: In) -> Out {
+    let cur = p.cur_vp * vec4<f32>(v.cur, 1.0);
+    let prev = p.prev_vp * vec4<f32>(v.prev, 1.0);
+    let cur_ndc = cur.xy / max(cur.w, 1e-5);
+    let prev_ndc = prev.xy / max(prev.w, 1e-5);
+    var o: Out;
+    o.pos = cur;
+    o.motion = (prev_ndc - cur_ndc) * vec2<f32>(0.5 * p.mv_size.x, -0.5 * p.mv_size.y);
+    o.coverage = 1.0;
+    return o;
+}
+struct FOut {
+    @location(0) motion: vec2<f32>,
+    @location(1) coverage: f32,
+};
+@fragment fn fs(i: Out) -> FOut {
+    var o: FOut;
+    o.motion = i.motion;
+    o.coverage = i.coverage;
+    return o;
+}
+"#;
+
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct ActorMotionParams {
+    cur_vp: [[f32; 4]; 4],
+    prev_vp: [[f32; 4]; 4],
+    mv_size: [f32; 4],
+}
+
+struct ActorMotionGpu {
+    pipeline: wgpu::RenderPipeline,
+    bind: wgpu::BindGroup,
+    uniform: wgpu::Buffer,
+    vertex: Option<wgpu::Buffer>,
+    vertex_capacity: usize,
+    prev_vp: Option<[[f32; 4]; 4]>,
+}
+
 #[derive(Clone, Copy)]
 struct FrameSnapshot {
     elapsed: f32,
@@ -3388,6 +3519,12 @@ struct Renderer {
     raywatcher_active_point_lights: Vec<crate::modules::raywatcher::frame::PointLight>,
     /// Reusable dynamic RT vertex buffer (Walker + Populator) avoiding per-frame ~737 KB allocations.
     raywatcher_dyn_rt_verts: Vec<[f32; 3]>,
+    /// Lazily created actor motion-vector pass (Walker + Populator).
+    actor_motion: Option<ActorMotionGpu>,
+    /// Per-vertex `[cur_xyz, prev_xyz]` staged for the actor motion pass.
+    actor_motion_vertices: Vec<[f32; 6]>,
+    /// True when the actor motion pass claimed pixels this frame.
+    actor_motion_active: bool,
     /// Last frame's sky parameters and blend sets, reused by Raywatcher to
     /// render the real `SkyGpu` + `CloudGpu` reflection environment atlas.
     last_sky_frame: Option<(crate::sky_gpu::SkyFrame, (i32, i32, f32))>,
@@ -4561,6 +4698,9 @@ impl Renderer {
             raywatcher_effect_light_candidates: Vec::with_capacity(64),
             raywatcher_active_point_lights: Vec::with_capacity(129),
             raywatcher_dyn_rt_verts: Vec::new(),
+            actor_motion: None,
+            actor_motion_vertices: Vec::new(),
+            actor_motion_active: false,
             last_sky_frame: None,
             motion_consumers_active: true,
             raywatcher_frame_plan: crate::modules::raywatcher::plan::Plan::OFF,
@@ -5827,6 +5967,227 @@ impl Renderer {
                 );
             }
         }
+    }
+
+    /// Rasterise moving actor triangles (Walker + Populator) into the shared
+    /// object-motion attachments. Runs after the add-on pass in the main view.
+    fn record_actor_motion(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        camera: &Camera,
+        w: u32,
+        h: u32,
+        unjittered_vp: Mat4,
+    ) {
+        self.actor_motion_active = false;
+        if !self.motion_consumers_active {
+            return;
+        }
+        self.actor_motion_vertices.clear();
+        if self.modules.walker_active() {
+            let motion = self.modules.walker_actor_motion();
+            self.actor_motion_vertices.extend_from_slice(motion);
+        }
+        if self.modules.populator_active() {
+            let motion = self.modules.populator_actor_motion();
+            self.actor_motion_vertices.extend_from_slice(motion);
+        }
+        let cur_vp = unjittered_vp.to_cols_array_2d();
+        if self.actor_motion_vertices.is_empty() {
+            if let Some(gpu) = self.actor_motion.as_mut() {
+                gpu.prev_vp = Some(cur_vp);
+            }
+            return;
+        }
+        if self.actor_motion.is_none() {
+            let device = self.device.clone();
+            let queue = self.queue.clone();
+            let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("actor motion shader"),
+                source: wgpu::ShaderSource::Wgsl(ACTOR_MOTION_SHADER.into()),
+            });
+            let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("actor motion layout"),
+                entries: &[wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::VERTEX,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                }],
+            });
+            let uniform = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("actor motion params"),
+                size: std::mem::size_of::<ActorMotionParams>() as u64,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("actor motion bind"),
+                layout: &layout,
+                entries: &[wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: uniform.as_entire_binding(),
+                }],
+            });
+            let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("actor motion pipeline layout"),
+                bind_group_layouts: &[Some(&layout)],
+                immediate_size: 0,
+            });
+            let attributes = [
+                wgpu::VertexAttribute {
+                    format: wgpu::VertexFormat::Float32x3,
+                    offset: 0,
+                    shader_location: 0,
+                },
+                wgpu::VertexAttribute {
+                    format: wgpu::VertexFormat::Float32x3,
+                    offset: 12,
+                    shader_location: 1,
+                },
+            ];
+            let targets = [
+                Some(wgpu::ColorTargetState {
+                    format: wgpu::TextureFormat::Rg16Float,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                }),
+                Some(wgpu::ColorTargetState {
+                    format: wgpu::TextureFormat::R8Unorm,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                }),
+            ];
+            let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("actor motion pipeline"),
+                layout: Some(&pipeline_layout),
+                vertex: wgpu::VertexState {
+                    module: &shader,
+                    entry_point: Some("vs"),
+                    buffers: &[Some(wgpu::VertexBufferLayout {
+                        array_stride: 24,
+                        step_mode: wgpu::VertexStepMode::Vertex,
+                        attributes: &attributes,
+                    })],
+                    compilation_options: Default::default(),
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &shader,
+                    entry_point: Some("fs"),
+                    targets: &targets,
+                    compilation_options: Default::default(),
+                }),
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::TriangleList,
+                    cull_mode: None,
+                    ..Default::default()
+                },
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: wgpu::TextureFormat::Depth32Float,
+                    depth_write_enabled: Some(false),
+                    depth_compare: Some(wgpu::CompareFunction::GreaterEqual),
+                    stencil: Default::default(),
+                    bias: Default::default(),
+                }),
+                multisample: Default::default(),
+                multiview_mask: None,
+                cache: None,
+            });
+            queue.write_buffer(
+                &uniform,
+                0,
+                bytemuck::bytes_of(&ActorMotionParams {
+                    cur_vp,
+                    prev_vp: cur_vp,
+                    mv_size: [w as f32, h as f32, 0., 0.],
+                }),
+            );
+            self.actor_motion = Some(ActorMotionGpu {
+                pipeline,
+                bind,
+                uniform,
+                vertex: None,
+                vertex_capacity: 0,
+                prev_vp: None,
+            });
+        }
+        let device = self.device.clone();
+        let queue = self.queue.clone();
+        let Some(gpu) = self.actor_motion.as_mut() else {
+            return;
+        };
+        let previous = gpu.prev_vp.unwrap_or(cur_vp);
+        gpu.prev_vp = Some(cur_vp);
+        queue.write_buffer(
+            &gpu.uniform,
+            0,
+            bytemuck::bytes_of(&ActorMotionParams {
+                cur_vp,
+                prev_vp: previous,
+                mv_size: [w as f32, h as f32, 0., 0.],
+            }),
+        );
+        let count = self.actor_motion_vertices.len();
+        if gpu.vertex_capacity < count || gpu.vertex.is_none() {
+            let capacity = count.next_power_of_two().max(1024);
+            gpu.vertex = Some(
+                device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("actor motion vertices"),
+                    contents: bytemuck::cast_slice(&self.actor_motion_vertices),
+                    usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                }),
+            );
+            gpu.vertex_capacity = capacity;
+        } else if let Some(vertex) = gpu.vertex.as_ref() {
+            queue.write_buffer(vertex, 0, bytemuck::cast_slice(&self.actor_motion_vertices));
+        }
+        let _ = camera;
+        let Some(vertex) = gpu.vertex.as_ref() else {
+            return;
+        };
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("actor motion pass"),
+            color_attachments: &[
+                Some(wgpu::RenderPassColorAttachment {
+                    view: &self.object_mv_view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Load,
+                        store: wgpu::StoreOp::Store,
+                    },
+                    depth_slice: None,
+                }),
+                Some(wgpu::RenderPassColorAttachment {
+                    view: &self.object_coverage_view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Load,
+                        store: wgpu::StoreOp::Store,
+                    },
+                    depth_slice: None,
+                }),
+            ],
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: &self.depth_view,
+                depth_ops: Some(wgpu::Operations {
+                    load: wgpu::LoadOp::Load,
+                    store: wgpu::StoreOp::Store,
+                }),
+                stencil_ops: None,
+            }),
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        pass.set_pipeline(&gpu.pipeline);
+        pass.set_bind_group(0, &gpu.bind, &[]);
+        pass.set_vertex_buffer(0, vertex.slice(..));
+        pass.draw(0..count as u32, 0..1);
+        self.actor_motion_active = true;
     }
 
     /// Render the actual loaded terrain and scenery from a north-up orthographic camera.
@@ -7340,8 +7701,11 @@ impl Renderer {
                 point_lights.truncate(48);
             }
             let eff_slots = 128usize.saturating_sub(point_lights.len());
-            if eff_slots > 0 {
-                if let Some(models) = &self.models {
+            let walker_light_quads = self.modules.walker_effect_quads();
+            let walker_static_quads = self.modules.walker_static_effect_quads();
+            let walker_lights = self.modules.walker_active();
+            if eff_slots > 0 && (self.models.is_some() || walker_lights) {
+                {
                     // Cluster value: (pos_sum, bmin, bmax, weighted_col_sum, col_w_sum, max_radius, max_lum, count)
                     let grid = &mut self.raywatcher_eff_light_clusters;
                     grid.clear();
@@ -7349,51 +7713,108 @@ impl Renderer {
                     seen_cells.clear();
                     let max_eff_d = params.far + 64.0;
                     let max_eff_d_sq = max_eff_d * max_eff_d;
-                    let effect_meshes = models.effect_meshes();
-                    for q in models.effect_quads() {
-                        // Accept additive (dest=2/4, src=2), alpha-blended glowing orbs/flares (dest=6),
-                        // and opaque/self-lit lamp effects (dest=1/3/7/9, e.g. City of Raging Tides lamps).
-                        let is_additive = q.destination_blend == 2
-                            || q.source_blend == 2
-                            || q.destination_blend == 4;
-                        let is_alpha_emissive = !is_additive;
+                    if let Some(models) = &self.models {
+                        let effect_meshes = models.effect_meshes();
+                        for q in models.effect_quads() {
+                            // Accept additive (dest=2/4, src=2), alpha-blended glowing orbs/flares (dest=6),
+                            // and opaque/self-lit lamp effects (dest=1/3/7/9, e.g. City of Raging Tides lamps).
+                            let is_additive = q.destination_blend == 2
+                                || q.source_blend == 2
+                                || q.destination_blend == 4;
 
-                        let mesh = match q.mesh_index {
-                            Some(index) => match effect_meshes.get(index as usize) {
-                                Some(mesh) => Some(mesh),
-                                None => continue,
-                            },
-                            None => None,
-                        };
-                        let (center, extent, vert_rgba, mat_emissive) = if let Some(mesh) = mesh {
-                            if mesh.vertices.is_empty() {
+                            let mesh = match q.mesh_index {
+                                Some(index) => match effect_meshes.get(index as usize) {
+                                    Some(mesh) => Some(mesh),
+                                    None => continue,
+                                },
+                                None => None,
+                            };
+                            let (center, extent, vert_rgba, mat_emissive) = if let Some(mesh) = mesh
+                            {
+                                if mesh.vertices.is_empty() {
+                                    continue;
+                                }
+                                let mut vmin = glam::Vec3::splat(f32::INFINITY);
+                                let mut vmax = glam::Vec3::splat(f32::NEG_INFINITY);
+                                // Stride large meshes so centroid/bounds stay O(1).
+                                let step = (mesh.vertices.len() / 24).max(1);
+                                let mut idx = 0usize;
+                                while idx < mesh.vertices.len() {
+                                    let p = glam::Vec3::from_array(mesh.vertices[idx].position);
+                                    vmin = vmin.min(p);
+                                    vmax = vmax.max(p);
+                                    idx += step;
+                                }
+                                let c = (vmin + vmax) * 0.5;
+                                let ext = (vmax - vmin).length().clamp(1.0, 28.0);
+                                let em = mesh
+                                    .material
+                                    .map(|m| {
+                                        glam::Vec3::new(
+                                            m.emissive[0].max(0.0),
+                                            m.emissive[1].max(0.0),
+                                            m.emissive[2].max(0.0),
+                                        )
+                                    })
+                                    .unwrap_or(glam::Vec3::ZERO);
+                                (c, ext, q.color, em)
+                            } else {
+                                let p0 = glam::Vec3::from_array(q.positions[0]);
+                                if (p0.x - camera.pos.x).abs() > max_eff_d
+                                    || (p0.z - camera.pos.z).abs() > max_eff_d
+                                {
+                                    continue;
+                                }
+                                let p1 = glam::Vec3::from_array(q.positions[1]);
+                                let p2 = glam::Vec3::from_array(q.positions[2]);
+                                let p3 = glam::Vec3::from_array(q.positions[3]);
+                                let c = (p0 + p1 + p2 + p3) * 0.25;
+                                let ext = p0.distance(p3).max(p1.distance(p2)).clamp(0.6, 24.0);
+                                // Read per-corner vertex_colors when present (A3DGridDecalEx
+                                // beams, rings, curtains, dungeon entry circles).
+                                let rgba = if let Some(vc) = q.vertex_colors {
+                                    [
+                                        (vc[0][0] + vc[1][0] + vc[2][0] + vc[3][0]) * 0.25,
+                                        (vc[0][1] + vc[1][1] + vc[2][1] + vc[3][1]) * 0.25,
+                                        (vc[0][2] + vc[1][2] + vc[2][2] + vc[3][2]) * 0.25,
+                                        (vc[0][3] + vc[1][3] + vc[2][3] + vc[3][3]) * 0.25,
+                                    ]
+                                } else {
+                                    q.color
+                                };
+                                (c, ext, rgba, glam::Vec3::ZERO)
+                            };
+
+                            let is_mesh = q.mesh_index.is_some();
+                            let raw_tex = glam::Vec3::from_array(
+                                models.effect_texture_emissive_id(q.texture_id),
+                            );
+                            let tex_rgb = if raw_tex.x.max(raw_tex.y).max(raw_tex.z) < 0.05 {
+                                glam::Vec3::ONE
+                            } else {
+                                raw_tex
+                            };
+                            add_effect_light_sample(
+                                camera.pos,
+                                max_eff_d_sq,
+                                grid,
+                                center,
+                                extent,
+                                vert_rgba,
+                                tex_rgb,
+                                mat_emissive,
+                                is_mesh,
+                                is_additive,
+                            );
+                        }
+                    }
+                    if walker_lights {
+                        // Walker animated GFX quads (flight wings/sword, mount and
+                        // equipment effects) cast real point lights through Raywatcher.
+                        for q in walker_light_quads {
+                            if q.mesh_index.is_some() {
                                 continue;
                             }
-                            let mut vmin = glam::Vec3::splat(f32::INFINITY);
-                            let mut vmax = glam::Vec3::splat(f32::NEG_INFINITY);
-                            // Stride large meshes so centroid/bounds stay O(1).
-                            let step = (mesh.vertices.len() / 24).max(1);
-                            let mut idx = 0usize;
-                            while idx < mesh.vertices.len() {
-                                let p = glam::Vec3::from_array(mesh.vertices[idx].position);
-                                vmin = vmin.min(p);
-                                vmax = vmax.max(p);
-                                idx += step;
-                            }
-                            let c = (vmin + vmax) * 0.5;
-                            let ext = (vmax - vmin).length().clamp(1.0, 28.0);
-                            let em = mesh
-                                .material
-                                .map(|m| {
-                                    glam::Vec3::new(
-                                        m.emissive[0].max(0.0),
-                                        m.emissive[1].max(0.0),
-                                        m.emissive[2].max(0.0),
-                                    )
-                                })
-                                .unwrap_or(glam::Vec3::ZERO);
-                            (c, ext, q.color, em)
-                        } else {
                             let p0 = glam::Vec3::from_array(q.positions[0]);
                             if (p0.x - camera.pos.x).abs() > max_eff_d
                                 || (p0.z - camera.pos.z).abs() > max_eff_d
@@ -7403,10 +7824,8 @@ impl Renderer {
                             let p1 = glam::Vec3::from_array(q.positions[1]);
                             let p2 = glam::Vec3::from_array(q.positions[2]);
                             let p3 = glam::Vec3::from_array(q.positions[3]);
-                            let c = (p0 + p1 + p2 + p3) * 0.25;
-                            let ext = p0.distance(p3).max(p1.distance(p2)).clamp(0.6, 24.0);
-                            // Read per-corner vertex_colors when present (A3DGridDecalEx
-                            // beams, rings, curtains, dungeon entry circles).
+                            let center = (p0 + p1 + p2 + p3) * 0.25;
+                            let extent = p0.distance(p3).max(p1.distance(p2)).clamp(0.6, 24.0);
                             let rgba = if let Some(vc) = q.vertex_colors {
                                 [
                                     (vc[0][0] + vc[1][0] + vc[2][0] + vc[3][0]) * 0.25,
@@ -7417,76 +7836,83 @@ impl Renderer {
                             } else {
                                 q.color
                             };
-                            (c, ext, rgba, glam::Vec3::ZERO)
-                        };
-
-                        if !center.is_finite() {
-                            continue;
+                            let is_additive = q.destination_blend == 2
+                                || q.source_blend == 2
+                                || q.destination_blend == 4;
+                            let tex_rgb = self.models.as_ref().map_or(glam::Vec3::ONE, |m| {
+                                let raw = glam::Vec3::from_array(
+                                    m.effect_texture_emissive_id(q.texture_id),
+                                );
+                                if raw.x.max(raw.y).max(raw.z) < 0.05 {
+                                    glam::Vec3::ONE
+                                } else {
+                                    raw
+                                }
+                            });
+                            add_effect_light_sample(
+                                camera.pos,
+                                max_eff_d_sq,
+                                grid,
+                                center,
+                                extent,
+                                rgba,
+                                tex_rgb,
+                                glam::Vec3::ZERO,
+                                false,
+                                is_additive,
+                            );
                         }
-                        if center.distance_squared(camera.pos) > max_eff_d_sq {
-                            continue;
+                        for q in walker_static_quads {
+                            let p0 = glam::Vec3::from_array(q.vertices[0].position);
+                            if (p0.x - camera.pos.x).abs() > max_eff_d
+                                || (p0.z - camera.pos.z).abs() > max_eff_d
+                            {
+                                continue;
+                            }
+                            let p1 = glam::Vec3::from_array(q.vertices[1].position);
+                            let p2 = glam::Vec3::from_array(q.vertices[2].position);
+                            let p3 = glam::Vec3::from_array(q.vertices[3].position);
+                            let center = (p0 + p1 + p2 + p3) * 0.25;
+                            let extent = p0.distance(p3).max(p1.distance(p2)).clamp(0.6, 24.0);
+                            let colors = &q.vertices;
+                            let rgba = [
+                                (colors[0].color[0]
+                                    + colors[1].color[0]
+                                    + colors[2].color[0]
+                                    + colors[3].color[0])
+                                    * 0.25,
+                                (colors[0].color[1]
+                                    + colors[1].color[1]
+                                    + colors[2].color[1]
+                                    + colors[3].color[1])
+                                    * 0.25,
+                                (colors[0].color[2]
+                                    + colors[1].color[2]
+                                    + colors[2].color[2]
+                                    + colors[3].color[2])
+                                    * 0.25,
+                                (colors[0].color[3]
+                                    + colors[1].color[3]
+                                    + colors[2].color[3]
+                                    + colors[3].color[3])
+                                    * 0.25,
+                            ];
+                            let is_additive = q.destination_blend == 2
+                                || q.source_blend == 2
+                                || q.destination_blend == 4;
+                            add_effect_light_sample(
+                                camera.pos,
+                                max_eff_d_sq,
+                                grid,
+                                center,
+                                extent,
+                                rgba,
+                                glam::Vec3::ONE,
+                                glam::Vec3::ZERO,
+                                false,
+                                is_additive,
+                            );
                         }
-                        let is_mesh = q.mesh_index.is_some();
-                        let a = if is_mesh {
-                            vert_rgba[3].clamp(0.45, 1.0)
-                        } else {
-                            vert_rgba[3].clamp(0.0, 1.0)
-                        };
-                        if !is_mesh && a < (if is_additive { 0.02 } else { 0.03 }) {
-                            continue;
-                        }
-                        let raw_tex =
-                            glam::Vec3::from_array(models.effect_texture_emissive_id(q.texture_id));
-                        let tex_rgb = if raw_tex.x.max(raw_tex.y).max(raw_tex.z) < 0.05 {
-                            glam::Vec3::ONE
-                        } else {
-                            raw_tex
-                        };
-                        let v_rgb = glam::Vec3::new(
-                            vert_rgba[0].max(0.0),
-                            vert_rgba[1].max(0.0),
-                            vert_rgba[2].max(0.0),
-                        );
-                        let mut col = v_rgb * tex_rgb * a.max(0.35) + mat_emissive * tex_rgb;
-                        if is_mesh && col.x.max(col.y).max(col.z) < 0.05 {
-                            col += tex_rgb * 0.55;
-                        }
-                        // Use peak chromatic channel (not Rec.709 luma) so vivid blue/cyan/violet/red
-                        // lamps and 3D effect models are never filtered out.
-                        let peak = col.x.max(col.y).max(col.z);
-                        let min_peak = if is_additive || is_mesh { 0.015 } else { 0.025 };
-                        if peak < min_peak {
-                            continue;
-                        }
-                        if is_alpha_emissive {
-                            col *= 0.85;
-                        }
-                        let lum = peak;
-                        let radius = (extent * 4.2).clamp(18.0, 60.0);
-                        let cell = (
-                            (center.x / 8.0).floor() as i32,
-                            (center.y / 8.0).floor() as i32,
-                            (center.z / 8.0).floor() as i32,
-                        );
-                        let entry = grid.entry(cell).or_insert((
-                            glam::Vec3::ZERO,
-                            glam::Vec3::splat(f32::INFINITY),
-                            glam::Vec3::splat(f32::NEG_INFINITY),
-                            glam::Vec3::ZERO,
-                            0.0,
-                            0.0,
-                            0.0,
-                            0,
-                        ));
-                        let w_col = lum * extent.sqrt();
-                        entry.0 += center;
-                        entry.1 = entry.1.min(center);
-                        entry.2 = entry.2.max(center);
-                        entry.3 += col * w_col;
-                        entry.4 += w_col;
-                        entry.5 = entry.5.max(radius);
-                        entry.6 = entry.6.max(lum);
-                        entry.7 += 1;
                     }
                     // Temporally smooth & holdover effect lights so particle spawn/despawn
                     // gaps and animated flame pulses never cause strobing or flickering.
@@ -7620,7 +8046,7 @@ impl Renderer {
             ray_weather,
             camera.underwater_depth > 0.0,
             effect_quad_count,
-        );
+        ) || self.actor_motion_active;
         gpu.record(
             &self.device,
             &self.queue,
@@ -8146,6 +8572,7 @@ impl Renderer {
             Pass::Main,
             None,
         );
+        self.record_actor_motion(&mut e, camera, w, h, unjittered_vp);
         lap(STAGE_ADDONS, &mut stage_ms, &mut lap_at);
         if let Some(cloud) = &self.cloud {
             cloud.draw(

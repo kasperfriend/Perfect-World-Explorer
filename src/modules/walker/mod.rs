@@ -236,6 +236,12 @@ struct Gpu {
     /// lightning and nested children, submitted through their own pass so the
     /// per-bucket blend factors stay exact.
     effects: Option<gfx_effect_gpu::Draw>,
+    /// This frame's animated GFX quads, kept for Raywatcher effect-light harvesting.
+    effect_quads: Vec<gfx_player::EffectQuad>,
+    /// Per-vertex `[cur_xyz, prev_xyz]` for the actor motion-vector pass.
+    motion_vertices: Vec<[f32; 6]>,
+    /// Previous frame's posed world-space triangles used to build motion vectors.
+    prev_rt: Vec<[f32; 3]>,
     // Keep the sampler alive alongside bind groups that reference it.
     _sampler: wgpu::Sampler,
 }
@@ -1465,6 +1471,9 @@ impl Walker {
                     quads: decal_quads.clone(),
                     pose_generation: self.pose_generation,
                     effects,
+                    effect_quads: Vec::new(),
+                    motion_vertices: Vec::new(),
+                    prev_rt: Vec::new(),
                     _sampler: sampler,
                 })
             })();
@@ -1711,8 +1720,15 @@ impl Walker {
                 Ok(quads)
             })();
             match effects {
-                Ok(_) => {}
+                Ok(quads) => {
+                    if let Some(gpu) = self.gpu.as_mut() {
+                        gpu.effect_quads = quads;
+                    }
+                }
                 Err(error) => {
+                    if let Some(gpu) = self.gpu.as_mut() {
+                        gpu.effect_quads.clear();
+                    }
                     self.last_error = Some(format!("Walker effects: {error}"));
                 }
             }
@@ -1809,6 +1825,40 @@ impl Walker {
                 effects.draw(&mut pass);
             }
         }
+        drop(pass);
+        // Main view only: build this frame's actor motion vectors from the
+        // posed world-space triangles against last frame's, so temporal
+        // upscalers and Raywatcher stop ghosting the moving character.
+        if view_slot == 0 && self.is_active() && !self.gpu_failed {
+            let mut current = Vec::new();
+            self.rt_triangles(&mut current, 4096);
+            if let Some(gpu) = self.gpu.as_mut() {
+                gpu.motion_vertices.clear();
+                gpu.motion_vertices.reserve(current.len());
+                let paired = gpu.prev_rt.len() == current.len();
+                for (index, cur) in current.iter().enumerate() {
+                    let prev = if paired { &gpu.prev_rt[index] } else { cur };
+                    gpu.motion_vertices
+                        .push([cur[0], cur[1], cur[2], prev[0], prev[1], prev[2]]);
+                }
+                gpu.prev_rt = current;
+            }
+        }
+    }
+
+    /// Per-vertex `[cur, prev]` world positions for the actor motion pass.
+    pub fn actor_motion(&self) -> &[[f32; 6]] {
+        self.gpu.as_ref().map_or(&[], |gpu| &gpu.motion_vertices)
+    }
+
+    /// This frame's animated GFX quads (flight, mount and equipment effects).
+    pub fn effect_quads(&self) -> &[gfx_player::EffectQuad] {
+        self.gpu.as_ref().map_or(&[], |gpu| &gpu.effect_quads)
+    }
+
+    /// This frame's static character GFX decals.
+    pub fn static_effect_quads(&self) -> &[gfx_decal::Quad] {
+        self.gpu.as_ref().map_or(&[], |gpu| &gpu.quads)
     }
 }
 

@@ -1942,15 +1942,6 @@ fn trace_pass(@builtin(global_invocation_id) id: vec3<u32>) {
             gi_total_rays = gi_total_rays + 1.0;
 
             for (var bounce = 0u; bounce < max_bounces; bounce = bounce + 1u) {
-                // Confidence-gated radiance-cache tail: at the last secondary
-                // bounce, a converged entry replaces the ray entirely.
-                if (bounce > 0u && bounce + 1u == max_bounces) {
-                    let cached = rc_query(cur_hit_world, cur_normal, path_dist);
-                    if (cached.w >= 2.0) {
-                        gi_sample = gi_sample + throughput * min(cached.rgb, vec3<f32>(2.4));
-                        break;
-                    }
-                }
                 let u1 = next_f32(&state);
                 let phi = rot_angle + 1.0471975 + f32(s) * 2.39996323
                     + f32(bounce) * 1.9132 + next_f32(&state) * 0.65;
@@ -1987,8 +1978,8 @@ fn trace_pass(@builtin(global_invocation_id) id: vec3<u32>) {
                         vec3<f32>(0.05),
                         vec3<f32>(0.94));
                     var gi_pl_direct = vec3<f32>(0.0);
-                    if (bounce < 2u && bits_lighting && pl_count > 0u) {
-                        let pl_cap = min(pl_count, 8u);
+                    if (bits_lighting && pl_count > 0u) {
+                        let pl_cap = min(pl_count, select(4u, 8u, bounce < 2u));
                         for (var pli = 0u; pli < pl_cap; pli = pli + 1u) {
                             let pr = params.point_lights_pos_rad[pli];
                             let to_pl = pr.xyz - bhit_world;
@@ -2006,9 +1997,9 @@ fn trace_pass(@builtin(global_invocation_id) id: vec3<u32>) {
                             let d_l = sqrt(d2);
                             let att = point_light_falloff(d_l, pr.w);
                             let ci = params.point_lights_col_int[pli];
-                            gi_pl_direct = gi_pl_direct + ci.rgb * (ci.w * att * (r_ndl / d_l) * 2.0);
+                            gi_pl_direct = gi_pl_direct + ci.rgb * (ci.w * att * (r_ndl / d_l) * 2.15);
                         }
-                        gi_pl_direct = min(gi_pl_direct, vec3<f32>(2.8));
+                        gi_pl_direct = min(gi_pl_direct, vec3<f32>(3.2));
                     }
                     let off_in = b_chroma * (
                         params.sun_colour.xyz * (b_ndl * b_shadow * 2.40)
@@ -2030,9 +2021,15 @@ fn trace_pass(@builtin(global_invocation_id) id: vec3<u32>) {
                     if (bounce == 0u && luminance(incoming) > 0.02 && ((id.x + id.y + u32(params.frame.x)) & 3u) == 0u) {
                         rc_update(bhit_world, bhit.normal, path_dist, incoming);
                     }
-                    gi_sample = gi_sample + throughput * min(incoming, vec3<f32>(2.8));
-                    throughput = throughput * clamp(b_chroma * 1.18, vec3<f32>(0.12), vec3<f32>(0.92));
-                    if (max(throughput.r, max(throughput.g, throughput.b)) < 0.04) {
+                    gi_sample = gi_sample + throughput * min(incoming, vec3<f32>(3.2));
+                    // Same perceptually lifted bounce reflectance as the DXR
+                    // path, so bounces above 2 keep real indirect energy.
+                    let bounce_albedo = clamp(
+                        pow(max(b_chroma, vec3<f32>(0.02)), vec3<f32>(0.62)) * 0.88,
+                        vec3<f32>(0.28),
+                        vec3<f32>(0.88));
+                    throughput = throughput * bounce_albedo;
+                    if (max(throughput.r, max(throughput.g, throughput.b)) < 0.012) {
                         break;
                     }
                     cur_origin = bhit_world + bhit.normal * b_bias;

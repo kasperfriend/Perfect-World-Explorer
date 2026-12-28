@@ -1011,7 +1011,8 @@ float4 dlss_material_guide(
     float dist,
     bool is_water,
     uint opaque_offset,
-    uint tri_count
+    uint tri_count,
+    uint2 pixel
 ) {
     if (is_water) {
         return float4(0.0, 0.0, 0.0, 0.0204);
@@ -1032,8 +1033,11 @@ float4 dlss_material_guide(
         return float4(diffuse, saturate(luma(f0)));
     }
     if (primary.index == 0xfffffffeu) {
-        float3 terrain = sample_terrain_albedo(world_pos, float3(0.32, 0.36, 0.28));
-        return float4(terrain, 0.04);
+        // Dynamic actors have no BVH material. Use the raster pixel's neutral
+        // luminance as albedo instead of a green terrain sample.
+        float3 raster = src_gbuf_raster.Load(int3(pixel, 0)).rgb;
+        float grey = saturate(luma(raster)) * 0.85;
+        return float4(grey, grey, grey, 0.04);
     }
     return float4(0.5, 0.5, 0.5, 0.04);
 }
@@ -1424,15 +1428,6 @@ void trace_pass(uint3 id : SV_DispatchThreadID) {
             gi_total_rays += 1.0;
 
             for (uint bounce = 0u; bounce < max_bounces; bounce = bounce + 1u) {
-                // Confidence-gated radiance-cache tail: at the last secondary
-                // bounce, a converged entry replaces the ray entirely.
-                if (bounce > 0u && bounce + 1u == max_bounces) {
-                    float4 cached = rc_query(cur_hit_world, cur_normal, path_dist);
-                    if (cached.w >= 2.0) {
-                        gi_sample += throughput * min(cached.rgb, float3(2.4, 2.4, 2.4));
-                        break;
-                    }
-                }
                 float u1 = rand01(state);
                 float phi = rot_angle + 1.0471975 + float(s) * 2.39996323
                     + float(bounce) * 1.9132 + rand01(state) * 0.65;
@@ -1443,7 +1438,7 @@ void trace_pass(uint3 id : SV_DispatchThreadID) {
                 float3 d = cur_t * (r * c_phi) + cur_b * (r * s_phi) + cur_normal * z;
                 if (bounce == 0u) gi_first_direction = d;
                 Hit bhit = closest_hit(cur_origin, d, cur_bias, bounce_max_t, opaque_offset, tri_count);
-                if (bhit.index != 0xffffffffu && bhit.index != 0xfffffffeu) {
+                if (bhit.index != 0xffffffffu) {
                     if (bounce == 0u) {
                         gi_first_position = cur_origin + d * bhit.t;
                         gi_first_is_sky = false;
@@ -1460,11 +1455,22 @@ void trace_pass(uint3 id : SV_DispatchThreadID) {
                             b_shadow = 0.0;
                         }
                     }
-                    Material bmat = material_of(bhit.index);
-                    float bkind = tris[bhit.index].a.w;
-                    float3 b_base_albedo = (bkind > 1.5 && bkind < 2.5)
-                        ? sample_terrain_albedo_fast(bhit_world, bmat.albedo.rgb)
-                        : detail_offscreen_albedo(bhit_world, bhit.normal, bmat.albedo.rgb, bmat.surface.w);
+                    // Dynamic actors (Walker/Populator) bounce as a neutral
+                    // diffuse surface instead of being treated as open sky.
+                    bool b_dynamic = bhit.index == 0xfffffffeu;
+                    Material bmat;
+                    float bkind = 0.0;
+                    float3 b_base_albedo = float3(0.42, 0.42, 0.42);
+                    if (!b_dynamic) {
+                        bmat = material_of(bhit.index);
+                        bkind = tris[bhit.index].a.w;
+                        b_base_albedo = (bkind > 1.5 && bkind < 2.5)
+                            ? sample_terrain_albedo_fast(bhit_world, bmat.albedo.rgb)
+                            : detail_offscreen_albedo(bhit_world, bhit.normal, bmat.albedo.rgb, bmat.surface.w);
+                    } else {
+                        bmat.albedo = float4(0.42, 0.42, 0.42, 1.0);
+                        bmat.surface = float4(1.0, 0.0, 1.0, 0.55);
+                    }
                     float b_avg = dot(b_base_albedo, float3(0.3333, 0.3333, 0.3333));
                     float3 b_chroma = clamp(
                         float3(b_avg, b_avg, b_avg) + (b_base_albedo - b_avg) * 1.35,
@@ -1473,7 +1479,7 @@ void trace_pass(uint3 id : SV_DispatchThreadID) {
                     // Direct bounce from nearest active point lights, lanterns & world effects on EVERY bounce.
                     float3 gi_pl_direct = float3(0.0, 0.0, 0.0);
                     if (bits_lighting && pl_count > 0u) {
-                        uint pl_cap = min(pl_count, (bounce < 2u) ? 8u : 4u);
+                        uint pl_cap = min(pl_count, 8u);
                         for (uint pli = 0u; pli < pl_cap; pli = pli + 1u) {
                             float4 pr = params.point_lights_pos_rad[pli];
                             float3 to_pl = pr.xyz - bhit_world;
@@ -2165,7 +2171,7 @@ void trace_pass(uint3 id : SV_DispatchThreadID) {
     out_normals[id.xy] = float4(normal, roughness);
     if (params.point_light_meta.z > 0.5) {
         out_albedo[id.xy] = dlss_material_guide(
-            world_pos, view_dir, dist, is_water, opaque_offset, tri_count
+            world_pos, view_dir, dist, is_water, opaque_offset, tri_count, id.xy
         );
     }
 }
