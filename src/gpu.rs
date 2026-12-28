@@ -7374,9 +7374,9 @@ impl Renderer {
                         self.modules.raywatcher_mut().set_init_progress(Some((
                             0.65,
                             if worker_hardware {
-                                "GPU targets ready; building the DXR acceleration structure".into()
+                                "Creating GPU targets and building the DXR acceleration structure".into()
                             } else {
-                                "GPU targets ready; preparing software tracing".into()
+                                "Creating GPU targets and preparing software tracing".into()
                             },
                         )));
                         self.modules
@@ -7469,6 +7469,12 @@ impl Renderer {
                     self.modules
                         .raywatcher_mut()
                         .set_hardware_initializing(hardware_mode);
+                    if hardware_mode {
+                        self.modules.raywatcher_mut().set_init_progress(Some((
+                            0.65,
+                            "Creating GPU targets and building the DXR acceleration structure".into(),
+                        )));
+                    }
                     return false;
                 }
                 Some(Err(std::sync::mpsc::TryRecvError::Disconnected)) | None => {
