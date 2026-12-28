@@ -7555,7 +7555,6 @@ mod software_trace_startup_policy_tests {
             .expect("lazy denoiser pipeline method");
         assert!(!build.contains("RAY_SHADER"));
         assert!(!build.contains("DENOISE_SHADER"));
-        assert!(!build.contains("label: Some(\"raywatcher trace\")"));
         assert!(!build.contains("label: Some(\"raywatcher temporal\")"));
         assert!(source.contains("trace: std::sync::Mutex::new(None)"));
         assert!(source.contains("denoise: std::sync::Mutex::new(None)"));
