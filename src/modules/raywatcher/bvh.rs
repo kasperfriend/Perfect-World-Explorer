@@ -546,10 +546,10 @@ impl SceneGeometry {
             let (a_state, b_state, c_state, d_state) = std::thread::scope(|scope| {
                 let tb = &tri_bounds;
                 let ct = &centroids;
-                let a_handle = scope.spawn(move || build_parallel_partition(tb, ct, cancel, a_idx));
-                let b_handle = scope.spawn(move || build_parallel_partition(tb, ct, cancel, b_idx));
-                let c_handle = scope.spawn(move || build_parallel_partition(tb, ct, cancel, c_idx));
-                let d_state = build_parallel_partition(tb, ct, cancel, d_idx);
+                let a_handle = scope.spawn(move || build_parallel_partition(tb, ct, cancel, a_idx, a_bounds));
+                let b_handle = scope.spawn(move || build_parallel_partition(tb, ct, cancel, b_idx, b_bounds));
+                let c_handle = scope.spawn(move || build_parallel_partition(tb, ct, cancel, c_idx, c_bounds));
+                let d_state = build_parallel_partition(tb, ct, cancel, d_idx, d_bounds);
                 (
                     a_handle.join().expect("BVH worker A panicked"),
                     b_handle.join().expect("BVH worker B panicked"),
@@ -685,7 +685,7 @@ impl SceneGeometry {
             depth: 0,
             widest: 0,
         };
-        state.build_node(&mut index, 0)?;
+        state.build_node(&mut index, 0, geometry.bounds)?;
         geometry.nodes = state.nodes;
         geometry.order = state.order;
         geometry.depth = state.depth;
@@ -902,25 +902,16 @@ impl<'a> BuildState<'a> {
     /// `partition` is `&mut [u32]` of triangle indices this subtree owns; the
     /// node is appended first and then its children are appended in order, so
     /// "left child = node + 1" holds.
-    fn build_node(&mut self, partition: &mut [u32], depth: u32) -> Option<u32> {
+    fn build_node(
+        &mut self,
+        partition: &mut [u32],
+        depth: u32,
+        bounds: Bounds,
+    ) -> Option<u32> {
         if is_cancelled(self.cancel) {
             return None;
         }
         let node_index = self.nodes.len() as u32;
-        let mut bmin = Vec3::splat(f32::INFINITY);
-        let mut bmax = Vec3::splat(f32::NEG_INFINITY);
-        for (i, &tri_index) in partition.iter().enumerate() {
-            if i & 0x3ff == 0 && is_cancelled(self.cancel) {
-                return None;
-            }
-            let (lo, hi) = self.tri_bounds[tri_index as usize];
-            bmin = bmin.min(lo);
-            bmax = bmax.max(hi);
-        }
-        let bounds = Bounds {
-            min: bmin,
-            max: bmax,
-        };
         self.depth = self.depth.max(depth);
         // Placeholder; the leaf branch fills it in and the interior branch
         // rewrites it once the right child's index is known.
@@ -949,14 +940,15 @@ impl<'a> BuildState<'a> {
             return Some(node_index);
         }
         // Opt #27: Fast 8-bin Surface Area Heuristic (SAH) split for partitions > 64 tris.
-        let mid = if partition.len() > 64 {
-            partition_sah(
+        let (mid, left_bounds, right_bounds) = if partition.len() > 64 {
+            let split = partition_sah(
                 self.tri_bounds,
                 self.centroids,
                 partition,
                 bounds,
                 self.cancel,
-            )?.mid
+            )?;
+            (split.mid, split.left_bounds, split.right_bounds)
         } else {
             let mut axis = 0usize;
             let mut best = f32::NEG_INFINITY;
@@ -967,20 +959,34 @@ impl<'a> BuildState<'a> {
                     axis = a;
                 }
             }
-            let m = partition.len() / 2;
-            partition.select_nth_unstable_by(m, |&l, &r| {
+            let mid = partition.len() / 2;
+            partition.select_nth_unstable_by(mid, |&l, &r| {
                 let lc = self.centroids[l as usize][axis];
                 let rc = self.centroids[r as usize][axis];
                 lc.partial_cmp(&rc).unwrap_or(std::cmp::Ordering::Equal)
             });
-            m
+            // The median split needs exact child bounds too. Accumulate them
+            // once here and pass them down instead of rescanning each child
+            // when its node is entered.
+            let mut left_bounds = Bounds::EMPTY;
+            let mut right_bounds = Bounds::EMPTY;
+            for (i, &tri_index) in partition.iter().enumerate() {
+                if i & 0x3ff == 0 && is_cancelled(self.cancel) {
+                    return None;
+                }
+                let (lo, hi) = self.tri_bounds[tri_index as usize];
+                let child = if i < mid { &mut left_bounds } else { &mut right_bounds };
+                child.extend(lo);
+                child.extend(hi);
+            }
+            (mid, left_bounds, right_bounds)
         };
         if is_cancelled(self.cancel) {
             return None;
         }
         let (left, right) = partition.split_at_mut(mid);
-        self.build_node(left, depth + 1)?;
-        let right_child = self.build_node(right, depth + 1)?;
+        self.build_node(left, depth + 1, left_bounds)?;
+        let right_child = self.build_node(right, depth + 1, right_bounds)?;
         self.nodes[node_index as usize] = BvhNode {
             min: [
                 bounds.min.x,
@@ -1001,6 +1007,7 @@ fn build_parallel_partition<'a>(
     centroids: &'a [Vec3],
     cancel: Option<&'a AtomicBool>,
     partition: &mut [u32],
+    bounds: Bounds,
 ) -> Option<BuildState<'a>> {
     let mut state = BuildState {
         tri_bounds,
@@ -1011,7 +1018,7 @@ fn build_parallel_partition<'a>(
         depth: 0,
         widest: 0,
     };
-    state.build_node(partition, 2).map(|_| state)
+    state.build_node(partition, 2, bounds).map(|_| state)
 }
 
 /// Compute the exact bounds of an indexed triangle partition while preserving
