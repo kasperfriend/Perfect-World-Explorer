@@ -2128,7 +2128,10 @@ mod dlss_rr {
                 }))
                 .expect("dlss-rr prep test device");
 
-            let prep = PrepPipeline::new(&device);
+            let prep = PrepPipeline::new(
+                &device,
+                std::sync::Arc::new(super::DlssRrPrepPipelines::new(&device)),
+            );
             let sampled = wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST;
             let grid_colour = texture(
                 &device,
@@ -2287,7 +2290,7 @@ mod dlss_rr {
 
             let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("dlss-rr prep test"),
-                layout: &prep.layout,
+                layout: &prep.pipelines.layout,
                 entries: &[
                     wgpu::BindGroupEntry {
                         binding: 0,
@@ -2319,7 +2322,7 @@ mod dlss_rr {
                     },
                     wgpu::BindGroupEntry {
                         binding: 5,
-                        resource: wgpu::BindingResource::Sampler(&prep.sampler),
+                        resource: wgpu::BindingResource::Sampler(&prep.pipelines.sampler),
                     },
                     wgpu::BindGroupEntry {
                         binding: 6,
@@ -2395,7 +2398,7 @@ mod dlss_rr {
                     occlusion_query_set: None,
                     multiview_mask: None,
                 });
-                rp.set_pipeline(&prep.pipeline_primary);
+                rp.set_pipeline(&prep.pipelines.pipeline_primary);
                 rp.set_bind_group(0, &bind, &[]);
                 rp.draw(0..3, 0..1);
             }
@@ -2412,7 +2415,7 @@ mod dlss_rr {
                     occlusion_query_set: None,
                     multiview_mask: None,
                 });
-                rp.set_pipeline(&prep.pipeline_secondary);
+                rp.set_pipeline(&prep.pipelines.pipeline_secondary);
                 rp.set_bind_group(0, &bind, &[]);
                 rp.draw(0..3, 0..1);
             }
