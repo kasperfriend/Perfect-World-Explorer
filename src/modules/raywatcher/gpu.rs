@@ -3408,16 +3408,6 @@ impl Pipelines {
             all_shaders.extend_from_slice(&super::godrays::shader_sources());
             super::shader_cache::prewarm_shaders(&all_shaders);
         }
-        let create_shader_module = |label, source| {
-            if use_spirv_cache {
-                super::shader_cache::create_shader_module(device, label, source)
-            } else {
-                device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                    label: Some(label),
-                    source: wgpu::ShaderSource::Wgsl(source.into()),
-                })
-            }
-        };
         // These shaders reconstruct world-space positions from camera depth,
         // cast rays from those positions, and reproject results through camera
         // matrices. Keep them on the original WGSL path across Naga upgrades:
