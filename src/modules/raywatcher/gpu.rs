@@ -89,6 +89,11 @@ fn restir_history_valid_for_frame(
 
 /// Maximum active point lights + luminous world effects packed for ReSTIR DI.
 pub const MAX_RAY_LIGHTS: usize = 128;
+const POINT_LIGHT_BVH_LEAF_SIZE: usize = 4;
+const MAX_POINT_LIGHT_BVH_NODES: usize = ((MAX_RAY_LIGHTS + POINT_LIGHT_BVH_LEAF_SIZE - 1)
+    / POINT_LIGHT_BVH_LEAF_SIZE)
+    * 2
+    - 1;
 
 /// One-cell dummy retained for descriptor compatibility; the collision-prone cache is disabled.
 pub const RADIANCE_CACHE_CELLS: usize = 1;
@@ -118,7 +123,7 @@ pub fn compute_scene_albedo_gain(
 /// direct or reflected influence cube of every descendant light, so point and
 /// ray queries can prune subtrees without dropping any contribution.
 struct PointLightBvh {
-    nodes: [BvhNode; 63],
+    nodes: [BvhNode; MAX_POINT_LIGHT_BVH_NODES],
     node_count: usize,
     order: [u32; MAX_RAY_LIGHTS],
     order_count: usize,
@@ -146,7 +151,7 @@ fn build_point_light_bvh(
     fn build(
         indices: &mut [u32],
         positions: &[[f32; 4]; MAX_RAY_LIGHTS],
-        nodes: &mut [BvhNode; 63],
+        nodes: &mut [BvhNode; MAX_POINT_LIGHT_BVH_NODES],
         node_count: &mut usize,
         order: &mut [u32; MAX_RAY_LIGHTS],
         order_count: &mut usize,
@@ -158,7 +163,8 @@ fn build_point_light_bvh(
             let light = positions[index as usize];
             let center = Vec3::new(light[0], light[1], light[2]);
             let direct_radius = light[3].max(0.0);
-            let reflection_radius = (direct_radius * 0.11).clamp(0.5, 3.2) * 6.0f32.sqrt();
+            let reflection_radius =
+                (direct_radius * 0.11).clamp(0.5, 3.2) * 6.0f32.sqrt();
             let padding = (direct_radius.abs() * 1e-5).max(1e-4);
             let radius = Vec3::splat(direct_radius.max(reflection_radius) + padding);
             minimum = minimum.min(center - radius);
@@ -167,7 +173,7 @@ fn build_point_light_bvh(
 
         let node_index = *node_count;
         *node_count += 1;
-        if indices.len() <= 4 {
+        if indices.len() <= POINT_LIGHT_BVH_LEAF_SIZE {
             let first = *order_count;
             let count = indices.len();
             order[first..first + count].copy_from_slice(indices);
@@ -207,7 +213,7 @@ fn build_point_light_bvh(
         nodes: [BvhNode {
             min: [0.0; 4],
             max: [0.0; 4],
-        }; 63],
+        }; MAX_POINT_LIGHT_BVH_NODES],
         node_count: 0,
         order: [0; MAX_RAY_LIGHTS],
         order_count: 0,
@@ -7836,6 +7842,17 @@ mod phase_r1_tests {
             sorted.sort_unstable();
             assert_eq!(sorted, (0..count as u32).collect::<Vec<_>>());
         }
+    }
+
+    #[test]
+    fn point_light_bvh_clamps_oversized_counts_to_the_fixed_light_capacity() {
+        let mut positions = [[0.0f32; 4]; MAX_RAY_LIGHTS];
+        for (index, light) in positions.iter_mut().enumerate() {
+            *light = [index as f32, 0.0, 0.0, 1.0];
+        }
+        let bvh = build_point_light_bvh(&positions, MAX_RAY_LIGHTS + 1);
+        assert_eq!(bvh.order().len(), MAX_RAY_LIGHTS);
+        assert!(bvh.nodes().len() <= MAX_POINT_LIGHT_BVH_NODES);
     }
 
     #[test]
