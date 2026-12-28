@@ -190,6 +190,8 @@ pub fn driver_store_has_nvngx() -> bool {
 
 pub struct DlssRrInputs<'a> {
     pub grid_colour: &'a wgpu::TextureView,
+    /// Grid-resolution raster G-buffer position; `.w` is camera distance.
+    pub grid_position: &'a wgpu::TextureView,
     pub grid_reflection: &'a wgpu::TextureView,
     pub grid_normals: &'a wgpu::TextureView,
     pub grid_albedo: &'a wgpu::TextureView,
@@ -243,6 +245,7 @@ struct PrepUniform {
 @group(0) @binding(7) var<uniform> prep_u: PrepUniform;
 @group(0) @binding(8) var src_object_mv: texture_2d<f32>;
 @group(0) @binding(9) var src_object_coverage: texture_2d<f32>;
+@group(0) @binding(10) var src_grid_position: texture_2d<f32>;
 
 struct VOut {
     @builtin(position) pos: vec4<f32>,
@@ -317,6 +320,40 @@ fn pixel_motion(uv_c: vec2<f32>, d: f32, dcoord: vec2<i32>, input_dim: vec2<f32>
     return mv_px;
 }
 
+
+// Choose a ray-grid sample whose raster G-buffer depth agrees with the
+// full-resolution raster pixel. A fixed UV-to-grid lookup can pair a leaf
+// pixel with the terrain/sky behind it (or a terrain edge with its neighbour),
+// which gives DLSS RR contradictory colour, normal and albedo guides.
+// Search the immediate 3x3 footprint and reject the ray sample when none has
+// a sufficiently close camera-space distance. The caller then keeps the
+// untouched raster colour and supplies neutral material guides for that pixel.
+fn depth_aware_grid_coord(uv: vec2<f32>, target_distance: f32) -> vec3<i32> {
+    let grid_dim = vec2<i32>(textureDimensions(src_grid_position));
+    let base_coord = clamp(
+        vec2<i32>(uv * vec2<f32>(grid_dim)),
+        vec2<i32>(0),
+        grid_dim - vec2<i32>(1),
+    );
+    var best_coord = base_coord;
+    var best_delta = 1e30;
+    for (var oy = -1; oy <= 1; oy = oy + 1) {
+        for (var ox = -1; ox <= 1; ox = ox + 1) {
+            let candidate = clamp(base_coord + vec2<i32>(ox, oy), vec2<i32>(0), grid_dim - vec2<i32>(1));
+            let candidate_distance = textureLoad(src_grid_position, candidate, 0).w;
+            if (candidate_distance > 0.0) {
+                let delta = abs(candidate_distance - target_distance);
+                if (delta < best_delta) {
+                    best_delta = delta;
+                    best_coord = candidate;
+                }
+            }
+        }
+    }
+    let tolerance = max(0.04, target_distance * 0.0015);
+    return vec3<i32>(best_coord, select(0, 1, best_delta <= tolerance));
+}
+
 // Primary MRT pass: color, linear depth, normal/roughness and diffuse albedo.
 // Each pass evaluates only the inputs and outputs it actually writes instead of
 // computing the whole shared evaluation twice per pixel.
@@ -350,20 +387,33 @@ fn fs_primary(i: VOut) -> FOutPrimary {
         return out;
     }
 
-    // Ray signals and material guides live on the lower-resolution trace grid.
-    // Point-sample one coherent grid texel per output pixel: bilinear filtering
-    // blends GI, reflections, normals and albedo across unrelated surfaces at
-    // silhouettes, feeding an already softened image into DLSS RR.
-    let grid_dim = vec2<i32>(textureDimensions(src_colour));
-    let grid_coord = clamp(
-        vec2<i32>(i.uv * vec2<f32>(grid_dim)),
-        vec2<i32>(0),
-        grid_dim - vec2<i32>(1),
+    // Compare the grid G-buffer's radial camera distance with this exact
+    // full-resolution pixel. This prevents low-resolution RT samples from
+    // crossing terrain/leaf silhouettes during the RR guide upsample.
+    let depth_uv = (vec2<f32>(dcoord) + vec2<f32>(0.5)) / depth_dim;
+    let depth_ndc = vec2<f32>(depth_uv.x * 2.0 - 1.0, 1.0 - depth_uv.y * 2.0);
+    let view_position = prep_u.inv_view_to_clip * vec4<f32>(depth_ndc, d, 1.0);
+    let view_w = max(abs(view_position.w), 1e-6) * sign(view_position.w);
+    let linear_depth = clamp(
+        abs(view_position.z) / view_w,
+        1e-3,
+        max(prep_u.flags.w, 1e-3),
     );
-    let c = textureLoad(src_colour, grid_coord, 0);
-    let r = textureLoad(src_reflection, grid_coord, 0);
-    let n = textureLoad(src_normals, grid_coord, 0);
-    let material = textureLoad(src_albedo, grid_coord, 0);
+    let ray_distance = length(view_position.xyz / view_w);
+    let selected = depth_aware_grid_coord(i.uv, ray_distance);
+    let grid_coord = selected.xy;
+    let ray_guide_valid = selected.z != 0;
+    let raw_c = textureLoad(src_colour, grid_coord, 0);
+    let raw_r = textureLoad(src_reflection, grid_coord, 0);
+    let raw_n = textureLoad(src_normals, grid_coord, 0);
+    let raw_material = textureLoad(src_albedo, grid_coord, 0);
+    // In layered mode, a depth-mismatched ray sample is omitted entirely:
+    // preserve the original raster pixel instead of smearing GI across a leaf
+    // or terrain edge. A neutral normal/albedo keeps the RR guides coherent.
+    let c = select(raw_c, vec4<f32>(0.0, 0.0, 0.0, 1.0), !ray_guide_valid && prep_u.flags.x > 0.5);
+    let r = select(raw_r, vec4<f32>(0.0), !ray_guide_valid);
+    let n = select(raw_n, vec4<f32>(0.0, 0.0, 1.0, 0.9), !ray_guide_valid);
+    let material = select(raw_material, vec4<f32>(0.5, 0.5, 0.5, 0.04), !ray_guide_valid);
 
     let layered = prep_u.flags.x > 0.5;
     let scene_gain = clamp(prep_u.flags.y, 1.0, 9.0);
@@ -377,16 +427,7 @@ fn fs_primary(i: VOut) -> FOutPrimary {
     let base_rgb = select(c.rgb, max(raster_rgb * clamp(c.a, 0.0, 1.0) + modulated_gi, vec3<f32>(0.0)), layered);
     out.color = vec4<f32>(max(base_rgb + r.rgb, vec3<f32>(0.0)), 1.0);
     let rough = clamp(n.w, 0.02, 1.0);
-    // DLSS RR consumes view-space linear depth. Reconstruct the view position
-    // at this pixel center using the same reversed-Z depth used for reprojection.
-    let depth_uv = (vec2<f32>(dcoord) + vec2<f32>(0.5)) / depth_dim;
-    let depth_ndc = vec2<f32>(depth_uv.x * 2.0 - 1.0, 1.0 - depth_uv.y * 2.0);
-    let view_position = prep_u.inv_view_to_clip * vec4<f32>(depth_ndc, d, 1.0);
-    let linear_depth = clamp(
-        abs(view_position.z) / max(abs(view_position.w), 1e-6),
-        1e-3,
-        max(prep_u.flags.w, 1e-3),
-    );
+    // DLSS RR consumes view-space linear depth.
     out.depth = linear_depth;
     out.normals = vec4<f32>(n.xyz, rough);
     // The raster RGB contains lighting and texture modulation; it is not a
@@ -421,12 +462,18 @@ fn fs_secondary(i: VOut) -> FOutSecondary {
         out.hit_distance = 0.0;
         return out;
     }
-    let grid_dim = vec2<i32>(textureDimensions(src_reflection));
-    let grid_coord = clamp(
-        vec2<i32>(i.uv * vec2<f32>(grid_dim)),
-        vec2<i32>(0),
-        grid_dim - vec2<i32>(1),
-    );
+    let depth_uv = (vec2<f32>(dcoord) + vec2<f32>(0.5)) / depth_dim;
+    let depth_ndc = vec2<f32>(depth_uv.x * 2.0 - 1.0, 1.0 - depth_uv.y * 2.0);
+    let view_position = prep_u.inv_view_to_clip * vec4<f32>(depth_ndc, d, 1.0);
+    let view_w = max(abs(view_position.w), 1e-6) * sign(view_position.w);
+    let ray_distance = length(view_position.xyz / view_w);
+    let selected = depth_aware_grid_coord(i.uv, ray_distance);
+    if (selected.z == 0) {
+        out.specular_albedo = vec4<f32>(0.0, 0.0, 0.0, 1.0);
+        out.hit_distance = 0.0;
+        return out;
+    }
+    let grid_coord = selected.xy;
     let r = textureLoad(src_reflection, grid_coord, 0);
     let n = textureLoad(src_normals, grid_coord, 0);
     let material = textureLoad(src_albedo, grid_coord, 0);
@@ -506,6 +553,16 @@ impl DlssRrPrepPipelines {
                 },
                 tex(8),
                 tex(9),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 10,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
             ],
         });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -1556,6 +1613,10 @@ mod dlss_rr {
                         wgpu::BindGroupEntry {
                             binding: 9,
                             resource: wgpu::BindingResource::TextureView(inputs.motion_coverage),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 10,
+                            resource: wgpu::BindingResource::TextureView(inputs.grid_position),
                         },
                     ],
                 })
