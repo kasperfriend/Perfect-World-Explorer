@@ -350,13 +350,20 @@ fn fs_primary(i: VOut) -> FOutPrimary {
         return out;
     }
 
-    // The ray grid is traced below render resolution. Sample its guides with
-    // the linear sampler so RR still receives render-resolution color, depth
-    // and guides instead of a blocky nearest-magnified grid.
-    let c = textureSampleLevel(src_colour, lin_samp, i.uv, 0.0);
-    let r = textureSampleLevel(src_reflection, lin_samp, i.uv, 0.0);
-    let n = textureSampleLevel(src_normals, lin_samp, i.uv, 0.0);
-    let material = textureSampleLevel(src_albedo, lin_samp, i.uv, 0.0);
+    // Ray signals and material guides live on the lower-resolution trace grid.
+    // Point-sample one coherent grid texel per output pixel: bilinear filtering
+    // blends GI, reflections, normals and albedo across unrelated surfaces at
+    // silhouettes, feeding an already softened image into DLSS RR.
+    let grid_dim = vec2<i32>(textureDimensions(src_colour));
+    let grid_coord = clamp(
+        vec2<i32>(i.uv * vec2<f32>(grid_dim)),
+        vec2<i32>(0),
+        grid_dim - vec2<i32>(1),
+    );
+    let c = textureLoad(src_colour, grid_coord, 0);
+    let r = textureLoad(src_reflection, grid_coord, 0);
+    let n = textureLoad(src_normals, grid_coord, 0);
+    let material = textureLoad(src_albedo, grid_coord, 0);
 
     let layered = prep_u.flags.x > 0.5;
     let scene_gain = clamp(prep_u.flags.y, 1.0, 9.0);
@@ -414,9 +421,15 @@ fn fs_secondary(i: VOut) -> FOutSecondary {
         out.hit_distance = 0.0;
         return out;
     }
-    let r = textureSampleLevel(src_reflection, lin_samp, i.uv, 0.0);
-    let n = textureSampleLevel(src_normals, lin_samp, i.uv, 0.0);
-    let material = textureSampleLevel(src_albedo, lin_samp, i.uv, 0.0);
+    let grid_dim = vec2<i32>(textureDimensions(src_reflection));
+    let grid_coord = clamp(
+        vec2<i32>(i.uv * vec2<f32>(grid_dim)),
+        vec2<i32>(0),
+        grid_dim - vec2<i32>(1),
+    );
+    let r = textureLoad(src_reflection, grid_coord, 0);
+    let n = textureLoad(src_normals, grid_coord, 0);
+    let material = textureLoad(src_albedo, grid_coord, 0);
     let is_water = n.w <= 0.12;
     let spec_f0 = clamp(material.a, 0.0, 1.0);
     out.specular_albedo = vec4<f32>(spec_f0, spec_f0, spec_f0, 1.0);
@@ -2978,11 +2991,20 @@ mod dlss_rr_guide_tests {
 
     #[test]
     fn diffuse_and_specular_guides_come_from_primary_material() {
-        assert!(PREP_SHADER
-            .contains("let material = textureSampleLevel(src_albedo, lin_samp, i.uv, 0.0);"));
+        assert!(PREP_SHADER.contains("let material = textureLoad(src_albedo, grid_coord, 0);"));
         assert!(PREP_SHADER.contains("clamp(material.rgb, vec3<f32>(0.0), vec3<f32>(1.0))"));
         assert!(PREP_SHADER.contains("let spec_f0 = clamp(material.a, 0.0, 1.0);"));
         assert!(!PREP_SHADER.contains("out.diffuse_albedo = vec4<f32>(full_albedo, 1.0);"));
+    }
+
+    #[test]
+    fn rr_grid_guides_are_point_sampled_to_avoid_cross_surface_blur() {
+        assert!(PREP_SHADER.contains("let c = textureLoad(src_colour, grid_coord, 0);"));
+        assert!(PREP_SHADER.contains("let r = textureLoad(src_reflection, grid_coord, 0);"));
+        assert!(PREP_SHADER.contains("let n = textureLoad(src_normals, grid_coord, 0);"));
+        assert!(!PREP_SHADER.contains("textureSampleLevel(src_colour, lin_samp"));
+        assert!(!PREP_SHADER.contains("textureSampleLevel(src_reflection, lin_samp"));
+        assert!(!PREP_SHADER.contains("textureSampleLevel(src_normals, lin_samp"));
     }
 
     #[test]
@@ -2998,8 +3020,7 @@ mod dlss_rr_guide_contract_tests {
 
     #[test]
     fn rr_uses_real_material_guides_and_the_dedicated_specular_hit_distance() {
-        assert!(PREP_SHADER
-            .contains("let material = textureSampleLevel(src_albedo, lin_samp, i.uv, 0.0);"));
+        assert!(PREP_SHADER.contains("let material = textureLoad(src_albedo, grid_coord, 0);"));
         assert!(PREP_SHADER.contains("clamp(material.rgb, vec3<f32>(0.0), vec3<f32>(1.0))"));
         assert!(PREP_SHADER.contains("is_water && prep_u.guide_flags.x > 0.5"));
         assert!(include_str!("reconstruct.rs").contains("const P_SPECULAR_HIT_DISTANCE"));
