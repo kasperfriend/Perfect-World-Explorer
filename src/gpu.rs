@@ -4691,14 +4691,17 @@ impl Renderer {
         if !sky_transition.author(day, night) && day != night {
             eprintln!("[Sky] could not install authored day/night pairing {day:?}/{night:?}; retaining the machine defaults");
         }
+        let raywatcher_pipelines = {
+            let cached = shared
+                .raywatcher_pipelines
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            cached.clone()
+        };
         Ok(Self {
             modules: crate::modules::Modules::default(),
             raywatcher_gpu: None,
-            raywatcher_pipelines: shared
-                .raywatcher_pipelines
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .clone(),
+            raywatcher_pipelines,
             raywatcher_pipelines_init: None,
             raywatcher_pipelines_init_failed: false,
             raywatcher_gpu_init: None,
