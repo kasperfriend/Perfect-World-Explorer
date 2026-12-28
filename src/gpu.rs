@@ -6419,14 +6419,17 @@ impl Renderer {
         reset_history: bool,
         map_space: Option<&crate::navigation::MapSpace>,
         destination: &wgpu::Texture,
+        present_view: &wgpu::TextureView,
+        present_format: wgpu::TextureFormat,
+        present_extent: (u32, u32),
         timestamp_queries: Option<&wgpu::QuerySet>,
-    ) {
+    ) -> bool {
         use crate::modules::raywatcher::frame::{
             CelestialShafts, FrameParams, LightingRecord, Sun,
         };
         let plan = self.raywatcher_frame_plan;
         if !plan.trace {
-            return;
+            return false;
         }
         let reset_history = reset_history || self.modules.raywatcher_mut().take_history_reset();
         let settings = self.modules.raywatcher().settings().clone();
@@ -6720,7 +6723,7 @@ impl Renderer {
         let Some(scene) = self.raywatcher_harvest.cached().cloned() else {
             // Initial BVH build is still running on the background worker; leave
             // the untouched 1:1 raster world visible until it finishes.
-            return;
+            return false;
         };
         if raywatcher_gpu_retry_suppressed(
             self.raywatcher_gpu_init_failed,
@@ -6733,7 +6736,7 @@ impl Renderer {
             self.modules
                 .raywatcher_mut()
                 .set_hardware_initializing(false);
-            return;
+            return false;
         }
         if self.raywatcher_gpu_init_failed {
             self.raywatcher_gpu_init_failed = false;
@@ -6766,7 +6769,7 @@ impl Renderer {
                     self.modules
                         .raywatcher_mut()
                         .set_hardware_initializing(!self.raywatcher_pipelines_init_failed);
-                    return;
+                    return false;
                 };
                 let worker_device = std::sync::Arc::clone(&self.device);
                 let worker_scene = scene.clone();
@@ -6885,7 +6888,7 @@ impl Renderer {
                         eprintln!("[Raywatcher] Could not start GPU initialization worker ({err})");
                     }
                 }
-                return;
+                return false;
             }
         }
 
@@ -6927,13 +6930,13 @@ impl Renderer {
                         .raywatcher_mut()
                         .set_hardware_initializing(false);
                     eprintln!("[Raywatcher] Background GPU initialization failed: {err}");
-                    return;
+                    return false;
                 }
                 Some(Err(std::sync::mpsc::TryRecvError::Empty)) => {
                     self.modules
                         .raywatcher_mut()
                         .set_hardware_initializing(hardware_mode);
-                    return;
+                    return false;
                 }
                 Some(Err(std::sync::mpsc::TryRecvError::Disconnected)) | None => {
                     self.raywatcher_gpu_init = None;
@@ -6948,7 +6951,7 @@ impl Renderer {
                         .raywatcher_mut()
                         .set_hardware_initializing(false);
                     eprintln!("[Raywatcher] Background GPU initialization worker disconnected");
-                    return;
+                    return false;
                 }
             }
         } else if let Some(gpu) = self.raywatcher_gpu.as_mut() {
@@ -7027,7 +7030,7 @@ impl Renderer {
             }
         }
         let Some(gpu) = self.raywatcher_gpu.as_mut() else {
-            return;
+            return false;
         };
         // --- The frame parameters.
         // Use the exact camera-relative fog range/color already published to
@@ -7161,7 +7164,7 @@ impl Renderer {
                     );
                 }
             }
-            return;
+            return false;
         }
         if params.frame == 0 {
             let probe_world = camera.pos + camera.direction() * 25.0;
@@ -7638,7 +7641,7 @@ impl Renderer {
             .raywatcher_mut()
             .set_hardware_initializing(gpu.hardware_initializing());
         if !gpu.traced_last_frame {
-            return;
+            return false;
         }
         let mut dlss_rr_ran = false;
         if plan.reconstruction
@@ -7680,6 +7683,7 @@ impl Renderer {
                     unjittered_vp,
                     view.to_cols_array_2d(),
                     proj.to_cols_array_2d(),
+                    present_extent,
                 );
                 if !dlss_rr_ran {
                     gpu.record_denoise(
@@ -7697,6 +7701,27 @@ impl Renderer {
                 self.modules.raywatcher_mut().set_dlss_rr_error(rr_err);
             }
         }
+        let rt_water_reflections = camera.water_reflections
+            && camera.underwater_depth <= 0.0
+            && self.raywatcher_overrides.reflection_pass;
+        if dlss_rr_ran {
+            // RR already upscaled to display resolution. Present it directly and
+            // skip the regular upscaler for this frame.
+            if let Some(gpu) = self.raywatcher_gpu.as_mut() {
+                gpu.composite_rr_to_view(
+                    &self.device,
+                    &self.queue,
+                    encoder,
+                    present_view,
+                    present_format,
+                    present_extent,
+                    layered,
+                    rt_water_reflections,
+                );
+            }
+            self.modules.raywatcher_mut().next_frame();
+            return true;
+        }
         // Composite the denoised RT lighting layer over the untouched raster
         // world target (or blit directly when DLSS RR already composited or
         // when `replace_raster` was explicitly opted into).
@@ -7708,12 +7733,11 @@ impl Renderer {
                 destination,
                 layered,
                 dlss_rr_ran,
-                camera.water_reflections
-                    && camera.underwater_depth <= 0.0
-                    && self.raywatcher_overrides.reflection_pass,
+                rt_water_reflections,
             );
         }
         self.modules.raywatcher_mut().next_frame();
+        false
     }
 
     fn render(
@@ -12732,6 +12756,7 @@ pub fn run(
                             // stay sharp regardless of the 3D resolution scale.
                             let composed_view=if whole_frame_gamma {Some(display_gamma.as_ref().unwrap().view())} else if let Some(encode)=present_encode.as_ref() {Some(encode.view())} else {None};
                             let scene_view=composed_view.as_ref().unwrap_or(final_view);
+                            let scene_format=if whole_frame_gamma {format} else if present_encode.is_some() {crate::present_encode::INTERMEDIATE} else {scene_view.texture().format()};
                             fsr_framegen_stage_diag(framegen.as_ref(), "frame render resources selected");
                             // The scaled render target is deliberately lazy. Allocate it
                             // only once a frame is actually being rendered, before either
@@ -12858,13 +12883,13 @@ pub fn run(
                             // into its own encoder and submits it, which keeps
                             // the queue order wgpu already guarantees: world,
                             // rays, upscale, frame generation, present.
-                            if renderer.raywatcher_frame_plan.trace {
+                            let rr_presented = if renderer.raywatcher_frame_plan.trace {
                                 let mut ray_encoder = renderer.device.create_command_encoder(
                                     &wgpu::CommandEncoderDescriptor {
                                         label: Some("raywatcher"),
                                     },
                                 );
-                                renderer.raywatcher_record(
+                                let rr_presented = renderer.raywatcher_record(
                                     &camera,
                                     &mut ray_encoder,
                                     world_extent,
@@ -12875,10 +12900,16 @@ pub fn run(
                                     camera_jumped,
                                     Some(&map_space),
                                     render_scale.texture(),
+                                    scene_view,
+                                    scene_format,
+                                    (config.width, config.height),
                                     gpu_timestamp_queries,
                                 );
                                 renderer.queue.submit(Some(ray_encoder.finish()));
-                            }
+                                rr_presented
+                            } else {
+                                false
+                            };
                             if let Some(profiler) = gpu_frame_profiler.as_ref() {
                                 profiler.mark_many(
                                     &renderer.device,
@@ -12892,7 +12923,10 @@ pub fn run(
                                 raywatcher_plan_cpu_ms + elapsed_ms(raywatcher_cpu_started);
                             fsr_framegen_stage_diag(framegen.as_ref(), "raywatcher phase completed");
                             let upscaler_cpu_started = timing_enabled.then(Instant::now);
-                            if let Some(fsr) = fsr_upscaler.as_mut() {
+                            if rr_presented {
+                                // DLSS RR already reconstructed at display resolution
+                                // into scene_view; the regular upscaler must not run.
+                            } else if let Some(fsr) = fsr_upscaler.as_mut() {
                                 match fsr.record(&renderer.device, &renderer.queue, render_scale.texture(), &renderer.depth, &renderer.object_mv_view, &renderer.object_coverage_view, &unjittered_vp, camera.lens(), settings.fsr3_sharpness) {
                                     Ok(()) => fsr.composite(&renderer.device, &renderer.queue, scene_view),
                                     Err(error) => {

@@ -3130,6 +3130,7 @@ const COMPOSITE_SHADER: &str = r#"
 @group(0) @binding(4) var src_normals: texture_2d<f32>;
 @group(0) @binding(5) var src_reflection: texture_2d<f32>;
 @group(0) @binding(6) var<uniform> comp_params: vec4<f32>;
+@group(0) @binding(7) var<uniform> comp_extent: vec4<f32>;
 
 struct VOut {
     @builtin(position) pos: vec4<f32>,
@@ -3163,8 +3164,23 @@ fn fs(i: VOut) -> @location(0) vec4<f32> {
     let rt_dim = vec2<i32>(textureDimensions(src_rt));
     let ndim = vec2<i32>(textureDimensions(src_normals));
 
-    let px = clamp(vec2<i32>(i.pos.xy), vec2<i32>(0), rdim - vec2<i32>(1));
-    let raster = textureLoad(src_raster, px, 0);
+    // Destination may be the render-extent target or the display-extent present
+    // target when DLSS RR is the upscaler. Map the destination pixel back to the
+    // render extent for raster and guide loads; RR output is already at display
+    // extent and is read at the destination pixel directly.
+    let out_px = clamp(vec2<i32>(i.pos.xy), vec2<i32>(0), vec2<i32>(comp_extent.xy) - vec2<i32>(1));
+    let out_uv = (vec2<f32>(out_px) + vec2<f32>(0.5)) / max(comp_extent.xy, vec2<f32>(1.0));
+    let raster_px = clamp(
+        vec2<i32>(out_uv * vec2<f32>(rdim)),
+        vec2<i32>(0),
+        rdim - vec2<i32>(1),
+    );
+    let px = select(
+        raster_px,
+        clamp(out_px, vec2<i32>(0), rt_dim - vec2<i32>(1)),
+        comp_extent.z > 0.5,
+    );
+    let raster = textureLoad(src_raster, raster_px, 0);
 
     let dpx = clamp(
         vec2<i32>(i.uv * vec2<f32>(ddim)),
@@ -3796,6 +3812,16 @@ impl Pipelines {
                         },
                         count: None,
                     },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 7,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Uniform,
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
+                        count: None,
+                    },
                 ],
             }),
         }
@@ -4134,6 +4160,14 @@ pub struct RaywatcherGpu {
     temporal_bind_group: wgpu::BindGroup,
     atrous_bind_groups: Vec<wgpu::BindGroup>,
     composite_uniforms: crate::mem_stats::TrackedGpuBuffer,
+    /// Destination extent (x, y) and RR-display flag (z) for COMPOSITE_SHADER.
+    composite_extent: crate::mem_stats::TrackedGpuBuffer,
+    /// Display-resolution RGBA16F destination for DLSS RR output (RR as upscaler).
+    rr_output: Option<crate::mem_stats::TrackedGpuTexture>,
+    rr_output_view: Option<wgpu::TextureView>,
+    /// Composite bind group reading `rr_output_view` as `src_rt`.
+    rr_output_bind_group: Option<wgpu::BindGroup>,
+    rr_output_extent: (u32, u32),
     radiance_cache: crate::mem_stats::TrackedGpuBuffer,
     restir_reservoirs: crate::mem_stats::TrackedGpuBuffer,
     restir_reservoirs_enabled: bool,
@@ -4580,6 +4614,14 @@ impl RaywatcherGpu {
             }),
             crate::mem_stats::Category::Other,
         );
+        let composite_extent = crate::mem_stats::TrackedGpuBuffer::new(
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("raywatcher composite extent"),
+                contents: bytemuck::bytes_of(&[1.0f32, 1.0, 0.0, 0.0]),
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            }),
+            crate::mem_stats::Category::Other,
+        );
         // Explicitly initialise cache confidence to zero. Hardware DXR mirrors
         // this packed layout and performs its own upload-heap clear on creation.
         let radiance_cache_zeroes = vec![0u8; RADIANCE_CACHE_CELLS * 16];
@@ -4692,6 +4734,11 @@ impl RaywatcherGpu {
             temporal_bind_group,
             atrous_bind_groups,
             composite_uniforms,
+            composite_extent,
+            rr_output: None,
+            rr_output_view: None,
+            rr_output_bind_group: None,
+            rr_output_extent: (0, 0),
             radiance_cache,
             restir_reservoirs,
             restir_reservoirs_enabled,
@@ -5083,7 +5130,7 @@ impl RaywatcherGpu {
             if self
                 .dlss_rr
                 .as_ref()
-                .is_some_and(|rr| rr.extents() != (self.render_extent, self.render_extent))
+                .is_some_and(|rr| rr.extents() != (self.render_extent, self.rr_output_extent))
             {
                 self.dlss_rr = None;
             } else if let Some(rr) = self.dlss_rr.as_mut() {
@@ -5091,6 +5138,7 @@ impl RaywatcherGpu {
             }
             self.gbuf_prep_bind_group = None;
             self.raster_copy = None;
+            self.rr_output_bind_group = None;
             self.screen_raster_copy_bind_group = None;
             self.prev_view_projection = None;
             self.frames = 0;
@@ -5240,6 +5288,7 @@ impl RaywatcherGpu {
         self.screen_raster_view = screen_raster_view;
         self.screen_raster_bind_group = screen_raster_bind_group;
         self.screen_raster_copy_bind_group = None;
+        self.rr_output_bind_group = None;
         self.gbuf_prep_bind_group = None;
         self.output = output;
         self.output_view = output_view;
@@ -6328,20 +6377,31 @@ impl RaywatcherGpu {
         unjittered_vp: glam::Mat4,
         world_to_view: [[f32; 4]; 4],
         view_to_clip: [[f32; 4]; 4],
+        display_extent: (u32, u32),
     ) -> bool {
         if self.dlss_rr_failed {
             return false;
         }
+        let display_extent = (display_extent.0.max(1), display_extent.1.max(1));
+        // RR replaces the regular upscaler: it takes the render-resolution
+        // guides and reconstructs directly to display resolution. Running RR at
+        // input == output and then a second upscaler over its result accumulated
+        // temporal history twice (softness/blur while standing still) and paid
+        // for two neural passes.
+        if self
+            .dlss_rr
+            .as_ref()
+            .is_some_and(|rr| rr.extents() != (self.render_extent, display_extent))
+        {
+            self.dlss_rr = None;
+        }
+        self.ensure_rr_output(device, display_extent);
         if self.dlss_rr.is_none() {
-            // RR runs at the render extent (input == output) with the full-
-            // resolution raster color/depth/motion guides; the ray grid is only
-            // sampled into those guides. Feeding RR the low-resolution ray grid
-            // as its color input made every RR frame softer than the raster.
             match super::reconstruct::DlssRayReconstructor::new(
                 device,
                 sdk_dir,
                 self.render_extent,
-                self.render_extent,
+                display_extent,
             ) {
                 Ok(rr) => self.dlss_rr = Some(rr),
                 Err(err) => {
@@ -6358,6 +6418,9 @@ impl RaywatcherGpu {
                 }
             }
         }
+        let Some(output) = self.rr_output.as_ref() else {
+            return false;
+        };
         let Some(rr) = self.dlss_rr.as_mut() else {
             return false;
         };
@@ -6392,7 +6455,7 @@ impl RaywatcherGpu {
             world_to_view,
             view_to_clip,
         };
-        match rr.evaluate(device, queue, post_encoder, &inputs, &self.output) {
+        match rr.evaluate(device, queue, post_encoder, &inputs, output) {
             Ok(()) => {
                 self.prev_view_projection = Some(unjittered_vp);
                 self.dlss_rr_error = None;
@@ -6866,10 +6929,15 @@ impl RaywatcherGpu {
                         binding: 6,
                         resource: self.composite_uniforms.as_entire_binding(),
                     },
+                    wgpu::BindGroupEntry {
+                        binding: 7,
+                        resource: self.composite_extent.as_entire_binding(),
+                    },
                 ],
             });
             self.raster_copy = Some((fmt, ext, tex, view, bg));
             self.screen_raster_copy_bind_group = None;
+            self.rr_output_bind_group = None;
             self.gbuf_prep_bind_group = None;
             if let Some(rr) = self.dlss_rr.as_mut() {
                 rr.invalidate_prep();
@@ -7025,6 +7093,210 @@ impl RaywatcherGpu {
         pass.draw(0..3, 0..1);
     }
 
+    fn ensure_rr_output(&mut self, device: &wgpu::Device, display_extent: (u32, u32)) {
+        let ext = (display_extent.0.max(1), display_extent.1.max(1));
+        if self.rr_output.is_some() && self.rr_output_extent == ext {
+            return;
+        }
+        let (texture, view) = copy_texture_plane(
+            device,
+            "raywatcher dlss-rr display output",
+            ext.0,
+            ext.1,
+            COLOUR_FORMAT,
+        );
+        self.rr_output = Some(texture);
+        self.rr_output_view = Some(view);
+        self.rr_output_extent = ext;
+        self.rr_output_bind_group = None;
+    }
+
+    fn ensure_rr_output_bind_group(&mut self, device: &wgpu::Device) {
+        if self.rr_output_bind_group.is_some() {
+            return;
+        }
+        let Some((_, _, _, raster_view, _)) = self.raster_copy.as_ref() else {
+            return;
+        };
+        let Some(rr_view) = self.rr_output_view.as_ref() else {
+            return;
+        };
+        let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("raywatcher composite with dlss-rr display output"),
+            layout: &self.pipelines.composite_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(raster_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(rr_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::Sampler(&self.pipelines.blit_sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::TextureView(&self.depth),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: wgpu::BindingResource::TextureView(&self.grid.gbuf_norm_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: wgpu::BindingResource::TextureView(&self.grid.reflection_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 6,
+                    resource: self.composite_uniforms.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 7,
+                    resource: self.composite_extent.as_entire_binding(),
+                },
+            ],
+        });
+        self.rr_output_bind_group = Some(bg);
+    }
+
+    fn ensure_composite_pipeline(
+        &mut self,
+        device: &wgpu::Device,
+        target_format: wgpu::TextureFormat,
+    ) {
+        if self
+            .composite_pipeline
+            .iter()
+            .any(|(fmt, _)| *fmt == target_format)
+        {
+            return;
+        }
+        let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("raywatcher composite"),
+            bind_group_layouts: &[Some(&self.pipelines.composite_layout)],
+            immediate_size: 0,
+        });
+        let pipeline_cache = super::shader_cache::pipeline_cache(device);
+        let pipe = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("raywatcher composite"),
+            layout: Some(&pl),
+            vertex: wgpu::VertexState {
+                module: &self.pipelines.composite_module,
+                entry_point: Some("vs"),
+                buffers: &[],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &self.pipelines.composite_module,
+                entry_point: Some("fs"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: target_format,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview_mask: None,
+            cache: pipeline_cache.as_ref(),
+        });
+        self.composite_pipeline.push((target_format, pipe));
+    }
+
+    /// Present a display-resolution DLSS RR output plus the volumetric layers
+    /// straight into the display-resolution scene target. The regular upscaler
+    /// is skipped on this frame because RR already upscaled and reconstructed.
+    #[allow(clippy::too_many_arguments)]
+    pub fn composite_rr_to_view(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        destination: &wgpu::TextureView,
+        destination_format: wgpu::TextureFormat,
+        destination_extent: (u32, u32),
+        layered: bool,
+        rt_water_reflections: bool,
+    ) {
+        if self.raster_copy.is_none() || self.rr_output_view.is_none() {
+            return;
+        }
+        let extent = (destination_extent.0.max(1), destination_extent.1.max(1));
+        queue.write_buffer(
+            &self.composite_uniforms,
+            0,
+            bytemuck::bytes_of(&[
+                self.last_scene_albedo_gain,
+                1.0,
+                if rt_water_reflections { 1.0 } else { 0.0 },
+                if layered { 1.0 } else { 0.0 },
+            ]),
+        );
+        queue.write_buffer(
+            &self.composite_extent,
+            0,
+            bytemuck::bytes_of(&[extent.0 as f32, extent.1 as f32, 1.0, 0.0]),
+        );
+        self.ensure_composite_pipeline(device, destination_format);
+        self.ensure_rr_output_bind_group(device);
+        let bg = match self.rr_output_bind_group.as_ref() {
+            Some(bg) => bg,
+            None => return,
+        };
+        if let Some((_, pipe)) = self
+            .composite_pipeline
+            .iter()
+            .find(|(fmt, _)| *fmt == destination_format)
+        {
+            let mut rp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("raywatcher composite (DLSS RR display output)"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: destination,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                    depth_slice: None,
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            rp.set_pipeline(pipe);
+            rp.set_bind_group(0, bg, &[]);
+            rp.draw(0..3, 0..1);
+        }
+        if let Some(canopy) = self.canopy.as_mut() {
+            canopy.composite(
+                device,
+                queue,
+                encoder,
+                destination,
+                destination_format,
+                extent,
+                &self.depth,
+            );
+        }
+        if let Some(godrays) = self.godrays.as_mut() {
+            godrays.composite(
+                device,
+                queue,
+                encoder,
+                destination,
+                destination_format,
+                extent,
+                &self.depth,
+            );
+        }
+    }
+
     pub fn composite_to(
         &mut self,
         device: &wgpu::Device,
@@ -7035,24 +7307,60 @@ impl RaywatcherGpu {
         dlss_rr_ran: bool,
         rt_water_reflections: bool,
     ) {
+        let dst_format = destination.format();
+        let dst_extent = (destination.width().max(1), destination.height().max(1));
         if self.volumetrics_only_last_frame {
             self.volumetrics_only_last_frame = false;
             self.blit_raster_copy_to(device, encoder, destination);
+            let dst_view = destination.create_view(&Default::default());
             if let Some(canopy) = self.canopy.as_mut() {
-                canopy.composite(device, encoder, destination, &self.depth);
+                canopy.composite(
+                    device,
+                    queue,
+                    encoder,
+                    &dst_view,
+                    dst_format,
+                    dst_extent,
+                    &self.depth,
+                );
             }
             if let Some(godrays) = self.godrays.as_mut() {
-                godrays.composite(device, encoder, destination, &self.depth);
+                godrays.composite(
+                    device,
+                    queue,
+                    encoder,
+                    &dst_view,
+                    dst_format,
+                    dst_extent,
+                    &self.depth,
+                );
             }
             return;
         }
         if self.raster_copy.is_none() {
             self.blit_to(device, encoder, destination);
+            let dst_view = destination.create_view(&Default::default());
             if let Some(canopy) = self.canopy.as_mut() {
-                canopy.composite(device, encoder, destination, &self.depth);
+                canopy.composite(
+                    device,
+                    queue,
+                    encoder,
+                    &dst_view,
+                    dst_format,
+                    dst_extent,
+                    &self.depth,
+                );
             }
             if let Some(godrays) = self.godrays.as_mut() {
-                godrays.composite(device, encoder, destination, &self.depth);
+                godrays.composite(
+                    device,
+                    queue,
+                    encoder,
+                    &dst_view,
+                    dst_format,
+                    dst_extent,
+                    &self.depth,
+                );
             }
             return;
         }
@@ -7070,81 +7378,62 @@ impl RaywatcherGpu {
                 if dlss_rr_ran && layered { 1.0 } else { 0.0 },
             ]),
         );
-        let target_format = destination.format();
-        if !self
-            .composite_pipeline
-            .iter()
-            .any(|(fmt, _)| *fmt == target_format)
-        {
-            let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some("raywatcher composite"),
-                bind_group_layouts: &[Some(&self.pipelines.composite_layout)],
-                immediate_size: 0,
-            });
-            let pipeline_cache = super::shader_cache::pipeline_cache(device);
-            let pipe = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some("raywatcher composite"),
-                layout: Some(&pl),
-                vertex: wgpu::VertexState {
-                    module: &self.pipelines.composite_module,
-                    entry_point: Some("vs"),
-                    buffers: &[],
-                    compilation_options: Default::default(),
-                },
-                fragment: Some(wgpu::FragmentState {
-                    module: &self.pipelines.composite_module,
-                    entry_point: Some("fs"),
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format: target_format,
-                        blend: None,
-                        write_mask: wgpu::ColorWrites::ALL,
-                    })],
-                    compilation_options: Default::default(),
-                }),
-                primitive: wgpu::PrimitiveState::default(),
-                depth_stencil: None,
-                multisample: wgpu::MultisampleState::default(),
-                multiview_mask: None,
-                cache: pipeline_cache.as_ref(),
-            });
-            self.composite_pipeline.push((target_format, pipe));
-        }
-        let Some((_, pipe)) = self
-            .composite_pipeline
-            .iter()
-            .find(|(fmt, _)| *fmt == target_format)
-        else {
-            return;
-        };
+        queue.write_buffer(
+            &self.composite_extent,
+            0,
+            bytemuck::bytes_of(&[dst_extent.0 as f32, dst_extent.1 as f32, 0.0, 0.0]),
+        );
+        self.ensure_composite_pipeline(device, dst_format);
         let Some((_, _, _, _, bg)) = self.raster_copy.as_ref() else {
             return;
         };
         let dst_view = destination.create_view(&Default::default());
-        let mut rp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("raywatcher composite"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: &dst_view,
-                resolve_target: None,
-                ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                    store: wgpu::StoreOp::Store,
-                },
-                depth_slice: None,
-            })],
-            depth_stencil_attachment: None,
-            timestamp_writes: None,
-            occlusion_query_set: None,
-            multiview_mask: None,
-        });
-        rp.set_pipeline(pipe);
-        rp.set_bind_group(0, bg, &[]);
-        rp.draw(0..3, 0..1);
-        drop(rp);
+        if let Some((_, pipe)) = self
+            .composite_pipeline
+            .iter()
+            .find(|(fmt, _)| *fmt == dst_format)
+        {
+            let mut rp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("raywatcher composite"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &dst_view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                    depth_slice: None,
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            rp.set_pipeline(pipe);
+            rp.set_bind_group(0, bg, &[]);
+            rp.draw(0..3, 0..1);
+        }
         if let Some(canopy) = self.canopy.as_mut() {
-            canopy.composite(device, encoder, destination, &self.depth);
+            canopy.composite(
+                device,
+                queue,
+                encoder,
+                &dst_view,
+                dst_format,
+                dst_extent,
+                &self.depth,
+            );
         }
         if let Some(godrays) = self.godrays.as_mut() {
-            godrays.composite(device, encoder, destination, &self.depth);
+            godrays.composite(
+                device,
+                queue,
+                encoder,
+                &dst_view,
+                dst_format,
+                dst_extent,
+                &self.depth,
+            );
         }
     }
 

@@ -435,7 +435,7 @@ mod gpu {
     fn uniform_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
         wgpu::BindGroupLayoutEntry {
             binding,
-            visibility: wgpu::ShaderStages::COMPUTE,
+            visibility: wgpu::ShaderStages::COMPUTE | wgpu::ShaderStages::FRAGMENT,
             ty: wgpu::BindingType::Buffer {
                 ty: wgpu::BufferBindingType::Uniform,
                 has_dynamic_offset: false,
@@ -474,6 +474,7 @@ mod gpu {
         active: bool,
         composite_module: wgpu::ShaderModule,
         composite_layout: wgpu::BindGroupLayout,
+        composite_extent: wgpu::Buffer,
         composite_pipelines: Vec<(wgpu::TextureFormat, wgpu::RenderPipeline)>,
     }
 
@@ -635,6 +636,7 @@ mod gpu {
                             wgpu::TextureSampleType::Depth,
                             wgpu::ShaderStages::FRAGMENT,
                         ),
+                        uniform_entry(3),
                     ],
                 });
             let composite_module = super::super::shader_cache::create_shader_module(
@@ -655,6 +657,10 @@ mod gpu {
                 temporal_params: uniform_buffer::<TemporalParams>(
                     device,
                     "raywatcher god-ray temporal params",
+                ),
+                composite_extent: uniform_buffer::<[f32; 4]>(
+                    device,
+                    "raywatcher god-ray composite extent",
                 ),
                 targets,
                 extent,
@@ -1058,17 +1064,30 @@ mod gpu {
             }
         }
 
+        #[allow(clippy::too_many_arguments)]
         pub(crate) fn composite(
             &mut self,
             device: &wgpu::Device,
+            queue: &wgpu::Queue,
             encoder: &mut wgpu::CommandEncoder,
-            destination: &wgpu::Texture,
+            destination: &TextureView,
+            format: wgpu::TextureFormat,
+            destination_extent: (u32, u32),
             depth: &TextureView,
         ) {
             if !self.active {
                 return;
             }
-            let format = destination.format();
+            queue.write_buffer(
+                &self.composite_extent,
+                0,
+                bytemuck::bytes_of(&[
+                    destination_extent.0.max(1) as f32,
+                    destination_extent.1.max(1) as f32,
+                    0.0f32,
+                    0.0f32,
+                ]),
+            );
             if !self.composite_pipelines.iter().any(|(f, _)| *f == format) {
                 let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                     label: Some("raywatcher god-ray composite layout"),
@@ -1139,13 +1158,16 @@ mod gpu {
                         binding: 2,
                         resource: wgpu::BindingResource::TextureView(depth),
                     },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: self.composite_extent.as_entire_binding(),
+                    },
                 ],
             });
-            let view = destination.create_view(&Default::default());
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("raywatcher additive god-ray composite"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &view,
+                    view: destination,
                     resolve_target: None,
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Load,
@@ -1494,6 +1516,7 @@ fn godray_temporal(@builtin(global_invocation_id) id:vec3<u32>){
 @group(0) @binding(0) var rays:texture_2d<f32>;
 @group(0) @binding(1) var rays_depth:texture_2d<f32>;
 @group(0) @binding(2) var scene_depth:texture_depth_2d;
+@group(0) @binding(3) var<uniform> comp_extent:vec4<f32>;
 struct VOut{@builtin(position) pos:vec4<f32>};
 @vertex fn vs(@builtin(vertex_index) i:u32)->VOut{
  var p=vec2<f32>(-1.0,1.0);switch i{case 0u:{p=vec2<f32>(-1.0,-3.0);}case 1u:{p=vec2<f32>(3.0,1.0);}case 2u:{p=vec2<f32>(-1.0,1.0);}default:{p=vec2<f32>(0.0);}}
@@ -1501,7 +1524,8 @@ struct VOut{@builtin(position) pos:vec4<f32>};
 }
 @fragment fn fs(input:VOut)->@location(0) vec4<f32>{
  let full=vec2<i32>(textureDimensions(scene_depth));let half=vec2<i32>(textureDimensions(rays));
- let pixel=clamp(vec2<i32>(input.pos.xy),vec2<i32>(0),full-vec2<i32>(1));let z=textureLoad(scene_depth,pixel,0);
+ let dst_dim=max(vec2<i32>(vec2<u32>(comp_extent.xy)),vec2<i32>(1));
+ let pixel=clamp(vec2<i32>(vec2<f32>(vec2<i32>(input.pos.xy))*vec2<f32>(full)/vec2<f32>(dst_dim)),vec2<i32>(0),full-vec2<i32>(1));let z=textureLoad(scene_depth,pixel,0);
  // Full-resolution rays are already reconstructed; do not blur them.
  if(all(full==half)){return vec4<f32>(textureLoad(rays,pixel,0).rgb,0.0);}
  let pos=(vec2<f32>(pixel)+vec2<f32>(0.5))/vec2<f32>(full)*vec2<f32>(half)-vec2<f32>(0.5);

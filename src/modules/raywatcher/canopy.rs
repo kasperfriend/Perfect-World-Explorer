@@ -510,7 +510,7 @@ mod gpu {
     fn uniform_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
         wgpu::BindGroupLayoutEntry {
             binding,
-            visibility: wgpu::ShaderStages::COMPUTE,
+            visibility: wgpu::ShaderStages::COMPUTE | wgpu::ShaderStages::FRAGMENT,
             ty: wgpu::BindingType::Buffer {
                 ty: wgpu::BufferBindingType::Uniform,
                 has_dynamic_offset: false,
@@ -577,6 +577,7 @@ mod gpu {
         fog_pipeline: wgpu::ComputePipeline,
         temporal_pipeline: wgpu::ComputePipeline,
         composite_layout: wgpu::BindGroupLayout,
+        composite_extent: wgpu::Buffer,
         composite_module: wgpu::ShaderModule,
         composite_pipelines: Vec<(wgpu::TextureFormat, wgpu::RenderPipeline)>,
         shaft_sun_params: wgpu::Buffer,
@@ -869,6 +870,7 @@ mod gpu {
                             wgpu::ShaderStages::FRAGMENT,
                             wgpu::TextureSampleType::Depth,
                         ),
+                        uniform_entry(3),
                     ],
                 });
             let composite_module = super::super::shader_cache::create_shader_module(
@@ -890,6 +892,7 @@ mod gpu {
             let fog_params = uniform_buffer::<FogParams>(device, "canopy fog params");
             let temporal_params =
                 uniform_buffer::<TemporalParams>(device, "canopy temporal params");
+            let composite_extent = uniform_buffer::<[f32; 4]>(device, "canopy composite extent");
             eprintln!(
                 "[Raywatcher][Canopy] pipeline_compile_ms={pipeline_compile_ms:.3} (lazy first-enable pipeline creation)"
             );
@@ -907,6 +910,7 @@ mod gpu {
                 fog_pipeline,
                 temporal_pipeline,
                 composite_layout,
+                composite_extent,
                 composite_module,
                 composite_pipelines: Vec::new(),
                 shaft_sun_params,
@@ -1570,17 +1574,30 @@ mod gpu {
             }
         }
 
+        #[allow(clippy::too_many_arguments)]
         pub(crate) fn composite(
             &mut self,
             device: &wgpu::Device,
+            queue: &wgpu::Queue,
             encoder: &mut wgpu::CommandEncoder,
-            destination: &wgpu::Texture,
+            destination: &wgpu::TextureView,
+            format: wgpu::TextureFormat,
+            destination_extent: (u32, u32),
             depth: &wgpu::TextureView,
         ) {
             if !self.active {
                 return;
             }
-            let format = destination.format();
+            queue.write_buffer(
+                &self.composite_extent,
+                0,
+                bytemuck::bytes_of(&[
+                    destination_extent.0.max(1) as f32,
+                    destination_extent.1.max(1) as f32,
+                    0.0f32,
+                    0.0f32,
+                ]),
+            );
             if !self
                 .composite_pipelines
                 .iter()
@@ -1665,13 +1682,16 @@ mod gpu {
                         binding: 2,
                         resource: wgpu::BindingResource::TextureView(depth),
                     },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: self.composite_extent.as_entire_binding(),
+                    },
                 ],
             });
-            let view = destination.create_view(&Default::default());
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("raywatcher canopy depth-aware fog composite"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &view,
+                    view: destination,
                     resolve_target: None,
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Load,
@@ -2344,6 +2364,7 @@ fn temporal_fog(@builtin(global_invocation_id) id: vec3<u32>) {
 @group(0) @binding(0) var fog_layer: texture_2d<f32>;
 @group(0) @binding(1) var fog_depth: texture_2d<f32>;
 @group(0) @binding(2) var src_depth: texture_depth_2d;
+@group(0) @binding(3) var<uniform> comp_extent: vec4<f32>;
 
 struct VOut { @builtin(position) pos: vec4<f32>, };
 
@@ -2376,7 +2397,13 @@ fn vs(@builtin(vertex_index) index: u32) -> VOut {
 fn fs(input: VOut) -> @location(0) vec4<f32> {
     let full_dim = vec2<i32>(textureDimensions(src_depth));
     let fog_dim = vec2<i32>(textureDimensions(fog_layer));
-    let pixel = clamp(vec2<i32>(input.pos.xy), vec2<i32>(0), full_dim - vec2<i32>(1));
+    // Destination may be display resolution when DLSS RR presents directly.
+    let dst_dim = max(vec2<i32>(vec2<u32>(comp_extent.xy)), vec2<i32>(1));
+    let pixel = clamp(
+        vec2<i32>(vec2<f32>(vec2<i32>(input.pos.xy)) * vec2<f32>(full_dim) / vec2<f32>(dst_dim)),
+        vec2<i32>(0),
+        full_dim - vec2<i32>(1),
+    );
     let center_depth = textureLoad(src_depth, pixel, 0);
     // Full resolution has a one-to-one fog/depth mapping; sample the exact
     // pixel instead of filtering across neighboring foliage silhouettes.

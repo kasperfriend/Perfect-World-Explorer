@@ -527,16 +527,26 @@ mod dlss_rr {
 
     // Values from sdk/include/nvidia/nvsdk_ngx_defs.h.
     const NGX_PERF_QUALITY_MAX_PERF: i32 = 0;
+    const NGX_PERF_QUALITY_BALANCED: i32 = 1;
+    const NGX_PERF_QUALITY_MAX_QUALITY: i32 = 2;
     const NGX_PERF_QUALITY_ULTRA_PERFORMANCE: i32 = 3;
     const NGX_PERF_QUALITY_DLAA: i32 = 5;
 
     fn ngx_perf_quality_for_extents(input: (u32, u32), output: (u32, u32)) -> i32 {
-        if input == output {
+        if input.0 == 0 || input.1 == 0 || output.0 <= input.0 || output.1 <= input.1 {
+            return NGX_PERF_QUALITY_DLAA;
+        }
+        let ratio = (output.0 as f32 / input.0 as f32).max(output.1 as f32 / input.1 as f32);
+        if ratio < 1.2 {
             NGX_PERF_QUALITY_DLAA
-        } else if input.0.saturating_mul(4) <= output.0 && input.1.saturating_mul(4) <= output.1 {
-            NGX_PERF_QUALITY_ULTRA_PERFORMANCE
-        } else {
+        } else if ratio < 1.6 {
+            NGX_PERF_QUALITY_MAX_QUALITY
+        } else if ratio < 1.85 {
+            NGX_PERF_QUALITY_BALANCED
+        } else if ratio < 2.5 {
             NGX_PERF_QUALITY_MAX_PERF
+        } else {
+            NGX_PERF_QUALITY_ULTRA_PERFORMANCE
         }
     }
     // `IsHDR (1 << 0) | MVLowRes (1 << 1)`. Depth is explicitly linear,
@@ -1410,7 +1420,7 @@ mod dlss_rr {
                 self.initialize_first_frame_validation_pixels(queue);
             }
             // 1. Prepare noisy color, material guides, depth and motion at the
-            //    ray-grid input extent; output remains full render size.
+            //    render/input extent; RR reconstructs directly to output extent.
             let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("raywatcher dlss-rr prep"),
             });
@@ -1920,6 +1930,31 @@ mod dlss_rr {
     #[cfg(test)]
     mod prep_gpu_tests {
         use super::PrepPipeline;
+
+        #[test]
+        fn ngx_perf_quality_maps_upscale_ratios() {
+            use super::ngx_perf_quality_for_extents;
+            assert_eq!(
+                ngx_perf_quality_for_extents((1920, 1080), (1920, 1080)),
+                super::NGX_PERF_QUALITY_DLAA
+            );
+            assert_eq!(
+                ngx_perf_quality_for_extents((1280, 720), (1920, 1080)),
+                super::NGX_PERF_QUALITY_MAX_QUALITY
+            );
+            assert_eq!(
+                ngx_perf_quality_for_extents((1512, 850), (2560, 1440)),
+                super::NGX_PERF_QUALITY_BALANCED
+            );
+            assert_eq!(
+                ngx_perf_quality_for_extents((1280, 720), (2560, 1440)),
+                super::NGX_PERF_QUALITY_MAX_PERF
+            );
+            assert_eq!(
+                ngx_perf_quality_for_extents((1280, 720), (3840, 2160)),
+                super::NGX_PERF_QUALITY_ULTRA_PERFORMANCE
+            );
+        }
 
         const EXTENT: u32 = 4;
         const PITCH: u32 = 256;
