@@ -3318,7 +3318,8 @@ fn copy_fullres(@builtin(global_invocation_id) id: vec3<u32>) {
 }
 "#;
 
-/// Shader modules and pipeline layouts, created once.
+/// Device-specific pipeline bundle. Core modules/layouts are created once;
+/// expensive fallback shader modules and PSOs are lazy and cached on first use.
 pub(crate) struct Pipelines {
     gbuf_prep: wgpu::ComputePipeline,
     gbuf_prep_layout: wgpu::BindGroupLayout,
