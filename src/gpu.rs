@@ -7294,7 +7294,7 @@ impl Renderer {
                 point_lights.truncate(48);
             }
             let photo_slots = self.modules.photographer_light_count();
-            let camera_light_slots = usize::from(settings.camera_light_enabled);
+            let camera_light_slots = if settings.camera_light_enabled { 1usize } else { 0usize };
             let eff_slots = 128usize.saturating_sub(point_lights.len()).saturating_sub(photo_slots).saturating_sub(camera_light_slots);
             if eff_slots > 0 {
                 if let Some(models) = &self.models {
