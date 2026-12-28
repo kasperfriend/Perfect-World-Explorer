@@ -8519,5 +8519,12 @@ mod retained_render_pipeline_tests {
         assert!(source.contains("pipelines.composite_render_pipeline(device, COLOUR_FORMAT)"));
         assert!(source.contains("self.pipelines.blit_render_pipeline(device, target_format)"));
         assert!(source.contains("self.pipelines.composite_render_pipeline(device, target_format)"));
+        assert!(source.contains(
+            "dlss_rr_prep: Arc<super::reconstruct::DlssRrPrepPipelines>"
+        ));
+        assert!(source.contains(
+            "DlssRrPrepPipelines::new(device)"
+        ));
+        assert!(source.contains("Arc::clone(&self.pipelines.dlss_rr_prep)"));
     }
 }
