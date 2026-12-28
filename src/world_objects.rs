@@ -1158,10 +1158,12 @@ impl Page {
             // Small reductions stay on this worker rather than starting a new
             // scoped team at every mip level and every page.
             let threads = if nw * nh * 4 >= 2 * 1024 * 1024 {
+                // Keep per-page row teams bounded so the parallel page finalizer
+                // pool saturates all cores without 128-thread oversubscription.
                 std::thread::available_parallelism()
                     .map(|n| n.get())
                     .unwrap_or(1)
-                    .min(16)
+                    .min(4)
             } else {
                 1
             };
@@ -1686,7 +1688,7 @@ fn run(
             }
             let total_pages = reader.page_count();
             let prep_workers = std::thread::available_parallelism()
-                .map(|n| n.get().clamp(1, 8))
+                .map(|n| n.get().clamp(1, 16))
                 .unwrap_or(1);
             let mut next_index = 0usize;
             while next_index < total_pages && valid {
@@ -1900,7 +1902,7 @@ fn run(
     // PCK-read/atlas-pack thread while strictly preserving page emission order
     // for shared_atlas indices.
     let finalizer_workers = std::thread::available_parallelism()
-        .map(|n| n.get().saturating_sub(1).clamp(1, 4))
+        .map(|n| n.get().saturating_sub(1).clamp(1, 8))
         .unwrap_or(1);
     let (job_tx, job_rx) = std::sync::mpsc::sync_channel::<(usize, Builder, usize)>(
         finalizer_workers.saturating_mul(2),

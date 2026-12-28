@@ -1103,7 +1103,7 @@ pub fn source_identity_with_cancel_and_stamp_dir(
     // Read and pre-hash cold .t2bk blocks in parallel waves to saturate SSD
     // queue depth while preserving the exact ordered SHA-256 identity digest.
     let io_workers = std::thread::available_parallelism()
-        .map(|n| n.get().clamp(1, 8))
+        .map(|n| n.get().clamp(1, 16))
         .unwrap_or(1);
     for wave in names.chunks(io_workers) {
         if cancelled() {

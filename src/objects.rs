@@ -710,7 +710,9 @@ fn asset_worker_count(tasks: usize) -> usize {
         .unwrap_or(available.saturating_sub(1).clamp(1, 16));
     #[cfg(windows)]
     let configured = if pck::direct_storage::compiled_in() {
-        configured.min(4)
+        // Persistent cached IDStorageFile* handles and 1024-deep per-thread queues
+        // safely overlap more cores without OpenFile/Release contention.
+        configured.min(12)
     } else {
         configured
     };

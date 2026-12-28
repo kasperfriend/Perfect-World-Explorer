@@ -272,7 +272,7 @@ fn encode_level_pair(width: u32, height: u32, rgba: &[u8]) -> Result<(Vec<u8>, V
             .map(|n| n.get())
             .unwrap_or(1)
             .saturating_sub(1)
-            .clamp(1, 16)
+            .clamp(1, 8)
             .min(blocks_y)
     };
     let rows_per_worker = blocks_y.div_ceil(workers);
@@ -345,11 +345,13 @@ fn encode_level(
     let workers = if blocks_y < 16 {
         1
     } else {
+        // Bounded per-level team avoids oversubscription under the ordered
+        // parallel page finalizer pool while keeping single-page encodes fast.
         std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(1)
             .saturating_sub(1)
-            .clamp(1, 16)
+            .clamp(1, 4)
             .min(blocks_y)
     };
     let rows_per_worker = blocks_y.div_ceil(workers);
