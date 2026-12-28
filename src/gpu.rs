@@ -6844,9 +6844,16 @@ impl Renderer {
                     Ok(Err(_)) | Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                         self.raywatcher_gpu_init = None;
                         self.raywatcher_gpu_init_scene = None;
+                        self.raywatcher_scene = None;
                     }
                     Err(std::sync::mpsc::TryRecvError::Empty) => {}
                 }
+            } else if self.raywatcher_gpu.is_none() {
+                // No resident GPU object and no live initializer means there
+                // is nothing warm to resume. Clear the scene identity so the
+                // next enable performs a clean first-use initialization.
+                self.raywatcher_scene = None;
+                self.raywatcher_gpu_init_scene = None;
             }
             // Deliberately retain raywatcher_scene, the harvester cache, and
             // any in-flight DXR worker. Scene signatures are checked again when
