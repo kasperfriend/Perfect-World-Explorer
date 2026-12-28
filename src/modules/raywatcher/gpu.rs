@@ -6480,6 +6480,7 @@ impl RaywatcherGpu {
         let inputs = super::reconstruct::DlssRrInputs {
             reflections_enabled,
             grid_colour: &self.grid.colour_view,
+            grid_position: &self.grid.gbuf_pos_view,
             grid_reflection: &self.grid.reflection_view,
             grid_normals: &self.grid.normals_view,
             grid_albedo: &self.grid.albedo_view,
