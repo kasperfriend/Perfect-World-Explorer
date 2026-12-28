@@ -698,7 +698,7 @@ impl Harvester {
                         {
                             return;
                         }
-                        if page_added >= eff_page_budget && page_triangle_is_solid_occluder(t) {
+                        if page_added >= eff_page_budget {
                             break 'pages;
                         }
                         let t_max_x = t.a[0].max(t.b[0]).max(t.c[0]);
