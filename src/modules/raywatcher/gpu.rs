@@ -7560,9 +7560,9 @@ mod software_trace_startup_policy_tests {
             .split("pub(crate) fn build(device: &wgpu::Device, use_spirv_cache: bool)")
             .nth(1)
             .expect("pipeline bundle builder")
-            .split("fn software_trace_pipeline(")
+            .split("/// Return the cached in-house temporal/à-trous PSOs")
             .next()
-            .expect("lazy software trace pipeline method");
+            .expect("lazy denoiser pipeline method");
         assert!(!build.contains("RAY_SHADER"));
         assert!(!build.contains("DENOISE_SHADER"));
         assert!(!build.contains("label: Some(\"raywatcher trace\")"));
