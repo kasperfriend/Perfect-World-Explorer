@@ -7169,18 +7169,23 @@ impl Renderer {
                             // Pipelines::new. If any cached SPIR-V module is rejected,
                             // rebuild every Raywatcher resource from the original WGSL.
                             let mut active_pipelines = std::sync::Arc::clone(&worker_pipelines);
-                            let worker_scope = worker_device.push_error_scope(wgpu::ErrorFilter::Validation);
-                            let mut gpu = crate::modules::raywatcher::gpu::RaywatcherGpu::new_with_pipelines(
-                                std::sync::Arc::clone(&worker_device),
-                                worker_scene.clone(),
-                                worker_extent,
-                                worker_grid,
-                                worker_output_format,
-                                std::sync::Arc::clone(&active_pipelines),
-                            );
+                            let worker_scope =
+                                worker_device.push_error_scope(wgpu::ErrorFilter::Validation);
+                            let mut gpu =
+                                crate::modules::raywatcher::gpu::RaywatcherGpu::new_with_pipelines(
+                                    std::sync::Arc::clone(&worker_device),
+                                    worker_scene.clone(),
+                                    worker_extent,
+                                    worker_grid,
+                                    worker_output_format,
+                                    std::sync::Arc::clone(&active_pipelines),
+                                );
                             // Device loss must not panic on top of an already-failing
                             // frame; log and let the error scope below decide.
-                            if let Err(error) = worker_device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None }) {
+                            if let Err(error) = worker_device.poll(wgpu::PollType::Wait {
+                                submission_index: None,
+                                timeout: None,
+                            }) {
                                 eprintln!("[Raywatcher] worker cache setup poll failed: {error}");
                             }
                             if let Some(error) =
@@ -7190,26 +7195,31 @@ impl Renderer {
                                     "[Raywatcher] complete cached GPU setup rejected ({error}); rebuilding with WGSL"
                                 );
                                 drop(gpu);
-                                let fallback_scope = worker_device.push_error_scope(wgpu::ErrorFilter::Validation);
+                                let fallback_scope =
+                                    worker_device.push_error_scope(wgpu::ErrorFilter::Validation);
                                 let fallback_pipelines = std::sync::Arc::new(
                                     crate::modules::raywatcher::gpu::Pipelines::build(
                                         &worker_device,
                                         false,
                                     ),
                                 );
-                                gpu = crate::modules::raywatcher::gpu::RaywatcherGpu::new_with_pipelines(
-                                    std::sync::Arc::clone(&worker_device),
-                                    worker_scene.clone(),
-                                    worker_extent,
-                                    worker_grid,
-                                    worker_output_format,
-                                    std::sync::Arc::clone(&fallback_pipelines),
-                                );
+                                gpu =
+                                    crate::modules::raywatcher::gpu::RaywatcherGpu::new_with_pipelines(
+                                        std::sync::Arc::clone(&worker_device),
+                                        worker_scene.clone(),
+                                        worker_extent,
+                                        worker_grid,
+                                        worker_output_format,
+                                        std::sync::Arc::clone(&fallback_pipelines),
+                                    );
                                 // Keep the validated fallback bundle in Renderer too.
                                 // Otherwise every later toggle retries the rejected
                                 // SPIR-V bundle and recompiles this WGSL fallback.
                                 active_pipelines = fallback_pipelines;
-                                if let Err(error) = worker_device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None }) {
+                                if let Err(error) = worker_device.poll(wgpu::PollType::Wait {
+                                    submission_index: None,
+                                    timeout: None,
+                                }) {
                                     eprintln!("[Raywatcher] worker WGSL fallback poll failed: {error}");
                                 }
                                 if let Some(fallback_error) =
