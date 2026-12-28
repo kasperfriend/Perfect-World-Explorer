@@ -469,9 +469,24 @@ impl Walker {
         Some((body.position, self.travel == TravelState::Flying))
     }
 
+/// Deterministic proportional sampling keeps the entire assembled character represented
+/// when the dynamic RT geometry budget is smaller than its source meshes.
+fn sample_rt_triangle(index: usize, total: usize, samples: usize) -> bool {
+    if samples == 0 || total == 0 || index >= total {
+        return false;
+    }
+    if samples >= total {
+        return true;
+    }
+    let index = index as u128;
+    let total = total as u128;
+    let samples = samples as u128;
+    ((index + 1) * samples / total) > (index * samples / total)
+}
+
     /// Collect posed world-space triangle vertices (`[a, b, c]` per triangle) of the active
     /// Walker character (body, weapons, flight wings/sword, mount) for real-time RT shadows
-    /// and water reflections. Capped at `max_tris` via uniform stride to keep dynamic BLAS builds fast.
+    /// and water reflections. Capped at `max_tris` with deterministic proportional sampling.
     pub fn rt_triangles(&self, out: &mut Vec<[f32; 3]>, max_tris: usize) {
         let Some(character) = self.character.as_ref() else {
             return;
@@ -495,11 +510,16 @@ impl Walker {
                 }
             }
         }
-        if total_tris == 0 {
+        let available = max_tris.saturating_sub(out.len() / 3);
+        if total_tris == 0 || available == 0 {
             return;
         }
-        let step = (total_tris / max_tris.max(1)).max(1);
-        out.reserve(total_tris.min(max_tris) * 3);
+        // Select an exact, evenly distributed subset of the complete triangle
+        // stream. A fixed integer stride plus an early cap used to truncate the
+        // tail of large assemblies (often weapons/flight gear/mounts), making
+        // the RT silhouette visibly pop as the character moved.
+        let sample_count = total_tris.min(available);
+        out.reserve(sample_count * 3);
         let mut tri_idx = 0usize;
         for model in &models {
             if matches!(model.part, ModelPart::Face)
@@ -518,7 +538,7 @@ impl Walker {
                 for tri in mesh.indices.chunks_exact(3) {
                     let cur = tri_idx;
                     tri_idx += 1;
-                    if cur % step != 0 {
+                    if !sample_rt_triangle(cur, total_tris, sample_count) {
                         continue;
                     }
                     let (i0, i1, i2) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
@@ -1865,6 +1885,27 @@ impl Walker {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rt_triangle_sampling_uses_the_full_source_range_and_exact_budget() {
+        for (total, budget) in [(10usize, 4usize), (8, 4), (20_000, 4096)] {
+            let selected: Vec<_> = (0..total)
+                .filter(|&index| sample_rt_triangle(index, total, budget))
+                .collect();
+            assert_eq!(selected.len(), budget);
+            assert!(selected[0] <= 1);
+            assert!(selected.last().unwrap() >= &(total - 2));
+        }
+    }
+
+    #[test]
+    fn rt_triangle_sampling_keeps_every_triangle_when_under_budget() {
+        let selected: Vec<_> = (0..5)
+            .filter(|&index| sample_rt_triangle(index, 5, 4096))
+            .collect();
+        assert_eq!(selected, vec![0, 1, 2, 3, 4]);
+        assert!(!sample_rt_triangle(0, 5, 0));
+    }
 
     #[test]
     fn hotkeys_require_their_modifier_and_trigger_only_on_press_edges() {
