@@ -3327,7 +3327,6 @@ pub(crate) struct Pipelines {
     /// normal hardware-DXR startup/prewarm path.
     trace: std::sync::Mutex<Option<wgpu::ComputePipeline>>,
     trace_pipeline_layout: wgpu::PipelineLayout,
-    use_spirv_cache: bool,
     temporal: wgpu::ComputePipeline,
     atrous: wgpu::ComputePipeline,
     trace_layout: wgpu::BindGroupLayout,
@@ -3654,7 +3653,6 @@ impl Pipelines {
             gbuf_prep_layout,
             trace: std::sync::Mutex::new(None),
             trace_pipeline_layout: trace_pipeline,
-            use_spirv_cache,
             temporal,
             atrous,
             trace_layout,
@@ -3799,56 +3797,37 @@ impl Pipelines {
             return Ok(pipeline.clone());
         }
 
-        let create = |use_spirv_cache: bool| -> Result<wgpu::ComputePipeline, String> {
-            let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
-            let module = if use_spirv_cache {
-                super::shader_cache::create_shader_module(device, "raywatcher trace", RAY_SHADER)
-            } else {
-                super::shader_cache::create_wgsl_shader_module(
-                    device,
-                    "raywatcher trace",
-                    RAY_SHADER,
-                )
-            };
-            let pipeline_cache = super::shader_cache::pipeline_cache(device);
-            let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                label: Some("raywatcher trace"),
-                layout: Some(&self.trace_pipeline_layout),
-                module: &module,
-                entry_point: Some("trace_pass"),
-                compilation_options: Default::default(),
-                cache: pipeline_cache.as_ref(),
-            });
-            let poll_error = device
-                .poll(wgpu::PollType::Wait {
-                    submission_index: None,
-                    timeout: None,
-                })
-                .err();
-            let validation_error = pollster::block_on(scope.pop());
-            if let Some(error) = validation_error {
-                return Err(format!("pipeline validation failed: {error}"));
-            }
-            if let Some(error) = poll_error {
-                return Err(format!("GPU poll failed: {error}"));
-            }
-            Ok(pipeline)
-        };
-
-        let pipeline = if self.use_spirv_cache {
-            match create(true) {
-                Ok(pipeline) => pipeline,
-                Err(error) => {
-                    eprintln!(
-                        "[Raywatcher] cached software trace shader rejected ({error}); retrying original WGSL"
-                    );
-                    create(false)?
-                }
-            }
-        } else {
-            create(false)?
-        };
-        super::shader_cache::save_pipeline_cache(super::shader_cache::pipeline_cache(device).as_ref());
+        // Keep this camera-space shader on the original WGSL route. A validated
+        // SPIR-V round trip is not a pixel-equivalence guarantee for this path.
+        let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let module = super::shader_cache::create_wgsl_shader_module(
+            device,
+            "raywatcher trace",
+            RAY_SHADER,
+        );
+        let pipeline_cache = super::shader_cache::pipeline_cache(device);
+        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("raywatcher trace"),
+            layout: Some(&self.trace_pipeline_layout),
+            module: &module,
+            entry_point: Some("trace_pass"),
+            compilation_options: Default::default(),
+            cache: pipeline_cache.as_ref(),
+        });
+        let poll_error = device
+            .poll(wgpu::PollType::Wait {
+                submission_index: None,
+                timeout: None,
+            })
+            .err();
+        let validation_error = pollster::block_on(scope.pop());
+        if let Some(error) = validation_error {
+            return Err(format!("pipeline validation failed: {error}"));
+        }
+        if let Some(error) = poll_error {
+            return Err(format!("GPU poll failed: {error}"));
+        }
+        super::shader_cache::save_pipeline_cache(pipeline_cache.as_ref());
         eprintln!("[Raywatcher] software BVH trace pipeline compiled on demand");
         *cached = Some(pipeline.clone());
         Ok(pipeline)
