@@ -8219,6 +8219,7 @@ impl Renderer {
                 );
                 if !dlss_rr_ran {
                     gpu.record_denoise(
+                        &self.device,
                         &self.queue,
                         encoder,
                         &params,
