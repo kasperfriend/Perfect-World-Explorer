@@ -3032,7 +3032,7 @@ mod dlss_rr_guide_contract_tests {
         assert!(source.contains("params.set_f32(P_JITTER_Y, inputs.jitter.1);"));
         assert!(source.contains("TextureFormat::Rg16Float"));
         assert!(source.contains("DXGI_FORMAT_R16G16_FLOAT"));
-        assert!(source.contains("size: 160,"));
+        assert!(source.contains("size: 288,"));
         assert!(source.contains("const NGX_DLSSD_CREATE_FLAGS: i32 = (1 << 0) | (1 << 1);"));
     }
 
