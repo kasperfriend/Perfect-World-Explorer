@@ -430,6 +430,144 @@ fn fs_secondary(i: VOut) -> FOutSecondary {
 "#;
 
 #[cfg(windows)]
+pub(crate) struct DlssRrPrepPipelines {
+    layout: wgpu::BindGroupLayout,
+    pipeline_primary: wgpu::RenderPipeline,
+    pipeline_secondary: wgpu::RenderPipeline,
+    sampler: wgpu::Sampler,
+}
+
+#[cfg(windows)]
+impl DlssRrPrepPipelines {
+    /// Construct once inside Raywatcher's background pipeline-prewarm worker.
+    /// DLSS RR sessions reuse these device-specific pipelines and layout.
+    pub(crate) fn new(device: &wgpu::Device) -> Self {
+        let module = super::shader_cache::create_wgsl_shader_module(
+            device,
+            "raywatcher dlss-rr prep",
+            PREP_SHADER,
+        );
+        let tex = |binding: u32| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                view_dimension: wgpu::TextureViewDimension::D2,
+                multisampled: false,
+            },
+            count: None,
+        };
+        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("raywatcher dlss-rr prep"),
+            entries: &[
+                tex(0),
+                tex(1),
+                tex(2),
+                tex(3),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Depth,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 5,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+                tex(6),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 7,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                tex(8),
+                tex(9),
+            ],
+        });
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("raywatcher dlss-rr prep"),
+            bind_group_layouts: &[Some(&layout)],
+            immediate_size: 0,
+        });
+        let target = |format: wgpu::TextureFormat| {
+            Some(wgpu::ColorTargetState {
+                format,
+                blend: None,
+                write_mask: wgpu::ColorWrites::ALL,
+            })
+        };
+        let pipeline_cache = super::shader_cache::pipeline_cache(device);
+        let make_pipeline =
+            |label: &str, entry_point: &str, targets: &[Option<wgpu::ColorTargetState>]| {
+                device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                    label: Some(label),
+                    layout: Some(&pipeline_layout),
+                    vertex: wgpu::VertexState {
+                        module: &module,
+                        entry_point: Some("vs"),
+                        buffers: &[],
+                        compilation_options: Default::default(),
+                    },
+                    fragment: Some(wgpu::FragmentState {
+                        module: &module,
+                        entry_point: Some(entry_point),
+                        targets,
+                        compilation_options: Default::default(),
+                    }),
+                    primitive: wgpu::PrimitiveState::default(),
+                    depth_stencil: None,
+                    multisample: wgpu::MultisampleState::default(),
+                    multiview_mask: None,
+                    cache: pipeline_cache.as_ref(),
+                })
+            };
+        let pipeline_primary = make_pipeline(
+            "raywatcher dlss-rr prep primary",
+            "fs_primary",
+            &[
+                target(wgpu::TextureFormat::Rgba16Float),
+                target(wgpu::TextureFormat::R32Float),
+                target(wgpu::TextureFormat::Rgba16Float),
+                target(wgpu::TextureFormat::Rgba16Float),
+            ],
+        );
+        let pipeline_secondary = make_pipeline(
+            "raywatcher dlss-rr prep secondary",
+            "fs_secondary",
+            &[
+                target(wgpu::TextureFormat::Rgba16Float),
+                target(wgpu::TextureFormat::R32Float),
+                target(wgpu::TextureFormat::Rg16Float),
+            ],
+        );
+        super::shader_cache::save_pipeline_cache(pipeline_cache.as_ref());
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("raywatcher dlss-rr linear"),
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
+        Self {
+            layout,
+            pipeline_primary,
+            pipeline_secondary,
+            sampler,
+        }
+    }
+}
+
+#[cfg(windows)]
 mod dlss_rr {
     //! NVIDIA DLSS Ray Reconstruction (`nvngx_dlssd.dll`, NGX feature
     //! `NVSDK_NGX_Feature_RayReconstruction = 13`) on DX12.
@@ -616,141 +754,18 @@ mod dlss_rr {
         [0x3a00, 0x3000, 0x3800],
     ];
 
-    /// Fullscreen MRT prep pass: resamples the ray grid's noisy radiance,
-    /// packed normals+roughness, diffuse/specular albedo, hit distance, and
-    /// linearizes reversed hardware depth into view-space `R32Float` for DLSS-RR.
-
+    /// Per-session data for the shared DLSS RR prep pipelines. Only the
+    /// uniform buffer and input bind group vary between reconstruction sessions.
     struct PrepPipeline {
-        layout: wgpu::BindGroupLayout,
-        // Split the 7 MRT outputs (44 bytes/sample total) into two passes of
-        // 28 and 16 bytes/sample so both stay under wgpu's 32-byte limit.
-        pipeline_primary: wgpu::RenderPipeline,
-        pipeline_secondary: wgpu::RenderPipeline,
-        sampler: wgpu::Sampler,
+        pipelines: std::sync::Arc<super::DlssRrPrepPipelines>,
         flags_buf: crate::mem_stats::TrackedGpuBuffer,
     }
 
     impl PrepPipeline {
-        fn new(device: &wgpu::Device) -> Self {
-            // The prep shader consumes depth and camera matrices to form
-            // world-space DLSS RR guides. Keep this coordinate-critical pass on
-            // native WGSL so Naga SPIR-V round trips cannot alter its reprojection.
-            let module = super::super::shader_cache::create_wgsl_shader_module(
-                device,
-                "raywatcher dlss-rr prep",
-                super::PREP_SHADER,
-            );
-            let tex = |binding: u32| wgpu::BindGroupLayoutEntry {
-                binding,
-                visibility: wgpu::ShaderStages::FRAGMENT,
-                ty: wgpu::BindingType::Texture {
-                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                    view_dimension: wgpu::TextureViewDimension::D2,
-                    multisampled: false,
-                },
-                count: None,
-            };
-            let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                label: Some("raywatcher dlss-rr prep"),
-                entries: &[
-                    tex(0),
-                    tex(1),
-                    tex(2),
-                    tex(3),
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 4,
-                        visibility: wgpu::ShaderStages::FRAGMENT,
-                        ty: wgpu::BindingType::Texture {
-                            sample_type: wgpu::TextureSampleType::Depth,
-                            view_dimension: wgpu::TextureViewDimension::D2,
-                            multisampled: false,
-                        },
-                        count: None,
-                    },
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 5,
-                        visibility: wgpu::ShaderStages::FRAGMENT,
-                        ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                        count: None,
-                    },
-                    tex(6),
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 7,
-                        visibility: wgpu::ShaderStages::FRAGMENT,
-                        ty: wgpu::BindingType::Buffer {
-                            ty: wgpu::BufferBindingType::Uniform,
-                            has_dynamic_offset: false,
-                            min_binding_size: None,
-                        },
-                        count: None,
-                    },
-                    tex(8),
-                    tex(9),
-                ],
-            });
-            let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some("raywatcher dlss-rr prep"),
-                bind_group_layouts: &[Some(&layout)],
-                immediate_size: 0,
-            });
-            let target = |fmt: wgpu::TextureFormat| {
-                Some(wgpu::ColorTargetState {
-                    format: fmt,
-                    blend: None,
-                    write_mask: wgpu::ColorWrites::ALL,
-                })
-            };
-            let pipeline_cache = super::super::shader_cache::pipeline_cache(device);
-            let make_pipeline =
-                |label: &str, entry_point: &str, targets: &[Option<wgpu::ColorTargetState>]| {
-                    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                        label: Some(label),
-                        layout: Some(&pl),
-                        vertex: wgpu::VertexState {
-                            module: &module,
-                            entry_point: Some("vs"),
-                            buffers: &[],
-                            compilation_options: Default::default(),
-                        },
-                        fragment: Some(wgpu::FragmentState {
-                            module: &module,
-                            entry_point: Some(entry_point),
-                            targets,
-                            compilation_options: Default::default(),
-                        }),
-                        primitive: wgpu::PrimitiveState::default(),
-                        depth_stencil: None,
-                        multisample: wgpu::MultisampleState::default(),
-                        multiview_mask: None,
-                        cache: pipeline_cache.as_ref(),
-                    })
-                };
-            let pipeline_primary = make_pipeline(
-                "raywatcher dlss-rr prep primary",
-                "fs_primary",
-                &[
-                    target(wgpu::TextureFormat::Rgba16Float),
-                    target(wgpu::TextureFormat::R32Float),
-                    target(wgpu::TextureFormat::Rgba16Float),
-                    target(wgpu::TextureFormat::Rgba16Float),
-                ],
-            );
-            let pipeline_secondary = make_pipeline(
-                "raywatcher dlss-rr prep secondary",
-                "fs_secondary",
-                &[
-                    target(wgpu::TextureFormat::Rgba16Float),
-                    target(wgpu::TextureFormat::R32Float),
-                    target(wgpu::TextureFormat::Rg16Float),
-                ],
-            );
-            super::super::shader_cache::save_pipeline_cache(pipeline_cache.as_ref());
-            let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-                label: Some("raywatcher dlss-rr linear"),
-                mag_filter: wgpu::FilterMode::Linear,
-                min_filter: wgpu::FilterMode::Linear,
-                ..Default::default()
-            });
+        fn new(
+            device: &wgpu::Device,
+            pipelines: std::sync::Arc<super::DlssRrPrepPipelines>,
+        ) -> Self {
             let flags_buf = crate::mem_stats::TrackedGpuBuffer::new(
                 device.create_buffer(&wgpu::BufferDescriptor {
                     label: Some("raywatcher dlss-rr prep uniform"),
@@ -760,13 +775,7 @@ mod dlss_rr {
                 }),
                 crate::mem_stats::Category::Other,
             );
-            Self {
-                layout,
-                pipeline_primary,
-                pipeline_secondary,
-                sampler,
-                flags_buf,
-            }
+            Self { pipelines, flags_buf }
         }
     }
 
@@ -940,6 +949,7 @@ mod dlss_rr {
             sdk_dir: &Path,
             input_extent: (u32, u32),
             output_extent: (u32, u32),
+            prep_pipelines: std::sync::Arc<super::DlssRrPrepPipelines>,
         ) -> Result<Self, String> {
             let input_extent = (input_extent.0.max(1), input_extent.1.max(1));
             let output_extent = (output_extent.0.max(1), output_extent.1.max(1));
@@ -1085,7 +1095,7 @@ mod dlss_rr {
                     "[DLSS-RR] native {name}: ID3D12Resource=0x{address:x}, heap={heap}, DXGI={desc}"
                 ));
             }
-            let prep = PrepPipeline::new(device);
+            let prep = PrepPipeline::new(device, prep_pipelines);
             let param_slot = params.resource_set_slot();
             crate::dlss::diag(&format!(
                 "[DLSS-RR] initialized nvngx_dlssd.dll ({}x{} input -> {}x{} output, DLUnified + packed roughness)",
@@ -1492,7 +1502,7 @@ mod dlss_rr {
             let bg = self.prep_bg.get_or_insert_with(|| {
                 device.create_bind_group(&wgpu::BindGroupDescriptor {
                     label: Some("raywatcher dlss-rr prep"),
-                    layout: &self.prep.layout,
+                    layout: &self.prep.pipelines.layout,
                     entries: &[
                         wgpu::BindGroupEntry {
                             binding: 0,
@@ -1516,7 +1526,7 @@ mod dlss_rr {
                         },
                         wgpu::BindGroupEntry {
                             binding: 5,
-                            resource: wgpu::BindingResource::Sampler(&self.prep.sampler),
+                            resource: wgpu::BindingResource::Sampler(&self.prep.pipelines.sampler),
                         },
                         wgpu::BindGroupEntry {
                             binding: 6,
@@ -1562,7 +1572,7 @@ mod dlss_rr {
                     occlusion_query_set: None,
                     multiview_mask: None,
                 });
-                rp.set_pipeline(&self.prep.pipeline_primary);
+                rp.set_pipeline(&self.prep.pipelines.pipeline_primary);
                 rp.set_bind_group(0, Some(&*bg), &[]);
                 rp.draw(0..3, 0..1);
             }
@@ -1579,7 +1589,7 @@ mod dlss_rr {
                     occlusion_query_set: None,
                     multiview_mask: None,
                 });
-                rp.set_pipeline(&self.prep.pipeline_secondary);
+                rp.set_pipeline(&self.prep.pipelines.pipeline_secondary);
                 rp.set_bind_group(0, Some(&*bg), &[]);
                 rp.draw(0..3, 0..1);
             }
