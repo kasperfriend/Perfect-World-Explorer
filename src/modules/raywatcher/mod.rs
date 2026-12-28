@@ -221,8 +221,9 @@ impl Raywatcher {
     }
 
     pub fn set_gpu_init_error(&mut self, error: Option<String>) {
+        let has_error = error.is_some();
         self.gpu_init_error = error;
-        if error.is_some() {
+        if has_error {
             self.init_progress = None;
         }
     }
