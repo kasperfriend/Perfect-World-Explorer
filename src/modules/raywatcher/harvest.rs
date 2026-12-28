@@ -342,10 +342,86 @@ fn harvest_cancelled(cancel: Option<&AtomicBool>) -> bool {
     cancel.is_some_and(|flag| flag.load(Ordering::Relaxed))
 }
 
+/// Bounded cache of page-local world-space mesh records. Page triangle Arcs are
+/// immutable and retained by each entry, making their allocation address a safe
+/// identity key even if the world streams other pages in and out.
+const MAX_CACHED_PAGE_GEOMETRY_TRIANGLES: usize = 196_608;
+
+struct CachedPageGeometry {
+    // Keep the source allocation alive so its pointer identity cannot be reused.
+    _source: std::sync::Arc<[crate::world_objects::RtMeshTriangle]>,
+    converted: std::sync::Arc<[MeshTriangle]>,
+}
+
+struct PageGeometryCache {
+    entries: std::collections::HashMap<usize, CachedPageGeometry>,
+    lru: std::collections::VecDeque<usize>,
+    cached_triangles: usize,
+    max_triangles: usize,
+}
+
+impl Default for PageGeometryCache {
+    fn default() -> Self {
+        Self {
+            entries: std::collections::HashMap::new(),
+            lru: std::collections::VecDeque::new(),
+            cached_triangles: 0,
+            max_triangles: MAX_CACHED_PAGE_GEOMETRY_TRIANGLES,
+        }
+    }
+}
+
+impl PageGeometryCache {
+    fn with_capacity(max_triangles: usize) -> Self {
+        Self { max_triangles, ..Self::default() }
+    }
+
+    /// Return cached converted geometry for a page, or populate it on first use.
+    /// Oversized pages bypass the cache rather than exceeding its memory budget.
+    fn get_or_convert(
+        &mut self,
+        source: std::sync::Arc<[crate::world_objects::RtMeshTriangle]>,
+    ) -> (Option<std::sync::Arc<[MeshTriangle]>>, bool) {
+        if source.is_empty() || source.len() > self.max_triangles || self.max_triangles == 0 {
+            return (None, false);
+        }
+        let key = std::sync::Arc::as_ptr(&source) as *const crate::world_objects::RtMeshTriangle as usize;
+        if let Some(entry) = self.entries.get(&key) {
+            if let Some(position) = self.lru.iter().position(|&candidate| candidate == key) {
+                self.lru.remove(position);
+            }
+            self.lru.push_back(key);
+            return (Some(std::sync::Arc::clone(&entry.converted)), true);
+        }
+        let converted: std::sync::Arc<[MeshTriangle]> = source.iter().map(page_triangle_to_mesh).collect::<Vec<_>>().into();
+        while self.cached_triangles.saturating_add(converted.len()) > self.max_triangles {
+            let Some(oldest) = self.lru.pop_front() else { break; };
+            if let Some(removed) = self.entries.remove(&oldest) {
+                self.cached_triangles = self.cached_triangles.saturating_sub(removed.converted.len());
+            }
+        }
+        self.cached_triangles = self.cached_triangles.saturating_add(converted.len());
+        self.entries.insert(key, CachedPageGeometry { _source: source, converted: std::sync::Arc::clone(&converted) });
+        self.lru.push_back(key);
+        (Some(converted), false)
+    }
+}
+
+#[inline]
+fn page_triangle_to_mesh(t: &crate::world_objects::RtMeshTriangle) -> MeshTriangle {
+    MeshTriangle {
+        a: Vec3::from_array(t.a), b: Vec3::from_array(t.b), c: Vec3::from_array(t.c),
+        normal: Vec3::from_array(t.normal), albedo: t.albedo, roughness: 0.72,
+        opacity: t.opacity, alpha_mask: t.alpha_mask,
+    }
+}
+
 /// Builds and caches the ray scene.
 #[derive(Default)]
 pub struct Harvester {
     cached: Option<(Signature, std::sync::Arc<SceneGeometry>)>,
+    /// Reuses converted immutable page geometry across camera/content rebuilds.
+    page_geometry_cache: std::sync::Arc<std::sync::Mutex<PageGeometryCache>>,
     last_build_eye: Option<Vec3>,
     last_build_far_bucket: u32,
     last_build_terrain_gen: u64,
@@ -592,6 +668,7 @@ impl Harvester {
         let water_quads = 0usize;
 
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let page_geometry_cache = std::sync::Arc::clone(&self.page_geometry_cache);
         let cancel = std::sync::Arc::new(AtomicBool::new(false));
         let worker_cancel = std::sync::Arc::clone(&cancel);
         let spawn = std::thread::Builder::new()
@@ -607,6 +684,21 @@ impl Harvester {
                 let page_candidate_triangles = page_tris
                     .iter()
                     .fold(0usize, |total, page| total.saturating_add(page.len()));
+                // Reuse converted geometry for immutable resident pages. Oversized
+                // pages bypass the cache and convert only the selected triangles.
+                let (page_meshes, page_cache_hits, page_cache_misses) = {
+                    let mut cache = page_geometry_cache.lock().unwrap_or_else(|p| p.into_inner());
+                    let mut converted_pages = Vec::with_capacity(page_tris.len());
+                    let mut hits = 0usize;
+                    let mut misses = 0usize;
+                    for page in &page_tris {
+                        let (converted, hit) = cache.get_or_convert(std::sync::Arc::clone(page));
+                        if hit { hits += 1; }
+                        else if !page.is_empty() && page.len() <= MAX_CACHED_PAGE_GEOMETRY_TRIANGLES { misses += 1; }
+                        converted_pages.push(converted);
+                    }
+                    (converted_pages, hits, misses)
+                };
                 let triangle_capacity = scene_triangle_capacity_hint(
                     real_meshes.len(),
                     page_candidate_triangles,
@@ -683,9 +775,10 @@ impl Harvester {
                 // appended afterward without copying triangle records or
                 // rescanning every resident page. This preserves the original
                 // solid-first, nearest-page-first selection and the same budget.
-                let mut secondary_page_tris: Vec<&crate::world_objects::RtMeshTriangle> =
-                    Vec::with_capacity(eff_page_budget.min(page_candidate_triangles));
-                'pages: for tris in &page_tris {
+                let mut secondary_page_tris: Vec<(usize, usize)> =
+                    Vec::with_capacity(eff_page_budget.min(page_candidate_triangles).min(65_536));
+                'pages: for (page_index, tris) in page_tris.iter().enumerate() {
+                    let converted_page = page_meshes[page_index].as_deref();
                     if worker_cancel.load(Ordering::Relaxed) {
                         return;
                     }
@@ -713,39 +806,24 @@ impl Harvester {
                         }
                         if page_triangle_is_solid_occluder(t) {
                             if page_added < eff_page_budget {
-                                real_meshes.push(MeshTriangle {
-                                    a: Vec3::from_array(t.a),
-                                    b: Vec3::from_array(t.b),
-                                    c: Vec3::from_array(t.c),
-                                    normal: Vec3::from_array(t.normal),
-                                    albedo: t.albedo,
-                                    roughness: 0.72,
-                                    opacity: t.opacity,
-                                    alpha_mask: t.alpha_mask,
-                                });
+                                let mesh = converted_page.map(|page| page[triangle_index])
+                                    .unwrap_or_else(|| page_triangle_to_mesh(t));
+                                real_meshes.push(mesh);
                                 page_added += 1;
                                 page_added_solid += 1;
                             }
                         } else if secondary_page_tris.len() < eff_page_budget {
-                            secondary_page_tris.push(t);
+                            secondary_page_tris.push((page_index, triangle_index));
                         }
                     }
                 }
                 let secondary_budget = eff_page_budget.saturating_sub(page_added);
-                for t in secondary_page_tris.into_iter().take(secondary_budget) {
-                    if worker_cancel.load(Ordering::Relaxed) {
-                        return;
-                    }
-                    real_meshes.push(MeshTriangle {
-                        a: Vec3::from_array(t.a),
-                        b: Vec3::from_array(t.b),
-                        c: Vec3::from_array(t.c),
-                        normal: Vec3::from_array(t.normal),
-                        albedo: t.albedo,
-                        roughness: 0.72,
-                        opacity: t.opacity,
-                        alpha_mask: t.alpha_mask,
-                    });
+                for (page_index, triangle_index) in secondary_page_tris.into_iter().take(secondary_budget) {
+                    if worker_cancel.load(Ordering::Relaxed) { return; }
+                    let source = &page_tris[page_index][triangle_index];
+                    let mesh = page_meshes[page_index].as_ref().map(|page| page[triangle_index])
+                        .unwrap_or_else(|| page_triangle_to_mesh(source));
+                    real_meshes.push(mesh);
                     page_added += 1;
                 }
                 let before_mesh = triangles.len();
@@ -851,7 +929,7 @@ impl Harvester {
                         }
                     }
                     eprintln!(
-                        "[Raywatcher] bg_build: kinds(water={k_water}, terrain_lod={k_terrain}, real_mesh={k_mesh}, tree_proxy={k_proxy}) page_tris={page_added}/{eff_page_budget} solid_page_tris={page_added_solid} trees(instances={real_tree_instances}, tris={real_tree_tris}, budget_skips={tree_budget_skips}, harvest_ms={tree_harvest_ms:.1}) lod_terrain_tris=[near:{}, mid:{}, far:{}, vfar:{}] real_mesh_tris={real_mesh_tris} proxy_tris={proxy_tris} total_tris={total_tris} bvh_build_ms={bvh_ms:.2} total_ms={total_ms:.2}",
+                        "[Raywatcher] bg_build: kinds(water={k_water}, terrain_lod={k_terrain}, real_mesh={k_mesh}, tree_proxy={k_proxy}) page_tris={page_added}/{eff_page_budget} solid_page_tris={page_added_solid} page_cache_hits={page_cache_hits} page_cache_misses={page_cache_misses} trees(instances={real_tree_instances}, tris={real_tree_tris}, budget_skips={tree_budget_skips}, harvest_ms={tree_harvest_ms:.1}) lod_terrain_tris=[near:{}, mid:{}, far:{}, vfar:{}] real_mesh_tris={real_mesh_tris} proxy_tris={proxy_tris} total_tris={total_tris} bvh_build_ms={bvh_ms:.2} total_ms={total_ms:.2}",
                         terrain_lod_tris[0],
                         terrain_lod_tris[1],
                         terrain_lod_tris[2],
