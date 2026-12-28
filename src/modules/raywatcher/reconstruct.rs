@@ -395,7 +395,7 @@ fn fs_primary(i: VOut) -> FOutPrimary {
     let view_position = prep_u.inv_view_to_clip * vec4<f32>(depth_ndc, d, 1.0);
     let view_w = max(abs(view_position.w), 1e-6) * sign(view_position.w);
     let linear_depth = clamp(
-        abs(view_position.z) / view_w,
+        abs(view_position.z) / max(abs(view_position.w), 1e-6),
         1e-3,
         max(prep_u.flags.w, 1e-3),
     );
