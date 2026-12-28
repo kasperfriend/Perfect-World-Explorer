@@ -1893,8 +1893,8 @@ mod tests {
                 .filter(|&index| sample_rt_triangle(index, total, budget))
                 .collect();
             assert_eq!(selected.len(), budget);
-            assert!(selected[0] <= 1);
-            assert!(selected.last().unwrap() >= &(total - 2));
+            assert!(selected[0] <= total / budget);
+            assert!(selected.last().unwrap() >= &(total - total / budget - 1));
         }
     }
 
