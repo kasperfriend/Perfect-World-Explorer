@@ -852,8 +852,18 @@ fn load_pipeline_cache(
     Some(cache)
 }
 
+struct PipelineCacheGuard {
+    cache: wgpu::PipelineCache,
+    path: std::path::PathBuf,
+}
+
+impl Drop for PipelineCacheGuard {
+    fn drop(&mut self) {
+        save_pipeline_cache(&self.cache, &self.path);
+    }
+}
+
 /// Persist an active `wgpu::PipelineCache` back to disk atomically.
-#[allow(dead_code)]
 fn save_pipeline_cache(cache: &wgpu::PipelineCache, path: &std::path::Path) {
     let Some(data) = cache.get_data() else {
         return;
@@ -10578,8 +10588,12 @@ pub fn run(
             .features()
             .contains(wgpu::Features::TEXTURE_COMPRESSION_BC),
     );
-    let _pipeline_cache_path = crate::app_paths::cache_root().join("wgpu-pipeline-cache-v1.bin");
-    let _pipeline_cache = load_pipeline_cache(&device, &_pipeline_cache_path);
+    let pipeline_cache_path = crate::app_paths::cache_root().join("wgpu-pipeline-cache-v1.bin");
+    let _pipeline_cache_guard =
+        load_pipeline_cache(&device, &pipeline_cache_path).map(|cache| PipelineCacheGuard {
+            cache,
+            path: pipeline_cache_path,
+        });
     #[cfg(all(windows, pwe_directstorage))]
     unsafe {
         if let Some(dx12_dev) = device.as_hal::<wgpu_hal::api::Dx12>() {

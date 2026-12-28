@@ -1067,15 +1067,19 @@ impl Objects {
         // any archive reads. The cache key includes all split-package part stamps
         // and the exact entry extent, so patched clients cannot receive stale data.
         if let Some(namespace) = self.model_cache_namespace.as_deref() {
+            let mut key_buf = String::with_capacity(namespace.len() + 96);
             missing_models.retain(|(_, name, _entry)| {
-                let key = format!("{namespace}|{name}");
-                if let Some(model) = parsed_model_cache_get(&key) {
+                key_buf.clear();
+                key_buf.push_str(namespace);
+                key_buf.push('|');
+                key_buf.push_str(name);
+                if let Some(model) = parsed_model_cache_get(&key_buf) {
                     self.models.insert(name.clone(), model);
                     return false;
                 }
-                if let Some(disk_model) = crate::asset_disk_cache::load_model(&key) {
+                if let Some(disk_model) = crate::asset_disk_cache::load_model(&key_buf) {
                     let model = Arc::new(disk_model);
-                    parsed_model_cache_insert(key, Arc::clone(&model));
+                    parsed_model_cache_insert(key_buf.clone(), Arc::clone(&model));
                     self.models.insert(name.clone(), model);
                     return false;
                 }

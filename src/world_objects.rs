@@ -1500,6 +1500,33 @@ fn log_atlas_tile_dedup(stats: &AtlasTileDedupStats, cache_hit: bool) {
     );
 }
 
+fn cached_source_tile_hash(
+    key: TextureKey,
+    rgba: &[u8],
+    width: u32,
+    height: u32,
+) -> Result<[u8; 32], String> {
+    if !matches!(key, TextureKey::Content(_)) {
+        return crate::scenery_bc::source_tile_hash(rgba, width, height);
+    }
+    thread_local! {
+        static CACHE: std::cell::RefCell<HashMap<(TextureKey, u32, u32), [u8; 32]>> =
+            std::cell::RefCell::new(HashMap::new());
+    }
+    if let Some(hit) = CACHE.with(|c| c.borrow().get(&(key, width, height)).copied()) {
+        return Ok(hit);
+    }
+    let digest = crate::scenery_bc::source_tile_hash(rgba, width, height)?;
+    CACHE.with(|c| {
+        let mut map = c.borrow_mut();
+        if map.len() >= 16_384 {
+            map.clear();
+        }
+        map.insert((key, width, height), digest);
+    });
+    Ok(digest)
+}
+
 fn atlas_tile_mip_bytes(width: usize, height: usize) -> usize {
     (0..8)
         .map(|level| (width >> level).max(1) * (height >> level).max(1) * 4)
@@ -1551,7 +1578,8 @@ fn allocate_slot_impl(
         && tex.height.is_power_of_two()
         && tex.rgba.len() == tex.width * tex.height * 4
     {
-        Some(crate::scenery_bc::source_tile_hash(
+        Some(cached_source_tile_hash(
+            key,
             &tex.rgba,
             tex.width as u32,
             tex.height as u32,
