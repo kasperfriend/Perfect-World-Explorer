@@ -3487,7 +3487,15 @@ struct Renderer {
     raywatcher_pipelines_init_failed: bool,
     /// First-use GPU state is created on a worker; raster remains visible until ready.
     raywatcher_gpu_init: Option<
-        std::sync::mpsc::Receiver<Result<crate::modules::raywatcher::gpu::RaywatcherGpu, String>>,
+        std::sync::mpsc::Receiver<
+            Result<
+                (
+                    crate::modules::raywatcher::gpu::RaywatcherGpu,
+                    std::sync::Arc<crate::modules::raywatcher::gpu::Pipelines>,
+                ),
+                String,
+            >,
+        >,
     >,
     /// Scene snapshot used by the single first-use GPU/DXR initialization worker.
     /// Newer harvested scenes are applied to its result instead of abandoning it.
@@ -6711,7 +6719,14 @@ impl Renderer {
             // quick re-enable cannot start a second hardware build in parallel.
             if let Some(rx) = self.raywatcher_gpu_init.as_ref() {
                 match rx.try_recv() {
-                    Ok(_) | Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    Ok(Ok((_gpu, pipelines))) => {
+                        // Even if the user turned Raywatcher off during setup,
+                        // retain the validated pipeline bundle for next time.
+                        self.raywatcher_pipelines = Some(pipelines);
+                        self.raywatcher_gpu_init = None;
+                        self.raywatcher_gpu_init_scene = None;
+                    }
+                    Ok(Err(_)) | Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                         self.raywatcher_gpu_init = None;
                         self.raywatcher_gpu_init_scene = None;
                     }
@@ -7153,6 +7168,7 @@ impl Renderer {
                             // the output-format render pipelines created after
                             // Pipelines::new. If any cached SPIR-V module is rejected,
                             // rebuild every Raywatcher resource from the original WGSL.
+                            let mut active_pipelines = std::sync::Arc::clone(&worker_pipelines);
                             let worker_scope = worker_device.push_error_scope(wgpu::ErrorFilter::Validation);
                             let mut gpu = crate::modules::raywatcher::gpu::RaywatcherGpu::new_with_pipelines(
                                 std::sync::Arc::clone(&worker_device),
@@ -7160,7 +7176,7 @@ impl Renderer {
                                 worker_extent,
                                 worker_grid,
                                 worker_output_format,
-                                std::sync::Arc::clone(&worker_pipelines),
+                                std::sync::Arc::clone(&active_pipelines),
                             );
                             // Device loss must not panic on top of an already-failing
                             // frame; log and let the error scope below decide.
@@ -7187,8 +7203,12 @@ impl Renderer {
                                     worker_extent,
                                     worker_grid,
                                     worker_output_format,
-                                    fallback_pipelines,
+                                    std::sync::Arc::clone(&fallback_pipelines),
                                 );
+                                // Keep the validated fallback bundle in Renderer too.
+                                // Otherwise every later toggle retries the rejected
+                                // SPIR-V bundle and recompiles this WGSL fallback.
+                                active_pipelines = fallback_pipelines;
                                 if let Err(error) = worker_device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None }) {
                                     eprintln!("[Raywatcher] worker WGSL fallback poll failed: {error}");
                                 }
@@ -7203,7 +7223,7 @@ impl Renderer {
                             if worker_hardware {
                                 gpu.initialize_hardware();
                             }
-                            gpu
+                            (gpu, active_pipelines)
                         }))
                         .map_err(|payload| {
                             let detail = payload
@@ -7255,8 +7275,11 @@ impl Renderer {
 
         if self.raywatcher_gpu.is_none() {
             match self.raywatcher_gpu_init.as_ref().map(|rx| rx.try_recv()) {
-                Some(Ok(Ok(mut gpu))) => {
+                Some(Ok(Ok((mut gpu, pipelines)))) => {
                     self.raywatcher_gpu_init = None;
+                    // Persist whichever bundle actually passed full GPU setup
+                    // validation (cached SPIR-V or the original-WGSL fallback).
+                    self.raywatcher_pipelines = Some(pipelines);
                     let built_scene = self.raywatcher_gpu_init_scene.take();
                     if !built_scene
                         .as_ref()
