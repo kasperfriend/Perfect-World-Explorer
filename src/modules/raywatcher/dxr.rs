@@ -24,6 +24,16 @@ const PIPELINE_LIBRARY_VERSION: u32 = 1;
 const PIPELINE_LIBRARY_HEADER_BYTES: usize = 36;
 const PIPELINE_LIBRARY_MAX_BYTES: usize = 256 * 1024 * 1024;
 
+/// D3D12 PSO persistence is enabled by default. Set PWE_PIPELINE_LIBRARY=0
+/// to opt out on a driver with a broken or excessively slow pipeline library.
+fn pipeline_library_enabled_for_setting(value: Option<&str>) -> bool {
+    !value.is_some_and(|value| {
+        value.eq_ignore_ascii_case("0")
+            || value.eq_ignore_ascii_case("false")
+            || value.eq_ignore_ascii_case("off")
+    })
+}
+
 /// Whether an imported DXR input needs a wgpu copy before native D3D12 use.
 /// The first call must initialize every input even when its optional effect
 /// is disabled, because the native trace path transitions the entire input
@@ -250,9 +260,9 @@ mod imp {
         TERRAIN_MAP_SIZE,
     };
 
-    /// This cache is deliberately opt-in. D3D12 driver blobs are opaque and
-    /// can be large; by default the renderer compiles normally and creates no
-    /// persistent pipeline state.
+    /// The driver-managed D3D12 pipeline library is enabled by default. Its
+    /// blobs are adapter/driver keyed, size-limited, and rejected blobs are
+    /// discarded with a cold-create fallback.
     macro_rules! pipeline_cache_diag {
         ($($arg:tt)*) => {{
             let message = format!($($arg)*);
@@ -262,7 +272,8 @@ mod imp {
     }
 
     fn pipeline_library_enabled() -> bool {
-        std::env::var_os("PWE_PIPELINE_LIBRARY").is_some_and(|value| value == "1")
+        let setting = std::env::var("PWE_PIPELINE_LIBRARY").ok();
+        super::pipeline_library_enabled_for_setting(setting.as_deref())
     }
 
     fn pso_cache_path(key: u64) -> std::path::PathBuf {
@@ -1566,7 +1577,7 @@ mod imp {
 
             if !pipeline_library_enabled {
                 pipeline_cache_diag!(
-                    "[Raywatcher] D3D12 pipeline library disabled; set PWE_PIPELINE_LIBRARY=1 to reuse pipeline_library.bin"
+                    "[Raywatcher] D3D12 pipeline library disabled by PWE_PIPELINE_LIBRARY=0; using cold PSO creation"
                 );
             }
             let cached_pso = if pipeline_library_enabled && driver_version.is_some() {
@@ -3321,5 +3332,24 @@ mod dxr_pso_cache_tests {
             base,
             dxr_pso_cache_key(b"source", b"shader", b"root", [0; 8], 2)
         );
+    }
+}
+
+#[cfg(test)]
+mod pipeline_library_policy_tests {
+    use super::pipeline_library_enabled_for_setting;
+
+    #[test]
+    fn persistent_d3d12_pipeline_library_is_on_by_default() {
+        assert!(pipeline_library_enabled_for_setting(None));
+        assert!(pipeline_library_enabled_for_setting(Some("1")));
+        assert!(pipeline_library_enabled_for_setting(Some("true")));
+    }
+
+    #[test]
+    fn pipeline_library_can_be_disabled_for_driver_workarounds() {
+        assert!(!pipeline_library_enabled_for_setting(Some("0")));
+        assert!(!pipeline_library_enabled_for_setting(Some("false")));
+        assert!(!pipeline_library_enabled_for_setting(Some("OFF")));
     }
 }
