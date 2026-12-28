@@ -2069,6 +2069,23 @@ pub(crate) fn sample_terrain_tris_height(tris: &[RayTriangle], x: f32, z: f32) -
 mod tests {
     use super::*;
 
+    #[test]
+    fn scene_triangle_capacity_tracks_resident_inputs_without_changing_quotas() {
+        assert_eq!(scene_triangle_capacity_hint(2_000, 5_000, 4_000, false, false), 6_000);
+        assert_eq!(
+            scene_triangle_capacity_hint(10_000, 900_000, 820_000, true, true),
+            1_190_000
+        );
+        assert_eq!(
+            scene_triangle_capacity_hint(1_190_000, usize::MAX, usize::MAX, true, true),
+            MAX_SCENE_TRIANGLES
+        );
+        assert_eq!(
+            scene_triangle_capacity_hint(20, 100, 80, false, true),
+            240
+        );
+    }
+
     fn flat_field(heights: &[f32], w: u32, h: u32) -> HeightField<'_> {
         HeightField {
             heights,
