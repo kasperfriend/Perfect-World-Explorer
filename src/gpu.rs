@@ -6774,7 +6774,12 @@ impl Renderer {
                     Ok(Ok((_gpu, pipelines))) => {
                         // Even if the user turned Raywatcher off during setup,
                         // retain the validated pipeline bundle for next time.
-                        self.raywatcher_pipelines = Some(pipelines);
+                        self.raywatcher_pipelines = Some(std::sync::Arc::clone(&pipelines));
+                        *self
+                            .shared
+                            .raywatcher_pipelines
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(pipelines);
                         self.raywatcher_gpu_init = None;
                         self.raywatcher_gpu_init_scene = None;
                     }
@@ -7341,7 +7346,12 @@ impl Renderer {
                     self.raywatcher_gpu_init = None;
                     // Persist whichever bundle actually passed full GPU setup
                     // validation (cached SPIR-V or the original-WGSL fallback).
-                    self.raywatcher_pipelines = Some(pipelines);
+                    self.raywatcher_pipelines = Some(std::sync::Arc::clone(&pipelines));
+                    *self
+                        .shared
+                        .raywatcher_pipelines
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(pipelines);
                     let built_scene = self.raywatcher_gpu_init_scene.take();
                     if !built_scene
                         .as_ref()
