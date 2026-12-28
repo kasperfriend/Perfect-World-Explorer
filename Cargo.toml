@@ -23,7 +23,9 @@ zstd = "0.14.4"
 egui = "0.38.1"
 egui-winit = { version = "0.38.1", default-features = false, features = ["x11", "clipboard"] }
 egui-wgpu = { version = "0.38.1", default-features = false }
-mimalloc = "0.1.48"
+# Pin mimalloc v2 because libmimalloc-sys 0.1.49 defaults to v3.3.2, which crashes
+# on Windows inside realloc when the thread-local heap pointer is null (0xc0000005).
+mimalloc = { version = "0.1.52", default-features = false, features = ["v2"] }
 
 [target.'cfg(windows)'.dependencies]
 rodio = { version = "0.23", default-features = false, features = ["playback", "mp3", "vorbis", "wav"] }
