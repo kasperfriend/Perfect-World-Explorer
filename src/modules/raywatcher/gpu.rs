@@ -3791,7 +3791,10 @@ impl Pipelines {
         &self,
         device: &wgpu::Device,
     ) -> Result<wgpu::ComputePipeline, String> {
-        let mut cached = self.trace.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut cached = self
+            .trace
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         if let Some(pipeline) = cached.as_ref() {
             return Ok(pipeline.clone());
         }
@@ -3801,7 +3804,11 @@ impl Pipelines {
             let module = if use_spirv_cache {
                 super::shader_cache::create_shader_module(device, "raywatcher trace", RAY_SHADER)
             } else {
-                super::shader_cache::create_wgsl_shader_module(device, "raywatcher trace", RAY_SHADER)
+                super::shader_cache::create_wgsl_shader_module(
+                    device,
+                    "raywatcher trace",
+                    RAY_SHADER,
+                )
             };
             let pipeline_cache = super::shader_cache::pipeline_cache(device);
             let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
@@ -3813,7 +3820,10 @@ impl Pipelines {
                 cache: pipeline_cache.as_ref(),
             });
             let poll_error = device
-                .poll(wgpu::PollType::Wait { submission_index: None, timeout: None })
+                .poll(wgpu::PollType::Wait {
+                    submission_index: None,
+                    timeout: None,
+                })
                 .err();
             let validation_error = pollster::block_on(scope.pop());
             if let Some(error) = validation_error {
@@ -3829,7 +3839,9 @@ impl Pipelines {
             match create(true) {
                 Ok(pipeline) => pipeline,
                 Err(error) => {
-                    eprintln!("[Raywatcher] cached software trace shader rejected ({error}); retrying original WGSL");
+                    eprintln!(
+                        "[Raywatcher] cached software trace shader rejected ({error}); retrying original WGSL"
+                    );
                     create(false)?
                 }
             }
