@@ -4081,10 +4081,22 @@ impl SceneBuffers {
             &scene.materials[..]
         };
 
-        Self::write_or_grow(device, queue, &mut self.triangles, "raywatcher triangles", tri_slice);
+        Self::write_or_grow(
+            device,
+            queue,
+            &mut self.triangles,
+            "raywatcher triangles",
+            tri_slice,
+        );
         Self::write_or_grow(device, queue, &mut self.nodes, "raywatcher bvh", node_slice);
         Self::write_or_grow(device, queue, &mut self.order, "raywatcher order", ord_slice);
-        Self::write_or_grow(device, queue, &mut self.materials, "raywatcher materials", mat_slice);
+        Self::write_or_grow(
+            device,
+            queue,
+            &mut self.materials,
+            "raywatcher materials",
+            mat_slice,
+        );
         self.counts = SceneCounts {
             triangles: scene.triangles.len() as u32,
             nodes: scene.nodes.len() as u32,
