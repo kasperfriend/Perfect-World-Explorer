@@ -381,9 +381,11 @@ pub(crate) fn pipeline_cache(device: &wgpu::Device) -> Option<wgpu::PipelineCach
         static REPORTED_UNSUPPORTED: std::sync::atomic::AtomicBool =
             std::sync::atomic::AtomicBool::new(false);
         if !REPORTED_UNSUPPORTED.swap(true, Ordering::Relaxed) {
-            eprintln!(
-                "[Raywatcher] this backend has no persistent wgpu pipeline-cache feature;                  wgpu PSOs are retained for the device lifetime, while the native DXR PSO                  uses its separate D3D12 pipeline library"
-            );
+            eprintln!(concat!(
+                "[Raywatcher] this backend has no persistent wgpu pipeline-cache feature; ",
+                "wgpu PSOs are retained for the device lifetime, while the native DXR PSO ",
+                "uses its separate D3D12 pipeline library"
+            ));
         }
         return None;
     }
