@@ -677,59 +677,76 @@ impl Harvester {
                 );
                 let mut page_added = 0usize;
                 let mut page_added_solid = 0usize;
-                // Two passes over the same nearby pages: retain opaque building
-                // and prop faces first, then use remaining capacity for foliage,
-                // cutout cards and genuinely blended materials. Page order remains
-                // nearest-first in both passes.
-                for solid_pass in [true, false] {
-                    if page_added >= eff_page_budget {
+                // Classify and frustum-square cull page triangles in one scan.
+                // Solid faces are appended immediately; secondary foliage/cutout
+                // candidates are kept as borrowed references so they can be
+                // appended afterward without copying triangle records or
+                // rescanning every resident page. This preserves the original
+                // solid-first, nearest-page-first selection and the same budget.
+                let mut secondary_page_tris: Vec<&crate::world_objects::RtMeshTriangle> =
+                    Vec::with_capacity(eff_page_budget.min(page_candidate_triangles));
+                'pages: for tris in &page_tris {
+                    if worker_cancel.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    if tris.is_empty() {
                         break;
                     }
-                    for tris in &page_tris {
-                        if worker_cancel.load(Ordering::Relaxed) {
+                    for (triangle_index, t) in tris.iter().enumerate() {
+                        if triangle_index & 0x3ff == 0
+                            && worker_cancel.load(Ordering::Relaxed)
+                        {
                             return;
                         }
-                        if tris.is_empty() || page_added >= eff_page_budget {
-                            break;
+                        if page_added >= eff_page_budget && page_triangle_is_solid_occluder(t) {
+                            break 'pages;
                         }
-                        for (triangle_index, t) in tris.iter().enumerate() {
-                            if triangle_index & 0x3ff == 0
-                                && worker_cancel.load(Ordering::Relaxed)
-                            {
-                                return;
-                            }
-                            if page_added >= eff_page_budget {
-                                break;
-                            }
-                            if page_triangle_is_solid_occluder(t) != solid_pass {
-                                continue;
-                            }
-                            let t_max_x = t.a[0].max(t.b[0]).max(t.c[0]);
-                            let t_min_x = t.a[0].min(t.b[0]).min(t.c[0]);
-                            if t_max_x < min_x || t_min_x > max_x {
-                                continue;
-                            }
-                            let t_max_z = t.a[2].max(t.b[2]).max(t.c[2]);
-                            let t_min_z = t.a[2].min(t.b[2]).min(t.c[2]);
-                            if t_max_z < min_z || t_min_z > max_z {
-                                continue;
-                            }
-                            real_meshes.push(MeshTriangle {
-                                a: Vec3::from_array(t.a),
-                                b: Vec3::from_array(t.b),
-                                c: Vec3::from_array(t.c),
-                                normal: Vec3::from_array(t.normal),
-                                albedo: t.albedo,
-                                roughness: 0.72,
-                                opacity: t.opacity,
-                                alpha_mask: t.alpha_mask,
-                            });
-                            page_added += 1;
-                            if solid_pass {
+                        let t_max_x = t.a[0].max(t.b[0]).max(t.c[0]);
+                        let t_min_x = t.a[0].min(t.b[0]).min(t.c[0]);
+                        if t_max_x < min_x || t_min_x > max_x {
+                            continue;
+                        }
+                        let t_max_z = t.a[2].max(t.b[2]).max(t.c[2]);
+                        let t_min_z = t.a[2].min(t.b[2]).min(t.c[2]);
+                        if t_max_z < min_z || t_min_z > max_z {
+                            continue;
+                        }
+                        if page_triangle_is_solid_occluder(t) {
+                            if page_added < eff_page_budget {
+                                real_meshes.push(MeshTriangle {
+                                    a: Vec3::from_array(t.a),
+                                    b: Vec3::from_array(t.b),
+                                    c: Vec3::from_array(t.c),
+                                    normal: Vec3::from_array(t.normal),
+                                    albedo: t.albedo,
+                                    roughness: 0.72,
+                                    opacity: t.opacity,
+                                    alpha_mask: t.alpha_mask,
+                                });
+                                page_added += 1;
                                 page_added_solid += 1;
                             }
+                        } else if secondary_page_tris.len() < eff_page_budget {
+                            secondary_page_tris.push(t);
                         }
                     }
+                }
+                let secondary_budget = eff_page_budget.saturating_sub(page_added);
+                for t in secondary_page_tris.into_iter().take(secondary_budget) {
+                    if worker_cancel.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    real_meshes.push(MeshTriangle {
+                        a: Vec3::from_array(t.a),
+                        b: Vec3::from_array(t.b),
+                        c: Vec3::from_array(t.c),
+                        normal: Vec3::from_array(t.normal),
+                        albedo: t.albedo,
+                        roughness: 0.72,
+                        opacity: t.opacity,
+                        alpha_mask: t.alpha_mask,
+                    });
+                    page_added += 1;
                 }
                 let before_mesh = triangles.len();
                 if !push_real_meshes_cancellable(
