@@ -206,6 +206,52 @@ impl GpuBcEncoder {
         queue.submit(Some(encoder.finish()));
         Ok((dst_buf, out_bytes))
     }
+
+    /// Dispatch GPU BC compression and copy directly into `target` at `mip_level`
+    /// with zero CPU readback.
+    pub fn encode_level_to_texture(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        width: u32,
+        height: u32,
+        rgba: &[u8],
+        format: GpuBcFormat,
+        target: &wgpu::Texture,
+        mip_level: u32,
+    ) -> Result<(), String> {
+        let (dst_buf, _out_bytes) =
+            self.encode_to_buffer(device, queue, width, height, rgba, format)?;
+        let blocks_x = width.div_ceil(4);
+        let blocks_y = height.div_ceil(4);
+        let bytes_per_row = blocks_x * (format.bytes_per_block() as u32);
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("scenery-bc-copy-to-tex"),
+        });
+        encoder.copy_buffer_to_texture(
+            wgpu::TexelCopyBufferInfo {
+                buffer: &dst_buf,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(bytes_per_row),
+                    rows_per_image: Some(blocks_y),
+                },
+            },
+            wgpu::TexelCopyTextureInfo {
+                texture: target,
+                mip_level,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::Extent3d {
+                width: blocks_x * 4,
+                height: blocks_y * 4,
+                depth_or_array_layers: 1,
+            },
+        );
+        queue.submit(Some(encoder.finish()));
+        Ok(())
+    }
 }
 
 #[cfg(test)]

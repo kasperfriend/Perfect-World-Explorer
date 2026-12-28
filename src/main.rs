@@ -1375,18 +1375,14 @@ pub(crate) fn terrain(
     {
         return Err("ECWLD and TRN2 world dimensions differ".into());
     }
-    let ornaments = world_scene.load_ornaments_cached(&world_catalog::ecbsd_path(&dir))?;
-    load_mark!("ECWLD, cloud, materials, water frames, and EC-BSD placements");
-    eprintln!(
-        "Loaded {} unique world ornament placements; nearby BMD meshes will stream during flight",
-        ornaments.len()
-    );
+    load_mark!("ECWLD, cloud, materials, and water frames");
     let count_trees: usize = world_scene.blocks.iter().map(|b| b.trees.len()).sum();
     let count_models: usize = world_scene.blocks.iter().map(|b| b.models.len()).sum();
     eprintln!("Loaded scene placements: {count_trees} trees, {count_models} EC models");
-    // Wave B: run all remaining independent loaders in one parallel scope
-    // (including grass, trees, environment, and scene lights) regardless of
-    // residency mode so fewer threads sit idle behind earlier waves.
+    // Wave B: overlap EC-BSD ornament loading and Objects::open directly with
+    // water, grass, trees, environment, and scene lights so nothing stalls
+    // behind ornament parsing before Wave B begins.
+    let ecbsd_path = world_catalog::ecbsd_path(&dir);
     let tree_cache_override = std::env::var_os("PW_TREE_CACHE").map(PathBuf::from);
     let (water, objects, grass, trees, environments, scene_lights) = std::thread::scope(|s| {
         let water_task = s.spawn(|| {
@@ -1395,7 +1391,12 @@ pub(crate) fn terrain(
             })
         });
         let objects_task = s.spawn(|| {
-            timed_load_task("object archive/index open", || {
+            timed_load_task("EC-BSD placements and object archive/index open", || {
+                let ornaments = world_scene.load_ornaments_cached(&ecbsd_path)?;
+                eprintln!(
+                    "Loaded {} unique world ornament placements; nearby BMD meshes will stream during flight",
+                    ornaments.len()
+                );
                 objects::Objects::open(element, ornaments).map_err(|e| e.to_string())
             })
         });
