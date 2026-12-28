@@ -5509,32 +5509,15 @@ impl RaywatcherGpu {
         self.dxr_init.is_some()
     }
 
-    /// The host calls this while the module is disabled. Keep the GPU state
-    /// alive until its detached DXR worker has finished, so re-enabling the
-    /// module cannot start a second full initialization in parallel.
-    /// Clear cached canopy shafts and temporal fog when Raywatcher is disabled
-    /// or its harvested scene is replaced. The GPU object can be retained while
-    /// a detached DXR worker finishes, so this must not depend on dropping self.
+    /// Clear view-dependent canopy shafts and temporal fog when the harvested
+    /// scene is replaced or the feature has been idle. The expensive tracer,
+    /// acceleration structures and render resources remain resident.
     pub fn invalidate_canopy(&mut self) {
         if let Some(canopy) = self.canopy.as_mut() {
             canopy.invalidate_history();
         }
         if let Some(godrays) = self.godrays.as_mut() {
             godrays.invalidate_history();
-        }
-    }
-
-    pub fn discard_completed_background_work(&mut self) -> bool {
-        let Some(rx) = self.dxr_init.as_ref() else {
-            return true;
-        };
-        match rx.try_recv() {
-            Ok(_) | Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                self.dxr_init = None;
-                self.dxr_init_scene = None;
-                true
-            }
-            Err(std::sync::mpsc::TryRecvError::Empty) => false,
         }
     }
 
