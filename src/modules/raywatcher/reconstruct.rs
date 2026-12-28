@@ -208,6 +208,8 @@ pub struct DlssRrInputs<'a> {
     /// for exact full-screen camera motion vectors in DLSS RR. A still camera
     /// gives the exact identity matrix (zero motion).
     pub prev_vp_inv_vp: [[f32; 4]; 4],
+    pub prev_unjittered_vp: [[f32; 4]; 4],
+    pub inv_unjittered_vp: [[f32; 4]; 4],
     pub history_valid: bool,
     pub jitter: (f32, f32),
     pub reset: bool,
@@ -230,6 +232,10 @@ struct PrepUniform {
     // x: water reflections are actually traced this frame.
     guide_flags: vec4<f32>,
     prev_vp_inv_vp: mat4x4<f32>,
+    // Sky reprojection uses a rotation-only world-space direction (w = 0),
+    // not a finite far-plane point that inherits camera translation.
+    prev_unjittered_vp: mat4x4<f32>,
+    inv_unjittered_vp: mat4x4<f32>,
     // Inverse projection converts reversed hardware depth to positive
     // view-space distance, the linear-depth convention used by the RR sample.
     inv_view_to_clip: mat4x4<f32>,
@@ -283,12 +289,29 @@ fn pixel_motion(uv_c: vec2<f32>, d: f32, dcoord: vec2<i32>, input_dim: vec2<f32>
         mv_px = obj_mv.xy * mv_scale;
     } else if (prep_u.flags.z > 0.5) {
         let ndc = vec2<f32>(uv_c.x * 2.0 - 1.0, 1.0 - uv_c.y * 2.0);
-        let z_reproj = select(d, 0.0, d <= 1e-6);
-        let prev_clip = prep_u.prev_vp_inv_vp * vec4<f32>(ndc, z_reproj, 1.0);
-        if (abs(prev_clip.w) > 1e-5) {
-            let prev_ndc = prev_clip.xyz / prev_clip.w;
-            let prev_uv = vec2<f32>(prev_ndc.x * 0.5 + 0.5, 0.5 - prev_ndc.y * 0.5);
-            mv_px = (prev_uv - uv_c) * input_dim;
+        if (d <= 1e-6) {
+            // Sky/cloud pixels are infinitely distant: unproject two points on
+            // the current view ray, divide by w, subtract to remove camera
+            // translation, then project that direction through the previous VP.
+            let p_far = prep_u.inv_unjittered_vp * vec4<f32>(ndc, 0.0, 1.0);
+            let p_near = prep_u.inv_unjittered_vp * vec4<f32>(ndc, 1.0, 1.0);
+            let far_w = max(abs(p_far.w), 1e-8) * sign(p_far.w);
+            let near_w = max(abs(p_near.w), 1e-8) * sign(p_near.w);
+            let direction = p_far.xyz / far_w - p_near.xyz / near_w;
+            let prev_clip = prep_u.prev_unjittered_vp * vec4<f32>(direction, 0.0);
+            if (abs(prev_clip.w) > 1e-5) {
+                let prev_ndc = prev_clip.xy / prev_clip.w;
+                let prev_uv = vec2<f32>(prev_ndc.x * 0.5 + 0.5, 0.5 - prev_ndc.y * 0.5);
+                mv_px = (prev_uv - uv_c) * input_dim;
+            }
+        } else {
+            // Finite geometry uses the f64-precomputed unjittered clip delta.
+            let prev_clip = prep_u.prev_vp_inv_vp * vec4<f32>(ndc, d, 1.0);
+            if (abs(prev_clip.w) > 1e-5) {
+                let prev_ndc = prev_clip.xyz / prev_clip.w;
+                let prev_uv = vec2<f32>(prev_ndc.x * 0.5 + 0.5, 0.5 - prev_ndc.y * 0.5);
+                mv_px = (prev_uv - uv_c) * input_dim;
+            }
         }
     }
     return mv_px;
@@ -337,7 +360,11 @@ fn fs_primary(i: VOut) -> FOutPrimary {
 
     let layered = prep_u.flags.x > 0.5;
     let scene_gain = clamp(prep_u.flags.y, 1.0, 9.0);
-    let full_albedo = clamp(raster_rgb * scene_gain, vec3<f32>(0.002), vec3<f32>(0.92));
+    // Match the regular compositor: already-lit pixels receive less albedo
+    // recovery, preventing RR's HDR color input from clipping bright surfaces.
+    let raster_luma = dot(raster_rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
+    let effective_scene_gain = mix(scene_gain, 1.0, smoothstep(0.10, 0.36, raster_luma));
+    let full_albedo = clamp(raster_rgb * effective_scene_gain, vec3<f32>(0.002), vec3<f32>(0.92));
     let is_water = n.w <= 0.12;
     let modulated_gi = select(full_albedo * c.rgb, c.rgb, is_water);
     let base_rgb = select(c.rgb, max(raster_rgb * clamp(c.a, 0.0, 1.0) + modulated_gi, vec3<f32>(0.0)), layered);
@@ -727,7 +754,7 @@ mod dlss_rr {
             let flags_buf = crate::mem_stats::TrackedGpuBuffer::new(
                 device.create_buffer(&wgpu::BufferDescriptor {
                     label: Some("raywatcher dlss-rr prep uniform"),
-                    size: 160,
+                    size: 288,
                     usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
                     mapped_at_creation: false,
                 }),
@@ -1432,6 +1459,8 @@ mod dlss_rr {
                 // x: water reflections are actually traced this frame.
                 guide_flags: [f32; 4],
                 prev_vp_inv_vp: [[f32; 4]; 4],
+                prev_unjittered_vp: [[f32; 4]; 4],
+                inv_unjittered_vp: [[f32; 4]; 4],
                 inv_view_to_clip: [[f32; 4]; 4],
             }
             let uniform_data = PrepUniformData {
@@ -1452,6 +1481,8 @@ mod dlss_rr {
                     0.0,
                 ],
                 prev_vp_inv_vp: inputs.prev_vp_inv_vp,
+                prev_unjittered_vp: inputs.prev_unjittered_vp,
+                inv_unjittered_vp: inputs.inv_unjittered_vp,
                 inv_view_to_clip: glam::Mat4::from_cols_array_2d(&inputs.view_to_clip)
                     .inverse()
                     .to_cols_array_2d(),
@@ -3016,5 +3047,26 @@ mod dlss_rr_guide_contract_tests {
         validator
             .validate(&module)
             .unwrap_or_else(|err| panic!("DLSS RR prep WGSL validation failed: {err}"));
+    }
+}
+
+#[cfg(test)]
+mod dlss_rr_motion_and_exposure_regression_tests {
+    use super::PREP_SHADER;
+
+    #[test]
+    fn sky_motion_vectors_remove_camera_translation() {
+        assert!(PREP_SHADER.contains("prep_u.inv_unjittered_vp * vec4<f32>(ndc, 0.0, 1.0)"));
+        assert!(PREP_SHADER.contains("prep_u.inv_unjittered_vp * vec4<f32>(ndc, 1.0, 1.0)"));
+        assert!(PREP_SHADER.contains("vec4<f32>(direction, 0.0)"));
+        assert!(PREP_SHADER.contains("prep_u.prev_unjittered_vp * vec4<f32>(direction, 0.0)"));
+        assert!(PREP_SHADER.contains("prep_u.prev_vp_inv_vp * vec4<f32>(ndc, d, 1.0)"));
+    }
+
+    #[test]
+    fn rr_color_input_uses_the_same_luminance_aware_albedo_gain_as_composite() {
+        assert!(PREP_SHADER.contains("smoothstep(0.10, 0.36, raster_luma)"));
+        assert!(PREP_SHADER.contains("mix(scene_gain, 1.0, smoothstep(0.10, 0.36, raster_luma))"));
+        assert!(!PREP_SHADER.contains("clamp(raster_rgb * scene_gain, vec3<f32>(0.002)"));
     }
 }
