@@ -796,6 +796,12 @@ impl Raywatcher {
                 "Checking DXR 1.1 hardware support in the background…",
             );
         }
+        if self.scene_building {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label("Building the ray-tracing scene from loaded terrain, models and foliage…");
+            });
+        }
         if let Some((fraction, label)) = &self.init_progress {
             ui.horizontal(|ui| {
                 ui.spinner();
