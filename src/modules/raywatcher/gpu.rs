@@ -5662,7 +5662,7 @@ impl RaywatcherGpu {
         // Core ray replacements remain disabled until a complete DXR frame is
         // ready; the host's RasterOverrides readiness gate keeps native terms.
         let mut hardware_trace_pending = false;
-        if hardware_mode && !self.dxr_failed && plan.effects.count() > 0 {
+        if hardware_mode && !self.dxr_failed {
             if self.dxr_init.is_some() {
                 if !self.poll_dxr_initialization(device) && self.dxr.is_none() {
                     hardware_trace_pending = true;
