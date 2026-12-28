@@ -6,17 +6,34 @@ use crate::{
 };
 use sha2::{Digest, Sha256};
 use std::{
+    collections::BTreeMap,
     fs::{self, File, OpenOptions},
     io::{BufReader, BufWriter, Read, Write},
     path::{Path, PathBuf},
+    sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        mpsc,
+    },
     time::UNIX_EPOCH,
 };
 
 const CACHE_MAGIC: &[u8; 8] = b"PWWPAGE1";
 const PAGE_MAGIC: &[u8; 8] = b"PWWPG001";
 const INDEX_MAGIC: &[u8; 8] = b"PWWIDX01";
-const FORMAT: u64 = 12;
+const FORMAT: u64 = 13;
 const MAX_CACHED_PAGES: usize = 100_000;
+const MAX_CACHED_RT_TRIS: usize = 512_000;
+const RT_TRI_BYTES: usize = 72;
+
+static GPU_BC_SUPPORTED: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn set_gpu_bc_supported(supported: bool) {
+    GPU_BC_SUPPORTED.store(supported, Ordering::Relaxed);
+}
+
+pub(crate) fn gpu_bc_supported() -> bool {
+    GPU_BC_SUPPORTED.load(Ordering::Relaxed)
+}
 
 fn cache_io<T>(operation: &str, path: &Path, result: std::io::Result<T>) -> Option<T> {
     match result {
@@ -189,6 +206,129 @@ fn write_compressed_section(
     })
 }
 
+pub(crate) fn encode_page_record(page: &Page) -> std::io::Result<Vec<u8>> {
+    let mut out = Vec::with_capacity(256 * 1024);
+    encode_page_record_into(page, &mut out)?;
+    Ok(out)
+}
+
+fn encode_page_record_into(page: &Page, file: &mut impl Write) -> std::io::Result<()> {
+    let mut hash = Sha256::new();
+    // Slim GPU-ready cache record: when BC1/BC3 levels AND pre-extracted RT
+    // triangles are both available on a BC-capable GPU, store only the mip-2
+    // thumbnail instead of the full ~85 MiB RGBA8 atlas + 6 unused mips.
+    let slim_bc = page.shared_atlas.is_none()
+        && gpu_bc_supported()
+        && page.compressed_atlas.is_some()
+        && page.rt_triangles.is_some()
+        && page.mips.len() == 7;
+    let stored_atlas_len = if slim_bc { 0usize } else { page.atlas.len() };
+    let stored_mip_count = if slim_bc { 1usize } else { page.mips.len() };
+    write_hashed(file, &mut hash, PAGE_MAGIC)?;
+    for value in [
+        page.processed as u64,
+        page.used_height as u64,
+        page.shared_atlas.map(|n| n as u64).unwrap_or(u64::MAX),
+        page.vertices.len() as u64,
+        page.indices.len() as u64,
+        stored_atlas_len as u64,
+        stored_mip_count as u64,
+        page.placements.len() as u64,
+        page.bounds.len() as u64,
+    ] {
+        write_u64(file, &mut hash, value)?;
+    }
+    write_hashed(file, &mut hash, &[u8::from(page.page_has_sdr)])?;
+    for value in page.page_min.into_iter().chain(page.page_max) {
+        write_f32(file, &mut hash, value)?;
+    }
+    write_compressed_section(file, &mut hash, bytemuck::cast_slice(&page.vertices))?;
+    write_compressed_section(file, &mut hash, bytemuck::cast_slice(&page.indices))?;
+    if slim_bc {
+        write_compressed_section(file, &mut hash, &[])?;
+        let thumb = &page.mips[1];
+        write_u64(file, &mut hash, thumb.len() as u64)?;
+        write_compressed_section(file, &mut hash, thumb)?;
+    } else {
+        write_compressed_section(file, &mut hash, &page.atlas)?;
+        for mip in &page.mips {
+            write_u64(file, &mut hash, mip.len() as u64)?;
+            write_compressed_section(file, &mut hash, mip)?;
+        }
+    }
+    let compressed_tag = match page.compressed_atlas.as_ref().map(|c| c.format) {
+        None => 0,
+        Some(crate::scenery_bc::AtlasFormat::Bc1) => 1,
+        Some(crate::scenery_bc::AtlasFormat::Bc3) => 2,
+    };
+    write_hashed(file, &mut hash, &[compressed_tag])?;
+    if let Some(compressed) = &page.compressed_atlas {
+        write_u64(file, &mut hash, compressed.levels.len() as u64)?;
+        for level in &compressed.levels {
+            write_u64(file, &mut hash, level.len() as u64)?;
+            write_compressed_section(file, &mut hash, level)?;
+        }
+    } else {
+        write_u64(file, &mut hash, 0)?;
+    }
+    for placement in &page.placements {
+        write_u32(file, &mut hash, placement.start)?;
+        write_u32(file, &mut hash, placement.end)?;
+        write_u32(file, &mut hash, placement.export_id)?;
+        write_u64(file, &mut hash, placement.order)?;
+        write_hashed(
+            file,
+            &mut hash,
+            &[
+                u8::from(placement.visibility.reflect),
+                u8::from(placement.visibility.refract),
+            ],
+        )?;
+    }
+    for bound in &page.bounds {
+        for value in bound.min.into_iter().chain(bound.max) {
+            write_f32(file, &mut hash, value)?;
+        }
+        write_hashed(file, &mut hash, &[u8::from(bound.has_sdr)])?;
+    }
+    if let Some((tris, diag)) = &page.rt_triangles {
+        write_hashed(file, &mut hash, &[1])?;
+        write_hashed(file, &mut hash, &[u8::from(diag.used_thumb_atlas)])?;
+        for value in [
+            diag.total_tris,
+            diag.opaque_tris,
+            diag.masked_tris,
+            diag.semi_unmasked_tris,
+            diag.dropped_transparent_tris,
+            diag.degenerate_tris,
+            diag.untextured_tris,
+            tris.len(),
+        ] {
+            write_u64(file, &mut hash, value as u64)?;
+        }
+        let mut raw_tris = Vec::with_capacity(tris.len() * RT_TRI_BYTES);
+        for tri in tris.iter() {
+            for v in tri
+                .a
+                .into_iter()
+                .chain(tri.b)
+                .chain(tri.c)
+                .chain(tri.normal)
+                .chain(tri.albedo)
+            {
+                raw_tris.extend_from_slice(&v.to_bits().to_le_bytes());
+            }
+            raw_tris.extend_from_slice(&tri.opacity.to_bits().to_le_bytes());
+            raw_tris.extend_from_slice(&tri.alpha_mask.to_le_bytes());
+        }
+        write_compressed_section(file, &mut hash, &raw_tris)?;
+    } else {
+        write_hashed(file, &mut hash, &[0])?;
+    }
+    file.write_all(&hash.finalize())?;
+    Ok(())
+}
+
 pub(crate) struct Writer {
     key: [u8; 32],
     temp: PathBuf,
@@ -233,77 +373,27 @@ impl Writer {
             published: false,
         })
     }
-    pub(crate) fn write_page(&mut self, page: &Page) -> std::io::Result<()> {
+    pub(crate) fn write_encoded_record(&mut self, encoded: &[u8]) -> std::io::Result<()> {
         let file = self.pages_file.as_mut().expect("page cache file open");
         let record_start = self.written_bytes;
-        let mut counted = CountingWriter {
-            inner: file,
-            bytes: 0,
+        file.write_all(encoded)?;
+        let record_len = encoded.len() as u64;
+        self.written_bytes = self.written_bytes.saturating_add(record_len);
+        self.offsets.push((record_start, record_len));
+        self.pages += 1;
+        Ok(())
+    }
+    pub(crate) fn write_page(&mut self, page: &Page) -> std::io::Result<()> {
+        let record_start = self.written_bytes;
+        let record_len = {
+            let file = self.pages_file.as_mut().expect("page cache file open");
+            let mut counted = CountingWriter {
+                inner: file,
+                bytes: 0,
+            };
+            encode_page_record_into(page, &mut counted)?;
+            counted.bytes
         };
-        let file = &mut counted;
-        let mut hash = Sha256::new();
-        write_hashed(file, &mut hash, PAGE_MAGIC)?;
-        for value in [
-            page.processed as u64,
-            page.used_height as u64,
-            page.shared_atlas.map(|n| n as u64).unwrap_or(u64::MAX),
-            page.vertices.len() as u64,
-            page.indices.len() as u64,
-            page.atlas.len() as u64,
-            page.mips.len() as u64,
-            page.placements.len() as u64,
-            page.bounds.len() as u64,
-        ] {
-            write_u64(file, &mut hash, value)?;
-        }
-        write_hashed(file, &mut hash, &[u8::from(page.page_has_sdr)])?;
-        for value in page.page_min.into_iter().chain(page.page_max) {
-            write_f32(file, &mut hash, value)?;
-        }
-        write_compressed_section(file, &mut hash, bytemuck::cast_slice(&page.vertices))?;
-        write_compressed_section(file, &mut hash, bytemuck::cast_slice(&page.indices))?;
-        write_compressed_section(file, &mut hash, &page.atlas)?;
-        for mip in &page.mips {
-            write_u64(file, &mut hash, mip.len() as u64)?;
-            write_compressed_section(file, &mut hash, mip)?;
-        }
-        let compressed_tag = match page.compressed_atlas.as_ref().map(|c| c.format) {
-            None => 0,
-            Some(crate::scenery_bc::AtlasFormat::Bc1) => 1,
-            Some(crate::scenery_bc::AtlasFormat::Bc3) => 2,
-        };
-        write_hashed(file, &mut hash, &[compressed_tag])?;
-        if let Some(compressed) = &page.compressed_atlas {
-            write_u64(file, &mut hash, compressed.levels.len() as u64)?;
-            for level in &compressed.levels {
-                write_u64(file, &mut hash, level.len() as u64)?;
-                write_compressed_section(file, &mut hash, level)?;
-            }
-        } else {
-            write_u64(file, &mut hash, 0)?;
-        }
-        for placement in &page.placements {
-            write_u32(file, &mut hash, placement.start)?;
-            write_u32(file, &mut hash, placement.end)?;
-            write_u32(file, &mut hash, placement.export_id)?;
-            write_u64(file, &mut hash, placement.order)?;
-            write_hashed(
-                file,
-                &mut hash,
-                &[
-                    u8::from(placement.visibility.reflect),
-                    u8::from(placement.visibility.refract),
-                ],
-            )?;
-        }
-        for bound in &page.bounds {
-            for value in bound.min.into_iter().chain(bound.max) {
-                write_f32(file, &mut hash, value)?;
-            }
-            write_hashed(file, &mut hash, &[u8::from(bound.has_sdr)])?;
-        }
-        file.write_all(&hash.finalize())?;
-        let record_len = file.bytes;
         self.written_bytes = self.written_bytes.saturating_add(record_len);
         self.offsets.push((record_start, record_len));
         self.pages += 1;
@@ -429,7 +519,7 @@ fn read_page_index(dir: &Path, expected_pages: usize, file_len: u64) -> Option<V
 fn read_exact_at(file: &File, offset: u64, buf: &mut [u8]) -> Result<(), String> {
     #[cfg(windows)]
     {
-        if buf.len() >= 64 * 1024 && crate::direct_storage::read_range(file, offset, buf) {
+        if buf.len() >= 16 * 1024 && crate::direct_storage::read_range(file, offset, buf) {
             return Ok(());
         }
         use std::os::windows::fs::FileExt;
@@ -609,6 +699,110 @@ impl Reader {
         self.next_page = end;
         Some(Ok(pages))
     }
+    /// Stream all cached pages using a persistent worker pool backed by
+    /// `pages.idx` offsets (no per-batch thread spawn, no lockstep wave
+    /// barriers). Yields pages in strict index order for `shared_atlas` safety.
+    pub(crate) fn for_each_page_streaming(
+        &mut self,
+        workers: usize,
+        mut on_page: impl FnMut(usize, Page) -> bool,
+    ) -> Option<Result<(), String>> {
+        let offsets = self.offsets.as_ref()?;
+        let total = offsets.len();
+        if self.next_page != 0 {
+            return Some(Err("page-cache stream must start at page 0".into()));
+        }
+        if total == 0 {
+            return Some(Ok(()));
+        }
+        let file = match self.pages_file.as_ref().map(|r| r.get_ref()) {
+            Some(f) => f,
+            None => return Some(Err("page cache file closed".into())),
+        };
+        let worker_count = workers.clamp(1, total);
+        let cursor = AtomicUsize::new(0);
+        let cancelled = AtomicBool::new(false);
+        let (tx, rx) = mpsc::sync_channel::<(usize, Result<Page, String>)>(
+            worker_count.saturating_mul(2).max(4),
+        );
+        let stream_result = std::thread::scope(|scope| -> Result<(), String> {
+            for _ in 0..worker_count {
+                let tx = tx.clone();
+                let cursor_ref = &cursor;
+                let cancelled_ref = &cancelled;
+                scope.spawn(move || {
+                    let mut scratch = Vec::new();
+                    loop {
+                        if cancelled_ref.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        let index = cursor_ref.fetch_add(1, Ordering::Relaxed);
+                        if index >= total {
+                            break;
+                        }
+                        let (offset, len) = offsets[index];
+                        let result = (|| -> Result<Page, String> {
+                            let byte_len = usize::try_from(len)
+                                .map_err(|_| "cached page length overflow")?;
+                            if scratch.len() < byte_len {
+                                scratch.resize(byte_len, 0);
+                            }
+                            read_exact_at(file, offset, &mut scratch[..byte_len])?;
+                            let mut cur = std::io::Cursor::new(&scratch[..byte_len]);
+                            let mut page = decode_page_record(&mut cur)?;
+                            if cur.position() as usize != byte_len {
+                                return Err(
+                                    "trailing bytes in indexed cached page record".into(),
+                                );
+                            }
+                            if page.compressed_atlas.is_none() && !page.atlas.is_empty() {
+                                if let Err(error) = page.prepare_compressed_atlas() {
+                                    eprintln!(
+                                        "Cached whole-world atlas BC compression unavailable; using RGBA8: {error}"
+                                    );
+                                }
+                            }
+                            if page.rt_triangles.is_none() && !page.atlas.is_empty() {
+                                page.prepare_rt_triangles();
+                            }
+                            page.prepare_narrow_indices();
+                            Ok(page)
+                        })();
+                        if tx.send((index, result)).is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+            drop(tx);
+            let mut pending: BTreeMap<usize, Page> = BTreeMap::new();
+            let mut next_expected = 0usize;
+            for (index, result) in rx {
+                let page = match result {
+                    Ok(page) => page,
+                    Err(error) => {
+                        cancelled.store(true, Ordering::Relaxed);
+                        return Err(error);
+                    }
+                };
+                pending.insert(index, page);
+                while let Some(ready) = pending.remove(&next_expected) {
+                    if !on_page(next_expected, ready) {
+                        cancelled.store(true, Ordering::Relaxed);
+                        self.next_page = next_expected;
+                        return Ok(());
+                    }
+                    next_expected += 1;
+                }
+            }
+            self.next_page = next_expected;
+            if !cancelled.load(Ordering::Relaxed) && next_expected != total {
+                return Err("page-cache streaming worker exited early".into());
+            }
+            Ok(())
+        });
+        Some(stream_result)
+    }
     pub(crate) fn invalidate(&mut self) {
         self.pages_file = None;
         match fs::remove_dir_all(&self.dir) {
@@ -673,8 +867,14 @@ fn decode_page_record(file: &mut impl Read) -> Result<Page, String> {
     let mip_count = checked_count(read_u64(file, &mut hash)?, 7)?;
     let placement_count = checked_count(read_u64(file, &mut hash)?, MAX_CACHED_PLACEMENTS)?;
     let bounds_count = checked_count(read_u64(file, &mut hash)?, MAX_CACHED_PLACEMENTS)?;
+    let slim_bc = shared == u64::MAX && atlas_len == 0 && mip_count == 1;
+    let valid_mips = if shared == u64::MAX {
+        mip_count == 7 || slim_bc
+    } else {
+        mip_count == 0
+    };
     if !(128..=crate::world_objects::SIDE).contains(&used_height)
-        || mip_count != if shared == u64::MAX { 7 } else { 0 }
+        || !valid_mips
         || bounds_count != placement_count
     {
         return Err("invalid cached page dimensions".into());
@@ -693,15 +893,26 @@ fn decode_page_record(file: &mut impl Read) -> Result<Page, String> {
         return Err("cached page contains an out-of-range vertex index".into());
     }
     let atlas = read_compressed_section(file, &mut hash, atlas_len)?;
-    let mut mips = Vec::with_capacity(mip_count);
-    for level in 1..=mip_count {
-        let expected = (crate::world_objects::SIDE >> level) * (used_height >> level) * 4;
+    let mips = if slim_bc {
+        let expected = (crate::world_objects::SIDE >> 2) * (used_height >> 2) * 4;
         let len = checked_count(read_u64(file, &mut hash)?, expected)?;
         if len != expected {
-            return Err("invalid cached mip size".into());
+            return Err("invalid cached slim mip-2 thumbnail size".into());
         }
-        mips.push(read_compressed_section(file, &mut hash, len)?);
-    }
+        let thumb = read_compressed_section(file, &mut hash, len)?;
+        vec![Vec::new(), thumb]
+    } else {
+        let mut mips = Vec::with_capacity(mip_count);
+        for level in 1..=mip_count {
+            let expected = (crate::world_objects::SIDE >> level) * (used_height >> level) * 4;
+            let len = checked_count(read_u64(file, &mut hash)?, expected)?;
+            if len != expected {
+                return Err("invalid cached mip size".into());
+            }
+            mips.push(read_compressed_section(file, &mut hash, len)?);
+        }
+        mips
+    };
     let mut compressed_tag = [0u8; 1];
     read_hashed(file, &mut hash, &mut compressed_tag)?;
     let compressed_count = checked_count(read_u64(file, &mut hash)?, 8)?;
@@ -774,6 +985,65 @@ fn decode_page_record(file: &mut impl Read) -> Result<Page, String> {
             has_sdr: byte[0] != 0,
         });
     }
+    let mut rt_tag = [0u8; 1];
+    read_hashed(file, &mut hash, &mut rt_tag)?;
+    let rt_triangles = match rt_tag[0] {
+        0 => None,
+        1 => {
+            let mut thumb_flag = [0u8; 1];
+            read_hashed(file, &mut hash, &mut thumb_flag)?;
+            let total_tris = usize::try_from(read_u64(file, &mut hash)?)
+                .map_err(|_| "rt total_tris overflow")?;
+            let opaque_tris = usize::try_from(read_u64(file, &mut hash)?)
+                .map_err(|_| "rt opaque_tris overflow")?;
+            let masked_tris = usize::try_from(read_u64(file, &mut hash)?)
+                .map_err(|_| "rt masked_tris overflow")?;
+            let semi_unmasked_tris = usize::try_from(read_u64(file, &mut hash)?)
+                .map_err(|_| "rt semi_unmasked_tris overflow")?;
+            let dropped_transparent_tris = usize::try_from(read_u64(file, &mut hash)?)
+                .map_err(|_| "rt dropped_transparent_tris overflow")?;
+            let degenerate_tris = usize::try_from(read_u64(file, &mut hash)?)
+                .map_err(|_| "rt degenerate_tris overflow")?;
+            let untextured_tris = usize::try_from(read_u64(file, &mut hash)?)
+                .map_err(|_| "rt untextured_tris overflow")?;
+            let tri_count = checked_count(read_u64(file, &mut hash)?, MAX_CACHED_RT_TRIS)?;
+            let raw_len = tri_count
+                .checked_mul(RT_TRI_BYTES)
+                .ok_or("rt triangle byte length overflow")?;
+            let raw_tris = read_compressed_section(file, &mut hash, raw_len)?;
+            let mut tris = Vec::with_capacity(tri_count);
+            for chunk in raw_tris.chunks_exact(RT_TRI_BYTES) {
+                let rf = |i: usize| {
+                    f32::from_le_bytes(chunk[i..i + 4].try_into().expect("fixed 72-byte chunk"))
+                };
+                let alpha_mask =
+                    u64::from_le_bytes(chunk[64..72].try_into().expect("fixed 72-byte chunk"));
+                tris.push(crate::world_objects::RtMeshTriangle {
+                    a: [rf(0), rf(4), rf(8)],
+                    b: [rf(12), rf(16), rf(20)],
+                    c: [rf(24), rf(28), rf(32)],
+                    normal: [rf(36), rf(40), rf(44)],
+                    albedo: [rf(48), rf(52), rf(56)],
+                    opacity: rf(60),
+                    alpha_mask,
+                });
+            }
+            Some((
+                tris.into(),
+                crate::world_objects::RtPageDiag {
+                    used_thumb_atlas: thumb_flag[0] != 0,
+                    total_tris,
+                    opaque_tris,
+                    masked_tris,
+                    semi_unmasked_tris,
+                    dropped_transparent_tris,
+                    degenerate_tris,
+                    untextured_tris,
+                },
+            ))
+        }
+        _ => return Err("invalid cached rt triangle marker".into()),
+    };
     let mut expected_hash = [0; 32];
     file.read_exact(&mut expected_hash)
         .map_err(|e| e.to_string())?;
@@ -781,7 +1051,8 @@ fn decode_page_record(file: &mut impl Read) -> Result<Page, String> {
     if expected_hash.as_slice() != actual_hash.as_slice() {
         return Err("cached world page checksum mismatch".into());
     }
-    if shared == u64::MAX && atlas.len() != crate::world_objects::SIDE * used_height * 4 {
+    if shared == u64::MAX && !slim_bc && atlas.len() != crate::world_objects::SIDE * used_height * 4
+    {
         return Err("cached atlas size mismatch".into());
     }
     if shared != u64::MAX && atlas_len != 0 {
@@ -806,7 +1077,7 @@ fn decode_page_record(file: &mut impl Read) -> Result<Page, String> {
         page_min,
         page_max,
         page_has_sdr,
-        rt_triangles: None,
+        rt_triangles,
         narrow_indices: None,
     };
     Ok(page)
@@ -1106,5 +1377,111 @@ mod tests {
         );
 
         fs::remove_dir_all(&dir).unwrap();
+    }
+    #[test]
+    fn page_cache_slim_bc_and_streaming_reader_preserve_rt_and_thumb() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let digest = Sha256::digest((nonce ^ 0xa5a5_9911).to_le_bytes());
+        let mut key = [0; 32];
+        key.copy_from_slice(&digest);
+        set_gpu_bc_supported(true);
+        let mut page = Page {
+            vertices: vec![Vertex {
+                pos: [1., 2., 3.],
+                normal: [0., 1., 0.],
+                uv: [0.1, 0.2],
+                color: [0.; 4],
+                kind: 2.,
+                diffuse: 7,
+                night_diffuse: 9,
+            }],
+            indices: vec![0, 0, 0],
+            atlas: vec![42u8; crate::world_objects::SIDE * 128 * 4],
+            compressed_atlas: None,
+            shared_atlas: None,
+            processed: 7,
+            used_height: 128,
+            mips: Vec::new(),
+            placements: vec![PlacementRange {
+                start: 0,
+                end: 3,
+                export_id: 9,
+                order: 44,
+                visibility: crate::scenery_visibility::Visibility {
+                    reflect: true,
+                    refract: false,
+                },
+            }],
+            bounds: Vec::new(),
+            page_min: [1., 2., 3.],
+            page_max: [1., 2., 3.],
+            page_has_sdr: false,
+            rt_triangles: None,
+            narrow_indices: None,
+        }
+        .finish();
+        page.prepare_compressed_atlas().unwrap();
+        let expected_thumb = page.mips[1].clone();
+        let expected_tri = crate::world_objects::RtMeshTriangle {
+            a: [0.0, 1.0, 2.0],
+            b: [3.0, 4.0, 5.0],
+            c: [6.0, 7.0, 8.0],
+            normal: [0.0, 1.0, 0.0],
+            albedo: [0.5, 0.6, 0.7],
+            opacity: 1.0,
+            alpha_mask: 0x0123_4567_89ab_cdef,
+        };
+        let expected_diag = crate::world_objects::RtPageDiag {
+            used_thumb_atlas: false,
+            total_tris: 1,
+            opaque_tris: 1,
+            masked_tris: 0,
+            semi_unmasked_tris: 0,
+            dropped_transparent_tris: 0,
+            degenerate_tris: 0,
+            untextured_tris: 0,
+        };
+        page.rt_triangles = Some((vec![expected_tri.clone()].into(), expected_diag));
+        let encoded = encode_page_record(&page).unwrap();
+        let mut writer = Writer::new(key).unwrap();
+        writer.write_encoded_record(&encoded).unwrap();
+        writer.finish(7, 0, 1, 0).unwrap();
+        set_gpu_bc_supported(false);
+
+        let mut reader = Reader::open(&key).unwrap();
+        let mut streamed = Vec::new();
+        reader
+            .for_each_page_streaming(2, |idx, pg| {
+                streamed.push((idx, pg));
+                true
+            })
+            .expect("indexed streaming reader should activate")
+            .unwrap();
+        reader.complete().unwrap();
+        assert_eq!(streamed.len(), 1);
+        let (idx, restored) = streamed.pop().unwrap();
+        assert_eq!(idx, 0);
+        assert!(
+            restored.atlas.is_empty(),
+            "slim BC record must omit full RGBA8 base atlas"
+        );
+        assert_eq!(
+            restored.mips.len(),
+            2,
+            "slim record must keep mip-2 slot at index 1"
+        );
+        assert_eq!(restored.mips[1], expected_thumb);
+        let (tris, diag) = restored
+            .rt_triangles
+            .expect("cached rt_triangles should round-trip");
+        assert_eq!(tris.len(), 1);
+        assert_eq!(tris[0].alpha_mask, expected_tri.alpha_mask);
+        assert_eq!(tris[0].albedo, expected_tri.albedo);
+        assert_eq!(diag.opaque_tris, 1);
+        assert!(restored.narrow_indices.is_some());
+        reader.invalidate();
     }
 }

@@ -1407,20 +1407,57 @@ pub fn restore(
     };
     let pages_digest: [u8; 32] = pages_digest.as_slice().try_into().unwrap();
     if !pages_verified_this_session(&pages_path, &file, &pages_digest) {
+        // Double-buffer 4 MiB reads with SHA-256 hashing so SSD I/O and CPU
+        // hashing overlap instead of stalling sequentially on each chunk.
         let mut hasher = Sha256::new();
-        let mut buf = vec![0u8; 4 * 1024 * 1024];
-        loop {
-            match file.read(&mut buf) {
-                Ok(0) => break,
-                Ok(n) => hasher.update(&buf[..n]),
-                Err(error) => {
-                    return Err(format!(
-                        "reading terrain cache page data {}: {error}",
-                        pages_path.display()
-                    ));
+        let (filled_tx, filled_rx) =
+            std::sync::mpsc::sync_channel::<Result<Vec<u8>, std::io::Error>>(2);
+        let (free_tx, free_rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(2);
+        let _ = free_tx.send(vec![0u8; 4 * 1024 * 1024]);
+        let _ = free_tx.send(vec![0u8; 4 * 1024 * 1024]);
+        let reader_result: Result<(), String> = std::thread::scope(|scope| {
+            let reader_file = &mut file;
+            let reader = scope.spawn(move || {
+                while let Ok(mut buf) = free_rx.recv() {
+                    if buf.len() != 4 * 1024 * 1024 {
+                        buf.resize(4 * 1024 * 1024, 0);
+                    }
+                    match reader_file.read(&mut buf) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            buf.truncate(n);
+                            if filled_tx.send(Ok(buf)).is_err() {
+                                break;
+                            }
+                        }
+                        Err(error) => {
+                            let _ = filled_tx.send(Err(error));
+                            break;
+                        }
+                    }
+                }
+            });
+            for chunk in filled_rx {
+                match chunk {
+                    Ok(buf) => {
+                        hasher.update(&buf);
+                        let _ = free_tx.send(buf);
+                    }
+                    Err(error) => {
+                        drop(free_tx);
+                        let _ = reader.join();
+                        return Err(format!(
+                            "reading terrain cache page data {}: {error}",
+                            pages_path.display()
+                        ));
+                    }
                 }
             }
-        }
+            drop(free_tx);
+            let _ = reader.join();
+            Ok(())
+        });
+        reader_result?;
         if hasher.finalize().as_slice() != pages_digest.as_slice() {
             eprintln!(
                 "Terrain cache {} failed its content check; rebuilding from the client",

@@ -10536,6 +10536,11 @@ pub fn run(
     gpu_load_mark!("initial terrain mesh build");
     let device = std::sync::Arc::new(device);
     let queue = std::sync::Arc::new(queue);
+    crate::world_page_cache::set_gpu_bc_supported(
+        device
+            .features()
+            .contains(wgpu::Features::TEXTURE_COMPRESSION_BC),
+    );
     let mut renderer = Renderer::new(
         std::sync::Arc::clone(&device),
         std::sync::Arc::clone(&queue),
@@ -12153,7 +12158,16 @@ pub fn run(
                     // streaming cannot consume multiple display intervals.
                     // The first page is always allowed to make progress; raise
                     // PW_WORLD_UPLOAD_BUDGET_MS on machines prioritizing preload speed.
-                    let effective_upload_budget_ms = world_upload_budget_ms;
+                    // Burst uploads while the initial whole-world preload is
+                    // still finishing (unless the user explicitly pinned
+                    // PW_WORLD_UPLOAD_BUDGET_MS); fall back to the smooth 8 ms
+                    // slice once interactive streaming takes over.
+                    let effective_upload_budget_ms =
+                        if world_upload_budget_setting.is_none() && !renderer.world_done {
+                            100
+                        } else {
+                            world_upload_budget_ms
+                        };
                     let upload_deadline = std::time::Instant::now()
                         + std::time::Duration::from_millis(effective_upload_budget_ms);
                     let mut uploaded_this_frame = 0usize;

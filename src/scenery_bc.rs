@@ -34,6 +34,38 @@ fn unpack565(v: u16) -> [u8; 3] {
     ]
 }
 fn color_block(pixels: &[[u8; 4]; 16], punch: bool) -> [u8; 8] {
+    // Exact fast path for uniform/solid 4x4 blocks: skips the scalar covariance
+    // matrix and 4-iteration power method with identical BC1 endpoints.
+    let first = pixels[0];
+    if pixels[1..].iter().all(|&p| {
+        p[0] == first[0]
+            && p[1] == first[1]
+            && p[2] == first[2]
+            && (!punch || (p[3] < 128) == (first[3] < 128))
+            && (punch || (p[3] == 0) == (first[3] == 0))
+    }) {
+        let mut c0 = pack565(first);
+        let mut c1 = c0;
+        let has_transparent = punch && first[3] < 128;
+        if has_transparent {
+            if c0 == c1 {
+                if c1 < u16::MAX {
+                    c1 += 1;
+                } else {
+                    c0 -= 1;
+                }
+            }
+            let mut out = [0u8; 8];
+            out[0..2].copy_from_slice(&c0.to_le_bytes());
+            out[2..4].copy_from_slice(&c1.to_le_bytes());
+            out[4..8].copy_from_slice(&0xffff_ffffu32.to_le_bytes());
+            return out;
+        }
+        let mut out = [0u8; 8];
+        out[0..2].copy_from_slice(&c0.to_le_bytes());
+        out[2..4].copy_from_slice(&c1.to_le_bytes());
+        return out;
+    }
     // Principal-component endpoints follow the RGB variation of this 4x4
     // block, avoiding the severe hue collapse of a luminance-only range.
     let mut mean = [0.0f32; 3];

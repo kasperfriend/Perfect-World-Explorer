@@ -1597,11 +1597,16 @@ fn emit_page(
     atlas_bc1_pages: &mut usize,
     atlas_bc3_pages: &mut usize,
     mut page: Page,
+    encoded_record: Option<Vec<u8>>,
 ) -> bool {
-    if let Err(error) = page.prepare_compressed_atlas() {
-        eprintln!("Whole-world atlas BC compression unavailable; using RGBA8: {error}");
+    if page.compressed_atlas.is_none() {
+        if let Err(error) = page.prepare_compressed_atlas() {
+            eprintln!("Whole-world atlas BC compression unavailable; using RGBA8: {error}");
+        }
     }
-    page.prepare_rt_triangles();
+    if page.rt_triangles.is_none() {
+        page.prepare_rt_triangles();
+    }
     if let Some(compressed) = &page.compressed_atlas {
         *atlas_compressed_bytes += compressed.total_bytes;
         match compressed.format {
@@ -1611,9 +1616,10 @@ fn emit_page(
     } else if !page.atlas.is_empty() {
         *atlas_fallback_bytes += atlas_mip_bytes(page.used_height);
     }
-    let write_error = cache
-        .as_mut()
-        .and_then(|writer| writer.write_page(&page).err());
+    let write_error = cache.as_mut().and_then(|writer| match encoded_record {
+        Some(bytes) => writer.write_encoded_record(&bytes).err(),
+        None => writer.write_page(&page).err(),
+    });
     if let Some(error) = write_error {
         eprintln!("Whole-world cache write disabled: {error}");
         *cache = None;
@@ -1687,44 +1693,56 @@ fn run(
             let prep_workers = std::thread::available_parallelism()
                 .map(|n| n.get().clamp(1, 16))
                 .unwrap_or(1);
-            let mut next_index = 0usize;
-            while next_index < total_pages && valid {
-                let batch_end = (next_index + prep_workers).min(total_pages);
-                let mut batch = Vec::with_capacity(batch_end - next_index);
-                if let Some(parallel_result) = reader.read_batch_parallel(next_index, batch_end) {
-                    match parallel_result {
-                        Ok(pages) => {
-                            for (offset, page) in pages.into_iter().enumerate() {
-                                let index = next_index + offset;
-                                if page.shared_atlas.is_some_and(|source| source >= index) {
-                                    eprintln!("Whole-world cache rejected: forward/shared atlas reference at page {index}");
-                                    reader.invalidate();
-                                    if !send_message(
-                                        tx,
-                                        Message::CacheInvalid,
-                                        "cache invalidation",
-                                    ) {
-                                        return Ok(());
-                                    }
-                                    valid = false;
-                                    break;
-                                }
-                                batch.push(page);
-                            }
-                        }
-                        Err(error) => {
-                            eprintln!("Whole-world cache rejected in batch {next_index}..{batch_end}: {error}");
-                            reader.invalidate();
-                            if !send_message(tx, Message::CacheInvalid, "cache invalidation") {
-                                return Ok(());
-                            }
-                            valid = false;
-                        }
+            let mut receiver_closed = false;
+            let mut invalid_reason: Option<String> = None;
+            let stream_outcome = reader.for_each_page_streaming(prep_workers, |index, mut page| {
+                if page.shared_atlas.is_some_and(|source| source >= index) {
+                    invalid_reason =
+                        Some(format!("forward/shared atlas reference at page {index}"));
+                    return false;
+                }
+                metadata.push(WorldPageMeta::take_from_page(&mut page));
+                if let Some(compressed) = &page.compressed_atlas {
+                    atlas_compressed_bytes += compressed.total_bytes;
+                    match compressed.format {
+                        crate::scenery_bc::AtlasFormat::Bc1 => atlas_bc1_pages += 1,
+                        crate::scenery_bc::AtlasFormat::Bc3 => atlas_bc3_pages += 1,
                     }
-                } else {
-                    for index in next_index..batch_end {
+                } else if !page.atlas.is_empty() {
+                    atlas_fallback_bytes += atlas_mip_bytes(page.used_height);
+                }
+                if !send_message(tx, Message::Page(page), "cached page upload") {
+                    receiver_closed = true;
+                    return false;
+                }
+                true
+            });
+            match stream_outcome {
+                Some(Ok(())) => {
+                    if receiver_closed {
+                        return Ok(());
+                    }
+                    if let Some(reason) = invalid_reason {
+                        eprintln!("Whole-world cache rejected: {reason}");
+                        reader.invalidate();
+                        if !send_message(tx, Message::CacheInvalid, "cache invalidation") {
+                            return Ok(());
+                        }
+                        valid = false;
+                    }
+                }
+                Some(Err(error)) => {
+                    eprintln!("Whole-world cache rejected during streaming read: {error}");
+                    reader.invalidate();
+                    if !send_message(tx, Message::CacheInvalid, "cache invalidation") {
+                        return Ok(());
+                    }
+                    valid = false;
+                }
+                None => {
+                    for index in 0..total_pages {
                         match reader.read_page(index) {
-                            Ok(page) => {
+                            Ok(mut page) => {
                                 if page.shared_atlas.is_some_and(|source| source >= index) {
                                     eprintln!("Whole-world cache rejected: forward/shared atlas reference at page {index}");
                                     reader.invalidate();
@@ -1738,7 +1756,28 @@ fn run(
                                     valid = false;
                                     break;
                                 }
-                                batch.push(page);
+                                if page.compressed_atlas.is_none() && !page.atlas.is_empty() {
+                                    if let Err(error) = page.prepare_compressed_atlas() {
+                                        eprintln!("Cached whole-world atlas BC compression unavailable; using RGBA8: {error}");
+                                    }
+                                }
+                                if page.rt_triangles.is_none() && !page.atlas.is_empty() {
+                                    page.prepare_rt_triangles();
+                                }
+                                page.prepare_narrow_indices();
+                                metadata.push(WorldPageMeta::take_from_page(&mut page));
+                                if let Some(compressed) = &page.compressed_atlas {
+                                    atlas_compressed_bytes += compressed.total_bytes;
+                                    match compressed.format {
+                                        crate::scenery_bc::AtlasFormat::Bc1 => atlas_bc1_pages += 1,
+                                        crate::scenery_bc::AtlasFormat::Bc3 => atlas_bc3_pages += 1,
+                                    }
+                                } else if !page.atlas.is_empty() {
+                                    atlas_fallback_bytes += atlas_mip_bytes(page.used_height);
+                                }
+                                if !send_message(tx, Message::Page(page), "cached page upload") {
+                                    return Ok(());
+                                }
                             }
                             Err(error) => {
                                 eprintln!("Whole-world cache rejected at page {index}: {error}");
@@ -1750,47 +1789,6 @@ fn run(
                                 break;
                             }
                         }
-                    }
-                }
-                if !valid {
-                    break;
-                }
-                next_index = batch_end;
-                // Prepare BC atlas fallback and Raywatcher RT triangles in
-                // parallel across CPU cores so the render thread only uploads.
-                if batch.len() > 1 {
-                    std::thread::scope(|scope| {
-                        for page in &mut batch {
-                            scope.spawn(move || {
-                                if let Err(error) = page.prepare_compressed_atlas() {
-                                    eprintln!("Cached whole-world atlas BC compression unavailable; using RGBA8: {error}");
-                                }
-                                page.prepare_rt_triangles();
-                                page.prepare_narrow_indices();
-                            });
-                        }
-                    });
-                } else if let Some(page) = batch.first_mut() {
-                    if let Err(error) = page.prepare_compressed_atlas() {
-                        eprintln!("Cached whole-world atlas BC compression unavailable; using RGBA8: {error}");
-                    }
-                    page.prepare_rt_triangles();
-                    page.prepare_narrow_indices();
-                }
-                for mut page in batch {
-                    metadata.push(WorldPageMeta::take_from_page(&mut page));
-                    if let Some(compressed) = &page.compressed_atlas {
-                        atlas_compressed_bytes += compressed.total_bytes;
-                        match compressed.format {
-                            crate::scenery_bc::AtlasFormat::Bc1 => atlas_bc1_pages += 1,
-                            crate::scenery_bc::AtlasFormat::Bc3 => atlas_bc3_pages += 1,
-                        }
-                    } else if !page.atlas.is_empty() {
-                        atlas_fallback_bytes += atlas_mip_bytes(page.used_height);
-                    }
-
-                    if !send_message(tx, Message::Page(page), "cached page upload") {
-                        return Ok(());
                     }
                 }
             }
@@ -1904,8 +1902,10 @@ fn run(
         finalizer_workers.saturating_mul(2),
     );
     let job_rx = std::sync::Arc::new(std::sync::Mutex::new(job_rx));
-    let (done_tx, done_rx) =
-        std::sync::mpsc::sync_channel::<(usize, Page)>(finalizer_workers.saturating_mul(2));
+    let cache_enabled = cache.is_some();
+    let (done_tx, done_rx) = std::sync::mpsc::sync_channel::<(usize, Page, Option<Vec<u8>>)>(
+        finalizer_workers.saturating_mul(2),
+    );
     let pipeline_result: Result<_, String> = std::thread::scope(|scope| {
         let mut worker_handles = Vec::with_capacity(finalizer_workers);
         for _ in 0..finalizer_workers {
@@ -1925,7 +1925,20 @@ fn run(
                 }
                 page.prepare_rt_triangles();
                 page.prepare_narrow_indices();
-                if out_tx.send((seq, page)).is_err() {
+                // Move Zstd compression + SHA-256 record framing onto the parallel
+                // worker pool so the ordered emitter thread only writes bytes.
+                let encoded = if cache_enabled {
+                    match crate::world_page_cache::encode_page_record(&page) {
+                        Ok(bytes) => Some(bytes),
+                        Err(error) => {
+                            eprintln!("Whole-world cache pre-encode failed: {error}");
+                            None
+                        }
+                    }
+                } else {
+                    None
+                };
+                if out_tx.send((seq, page, encoded)).is_err() {
                     break;
                 }
             }));
@@ -1938,13 +1951,13 @@ fn run(
             let mut atlas_fallback_bytes = atlas_fallback_bytes;
             let mut atlas_bc1_pages = atlas_bc1_pages;
             let mut atlas_bc3_pages = atlas_bc3_pages;
-            let mut pending: std::collections::BTreeMap<usize, Page> =
+            let mut pending: std::collections::BTreeMap<usize, (Page, Option<Vec<u8>>)> =
                 std::collections::BTreeMap::new();
             let mut next_seq = 0usize;
             let mut ok = true;
-            for (seq, page) in done_rx {
-                pending.insert(seq, page);
-                while let Some(ready_page) = pending.remove(&next_seq) {
+            for (seq, page, encoded) in done_rx {
+                pending.insert(seq, (page, encoded));
+                while let Some((ready_page, ready_encoded)) = pending.remove(&next_seq) {
                     next_seq += 1;
                     if !emit_page(
                         tx,
@@ -1955,6 +1968,7 @@ fn run(
                         &mut atlas_bc1_pages,
                         &mut atlas_bc3_pages,
                         ready_page,
+                        ready_encoded,
                     ) {
                         ok = false;
                         break;
