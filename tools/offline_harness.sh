@@ -1568,17 +1568,26 @@ EOF
         if [ ! -f "$OUT/libzstd.rlib" ]; then
             cat > "$OUT/zstd_shim.rs" <<'EOF'
 pub mod bulk {
-    use std::io;
+    use flate2::read::DeflateDecoder;
+    use flate2::write::DeflateEncoder;
+    use flate2::Compression;
+    use std::io::{self, Read, Write};
     pub fn compress(data: &[u8], _level: i32) -> io::Result<Vec<u8>> {
-        Ok(data.to_vec())
+        let mut enc = DeflateEncoder::new(Vec::new(), Compression::fast());
+        enc.write_all(data)?;
+        enc.finish()
     }
-    pub fn decompress(data: &[u8], _capacity: usize) -> io::Result<Vec<u8>> {
-        Ok(data.to_vec())
+    pub fn decompress(data: &[u8], capacity: usize) -> io::Result<Vec<u8>> {
+        let mut dec = DeflateDecoder::new(data);
+        let mut out = Vec::with_capacity(capacity);
+        dec.read_to_end(&mut out)?;
+        Ok(out)
     }
 }
 EOF
             "$RUSTC" --crate-type rlib --crate-name zstd --edition 2021 --sysroot "$SYSROOT" \
-                -C opt-level=1 "$OUT/zstd_shim.rs" -o "$OUT/libzstd.rlib"
+                -C opt-level=1 -L "$OUT" --extern flate2="$OUT/libflate2.rlib" \
+                "$OUT/zstd_shim.rs" -o "$OUT/libzstd.rlib"
         fi
         mkdir -p "$OUT/objects"
         cat > "$OUT/objects/lib.rs" <<EOF
