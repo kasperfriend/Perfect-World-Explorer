@@ -474,9 +474,9 @@ fn fs_secondary(i: VOut) -> FOutSecondary {
         return out;
     }
     let grid_coord = selected.xy;
-    let r = textureLoad(src_reflection, grid_coord, 0);
-    let n = textureLoad(src_normals, grid_coord, 0);
-    let material = textureLoad(src_albedo, grid_coord, 0);
+    let raw_r = textureLoad(src_reflection, grid_coord, 0);
+    let raw_n = textureLoad(src_normals, grid_coord, 0);
+    let raw_material = textureLoad(src_albedo, grid_coord, 0);
     let is_water = n.w <= 0.12;
     let spec_f0 = clamp(material.a, 0.0, 1.0);
     out.specular_albedo = vec4<f32>(spec_f0, spec_f0, spec_f0, 1.0);
@@ -3071,7 +3071,7 @@ mod dlss_rr_guide_tests {
 
     #[test]
     fn diffuse_and_specular_guides_come_from_primary_material() {
-        assert!(PREP_SHADER.contains("let material = textureLoad(src_albedo, grid_coord, 0);"));
+        assert!(PREP_SHADER.contains("let raw_material = textureLoad(src_albedo, grid_coord, 0);"));
         assert!(PREP_SHADER.contains("clamp(material.rgb, vec3<f32>(0.0), vec3<f32>(1.0))"));
         assert!(PREP_SHADER.contains("let spec_f0 = clamp(material.a, 0.0, 1.0);"));
         assert!(!PREP_SHADER.contains("out.diffuse_albedo = vec4<f32>(full_albedo, 1.0);"));
@@ -3082,9 +3082,9 @@ mod dlss_rr_guide_tests {
         assert!(PREP_SHADER.contains("depth_aware_grid_coord(i.uv, ray_distance)"));
         assert!(PREP_SHADER.contains("candidate_distance - target_distance"));
         assert!(PREP_SHADER.contains("let c = select(raw_c, vec4<f32>(0.0, 0.0, 0.0, 1.0), !ray_guide_valid && prep_u.flags.x > 0.5);"));
-        assert!(PREP_SHADER.contains("let c = textureLoad(src_colour, grid_coord, 0);"));
-        assert!(PREP_SHADER.contains("let r = textureLoad(src_reflection, grid_coord, 0);"));
-        assert!(PREP_SHADER.contains("let n = textureLoad(src_normals, grid_coord, 0);"));
+        assert!(PREP_SHADER.contains("let raw_c = textureLoad(src_colour, grid_coord, 0);"));
+        assert!(PREP_SHADER.contains("let raw_r = textureLoad(src_reflection, grid_coord, 0);"));
+        assert!(PREP_SHADER.contains("let raw_n = textureLoad(src_normals, grid_coord, 0);"));
         assert!(!PREP_SHADER.contains("textureSampleLevel(src_colour, lin_samp"));
         assert!(!PREP_SHADER.contains("textureSampleLevel(src_reflection, lin_samp"));
         assert!(!PREP_SHADER.contains("textureSampleLevel(src_normals, lin_samp"));
@@ -3103,7 +3103,7 @@ mod dlss_rr_guide_contract_tests {
 
     #[test]
     fn rr_uses_real_material_guides_and_the_dedicated_specular_hit_distance() {
-        assert!(PREP_SHADER.contains("let material = textureLoad(src_albedo, grid_coord, 0);"));
+        assert!(PREP_SHADER.contains("let raw_material = textureLoad(src_albedo, grid_coord, 0);"));
         assert!(PREP_SHADER.contains("clamp(material.rgb, vec3<f32>(0.0), vec3<f32>(1.0))"));
         assert!(PREP_SHADER.contains("is_water && prep_u.guide_flags.x > 0.5"));
         assert!(include_str!("reconstruct.rs").contains("const P_SPECULAR_HIT_DISTANCE"));
