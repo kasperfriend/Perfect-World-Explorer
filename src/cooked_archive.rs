@@ -270,7 +270,7 @@ impl Reader {
             entry.offset,
             entry.compressed_size,
             entry.uncompressed_size,
-            entry.compression,
+            entry.compression as u32,
             d3d12_resource,
             dst_offset,
         )

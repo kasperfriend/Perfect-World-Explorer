@@ -578,6 +578,13 @@ impl From<Output> for [u8; 32] {
         output.0
     }
 }
+
+impl std::ops::Deref for Output {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        &self.0
+    }
+}
 EOF
         "$RUSTC" --crate-type rlib --crate-name sha2 --edition 2021 --sysroot "$SYSROOT" \
             -C opt-level=1 "$OUT/sha256_shim.rs" -o "$OUT/libsha2.rlib"

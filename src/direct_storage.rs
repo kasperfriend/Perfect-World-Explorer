@@ -340,7 +340,8 @@ pub struct GpuReadRequest {
     pub src_offset: u64,
     pub compressed_size: u32,
     pub uncompressed_size: u32,
-    pub compression: crate::cooked_archive::CompressionKind,
+    /// Matches `cooked_archive::CompressionKind as u32` (0=None, 1=GDeflate, 2=Zstd).
+    pub compression_format: u32,
     pub dst_resource: *mut core::ffi::c_void,
     pub dst_offset: u64,
 }
@@ -361,7 +362,7 @@ pub fn read_batch_to_d3d12(file: &std::fs::File, requests: &[GpuReadRequest]) ->
                 src_offset: r.src_offset,
                 compressed_size: r.compressed_size,
                 uncompressed_size: r.uncompressed_size,
-                compression_format: r.compression as u32,
+                compression_format: r.compression_format,
                 reserved: 0,
                 dst_resource: r.dst_resource,
                 dst_offset: r.dst_offset,
@@ -412,7 +413,7 @@ pub fn read_to_d3d12_buffer(
     offset: u64,
     compressed_size: u32,
     uncompressed_size: u32,
-    compression: crate::cooked_archive::CompressionKind,
+    compression_format: u32,
     dst_resource: *mut core::ffi::c_void,
     dst_offset: u64,
 ) -> bool {
@@ -423,7 +424,7 @@ pub fn read_to_d3d12_buffer(
             offset,
             compressed_size,
             uncompressed_size,
-            compression as u32,
+            compression_format,
             dst_resource,
             dst_offset,
         )
@@ -435,7 +436,7 @@ pub fn read_to_d3d12_buffer(
             offset,
             compressed_size,
             uncompressed_size,
-            compression,
+            compression_format,
             dst_resource,
             dst_offset,
         );
