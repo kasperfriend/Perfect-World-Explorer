@@ -6590,6 +6590,7 @@ impl Renderer {
             let spawn = std::thread::Builder::new()
                 .name("pwe-raywatcher-pipeline-prewarm".to_string())
                 .spawn(move || {
+                    eprintln!("[Raywatcher] starting background pipeline prewarm");
                     let started = std::time::Instant::now();
                     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         std::sync::Arc::new(crate::modules::raywatcher::gpu::Pipelines::new(
