@@ -6554,7 +6554,16 @@ impl Renderer {
                 );
             }
         }
-        if self.raywatcher_pipelines.is_some() || self.raywatcher_pipelines_init_failed {
+        if self.raywatcher_pipelines.is_some() {
+            if self.modules.raywatcher().settings().mode.enabled() {
+                self.modules.raywatcher_mut().set_init_progress(Some((
+                    0.35,
+                    "Raywatcher GPU pipelines are ready".into(),
+                )));
+            }
+            return;
+        }
+        if self.raywatcher_pipelines_init_failed {
             return;
         }
         if self.raywatcher_pipelines_init.is_none()
@@ -6569,6 +6578,12 @@ impl Renderer {
                 )
                 .is_ok()
         {
+            if self.modules.raywatcher().settings().mode.enabled() {
+                self.modules.raywatcher_mut().set_init_progress(Some((
+                    0.15,
+                    "Compiling Raywatcher GPU pipelines in the background".into(),
+                )));
+            }
             let worker_device = std::sync::Arc::clone(&self.device);
             let worker_shared = std::sync::Arc::clone(&self.shared);
             let (tx, rx) = std::sync::mpsc::channel();
@@ -6640,6 +6655,12 @@ impl Renderer {
                     .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(pipelines);
                 self.raywatcher_pipelines_init = None;
                 eprintln!("[Raywatcher] device-lifetime pipeline bundle is ready for reuse");
+                if self.modules.raywatcher().settings().mode.enabled() {
+                    self.modules.raywatcher_mut().set_init_progress(Some((
+                        0.35,
+                        "GPU pipelines ready; waiting for the ray scene".into(),
+                    )));
+                }
             }
             Some(Ok(Err(error))) => {
                 self.raywatcher_pipelines_init = None;
@@ -7212,6 +7233,12 @@ impl Renderer {
                     self.modules
                         .raywatcher_mut()
                         .set_hardware_initializing(!self.raywatcher_pipelines_init_failed);
+                    if hardware_mode {
+                        self.modules.raywatcher_mut().set_init_progress(Some((
+                            0.2,
+                            "Waiting for Raywatcher GPU pipeline compilation".into(),
+                        )));
+                    }
                     return false;
                 };
                 let worker_device = std::sync::Arc::clone(&self.device);
@@ -7335,6 +7362,14 @@ impl Renderer {
                         self.raywatcher_gpu_init = Some(rx);
                         self.raywatcher_gpu_init_scene = Some(scene.clone());
                         self.raywatcher_scene = Some(scene.clone());
+                        self.modules.raywatcher_mut().set_init_progress(Some((
+                            0.65,
+                            if worker_hardware {
+                                "GPU targets ready; building the DXR acceleration structure".into()
+                            } else {
+                                "GPU targets ready; preparing software tracing".into()
+                            },
+                        )));
                         self.modules
                             .raywatcher_mut()
                             .set_hardware_initializing(worker_hardware);
@@ -7391,6 +7426,19 @@ impl Renderer {
                     self.modules
                         .raywatcher_mut()
                         .set_hardware_initializing(still_initializing);
+                    if still_initializing {
+                        self.modules.raywatcher_mut().set_init_progress(Some((
+                            0.85,
+                            "Building DXR acceleration structures on the GPU".into(),
+                        )));
+                    } else if hardware_mode && gpu.can_trace_this_frame(true) {
+                        self.modules.raywatcher_mut().set_init_progress(Some((
+                            1.0,
+                            "Hardware ray tracing is ready".into(),
+                        )));
+                    } else {
+                        self.modules.raywatcher_mut().set_init_progress(None);
+                    }
                 }
                 Some(Ok(Err(err))) => {
                     self.raywatcher_gpu_init = None;
@@ -8182,9 +8230,29 @@ impl Renderer {
             walker_pos,
             &self.raywatcher_dyn_rt_verts,
         );
+        let dxr_initializing = gpu.hardware_initializing();
+        let dxr_failed = gpu.hardware_failed();
         self.modules
             .raywatcher_mut()
-            .set_hardware_initializing(gpu.hardware_initializing());
+            .set_hardware_initializing(dxr_initializing);
+        if dxr_initializing {
+            self.modules.raywatcher_mut().set_init_progress(Some((
+                0.85,
+                "Building DXR acceleration structures on the GPU".into(),
+            )));
+        } else if hardware_mode && !dxr_failed && gpu.can_trace_this_frame(true) {
+            self.modules.raywatcher_mut().set_init_progress(Some((
+                1.0,
+                "Hardware ray tracing is ready".into(),
+            )));
+        } else if !hardware_mode {
+            self.modules.raywatcher_mut().set_init_progress(None);
+        }
+        if dxr_failed {
+            self.modules.raywatcher_mut().set_gpu_init_error(Some(
+                "DXR initialization failed; check the Raywatcher log. Software fallback is being used when a CPU BVH is available.".into(),
+            ));
+        }
         if !gpu.traced_last_frame {
             return false;
         }
