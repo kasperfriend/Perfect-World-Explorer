@@ -3179,6 +3179,75 @@ mod tests {
             }
         }
     }
+    fn test_page_triangle(x: f32) -> crate::world_objects::RtMeshTriangle {
+        crate::world_objects::RtMeshTriangle {
+            a: [x, 0.0, 0.0],
+            b: [x + 1.0, 0.0, 0.0],
+            c: [x, 1.0, 0.0],
+            normal: [0.0, 0.0, 1.0],
+            albedo: [0.25, 0.5, 0.75],
+            opacity: 1.0,
+            alpha_mask: 0,
+        }
+    }
+
+    #[test]
+    fn page_geometry_cache_reuses_conversion_for_the_same_immutable_page() {
+        let source: std::sync::Arc<[crate::world_objects::RtMeshTriangle]> =
+            vec![test_page_triangle(3.0)].into();
+        let mut cache = PageGeometryCache::with_capacity(8);
+
+        let (first, first_hit) = cache.get_or_convert(std::sync::Arc::clone(&source));
+        let (second, second_hit) = cache.get_or_convert(source);
+
+        assert!(!first_hit);
+        assert!(second_hit);
+        let first = first.expect("page fits cache");
+        let second = second.expect("cached page remains available");
+        assert!(std::sync::Arc::ptr_eq(&first, &second));
+        assert_eq!(first[0].a, Vec3::new(3.0, 0.0, 0.0));
+        assert_eq!(first[0].roughness, 0.72);
+        assert_eq!(cache.cached_triangles, 1);
+    }
+
+    #[test]
+    fn page_geometry_cache_evicts_least_recently_used_pages_within_budget() {
+        let page_a: std::sync::Arc<[crate::world_objects::RtMeshTriangle]> =
+            vec![test_page_triangle(1.0)].into();
+        let page_b: std::sync::Arc<[crate::world_objects::RtMeshTriangle]> =
+            vec![test_page_triangle(2.0)].into();
+        let page_c: std::sync::Arc<[crate::world_objects::RtMeshTriangle]> =
+            vec![test_page_triangle(3.0)].into();
+        let mut cache = PageGeometryCache::with_capacity(2);
+
+        assert!(!cache.get_or_convert(std::sync::Arc::clone(&page_a)).1);
+        assert!(!cache.get_or_convert(std::sync::Arc::clone(&page_b)).1);
+        assert!(cache.get_or_convert(std::sync::Arc::clone(&page_a)).1);
+        assert!(!cache.get_or_convert(std::sync::Arc::clone(&page_c)).1);
+
+        assert_eq!(cache.cached_triangles, 2);
+        assert!(cache.get_or_convert(page_a).1, "recently used page A stays cached");
+        assert!(
+            !cache.get_or_convert(page_b).1,
+            "least-recently-used page B should have been evicted"
+        );
+    }
+
+    #[test]
+    fn oversized_page_geometry_bypasses_cache_without_exceeding_budget() {
+        let source: std::sync::Arc<[crate::world_objects::RtMeshTriangle]> =
+            vec![test_page_triangle(0.0), test_page_triangle(1.0), test_page_triangle(2.0)]
+                .into();
+        let mut cache = PageGeometryCache::with_capacity(2);
+
+        let (converted, hit) = cache.get_or_convert(source);
+
+        assert!(converted.is_none());
+        assert!(!hit);
+        assert_eq!(cache.cached_triangles, 0);
+        assert!(cache.entries.is_empty());
+    }
+
     #[test]
     fn invalidate_signals_a_detached_scene_builder_to_stop() {
         let mut harvester = Harvester::new();
