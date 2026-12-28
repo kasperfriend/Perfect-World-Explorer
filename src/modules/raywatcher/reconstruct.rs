@@ -2292,7 +2292,16 @@ mod dlss_rr {
                 &rgba16([albedo_pixel; EXTENT as usize]),
                 32,
             );
-            let grid_positions = [[0.0f32, 0.0, 0.0, 0.5]; (EXTENT * EXTENT) as usize];
+            let grid_positions: Vec<[f32; 4]> = (0..EXTENT)
+                .flat_map(|y| {
+                    (0..EXTENT).map(move |x| {
+                        let ndc_x = ((x as f32 + 0.5) / EXTENT as f32) * 2.0 - 1.0;
+                        let ndc_y = 1.0 - ((y as f32 + 0.5) / EXTENT as f32) * 2.0;
+                        let distance = (ndc_x * ndc_x + ndc_y * ndc_y + 0.25).sqrt();
+                        [0.0, 0.0, 0.0, distance]
+                    })
+                })
+                .collect();
             upload(
                 &queue,
                 &grid_position,
