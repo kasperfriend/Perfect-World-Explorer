@@ -461,27 +461,34 @@ impl SceneGeometry {
         // The resulting node layout is still the same binary BVH used by WGSL.
         if n > 4096 {
             let root_bounds = geometry.bounds;
-            let root_mid = partition_sah(&tri_bounds, &centroids, &mut index, root_bounds, cancel)?;
-            let (left_half, right_half) = index.split_at_mut(root_mid);
+            // The SAH partitioner returns exact child bounds while it
+            // classifies/swaps indices. This avoids rescanning the complete
+            // index ranges just to recover bounds for the next top-level split.
+            let root_split =
+                partition_sah(&tri_bounds, &centroids, &mut index, root_bounds, cancel)?;
+            let (left_half, right_half) = index.split_at_mut(root_split.mid);
 
-            let left_half_bounds = bounds_for_partition(&tri_bounds, left_half, cancel)?;
-            let right_half_bounds = bounds_for_partition(&tri_bounds, right_half, cancel)?;
-            let left_mid =
-                partition_sah(&tri_bounds, &centroids, left_half, left_half_bounds, cancel)?;
-            let right_mid = partition_sah(
+            let left_split = partition_sah(
+                &tri_bounds,
+                &centroids,
+                left_half,
+                root_split.left_bounds,
+                cancel,
+            )?;
+            let right_split = partition_sah(
                 &tri_bounds,
                 &centroids,
                 right_half,
-                right_half_bounds,
+                root_split.right_bounds,
                 cancel,
             )?;
-            let (a_idx, b_idx) = left_half.split_at_mut(left_mid);
-            let (c_idx, d_idx) = right_half.split_at_mut(right_mid);
+            let (a_idx, b_idx) = left_half.split_at_mut(left_split.mid);
+            let (c_idx, d_idx) = right_half.split_at_mut(right_split.mid);
 
-            let a_bounds = bounds_for_partition(&tri_bounds, a_idx, cancel)?;
-            let b_bounds = bounds_for_partition(&tri_bounds, b_idx, cancel)?;
-            let c_bounds = bounds_for_partition(&tri_bounds, c_idx, cancel)?;
-            let d_bounds = bounds_for_partition(&tri_bounds, d_idx, cancel)?;
+            let a_bounds = left_split.left_bounds;
+            let b_bounds = left_split.right_bounds;
+            let c_bounds = right_split.left_bounds;
+            let d_bounds = right_split.right_bounds;
 
             let (a_state, b_state, c_state, d_state) = std::thread::scope(|scope| {
                 let tb = &tri_bounds;
@@ -896,7 +903,7 @@ impl<'a> BuildState<'a> {
                 partition,
                 bounds,
                 self.cancel,
-            )?
+            )?.mid
         } else {
             let mut axis = 0usize;
             let mut best = f32::NEG_INFINITY;
@@ -1006,13 +1013,20 @@ fn is_cancelled(cancel: Option<&AtomicBool>) -> bool {
 }
 
 /// Opt #28: 16-bin Surface Area Heuristic (SAH) partitioner for finer split placement.
+#[derive(Clone, Copy, Debug)]
+struct PartitionResult {
+    mid: usize,
+    left_bounds: Bounds,
+    right_bounds: Bounds,
+}
+
 fn partition_sah(
     tri_bounds: &[(Vec3, Vec3)],
     centroids: &[Vec3],
     partition: &mut [u32],
     bounds: Bounds,
     cancel: Option<&AtomicBool>,
-) -> Option<usize> {
+) -> Option<PartitionResult> {
     if is_cancelled(cancel) {
         return None;
     }
@@ -1021,6 +1035,8 @@ fn partition_sah(
     let mut best_axis = 0usize;
     let mut best_split = 0usize;
     let mut best_cost = f32::INFINITY;
+    let mut best_left_bounds = Bounds::EMPTY;
+    let mut best_right_bounds = Bounds::EMPTY;
 
     for axis in 0..3 {
         if is_cancelled(cancel) {
@@ -1050,6 +1066,8 @@ fn partition_sah(
 
         let mut left_area = [0.0f32; BINS - 1];
         let mut left_cnt = [0u32; BINS - 1];
+        let mut left_min = [Vec3::splat(f32::INFINITY); BINS - 1];
+        let mut left_max = [Vec3::splat(f32::NEG_INFINITY); BINS - 1];
         let mut cur_min = Vec3::splat(f32::INFINITY);
         let mut cur_max = Vec3::splat(f32::NEG_INFINITY);
         let mut cur_cnt = 0u32;
@@ -1060,6 +1078,8 @@ fn partition_sah(
                 cur_cnt += bin_cnt[i];
             }
             left_cnt[i] = cur_cnt;
+            left_min[i] = cur_min;
+            left_max[i] = cur_max;
             let d = (cur_max - cur_min).max(Vec3::ZERO);
             left_area[i] = d.x * (d.y + d.z) + d.y * d.z;
         }
@@ -1084,6 +1104,14 @@ fn partition_sah(
                 best_cost = cost;
                 best_axis = axis;
                 best_split = i;
+                best_left_bounds = Bounds {
+                    min: left_min[i - 1],
+                    max: left_max[i - 1],
+                };
+                best_right_bounds = Bounds {
+                    min: cur_min,
+                    max: cur_max,
+                };
             }
         }
     }
@@ -1092,19 +1120,39 @@ fn partition_sah(
         let split_pos = bounds.min[best_axis] + ext[best_axis] * (best_split as f32 / BINS as f32);
         let mut l = 0usize;
         let mut r = partition.len();
+        let mut actual_left = Bounds::EMPTY;
+        let mut actual_right = Bounds::EMPTY;
         while l < r {
             if l & 0x3ff == 0 && is_cancelled(cancel) {
                 return None;
             }
-            if centroids[partition[l] as usize][best_axis] < split_pos {
+            let tri_index = partition[l];
+            if centroids[tri_index as usize][best_axis] < split_pos {
+                let (lo, hi) = tri_bounds[tri_index as usize];
+                actual_left.extend(lo);
+                actual_left.extend(hi);
                 l += 1;
             } else {
                 r -= 1;
                 partition.swap(l, r);
             }
         }
+        // Bounds are accumulated from the exact final classification rather
+        // than inferred from bin boundaries, avoiding float-boundary omissions.
+        for (i, &tri_index) in partition[l..].iter().enumerate() {
+            if i & 0x3ff == 0 && is_cancelled(cancel) {
+                return None;
+            }
+            let (lo, hi) = tri_bounds[tri_index as usize];
+            actual_right.extend(lo);
+            actual_right.extend(hi);
+        }
         if l > 0 && l < partition.len() {
-            return Some(l);
+            return Some(PartitionResult {
+                mid: l,
+                left_bounds: actual_left,
+                right_bounds: actual_right,
+            });
         }
     }
 
@@ -1125,10 +1173,29 @@ fn partition_sah(
         let rc = centroids[r as usize][axis];
         lc.partial_cmp(&rc).unwrap_or(std::cmp::Ordering::Equal)
     });
+    let mut left_bounds = Bounds::EMPTY;
+    let mut right_bounds = Bounds::EMPTY;
+    for (i, &tri_index) in partition.iter().enumerate() {
+        if i & 0x3ff == 0 && is_cancelled(cancel) {
+            return None;
+        }
+        let (lo, hi) = tri_bounds[tri_index as usize];
+        if i < mid {
+            left_bounds.extend(lo);
+            left_bounds.extend(hi);
+        } else {
+            right_bounds.extend(lo);
+            right_bounds.extend(hi);
+        }
+    }
     if is_cancelled(cancel) {
         None
     } else {
-        Some(mid)
+        Some(PartitionResult {
+            mid,
+            left_bounds,
+            right_bounds,
+        })
     }
 }
 
