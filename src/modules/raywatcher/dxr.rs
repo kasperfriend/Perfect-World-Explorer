@@ -1967,9 +1967,29 @@ mod imp {
                 )?;
 
                 let vert_stride = size_of::<[f32; 3]>() as u64;
-                let mut geoms: Vec<GeometryDesc> = Vec::with_capacity(2);
+                // A BLAS contains at most two geometry descriptors (opaque and
+                // alpha-tested triangles). Keep them inline: this path runs on
+                // scene rebuilds, but should not need a tiny heap allocation.
+                let empty_geometry = GeometryDesc {
+                    ty: 0,
+                    flags: 0,
+                    triangles: GeometryTrianglesDesc {
+                        transform3x4: 0,
+                        index_format: 0,
+                        vertex_format: 0,
+                        index_count: 0,
+                        vertex_count: 0,
+                        index_buffer: 0,
+                        vertex_buffer: GpuVaAndStride {
+                            start_address: 0,
+                            stride_in_bytes: 0,
+                        },
+                    },
+                };
+                let mut geoms = [empty_geometry; 2];
+                let mut geom_count = 0usize;
                 if opaque_tri_count > 0 {
-                    geoms.push(GeometryDesc {
+                    geoms[geom_count] = GeometryDesc {
                         ty: D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES,
                         flags: D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE,
                         triangles: GeometryTrianglesDesc {
@@ -1984,10 +2004,11 @@ mod imp {
                                 stride_in_bytes: vert_stride,
                             },
                         },
-                    });
+                    };
+                    geom_count += 1;
                 }
                 if alpha_tri_count > 0 {
-                    geoms.push(GeometryDesc {
+                    geoms[geom_count] = GeometryDesc {
                         ty: D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES,
                         flags: D3D12_RAYTRACING_GEOMETRY_FLAG_NO_DUPLICATE_ANYHIT_INVOCATION, // Alpha-tested foliage only (1 any-hit max)
                         triangles: GeometryTrianglesDesc {
@@ -2003,7 +2024,8 @@ mod imp {
                                 stride_in_bytes: vert_stride,
                             },
                         },
-                    });
+                    };
+                    geom_count += 1;
                 }
                 let blas_inputs = BuildAsInputs {
                     ty: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL,
@@ -2013,7 +2035,7 @@ mod imp {
                     flags: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_BUILD
                         | D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_COMPACTION
                         | D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_MINIMIZE_MEMORY,
-                    num_descs: geoms.len() as UINT,
+                    num_descs: geom_count as UINT,
                     descs_layout: D3D12_ELEMENTS_LAYOUT_ARRAY,
                     u: BuildInputsUnion {
                         p_geometry_descs: geoms.as_ptr(),
