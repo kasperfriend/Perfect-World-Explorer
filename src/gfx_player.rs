@@ -2576,7 +2576,7 @@ fn advance_element(
                 color_scale
             };
             let child_dt = dt_s * 1000. * child.play_speed;
-            if child.loop_flag || !child.player.finished() {
+            if context.scale > 0. && (child.loop_flag || !child.player.finished()) {
                 child
                     .player
                     .advance(child_dt, view, placement, context.scale, child_alpha)?;
@@ -5673,13 +5673,12 @@ fn emit_particles(
         MAX_PARTICLES
     };
     if dt > 0. {
-        // Sub-step large frame deltas so short-TTL emitters (e.g. 0.25 s flames
-        // under a 250 ms or speed-scaled 500 ms tick) don't spawn and kill all
-        // particles on the same frame or emit them in blinking clumps.
+        // Sub-step large frame deltas so short-TTL emitters (including under a
+        // 250 ms or speed-scaled 500 ms tick) don't spawn in blinking clumps or
+        // lose most of their lifetime on the frame they are born.
         const MAX_PARTICLE_STEP_S: f32 = 1. / 30.;
-        const MAX_PARTICLE_SUBSTEPS: usize = 8;
-        let needs_substep = particle.ttl > 0. && dt >= particle.ttl;
-        let steps = if needs_substep {
+        const MAX_PARTICLE_SUBSTEPS: usize = 16;
+        let steps = if dt > MAX_PARTICLE_STEP_S * 1.5 {
             ((dt / MAX_PARTICLE_STEP_S).ceil() as usize).clamp(1, MAX_PARTICLE_SUBSTEPS)
         } else {
             1
@@ -7139,22 +7138,30 @@ fn emit_ltn_trail(
     };
     let life = spec.segment_life.max(1.);
     let dt_ms = dt * 1000.;
-    // `TickAnimation`: every stored cross-section loses the frame delta, and the
-    // oldest run of expired entries is dropped in one go (`:177-192`).
-    for point in &mut state.points {
-        point.life -= dt_ms;
-    }
-    if let Some(index) = state.points.iter().rposition(|point| point.life <= 0.) {
-        state.points.drain(0..=index);
-    }
     // `while (dwTickTime > _inner_tick) InnerTick(_inner_tick)`, then the
-    // remainder — so a 16 ms frame adds nothing and a 100 ms frame adds two.
+    // remainder — aging existing cross-sections per tick before pushing each
+    // new one keeps a large frame delta (250ms/500ms) from wiping the trail
+    // out in one step and cutting off short-SegLife lightning ribbons.
     state.carry += dt_ms;
     let mut guard = 0;
+    let mut aged_ms = 0.;
     while state.carry >= LTN_TRAIL_TICK_MS && guard < 64 {
         state.carry -= LTN_TRAIL_TICK_MS;
         guard += 1;
+        for point in &mut state.points {
+            point.life -= LTN_TRAIL_TICK_MS;
+        }
+        aged_ms += LTN_TRAIL_TICK_MS;
         ltn_trail_add_point(state, spec, context);
+    }
+    let remainder_ms = (dt_ms - aged_ms).max(0.);
+    if remainder_ms > 0. {
+        for point in &mut state.points {
+            point.life -= remainder_ms;
+        }
+    }
+    if let Some(index) = state.points.iter().rposition(|point| point.life <= 0.) {
+        state.points.drain(0..=index);
     }
     let Some(texture) = texture else {
         return;
