@@ -6815,29 +6815,29 @@ impl Renderer {
             } else {
                 self.modules.raywatcher_mut().set_init_progress(None);
             }
-            // The GPU object may have to stay alive while a detached DXR worker
-            // finishes. Invalidate Canopy regardless, so re-enabling Raywatcher
-            // cannot composite stale fog or reuse light maps from the old session.
+            // Keep the expensive GPU/DXR state and harvested scene resident while
+            // the feature is switched off. Toggling must not destroy the BVH,
+            // acceleration structures, pipelines or render targets and then
+            // rebuild them on the next frame. Only temporal canopy layers are
+            // invalidated: they must not reuse stale view-dependent fog after
+            // an arbitrary period with tracing disabled.
             if let Some(gpu) = self.raywatcher_gpu.as_mut() {
                 gpu.invalidate_canopy();
             }
-            // Holding the GPU state would keep a BVH and a dozen targets alive
-            // for a module the user turned off. The harvester also signals any
-            // detached CPU worker to cancel before dropping its receiver.
-            // A detached first-use or DXR worker cannot be stopped by
-            // dropping its receiver. Keep ownership until it completes so a
-            // quick re-enable cannot start a second hardware build in parallel.
+            // First-use setup may finish while the feature is off. Adopt the
+            // completed GPU object instead of keeping only its pipelines (or
+            // dropping its DXR initialization state). The regular enabled path
+            // will resize it and reconcile the scene before dispatch.
             if let Some(rx) = self.raywatcher_gpu_init.as_ref() {
                 match rx.try_recv() {
-                    Ok(Ok((_gpu, pipelines))) => {
-                        // Even if the user turned Raywatcher off during setup,
-                        // retain the validated pipeline bundle for next time.
+                    Ok(Ok((gpu, pipelines))) => {
                         self.raywatcher_pipelines = Some(std::sync::Arc::clone(&pipelines));
                         *self
                             .shared
                             .raywatcher_pipelines
                             .lock()
                             .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(pipelines);
+                        self.raywatcher_gpu = Some(gpu);
                         self.raywatcher_gpu_init = None;
                         self.raywatcher_gpu_init_scene = None;
                     }
@@ -6847,24 +6847,18 @@ impl Renderer {
                     }
                     Err(std::sync::mpsc::TryRecvError::Empty) => {}
                 }
-            } else {
-                self.raywatcher_gpu_init_scene = None;
             }
-            let can_drop_gpu = self
-                .raywatcher_gpu
-                .as_mut()
-                .map_or(true, |gpu| gpu.discard_completed_background_work());
-            if can_drop_gpu {
-                self.raywatcher_gpu = None;
-            }
-            self.raywatcher_scene = None;
+            // Deliberately retain raywatcher_scene, the harvester cache, and
+            // any in-flight DXR worker. Scene signatures are checked again when
+            // tracing resumes, so a world change cannot make stale geometry
+            // authoritative; keeping the cache avoids needless same-world
+            // harvesting and acceleration-structure reconstruction.
             self.raywatcher_gpu_init_failed = false;
             self.raywatcher_gpu_init_failed_hardware = false;
             self.modules.raywatcher_mut().set_gpu_init_error(None);
             self.modules
                 .raywatcher_mut()
                 .set_hardware_initializing(false);
-            self.raywatcher_harvest.invalidate();
             return RasterOverrides::NONE;
         }
         // This plan is decided before the raster pass, but its replacement
