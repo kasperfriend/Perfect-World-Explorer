@@ -7818,6 +7818,27 @@ mod phase_r1_tests {
     }
 
     #[test]
+    fn point_light_bvh_handles_empty_and_partial_light_sets_without_heap_storage() {
+        let positions = [[0.0f32; 4]; MAX_RAY_LIGHTS];
+        let empty = build_point_light_bvh(&positions, 0);
+        assert!(empty.nodes().is_empty());
+        assert!(empty.order().is_empty());
+
+        for count in [1usize, 4, 5, 17, MAX_RAY_LIGHTS] {
+            let mut positions = positions;
+            for (index, light) in positions.iter_mut().take(count).enumerate() {
+                *light = [index as f32 * 3.0, index as f32, -(index as f32), 2.0];
+            }
+            let bvh = build_point_light_bvh(&positions, count);
+            assert_eq!(bvh.order().len(), count);
+            assert!(bvh.nodes().len() <= 63);
+            let mut sorted = bvh.order().to_vec();
+            sorted.sort_unstable();
+            assert_eq!(sorted, (0..count as u32).collect::<Vec<_>>());
+        }
+    }
+
+    #[test]
     fn point_light_bvh_is_conservative_and_covers_each_packed_light_once() {
         let mut positions = [[0.0f32; 4]; MAX_RAY_LIGHTS];
         for (i, light) in positions.iter_mut().enumerate() {
