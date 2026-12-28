@@ -1382,7 +1382,8 @@ mod gpu {
             let previous_vp = self
                 .previous_view_projection
                 .unwrap_or(unjittered_view_projection);
-            let previous_vp_times_current_inverse = previous_vp * frame.inv_view_projection;
+            let previous_vp_times_current_inverse =
+                crate::reprojection::clip_to_prev_clip(unjittered_view_projection, previous_vp);
             let temporal_params = TemporalParams {
                 previous_vp_times_current_inverse: previous_vp_times_current_inverse
                     .to_cols_array_2d(),

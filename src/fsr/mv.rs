@@ -49,6 +49,7 @@ const MV_SHADER: &str = r#"
 struct MvParams {
     inv_vp: mat4x4<f32>,
     prev_vp: mat4x4<f32>,
+    clip_to_prev: mat4x4<f32>,
     render_size: vec2<f32>,
     prev_valid: u32,
     _pad: u32,
@@ -96,8 +97,10 @@ struct FOut {
                     - p_near.xyz * (1.0 / max(abs(p_near.w), 1e-8)) * sign(p_near.w);
             clip = params.prev_vp * vec4<f32>(dir, 0.0);
         } else {
-            let world = params.inv_vp * vec4<f32>(ndc_xy, d, 1.0);
-            clip = params.prev_vp * world;
+            // f64-precomputed clip-to-previous delta: an exactly still camera
+            // yields exact zero motion instead of f32 cancellation noise that
+            // would shift history every frame and blur a static image.
+            clip = params.clip_to_prev * vec4<f32>(ndc_xy, d, 1.0);
         }
         if (abs(clip.w) >= 1e-8) {
             let prev_ndc = clip.xy / clip.w;
@@ -183,6 +186,7 @@ struct VOut { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> };
 pub(crate) struct FsrMvParams {
     pub(crate) inv_vp: [[f32; 4]; 4],
     pub(crate) prev_vp: [[f32; 4]; 4],
+    pub(crate) clip_to_prev: [[f32; 4]; 4],
     pub(crate) render_size: [f32; 2],
     pub(crate) prev_valid: u32,
     pub(crate) pad: u32,
@@ -342,5 +346,11 @@ mod tests {
             override_at > reproject,
             "the attachment must override the reprojected vector, not be overwritten by it"
         );
+    }
+
+    #[test]
+    fn finite_points_reproject_with_the_f64_clip_delta() {
+        assert!(MV_SHADER.contains("clip_to_prev: mat4x4<f32>"));
+        assert!(MV_SHADER.contains("params.clip_to_prev * vec4<f32>(ndc_xy, d, 1.0)"));
     }
 }

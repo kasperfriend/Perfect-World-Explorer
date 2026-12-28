@@ -204,8 +204,9 @@ pub struct DlssRrInputs<'a> {
     pub far: f32,
     pub motion: &'a wgpu::TextureView,
     pub motion_coverage: &'a wgpu::TextureView,
-    /// Pre-multiplied `prev_unjittered_vp * current_unjittered_vp.inverse()` for
-    /// exact full-screen camera motion vectors in DLSS RR.
+    /// f64-precomputed `prev_unjittered_vp * current_unjittered_vp.inverse()`
+    /// for exact full-screen camera motion vectors in DLSS RR. A still camera
+    /// gives the exact identity matrix (zero motion).
     pub prev_vp_inv_vp: [[f32; 4]; 4],
     pub history_valid: bool,
     pub jitter: (f32, f32),
@@ -257,16 +258,6 @@ fn vs(@builtin(vertex_index) idx: u32) -> VOut {
     return out;
 }
 
-struct FOut {
-    color: vec4<f32>,
-    depth: f32,
-    normals: vec4<f32>,
-    diffuse_albedo: vec4<f32>,
-    specular_albedo: vec4<f32>,
-    hit_distance: f32,
-    motion: vec4<f32>,
-};
-
 struct FOutPrimary {
     @location(0) color: vec4<f32>,
     @location(1) depth: f32,
@@ -280,30 +271,17 @@ struct FOutSecondary {
     @location(2) motion: vec4<f32>,
 };
 
-fn eval_prep(i: VOut) -> FOut {
-    // DLSS RR runs at the render extent (input == output), not at the lower
-    // ray-grid extent: the color input carries the full-resolution raster plus
-    // the bilinearly sampled ray grid, and motion/depth are render pixels.
-    let depth_dim = vec2<f32>(textureDimensions(src_depth));
-    let input_dim = depth_dim;
+// Compute exact full-screen camera + object motion vectors for BOTH sky/clouds
+// (`d <= 1e-6`) and world geometry so DLSS RR never ghosts rotating clouds or
+// smears buildings during camera motion / upscaler jitter.
+fn pixel_motion(uv_c: vec2<f32>, d: f32, dcoord: vec2<i32>, input_dim: vec2<f32>) -> vec2<f32> {
     let mv_scale = vec2<f32>(1.0, 1.0);
-    let dcoord = vec2<i32>(clamp(i.uv * depth_dim, vec2<f32>(0.0), depth_dim - vec2<f32>(1.0)));
-    let d = textureLoad(src_depth, dcoord, 0);
-
-    let rdim = vec2<f32>(textureDimensions(src_raster));
-    let rcoord = vec2<i32>(clamp(i.uv * rdim, vec2<f32>(0.0), rdim - vec2<f32>(1.0)));
-    let raster_rgb = textureLoad(src_raster, rcoord, 0).rgb;
-
-    // Compute exact full-screen camera + object motion vectors for BOTH sky/clouds
-    // (`d <= 1e-6`) and world geometry so DLSS RR never ghosts rotating clouds or
-    // smears buildings during camera motion / upscaler jitter.
     var mv_px = vec2<f32>(0.0);
     let obj_mv = textureLoad(src_object_mv, dcoord, 0);
     let obj_coverage = textureLoad(src_object_coverage, dcoord, 0).x;
     if (obj_coverage > 0.5) {
         mv_px = obj_mv.xy * mv_scale;
     } else if (prep_u.flags.z > 0.5) {
-        let uv_c = (vec2<f32>(dcoord) + vec2<f32>(0.5)) / depth_dim;
         let ndc = vec2<f32>(uv_c.x * 2.0 - 1.0, 1.0 - uv_c.y * 2.0);
         let z_reproj = select(d, 0.0, d <= 1e-6);
         let prev_clip = prep_u.prev_vp_inv_vp * vec4<f32>(ndc, z_reproj, 1.0);
@@ -313,10 +291,28 @@ fn eval_prep(i: VOut) -> FOut {
             mv_px = (prev_uv - uv_c) * input_dim;
         }
     }
+    return mv_px;
+}
 
-    // Sky pixels pass through 100% untouched (with exact sky-dome motion vectors)
-    // so clouds never ghost and rooftop GI never bleeds onto sky in DLSS RR.
-    var out: FOut;
+// Primary MRT pass: color, linear depth, normal/roughness and diffuse albedo.
+// Each pass evaluates only the inputs and outputs it actually writes instead of
+// computing the whole shared evaluation twice per pixel.
+@fragment
+fn fs_primary(i: VOut) -> FOutPrimary {
+    // DLSS RR runs at the render extent (input == output), not at the lower
+    // ray-grid extent: the color input carries the full-resolution raster plus
+    // the bilinearly sampled ray grid, and depth is in render pixels.
+    let depth_dim = vec2<f32>(textureDimensions(src_depth));
+    let dcoord = vec2<i32>(clamp(i.uv * depth_dim, vec2<f32>(0.0), depth_dim - vec2<f32>(1.0)));
+    let d = textureLoad(src_depth, dcoord, 0);
+
+    let rdim = vec2<f32>(textureDimensions(src_raster));
+    let rcoord = vec2<i32>(clamp(i.uv * rdim, vec2<f32>(0.0), rdim - vec2<f32>(1.0)));
+    let raster_rgb = textureLoad(src_raster, rcoord, 0).rgb;
+
+    // Sky pixels pass through 100% untouched so clouds never ghost and rooftop
+    // GI never bleeds onto sky in DLSS RR.
+    var out: FOutPrimary;
     if (d <= 1e-6) {
         out.color = vec4<f32>(raster_rgb, 1.0);
         // Match NVIDIA's RR sample: sky is represented by FP16 max linear
@@ -328,15 +324,12 @@ fn eval_prep(i: VOut) -> FOut {
         let sky_peak = max(max(raster_rgb.r, raster_rgb.g), max(raster_rgb.b, 1e-7));
         let sky_diffuse = raster_rgb / (sky_peak + 1.0);
         out.diffuse_albedo = vec4<f32>(clamp(sky_diffuse, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
-        out.specular_albedo = vec4<f32>(0.0, 0.0, 0.0, 1.0);
-        out.hit_distance = 0.0;
-        out.motion = vec4<f32>(mv_px, 0.0, 0.0);
         return out;
     }
 
     // The ray grid is traced below render resolution. Sample its guides with
-    // the linear sampler so RR still receives render-resolution color, depth,
-    // motion and guides instead of a blocky nearest-magnified grid.
+    // the linear sampler so RR still receives render-resolution color, depth
+    // and guides instead of a blocky nearest-magnified grid.
     let c = textureSampleLevel(src_colour, lin_samp, i.uv, 0.0);
     let r = textureSampleLevel(src_reflection, lin_samp, i.uv, 0.0);
     let n = textureSampleLevel(src_normals, lin_samp, i.uv, 0.0);
@@ -365,16 +358,39 @@ fn eval_prep(i: VOut) -> FOut {
     // The raster RGB contains lighting and texture modulation; it is not a
     // material reflectance guide. Feeding it as albedo makes RR demodulate
     // dark terrain as if the material itself had almost zero reflectance.
-    // Use a neutral linear diffuse guide for opaque non-water surfaces until
-    // true per-pixel material reflectance is available. Water is specular-only.
     // Raywatcher stores primary-hit linear material reflectance in grid_albedo.
-    // Lit raster RGB is not a diffuse albedo guide.
+    // Lit raster RGB is not a diffuse albedo guide. Water is specular-only.
     let diffuse_guide = select(
         clamp(material.rgb, vec3<f32>(0.0), vec3<f32>(1.0)),
         vec3<f32>(0.0),
         is_water,
     );
     out.diffuse_albedo = vec4<f32>(diffuse_guide, 1.0);
+    return out;
+}
+
+// Secondary MRT pass: specular albedo, hit distance and motion vectors.
+// It skips the raster color load and the layered lighting math, which only
+// feed the primary color output.
+@fragment
+fn fs_secondary(i: VOut) -> FOutSecondary {
+    let depth_dim = vec2<f32>(textureDimensions(src_depth));
+    let input_dim = depth_dim;
+    let dcoord = vec2<i32>(clamp(i.uv * depth_dim, vec2<f32>(0.0), depth_dim - vec2<f32>(1.0)));
+    let d = textureLoad(src_depth, dcoord, 0);
+    let uv_c = (vec2<f32>(dcoord) + vec2<f32>(0.5)) / depth_dim;
+    let mv_px = pixel_motion(uv_c, d, dcoord, input_dim);
+    var out: FOutSecondary;
+    out.motion = vec4<f32>(mv_px, 0.0, 0.0);
+    if (d <= 1e-6) {
+        out.specular_albedo = vec4<f32>(0.0, 0.0, 0.0, 1.0);
+        out.hit_distance = 0.0;
+        return out;
+    }
+    let r = textureSampleLevel(src_reflection, lin_samp, i.uv, 0.0);
+    let n = textureSampleLevel(src_normals, lin_samp, i.uv, 0.0);
+    let material = textureSampleLevel(src_albedo, lin_samp, i.uv, 0.0);
+    let is_water = n.w <= 0.12;
     let spec_f0 = clamp(material.a, 0.0, 1.0);
     out.specular_albedo = vec4<f32>(spec_f0, spec_f0, spec_f0, 1.0);
     out.hit_distance = select(
@@ -382,28 +398,6 @@ fn eval_prep(i: VOut) -> FOut {
         r.a * max(prep_u.flags.w, 1e-3),
         is_water && prep_u.guide_flags.x > 0.5,
     );
-    out.motion = vec4<f32>(mv_px, 0.0, 0.0);
-    return out;
-}
-
-@fragment
-fn fs_primary(i: VOut) -> FOutPrimary {
-    let full = eval_prep(i);
-    var out: FOutPrimary;
-    out.color = full.color;
-    out.depth = full.depth;
-    out.normals = full.normals;
-    out.diffuse_albedo = full.diffuse_albedo;
-    return out;
-}
-
-@fragment
-fn fs_secondary(i: VOut) -> FOutSecondary {
-    let full = eval_prep(i);
-    var out: FOutSecondary;
-    out.specular_albedo = full.specular_albedo;
-    out.hit_distance = full.hit_distance;
-    out.motion = full.motion;
     return out;
 }
 "#;
@@ -1857,7 +1851,10 @@ mod dlss_rr {
                 if !crate::dlss::succeeded(result) {
                     continue;
                 }
-                if self.frame_index < 5 || inputs.reset {
+                // Only startup frames are validated. Reset frames (camera cuts) would
+                // otherwise stall the pipeline on a blocking GPU readback even though
+                // the feature is already proven.
+                if self.frame_index < 5 {
                     let output_written = self.verify_first_frame_output(device, queue)?;
                     readback_copy_source = true;
                     if !output_written {

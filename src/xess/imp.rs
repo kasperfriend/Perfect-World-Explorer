@@ -512,6 +512,8 @@ impl XessUpscaler {
         let params = FsrMvParams {
             inv_vp: inv_vp.to_cols_array_2d(),
             prev_vp: prev_vp.to_cols_array_2d(),
+            clip_to_prev: crate::reprojection::clip_to_prev_clip(*unjittered_vp, prev_vp)
+                .to_cols_array_2d(),
             render_size: [rw as f32, rh as f32],
             // See the FSR pass: on a reset frame the previous matrices
             // describe an unrelated view, so the vectors must be zero.

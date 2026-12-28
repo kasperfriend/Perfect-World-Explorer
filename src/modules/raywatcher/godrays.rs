@@ -931,8 +931,11 @@ mod gpu {
                 .previous_view_projection
                 .unwrap_or(unjittered_view_projection);
             let temporal = TemporalParams {
-                previous_vp_times_current_inverse: (previous_vp * frame.inv_view_projection)
-                    .to_cols_array_2d(),
+                previous_vp_times_current_inverse: crate::reprojection::clip_to_prev_clip(
+                    unjittered_view_projection,
+                    previous_vp,
+                )
+                .to_cols_array_2d(),
                 extents: [frame.extent.0, frame.extent.1, hw, hh],
                 flags: [
                     u32::from(history_valid),

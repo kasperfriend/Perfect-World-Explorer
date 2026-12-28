@@ -47,6 +47,8 @@ mod model_receiver_gpu;
 mod model_texture_gpu;
 #[path = "../render_scale.rs"]
 mod render_scale;
+#[path = "../reprojection.rs"]
+mod reprojection;
 #[path = "../smaa_gpu.rs"]
 mod smaa_gpu;
 mod view_settings {

@@ -377,9 +377,11 @@ impl DenoiseParams {
     ) -> Self {
         let history_valid = params.history_valid > 0 && prev_view_projection.is_some();
         let prev_vp = prev_view_projection.unwrap_or(unjittered_vp);
-        // The raster depth buffer was rendered with the current upscaler jitter.
-        // Reconstruct it with that exact inverse, then project into the previous
-        // frame's unjittered view-projection to remove jitter from history lookup.
+        // Motion vectors must not carry the frame jitter. Build the
+        // current-to-previous clip delta from the unjittered matrices in f64 so
+        // a still camera gives exact zero motion; an f32 product (or the
+        // jittered inverse) leaves sub-pixel residual motion that blurs static
+        // terrain and foliage as history accumulates.
         let current_inv = params.inv_view_projection;
         Self {
             extent: [
@@ -410,7 +412,8 @@ impl DenoiseParams {
             ],
             frame: [params.jitter.0, params.jitter.1, params.frame as f32, 0.],
             inv_view_projection: current_inv.to_cols_array_2d(),
-            prev_view_projection: (prev_vp * current_inv).to_cols_array_2d(),
+            prev_view_projection: crate::reprojection::clip_to_prev_clip(unjittered_vp, prev_vp)
+                .to_cols_array_2d(),
         }
     }
 }
@@ -6360,7 +6363,15 @@ impl RaywatcherGpu {
         };
         let history_valid = !reset && self.prev_view_projection.is_some();
         let prev_vp = self.prev_view_projection.unwrap_or(unjittered_vp);
-        let prev_vp_inv_vp = (prev_vp * unjittered_vp.inverse()).to_cols_array_2d();
+        // Exact f64 clip-space delta: with a still camera this is the exact
+        // identity, so DLSS RR receives zero motion vectors and its history
+        // does not smear while the view stands still.
+        let prev_vp_inv_vp = if reset || !history_valid {
+            glam::Mat4::IDENTITY
+        } else {
+            crate::reprojection::clip_to_prev_clip(unjittered_vp, prev_vp)
+        }
+        .to_cols_array_2d();
         let inputs = super::reconstruct::DlssRrInputs {
             reflections_enabled,
             grid_colour: &self.grid.colour_view,
@@ -8158,9 +8169,22 @@ mod reflection_sampling_regression_tests {
     }
 
     #[test]
-    fn temporal_reprojection_reconstructs_from_the_jittered_depth_matrix() {
-        assert!(GPU_SOURCE.contains("let current_inv = params.inv_view_projection;"));
-        assert!(GPU_SOURCE.contains("(prev_vp * current_inv).to_cols_array_2d()"));
+    fn temporal_reprojection_uses_an_f64_clip_delta() {
+        // Exclude the test modules: this assertion's own search strings would
+        // otherwise match inside the test source.
+        let production_source = GPU_SOURCE
+            .split("#[cfg(test)]")
+            .next()
+            .unwrap_or(GPU_SOURCE);
+        assert!(production_source.contains("let current_inv = params.inv_view_projection;"));
+        assert!(!production_source.contains("(prev_vp * current_inv).to_cols_array_2d()"));
+        // Both the in-house denoiser and DLSS RR prep consume the f64 delta.
+        assert!(
+            production_source
+                .matches("clip_to_prev_clip(unjittered_vp, prev_vp)")
+                .count()
+                >= 2
+        );
     }
 
     #[test]
