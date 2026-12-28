@@ -4045,6 +4045,88 @@ pub struct SceneBuffers {
 }
 
 impl SceneBuffers {
+    /// Update a resident scene snapshot without reallocating GPU storage when
+    /// the new payload fits the existing buffer capacities. Queue writes are
+    /// ordered after already-submitted frames, so in-flight readers finish
+    /// before the replacement bytes become visible to subsequent submissions.
+    fn update(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        scene: Arc<super::bvh::SceneGeometry>,
+    ) {
+        let dummy_tri = [<RayTriangle as bytemuck::Zeroable>::zeroed()];
+        let dummy_node = [<BvhNode as bytemuck::Zeroable>::zeroed()];
+        let dummy_ord = [0u32];
+        let dummy_mat = [<RayMaterial as bytemuck::Zeroable>::zeroed()];
+        let dxr_only = !scene.triangles.is_empty() && scene.nodes.is_empty();
+        let tri_slice = if scene.triangles.is_empty() || dxr_only {
+            &dummy_tri[..]
+        } else {
+            &scene.triangles[..]
+        };
+        let node_slice = if scene.nodes.is_empty() {
+            &dummy_node[..]
+        } else {
+            &scene.nodes[..]
+        };
+        let ord_slice = if scene.order.is_empty() {
+            &dummy_ord[..]
+        } else {
+            &scene.order[..]
+        };
+        let mat_slice = if scene.materials.is_empty() || dxr_only {
+            &dummy_mat[..]
+        } else {
+            &scene.materials[..]
+        };
+
+        Self::write_or_grow(device, queue, &mut self.triangles, "raywatcher triangles", tri_slice);
+        Self::write_or_grow(device, queue, &mut self.nodes, "raywatcher bvh", node_slice);
+        Self::write_or_grow(device, queue, &mut self.order, "raywatcher order", ord_slice);
+        Self::write_or_grow(device, queue, &mut self.materials, "raywatcher materials", mat_slice);
+        self.counts = SceneCounts {
+            triangles: scene.triangles.len() as u32,
+            nodes: scene.nodes.len() as u32,
+            materials: scene.materials.len() as u32,
+            _pad: 0,
+        };
+        self.source = scene;
+    }
+
+    fn write_or_grow<T: bytemuck::Pod>(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        buffer: &mut crate::mem_stats::TrackedGpuBuffer,
+        label: &'static str,
+        values: &[T],
+    ) {
+        let bytes = bytemuck::cast_slice(values);
+        let required = bytes.len() as u64;
+        if buffer.size() >= required {
+            queue.write_buffer(buffer, 0, bytes);
+            return;
+        }
+
+        // Grow by 25% to absorb nearby resident-set changes without another
+        // allocation. Keep the requested size if the growth headroom would
+        // exceed the adapter's maximum storage-buffer size.
+        let max_size = device.limits().max_buffer_size;
+        let grown = required.saturating_add(required / 4);
+        let capacity = if grown <= max_size { grown } else { required };
+        let replacement = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some(label),
+            size: capacity.max(4),
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        queue.write_buffer(&replacement, 0, bytes);
+        *buffer = crate::mem_stats::TrackedGpuBuffer::new(
+            replacement,
+            crate::mem_stats::Category::Other,
+        );
+    }
+
     fn upload(device: &wgpu::Device, scene: Arc<super::bvh::SceneGeometry>) -> Self {
         // wgpu 0.19 rejects 0-byte storage buffers; substitute a 1-element dummy
         // buffer when a slice is empty while keeping `counts` at the real length.
@@ -4080,7 +4162,7 @@ impl SceneBuffers {
             device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("raywatcher triangles"),
                 contents: bytemuck::cast_slice(tri_slice),
-                usage: wgpu::BufferUsages::STORAGE,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
             }),
             crate::mem_stats::Category::Other,
         );
@@ -5615,14 +5697,19 @@ impl RaywatcherGpu {
 
     /// Replace the scene. Called when the resident terrain set, tree set or
     /// water areas change.
-    pub fn set_scene(&mut self, device: &wgpu::Device, scene: Arc<super::bvh::SceneGeometry>) {
+    pub fn set_scene(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        scene: Arc<super::bvh::SceneGeometry>,
+    ) {
         // Do not drop dxr_init: dropping the receiver does not stop its detached
         // worker, and the next frame would start another full acceleration-
         // structure build. Keep the sole worker and let poll_dxr_initialization
         // notice that its scene snapshot is stale, then rebuild the newest one.
         self.invalidate_canopy();
         self.scene_geom = scene.clone();
-        self.scene = SceneBuffers::upload(device, scene.clone());
+        self.scene.update(device, queue, scene.clone());
         // Keep the temporal reprojection state across scene swaps. The depth
         // validation rejects disoccluded pixels; camera cuts still reset history
         // through the explicit camera_jumped path.
