@@ -64,6 +64,35 @@ fn instance_proxy_triangle_budget(already_harvested: usize) -> usize {
         .min(MAX_INSTANCE_PROXY_TRIANGLES)
 }
 
+/// Conservative upper bound for the background builder's triangle allocation.
+/// Unlike a fixed half-million-entry reservation, this scales with the actual
+/// resident page/mesh inputs while still reserving every category's full quota
+/// before conversion starts (so the hot append loops do not repeatedly grow).
+fn scene_triangle_capacity_hint(
+    real_mesh_triangles: usize,
+    page_candidates: usize,
+    page_budget: usize,
+    has_terrain: bool,
+    has_instances: bool,
+) -> usize {
+    let page_triangles = page_candidates.min(page_budget);
+    let terrain_triangles = if has_terrain {
+        MAX_TERRAIN_OCCLUDER_TRIANGLES
+    } else {
+        0
+    };
+    let proxy_triangles = if has_instances {
+        MAX_INSTANCE_PROXY_TRIANGLES
+    } else {
+        0
+    };
+    real_mesh_triangles
+        .saturating_add(page_triangles)
+        .saturating_add(terrain_triangles)
+        .saturating_add(proxy_triangles)
+        .min(MAX_SCENE_TRIANGLES)
+}
+
 /// Alpha-cutout and blended cards are useful secondary occluders, but solid
 /// page faces must claim the finite page budget first so a dense canopy cannot
 /// remove the building behind it from the shared shaft BVH.
@@ -571,8 +600,21 @@ impl Harvester {
                 if worker_cancel.load(Ordering::Relaxed) {
                     return;
                 }
-                // Boost #18: Pre-allocate triangle/material storage to avoid multi-MB Vec reallocations.
-                let mut triangles = Vec::with_capacity(512_000);
+                // Reserve the bounded amount this resident set can actually
+                // contribute. The old fixed 512k reservation allocated ~32 MB
+                // even for small scenes; page/terrain/proxy quotas provide a
+                // conservative upper bound without sacrificing append efficiency.
+                let page_candidate_triangles = page_tris
+                    .iter()
+                    .fold(0usize, |total, page| total.saturating_add(page.len()));
+                let triangle_capacity = scene_triangle_capacity_hint(
+                    real_meshes.len(),
+                    page_candidate_triangles,
+                    page_tri_budget,
+                    ground.is_some(),
+                    !instances.is_empty(),
+                );
+                let mut triangles = Vec::with_capacity(triangle_capacity);
                 let mut materials = Vec::with_capacity(2048);
                 let mut terrain_lod_tris = [0usize; 4];
 
