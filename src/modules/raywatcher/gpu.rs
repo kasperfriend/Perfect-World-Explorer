@@ -7510,6 +7510,25 @@ mod canopy_lifecycle_tests {
 }
 
 #[cfg(test)]
+mod software_trace_startup_policy_tests {
+    #[test]
+    fn expensive_software_trace_pso_is_deferred_from_hardware_prewarm() {
+        let source = include_str!("gpu.rs");
+        let build = source
+            .split("pub(crate) fn build(device: &wgpu::Device, use_spirv_cache: bool)")
+            .nth(1)
+            .expect("pipeline bundle builder")
+            .split("fn software_trace_pipeline(")
+            .next()
+            .expect("lazy software trace pipeline method");
+        assert!(!build.contains("RAY_SHADER"));
+        assert!(!build.contains("label: Some(\"raywatcher trace\")"));
+        assert!(source.contains("trace: std::sync::Mutex::new(None)"));
+        assert!(source.contains("fn software_trace_pipeline("));
+    }
+}
+
+#[cfg(test)]
 mod software_bvh_stack_tests {
     use super::*;
 
