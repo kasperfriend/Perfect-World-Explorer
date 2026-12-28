@@ -7205,6 +7205,7 @@ impl Renderer {
                     return false;
                 };
                 let worker_device = std::sync::Arc::clone(&self.device);
+                let worker_shared = std::sync::Arc::clone(&self.shared);
                 let worker_scene = scene.clone();
                 let worker_extent = depth_extent;
                 let worker_grid = plan.grid;
@@ -7290,6 +7291,11 @@ impl Renderer {
                             if worker_hardware {
                                 gpu.initialize_hardware();
                             }
+                            *worker_shared
+                                .raywatcher_pipelines
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+                                Some(std::sync::Arc::clone(&active_pipelines));
                             (gpu, active_pipelines)
                         }))
                         .map_err(|payload| {
