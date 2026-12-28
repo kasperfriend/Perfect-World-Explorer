@@ -3327,8 +3327,12 @@ pub(crate) struct Pipelines {
     /// normal hardware-DXR startup/prewarm path.
     trace: std::sync::Mutex<Option<wgpu::ComputePipeline>>,
     trace_pipeline_layout: wgpu::PipelineLayout,
-    temporal: wgpu::ComputePipeline,
-    atrous: wgpu::ComputePipeline,
+    /// The in-house denoiser is bypassed when DLSS RR succeeds; build it only
+    /// if that fallback or the non-RR reconstruction mode is actually selected.
+    denoise: std::sync::Mutex<
+        Option<(wgpu::ComputePipeline, wgpu::ComputePipeline)>,
+    >,
+    denoise_pipeline_layout: wgpu::PipelineLayout,
     trace_layout: wgpu::BindGroupLayout,
     screen_raster_layout: wgpu::BindGroupLayout,
     screen_raster_copy_layout: wgpu::BindGroupLayout,
@@ -3393,7 +3397,6 @@ impl Pipelines {
         if use_spirv_cache {
             let mut all_shaders = vec![
                 ("raywatcher gbuf prep", GBUF_PREP_SHADER),
-                ("raywatcher denoise", DENOISE_SHADER),
                 (
                     "raywatcher full-resolution raster copy",
                     SCREEN_RASTER_COPY_SHADER,
@@ -3460,8 +3463,6 @@ impl Pipelines {
             compilation_options: Default::default(),
             cache: pipeline_cache.as_ref(),
         });
-        let denoise_module =
-            create_camera_space_shader_module("raywatcher denoise", DENOISE_SHADER);
         let screen_raster_copy_module = create_camera_space_shader_module(
             "raywatcher full-resolution raster copy",
             SCREEN_RASTER_COPY_SHADER,
@@ -3617,44 +3618,18 @@ impl Pipelines {
             bind_group_layouts: &[Some(&denoise_layout)],
             immediate_size: 0,
         });
-        // The software BVH trace shader is substantially more expensive to
-        // compile than the rest of Raywatcher and is not used on a working DXR
-        // adapter. Defer its module + PSO until hardware tracing actually falls
-        // back to Software; keep the two denoiser PSOs in the startup bundle.
-        let (temporal, atrous) = std::thread::scope(|scope| {
-            let temporal_handle = scope.spawn(|| {
-                device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                    label: Some("raywatcher temporal"),
-                    layout: Some(&denoise_pipeline),
-                    module: &denoise_module,
-                    entry_point: Some("temporal_pass"),
-                    compilation_options: Default::default(),
-                    cache: pipeline_cache.as_ref(),
-                })
-            });
-            let atrous = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                label: Some("raywatcher atrous"),
-                layout: Some(&denoise_pipeline),
-                module: &denoise_module,
-                entry_point: Some("atrous_pass"),
-                compilation_options: Default::default(),
-                cache: pipeline_cache.as_ref(),
-            });
-            (
-                temporal_handle
-                    .join()
-                    .expect("temporal pipeline worker panicked"),
-                atrous,
-            )
-        });
+        // Both expensive fallback paths are lazy: the software BVH trace is
+        // unused on a working DXR adapter, and the in-house denoiser is bypassed
+        // on successful DLSS RR frames. Their shader modules and PSOs are built
+        // only if the selected runtime path actually needs them.
         super::shader_cache::save_pipeline_cache(pipeline_cache.as_ref());
         Self {
             gbuf_prep,
             gbuf_prep_layout,
             trace: std::sync::Mutex::new(None),
             trace_pipeline_layout: trace_pipeline,
-            temporal,
-            atrous,
+            denoise: std::sync::Mutex::new(None),
+            denoise_pipeline_layout: denoise_pipeline,
             trace_layout,
             screen_raster_layout,
             screen_raster_copy_layout,
@@ -3780,6 +3755,72 @@ impl Pipelines {
             #[cfg(windows)]
             dlss_rr_prep: Arc::new(super::reconstruct::DlssRrPrepPipelines::new(device)),
         }
+    }
+
+    /// Return the cached in-house temporal/à-trous PSOs, compiling them only
+    /// when the in-house denoiser is actually selected (DLSS RR bypasses it).
+    fn denoise_pipelines(
+        &self,
+        device: &wgpu::Device,
+    ) -> Result<(wgpu::ComputePipeline, wgpu::ComputePipeline), String> {
+        let mut cached = self
+            .denoise
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some((temporal, atrous)) = cached.as_ref() {
+            return Ok((temporal.clone(), atrous.clone()));
+        }
+
+        let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let module = super::shader_cache::create_wgsl_shader_module(
+            device,
+            "raywatcher denoise",
+            DENOISE_SHADER,
+        );
+        let pipeline_cache = super::shader_cache::pipeline_cache(device);
+        let (temporal, atrous) = std::thread::scope(|scope| {
+            let temporal_handle = scope.spawn(|| {
+                device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                    label: Some("raywatcher temporal"),
+                    layout: Some(&self.denoise_pipeline_layout),
+                    module: &module,
+                    entry_point: Some("temporal_pass"),
+                    compilation_options: Default::default(),
+                    cache: pipeline_cache.as_ref(),
+                })
+            });
+            let atrous = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some("raywatcher atrous"),
+                layout: Some(&self.denoise_pipeline_layout),
+                module: &module,
+                entry_point: Some("atrous_pass"),
+                compilation_options: Default::default(),
+                cache: pipeline_cache.as_ref(),
+            });
+            (
+                temporal_handle
+                    .join()
+                    .expect("temporal pipeline worker panicked"),
+                atrous,
+            )
+        });
+        let poll_error = device
+            .poll(wgpu::PollType::Wait {
+                submission_index: None,
+                timeout: None,
+            })
+            .err();
+        let validation_error = pollster::block_on(scope.pop());
+        if let Some(error) = validation_error {
+            return Err(format!("pipeline validation failed: {error}"));
+        }
+        if let Some(error) = poll_error {
+            return Err(format!("GPU poll failed: {error}"));
+        }
+        super::shader_cache::save_pipeline_cache(pipeline_cache.as_ref());
+        eprintln!("[Raywatcher] in-house denoiser pipelines compiled on demand");
+        *cached = Some((temporal.clone(), atrous.clone()));
+        Ok((temporal, atrous))
     }
 
     /// Return the cached software-BVH trace PSO, compiling it only if DXR
@@ -6056,6 +6097,7 @@ impl RaywatcherGpu {
 
         if !skip_inhouse {
             self.record_denoise(
+                device,
                 queue,
                 encoder,
                 params,
@@ -6177,6 +6219,7 @@ impl RaywatcherGpu {
     /// Record the in-house temporal + à-trous denoiser passes.
     pub fn record_denoise(
         &mut self,
+        device: &wgpu::Device,
         queue: &wgpu::Queue,
         encoder: &mut wgpu::CommandEncoder,
         params: &FrameParams,
@@ -6186,6 +6229,14 @@ impl RaywatcherGpu {
         unjittered_vp: glam::Mat4,
         has_object_mv: bool,
     ) {
+        let (temporal_pipeline, atrous_pipeline) =
+            match self.pipelines.denoise_pipelines(device) {
+                Ok(pipelines) => pipelines,
+                Err(error) => {
+                    eprintln!("[Raywatcher] in-house denoiser could not be prepared: {error}");
+                    return;
+                }
+            };
         let (rw, rh) = self.render_extent;
         // Opt #15: Skip full-resolution RGBA16F motion-vector texture copy when no weather/object MVs exist.
         if has_object_mv {
@@ -6247,7 +6298,7 @@ impl RaywatcherGpu {
                 label: Some("raywatcher temporal"),
                 timestamp_writes: None,
             });
-            pass.set_pipeline(&self.pipelines.temporal);
+            pass.set_pipeline(&temporal_pipeline);
             pass.set_bind_group(0, &self.temporal_bind_group, &[]);
             pass.dispatch_workgroups(rw.div_ceil(8), rh.div_ceil(8), 1);
         }
@@ -6270,7 +6321,7 @@ impl RaywatcherGpu {
                 label: Some("raywatcher atrous"),
                 timestamp_writes: None,
             });
-            pass.set_pipeline(&self.pipelines.atrous);
+            pass.set_pipeline(&atrous_pipeline);
             pass.set_bind_group(0, &self.atrous_bind_groups[iteration as usize], &[]);
             pass.dispatch_workgroups(rw.div_ceil(8), rh.div_ceil(8), 1);
             drop(pass);
