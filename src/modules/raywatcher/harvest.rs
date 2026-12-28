@@ -770,12 +770,26 @@ impl Harvester {
                 let mut page_cache = page_geometry_cache.lock().unwrap_or_else(|p| p.into_inner());
                 let mut page_cache_hits = 0usize;
                 let mut page_cache_misses = 0usize;
+                // Bound the converted pages retained by this build as well as
+                // the persistent LRU. Evicted entries may still be referenced by
+                // this worker until its secondary-triangle pass completes.
+                let mut worker_cached_triangles = 0usize;
                 'pages: for (page_index, tris) in page_tris.iter().enumerate() {
                     if page_added >= eff_page_budget {
                         break;
                     }
-                    let (converted, hit) =
-                        page_cache.get_or_convert(std::sync::Arc::clone(tris));
+                    let (converted, hit) = if worker_cached_triangles
+                        .saturating_add(tris.len())
+                        <= MAX_CACHED_PAGE_GEOMETRY_TRIANGLES
+                    {
+                        let result = page_cache.get_or_convert(std::sync::Arc::clone(tris));
+                        if result.0.is_some() {
+                            worker_cached_triangles += tris.len();
+                        }
+                        result
+                    } else {
+                        (None, false)
+                    };
                     if hit {
                         page_cache_hits += 1;
                     } else if converted.is_some() {
