@@ -7427,6 +7427,7 @@ impl Renderer {
                     }
                     gpu.resize(&self.device, depth_extent, plan.grid);
                     let still_initializing = gpu.hardware_initializing();
+                    let hardware_ready = hardware_mode && gpu.can_trace_this_frame(true);
                     self.raywatcher_gpu = Some(gpu);
                     self.raywatcher_scene = Some(scene.clone());
                     self.raywatcher_gpu_init_failed = false;
@@ -7440,7 +7441,7 @@ impl Renderer {
                             0.85,
                             "Building DXR acceleration structures on the GPU".into(),
                         )));
-                    } else if hardware_mode && gpu.can_trace_this_frame(true) {
+                    } else if hardware_ready {
                         self.modules.raywatcher_mut().set_init_progress(Some((
                             1.0,
                             "Hardware ray tracing is ready".into(),
