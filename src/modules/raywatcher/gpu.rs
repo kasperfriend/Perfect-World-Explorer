@@ -4728,6 +4728,8 @@ impl RaywatcherGpu {
             &motion_coverage,
             &filter_colour,
             &filter_moments,
+            &history_colour,
+            &history_moments,
             &temporal_colour,
             &temporal_moments,
         );
@@ -5010,21 +5012,32 @@ impl RaywatcherGpu {
         motion_coverage: &wgpu::TextureView,
         colour: &[wgpu::TextureView; 2],
         moments: &[wgpu::TextureView; 2],
+        history_colour: &wgpu::TextureView,
+        history_moments: &wgpu::TextureView,
         temporal_colour: &wgpu::TextureView,
         temporal_moments: &wgpu::TextureView,
     ) -> Vec<wgpu::BindGroup> {
         let mut groups = Vec::new();
         for i in 0..MAX_PASSES {
-            // Post-temporal output lives in the "temporal" pair; pass 0 reads
-            // it and writes plane 0, pass 1 reads plane 0 and writes plane 1,
-            // pass 2 reads plane 1 and writes plane 0, and so on.
+            // Pass 0 reads post-temporal output and writes directly into
+            // the history pair. This is the same first-filter result that used
+            // to be copied into history after the dispatch, but avoids two
+            // full-resolution texture copies every frame. Pass 1 reads that
+            // history pair and writes plane 1; subsequent passes ping-pong.
             let (read_colour, read_moments) = if i == 0 {
                 (temporal_colour, temporal_moments)
+            } else if i == 1 {
+                (history_colour, history_moments)
             } else {
                 let index = (i - 1) % 2;
                 (&colour[index], &moments[index])
             };
-            let write = i % 2;
+            let (write_colour, write_moments) = if i == 0 {
+                (history_colour, history_moments)
+            } else {
+                let write = i % 2;
+                (&colour[write], &moments[write])
+            };
             groups.push(device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("raywatcher atrous"),
                 layout: &pipelines.denoise_layout,
@@ -5067,11 +5080,11 @@ impl RaywatcherGpu {
                     },
                     wgpu::BindGroupEntry {
                         binding: 9,
-                        resource: wgpu::BindingResource::TextureView(&colour[write]),
+                        resource: wgpu::BindingResource::TextureView(write_colour),
                     },
                     wgpu::BindGroupEntry {
                         binding: 10,
-                        resource: wgpu::BindingResource::TextureView(&moments[write]),
+                        resource: wgpu::BindingResource::TextureView(write_moments),
                     },
                     wgpu::BindGroupEntry {
                         binding: 11,
@@ -5182,6 +5195,8 @@ impl RaywatcherGpu {
                 &self.motion_coverage,
                 &self.filter_colour,
                 &self.filter_moments,
+                &self.history_colour,
+                &self.history_moments,
                 &self.temporal_colour,
                 &self.temporal_moments,
             );
@@ -5314,6 +5329,8 @@ impl RaywatcherGpu {
             &motion_coverage,
             &filter_colour,
             &filter_moments,
+            &history_colour,
+            &history_moments,
             &temporal_colour,
             &temporal_moments,
         );
@@ -6355,55 +6372,17 @@ impl RaywatcherGpu {
             pass.set_bind_group(0, &self.atrous_bind_groups[iteration as usize], &[]);
             pass.dispatch_workgroups(rw.div_ceil(8), rh.div_ceil(8), 1);
             drop(pass);
-            // Preserve iteration 0 as SVGF history before any later even
-            // iteration can overwrite ping-pong plane A.
-            if iteration == 0 {
-                encoder.copy_texture_to_texture(
-                    wgpu::TexelCopyTextureInfo {
-                        texture: &self.filter_colour_tex[0],
-                        mip_level: 0,
-                        origin: wgpu::Origin3d::ZERO,
-                        aspect: wgpu::TextureAspect::All,
-                    },
-                    wgpu::TexelCopyTextureInfo {
-                        texture: &self._history_colour_tex,
-                        mip_level: 0,
-                        origin: wgpu::Origin3d::ZERO,
-                        aspect: wgpu::TextureAspect::All,
-                    },
-                    wgpu::Extent3d {
-                        width: rw,
-                        height: rh,
-                        depth_or_array_layers: 1,
-                    },
-                );
-                encoder.copy_texture_to_texture(
-                    wgpu::TexelCopyTextureInfo {
-                        texture: &self.filter_moments_tex[0],
-                        mip_level: 0,
-                        origin: wgpu::Origin3d::ZERO,
-                        aspect: wgpu::TextureAspect::All,
-                    },
-                    wgpu::TexelCopyTextureInfo {
-                        texture: &self._history_moments_tex,
-                        mip_level: 0,
-                        origin: wgpu::Origin3d::ZERO,
-                        aspect: wgpu::TextureAspect::All,
-                    },
-                    wgpu::Extent3d {
-                        width: rw,
-                        height: rh,
-                        depth_or_array_layers: 1,
-                    },
-                );
-            }
-        }
-        let final_plane = ((iterations - 1) % 2) as usize;
+        let final_colour = if iterations == 1 {
+            // With one iteration the first pass writes directly to history.
+            &self._history_colour_tex
+        } else {
+            &self.filter_colour_tex[((iterations - 1) % 2) as usize]
+        };
         // Opt #16: Replace full-screen compose_pass compute shader (4 loads + 2 stores + barrier)
         // with a direct hardware DMA copy from the final à-trous plane to `self.output`.
         encoder.copy_texture_to_texture(
             wgpu::TexelCopyTextureInfo {
-                texture: &self.filter_colour_tex[final_plane],
+                texture: final_colour,
                 mip_level: 0,
                 origin: wgpu::Origin3d::ZERO,
                 aspect: wgpu::TextureAspect::All,
