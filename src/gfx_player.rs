@@ -2393,10 +2393,14 @@ fn advance_element(
         0.
     };
     if runtime.seeded != index as isize || runtime.play != play {
+        let looped = runtime.seeded >= 0 && runtime.play != play;
         runtime.seeded = index as isize;
         runtime.play = play;
         runtime.state = CtrlState::new();
         runtime.state.bind(key);
+        if looped && element.common.reset_loop_end {
+            reset_at_loop_end(&mut runtime.runtime);
+        }
     }
     // A keypoint's controllers run only on the *step* path, and the branch is
     // taken on the mode alone — `TickAnimation` reads `m_enumMode` once and
@@ -6870,7 +6874,9 @@ fn integrate(
         state.displacement += direction * step;
     }
     if particle.is_drag && particle.drag_power != 0. {
-        state.speed *= (-particle.drag_power.abs() * dt).exp();
+        let damping = (-particle.drag_power.abs() * dt).exp();
+        state.speed *= damping;
+        state.acc_speed *= damping;
     }
 }
 
@@ -13098,6 +13104,23 @@ mod tests {
             trail_quads(&mut player, 16.),
             3,
             "the ring survives the restart and the strip is still whole"
+        );
+    }
+
+    #[test]
+    fn reset_loop_end_empties_the_trail_ring_when_the_element_loops() {
+        let source =
+            trail(4, true, false, 100_000., 100.).replace("ResetLoopEnd: 0", "ResetLoopEnd: 1");
+        let mut player = build(&source);
+        for _ in 0..3 {
+            trail_quads(&mut player, 30.);
+        }
+        assert_eq!(player.quads().len(), 3, "the strip fills during play 0");
+        // Cross the 100 ms cycle boundary into play 1.
+        assert_eq!(
+            trail_quads(&mut player, 20.),
+            1,
+            "wrapping into play 1 resets the ring before laying the new frame's vertex"
         );
     }
 
