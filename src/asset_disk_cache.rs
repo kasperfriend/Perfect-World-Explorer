@@ -419,6 +419,57 @@ pub fn load_model(key: &str) -> Option<bmd::Model> {
     load_model_at(&cache_root(), key)
 }
 
+enum CacheWriteJob {
+    Model { key: String, model: bmd::Model },
+    Texture { key: String, texture: CachedTexture },
+}
+
+fn async_writer_tx() -> Option<&'static std::sync::mpsc::SyncSender<CacheWriteJob>> {
+    use std::sync::{mpsc, OnceLock};
+    static TX: OnceLock<Option<mpsc::SyncSender<CacheWriteJob>>> = OnceLock::new();
+    TX.get_or_init(|| {
+        if !enabled() {
+            return None;
+        }
+        let (tx, rx) = mpsc::sync_channel::<CacheWriteJob>(1024);
+        let root = cache_root();
+        let spawned = std::thread::Builder::new()
+            .name("asset-disk-cache-writer".into())
+            .spawn(move || {
+                for job in rx {
+                    match job {
+                        CacheWriteJob::Model { key, model } => {
+                            let _ = store_model_at(&root, &key, &model);
+                        }
+                        CacheWriteJob::Texture { key, texture } => {
+                            let _ = store_texture_at(&root, &key, &texture);
+                        }
+                    }
+                }
+            });
+        spawned.ok().map(|_| tx)
+    })
+    .as_ref()
+}
+
+/// Queue a BMD model write to the background writer thread without blocking
+/// PCK decompression, parsing, or atlas packing. Drops silently if the queue is
+/// saturated or the cache is disabled.
+pub fn store_model_async(key: String, model: bmd::Model) {
+    if let Some(tx) = async_writer_tx() {
+        let _ = tx.try_send(CacheWriteJob::Model { key, model });
+    }
+}
+
+/// Queue a decoded/BC texture write to the background writer thread without
+/// blocking asset loading.
+pub fn store_texture_async(key: String, texture: CachedTexture) {
+    if let Some(tx) = async_writer_tx() {
+        let _ = tx.try_send(CacheWriteJob::Texture { key, texture });
+    }
+}
+
+#[allow(dead_code)]
 pub fn store_model(key: &str, model: &bmd::Model) {
     if !enabled() {
         return;

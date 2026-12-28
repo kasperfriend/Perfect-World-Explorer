@@ -65,7 +65,7 @@ pub(crate) fn state_line(stats: ReadStats) -> String {
     if stats.active > 0 {
         return format!("DirectStorage read in progress ({} active)", stats.active);
     }
-    "DirectStorage ready; waiting for eligible archive reads (64 KiB+)".into()
+    "DirectStorage ready; waiting for eligible archive reads (16 KiB+)".into()
 }
 
 #[cfg(all(windows, pwe_directstorage))]

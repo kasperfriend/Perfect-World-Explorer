@@ -1157,9 +1157,9 @@ impl Page {
             let mut out = vec![0u8; nw * nh * 4];
             // Small reductions stay on this worker rather than starting a new
             // scoped team at every mip level and every page.
-            let threads = if nw * nh * 4 >= 2 * 1024 * 1024 {
-                // Keep per-page row teams bounded so the parallel page finalizer
-                // pool saturates all cores without 128-thread oversubscription.
+            let threads = if !serial_mip_gen_active() && nw * nh * 4 >= 2 * 1024 * 1024 {
+                // Keep per-page row teams bounded when running on a single thread;
+                // suppressed automatically inside the parallel page finalizer pool.
                 std::thread::available_parallelism()
                     .map(|n| n.get())
                     .unwrap_or(1)
@@ -1644,6 +1644,26 @@ fn send_message(tx: &SyncSender<Message>, message: Message, context: &str) -> bo
     }
 }
 
+std::thread_local! {
+    static SERIAL_MIP_GEN_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn serial_mip_gen_active() -> bool {
+    SERIAL_MIP_GEN_DEPTH.with(|d| d.get() > 0)
+}
+
+fn with_serial_mip_gen<T>(f: impl FnOnce() -> T) -> T {
+    SERIAL_MIP_GEN_DEPTH.with(|d| d.set(d.get() + 1));
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            SERIAL_MIP_GEN_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
+        }
+    }
+    let _reset = Reset;
+    f()
+}
+
 pub fn build<O: Into<Arc<[Ornament]>>>(
     element: PathBuf,
     ornaments: O,
@@ -1919,8 +1939,13 @@ fn run(
                 let Ok((seq, builder, processed)) = job else {
                     break;
                 };
-                let mut page = builder.page(processed);
-                if let Err(error) = page.prepare_compressed_atlas() {
+                let (mut page, bc_result) = with_serial_mip_gen(|| {
+                    let mut page = builder.page(processed);
+                    let bc_result =
+                        crate::scenery_bc::with_serial_encode(|| page.prepare_compressed_atlas());
+                    (page, bc_result)
+                });
+                if let Err(error) = bc_result {
                     eprintln!("Whole-world atlas BC compression unavailable; using RGBA8: {error}");
                 }
                 page.prepare_rt_triangles();

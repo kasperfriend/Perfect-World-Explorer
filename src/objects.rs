@@ -239,7 +239,7 @@ impl TextureCache {
 }
 
 /// Decoded scenery textures shared between map-specific Objects instances.
-const GLOBAL_TEXTURE_CACHE_BUDGET: usize = 192 * 1024 * 1024;
+const GLOBAL_TEXTURE_CACHE_BUDGET: usize = 384 * 1024 * 1024;
 static GLOBAL_TEXTURE_CACHE: std::sync::OnceLock<std::sync::Mutex<TextureCache>> =
     std::sync::OnceLock::new();
 
@@ -274,7 +274,7 @@ pub struct UnresolvedTexture {
 
 /// Process-wide bounded cache of immutable parsed scenery BMDs. A map change
 /// can reuse the same client-wide models without rereading or reparsing them.
-const PARSED_MODEL_CACHE_BUDGET: usize = 256 * 1024 * 1024;
+const PARSED_MODEL_CACHE_BUDGET: usize = 512 * 1024 * 1024;
 struct ParsedModelEntry {
     model: Arc<bmd::Model>,
     bytes: usize,
@@ -877,8 +877,12 @@ impl Objects {
                     for ((name, _), data) in batch.iter().zip(data_list) {
                         if let Ok(model) = bmd::Model::parse(&data) {
                             let key = format!("{namespace}|{name}");
-                            crate::asset_disk_cache::store_model(&key, &model);
-                            parsed_model_cache_insert(key, Arc::new(model));
+                            let model = Arc::new(model);
+                            crate::asset_disk_cache::store_model_async(
+                                key.clone(),
+                                (*model).clone(),
+                            );
+                            parsed_model_cache_insert(key, model);
                         }
                     }
                 }
@@ -1038,7 +1042,10 @@ impl Objects {
                             let model = Arc::new(model);
                             if let Some(namespace) = self.model_cache_namespace.as_deref() {
                                 let key = format!("{namespace}|{name}");
-                                crate::asset_disk_cache::store_model(&key, &model);
+                                crate::asset_disk_cache::store_model_async(
+                                    key.clone(),
+                                    (*model).clone(),
+                                );
                                 parsed_model_cache_insert(key, Arc::clone(&model));
                             }
                             self.models.insert(name, model);
@@ -1181,11 +1188,12 @@ impl Objects {
                                                 }
                                             }
                                         }
-                                        for (mount, archive_jobs) in
-                                            [(0usize, lit_jobs), (1usize, tex_jobs)]
-                                        {
+                                        let decode_mount = |mount: usize,
+                                                            archive_jobs: Vec<(String, pck::Entry)>|
+                                         -> Vec<(String, Result<Texture, String>)> {
+                                            let mut mount_out = Vec::with_capacity(archive_jobs.len());
                                             if archive_jobs.is_empty() {
-                                                continue;
+                                                return mount_out;
                                             }
                                             let (parts, layout) = if mount == 0 {
                                                 (lit_parts.as_ref(), lit_layout.as_ref())
@@ -1200,14 +1208,14 @@ impl Objects {
                                                     "building.pck"
                                                 };
                                                 for (key, _) in archive_jobs {
-                                                    out.push((
+                                                    mount_out.push((
                                                         key,
                                                         Err(format!(
                                                             "scenery archive {archive} layout missing"
                                                         )),
                                                     ));
                                                 }
-                                                continue;
+                                                return mount_out;
                                             };
                                             let read = {
                                                 let entries: Vec<&pck::Entry> = archive_jobs
@@ -1221,7 +1229,7 @@ impl Objects {
                                                     for ((key, _), data) in
                                                         archive_jobs.into_iter().zip(bytes)
                                                     {
-                                                        out.push((
+                                                        mount_out.push((
                                                             key.clone(),
                                                             decode_texture_bytes(&key, &data),
                                                         ));
@@ -1230,7 +1238,7 @@ impl Objects {
                                                 Err(error) => {
                                                     let error = error.to_string();
                                                     for (key, _) in archive_jobs {
-                                                        out.push((
+                                                        mount_out.push((
                                                             key,
                                                             Err(format!(
                                                                 "archive read failed: {error}"
@@ -1239,6 +1247,20 @@ impl Objects {
                                                     }
                                                 }
                                             }
+                                            mount_out
+                                        };
+                                        if !lit_jobs.is_empty() && !tex_jobs.is_empty() {
+                                            let (lit_out, tex_out) = std::thread::scope(|ms| {
+                                                let tex_handle = ms.spawn(|| decode_mount(1, tex_jobs));
+                                                let lit_out = decode_mount(0, lit_jobs);
+                                                let tex_out = tex_handle.join().unwrap_or_default();
+                                                (lit_out, tex_out)
+                                            });
+                                            out.extend(lit_out);
+                                            out.extend(tex_out);
+                                        } else {
+                                            out.extend(decode_mount(0, lit_jobs));
+                                            out.extend(decode_mount(1, tex_jobs));
                                         }
                                         for job in jobs_batch {
                                             if let ResolvedJob::Disk { key, path } = job {
@@ -1271,6 +1293,17 @@ impl Objects {
                         Ok(texture) => {
                             let texture = Arc::new(texture);
                             if let Some(global_key) = self.global_texture_key(&key) {
+                                crate::asset_disk_cache::store_texture_async(
+                                    global_key.clone(),
+                                    crate::asset_disk_cache::CachedTexture {
+                                        width: texture.width as u32,
+                                        height: texture.height as u32,
+                                        mip_count: 1,
+                                        format:
+                                            crate::asset_disk_cache::TexturePayloadFormat::Rgba8,
+                                        bytes: texture.rgba.clone(),
+                                    },
+                                );
                                 global_texture_insert(global_key, Arc::clone(&texture));
                             }
                             self.cache.store_shared(key, texture);
@@ -1320,6 +1353,23 @@ impl Objects {
             if let Some(global_key) = self.global_texture_key(&key) {
                 if let Some(texture) = global_texture_get(&global_key) {
                     self.cache.store_shared(key.clone(), texture);
+                } else if let Some(cached) = crate::asset_disk_cache::load_texture(&global_key) {
+                    if matches!(
+                        cached.format,
+                        crate::asset_disk_cache::TexturePayloadFormat::Rgba8
+                    ) && cached.bytes.len()
+                        == (cached.width as usize)
+                            .saturating_mul(cached.height as usize)
+                            .saturating_mul(4)
+                    {
+                        let tex = Arc::new(Texture {
+                            width: cached.width as usize,
+                            height: cached.height as usize,
+                            rgba: cached.bytes,
+                        });
+                        global_texture_insert(global_key, Arc::clone(&tex));
+                        self.cache.store_shared(key.clone(), tex);
+                    }
                 }
             }
         }

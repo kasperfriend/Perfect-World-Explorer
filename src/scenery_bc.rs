@@ -297,7 +297,7 @@ fn encode_level_pair(width: u32, height: u32, rgba: &[u8]) -> Result<(Vec<u8>, V
     let row_bytes_bc3 = blocks_x * AtlasFormat::Bc3.bytes_per_block();
     let mut bc1 = vec![0u8; row_bytes_bc1 * blocks_y];
     let mut bc3 = vec![0u8; row_bytes_bc3 * blocks_y];
-    let workers = if blocks_y < 16 {
+    let workers = if serial_encode_active() || blocks_y < 16 {
         1
     } else {
         std::thread::available_parallelism()
@@ -374,7 +374,7 @@ fn encode_level(
     let block_bytes = format.bytes_per_block();
     let row_bytes = blocks_x * block_bytes;
     let mut output = vec![0u8; row_bytes * blocks_y];
-    let workers = if blocks_y < 16 {
+    let workers = if serial_encode_active() || blocks_y < 16 {
         1
     } else {
         // Bounded per-level team avoids oversubscription under the ordered
@@ -433,6 +433,28 @@ pub fn choose_format(levels: &[(u32, u32, &[u8])]) -> Result<AtlasFormat, String
     }
     Ok(AtlasFormat::Bc1)
 }
+std::thread_local! {
+    static SERIAL_ENCODE_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn serial_encode_active() -> bool {
+    SERIAL_ENCODE_DEPTH.with(|d| d.get() > 0)
+}
+
+/// Run `f` with nested BC row-team spawning suppressed so outer parallel page
+/// finalizer pools saturate cores cleanly without L3 thrashing.
+pub fn with_serial_encode<T>(f: impl FnOnce() -> T) -> T {
+    SERIAL_ENCODE_DEPTH.with(|d| d.set(d.get() + 1));
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            SERIAL_ENCODE_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
+        }
+    }
+    let _reset = Reset;
+    f()
+}
+
 pub fn encode_levels(levels: &[(u32, u32, &[u8])]) -> Result<CompressedAtlas, String> {
     let format = choose_format(levels)?;
     let mut encoded = Vec::with_capacity(levels.len());
