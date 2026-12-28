@@ -14,7 +14,7 @@
 using DStorageGetFactoryFn = HRESULT(WINAPI*)(REFIID, void**);
 
 namespace {
-constexpr unsigned int PWE_TARGET_QUEUE_CAPACITY = 1024;
+constexpr unsigned int PWE_TARGET_QUEUE_CAPACITY = 256;
 constexpr unsigned int PWE_MAX_CACHED_FILES = 64;
 
 SRWLOCK g_factory_lock = SRWLOCK_INIT;
@@ -48,7 +48,7 @@ bool ensure_gpu_queue(IDStorageFactory* factory) {
     DSTORAGE_QUEUE_DESC desc{};
     desc.SourceType = DSTORAGE_REQUEST_SOURCE_FILE;
     desc.Capacity = static_cast<UINT16>(chosen_queue_capacity());
-    desc.Priority = DSTORAGE_PRIORITY_HIGH;
+    desc.Priority = DSTORAGE_PRIORITY_NORMAL;
     desc.Device = g_d3d12_device;
     desc.Name = "Perfect World Explorer GPU decompression queue";
     if (FAILED(factory->CreateQueue(&desc, __uuidof(IDStorageQueue1),
@@ -164,7 +164,7 @@ struct ThreadQueue {
         DSTORAGE_QUEUE_DESC desc{};
         desc.SourceType = DSTORAGE_REQUEST_SOURCE_FILE;
         desc.Capacity = static_cast<UINT16>(capacity);
-        desc.Priority = DSTORAGE_PRIORITY_HIGH;
+        desc.Priority = DSTORAGE_PRIORITY_NORMAL;
         desc.Name = "Perfect World Explorer CPU reads";
         // A null device selects the DirectStorage system-memory destination queue.
         if (FAILED(factory->CreateQueue(&desc, __uuidof(IDStorageQueue1),

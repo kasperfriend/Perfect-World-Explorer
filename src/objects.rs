@@ -718,9 +718,9 @@ fn asset_worker_count(tasks: usize) -> usize {
         .unwrap_or(available.saturating_sub(1).clamp(1, 16));
     #[cfg(windows)]
     let configured = if pck::direct_storage::compiled_in() {
-        // Persistent cached IDStorageFile* handles and 1024-deep per-thread queues
-        // safely overlap more cores without OpenFile/Release contention.
-        configured.min(12)
+        // Keep concurrent DirectStorage TLS queues bounded to avoid runtime
+        // contention and loader-lock pressure on short-lived worker threads.
+        configured.min(4)
     } else {
         configured
     };

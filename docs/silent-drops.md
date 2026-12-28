@@ -39,9 +39,9 @@ Every place a loader can lose a value without saying so, classified. Generated b
 | `src/client_detect.rs` | 1536 | `ok-question` | **probe** | `bytes.get(offset..offset + 2)?.try_into().ok()?,` |
 | `src/client_detect.rs` | 1685 | `ok-question` | **probe** | `let declared = u32::from_le_bytes(prefix[4..8].try_into().ok()?) as u64;` |
 | `src/client_detect.rs` | 1834 | `ok-question` | **probe** | `let declared = u64::from(u32::from_le_bytes(prefix[4..8].try_into().ok()?));` |
-| `src/direct_storage.rs` | 319 | `let-underscore` | **unreachable** | `let _ = device;` |
-| `src/direct_storage.rs` | 402 | `let-underscore` | **unreachable** | `let _ = (file, requests);` |
-| `src/direct_storage.rs` | 434 | `let-underscore` | **unreachable** | `let _ = (` |
+| `src/direct_storage.rs` | 327 | `let-underscore` | **unreachable** | `let _ = device;` |
+| `src/direct_storage.rs` | 410 | `let-underscore` | **unreachable** | `let _ = (file, requests);` |
+| `src/direct_storage.rs` | 442 | `let-underscore` | **unreachable** | `let _ = (` |
 | `src/dlss/loader.rs` | 1119 | `ok-question` | **probe** | `bytes.get(offset..offset + 2)?.try_into().ok()?,` |
 | `src/dlss/loader.rs` | 1124 | `ok-question` | **probe** | `bytes.get(offset..offset + 4)?.try_into().ok()?,` |
 | `src/gfx_decal_gpu.rs` | 217 | `else-continue` | **named** | `} else {` |

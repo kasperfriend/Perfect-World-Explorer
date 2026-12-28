@@ -267,10 +267,18 @@ mod enabled {
 pub fn read_ranges(file: &std::fs::File, ranges: &mut [(u64, &mut [u8])]) -> bool {
     #[cfg(pwe_directstorage)]
     {
+        static DISABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *DISABLED.get_or_init(|| {
+            std::env::var("PW_DISABLE_DIRECTSTORAGE")
+                .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+                .unwrap_or(false)
+        }) {
+            return false;
+        }
         if ranges.is_empty() {
             return false;
         }
-        if ranges.len() > 1024 {
+        if ranges.len() > 256 {
             return false;
         }
         let bytes = ranges.iter().map(|(_, output)| output.len() as u64).sum();
