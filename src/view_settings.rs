@@ -1978,14 +1978,14 @@ effect_shaft=up\neffect_distance=125.5\nlogging_mask=7\nlogging_dir=C:\\pwe-logs
 
     #[test]
     fn every_independent_post_effect_activates_the_renderer_chain() {
-        // bloom, sharpen, underwater and the scene-chain ramp each allocate the
-        // chain on their own; the screen-space fog diagnostic does not.
-        for bits in 0..16 {
+        // bloom, sharpen, underwater, display gamma and Photographer each
+        // allocate the chain on their own; the screen-space fog diagnostic does not.
+        for bits in 0..32 {
             let f = |i| bits & (1 << i) != 0;
-            assert_eq!(super::post_required(f(0), f(1), f(2), f(3)), bits != 0);
+            assert_eq!(super::post_required(f(0), f(1), f(2), f(3), f(4)), bits != 0);
         }
-        assert!(super::post_required(false, true, false, false));
-        assert!(!super::post_required(false, false, false, false));
+        assert!(super::post_required(false, true, false, false, false));
+        assert!(!super::post_required(false, false, false, false, false));
     }
     #[test]
     fn background_activity_defaults_to_full_and_round_trips() {
