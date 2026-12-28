@@ -3335,6 +3335,8 @@ pub(crate) struct Pipelines {
     blit_sampler: wgpu::Sampler,
     composite_module: wgpu::ShaderModule,
     composite_layout: wgpu::BindGroupLayout,
+    #[cfg(windows)]
+    dlss_rr_prep: Arc<super::reconstruct::DlssRrPrepPipelines>,
     // Device-specific PSOs belong to the long-lived bundle, not each scene
     // instance. Rebuilding RaywatcherGpu can now reuse the already-compiled
     // render pipelines instead of compiling the same format variants again.
@@ -3781,6 +3783,8 @@ impl Pipelines {
             }),
             blit_render_pipelines: std::sync::Mutex::new(Vec::new()),
             composite_render_pipelines: std::sync::Mutex::new(Vec::new()),
+            #[cfg(windows)]
+            dlss_rr_prep: Arc::new(super::reconstruct::DlssRrPrepPipelines::new(device)),
         }
     }
 
@@ -6334,6 +6338,7 @@ impl RaywatcherGpu {
                 sdk_dir,
                 self.render_extent,
                 display_extent,
+                Arc::clone(&self.pipelines.dlss_rr_prep),
             ) {
                 Ok(rr) => self.dlss_rr = Some(rr),
                 Err(err) => {
