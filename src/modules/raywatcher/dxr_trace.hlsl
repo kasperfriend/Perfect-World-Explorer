@@ -1627,65 +1627,10 @@ void trace_pass(uint3 id : SV_DispatchThreadID) {
         }
     }
 
-    // Sun/moon volumetric shafts are intentionally removed. Local point-light halos remain.
+    // Sun/moon volumetric shafts and point-light halo spheres are intentionally
+    // removed. Point-light illumination still comes from ReSTIR DI below and
+    // from the traced point-light reflections, so placed lights stay lit.
     float3 point_light_halos = float3(0.0, 0.0, 0.0);
-
-    // Enhancement #3: Subtle, smooth edge-free Volumetric Light Halos around world lanterns/portals
-    // (excludes camera light < 3.5u from eye and uses strictly zero-at-boundary cubic falloff).
-    if (bits_lighting && pl_count > 0u && dist > 3.0 && fog_t < 0.95) {
-        float dark_fog_w = max(0.45 * (1.0 - sun_strength), fog_t * 0.65);
-        if (dark_fog_w > 0.12) {
-            float max_h_t = min(dist, 85.0);
-            uint halo_cap = min(pl_count, 32u);
-            float3 halo_sum = float3(0.0, 0.0, 0.0);
-            float best_h_score = 0.0;
-            float3 best_h_pos = float3(0.0, 0.0, 0.0);
-            float3 best_h_col = float3(0.0, 0.0, 0.0);
-            for (uint hi = 0u; hi < halo_cap; hi = hi + 1u) {
-                float4 pr = params.point_lights_pos_rad[hi];
-                if (pr.w <= 1.5) {
-                    continue;
-                }
-                float3 to_l = pr.xyz - params.eye.xyz;
-                float l_dist2 = dot(to_l, to_l);
-                // Exclude camera light attached near the camera eye.
-                if (l_dist2 < 12.25) {
-                    continue;
-                }
-                float t_p = dot(to_l, view_dir);
-                if (t_p <= 2.5 || t_p >= max_h_t) {
-                    continue;
-                }
-                float d2 = max(l_dist2 - t_p * t_p, 0.0);
-                float r_h = clamp(pr.w * 0.10, 0.7, 3.2);
-                float r2_out = r_h * r_h * 4.0;
-                if (d2 >= r2_out) {
-                    continue;
-                }
-                float4 ci = params.point_lights_col_int[hi];
-                float u = saturate(d2 / max(r2_out, 0.25));
-                float w_edge = 1.0 - u;
-                float scatter = (w_edge * w_edge * w_edge) * exp(-u * 3.5) / (1.0 + t_p * 0.04);
-                float3 contrib = ci.rgb * (ci.w * scatter * 0.014);
-                float sc = luma(contrib);
-                if (sc > best_h_score) {
-                    best_h_score = sc;
-                    best_h_pos = params.eye.xyz + view_dir * t_p;
-                    best_h_col = contrib;
-                } else {
-                    halo_sum += contrib * 0.55;
-                }
-            }
-            if (best_h_score > 1e-4) {
-                float vis_h = 1.0;
-                if (bits_shadows && occluded_fast(params.eye.xyz, view_dir, 0.5, max(length(best_h_pos - params.eye.xyz) - 0.5, 0.6), opaque_offset, tri_count)) {
-                    vis_h = 0.0;
-                }
-                halo_sum += best_h_col * vis_h;
-            }
-            point_light_halos += min(halo_sum * dark_fog_w, float3(0.12, 0.12, 0.12));
-        }
-    }
 
     // Feature #5: ReSTIR DI (2-Reservoir Weighted Importance Resampling) across up to 128
     // scene point lights + luminous world effects (Archosaur ring beams, portals, lanterns).

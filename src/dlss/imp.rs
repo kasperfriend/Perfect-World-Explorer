@@ -281,6 +281,13 @@ impl DlssNatives {
     }
 }
 
+struct DlssMvBinding {
+    depth: wgpu::Texture,
+    object_mv: wgpu::TextureView,
+    object_coverage: wgpu::TextureView,
+    bind_group: wgpu::BindGroup,
+}
+
 pub struct DlssUpscaler {
     api: NgxApi,
     params: Box<NgxParams>,
@@ -299,6 +306,14 @@ pub struct DlssUpscaler {
     natives: DlssNatives,
     mv_pass: FsrMotionVectorPass,
     composite: FsrComposite,
+    /// Views of the internal motion/depth outputs, created once per session.
+    mv_view: wgpu::TextureView,
+    depth_out_view: wgpu::TextureView,
+    /// Cached motion-vector bind group, rebuilt only when an input view changes.
+    mv_binding: Option<DlssMvBinding>,
+    /// The first frame clears the imported MV targets so wgpu marks them
+    /// initialized; later frames overwrite every pixel and can load.
+    mv_targets_initialized: bool,
     frame_index: u64,
     phase_count: u64,
     current_jitter: (f32, f32),
@@ -606,6 +621,14 @@ impl DlssUpscaler {
         } else {
             params.resource_set_slot()
         };
+        let mv_view = natives
+            .mv
+            .texture
+            .create_view(&wgpu::TextureViewDescriptor::default());
+        let depth_out_view = natives
+            .depth
+            .texture
+            .create_view(&wgpu::TextureViewDescriptor::default());
         Ok(Self {
             api,
             params,
@@ -618,6 +641,10 @@ impl DlssUpscaler {
             natives,
             mv_pass,
             composite,
+            mv_view,
+            depth_out_view,
+            mv_binding: None,
+            mv_targets_initialized: false,
             frame_index: 0,
             phase_count,
             current_jitter: (0.0, 0.0),
@@ -732,61 +759,83 @@ impl DlssUpscaler {
             pad: 0,
         };
         queue.write_buffer(self.mv_pass.params_buffer(), 0, bytemuck::bytes_of(&params));
-        let depth_view = depth.create_view(&wgpu::TextureViewDescriptor {
-            aspect: wgpu::TextureAspect::All,
-            usage: None,
-            ..Default::default()
+        // The world colour and object-motion textures keep the same identity
+        // across frames; rebuild the bind group only when one of them changes.
+        let binding_stale = self.mv_binding.as_ref().is_none_or(|cached| {
+            cached.depth != *depth
+                || cached.object_mv != *object_mv
+                || cached.object_coverage != *object_coverage
         });
-        let mv_view = self
-            .natives
-            .mv
-            .texture
-            .create_view(&wgpu::TextureViewDescriptor::default());
-        let depth_out_view = self
-            .natives
-            .depth
-            .texture
-            .create_view(&wgpu::TextureViewDescriptor::default());
-        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("dlss motion vector bind group"),
-            layout: self.mv_pass.layout(),
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::TextureView(&depth_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: self.mv_pass.params_buffer().as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::TextureView(object_mv),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: wgpu::BindingResource::TextureView(object_coverage),
-                },
-            ],
-        });
+        if binding_stale {
+            let depth_view = depth.create_view(&wgpu::TextureViewDescriptor {
+                aspect: wgpu::TextureAspect::All,
+                usage: None,
+                ..Default::default()
+            });
+            let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("dlss motion vector bind group"),
+                layout: self.mv_pass.layout(),
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::TextureView(&depth_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: self.mv_pass.params_buffer().as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: wgpu::BindingResource::TextureView(object_mv),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: wgpu::BindingResource::TextureView(object_coverage),
+                    },
+                ],
+            });
+            self.mv_binding = Some(DlssMvBinding {
+                depth: depth.clone(),
+                object_mv: object_mv.clone(),
+                object_coverage: object_coverage.clone(),
+                bind_group,
+            });
+        }
+        let bind_group = &self
+            .mv_binding
+            .as_ref()
+            .expect("motion vector bind group just built")
+            .bind_group;
+        let clear_first = !self.mv_targets_initialized;
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("dlss motion vector pass"),
                 color_attachments: &[
                     Some(wgpu::RenderPassColorAttachment {
-                        view: &mv_view,
+                        view: &self.mv_view,
                         resolve_target: None,
                         ops: wgpu::Operations {
-                            load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                            // The fullscreen shader writes both targets for every
+                            // pixel; only the first frame needs a clear to mark
+                            // the imported textures initialized.
+                            load: if clear_first {
+                                wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT)
+                            } else {
+                                wgpu::LoadOp::Load
+                            },
                             store: wgpu::StoreOp::Store,
                         },
                         depth_slice: None,
                     }),
                     Some(wgpu::RenderPassColorAttachment {
-                        view: &depth_out_view,
+                        view: &self.depth_out_view,
                         resolve_target: None,
                         ops: wgpu::Operations {
-                            load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                            load: if clear_first {
+                                wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT)
+                            } else {
+                                wgpu::LoadOp::Load
+                            },
                             store: wgpu::StoreOp::Store,
                         },
                         depth_slice: None,
@@ -798,9 +847,10 @@ impl DlssUpscaler {
                 multiview_mask: None,
             });
             pass.set_pipeline(self.mv_pass.pipeline());
-            pass.set_bind_group(0, &bind_group, &[]);
+            pass.set_bind_group(0, bind_group, &[]);
             pass.draw(0..3, 0..1);
         }
+        self.mv_targets_initialized = true;
         queue.submit(Some(encoder.finish()));
 
         // --- Native DLSS step on the same queue.

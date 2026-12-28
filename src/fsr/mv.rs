@@ -166,6 +166,7 @@ struct VOut { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> };
 // rules for the sampler reads inside `sharpen_rgb`.
 @fragment fn fs(i: VOut) -> @location(0) vec4<f32> {
     let c_ = textureSample(frame, samp, i.uv).rgb;
+    if (sharpen.x <= 1e-6) { return vec4<f32>(c_, 1.0); }
     return vec4<f32>(sharpen_rgb(i.uv, c_, false), 1.0);
 }
 // The world is rendered into an sRGB target, so the bytes the upscaler reads -
@@ -177,6 +178,7 @@ struct VOut { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> };
 // exact original bytes.
 @fragment fn fs_decode(i: VOut) -> @location(0) vec4<f32> {
     let c_ = srgb_to_linear(textureSample(frame, samp, i.uv).rgb);
+    if (sharpen.x <= 1e-6) { return vec4<f32>(c_, 1.0); }
     return vec4<f32>(sharpen_rgb(i.uv, c_, true), 1.0);
 }
 "#;

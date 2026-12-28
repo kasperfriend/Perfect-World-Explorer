@@ -2095,64 +2095,12 @@ fn trace_pass(@builtin(global_invocation_id) id: vec3<u32>) {
         }
     }
 
-    // Sun/moon volumetric shafts are intentionally removed. Local point-light halos remain.
-    var point_light_halos = vec3<f32>(0.0);
+    // Sun/moon volumetric shafts and point-light halo spheres are intentionally
+    // removed. Point-light illumination still comes from ReSTIR DI below and
+    // from the traced point-light reflections, so placed lights stay lit.
+    let point_light_halos = vec3<f32>(0.0);
 
     // Enhancement #18: Water-to-Wall caustic indirect bounce onto bridges, piers & cliffs.
-    // Enhancement #3: Subtle, smooth edge-free Volumetric Light Halos (no camera-light orb, no balloon).
-    if (bits_lighting && pl_count > 0u && dist > 3.0 && fog_t < 0.95) {
-        let dark_fog_w = max(0.45 * (1.0 - sun_strength), fog_t * 0.65);
-        if (dark_fog_w > 0.12) {
-            let max_h_t = min(dist, 85.0);
-            let halo_cap = min(pl_count, 32u);
-            var halo_sum = vec3<f32>(0.0);
-            var best_h_score = 0.0;
-            var best_h_pos = vec3<f32>(0.0);
-            var best_h_col = vec3<f32>(0.0);
-            for (var hi = 0u; hi < halo_cap; hi = hi + 1u) {
-                let pr = params.point_lights_pos_rad[hi];
-                if (pr.w <= 1.5) {
-                    continue;
-                }
-                let to_l = pr.xyz - params.eye.xyz;
-                let l_dist2 = dot(to_l, to_l);
-                if (l_dist2 < 12.25) {
-                    continue;
-                }
-                let t_p = dot(to_l, view_dir);
-                if (t_p <= 2.5 || t_p >= max_h_t) {
-                    continue;
-                }
-                let d2 = max(l_dist2 - t_p * t_p, 0.0);
-                let r_h = clamp(pr.w * 0.10, 0.7, 3.2);
-                let r2_out = r_h * r_h * 4.0;
-                if (d2 >= r2_out) {
-                    continue;
-                }
-                let ci = params.point_lights_col_int[hi];
-                let u = clamp(d2 / max(r2_out, 0.25), 0.0, 1.0);
-                let w_edge = 1.0 - u;
-                let scatter = (w_edge * w_edge * w_edge) * exp(-u * 3.5) / (1.0 + t_p * 0.04);
-                let contrib = ci.rgb * (ci.w * scatter * 0.014);
-                let sc = luminance(contrib);
-                if (sc > best_h_score) {
-                    best_h_score = sc;
-                    best_h_pos = params.eye.xyz + view_dir * t_p;
-                    best_h_col = contrib;
-                } else {
-                    halo_sum = halo_sum + contrib * 0.55;
-                }
-            }
-            if (best_h_score > 1e-4) {
-                var vis_h = 1.0;
-                if (bits_shadows && occluded(params.eye.xyz, view_dir, 0.5, max(length(best_h_pos - params.eye.xyz) - 0.5, 0.6), state ^ 97u)) {
-                    vis_h = 0.0;
-                }
-                halo_sum = halo_sum + best_h_col * vis_h;
-            }
-            point_light_halos = point_light_halos + min(halo_sum * dark_fog_w, vec3<f32>(0.12));
-        }
-    }
 
     // Feature #5: ReSTIR DI (2-Reservoir RIS) across up to 128 point lights & world effects
     let debug_mode = u32(round(params.counts.w));
@@ -6868,6 +6816,7 @@ impl RaywatcherGpu {
         device: &wgpu::Device,
         encoder: &mut wgpu::CommandEncoder,
         source: &wgpu::Texture,
+        need_screen_raster: bool,
     ) {
         let fmt = source.format();
         let ext = (source.width().max(1), source.height().max(1));
@@ -6963,6 +6912,11 @@ impl RaywatcherGpu {
                     depth_or_array_layers: 1,
                 },
             );
+        }
+        // Only the reflection and GI paths sample the linear 1:1 screen raster;
+        // when both are off the full-resolution conversion pass is dead work.
+        if !need_screen_raster {
+            return;
         }
         if self.screen_raster_copy_bind_group.is_none() {
             let Some((_, _, _, raster_view, _)) = self.raster_copy.as_ref() else {
@@ -7259,7 +7213,9 @@ impl RaywatcherGpu {
                     view: destination,
                     resolve_target: None,
                     ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        // The fullscreen triangle writes every pixel, so the old
+                        // target contents need no clear pass.
+                        load: wgpu::LoadOp::Load,
                         store: wgpu::StoreOp::Store,
                     },
                     depth_slice: None,
@@ -7399,7 +7355,8 @@ impl RaywatcherGpu {
                     view: &dst_view,
                     resolve_target: None,
                     ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        // Fullscreen triangle: no clear needed before the draw.
+                        load: wgpu::LoadOp::Load,
                         store: wgpu::StoreOp::Store,
                     },
                     depth_slice: None,

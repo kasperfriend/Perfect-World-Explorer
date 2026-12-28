@@ -7201,7 +7201,12 @@ impl Renderer {
                 camera.active_fog(),
             );
         }
-        gpu.capture_raster(&self.device, encoder, destination);
+        gpu.capture_raster(
+            &self.device,
+            encoder,
+            destination,
+            plan.effects.reflections || plan.effects.global_illumination,
+        );
         // The G-buffer only needs planes that can contribute pixels in this view.
         // Filtering before the 16-plane cap prevents off-screen batches from
         // evicting a visible lake/river plane from the water classifier.
