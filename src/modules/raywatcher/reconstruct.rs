@@ -2231,6 +2231,12 @@ mod dlss_rr {
                 wgpu::TextureFormat::Rgba16Float,
                 sampled,
             );
+            let grid_position = texture(
+                &device,
+                "prep grid position",
+                wgpu::TextureFormat::Rgba32Float,
+                sampled,
+            );
             let depth = texture(
                 &device,
                 "prep depth",
@@ -2285,6 +2291,13 @@ mod dlss_rr {
                 &grid_albedo,
                 &rgba16([albedo_pixel; EXTENT as usize]),
                 32,
+            );
+            let grid_positions = [[0.0f32, 0.0, 0.0, 0.5]; (EXTENT * EXTENT) as usize];
+            upload(
+                &queue,
+                &grid_position,
+                bytemuck::cast_slice(&grid_positions),
+                EXTENT * 16,
             );
             upload(
                 &queue,
@@ -2418,6 +2431,12 @@ mod dlss_rr {
                         binding: 9,
                         resource: wgpu::BindingResource::TextureView(
                             &object_coverage.create_view(&Default::default()),
+                        ),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 10,
+                        resource: wgpu::BindingResource::TextureView(
+                            &grid_position.create_view(&Default::default()),
                         ),
                     },
                 ],
@@ -3060,6 +3079,9 @@ mod dlss_rr_guide_tests {
 
     #[test]
     fn rr_grid_guides_are_point_sampled_to_avoid_cross_surface_blur() {
+        assert!(PREP_SHADER.contains("depth_aware_grid_coord(i.uv, ray_distance)"));
+        assert!(PREP_SHADER.contains("candidate_distance - target_distance"));
+        assert!(PREP_SHADER.contains("let c = select(raw_c, vec4<f32>(0.0, 0.0, 0.0, 1.0), !ray_guide_valid && prep_u.flags.x > 0.5);"));
         assert!(PREP_SHADER.contains("let c = textureLoad(src_colour, grid_coord, 0);"));
         assert!(PREP_SHADER.contains("let r = textureLoad(src_reflection, grid_coord, 0);"));
         assert!(PREP_SHADER.contains("let n = textureLoad(src_normals, grid_coord, 0);"));
