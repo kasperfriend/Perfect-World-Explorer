@@ -5852,25 +5852,33 @@ impl RaywatcherGpu {
             return;
         }
         let (rw, rh) = self.render_extent;
-        encoder.copy_texture_to_texture(
-            wgpu::TexelCopyTextureInfo {
-                texture: depth,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::DepthOnly,
-            },
-            wgpu::TexelCopyTextureInfo {
-                texture: &self._depth_tex,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::DepthOnly,
-            },
-            wgpu::Extent3d {
-                width: rw,
-                height: rh,
-                depth_or_array_layers: 1,
-            },
-        );
+        let skip_inhouse =
+            plan.reconstruction == super::plan::RayReconstruction::DlssRayReconstruction;
+        // DLSS RR consumes the renderer's depth view directly. Keep the
+        // internal copy only for volumetrics or the in-house denoiser; if RR
+        // fails, record_denoise performs the deferred copy before fallback.
+        let depth_copied = settings.volumetrics_active() || !skip_inhouse;
+        if depth_copied {
+            encoder.copy_texture_to_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: depth,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::DepthOnly,
+                },
+                wgpu::TexelCopyTextureInfo {
+                    texture: &self._depth_tex,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::DepthOnly,
+                },
+                wgpu::Extent3d {
+                    width: rw,
+                    height: rh,
+                    depth_or_array_layers: 1,
+                },
+            );
+        }
 
         // A god-ray-only plan leaves the native raster scene intact and
         // skips the core path tracer entirely. It still prepares the shared
@@ -6117,9 +6125,6 @@ impl RaywatcherGpu {
         // false. This deliberately skips the local pass only while RR is
         // selected, avoiding a duplicate denoise on successful RR frames while
         // preserving same-frame fallback (including the first RR frame).
-        let skip_inhouse =
-            plan.reconstruction == super::plan::RayReconstruction::DlssRayReconstruction;
-
         let mut traced_hw = false;
 
         // Track the backend actually used for this frame, not the requested
@@ -6257,6 +6262,8 @@ impl RaywatcherGpu {
                 config,
                 motion,
                 motion_coverage,
+                depth,
+                depth_copied,
                 unjittered_vp,
                 has_object_mv,
             );
@@ -6379,6 +6386,8 @@ impl RaywatcherGpu {
         config: &DenoiseConfig,
         motion: &wgpu::Texture,
         motion_coverage: &wgpu::Texture,
+        depth: &wgpu::Texture,
+        depth_already_copied: bool,
         unjittered_vp: glam::Mat4,
         has_object_mv: bool,
     ) {
@@ -6391,6 +6400,27 @@ impl RaywatcherGpu {
                 }
             };
         let (rw, rh) = self.render_extent;
+        if !depth_already_copied {
+            encoder.copy_texture_to_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: depth,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::DepthOnly,
+                },
+                wgpu::TexelCopyTextureInfo {
+                    texture: &self._depth_tex,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::DepthOnly,
+                },
+                wgpu::Extent3d {
+                    width: rw,
+                    height: rh,
+                    depth_or_array_layers: 1,
+                },
+            );
+        }
         // Opt #15: Skip full-resolution RGBA16F motion-vector texture copy when no weather/object MVs exist.
         if has_object_mv {
             encoder.copy_texture_to_texture(
@@ -6527,6 +6557,7 @@ impl RaywatcherGpu {
         params: &FrameParams,
         motion: &wgpu::TextureView,
         motion_coverage: &wgpu::TextureView,
+        depth: &wgpu::TextureView,
         reset: bool,
         layered: bool,
         reflections_enabled: bool,
@@ -6608,7 +6639,7 @@ impl RaywatcherGpu {
             grid_reflection: &self.grid.reflection_view,
             grid_normals: &self.grid.normals_view,
             grid_albedo: &self.grid.albedo_view,
-            depth: &self.depth,
+            depth,
             raster: self.raster_copy.as_ref().map(|r| &r.3),
             layered,
             scene_albedo_gain: self.last_scene_albedo_gain,

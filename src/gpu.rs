@@ -8360,6 +8360,7 @@ impl Renderer {
                     &params,
                     &self.object_mv_view,
                     &self.object_coverage_view,
+                    &self.depth_view,
                     reset_history,
                     layered,
                     plan.effects.reflections,
@@ -8377,6 +8378,8 @@ impl Renderer {
                         &denoise,
                         &self.object_mv,
                         &self.object_coverage,
+                        &self.depth,
+                        settings.volumetrics_active(),
                         unjittered_vp,
                         has_object_motion,
                     );
