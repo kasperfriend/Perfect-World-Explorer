@@ -6957,11 +6957,6 @@ impl RaywatcherGpu {
             .iter()
             .any(|(format, _)| *format == target_format)
         {
-            let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some("raywatcher raster-copy blit"),
-                bind_group_layouts: &[Some(&self.pipelines.blit_layout)],
-                immediate_size: 0,
-            });
             let pipeline = self.pipelines.blit_render_pipeline(device, target_format);
             self.blit_pipeline.push((target_format, pipeline));
         }
@@ -8501,5 +8496,23 @@ mod persistent_shader_cache_tests {
                 });
             assert_eq!(words.first().copied(), Some(0x0723_0203), "{label}");
         }
+    }
+}
+
+#[cfg(test)]
+mod retained_render_pipeline_tests {
+    #[test]
+    fn blit_and_composite_format_variants_live_in_the_shared_device_bundle() {
+        let source = include_str!("gpu.rs");
+        assert!(source.contains(
+            "blit_render_pipelines: std::sync::Mutex<Vec<(wgpu::TextureFormat, wgpu::RenderPipeline)>>"
+        ));
+        assert!(source.contains(
+            "composite_render_pipelines: std::sync::Mutex<Vec<(wgpu::TextureFormat, wgpu::RenderPipeline)>>"
+        ));
+        assert!(source.contains("pipelines.blit_render_pipeline(device, COLOUR_FORMAT)"));
+        assert!(source.contains("pipelines.composite_render_pipeline(device, COLOUR_FORMAT)"));
+        assert!(source.contains("self.pipelines.blit_render_pipeline(device, target_format)"));
+        assert!(source.contains("self.pipelines.composite_render_pipeline(device, target_format)"));
     }
 }
