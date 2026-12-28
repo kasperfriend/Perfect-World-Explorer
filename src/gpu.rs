@@ -6545,6 +6545,9 @@ impl Renderer {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .clone();
+            if self.raywatcher_pipelines.is_some() {
+                eprintln!("[Raywatcher] reusing device-lifetime pipeline bundle from the previous world renderer");
+            }
         }
         if self.raywatcher_pipelines.is_some() || self.raywatcher_pipelines_init_failed {
             return;
