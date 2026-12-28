@@ -807,6 +807,7 @@ fn decode_page_record(file: &mut impl Read) -> Result<Page, String> {
         page_max,
         page_has_sdr,
         rt_triangles: None,
+        narrow_indices: None,
     };
     Ok(page)
 }
@@ -965,6 +966,7 @@ mod tests {
             page_max: [f32::NEG_INFINITY; 3],
             page_has_sdr: false,
             rt_triangles: None,
+            narrow_indices: None,
         }
         .finish();
         let mut page = page;
@@ -1027,6 +1029,7 @@ mod tests {
                 page_max: [f32::NEG_INFINITY; 3],
                 page_has_sdr: false,
                 rt_triangles: None,
+                narrow_indices: None,
             }
             .finish();
             p.prepare_compressed_atlas().unwrap();

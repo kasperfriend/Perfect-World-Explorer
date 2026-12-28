@@ -1100,16 +1100,43 @@ pub fn source_identity_with_cancel_and_stamp_dir(
     hash.update(header);
     hash.update(b"PWTMAPDIR");
     hash.update(map_dir.to_string_lossy().as_bytes());
-    for name in names {
+    // Read and pre-hash cold .t2bk blocks in parallel waves to saturate SSD
+    // queue depth while preserving the exact ordered SHA-256 identity digest.
+    let io_workers = std::thread::available_parallelism()
+        .map(|n| n.get().clamp(1, 8))
+        .unwrap_or(1);
+    for wave in names.chunks(io_workers) {
         if cancelled() {
             return Err("terrain prefetch superseded".into());
         }
-        let bytes =
-            fs::read(dir.join(format!("{name}.t2bk"))).map_err(|e| format!("{name}: {e}"))?;
-        hash.update((name.len() as u64).to_le_bytes());
-        hash.update(name.as_bytes());
-        hash.update((bytes.len() as u64).to_le_bytes());
-        hash.update(&bytes);
+        let wave_results: Vec<Result<Vec<u8>, String>> = if wave.len() > 1 {
+            std::thread::scope(|scope| {
+                let handles: Vec<_> = wave
+                    .iter()
+                    .map(|name| {
+                        let path = dir.join(format!("{name}.t2bk"));
+                        scope.spawn(move || fs::read(&path).map_err(|e| format!("{name}: {e}")))
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|h| {
+                        h.join()
+                            .unwrap_or_else(|_| Err("terrain source reader panicked".into()))
+                    })
+                    .collect()
+            })
+        } else {
+            let name = &wave[0];
+            vec![fs::read(dir.join(format!("{name}.t2bk"))).map_err(|e| format!("{name}: {e}"))]
+        };
+        for (name, bytes) in wave.iter().zip(wave_results) {
+            let bytes = bytes?;
+            hash.update((name.len() as u64).to_le_bytes());
+            hash.update(name.as_bytes());
+            hash.update((bytes.len() as u64).to_le_bytes());
+            hash.update(&bytes);
+        }
     }
     if cancelled() {
         return Err("terrain prefetch superseded".into());
@@ -1381,7 +1408,7 @@ pub fn restore(
     let pages_digest: [u8; 32] = pages_digest.as_slice().try_into().unwrap();
     if !pages_verified_this_session(&pages_path, &file, &pages_digest) {
         let mut hasher = Sha256::new();
-        let mut buf = vec![0u8; 1024 * 1024];
+        let mut buf = vec![0u8; 4 * 1024 * 1024];
         loop {
             match file.read(&mut buf) {
                 Ok(0) => break,

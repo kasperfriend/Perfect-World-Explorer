@@ -1024,12 +1024,25 @@ pub struct Page {
     pub page_has_sdr: bool,
     /// Optional Raywatcher triangles pre-extracted off the render thread.
     pub rt_triangles: Option<(Arc<[RtMeshTriangle]>, RtPageDiag)>,
+    /// Optional pre-narrowed u16 index buffer built off the render thread.
+    pub narrow_indices: Option<Vec<u16>>,
 }
 impl Page {
     /// Encode all atlas levels off the render thread. RGBA remains owned until
     /// CPU ray-tracing albedo extraction has consumed the original pixels.
     /// Extract Raywatcher triangles off the render thread when this page owns
     /// its RGBA atlas (shared-atlas pages still extract lazily from the owner).
+    /// Pre-narrow u32 indices to u16 off the render thread when every vertex
+    /// fits in 16 bits, turning GPU upload into a straight buffer copy.
+    pub fn prepare_narrow_indices(&mut self) {
+        if self.narrow_indices.is_some()
+            || page_index_format(self.vertices.len()) != wgpu::IndexFormat::Uint16
+        {
+            return;
+        }
+        self.narrow_indices = Some(self.indices.iter().map(|&index| index as u16).collect());
+    }
+
     pub fn prepare_rt_triangles(&mut self) {
         if self.rt_triangles.is_some() || self.shared_atlas.is_some() || self.atlas.is_empty() {
             return;
@@ -1408,6 +1421,7 @@ impl Builder {
             page_max: [f32::NEG_INFINITY; 3],
             page_has_sdr: false,
             rt_triangles: None,
+            narrow_indices: None,
         }
         .finish()
     }
@@ -1753,6 +1767,7 @@ fn run(
                                     eprintln!("Cached whole-world atlas BC compression unavailable; using RGBA8: {error}");
                                 }
                                 page.prepare_rt_triangles();
+                                page.prepare_narrow_indices();
                             });
                         }
                     });
@@ -1761,6 +1776,7 @@ fn run(
                         eprintln!("Cached whole-world atlas BC compression unavailable; using RGBA8: {error}");
                     }
                     page.prepare_rt_triangles();
+                    page.prepare_narrow_indices();
                 }
                 for mut page in batch {
                     metadata.push(WorldPageMeta::from_page(&page));
@@ -1910,6 +1926,7 @@ fn run(
                     eprintln!("Whole-world atlas BC compression unavailable; using RGBA8: {error}");
                 }
                 page.prepare_rt_triangles();
+                page.prepare_narrow_indices();
                 if out_tx.send((seq, page)).is_err() {
                     break;
                 }
@@ -3196,9 +3213,12 @@ impl GpuPage {
         let index_format = page_index_format(page.vertices.len());
         let (index, index_bytes_saved) = match index_format {
             wgpu::IndexFormat::Uint16 => {
-                // The page vertex count proves every source index fits u16.
-                // Keep CPU indices u32 for RT extraction and world metadata.
-                let narrow: Vec<u16> = page.indices.iter().map(|&index| index as u16).collect();
+                // Prefer indices pre-narrowed by the background worker so the
+                // render thread uploads directly without a conversion loop.
+                let narrow: Vec<u16> = page
+                    .narrow_indices
+                    .take()
+                    .unwrap_or_else(|| page.indices.iter().map(|&index| index as u16).collect());
                 (
                     device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                         label: Some("whole-world object indices (u16)"),
@@ -4725,6 +4745,7 @@ mod page_tests {
             page_max: [f32::NEG_INFINITY; 3],
             page_has_sdr: false,
             rt_triangles: None,
+            narrow_indices: None,
         }
         .finish();
         assert_eq!(page.mips.len(), 7);
@@ -4755,6 +4776,7 @@ mod page_tests {
             page_max: [f32::NEG_INFINITY; 3],
             page_has_sdr: false,
             rt_triangles: None,
+            narrow_indices: None,
         }
         .finish();
         assert_eq!(page.atlas.len(), SIDE * rows * 4);
@@ -4788,6 +4810,7 @@ mod page_tests {
             page_max: [f32::NEG_INFINITY; 3],
             page_has_sdr: false,
             rt_triangles: None,
+            narrow_indices: None,
         }
         .finish();
         assert_eq!(page.atlas.len(), SIDE * rows * 4);

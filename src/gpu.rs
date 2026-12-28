@@ -2806,6 +2806,7 @@ fn build(
                         page_max: [f32::NEG_INFINITY; 3],
                         page_has_sdr: false,
                         rt_triangles: None,
+                        narrow_indices: None,
                     },
                 ));
                 (i, slot)
@@ -2987,6 +2988,7 @@ fn build(
                     page_max: [f32::NEG_INFINITY; 3],
                     page_has_sdr: false,
                     rt_triangles: None,
+                    narrow_indices: None,
                 });
                 continue;
             }
@@ -15517,6 +15519,7 @@ mod world_stream_tests {
             page_max: [1.; 3],
             page_has_sdr: false,
             rt_triangles: None,
+            narrow_indices: None,
         }
     }
 
