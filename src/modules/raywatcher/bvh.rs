@@ -1038,12 +1038,15 @@ fn bounds_for_partition(
 fn append_parallel_subtree(
     nodes: &mut Vec<BvhNode>,
     order: &mut Vec<u32>,
-    state: BuildState<'_>,
+    mut state: BuildState<'_>,
     node_base: u32,
     order_base: u32,
     cancel: Option<&AtomicBool>,
 ) -> Option<()> {
-    for (i, mut node) in state.nodes.into_iter().enumerate() {
+    // Rebase indices while the subtree still owns its allocation, then move
+    // the complete buffers into the final arrays. Vec::append transfers the
+    // initialized range in bulk instead of pushing every element separately.
+    for (i, node) in state.nodes.iter_mut().enumerate() {
         if i & 0x3ff == 0 && is_cancelled(cancel) {
             return None;
         }
@@ -1052,12 +1055,12 @@ fn append_parallel_subtree(
         } else {
             node.max[3] += node_base as f32;
         }
-        nodes.push(node);
     }
     if is_cancelled(cancel) {
         return None;
     }
-    order.extend(state.order);
+    nodes.append(&mut state.nodes);
+    order.append(&mut state.order);
     Some(())
 }
 
