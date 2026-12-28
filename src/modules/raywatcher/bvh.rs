@@ -1021,25 +1021,6 @@ fn build_parallel_partition<'a>(
     state.build_node(partition, 2, bounds).map(|_| state)
 }
 
-/// Compute the exact bounds of an indexed triangle partition while preserving
-/// cancellation responsiveness during large parallel BVH builds.
-fn bounds_for_partition(
-    tri_bounds: &[(Vec3, Vec3)],
-    partition: &[u32],
-    cancel: Option<&AtomicBool>,
-) -> Option<Bounds> {
-    let mut bounds = Bounds::EMPTY;
-    for (i, &triangle) in partition.iter().enumerate() {
-        if i & 0x3ff == 0 && is_cancelled(cancel) {
-            return None;
-        }
-        let (min, max) = tri_bounds[triangle as usize];
-        bounds.extend(min);
-        bounds.extend(max);
-    }
-    Some(bounds)
-}
-
 /// Append an independently-built subtree and rebase its node and leaf-order
 /// indices into the shared flat arrays. The leaf/interior encoding is unchanged.
 fn append_parallel_subtree(
