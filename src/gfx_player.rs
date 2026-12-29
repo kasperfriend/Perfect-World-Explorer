@@ -7200,6 +7200,13 @@ fn update_trail(
 ) {
     let life = trail.vertices_life.max(0.);
     let ring = &mut fractal.trail;
+    // The native trail constructor reserves 256 twelve-byte records up front.
+    // Match that bounded capacity on first use so the ring never reallocates
+    // while it is appending vertices during playback.
+    if ring.records.capacity() < TRAIL_RING_CAPACITY {
+        ring.records
+            .reserve_exact(TRAIL_RING_CAPACITY - ring.records.len());
+    }
     // `A3DGFXLightningEx::TickAnimation` (`A3DGFXLightningEx.cpp:198-218`): the
     // append path runs only when the element is in *curved method* **and**
     // `isappend` is set:
