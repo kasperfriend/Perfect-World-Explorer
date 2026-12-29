@@ -524,20 +524,24 @@ impl SceneGeometry {
                 partition_sah(&tri_bounds, &centroids, &mut index, root_bounds, cancel)?;
             let (left_half, right_half) = index.split_at_mut(root_split.mid);
 
-            let left_split = partition_sah(
-                &tri_bounds,
-                &centroids,
-                left_half,
-                root_split.left_bounds,
-                cancel,
-            )?;
-            let right_split = partition_sah(
-                &tri_bounds,
-                &centroids,
-                right_half,
-                root_split.right_bounds,
-                cancel,
-            )?;
+            // These partitions mutate disjoint halves of the index array and
+            // only read the shared bounds/centroid tables. Run them concurrently
+            // before launching the four subtree builders below.
+            let (left_split, right_split) = std::thread::scope(|scope| {
+                let tb = &tri_bounds;
+                let ct = &centroids;
+                let left_handle = scope.spawn(move || {
+                    partition_sah(tb, ct, left_half, root_split.left_bounds, cancel)
+                });
+                let right_result =
+                    partition_sah(tb, ct, right_half, root_split.right_bounds, cancel);
+                (
+                    left_handle.join().expect("BVH left SAH partition panicked"),
+                    right_result,
+                )
+            });
+            let left_split = left_split?;
+            let right_split = right_split?;
             let (a_idx, b_idx) = left_half.split_at_mut(left_split.mid);
             let (c_idx, d_idx) = right_half.split_at_mut(right_split.mid);
 

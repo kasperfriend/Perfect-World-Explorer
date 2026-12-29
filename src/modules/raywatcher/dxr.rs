@@ -1971,24 +1971,88 @@ mod imp {
                     }
                     let v_out = v_mapped as *mut [f32; 3];
                     let t_out = t_mapped as *mut RayTriangle;
-                    let mut o_idx = 0usize;
-                    let mut a_idx = opaque_tri_count as usize;
-                    for (tri_index, &t) in raw_tris.iter().enumerate() {
-                        let is_op = tri_is_opaque[tri_index] != 0;
-                        let dst = if is_op {
-                            let i = o_idx;
-                            o_idx += 1;
-                            i
-                        } else {
-                            let i = a_idx;
-                            a_idx += 1;
-                            i
-                        };
-                        t_out.add(dst).write(t);
-                        let vbase = dst * 3;
-                        v_out.add(vbase).write([t.a[0], t.a[1], t.a[2]]);
-                        v_out.add(vbase + 1).write([t.b[0], t.b[1], t.b[2]]);
-                        v_out.add(vbase + 2).write([t.c[0], t.c[1], t.c[2]]);
+                    if raw_tris.len() >= 65_536 && max_workers > 1 {
+                        // Compute disjoint output ranges for each source chunk.
+                        // Opaque and alpha-tested triangles each retain their
+                        // original relative order, exactly as in the serial path.
+                        let worker_count = max_workers.min(raw_tris.len().div_ceil(16_384));
+                        let chunk_size = raw_tris.len().div_ceil(worker_count);
+                        let mut ranges = Vec::with_capacity(worker_count);
+                        let mut opaque_base = 0usize;
+                        let mut alpha_base = opaque_tri_count as usize;
+                        for (tri_chunk, flag_chunk) in raw_tris
+                            .chunks(chunk_size)
+                            .zip(tri_is_opaque.chunks(chunk_size))
+                        {
+                            let opaque_count = flag_chunk.iter().filter(|&&flag| flag != 0).count();
+                            let alpha_count = flag_chunk.len() - opaque_count;
+                            ranges.push((opaque_base, alpha_base));
+                            opaque_base += opaque_count;
+                            alpha_base += alpha_count;
+                        }
+                        let tri_out_addr = t_out as usize;
+                        let vert_out_addr = v_out as usize;
+                        std::thread::scope(|scope| -> Result<(), String> {
+                            let mut workers = Vec::with_capacity(ranges.len());
+                            for ((tri_chunk, flag_chunk), &(opaque_start, alpha_start)) in raw_tris
+                                .chunks(chunk_size)
+                                .zip(tri_is_opaque.chunks(chunk_size))
+                                .zip(ranges.iter())
+                            {
+                                workers.push(scope.spawn(move || {
+                                    // The prefix ranges above prove each worker
+                                    // writes unique elements in both mapped heaps.
+                                    let tri_dst = tri_out_addr as *mut RayTriangle;
+                                    let vert_dst = vert_out_addr as *mut [f32; 3];
+                                    let mut opaque_idx = opaque_start;
+                                    let mut alpha_idx = alpha_start;
+                                    for (&tri, &opaque) in tri_chunk.iter().zip(flag_chunk.iter()) {
+                                        let dst = if opaque != 0 {
+                                            let index = opaque_idx;
+                                            opaque_idx += 1;
+                                            index
+                                        } else {
+                                            let index = alpha_idx;
+                                            alpha_idx += 1;
+                                            index
+                                        };
+                                        unsafe {
+                                            tri_dst.add(dst).write(tri);
+                                            let vertex = dst * 3;
+                                            vert_dst.add(vertex).write([tri.a[0], tri.a[1], tri.a[2]]);
+                                            vert_dst.add(vertex + 1).write([tri.b[0], tri.b[1], tri.b[2]]);
+                                            vert_dst.add(vertex + 2).write([tri.c[0], tri.c[1], tri.c[2]]);
+                                        }
+                                    }
+                                }));
+                            }
+                            for worker in workers {
+                                worker.join().map_err(|_| {
+                                    "DXR mapped-upload worker panicked".to_string()
+                                })?;
+                            }
+                            Ok(())
+                        })?;
+                    } else {
+                        let mut o_idx = 0usize;
+                        let mut a_idx = opaque_tri_count as usize;
+                        for (tri_index, &t) in raw_tris.iter().enumerate() {
+                            let is_op = tri_is_opaque[tri_index] != 0;
+                            let dst = if is_op {
+                                let i = o_idx;
+                                o_idx += 1;
+                                i
+                            } else {
+                                let i = a_idx;
+                                a_idx += 1;
+                                i
+                            };
+                            t_out.add(dst).write(t);
+                            let vbase = dst * 3;
+                            v_out.add(vbase).write([t.a[0], t.a[1], t.a[2]]);
+                            v_out.add(vbase + 1).write([t.b[0], t.b[1], t.b[2]]);
+                            v_out.add(vbase + 2).write([t.c[0], t.c[1], t.c[2]]);
+                        }
                     }
                     (*tris_upload.resource).Unmap(0, null());
                     (*vertices.resource).Unmap(0, null());

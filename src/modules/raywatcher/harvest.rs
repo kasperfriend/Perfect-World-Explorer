@@ -1125,6 +1125,7 @@ impl Harvester {
                 // the persistent LRU. Evicted entries may still be referenced by
                 // this worker until its secondary-triangle pass completes.
                 let mut worker_cached_triangles = 0usize;
+                let page_scan_started = std::time::Instant::now();
                 'pages: for (page_index, tris) in page_tris.iter().enumerate() {
                     if page_added >= eff_page_budget {
                         break;
@@ -1215,6 +1216,8 @@ impl Harvester {
                     }
                 }
                 drop(page_cache);
+                let page_scan_ms = page_scan_started.elapsed().as_secs_f64() * 1000.0;
+                let page_emit_started = std::time::Instant::now();
                 let secondary_budget = eff_page_budget.saturating_sub(page_added);
                 for (page_index, triangle_index) in
                     secondary_page_tris.into_iter().take(secondary_budget)
@@ -1228,6 +1231,8 @@ impl Harvester {
                     real_meshes.push(mesh);
                     page_added += 1;
                 }
+                let page_emit_ms = page_emit_started.elapsed().as_secs_f64() * 1000.0;
+                let mesh_started = std::time::Instant::now();
                 let before_mesh = triangles.len();
                 if !push_real_meshes_cancellable(
                     &mut triangles,
@@ -1238,10 +1243,12 @@ impl Harvester {
                     return;
                 }
                 let real_mesh_tris = triangles.len() - before_mesh;
+                let mesh_convert_ms = mesh_started.elapsed().as_secs_f64() * 1000.0;
 
                 // Terrain is important, but it must not evict the solid building
                 // triangles just selected above. Limit this coarse occluder layer
                 // to its reserved share of the scene budget.
+                let terrain_started = std::time::Instant::now();
                 if let Some(ground_fn) = ground {
                     let terrain_triangle_limit = triangles
                         .len()
@@ -1263,7 +1270,9 @@ impl Harvester {
                     };
                     terrain_lod_tris = lod;
                 }
+                let terrain_ms = terrain_started.elapsed().as_secs_f64() * 1000.0;
 
+                let proxy_started = std::time::Instant::now();
                 let before_proxy = triangles.len();
                 let proxy_triangle_budget = if instances.is_empty() {
                     0
@@ -1284,6 +1293,7 @@ impl Harvester {
                     return;
                 };
                 let proxy_tris = triangles.len() - before_proxy;
+                let proxy_ms = proxy_started.elapsed().as_secs_f64() * 1000.0;
                 if worker_cancel.load(Ordering::Relaxed) {
                     return;
                 }
@@ -1331,7 +1341,7 @@ impl Harvester {
                         }
                     }
                     eprintln!(
-                        "[Raywatcher] bg_build: kinds(water={k_water}, terrain_lod={k_terrain}, real_mesh={k_mesh}, tree_proxy={k_proxy}) page_tris={page_added}/{eff_page_budget} solid_page_tris={page_added_solid} page_cache_hits={page_cache_hits} page_cache_misses={page_cache_misses} page_bounds_culled={page_bounds_culled} trees(instances={real_tree_instances}, tris={real_tree_tris}, budget_skips={tree_budget_skips}, harvest_ms={tree_harvest_ms:.1}) lod_terrain_tris=[near:{}, mid:{}, far:{}, vfar:{}] real_mesh_tris={real_mesh_tris} proxy_tris={proxy_tris} total_tris={total_tris} bvh_build_ms={bvh_ms:.2} total_ms={total_ms:.2}",
+                        "[Raywatcher] bg_build: kinds(water={k_water}, terrain_lod={k_terrain}, real_mesh={k_mesh}, tree_proxy={k_proxy}) page_tris={page_added}/{eff_page_budget} solid_page_tris={page_added_solid} page_cache_hits={page_cache_hits} page_cache_misses={page_cache_misses} page_bounds_culled={page_bounds_culled} trees(instances={real_tree_instances}, tris={real_tree_tris}, budget_skips={tree_budget_skips}, harvest_ms={tree_harvest_ms:.1}) pages(scan_ms={page_scan_ms:.1}, emit_ms={page_emit_ms:.1}) mesh(convert_ms={mesh_convert_ms:.1}) terrain_ms={terrain_ms:.1} proxy_ms={proxy_ms:.1} lod_terrain_tris=[near:{}, mid:{}, far:{}, vfar:{}] real_mesh_tris={real_mesh_tris} proxy_tris={proxy_tris} total_tris={total_tris} bvh_build_ms={bvh_ms:.2} total_ms={total_ms:.2}",
                         terrain_lod_tris[0],
                         terrain_lod_tris[1],
                         terrain_lod_tris[2],
