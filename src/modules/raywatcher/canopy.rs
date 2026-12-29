@@ -574,6 +574,8 @@ mod gpu {
         dynamic_pipeline: wgpu::RenderPipeline,
         dynamic_vertex_buffer: wgpu::Buffer,
         dynamic_vertex_capacity: u64,
+        dynamic_sun_bind_group: wgpu::BindGroup,
+        dynamic_moon_bind_group: wgpu::BindGroup,
         fog_pipeline: wgpu::ComputePipeline,
         temporal_pipeline: wgpu::ComputePipeline,
         composite_layout: wgpu::BindGroupLayout,
@@ -892,6 +894,22 @@ mod gpu {
             let fog_params = uniform_buffer::<FogParams>(device, "canopy fog params");
             let temporal_params =
                 uniform_buffer::<TemporalParams>(device, "canopy temporal params");
+            let dynamic_sun_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("raywatcher canopy dynamic sun occluder params"),
+                layout: &dynamic_layout,
+                entries: &[wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: shaft_sun_params.as_entire_binding(),
+                }],
+            });
+            let dynamic_moon_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("raywatcher canopy dynamic moon occluder params"),
+                layout: &dynamic_layout,
+                entries: &[wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: shaft_moon_params.as_entire_binding(),
+                }],
+            });
             let composite_extent = uniform_buffer::<[f32; 4]>(device, "canopy composite extent");
             eprintln!(
                 "[Raywatcher][Canopy] pipeline_compile_ms={pipeline_compile_ms:.3} (lazy first-enable pipeline creation)"
@@ -907,6 +925,8 @@ mod gpu {
                 dynamic_pipeline,
                 dynamic_vertex_buffer,
                 dynamic_vertex_capacity,
+                dynamic_sun_bind_group,
+                dynamic_moon_bind_group,
                 fog_pipeline,
                 temporal_pipeline,
                 composite_layout,
@@ -1073,31 +1093,15 @@ mod gpu {
             })
         }
 
-        fn dynamic_occluder_bind_group(
-            &self,
-            device: &wgpu::Device,
-            params: &wgpu::Buffer,
-        ) -> wgpu::BindGroup {
-            device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("raywatcher canopy dynamic occluder params"),
-                layout: &self.dynamic_layout,
-                entries: &[wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: params.as_entire_binding(),
-                }],
-            })
-        }
-
         fn draw_dynamic_occluder_map(
             &self,
             device: &wgpu::Device,
             encoder: &mut wgpu::CommandEncoder,
-            params: &wgpu::Buffer,
+            bind_group: &wgpu::BindGroup,
             depth_view: &wgpu::TextureView,
             vertex_count: u32,
             label: &'static str,
         ) {
-            let bind_group = self.dynamic_occluder_bind_group(device, params);
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some(label),
                 color_attachments: &[],
@@ -1498,7 +1502,7 @@ mod gpu {
                     self.draw_dynamic_occluder_map(
                         device,
                         encoder,
-                        &self.shaft_sun_params,
+                        &self.dynamic_sun_bind_group,
                         &self.targets.dynamic_sun_depth_view,
                         dynamic_vertex_count,
                         "raywatcher canopy dynamic sun occluder depth map",
@@ -1508,7 +1512,7 @@ mod gpu {
                     self.draw_dynamic_occluder_map(
                         device,
                         encoder,
-                        &self.shaft_moon_params,
+                        &self.dynamic_moon_bind_group,
                         &self.targets.dynamic_moon_depth_view,
                         dynamic_vertex_count,
                         "raywatcher canopy dynamic moon occluder depth map",
