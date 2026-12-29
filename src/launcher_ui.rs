@@ -466,6 +466,16 @@ pub fn cook_directstorage() -> bool {
         .map(|s| s.cook_directstorage)
         .unwrap_or(false)
 }
+/// Clear the one-time DirectStorage cook toggle after a successful cook so
+/// future launches automatically reuse the cooked app cache without re-cooking.
+pub fn clear_cook_directstorage() {
+    if let Ok(mut s) = state().lock() {
+        s.cook_directstorage = false;
+    }
+    if let Err(e) = save_cook_directstorage(false) {
+        eprintln!("[Settings] clearing cook-directstorage toggle failed: {e}");
+    }
+}
 pub fn run_diagnostics() -> bool {
     state().lock().map(|s| s.run_diagnostics).unwrap_or(false)
 }
@@ -922,13 +932,13 @@ pub unsafe fn paint(hwnd: Handle) {
             rgb(202, 225, 221),
         );
         if s.hover == 5 {
-            rect(dc, 298, 382, 462, 60, rgb(92, 151, 148));
-            rect(dc, 299, 383, 460, 58, rgb(10, 26, 32));
+            rect(dc, 298, 366, 462, 76, rgb(92, 151, 148));
+            rect(dc, 299, 367, 460, 74, rgb(10, 26, 32));
             text(
                 dc,
                 310,
-                390,
-                "Cook DirectStorage (app cache only)",
+                374,
+                "Cook DirectStorage (one-time, app cache only)",
                 12,
                 650,
                 rgb(140, 224, 201),
@@ -936,7 +946,7 @@ pub unsafe fn paint(hwnd: Handle) {
             text(
                 dc,
                 310,
-                408,
+                392,
                 "Pre-packs litmodels.pck & building.pck into cache/cooked-v1/ for",
                 11,
                 400,
@@ -945,11 +955,20 @@ pub unsafe fn paint(hwnd: Handle) {
             text(
                 dc,
                 310,
-                423,
+                407,
                 "faster DirectStorage reads. Never modifies your game files.",
                 11,
                 400,
                 rgb(198, 220, 220),
+            );
+            text(
+                dc,
+                310,
+                422,
+                "Auto-unticks when done; future launches use the cache automatically.",
+                11,
+                400,
+                rgb(160, 204, 198),
             );
         }
     }

@@ -2142,6 +2142,23 @@ mod container_tests {
 }
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn cooked_sidecar_path_lives_in_app_cache_and_not_game_dir() {
+        let game_dir = std::path::Path::new("game_client_never_write");
+        let pck = game_dir.join("litmodels.pck");
+        let sidecar = cooked_sidecar_path(&pck);
+        assert!(
+            sidecar.starts_with(crate::app_paths::cache_root().join("cooked-v1")),
+            "cooked sidecar must live under app cache/cooked-v1, got {}",
+            sidecar.display()
+        );
+        assert!(
+            !sidecar.starts_with(game_dir),
+            "cooked sidecar must never be written inside the game folder"
+        );
+        assert_eq!(sidecar.extension().and_then(|e| e.to_str()), Some("cook"));
+    }
+
     use super::*;
     const MASK: u32 = 0xa8937462;
     const CHECK: u32 = 0x59374231;
