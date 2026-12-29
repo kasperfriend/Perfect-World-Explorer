@@ -15024,61 +15024,6 @@ fn read_target_pixels(
     Ok(bytes)
 }
 
-fn save_photographer_screenshot(
-    renderer: &Renderer,
-    target: &wgpu::Texture,
-    width: u32,
-    height: u32,
-    upscale_percent: u32,
-) -> Result<std::path::PathBuf, String> {
-    if width == 0 || height == 0 {
-        return Err("render target has an empty extent".into());
-    }
-    let mut pixels = read_target_pixels(renderer, target, width, height)?;
-    if matches!(
-        target.format(),
-        wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Bgra8UnormSrgb
-    ) {
-        for pixel in pixels.chunks_exact_mut(4) {
-            pixel.swap(0, 2);
-        }
-    }
-    let upscale_percent = upscale_percent.clamp(100, 400);
-    let (output_width, output_height, output_pixels) = if upscale_percent > 100 {
-        let source = image::RgbaImage::from_raw(width, height, pixels)
-            .ok_or("could not create screenshot image buffer")?;
-        let output_width = width.saturating_mul(upscale_percent) / 100;
-        let output_height = height.saturating_mul(upscale_percent) / 100;
-        let resized = image::imageops::resize(
-            &source,
-            output_width.max(1),
-            output_height.max(1),
-            image::imageops::FilterType::Lanczos3,
-        );
-        (output_width.max(1), output_height.max(1), resized.into_raw())
-    } else {
-        (width, height, pixels)
-    };
-    let root = crate::app_paths::root_dir().join("screenshots");
-    std::fs::create_dir_all(&root)
-        .map_err(|error| format!("could not create {}: {error}", root.display()))?;
-    let stamp = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_err(|error| format!("system clock error: {error}"))?
-        .as_millis();
-    let path = root.join(format!("Photographer-{stamp}.png"));
-    image::save_buffer_with_format(
-        &path,
-        &output_pixels,
-        output_width,
-        output_height,
-        image::ColorType::Rgba8,
-        image::ImageFormat::Png,
-    )
-    .map_err(|error| format!("could not write {}: {error}", path.display()))?;
-    Ok(path)
-}
-
 pub fn preview(
     mut t: Terrain,
     path: &std::path::Path,
