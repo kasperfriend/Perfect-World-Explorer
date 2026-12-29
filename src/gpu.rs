@@ -1281,7 +1281,7 @@ fn gpu_timestamp_delta_ms(start: u64, end: u64, period_ns: f64) -> Option<f64> {
 /// Raywatcher, temporal upscaler, frame-generation preparation, UI/minimap,
 /// and the finishing/present path. Samples are deliberately sparse and never
 /// wait for the GPU on the render thread.
-const GPU_FRAME_QUERY_COUNT: u32 = 17;
+const GPU_FRAME_QUERY_COUNT: u32 = 23;
 const GPU_FRAME_READBACK_SIZE: u64 = GPU_FRAME_QUERY_COUNT as u64 * 8;
 const GPU_QUERY_QUEUE_START: u32 = 0;
 const GPU_QUERY_SCENE_START: u32 = 1;
@@ -1300,6 +1300,12 @@ pub(crate) const GPU_QUERY_CANOPY_FOG_START: u32 = 13;
 pub(crate) const GPU_QUERY_CANOPY_FOG_END: u32 = 14;
 pub(crate) const GPU_QUERY_GODRAYS_START: u32 = 15;
 pub(crate) const GPU_QUERY_GODRAYS_END: u32 = 16;
+pub(crate) const GPU_QUERY_RAY_GBUF_START: u32 = 17;
+pub(crate) const GPU_QUERY_RAY_GBUF_END: u32 = 18;
+pub(crate) const GPU_QUERY_RAY_TRACE_START: u32 = 19;
+pub(crate) const GPU_QUERY_RAY_TRACE_END: u32 = 20;
+pub(crate) const GPU_QUERY_RAY_DENOISE_START: u32 = 21;
+pub(crate) const GPU_QUERY_RAY_DENOISE_END: u32 = 22;
 
 #[derive(Clone, Copy, Debug)]
 struct GpuFrameDurations {
@@ -1313,6 +1319,9 @@ struct GpuFrameDurations {
     canopy_shaft_ms: Option<f64>,
     canopy_fog_ms: Option<f64>,
     godrays_ms: Option<f64>,
+    ray_gbuf_ms: Option<f64>,
+    ray_trace_ms: Option<f64>,
+    ray_denoise_ms: Option<f64>,
 }
 
 fn gpu_frame_durations(
@@ -1342,6 +1351,15 @@ fn gpu_frame_durations(
         } else {
             None
         },
+        ray_gbuf_ms: if timestamps[17] > timestamps[0] && timestamps[18] > timestamps[0] {
+            gpu_timestamp_delta_ms(timestamps[17], timestamps[18], period_ns)
+        } else { None },
+        ray_trace_ms: if timestamps[19] > timestamps[0] && timestamps[20] > timestamps[0] {
+            gpu_timestamp_delta_ms(timestamps[19], timestamps[20], period_ns)
+        } else { None },
+        ray_denoise_ms: if timestamps[21] > timestamps[0] && timestamps[22] > timestamps[0] {
+            gpu_timestamp_delta_ms(timestamps[21], timestamps[22], period_ns)
+        } else { None },
     })
 }
 
@@ -1535,6 +1553,16 @@ impl GpuFrameProfiler {
                     }
                     if let Some(ms) = sample.godrays_ms {
                         self.godrays_samples_ms.push(ms);
+                    }
+                    if sample.ray_gbuf_ms.is_some() || sample.ray_trace_ms.is_some() || sample.ray_denoise_ms.is_some() {
+                        let line = format!(
+                            "[Timing][Raywatcher GPU] G-buffer prep={:.3} ms; core trace={:.3} ms; in-house denoiser={:.3} ms (one-in-four-frame sample)",
+                            sample.ray_gbuf_ms.unwrap_or(0.0),
+                            sample.ray_trace_ms.unwrap_or(0.0),
+                            sample.ray_denoise_ms.unwrap_or(0.0)
+                        );
+                        eprintln!("{line}");
+                        crate::diagnostics::emit(crate::diagnostics::Channel::TimingFrame, &line);
                     }
                 } else {
                     self.failed_samples = self.failed_samples.saturating_add(1);
