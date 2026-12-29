@@ -7276,26 +7276,12 @@ impl Renderer {
                     .into(),
             )));
         }
-        // A cached scene is usable only for the view direction it was
-        // harvested with. SpeedTree leaf cards are camera-facing in the raster
-        // pass, and the RT harvester bakes their orientation into triangles.
-        // Never keep tracing the previous orientation while a replacement is
-        // built: that makes shadows detach from the visible foliage on a pan.
-        let harvested_scene = self.raywatcher_harvest.cached_if_unchanged_frustum(
-            config,
-            camera.pos,
-            camera.direction(),
-            view_distance,
-            0,
-            content_hash,
-        );
+        // Keep the last complete world scene active while the asynchronous
+        // harvester prepares an updated snapshot. A camera turn must never
+        // suppress the whole Raywatcher composite (lighting, shadows, fog,
+        // reflections) for the duration of a BVH/BLAS build.
+        let harvested_scene = self.raywatcher_harvest.cached().cloned();
         let scene_ready = harvested_scene.is_some();
-        if !scene_ready && self.raywatcher_gpu.is_some() {
-            // The backend is already prepared; keep raster visible until the
-            // real scene snapshot arrives. Do not rebuild against an empty or
-            // stale placeholder while the harvester is still working.
-            return false;
-        }
         // Start GPU/DXR preparation while the CPU scene harvester is still
         // building the real world. The empty bootstrap scene is never traced
         // or presented; once harvesting completes, set_scene() uploads the
@@ -17297,12 +17283,18 @@ mod raywatcher_camera_cut_tests {
     }
 
     #[test]
-    fn stale_view_dependent_harvest_is_not_traced_while_rebuilding() {
-        let source = include_str!("gpu.rs");
+    fn last_complete_ray_scene_remains_live_during_background_rebuild() {
+        let source = include_str!("gpu.rs")
+            .split("#[cfg(test)]\\nmod raywatcher_camera_cut_tests")
+            .next()
+            .expect("renderer implementation before regression tests");
         assert!(source.contains(
+            "let harvested_scene = self.raywatcher_harvest.cached().cloned();"
+        ));
+        assert!(!source.contains(
             "let harvested_scene = self.raywatcher_harvest.cached_if_unchanged_frustum("
         ));
-        assert!(source.contains("if !scene_ready && self.raywatcher_gpu.is_some()"));
+        assert!(source.contains("if !scene_ready"));
     }
 
     #[test]
