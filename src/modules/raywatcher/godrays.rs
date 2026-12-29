@@ -1776,8 +1776,8 @@ mod tests {
         assert!(
             gpu::MARCH_SHADER.contains("if(p.flags.z!=0u){static_data=static_visibility(moon_map")
         );
-        assert!(gpu::MARCH_SHADER.contains("if(p.flags.x!=0u&&p.flags.y!=0u)"));
-        assert!(gpu::MARCH_SHADER.contains("if(p.flags.x!=0u&&p.flags.z!=0u)"));
+        assert!(gpu::MARCH_SHADER.contains("if(p.flags.x!=0u&&p.flags.y!=0u&&static_data.x>0.0)"));
+        assert!(gpu::MARCH_SHADER.contains("if(p.flags.x!=0u&&p.flags.z!=0u&&static_data.x>0.0)"));
         assert!(gpu::MARCH_SHADER.contains("sun_scattering*0.48"));
         assert_eq!(gpu::MARCH_SHADER.matches("*0.32").count(), 0);
         assert!(gpu::MARCH_SHADER.contains("let moon_scattering=lunar_illumination*vis*("));
