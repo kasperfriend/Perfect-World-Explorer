@@ -5878,14 +5878,10 @@ impl RaywatcherGpu {
     fn handle_dxr_build_failure(&mut self, stage: &str, error: impl std::fmt::Display) {
         self.dxr_init = None;
         self.dxr_init_scene = None;
-        if self.dxr_previous.is_some() {
-            let previous = self.dxr_previous.take().expect("checked previous DXR tracer");
+        if let Some(previous) = self.dxr_previous.take() {
             if let Some(candidate) = self.dxr.replace(previous) {
                 retire_dxr_async(candidate);
             }
-        }
-        if self.dxr.is_none() {
-            self.dxr = self.dxr_previous.take();
         }
         if self.dxr.is_some() {
             eprintln!(
@@ -9378,7 +9374,7 @@ mod dxr_scene_rebuild_failure_tests {
         assert!(poll.contains("if self.dxr_previous.is_none()"));
         assert!(poll.contains("self.dxr_previous = Some(old)"));
         assert!(source.contains("if traced_hw {"));
-        assert!(source.contains("self.rollback_unvalidated_dxr(\"DXR trace\""));
+        assert!(source.contains("self.recover_dxr_after_failure(\"DXR trace\""));
         assert!(source.contains("self.last_traced_hardware == Some(true)"));
         assert!(source.contains("retrying next frame"));
     }
