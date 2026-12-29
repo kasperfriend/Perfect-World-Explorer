@@ -9153,18 +9153,17 @@ mod reflection_sampling_regression_tests {
         // Exclude the test modules: this assertion's own search strings would
         // otherwise match inside the test source.
         let production_source = GPU_SOURCE
-            .split("#[cfg(test)]")
+            .split("#[cfg(test)]\nmod reflection_sampling_regression_tests")
             .next()
             .unwrap_or(GPU_SOURCE);
-        assert!(production_source.contains("let current_inv = params.inv_view_projection;"));
-        assert!(!production_source.contains("(prev_vp * current_inv).to_cols_array_2d()"));
-        // Both the in-house denoiser and DLSS RR prep consume the f64 delta.
-        assert!(
-            production_source
-                .matches("clip_to_prev_clip(unjittered_vp, prev_vp)")
-                .count()
-                >= 2
-        );
+        let reconstruction_source = include_str!("reconstruct.rs");
+        let reprojection_source = include_str!("../../reprojection.rs");
+        assert!(production_source.contains("crate::reprojection::clip_to_prev_clip("));
+        assert!(reconstruction_source.contains("crate::reprojection::clip_to_prev_clip("));
+        assert!(reprojection_source.contains("use glam::{DMat4, Mat4};"));
+        assert!(reprojection_source.contains(
+            "narrow(widen(previous_vp) * widen(current_vp).inverse())"
+        ));
     }
 
     #[test]
@@ -9182,7 +9181,7 @@ mod reflection_sampling_regression_tests {
         // Exclude the test modules themselves: the assertion's own search
         // string otherwise counts as a third production allocation/view.
         let production_source = GPU_SOURCE
-            .split("#[cfg(test)]")
+            .split("#[cfg(test)]\nmod reflection_sampling_regression_tests")
             .next()
             .unwrap_or(GPU_SOURCE);
         assert_eq!(
@@ -9363,12 +9362,23 @@ mod dxr_scene_rebuild_failure_tests {
             .split("fn handle_dxr_build_failure")
             .nth(1)
             .expect("background DXR build failure handler")
-            .split("/// false means the sole in-flight worker")
+            .split("/// Recover from a DXR operation failure")
             .next()
             .expect("failure handler body");
-        assert!(handler.contains("if self.dxr.is_some()"));
+        assert!(handler.contains("self.dxr_previous.take()"));
+        assert!(handler.contains("self.dxr.replace(previous)"));
         assert!(handler.contains("retaining the previous working DXR tracer"));
-        assert!(!handler.contains("self.dxr.take()"));
+
+        let recovery = source
+            .split("fn recover_dxr_after_failure")
+            .nth(1)
+            .expect("DXR operation failure recovery")
+            .split("/// false means the sole in-flight worker")
+            .next()
+            .expect("recovery body");
+        assert!(recovery.contains("self.dxr_previous.take()"));
+        assert!(recovery.contains("self.dxr.replace(previous)"));
+        assert!(recovery.contains("restored the previous working DXR tracer"));
 
         let poll = source
             .split("fn poll_dxr_initialization")
@@ -9378,14 +9388,19 @@ mod dxr_scene_rebuild_failure_tests {
             .next()
             .expect("DXR build completion body");
         assert!(poll.contains("self.handle_dxr_build_failure"));
-        assert!(!poll.contains("self.dxr.take()"));
         assert!(poll.contains("if self.dxr_previous.is_none()"));
         assert!(poll.contains("self.dxr_previous = Some(old)"));
         assert!(source.contains("if traced_hw {"));
         assert!(source.contains("self.recover_dxr_after_failure(\"DXR trace\""));
-        assert!(source.contains("if let Some(previous) = self.dxr_previous.take()"));
-        assert!(source.contains("self.dxr.replace(previous)"));
-        assert!(source.contains("restored the previous working DXR tracer"));
         assert!(source.contains("self.dxr_has_successful_trace"));
+        let scene = source
+            .split("pub fn set_scene(")
+            .nth(1)
+            .expect("scene replacement path")
+            .split("/// Record one frame")
+            .next()
+            .expect("scene replacement body");
+        assert!(scene.contains("incoming_triangle_count == 0"));
+        assert!(scene.contains("Rejecting empty scene replacement"));
     }
 }
