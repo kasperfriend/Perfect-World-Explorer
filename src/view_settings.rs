@@ -374,6 +374,9 @@ pub struct ViewSettings {
     /// authored alpha, because a camera that flies over a whole map is not the
     /// player the client measures from.
     pub effect_distance: f32,
+    /// When enabled, bypasses activation radius, terrain cutoff bounds, and
+    /// distance fade so every installed world effect renders at any distance.
+    pub show_all_effects: bool,
     pub atmospheric_fog: bool,
     /// True after the user explicitly changes the fog checkbox. Older settings
     /// files stored the old default as `false`, so an untouched choice follows
@@ -535,6 +538,7 @@ impl Default for ViewSettings {
             world_effects: true,
             effect_shaft: EffectShaft::Client,
             effect_distance: 0.,
+            show_all_effects: false,
             atmospheric_fog: true,
             atmospheric_fog_explicit: false,
             bloom: false,
@@ -843,6 +847,7 @@ impl ViewSettings {
                     }
                 }
                 "world_effects" => flag!(s.world_effects),
+                "show_all_effects" => flag!(s.show_all_effects),
                 "effect_distance" => {
                     if let Ok(metres) = v.parse::<f32>() {
                         s.effect_distance = if metres.is_finite() {
@@ -915,7 +920,7 @@ impl ViewSettings {
             "radius={}\nterrain_cutoff={}\ntree_lod_scale={}\nscenery_quality={}\ncamera_speed={}\nboost={}\nsensitivity={}\nfar={}\ntime_of_day={}\ntime_pass_enabled={}\ntime_pass_speed={}\nall_to_vram={}\n",
             "whole_world={}\nwater_reflections={}\nworld_effects={}\natmospheric_fog={}\natmospheric_fog_explicit={}\nbloom={}\nbloom_strength={}\nbloom_mode={}\nbloom_tint={}\nbloom_brightness_fade={}\nbloom_opacity_fade={}\nclient_gamma={}\ngamma_setting={}\n",
             "terrain_lightmaps={}\nmodel_backface_culling={}\nmusic_enabled={}\nmusic_volume={}\nambience_enabled={}\nsound_volume={}\neffects_enabled={}\neffects_volume={}\nfullscreen={}\nshow_zone_entry={}\n",
-"show_minimap={}\nminimap_range={}\ntree_wind_strength={}\nclient_tree_wind_preview={}\nregional_tree_lighting={}\ngrass_distance_fade={}\ngrass_wind_enabled={}\ngrass_wind_amplitude={}\nstreamed_regions={}\narea_grass_lightmaps={}\nvegetation_authored_mips={}\ncelestial_discs={}\ncelestial_brightness={}\nignore_celestial_flags={}\ncloud_detail={}\nsharpen={}\nresolution_scale={}\nantialiasing={}\nanisotropy={}\ntaa_history_scale={}\ntaa_history_clip={}\ntaa_history_filter={}\nupscaling={}\nupscale_quality={}\nframe_generation={}\nframe_multiplier={}\nfsr1_sharpness={}\nfsr3_sharpness={}\ndlss_sharpness={}\nxess_sharpness={}\nupscale_sdk_dir={}\nraywatcher={}\nlatency={}\nbackground_activity={}\nworld_map_style={}\nminimap_style={}\nminimap_shape={}\nweather_override={}\nsky_override={}\neffect_shaft={}\neffect_distance={}\nlogging_mask={}\nlogging_dir={}\nselected_world={}\n"),
+"show_minimap={}\nminimap_range={}\ntree_wind_strength={}\nclient_tree_wind_preview={}\nregional_tree_lighting={}\ngrass_distance_fade={}\ngrass_wind_enabled={}\ngrass_wind_amplitude={}\nstreamed_regions={}\narea_grass_lightmaps={}\nvegetation_authored_mips={}\ncelestial_discs={}\ncelestial_brightness={}\nignore_celestial_flags={}\ncloud_detail={}\nsharpen={}\nresolution_scale={}\nantialiasing={}\nanisotropy={}\ntaa_history_scale={}\ntaa_history_clip={}\ntaa_history_filter={}\nupscaling={}\nupscale_quality={}\nframe_generation={}\nframe_multiplier={}\nfsr1_sharpness={}\nfsr3_sharpness={}\ndlss_sharpness={}\nxess_sharpness={}\nupscale_sdk_dir={}\nraywatcher={}\nlatency={}\nbackground_activity={}\nworld_map_style={}\nminimap_style={}\nminimap_shape={}\nweather_override={}\nsky_override={}\neffect_shaft={}\neffect_distance={}\nshow_all_effects={}\nlogging_mask={}\nlogging_dir={}\nselected_world={}\n"),
             self.detail.radius,self.detail.terrain_cutoff,self.detail.tree_lod_scale,self.detail.scenery_quality,self.camera_speed,self.boost,self.sensitivity,self.far,self.time_of_day,self.time_pass_enabled,self.time_pass_speed,self.all_to_vram,
             self.whole_world,self.water_reflections,self.world_effects,self.atmospheric_fog,self.atmospheric_fog_explicit,self.bloom,self.bloom_strength,self.bloom_mode,self.bloom_tint,self.bloom_brightness_fade,self.bloom_opacity_fade,self.client_gamma,self.gamma_setting,
             self.terrain_lightmaps,self.model_backface_culling,self.music_enabled,self.music_volume,self.ambience_enabled,self.sound_volume,self.effects_enabled,self.effects_volume,self.fullscreen,self.show_zone_entry,
@@ -923,7 +928,7 @@ impl ViewSettings {
             self.upscaling.token(),self.upscale_quality.token(),self.frame_generation.token(),self.frame_multiplier.token(),self.fsr1_sharpness,self.fsr3_sharpness,self.dlss_sharpness,self.xess_sharpness,self.upscale_sdk_dir,self.raywatcher.replace('\n', "\\n"),self.latency.token(),self.background_activity.token(),
             self.world_map_style.label(),self.minimap_style.label(),
             self.minimap_shape.label(),
-            self.weather_override.token(),self.sky_override.token(),self.effect_shaft.token(),self.effect_distance,self.logging_mask,self.logging_dir,self.selected_world)
+            self.weather_override.token(),self.sky_override.token(),self.effect_shaft.token(),self.effect_distance,self.show_all_effects,self.logging_mask,self.logging_dir,self.selected_world)
     }
     fn file() -> Option<std::path::PathBuf> {
         let path = crate::app_paths::settings_file("viewer-settings.txt");
@@ -1320,6 +1325,17 @@ mod tests {
     }
     /// The fade radius is an explorer setting, not an authored one: it starts at
     /// 0 (off), survives a save/load pair, and refuses nonsense.
+    #[test]
+    fn show_all_effects_defaults_off_and_round_trips() {
+        let defaults = ViewSettings::default();
+        assert!(!defaults.show_all_effects);
+        let decoded = ViewSettings::decode("show_all_effects=true");
+        assert!(decoded.show_all_effects);
+        assert!(decoded.encode().contains("show_all_effects=true"));
+        let decoded_off = ViewSettings::decode("show_all_effects=false");
+        assert!(!decoded_off.show_all_effects);
+    }
+
     #[test]
     fn effect_distance_defaults_off_and_round_trips() {
         let defaults = ViewSettings::default();
