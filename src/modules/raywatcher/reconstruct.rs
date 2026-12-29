@@ -482,7 +482,7 @@ fn fs_secondary(i: VOut) -> FOutSecondary {
     out.specular_albedo = vec4<f32>(spec_f0, spec_f0, spec_f0, 1.0);
     out.hit_distance = select(
         0.0,
-        r.a * max(prep_u.flags.w, 1e-3),
+        raw_r.a * max(prep_u.flags.w, 1e-3),
         is_water && prep_u.guide_flags.x > 0.5,
     );
     return out;
@@ -3082,7 +3082,7 @@ mod dlss_rr_guide_tests {
     fn diffuse_and_specular_guides_come_from_primary_material() {
         assert!(PREP_SHADER.contains("let raw_material = textureLoad(src_albedo, grid_coord, 0);"));
         assert!(PREP_SHADER.contains("clamp(material.rgb, vec3<f32>(0.0), vec3<f32>(1.0))"));
-        assert!(PREP_SHADER.contains("let spec_f0 = clamp(material.a, 0.0, 1.0);"));
+        assert!(PREP_SHADER.contains("let spec_f0 = clamp(raw_material.a, 0.0, 1.0);"));
         assert!(!PREP_SHADER.contains("out.diffuse_albedo = vec4<f32>(full_albedo, 1.0);"));
     }
 
