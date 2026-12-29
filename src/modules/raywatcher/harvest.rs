@@ -363,8 +363,9 @@ struct CachedPageData {
 struct CachedPageGeometry {
     // Keep the source allocation alive so its pointer identity cannot be reused.
     _source: std::sync::Arc<[crate::world_objects::RtMeshTriangle]>,
-    lru_prev: Option<usize>,
-    lru_next: Option<usize>,
+    // Zero is the null link; non-empty Arc allocations have non-null addresses.
+    lru_prev: usize,
+    lru_next: usize,
     converted: std::sync::Arc<[MeshTriangle]>,
     triangle_bounds_xz: std::sync::Arc<[[f32; 4]]>,
     solid_occluders: std::sync::Arc<[bool]>,
@@ -423,29 +424,29 @@ impl PageGeometryCache {
             }
             _ => return,
         };
-        if let Some(prev) = prev {
+        if prev != 0 {
             if let Some(entry) = self.entries.get_mut(&prev) {
                 entry.lru_next = next;
             }
         } else {
-            self.geometry_lru_head = next;
+            self.geometry_lru_head = (next != 0).then_some(next);
         }
-        if let Some(next) = next {
+        if next != 0 {
             if let Some(entry) = self.entries.get_mut(&next) {
                 entry.lru_prev = prev;
             }
         }
-        let old_tail = self.geometry_lru_tail;
-        if let Some(tail) = old_tail {
-            if let Some(entry) = self.entries.get_mut(&tail) {
-                entry.lru_next = Some(key);
+        let old_tail = self.geometry_lru_tail.unwrap_or(0);
+        if old_tail != 0 {
+            if let Some(entry) = self.entries.get_mut(&old_tail) {
+                entry.lru_next = key;
             }
         } else {
             self.geometry_lru_head = Some(key);
         }
         if let Some(entry) = self.entries.get_mut(&key) {
             entry.lru_prev = old_tail;
-            entry.lru_next = None;
+            entry.lru_next = 0;
         }
         self.geometry_lru_tail = Some(key);
     }
@@ -458,34 +459,34 @@ impl PageGeometryCache {
         else {
             return;
         };
-        if let Some(prev) = prev {
+        if prev != 0 {
             if let Some(entry) = self.entries.get_mut(&prev) {
                 entry.lru_next = next;
             }
         } else {
-            self.geometry_lru_head = next;
+            self.geometry_lru_head = (next != 0).then_some(next);
         }
-        if let Some(next) = next {
+        if next != 0 {
             if let Some(entry) = self.entries.get_mut(&next) {
                 entry.lru_prev = prev;
             }
         } else {
-            self.geometry_lru_tail = prev;
+            self.geometry_lru_tail = (prev != 0).then_some(prev);
         }
     }
 
     fn link_geometry_newest(&mut self, key: usize) {
-        let old_tail = self.geometry_lru_tail;
-        if let Some(tail) = old_tail {
-            if let Some(entry) = self.entries.get_mut(&tail) {
-                entry.lru_next = Some(key);
+        let old_tail = self.geometry_lru_tail.unwrap_or(0);
+        if old_tail != 0 {
+            if let Some(entry) = self.entries.get_mut(&old_tail) {
+                entry.lru_next = key;
             }
         } else {
             self.geometry_lru_head = Some(key);
         }
         if let Some(entry) = self.entries.get_mut(&key) {
             entry.lru_prev = old_tail;
-            entry.lru_next = None;
+            entry.lru_next = 0;
         }
         self.geometry_lru_tail = Some(key);
     }
@@ -497,29 +498,29 @@ impl PageGeometryCache {
             }
             _ => return,
         };
-        if let Some(prev) = prev {
+        if prev != 0 {
             if let Some(entry) = self.bounds_only.get_mut(&prev) {
                 entry.lru_next = next;
             }
         } else {
-            self.bounds_lru_head = next;
+            self.bounds_lru_head = (next != 0).then_some(next);
         }
-        if let Some(next) = next {
+        if next != 0 {
             if let Some(entry) = self.bounds_only.get_mut(&next) {
                 entry.lru_prev = prev;
             }
         }
-        let old_tail = self.bounds_lru_tail;
-        if let Some(tail) = old_tail {
-            if let Some(entry) = self.bounds_only.get_mut(&tail) {
-                entry.lru_next = Some(key);
+        let old_tail = self.bounds_lru_tail.unwrap_or(0);
+        if old_tail != 0 {
+            if let Some(entry) = self.bounds_only.get_mut(&old_tail) {
+                entry.lru_next = key;
             }
         } else {
             self.bounds_lru_head = Some(key);
         }
         if let Some(entry) = self.bounds_only.get_mut(&key) {
             entry.lru_prev = old_tail;
-            entry.lru_next = None;
+            entry.lru_next = 0;
         }
         self.bounds_lru_tail = Some(key);
     }
@@ -532,34 +533,34 @@ impl PageGeometryCache {
         else {
             return;
         };
-        if let Some(prev) = prev {
+        if prev != 0 {
             if let Some(entry) = self.bounds_only.get_mut(&prev) {
                 entry.lru_next = next;
             }
         } else {
-            self.bounds_lru_head = next;
+            self.bounds_lru_head = (next != 0).then_some(next);
         }
-        if let Some(next) = next {
+        if next != 0 {
             if let Some(entry) = self.bounds_only.get_mut(&next) {
                 entry.lru_prev = prev;
             }
         } else {
-            self.bounds_lru_tail = prev;
+            self.bounds_lru_tail = (prev != 0).then_some(prev);
         }
     }
 
     fn link_bounds_newest(&mut self, key: usize) {
-        let old_tail = self.bounds_lru_tail;
-        if let Some(tail) = old_tail {
-            if let Some(entry) = self.bounds_only.get_mut(&tail) {
-                entry.lru_next = Some(key);
+        let old_tail = self.bounds_lru_tail.unwrap_or(0);
+        if old_tail != 0 {
+            if let Some(entry) = self.bounds_only.get_mut(&old_tail) {
+                entry.lru_next = key;
             }
         } else {
             self.bounds_lru_head = Some(key);
         }
         if let Some(entry) = self.bounds_only.get_mut(&key) {
             entry.lru_prev = old_tail;
-            entry.lru_next = None;
+            entry.lru_next = 0;
         }
         self.bounds_lru_tail = Some(key);
     }
@@ -642,8 +643,8 @@ impl PageGeometryCache {
                 CachedPageBounds {
                     source: std::sync::Arc::downgrade(&source),
                     bounds_xz: bounds,
-                    lru_prev: None,
-                    lru_next: None,
+                    lru_prev: 0,
+                    lru_next: 0,
                 },
             );
             self.link_bounds_newest(key);
@@ -718,8 +719,8 @@ impl PageGeometryCache {
             key,
             CachedPageGeometry {
                 _source: source,
-                lru_prev: None,
-                lru_next: None,
+                lru_prev: 0,
+                lru_next: 0,
                 converted: std::sync::Arc::clone(&converted),
                 triangle_bounds_xz: std::sync::Arc::clone(&triangle_bounds_xz),
                 solid_occluders: std::sync::Arc::clone(&solid_occluders),
@@ -3587,9 +3588,9 @@ mod tests {
         let mut visited = 0usize;
         while let Some(key) = current {
             let entry = cache.entries.get(&key).expect("LRU key must exist in geometry map");
-            assert_eq!(entry.lru_prev, previous);
+            assert_eq!(entry.lru_prev, previous.unwrap_or(0));
             previous = Some(key);
-            current = entry.lru_next;
+            current = (entry.lru_next != 0).then_some(entry.lru_next);
             visited += 1;
             assert!(visited <= cache.entries.len(), "geometry LRU contains a cycle");
         }
