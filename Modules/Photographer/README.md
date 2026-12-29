@@ -11,5 +11,5 @@ Looks: Off, Vivid, Warm, Cool, Sepia, Monochrome, Noir, Vintage, Faded, Teal & O
 
 ### Panorama and upscaled captures
 
-- **Save 360° panorama** renders six square 90° views around the current camera position and stitches them into a 2:1 equirectangular PNG (4096×2048 at the default face size). The app is blocked during the six-view capture; the world simulation clock is held for the capture.
+- **Save 360° panorama** renders six square 90° views around the current camera position and stitches them into a 2:1 equirectangular PNG (2:1 output; face resolution follows the smaller dimension of the active world render target). The app is blocked during the six-view capture; the world simulation clock is held for the capture.
 - **Upsampled screenshot** enables a 100–400% output scale for regular screenshots. The app pauses while the captured image is enlarged with Lanczos resampling and written as a PNG. 400% is 4× width and height (16× pixels); it increases output dimensions but does not invent additional scene detail.
