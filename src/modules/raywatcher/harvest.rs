@@ -373,7 +373,9 @@ struct CachedPageGeometry {
 
 struct CachedPageBounds {
     // Retain the source allocation so this pointer key cannot be recycled.
-    _source: std::sync::Arc<[crate::world_objects::RtMeshTriangle]>,
+    // Weak ownership avoids pinning very large page allocations merely for
+    // broad-phase metadata; pointer reuse is checked before every hit.
+    source: std::sync::Weak<[crate::world_objects::RtMeshTriangle]>,
     bounds_xz: [f32; 4],
 }
 
@@ -420,10 +422,18 @@ impl PageGeometryCache {
         // Do not refresh LRU here: a broad-phase-only lookup is not a
         // geometry-cache use. An in-range page refreshes its entry when
         // get_or_convert() is called below.
-        self.entries
-            .get(&key)
-            .map(|entry| entry.bounds_xz)
-            .or_else(|| self.bounds_only.get(&key).map(|entry| entry.bounds_xz))
+        if let Some(entry) = self.entries.get(&key) {
+            return Some(entry.bounds_xz);
+        }
+        let cached = self.bounds_only.get(&key).and_then(|entry| {
+            entry.source.upgrade().filter(|cached| std::sync::Arc::ptr_eq(cached, source))
+                .map(|_| entry.bounds_xz)
+        });
+        if cached.is_none() {
+            self.bounds_only.remove(&key);
+            self.bounds_lru.retain(|&candidate| candidate != key);
+        }
+        cached
     }
 
     /// Retain only the broad-phase bounds for an oversized immutable page.
@@ -435,9 +445,14 @@ impl PageGeometryCache {
     ) -> [f32; 4] {
         let key = std::sync::Arc::as_ptr(&source)
             as *const crate::world_objects::RtMeshTriangle as usize;
-        if let Some(entry) = self.bounds_only.get(&key) {
-            return entry.bounds_xz;
+        if let Some(bounds) = self.bounds_only.get(&key).and_then(|entry| {
+            entry.source.upgrade().filter(|cached| std::sync::Arc::ptr_eq(cached, &source))
+                .map(|_| entry.bounds_xz)
+        }) {
+            return bounds;
         }
+        self.bounds_only.remove(&key);
+        self.bounds_lru.retain(|&candidate| candidate != key);
         let mut bounds = [
             f32::INFINITY,
             f32::NEG_INFINITY,
@@ -457,7 +472,7 @@ impl PageGeometryCache {
         if self.max_bounds_pages > 0 {
             self.bounds_only.insert(
                 key,
-                CachedPageBounds { _source: source, bounds_xz: bounds },
+                CachedPageBounds { source: std::sync::Arc::downgrade(&source), bounds_xz: bounds },
             );
             self.bounds_lru.push_back(key);
         }
