@@ -5899,28 +5899,16 @@ impl RaywatcherGpu {
         }
     }
 
-    /// Roll back a replacement tracer that has not yet completed a DXR
-    /// dispatch. The prior tracer remains valid for the previous scene and is
-    /// preferable to disabling every RT effect when the candidate's first frame
-    /// fails.
-    fn rollback_unvalidated_dxr(&mut self, stage: &str, error: &str) -> bool {
-        let Some(previous) = self.dxr_previous.take() else {
-            return false;
-        };
-        if let Some(candidate) = self.dxr.replace(previous) {
-            retire_dxr_async(candidate);
-        }
-        eprintln!(
-            "[Raywatcher] {stage} failed on the replacement tracer ({error}); restored the last-known-good DXR tracer"
-        );
-        true
-    }
-
-    /// Recover from a DXR operation failure. Prefer the retained pre-rebuild
-    /// tracer; if this is already a validated tracer, leave it installed and
-    /// retry next frame. Only a never-successful first-use tracer is disabled.
+    /// Recover from a DXR operation failure. A replacement candidate is
+    /// retained and retried on subsequent frames while the last-known-good
+    /// tracer remains available as a safety net. A previously validated active
+    /// tracer is also retried rather than permanently retired after one error.
+    /// Only a never-successful first-use tracer is disabled.
     fn recover_dxr_after_failure(&mut self, stage: &str, error: &str) -> bool {
-        if self.rollback_unvalidated_dxr(stage, error) {
+        if self.dxr_previous.is_some() {
+            eprintln!(
+                "[Raywatcher] {stage} failed ({error}); retaining the replacement candidate and last-known-good tracer, retrying next frame"
+            );
             return true;
         }
         if self.dxr.is_some() && self.dxr_has_successful_trace {
@@ -9358,16 +9346,6 @@ mod dxr_scene_rebuild_failure_tests {
         assert!(handler.contains("retaining the previous working DXR tracer"));
         assert!(!handler.contains("self.dxr.take()"));
 
-        let rollback = source
-            .split("fn rollback_unvalidated_dxr")
-            .nth(1)
-            .expect("first-dispatch rollback helper")
-            .split("/// false means the sole in-flight worker")
-            .next()
-            .expect("rollback helper body");
-        assert!(rollback.contains("self.dxr_previous.take()"));
-        assert!(rollback.contains("restored the last-known-good DXR tracer"));
-
         let poll = source
             .split("fn poll_dxr_initialization")
             .nth(1)
@@ -9381,7 +9359,9 @@ mod dxr_scene_rebuild_failure_tests {
         assert!(poll.contains("self.dxr_previous = Some(old)"));
         assert!(source.contains("if traced_hw {"));
         assert!(source.contains("self.recover_dxr_after_failure(\"DXR trace\""));
+        assert!(source.contains("if self.dxr_previous.is_some()"));
         assert!(source.contains("self.dxr_has_successful_trace"));
+        assert!(source.contains("retaining the replacement candidate and last-known-good tracer"));
         assert!(source.contains("retrying next frame"));
     }
 }
