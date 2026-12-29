@@ -618,8 +618,8 @@ impl Photographer {
                 egui::Color32::from_rgba_unmultiplied(255, 255, 255, 100),
             );
             for fraction in [1.0 / 3.0, 2.0 / 3.0] {
-                let x = egui::lerp(frame.left()..=frame.right(), fraction);
-                let y = egui::lerp(frame.top()..=frame.bottom(), fraction);
+                let x = frame.left() + frame.width() * fraction;
+                let y = frame.top() + frame.height() * fraction;
                 painter.line_segment(
                     [egui::pos2(x, frame.top()), egui::pos2(x, frame.bottom())],
                     stroke,
