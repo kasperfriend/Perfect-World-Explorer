@@ -81,7 +81,7 @@ Texture2D<float4> src_gbuf_norm : register(t4);
 Texture2D<float4> src_gbuf_raster : register(t5);
 // Real sky (SkyGpu) + cloud billboards (CloudGpu) in a 3x2 cubemap atlas.
 Texture2D<float4> src_sky_env : register(t6);
-// Top-down real textured terrain albedo map (512x512 around camera anchor).
+// Top-down real textured terrain albedo map (2048x2048 around camera anchor).
 Texture2D<float4> src_terrain_map : register(t7);
 // 1:1 converted raster colour used after the ray-grid G-buffer validates a hit.
 Texture2D<float4> src_screen_raster : register(t8);
@@ -98,7 +98,7 @@ RWStructuredBuffer<RestirReservoir> restir_reservoirs : register(u6);
 static const float PI = 3.14159265;
 static const float MAX_HISTORY_REPROJECTION_PIXELS = 64.0;
 static const float SKY_ENV_FACE_F = 512.0;
-static const float TERRAIN_MAP_SIZE_F = 512.0;
+static const float TERRAIN_MAP_SIZE_F = 2048.0;
 static const uint RC_MASK = 65535u;
 
 uint hash_u32(inout uint state) {
@@ -630,8 +630,8 @@ float3 sample_terrain_albedo(float3 world_pos, float3 fallback) {
     float fy = v * (TERRAIN_MAP_SIZE_F - 1.0);
     int x0 = int(floor(fx));
     int y0 = int(floor(fy));
-    int x1 = min(x0 + 1, 511);
-    int y1 = min(y0 + 1, 511);
+    int x1 = min(x0 + 1, int(TERRAIN_MAP_SIZE_F) - 1);
+    int y1 = min(y0 + 1, int(TERRAIN_MAP_SIZE_F) - 1);
     float2 fr = float2(fx - float(x0), fy - float(y0));
     float3 c00 = src_terrain_map.Load(int3(x0, y0, 0)).rgb;
     float3 c10 = src_terrain_map.Load(int3(x1, y0, 0)).rgb;
@@ -653,8 +653,8 @@ float3 sample_terrain_albedo_fast(float3 world_pos, float3 fallback) {
     if (u < 0.005 || u > 0.995 || v < 0.005 || v > 0.995) {
         return fallback;
     }
-    int tx = clamp(int(u * (TERRAIN_MAP_SIZE_F - 1.0) + 0.5), 0, 511);
-    int ty = clamp(int(v * (TERRAIN_MAP_SIZE_F - 1.0) + 0.5), 0, 511);
+    int tx = clamp(int(u * (TERRAIN_MAP_SIZE_F - 1.0) + 0.5), 0, int(TERRAIN_MAP_SIZE_F) - 1);
+    int ty = clamp(int(v * (TERRAIN_MAP_SIZE_F - 1.0) + 0.5), 0, int(TERRAIN_MAP_SIZE_F) - 1);
     float3 col = src_terrain_map.Load(int3(tx, ty, 0)).rgb;
     if (dot(col, float3(1.0, 1.0, 1.0)) < 1e-4) {
         return fallback;

@@ -3348,8 +3348,9 @@ pub const GUIDE_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 pub const SKY_ENV_FACE: u32 = 512;
 pub const SKY_ENV_WIDTH: u32 = SKY_ENV_FACE * 3;
 pub const SKY_ENV_HEIGHT: u32 = SKY_ENV_FACE * 2;
-/// Resolution of the top-down real textured terrain albedo map (512x512).
-pub const TERRAIN_MAP_SIZE: u32 = 512;
+/// Resolution of the top-down terrain albedo guide. At a 1024-unit span,
+/// 2048 texels keep the material guide at 0.5 world units per texel.
+pub const TERRAIN_MAP_SIZE: u32 = 2048;
 /// Half-extent (world units) covered around the camera snap anchor (1024x1024 total).
 pub const TERRAIN_MAP_HALF_EXTENT: f32 = 512.0;
 
@@ -9027,5 +9028,19 @@ mod retained_render_pipeline_tests {
         assert!(source.contains("dlss_rr_prep: Arc<super::reconstruct::DlssRrPrepPipelines>"));
         assert!(source.contains("DlssRrPrepPipelines::new(device)"));
         assert!(source.contains("Arc::clone(&self.pipelines.dlss_rr_prep)"));
+    }
+}
+
+
+#[cfg(test)]
+mod terrain_albedo_guide_resolution_tests {
+    #[test]
+    fn high_resolution_terrain_material_guide_matches_the_dxr_shader() {
+        assert_eq!(super::TERRAIN_MAP_SIZE, 2048);
+        assert_eq!(super::TERRAIN_MAP_HALF_EXTENT, 512.0);
+        let dxr = include_str!("dxr_trace.hlsl");
+        assert!(dxr.contains("TERRAIN_MAP_SIZE_F = 2048.0;"));
+        assert!(!dxr.contains("min(x0 + 1, 511)"));
+        assert!(!dxr.contains("clamp(int(u * (TERRAIN_MAP_SIZE_F - 1.0) + 0.5), 0, 511)"));
     }
 }

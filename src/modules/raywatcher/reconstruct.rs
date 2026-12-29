@@ -336,30 +336,141 @@ fn pixel_motion(uv_c: vec2<f32>, d: f32, dcoord: vec2<i32>, input_dim: vec2<f32>
 // Search the immediate 3x3 footprint and reject the ray sample when none has
 // a sufficiently close camera-space distance. The caller then keeps the
 // untouched raster colour and supplies neutral material guides for that pixel.
-fn depth_aware_grid_coord(uv: vec2<f32>, target_distance: f32) -> vec3<i32> {
-    let grid_dim = vec2<i32>(textureDimensions(src_grid_position));
-    let base_coord = clamp(
-        vec2<i32>(uv * vec2<f32>(grid_dim)),
-        vec2<i32>(0),
-        grid_dim - vec2<i32>(1),
-    );
-    var best_coord = base_coord;
+struct RrGridGuides {
+    colour: vec4<f32>,
+    reflection: vec4<f32>,
+    normal: vec4<f32>,
+    albedo: vec4<f32>,
+    valid: u32,
+};
+
+// Reconstruct the lower-resolution ray grid at the RR input pixel using the
+// same depth/normal-aware approach as the native compositor. Nearest-only
+// lookup repeats one ray sample over a multi-pixel footprint; RR then treats
+// that blocky light/shadow signal as full-resolution colour and softens it.
+// Four-tap bilateral reconstruction preserves surface boundaries while
+// restoring smooth variation on a continuous terrain surface.
+fn depth_aware_grid_guides(uv: vec2<f32>, target_distance: f32) -> RrGridGuides {
+    var result: RrGridGuides;
+    result.colour = vec4<f32>(0.0, 0.0, 0.0, 1.0);
+    result.reflection = vec4<f32>(0.0);
+    result.normal = vec4<f32>(0.0, 0.0, 1.0, 0.9);
+    result.albedo = vec4<f32>(0.5, 0.5, 0.5, 0.04);
+    result.valid = 0u;
+
+    let grid_dim_u = textureDimensions(src_grid_position);
+    let render_dim_u = textureDimensions(src_depth);
+    let grid_dim = vec2<i32>(grid_dim_u);
+    let grid_max = grid_dim - vec2<i32>(1);
+
+    // At native ray-grid resolution there is no upsample to perform. Keep
+    // exact texel correspondence instead of filtering neighbouring pixels.
+    if (grid_dim_u.x == render_dim_u.x && grid_dim_u.y == render_dim_u.y) {
+        let coord = clamp(vec2<i32>(uv * vec2<f32>(grid_dim_u)), vec2<i32>(0), grid_max);
+        if (textureLoad(src_grid_position, coord, 0).w > 0.0) {
+            result.colour = textureLoad(src_colour, coord, 0);
+            result.reflection = textureLoad(src_reflection, coord, 0);
+            result.normal = textureLoad(src_normals, coord, 0);
+            result.albedo = textureLoad(src_albedo, coord, 0);
+            result.valid = 1u;
+        }
+        return result;
+    }
+
+    // Match the compositor's pixel-centre convention before choosing the
+    // four ray-grid texels surrounding this full-resolution input pixel.
+    let grid_f = uv * vec2<f32>(grid_dim_u) - vec2<f32>(0.5);
+    let base_coord = clamp(vec2<i32>(floor(grid_f)), vec2<i32>(0), grid_max);
+    let tolerance = max(0.04, target_distance * 0.0015);
+
+    // Find the closest valid depth among the four bilinear neighbours. This
+    // rejects the guide rather than borrowing a ray from another surface.
+    var reference_coord = base_coord;
     var best_delta = 1e30;
-    for (var oy = -1; oy <= 1; oy = oy + 1) {
-        for (var ox = -1; ox <= 1; ox = ox + 1) {
-            let candidate = clamp(base_coord + vec2<i32>(ox, oy), vec2<i32>(0), grid_dim - vec2<i32>(1));
-            let candidate_distance = textureLoad(src_grid_position, candidate, 0).w;
+    for (var oy = 0; oy <= 1; oy = oy + 1) {
+        for (var ox = 0; ox <= 1; ox = ox + 1) {
+            let tap = clamp(base_coord + vec2<i32>(ox, oy), vec2<i32>(0), grid_max);
+            let candidate_distance = textureLoad(src_grid_position, tap, 0).w;
             if (candidate_distance > 0.0) {
                 let delta = abs(candidate_distance - target_distance);
                 if (delta < best_delta) {
                     best_delta = delta;
-                    best_coord = candidate;
+                    reference_coord = tap;
                 }
             }
         }
     }
-    let tolerance = max(0.04, target_distance * 0.0015);
-    return vec3<i32>(best_coord, select(0, 1, best_delta <= tolerance));
+    if (best_delta > tolerance) {
+        return result;
+    }
+
+    let reference_raw_normal = textureLoad(src_normals, reference_coord, 0).xyz;
+    let reference_normal = select(
+        vec3<f32>(0.0, 1.0, 0.0),
+        normalize(reference_raw_normal),
+        length(reference_raw_normal) > 1e-4,
+    );
+    let inv_depth_scale = 1.0 / max(tolerance * 0.5, 0.02);
+    var colour_sum = vec4<f32>(0.0);
+    var reflection_sum = vec4<f32>(0.0);
+    var normal_sum = vec4<f32>(0.0);
+    var albedo_sum = vec4<f32>(0.0);
+    var weight_sum = 0.0;
+
+    for (var oy = 0; oy <= 1; oy = oy + 1) {
+        for (var ox = 0; ox <= 1; ox = ox + 1) {
+            let tap = clamp(base_coord + vec2<i32>(ox, oy), vec2<i32>(0), grid_max);
+            let candidate_distance = textureLoad(src_grid_position, tap, 0).w;
+            if (candidate_distance <= 0.0) {
+                continue;
+            }
+            let depth_delta = abs(candidate_distance - target_distance);
+            if (depth_delta > tolerance) {
+                continue;
+            }
+            let tap_normal_raw = textureLoad(src_normals, tap, 0);
+            let tap_normal = select(
+                vec3<f32>(0.0, 1.0, 0.0),
+                normalize(tap_normal_raw.xyz),
+                length(tap_normal_raw.xyz) > 1e-4,
+            );
+            let ndot = max(dot(reference_normal, tap_normal), 0.0);
+            let spatial_delta = vec2<f32>(tap) - grid_f;
+            let w_spatial = exp(-0.5 * dot(spatial_delta, spatial_delta));
+            let w_depth = exp(-depth_delta * inv_depth_scale);
+            let w_normal = pow(ndot, 16.0);
+            let weight = w_spatial * w_depth * w_normal;
+            if (weight <= 1e-6) {
+                continue;
+            }
+            colour_sum = colour_sum + textureLoad(src_colour, tap, 0) * weight;
+            reflection_sum = reflection_sum + textureLoad(src_reflection, tap, 0) * weight;
+            normal_sum = normal_sum + tap_normal_raw * weight;
+            albedo_sum = albedo_sum + textureLoad(src_albedo, tap, 0) * weight;
+            weight_sum = weight_sum + weight;
+        }
+    }
+
+    if (weight_sum > 1e-5) {
+        result.colour = colour_sum / weight_sum;
+        result.reflection = reflection_sum / weight_sum;
+        let averaged_normal = normal_sum.xyz / weight_sum;
+        result.normal = vec4<f32>(
+            select(reference_normal, normalize(averaged_normal), length(averaged_normal) > 1e-4),
+            normal_sum.w / weight_sum,
+        );
+        result.albedo = albedo_sum / weight_sum;
+        result.valid = 1u;
+    } else {
+        // If all neighbours were rejected by the bilateral weights, retain the
+        // closest depth-compatible guide rather than inventing a cross-surface blend.
+        result.colour = textureLoad(src_colour, reference_coord, 0);
+        result.reflection = textureLoad(src_reflection, reference_coord, 0);
+        result.normal = textureLoad(src_normals, reference_coord, 0);
+        result.albedo = textureLoad(src_albedo, reference_coord, 0);
+        result.valid = 1u;
+    }
+    return result;
 }
 
 // Primary MRT pass: color, linear depth, normal/roughness and diffuse albedo.
@@ -411,13 +522,12 @@ fn fs_primary(i: VOut) -> FOutPrimary {
         max(prep_u.flags.w, 1e-3),
     );
     let ray_distance = length(view_position.xyz / view_w);
-    let selected = depth_aware_grid_coord(i.uv, ray_distance);
-    let grid_coord = selected.xy;
-    let ray_guide_valid = selected.z != 0;
-    let raw_c = textureLoad(src_colour, grid_coord, 0);
-    let raw_r = textureLoad(src_reflection, grid_coord, 0);
-    let raw_n = textureLoad(src_normals, grid_coord, 0);
-    let raw_material = textureLoad(src_albedo, grid_coord, 0);
+    let guides = depth_aware_grid_guides(i.uv, ray_distance);
+    let ray_guide_valid = guides.valid != 0u;
+    let raw_c = guides.colour;
+    let raw_r = guides.reflection;
+    let raw_n = guides.normal;
+    let raw_material = guides.albedo;
     // In layered mode, a depth-mismatched ray sample is omitted entirely:
     // preserve the original raster pixel instead of smearing GI across a leaf
     // or terrain edge. A neutral normal/albedo keeps the RR guides coherent.
@@ -478,16 +588,15 @@ fn fs_secondary(i: VOut) -> FOutSecondary {
     let view_position = prep_u.inv_view_to_clip * vec4<f32>(depth_ndc, d, 1.0);
     let view_w = select(max(abs(view_position.w), 1e-6), -max(abs(view_position.w), 1e-6), view_position.w < 0.0);
     let ray_distance = length(view_position.xyz / view_w);
-    let selected = depth_aware_grid_coord(i.uv, ray_distance);
-    if (selected.z == 0) {
+    let guides = depth_aware_grid_guides(i.uv, ray_distance);
+    if (guides.valid == 0u) {
         out.specular_albedo = vec4<f32>(0.0, 0.0, 0.0, 1.0);
         out.hit_distance = 0.0;
         return out;
     }
-    let grid_coord = selected.xy;
-    let raw_r = textureLoad(src_reflection, grid_coord, 0);
-    let raw_n = textureLoad(src_normals, grid_coord, 0);
-    let raw_material = textureLoad(src_albedo, grid_coord, 0);
+    let raw_r = guides.reflection;
+    let raw_n = guides.normal;
+    let raw_material = guides.albedo;
     let is_water = raw_n.w <= 0.12;
     let spec_f0 = clamp(raw_material.a, 0.0, 1.0);
     out.specular_albedo = vec4<f32>(spec_f0, spec_f0, spec_f0, 1.0);
@@ -3094,20 +3203,22 @@ mod dlss_rr_guide_tests {
 
     #[test]
     fn diffuse_and_specular_guides_come_from_primary_material() {
-        assert!(PREP_SHADER.contains("let raw_material = textureLoad(src_albedo, grid_coord, 0);"));
+        assert!(PREP_SHADER.contains("let raw_material = guides.albedo;"));
         assert!(PREP_SHADER.contains("clamp(material.rgb, vec3<f32>(0.0), vec3<f32>(1.0))"));
         assert!(PREP_SHADER.contains("let spec_f0 = clamp(raw_material.a, 0.0, 1.0);"));
         assert!(!PREP_SHADER.contains("out.diffuse_albedo = vec4<f32>(full_albedo, 1.0);"));
     }
 
     #[test]
-    fn rr_grid_guides_are_point_sampled_to_avoid_cross_surface_blur() {
-        assert!(PREP_SHADER.contains("depth_aware_grid_coord(i.uv, ray_distance)"));
+    fn rr_grid_guides_use_depth_and_normal_aware_bilateral_upsampling() {
+        assert!(PREP_SHADER.contains("depth_aware_grid_guides(i.uv, ray_distance)"));
         assert!(PREP_SHADER.contains("candidate_distance - target_distance"));
-        assert!(PREP_SHADER.contains("let c = select(raw_c, vec4<f32>(0.0, 0.0, 0.0, 1.0), !ray_guide_valid && prep_u.flags.x > 0.5);"));
-        assert!(PREP_SHADER.contains("let raw_c = textureLoad(src_colour, grid_coord, 0);"));
-        assert!(PREP_SHADER.contains("let raw_r = textureLoad(src_reflection, grid_coord, 0);"));
-        assert!(PREP_SHADER.contains("let raw_n = textureLoad(src_normals, grid_coord, 0);"));
+        assert!(PREP_SHADER.contains("let w_spatial = exp(-0.5 * dot(spatial_delta, spatial_delta));"));
+        assert!(PREP_SHADER.contains("let w_depth = exp(-depth_delta * inv_depth_scale);"));
+        assert!(PREP_SHADER.contains("let w_normal = pow(ndot, 16.0);"));
+        assert!(PREP_SHADER.contains("let raw_c = guides.colour;"));
+        assert!(PREP_SHADER.contains("let raw_r = guides.reflection;"));
+        assert!(PREP_SHADER.contains("let raw_n = guides.normal;"));
         assert!(!PREP_SHADER.contains("textureSampleLevel(src_colour, lin_samp"));
         assert!(!PREP_SHADER.contains("textureSampleLevel(src_reflection, lin_samp"));
         assert!(!PREP_SHADER.contains("textureSampleLevel(src_normals, lin_samp"));
@@ -3126,7 +3237,7 @@ mod dlss_rr_guide_contract_tests {
 
     #[test]
     fn rr_uses_real_material_guides_and_the_dedicated_specular_hit_distance() {
-        assert!(PREP_SHADER.contains("let raw_material = textureLoad(src_albedo, grid_coord, 0);"));
+        assert!(PREP_SHADER.contains("let raw_material = guides.albedo;"));
         assert!(PREP_SHADER.contains("clamp(material.rgb, vec3<f32>(0.0), vec3<f32>(1.0))"));
         assert!(PREP_SHADER.contains("is_water && prep_u.guide_flags.x > 0.5"));
         assert!(include_str!("reconstruct.rs").contains("const P_SPECULAR_HIT_DISTANCE"));
@@ -3203,7 +3314,7 @@ mod dlss_rr_motion_and_exposure_regression_tests {
         ));
         assert!(PREP_SHADER.contains("let uv_unjittered = uv_c - jitter_uv;"));
         assert!(
-            PREP_SHADER.contains("depth_aware_grid_coord(i.uv, ray_distance)"),
+            PREP_SHADER.contains("depth_aware_grid_guides(i.uv, ray_distance)"),
             "grid sample selection must stay in the rasterized pixel's screen footprint"
         );
     }
