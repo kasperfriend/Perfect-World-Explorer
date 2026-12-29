@@ -36,10 +36,15 @@ use super::frame::FrameParams;
 pub struct RayParams {
     pub inv_view_projection: [[f32; 4]; 4],
     pub view_projection: [[f32; 4]; 4],
+    /// xyz camera position; w holds the active Walker receiver-sphere radius.
     pub eye: [f32; 4],
+    /// xyz sun direction; w holds the Walker sphere centre x.
     pub sun_direction: [f32; 4],
+    /// xyz sun colour; w holds the Walker sphere centre y.
     pub sun_colour: [f32; 4],
+    /// xyz ambient colour; w holds the Walker sphere centre z.
     pub ambient: [f32; 4],
+    /// rgb fog colour; w is 1 when the Walker receiver sphere is valid.
     pub fog_colour: [f32; 4],
     /// `x` near, `y` far, `z` sun angular radius, `w` sun intensity.
     pub lens: [f32; 4],
@@ -85,6 +90,36 @@ fn restir_history_valid_for_frame(
     has_previous_view_projection: bool,
 ) -> bool {
     frame_history_valid > 0 && frames > 0 && has_previous_view_projection
+}
+
+
+/// Conservative sphere enclosing the active Walker's posed world-space triangles.
+/// Invalid vertices are ignored; no valid geometry means no Walker mask is published.
+fn walker_geometry_sphere(vertices: &[[f32; 3]]) -> Option<(Vec3, f32)> {
+    let mut minimum = Vec3::splat(f32::INFINITY);
+    let mut maximum = Vec3::splat(f32::NEG_INFINITY);
+    let mut valid_vertices = 0usize;
+    for vertex in vertices {
+        let position = Vec3::from_array(*vertex);
+        if !position.is_finite() {
+            continue;
+        }
+        minimum = minimum.min(position);
+        maximum = maximum.max(position);
+        valid_vertices += 1;
+    }
+    if valid_vertices == 0 {
+        return None;
+    }
+    let center = (minimum + maximum) * 0.5;
+    let radius = vertices
+        .iter()
+        .map(|vertex| Vec3::from_array(*vertex))
+        .filter(|position| position.is_finite())
+        .map(|position| position.distance(center))
+        .fold(0.0f32, f32::max)
+        .max(0.05);
+    Some((center, radius))
 }
 
 /// Maximum active point lights + luminous world effects packed for ReSTIR DI.
@@ -1100,11 +1135,10 @@ fn is_walker_surface(point: vec3<f32>) -> bool {
     if (params.fog_colour.w <= 0.5) {
         return false;
     }
-    let feet = vec3<f32>(params.sun_dir.w, params.sun_colour.w, params.ambient.w);
-    let delta = point - feet;
-    return dot(delta.xz, delta.xz) <= 2.25
-        && delta.y >= -0.35
-        && delta.y <= 3.25;
+    let center = vec3<f32>(params.sun_dir.w, params.sun_colour.w, params.ambient.w);
+    let radius = max(params.eye.w, 0.0);
+    let delta = point - center;
+    return dot(delta, delta) <= radius * radius;
 }
 
 fn luminance(c: vec3<f32>) -> f32 {
@@ -2489,7 +2523,7 @@ fn trace_pass(@builtin(global_invocation_id) id: vec3<u32>) {
     var avg_gi = accum_gi * inv + sss_light;
 
     // Enhancement #8: Ray-Traced Moonlit Night Sky & Starlight Hemispherical Bounce.
-    if (bits_moonlit_night && !is_water && sun_strength < 0.35 && fog_t < 0.94 && !is_walker_surface(world_pos)) {
+    if (bits_moonlit_night && !is_water && sun_strength < 0.35 && fog_t < 0.94 && !is_walker_surface(point)) {
         let night_w = 1.0 - smoothstep(0.05, 0.35, sun_strength);
         let sky_up = clamp(bent_normal.y * 0.65 + 0.35, 0.0, 1.0);
         let moon_align = clamp(dot(bent_normal, params.sun_dir.xyz), 0.0, 1.0) * 0.55 + 0.45;
@@ -5810,6 +5844,7 @@ impl RaywatcherGpu {
         unjittered_vp: glam::Mat4,
         has_object_mv: bool,
         walker_pos: Option<(glam::Vec3, bool)>,
+        walker_character_rt_verts: &[[f32; 3]],
         walker_rt_verts: &[[f32; 3]],
     ) {
         self.traced_last_frame = false;
@@ -6099,6 +6134,15 @@ impl RaywatcherGpu {
             ],
             point_lights,
         );
+        // This slice contains only Walker vertices; Populator actors are appended
+        // afterwards and must not enlarge the character's receiver mask.
+        if let Some((center, radius)) = walker_geometry_sphere(walker_character_rt_verts) {
+            packed.sun_direction[3] = center.x;
+            packed.sun_colour[3] = center.y;
+            packed.ambient[3] = center.z;
+            packed.eye[3] = radius;
+            packed.fog_colour[3] = 1.0;
+        }
         let previous_vp = self.prev_view_projection.unwrap_or(unjittered_vp);
         packed.restir_prev_clip_from_current =
             crate::reprojection::clip_to_prev_clip(params.view_projection, previous_vp)
@@ -8328,19 +8372,38 @@ mod shader_optimization_regression_tests {
     use super::{COMPOSITE_SHADER, RAY_SHADER};
 
     #[test]
-    fn moon_bounce_excludes_the_walker_without_changing_world_lighting() {
+    fn moon_bounce_excludes_the_walker_using_its_dynamic_geometry_bounds() {
         let dxr = include_str!("dxr_trace.hlsl");
+        let source = include_str!("gpu.rs");
         assert!(RAY_SHADER.contains("fn is_walker_surface(point: vec3<f32>) -> bool"));
         assert!(dxr.contains("bool is_walker_surface(float3 receiver_world_position)"));
-        for source in [RAY_SHADER, dxr] {
-            assert!(source.contains("params.fog_colour.w <= 0.5"));
-            assert!(source.contains("dot(delta.xz, delta.xz) <= 2.25"));
-            assert!(source.contains("delta.y >= -0.35"));
-            assert!(source.contains("delta.y <= 3.25"));
-            assert!(source.contains("!is_walker_surface(world_pos)"));
+        assert!(RAY_SHADER.contains("let center = vec3<f32>(params.sun_dir.w, params.sun_colour.w, params.ambient.w);"));
+        assert!(dxr.contains("float3 center = float3(params.sun_dir.w, params.sun_colour.w, params.ambient.w);"));
+        assert!(RAY_SHADER.contains("let radius = max(params.eye.w, 0.0);"));
+        assert!(dxr.contains("float radius = max(params.eye.w, 0.0);"));
+        assert!(RAY_SHADER.contains("dot(delta, delta) <= radius * radius"));
+        assert!(dxr.contains("dot(offset_from_walker, offset_from_walker) <= radius * radius"));
+        assert!(RAY_SHADER.contains("!is_walker_surface(point)"));
+        assert!(dxr.contains("!is_walker_surface(world_pos)"));
+        assert!(source.contains("packed.eye[3] = radius;"));
+        assert!(source.contains("packed.fog_colour[3] = 1.0;"));
+    }
+
+    #[test]
+    fn walker_geometry_sphere_encloses_finite_vertices_and_ignores_invalid_data() {
+        let vertices = [
+            [-2.0, 0.0, 1.0],
+            [2.0, 2.0, -1.0],
+            [f32::NAN, 0.0, 0.0],
+        ];
+        let (center, radius) = super::walker_geometry_sphere(&vertices).unwrap();
+        assert_eq!(center, super::Vec3::new(0.0, 1.0, 0.0));
+        assert!((radius - 2.4494898).abs() < 1e-5);
+        for vertex in vertices.iter().filter(|v| v.iter().all(|c| c.is_finite())) {
+            assert!(super::Vec3::from_array(*vertex).distance(center) <= radius);
         }
-        assert!(RAY_SHADER.contains("params.sun_dir.w, params.sun_colour.w, params.ambient.w"));
-        assert!(dxr.contains("params.sun_dir.w, params.sun_colour.w, params.ambient.w"));
+        assert!(super::walker_geometry_sphere(&[]).is_none());
+        assert!(super::walker_geometry_sphere(&[[f32::NAN, 0.0, 0.0]]).is_none());
     }
 
     #[test]

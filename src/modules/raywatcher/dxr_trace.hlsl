@@ -58,17 +58,15 @@ cbuffer ParamsBuffer : register(b0) {
     Params params;
 };
 
-// The Walker is a dynamic receiver, not static world geometry. The packed
-// unused W lanes carry its feet position and presence bit in both backends.
+// Walker receiver sphere derived from its current posed world-space triangles.
 bool is_walker_surface(float3 receiver_world_position) {
     if (params.fog_colour.w <= 0.5) {
         return false;
     }
-    float3 feet = float3(params.sun_dir.w, params.sun_colour.w, params.ambient.w);
-    float3 offset_from_walker = receiver_world_position - feet;
-    return dot(offset_from_walker.xz, offset_from_walker.xz) <= 2.25
-        && offset_from_walker.y >= -0.35
-        && offset_from_walker.y <= 3.25;
+    float3 center = float3(params.sun_dir.w, params.sun_colour.w, params.ambient.w);
+    float radius = max(params.eye.w, 0.0);
+    float3 offset_from_walker = receiver_world_position - center;
+    return dot(offset_from_walker, offset_from_walker) <= radius * radius;
 }
 
 RaytracingAccelerationStructure scene_tlas : register(t0);

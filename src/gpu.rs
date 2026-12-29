@@ -8298,6 +8298,9 @@ impl Renderer {
             self.modules
                 .walker_rt_triangles(&mut self.raywatcher_dyn_rt_verts, 4096);
         }
+        // Walker geometry is inserted first. Capture this prefix so the
+        // Raywatcher receiver mask never includes any later Populator actors.
+        let walker_rt_vertex_count = self.raywatcher_dyn_rt_verts.len();
         if self.modules.populator_active() {
             self.modules.populator_rt_triangles(
                 camera.pos,
@@ -8340,6 +8343,7 @@ impl Renderer {
             unjittered_vp,
             has_object_motion,
             walker_pos,
+            &self.raywatcher_dyn_rt_verts[..walker_rt_vertex_count],
             &self.raywatcher_dyn_rt_verts,
         );
         let dxr_initializing = gpu.hardware_initializing();
