@@ -1583,6 +1583,24 @@ pub mod bulk {
         dec.read_to_end(&mut out)?;
         Ok(out)
     }
+    pub struct Compressor<'a>(std::marker::PhantomData<&'a ()>, i32);
+    impl<'a> Compressor<'a> {
+        pub fn new(level: i32) -> io::Result<Self> {
+            Ok(Self(std::marker::PhantomData, level))
+        }
+        pub fn compress(&mut self, data: &[u8]) -> io::Result<Vec<u8>> {
+            compress(data, self.1)
+        }
+    }
+    pub struct Decompressor<'a>(std::marker::PhantomData<&'a ()>);
+    impl<'a> Decompressor<'a> {
+        pub fn new() -> io::Result<Self> {
+            Ok(Self(std::marker::PhantomData))
+        }
+        pub fn decompress(&mut self, data: &[u8], capacity: usize) -> io::Result<Vec<u8>> {
+            decompress(data, capacity)
+        }
+    }
 }
 EOF
             "$RUSTC" --crate-type rlib --crate-name zstd --edition 2021 --sysroot "$SYSROOT" \
