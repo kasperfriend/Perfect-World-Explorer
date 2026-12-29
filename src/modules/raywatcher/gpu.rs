@@ -6233,10 +6233,12 @@ impl RaywatcherGpu {
         let (rw, rh) = self.render_extent;
         let skip_inhouse =
             plan.reconstruction == super::plan::RayReconstruction::DlssRayReconstruction;
-        // DLSS RR consumes the renderer's depth view directly. Keep the
-        // internal copy only for volumetrics or the in-house denoiser; if RR
-        // fails, record_denoise performs the deferred copy before fallback.
-        let depth_copied = settings.volumetrics_active() || !skip_inhouse;
+        // Both `gbuf_prep` (binding 1) and `composite_rr_to_view` (binding 3)
+        // read `self.depth`, which views `self._depth_tex`. Always refresh the
+        // internal depth copy when DLSS RR is selected so effects never go
+        // blank (zeroed depth) or lock shadows to the camera (stale depth)
+        // when volumetrics are disabled.
+        let depth_copied = true;
         if depth_copied {
             encoder.copy_texture_to_texture(
                 wgpu::TexelCopyTextureInfo {
@@ -9359,6 +9361,30 @@ mod terrain_albedo_guide_resolution_tests {
         assert!(!dxr.contains("clamp(int(u * (TERRAIN_MAP_SIZE_F - 1.0) + 0.5), 0, 511)"));
     }
 }
+#[cfg(test)]
+mod dlss_rr_depth_copy_regression_tests {
+    #[test]
+    fn record_always_copies_depth_before_gbuf_prep_and_rr_composite() {
+        let source = include_str!("gpu.rs");
+        let start = source
+            .find("pub fn record(")
+            .expect("RaywatcherGpu::record must exist");
+        let record_src = &source[start..];
+        let gbuf_pos = record_src
+            .find("if self.gbuf_prep_bind_group.is_none()")
+            .expect("gbuf_prep bind group setup must exist in record()");
+        let prefix = &record_src[..gbuf_pos];
+        assert!(
+            !prefix.contains("let depth_copied = settings.volumetrics_active() || !skip_inhouse;"),
+            "DLSS RR must not skip copying self._depth_tex because gbuf_prep and composite_rr_to_view read self.depth"
+        );
+        assert!(
+            prefix.contains("let depth_copied = true;"),
+            "record() must refresh self._depth_tex unconditionally before gbuf_prep"
+        );
+    }
+}
+
 #[cfg(test)]
 mod dxr_scene_rebuild_failure_tests {
     #[test]
