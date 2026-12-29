@@ -14823,11 +14823,11 @@ fn save_photographer_screenshot(
     let restore = render_photographer_capture_view(
         renderer, camera, target, width, height, main_matrix, map_space,
     );
-    capture_result.and(restore.map(|_| ())).map(|_| {
-        // The path was produced by capture_result; retain it without a second render.
-        // This branch is replaced below by the saved result tuple.
-        unreachable!()
-    })
+    match (capture_result, restore) {
+        (Ok(path), Ok(_)) => Ok(path),
+        (Err(error), _) => Err(error),
+        (Ok(_), Err(error)) => Err(error),
+    }
 }
 
 /// Render six 90-degree views from the frozen camera and stitch them into a
@@ -14941,7 +14941,11 @@ fn capture_photographer_panorama(
     let restore = render_photographer_capture_view(
         renderer, camera, target, width, height, main_matrix, map_space,
     );
-    capture_result.and(restore.map(|_| ())).map(|path| path)
+    match (capture_result, restore) {
+        (Ok(path), Ok(_)) => Ok(path),
+        (Err(error), _) => Err(error),
+        (Ok(_), Err(error)) => Err(error),
+    }
 }
 
 /// Render one frame without a window. Useful for validation on headless systems.
