@@ -496,6 +496,7 @@ impl CloudGpu {
             bind_group_layouts: &[Some(&layout)],
             immediate_size: 0,
         });
+        let pipeline_cache = crate::modules::raywatcher::pipeline_cache(device);
         let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("native cloud billboard pipeline"),
             layout: Some(&pipeline_layout),
@@ -529,7 +530,7 @@ impl CloudGpu {
             }),
             multisample: Default::default(),
             multiview_mask: None,
-            cache: None,
+            cache: pipeline_cache.as_ref(),
         });
         // The same billboards again, writing depth and nothing else. The colour
         // target stays bound with an empty write mask so the fragment stage has
@@ -569,7 +570,7 @@ impl CloudGpu {
             }),
             multisample: Default::default(),
             multiview_mask: None,
-            cache: None,
+            cache: pipeline_cache.as_ref(),
         });
         // Indexed triangle path: native MOXB vertices + `0x646450` DrawIndexed.
         // Re-uses the same uniform/texture; vertex buffer carries world pos
@@ -674,6 +675,7 @@ impl CloudGpu {
             bind_group_layouts: &[Some(&tri_layout)],
             immediate_size: 0,
         });
+        let pipeline_cache = crate::modules::raywatcher::pipeline_cache(device);
         let tri_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("native cloud triangle pipeline"),
             layout: Some(&tri_pipeline_layout),
@@ -711,7 +713,7 @@ impl CloudGpu {
             }),
             multisample: Default::default(),
             multiview_mask: None,
-            cache: None,
+            cache: pipeline_cache.as_ref(),
         });
         let tri_cover_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("native cloud triangle coverage"),
@@ -750,7 +752,7 @@ impl CloudGpu {
             }),
             multisample: Default::default(),
             multiview_mask: None,
-            cache: None,
+            cache: pipeline_cache.as_ref(),
         });
         Ok(Self {
             pipeline,

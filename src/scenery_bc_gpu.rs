@@ -400,3 +400,30 @@ mod tests {
         assert!(entry_names.contains(&"encode_bc3_main"));
     }
 }
+
+/// Global lazy GPU BC encoder for `world_objects::GpuPage::upload_with_pool`.
+/// Disabled when `PW_DISABLE_GPU_BC=1`.
+pub fn init_global(device: &wgpu::Device) {
+    static INIT: std::sync::Once = std::sync::Once::new();
+    INIT.call_once(|| {
+        if std::env::var_os("PW_DISABLE_GPU_BC").is_some_and(|v| v == "1" || v == "true") {
+            return;
+        }
+        let _ = GLOBAL_ENCODER.set(GpuBcEncoder::new(device));
+    });
+}
+
+static GLOBAL_ENCODER: std::sync::OnceLock<GpuBcEncoder> = std::sync::OnceLock::new();
+
+pub fn try_encode_global_mips(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    levels: &[(u32, u32, &[u8])],
+    format: GpuBcFormat,
+    target: &wgpu::Texture,
+) -> Result<(), String> {
+    let encoder = GLOBAL_ENCODER
+        .get()
+        .ok_or_else(|| "global GPU BC encoder not initialized".to_string())?;
+    encoder.encode_mips_to_texture(device, queue, levels, format, target)
+}

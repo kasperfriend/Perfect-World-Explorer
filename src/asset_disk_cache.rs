@@ -12,16 +12,22 @@ use crate::bmd::{
 };
 use sha2::{Digest, Sha256};
 use std::{
-    fs::{self, File},
-    io::{self, Read, Write},
+    collections::HashMap,
+    fs::{self, File, OpenOptions},
+    io::{self, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
+    sync::{Mutex, OnceLock},
 };
 
 const BMD_MAGIC: &[u8; 8] = b"PWEBMD01";
 const TEX_MAGIC: &[u8; 8] = b"PWETEX01";
+const INDEX_MAGIC: &[u8; 8] = b"PWEAIDX1";
 const FORMAT_VERSION: u32 = 1;
 const ZSTD_LEVEL: i32 = 1;
 const MAX_PAYLOAD_BYTES: usize = 128 * 1024 * 1024;
+const HEADER_LEN: usize = 8 + 4 + 4 + 4 + 32;
+const INDEX_HEADER_LEN: usize = 8 + 4 + 4;
+const INDEX_ENTRY_LEN: usize = 32 + 8 + 4;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
@@ -59,84 +65,241 @@ pub fn cache_root() -> PathBuf {
     crate::app_paths::cache_root().join("assets-v1")
 }
 
-fn entry_path(root: &Path, bucket: &str, key: &str, ext: &str) -> PathBuf {
-    let digest = Sha256::digest(key.as_bytes());
-    let hex = hex_digest(&digest);
-    let shard = &hex[..2];
-    root.join(bucket).join(shard).join(format!("{hex}.{ext}"))
+#[derive(Clone, Copy)]
+struct IndexEntry {
+    offset: u64,
+    total_len: u32,
 }
 
-fn hex_digest(bytes: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for &b in bytes {
-        out.push(HEX[(b >> 4) as usize] as char);
-        out.push(HEX[(b & 0xf) as usize] as char);
+struct PackState {
+    pack_path: PathBuf,
+    index_path: PathBuf,
+    entries: HashMap<[u8; 32], IndexEntry>,
+    append_offset: u64,
+    dirty_writes: usize,
+    pack_file: Option<File>,
+}
+
+impl PackState {
+    fn open(root: &Path) -> Self {
+        let pack_path = root.join("assets.pack");
+        let index_path = root.join("assets.idx");
+        let mut entries = HashMap::new();
+        let pack_len = fs::metadata(&pack_path).map(|m| m.len()).unwrap_or(0);
+        if let Ok(bytes) = fs::read(&index_path) {
+            if bytes.len() >= INDEX_HEADER_LEN && &bytes[0..8] == INDEX_MAGIC {
+                let version = u32::from_le_bytes(bytes[8..12].try_into().unwrap_or([0; 4]));
+                let count = u32::from_le_bytes(bytes[12..16].try_into().unwrap_or([0; 4])) as usize;
+                let expected =
+                    INDEX_HEADER_LEN.saturating_add(count.saturating_mul(INDEX_ENTRY_LEN));
+                if version == FORMAT_VERSION && bytes.len() == expected {
+                    entries.reserve(count);
+                    let mut pos = INDEX_HEADER_LEN;
+                    for _ in 0..count {
+                        let mut hash = [0u8; 32];
+                        hash.copy_from_slice(&bytes[pos..pos + 32]);
+                        let offset =
+                            u64::from_le_bytes(bytes[pos + 32..pos + 40].try_into().unwrap());
+                        let total_len =
+                            u32::from_le_bytes(bytes[pos + 40..pos + 44].try_into().unwrap());
+                        pos += INDEX_ENTRY_LEN;
+                        if offset.saturating_add(total_len as u64) <= pack_len
+                            && total_len >= HEADER_LEN as u32
+                        {
+                            entries.insert(hash, IndexEntry { offset, total_len });
+                        }
+                    }
+                }
+            }
+        }
+        Self {
+            pack_path,
+            index_path,
+            entries,
+            append_offset: pack_len,
+            dirty_writes: 0,
+            pack_file: None,
+        }
     }
+
+    fn flush_index(&mut self) -> io::Result<()> {
+        if self.dirty_writes == 0 {
+            return Ok(());
+        }
+        if let Some(parent) = self.index_path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let mut buf = Vec::with_capacity(INDEX_HEADER_LEN + self.entries.len() * INDEX_ENTRY_LEN);
+        buf.extend_from_slice(INDEX_MAGIC);
+        buf.extend_from_slice(&FORMAT_VERSION.to_le_bytes());
+        buf.extend_from_slice(&(self.entries.len() as u32).to_le_bytes());
+        for (hash, entry) in &self.entries {
+            buf.extend_from_slice(hash);
+            buf.extend_from_slice(&entry.offset.to_le_bytes());
+            buf.extend_from_slice(&entry.total_len.to_le_bytes());
+        }
+        let tmp = self
+            .index_path
+            .with_extension(format!("tmp.{}", std::process::id()));
+        fs::write(&tmp, &buf)?;
+        match fs::rename(&tmp, &self.index_path) {
+            Ok(()) => {
+                self.dirty_writes = 0;
+                Ok(())
+            }
+            Err(err) => {
+                let _ = fs::remove_file(&tmp);
+                Err(err)
+            }
+        }
+    }
+
+    fn write_entry(
+        &mut self,
+        key_hash: [u8; 32],
+        magic: &[u8; 8],
+        raw_payload: &[u8],
+        flush_now: bool,
+    ) -> io::Result<()> {
+        if raw_payload.len() > MAX_PAYLOAD_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "asset cache payload exceeds safety limit",
+            ));
+        }
+        if let Some(parent) = self.pack_path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let compressed = zstd::bulk::compress(raw_payload, ZSTD_LEVEL)
+            .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("zstd compress: {e}")))?;
+        let digest = Sha256::digest(raw_payload);
+        let total_len = HEADER_LEN + compressed.len();
+        if total_len > u32::MAX as usize {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "record too large",
+            ));
+        }
+        if self.pack_file.is_none() {
+            let file = OpenOptions::new()
+                .create(true)
+                .append(true)
+                .read(true)
+                .open(&self.pack_path)?;
+            self.append_offset = file.metadata()?.len();
+            self.pack_file = Some(file);
+        }
+        let offset = self.append_offset;
+        let file = self.pack_file.as_mut().unwrap();
+        let mut frame = Vec::with_capacity(total_len);
+        frame.extend_from_slice(magic);
+        frame.extend_from_slice(&FORMAT_VERSION.to_le_bytes());
+        frame.extend_from_slice(&(raw_payload.len() as u32).to_le_bytes());
+        frame.extend_from_slice(&(compressed.len() as u32).to_le_bytes());
+        frame.extend_from_slice(&digest);
+        frame.extend_from_slice(&compressed);
+        file.write_all(&frame)?;
+        self.append_offset = offset.saturating_add(total_len as u64);
+        self.entries.insert(
+            key_hash,
+            IndexEntry {
+                offset,
+                total_len: total_len as u32,
+            },
+        );
+        self.dirty_writes += 1;
+        if flush_now || self.dirty_writes >= 64 {
+            file.flush()?;
+            self.flush_index()?;
+        }
+        Ok(())
+    }
+
+    fn read_entry(&self, key_hash: [u8; 32], expected_magic: &[u8; 8]) -> Option<Vec<u8>> {
+        let entry = *self.entries.get(&key_hash)?;
+        if (entry.total_len as usize) < HEADER_LEN {
+            return None;
+        }
+        let mut file = File::open(&self.pack_path).ok()?;
+        file.seek(SeekFrom::Start(entry.offset)).ok()?;
+        let mut header = [0u8; HEADER_LEN];
+        file.read_exact(&mut header).ok()?;
+        if &header[0..8] != expected_magic {
+            return None;
+        }
+        let version = u32::from_le_bytes(header[8..12].try_into().ok()?);
+        if version != FORMAT_VERSION {
+            return None;
+        }
+        let raw_len = u32::from_le_bytes(header[12..16].try_into().ok()?) as usize;
+        let comp_len = u32::from_le_bytes(header[16..20].try_into().ok()?) as usize;
+        if raw_len > MAX_PAYLOAD_BYTES
+            || comp_len > MAX_PAYLOAD_BYTES
+            || HEADER_LEN + comp_len != entry.total_len as usize
+        {
+            return None;
+        }
+        let expected_hash = &header[20..52];
+        let mut compressed = vec![0u8; comp_len];
+        file.read_exact(&mut compressed).ok()?;
+        let raw = zstd::bulk::decompress(&compressed, raw_len).ok()?;
+        if raw.len() != raw_len {
+            return None;
+        }
+        let actual_hash = Sha256::digest(&raw);
+        if actual_hash.as_slice() != expected_hash {
+            return None;
+        }
+        Some(raw)
+    }
+}
+
+fn hash_bucket_key(bucket: &str, key: &str) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(bucket.as_bytes());
+    hasher.update(b"|");
+    hasher.update(key.as_bytes());
+    let digest = hasher.finalize();
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&digest);
     out
 }
 
-fn write_framed(path: &Path, magic: &[u8; 8], raw_payload: &[u8]) -> io::Result<()> {
-    if raw_payload.len() > MAX_PAYLOAD_BYTES {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "asset cache payload exceeds safety limit",
-        ));
-    }
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let compressed = zstd::bulk::compress(raw_payload, ZSTD_LEVEL)
-        .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("zstd compress: {e}")))?;
-    let digest = Sha256::digest(raw_payload);
-
-    let tmp_path = path.with_extension(format!("tmp.{}", std::process::id()));
-    let mut file = File::create(&tmp_path)?;
-    file.write_all(magic)?;
-    file.write_all(&FORMAT_VERSION.to_le_bytes())?;
-    file.write_all(&(raw_payload.len() as u32).to_le_bytes())?;
-    file.write_all(&(compressed.len() as u32).to_le_bytes())?;
-    file.write_all(&digest)?;
-    file.write_all(&compressed)?;
-    file.flush()?;
-    drop(file);
-    match fs::rename(&tmp_path, path) {
-        Ok(()) => Ok(()),
-        Err(err) => {
-            let _ = fs::remove_file(&tmp_path);
-            Err(err)
-        }
-    }
+fn pack_registry() -> &'static Mutex<HashMap<PathBuf, PackState>> {
+    static REGISTRY: OnceLock<Mutex<HashMap<PathBuf, PackState>>> = OnceLock::new();
+    REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn read_framed(path: &Path, expected_magic: &[u8; 8]) -> Option<Vec<u8>> {
-    let mut file = File::open(path).ok()?;
-    let mut header = [0u8; 8 + 4 + 4 + 4 + 32];
-    file.read_exact(&mut header).ok()?;
-    if &header[0..8] != expected_magic {
-        return None;
-    }
-    let version = u32::from_le_bytes(header[8..12].try_into().ok()?);
-    if version != FORMAT_VERSION {
-        return None;
-    }
-    let raw_len = u32::from_le_bytes(header[12..16].try_into().ok()?) as usize;
-    let comp_len = u32::from_le_bytes(header[16..20].try_into().ok()?) as usize;
-    if raw_len > MAX_PAYLOAD_BYTES || comp_len > MAX_PAYLOAD_BYTES {
-        return None;
-    }
-    let expected_hash = &header[20..52];
-    let mut compressed = vec![0u8; comp_len];
-    file.read_exact(&mut compressed).ok()?;
-    let raw = zstd::bulk::decompress(&compressed, raw_len).ok()?;
-    if raw.len() != raw_len {
-        return None;
-    }
-    let actual_hash = Sha256::digest(&raw);
-    if actual_hash.as_slice() != expected_hash {
-        return None;
-    }
-    Some(raw)
+fn with_pack<R>(root: &Path, f: impl FnOnce(&mut PackState) -> R) -> R {
+    let mut guard = pack_registry().lock().unwrap_or_else(|e| e.into_inner());
+    let state = guard
+        .entry(root.to_path_buf())
+        .or_insert_with(|| PackState::open(root));
+    f(state)
+}
+
+fn write_framed_packed(
+    root: &Path,
+    bucket: &str,
+    key: &str,
+    magic: &[u8; 8],
+    raw_payload: &[u8],
+    flush_now: bool,
+) -> io::Result<()> {
+    let key_hash = hash_bucket_key(bucket, key);
+    with_pack(root, |state| {
+        state.write_entry(key_hash, magic, raw_payload, flush_now)
+    })
+}
+
+fn read_framed_packed(
+    root: &Path,
+    bucket: &str,
+    key: &str,
+    expected_magic: &[u8; 8],
+) -> Option<Vec<u8>> {
+    let key_hash = hash_bucket_key(bucket, key);
+    with_pack(root, |state| state.read_entry(key_hash, expected_magic))
 }
 
 fn push_u32(out: &mut Vec<u8>, v: u32) {
@@ -439,13 +602,24 @@ fn async_writer_tx() -> Option<&'static std::sync::mpsc::SyncSender<CacheWriteJo
                 for job in rx {
                     match job {
                         CacheWriteJob::Model { key, model } => {
-                            let _ = store_model_at(&root, &key, &model);
+                            let raw = encode_model(&model);
+                            let _ = write_framed_packed(&root, "bmd", &key, BMD_MAGIC, &raw, false);
                         }
                         CacheWriteJob::Texture { key, texture } => {
-                            let _ = store_texture_at(&root, &key, &texture);
+                            let mut raw = Vec::with_capacity(17 + texture.bytes.len());
+                            push_u32(&mut raw, texture.width);
+                            push_u32(&mut raw, texture.height);
+                            push_u32(&mut raw, texture.mip_count);
+                            raw.push(texture.format as u8);
+                            push_u32(&mut raw, texture.bytes.len() as u32);
+                            raw.extend_from_slice(&texture.bytes);
+                            let _ = write_framed_packed(&root, "tex", &key, TEX_MAGIC, &raw, false);
                         }
                     }
                 }
+                with_pack(&root, |state| {
+                    let _ = state.flush_index();
+                });
             });
         spawned.ok().map(|_| tx)
     })
@@ -478,15 +652,13 @@ pub fn store_model(key: &str, model: &bmd::Model) {
 }
 
 pub fn load_model_at(root: &Path, key: &str) -> Option<bmd::Model> {
-    let path = entry_path(root, "bmd", key, "pwebmd");
-    let raw = read_framed(&path, BMD_MAGIC)?;
+    let raw = read_framed_packed(root, "bmd", key, BMD_MAGIC)?;
     decode_model(&raw)
 }
 
 pub fn store_model_at(root: &Path, key: &str, model: &bmd::Model) -> io::Result<()> {
-    let path = entry_path(root, "bmd", key, "pwebmd");
     let raw = encode_model(model);
-    write_framed(&path, BMD_MAGIC, &raw)
+    write_framed_packed(root, "bmd", key, BMD_MAGIC, &raw, true)
 }
 
 #[allow(dead_code)]
@@ -506,8 +678,7 @@ pub fn store_texture(key: &str, texture: &CachedTexture) {
 }
 
 pub fn load_texture_at(root: &Path, key: &str) -> Option<CachedTexture> {
-    let path = entry_path(root, "tex", key, "pwetex");
-    let raw = read_framed(&path, TEX_MAGIC)?;
+    let raw = read_framed_packed(root, "tex", key, TEX_MAGIC)?;
     let mut c = Cursor::new(&raw);
     let width = c.u32()?;
     let height = c.u32()?;
@@ -528,7 +699,6 @@ pub fn load_texture_at(root: &Path, key: &str) -> Option<CachedTexture> {
 }
 
 pub fn store_texture_at(root: &Path, key: &str, texture: &CachedTexture) -> io::Result<()> {
-    let path = entry_path(root, "tex", key, "pwetex");
     let mut raw = Vec::with_capacity(17 + texture.bytes.len());
     push_u32(&mut raw, texture.width);
     push_u32(&mut raw, texture.height);
@@ -536,7 +706,7 @@ pub fn store_texture_at(root: &Path, key: &str, texture: &CachedTexture) -> io::
     raw.push(texture.format as u8);
     push_u32(&mut raw, texture.bytes.len() as u32);
     raw.extend_from_slice(&texture.bytes);
-    write_framed(&path, TEX_MAGIC, &raw)
+    write_framed_packed(root, "tex", key, TEX_MAGIC, &raw, true)
 }
 
 #[cfg(test)]
@@ -619,8 +789,8 @@ mod tests {
         );
         assert_eq!(loaded.collision, sample.collision);
 
-        // Corrupt a byte in the stored file and ensure SHA-256 check rejects it.
-        let path = entry_path(&root, "bmd", key, "pwebmd");
+        // Corrupt a byte in the packed store and ensure SHA-256 check rejects it.
+        let path = root.join("assets.pack");
         let mut bytes = fs::read(&path).unwrap();
         let last = bytes.len() - 1;
         bytes[last] ^= 0x55;

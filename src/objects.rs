@@ -451,6 +451,8 @@ pub struct Objects {
     /// Scenery archives are optional: an instance map can still show terrain,
     /// water, trees and the models it does have when one package is absent.
     litfile: Option<Arc<SceneryArchive>>,
+    /// Optional `PWECOOK1` sidecar opened beside `litmodels.pck` for fast reads.
+    litcook: Option<Arc<std::sync::Mutex<crate::cooked_archive::Reader>>>,
     texfile: Option<Arc<SceneryArchive>>,
     lit_archive_error: Option<String>,
     tex_archive_error: Option<String>,
@@ -767,6 +769,7 @@ impl Objects {
         let texture_cache_namespace = (lit_stamp.is_some() || building_stamp.is_some())
             .then(|| format!("lit={lit_stamp:?}|building={building_stamp:?}"));
         let (litfile, litentries, lit_archive_error) = open_optional_archive(&lit_path);
+        let litcook = open_cook_sidecar(&lit_path).map(|r| Arc::new(std::sync::Mutex::new(r)));
         let (texfile, texentries, tex_archive_error) =
             open_optional_archive(&element.join("building.pck"));
         let lit_archive_entries = litentries.len();
@@ -803,6 +806,7 @@ impl Objects {
             cache: TextureCache::new(tex_budget_bytes()),
             resolver,
             litfile,
+            litcook,
             texfile,
             lit_archive_error,
             tex_archive_error,
@@ -832,6 +836,110 @@ impl Objects {
             .collect();
         self.load_ids(&ids)?;
         Ok(ids)
+    }
+    /// Fire-and-forget prefetch of the next batch's BMDs on a persistent
+    /// background worker thread so batch transitions never block waiting for I/O.
+    pub fn queue_prefetch_bmd_batch(&self, ids: &[usize]) {
+        if ids.is_empty() || self.lit_archive_error.is_some() {
+            return;
+        }
+        let (Some(litfile), Some(namespace)) =
+            (self.litfile.as_ref(), self.model_cache_namespace.as_deref())
+        else {
+            return;
+        };
+        let mut to_load: Vec<(String, pck::Entry)> = Vec::new();
+        let mut seen = HashSet::new();
+        let mut key_buf = String::with_capacity(namespace.len() + 96);
+        for &i in ids {
+            let Some(name) = self.model_names.get(i) else {
+                continue;
+            };
+            if self.unavailable_models.contains(name)
+                || self.models.contains_key(name)
+                || !seen.insert(name.clone())
+            {
+                continue;
+            }
+            key_buf.clear();
+            key_buf.push_str(namespace);
+            key_buf.push('|');
+            key_buf.push_str(name);
+            if parsed_model_cache_get(&key_buf).is_some() {
+                continue;
+            }
+            if let Ok(entry_key) = litmodel_entry_key(
+                name,
+                &self.litmodel_map_id,
+                &self.litentry_names,
+                &self.litbasenames,
+            ) {
+                if let Some(entry) = self.litentries.get(&entry_key) {
+                    to_load.push((name.clone(), entry.clone()));
+                }
+            }
+        }
+        if to_load.is_empty() {
+            return;
+        }
+        static TX: std::sync::OnceLock<
+            Option<
+                std::sync::mpsc::SyncSender<(
+                    Arc<SceneryArchive>,
+                    String,
+                    Vec<(String, pck::Entry)>,
+                )>,
+            >,
+        > = std::sync::OnceLock::new();
+        let tx = TX
+            .get_or_init(|| {
+                let (tx, rx) = std::sync::mpsc::sync_channel::<(
+                    Arc<SceneryArchive>,
+                    String,
+                    Vec<(String, pck::Entry)>,
+                )>(8);
+                let spawned = std::thread::Builder::new()
+                    .name("bmd-prefetch-worker".into())
+                    .spawn(move || {
+                        for (archive, ns, items) in rx {
+                            let parts = archive.parts();
+                            let layout = archive.package().layout();
+                            let mut kb = String::with_capacity(ns.len() + 96);
+                            crate::pck::with_serial_inflate(|| {
+                                for chunk in items.chunks(64) {
+                                    let entries: Vec<&pck::Entry> =
+                                        chunk.iter().map(|(_, e)| e).collect();
+                                    if let Ok(data_list) =
+                                        pck::read_entries_in(parts, layout, &entries)
+                                    {
+                                        for ((name, _), data) in chunk.iter().zip(data_list) {
+                                            kb.clear();
+                                            kb.push_str(&ns);
+                                            kb.push('|');
+                                            kb.push_str(name);
+                                            if parsed_model_cache_get(&kb).is_some() {
+                                                continue;
+                                            }
+                                            if let Ok(model) = bmd::Model::parse(&data) {
+                                                let model = Arc::new(model);
+                                                crate::asset_disk_cache::store_model_async(
+                                                    kb.clone(),
+                                                    (*model).clone(),
+                                                );
+                                                parsed_model_cache_insert(kb.clone(), model);
+                                            }
+                                        }
+                                    }
+                                }
+                            });
+                        }
+                    });
+                spawned.ok().map(|_| tx)
+            })
+            .as_ref();
+        if let Some(tx) = tx {
+            let _ = tx.try_send((Arc::clone(litfile), namespace.to_string(), to_load));
+        }
     }
     /// Read-only prefetch of the next batch's BMDs into the shared in-memory
     /// and persistent disk caches so the next `load_ids` call hits warm memory.
@@ -1103,6 +1211,7 @@ impl Objects {
                 // the reads are positioned, so the threads do not interfere.
                 let parts = litfile.parts();
                 let layout = litfile.package().layout();
+                let litcook = self.litcook.as_deref();
                 std::thread::scope(|s| {
                     let handles: Vec<_> = missing_models
                         .chunks(chunk_size)
@@ -1116,6 +1225,47 @@ impl Objects {
                                 crate::pck::with_serial_inflate(|| {
                                     let mut out = Vec::with_capacity(chunk.len());
                                     for batch in chunk.chunks(64) {
+                                        let mut pck_needed: Vec<(usize, String, pck::Entry)> =
+                                            Vec::new();
+                                        if let Some(cook) = litcook.as_ref() {
+                                            if let Ok(mut reader) = cook.lock() {
+                                                for (index, name, entry) in batch {
+                                                    if let Some(ce) = reader.find(name).cloned() {
+                                                        match reader.read_entry(&ce) {
+                                                            Ok(data) => {
+                                                                let result =
+                                                                    bmd::Model::parse(&data)
+                                                                        .map_err(|error| {
+                                                                            format!(
+                                                                                "{name}: {error}"
+                                                                            )
+                                                                        });
+                                                                out.push((
+                                                                    *index,
+                                                                    name.clone(),
+                                                                    result,
+                                                                ));
+                                                                continue;
+                                                            }
+                                                            Err(_) => {}
+                                                        }
+                                                    }
+                                                    pck_needed.push((
+                                                        *index,
+                                                        name.clone(),
+                                                        entry.clone(),
+                                                    ));
+                                                }
+                                            } else {
+                                                pck_needed.extend(batch.iter().cloned());
+                                            }
+                                        } else {
+                                            pck_needed.extend(batch.iter().cloned());
+                                        }
+                                        if pck_needed.is_empty() {
+                                            continue;
+                                        }
+                                        let batch = pck_needed.as_slice();
                                         let entries: Vec<&pck::Entry> =
                                             batch.iter().map(|(_, _, entry)| entry).collect();
                                         match pck::read_entries_in(parts, layout, &entries) {

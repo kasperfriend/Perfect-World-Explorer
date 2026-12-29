@@ -2094,6 +2094,10 @@ fn run(
             }
             let end = (start + batch_size).min(limit);
             let ids = &order[start..end];
+            if end < limit {
+                let next_end = (end + batch_size).min(limit);
+                objects.queue_prefetch_bmd_batch(&order[end..next_end]);
+            }
             if let Err(err) = objects.load_ids(ids) {
                 build_err = Some(err);
                 break;
@@ -2950,6 +2954,22 @@ impl WorldPageMeta {
         }
     }
 }
+
+/// Optional host-registered GPU compute BC1/BC3 uploader backed by
+/// `src/scenery_bc_gpu.rs`. Registered by `src/gpu.rs` so standalone check
+/// binaries compiling `world_objects.rs` need no extra shader modules.
+pub type GpuBcUploadFn = fn(
+    &wgpu::Device,
+    &wgpu::Queue,
+    &[(u32, u32, &[u8])],
+    bool,
+    &wgpu::Texture,
+) -> Result<(), String>;
+static GPU_BC_UPLOADER: std::sync::OnceLock<GpuBcUploadFn> = std::sync::OnceLock::new();
+pub fn set_gpu_bc_uploader(f: GpuBcUploadFn) {
+    let _ = GPU_BC_UPLOADER.set(f);
+}
+
 impl GpuPage {
     fn into_reusable_atlas(self) -> Option<ReusableAtlas> {
         let Self {
@@ -3060,9 +3080,27 @@ impl GpuPage {
                 .features()
                 .contains(wgpu::Features::TEXTURE_COMPRESSION_BC)
         });
+        let can_gpu_bc = compressed.is_none()
+            && GPU_BC_UPLOADER.get().is_some()
+            && device
+                .features()
+                .contains(wgpu::Features::TEXTURE_COMPRESSION_BC)
+            && page.used_height >= 4
+            && page.mips.len() == 7
+            && page.atlas.len() >= SIDE * page.used_height * 4;
+        let gpu_bc_has_alpha = if can_gpu_bc {
+            page.atlas[3..SIDE * page.used_height * 4]
+                .iter()
+                .step_by(4)
+                .any(|&a| a < 250)
+        } else {
+            false
+        };
         let atlas_format = match compressed.map(|atlas| atlas.format) {
             Some(crate::scenery_bc::AtlasFormat::Bc1) => wgpu::TextureFormat::Bc1RgbaUnorm,
             Some(crate::scenery_bc::AtlasFormat::Bc3) => wgpu::TextureFormat::Bc3RgbaUnorm,
+            None if can_gpu_bc && gpu_bc_has_alpha => wgpu::TextureFormat::Bc3RgbaUnorm,
+            None if can_gpu_bc => wgpu::TextureFormat::Bc1RgbaUnorm,
             None => wgpu::TextureFormat::Rgba8Unorm,
         };
         let reused = pool
@@ -3118,6 +3156,21 @@ impl GpuPage {
                         depth_or_array_layers: 1,
                     },
                 );
+            }
+        } else if can_gpu_bc {
+            let mut levels: Vec<(u32, u32, &[u8])> = Vec::with_capacity(8);
+            let mut w = SIDE as u32;
+            let mut h = page.used_height as u32;
+            levels.push((w, h, &page.atlas[..SIDE * page.used_height * 4]));
+            for mip in &page.mips {
+                w = (w / 2).max(1);
+                h = (h / 2).max(1);
+                levels.push((w, h, mip.as_slice()));
+            }
+            if let Some(uploader) = GPU_BC_UPLOADER.get() {
+                if let Err(err) = uploader(device, queue, &levels, gpu_bc_has_alpha, &image) {
+                    eprintln!("[world_objects] GPU BC encode failed ({err})");
+                }
             }
         } else {
             let mut width = SIDE;
