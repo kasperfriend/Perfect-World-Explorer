@@ -530,8 +530,11 @@ impl SceneGeometry {
             let (left_split, right_split) = std::thread::scope(|scope| {
                 let tb = &tri_bounds;
                 let ct = &centroids;
-                let left_handle = scope.spawn(move || {
-                    partition_sah(tb, ct, left_half, root_split.left_bounds, cancel)
+                // Borrow the slice for the worker rather than moving the
+                // mutable slice reference; after join, the parent scope still
+                // needs both halves to split them into the four subtrees.
+                let left_handle = scope.spawn(|| {
+                    partition_sah(tb, ct, &mut *left_half, root_split.left_bounds, cancel)
                 });
                 let right_result =
                     partition_sah(tb, ct, right_half, root_split.right_bounds, cancel);
