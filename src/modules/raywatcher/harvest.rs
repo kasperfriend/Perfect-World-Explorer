@@ -417,9 +417,9 @@ impl PageGeometryCache {
         Self { max_triangles, ..Self::default() }
     }
 
-    /// Return cached horizontal bounds for an immutable page without
-    /// changing its LRU position. This makes page-level frustum rejection O(1)
-    /// on subsequent scene builds instead of rescanning every triangle.
+    /// Return cached horizontal bounds for an immutable page and refresh its
+    /// recency. This makes page-level frustum rejection O(1) on subsequent
+    /// scene builds instead of rescanning every triangle.
     fn cached_bounds_xz(
         &mut self,
         source: &std::sync::Arc<[crate::world_objects::RtMeshTriangle]>,
@@ -429,7 +429,10 @@ impl PageGeometryCache {
         // Do not refresh LRU here: a broad-phase-only lookup is not a
         // geometry-cache use. An in-range page refreshes its entry when
         // get_or_convert() is called below.
-        if let Some(entry) = self.entries.get(&key) {
+        if self.entries.contains_key(&key) {
+            let access = self.next_access();
+            let entry = self.entries.get_mut(&key).expect("page cache entry exists");
+            entry.last_used = access;
             return Some(entry.bounds_xz);
         }
         let cached = self.bounds_only.get(&key).and_then(|entry| {
