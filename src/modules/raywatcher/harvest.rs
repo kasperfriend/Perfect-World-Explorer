@@ -459,7 +459,9 @@ impl PageGeometryCache {
         while self.cached_triangles.saturating_add(converted.len()) > self.max_triangles {
             let Some(oldest) = self.lru.pop_front() else { break; };
             if let Some(removed) = self.entries.remove(&oldest) {
-                self.cached_triangles = self.cached_triangles.saturating_sub(removed.converted.len());
+                self.cached_triangles = self
+                    .cached_triangles
+                    .saturating_sub(removed.converted.len());
             }
         }
         self.cached_triangles = self.cached_triangles.saturating_add(converted.len());
@@ -944,7 +946,9 @@ impl Harvester {
                 }
                 drop(page_cache);
                 let secondary_budget = eff_page_budget.saturating_sub(page_added);
-                for (page_index, triangle_index) in secondary_page_tris.into_iter().take(secondary_budget) {
+                for (page_index, triangle_index) in
+                    secondary_page_tris.into_iter().take(secondary_budget)
+                {
                     if worker_cancel.load(Ordering::Relaxed) { return; }
                     let source = &page_tris[page_index][triangle_index];
                     let mesh = page_meshes[page_index]
