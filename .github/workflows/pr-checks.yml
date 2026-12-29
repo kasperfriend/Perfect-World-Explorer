@@ -3,7 +3,7 @@ name: PR checks and Windows build
 on:
   pull_request:
   push:
-    branches: [main]
+    branches: [main, fix/dlssrr-addons-fix]
   workflow_dispatch:
 
 permissions:
