@@ -2,7 +2,8 @@
 //!
 //! Server release labels are deliberately separate from the npcgen binary
 //! version. The user supplies the release label (for example "1.4.2"); this
-//! parser independently validates npcgen.data versions 5 through 11.
+//! parser independently validates npcgen.data versions 4 through 11.
+use crate::ecmodel;
 use crate::modules::designer::catalog::Catalog;
 use std::{
     collections::{HashMap, HashSet},
@@ -14,11 +15,14 @@ use std::{
 const MAX_AREAS: usize = 2_000_000;
 const MAX_GENERATORS_PER_AREA: usize = 100_000;
 const MAX_OUTPUT_SPAWNS: usize = 2_000_000;
-const DATA_MAGIC: &[u8; 8] = b"PWEPOP01";
+const DATA_MAGIC: &[u8; 8] = b"PWEPOP02";
 
 #[derive(Clone, Debug)]
 pub struct ImportedSpawn {
     pub template_id: u32,
+    /// Which elements.data template table this id names: true for the server
+    /// NPC table, false for the monster table.
+    pub is_npc: bool,
     /// Fingerprint of the server release's own template model path. Zero means
     /// the server elements.data did not contain this template.
     pub model_fingerprint: u64,
@@ -125,6 +129,7 @@ struct PendingArea {
     position: [f32; 3],
     direction: [f32; 3],
     extents: [f32; 3],
+    npc_type: i32,
     group_type: i32,
     init: bool,
     controller: i32,
@@ -167,9 +172,9 @@ fn position_in_area(center: [f32; 3], ext: [f32; 3], instance_id: u32, index: u3
 pub fn parse_npcgen(bytes: &[u8], map_id: &str) -> Result<MapImport, String> {
     let mut r = Reader::new(bytes);
     let version = r.u32()?;
-    if !(5..=11).contains(&version) {
+    if !(4..=11).contains(&version) {
         return Err(format!(
-            "unsupported npcgen.data format version {version} (supported: 5–11)"
+            "unsupported npcgen.data format version {version} (supported: 4–11)"
         ));
     }
     let ai_count = checked_count(r.i32()?, "AI area", MAX_AREAS)?;
@@ -203,7 +208,7 @@ pub fn parse_npcgen(bytes: &[u8], map_id: &str) -> Result<MapImport, String> {
         let position = r.vec3()?;
         let direction = r.vec3()?;
         let extents = r.vec3()?;
-        let _npc_type = r.i32()?;
+        let npc_type = r.i32()?;
         let group_type = r.i32()?;
         let init = r.u8()? != 0;
         let _auto_revive = r.u8()? != 0;
@@ -278,6 +283,7 @@ pub fn parse_npcgen(bytes: &[u8], map_id: &str) -> Result<MapImport, String> {
             position,
             direction,
             extents,
+            npc_type,
             group_type,
             init,
             controller,
@@ -410,6 +416,7 @@ pub fn parse_npcgen(bytes: &[u8], map_id: &str) -> Result<MapImport, String> {
                 let position = position_in_area(area.position, area.extents, instance_id, instance);
                 output.spawns.push(ImportedSpawn {
                     template_id: generator.template_id,
+                    is_npc: area.npc_type == 1,
                     model_fingerprint: 0,
                     position,
                     direction: area.direction,
@@ -474,57 +481,40 @@ fn sample_curve(curve: &Curve, out: &mut Vec<[f32; 3]>) {
     if curve.segments.is_empty() || curve.points.is_empty() {
         return;
     }
-    let duration = |i: usize| (curve.segments[i].length * (1000.0 / SPEED)) as i32;
-    let total: i32 = (0..curve.segments.len())
-        .map(duration)
-        .fold(0i32, i32::saturating_add);
-    let mut elapsed = 0i32;
-    let mut segment = 0usize;
-    let mut segment_start = 0i32;
-    let mut segment_duration = duration(0);
-    let mut moving = true;
-    let position =
-        |moving: bool, elapsed: i32, segment_start: i32, segment: usize, segment_duration: i32| {
-            if moving {
-                let t = if segment_duration > 0 {
-                    (elapsed - segment_start) as f32 / segment_duration as f32
-                } else {
-                    0.0
-                };
-                curve.segments[segment].bezier(&curve.points, t)
-            } else {
-                curve.segments[curve.segments.len() - 1].bezier(&curve.points, 1.0)
-            }
-        };
-    if total <= 0 {
-        out.push(position(true, 0, 0, 0, segment_duration));
-        return;
-    }
-    for _ in 0..1_000_000 {
-        let current = position(moving, elapsed, segment_start, segment, segment_duration);
-        out.push(current);
-        if moving {
-            elapsed += 1000 % total;
-            while elapsed >= segment_start.saturating_add(segment_duration) {
-                if segment + 1 >= curve.segments.len() {
-                    elapsed = segment_start.saturating_add(segment_duration);
-                    moving = false;
-                    break;
-                }
-                segment += 1;
-                segment_start = segment_start.saturating_add(segment_duration);
-                segment_duration = duration(segment);
-            }
+    let durations: Vec<f32> = curve
+        .segments
+        .iter()
+        .map(|segment| (segment.length * (1000.0 / SPEED)).max(0.0))
+        .collect();
+    let total: f32 = durations.iter().sum();
+    let eval = |milliseconds: f32| -> [f32; 3] {
+        if total <= 0.0 {
+            return curve.segments[curve.segments.len() - 1].bezier(&curve.points, 1.0);
         }
-        let next = position(moving, elapsed, segment_start, segment, segment_duration);
-        let distance = ((next[0] - current[0]).powi(2)
-            + (next[1] - current[1]).powi(2)
-            + (next[2] - current[2]).powi(2))
-        .sqrt();
-        if !moving || distance < 1e-3 {
+        let mut elapsed = milliseconds.clamp(0.0, total);
+        for (index, duration) in durations.iter().enumerate() {
+            if elapsed <= *duration || index + 1 == durations.len() {
+                let t = if *duration > 0.0 {
+                    (elapsed / *duration).clamp(0.0, 1.0)
+                } else {
+                    1.0
+                };
+                return curve.segments[index].bezier(&curve.points, t);
+            }
+            elapsed -= *duration;
+        }
+        curve.segments[curve.segments.len() - 1].bezier(&curve.points, 1.0)
+    };
+    let start = out.len();
+    let mut elapsed = 0.0f32;
+    while elapsed < total {
+        out.push(eval(elapsed));
+        elapsed += 1000.0;
+        if out.len() - start > 1_000_000 {
             break;
         }
     }
+    out.push(eval(total));
 }
 
 /// Parse path.sev's Bezier records and produce the same 1-second, 8-unit/s
@@ -578,17 +568,8 @@ pub fn parse_paths(bytes: &[u8]) -> Result<HashMap<i32, Vec<[f32; 3]>>, String> 
         }
         let mut segments = Vec::with_capacity(segment_count);
         for _ in 0..segment_count {
-            let control_a = r.vec3()?;
-            let control_b = r.vec3()?;
-            if !control_a
-                .iter()
-                .chain(control_b.iter())
-                .all(|v| v.is_finite())
-            {
-                return Err(format!(
-                    "path.sev curve {id} has non-finite Bezier controls"
-                ));
-            }
+            let mut control_a = r.vec3()?;
+            let mut control_b = r.vec3()?;
             let start = checked_count(
                 r.i32()?,
                 "path segment start index",
@@ -599,9 +580,38 @@ pub fn parse_paths(bytes: &[u8]) -> Result<HashMap<i32, Vec<[f32; 3]>>, String> 
                 "path segment end index",
                 point_count.saturating_sub(1).max(1),
             )?;
-            let length = r.f32()?;
-            if start >= point_count || end >= point_count || !length.is_finite() || length < 0.0 {
+            let mut length = r.f32()?;
+            if start >= point_count || end >= point_count {
                 return Err(format!("path.sev curve {id} has an invalid segment"));
+            }
+            // Some shipped path.sev files contain degenerate segments with
+            // NaN/Inf Bezier controls or lengths. Keep the route walkable by
+            // rebuilding those segments as straight lines between their own
+            // endpoints instead of rejecting the whole map.
+            let p0 = points[start];
+            let p3 = points[end];
+            let chord =
+                ((p3[0] - p0[0]).powi(2) + (p3[1] - p0[1]).powi(2) + (p3[2] - p0[2]).powi(2))
+                    .sqrt();
+            if !control_a.iter().all(|v| v.is_finite()) {
+                control_a = [
+                    p0[0] + (p3[0] - p0[0]) / 3.0,
+                    p0[1] + (p3[1] - p0[1]) / 3.0,
+                    p0[2] + (p3[2] - p0[2]) / 3.0,
+                ];
+            }
+            if !control_b.iter().all(|v| v.is_finite()) {
+                control_b = [
+                    p0[0] + (p3[0] - p0[0]) * (2.0 / 3.0),
+                    p0[1] + (p3[1] - p0[1]) * (2.0 / 3.0),
+                    p0[2] + (p3[2] - p0[2]) * (2.0 / 3.0),
+                ];
+            }
+            if !length.is_finite() || length < 0.0 {
+                length = chord;
+            }
+            if !length.is_finite() {
+                length = 0.0;
             }
             segments.push(Segment {
                 control_a,
@@ -681,6 +691,21 @@ pub const ELEMENTS_V7_SIZES: [usize; 58] = [
     348, 516, 488, 348, 348, 352, 348, 208, 888, 68, 892, 68, 340, 68, 436, 84, 196, 1500, 72,
     1224, 72, 72, 200, 200, 196, 196, 644, 584, 72, 460, 328, 72, 68, 1224, 72, 68, 848,
 ];
+const ELEMENTS_V80_SIZES: [usize; 58] = [
+    84, 68, 356, 1420, 68, 72, 1128, 68, 72, 1168, 68, 68, 376, 68, 68, 368, 68, 364, 68, 624, 68,
+    348, 524, 488, 348, 348, 352, 348, 208, 888, 68, 892, 68, 340, 68, 436, 84, 196, 1560, 72,
+    3368, 72, 72, 200, 200, 1092, 1120, 644, 584, 72, 460, 328, 72, 68, 1228, 72, 68, 872,
+];
+const ELEMENTS_V101_SIZES: [usize; 58] = [
+    84, 68, 356, 1420, 68, 72, 1128, 68, 72, 1168, 68, 68, 376, 68, 68, 368, 68, 364, 68, 624, 68,
+    348, 524, 488, 348, 348, 352, 348, 208, 888, 68, 892, 68, 340, 68, 436, 84, 196, 1616, 72,
+    3368, 72, 72, 200, 200, 1092, 1120, 644, 584, 72, 460, 328, 72, 68, 1228, 72, 68, 872,
+];
+const ELEMENTS_V145_SIZES: [usize; 58] = [
+    84, 68, 356, 1424, 68, 72, 1132, 68, 72, 1172, 68, 68, 376, 68, 68, 368, 68, 364, 68, 624, 68,
+    348, 776, 488, 348, 348, 352, 348, 208, 888, 68, 892, 68, 340, 68, 476, 84, 196, 1664, 72,
+    4392, 72, 72, 200, 200, 1092, 1124, 644, 1096, 72, 460, 328, 72, 68, 1228, 72, 68, 880,
+];
 const ELEMENTS_V156_SIZES: [usize; 58] = [
     84, 68, 356, 1556, 68, 72, 1132, 68, 72, 1172, 68, 68, 376, 68, 68, 368, 68, 364, 68, 624, 68,
     348, 776, 488, 348, 348, 352, 348, 208, 888, 68, 892, 68, 340, 68, 476, 84, 196, 1664, 72,
@@ -695,8 +720,9 @@ fn read_u32_at(bytes: &[u8], offset: usize) -> Result<u32, String> {
 }
 
 fn insert_server_template(
-    output: &mut HashMap<u32, u64>,
+    output: &mut HashMap<u32, (bool, u64)>,
     id: u32,
+    is_npc: bool,
     model: &str,
 ) -> Result<(), String> {
     if id == 0 {
@@ -707,10 +733,10 @@ fn insert_server_template(
     } else {
         model_fingerprint(model)
     };
-    if let Some(previous) = output.insert(id, fingerprint) {
-        if previous != fingerprint {
+    if let Some(previous) = output.insert(id, (is_npc, fingerprint)) {
+        if previous != (is_npc, fingerprint) {
             return Err(format!(
-                "server elements.data contains conflicting model paths for template {id}"
+                "server elements.data contains conflicting template definitions for template {id}"
             ));
         }
     }
@@ -718,9 +744,10 @@ fn insert_server_template(
 }
 
 /// Read only the two fixed-size tables needed to validate NPC/monster visual
-/// identities. Layout sizes are pinned to the measured v7, v156 and v159
-/// catalogs; v27 uses the application's existing complete parser.
-fn parse_server_template_models(bytes: &[u8]) -> Result<(u32, HashMap<u32, u64>), String> {
+/// identities. Layout sizes are pinned to the measured v7, v10, v80, v85,
+/// v101, v145, v156 and v159 catalogs; v27 uses the application's existing
+/// complete parser.
+fn parse_server_template_models(bytes: &[u8]) -> Result<(u32, HashMap<u32, (bool, u64)>), String> {
     let raw_version = read_u32_at(bytes, 0)?;
     if raw_version >> 16 != 0x3000 {
         return Err(format!(
@@ -732,18 +759,22 @@ fn parse_server_template_models(bytes: &[u8]) -> Result<(u32, HashMap<u32, u64>)
         let catalog = Catalog::parse_v27(bytes).map_err(|e| format!("elements.data v27: {e}"))?;
         let mut models = HashMap::new();
         for item in &catalog.monsters {
-            insert_server_template(&mut models, item.id, &item.model)?;
+            insert_server_template(&mut models, item.id, false, &item.model)?;
         }
         for item in &catalog.npcs {
-            insert_server_template(&mut models, item.id, &item.model)?;
+            insert_server_template(&mut models, item.id, true, &item.model)?;
         }
         return Ok((version, models));
     }
     let (header_size, sizes): (usize, &[usize]) = match version {
         7 => (4, &ELEMENTS_V7_SIZES),
+        10 => (8, &ELEMENTS_V7_SIZES),
+        80 | 85 => (8, &ELEMENTS_V80_SIZES),
+        101 => (8, &ELEMENTS_V101_SIZES),
+        145 => (8, &ELEMENTS_V145_SIZES),
         156 | 159 => (8, &ELEMENTS_V156_SIZES),
         other => return Err(format!(
-            "unsupported server elements.data version {other}; supported template layouts: 7, 27, 156 and 159"
+            "unsupported server elements.data version {other}; supported template layouts: 7, 10, 27, 80, 85, 101, 145, 156 and 159"
         )),
     };
     if bytes.len() < header_size {
@@ -765,6 +796,7 @@ fn parse_server_template_models(bytes: &[u8]) -> Result<(u32, HashMap<u32, u64>)
             .ok_or_else(|| format!("elements.data table {table_index} is truncated"))?;
         if table_index == 38 || table_index == 57 {
             let model_offset = if table_index == 38 { 144 } else { 80 };
+            let is_npc = table_index == 57;
             for record in records.chunks_exact(record_size) {
                 let id = u32::from_le_bytes(record[..4].try_into().unwrap());
                 let raw_model = &record[model_offset..model_offset + 128];
@@ -772,13 +804,15 @@ fn parse_server_template_models(bytes: &[u8]) -> Result<(u32, HashMap<u32, u64>)
                     .iter()
                     .position(|byte| *byte == 0)
                     .unwrap_or(raw_model.len());
-                let model = String::from_utf8_lossy(&raw_model[..end]);
-                insert_server_template(&mut models, id, model.trim())?;
+                let decoded = encoding_rs::GBK.decode(&raw_model[..end]).0;
+                let model = ecmodel::normalize(decoded.trim());
+                insert_server_template(&mut models, id, is_npc, &model)?;
             }
         }
         offset = end;
-        // v156/v159 have a tagged exporter block immediately after table 19.
-        if version >= 156 && table_index == 19 {
+        // Every timestamped server layout (v10 and newer, except v27) carries a
+        // tagged exporter block immediately after table 19.
+        if header_size == 8 && table_index == 19 {
             let tag = read_u32_at(bytes, offset)?;
             if tag != 0xab76_89dd {
                 return Err(format!("elements.data v{version}: expected exporter tag 0xab7689dd after table 19, got 0x{tag:08x}"));
@@ -1219,7 +1253,12 @@ pub fn import_config(
             parse_npcgen(&bytes, &map_id).map_err(|e| format!("{}: {e}", npcgen_path.display()))?;
         parsed.elements_version = elements_version;
         for spawn in &mut parsed.spawns {
-            spawn.model_fingerprint = server_models.get(&spawn.template_id).copied().unwrap_or(0);
+            if let Some((is_npc, fingerprint)) = server_models.get(&spawn.template_id) {
+                spawn.is_npc = *is_npc;
+                spawn.model_fingerprint = *fingerprint;
+            } else {
+                spawn.model_fingerprint = 0;
+            }
         }
         let path_path = map_dir.join("path.sev");
         let routes = if path_path.exists() {
@@ -1323,6 +1362,7 @@ fn write_map(path: &Path, map: &MapImport) -> Result<(), String> {
         bytes.extend_from_slice(&s.ground_offset.to_le_bytes());
         bytes.extend_from_slice(&s.water_offset.to_le_bytes());
         bytes.extend_from_slice(&s.respawn_lower.to_le_bytes());
+        bytes.push(u8::from(s.is_npc));
     }
     let mut route_ids: Vec<_> = map.routes.keys().copied().collect();
     route_ids.sort_unstable();
@@ -1353,7 +1393,7 @@ pub fn read_map(
         ));
     }
     let version = r.u32()?;
-    if !(5..=11).contains(&version) {
+    if !(4..=11).contains(&version) {
         return Err(format!(
             "{} has unsupported npcgen format version {version}",
             path.display()
@@ -1367,7 +1407,7 @@ pub fn read_map(
             path.display()
         ));
     }
-    const RECORD_SIZE: usize = 4 + 8 + 12 * 4 + 4 * 10 + 1 + 4 * 2;
+    const RECORD_SIZE: usize = 4 + 8 + 12 * 4 + 9 * 4 + 1 + 4 * 3 + 1;
     let expected_min = count
         .checked_mul(RECORD_SIZE)
         .and_then(|n| n.checked_add(20))
@@ -1399,6 +1439,7 @@ pub fn read_map(
         let ground_offset = r.f32()?;
         let water_offset = r.f32()?;
         let respawn_lower = r.i32()?;
+        let is_npc = r.u8()? != 0;
         if template_id == 0
             || !matches!(area_type, 0 | 1)
             || !position
@@ -1416,6 +1457,7 @@ pub fn read_map(
         }
         spawns.push(ImportedSpawn {
             template_id,
+            is_npc,
             model_fingerprint,
             position,
             direction,
@@ -1534,7 +1576,9 @@ mod tests {
         push_i32(&mut b, 2); // loop type
         push_i32(&mut b, 1); // run flag
         push_i32(&mut b, 60); // dead time
-        if version >= 11 { push_i32(&mut b, 15); } // lower refresh
+        if version >= 11 {
+            push_i32(&mut b, 15);
+        } // lower refresh
         if version >= 7 {
             push_u32(&mut b, 7); // controller record id
             push_i32(&mut b, 0); // controller id
@@ -1551,8 +1595,12 @@ mod tests {
         push_u32(&mut b, version);
         push_i32(&mut b, 0); // AI areas
         push_i32(&mut b, 1); // resource areas
-        if version >= 6 { push_i32(&mut b, 1); } // dynamic objects
-        if version >= 7 { push_i32(&mut b, 1); } // controllers
+        if version >= 6 {
+            push_i32(&mut b, 1);
+        } // dynamic objects
+        if version >= 7 {
+            push_i32(&mut b, 1);
+        } // controllers
         push_vec3(&mut b, [1.0, 2.0, 3.0]); // resource position
         push_f32(&mut b, 4.0); // X extent
         push_f32(&mut b, 5.0); // Z extent
@@ -1572,8 +1620,12 @@ mod tests {
             push_vec3(&mut b, [10.0, 20.0, 30.0]);
             b.extend_from_slice(&[0, 0]); // compressed direction
             b.push(0); // radius
-            if version >= 9 { push_i32(&mut b, 0); }
-            if version >= 10 { b.push(1); }
+            if version >= 9 {
+                push_i32(&mut b, 0);
+            }
+            if version >= 10 {
+                b.push(1);
+            }
         }
         if version >= 7 {
             push_u32(&mut b, 7);
@@ -1594,7 +1646,9 @@ mod tests {
         };
         let mut bytes = Vec::new();
         push_u32(&mut bytes, 0x3000_0000 | version);
-        if version >= 156 { push_u32(&mut bytes, 1_700_000_000); }
+        if version >= 156 {
+            push_u32(&mut bytes, 1_700_000_000);
+        }
         for (index, size) in sizes.iter().copied().enumerate() {
             let count = if index == 38 || index == 57 { 1 } else { 0 };
             push_u32(&mut bytes, count);
@@ -1603,7 +1657,11 @@ mod tests {
                 let id = if index == 38 { 1234u32 } else { 10001u32 };
                 record[..4].copy_from_slice(&id.to_le_bytes());
                 let model_offset = if index == 38 { 144 } else { 80 };
-                let model: &[u8] = if index == 38 { b"models/monster/test.ecm" } else { b"models/npc/test.ecm" };
+                let model: &[u8] = if index == 38 {
+                    b"models/monster/test.ecm"
+                } else {
+                    b"models/npc/test.ecm"
+                };
                 record[model_offset..model_offset + model.len()].copy_from_slice(model);
                 bytes.extend_from_slice(&record);
             }
@@ -1621,8 +1679,12 @@ mod tests {
         b.extend_from_slice(&version.to_le_bytes());
         b.extend_from_slice(&0i32.to_le_bytes());
         b.extend_from_slice(&0i32.to_le_bytes());
-        if version >= 6 { b.extend_from_slice(&0i32.to_le_bytes()); }
-        if version >= 7 { b.extend_from_slice(&0i32.to_le_bytes()); }
+        if version >= 6 {
+            b.extend_from_slice(&0i32.to_le_bytes());
+        }
+        if version >= 7 {
+            b.extend_from_slice(&0i32.to_le_bytes());
+        }
         b
     }
     #[test]
@@ -1631,8 +1693,14 @@ mod tests {
             let bytes = server_elements_fixture(version);
             let (parsed_version, models) = parse_server_template_models(&bytes).unwrap();
             assert_eq!(parsed_version, version);
-            assert_eq!(models.get(&1234), Some(&model_fingerprint("models/monster/test.ecm")));
-            assert_eq!(models.get(&10001), Some(&model_fingerprint("models/npc/test.ecm")));
+            assert_eq!(
+                models.get(&1234),
+                Some(&(false, model_fingerprint("models/monster/test.ecm")))
+            );
+            assert_eq!(
+                models.get(&10001),
+                Some(&(true, model_fingerprint("models/npc/test.ecm")))
+            );
         }
     }
 
@@ -1654,7 +1722,9 @@ mod tests {
             assert_eq!(parsed.spawns[0].path_id, 77);
             assert_eq!(parsed.spawns[0].direction, [0.0, 0.0, 1.0]);
             assert_eq!(parsed.spawns[0].ground_offset, 0.5);
-            if version >= 11 { assert_eq!(parsed.spawns[0].respawn_lower, 15); }
+            if version >= 11 {
+                assert_eq!(parsed.spawns[0].respawn_lower, 15);
+            }
         }
         let disabled = parse_npcgen(&one_spawn_npcgen(7, false), "world").unwrap();
         assert!(disabled.spawns.is_empty());
@@ -1663,7 +1733,7 @@ mod tests {
 
     #[test]
     fn resource_dynamic_and_controller_sections_keep_their_versioned_offsets() {
-        for version in 5..=11 {
+        for version in 4..=11 {
             let parsed = parse_npcgen(&auxiliary_npcgen(version), "world").unwrap();
             assert_eq!(parsed.npcgen_version, version);
             assert_eq!(parsed.spawns.len(), 0);
@@ -1688,7 +1758,7 @@ mod tests {
 
     #[test]
     fn accepts_all_supported_npcgen_headers_without_confusing_release_version() {
-        for version in 5..=11 {
+        for version in 4..=11 {
             let parsed = parse_npcgen(&empty_npcgen(version), "world").unwrap();
             assert_eq!(parsed.npcgen_version, version);
             assert!(parsed.spawns.is_empty());
@@ -1708,12 +1778,18 @@ mod tests {
         bytes.extend_from_slice(&1u32.to_le_bytes()); // curve version
         bytes.extend_from_slice(&77i32.to_le_bytes()); // curve id
         bytes.extend_from_slice(&2i32.to_le_bytes()); // point count
-        for point in [[0.0f32,0.0,0.0],[40.0,0.0,0.0]] {
-            for v in point { bytes.extend_from_slice(&v.to_le_bytes()); }
-            for v in [0.0f32,0.0,0.0] { bytes.extend_from_slice(&v.to_le_bytes()); }
+        for point in [[0.0f32, 0.0, 0.0], [40.0, 0.0, 0.0]] {
+            for v in point {
+                bytes.extend_from_slice(&v.to_le_bytes());
+            }
+            for v in [0.0f32, 0.0, 0.0] {
+                bytes.extend_from_slice(&v.to_le_bytes());
+            }
         }
         bytes.extend_from_slice(&1i32.to_le_bytes()); // segment count
-        for v in [40.0f32/3.0,0.0,0.0,80.0/3.0,0.0,0.0] { bytes.extend_from_slice(&v.to_le_bytes()); }
+        for v in [40.0f32 / 3.0, 0.0, 0.0, 80.0 / 3.0, 0.0, 0.0] {
+            bytes.extend_from_slice(&v.to_le_bytes());
+        }
         bytes.extend_from_slice(&0i32.to_le_bytes());
         bytes.extend_from_slice(&1i32.to_le_bytes());
         bytes.extend_from_slice(&40.0f32.to_le_bytes());
@@ -1725,7 +1801,44 @@ mod tests {
         let routes = parse_paths(&path_fixture()).unwrap();
         let points = routes.get(&77).unwrap();
         let xs: Vec<i32> = points.iter().map(|p| p[0].round() as i32).collect();
-        assert_eq!(xs, vec![0, 8, 16, 24, 32]);
+        assert_eq!(xs, vec![0, 8, 16, 24, 32, 40]);
+    }
+
+    #[test]
+    fn path_sev_rebuilds_degenerate_non_finite_segments() {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&1i32.to_le_bytes());
+        bytes.extend_from_slice(&1i32.to_le_bytes());
+        bytes.extend_from_slice(&1u32.to_le_bytes());
+        bytes.extend_from_slice(&77i32.to_le_bytes());
+        bytes.extend_from_slice(&2i32.to_le_bytes());
+        for point in [[0.0f32, 0.0, 0.0], [32.0, 0.0, 0.0]] {
+            for v in point {
+                bytes.extend_from_slice(&v.to_le_bytes());
+            }
+            for v in [0.0f32, 0.0, 0.0] {
+                bytes.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        bytes.extend_from_slice(&1i32.to_le_bytes());
+        // Real shipped files contain NaN controls and lengths on unused
+        // segments; the parser must keep the route walkable from its endpoints.
+        for v in [f32::NAN, 0.0, 0.0, f32::INFINITY, 0.0, 0.0] {
+            bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        bytes.extend_from_slice(&0i32.to_le_bytes());
+        bytes.extend_from_slice(&1i32.to_le_bytes());
+        bytes.extend_from_slice(&f32::NAN.to_le_bytes());
+        let routes = parse_paths(&bytes).unwrap();
+        let points = routes.get(&77).unwrap();
+        assert!(points.iter().flatten().all(|v| v.is_finite()));
+        assert_eq!(
+            points
+                .iter()
+                .map(|p| p[0].round() as i32)
+                .collect::<Vec<_>>(),
+            vec![0, 8, 16, 24, 32]
+        );
     }
 
     #[test]
@@ -1738,6 +1851,7 @@ mod tests {
         };
         map.spawns.push(ImportedSpawn {
             template_id: 12345,
+            is_npc: true,
             model_fingerprint: 0x12345678,
             position: [1.0, 2.0, 3.0],
             direction: [0.0, 0.0, 1.0],
@@ -1757,7 +1871,8 @@ mod tests {
             water_offset: 0.0,
             respawn_lower: 15,
         });
-        map.routes.insert(77, vec![[0.0,0.0,0.0],[8.0,0.0,0.0]]);
+        map.routes
+            .insert(77, vec![[0.0, 0.0, 0.0], [8.0, 0.0, 0.0]]);
         write_map(&path, &map).unwrap();
         let (version, spawns, routes) = read_map(&path).unwrap();
         if let Err(error) = fs::remove_file(&path) {
@@ -1766,6 +1881,7 @@ mod tests {
         assert_eq!(version, 11);
         assert_eq!(spawns.len(), 1);
         assert_eq!(spawns[0].template_id, 12345);
+        assert!(spawns[0].is_npc);
         assert_eq!(spawns[0].model_fingerprint, 0x12345678);
         assert_eq!(spawns[0].direction, [0.0, 0.0, 1.0]);
         assert_eq!(spawns[0].path_id, 77);

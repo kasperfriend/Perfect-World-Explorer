@@ -156,6 +156,9 @@ pub struct Settings {
     /// Resolve a placement against real BMD floors (bridge decks, interior
     /// floors, walls) before falling back to the terrain sample.
     pub stand_on_objects: bool,
+    /// Spawn monster placements from the selected server placement release.
+    /// Their path.sev patrol routes move them according to the server files.
+    pub spawn_mobs: bool,
 }
 
 impl Default for Settings {
@@ -167,6 +170,7 @@ impl Default for Settings {
             show_names: true,
             name_distance: NATIVE_NAME_DISTANCE,
             stand_on_objects: true,
+            spawn_mobs: false,
         }
     }
 }
@@ -2006,6 +2010,7 @@ struct StreamCache {
     eye: [f32; 2],
     distance: f32,
     limit: usize,
+    spawn_mobs: bool,
     nearest: Vec<(usize, f32)>,
 }
 
@@ -2364,6 +2369,7 @@ impl Populator {
             .iter()
             .take(self.authored_spawn_count)
             .enumerate()
+            .filter(|(_, spawn)| self.settings.spawn_mobs || spawn.kind != TemplateKind::Monster)
             .min_by(|(_, a), (_, b)| {
                 let distance2 = |spawn: &Spawn| {
                     (spawn.anchor[0] - self.eye.x).powi(2) + (spawn.anchor[1] - self.eye.z).powi(2)
@@ -2400,6 +2406,9 @@ impl Populator {
                     .iter()
                     .take(self.authored_spawn_count)
                     .filter(|spawn| {
+                        if !self.settings.spawn_mobs && spawn.kind == TemplateKind::Monster {
+                            return false;
+                        }
                         let dx = spawn.anchor[0] - self.eye.x;
                         let dz = spawn.anchor[1] - self.eye.z;
                         dx * dx + dz * dz <= radius2
@@ -2779,25 +2788,28 @@ impl Populator {
         let eye = [self.eye.x, self.eye.z];
         let distance = self.settings.spawn_distance;
         let limit = self.settings.max_visible;
+        let spawn_mobs = self.settings.spawn_mobs;
         let stale = match &self.stream_cache {
             Some(cache) => {
                 let dx = cache.eye[0] - eye[0];
                 let dz = cache.eye[1] - eye[1];
                 cache.distance != distance
                     || cache.limit != limit
+                    || cache.spawn_mobs != spawn_mobs
                     || dx * dx + dz * dz > STREAM_CACHE_MOVE * STREAM_CACHE_MOVE
             }
             None => true,
         };
         if stale {
             let nearest = match self.population.as_ref() {
-                Some(population) => population.nearest(eye, distance, limit),
+                Some(population) => population.nearest_selective(eye, distance, limit, spawn_mobs),
                 None => return,
             };
             self.stream_cache = Some(StreamCache {
                 eye,
                 distance,
                 limit,
+                spawn_mobs,
                 nearest,
             });
         }
@@ -3476,7 +3488,7 @@ impl Populator {
         ui.label(egui::RichText::new(self.status()).small().weak());
         ui.separator();
 
-        ui.heading("Use following placements");
+        ui.heading("Use server placements from:");
         let placement_root = server_import::placement_store_root();
         match server_import::available_releases(&placement_root) {
             Ok(versions) => {
@@ -3544,6 +3556,10 @@ impl Populator {
             egui::RichText::new("Placement release is independent of the selected client build. Only converted datasets installed in this folder are listed; no other release is used as a fallback.")
                 .small().weak(),
         );
+        ui.checkbox(&mut self.settings.spawn_mobs, "Spawn mobs")
+            .on_hover_text(
+                "Spawn monster placements from the selected server placement release and walk them along their path.sev patrol routes, using the server's own loop type (stop, return or loop) and speed.",
+            );
         ui.label("Server config folder (the folder containing map folders):");
         ui.text_edit_singleline(&mut self.server_config_path);
         #[cfg(windows)]
@@ -4471,6 +4487,7 @@ mod tests {
         assert!(settings.idle_animation);
         assert!(settings.show_names);
         assert!(settings.stand_on_objects);
+        assert!(!settings.spawn_mobs);
         assert_eq!(settings.name_distance, NATIVE_NAME_DISTANCE);
         assert_eq!(settings.sanitized(), settings);
     }

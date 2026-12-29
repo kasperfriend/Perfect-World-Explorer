@@ -315,7 +315,7 @@ impl Population {
         let client_spawn_count = population.spawns.len();
         let mut matched_client_spawns = std::collections::HashSet::new();
         for record in imported {
-            let template = if record.template_id >= 10_000 {
+            let template = if record.is_npc {
                 catalog
                     .npc(record.template_id)
                     .filter(|item| item.is_spawnable())
@@ -467,6 +467,19 @@ impl Population {
     /// Nearest spawns to `camera` within `radius`, closest first, capped at
     /// `limit`. Ties are broken by spawn order so the streamed set is stable.
     pub fn nearest(&self, camera: [f32; 2], radius: f32, limit: usize) -> Vec<(usize, f32)> {
+        self.nearest_selective(camera, radius, limit, true)
+    }
+
+    /// Same as [`Population::nearest`], optionally leaving monster placements
+    /// out of the result so the Populator's "Spawn mobs" checkbox can hide
+    /// them without reloading the population.
+    pub fn nearest_selective(
+        &self,
+        camera: [f32; 2],
+        radius: f32,
+        limit: usize,
+        include_monsters: bool,
+    ) -> Vec<(usize, f32)> {
         if !radius.is_finite() || radius <= 0. || limit == 0 {
             return Vec::new();
         }
@@ -476,6 +489,9 @@ impl Population {
             .iter()
             .enumerate()
             .filter_map(|(index, spawn)| {
+                if !include_monsters && spawn.kind == TemplateKind::Monster {
+                    return None;
+                }
                 let dx = spawn.anchor[0] - camera[0];
                 let dz = spawn.anchor[1] - camera[1];
                 let distance2 = dx * dx + dz * dz;

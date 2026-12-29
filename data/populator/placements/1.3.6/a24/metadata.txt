@@ -1,0 +1,11 @@
+release=1.3.6
+elements_format=10
+npcgen_format=10
+areas=396
+generators=396
+spawns=393
+routes=146
+inactive_areas=3
+missing_paths=2
+missing_path=1259
+missing_path=1261

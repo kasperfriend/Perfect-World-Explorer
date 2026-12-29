@@ -1,0 +1,9 @@
+release=1.5.5
+elements_format=156
+npcgen_format=5
+areas=495
+generators=495
+spawns=495
+routes=146
+inactive_areas=0
+missing_paths=0
