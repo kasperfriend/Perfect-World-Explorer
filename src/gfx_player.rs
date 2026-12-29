@@ -13123,8 +13123,13 @@ mod tests {
         // Cross the 100 ms cycle boundary into play 1.
         assert_eq!(
             trail_quads(&mut player, 21.),
+            0,
+            "the first post-reset vertex has no partner, so it cannot form a quad"
+        );
+        assert_eq!(
+            trail_quads(&mut player, 21.),
             1,
-            "after the reset, a 21 ms frame exceeds the 20 ms append step and lays one vertex"
+            "the second post-reset vertex forms the first quad"
         );
     }
 
