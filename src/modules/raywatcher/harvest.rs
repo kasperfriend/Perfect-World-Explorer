@@ -412,7 +412,8 @@ impl PageGeometryCache {
         if source.is_empty() || source.len() > self.max_triangles || self.max_triangles == 0 {
             return (None, false);
         }
-        let key = std::sync::Arc::as_ptr(&source) as *const crate::world_objects::RtMeshTriangle as usize;
+        let key = std::sync::Arc::as_ptr(&source)
+            as *const crate::world_objects::RtMeshTriangle as usize;
         if let Some(entry) = self.entries.get(&key) {
             if let Some(position) = self.lru.iter().position(|&candidate| candidate == key) {
                 self.lru.remove(position);
