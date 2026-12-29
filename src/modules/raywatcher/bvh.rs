@@ -1080,31 +1080,53 @@ fn partition_sah(
     let mut best_split = 0usize;
     let mut best_cost = f32::INFINITY;
 
+    // Accumulate all three axes while each triangle's bounds/centroid are hot.
+    // The previous axis-outer loop walked the same partition three times at
+    // every SAH node. Per-axis bin insertion order is unchanged, so the SAH
+    // costs and split choice remain identical.
+    let mut bin_min = [[Vec3::splat(f32::INFINITY); BINS]; 3];
+    let mut bin_max = [[Vec3::splat(f32::NEG_INFINITY); BINS]; 3];
+    let mut bin_cnt = [[0u32; BINS]; 3];
+    let mut active_axis = [false; 3];
+    let mut inv_len = [0.0f32; 3];
+    let mut min_axis = [0.0f32; 3];
     for axis in 0..3 {
+        let len = ext[axis];
+        if len > 1e-5 {
+            active_axis[axis] = true;
+            inv_len[axis] = BINS as f32 / len;
+            min_axis[axis] = bounds.min[axis];
+        }
+    }
+
+    for (i, &tri_index) in partition.iter().enumerate() {
+        if i & 0x3ff == 0 && is_cancelled(cancel) {
+            return None;
+        }
+        let (lo, hi) = tri_bounds[tri_index as usize];
+        let centroid = centroids[tri_index as usize];
+        for axis in 0..3 {
+            if !active_axis[axis] {
+                continue;
+            }
+            let bin = (((centroid[axis] - min_axis[axis]) * inv_len[axis]) as usize)
+                .min(BINS - 1);
+            bin_min[axis][bin] = bin_min[axis][bin].min(lo);
+            bin_max[axis][bin] = bin_max[axis][bin].max(hi);
+            bin_cnt[axis][bin] += 1;
+        }
+    }
+
+    for axis in 0..3 {
+        if !active_axis[axis] {
+            continue;
+        }
         if is_cancelled(cancel) {
             return None;
         }
-        let len = ext[axis];
-        if len <= 1e-5 {
-            continue;
-        }
-        let inv_len = (BINS as f32) / len;
-        let min_a = bounds.min[axis];
-        let mut bin_min = [Vec3::splat(f32::INFINITY); BINS];
-        let mut bin_max = [Vec3::splat(f32::NEG_INFINITY); BINS];
-        let mut bin_cnt = [0u32; BINS];
-
-        for (i, &tri_index) in partition.iter().enumerate() {
-            if i & 0x3ff == 0 && is_cancelled(cancel) {
-                return None;
-            }
-            let c = centroids[tri_index as usize][axis];
-            let b = (((c - min_a) * inv_len) as usize).min(BINS - 1);
-            let (lo, hi) = tri_bounds[tri_index as usize];
-            bin_min[b] = bin_min[b].min(lo);
-            bin_max[b] = bin_max[b].max(hi);
-            bin_cnt[b] += 1;
-        }
+        let axis_min = &bin_min[axis];
+        let axis_max = &bin_max[axis];
+        let axis_count = &bin_cnt[axis];
 
         let mut left_area = [0.0f32; BINS - 1];
         let mut left_cnt = [0u32; BINS - 1];
@@ -1112,10 +1134,10 @@ fn partition_sah(
         let mut cur_max = Vec3::splat(f32::NEG_INFINITY);
         let mut cur_cnt = 0u32;
         for i in 0..(BINS - 1) {
-            if bin_cnt[i] > 0 {
-                cur_min = cur_min.min(bin_min[i]);
-                cur_max = cur_max.max(bin_max[i]);
-                cur_cnt += bin_cnt[i];
+            if axis_count[i] > 0 {
+                cur_min = cur_min.min(axis_min[i]);
+                cur_max = cur_max.max(axis_max[i]);
+                cur_cnt += axis_count[i];
             }
             left_cnt[i] = cur_cnt;
             let d = (cur_max - cur_min).max(Vec3::ZERO);
@@ -1126,10 +1148,10 @@ fn partition_sah(
         cur_max = Vec3::splat(f32::NEG_INFINITY);
         cur_cnt = 0;
         for i in (1..BINS).rev() {
-            if bin_cnt[i] > 0 {
-                cur_min = cur_min.min(bin_min[i]);
-                cur_max = cur_max.max(bin_max[i]);
-                cur_cnt += bin_cnt[i];
+            if axis_count[i] > 0 {
+                cur_min = cur_min.min(axis_min[i]);
+                cur_max = cur_max.max(axis_max[i]);
+                cur_cnt += axis_count[i];
             }
             let lc = left_cnt[i - 1];
             if lc == 0 || cur_cnt == 0 {
