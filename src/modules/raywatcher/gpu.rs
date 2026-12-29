@@ -6060,6 +6060,9 @@ impl RaywatcherGpu {
             0,
             bytemuck::bytes_of(&prep_packed),
         );
+        if let Some(queries) = timestamp_queries {
+            encoder.write_timestamp(queries, crate::gpu::GPU_QUERY_RAY_GBUF_START);
+        }
         if let Some(ref bg) = self.gbuf_prep_bind_group {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("raywatcher gbuf prep"),
@@ -6071,6 +6074,9 @@ impl RaywatcherGpu {
             pass.dispatch_workgroups(gw.div_ceil(8), gh.div_ceil(8), 1);
         }
 
+        if let Some(queries) = timestamp_queries {
+            encoder.write_timestamp(queries, crate::gpu::GPU_QUERY_RAY_GBUF_END);
+        }
         let mut packed = RayParams::pack(
             params,
             plan,
@@ -6136,6 +6142,9 @@ impl RaywatcherGpu {
         // false. This deliberately skips the local pass only while RR is
         // selected, avoiding a duplicate denoise on successful RR frames while
         // preserving same-frame fallback (including the first RR frame).
+        if let Some(queries) = timestamp_queries {
+            encoder.write_timestamp(queries, crate::gpu::GPU_QUERY_RAY_TRACE_START);
+        }
         let mut traced_hw = false;
 
         // Track the backend actually used for this frame, not the requested
@@ -6264,7 +6273,13 @@ impl RaywatcherGpu {
             pass.dispatch_workgroups(w.div_ceil(8), h.div_ceil(8), 1);
         }
 
+        if let Some(queries) = timestamp_queries {
+            encoder.write_timestamp(queries, crate::gpu::GPU_QUERY_RAY_TRACE_END);
+        }
         if !skip_inhouse {
+            if let Some(queries) = timestamp_queries {
+                encoder.write_timestamp(queries, crate::gpu::GPU_QUERY_RAY_DENOISE_START);
+            }
             self.record_denoise(
                 device,
                 queue,
@@ -6278,6 +6293,9 @@ impl RaywatcherGpu {
                 unjittered_vp,
                 has_object_mv,
             );
+            if let Some(queries) = timestamp_queries {
+                encoder.write_timestamp(queries, crate::gpu::GPU_QUERY_RAY_DENOISE_END);
+            }
         } else if settings.volumetrics_active() && has_object_mv {
             // DLSS RR bypasses the in-house denoiser (and its motion-copy step).
             // Both volumetric consumers still need current-frame object vectors.
