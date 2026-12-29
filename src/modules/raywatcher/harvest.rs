@@ -3331,9 +3331,11 @@ mod tests {
         assert!(second_hit);
         let first = first.expect("page fits cache");
         let second = second.expect("cached page remains available");
-        assert!(std::sync::Arc::ptr_eq(&first, &second));
-        assert_eq!(first[0].a, Vec3::new(3.0, 0.0, 0.0));
-        assert_eq!(first[0].roughness, 0.72);
+        assert!(std::sync::Arc::ptr_eq(&first.converted, &second.converted));
+        assert_eq!(first.converted[0].a, Vec3::new(3.0, 0.0, 0.0));
+        assert_eq!(first.converted[0].roughness, 0.72);
+        assert_eq!(first.triangle_bounds_xz[0], [3.0, 4.0, 0.0, 0.0]);
+        assert!(first.solid_occluders[0]);
         assert_eq!(cache.cached_triangles, 1);
     }
 
@@ -3351,13 +3353,16 @@ mod tests {
             Some([3.0, 9.0, 0.0, 0.0])
         );
 
-        // A bounds lookup is also an LRU use, so it keeps the page resident.
+        // The in-range conversion refreshes the entry and reuses its sidecars.
         let (again, hit) = cache.get_or_convert(source);
         assert!(hit);
+        let converted = converted.expect("first conversion");
+        let again = again.expect("cached conversion");
         assert!(std::sync::Arc::ptr_eq(
-            &converted.expect("first conversion"),
-            &again.expect("cached conversion")
+            &converted.converted,
+            &again.converted
         ));
+        assert_eq!(again.triangle_bounds_xz[1], [8.0, 9.0, 0.0, 0.0]);
     }
 
     #[test]
