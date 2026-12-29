@@ -3828,9 +3828,12 @@ mod tests {
 
     #[test]
     fn oversized_page_bounds_cache_does_not_keep_source_allocation_alive() {
-        let source: std::sync::Arc<[crate::world_objects::RtMeshTriangle]> =
-            vec![test_page_triangle(0.0), test_page_triangle(1.0), test_page_triangle(2.0)]
-                .into();
+        let source: std::sync::Arc<[crate::world_objects::RtMeshTriangle]> = vec![
+            test_page_triangle(0.0),
+            test_page_triangle(1.0),
+            test_page_triangle(2.0),
+        ]
+        .into();
         let weak = std::sync::Arc::downgrade(&source);
         let mut cache = PageGeometryCache::with_capacity(2);
 
