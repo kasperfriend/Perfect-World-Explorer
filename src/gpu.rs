@@ -12923,7 +12923,10 @@ pub fn run(
                                 }
                             }
                             if photographer_panorama_requested {
-                                match capture_photographer_panorama(&mut renderer, &mut camera, 1024) {
+                                match capture_photographer_panorama(
+                                    &mut renderer, &mut camera, render_scale.texture(),
+                                    world_extent.0, world_extent.1, world_matrix,
+                                ) {
                                     Ok(path) => eprintln!("[Photographer] 360 panorama saved: {}", path.display()),
                                     Err(error) => eprintln!("[Photographer] Panorama failed: {error}"),
                                 }
@@ -14698,9 +14701,15 @@ if settings.upscaling!=crate::UpscaleMethod::Off || settings.frame_generation!=c
 fn capture_photographer_panorama(
     renderer: &mut Renderer,
     camera: &mut Camera,
-    face_size: u32,
+    target: &wgpu::Texture,
+    width: u32,
+    height: u32,
+    main_matrix: Mat4,
 ) -> Result<std::path::PathBuf, String> {
-    let face_size = face_size.clamp(256, renderer.device.limits().max_texture_dimension_2d);
+    let face_size = width.min(height).max(1);
+    if face_size < 256 {
+        return Err("render target is too small for a useful panorama".into());
+    }
     let saved = (camera.yaw, camera.pitch, camera.fov_y_radians,
         camera.photo_roll_radians, camera.logic_delta_ms);
     camera.fov_y_radians = std::f32::consts::FRAC_PI_2;
@@ -14714,38 +14723,34 @@ fn capture_photographer_panorama(
         (0.0, 89.9_f32.to_radians()),
         (0.0, -89.9_f32.to_radians()),
     ];
-    let alternate = [renderer.module_format.remove_srgb_suffix()];
+    let view = target.create_view(&Default::default());
+    let raw_view = target.create_view(&wgpu::TextureViewDescriptor {
+        format: Some(renderer.module_format.remove_srgb_suffix()),
+        ..Default::default()
+    });
     let capture_result = (|| {
         let mut faces: Vec<Vec<u8>> = Vec::with_capacity(6);
+        let crop_x = (width - face_size) / 2;
+        let crop_y = (height - face_size) / 2;
         for (index, (yaw, pitch)) in poses.into_iter().enumerate() {
             camera.yaw = saved.0 + yaw;
             camera.pitch = pitch;
-            let texture = renderer.device.create_texture(&wgpu::TextureDescriptor {
-                label: Some("Photographer panorama cube face"),
-                size: wgpu::Extent3d { width: face_size, height: face_size, depth_or_array_layers: 1 },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: renderer.module_format,
-                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
-                    | wgpu::TextureUsages::TEXTURE_BINDING
-                    | wgpu::TextureUsages::COPY_SRC,
-                view_formats: &alternate,
-            });
-            let view = texture.create_view(&Default::default());
-            let raw_view = texture.create_view(&wgpu::TextureViewDescriptor {
-                format: Some(renderer.module_format.remove_srgb_suffix()),
-                ..Default::default()
-            });
-            let matrix = camera.matrix(face_size, face_size, camera.far);
+            let matrix = camera.matrix(width, height, camera.far);
             renderer.render(&view, &raw_view, matrix, matrix.inverse(), camera,
-                face_size, face_size, None, true);
-            let mut pixels = read_target_pixels(renderer, &texture, face_size, face_size)?;
-            if matches!(renderer.module_format,
-                wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Bgra8UnormSrgb) {
-                for pixel in pixels.chunks_exact_mut(4) { pixel.swap(0, 2); }
+                width, height, None, true);
+            let full = read_target_pixels(renderer, target, width, height)?;
+            let mut face = vec![0u8; face_size as usize * face_size as usize * 4];
+            for y in 0..face_size as usize {
+                let src = ((y + crop_y as usize) * width as usize + crop_x as usize) * 4;
+                let dst = y * face_size as usize * 4;
+                face[dst..dst + face_size as usize * 4]
+                    .copy_from_slice(&full[src..src + face_size as usize * 4]);
             }
-            faces.push(pixels);
+            if matches!(target.format(),
+                wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Bgra8UnormSrgb) {
+                for pixel in face.chunks_exact_mut(4) { pixel.swap(0, 2); }
+            }
+            faces.push(face);
             eprintln!("[Photographer] Panorama face {}/6 rendered", index + 1);
         }
 
@@ -14753,9 +14758,9 @@ fn capture_photographer_panorama(
             .map(|bytes| image::RgbaImage::from_raw(face_size, face_size, bytes)
                 .ok_or_else(|| "invalid panorama face buffer".to_string()))
             .collect::<Result<_, _>>()?;
-        let width = face_size.saturating_mul(4);
-        let height = face_size.saturating_mul(2);
-        let mut output = vec![0u8; width as usize * height as usize * 4];
+        let out_width = face_size.saturating_mul(4);
+        let out_height = face_size.saturating_mul(2);
+        let mut output = vec![0u8; out_width as usize * out_height as usize * 4];
         let forwards = [glam::Vec3::NEG_Z, glam::Vec3::X, glam::Vec3::Z,
             glam::Vec3::NEG_X, glam::Vec3::Y, glam::Vec3::NEG_Y];
         let up_refs = [glam::Vec3::Y, glam::Vec3::Y, glam::Vec3::Y,
@@ -14766,11 +14771,11 @@ fn capture_photographer_panorama(
                 let up = right.cross(*forward).normalize();
                 (right, up)
             }).collect();
-        for y in 0..height {
-            let latitude = (0.5 - (y as f32 + 0.5) / height as f32) * std::f32::consts::PI;
+        for y in 0..out_height {
+            let latitude = (0.5 - (y as f32 + 0.5) / out_height as f32) * std::f32::consts::PI;
             let cos_lat = latitude.cos();
-            for x in 0..width {
-                let longitude = ((x as f32 + 0.5) / width as f32 - 0.5) * std::f32::consts::TAU;
+            for x in 0..out_width {
+                let longitude = ((x as f32 + 0.5) / out_width as f32 - 0.5) * std::f32::consts::TAU;
                 let direction = glam::Vec3::new(cos_lat * longitude.sin(),
                     latitude.sin(), -cos_lat * longitude.cos());
                 let face = forwards.iter().enumerate()
@@ -14784,7 +14789,7 @@ fn capture_photographer_panorama(
                 let sx = (u * (face_size - 1) as f32).round() as u32;
                 let sy = (v * (face_size - 1) as f32).round() as u32;
                 let source = face_images[face].get_pixel(sx, sy).0;
-                let offset = ((y * width + x) * 4) as usize;
+                let offset = ((y * out_width + x) * 4) as usize;
                 output[offset..offset + 4].copy_from_slice(&source);
             }
         }
@@ -14794,7 +14799,7 @@ fn capture_photographer_panorama(
         let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
             .map_err(|error| format!("system clock error: {error}"))?.as_millis();
         let path = root.join(format!("Photographer-360-{stamp}.png"));
-        image::save_buffer_with_format(&path, &output, width, height,
+        image::save_buffer_with_format(&path, &output, out_width, out_height,
             image::ColorType::Rgba8, image::ImageFormat::Png)
             .map_err(|error| format!("could not write {}: {error}", path.display()))?;
         Ok(path)
@@ -14804,9 +14809,12 @@ fn capture_photographer_panorama(
     camera.fov_y_radians = saved.2;
     camera.photo_roll_radians = saved.3;
     camera.logic_delta_ms = saved.4;
+    // Restore the normal frame target: the six cube faces were rendered into
+    // the same size-matched attachments used by the main view.
+    renderer.render(&view, &raw_view, main_matrix, main_matrix.inverse(),
+        camera, width, height, None, true);
     capture_result
 }
-
 
 /// Render one frame without a window. Useful for validation on headless systems.
 /// Read a rendered target back to CPU bytes, one `RGBA` word per pixel.
