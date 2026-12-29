@@ -1907,8 +1907,7 @@ mod imp {
                         workers.push(scope.spawn(move || {
                             let mut opaque_count = 0u32;
                             for (&tri, flag) in tri_chunk.iter().zip(flag_chunk.iter_mut()) {
-                                let mat_idx =
-                                    ((tri.b[3] + 0.5).max(0.0) as usize).min(mat_max);
+                                let mat_idx = ((tri.b[3] + 0.5).max(0.0) as usize).min(mat_max);
                                 let is_opaque = mat_opaque[mat_idx]
                                     && tri.c[3].to_bits() == 0
                                     && tri.normal[3].to_bits() == 0;
@@ -2027,17 +2026,23 @@ mod imp {
                                         unsafe {
                                             tri_dst.add(dst).write(tri);
                                             let vertex = dst * 3;
-                                            vert_dst.add(vertex).write([tri.a[0], tri.a[1], tri.a[2]]);
-                                            vert_dst.add(vertex + 1).write([tri.b[0], tri.b[1], tri.b[2]]);
-                                            vert_dst.add(vertex + 2).write([tri.c[0], tri.c[1], tri.c[2]]);
+                                            vert_dst
+                                                .add(vertex)
+                                                .write([tri.a[0], tri.a[1], tri.a[2]]);
+                                            vert_dst
+                                                .add(vertex + 1)
+                                                .write([tri.b[0], tri.b[1], tri.b[2]]);
+                                            vert_dst
+                                                .add(vertex + 2)
+                                                .write([tri.c[0], tri.c[1], tri.c[2]]);
                                         }
                                     }
                                 }));
                             }
                             for worker in workers {
-                                worker.join().map_err(|_| {
-                                    "DXR mapped-upload worker panicked".to_string()
-                                })?;
+                                worker
+                                    .join()
+                                    .map_err(|_| "DXR mapped-upload worker panicked".to_string())?;
                             }
                             Ok(())
                         })?;
@@ -2973,7 +2978,8 @@ mod imp {
                                 info.scratch_data_size_in_bytes,
                                 info.update_scratch_data_size_in_bytes,
                             );
-                            self.dyn_blas_prebuild = Some((tri_count, values.0, values.1, values.2));
+                            self.dyn_blas_prebuild =
+                                Some((tri_count, values.0, values.1, values.2));
                             values
                         }
                     } else {

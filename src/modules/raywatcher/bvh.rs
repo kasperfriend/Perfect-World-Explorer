@@ -556,15 +556,12 @@ impl SceneGeometry {
             let (a_state, b_state, c_state, d_state) = std::thread::scope(|scope| {
                 let tb = &tri_bounds;
                 let ct = &centroids;
-                let a_handle = scope.spawn(move || {
-                    build_parallel_partition(tb, ct, cancel, a_idx, a_bounds)
-                });
-                let b_handle = scope.spawn(move || {
-                    build_parallel_partition(tb, ct, cancel, b_idx, b_bounds)
-                });
-                let c_handle = scope.spawn(move || {
-                    build_parallel_partition(tb, ct, cancel, c_idx, c_bounds)
-                });
+                let a_handle =
+                    scope.spawn(move || build_parallel_partition(tb, ct, cancel, a_idx, a_bounds));
+                let b_handle =
+                    scope.spawn(move || build_parallel_partition(tb, ct, cancel, b_idx, b_bounds));
+                let c_handle =
+                    scope.spawn(move || build_parallel_partition(tb, ct, cancel, c_idx, c_bounds));
                 let d_state = build_parallel_partition(tb, ct, cancel, d_idx, d_bounds);
                 (
                     a_handle.join().expect("BVH worker A panicked"),
@@ -918,12 +915,7 @@ impl<'a> BuildState<'a> {
     /// `partition` is `&mut [u32]` of triangle indices this subtree owns; the
     /// node is appended first and then its children are appended in order, so
     /// "left child = node + 1" holds.
-    fn build_node(
-        &mut self,
-        partition: &mut [u32],
-        depth: u32,
-        bounds: Bounds,
-    ) -> Option<u32> {
+    fn build_node(&mut self, partition: &mut [u32], depth: u32, bounds: Bounds) -> Option<u32> {
         if is_cancelled(self.cancel) {
             return None;
         }
@@ -991,7 +983,11 @@ impl<'a> BuildState<'a> {
                     return None;
                 }
                 let (lo, hi) = self.tri_bounds[tri_index as usize];
-                let child = if i < mid { &mut left_bounds } else { &mut right_bounds };
+                let child = if i < mid {
+                    &mut left_bounds
+                } else {
+                    &mut right_bounds
+                };
                 child.extend(lo);
                 child.extend(hi);
             }
@@ -1125,8 +1121,7 @@ fn partition_sah(
             if !active_axis[axis] {
                 continue;
             }
-            let bin = (((centroid[axis] - min_axis[axis]) * inv_len[axis]) as usize)
-                .min(BINS - 1);
+            let bin = (((centroid[axis] - min_axis[axis]) * inv_len[axis]) as usize).min(BINS - 1);
             bin_min[axis][bin] = bin_min[axis][bin].min(lo);
             bin_max[axis][bin] = bin_max[axis][bin].max(hi);
             bin_cnt[axis][bin] += 1;
@@ -1354,8 +1349,8 @@ mod tests {
             bounds.extend(hi);
         }
         let mut indices: Vec<u32> = (0..tri_bounds.len() as u32).collect();
-        let split = partition_sah(&tri_bounds, &centroids, &mut indices, bounds, None)
-            .expect("partition");
+        let split =
+            partition_sah(&tri_bounds, &centroids, &mut indices, bounds, None).expect("partition");
         assert!(split.mid > 0 && split.mid < indices.len());
 
         for (side, range, child_bounds) in [

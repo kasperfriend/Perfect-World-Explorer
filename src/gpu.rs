@@ -8364,10 +8364,9 @@ impl Renderer {
                 "Building DXR acceleration structures on the GPU".into(),
             )));
         } else if hardware_mode && !dxr_failed && gpu.can_trace_this_frame(true) {
-            self.modules.raywatcher_mut().set_init_progress(Some((
-                1.0,
-                "Hardware ray tracing is ready".into(),
-            )));
+            self.modules
+                .raywatcher_mut()
+                .set_init_progress(Some((1.0, "Hardware ray tracing is ready".into())));
         } else if !hardware_mode {
             self.modules.raywatcher_mut().set_init_progress(None);
         }
@@ -8424,10 +8423,7 @@ impl Renderer {
                 );
                 if !dlss_rr_ran {
                     if let Some(queries) = timestamp_queries {
-                        encoder.write_timestamp(
-                            queries,
-                            crate::gpu::GPU_QUERY_RAY_DENOISE_START,
-                        );
+                        encoder.write_timestamp(queries, crate::gpu::GPU_QUERY_RAY_DENOISE_START);
                     }
                     gpu.record_denoise(
                         &self.device,
@@ -8444,10 +8440,7 @@ impl Renderer {
                         timestamp_queries,
                     );
                     if let Some(queries) = timestamp_queries {
-                        encoder.write_timestamp(
-                            queries,
-                            crate::gpu::GPU_QUERY_RAY_DENOISE_END,
-                        );
+                        encoder.write_timestamp(queries, crate::gpu::GPU_QUERY_RAY_DENOISE_END);
                     }
                 }
                 let rr_err = gpu.dlss_rr_error().map(str::to_string);
@@ -17601,8 +17594,8 @@ mod gpu_timestamp_tests {
     #[test]
     fn stage_timestamps_decode_in_queue_order() {
         let timestamps = [
-            10, 30, 50, 60, 90, 100, 130, 140, 180, 210, 250, 260, 280, 300, 330, 340, 360,
-            370, 390, 400, 430, 440, 470, 480, 500, 510, 550,
+            10, 30, 50, 60, 90, 100, 130, 140, 180, 210, 250, 260, 280, 300, 330, 340, 360, 370,
+            390, 400, 430, 440, 470, 480, 500, 510, 550,
         ];
         let sample = gpu_frame_durations(&timestamps, 1.0).expect("valid timestamp set");
         assert_eq!(sample.queue_span_ms, 0.00024);

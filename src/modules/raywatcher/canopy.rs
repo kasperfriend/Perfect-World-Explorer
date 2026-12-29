@@ -1551,11 +1551,7 @@ mod gpu {
                     timestamp_writes: None,
                 });
                 pass.set_pipeline(&self.fog_pipeline);
-                pass.set_bind_group(
-                    0,
-                    bind_fog.expect("fog bindings created when enabled"),
-                    &[],
-                );
+                pass.set_bind_group(0, bind_fog.expect("fog bindings created when enabled"), &[]);
                 pass.dispatch_workgroups(fw.div_ceil(8), fh.div_ceil(8), 1);
                 drop(pass);
                 if let Some(queries) = timestamp_queries {
@@ -1681,8 +1677,8 @@ mod gpu {
             };
             let history_index = self.history_index;
             if self.composite_bindings[history_index].is_none() {
-                self.composite_bindings[history_index] = Some(device.create_bind_group(
-                    &wgpu::BindGroupDescriptor {
+                self.composite_bindings[history_index] =
+                    Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
                         label: Some("raywatcher canopy bilateral upsample bindings"),
                         layout: &self.composite_layout,
                         entries: &[
@@ -1707,8 +1703,7 @@ mod gpu {
                                 resource: self.composite_extent.as_entire_binding(),
                             },
                         ],
-                    },
-                ));
+                    }));
             }
             let bind_group = self.composite_bindings[history_index]
                 .as_ref()
