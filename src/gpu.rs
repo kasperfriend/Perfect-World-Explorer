@@ -17768,31 +17768,28 @@ mod raywatcher_first_use_initialization_tests {
     #[test]
     fn first_use_target_and_dx12_wait_stages_are_bounded_and_logged() {
         let source = include_str!("gpu.rs");
-        let worker = source
-            .split("let spawn = std::thread::Builder::new()")
-            .nth(1)
-            .expect("Raywatcher first-use thread builder")
-            .split(".spawn(move || {")
-            .nth(1)
-            .expect("Raywatcher first-use worker closure")
-            .split("match spawn {")
-            .next()
-            .expect("Raywatcher first-use worker body");
+        let start = source
+            .find("let targets_started = std::time::Instant::now();")
+            .expect("Raywatcher target-creation stage");
+        let after_targets = &source[start..];
+        let end = after_targets
+            .find("[Raywatcher] First-use GPU setup took")
+            .expect("Raywatcher first-use completion diagnostic");
+        let init = &after_targets[..end];
 
-        assert!(worker.contains("Creating GPU targets for render {}x{} / grid {}x{}"));
-        assert!(worker.contains("GPU target and bind-group creation completed in {:.1}s"));
-        assert!(worker.contains("GPU target setup did not become idle within 30s"));
-        assert!(worker.contains("WGSL fallback GPU setup did not become idle within 30s"));
+        assert!(init.contains("Creating GPU targets for render {}x{} / grid {}x{}"));
+        assert!(init.contains("GPU target and bind-group creation completed in {:.1}s"));
+        assert!(init.contains("GPU target setup did not become idle within 30s"));
+        assert!(init.contains("WGSL fallback GPU setup did not become idle within 30s"));
         assert_eq!(
-            worker
-                .matches("timeout: Some(std::time::Duration::from_secs(30))")
+            init.matches("timeout: Some(std::time::Duration::from_secs(30))")
                 .count(),
             2,
             "both first-use GPU idle waits must have finite timeouts"
         );
-        assert!(!worker.contains("timeout: None"));
+        assert!(!init.contains("timeout: None"));
 
-        assert!(worker.contains("Starting DXR pipeline and static scene BLAS/TLAS initialization"));
-        assert!(worker.contains("DXR initialization returned after {:.1}s (hardware_ready={})"));
+        assert!(init.contains("Starting DXR pipeline and static scene BLAS/TLAS initialization"));
+        assert!(init.contains("DXR initialization returned after {:.1}s (hardware_ready={})"));
     }
 }
