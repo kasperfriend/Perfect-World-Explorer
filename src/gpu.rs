@@ -17781,7 +17781,7 @@ mod raywatcher_first_use_initialization_tests {
         let target_source = include_str!("modules/raywatcher/gpu.rs");
         for marker in [
             "Target stage: creating low-resolution grid targets",
-            "Target stage: allocating full-resolution targets",
+            "Target stage: static maps created; allocating full-resolution targets",
             "Target stage: allocating motion vectors, coverage and depth planes",
             "Target stage: creating radiance cache and ReSTIR buffers",
             "Target stage: GPU buffers created; creating shader bind groups",
