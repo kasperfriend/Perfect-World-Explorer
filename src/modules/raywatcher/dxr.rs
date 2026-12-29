@@ -1884,7 +1884,9 @@ mod imp {
                     && t.c[3].to_bits() == 0
                     && t.normal[3].to_bits() == 0;
                 tri_is_opaque.push(u8::from(is_opaque));
-                opaque_tri_count += u32::from(is_opaque);
+                if is_opaque {
+                    opaque_tri_count += 1;
+                }
             }
             let tri_count = raw_tris.len() as u32;
             let alpha_tri_count = tri_count - opaque_tri_count;
