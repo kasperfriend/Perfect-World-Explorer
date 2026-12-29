@@ -2393,10 +2393,14 @@ fn advance_element(
         0.
     };
     if runtime.seeded != index as isize || runtime.play != play {
+        let looped = runtime.seeded >= 0 && runtime.play != play;
         runtime.seeded = index as isize;
         runtime.play = play;
         runtime.state = CtrlState::new();
         runtime.state.bind(key);
+        if looped && element.common.reset_loop_end {
+            reset_at_loop_end(&mut runtime.runtime);
+        }
     }
     // A keypoint's controllers run only on the *step* path, and the branch is
     // taken on the mode alone — `TickAnimation` reads `m_enumMode` once and
