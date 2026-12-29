@@ -9216,15 +9216,21 @@ impl Camera {
         let (sp, cp) = self.pitch.sin_cos();
         Vec3::new(s * cp, sp, -c * cp)
     }
+    fn camera_basis(&self) -> (Vec3, Vec3) {
+        let direction = self.direction().normalize_or_zero();
+        let base_right = direction.cross(Vec3::Y).normalize_or_zero();
+        let base_up = base_right.cross(direction).normalize_or_zero();
+        let (sin_roll, cos_roll) = self.photo_roll_radians.sin_cos();
+        (
+            (base_right * cos_roll - base_up * sin_roll).normalize_or_zero(),
+            (base_up * cos_roll + base_right * sin_roll).normalize_or_zero(),
+        )
+    }
     fn right(&self) -> Vec3 {
-        self.direction().cross(Vec3::Y).normalize_or_zero()
+        self.camera_basis().0
     }
     fn up(&self) -> Vec3 {
-        let direction = self.direction();
-        let right = self.right();
-        let base_up = right.cross(direction).normalize_or_zero();
-        let (sin_roll, cos_roll) = self.photo_roll_radians.sin_cos();
-        (base_up * cos_roll + right * sin_roll).normalize_or_zero()
+        self.camera_basis().1
     }
     fn view_matrix(&self) -> Mat4 {
         ::glam::camera::rh::view::look_to_mat4(self.pos, self.direction(), self.up())
@@ -9257,6 +9263,17 @@ impl Camera {
         self.projection_matrix(w, h, far) * self.view_matrix()
     }
 }
+fn rolled_camera_basis(direction: Vec3, roll: f32) -> (Vec3, Vec3) {
+    let direction = direction.normalize_or_zero();
+    let base_right = direction.cross(Vec3::Y).normalize_or_zero();
+    let base_up = base_right.cross(direction).normalize_or_zero();
+    let (sin_roll, cos_roll) = roll.sin_cos();
+    (
+        (base_right * cos_roll - base_up * sin_roll).normalize_or_zero(),
+        (base_up * cos_roll + base_right * sin_roll).normalize_or_zero(),
+    )
+}
+
 /// Recreate the wgpu present path after frame generation released the hwnd.
 /// The swapchain is rebuilt from the current adapter and size so the sRGB
 /// format choice matches the first creation exactly.
@@ -16906,5 +16923,29 @@ mod gpu_profiler_and_error_tests {
             .as_deref()
             .unwrap_or("")
             .contains("suppressed 1 repeated occurrence(s)"));
+    }
+}
+
+#[cfg(test)]
+mod photographer_camera_basis_tests {
+    use super::*;
+
+    #[test]
+    fn camera_roll_rotates_both_camera_axes_and_keeps_them_orthonormal() {
+        let direction = Vec3::NEG_Z;
+        let (right, up) = rolled_camera_basis(direction, std::f32::consts::FRAC_PI_2);
+        assert!((right.dot(up)).abs() < 1e-6);
+        assert!((right.length() - 1.0).abs() < 1e-6);
+        assert!((up.length() - 1.0).abs() < 1e-6);
+        assert!((up.cross(right).dot(direction) - 1.0).abs() < 1e-6);
+        assert!((right - Vec3::NEG_Y).length() < 1e-5);
+        assert!((up - Vec3::X).length() < 1e-5);
+    }
+
+    #[test]
+    fn neutral_camera_roll_preserves_the_existing_world_up_basis() {
+        let (right, up) = rolled_camera_basis(Vec3::NEG_Z, 0.0);
+        assert_eq!(right, Vec3::X);
+        assert_eq!(up, Vec3::Y);
     }
 }

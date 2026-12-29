@@ -299,6 +299,20 @@ mod tests {
     }
 
     #[test]
+    fn photographer_grade_is_applied_after_the_sharpen_stage() {
+        let resolved = plan(Inputs {
+            sharpen: true,
+            photographer_filter: true,
+            srgb_target: true,
+            ..Inputs::default()
+        });
+        let stages = resolved.stages();
+        let sharpen = stages.iter().position(|stage| *stage == Stage::Sharpen).unwrap();
+        let grade = stages.iter().position(|stage| *stage == Stage::PhotographerFilter).unwrap();
+        assert!(sharpen < grade);
+    }
+
+    #[test]
     fn photographer_filter_triggers_scene_capture_without_other_effects() {
         let input = Inputs {
             photographer_filter: true,
