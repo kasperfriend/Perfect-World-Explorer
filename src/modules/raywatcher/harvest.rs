@@ -885,11 +885,10 @@ impl Harvester {
         let Some((cached_signature, _)) = self.cached.as_ref() else {
             return true;
         };
-        // A changed view-facing leaf orientation is a correctness invalidation,
-        // not camera-movement churn. It must bypass the post-build cooldown.
-        if cached_signature.frustum_key != frustum_view_key(view_forward, view_distance) {
-            return true;
-        }
+        // Camera direction deliberately does not invalidate this full-world
+        // cache: doing so rebuilt the whole RT scene while turning and starved
+        // the Raywatcher compositor during every asynchronous build. The scene
+        // continues to serve while an ordinary camera-position rebuild runs.
         let far_bucket = (view_distance / 128.0).round() as u32;
         // World/config changes are correctness invalidations, not camera-motion
         // churn. Never hide newly streamed pages or terrain behind the movement
@@ -1839,24 +1838,15 @@ pub fn proxy_from_box(centre: Vec3, half: Vec3, matrix: &Mat4, albedo: [f32; 3])
     }
 }
 
-/// Quantise the view that drives SpeedTree billboard-leaf orientation. The
-/// ray scene uses those view-facing leaves as shadow casters, so its cache must
-/// distinguish direction changes even though terrain and placed proxies cover
-/// a full 360-degree area. Two-degree bins bound the stale orientation error
-/// while avoiding rebuilds for sub-pixel mouse noise.
-fn frustum_view_key(view_forward: Vec3, view_distance: f32) -> u64 {
-    let direction = view_forward.normalize_or_zero();
-    let horizontal = direction.x.hypot(direction.z);
-    let yaw_degrees = if horizontal > 1e-5 {
-        direction.z.atan2(direction.x).to_degrees().rem_euclid(360.0)
-    } else {
-        0.0
-    };
-    let pitch_degrees = direction.y.clamp(-1.0, 1.0).asin().to_degrees();
-    let yaw_bin = ((yaw_degrees / 2.0).round() as u64) % 180;
-    let pitch_bin = (((pitch_degrees + 90.0) / 2.0).round() as u64).min(90);
+/// This cache represents a 360-degree world scene, not a view frustum.
+/// SpeedTree billboard orientation is currently baked into the harvested leaf
+/// triangles, but rebuilding the full BVH/BLAS on every camera turn is not a
+/// viable temporal-rendering strategy. Keep the signature independent of view
+/// direction; view-dependent leaf shadows must be solved in the geometry path,
+/// not by invalidating the entire Raywatcher scene during camera movement.
+fn frustum_view_key(_view_forward: Vec3, view_distance: f32) -> u64 {
     let far_bucket = ((view_distance / 128.0).round() as u64) & 0xffff;
-    (1u64 << 63) | far_bucket | (yaw_bin << 16) | (pitch_bin << 25)
+    (1u64 << 63) | far_bucket
 }
 
 fn frustum_signature(
@@ -1867,10 +1857,8 @@ fn frustum_signature(
     terrain_generation: u64,
     content_hash: u64,
 ) -> Signature {
-    // The world BVH covers 360 degrees, but SpeedTree's camera-facing leaf
-    // cards are baked into the RT triangles at harvest time. Preserve the
-    // broad 360-degree world coverage while keying the view-dependent leaf
-    // orientation separately.
+    // This is a full-world scene cache. Camera rotation is not a reason to
+    // invalidate the whole ray scene or suppress its lighting/composite.
     let snap = config.chunk_size.max(256.0);
     let anchor = ((eye.x / snap).round() as i32, (eye.z / snap).round() as i32);
     let frustum_key = frustum_view_key(view_forward, view_distance);
@@ -3367,7 +3355,7 @@ mod tests {
     }
 
     #[test]
-    fn billboard_view_direction_changes_bypass_camera_rebuild_cooldown() {
+    fn camera_rotation_keeps_the_full_world_scene_cache() {
         let mut harvester = Harvester::new();
         let eye = Vec3::new(0.0, 10.0, 0.0);
         let forward = Vec3::NEG_Z;
@@ -3378,7 +3366,7 @@ mod tests {
         ) * ::glam::camera::rh::view::look_to_mat4(eye, forward, Vec3::Y);
         let ground = |_x: f32, _z: f32| 0.0;
         let config = HarvestConfig::default();
-        let _ = harvester.scene_frustum(
+        let first = harvester.scene_frustum(
             config,
             eye,
             forward,
@@ -3393,13 +3381,13 @@ mod tests {
             &[],
         );
         harvester.last_build_finished = Some(std::time::Instant::now());
+        let cached = harvester
+            .cached_if_unchanged_frustum(config, eye, Vec3::Z, 1200.0, 1, 42)
+            .expect("a camera turn must not invalidate the full-world ray scene");
+        assert!(std::sync::Arc::ptr_eq(&first, &cached));
         assert!(
-            harvester.needs_frustum_rebuild(config, eye, Vec3::Z, 1200.0, 1, 42),
-            "a changed SpeedTree billboard direction must bypass the camera rebuild cooldown"
-        );
-        assert!(
-            !harvester.needs_frustum_rebuild(config, eye, Vec3::new(0.0, 0.0, -1.001), 1200.0, 1, 42),
-            "sub-bin direction noise must not rebuild the ray scene"
+            !harvester.needs_frustum_rebuild(config, eye, Vec3::Z, 1200.0, 1, 42),
+            "camera rotation must not trigger a full BVH/BLAS rebuild"
         );
     }
 
