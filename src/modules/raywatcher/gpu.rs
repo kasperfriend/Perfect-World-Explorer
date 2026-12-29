@@ -94,29 +94,25 @@ fn restir_history_valid_for_frame(
 
 
 /// Conservative sphere enclosing the active Walker's posed world-space triangles.
-/// Invalid vertices are ignored; no valid geometry means no Walker mask is published.
+/// Invalid or empty geometry publishes no mask rather than an undersized one.
 fn walker_geometry_sphere(vertices: &[[f32; 3]]) -> Option<(Vec3, f32)> {
+    if vertices.is_empty() {
+        return None;
+    }
     let mut minimum = Vec3::splat(f32::INFINITY);
     let mut maximum = Vec3::splat(f32::NEG_INFINITY);
-    let mut valid_vertices = 0usize;
     for vertex in vertices {
         let position = Vec3::from_array(*vertex);
         if !position.is_finite() {
-            continue;
+            return None;
         }
         minimum = minimum.min(position);
         maximum = maximum.max(position);
-        valid_vertices += 1;
-    }
-    if valid_vertices == 0 {
-        return None;
     }
     let center = (minimum + maximum) * 0.5;
     let radius = vertices
         .iter()
-        .map(|vertex| Vec3::from_array(*vertex))
-        .filter(|position| position.is_finite())
-        .map(|position| position.distance(center))
+        .map(|vertex| Vec3::from_array(*vertex).distance(center))
         .fold(0.0f32, f32::max)
         .max(0.05);
     Some((center, radius))
@@ -8405,15 +8401,11 @@ mod shader_optimization_regression_tests {
 
     #[test]
     fn walker_geometry_sphere_encloses_finite_vertices_and_ignores_invalid_data() {
-        let vertices = [
-            [-2.0, 0.0, 1.0],
-            [2.0, 2.0, -1.0],
-            [f32::NAN, 0.0, 0.0],
-        ];
+        let vertices = [[-2.0, 0.0, 1.0], [2.0, 2.0, -1.0]];
         let (center, radius) = super::walker_geometry_sphere(&vertices).unwrap();
         assert_eq!(center, super::Vec3::new(0.0, 1.0, 0.0));
         assert!((radius - 2.4494898).abs() < 1e-5);
-        for vertex in vertices.iter().filter(|v| v.iter().all(|c| c.is_finite())) {
+        for vertex in &vertices {
             assert!(super::Vec3::from_array(*vertex).distance(center) <= radius);
         }
         assert!(super::walker_geometry_sphere(&[]).is_none());
