@@ -35,6 +35,35 @@ impl Default for PhotoGrade {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum AspectGuide {
+    #[default]
+    Off,
+    FourThree,
+    SixteenNine,
+    TwentyOneNine,
+}
+
+impl AspectGuide {
+    fn ratio(self) -> Option<f32> {
+        match self {
+            Self::Off => None,
+            Self::FourThree => Some(4.0 / 3.0),
+            Self::SixteenNine => Some(16.0 / 9.0),
+            Self::TwentyOneNine => Some(21.0 / 9.0),
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Off => "Off",
+            Self::FourThree => "4:3",
+            Self::SixteenNine => "16:9",
+            Self::TwentyOneNine => "21:9",
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct PhotoLight {
     pub enabled: bool,
@@ -97,6 +126,9 @@ pub struct Photographer {
     saturation: f32,
     vignette: f32,
     grain: f32,
+    show_thirds: bool,
+    show_center_cross: bool,
+    aspect_guide: AspectGuide,
     selected_light: usize,
     lights: [PhotoLight; 3],
     gizmo_last_drag: [egui::Vec2; 3],
@@ -121,6 +153,9 @@ impl Default for Photographer {
             saturation: 1.0,
             vignette: 0.0,
             grain: 0.0,
+            show_thirds: false,
+            show_center_cross: false,
+            aspect_guide: AspectGuide::Off,
             selected_light: 0,
             lights: [
                 PhotoLight { enabled: true, ..PhotoLight::default() },
@@ -265,6 +300,22 @@ impl Photographer {
             ui.add(egui::Slider::new(&mut self.vignette, 0.0..=1.0).text("Vignette"));
             ui.add(egui::Slider::new(&mut self.grain, 0.0..=0.35).text("Film grain"));
         });
+        ui.collapsing("Composition guides", |ui| {
+            ui.checkbox(&mut self.show_thirds, "Rule of thirds");
+            ui.checkbox(&mut self.show_center_cross, "Center crosshair");
+            egui::ComboBox::from_id_salt("photographer-aspect-guide")
+                .selected_text(format!("Aspect frame: {}", self.aspect_guide.label()))
+                .show_ui(ui, |ui| {
+                    for guide in [
+                        AspectGuide::Off,
+                        AspectGuide::FourThree,
+                        AspectGuide::SixteenNine,
+                        AspectGuide::TwentyOneNine,
+                    ] {
+                        ui.selectable_value(&mut self.aspect_guide, guide, guide.label());
+                    }
+                });
+        });
     }
 
     fn light_controls_ui(&mut self, ui: &mut egui::Ui, camera_pos: Vec3) {
@@ -351,6 +402,7 @@ impl Photographer {
             });
         if close { self.set_active(false, camera_pos, Vec3::NEG_Z); return; }
         self.draw_light_gizmos(ctx, view_projection, screen, camera_pos, camera_right, camera_up);
+        self.draw_composition_guides(ctx, screen);
     }
 
     fn draw_light_gizmos(
@@ -520,6 +572,82 @@ impl Photographer {
         }
     }
 
+    fn draw_composition_guides(&self, ctx: &egui::Context, screen: egui::Rect) {
+        if !self.show_thirds && !self.show_center_cross && self.aspect_guide == AspectGuide::Off {
+            return;
+        }
+
+        let mut frame = screen;
+        if let Some(target_aspect) = self.aspect_guide.ratio() {
+            let current_aspect = screen.width() / screen.height().max(1.0);
+            if current_aspect > target_aspect {
+                let width = screen.height() * target_aspect;
+                frame.min.x = screen.center().x - width * 0.5;
+                frame.max.x = screen.center().x + width * 0.5;
+            } else {
+                let height = screen.width() / target_aspect;
+                frame.min.y = screen.center().y - height * 0.5;
+                frame.max.y = screen.center().y + height * 0.5;
+            }
+        }
+
+        let layer = egui::LayerId::new(
+            egui::Order::Background,
+            egui::Id::new("photographer-composition-guides"),
+        );
+        let painter = ctx.layer_painter(layer);
+        let frame_stroke = egui::Stroke::new(
+            1.5,
+            egui::Color32::from_rgba_unmultiplied(255, 255, 255, 175),
+        );
+
+        if self.aspect_guide != AspectGuide::Off {
+            let tl = frame.left_top();
+            let tr = frame.right_top();
+            let bl = frame.left_bottom();
+            let br = frame.right_bottom();
+            painter.line_segment([tl, tr], frame_stroke);
+            painter.line_segment([tr, br], frame_stroke);
+            painter.line_segment([br, bl], frame_stroke);
+            painter.line_segment([bl, tl], frame_stroke);
+        }
+
+        if self.show_thirds {
+            let stroke = egui::Stroke::new(
+                1.0,
+                egui::Color32::from_rgba_unmultiplied(255, 255, 255, 100),
+            );
+            for fraction in [1.0 / 3.0, 2.0 / 3.0] {
+                let x = egui::lerp(frame.left()..=frame.right(), fraction);
+                let y = egui::lerp(frame.top()..=frame.bottom(), fraction);
+                painter.line_segment(
+                    [egui::pos2(x, frame.top()), egui::pos2(x, frame.bottom())],
+                    stroke,
+                );
+                painter.line_segment(
+                    [egui::pos2(frame.left(), y), egui::pos2(frame.right(), y)],
+                    stroke,
+                );
+            }
+        }
+
+        if self.show_center_cross {
+            let center = frame.center();
+            let stroke = egui::Stroke::new(
+                1.5,
+                egui::Color32::from_rgba_unmultiplied(255, 255, 255, 150),
+            );
+            painter.line_segment(
+                [center - egui::vec2(14.0, 0.0), center + egui::vec2(14.0, 0.0)],
+                stroke,
+            );
+            painter.line_segment(
+                [center - egui::vec2(0.0, 14.0), center + egui::vec2(0.0, 14.0)],
+                stroke,
+            );
+        }
+    }
+
 }
 
 fn hotkey_label(key: KeyCode) -> String {
@@ -538,6 +666,16 @@ fn project_to_screen(position: Vec3, view_projection: glam::Mat4, screen: egui::
 #[cfg(test)]
 mod tests {
     use super::*;
+
+
+    #[test]
+    fn composition_overlays_are_off_by_default() {
+        let photographer = Photographer::default();
+        assert!(!photographer.show_thirds);
+        assert!(!photographer.show_center_cross);
+        assert_eq!(photographer.aspect_guide, AspectGuide::Off);
+        assert_eq!(AspectGuide::TwentyOneNine.ratio(), Some(21.0 / 9.0));
+    }
 
     #[test]
     fn photo_grade_is_neutral_when_inactive_and_clamps_user_values() {
