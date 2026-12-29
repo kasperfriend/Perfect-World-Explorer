@@ -7988,7 +7988,7 @@ mod phase_r1_tests {
         assert_eq!(order.len(), MAX_RAY_LIGHTS);
         assert!(nodes.len() <= 63);
         let mut seen = [false; MAX_RAY_LIGHTS];
-        for node in &nodes {
+        for node in nodes {
             if node.min[3] < 0.0 {
                 continue;
             }
