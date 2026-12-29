@@ -14851,10 +14851,13 @@ fn capture_photographer_panorama(
     camera.photo_roll_radians = 0.0;
     camera.logic_delta_ms = 0;
     let poses = [
-        (0.0, 0.0),
-        (std::f32::consts::FRAC_PI_2, 0.0),
-        (std::f32::consts::PI, 0.0),
-        (-std::f32::consts::FRAC_PI_2, 0.0),
+        // The four horizon faces retain the photographer's starting pitch,
+        // exactly as a level yaw turn would. The last two faces complete the
+        // sphere vertically rather than depending on the current camera tilt.
+        (0.0, saved.1),
+        (std::f32::consts::FRAC_PI_2, saved.1),
+        (std::f32::consts::PI, saved.1),
+        (-std::f32::consts::FRAC_PI_2, saved.1),
         (0.0, 89.9_f32.to_radians()),
         (0.0, -89.9_f32.to_radians()),
     ];
