@@ -861,15 +861,17 @@ impl TrailRing {
     /// `count += -1 - position`). That drops the expired record and every older
     /// one; the head does not move, so the live window simply gets shorter.
     fn drop_expired(&mut self) {
-        for position in (0..self.records.len()).rev() {
-            if self.records[position].age == self.records[position].life {
-                // `position + 1` records go: the expired one and everything older
-                // than it. Ages grow towards the old end, so the scan from the
-                // newest stops at the newest expired record, and in an
-                // oldest-first list "older" is the front.
-                self.records.drain(..=position);
-                return;
-            }
+        // All vertices in one trail share the same authored life and are aged
+        // by the same frame delta. Their ages therefore remain oldest-first:
+        // expired records form a contiguous prefix. Pop that prefix directly
+        // from the deque instead of scanning backwards and shifting the live
+        // suffix with a range drain.
+        while self
+            .records
+            .front()
+            .is_some_and(|record| record.age == record.life)
+        {
+            self.records.pop_front();
         }
     }
 }
