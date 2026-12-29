@@ -17285,7 +17285,7 @@ mod raywatcher_camera_cut_tests {
     #[test]
     fn last_complete_ray_scene_remains_live_during_background_rebuild() {
         let source = include_str!("gpu.rs")
-            .split("#[cfg(test)]\\nmod raywatcher_camera_cut_tests")
+            .split("#[cfg(test)]\nmod raywatcher_camera_cut_tests")
             .next()
             .expect("renderer implementation before regression tests");
         assert!(source.contains(
