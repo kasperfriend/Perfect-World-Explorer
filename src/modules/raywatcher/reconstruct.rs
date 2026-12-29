@@ -853,7 +853,10 @@ mod dlss_rr {
                 }),
                 crate::mem_stats::Category::Other,
             );
-            Self { pipelines, flags_buf }
+            Self {
+                pipelines,
+                flags_buf,
+            }
         }
     }
 
@@ -3209,7 +3212,10 @@ mod dlss_rr_motion_and_exposure_regression_tests {
             let recovered = raster_sample - jitter / extent;
             assert!((recovered - current_unjittered).length() < 1e-7);
             let motion = (current_unjittered - recovered) * extent;
-            assert!(motion.length() < 1e-4, "static geometry must not drift: {motion:?}");
+            assert!(
+                motion.length() < 1e-4,
+                "static geometry must not drift: {motion:?}"
+            );
         }
     }
 

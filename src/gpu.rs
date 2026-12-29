@@ -7372,6 +7372,14 @@ impl Renderer {
                             let mut active_pipelines = std::sync::Arc::clone(&worker_pipelines);
                             let worker_scope =
                                 worker_device.push_error_scope(wgpu::ErrorFilter::Validation);
+                            let targets_started = std::time::Instant::now();
+                            eprintln!(
+                                "[Raywatcher] Creating GPU targets for render {}x{} / grid {}x{}",
+                                worker_extent.0,
+                                worker_extent.1,
+                                worker_grid.0,
+                                worker_grid.1
+                            );
                             let mut gpu =
                                 crate::modules::raywatcher::gpu::RaywatcherGpu::new_with_pipelines(
                                     std::sync::Arc::clone(&worker_device),
@@ -7381,13 +7389,20 @@ impl Renderer {
                                     worker_output_format,
                                     std::sync::Arc::clone(&active_pipelines),
                                 );
-                            // Device loss must not panic on top of an already-failing
-                            // frame; log and let the error scope below decide.
+                            eprintln!(
+                                "[Raywatcher] GPU target and bind-group creation completed in {:.1}s",
+                                targets_started.elapsed().as_secs_f32()
+                            );
+                            // Do not allow a lost or permanently stalled device to
+                            // keep the first-use worker (and Raywatcher startup) waiting
+                            // forever. ErrorScopeGuard pops itself during unwind.
                             if let Err(error) = worker_device.poll(wgpu::PollType::Wait {
                                 submission_index: None,
-                                timeout: None,
+                                timeout: Some(std::time::Duration::from_secs(30)),
                             }) {
-                                eprintln!("[Raywatcher] worker cache setup poll failed: {error}");
+                                panic!(
+                                    "[Raywatcher] GPU target setup did not become idle within 30s: {error}"
+                                );
                             }
                             if let Some(error) =
                                 pollster::block_on(worker_scope.pop())
@@ -7419,9 +7434,11 @@ impl Renderer {
                                 active_pipelines = fallback_pipelines;
                                 if let Err(error) = worker_device.poll(wgpu::PollType::Wait {
                                     submission_index: None,
-                                    timeout: None,
+                                    timeout: Some(std::time::Duration::from_secs(30)),
                                 }) {
-                                    eprintln!("[Raywatcher] worker WGSL fallback poll failed: {error}");
+                                    panic!(
+                                        "[Raywatcher] WGSL fallback GPU setup did not become idle within 30s: {error}"
+                                    );
                                 }
                                 if let Some(fallback_error) =
                                     pollster::block_on(fallback_scope.pop())

@@ -3707,10 +3707,7 @@ mod tests {
         assert!(cache.cached_bounds_xz(&source).is_none());
         let (converted, hit) = cache.get_or_convert(std::sync::Arc::clone(&source));
         assert!(!hit);
-        assert_eq!(
-            cache.cached_bounds_xz(&source),
-            Some([3.0, 9.0, 0.0, 0.0])
-        );
+        assert_eq!(cache.cached_bounds_xz(&source), Some([3.0, 9.0, 0.0, 0.0]));
 
         // The in-range conversion refreshes the entry and reuses its sidecars.
         let (again, hit) = cache.get_or_convert(source);
@@ -3742,7 +3739,10 @@ mod tests {
 
         assert_eq!(cache.cached_triangles, 2);
         assert_geometry_lru_is_well_formed(&cache);
-        assert!(cache.get_or_convert(page_a).1, "recently used page A stays cached");
+        assert!(
+            cache.get_or_convert(page_a).1,
+            "recently used page A stays cached"
+        );
         assert_geometry_lru_is_well_formed(&cache);
         assert!(
             !cache.get_or_convert(page_b).1,
@@ -3753,9 +3753,12 @@ mod tests {
 
     #[test]
     fn oversized_page_geometry_bypasses_cache_without_exceeding_budget() {
-        let source: std::sync::Arc<[crate::world_objects::RtMeshTriangle]> =
-            vec![test_page_triangle(0.0), test_page_triangle(1.0), test_page_triangle(2.0)]
-                .into();
+        let source: std::sync::Arc<[crate::world_objects::RtMeshTriangle]> = vec![
+            test_page_triangle(0.0),
+            test_page_triangle(1.0),
+            test_page_triangle(2.0),
+        ]
+        .into();
         let mut cache = PageGeometryCache::with_capacity(2);
 
         let (converted, hit) = cache.get_or_convert(source);
@@ -3768,12 +3771,12 @@ mod tests {
 
     #[test]
     fn oversized_page_bounds_are_cached_without_converted_geometry() {
-        let source: std::sync::Arc<[crate::world_objects::RtMeshTriangle]> =
-            vec![
-                test_page_triangle(0.0),
-                test_page_triangle(1.0),
-                test_page_triangle(2.0),
-            ].into();
+        let source: std::sync::Arc<[crate::world_objects::RtMeshTriangle]> = vec![
+            test_page_triangle(0.0),
+            test_page_triangle(1.0),
+            test_page_triangle(2.0),
+        ]
+        .into();
         let mut cache = PageGeometryCache::with_capacity(2);
 
         assert_eq!(cache.cached_bounds_xz(&source), None);
@@ -3781,7 +3784,9 @@ mod tests {
         assert!(converted.is_none());
         assert!(!hit);
 
-        let bounds = cache.cached_bounds_xz(&source).expect("oversized page bounds cached");
+        let bounds = cache
+            .cached_bounds_xz(&source)
+            .expect("oversized page bounds cached");
         assert!(bounds[0] <= 0.0);
         assert!(bounds[1] >= 3.0);
         assert_eq!(cache.cached_triangles, 0);
