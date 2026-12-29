@@ -426,25 +426,24 @@ impl Reader {
             .map_err(|error| format!("terrain cache {}: {error}", path.display()))?;
         let cells = side * side;
         let expected = cells * 7;
-        let mut bytes = Vec::with_capacity(expected + 1);
         thread_local! {
-            static PAGE_DECOMP: std::cell::RefCell<Decompress> =
-                std::cell::RefCell::new(Decompress::new(true));
+            static PAGE_DECOMP: std::cell::RefCell<Option<zstd::bulk::Decompressor<'static>>> =
+                const { std::cell::RefCell::new(None) };
         }
-        let status = PAGE_DECOMP
+        let bytes = PAGE_DECOMP
             .with(|cell| {
-                let mut decomp = cell.borrow_mut();
-                decomp.reset(true);
-                decomp.decompress_vec(&packed, &mut bytes, FlushDecompress::Finish)
+                let mut guard = cell.borrow_mut();
+                if guard.is_none() {
+                    *guard = zstd::bulk::Decompressor::new().ok();
+                }
+                match guard.as_mut() {
+                    Some(dc) => dc.decompress(&packed, expected),
+                    None => zstd::bulk::decompress(&packed, expected),
+                }
             })
             .map_err(|error| {
                 format!("terrain cache block {id}: {error}; restart to rebuild cache")
             })?;
-        if status != Status::StreamEnd {
-            return Err(format!(
-                "corrupt terrain cache block {id}: truncated zlib stream; restart to rebuild cache"
-            ));
-        }
         if bytes.len() != cells * 7 || page_crc32(&bytes) != record.crc32 {
             return Err(format!(
                 "corrupt terrain cache block {id}; restart to rebuild cache"
@@ -613,9 +612,22 @@ pub fn encode_block(
     }
     let raw = encode(heights, normals, side);
     let crc32 = page_crc32(&raw);
-    let mut encoder = ZlibEncoder::new(Vec::with_capacity(raw.len() / 2), Compression::fast());
-    encoder.write_all(&raw).map_err(|e| e.to_string())?;
-    let packed = encoder.finish().map_err(|e| e.to_string())?;
+    thread_local! {
+        static BLOCK_COMP: std::cell::RefCell<Option<zstd::bulk::Compressor<'static>>> =
+            const { std::cell::RefCell::new(None) };
+    }
+    let packed = BLOCK_COMP
+        .with(|cell| {
+            let mut guard = cell.borrow_mut();
+            if guard.is_none() {
+                *guard = zstd::bulk::Compressor::new(1).ok();
+            }
+            match guard.as_mut() {
+                Some(comp) => comp.compress(&raw),
+                None => zstd::bulk::compress(&raw, 1),
+            }
+        })
+        .map_err(|e| e.to_string())?;
     Ok(EncodedBlock { packed, crc32 })
 }
 
@@ -989,7 +1001,7 @@ impl Drop for Builder {
 /// Magic of the warm-start index that sits beside a pages object.
 const MANIFEST_MAGIC: &[u8; 8] = b"PWTIDX01";
 /// Index layout version. A bump invalidates old indexes (pages are rebuilt).
-const MANIFEST_VERSION: u64 = 2;
+const MANIFEST_VERSION: u64 = 3;
 
 fn hex(bytes: &[u8]) -> String {
     use std::fmt::Write as _;
@@ -1100,16 +1112,43 @@ pub fn source_identity_with_cancel_and_stamp_dir(
     hash.update(header);
     hash.update(b"PWTMAPDIR");
     hash.update(map_dir.to_string_lossy().as_bytes());
-    for name in names {
+    // Read and pre-hash cold .t2bk blocks in parallel waves to saturate SSD
+    // queue depth while preserving the exact ordered SHA-256 identity digest.
+    let io_workers = std::thread::available_parallelism()
+        .map(|n| n.get().clamp(1, 16))
+        .unwrap_or(1);
+    for wave in names.chunks(io_workers) {
         if cancelled() {
             return Err("terrain prefetch superseded".into());
         }
-        let bytes =
-            fs::read(dir.join(format!("{name}.t2bk"))).map_err(|e| format!("{name}: {e}"))?;
-        hash.update((name.len() as u64).to_le_bytes());
-        hash.update(name.as_bytes());
-        hash.update((bytes.len() as u64).to_le_bytes());
-        hash.update(&bytes);
+        let wave_results: Vec<Result<Vec<u8>, String>> = if wave.len() > 1 {
+            std::thread::scope(|scope| {
+                let handles: Vec<_> = wave
+                    .iter()
+                    .map(|name| {
+                        let path = dir.join(format!("{name}.t2bk"));
+                        scope.spawn(move || fs::read(&path).map_err(|e| format!("{name}: {e}")))
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|h| {
+                        h.join()
+                            .unwrap_or_else(|_| Err("terrain source reader panicked".into()))
+                    })
+                    .collect()
+            })
+        } else {
+            let name = &wave[0];
+            vec![fs::read(dir.join(format!("{name}.t2bk"))).map_err(|e| format!("{name}: {e}"))]
+        };
+        for (name, bytes) in wave.iter().zip(wave_results) {
+            let bytes = bytes?;
+            hash.update((name.len() as u64).to_le_bytes());
+            hash.update(name.as_bytes());
+            hash.update((bytes.len() as u64).to_le_bytes());
+            hash.update(&bytes);
+        }
     }
     if cancelled() {
         return Err("terrain prefetch superseded".into());
@@ -1380,20 +1419,57 @@ pub fn restore(
     };
     let pages_digest: [u8; 32] = pages_digest.as_slice().try_into().unwrap();
     if !pages_verified_this_session(&pages_path, &file, &pages_digest) {
+        // Double-buffer 4 MiB reads with SHA-256 hashing so SSD I/O and CPU
+        // hashing overlap instead of stalling sequentially on each chunk.
         let mut hasher = Sha256::new();
-        let mut buf = vec![0u8; 1024 * 1024];
-        loop {
-            match file.read(&mut buf) {
-                Ok(0) => break,
-                Ok(n) => hasher.update(&buf[..n]),
-                Err(error) => {
-                    return Err(format!(
-                        "reading terrain cache page data {}: {error}",
-                        pages_path.display()
-                    ));
+        let (filled_tx, filled_rx) =
+            std::sync::mpsc::sync_channel::<Result<Vec<u8>, std::io::Error>>(2);
+        let (free_tx, free_rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(2);
+        let _ = free_tx.send(vec![0u8; 4 * 1024 * 1024]);
+        let _ = free_tx.send(vec![0u8; 4 * 1024 * 1024]);
+        let reader_result: Result<(), String> = std::thread::scope(|scope| {
+            let reader_file = &mut file;
+            let reader = scope.spawn(move || {
+                while let Ok(mut buf) = free_rx.recv() {
+                    if buf.len() != 4 * 1024 * 1024 {
+                        buf.resize(4 * 1024 * 1024, 0);
+                    }
+                    match reader_file.read(&mut buf) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            buf.truncate(n);
+                            if filled_tx.send(Ok(buf)).is_err() {
+                                break;
+                            }
+                        }
+                        Err(error) => {
+                            let _ = filled_tx.send(Err(error));
+                            break;
+                        }
+                    }
+                }
+            });
+            for chunk in filled_rx {
+                match chunk {
+                    Ok(buf) => {
+                        hasher.update(&buf);
+                        let _ = free_tx.send(buf);
+                    }
+                    Err(error) => {
+                        drop(free_tx);
+                        let _ = reader.join();
+                        return Err(format!(
+                            "reading terrain cache page data {}: {error}",
+                            pages_path.display()
+                        ));
+                    }
                 }
             }
-        }
+            drop(free_tx);
+            let _ = reader.join();
+            Ok(())
+        });
+        reader_result?;
         if hasher.finalize().as_slice() != pages_digest.as_slice() {
             eprintln!(
                 "Terrain cache {} failed its content check; rebuilding from the client",

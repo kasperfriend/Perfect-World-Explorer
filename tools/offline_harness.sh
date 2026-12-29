@@ -578,6 +578,13 @@ impl From<Output> for [u8; 32] {
         output.0
     }
 }
+
+impl std::ops::Deref for Output {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        &self.0
+    }
+}
 EOF
         "$RUSTC" --crate-type rlib --crate-name sha2 --edition 2021 --sysroot "$SYSROOT" \
             -C opt-level=1 "$OUT/sha256_shim.rs" -o "$OUT/libsha2.rlib"
@@ -1544,17 +1551,74 @@ EOF
             -C opt-level=1 "$REPO/src/bmd_baked.rs" -o "$OUT/bmdbakedtest"
         shift || true
         (cd "$REPO" && exec "$OUT/bmdbakedtest" "$@") ;;
-    objects) toolchain; sysroot; deps; image_stub
+    objects) toolchain; sysroot; deps; real_deps; image_stub
         # `src/objects.rs` -- the decoded-texture cache, its byte-budgeted LRU
-        # and the world's model list -- with the four modules it needs. It has 64
+        # and the world's model list -- with the modules it reaches. It has 64
         # tests, including the eviction test P3.08 cites as its residency proof
         # (`lru_eviction_keeps_residency_inside_the_byte_budget`), and no gate in
         # this harness compiled it: like `bmd_baked`, its tests were reachable
         # only from the viewer target and the GPU binaries.
+        if [ ! -f "$OUT/libahash.rlib" ]; then
+            cat > "$OUT/ahash_shim.rs" <<'EOF'
+pub use std::collections::{HashMap as AHashMap, HashSet as AHashSet};
+EOF
+            "$RUSTC" --crate-type rlib --crate-name ahash --edition 2021 --sysroot "$SYSROOT" \
+                -C opt-level=1 "$OUT/ahash_shim.rs" -o "$OUT/libahash.rlib"
+        fi
+        if [ ! -f "$OUT/libzstd.rlib" ]; then
+            cat > "$OUT/zstd_shim.rs" <<'EOF'
+pub mod bulk {
+    use flate2::read::DeflateDecoder;
+    use flate2::write::DeflateEncoder;
+    use flate2::Compression;
+    use std::io::{self, Read, Write};
+    pub fn compress(data: &[u8], _level: i32) -> io::Result<Vec<u8>> {
+        let mut enc = DeflateEncoder::new(Vec::new(), Compression::fast());
+        enc.write_all(data)?;
+        enc.finish()
+    }
+    pub fn decompress(data: &[u8], capacity: usize) -> io::Result<Vec<u8>> {
+        let mut dec = DeflateDecoder::new(data);
+        let mut out = Vec::with_capacity(capacity);
+        dec.read_to_end(&mut out)?;
+        Ok(out)
+    }
+    pub struct Compressor<'a>(std::marker::PhantomData<&'a ()>, i32);
+    impl<'a> Compressor<'a> {
+        pub fn new(level: i32) -> io::Result<Self> {
+            Ok(Self(std::marker::PhantomData, level))
+        }
+        pub fn compress(&mut self, data: &[u8]) -> io::Result<Vec<u8>> {
+            compress(data, self.1)
+        }
+    }
+    pub struct Decompressor<'a>(std::marker::PhantomData<&'a ()>);
+    impl<'a> Decompressor<'a> {
+        pub fn new() -> io::Result<Self> {
+            Ok(Self(std::marker::PhantomData))
+        }
+        pub fn decompress(&mut self, data: &[u8], capacity: usize) -> io::Result<Vec<u8>> {
+            decompress(data, capacity)
+        }
+    }
+}
+EOF
+            "$RUSTC" --crate-type rlib --crate-name zstd --edition 2021 --sysroot "$SYSROOT" \
+                -C opt-level=1 -L "$OUT" --extern flate2="$OUT/libflate2.rlib" \
+                "$OUT/zstd_shim.rs" -o "$OUT/libzstd.rlib"
+        fi
         mkdir -p "$OUT/objects"
         cat > "$OUT/objects/lib.rs" <<EOF
+#[path = "$REPO/src/app_paths.rs"]
+pub mod app_paths;
+#[path = "$REPO/src/asset_disk_cache.rs"]
+pub mod asset_disk_cache;
 #[path = "$REPO/src/bmd.rs"]
 pub mod bmd;
+#[path = "$REPO/src/cooked_archive.rs"]
+pub mod cooked_archive;
+#[path = "$REPO/src/direct_storage.rs"]
+pub mod direct_storage;
 #[path = "$REPO/src/pck.rs"]
 pub mod pck;
 #[path = "$REPO/src/angelica_pck.rs"]
@@ -1570,6 +1634,9 @@ EOF
             -C opt-level=1 -L "$OUT" --extern flate2="$OUT/libflate2.rlib" \
             --extern encoding_rs="$OUT/libencoding_rs.rlib" \
             --extern image="$OUT/libimage_stub.rlib" \
+            --extern sha2="$OUT/libsha2.rlib" \
+            --extern ahash="$OUT/libahash.rlib" \
+            --extern zstd="$OUT/libzstd.rlib" \
             "$OUT/objects/lib.rs" -o "$OUT/objectstest"
         shift || true
         (cd "$REPO" && exec "$OUT/objectstest" "$@") ;;
