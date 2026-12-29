@@ -1504,7 +1504,11 @@ mod dlss_rr {
             let slice = readback.slice(..);
             let (sender, receiver) = std::sync::mpsc::channel();
             slice.map_async(wgpu::MapMode::Read, move |result| {
-                let _ = sender.send(result);
+                if sender.send(result).is_err() {
+                    eprintln!(
+                        "[DLSS RR] output validation receiver was dropped before the map completed"
+                    );
+                }
             });
             device
                 .poll(wgpu::PollType::wait_indefinitely())
