@@ -3538,6 +3538,24 @@ mod tests {
     }
 
     #[test]
+    fn oversized_page_bounds_cache_does_not_keep_source_allocation_alive() {
+        let source: std::sync::Arc<[crate::world_objects::RtMeshTriangle]> =
+            vec![test_page_triangle(0.0), test_page_triangle(1.0), test_page_triangle(2.0)]
+                .into();
+        let weak = std::sync::Arc::downgrade(&source);
+        let mut cache = PageGeometryCache::with_capacity(2);
+
+        cache.get_or_convert(std::sync::Arc::clone(&source));
+        assert!(weak.upgrade().is_some());
+        drop(source);
+
+        // The metadata entry is weak: it cannot keep an unloaded world page
+        // resident just because its broad-phase bounds were cached.
+        assert!(weak.upgrade().is_none());
+        assert!(cache.bounds_only.len() <= cache.max_bounds_pages);
+    }
+
+    #[test]
     fn invalidate_signals_a_detached_scene_builder_to_stop() {
         let mut harvester = Harvester::new();
         let cancel = std::sync::Arc::new(AtomicBool::new(false));
