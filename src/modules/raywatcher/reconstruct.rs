@@ -563,11 +563,21 @@ fn fs_primary(i: VOut) -> FOutPrimary {
     // dark terrain as if the material itself had almost zero reflectance.
     // Raywatcher stores primary-hit linear material reflectance in grid_albedo.
     // Lit raster RGB is not a diffuse albedo guide. Water is specular-only.
-    let diffuse_guide = select(
-        clamp(material.rgb, vec3<f32>(0.0), vec3<f32>(1.0)),
-        vec3<f32>(0.0),
-        is_water,
+    let material_albedo = clamp(material.rgb, vec3<f32>(0.0), vec3<f32>(1.0));
+    // Preserve full-resolution raster texture detail in DiffuseAlbedo so
+    // DLSS RR demodulates grass, dirt, bark, and leaf textures instead of
+    // smoothing them as lighting noise. Keep a floor above zero so dark
+    // shadowed terrain does not amplify irradiance noise, and gently anchor
+    // luminance toward the primary material reflectance.
+    let raster_guide = clamp(raster_rgb * effective_scene_gain, vec3<f32>(0.06), vec3<f32>(0.95));
+    let material_luma = max(dot(material_albedo, vec3<f32>(0.2126, 0.7152, 0.0722)), 1e-4);
+    let raster_luma_clamped = max(dot(raster_guide, vec3<f32>(0.2126, 0.7152, 0.0722)), 1e-4);
+    let detail_albedo = clamp(
+        raster_guide * mix(1.0, material_luma / raster_luma_clamped, 0.35),
+        vec3<f32>(0.06),
+        vec3<f32>(0.95),
     );
+    let diffuse_guide = select(detail_albedo, vec3<f32>(0.0), is_water);
     out.diffuse_albedo = vec4<f32>(diffuse_guide, 1.0);
     return out;
 }
