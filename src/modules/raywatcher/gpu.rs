@@ -4055,6 +4055,11 @@ impl SceneBuffers {
         queue: &wgpu::Queue,
         scene: Arc<super::bvh::SceneGeometry>,
     ) {
+        // A repeated submission of the exact same immutable snapshot needs no
+        // queue writes or count updates; its GPU buffers already contain it.
+        if Arc::ptr_eq(&self.source, &scene) {
+            return;
+        }
         let dummy_tri = [<RayTriangle as bytemuck::Zeroable>::zeroed()];
         let dummy_node = [<BvhNode as bytemuck::Zeroable>::zeroed()];
         let dummy_ord = [0u32];
@@ -5722,6 +5727,12 @@ impl RaywatcherGpu {
         queue: &wgpu::Queue,
         scene: Arc<super::bvh::SceneGeometry>,
     ) {
+        // Duplicate notifications for the same immutable snapshot are common
+        // around asynchronous harvest completion. Skip buffer uploads, canopy
+        // invalidation, bind-group recreation and DXR worker scheduling.
+        if Arc::ptr_eq(&self.scene_geom, &scene) {
+            return;
+        }
         // Do not drop dxr_init: dropping the receiver does not stop its detached
         // worker, and the next frame would start another full acceleration-
         // structure build. Keep the sole worker and let poll_dxr_initialization
