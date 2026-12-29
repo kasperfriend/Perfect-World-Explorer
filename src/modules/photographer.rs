@@ -414,7 +414,7 @@ impl Photographer {
                         .text("SSAA scale"),
                 );
                 ui.label(egui::RichText::new(
-                    "The app pauses while the screenshot is captured and enlarged to the selected output resolution, then saves the PNG. 400% means 4× width and 4× height (16× the pixels); it does not add new scene detail."
+                    "The app pauses for a multi-pass supersampled still. 400% renders 16 sub-pixel samples (4× width and height, 16× the pixels) and interleaves them into a true higher-detail image. This is SSAA, not MSAA or a resize filter."
                 ).small().weak());
                 ui.label(egui::RichText::new(if self.freeze_world {
                     "World clock, weather and animated actors are paused."
