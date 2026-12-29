@@ -42,3 +42,5 @@ src/world_objects.rs named OnceLock GPU BC uploader registration is idempotent i
 src/cooked_archive.rs unreachable cfg fallback parameter silence for non-unix/windows positional read helper code: let _ = (file, offset, buf);
 src/asset_disk_cache.rs probe optional per-thread disk cache pack open failure falls back to archive loading code: let file = OpenOptions::new().read(true).open(&pack_path).ok()?;
 src/asset_disk_cache.rs unreachable cfg fallback parameter silence for non-unix/windows positional pack read helper code: let _ = (file, offset, buf);
+src/launcher_ui.rs probe missing optional cook-directstorage toggle file defaults to unchecked code: let raw = fs::read(&path).ok()?;
+src/objects.rs probe best-effort temp cooked archive cleanup on error code: let _ = std::fs::remove_file(&tmp_path);

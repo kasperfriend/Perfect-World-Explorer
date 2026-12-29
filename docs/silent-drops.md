@@ -6,7 +6,7 @@ Every place a loader can lose a value without saying so, classified. Generated b
 |---|---|
 | named | 10 |
 | unreachable | 25 |
-| probe | 67 |
+| probe | 69 |
 | fix | 0 |
 | ? | 0 |
 
@@ -62,6 +62,7 @@ Every place a loader can lose a value without saying so, classified. Generated b
 | `src/dlss/loader.rs` | 1124 | `ok-question` | **probe** | `bytes.get(offset..offset + 4)?.try_into().ok()?,` |
 | `src/gfx_decal_gpu.rs` | 217 | `else-continue` | **named** | `} else {` |
 | `src/grass_random.rs` | 144 | `else-continue` | **probe** | `else {` |
+| `src/launcher_ui.rs` | 261 | `ok-question` | **probe** | `let raw = fs::read(&path).ok()?;` |
 | `src/loading_screen.rs` | 292 | `ok-question` | **probe** | `let number = number.parse::<u32>().ok()?;` |
 | `src/modules/librarian/elements.rs` | 31 | `ok-question` | **probe** | `let raw: [u8; 4] = bytes.get(..4)?.try_into().ok()?;` |
 | `src/modules/librarian/icons.rs` | 81 | `ok-question` | **probe** | `let dds_height = u32::from_le_bytes(dds[12..16].try_into().ok()?);` |
@@ -83,6 +84,7 @@ Every place a loader can lose a value without saying so, classified. Generated b
 | `src/objects.rs` | 353 | `ok-question` | **probe** | `let metadata = std::fs::metadata(&part).ok()?;` |
 | `src/objects.rs` | 356 | `ok-question` | **probe** | `.ok()?` |
 | `src/objects.rs` | 358 | `ok-question` | **probe** | `.ok()?;` |
+| `src/objects.rs` | 585 | `let-underscore` | **probe** | `let _ = std::fs::remove_file(&tmp_path);` |
 | `src/sky_gpu.rs` | 1559 | `else-continue` | **probe** | `} else {` |
 | `src/speedtree_version.rs` | 62 | `ok-question` | **probe** | `let at = usize::try_from(u32::from_le_bytes(bytes.get(0x3c..0x40)?.try_into().ok()?)).ok()?;` |
 | `src/speedtree_version.rs` | 67 | `ok-question` | **probe** | `bytes.get(at + 4..at + 6)?.try_into().ok()?,` |

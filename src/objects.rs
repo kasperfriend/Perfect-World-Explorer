@@ -521,16 +521,102 @@ pub fn set_model_load_logger(logger: fn(&str, &str)) {
 static UNBOUNDED_TEXTURES: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
-/// Keep every decoded texture resident instead of evicting to the budget.
-/// Open an optional `PWECOOK1` sidecar archive beside a retail `.pck` file
-/// (e.g., `litmodels.cook`) when present and valid.
+/// Path in the app's own cache folder (`<app>/cache/cooked-v1/`) for a cooked
+/// `PWECOOK1` sidecar archive. Never touches or writes inside the game folder.
+pub fn cooked_sidecar_path(pck_path: &Path) -> std::path::PathBuf {
+    let canonical = pck_path
+        .canonicalize()
+        .unwrap_or_else(|_| pck_path.to_path_buf());
+    let text = canonical.to_string_lossy();
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in text.as_bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    let stem = pck_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("archive");
+    crate::app_paths::cache_root()
+        .join("cooked-v1")
+        .join(format!("{stem}-{h:016x}.cook"))
+}
+
+/// Open an optional `PWECOOK1` sidecar archive from the app's own cache folder
+/// (`<app>/cache/cooked-v1/`). Does not write or read derived files from the
+/// game installation directory.
 #[allow(dead_code)]
 pub fn open_cook_sidecar(pck_path: &Path) -> Option<crate::cooked_archive::Reader> {
-    let cook_path = pck_path.with_extension("cook");
+    let cook_path = cooked_sidecar_path(pck_path);
     if !cook_path.is_file() {
         return None;
     }
     crate::cooked_archive::Reader::open(&cook_path).ok()
+}
+
+/// Cook a retail `.pck` archive read-only into `<app>/cache/cooked-v1/`.
+/// Leaves the source game folder completely untouched. Returns immediately if
+/// a valid cooked archive already exists in the cache folder.
+#[allow(dead_code)]
+pub fn cook_pck_to_cache(pck_path: &Path, zstd_level: i32) -> Result<std::path::PathBuf, String> {
+    if !pck_path.is_file() {
+        return Err(format!("archive not found: {}", pck_path.display()));
+    }
+    let out_path = cooked_sidecar_path(pck_path);
+    if out_path.is_file() && crate::cooked_archive::Reader::open(&out_path).is_ok() {
+        return Ok(out_path);
+    }
+    let parent = out_path
+        .parent()
+        .ok_or_else(|| "invalid cooked cache path".to_string())?;
+    std::fs::create_dir_all(parent).map_err(|e| format!("creating {}: {e}", parent.display()))?;
+    let (archive, entries, err) = open_optional_archive(pck_path);
+    let archive = archive
+        .ok_or_else(|| err.unwrap_or_else(|| format!("could not open {}", pck_path.display())))?;
+    let tmp_path = out_path.with_extension("cook.tmp");
+    let mut writer = crate::cooked_archive::Writer::create(&tmp_path, zstd_level)
+        .map_err(|e| format!("creating {}: {e}", tmp_path.display()))?;
+    let parts = archive.parts();
+    let layout = archive.package().layout();
+    for (name, entry) in &entries {
+        if let Ok(data) = pck::read_entries_in(parts, layout, &[entry]) {
+            if let Some(raw) = data.into_iter().next() {
+                if let Err(e) = writer.add_entry(name, &raw) {
+                    let _ = std::fs::remove_file(&tmp_path);
+                    return Err(format!("cooking {name}: {e}"));
+                }
+            }
+        }
+    }
+    writer
+        .finish()
+        .map_err(|e| format!("finalizing {}: {e}", tmp_path.display()))?;
+    std::fs::rename(&tmp_path, &out_path).map_err(|e| {
+        format!(
+            "moving {} -> {}: {e}",
+            tmp_path.display(),
+            out_path.display()
+        )
+    })?;
+    Ok(out_path)
+}
+
+/// Cook `litmodels.pck` and `building.pck` read-only into the app cache folder
+/// (`<app>/cache/cooked-v1/`). Never modifies game files.
+#[allow(dead_code)]
+pub fn cook_client_direct_storage(
+    element_dir: &Path,
+) -> Result<(usize, std::path::PathBuf), String> {
+    let cache_dir = crate::app_paths::cache_root().join("cooked-v1");
+    let mut cooked = 0usize;
+    for name in ["litmodels.pck", "building.pck"] {
+        let path = element_dir.join(name);
+        if path.is_file() {
+            cook_pck_to_cache(&path, 1)?;
+            cooked += 1;
+        }
+    }
+    Ok((cooked, cache_dir))
 }
 
 pub fn set_unbounded_textures(on: bool) {

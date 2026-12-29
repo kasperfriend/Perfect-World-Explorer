@@ -2498,6 +2498,19 @@ pub fn start_window() -> Result<Option<(PathBuf, usize)>, String> {
                                 }
                             }
                         }
+                        if crate::launcher_ui::cook_directstorage() {
+                            SetWindowTextW(
+                                hwnd,
+                                wide("Cooking DirectStorage cache (app cache only)...").as_ptr(),
+                            );
+                            if let Err(err) =
+                                crate::objects::cook_client_direct_storage(&client.element)
+                            {
+                                show_error(&format!(
+                                    "DirectStorage cook skipped (app cache unchanged): {err}"
+                                ));
+                            }
+                        }
                         if crate::launcher_ui::low_memory() {
                             std::env::set_var("PW_SMALL_MASK_ATLAS", "1");
                         }
