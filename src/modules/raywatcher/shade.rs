@@ -691,6 +691,7 @@ mod tests {
             },
             celestial_shafts: super::super::frame::CelestialShafts::default(),
             fog_ambient: LightingRecord::default().environment(),
+            water_fog_end: 500.,
             lighting: LightingRecord::default(),
             bounces: 0,
             samples: 1,

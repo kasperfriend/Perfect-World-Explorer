@@ -311,14 +311,14 @@ impl ShoreGpu {
         for (level, image) in images.iter().enumerate() {
             let (mw, mh) = image.dimensions();
             queue.write_texture(
-                wgpu::ImageCopyTexture {
+                wgpu::TexelCopyTextureInfo {
                     texture: &tex,
                     mip_level: level as u32,
                     origin: wgpu::Origin3d::ZERO,
                     aspect: wgpu::TextureAspect::All,
                 },
                 image,
-                wgpu::ImageDataLayout {
+                wgpu::TexelCopyBufferLayout {
                     offset: 0,
                     bytes_per_row: Some(mw * 4),
                     rows_per_image: Some(mh),
@@ -353,7 +353,7 @@ impl ShoreGpu {
             address_mode_v: wgpu::AddressMode::ClampToEdge,
             mag_filter: wgpu::FilterMode::Linear,
             min_filter: wgpu::FilterMode::Linear,
-            mipmap_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Linear,
             ..Default::default()
         });
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -413,8 +413,8 @@ impl ShoreGpu {
         });
         let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("shoreline pipeline layout"),
-            bind_group_layouts: &[&layout],
-            push_constant_ranges: &[],
+            bind_group_layouts: &[Some(&layout)],
+            immediate_size: 0,
         });
         const ATTR: [wgpu::VertexAttribute; 5] =
             wgpu::vertex_attr_array![0=>Float32x3,1=>Float32x2,2=>Uint32,3=>Uint32,4=>Float32];
@@ -423,21 +423,23 @@ impl ShoreGpu {
             layout: Some(&pl),
             vertex: wgpu::VertexState {
                 module: &shader,
-                entry_point: "vs",
-                buffers: &[wgpu::VertexBufferLayout {
+                entry_point: Some("vs"),
+                buffers: &[Some(wgpu::VertexBufferLayout {
                     array_stride: std::mem::size_of::<Vertex>() as u64,
                     step_mode: wgpu::VertexStepMode::Vertex,
                     attributes: &ATTR,
-                }],
+                })],
+                compilation_options: Default::default(),
             },
             fragment: Some(wgpu::FragmentState {
                 module: &shader,
-                entry_point: "fs",
+                entry_point: Some("fs"),
                 targets: &[Some(wgpu::ColorTargetState {
                     format: format.remove_srgb_suffix(),
                     blend: Some(wgpu::BlendState::ALPHA_BLENDING),
                     write_mask: wgpu::ColorWrites::ALL,
                 })],
+                compilation_options: Default::default(),
             }),
             primitive: wgpu::PrimitiveState {
                 cull_mode: None,
@@ -445,13 +447,14 @@ impl ShoreGpu {
             },
             depth_stencil: Some(wgpu::DepthStencilState {
                 format: wgpu::TextureFormat::Depth32Float,
-                depth_write_enabled: false,
-                depth_compare: wgpu::CompareFunction::GreaterEqual,
+                depth_write_enabled: Some(false),
+                depth_compare: Some(wgpu::CompareFunction::GreaterEqual),
                 stencil: Default::default(),
                 bias: Default::default(),
             }),
             multisample: Default::default(),
-            multiview: None,
+            multiview_mask: None,
+            cache: None,
         });
         let vertices = crate::mem_stats::TrackedGpuBuffer::new(
             device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -479,9 +482,9 @@ impl ShoreGpu {
             count: idx.len() as u32,
         }
     }
-    pub fn draw(
+    pub fn draw_into(
         &self,
-        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
         queue: &wgpu::Queue,
         target: &wgpu::TextureView,
         depth: &wgpu::TextureView,
@@ -515,36 +518,55 @@ impl ShoreGpu {
             fog_color,
         };
         queue.write_buffer(&self.uniform, 0, bytemuck::bytes_of(&u));
-        let mut e = device.create_command_encoder(&Default::default());
-        {
-            let mut pass = e.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("shoreline waves"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: target,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Load,
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                    view: depth,
-                    depth_ops: Some(wgpu::Operations {
-                        load: wgpu::LoadOp::Load,
-                        store: wgpu::StoreOp::Store,
-                    }),
-                    stencil_ops: None,
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("shoreline waves"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: target,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Load,
+                    store: wgpu::StoreOp::Store,
+                },
+                depth_slice: None,
+            })],
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: depth,
+                depth_ops: Some(wgpu::Operations {
+                    load: wgpu::LoadOp::Load,
+                    store: wgpu::StoreOp::Store,
                 }),
-                timestamp_writes: None,
-                occlusion_query_set: None,
-            });
-            pass.set_pipeline(&self.pipeline);
-            pass.set_bind_group(0, &self.bind, &[]);
-            pass.set_vertex_buffer(0, self.vertices.slice(..));
-            pass.set_index_buffer(self.indices.slice(..), wgpu::IndexFormat::Uint32);
-            pass.draw_indexed(0..self.count, 0, 0..1);
-        }
-        queue.submit(Some(e.finish()));
+                stencil_ops: None,
+            }),
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        pass.set_pipeline(&self.pipeline);
+        pass.set_bind_group(0, &self.bind, &[]);
+        pass.set_vertex_buffer(0, self.vertices.slice(..));
+        pass.set_index_buffer(self.indices.slice(..), wgpu::IndexFormat::Uint32);
+        pass.draw_indexed(0..self.count, 0, 0..1);
+    }
+
+    pub fn draw(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        target: &wgpu::TextureView,
+        depth: &wgpu::TextureView,
+        matrix: Mat4,
+        eye: Vec3,
+        night: f32,
+        seconds: f32,
+        bounds: Option<[f32; 4]>,
+        fog_range: [f32; 4],
+        fog_color: [f32; 4],
+    ) -> wgpu::CommandBuffer {
+        let mut e = device.create_command_encoder(&Default::default());
+        self.draw_into(
+            &mut e, queue, target, depth, matrix, eye, night, seconds, bounds, fog_range, fog_color,
+        );
+        e.finish()
     }
 }
 
@@ -627,19 +649,17 @@ mod tests {
     #[test]
     fn gpu_shoreline_shader_draws() {
         let instance = wgpu::Instance::default();
-        let Some(adapter) = pollster::block_on(instance.request_adapter(&Default::default()))
-        else {
+        let Ok(adapter) = pollster::block_on(instance.request_adapter(&Default::default())) else {
             return;
         };
-        let (dev, q) = pollster::block_on(adapter.request_device(
-            &wgpu::DeviceDescriptor {
-                label: None,
-                required_features: wgpu::Features::empty(),
-                required_limits:
-                    wgpu::Limits::downlevel_defaults().using_resolution(adapter.limits()),
-            },
-            None,
-        ))
+        let (dev, q) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            label: None,
+            required_features: wgpu::Features::empty(),
+            required_limits: wgpu::Limits::downlevel_defaults().using_resolution(adapter.limits()),
+            experimental_features: wgpu::ExperimentalFeatures::disabled(),
+            memory_hints: wgpu::MemoryHints::Performance,
+            trace: wgpu::Trace::Off,
+        }))
         .unwrap();
         for case in 0..3 {
             for format in [
@@ -691,6 +711,7 @@ mod tests {
                                 load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
                                 store: wgpu::StoreOp::Store,
                             },
+                            depth_slice: None,
                         })],
                         depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                             view: &dv,
@@ -702,14 +723,16 @@ mod tests {
                         }),
                         timestamp_writes: None,
                         occlusion_query_set: None,
+                        multiview_mask: None,
                     });
                 }
                 q.submit(Some(enc.finish()));
                 let raw = target.create_view(&wgpu::TextureViewDescriptor {
                     format: Some(format.remove_srgb_suffix()),
+                    usage: None,
                     ..Default::default()
                 });
-                shore.draw(
+                q.submit(Some(shore.draw(
                     &dev,
                     &q,
                     &raw,
@@ -729,7 +752,7 @@ mod tests {
                         [0.; 4]
                     },
                     [0.2, 0.4, 0.6, 1.],
-                );
+                )));
                 let buf = dev.create_buffer(&wgpu::BufferDescriptor {
                     label: None,
                     size: 256 * 32,
@@ -738,15 +761,15 @@ mod tests {
                 });
                 let mut enc = dev.create_command_encoder(&Default::default());
                 enc.copy_texture_to_buffer(
-                    wgpu::ImageCopyTexture {
+                    wgpu::TexelCopyTextureInfo {
                         texture: &target,
                         mip_level: 0,
                         origin: wgpu::Origin3d::ZERO,
                         aspect: wgpu::TextureAspect::All,
                     },
-                    wgpu::ImageCopyBuffer {
+                    wgpu::TexelCopyBufferInfo {
                         buffer: &buf,
-                        layout: wgpu::ImageDataLayout {
+                        layout: wgpu::TexelCopyBufferLayout {
                             offset: 0,
                             bytes_per_row: Some(256),
                             rows_per_image: Some(32),
@@ -762,9 +785,13 @@ mod tests {
                 let slice = buf.slice(..);
                 let (tx, rx) = std::sync::mpsc::channel();
                 slice.map_async(wgpu::MapMode::Read, move |r| tx.send(r).unwrap());
-                dev.poll(wgpu::Maintain::Wait);
+                dev.poll(wgpu::PollType::Wait {
+                    submission_index: None,
+                    timeout: None,
+                })
+                .unwrap();
                 rx.recv().unwrap().unwrap();
-                let data = slice.get_mapped_range();
+                let data = slice.get_mapped_range().expect("mapped buffer range");
                 assert!(
                     ((data[16 * 256 + 16 * 4] as i32)
                         - (match case {

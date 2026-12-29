@@ -87,28 +87,36 @@ impl FrameMultiplier {
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum LatencyMode {
+    Auto,
     #[default]
     Vsync,
     Xell,
+    Vrr,
 }
 impl LatencyMode {
-    pub const ALL: [Self; 2] = [Self::Vsync, Self::Xell];
+    pub const ALL: [Self; 4] = [Self::Auto, Self::Vsync, Self::Xell, Self::Vrr];
     pub fn token(self) -> &'static str {
         match self {
+            Self::Auto => "auto",
             Self::Vsync => "vsync",
             Self::Xell => "xell",
+            Self::Vrr => "vrr",
         }
     }
     pub fn label(self) -> &'static str {
         match self {
+            Self::Auto => "Auto (driver-detected VRR)",
             Self::Vsync => "VSync",
             Self::Xell => "XeLL (Intel Xe Low Latency)",
+            Self::Vrr => "VRR (G-Sync / FreeSync)",
         }
     }
     pub fn parse(text: &str) -> Option<Self> {
         match text.trim().to_ascii_lowercase().as_str() {
+            "auto" | "auto (driver-detected vrr)" => Some(Self::Auto),
             "vsync" | "vsync (on)" | "reflex" | "reflex (decoupled)" => Some(Self::Vsync),
             "xell" | "xell (low latency)" => Some(Self::Xell),
+            "vrr" | "vrr (g-sync / freesync)" => Some(Self::Vrr),
             _ => None,
         }
     }

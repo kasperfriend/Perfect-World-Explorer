@@ -73,7 +73,7 @@ fn comparison_cell(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
 fn comparison_label(ui: &mut egui::Ui, text: &str) {
     ui.vertical(|ui| {
         ui.set_width(COMPARISON_LABEL_WIDTH);
-        ui.add(egui::Label::new(text).wrap(false));
+        ui.add(egui::Label::new(text).truncate());
     });
 }
 
@@ -84,7 +84,7 @@ fn comparison_value(ui: &mut egui::Ui, text: impl Into<String>, highlight: bool)
         text = text.color(egui::Color32::LIGHT_GREEN);
     }
     comparison_cell(ui, |ui| {
-        ui.add(egui::Label::new(text).truncate(true));
+        ui.add(egui::Label::new(text).truncate());
     });
 }
 
@@ -98,7 +98,7 @@ fn npc_comparison_grid(
     let mut remove = None;
     let mut jump = None;
     egui::ScrollArea::both()
-        .id_source("librarian_npc_compare")
+        .id_salt("librarian_npc_compare")
         .show(ui, |ui| {
             egui::Grid::new("librarian_npc_comparison_grid")
                 .striped(true)
@@ -393,9 +393,10 @@ impl Librarian {
                 if let Ok(bytes) = std::fs::read(path) {
                     if !bytes.is_empty() && bytes.len() <= 16 * 1024 * 1024 {
                         super::extend_fonts(ctx, |fonts| {
-                            fonts
-                                .font_data
-                                .insert("pw-client-cjk".into(), egui::FontData::from_owned(bytes));
+                            fonts.font_data.insert(
+                                "pw-client-cjk".into(),
+                                std::sync::Arc::new(egui::FontData::from_owned(bytes)),
+                            );
                             for family in
                                 [egui::FontFamily::Proportional, egui::FontFamily::Monospace]
                             {
@@ -690,7 +691,7 @@ impl State {
         ui.label(format!("{} matching items", indices.len()));
         ui.columns(2, |columns| {
             egui::ScrollArea::vertical()
-                .id_source("librarian_items")
+                .id_salt("librarian_items")
                 .show_rows(&mut columns[0], 23., indices.len(), |ui, range| {
                     for row in range {
                         let index = indices[row];
@@ -719,7 +720,7 @@ impl State {
                     }
                 });
             egui::ScrollArea::vertical()
-                .id_source("librarian_details")
+                .id_salt("librarian_details")
                 .show(&mut columns[1], |ui| {
                     if let Some(index) = self.selected {
                         let item = &self.database.items[index];
@@ -1071,7 +1072,7 @@ impl State {
         ui.label(format!("{} matching templates", indices.len()));
         ui.columns(2, |columns| {
             egui::ScrollArea::vertical()
-                .id_source("librarian_npcs")
+                .id_salt("librarian_npcs")
                 .show_rows(&mut columns[0], 23., indices.len(), |ui, range| {
                     for row in range {
                         let index = indices[row];
@@ -1092,7 +1093,7 @@ impl State {
                     }
                 });
             egui::ScrollArea::vertical()
-                .id_source("librarian_npc_details")
+                .id_salt("librarian_npc_details")
                 .show(&mut columns[1], |ui| self.npc_details_ui(ui));
         });
     }
@@ -1336,7 +1337,7 @@ impl State {
         let mut jump = None;
         let mut swap = None;
         egui::ScrollArea::both()
-            .id_source("librarian_compare")
+            .id_salt("librarian_compare")
             .show(ui, |ui| {
                 for category in Category::ALL {
                     let columns =
@@ -1448,11 +1449,12 @@ mod tests {
     fn flipped_preview_is_a_textured_mesh_with_reversed_uvs() {
         let ctx = egui::Context::default();
         let texture = egui::TextureId::User(42);
-        let output = ctx.run(egui::RawInput::default(), |ctx| {
-            egui::CentralPanel::default().show(ctx, |ui| {
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
                 preview_image(ui, texture, 100., true);
             });
         });
+        output.textures_delta.clear();
         let primitives = ctx.tessellate(output.shapes, output.pixels_per_point);
         let mesh = primitives
             .iter()
@@ -1503,7 +1505,7 @@ mod tests {
         };
         let ctx = egui::Context::default();
         let run = |state: &mut State| {
-            let _ = ctx.run(
+            let mut output = ctx.run_ui(
                 egui::RawInput {
                     screen_rect: Some(egui::Rect::from_min_size(
                         egui::Pos2::ZERO,
@@ -1511,10 +1513,11 @@ mod tests {
                     )),
                     ..Default::default()
                 },
-                |ctx| {
-                    egui::CentralPanel::default().show(ctx, |ui| state.ui(ui));
+                |ui| {
+                    egui::CentralPanel::default().show(ui, |ui| state.ui(ui));
                 },
             );
+            output.textures_delta.clear();
         };
         run(&mut state);
         state.tab = Tab::Comparison;

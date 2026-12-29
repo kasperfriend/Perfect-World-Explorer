@@ -8,12 +8,9 @@
 
 use super::loader::{free_sdk_dll, load_sdk_dll};
 use crate::fsr::{
-    dxgi_output_format, FsrComposite, FsrMotionVectorPass, FsrMvParams, NativeCommandRing,
-    NativeTexture2D,
-};
-use crate::fsr::{
-    raw_dx12, D3D12_STATE_COMMON, D3D12_STATE_COPY_DEST, D3D12_STATE_PIXEL_COMPUTE_READ,
-    D3D12_STATE_RENDER_TARGET, D3D12_STATE_UNORDERED_ACCESS,
+    dxgi_output_format, native_output_composite_state, raw_dx12, FsrComposite, FsrMotionVectorPass,
+    FsrMvParams, NativeCommandRing, NativeTexture2D, D3D12_STATE_COMMON, D3D12_STATE_COPY_DEST,
+    D3D12_STATE_PIXEL_COMPUTE_READ, D3D12_STATE_RENDER_TARGET, D3D12_STATE_UNORDERED_ACCESS,
 };
 use glam::Mat4;
 use std::ffi::c_void;
@@ -255,7 +252,8 @@ impl XessNatives {
             false,
         )?;
         // UAV-friendly copy of the display image (same reasoning as the FSR
-        // output: no _UNORM_SRGB twins allowed on UAV resources).
+        // output: no _UNORM_SRGB twins allowed on UAV resources). It also has
+        // render-attachment usage for the one-time WGPU initialization clear.
         let output = NativeTexture2D::create(
             device,
             raw_device,
@@ -263,8 +261,9 @@ impl XessNatives {
             format.remove_srgb_suffix(),
             dxgi_output_format(format),
             display_extent,
-            d3d12_ty::D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
-            wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING,
+            d3d12_ty::D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS
+                | d3d12_ty::D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+            wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::RENDER_ATTACHMENT,
             D3D12_STATE_COMMON,
             true,
         )?;
@@ -319,7 +318,7 @@ impl Drop for XessUpscaler {
 impl XessUpscaler {
     pub fn new(
         device: &wgpu::Device,
-        _queue: &wgpu::Queue,
+        queue: &wgpu::Queue,
         sdk_dir: &str,
         render_extent: (u32, u32),
         display_extent: (u32, u32),
@@ -403,6 +402,7 @@ impl XessUpscaler {
                 return Err(error);
             }
         };
+        natives.output.clear_for_upscaler(device, queue);
         let ring = match NativeCommandRing::new(&raw_device, "XeSS") {
             Ok(ring) => ring,
             Err(error) => return Err(error),
@@ -493,13 +493,13 @@ impl XessUpscaler {
         // R32_FLOAT copy of the reversed-Z depth in one fullscreen pass.
         let mut encoder = device.create_command_encoder(&Default::default());
         encoder.copy_texture_to_texture(
-            wgpu::ImageCopyTexture {
+            wgpu::TexelCopyTextureInfo {
                 texture: color,
                 mip_level: 0,
                 origin: wgpu::Origin3d::ZERO,
                 aspect: wgpu::TextureAspect::All,
             },
-            wgpu::ImageCopyTexture {
+            wgpu::TexelCopyTextureInfo {
                 texture: &self.natives.color.texture,
                 mip_level: 0,
                 origin: wgpu::Origin3d::ZERO,
@@ -521,6 +521,7 @@ impl XessUpscaler {
         queue.write_buffer(self.mv_pass.params_buffer(), 0, bytemuck::bytes_of(&params));
         let depth_view = depth.create_view(&wgpu::TextureViewDescriptor {
             aspect: wgpu::TextureAspect::All,
+            usage: None,
             ..Default::default()
         });
         let mv_view = self
@@ -566,6 +567,7 @@ impl XessUpscaler {
                             load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
                             store: wgpu::StoreOp::Store,
                         },
+                        depth_slice: None,
                     }),
                     Some(wgpu::RenderPassColorAttachment {
                         view: &depth_out_view,
@@ -574,11 +576,13 @@ impl XessUpscaler {
                             load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
                             store: wgpu::StoreOp::Store,
                         },
+                        depth_slice: None,
                     }),
                 ],
                 depth_stencil_attachment: None,
                 timestamp_writes: None,
                 occlusion_query_set: None,
+                multiview_mask: None,
             });
             pass.set_pipeline(self.mv_pass.pipeline());
             pass.set_bind_group(0, &bind_group, &[]);
@@ -594,13 +598,10 @@ impl XessUpscaler {
         let barrier = |resource: &d3d12::Resource, before: u32, after: u32| {
             d3d12::ResourceBarrier::transition(resource.clone(), subresource, before, after, none)
         };
-        // The output resource starts in COMMON on frame 0; afterwards the
-        // restore barrier below parks it in PIXEL_COMPUTE_READ.
-        let output_before = if self.frame_index == 0 {
-            D3D12_STATE_COMMON
-        } else {
-            D3D12_STATE_PIXEL_COMPUTE_READ
-        };
+        // The constructor's WGPU clear leaves the output in RENDER_TARGET
+        // for the first dispatch; later frames start in PIXEL_COMPUTE_READ.
+        let output_composite_state = native_output_composite_state(self.frame_index);
+        let output_before = output_composite_state;
         let barriers = [
             barrier(
                 &self.natives.color.resource,
@@ -679,7 +680,7 @@ impl XessUpscaler {
             barrier(
                 &self.natives.output.resource,
                 D3D12_STATE_UNORDERED_ACCESS,
-                D3D12_STATE_PIXEL_COMPUTE_READ,
+                output_composite_state,
             ),
         ];
         list.resource_barrier(&restore);

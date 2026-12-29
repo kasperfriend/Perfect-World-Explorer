@@ -89,14 +89,14 @@ fn main() {
     let instance = wgpu::Instance::default();
     let adapter = pollster::block_on(instance.request_adapter(&Default::default())).unwrap();
     let features = adapter.features() & wgpu::Features::TEXTURE_COMPRESSION_BC;
-    let (device, queue) = pollster::block_on(adapter.request_device(
-        &wgpu::DeviceDescriptor {
-            label: None,
-            required_features: features,
-            required_limits: wgpu::Limits::downlevel_defaults(),
-        },
-        None,
-    ))
+    let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+        label: None,
+        required_features: features,
+        required_limits: wgpu::Limits::downlevel_defaults(),
+        experimental_features: wgpu::ExperimentalFeatures::disabled(),
+        memory_hints: wgpu::MemoryHints::Performance,
+        trace: wgpu::Trace::Off,
+    }))
     .unwrap();
     let output = device.create_buffer(&wgpu::BufferDescriptor {
         label: None,
@@ -119,7 +119,9 @@ fn main() {
         label: None,
         layout: None,
         module: &shader,
-        entry_point: "main",
+        entry_point: Some("main"),
+        compilation_options: Default::default(),
+        cache: None,
     });
     let mut comparisons = 0;
     for (tag, transparent) in [
@@ -165,9 +167,14 @@ fn main() {
             let slice = read.slice(..);
             let (tx, rx) = std::sync::mpsc::channel();
             slice.map_async(wgpu::MapMode::Read, move |r| tx.send(r).unwrap());
-            device.poll(wgpu::Maintain::Wait);
+            device
+                .poll(wgpu::PollType::Wait {
+                    submission_index: None,
+                    timeout: None,
+                })
+                .unwrap();
             rx.recv().unwrap().unwrap();
-            let mapped = slice.get_mapped_range();
+            let mapped = slice.get_mapped_range().expect("mapped buffer range");
             let values: &[f32] = bytemuck::cast_slice(&mapped);
             for (m, color) in [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.], [1.; 3]]
                 .into_iter()

@@ -37,7 +37,8 @@
 //! One app frame becomes a group of presents: the real frame followed by
 //! each generated frame, all using `Present(1, 0)` (sync interval 1). Every
 //! generated frame therefore consumes its own VSync interval. The swapchain
-//! keeps DXGI's frame-latency waitable object and caps queued presents at two;
+//! keeps DXGI's frame-latency waitable object and caps queued presents to one
+//! multiplier-sized output group plus a spare backbuffer;
 //! the app waits before starting each rendered frame. This allows a real/frame
 //! pair while keeping CPU run-ahead shallow; larger generated groups are paced
 //! by DXGI back-pressure as queue slots become available. NVIDIA's published
@@ -140,7 +141,7 @@ struct FrameLatencyWaitable {
 }
 
 impl FrameLatencyWaitable {
-    fn new(swapchain: *mut IDXGISwapChain1) -> Self {
+    fn new(swapchain: *mut IDXGISwapChain1, queue_depth: u32) -> Self {
         unsafe {
             let mut swapchain2: *mut IDXGISwapChain2 = std::ptr::null_mut();
             let query_hr = (*swapchain).QueryInterface(
@@ -157,13 +158,15 @@ impl FrameLatencyWaitable {
                 };
             }
 
-            // Two presents can be queued at once: enough for a real/generated
-            // pair, but shallow enough to stop CPU run-ahead. Larger FG groups
-            // are paced by Present back-pressure as the queue drains.
-            let latency_hr = (*swapchain2).SetMaximumFrameLatency(2);
+            // Queue one complete real/generated output group plus one spare
+            // backbuffer. The constructor has already probed BufferCount to
+            // generated_frames + 2, so this multiplier-aware depth never
+            // exceeds the accepted proxy's buffer count or DXGI's limit.
+            let queue_depth = queue_depth.clamp(2, 16);
+            let latency_hr = (*swapchain2).SetMaximumFrameLatency(queue_depth);
             if latency_hr < 0 {
                 crate::dlss::diag(&format!(
-                    "[DLSS FG] SetMaximumFrameLatency(2) failed (HRESULT 0x{latency_hr:08x}); DXGI queue wait unavailable"
+                    "[DLSS FG] SetMaximumFrameLatency({queue_depth}) failed (HRESULT 0x{latency_hr:08x}); DXGI queue wait unavailable"
                 ));
                 (*swapchain2).Release();
                 return Self {
@@ -182,9 +185,10 @@ impl FrameLatencyWaitable {
                     wait_disabled: Cell::new(false),
                 }
             } else {
-                crate::dlss::diag(
-                    "[DLSS FG] DXGI frame-latency waitable active (maximum queued presents: 2)",
-                );
+                crate::dlss::diag(&format!(
+                    "[DLSS FG] DXGI frame-latency waitable active (maximum queued presents: {})",
+                    queue_depth,
+                ));
                 Self {
                     handle: Some(handle),
                     wait_disabled: Cell::new(false),
@@ -268,6 +272,13 @@ pub struct DlssFrameGeneration {
     camera_forward: [f32; 3],
     frame_index: u64,
     presents: u64,
+    /// One-second DXGI Present() CPU-time summaries for real vs generated buffers.
+    last_present_timing_report: std::time::Instant,
+    real_present_cpu_ms: f64,
+    generated_present_cpu_ms: f64,
+    real_present_calls: u64,
+    generated_present_calls: u64,
+    max_present_cpu_ms: f64,
 }
 
 impl Drop for DlssFrameGeneration {
@@ -332,6 +343,7 @@ impl DlssFrameGeneration {
             display_extent.1.max(1),
             backbuffer_format,
             generated_frames + 2,
+            false,
         )?;
         if prepared.desc.BufferCount < generated_frames + 2 {
             unsafe { (*prepared.factory).Release() };
@@ -346,8 +358,9 @@ impl DlssFrameGeneration {
         let desc = prepared.desc;
         let handover = prepared.report;
         // The shared descriptor includes DXGI's waitable-object flag. This
-        // direct NGX integration owns the handle and caps the queue at two.
-        // `prepare` already probed this exact buffer count. Do not silently
+        // direct NGX integration owns the handle and caps the queue to one
+        // complete output group plus a spare backbuffer. `prepare` already
+        // probed this exact buffer count. Do not silently
         // increase it after the probe: the SDK must receive a description that
         // DXGI actually accepted.
         let mut fullscreen = prepared.fullscreen;
@@ -374,7 +387,10 @@ impl DlssFrameGeneration {
             ));
         }
         let buffer_count = desc.BufferCount.max(2);
-        let frame_latency_waitable = FrameLatencyWaitable::new(swapchain);
+        let frame_latency_waitable = FrameLatencyWaitable::new(
+            swapchain,
+            crate::framegen_pacing::latency_depth(generated_frames + 1),
+        );
 
         // NGX Core (`nvngx.dll`, from the driver) initialises once for the
         // device and loads the vendored `nvngx_dlssg.dll` itself; the snippet is
@@ -574,6 +590,12 @@ impl DlssFrameGeneration {
             camera_forward: [0.0, 0.0, -1.0],
             frame_index: 0,
             presents: 0,
+            last_present_timing_report: std::time::Instant::now(),
+            real_present_cpu_ms: 0.0,
+            generated_present_cpu_ms: 0.0,
+            real_present_calls: 0,
+            generated_present_calls: 0,
+            max_present_cpu_ms: 0.0,
         })
     }
 
@@ -687,6 +709,7 @@ impl DlssFrameGeneration {
         if self.mv_bind_group.is_none() {
             let depth_view = depth.create_view(&wgpu::TextureViewDescriptor {
                 aspect: wgpu::TextureAspect::All,
+                usage: None,
                 ..Default::default()
             });
             self.mv_bind_group = Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -727,6 +750,7 @@ impl DlssFrameGeneration {
                             load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
                             store: wgpu::StoreOp::Store,
                         },
+                        depth_slice: None,
                     }),
                     Some(wgpu::RenderPassColorAttachment {
                         view: &depth_out_view,
@@ -735,11 +759,13 @@ impl DlssFrameGeneration {
                             load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
                             store: wgpu::StoreOp::Store,
                         },
+                        depth_slice: None,
                     }),
                 ],
                 depth_stencil_attachment: None,
                 timestamp_writes: None,
                 occlusion_query_set: None,
+                multiview_mask: None,
             });
             pass.set_pipeline(self.mv_pass.pipeline());
             pass.set_bind_group(0, bind_group, &[]);
@@ -790,11 +816,16 @@ impl DlssFrameGeneration {
         let sc3 = self.swapchain as *mut IDXGISwapChain3;
         let index = unsafe { (*sc3).GetCurrentBackBufferIndex() };
         let count = self.buffer_count.max(2);
-        let mut real = self.backbuffer(index)?;
+        // DXGI flip-model presents backbuffers in ring order starting at
+        // `index`. Interpolated frames lie temporally *between* frame N-1 and
+        // frame N, so they must occupy the leading slots `index..index+k` and
+        // the real frame N must occupy `(index + k) % count` so the display
+        // sees `N-1 -> gen1 -> ... -> genN -> N` instead of jumping backwards.
         let mut generated = Vec::with_capacity(self.generated_frames as usize);
-        for step in 1..=self.generated_frames {
+        for step in 0..self.generated_frames {
             generated.push(self.backbuffer((index + step) % count)?);
         }
+        let mut real = self.backbuffer((index + self.generated_frames) % count)?;
 
         let slot_index = self.ring.acquire("DLSS FG")?;
         let subresource = d3d12_ty::D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
@@ -1003,31 +1034,111 @@ impl DlssFrameGeneration {
         list.resource_barrier(&restore);
         self.ring.retire(slot_index, &self.queue, "DLSS FG")?;
 
-        // Every frame in the group flips on its own vblank. Presenting the
-        // generated frames with sync interval 0 instead lets the app queue the
-        // next group's real frame on the same vblank, so the generated frames
-        // get coalesced away and the result judders — which is exactly what
-        // "stutters when frame generation is on" looks like.
-        let sc = self.swapchain as *mut IDXGISwapChain;
-        let hr = unsafe { (*sc).Present(1, 0) };
-        if hr < 0 {
-            return Err(format!("DLSS FG Present(real) failed (HRESULT 0x{hr:08x})"));
-        }
-        self.frame_index += 1;
         if failure != 0 {
+            // Do not flip uninitialized or stale generated backbuffers when
+            // EvaluateFeature failed. Copy the real frame into the current
+            // flip slot `index` and present only it before returning the error.
+            let mut fallback = self.backbuffer(index)?;
+            let fallback_slot = self.ring.acquire("DLSS FG")?;
+            {
+                let list = &mut self.ring.slot_mut(fallback_slot).list;
+                list.resource_barrier(&[
+                    barrier(
+                        &self.present.resource,
+                        D3D12_STATE_RENDER_TARGET,
+                        D3D12_STATE_COPY_SRC,
+                    ),
+                    barrier(&fallback, D3D12_STATE_PRESENT, D3D12_STATE_COPY_DEST),
+                ]);
+                unsafe {
+                    (*list.as_mut_ptr())
+                        .CopyResource(fallback.as_mut_ptr(), self.present.resource.as_mut_ptr());
+                }
+                list.resource_barrier(&[
+                    barrier(
+                        &self.present.resource,
+                        D3D12_STATE_COPY_SRC,
+                        D3D12_STATE_RENDER_TARGET,
+                    ),
+                    barrier(&fallback, D3D12_STATE_COPY_DEST, D3D12_STATE_PRESENT),
+                ]);
+            }
+            self.ring.retire(fallback_slot, &self.queue, "DLSS FG")?;
+            let sc = self.swapchain as *mut IDXGISwapChain;
+            let hr = unsafe { (*sc).Present(1, 0) };
+            self.frame_index += 1;
+            if hr < 0 {
+                return Err(format!(
+                    "NVSDK_NGX_D3D12_EvaluateFeature(DLSS-G) failed ({}) and fallback Present failed (HRESULT 0x{hr:08x})",
+                    crate::dlss::result_name(failure)
+                ));
+            }
             return Err(format!(
                 "NVSDK_NGX_D3D12_EvaluateFeature(DLSS-G) failed ({})",
                 crate::dlss::result_name(failure)
             ));
         }
+
+        if self.presents == 0 {
+            crate::dlss::diag(&format!(
+                "[DLSS FG] present order: generated backbuffers [{}], then real backbuffer {}",
+                (0..generated.len())
+                    .map(|step| ((index as usize + step) % count as usize).to_string())
+                    .collect::<Vec<_>>()
+                    .join(", "),
+                (index as usize + generated.len()) % count as usize,
+            ));
+        }
+        // Every frame in the group flips on its own vblank in chronological
+        // order: interpolated frames `1..N` first, then the real frame N.
+        let sc = self.swapchain as *mut IDXGISwapChain;
+        let timing_enabled = crate::diagnostics::enabled(crate::diagnostics::Channel::TimingFrame);
         for step in 0..generated.len() {
+            let generated_present_started = timing_enabled.then(std::time::Instant::now);
             let hr = unsafe { (*sc).Present(1, 0) };
+            if let Some(started) = generated_present_started {
+                let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+                self.generated_present_cpu_ms += elapsed_ms;
+                self.generated_present_calls += 1;
+                self.max_present_cpu_ms = self.max_present_cpu_ms.max(elapsed_ms);
+            }
             if hr < 0 {
                 return Err(format!(
                     "DLSS FG Present(generated {}) failed (HRESULT 0x{hr:08x})",
                     step + 1
                 ));
             }
+        }
+        let real_present_started = timing_enabled.then(std::time::Instant::now);
+        let hr = unsafe { (*sc).Present(1, 0) };
+        if let Some(started) = real_present_started {
+            let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+            self.real_present_cpu_ms += elapsed_ms;
+            self.real_present_calls += 1;
+            self.max_present_cpu_ms = self.max_present_cpu_ms.max(elapsed_ms);
+        }
+        if hr < 0 {
+            return Err(format!("DLSS FG Present(real) failed (HRESULT 0x{hr:08x})"));
+        }
+        self.frame_index += 1;
+        if timing_enabled
+            && self.last_present_timing_report.elapsed() >= std::time::Duration::from_secs(1)
+        {
+            crate::diag!(
+                TimingFrame,
+                "[DLSS FG] DXGI Present(1, 0) CPU time (not display timestamps): real {:.2} ms avg/call ({} calls); generated {:.2} ms avg/call ({} calls); maximum {:.2} ms",
+                self.real_present_cpu_ms / self.real_present_calls.max(1) as f64,
+                self.real_present_calls,
+                self.generated_present_cpu_ms / self.generated_present_calls.max(1) as f64,
+                self.generated_present_calls,
+                self.max_present_cpu_ms,
+            );
+            self.last_present_timing_report = std::time::Instant::now();
+            self.real_present_cpu_ms = 0.0;
+            self.generated_present_cpu_ms = 0.0;
+            self.real_present_calls = 0;
+            self.generated_present_calls = 0;
+            self.max_present_cpu_ms = 0.0;
         }
         self.presents += 1;
         Ok(())

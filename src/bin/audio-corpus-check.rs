@@ -148,19 +148,23 @@ mod tests {
             (3, 22050, 1),
         ] {
             let decoder = Decoder::new(Cursor::new(wave(format, rate, channels))).unwrap();
-            assert_eq!(decoder.sample_rate(), rate);
-            assert_eq!(decoder.channels(), channels);
+            assert_eq!(decoder.sample_rate().get(), rate);
+            assert_eq!(decoder.channels().get(), channels);
             let decoded: Vec<_> = decoder.collect();
             assert_eq!(decoded.len(), 64 * channels as usize);
-            assert!(decoded.iter().any(|&v| v > 0));
-            assert!(decoded.iter().any(|&v| v < 0));
+            assert!(decoded.iter().any(|&v| v > 0.0));
+            assert!(decoded.iter().any(|&v| v < 0.0));
         }
     }
 
     #[test]
     fn spatial_sink_ear_convention_places_viewer_right_on_right_channel() {
         use rodio::{buffer::SamplesBuffer, source::Spatial};
-        let source = SamplesBuffer::new(1, 22050, vec![12000i16; 16]);
+        let source = SamplesBuffer::new(
+            std::num::NonZeroU16::new(1).unwrap(),
+            std::num::NonZeroU32::new(22050).unwrap(),
+            vec![0.5f32; 16],
+        );
         let stereo: Vec<_> =
             Spatial::new(source, [1., 0., 0.], [0.2, 0., 0.], [-0.2, 0., 0.]).collect();
         assert!(stereo.len() >= 2);
@@ -179,11 +183,11 @@ mod tests {
             &include_bytes!("../../tools/fixtures/audio/tone.ogg")[..],
         ] {
             let decoder = Decoder::new(Cursor::new(bytes.to_vec())).unwrap();
-            assert_eq!(decoder.sample_rate(), 22050);
-            assert_eq!(decoder.channels(), 1);
+            assert_eq!(decoder.sample_rate().get(), 22050);
+            assert_eq!(decoder.channels().get(), 1);
             let samples: Vec<_> = decoder.collect();
             assert!(!samples.is_empty());
-            assert!(samples.iter().any(|&v| v != 0));
+            assert!(samples.iter().any(|&v| v != 0.0));
         }
     }
 }

@@ -187,9 +187,9 @@ struct State {
 }
 /// Where the launcher remembers its checkbox.
 ///
-/// `windows_setup::settings_file` already owns `%LOCALAPPDATA%\PerfectWorldViewer`
-/// for the remembered client folder; the toggle lives beside it in its own
-/// file so neither write can truncate the other.
+/// The remembered client folder and this toggle both live under
+/// `<application root>/settings/`, in separate files. The shared path helper
+/// migrates older per-user copies when no portable setting exists.
 fn settings_file() -> Option<PathBuf> {
     let path = crate::app_paths::settings_file("low-memory");
     crate::app_paths::migrate_legacy_viewer_file("low-memory", &path);

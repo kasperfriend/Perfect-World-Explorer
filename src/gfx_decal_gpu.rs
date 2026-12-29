@@ -5,7 +5,7 @@
 //! alpha testing default off in that manager; neither is invented here.
 
 use crate::{gfx_decal, model_queue, model_texture_gpu};
-use std::collections::HashMap;
+use ahash::AHashMap as HashMap;
 use wgpu::util::DeviceExt;
 
 #[repr(C)]
@@ -49,6 +49,8 @@ struct Quad {
 
 pub struct Draw {
     quads: Vec<Quad>,
+    source_indices: Vec<usize>,
+    source_quad_count: usize,
     bindings: Vec<wgpu::BindGroup>,
     pipelines: HashMap<PipelineKey, wgpu::RenderPipeline>,
     uniform: crate::mem_stats::TrackedGpuBuffer,
@@ -80,8 +82,35 @@ impl Draw {
         format: wgpu::TextureFormat,
         depth: Option<(wgpu::TextureFormat, wgpu::CompareFunction)>,
         quads: &[gfx_decal::Quad],
-        mut read: impl FnMut(&str) -> Result<Vec<u8>, String>,
+        read: impl FnMut(&str) -> Result<Vec<u8>, String>,
     ) -> Result<Self, String> {
+        Self::new_internal(device, queue, format, depth, quads, read, false).map(|(draw, _)| draw)
+    }
+
+    /// Build the available static decal subset without allowing an absent or
+    /// unsupported decorative texture to cancel the owning character draw.
+    /// Source indices are retained so later pose updates still address the
+    /// surviving quads in the original CPU list.
+    pub fn new_tolerant(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        format: wgpu::TextureFormat,
+        depth: Option<(wgpu::TextureFormat, wgpu::CompareFunction)>,
+        quads: &[gfx_decal::Quad],
+        read: impl FnMut(&str) -> Result<Vec<u8>, String>,
+    ) -> Result<(Self, Vec<String>), String> {
+        Self::new_internal(device, queue, format, depth, quads, read, true)
+    }
+
+    fn new_internal(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        format: wgpu::TextureFormat,
+        depth: Option<(wgpu::TextureFormat, wgpu::CompareFunction)>,
+        quads: &[gfx_decal::Quad],
+        mut read: impl FnMut(&str) -> Result<Vec<u8>, String>,
+        tolerate_missing_assets: bool,
+    ) -> Result<(Self, Vec<String>), String> {
         if !matches!(
             format,
             wgpu::TextureFormat::Rgba8Unorm | wgpu::TextureFormat::Bgra8Unorm
@@ -94,7 +123,7 @@ impl Draw {
             address_mode_v: wgpu::AddressMode::ClampToEdge,
             mag_filter: wgpu::FilterMode::Linear,
             min_filter: wgpu::FilterMode::Linear,
-            mipmap_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Linear,
             ..Default::default()
         });
         let uniform = crate::mem_stats::TrackedGpuBuffer::new(
@@ -149,8 +178,8 @@ impl Draw {
         });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("static GFX decal pipeline layout"),
-            bind_group_layouts: &[&binding_layout],
-            push_constant_ranges: &[],
+            bind_group_layouts: &[Some(&binding_layout)],
+            immediate_size: 0,
         });
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("native static GFX decal shader"),
@@ -161,28 +190,58 @@ impl Draw {
         let mut binding_indices: HashMap<String, usize> = HashMap::new();
         let mut bindings = Vec::new();
         let mut gpu_quads = Vec::with_capacity(quads.len());
-        for quad in quads {
+        let mut source_indices = Vec::with_capacity(quads.len());
+        let mut warnings = Vec::new();
+        for (source_index, quad) in quads.iter().enumerate() {
             let key = PipelineKey {
                 source: quad.source_blend,
                 destination: quad.destination_blend,
                 depth_test: quad.depth_test,
             };
             if !pipelines.contains_key(&key) {
-                let pipeline = pipeline(device, &pipeline_layout, &shader, format, depth, key)?;
-                pipelines.insert(key, pipeline);
+                match pipeline(device, &pipeline_layout, &shader, format, depth, key) {
+                    Ok(pipeline) => {
+                        pipelines.insert(key, pipeline);
+                    }
+                    Err(error) if tolerate_missing_assets => {
+                        warnings.push(format!(
+                            "static GFX quad {source_index} skipped (unsupported render state): {error}"
+                        ));
+                        continue;
+                    }
+                    Err(error) => return Err(error),
+                }
             }
             let binding_index = if let Some(&idx) = binding_indices.get(&quad.texture) {
                 idx
             } else {
-                let bytes =
-                    read(&quad.texture).map_err(|error| format!("{}: {error}", quad.texture))?;
-                let texture = model_texture_gpu::upload(
+                let bytes = match read(&quad.texture) {
+                    Ok(bytes) => bytes,
+                    Err(error) if tolerate_missing_assets => {
+                        warnings.push(format!(
+                            "static GFX quad {source_index} texture {} unavailable: {error}",
+                            quad.texture
+                        ));
+                        continue;
+                    }
+                    Err(error) => return Err(format!("{}: {error}", quad.texture)),
+                };
+                let texture = match model_texture_gpu::upload(
                     device,
                     queue,
                     &bytes,
                     model_texture_gpu::UploadMode::Auto,
-                )
-                .map_err(|error| format!("{}: {error}", quad.texture))?;
+                ) {
+                    Ok(texture) => texture,
+                    Err(error) if tolerate_missing_assets => {
+                        warnings.push(format!(
+                            "static GFX quad {source_index} texture {} cannot be uploaded: {error}",
+                            quad.texture
+                        ));
+                        continue;
+                    }
+                    Err(error) => return Err(format!("{}: {error}", quad.texture)),
+                };
                 let view = texture.create_view(&Default::default());
                 let binding = device.create_bind_group(&wgpu::BindGroupDescriptor {
                     label: Some("static GFX decal texture/frame binding"),
@@ -223,16 +282,22 @@ impl Draw {
                 vertices,
                 binding_index,
             });
+            source_indices.push(source_index);
         }
-        Ok(Self {
-            quads: gpu_quads,
-            bindings,
-            pipelines,
-            uniform,
-            _textures: textures,
-            _sampler: sampler,
-            indices,
-        })
+        Ok((
+            Self {
+                quads: gpu_quads,
+                source_indices,
+                source_quad_count: quads.len(),
+                bindings,
+                pipelines,
+                uniform,
+                _textures: textures,
+                _sampler: sampler,
+                indices,
+            },
+            warnings,
+        ))
     }
 
     pub fn update(
@@ -250,7 +315,7 @@ impl Draw {
         {
             return Err("non-finite GFX decal frame constants".into());
         }
-        if quads.len() != self.quads.len() {
+        if quads.len() != self.source_quad_count {
             return Err("GFX decal topology changed without rebuilding GPU resources".into());
         }
         if self.quads.is_empty() {
@@ -261,7 +326,10 @@ impl Draw {
             0,
             bytemuck::bytes_of(&Params { matrix, clip_plane }),
         );
-        for (gpu, quad) in self.quads.iter().zip(quads) {
+        for (gpu, &source_index) in self.quads.iter().zip(&self.source_indices) {
+            let quad = quads
+                .get(source_index)
+                .ok_or("GFX decal source quad index is no longer valid")?;
             let key = PipelineKey {
                 source: quad.source_blend,
                 destination: quad.destination_blend,
@@ -297,7 +365,7 @@ impl Draw {
                 last_key = Some(quad.key);
             }
             if last_binding != Some(quad.binding_index) {
-                pass.set_bind_group(0, &self.bindings[quad.binding_index], &[]);
+                pass.set_bind_group(0, Some(&self.bindings[quad.binding_index]), &[]);
                 last_binding = Some(quad.binding_index);
             }
             pass.set_vertex_buffer(0, quad.vertices.slice(..));
@@ -320,23 +388,24 @@ fn pipeline(
         operation: wgpu::BlendOperation::Add,
     };
     let attributes = wgpu::vertex_attr_array![0=>Float32x3,1=>Float32x2,2=>Float32x4];
-    let buffers = [wgpu::VertexBufferLayout {
+    let buffers = [Some(wgpu::VertexBufferLayout {
         array_stride: std::mem::size_of::<Vertex>() as u64,
         step_mode: wgpu::VertexStepMode::Vertex,
         attributes: &attributes,
-    }];
+    })];
     Ok(
         device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("native static GFX decal receiver"),
             layout: Some(layout),
             vertex: wgpu::VertexState {
                 module: shader,
-                entry_point: "vs",
+                entry_point: Some("vs"),
                 buffers: &buffers,
+                compilation_options: Default::default(),
             },
             fragment: Some(wgpu::FragmentState {
                 module: shader,
-                entry_point: "fs",
+                entry_point: Some("fs"),
                 targets: &[Some(wgpu::ColorTargetState {
                     format,
                     blend: Some(wgpu::BlendState {
@@ -345,6 +414,7 @@ fn pipeline(
                     }),
                     write_mask: wgpu::ColorWrites::ALL,
                 })],
+                compilation_options: Default::default(),
             }),
             primitive: wgpu::PrimitiveState {
                 cull_mode: None,
@@ -352,17 +422,18 @@ fn pipeline(
             },
             depth_stencil: depth.map(|(format, compare)| wgpu::DepthStencilState {
                 format,
-                depth_write_enabled: false,
-                depth_compare: if key.depth_test {
+                depth_write_enabled: Some(false),
+                depth_compare: Some(if key.depth_test {
                     compare
                 } else {
                     wgpu::CompareFunction::Always
-                },
+                }),
                 stencil: Default::default(),
                 bias: Default::default(),
             }),
             multisample: Default::default(),
-            multiview: None,
+            multiview_mask: None,
+            cache: None,
         }),
     )
 }
@@ -404,20 +475,18 @@ mod tests {
     #[test]
     fn gpu_static_decals_modulate_and_blend_on_encoded_unorm() {
         let instance = wgpu::Instance::default();
-        let Some(adapter) = pollster::block_on(instance.request_adapter(&Default::default()))
-        else {
+        let Ok(adapter) = pollster::block_on(instance.request_adapter(&Default::default())) else {
             eprintln!("static decal raster test skipped: no WGPU adapter");
             return;
         };
-        let (device, queue) = pollster::block_on(adapter.request_device(
-            &wgpu::DeviceDescriptor {
-                label: None,
-                required_features: wgpu::Features::empty(),
-                required_limits:
-                    wgpu::Limits::downlevel_defaults().using_resolution(adapter.limits()),
-            },
-            None,
-        ))
+        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            label: None,
+            required_features: wgpu::Features::empty(),
+            required_limits: wgpu::Limits::downlevel_defaults().using_resolution(adapter.limits()),
+            experimental_features: wgpu::ExperimentalFeatures::disabled(),
+            memory_hints: wgpu::MemoryHints::Performance,
+            trace: wgpu::Trace::Off,
+        }))
         .unwrap();
         let vertex = |position, uv| gfx_decal::Vertex {
             position,
@@ -493,10 +562,12 @@ mod tests {
                         }),
                         store: wgpu::StoreOp::Store,
                     },
+                    depth_slice: None,
                 })],
                 depth_stencil_attachment: None,
                 timestamp_writes: None,
                 occlusion_query_set: None,
+                multiview_mask: None,
             });
             draw.draw_quads(&mut pass);
         }
@@ -507,15 +578,15 @@ mod tests {
             mapped_at_creation: false,
         });
         encoder.copy_texture_to_buffer(
-            wgpu::ImageCopyTexture {
+            wgpu::TexelCopyTextureInfo {
                 texture: &target,
                 mip_level: 0,
                 origin: wgpu::Origin3d::ZERO,
                 aspect: wgpu::TextureAspect::All,
             },
-            wgpu::ImageCopyBuffer {
+            wgpu::TexelCopyBufferInfo {
                 buffer: &readback,
-                layout: wgpu::ImageDataLayout {
+                layout: wgpu::TexelCopyBufferLayout {
                     offset: 0,
                     bytes_per_row: Some(256),
                     rows_per_image: Some(4),
@@ -529,9 +600,14 @@ mod tests {
         slice.map_async(wgpu::MapMode::Read, move |result| {
             sender.send(result).unwrap();
         });
-        device.poll(wgpu::Maintain::Wait);
+        device
+            .poll(wgpu::PollType::Wait {
+                submission_index: None,
+                timeout: None,
+            })
+            .unwrap();
         receiver.recv().unwrap().unwrap();
-        let bytes = slice.get_mapped_range();
+        let bytes = slice.get_mapped_range().expect("mapped buffer range");
         let source: [f32; 4] = [
             128. / 255. * 0.5,
             64. / 255.,

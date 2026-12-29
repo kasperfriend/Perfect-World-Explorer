@@ -40,14 +40,14 @@ fn main() {
     }
     let instance = wgpu::Instance::default();
     let adapter = pollster::block_on(instance.request_adapter(&Default::default())).unwrap();
-    let (device, queue) = pollster::block_on(adapter.request_device(
-        &wgpu::DeviceDescriptor {
-            label: None,
-            required_features: wgpu::Features::empty(),
-            required_limits: wgpu::Limits::downlevel_defaults(),
-        },
-        None,
-    ))
+    let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+        label: None,
+        required_features: wgpu::Features::empty(),
+        required_limits: wgpu::Limits::downlevel_defaults(),
+        experimental_features: wgpu::ExperimentalFeatures::disabled(),
+        memory_hints: wgpu::MemoryHints::Performance,
+        trace: wgpu::Trace::Off,
+    }))
     .unwrap();
     let input = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: Some("skin cases"),
@@ -88,7 +88,9 @@ struct Case {m:array<mat4x4<f32>,4>,position:vec4<f32>,normal:vec4<f32>,weights:
         label: None,
         layout: None,
         module: &shader,
-        entry_point: "main",
+        entry_point: Some("main"),
+        compilation_options: Default::default(),
+        cache: None,
     });
     let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: None,
@@ -119,9 +121,14 @@ struct Case {m:array<mat4x4<f32>,4>,position:vec4<f32>,normal:vec4<f32>,weights:
     let slice = read.slice(..);
     let (tx, rx) = std::sync::mpsc::channel();
     slice.map_async(wgpu::MapMode::Read, move |r| tx.send(r).unwrap());
-    device.poll(wgpu::Maintain::Wait);
+    device
+        .poll(wgpu::PollType::Wait {
+            submission_index: None,
+            timeout: None,
+        })
+        .unwrap();
     rx.recv().unwrap().unwrap();
-    let bytes = slice.get_mapped_range();
+    let bytes = slice.get_mapped_range().expect("mapped buffer range");
     let values: &[f32] = bytemuck::cast_slice(&bytes);
     for (i, expected) in expected.iter().enumerate() {
         for (channel, want) in expected

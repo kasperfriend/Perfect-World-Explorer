@@ -469,6 +469,8 @@ impl Trees {
             std::thread::available_parallelism()
                 .map(|n| n.get())
                 .unwrap_or(1)
+                .saturating_sub(1)
+                .clamp(1, 16)
                 .min(scene.tree_types.len())
         } else {
             1

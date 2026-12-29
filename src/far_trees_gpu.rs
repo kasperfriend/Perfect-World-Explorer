@@ -64,6 +64,8 @@ pub(crate) struct LodParams {
     pub(crate) bounds: [f32; 4],
     /// `placements, groups, bounds_active, 0`.
     pub(crate) counts: [u32; 4],
+    /// Conservative world-space frustum planes for GPU-side placement rejection.
+    pub(crate) frustum: [[f32; 4]; 6],
 }
 
 /// The LOD selection pass.
@@ -79,7 +81,7 @@ pub(crate) struct LodParams {
 /// which can move a distance by ~1e-7 relative — inside a transition window that
 /// changes the fade fraction, never whether the tree is drawn.
 pub(crate) const LOD_COMPUTE: &str = r#"
-struct LodParamsGpu {camera:vec4<f32>,bounds:vec4<f32>,counts:vec4<u32>};
+struct LodParamsGpu {camera:vec4<f32>,bounds:vec4<f32>,counts:vec4<u32>,frustum:array<vec4<f32>,6>};
 struct Placement {pos_height:vec4<f32>,group:u32,pad0:u32,pad1:u32,pad2:u32};
 struct GroupInfo {height:f32,args_base:u32,first_instance:u32,capacity:u32};
 struct Args {index_count:u32,instance_count:atomic<u32>,first_index:u32,base_vertex:i32,first_instance:u32};
@@ -140,6 +142,16 @@ fn main(@builtin(global_invocation_id) id:vec3<u32>) {
   if position.z<p.bounds.z || position.z>=p.bounds.w {return;}
  }
  let constants=groups[placement.group];
+ // Reject trees wholly outside any frustum plane before touching the LOD
+ // batches. The sphere encloses the full vertical tree and is deliberately
+ // wider than the authored height to keep branch/frond overhangs conservative.
+ let center=position+vec3<f32>(0.,constants.height*0.5,0.);
+ let radius=max(constants.height*1.5,2.0);
+ for(var plane_index=0u;plane_index<6u;plane_index=plane_index+1u){
+  let plane=p.frustum[plane_index];
+  let normal_length=length(plane.xyz);
+  if dot(plane.xyz,center)+plane.w < -radius*normal_length {return;}
+ }
  let distance=client_distance(position,p.camera.xyz);
  if distance<0. {return;}
  let selection=select_level(distance,constants.height,p.camera.w);
@@ -204,6 +216,21 @@ fn group_table(groups: &[Group], batches: &[Batch]) -> Vec<GroupInfo> {
 #[allow(dead_code)]
 pub fn lod_admits(bounds: Option<[f32; 4]>, p: [f32; 3]) -> bool {
     cutoff_residency::contains(bounds, p)
+}
+
+/// Conservative sphere test shared with the tree LOD compute shader. The
+/// vertical centre and radius deliberately enclose branch/frond overhangs;
+/// plane normals need not be normalized.
+pub fn tree_in_frustum(planes: &[[f32; 4]; 6], position: [f32; 3], height: f32) -> bool {
+    let center = [position[0], position[1] + height * 0.5, position[2]];
+    let radius = (height * 1.5).max(2.0);
+    planes.iter().all(|plane| {
+        let distance =
+            plane[0] * center[0] + plane[1] * center[1] + plane[2] * center[2] + plane[3];
+        let normal_length =
+            (plane[0] * plane[0] + plane[1] * plane[1] + plane[2] * plane[2]).sqrt();
+        distance >= -radius * normal_length
+    })
 }
 
 /// World- or local-space tree triangle retained for ray-tracing harvest.
@@ -576,7 +603,9 @@ pub struct FarTrees {
     reflected_bind: wgpu::BindGroup,
     vertices: crate::mem_stats::TrackedGpuBuffer,
     indices: crate::mem_stats::TrackedGpuBuffer,
-    instances: crate::mem_stats::TrackedGpuBuffer,
+    /// Double-buffered per view (0 = main/refraction, 1 = reflection) so both
+    /// views can record into the same `queue.submit` without aliasing.
+    instances: [crate::mem_stats::TrackedGpuBuffer; 2],
     batches: Vec<Batch>,
     groups: Vec<Group>,
     _texture: crate::mem_stats::TrackedGpuTexture,
@@ -587,23 +616,29 @@ pub struct FarTrees {
     rt_species: std::sync::Arc<[RtTreeSpecies]>,
     /// Slots in the instance buffer: three level slices per placement.
     capacity: usize,
-    last_resident_update: Option<([f32; 3], f32, Option<[f32; 4]>)>,
+    last_resident_update: [Option<([f32; 3], f32, Option<[f32; 4]>, [[f32; 4]; 6])>; 2],
     /// The LOD selection pass: a camera move dispatches this instead of walking
     /// every placement on the CPU and re-uploading the instance buffer.
     lod_pipeline: wgpu::ComputePipeline,
-    lod_bind: wgpu::BindGroup,
-    lod_params: crate::mem_stats::TrackedGpuBuffer,
+    lod_bind: [wgpu::BindGroup; 2],
+    lod_params: [crate::mem_stats::TrackedGpuBuffer; 2],
+    lod_params_staging: crate::mem_stats::TrackedGpuBuffer,
+    lod_params_stage_slot: usize,
     placements: u32,
     /// Why no trees are drawn, copied from the loader so the panel and the log
     /// say the same sentence.
     off_reason: Option<String>,
     /// Indirect args, one record per batch (`DRAW_ARGS` bytes each), plus the
     /// static part of each record with `instance_count` zeroed.
-    lod_args: crate::mem_stats::TrackedGpuBuffer,
+    lod_args: [crate::mem_stats::TrackedGpuBuffer; 2],
     lod_args_reset: Vec<u8>,
+    lod_args_reset_buf: crate::mem_stats::TrackedGpuBuffer,
     /// `multi_draw_indexed_indirect` + `first_instance` are optional device
     /// features; when they are present the whole batch list is one call.
     multi_draw: bool,
+    /// Per-batch fallback only; the supported multi-draw path stays direct.
+    bundle: Option<wgpu::RenderBundle>,
+    reflected_bundle: Option<wgpu::RenderBundle>,
 }
 const SHADER: &str = r#"
 struct Camera {matrix:mat4x4<f32>,direction:vec4<f32>,clip:vec4<f32>,bounds:vec4<f32>,tree_bounds:vec4<f32>,sun:vec4<f32>,light:vec4<f32>,region_ambient:vec4<f32>,region_diffuse:vec4<f32>,region_direction:vec4<f32>,grass_eye:vec4<f32>,grass_wind:vec4<f32>,grass_history:array<vec4<f32>,80>,fog_range:vec4<f32>,fog_color:vec4<f32>,lod:vec4<f32>};
@@ -1160,14 +1195,14 @@ impl FarTrees {
             crate::mem_stats::Category::Other,
         );
         queue.write_texture(
-            wgpu::ImageCopyTexture {
+            wgpu::TexelCopyTextureInfo {
                 texture: &image,
                 mip_level: 0,
                 origin: wgpu::Origin3d::ZERO,
                 aspect: wgpu::TextureAspect::All,
             },
             &atlas,
-            wgpu::ImageDataLayout {
+            wgpu::TexelCopyBufferLayout {
                 offset: 0,
                 bytes_per_row: Some((side * 4) as u32),
                 rows_per_image: Some(side as u32),
@@ -1186,7 +1221,7 @@ impl FarTrees {
                 for (index, img) in chain.iter().enumerate() {
                     let level = index as u32 + 1;
                     queue.write_texture(
-                        wgpu::ImageCopyTexture {
+                        wgpu::TexelCopyTextureInfo {
                             texture: &image,
                             mip_level: level,
                             origin: wgpu::Origin3d {
@@ -1197,7 +1232,7 @@ impl FarTrees {
                             aspect: wgpu::TextureAspect::All,
                         },
                         img.as_raw(),
-                        wgpu::ImageDataLayout {
+                        wgpu::TexelCopyBufferLayout {
                             offset: 0,
                             bytes_per_row: Some(img.width() * 4),
                             rows_per_image: Some(img.height()),
@@ -1228,7 +1263,7 @@ impl FarTrees {
                     raw.clone()
                 };
                 queue.write_texture(
-                    wgpu::ImageCopyTexture {
+                    wgpu::TexelCopyTextureInfo {
                         texture: &image,
                         mip_level: level,
                         origin: wgpu::Origin3d {
@@ -1239,7 +1274,7 @@ impl FarTrees {
                         aspect: wgpu::TextureAspect::All,
                     },
                     &corrected,
-                    wgpu::ImageDataLayout {
+                    wgpu::TexelCopyBufferLayout {
                         offset: 0,
                         bytes_per_row: Some((mw * 4) as u32),
                         rows_per_image: Some(mh as u32),
@@ -1256,11 +1291,11 @@ impl FarTrees {
         let view = image.create_view(&Default::default());
         // The authored-mip experiment changes mip sources only. Keep the
         // already-approved renderer sampler (including 16x anisotropy) intact.
-        let anisotropy_clamp = crate::vegetation_material::LEGACY_ANISOTROPY;
+        let anisotropy_clamp = crate::vegetation_material::anisotropy();
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             mag_filter: wgpu::FilterMode::Linear,
             min_filter: wgpu::FilterMode::Linear,
-            mipmap_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Linear,
             anisotropy_clamp,
             ..Default::default()
         });
@@ -1373,8 +1408,8 @@ impl FarTrees {
         });
         let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("far trees"),
-            bind_group_layouts: &[&layout],
-            push_constant_ranges: &[],
+            bind_group_layouts: &[Some(&layout)],
+            immediate_size: 0,
         });
         const ATTR: [wgpu::VertexAttribute; 7] = wgpu::vertex_attr_array![0=>Float32x3,1=>Float32x3,2=>Float32x2,3=>Float32x4,4=>Float32,7=>Uint32,8=>Uint32];
         // `Instance` is two `vec4`s (see its doc): position at 0, transition
@@ -1396,28 +1431,30 @@ impl FarTrees {
             layout: Some(&pl),
             vertex: wgpu::VertexState {
                 module: &shader,
-                entry_point: "vs",
+                entry_point: Some("vs"),
                 buffers: &[
-                    wgpu::VertexBufferLayout {
+                    Some(wgpu::VertexBufferLayout {
                         array_stride: std::mem::size_of::<Vertex>() as u64,
                         step_mode: wgpu::VertexStepMode::Vertex,
                         attributes: &ATTR,
-                    },
-                    wgpu::VertexBufferLayout {
+                    }),
+                    Some(wgpu::VertexBufferLayout {
                         array_stride: std::mem::size_of::<Instance>() as u64,
                         step_mode: wgpu::VertexStepMode::Instance,
                         attributes: &INST,
-                    },
+                    }),
                 ],
+                compilation_options: Default::default(),
             },
             fragment: Some(wgpu::FragmentState {
                 module: &shader,
-                entry_point: "fs",
+                entry_point: Some("fs"),
                 targets: &[Some(wgpu::ColorTargetState {
                     format,
                     blend: None,
                     write_mask: wgpu::ColorWrites::ALL,
                 })],
+                compilation_options: Default::default(),
             }),
             primitive: wgpu::PrimitiveState {
                 cull_mode: None,
@@ -1425,13 +1462,14 @@ impl FarTrees {
             },
             depth_stencil: Some(wgpu::DepthStencilState {
                 format: wgpu::TextureFormat::Depth32Float,
-                depth_write_enabled: true,
-                depth_compare: wgpu::CompareFunction::Greater,
+                depth_write_enabled: Some(true),
+                depth_compare: Some(wgpu::CompareFunction::Greater),
                 stencil: Default::default(),
                 bias: Default::default(),
             }),
             multisample: Default::default(),
-            multiview: None,
+            multiview_mask: None,
+            cache: None,
         });
         let vertices = crate::mem_stats::TrackedGpuBuffer::new(
             device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -1458,17 +1496,23 @@ impl FarTrees {
         let capacity = seed.len();
         // The instance buffer is the LOD compute pass's output as well as the
         // vertex input, so it keeps every (group, level) slice allocated once.
-        let instances = crate::mem_stats::TrackedGpuBuffer::new(
-            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("tree instances (LOD compute target)"),
-                contents: bytemuck::cast_slice(&seed),
-                usage: wgpu::BufferUsages::VERTEX
-                    | wgpu::BufferUsages::STORAGE
-                    | wgpu::BufferUsages::COPY_DST
-                    | wgpu::BufferUsages::COPY_SRC,
-            }),
-            crate::mem_stats::Category::Other,
-        );
+        let instances: [crate::mem_stats::TrackedGpuBuffer; 2] = std::array::from_fn(|slot| {
+            crate::mem_stats::TrackedGpuBuffer::new(
+                device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some(if slot == 0 {
+                        "tree instances (LOD compute target)"
+                    } else {
+                        "tree instances reflected (LOD compute target)"
+                    }),
+                    contents: bytemuck::cast_slice(&seed),
+                    usage: wgpu::BufferUsages::VERTEX
+                        | wgpu::BufferUsages::STORAGE
+                        | wgpu::BufferUsages::COPY_DST
+                        | wgpu::BufferUsages::COPY_SRC,
+                }),
+                crate::mem_stats::Category::Other,
+            )
+        });
         // Placement table, per-group constants and the indirect args are built
         // once here. Nothing per-frame is uploaded any more: a camera move only
         // dispatches `LOD_COMPUTE` over the placement table.
@@ -1516,15 +1560,21 @@ impl FarTrees {
             }),
             crate::mem_stats::Category::Other,
         );
-        let lod_params = crate::mem_stats::TrackedGpuBuffer::new(
-            device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("tree lod params"),
-                size: std::mem::size_of::<LodParams>() as u64,
-                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            }),
-            crate::mem_stats::Category::Other,
-        );
+        let lod_params: [crate::mem_stats::TrackedGpuBuffer; 2] = std::array::from_fn(|slot| {
+            crate::mem_stats::TrackedGpuBuffer::new(
+                device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some(if slot == 0 {
+                        "tree lod params"
+                    } else {
+                        "tree lod params reflected"
+                    }),
+                    size: std::mem::size_of::<LodParams>() as u64,
+                    usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                }),
+                crate::mem_stats::Category::Other,
+            )
+        });
         // One indirect call for the whole batch list needs `multi_draw`, and
         // pointing each record at its own slice of the instance buffer needs
         // `first_instance` inside an indirect call. Both are optional features;
@@ -1548,17 +1598,41 @@ impl FarTrees {
             args.push(record(0..0, 0..0));
         }
         let lod_args_reset = bytemuck::cast_slice::<DrawIndexedArgs, u8>(&args).to_vec();
-        let lod_args = crate::mem_stats::TrackedGpuBuffer::new(
+        let lod_args_reset_buf = crate::mem_stats::TrackedGpuBuffer::new(
             device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("tree lod indirect args"),
+                label: Some("tree lod indirect args reset template"),
                 contents: &lod_args_reset,
-                usage: wgpu::BufferUsages::INDIRECT
-                    | wgpu::BufferUsages::STORAGE
-                    | wgpu::BufferUsages::COPY_DST
-                    | wgpu::BufferUsages::COPY_SRC,
+                usage: wgpu::BufferUsages::COPY_SRC,
             }),
             crate::mem_stats::Category::Other,
         );
+        let lod_params_stride = (std::mem::size_of::<LodParams>() as u64).next_multiple_of(256);
+        let lod_params_staging = crate::mem_stats::TrackedGpuBuffer::new(
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("tree lod params staging ring"),
+                size: lod_params_stride * 16,
+                usage: wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }),
+            crate::mem_stats::Category::Other,
+        );
+        let lod_args: [crate::mem_stats::TrackedGpuBuffer; 2] = std::array::from_fn(|slot| {
+            crate::mem_stats::TrackedGpuBuffer::new(
+                device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some(if slot == 0 {
+                        "tree lod indirect args"
+                    } else {
+                        "tree lod indirect args reflected"
+                    }),
+                    contents: &lod_args_reset,
+                    usage: wgpu::BufferUsages::INDIRECT
+                        | wgpu::BufferUsages::STORAGE
+                        | wgpu::BufferUsages::COPY_DST
+                        | wgpu::BufferUsages::COPY_SRC,
+                }),
+                crate::mem_stats::Category::Other,
+            )
+        });
         let lod_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("tree lod compute"),
             source: wgpu::ShaderSource::Wgsl(LOD_COMPUTE.into()),
@@ -1623,39 +1697,82 @@ impl FarTrees {
             layout: Some(
                 &device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                     label: Some("tree lod"),
-                    bind_group_layouts: &[&lod_layout],
-                    push_constant_ranges: &[],
+                    bind_group_layouts: &[Some(&lod_layout)],
+                    immediate_size: 0,
                 }),
             ),
             module: &lod_module,
-            entry_point: "main",
+            entry_point: Some("main"),
+            compilation_options: Default::default(),
+            cache: None,
         });
-        let lod_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("tree lod"),
-            layout: &lod_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: lod_params.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: placement_buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: lod_group_buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: instances.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: lod_args.as_entire_binding(),
-                },
-            ],
+        let lod_bind: [wgpu::BindGroup; 2] = std::array::from_fn(|slot| {
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some(if slot == 0 {
+                    "tree lod"
+                } else {
+                    "tree lod reflected"
+                }),
+                layout: &lod_layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: lod_params[slot].as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: placement_buffer.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: lod_group_buffer.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: instances[slot].as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 4,
+                        resource: lod_args[slot].as_entire_binding(),
+                    },
+                ],
+            })
         });
+        // Keep one native multi-draw call when the adapter supports it.
+        // wgpu 0.19's bundle encoder cannot express multi-draw, so bundles are
+        // retained only for the !multi_draw compatibility path.
+        let (bundle, reflected_bundle) = if one_call {
+            (None, None)
+        } else {
+            (
+                Some(Self::record_bundle(
+                    device,
+                    format,
+                    &pipeline,
+                    &bind,
+                    &vertices,
+                    &indices,
+                    &instances[0],
+                    &batches,
+                    &lod_args[0],
+                    false,
+                    "far trees fallback",
+                )),
+                Some(Self::record_bundle(
+                    device,
+                    format,
+                    &pipeline,
+                    &reflected_bind,
+                    &vertices,
+                    &indices,
+                    &instances[1],
+                    &batches,
+                    &lod_args[1],
+                    false,
+                    "far trees reflected fallback",
+                )),
+            )
+        };
         eprintln!(
             "Uploaded {} tree placements in {} GPU LOD batches ({} textures, {}px atlas{} with foliage mips, {})",
             instance_count,
@@ -1685,17 +1802,66 @@ impl FarTrees {
             _lod_group_buffer: lod_group_buffer,
             rt_species: rt_species.into(),
             capacity,
-            last_resident_update: None,
+            last_resident_update: [None, None],
             lod_pipeline,
             lod_bind,
             lod_params,
+            lod_params_staging,
+            lod_params_stage_slot: 0,
             placements: placement_count,
             off_reason: trees.off_reason.clone(),
             lod_args,
             lod_args_reset,
+            lod_args_reset_buf,
             multi_draw: one_call,
+            bundle,
+            reflected_bundle,
         }
     }
+
+    fn record_bundle(
+        device: &wgpu::Device,
+        format: wgpu::TextureFormat,
+        pipeline: &wgpu::RenderPipeline,
+        bind: &wgpu::BindGroup,
+        vertices: &crate::mem_stats::TrackedGpuBuffer,
+        indices: &crate::mem_stats::TrackedGpuBuffer,
+        instances: &crate::mem_stats::TrackedGpuBuffer,
+        batches: &[Batch],
+        lod_args: &crate::mem_stats::TrackedGpuBuffer,
+        multi_draw_layout: bool,
+        label: &'static str,
+    ) -> wgpu::RenderBundle {
+        let color_formats = [Some(format)];
+        let mut encoder =
+            device.create_render_bundle_encoder(&wgpu::RenderBundleEncoderDescriptor {
+                label: Some(label),
+                color_formats: &color_formats,
+                depth_stencil: Some(wgpu::RenderBundleDepthStencil {
+                    format: wgpu::TextureFormat::Depth32Float,
+                    depth_read_only: false,
+                    stencil_read_only: true,
+                }),
+                sample_count: 1,
+                multiview: None,
+            });
+        encoder.set_pipeline(pipeline);
+        encoder.set_bind_group(0, bind, &[]);
+        encoder.set_vertex_buffer(0, vertices.slice(..));
+        encoder.set_index_buffer(indices.slice(..), wgpu::IndexFormat::Uint32);
+        let stride = std::mem::size_of::<Instance>() as u64;
+        for (index, batch) in batches.iter().enumerate() {
+            if multi_draw_layout {
+                encoder.set_vertex_buffer(1, instances.slice(..));
+            } else {
+                encoder
+                    .set_vertex_buffer(1, instances.slice(batch.instances.start as u64 * stride..));
+            }
+            encoder.draw_indexed_indirect(lod_args, index as u64 * DRAW_ARGS);
+        }
+        encoder.finish(&wgpu::RenderBundleDescriptor { label: Some(label) })
+    }
+
     /// Select every placement's LOD on the GPU.
     ///
     /// The CPU used to walk the whole placement table here — distance, LOD
@@ -1883,6 +2049,22 @@ impl FarTrees {
         out
     }
 
+    /// Re-evaluate the resident tree instances for a secondary view. Water
+    /// reflections and map views have their own frusta; reusing the main
+    /// camera's visible set would incorrectly omit trees that only those views
+    /// can see. The immutable placement/group buffers are reused.
+    pub fn update_resident_frustum(
+        &mut self,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        frustum: [[f32; 4]; 6],
+    ) {
+        let Some((camera, scale, bounds, _)) = self.last_resident_update[0] else {
+            return;
+        };
+        self.update_resident_lods(queue, encoder, camera, scale, bounds, frustum);
+    }
+
     pub fn update_resident_lods(
         &mut self,
         queue: &wgpu::Queue,
@@ -1890,12 +2072,27 @@ impl FarTrees {
         camera: [f32; 3],
         scale: f32,
         bounds: Option<[f32; 4]>,
+        frustum: [[f32; 4]; 6],
+    ) {
+        self.update_resident_lods_for_view(queue, encoder, camera, scale, bounds, frustum, false);
+    }
+
+    pub fn update_resident_lods_for_view(
+        &mut self,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        camera: [f32; 3],
+        scale: f32,
+        bounds: Option<[f32; 4]>,
+        frustum: [[f32; 4]; 6],
+        reflected: bool,
     ) {
         if self.placements == 0 {
             return;
         }
-        let key = (camera, scale, bounds);
-        if self.last_resident_update == Some(key) {
+        let slot = usize::from(reflected);
+        let key = (camera, scale, bounds, frustum);
+        if self.last_resident_update[slot] == Some(key) {
             return;
         }
         let params = LodParams {
@@ -1907,23 +2104,50 @@ impl FarTrees {
                 u32::from(bounds.is_some()),
                 0,
             ],
+            frustum,
         };
-        // Zero the per-batch instance counts, keep the static draw spans.
-        queue.write_buffer(&self.lod_args, 0, &self.lod_args_reset);
-        queue.write_buffer(&self.lod_params, 0, bytemuck::bytes_of(&params));
+        // Zero the per-batch instance counts and upload params in command order
+        // so multiple water passes sharing a slot can stay in one queue submit.
+        let lod_params_size = std::mem::size_of::<LodParams>() as u64;
+        let lod_params_stride = lod_params_size.next_multiple_of(256);
+        let stage_offset = (self.lod_params_stage_slot % 16) as u64 * lod_params_stride;
+        self.lod_params_stage_slot = self.lod_params_stage_slot.wrapping_add(1);
+        encoder.copy_buffer_to_buffer(
+            &self.lod_args_reset_buf,
+            0,
+            &self.lod_args[slot],
+            0,
+            self.lod_args_reset.len() as u64,
+        );
+        queue.write_buffer(
+            &self.lod_params_staging,
+            stage_offset,
+            bytemuck::bytes_of(&params),
+        );
+        encoder.copy_buffer_to_buffer(
+            &self.lod_params_staging,
+            stage_offset,
+            &self.lod_params[slot],
+            0,
+            lod_params_size,
+        );
         {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("tree lod selection"),
+                label: Some(if reflected {
+                    "tree lod selection reflected"
+                } else {
+                    "tree lod selection"
+                }),
                 timestamp_writes: None,
             });
             pass.set_pipeline(&self.lod_pipeline);
-            pass.set_bind_group(0, &self.lod_bind, &[]);
+            pass.set_bind_group(0, &self.lod_bind[slot], &[]);
             pass.dispatch_workgroups(self.placements.div_ceil(64), 1, 1);
         }
         // The caller records this before the first world draw in the same
-        // frame encoder. This keeps the compute-to-indirect dependency ordered
-        // while avoiding a standalone queue submission for tree LOD selection.
-        self.last_resident_update = Some(key);
+        // frame encoder. Separate slots for main and reflection allow both
+        // views to share one queue submission without aliasing.
+        self.last_resident_update[slot] = Some(key);
     }
     /// CPU LOD packing, kept for the checks that place one tree at a distance.
     ///
@@ -1980,11 +2204,14 @@ impl FarTrees {
                 }
             }
         }
-        queue.write_buffer(&self.instances, 0, bytemuck::cast_slice(&staging));
-        queue.write_buffer(&self.lod_args, 0, &args);
+        queue.write_buffer(&self.instances[0], 0, bytemuck::cast_slice(&staging));
+        queue.write_buffer(&self.lod_args[0], 0, &args);
     }
     pub fn residency_stats(&self) -> (usize, u64) {
-        (self.capacity, self.instances.size())
+        (
+            self.capacity,
+            self.instances[0].size() + self.instances[1].size(),
+        )
     }
     /// Why no trees are drawn, when there are none and there ought to be.
     ///
@@ -2013,7 +2240,7 @@ impl FarTrees {
     /// against `tree_lod::select` directly instead of inferring it from pixels.
     #[allow(dead_code)]
     pub fn lod_instance_counts(&self, device: &wgpu::Device, queue: &wgpu::Queue) -> Vec<u32> {
-        let bytes = self.read_back(device, queue, &self.lod_args, 0, self.lod_args.size());
+        let bytes = self.read_back(device, queue, &self.lod_args[0], 0, self.lod_args[0].size());
         bytes
             .chunks_exact(DRAW_ARGS as usize)
             .map(|record| u32::from_ne_bytes([record[4], record[5], record[6], record[7]]))
@@ -2037,7 +2264,7 @@ impl FarTrees {
         let bytes = self.read_back(
             device,
             queue,
-            &self.instances,
+            &self.instances[0],
             (start + slot as u64) * size,
             size,
         );
@@ -2070,9 +2297,17 @@ impl FarTrees {
         slice.map_async(wgpu::MapMode::Read, move |result| {
             tx.send(result).unwrap();
         });
-        device.poll(wgpu::Maintain::Wait);
+        device
+            .poll(wgpu::PollType::Wait {
+                submission_index: None,
+                timeout: None,
+            })
+            .unwrap();
         rx.recv().unwrap().unwrap();
-        let bytes = slice.get_mapped_range().to_vec();
+        let bytes = slice
+            .get_mapped_range()
+            .expect("mapped buffer range")
+            .to_vec();
         read.unmap();
         bytes
     }
@@ -2080,37 +2315,67 @@ impl FarTrees {
         if self.batches.is_empty() {
             return;
         }
-        p.set_pipeline(&self.pipeline);
-        p.set_bind_group(
-            0,
-            if reflected {
-                &self.reflected_bind
-            } else {
-                &self.bind
-            },
-            &[],
-        );
-        p.set_vertex_buffer(0, self.vertices.slice(..));
-        p.set_index_buffer(self.indices.slice(..), wgpu::IndexFormat::Uint32);
-        // The counts come from the LOD pass, so the CPU never learns what is
-        // visible: every batch is one record in a single indirect buffer, and an
-        // empty level is a record with a zero instance count.
-        if self.multi_draw && !self.batches.is_empty() {
-            // The instance buffer is bound once; each record's `first_instance`
-            // picks that batch's slice, so the whole forest is one call.
-            p.set_vertex_buffer(1, self.instances.slice(..));
-            p.multi_draw_indexed_indirect(&self.lod_args, 0, self.batches.len() as u32);
+        if self.multi_draw {
+            p.set_pipeline(&self.pipeline);
+            p.set_bind_group(
+                0,
+                if reflected {
+                    &self.reflected_bind
+                } else {
+                    &self.bind
+                },
+                &[],
+            );
+            p.set_vertex_buffer(0, self.vertices.slice(..));
+            p.set_index_buffer(self.indices.slice(..), wgpu::IndexFormat::Uint32);
+            let slot = usize::from(reflected);
+            p.set_vertex_buffer(1, self.instances[slot].slice(..));
+            p.multi_draw_indexed_indirect(&self.lod_args[slot], 0, self.batches.len() as u32);
         } else {
-            let stride = std::mem::size_of::<Instance>() as u64;
-            for (index, batch) in self.batches.iter().enumerate() {
-                p.set_vertex_buffer(
-                    1,
-                    self.instances
-                        .slice(batch.instances.start as u64 * stride..),
-                );
-                p.draw_indexed_indirect(&self.lod_args, index as u64 * DRAW_ARGS);
+            let bundle = if reflected {
+                self.reflected_bundle.as_ref()
+            } else {
+                self.bundle.as_ref()
+            };
+            if let Some(bundle) = bundle {
+                p.execute_bundles(std::iter::once(bundle));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tree_frustum_tests {
+    use super::tree_in_frustum;
+
+    #[test]
+    fn frustum_rejects_only_trees_wholly_outside_a_plane() {
+        let planes = [
+            [1., 0., 0., 10.],
+            [-1., 0., 0., 10.],
+            [0., 1., 0., 10.],
+            [0., -1., 0., 10.],
+            [0., 0., 1., 10.],
+            [0., 0., -1., 10.],
+        ];
+        assert!(tree_in_frustum(&planes, [0., 0., 0.], 12.));
+        // Radius is 1.5 * height: x=-29 is fully outside; x=-28 is tangent.
+        assert!(!tree_in_frustum(&planes, [-29., 0., 0.], 12.));
+        assert!(tree_in_frustum(&planes, [-28., 0., 0.], 12.));
+    }
+
+    #[test]
+    fn frustum_test_handles_non_unit_planes() {
+        let planes = [
+            [2., 0., 0., 20.],
+            [-2., 0., 0., 20.],
+            [0., 2., 0., 20.],
+            [0., -2., 0., 20.],
+            [0., 0., 2., 20.],
+            [0., 0., -2., 20.],
+        ];
+        assert!(!tree_in_frustum(&planes, [-30., 0., 0.], 4.));
+        assert!(tree_in_frustum(&planes, [-12., 0., 0.], 4.));
     }
 }
 

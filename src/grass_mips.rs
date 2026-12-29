@@ -161,14 +161,14 @@ pub fn upload(
     }
     let rows = (pixels.len() / (side * 4)).clamp(1, side);
     queue.write_texture(
-        wgpu::ImageCopyTexture {
+        wgpu::TexelCopyTextureInfo {
             texture: atlas,
             mip_level: 0,
             origin: wgpu::Origin3d::ZERO,
             aspect: wgpu::TextureAspect::All,
         },
         &pixels[..rows * side * 4],
-        wgpu::ImageDataLayout {
+        wgpu::TexelCopyBufferLayout {
             offset: 0,
             bytes_per_row: Some((side * 4) as u32),
             rows_per_image: Some(rows as u32),
@@ -181,7 +181,7 @@ pub fn upload(
     );
     for t in tiles {
         queue.write_texture(
-            wgpu::ImageCopyTexture {
+            wgpu::TexelCopyTextureInfo {
                 texture: atlas,
                 mip_level: t.level,
                 origin: wgpu::Origin3d {
@@ -192,7 +192,7 @@ pub fn upload(
                 aspect: wgpu::TextureAspect::All,
             },
             &t.pixels,
-            wgpu::ImageDataLayout {
+            wgpu::TexelCopyBufferLayout {
                 offset: 0,
                 bytes_per_row: Some(t.width * 4),
                 rows_per_image: Some(t.height),

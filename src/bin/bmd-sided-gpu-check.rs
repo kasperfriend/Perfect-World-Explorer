@@ -25,14 +25,14 @@ const CASES: [(f32, f32, u8); 6] = [
 fn main() {
     let inst = wgpu::Instance::default();
     let adapter = pollster::block_on(inst.request_adapter(&Default::default())).expect("adapter");
-    let (d, q) = pollster::block_on(adapter.request_device(
-        &wgpu::DeviceDescriptor {
-            label: None,
-            required_features: wgpu::Features::empty(),
-            required_limits: wgpu::Limits::downlevel_defaults(),
-        },
-        None,
-    ))
+    let (d, q) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+        label: None,
+        required_features: wgpu::Features::empty(),
+        required_limits: wgpu::Limits::downlevel_defaults(),
+        experimental_features: wgpu::ExperimentalFeatures::disabled(),
+        memory_hints: wgpu::MemoryHints::Performance,
+        trace: wgpu::Trace::Off,
+    }))
     .unwrap();
     let source = include_str!("../gpu.rs")
         .split("const SHADER: &str = r#\"")
@@ -83,12 +83,13 @@ fn main() {
         layout: None,
         vertex: wgpu::VertexState {
             module: &module,
-            entry_point: "test_vs",
+            entry_point: Some("test_vs"),
             buffers: &[],
+            compilation_options: Default::default(),
         },
         fragment: Some(wgpu::FragmentState {
             module: &module,
-            entry_point: "fs",
+            entry_point: Some("fs"),
             // The production `scenery_pipeline` is unblended: baked scenery is
             // an alpha-test cutout, not a SRCALPHA blend (see gpu.rs). A blend
             // here let transparent texels write depth and broke the water pass
@@ -98,11 +99,13 @@ fn main() {
                 blend: None,
                 write_mask: wgpu::ColorWrites::ALL,
             })],
+            compilation_options: Default::default(),
         }),
         primitive: Default::default(),
         depth_stencil: None,
         multisample: Default::default(),
-        multiview: None,
+        multiview_mask: None,
+        cache: None,
     });
     let atlas = d.create_texture(&wgpu::TextureDescriptor {
         label: None,
@@ -141,7 +144,7 @@ fn main() {
         q.write_texture(
             atlas.as_image_copy(),
             &[255, 255, 255, alpha],
-            wgpu::ImageDataLayout {
+            wgpu::TexelCopyBufferLayout {
                 offset: 0,
                 bytes_per_row: Some(4),
                 rows_per_image: Some(1),
@@ -198,10 +201,12 @@ fn main() {
                         load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
                         store: wgpu::StoreOp::Store,
                     },
+                    depth_slice: None,
                 })],
                 depth_stencil_attachment: None,
                 timestamp_writes: None,
                 occlusion_query_set: None,
+                multiview_mask: None,
             });
             pass.set_pipeline(&pipeline);
             pass.set_bind_group(0, &bind, &[]);
@@ -209,9 +214,9 @@ fn main() {
         }
         enc.copy_texture_to_buffer(
             target.as_image_copy(),
-            wgpu::ImageCopyBuffer {
+            wgpu::TexelCopyBufferInfo {
                 buffer: &read,
-                layout: wgpu::ImageDataLayout {
+                layout: wgpu::TexelCopyBufferLayout {
                     offset: 0,
                     bytes_per_row: Some(512),
                     rows_per_image: Some(16),
@@ -223,9 +228,13 @@ fn main() {
         let slice = read.slice(..);
         let (tx, rx) = std::sync::mpsc::channel();
         slice.map_async(wgpu::MapMode::Read, move |r| tx.send(r).unwrap());
-        d.poll(wgpu::Maintain::Wait);
+        d.poll(wgpu::PollType::Wait {
+            submission_index: None,
+            timeout: None,
+        })
+        .unwrap();
         rx.recv().unwrap().unwrap();
-        let bytes = slice.get_mapped_range();
+        let bytes = slice.get_mapped_range().expect("mapped buffer range");
         let reds: Vec<u8> = (0..6).map(|i| bytes[(8 * 128 + i * 16 + 8) * 4]).collect();
         let pixels: Vec<bool> = reds.iter().map(|&red| red > 200).collect();
         if alpha == 255 {

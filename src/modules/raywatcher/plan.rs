@@ -300,6 +300,18 @@ impl Default for Effects {
 }
 
 impl Effects {
+    /// Empty core-ray set used when only independent volumetric effects are enabled.
+    pub const NONE: Self = Self {
+        shadows: false,
+        lighting: false,
+        reflections: false,
+        ambient_occlusion: false,
+        global_illumination: false,
+        contact_shadows: false,
+        moonlit_night: false,
+        twilight_sky: false,
+    };
+
     /// Number of enabled effects, for the plan's summary.
     pub fn count(&self) -> usize {
         [
@@ -376,7 +388,7 @@ pub struct Settings {
     pub canopy_sun_quality: super::canopy::ShaftQuality,
     /// Trace the bluish moon shaft map at night (every second frame).
     pub canopy_moon_shafts: bool,
-    /// Fog density slider in thousandths: 1.0 means an extinction coefficient of 0.001.
+    /// Fog density slider: 1.0 means an extinction coefficient of 0.0015 per world unit.
     pub canopy_fog_density: f32,
     /// World-space ceiling at which the fog density fades out.
     pub canopy_fog_top_height: f32,
@@ -385,10 +397,30 @@ pub struct Settings {
     pub canopy_fog_distance: f32,
     /// Minimum camera-to-sample distance before volumetric fog begins.
     pub canopy_fog_start_distance: f32,
+    /// Strength of the low-altitude mist band, independently from general fog.
+    pub canopy_fog_lowland: f32,
+    /// Strength of distance-only atmospheric perspective haze.
+    pub canopy_fog_haze: f32,
+    /// Strength of spatially localized, sunlit fog pockets.
+    pub canopy_fog_pockets: f32,
     /// Exponent applied to shaft-map visibility; higher values sharpen occlusion.
     pub canopy_shaft_strength: f32,
-    /// Full-resolution pixels per fog texel (1 = full, 2 = half, 4 = quarter, 8 = eighth).
+    /// Full-resolution pixels per fog texel (1 = full, 2 = half, 4 = quarter, 8 = eighth); default is 2.
     pub canopy_resolution_scale: u32,
+    /// Independent volumetric god rays, separate from canopy fog (enabled by default).
+    pub godrays_enabled: bool,
+    /// Additive HDR radiance multiplier (0..=4).
+    pub godrays_intensity: f32,
+    /// Independent volumetric medium extinction coefficient.
+    pub godrays_medium_density: f32,
+    /// Vertical scale over which the god-ray medium density rises.
+    pub godrays_medium_height: f32,
+    /// World-space maximum integration distance (256..=4096).
+    pub godrays_max_distance: f32,
+    /// Independent quality tier; selects render scale and 16/24/32 march steps.
+    pub godrays_quality: super::godrays::GodRayQuality,
+    /// Permit moonlight scattering when the moon is above the horizon.
+    pub godrays_moon_enabled: bool,
 }
 
 /// Convert a camera-light warmness slider value (`-1.0` hot red .. `0.0` white .. `+1.0` cold blue)
@@ -441,8 +473,18 @@ impl Default for Settings {
             canopy_fog_top_height: 420.0,
             canopy_fog_distance: DEFAULT_CANOPY_FOG_DISTANCE,
             canopy_fog_start_distance: 0.0,
+            canopy_fog_lowland: 0.65,
+            canopy_fog_haze: 0.55,
+            canopy_fog_pockets: 0.35,
             canopy_shaft_strength: 1.0,
-            canopy_resolution_scale: 4,
+            canopy_resolution_scale: 2,
+            godrays_enabled: true,
+            godrays_intensity: 1.0,
+            godrays_medium_density: 0.00042,
+            godrays_medium_height: 768.0,
+            godrays_max_distance: 2048.0,
+            godrays_quality: super::godrays::GodRayQuality::Medium,
+            godrays_moon_enabled: true,
         }
     }
 }
@@ -493,17 +535,43 @@ impl Settings {
             CANOPY_FOG_START_DISTANCE_RANGE.0,
             CANOPY_FOG_START_DISTANCE_RANGE.1,
         );
+        self.canopy_fog_lowland = finite_or(self.canopy_fog_lowland, 0.65).clamp(0.0, 2.0);
+        self.canopy_fog_haze = finite_or(self.canopy_fog_haze, 0.55).clamp(0.0, 2.0);
+        self.canopy_fog_pockets = finite_or(self.canopy_fog_pockets, 0.35).clamp(0.0, 2.0);
         self.canopy_shaft_strength = finite_or(self.canopy_shaft_strength, 1.0).clamp(0.0, 8.0);
         if !matches!(self.canopy_resolution_scale, 1 | 2 | 4 | 8) {
-            self.canopy_resolution_scale = 4;
+            self.canopy_resolution_scale = 2;
         }
+        self.godrays_intensity = finite_or(self.godrays_intensity, 1.0).clamp(0.0, 4.0);
+        self.godrays_medium_density =
+            finite_or(self.godrays_medium_density, 0.00042).clamp(0.0, 0.002);
+        self.godrays_medium_height =
+            finite_or(self.godrays_medium_height, 768.0).clamp(128.0, 2048.0);
+        self.godrays_max_distance =
+            finite_or(self.godrays_max_distance, 2048.0).clamp(256.0, 4096.0);
     }
 
-    /// True when this configuration replaces at least one original effect, i.e.
-    /// when the renderer must draw the ray-traced world instead of the raster
-    /// one.
+    /// Canopy fog needs non-zero extinction and a positive integration distance.
+    pub fn canopy_fog_active(&self) -> bool {
+        self.canopy_fog_enabled
+            && self.canopy_fog_density > 0.0
+            && self.canopy_fog_distance > 0.0
+            && self.canopy_fog_start_distance < self.canopy_fog_distance
+    }
+
+    /// God rays need both a non-zero medium and non-zero output intensity.
+    pub fn godrays_active(&self) -> bool {
+        self.godrays_enabled && self.godrays_intensity > 0.0 && self.godrays_medium_density > 0.0
+    }
+
+    pub fn volumetrics_active(&self) -> bool {
+        self.canopy_fog_active() || self.godrays_active()
+    }
+
+    /// True when this configuration enables core ray effects or an effective
+    /// volumetric effect inside Raywatcher.
     pub fn replaces_effects(&self) -> bool {
-        self.mode.enabled() && self.effects.count() > 0
+        self.mode.enabled() && (self.effects.count() > 0 || self.volumetrics_active())
     }
 }
 
@@ -597,21 +665,36 @@ impl Plan {
         hardware_rays: bool,
         reconstruction_available: impl Fn(RayReconstruction) -> bool,
     ) -> Plan {
-        if !settings.replaces_effects() {
+        // Every Raywatcher layer, including canopy fog and independent god
+        // rays, requires the selected Software/Hardware mode. Mode Off must
+        // leave the renderer completely untouched.
+        if !settings.mode.enabled() {
+            return Plan::OFF;
+        }
+        let core_effects = settings.effects;
+        let has_core_effects = core_effects.count() > 0;
+        let has_volumetrics = settings.volumetrics_active();
+        if !has_core_effects && !has_volumetrics {
             return Plan::OFF;
         }
         if settings.mode == RayTracingMode::Hardware && !hardware_rays {
-            // The caller falls back to Software before it gets here, but a plan
-            // must never promise a path the adapter cannot run.
             return Plan::OFF;
         }
         let render = (render.0.max(1), render.1.max(1));
-        let budget = match settings.mode {
-            RayTracingMode::Hardware => Self::HARDWARE_GRID_BUDGET,
-            _ => Self::SOFTWARE_GRID_BUDGET,
+        let budget = if !has_core_effects {
+            Self::SOFTWARE_GRID_BUDGET
+        } else {
+            match settings.mode {
+                RayTracingMode::Hardware => Self::HARDWARE_GRID_BUDGET,
+                _ => Self::SOFTWARE_GRID_BUDGET,
+            }
         };
         let ray_scale = grid_scale(render, budget, settings.samples);
-        let mut reconstruction = settings.reconstruction;
+        let mut reconstruction = if !has_core_effects {
+            RayReconstruction::Off
+        } else {
+            settings.reconstruction
+        };
         if reconstruction != RayReconstruction::Off && !reconstruction_available(reconstruction) {
             reconstruction = RayReconstruction::Off;
         }
@@ -621,11 +704,11 @@ impl Plan {
             samples: settings.samples,
             bounces: settings.bounces,
             denoise_iterations: settings.denoise_iterations,
-            effects: settings.effects,
+            effects: core_effects,
             reconstruction,
             grid: ((render.0 / ray_scale).max(1), (render.1 / ray_scale).max(1)),
             render,
-            replace_raster: settings.replace_raster,
+            replace_raster: has_core_effects && settings.replace_raster,
             point_light_shadows: settings.point_light_shadows,
             debug_view: settings.debug_view,
         }
@@ -639,6 +722,17 @@ impl Plan {
 /// finest one that fits. When even the coarsest grid is still over budget (a
 /// pathological budget, never the shipped constants) the coarsest legal scale is
 /// returned so the caller still allocates something.
+/// Hardware transport can skip the CPU BVH only when no volumetric layer
+/// needs the shared compute visibility maps, or when DXR has already failed
+/// and Software fallback must rebuild that BVH.
+pub fn should_skip_cpu_bvh_for_hardware(
+    hardware_mode: bool,
+    hardware_failed: bool,
+    volumetrics_active: bool,
+) -> bool {
+    hardware_mode && !hardware_failed && !volumetrics_active
+}
+
 pub fn grid_scale(render: (u32, u32), budget: u64, samples: u32) -> u32 {
     let samples = samples.max(1) as u64;
     let cost = |scale: u32| {
@@ -729,12 +823,18 @@ mod tests {
     }
 
     #[test]
-    fn off_is_the_shipped_default_and_means_nothing_changes() {
-        let s = settings();
-        assert_eq!(s.mode, RayTracingMode::Off);
-        assert!(!s.replaces_effects());
-        let plan = Plan::decide(&s, (1920, 1080), true, |_| true);
-        assert_eq!(plan, Plan::OFF);
+    fn off_mode_disables_all_raywatcher_volumetrics() {
+        let mut s = settings();
+        s.mode = RayTracingMode::Off;
+        s.effects = Effects::NONE;
+        s.canopy_fog_enabled = true;
+        s.godrays_enabled = true;
+        assert!(s.volumetrics_active());
+        assert_eq!(
+            Plan::decide(&s, (1920, 1080), true, |_| true),
+            Plan::OFF,
+            "Mode Off must disable even checked volumetric effects"
+        );
     }
 
     #[test]
@@ -754,6 +854,7 @@ mod tests {
             moonlit_night: false,
             twilight_sky: false,
         };
+        s.godrays_enabled = false;
         assert!(!s.replaces_effects());
         assert_eq!(
             Plan::decide(&s, (1280, 720), false, |_| true),
@@ -784,6 +885,91 @@ mod tests {
             assert!(plan.trace);
             assert_eq!(plan.effects.count(), 1);
         }
+    }
+
+    #[test]
+    fn zero_strength_volumetrics_do_not_schedule_empty_work() {
+        let mut s = settings();
+        s.mode = RayTracingMode::Software;
+        s.effects = Effects::NONE;
+        s.canopy_fog_enabled = true;
+        s.canopy_fog_density = 0.0;
+        s.canopy_fog_distance = 0.0;
+        s.godrays_enabled = true;
+        s.godrays_intensity = 0.0;
+        assert!(!s.volumetrics_active());
+        assert!(!s.replaces_effects());
+        assert_eq!(Plan::decide(&s, (1920, 1080), false, |_| true), Plan::OFF);
+        s.godrays_enabled = false;
+        s.canopy_fog_density = 1.0;
+        assert!(
+            !s.canopy_fog_active(),
+            "zero fog distance cannot produce fog"
+        );
+        s.canopy_fog_distance = 1024.0;
+        s.canopy_fog_start_distance = 1024.0;
+        assert!(
+            !s.canopy_fog_active(),
+            "fog start at the far limit leaves no integration range"
+        );
+        s.canopy_fog_start_distance = 0.0;
+        assert!(s.canopy_fog_active());
+        s.godrays_enabled = true;
+        s.godrays_intensity = 1.0;
+        assert!(s.godrays_active());
+        assert!(s.volumetrics_active());
+    }
+
+    #[test]
+    fn godrays_are_enabled_by_default_but_still_obey_the_raywatcher_mode() {
+        let mut s = Settings::default();
+        assert!(s.godrays_enabled);
+        assert!(s.godrays_active());
+        assert!(!s.replaces_effects(), "Ray Tracing Mode defaults to Off");
+        s.mode = RayTracingMode::Software;
+        assert!(
+            s.replaces_effects(),
+            "the default god-ray layer is schedulable when Raywatcher is enabled"
+        );
+    }
+
+    #[test]
+    fn disabled_volumetrics_do_not_run_when_raywatcher_mode_is_off() {
+        let mut s = settings();
+        s.mode = RayTracingMode::Off;
+        s.effects = Effects::NONE;
+        s.canopy_fog_enabled = false;
+        s.godrays_enabled = false;
+        assert!(!s.replaces_effects());
+        assert!(!s.volumetrics_active());
+        assert_eq!(Plan::decide(&s, (1920, 1080), false, |_| true), Plan::OFF);
+    }
+
+    #[test]
+    fn volumetrics_run_inside_software_raywatcher_without_core_effects() {
+        let mut s = settings();
+        s.mode = RayTracingMode::Software;
+        s.effects = Effects::NONE;
+        s.canopy_fog_enabled = true;
+        s.godrays_enabled = true;
+        assert!(s.replaces_effects());
+        let plan = Plan::decide(&s, (1920, 1080), false, |_| true);
+        assert!(plan.trace);
+        assert_eq!(plan.effects.count(), 0);
+        assert_eq!(plan.ray_scale, 2);
+        assert!(!plan.replace_raster);
+        assert_eq!(plan.reconstruction, RayReconstruction::Off);
+    }
+
+    #[test]
+    fn hardware_volumetrics_require_hardware_ray_queries() {
+        let mut s = settings();
+        s.mode = RayTracingMode::Hardware;
+        s.effects = Effects::NONE;
+        s.canopy_fog_enabled = true;
+        s.godrays_enabled = true;
+        assert_eq!(Plan::decide(&s, (1920, 1080), false, |_| true), Plan::OFF);
+        assert!(Plan::decide(&s, (1920, 1080), true, |_| true).trace);
     }
 
     #[test]
@@ -818,6 +1004,14 @@ mod tests {
         let plan = Plan::decide(&s, (1920, 1080), true, |_| true);
         assert_eq!(plan.ray_scale, 1, "Hardware traces full 1080p");
         assert_eq!(plan.grid, (1920, 1080));
+    }
+
+    #[test]
+    fn hardware_keeps_cpu_bvh_for_shared_volumetric_visibility() {
+        assert!(!should_skip_cpu_bvh_for_hardware(true, false, true));
+        assert!(should_skip_cpu_bvh_for_hardware(true, false, false));
+        assert!(!should_skip_cpu_bvh_for_hardware(true, true, false));
+        assert!(!should_skip_cpu_bvh_for_hardware(false, false, false));
     }
 
     #[test]

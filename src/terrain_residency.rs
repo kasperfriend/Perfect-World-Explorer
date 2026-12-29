@@ -22,13 +22,110 @@
 use crate::gpu::Vertex;
 use glam::{Mat4, Vec3};
 
+type StitchTask = Box<dyn FnOnce() + Send + 'static>;
+
+struct StitchQueue {
+    tasks: std::collections::VecDeque<StitchTask>,
+    capacity: usize,
+}
+
+/// Process-wide workers for terrain block stitching. Camera-window updates
+/// submit small owned jobs to these workers instead of creating and joining a
+/// fresh set of OS threads on every crossing.
+struct StitchPool {
+    shared: std::sync::Arc<(
+        std::sync::Mutex<StitchQueue>,
+        std::sync::Condvar,
+        std::sync::Condvar,
+    )>,
+}
+
+impl StitchPool {
+    fn global() -> &'static Self {
+        static POOL: std::sync::OnceLock<StitchPool> = std::sync::OnceLock::new();
+        POOL.get_or_init(Self::new)
+    }
+
+    fn new() -> Self {
+        let workers = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .saturating_sub(1)
+            .clamp(1, 16);
+        let shared = std::sync::Arc::new((
+            std::sync::Mutex::new(StitchQueue {
+                tasks: std::collections::VecDeque::new(),
+                capacity: workers * 2,
+            }),
+            std::sync::Condvar::new(),
+            std::sync::Condvar::new(),
+        ));
+
+        let mut started = 0usize;
+        for worker in 0..workers {
+            let worker_shared = std::sync::Arc::clone(&shared);
+            let result = std::thread::Builder::new()
+                .name(format!("pwe-terrain-stitch-{worker}"))
+                .spawn(move || loop {
+                    let task = {
+                        let (queue, ready, space) = &*worker_shared;
+                        let mut queue = queue.lock().unwrap_or_else(|error| error.into_inner());
+                        while queue.tasks.is_empty() {
+                            queue = ready.wait(queue).unwrap_or_else(|error| error.into_inner());
+                        }
+                        let task = queue.tasks.pop_front().expect("ready queue was non-empty");
+                        space.notify_one();
+                        task
+                    };
+                    task();
+                });
+            if result.is_ok() {
+                started += 1;
+            } else {
+                break;
+            }
+        }
+
+        // A process that cannot create even one worker cannot use the pooled
+        // path. Keep this invariant explicit rather than silently deadlocking.
+        assert!(started > 0, "could not start a terrain stitching worker");
+        Self { shared }
+    }
+
+    fn submit(&self, task: StitchTask) {
+        let (queue, ready, space) = &*self.shared;
+        let mut queue = queue.lock().unwrap_or_else(|error| error.into_inner());
+        while queue.tasks.len() >= queue.capacity {
+            queue = space.wait(queue).unwrap_or_else(|error| error.into_inner());
+        }
+        queue.tasks.push_back(task);
+        ready.notify_one();
+    }
+}
+
+fn stitch_panic_message(payload: Box<dyn std::any::Any + Send>) -> String {
+    payload
+        .downcast_ref::<String>()
+        .cloned()
+        .or_else(|| {
+            payload
+                .downcast_ref::<&str>()
+                .map(|message| (*message).to_string())
+        })
+        .unwrap_or_else(|| "unknown panic in terrain stitching worker".to_string())
+}
+
 /// One resident block: the geometry built for its level plus the bounds the
 /// per-view visibility test needs.
 pub struct Block {
     level: u8,
     cases: [u8; 4],
-    vertices: Vec<Vertex>,
+    vertices: std::sync::Arc<[Vertex]>,
     indices: std::sync::Arc<[u32]>,
+    /// Computed once when geometry enters residency; reused for GPU slot updates.
+    fingerprint: u64,
+    /// Largest local index, validated once when the block is inserted.
+    max_index: u32,
     /// World-space `[x0, y0, z0, x1, y1, z1]` of the block surface.
     bounds: [f32; 6],
 }
@@ -45,6 +142,8 @@ pub struct Census {
     pub evicted: usize,
     /// Resident blocks re-meshed because their level or stitching changed.
     pub remeshed: usize,
+    /// Previously built level/stitch variants restored without rebuilding geometry.
+    pub reused: usize,
     /// Triangles held by the resident blocks.
     pub triangles: u32,
 }
@@ -55,21 +154,53 @@ pub struct Span {
     /// Block coordinates, kept for diagnostics and the tests.
     #[allow(dead_code)]
     pub block: (usize, usize),
-    /// Index-buffer range of this block's triangles.
+    /// Index-buffer range of this block's triangles in the assembled CPU mesh.
+    /// The renderer rewrites this to the stable GPU-arena slot before drawing.
     pub start: u32,
     pub count: u32,
+    /// Vertex range of this block in the assembled CPU mesh, used only while
+    /// populating or refreshing its persistent GPU arena slot.
+    pub vertex_start: u32,
+    pub vertex_count: u32,
+    pub bounds: [f32; 6],
+}
+
+/// Lightweight row-major snapshots for the renderer. Geometry stays shared
+/// with the residency cache instead of being copied into temporary mesh arrays.
+#[derive(Clone)]
+pub struct BlockSnapshot {
+    pub block: (usize, usize),
+    pub fingerprint: u64,
+    pub max_index: u32,
+    pub vertices: std::sync::Arc<[Vertex]>,
+    pub indices: std::sync::Arc<[u32]>,
     pub bounds: [f32; 6],
 }
 
 /// Resident block geometry, owned across rebuilds so that entering blocks are
 /// the only ones meshed and evicted blocks release their vertices.
+type VariantKey = ((usize, usize), u8, [u8; 4]);
+
+/// Keep recently used detail/stitch variants for quick LOD-boundary re-entry.
+const MAX_VARIANT_CACHE_ENTRIES: usize = 512;
+const MAX_VARIANT_CACHE_BYTES: usize = 64 * 1024 * 1024;
+
 #[derive(Default)]
 pub struct Residency {
-    blocks: std::collections::HashMap<(usize, usize), Block>,
-    // Maintained as blocks enter, change mesh, and leave the window. Computing
-    // this diagnostic by walking the entire resident HashMap after every
-    // crossing added a second O(resident blocks) pass to terrain rebuilds.
+    blocks: ahash::AHashMap<(usize, usize), Block>,
+    variants: ahash::AHashMap<VariantKey, Block>,
+    variant_order: std::collections::VecDeque<VariantKey>,
+    variant_bytes: usize,
+    // Maintained incrementally so the diagnostic is O(1) between rebuilds.
     triangles: u32,
+}
+
+fn geometry_fingerprint(vertices: &[Vertex], indices: &[u32]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = ahash::AHasher::default();
+    bytemuck::cast_slice::<Vertex, u8>(vertices).hash(&mut hasher);
+    indices.hash(&mut hasher);
+    hasher.finish()
 }
 
 impl Residency {
@@ -84,6 +215,54 @@ impl Residency {
         self.triangles
     }
 
+    fn block_variant_bytes(block: &Block) -> usize {
+        std::mem::size_of_val(block.vertices.as_ref())
+            .saturating_add(std::mem::size_of_val(block.indices.as_ref()))
+    }
+
+    fn cache_variant(&mut self, key: (usize, usize), block: Block) {
+        let variant = (key, block.level, block.cases);
+        if let Some(previous) = self.variants.remove(&variant) {
+            self.variant_bytes = self
+                .variant_bytes
+                .saturating_sub(Self::block_variant_bytes(&previous));
+            self.variant_order.retain(|entry| *entry != variant);
+        }
+        self.variant_bytes = self
+            .variant_bytes
+            .saturating_add(Self::block_variant_bytes(&block));
+        self.variants.insert(variant, block);
+        self.variant_order.push_back(variant);
+        while self.variants.len() > MAX_VARIANT_CACHE_ENTRIES
+            || self.variant_bytes > MAX_VARIANT_CACHE_BYTES
+        {
+            let Some(oldest) = self.variant_order.pop_front() else {
+                break;
+            };
+            if let Some(previous) = self.variants.remove(&oldest) {
+                self.variant_bytes = self
+                    .variant_bytes
+                    .saturating_sub(Self::block_variant_bytes(&previous));
+            }
+        }
+    }
+
+    fn take_cached_variant(
+        &mut self,
+        key: (usize, usize),
+        level: u8,
+        cases: [u8; 4],
+    ) -> Option<Block> {
+        let variant = (key, level, cases);
+        let block = self.variants.remove(&variant)?;
+        self.variant_order.retain(|entry| *entry != variant);
+        self.variant_bytes = self
+            .variant_bytes
+            .saturating_sub(Self::block_variant_bytes(&block));
+        Some(block)
+    }
+
+    /// Remove active geometry but retain its exact LOD/stitch variant.
     fn remove_block(&mut self, key: (usize, usize)) -> bool {
         let Some(block) = self.blocks.remove(&key) else {
             return false;
@@ -91,10 +270,17 @@ impl Residency {
         self.triangles = self
             .triangles
             .saturating_sub((block.indices.len() / 3) as u32);
+        self.cache_variant(key, block);
         true
     }
 
-    fn insert_block(&mut self, key: (usize, usize), block: Block) {
+    fn insert_block(&mut self, key: (usize, usize), mut block: Block) {
+        // Worker-built geometry has no fingerprint yet. Cached blocks retain
+        // their validated hash/index bounds and can be restored without a scan.
+        if block.fingerprint == 0 {
+            block.fingerprint = geometry_fingerprint(&block.vertices, &block.indices);
+            block.max_index = block.indices.iter().copied().max().unwrap_or(0);
+        }
         let new_triangles = (block.indices.len() / 3) as u32;
         if let Some(previous) = self.blocks.insert(key, block) {
             self.triangles = self
@@ -135,48 +321,62 @@ impl Residency {
         I: Into<std::sync::Arc<[u32]>>,
     {
         let mut census = Census::default();
-        // Eviction first: the client's loader drops the slots the window left.
-        let before = self.blocks.len();
-        let mut evicted_triangles = 0u32;
-        self.blocks.retain(|&(x, y), block| {
-            let keep = window.contains(x, y);
-            if !keep {
-                evicted_triangles =
-                    evicted_triangles.saturating_add((block.indices.len() / 3) as u32);
-            }
-            keep
-        });
-        self.triangles = self.triangles.saturating_sub(evicted_triangles);
-        census.evicted = before - self.blocks.len();
+        // Keep recently evicted blocks as bounded LOD variants so a quick
+        // camera return can restore their geometry without rebuilding.
+        let outside: Vec<_> = self
+            .blocks
+            .keys()
+            .filter(|&&(x, y)| !window.contains(x, y))
+            .copied()
+            .collect();
+        for key in outside {
+            census.evicted += usize::from(self.remove_block(key));
+        }
         for y in window.y0..window.y1 {
             for x in window.x0..window.x1 {
+                let key = (x, y);
                 let (level, cases) = state_of(x, y);
                 if level == 0 {
                     // No mesh for this block (`block+0x70 == 0`).
-                    census.evicted += usize::from(self.remove_block((x, y)));
+                    census.evicted += usize::from(self.remove_block(key));
                     continue;
                 }
-                let stale = match self.blocks.get(&(x, y)) {
+                let stale = match self.blocks.get(&key) {
                     Some(block) => block.level != level || block.cases != cases,
                     None => true,
                 };
                 if !stale {
                     continue;
                 }
+                if let Some(cached) = self.take_cached_variant(key, level, cases) {
+                    if self.blocks.contains_key(&key) {
+                        self.remove_block(key);
+                    }
+                    self.insert_block(key, cached);
+                    census.reused += 1;
+                    continue;
+                }
+
+                // Build before replacing the active variant so a failed builder
+                // cannot discard the last valid terrain geometry.
                 let (vertices, indices, bounds) = build(x, y, level)
                     .map_err(|e| format!("terrain block ({x},{y}) level {level}: {e}"))?;
-                if self.blocks.contains_key(&(x, y)) {
+                let was_present = self.blocks.contains_key(&key);
+                if was_present {
+                    self.remove_block(key);
                     census.remeshed += 1;
                 } else {
                     census.loaded += 1;
                 }
                 self.insert_block(
-                    (x, y),
+                    key,
                     Block {
                         level,
                         cases,
-                        vertices,
+                        vertices: vertices.into(),
                         indices: indices.into(),
+                        fingerprint: 0,
+                        max_index: 0,
                         bounds,
                     },
                 );
@@ -199,126 +399,110 @@ impl Residency {
     ) -> Result<Census, String>
     where
         L: Fn(usize, usize) -> (u8, [u8; 4]),
-        B: Fn(usize, usize, u8, [u8; 4]) -> Result<(Vec<Vertex>, I, [f32; 6]), String> + Sync,
-        I: Into<std::sync::Arc<[u32]>> + Send,
+        B: Fn(usize, usize, u8, [u8; 4]) -> Result<(Vec<Vertex>, I, [f32; 6]), String>
+            + Send
+            + Sync
+            + 'static,
+        I: Into<std::sync::Arc<[u32]>> + Send + 'static,
     {
         let mut census = Census::default();
-        let before = self.blocks.len();
-        let mut evicted_triangles = 0u32;
-        self.blocks.retain(|&(x, y), block| {
-            let keep = window.contains(x, y);
-            if !keep {
-                evicted_triangles =
-                    evicted_triangles.saturating_add((block.indices.len() / 3) as u32);
-            }
-            keep
-        });
-        self.triangles = self.triangles.saturating_sub(evicted_triangles);
-        census.evicted = before - self.blocks.len();
-
+        let outside: Vec<_> = self
+            .blocks
+            .keys()
+            .filter(|&&(x, y)| !window.contains(x, y))
+            .copied()
+            .collect();
+        for key in outside {
+            census.evicted += usize::from(self.remove_block(key));
+        }
         let mut stale: Vec<(usize, usize, u8, [u8; 4], bool)> = Vec::new();
         for y in window.y0..window.y1 {
             for x in window.x0..window.x1 {
+                let key = (x, y);
                 let (level, cases) = state_of(x, y);
                 if level == 0 {
-                    census.evicted += usize::from(self.remove_block((x, y)));
+                    census.evicted += usize::from(self.remove_block(key));
                     continue;
                 }
-                match self.blocks.get(&(x, y)) {
-                    Some(block) if block.level == level && block.cases == cases => continue,
-                    Some(_) => stale.push((x, y, level, cases, true)),
-                    None => stale.push((x, y, level, cases, false)),
+                let current = self
+                    .blocks
+                    .get(&key)
+                    .map(|block| (block.level, block.cases));
+                if current == Some((level, cases)) {
+                    continue;
+                }
+                if let Some(cached) = self.take_cached_variant(key, level, cases) {
+                    if current.is_some() {
+                        self.remove_block(key);
+                    }
+                    self.insert_block(key, cached);
+                    census.reused += 1;
+                } else {
+                    stale.push((x, y, level, cases, current.is_some()));
                 }
             }
         }
 
         if stale.len() >= 4 {
-            let workers = std::thread::available_parallelism()
-                .map(|n| n.get())
-                .unwrap_or(1)
-                .min(stale.len())
-                .min(16);
-            if workers > 1 {
-                let chunk_size = stale.len().div_ceil(workers);
-                let built: Vec<(usize, usize, u8, [u8; 4], bool, Vec<Vertex>, I, [f32; 6])> =
-                    std::thread::scope(|s| -> Result<_, String> {
-                        let build_ref = &build;
-                        let handles: Vec<_> = stale
-                            .chunks(chunk_size)
-                            .map(|chunk| {
-                                s.spawn(move || {
-                                    let mut local = Vec::with_capacity(chunk.len());
-                                    for &(x, y, level, cases, was_present) in chunk {
-                                        let (vertices, indices, bounds) =
-                                            build_ref(x, y, level, cases).map_err(|e| {
-                                                format!(
-                                                    "terrain block ({x},{y}) level {level}: {e}"
-                                                )
-                                            })?;
-                                        local.push((
-                                            x,
-                                            y,
-                                            level,
-                                            cases,
-                                            was_present,
-                                            vertices,
-                                            indices,
-                                            bounds,
-                                        ));
-                                    }
-                                    Ok::<_, String>(local)
-                                })
-                            })
-                            .collect();
-                        let mut out = Vec::with_capacity(stale.len());
-                        for h in handles {
-                            out.extend(h.join().unwrap()?);
-                        }
-                        Ok(out)
-                    })?;
-                for (x, y, level, cases, was_present, vertices, indices, bounds) in built {
-                    if was_present {
-                        census.remeshed += 1;
-                    } else {
-                        census.loaded += 1;
+            let build = std::sync::Arc::new(build);
+            let (tx, rx) = std::sync::mpsc::channel();
+            let pool = StitchPool::global();
+
+            // Each job owns its callback reference and its input tuple. The
+            // queue is bounded to two jobs per worker, so a large camera jump
+            // cannot turn the persistent pool into an unbounded geometry queue.
+            for (order, (x, y, level, cases, was_present)) in stale.iter().copied().enumerate() {
+                let build = std::sync::Arc::clone(&build);
+                let tx = tx.clone();
+                pool.submit(Box::new(move || {
+                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        build(x, y, level, cases)
+                    }))
+                    .map_err(stitch_panic_message)
+                    .and_then(|result| result)
+                    .map_err(|error| {
+                        format!("terrain block ({x},{y}) level {level}: {error}")
+                    });
+                    if tx
+                        .send((order, x, y, level, cases, was_present, result))
+                        .is_err()
+                    {
+                        eprintln!(
+                            "[TerrainStitch] result receiver closed while delivering block ({x},{y})"
+                        );
                     }
-                    self.insert_block(
-                        (x, y),
-                        Block {
-                            level,
-                            cases,
-                            vertices,
-                            indices: indices.into(),
-                            bounds,
-                        },
-                    );
-                }
-            } else {
-                for (x, y, level, cases, was_present) in stale {
-                    let (vertices, indices, bounds) = build(x, y, level, cases)
-                        .map_err(|e| format!("terrain block ({x},{y}) level {level}: {e}"))?;
-                    if was_present {
-                        census.remeshed += 1;
-                    } else {
-                        census.loaded += 1;
+                }));
+            }
+            drop(tx);
+
+            // Workers complete out of order. Reassemble by the original
+            // row-major stale list so vertex/index append order remains stable.
+            let mut built: Vec<
+                Option<(usize, usize, u8, [u8; 4], bool, Vec<Vertex>, I, [f32; 6])>,
+            > = (0..stale.len()).map(|_| None).collect();
+            let mut first_error = None;
+            for _ in 0..stale.len() {
+                let (order, x, y, level, cases, was_present, result) = rx
+                    .recv()
+                    .map_err(|_| "terrain stitching worker pool stopped unexpectedly")?;
+                match result {
+                    Ok((vertices, indices, bounds)) => {
+                        built[order] =
+                            Some((x, y, level, cases, was_present, vertices, indices, bounds));
                     }
-                    self.insert_block(
-                        (x, y),
-                        Block {
-                            level,
-                            cases,
-                            vertices,
-                            indices: indices.into(),
-                            bounds,
-                        },
-                    );
+                    Err(error) if first_error.is_none() => first_error = Some(error),
+                    Err(_) => {}
                 }
             }
-        } else {
-            for (x, y, level, cases, was_present) in stale {
-                let (vertices, indices, bounds) = build(x, y, level, cases)
-                    .map_err(|e| format!("terrain block ({x},{y}) level {level}: {e}"))?;
+            if let Some(error) = first_error {
+                return Err(error);
+            }
+
+            for item in built {
+                let (x, y, level, cases, was_present, vertices, indices, bounds) =
+                    item.ok_or("terrain stitching worker omitted a block result")?;
                 if was_present {
+                    self.remove_block((x, y));
                     census.remeshed += 1;
                 } else {
                     census.loaded += 1;
@@ -328,8 +512,33 @@ impl Residency {
                     Block {
                         level,
                         cases,
-                        vertices,
+                        vertices: vertices.into(),
                         indices: indices.into(),
+                        fingerprint: 0,
+                        max_index: 0,
+                        bounds,
+                    },
+                );
+            }
+        } else {
+            for (x, y, level, cases, was_present) in stale {
+                let (vertices, indices, bounds) = build(x, y, level, cases)
+                    .map_err(|e| format!("terrain block ({x},{y}) level {level}: {e}"))?;
+                if was_present {
+                    self.remove_block((x, y));
+                    census.remeshed += 1;
+                } else {
+                    census.loaded += 1;
+                }
+                self.insert_block(
+                    (x, y),
+                    Block {
+                        level,
+                        cases,
+                        vertices: vertices.into(),
+                        indices: indices.into(),
+                        fingerprint: 0,
+                        max_index: 0,
                         bounds,
                     },
                 );
@@ -340,8 +549,34 @@ impl Residency {
         Ok(census)
     }
 
+    /// Snapshot resident blocks in deterministic row-major order without
+    /// concatenating their geometry into temporary CPU vertex/index buffers.
+    pub fn snapshot(&self, window: &crate::terrain_lod::Window) -> Vec<BlockSnapshot> {
+        let mut blocks = Vec::with_capacity(self.blocks.len());
+        for y in window.y0..window.y1 {
+            for x in window.x0..window.x1 {
+                let Some(block) = self.blocks.get(&(x, y)) else {
+                    continue;
+                };
+                if block.indices.is_empty() {
+                    continue;
+                }
+                blocks.push(BlockSnapshot {
+                    block: (x, y),
+                    fingerprint: block.fingerprint,
+                    max_index: block.max_index,
+                    vertices: std::sync::Arc::clone(&block.vertices),
+                    indices: std::sync::Arc::clone(&block.indices),
+                    bounds: block.bounds,
+                });
+            }
+        }
+        blocks
+    }
+
     /// Append the resident blocks of `window` to the terrain buffers in window
-    /// order and report the index range each one occupies.
+    /// order and report the index range each one occupies. Kept for CPU-only
+    /// callers and tests; production rendering uses `snapshot`.
     pub fn append(
         &self,
         window: &crate::terrain_lod::Window,
@@ -383,6 +618,8 @@ impl Residency {
                     block: (x, y),
                     start,
                     count: block.indices.len() as u32,
+                    vertex_start: base,
+                    vertex_count: block.vertices.len() as u32,
                     bounds: block.bounds,
                 });
             }
@@ -456,26 +693,43 @@ pub fn visible_runs(spans: &[Span], matrix: Mat4) -> Vec<(u32, u32)> {
 /// handing out a fresh `Vec` each time. The result is identical: `runs` is
 /// emptied first and refilled in span order.
 pub fn visible_runs_into(spans: &[Span], matrix: Mat4, runs: &mut Vec<(u32, u32)>) {
-    visible_runs_with_planes_into(spans, &planes(matrix), runs);
+    visible_runs_with_planes_into(spans, &planes(matrix), runs, true);
 }
 
-/// Restrict a view's terrain block runs to a scissor rectangle in NDC
-/// (left, right, bottom, top). Used by water views whose render targets are
-/// sampled only in the expanded water-surface rectangle.
+/// Near terrain uses one draw record per resident block because each block's
+/// local index buffer is based at a different vertex slot. Far meshes keep the
+/// adjacent-run merge used by their single shared vertex buffer.
+pub fn visible_block_runs_into(spans: &[Span], matrix: Mat4, runs: &mut Vec<(u32, u32)>) {
+    visible_runs_with_planes_into(spans, &planes(matrix), runs, false);
+}
+
+/// Restrict a view's terrain runs to a scissor rectangle in NDC
+/// (left, right, bottom, top). Used by far-water views.
 pub fn visible_runs_rect_into(
     spans: &[Span],
     matrix: Mat4,
     rect: [f32; 4],
     runs: &mut Vec<(u32, u32)>,
 ) {
-    let planes = planes_rect(matrix, rect);
-    visible_runs_with_planes_into(spans, &planes, runs);
+    visible_runs_with_planes_into(spans, &planes_rect(matrix, rect), runs, true);
+}
+
+/// Near-terrain variant of visible_runs_rect_into, retaining one command per
+/// block so each command can carry its own base vertex.
+pub fn visible_block_runs_rect_into(
+    spans: &[Span],
+    matrix: Mat4,
+    rect: [f32; 4],
+    runs: &mut Vec<(u32, u32)>,
+) {
+    visible_runs_with_planes_into(spans, &planes_rect(matrix, rect), runs, false);
 }
 
 fn visible_runs_with_planes_into(
     spans: &[Span],
     planes: &[[f32; 4]; 6],
     runs: &mut Vec<(u32, u32)>,
+    merge_adjacent: bool,
 ) {
     runs.clear();
     runs.reserve(spans.len().min(256));
@@ -483,10 +737,15 @@ fn visible_runs_with_planes_into(
         if span.count == 0 || !intersects(planes, span.bounds) {
             continue;
         }
-        match runs.last_mut() {
-            Some(last) if last.0 + last.1 == span.start => last.1 += span.count,
-            _ => runs.push((span.start, span.count)),
+        if merge_adjacent {
+            if let Some(last) = runs.last_mut() {
+                if last.0 + last.1 == span.start {
+                    last.1 += span.count;
+                    continue;
+                }
+            }
         }
+        runs.push((span.start, span.count));
     }
 }
 
@@ -529,6 +788,90 @@ mod tests {
 
     fn window(x0: usize, y0: usize, x1: usize, y1: usize) -> Window {
         Window { x0, y0, x1, y1 }
+    }
+
+    #[test]
+    fn block_local_index_runs_do_not_merge_across_vertex_slots() {
+        let span = |start, vertex_start| Span {
+            block: (start as usize, 0),
+            start,
+            count: 3,
+            vertex_start,
+            vertex_count: 3,
+            bounds: [-0.5, -0.5, 0.0, 0.5, 0.5, 0.5],
+        };
+        let spans = [span(0, 0), span(3, 4096)];
+        let mut local_runs = Vec::new();
+        visible_block_runs_into(&spans, Mat4::IDENTITY, &mut local_runs);
+        assert_eq!(local_runs, [(0, 3), (3, 3)]);
+
+        // The far mesh has one shared vertex buffer and retains the cheaper
+        // adjacent-index merge.
+        let mut shared_runs = Vec::new();
+        visible_runs_into(&spans, Mat4::IDENTITY, &mut shared_runs);
+        assert_eq!(shared_runs, [(0, 6)]);
+    }
+
+    #[test]
+    fn append_exposes_each_blocks_source_vertex_range() {
+        let mut residency = Residency::default();
+        let win = window(0, 0, 2, 1);
+        residency
+            .update_stitched(&win, |_, _| (3, [0; 4]), |x, _, _| Ok(block(x as f32)))
+            .unwrap();
+
+        let mut vertices = Vec::new();
+        let mut indices = Vec::new();
+        let spans = residency.append(&win, &mut vertices, &mut indices);
+
+        assert_eq!(spans.len(), 2);
+        assert_eq!((spans[0].vertex_start, spans[0].vertex_count), (0, 2));
+        assert_eq!((spans[1].vertex_start, spans[1].vertex_count), (2, 2));
+        assert_eq!((spans[0].start, spans[0].count), (0, 3));
+        assert_eq!((spans[1].start, spans[1].count), (3, 3));
+        assert_eq!(indices, vec![0, 1, 0, 2, 3, 2]);
+    }
+
+    #[test]
+    fn snapshots_share_resident_geometry_and_keep_a_stable_fingerprint() {
+        let mut residency = Residency::default();
+        let win = window(0, 0, 2, 1);
+        residency
+            .update_stitched(&win, |_, _| (3, [0; 4]), |x, _, _| Ok(block(x as f32)))
+            .unwrap();
+
+        let first = residency.snapshot(&win);
+        assert_eq!(first.len(), 2);
+        for snapshot in &first {
+            let resident = &residency.blocks[&snapshot.block];
+            assert!(std::sync::Arc::ptr_eq(
+                &snapshot.vertices,
+                &resident.vertices
+            ));
+            assert!(std::sync::Arc::ptr_eq(&snapshot.indices, &resident.indices));
+            assert_eq!(snapshot.fingerprint, resident.fingerprint);
+            assert_eq!(
+                snapshot.max_index as usize,
+                resident.indices.iter().copied().max().unwrap_or(0) as usize
+            );
+        }
+
+        let unchanged = residency
+            .update_stitched(
+                &win,
+                |_, _| (3, [0; 4]),
+                |_, _, _| -> Result<(Vec<Vertex>, Vec<u32>, [f32; 6]), String> {
+                    panic!("unchanged blocks must not be rebuilt")
+                },
+            )
+            .unwrap();
+        assert_eq!(unchanged.loaded + unchanged.remeshed, 0);
+        let second = residency.snapshot(&win);
+        assert_eq!(second[0].fingerprint, first[0].fingerprint);
+        assert!(std::sync::Arc::ptr_eq(
+            &second[0].vertices,
+            &first[0].vertices
+        ));
     }
 
     #[test]
@@ -611,6 +954,64 @@ mod tests {
     }
 
     #[test]
+    fn persistent_stitch_workers_survive_a_panicking_block_builder() {
+        let mut residency = Residency::default();
+        let win = window(0, 0, 4, 1);
+        let failed = residency
+            .update_stitched_parallel(
+                &win,
+                |_, _| (3, [0; 4]),
+                |_, _, _, _| -> Result<(Vec<Vertex>, Vec<u32>, [f32; 6]), String> {
+                    panic!("fixture stitching panic")
+                },
+            )
+            .unwrap_err();
+        assert!(failed.contains("fixture stitching panic"), "{failed}");
+
+        let built = residency
+            .update_stitched_parallel(&win, |_, _| (3, [0; 4]), |x, _, _, _| Ok(block(x as f32)))
+            .unwrap();
+        assert_eq!(built.loaded, 4);
+        assert_eq!(built.triangles, 4);
+    }
+
+    #[test]
+    fn serial_and_parallel_stitching_produce_identical_geometry_bytes() {
+        let win = window(0, 0, 5, 3);
+        let state = |_, _| (3, [0, 0, 0, 0]);
+        let mut serial = Residency::default();
+        let mut parallel = Residency::default();
+
+        serial
+            .update_stitched(&win, state, |x, _, _| Ok(block(x as f32)))
+            .unwrap();
+        parallel
+            .update_stitched_parallel(&win, state, |x, _, _, _| Ok(block(x as f32)))
+            .unwrap();
+
+        let serial_blocks = serial.snapshot(&win);
+        let parallel_blocks = parallel.snapshot(&win);
+        assert_eq!(serial_blocks.len(), parallel_blocks.len());
+        for (serial, parallel) in serial_blocks.iter().zip(&parallel_blocks) {
+            assert_eq!(serial.block, parallel.block);
+            assert_eq!(serial.fingerprint, parallel.fingerprint);
+            assert_eq!(
+                bytemuck::cast_slice::<Vertex, u8>(serial.vertices.as_ref()),
+                bytemuck::cast_slice::<Vertex, u8>(parallel.vertices.as_ref()),
+                "vertex payload differs for block {:?}",
+                serial.block
+            );
+            assert_eq!(
+                serial.indices.as_ref(),
+                parallel.indices.as_ref(),
+                "index payload differs for block {:?}",
+                serial.block
+            );
+            assert_eq!(serial.bounds, parallel.bounds);
+        }
+    }
+
+    #[test]
     fn neighbor_stitch_changes_invalidate_an_unchanged_level() {
         let mut r = Residency::default();
         let win = window(0, 0, 2, 1);
@@ -671,6 +1072,7 @@ mod tests {
                 loaded: 4,
                 evicted: 0,
                 remeshed: 0,
+                reused: 0,
                 triangles: 4
             }
         );
@@ -690,6 +1092,142 @@ mod tests {
         assert_eq!(spans.len(), 4);
         assert!(spans.iter().all(|s| s.block.0 >= 1));
         assert_eq!(indices.len(), 12);
+    }
+
+    #[test]
+    fn returning_to_a_recent_lod_level_reuses_the_exact_cached_mesh() {
+        let mut residency = Residency::default();
+        let win = window(0, 0, 1, 1);
+        residency
+            .update_stitched(&win, |_, _| (3, [0; 4]), |_, _, _| Ok(block(1.0)))
+            .unwrap();
+        let original = residency.snapshot(&win).remove(0);
+
+        let coarser = residency
+            .update_stitched(&win, |_, _| (2, [0; 4]), |_, _, _| Ok(block(2.0)))
+            .unwrap();
+        assert_eq!(coarser.remeshed, 1);
+        assert_eq!(coarser.reused, 0);
+
+        let restored = residency
+            .update_stitched(
+                &win,
+                |_, _| (3, [0; 4]),
+                |_, _, _| -> Result<(Vec<Vertex>, Vec<u32>, [f32; 6]), String> {
+                    panic!("recently used detailed terrain must be restored from the variant cache")
+                },
+            )
+            .unwrap();
+        assert_eq!(restored.reused, 1);
+        assert_eq!(restored.loaded, 0);
+        assert_eq!(restored.remeshed, 0);
+        assert_eq!(restored.triangles, 1);
+
+        let now = residency.snapshot(&win).remove(0);
+        assert_eq!(now.fingerprint, original.fingerprint);
+        assert!(std::sync::Arc::ptr_eq(&now.vertices, &original.vertices));
+        assert!(std::sync::Arc::ptr_eq(&now.indices, &original.indices));
+
+        let restored_coarser = residency
+            .update_stitched(
+                &win,
+                |_, _| (2, [0; 4]),
+                |_, _, _| -> Result<(Vec<Vertex>, Vec<u32>, [f32; 6]), String> {
+                    panic!("the previous coarser variant must also remain cached")
+                },
+            )
+            .unwrap();
+        assert_eq!(restored_coarser.reused, 1);
+    }
+
+    #[test]
+    fn parallel_residency_restores_cached_lod_variants_without_worker_jobs() {
+        let win = window(0, 0, 4, 1);
+        let mut residency = Residency::default();
+        residency
+            .update_stitched_parallel(&win, |_, _| (3, [0; 4]), |x, _, _, _| Ok(block(x as f32)))
+            .unwrap();
+        let original = residency.snapshot(&win);
+
+        residency
+            .update_stitched_parallel(
+                &win,
+                |_, _| (2, [0; 4]),
+                |x, _, _, _| Ok(block(x as f32 + 10.0)),
+            )
+            .unwrap();
+
+        let restored = residency
+            .update_stitched_parallel(
+                &win,
+                |_, _| (3, [0; 4]),
+                |_, _, _, _| -> Result<(Vec<Vertex>, Vec<u32>, [f32; 6]), String> {
+                    panic!("all requested variants are cached; no worker should be scheduled")
+                },
+            )
+            .unwrap();
+        assert_eq!(restored.reused, 4);
+        assert_eq!(restored.loaded, 0);
+        assert_eq!(restored.remeshed, 0);
+        let current = residency.snapshot(&win);
+        for (before, after) in original.iter().zip(&current) {
+            assert_eq!(before.fingerprint, after.fingerprint);
+            assert!(std::sync::Arc::ptr_eq(&before.vertices, &after.vertices));
+            assert!(std::sync::Arc::ptr_eq(&before.indices, &after.indices));
+        }
+    }
+
+    #[test]
+    fn stitch_edge_cases_are_part_of_the_cached_variant_key() {
+        let mut residency = Residency::default();
+        let win = window(0, 0, 1, 1);
+        residency
+            .update_stitched(&win, |_, _| (3, [0; 4]), |_, _, _| Ok(block(1.0)))
+            .unwrap();
+        residency
+            .update_stitched(&win, |_, _| (3, [0, 0, 0, 1]), |_, _, _| Ok(block(2.0)))
+            .unwrap();
+
+        let calls = std::cell::Cell::new(0);
+        let restored = residency
+            .update_stitched(
+                &win,
+                |_, _| (3, [0; 4]),
+                |_, _, _| {
+                    calls.set(calls.get() + 1);
+                    Err::<(Vec<Vertex>, Vec<u32>, [f32; 6]), String>("unexpected rebuild".into())
+                },
+            )
+            .unwrap();
+        assert_eq!(calls.get(), 0);
+        assert_eq!(restored.reused, 1);
+        assert_eq!(residency.blocks[&(0, 0)].cases, [0; 4]);
+    }
+
+    #[test]
+    fn cached_lod_variants_stay_within_entry_and_byte_budgets() {
+        let mut residency = Residency::default();
+        let count = MAX_VARIANT_CACHE_ENTRIES + 1;
+        let win = window(0, 0, count, 1);
+        residency
+            .update_stitched(&win, |_, _| (3, [0; 4]), |x, _, _| Ok(block(x as f32)))
+            .unwrap();
+        let disabled = residency
+            .update_stitched(
+                &win,
+                |_, _| (0, [0; 4]),
+                |_, _, _| -> Result<(Vec<Vertex>, Vec<u32>, [f32; 6]), String> {
+                    panic!("level-zero terrain must not be rebuilt")
+                },
+            )
+            .unwrap();
+        assert_eq!(disabled.evicted, count);
+        assert!(residency.variants.len() <= MAX_VARIANT_CACHE_ENTRIES);
+        assert!(residency.variant_bytes <= MAX_VARIANT_CACHE_BYTES);
+        assert!(!residency.variants.contains_key(&((0, 0), 3, [0; 4])));
+        assert!(residency
+            .variants
+            .contains_key(&((count - 1, 0), 3, [0; 4])));
     }
 
     #[test]
@@ -769,12 +1307,16 @@ mod tests {
                 block: (0, 0),
                 start: 0,
                 count: 6,
+                vertex_start: 0,
+                vertex_count: 0,
                 bounds: [-0.1, -0.1, 0.1, 0.1, 0.1, 0.9],
             },
             Span {
                 block: (1, 0),
                 start: 6,
                 count: 6,
+                vertex_start: 0,
+                vertex_count: 0,
                 bounds: [0.6, -0.1, 0.1, 0.8, 0.1, 0.9],
             },
         ];
@@ -790,12 +1332,16 @@ mod tests {
                 block: (0, 0),
                 start: 0,
                 count: 6,
+                vertex_start: 0,
+                vertex_count: 0,
                 bounds: [-0.5, -0.5, 0.25, 0.5, 0.5, 0.75],
             },
             Span {
                 block: (1, 0),
                 start: 6,
                 count: 6,
+                vertex_start: 0,
+                vertex_count: 0,
                 bounds: [-0.5, -0.5, 0.25, 0.5, 0.5, 0.75],
             },
             Span {
@@ -803,12 +1349,16 @@ mod tests {
                 start: 12,
                 count: 6,
                 // Behind the camera: this block is not submitted.
+                vertex_start: 0,
+                vertex_count: 0,
                 bounds: [-0.5, -0.5, -2., 0.5, 0.5, -1.],
             },
             Span {
                 block: (3, 0),
                 start: 18,
                 count: 6,
+                vertex_start: 0,
+                vertex_count: 0,
                 bounds: [-0.5, -0.5, 0.25, 0.5, 0.5, 0.75],
             },
         ];
@@ -826,12 +1376,16 @@ mod tests {
             block: (0, 0),
             start: 0,
             count: 6,
+            vertex_start: 0,
+            vertex_count: 0,
             bounds: [-0.5, -0.5, 0.25, 0.5, 0.5, 0.75],
         };
         let behind = Span {
             block: (1, 0),
             start: 6,
             count: 6,
+            vertex_start: 0,
+            vertex_count: 0,
             bounds: [-0.5, -0.5, -2., 0.5, 0.5, -1.],
         };
         let spans = [visible, behind, visible];
@@ -860,6 +1414,8 @@ mod tests {
             block: (start as usize, 0),
             start,
             count: 6,
+            vertex_start: 0,
+            vertex_count: 0,
             bounds: [-1., y0, -30., 1., y1, -25.],
         };
         let spans = [
@@ -868,8 +1424,9 @@ mod tests {
             span(12, 9., 11.),  // straddles the eye line
         ];
         // 10 degrees of vertical field at 25 units is +-2.19 around `y = 10`.
-        let matrix = Mat4::perspective_rh(10f32.to_radians(), 1., 0.1, 200.)
-            * Mat4::from_translation(Vec3::new(0., -10., 0.));
+        let matrix =
+            ::glam::camera::rh::proj::directx::perspective(10f32.to_radians(), 1., 0.1, 200.)
+                * Mat4::from_translation(Vec3::new(0., -10., 0.));
         // The lake surface is the `y = 0` plane, so the mirror is a plain flip.
         let flip = Mat4::from_scale(Vec3::new(1., -1., 1.));
         assert_eq!(
@@ -893,11 +1450,18 @@ mod tests {
             block: (start as usize, 0),
             start,
             count: 6,
+            vertex_start: 0,
+            vertex_count: 0,
             bounds: [x - 32., -500., -32., x + 32., 2000., 32.],
         };
         let spans = [span(0, 0.), span(6, 5000.)];
-        let map = Mat4::orthographic_rh(256., -256., -256., 256., 20000., 1.)
-            * Mat4::look_to_rh(Vec3::new(0., 10000., 0.), Vec3::NEG_Y, Vec3::Z);
+        let map =
+            ::glam::camera::rh::proj::directx::orthographic(256., -256., -256., 256., 20000., 1.)
+                * ::glam::camera::rh::view::look_to_mat4(
+                    Vec3::new(0., 10000., 0.),
+                    Vec3::NEG_Y,
+                    Vec3::Z,
+                );
         assert_eq!(
             visible_runs(&spans, map),
             vec![(0, 6)],

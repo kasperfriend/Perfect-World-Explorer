@@ -18,14 +18,18 @@
 //! denoiser keeps running. Nothing here is on the critical path of a frame that
 //! does not select it.
 
-use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+#[cfg(windows)]
+use std::sync::atomic::AtomicBool;
 use std::sync::{Mutex, OnceLock};
+
+#[cfg(windows)]
+static DUMPED_RR_NGX_LOGS: AtomicBool = AtomicBool::new(false);
 
 #[derive(Default)]
 struct OfflineProbeCache {
-    ready: HashMap<PathBuf, (bool, bool)>,
-    pending: HashSet<PathBuf>,
+    ready: ahash::AHashMap<PathBuf, (bool, bool)>,
+    pending: ahash::AHashSet<PathBuf>,
 }
 
 static OFFLINE_PROBES: OnceLock<Mutex<OfflineProbeCache>> = OnceLock::new();
@@ -193,9 +197,11 @@ pub struct DlssRrInputs<'a> {
     /// Untouched full raster world render (`None` only in opt-in replace mode).
     pub raster: Option<&'a wgpu::TextureView>,
     pub layered: bool,
-    /// Per-frame scene-illumination albedo recovery gain (`1 / max(scene_illum, 0.08)`),
-    /// keeping dark stone/wood dark instead of boosting every dark pixel to 0.75 grey.
+    pub reflections_enabled: bool,
+    /// Per-frame scene-illumination gain used only to compose the raster base with GI.
     pub scene_albedo_gain: f32,
+    /// Camera far distance in world units; reflection hit distances are stored normalised by it.
+    pub far: f32,
     pub motion: &'a wgpu::TextureView,
     pub motion_coverage: &'a wgpu::TextureView,
     /// Pre-multiplied `prev_unjittered_vp * current_unjittered_vp.inverse()` for
@@ -218,8 +224,14 @@ const PREP_SHADER: &str = r#"
 @group(0) @binding(5) var lin_samp: sampler;
 @group(0) @binding(6) var src_raster: texture_2d<f32>;
 struct PrepUniform {
+    // x: layered mode, y: scene gain, z: history-valid, w: camera far in world units.
     flags: vec4<f32>,
+    // x: water reflections are actually traced this frame.
+    guide_flags: vec4<f32>,
     prev_vp_inv_vp: mat4x4<f32>,
+    // Inverse projection converts reversed hardware depth to positive
+    // view-space distance, the linear-depth convention used by the RR sample.
+    inv_view_to_clip: mat4x4<f32>,
 };
 @group(0) @binding(7) var<uniform> prep_u: PrepUniform;
 @group(0) @binding(8) var src_object_mv: texture_2d<f32>;
@@ -246,18 +258,32 @@ fn vs(@builtin(vertex_index) idx: u32) -> VOut {
 }
 
 struct FOut {
+    color: vec4<f32>,
+    depth: f32,
+    normals: vec4<f32>,
+    diffuse_albedo: vec4<f32>,
+    specular_albedo: vec4<f32>,
+    hit_distance: f32,
+    motion: vec4<f32>,
+};
+
+struct FOutPrimary {
     @location(0) color: vec4<f32>,
     @location(1) depth: f32,
     @location(2) normals: vec4<f32>,
     @location(3) diffuse_albedo: vec4<f32>,
-    @location(4) specular_albedo: vec4<f32>,
-    @location(5) hit_distance: f32,
-    @location(6) motion: vec4<f32>,
 };
 
-@fragment
-fn fs(i: VOut) -> FOut {
+struct FOutSecondary {
+    @location(0) specular_albedo: vec4<f32>,
+    @location(1) hit_distance: f32,
+    @location(2) motion: vec4<f32>,
+};
+
+fn eval_prep(i: VOut) -> FOut {
     let depth_dim = vec2<f32>(textureDimensions(src_depth));
+    let input_dim = vec2<f32>(textureDimensions(src_colour));
+    let mv_scale = input_dim / depth_dim;
     let dcoord = vec2<i32>(clamp(i.uv * depth_dim, vec2<f32>(0.0), depth_dim - vec2<f32>(1.0)));
     let d = textureLoad(src_depth, dcoord, 0);
 
@@ -272,7 +298,7 @@ fn fs(i: VOut) -> FOut {
     let obj_mv = textureLoad(src_object_mv, dcoord, 0);
     let obj_coverage = textureLoad(src_object_coverage, dcoord, 0).x;
     if (obj_coverage > 0.5) {
-        mv_px = obj_mv.xy;
+        mv_px = obj_mv.xy * mv_scale;
     } else if (prep_u.flags.z > 0.5) {
         let uv_c = (vec2<f32>(dcoord) + vec2<f32>(0.5)) / depth_dim;
         let ndc = vec2<f32>(uv_c.x * 2.0 - 1.0, 1.0 - uv_c.y * 2.0);
@@ -281,7 +307,7 @@ fn fs(i: VOut) -> FOut {
         if (abs(prev_clip.w) > 1e-5) {
             let prev_ndc = prev_clip.xyz / prev_clip.w;
             let prev_uv = vec2<f32>(prev_ndc.x * 0.5 + 0.5, 0.5 - prev_ndc.y * 0.5);
-            mv_px = (prev_uv - uv_c) * depth_dim;
+            mv_px = (prev_uv - uv_c) * input_dim;
         }
     }
 
@@ -290,11 +316,17 @@ fn fs(i: VOut) -> FOut {
     var out: FOut;
     if (d <= 1e-6) {
         out.color = vec4<f32>(raster_rgb, 1.0);
-        out.depth = 0.0;
-        out.normals = vec4<f32>(0.0, 1.0, 0.0, 1.0);
-        out.diffuse_albedo = vec4<f32>(0.0, 0.0, 0.0, 1.0);
+        // Match NVIDIA's RR sample: sky is represented by FP16 max linear
+        // depth and has no geometric normal/roughness guide.
+        out.depth = 65504.0;
+        out.normals = vec4<f32>(0.0);
+        // Keep sky chroma as a bounded diffuse demodulation guide without
+        // clipping HDR highlights.
+        let sky_peak = max(max(raster_rgb.r, raster_rgb.g), max(raster_rgb.b, 1e-7));
+        let sky_diffuse = raster_rgb / (sky_peak + 1.0);
+        out.diffuse_albedo = vec4<f32>(clamp(sky_diffuse, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
         out.specular_albedo = vec4<f32>(0.0, 0.0, 0.0, 1.0);
-        out.hit_distance = 1.0;
+        out.hit_distance = 0.0;
         out.motion = vec4<f32>(mv_px, 0.0, 0.0);
         return out;
     }
@@ -308,6 +340,7 @@ fn fs(i: VOut) -> FOut {
     let c = textureLoad(src_colour, gcoord, 0);
     let r = textureLoad(src_reflection, gcoord, 0);
     let n = textureLoad(src_normals, gcoord, 0);
+    let material = textureLoad(src_albedo, gcoord, 0);
 
     let layered = prep_u.flags.x > 0.5;
     let scene_gain = clamp(prep_u.flags.y, 1.0, 9.0);
@@ -317,13 +350,60 @@ fn fs(i: VOut) -> FOut {
     let base_rgb = select(c.rgb, max(raster_rgb * clamp(c.a, 0.0, 1.0) + modulated_gi, vec3<f32>(0.0)), layered);
     out.color = vec4<f32>(max(base_rgb + r.rgb, vec3<f32>(0.0)), 1.0);
     let rough = clamp(n.w, 0.02, 1.0);
-    out.depth = d;
+    // DLSS RR consumes view-space linear depth. Reconstruct the view position
+    // at this pixel center using the same reversed-Z depth used for reprojection.
+    let depth_uv = (vec2<f32>(dcoord) + vec2<f32>(0.5)) / depth_dim;
+    let depth_ndc = vec2<f32>(depth_uv.x * 2.0 - 1.0, 1.0 - depth_uv.y * 2.0);
+    let view_position = prep_u.inv_view_to_clip * vec4<f32>(depth_ndc, d, 1.0);
+    let linear_depth = clamp(
+        abs(view_position.z) / max(abs(view_position.w), 1e-6),
+        1e-3,
+        max(prep_u.flags.w, 1e-3),
+    );
+    out.depth = linear_depth;
     out.normals = vec4<f32>(n.xyz, rough);
-    out.diffuse_albedo = vec4<f32>(full_albedo, 1.0);
-    let spec_f0 = select(select(0.02, 0.06, rough <= 0.36), 0.18, is_water);
+    // The raster RGB contains lighting and texture modulation; it is not a
+    // material reflectance guide. Feeding it as albedo makes RR demodulate
+    // dark terrain as if the material itself had almost zero reflectance.
+    // Use a neutral linear diffuse guide for opaque non-water surfaces until
+    // true per-pixel material reflectance is available. Water is specular-only.
+    // Raywatcher stores primary-hit linear material reflectance in grid_albedo.
+    // Lit raster RGB is not a diffuse albedo guide.
+    let diffuse_guide = select(
+        clamp(material.rgb, vec3<f32>(0.0), vec3<f32>(1.0)),
+        vec3<f32>(0.0),
+        is_water,
+    );
+    out.diffuse_albedo = vec4<f32>(diffuse_guide, 1.0);
+    let spec_f0 = clamp(material.a, 0.0, 1.0);
     out.specular_albedo = vec4<f32>(spec_f0, spec_f0, spec_f0, 1.0);
-    out.hit_distance = r.a;
+    out.hit_distance = select(
+        0.0,
+        r.a * max(prep_u.flags.w, 1e-3),
+        is_water && prep_u.guide_flags.x > 0.5,
+    );
     out.motion = vec4<f32>(mv_px, 0.0, 0.0);
+    return out;
+}
+
+@fragment
+fn fs_primary(i: VOut) -> FOutPrimary {
+    let full = eval_prep(i);
+    var out: FOutPrimary;
+    out.color = full.color;
+    out.depth = full.depth;
+    out.normals = full.normals;
+    out.diffuse_albedo = full.diffuse_albedo;
+    return out;
+}
+
+@fragment
+fn fs_secondary(i: VOut) -> FOutSecondary {
+    let full = eval_prep(i);
+    var out: FOutSecondary;
+    out.specular_albedo = full.specular_albedo;
+    out.hit_distance = full.hit_distance;
+    out.motion = full.motion;
     return out;
 }
 "#;
@@ -338,12 +418,14 @@ mod dlss_rr {
     use std::path::Path;
     use std::time::Instant;
 
-    use winapi::shared::dxgiformat::{DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R32_FLOAT};
+    use winapi::shared::dxgiformat::{
+        DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R16G16_FLOAT, DXGI_FORMAT_R32_FLOAT,
+    };
     use winapi::um::d3d12 as d12;
 
     use super::{DlssRrInputs, DLSS_RR_DLL};
     use crate::dlss::loader::{NgxApi, NGX_FEATURE_RAY_RECONSTRUCTION};
-    use crate::dlss::params::{resource_slot_ladder, NgxParams, NGX_FAIL};
+    use crate::dlss::params::{NgxParams, NGX_FAIL};
     use crate::fsr::{raw_dx12, NativeCommandRing, NativeTexture2D};
 
     // NGX DLSS-D parameter names from `sdk/include/nvidia/nvsdk_ngx_defs.h` and
@@ -372,7 +454,8 @@ mod dlss_rr {
     const P_DIFFUSE_ALBEDO: &str = "DLSS.Input.DiffuseAlbedo";
     const P_SPECULAR_ALBEDO: &str = "DLSS.Input.SpecularAlbedo";
     const P_GBUFFER_NORMALS: &str = "GBuffer.Normals";
-    const P_HIT_DISTANCE: &str = "RayTracingHitDistance";
+    const P_GBUFFER_ROUGHNESS: &str = "GBuffer.Roughness";
+    const P_SPECULAR_HIT_DISTANCE: &str = "DLSSD.SpecularHitDistance";
     const P_WORLD_TO_VIEW: &str = "WorldToViewMatrix";
     const P_VIEW_TO_CLIP: &str = "ViewToClipMatrix";
 
@@ -389,6 +472,8 @@ mod dlss_rr {
     const P_INDICATOR_INVERT_Y: &str = "DLSS.Indicator.Invert.Y.Axis";
     const P_RENDER_WIDTH: &str = "DLSS.Render.Subrect.Dimensions.Width";
     const P_RENDER_HEIGHT: &str = "DLSS.Render.Subrect.Dimensions.Height";
+    const P_FEATURE_AVAILABLE: &str = "SuperSamplingDenoising.Available";
+    const P_FEATURE_INIT_RESULT: &str = "SuperSamplingDenoising.FeatureInitResult";
 
     const P_ZERO_SUBRECTS: &[&str] = &[
         "DLSS.Input.Color.Subrect.Base.X",
@@ -403,37 +488,123 @@ mod dlss_rr {
         "DLSS.Input.DiffuseAlbedo.Subrect.Base.Y",
         "DLSS.Input.SpecularAlbedo.Subrect.Base.X",
         "DLSS.Input.SpecularAlbedo.Subrect.Base.Y",
+        "DLSSD.SpecularHitDistance.Subrect.Base.X",
+        "DLSSD.SpecularHitDistance.Subrect.Base.Y",
         "DLSS.Input.Normals.Subrect.Base.X",
         "DLSS.Input.Normals.Subrect.Base.Y",
         "DLSS.Input.Roughness.Subrect.Base.X",
         "DLSS.Input.Roughness.Subrect.Base.Y",
     ];
 
-    // `NVSDK_NGX_PerfQuality_Value_DLAA = 5` (1:1 ray reconstruction at render extent).
+    // Optional DLSS-D resources bound as nullptr on frame 0 / retry maps so
+    // fresh NGX parameter maps always carry the keys the helper expects.
+    const P_NULL_RESOURCES: &[&str] = &[
+        "TransparencyMask",
+        "ExposureTexture",
+        "DLSS.Input.Bias.Current.Color.Mask",
+        "GBuffer.Albedo",
+        "GBuffer.Metallic",
+        "GBuffer.Specular",
+        "GBuffer.Subsurface",
+        "GBuffer.ShadingModelId",
+        "GBuffer.MaterialId",
+        "GBuffer.Emissive",
+        "MotionVectors3D",
+        "IsParticleMask",
+        "AnimatedTextureMask",
+        "DepthHighRes",
+        "Position.ViewSpace",
+        "RayTracingHitDistance",
+        "GBuffer.SpecularMvec",
+        "DLSSD.DiffuseHitDistance",
+        "DLSSD.DiffuseRayDirection",
+        "DLSSD.SpecularRayDirection",
+        "DLSSD.DiffuseRayDirectionHitDistance",
+        "DLSSD.SpecularRayDirectionHitDistance",
+        "DLSSD.Alpha",
+        "DLSSD.OutputAlpha",
+        "DLSSD.ReflectedAlbedo",
+        "DLSS.TransparencyLayer",
+        "DLSS.TransparencyLayerOpacity",
+        "DLSS.TransparencyLayerMvecs",
+        "DLSS.DisocclusionMask",
+        "DLSSD.ResponsivityMask",
+    ];
+
+    // Values from sdk/include/nvidia/nvsdk_ngx_defs.h.
+    const NGX_PERF_QUALITY_MAX_PERF: i32 = 0;
+    const NGX_PERF_QUALITY_ULTRA_PERFORMANCE: i32 = 3;
     const NGX_PERF_QUALITY_DLAA: i32 = 5;
-    // `IsHDR (1 << 0) | MVLowRes (1 << 1) | DepthInverted (1 << 3)`
-    const NGX_DLSSD_CREATE_FLAGS: i32 = (1 << 0) | (1 << 1) | (1 << 3);
+
+    fn ngx_perf_quality_for_extents(input: (u32, u32), output: (u32, u32)) -> i32 {
+        if input == output {
+            NGX_PERF_QUALITY_DLAA
+        } else if input.0.saturating_mul(4) <= output.0 && input.1.saturating_mul(4) <= output.1 {
+            NGX_PERF_QUALITY_ULTRA_PERFORMANCE
+        } else {
+            NGX_PERF_QUALITY_MAX_PERF
+        }
+    }
+    // `IsHDR (1 << 0) | MVLowRes (1 << 1)`. Depth is explicitly linear,
+    // so the DepthInverted bit is not set.
+    const NGX_DLSSD_CREATE_FLAGS: i32 = (1 << 0) | (1 << 1);
     // `NVSDK_NGX_DLSS_Denoise_Mode_DLUnified = 1`
     const NGX_DENOISE_MODE_DL_UNIFIED: i32 = 1;
     // `NVSDK_NGX_DLSS_Roughness_Mode_Packed = 1` (roughness in `GBuffer.Normals.w`)
     const NGX_ROUGHNESS_MODE_PACKED: u32 = 1;
-    // `NVSDK_NGX_DLSS_Depth_Type_HW = 1`
-    const NGX_DEPTH_TYPE_HW: u32 = 1;
+    // `NVSDK_NGX_DLSS_Depth_Type_Linear = 0`
+    const NGX_DEPTH_TYPE_LINEAR: u32 = 0;
+
+    // Validation pixels are cleared before the first NGX call, then sampled
+    // after it. This turns a black readback into proof of a failed write rather
+    // than a guess about the undefined initial contents of a new D3D12 texture.
+    const RR_VALIDATION_SAMPLE_POSITIONS: [(u32, u32); 9] = [
+        (1, 1),
+        (2, 1),
+        (3, 1),
+        (1, 2),
+        (2, 2),
+        (3, 2),
+        (1, 3),
+        (2, 3),
+        (3, 3),
+    ];
+
+    // Distinct, finite FP16 RGB markers written before the first NGX dispatch.
+    // Comparing against these markers detects an actual UAV write even when
+    // the correct reconstructed radiance is black or below FP16's normal range.
+    const RR_VALIDATION_SENTINELS: [[u16; 3]; 9] = [
+        [0x3555, 0x3a66, 0x2d55],
+        [0x3a66, 0x2d55, 0x3555],
+        [0x2d55, 0x3555, 0x3a66],
+        [0x3980, 0x3400, 0x3b00],
+        [0x3400, 0x3b00, 0x3980],
+        [0x3b00, 0x3980, 0x3400],
+        [0x3000, 0x3800, 0x3a00],
+        [0x3800, 0x3a00, 0x3000],
+        [0x3a00, 0x3000, 0x3800],
+    ];
 
     /// Fullscreen MRT prep pass: resamples the ray grid's noisy radiance,
     /// packed normals+roughness, diffuse/specular albedo, hit distance, and
-    /// copies hardware `Depth32Float` into `R32Float` for DLSS-D in one pass.
+    /// linearizes reversed hardware depth into view-space `R32Float` for DLSS-RR.
 
     struct PrepPipeline {
         layout: wgpu::BindGroupLayout,
-        pipeline: wgpu::RenderPipeline,
+        // Split the 7 MRT outputs (44 bytes/sample total) into two passes of
+        // 28 and 16 bytes/sample so both stay under wgpu's 32-byte limit.
+        pipeline_primary: wgpu::RenderPipeline,
+        pipeline_secondary: wgpu::RenderPipeline,
         sampler: wgpu::Sampler,
         flags_buf: crate::mem_stats::TrackedGpuBuffer,
     }
 
     impl PrepPipeline {
         fn new(device: &wgpu::Device) -> Self {
-            let module = super::super::shader_cache::create_shader_module(
+            // The prep shader consumes depth and camera matrices to form
+            // world-space DLSS RR guides. Keep this coordinate-critical pass on
+            // native WGSL so Naga SPIR-V round trips cannot alter its reprojection.
+            let module = super::super::shader_cache::create_wgsl_shader_module(
                 device,
                 "raywatcher dlss-rr prep",
                 super::PREP_SHADER,
@@ -488,8 +659,8 @@ mod dlss_rr {
             });
             let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some("raywatcher dlss-rr prep"),
-                bind_group_layouts: &[&layout],
-                push_constant_ranges: &[],
+                bind_group_layouts: &[Some(&layout)],
+                immediate_size: 0,
             });
             let target = |fmt: wgpu::TextureFormat| {
                 Some(wgpu::ColorTargetState {
@@ -498,32 +669,51 @@ mod dlss_rr {
                     write_mask: wgpu::ColorWrites::ALL,
                 })
             };
-            let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some("raywatcher dlss-rr prep"),
-                layout: Some(&pl),
-                vertex: wgpu::VertexState {
-                    module: &module,
-                    entry_point: "vs",
-                    buffers: &[],
-                },
-                fragment: Some(wgpu::FragmentState {
-                    module: &module,
-                    entry_point: "fs",
-                    targets: &[
-                        target(wgpu::TextureFormat::Rgba16Float),
-                        target(wgpu::TextureFormat::R32Float),
-                        target(wgpu::TextureFormat::Rgba16Float),
-                        target(wgpu::TextureFormat::Rgba16Float),
-                        target(wgpu::TextureFormat::Rgba16Float),
-                        target(wgpu::TextureFormat::R32Float),
-                        target(wgpu::TextureFormat::Rgba16Float),
-                    ],
-                }),
-                primitive: wgpu::PrimitiveState::default(),
-                depth_stencil: None,
-                multisample: wgpu::MultisampleState::default(),
-                multiview: None,
-            });
+            let pipeline_cache = super::super::shader_cache::pipeline_cache(device);
+            let make_pipeline =
+                |label: &str, entry_point: &str, targets: &[Option<wgpu::ColorTargetState>]| {
+                    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                        label: Some(label),
+                        layout: Some(&pl),
+                        vertex: wgpu::VertexState {
+                            module: &module,
+                            entry_point: Some("vs"),
+                            buffers: &[],
+                            compilation_options: Default::default(),
+                        },
+                        fragment: Some(wgpu::FragmentState {
+                            module: &module,
+                            entry_point: Some(entry_point),
+                            targets,
+                            compilation_options: Default::default(),
+                        }),
+                        primitive: wgpu::PrimitiveState::default(),
+                        depth_stencil: None,
+                        multisample: wgpu::MultisampleState::default(),
+                        multiview_mask: None,
+                        cache: pipeline_cache.as_ref(),
+                    })
+                };
+            let pipeline_primary = make_pipeline(
+                "raywatcher dlss-rr prep primary",
+                "fs_primary",
+                &[
+                    target(wgpu::TextureFormat::Rgba16Float),
+                    target(wgpu::TextureFormat::R32Float),
+                    target(wgpu::TextureFormat::Rgba16Float),
+                    target(wgpu::TextureFormat::Rgba16Float),
+                ],
+            );
+            let pipeline_secondary = make_pipeline(
+                "raywatcher dlss-rr prep secondary",
+                "fs_secondary",
+                &[
+                    target(wgpu::TextureFormat::Rgba16Float),
+                    target(wgpu::TextureFormat::R32Float),
+                    target(wgpu::TextureFormat::Rg16Float),
+                ],
+            );
+            super::super::shader_cache::save_pipeline_cache(pipeline_cache.as_ref());
             let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
                 label: Some("raywatcher dlss-rr linear"),
                 mag_filter: wgpu::FilterMode::Linear,
@@ -533,7 +723,7 @@ mod dlss_rr {
             let flags_buf = crate::mem_stats::TrackedGpuBuffer::new(
                 device.create_buffer(&wgpu::BufferDescriptor {
                     label: Some("raywatcher dlss-rr prep uniform"),
-                    size: 80,
+                    size: 160,
                     usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
                     mapped_at_creation: false,
                 }),
@@ -541,7 +731,8 @@ mod dlss_rr {
             );
             Self {
                 layout,
-                pipeline,
+                pipeline_primary,
+                pipeline_secondary,
                 sampler,
                 flags_buf,
             }
@@ -555,14 +746,14 @@ mod dlss_rr {
         normals: NativeTexture2D,
         diffuse_albedo: NativeTexture2D,
         specular_albedo: NativeTexture2D,
-        hit_distance: NativeTexture2D,
+        specular_hit_distance: NativeTexture2D,
         output: NativeTexture2D,
         color_view: wgpu::TextureView,
         depth_view: wgpu::TextureView,
         normals_view: wgpu::TextureView,
         diffuse_view: wgpu::TextureView,
         specular_view: wgpu::TextureView,
-        hit_view: wgpu::TextureView,
+        specular_hit_distance_view: wgpu::TextureView,
         mv_view: wgpu::TextureView,
     }
 
@@ -570,12 +761,16 @@ mod dlss_rr {
         fn new(
             device: &wgpu::Device,
             raw_device: &d3d12::Device,
-            extent: (u32, u32),
+            input_extent: (u32, u32),
+            output_extent: (u32, u32),
         ) -> Result<Self, String> {
+            let input_extent = (input_extent.0.max(1), input_extent.1.max(1));
+            let output_extent = (output_extent.0.max(1), output_extent.1.max(1));
             let rt_flags = d12::D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
             let rt_usage = wgpu::TextureUsages::RENDER_ATTACHMENT
                 | wgpu::TextureUsages::TEXTURE_BINDING
-                | wgpu::TextureUsages::COPY_DST;
+                | wgpu::TextureUsages::COPY_DST
+                | wgpu::TextureUsages::COPY_SRC;
             let mk_rt = |label: &str, fmt: wgpu::TextureFormat, dxgi: u32| unsafe {
                 NativeTexture2D::create(
                     device,
@@ -583,7 +778,7 @@ mod dlss_rr {
                     label,
                     fmt,
                     dxgi,
-                    extent,
+                    input_extent,
                     rt_flags,
                     rt_usage,
                     d12::D3D12_RESOURCE_STATE_COMMON,
@@ -600,10 +795,11 @@ mod dlss_rr {
                 wgpu::TextureFormat::R32Float,
                 DXGI_FORMAT_R32_FLOAT,
             )?;
+            // NGX expects motion vectors as a two-channel RG16F/RG32F plane.
             let mv = mk_rt(
                 "dlss-rr mv",
-                wgpu::TextureFormat::Rgba16Float,
-                DXGI_FORMAT_R16G16B16A16_FLOAT,
+                wgpu::TextureFormat::Rg16Float,
+                DXGI_FORMAT_R16G16_FLOAT,
             )?;
             let normals = mk_rt(
                 "dlss-rr normals",
@@ -620,24 +816,29 @@ mod dlss_rr {
                 wgpu::TextureFormat::Rgba16Float,
                 DXGI_FORMAT_R16G16B16A16_FLOAT,
             )?;
-            let hit_distance = mk_rt(
-                "dlss-rr hit distance",
+            let specular_hit_distance = mk_rt(
+                "dlss-rr specular hit distance",
                 wgpu::TextureFormat::R32Float,
                 DXGI_FORMAT_R32_FLOAT,
             )?;
             let output = unsafe {
-                NativeTexture2D::create(
+                NativeTexture2D::create_with_initial_use(
                     device,
                     raw_device,
                     "dlss-rr output",
                     wgpu::TextureFormat::Rgba16Float,
                     DXGI_FORMAT_R16G16B16A16_FLOAT,
-                    extent,
+                    output_extent,
                     d12::D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
                     wgpu::TextureUsages::COPY_SRC
+                        | wgpu::TextureUsages::COPY_DST
                         | wgpu::TextureUsages::TEXTURE_BINDING
                         | wgpu::TextureUsages::STORAGE_BINDING,
-                    d12::D3D12_RESOURCE_STATE_COMMON,
+                    // First-frame validation pixels are initialized through wgpu.
+                    // Native D3D12 and the wgpu tracker both start in COPY_DEST;
+                    // later frames start in COPY_SOURCE after the validation readback.
+                    d12::D3D12_RESOURCE_STATE_COPY_DEST,
+                    wgpu::TextureUses::COPY_DST,
                     false,
                 )?
             };
@@ -646,7 +847,9 @@ mod dlss_rr {
             let normals_view = normals.texture.create_view(&Default::default());
             let diffuse_view = diffuse_albedo.texture.create_view(&Default::default());
             let specular_view = specular_albedo.texture.create_view(&Default::default());
-            let hit_view = hit_distance.texture.create_view(&Default::default());
+            let specular_hit_distance_view = specular_hit_distance
+                .texture
+                .create_view(&Default::default());
             let mv_view = mv.texture.create_view(&Default::default());
             Ok(Self {
                 color,
@@ -655,14 +858,14 @@ mod dlss_rr {
                 normals,
                 diffuse_albedo,
                 specular_albedo,
-                hit_distance,
+                specular_hit_distance,
                 output,
                 color_view,
                 depth_view,
                 normals_view,
                 diffuse_view,
                 specular_view,
-                hit_view,
+                specular_hit_distance_view,
                 mv_view,
             })
         }
@@ -675,7 +878,8 @@ mod dlss_rr {
         handle: *mut c_void,
         queue: d3d12::CommandQueue,
         ring: NativeCommandRing,
-        extent: (u32, u32),
+        input_extent: (u32, u32),
+        output_extent: (u32, u32),
         natives: RrNatives,
         prep: PrepPipeline,
         prep_bg: Option<wgpu::BindGroup>,
@@ -703,9 +907,11 @@ mod dlss_rr {
         pub fn new(
             device: &wgpu::Device,
             sdk_dir: &Path,
-            extent: (u32, u32),
+            input_extent: (u32, u32),
+            output_extent: (u32, u32),
         ) -> Result<Self, String> {
-            let extent = (extent.0.max(1), extent.1.max(1));
+            let input_extent = (input_extent.0.max(1), input_extent.1.max(1));
+            let output_extent = (output_extent.0.max(1), output_extent.1.max(1));
             let (raw_device, raw_queue) = raw_dx12(device)?;
             let sdk_str = sdk_dir.to_string_lossy();
             let api = NgxApi::load(
@@ -713,19 +919,42 @@ mod dlss_rr {
                 DLSS_RR_DLL,
                 raw_device.as_mut_ptr() as *mut c_void,
             )?;
+            // RR must use an NGX-Core-allocated parameter object. The viewer's
+            // Owned fallback maps all pointer overloads to the same Rust slot,
+            // so its apparent three-way retry ladder is not three experiments.
+            let mut capabilities = api.new_parameters(true);
             let mut params = api.new_parameters(false);
+            if params.is_owned() {
+                return Err(
+                    "DLSS Ray Reconstruction requires an NGX-Core parameter map; the viewer-owned fallback is not ABI-compatible for RR resource probing".to_string(),
+                );
+            }
+            match capabilities.get_u32(P_FEATURE_AVAILABLE) {
+                Some(0) => return Err(
+                    "DLSS Ray Reconstruction unavailable: NGX explicitly reports SuperSamplingDenoising.Available = 0".to_string(),
+                ),
+                Some(available) => crate::dlss::diag(&format!(
+                    "[DLSS-RR] NGX capability map reports SuperSamplingDenoising.Available = {available}"
+                )),
+                None => crate::dlss::diag(
+                    "[DLSS-RR] warning: NGX capability map omitted SuperSamplingDenoising.Available; continuing to CreateFeature and frame validation",
+                ),
+            }
             params.set_u32(P_CREATION_NODE_MASK, 1);
             params.set_u32(P_VISIBILITY_NODE_MASK, 1);
-            params.set_u32(P_WIDTH, extent.0);
-            params.set_u32(P_HEIGHT, extent.1);
-            params.set_u32(P_OUT_WIDTH, extent.0);
-            params.set_u32(P_OUT_HEIGHT, extent.1);
-            params.set_i32(P_PERF_QUALITY, NGX_PERF_QUALITY_DLAA);
+            params.set_u32(P_WIDTH, input_extent.0);
+            params.set_u32(P_HEIGHT, input_extent.1);
+            params.set_u32(P_OUT_WIDTH, output_extent.0);
+            params.set_u32(P_OUT_HEIGHT, output_extent.1);
+            params.set_i32(
+                P_PERF_QUALITY,
+                ngx_perf_quality_for_extents(input_extent, output_extent),
+            );
             params.set_i32(P_CREATE_FLAGS, NGX_DLSSD_CREATE_FLAGS);
             params.set_i32(P_OUTPUT_SUBRECTS, 0);
             params.set_i32(P_DENOISE_MODE, NGX_DENOISE_MODE_DL_UNIFIED);
             params.set_u32(P_ROUGHNESS_MODE, NGX_ROUGHNESS_MODE_PACKED);
-            params.set_u32(P_USE_HW_DEPTH, NGX_DEPTH_TYPE_HW);
+            params.set_u32(P_USE_HW_DEPTH, NGX_DEPTH_TYPE_LINEAR);
 
             let mut ring = NativeCommandRing::new(&raw_device, "DLSS-RR")?;
             let slot_idx = ring.acquire("DLSS-RR-Create")?;
@@ -747,11 +976,89 @@ mod dlss_rr {
                     crate::dlss::result_name(result)
                 ));
             }
-            let natives = RrNatives::new(device, &raw_device, extent)?;
+
+            // NGX writes its feature-init verdict to the capability map, not
+            // the per-feature evaluate map. A successful HRESULT alone is not
+            // proof that the RR model initialized.
+            match capabilities.get_u32(P_FEATURE_INIT_RESULT) {
+                Some(init_result) => {
+                    crate::dlss::diag(&format!(
+                        "[DLSS-RR] capability map feature init result: {} (0x{init_result:08x})",
+                        crate::dlss::result_name(init_result)
+                    ));
+                    if !crate::dlss::succeeded(init_result) {
+                        unsafe { (api.release_feature)(handle); }
+                        return Err(format!(
+                            "DLSS Ray Reconstruction initialization failed: NGX FeatureInitResult was {} (0x{init_result:08x})",
+                            crate::dlss::result_name(init_result)
+                        ));
+                    }
+                }
+                None => crate::dlss::diag(
+                    "[DLSS-RR] warning: NGX capability map omitted SuperSamplingDenoising.FeatureInitResult; continuing to frame validation",
+                ),
+            }
+
+            let mut natives = RrNatives::new(device, &raw_device, input_extent, output_extent)?;
+            for (name, address, heap, desc) in [
+                (
+                    "color",
+                    natives.color.resource.as_mut_ptr() as usize,
+                    natives.color.heap_kind(),
+                    natives.color.desc_summary(),
+                ),
+                (
+                    "depth",
+                    natives.depth.resource.as_mut_ptr() as usize,
+                    natives.depth.heap_kind(),
+                    natives.depth.desc_summary(),
+                ),
+                (
+                    "motion",
+                    natives.mv.resource.as_mut_ptr() as usize,
+                    natives.mv.heap_kind(),
+                    natives.mv.desc_summary(),
+                ),
+                (
+                    "normals/roughness",
+                    natives.normals.resource.as_mut_ptr() as usize,
+                    natives.normals.heap_kind(),
+                    natives.normals.desc_summary(),
+                ),
+                (
+                    "diffuse albedo",
+                    natives.diffuse_albedo.resource.as_mut_ptr() as usize,
+                    natives.diffuse_albedo.heap_kind(),
+                    natives.diffuse_albedo.desc_summary(),
+                ),
+                (
+                    "specular albedo",
+                    natives.specular_albedo.resource.as_mut_ptr() as usize,
+                    natives.specular_albedo.heap_kind(),
+                    natives.specular_albedo.desc_summary(),
+                ),
+                (
+                    "specular hit distance",
+                    natives.specular_hit_distance.resource.as_mut_ptr() as usize,
+                    natives.specular_hit_distance.heap_kind(),
+                    natives.specular_hit_distance.desc_summary(),
+                ),
+                (
+                    "output",
+                    natives.output.resource.as_mut_ptr() as usize,
+                    natives.output.heap_kind(),
+                    natives.output.desc_summary(),
+                ),
+            ] {
+                crate::dlss::diag(&format!(
+                    "[DLSS-RR] native {name}: ID3D12Resource=0x{address:x}, heap={heap}, DXGI={desc}"
+                ));
+            }
             let prep = PrepPipeline::new(device);
+            let param_slot = params.resource_set_slot();
             crate::dlss::diag(&format!(
-                "[DLSS-RR] initialized nvngx_dlssd.dll ({}x{}, DLUnified + packed roughness)",
-                extent.0, extent.1
+                "[DLSS-RR] initialized nvngx_dlssd.dll ({}x{} input -> {}x{} output, DLUnified + packed roughness)",
+                input_extent.0, input_extent.1, output_extent.0, output_extent.1
             ));
             Ok(Self {
                 api,
@@ -759,24 +1066,340 @@ mod dlss_rr {
                 handle,
                 queue: raw_queue,
                 ring,
-                extent,
+                input_extent,
+                output_extent,
                 natives,
                 prep,
                 prep_bg: None,
                 frame_index: 0,
-                param_slot: 0,
+                param_slot,
                 last_instant: Instant::now(),
             })
         }
 
-        pub fn extent(&self) -> (u32, u32) {
-            self.extent
+        pub fn extents(&self) -> ((u32, u32), (u32, u32)) {
+            (self.input_extent, self.output_extent)
         }
 
         /// Drop the cached prep bind group so it is rebuilt on the next frame
         /// (e.g. after `grid_extent` changes while `render_extent` stays fixed).
         pub fn invalidate_prep(&mut self) {
             self.prep_bg = None;
+        }
+
+        /// Set the exact output pixels used by the startup validator to distinct
+        /// finite FP16 sentinels. A zero marker cannot distinguish a missing NGX
+        /// write from a valid black result, so the validator checks whether these
+        /// bit patterns changed instead of requiring non-zero output radiance.
+        ///
+        /// The D3D12 resource begins in COPY_DEST and this method runs only before
+        /// its first native use.
+        fn initialize_first_frame_validation_pixels(&self, queue: &wgpu::Queue) {
+            let (width, height) = self.output_extent;
+            for (index, (grid_x, grid_y)) in RR_VALIDATION_SAMPLE_POSITIONS.into_iter().enumerate()
+            {
+                let x = (width.saturating_mul(grid_x) / 4).min(width - 1);
+                let y = (height.saturating_mul(grid_y) / 4).min(height - 1);
+                let mut sentinel = [0u8; 8];
+                for channel in 0..3 {
+                    sentinel[channel * 2..channel * 2 + 2]
+                        .copy_from_slice(&RR_VALIDATION_SENTINELS[index][channel].to_ne_bytes());
+                }
+                sentinel[6..8].copy_from_slice(&0x3c00u16.to_ne_bytes()); // alpha = 1.0
+                queue.write_texture(
+                    wgpu::TexelCopyTextureInfo {
+                        texture: &self.natives.output.texture,
+                        mip_level: 0,
+                        origin: wgpu::Origin3d { x, y, z: 0 },
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    &sentinel,
+                    wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(8),
+                        rows_per_image: Some(1),
+                    },
+                    wgpu::Extent3d {
+                        width: 1,
+                        height: 1,
+                        depth_or_array_layers: 1,
+                    },
+                );
+            }
+        }
+
+        /// Verify that a successful NGX call actually wrote visible pixels.
+        ///
+        /// EvaluateFeature can report success even when a parameter map accepted
+        /// the wrong resource overload and the output remains zeroed. Sample a
+        /// small grid from both the prepared colour input and the native RR output
+        /// before allowing the first reconstructed frame to replace the viewer.
+        /// This readback is intentionally only performed on session startup.
+        fn verify_first_frame_output(
+            &self,
+            device: &wgpu::Device,
+            queue: &wgpu::Queue,
+        ) -> Result<bool, String> {
+            const ROW_PITCH: u64 = 256;
+            const SAMPLE_COUNT: usize = RR_VALIDATION_SAMPLE_POSITIONS.len();
+
+            let readback = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("dlss-rr first-frame output validation"),
+                size: ROW_PITCH * (SAMPLE_COUNT * 7) as u64,
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            });
+            let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("dlss-rr first-frame output validation"),
+            });
+
+            let (in_width, in_height) = self.input_extent;
+            let (out_width, out_height) = self.output_extent;
+            for (index, (grid_x, grid_y)) in RR_VALIDATION_SAMPLE_POSITIONS.into_iter().enumerate()
+            {
+                let input_x = (in_width.saturating_mul(grid_x) / 4).min(in_width - 1);
+                let input_y = (in_height.saturating_mul(grid_y) / 4).min(in_height - 1);
+                let output_x = (out_width.saturating_mul(grid_x) / 4).min(out_width - 1);
+                let output_y = (out_height.saturating_mul(grid_y) / 4).min(out_height - 1);
+
+                for (texture, origin, slot) in [
+                    (
+                        &self.natives.color.texture,
+                        wgpu::Origin3d {
+                            x: input_x,
+                            y: input_y,
+                            z: 0,
+                        },
+                        0u64,
+                    ),
+                    (
+                        &self.natives.output.texture,
+                        wgpu::Origin3d {
+                            x: output_x,
+                            y: output_y,
+                            z: 0,
+                        },
+                        1u64,
+                    ),
+                    (
+                        &self.natives.normals.texture,
+                        wgpu::Origin3d {
+                            x: input_x,
+                            y: input_y,
+                            z: 0,
+                        },
+                        2u64,
+                    ),
+                    (
+                        &self.natives.diffuse_albedo.texture,
+                        wgpu::Origin3d {
+                            x: input_x,
+                            y: input_y,
+                            z: 0,
+                        },
+                        3u64,
+                    ),
+                    (
+                        &self.natives.specular_albedo.texture,
+                        wgpu::Origin3d {
+                            x: input_x,
+                            y: input_y,
+                            z: 0,
+                        },
+                        4u64,
+                    ),
+                    (
+                        &self.natives.depth.texture,
+                        wgpu::Origin3d {
+                            x: input_x,
+                            y: input_y,
+                            z: 0,
+                        },
+                        5u64,
+                    ),
+                    (
+                        &self.natives.mv.texture,
+                        wgpu::Origin3d {
+                            x: input_x,
+                            y: input_y,
+                            z: 0,
+                        },
+                        6u64,
+                    ),
+                ] {
+                    encoder.copy_texture_to_buffer(
+                        wgpu::TexelCopyTextureInfo {
+                            texture,
+                            mip_level: 0,
+                            origin,
+                            aspect: wgpu::TextureAspect::All,
+                        },
+                        wgpu::TexelCopyBufferInfo {
+                            buffer: &readback,
+                            layout: wgpu::TexelCopyBufferLayout {
+                                offset: (slot * SAMPLE_COUNT as u64 + index as u64) * ROW_PITCH,
+                                bytes_per_row: Some(ROW_PITCH as u32),
+                                rows_per_image: Some(1),
+                            },
+                        },
+                        wgpu::Extent3d {
+                            width: 1,
+                            height: 1,
+                            depth_or_array_layers: 1,
+                        },
+                    );
+                }
+            }
+
+            queue.submit(Some(encoder.finish()));
+            let slice = readback.slice(..);
+            let (sender, receiver) = std::sync::mpsc::channel();
+            slice.map_async(wgpu::MapMode::Read, move |result| {
+                let _ = sender.send(result);
+            });
+            device
+                .poll(wgpu::PollType::wait_indefinitely())
+                .map_err(|error| format!("DLSS RR output validation GPU poll failed: {error:?}"))?;
+            receiver
+                .recv()
+                .map_err(|error| format!("DLSS RR output validation channel failed: {error}"))?
+                .map_err(|error| format!("DLSS RR output validation readback failed: {error}"))?;
+
+            let bytes = slice.get_mapped_range().map_err(|error| {
+                format!("DLSS RR output validation buffer mapping failed: {error:?}")
+            })?;
+            let sample_has_signal = |sample: usize| {
+                // The input textures are RGBA16F. This is diagnostic context,
+                // not a success condition: a valid dark scene may contain no
+                // normal-range radiance at these particular sample positions.
+                (0..3).any(|channel| {
+                    let at = sample * ROW_PITCH as usize + channel * 2;
+                    let bits = u16::from_ne_bytes([bytes[at], bytes[at + 1]]) & 0x7fff;
+                    bits >= 0x0400
+                })
+            };
+            let input_active = (0..SAMPLE_COUNT)
+                .filter(|&sample| sample_has_signal(sample))
+                .count();
+            let input_samples: Vec<[u16; 3]> = (0..SAMPLE_COUNT)
+                .map(|sample| {
+                    std::array::from_fn(|channel| {
+                        let at = sample * ROW_PITCH as usize + channel * 2;
+                        u16::from_ne_bytes([bytes[at], bytes[at + 1]])
+                    })
+                })
+                .collect();
+
+            // Distinguish untouched allocation contents from a real image.
+            // Individual samples may be black, but the whole validation grid
+            // must not remain black after a successful reconstruction.
+            let output_samples: Vec<[u16; 3]> = (0..SAMPLE_COUNT)
+                .map(|sample| {
+                    let base = (SAMPLE_COUNT + sample) * ROW_PITCH as usize;
+                    std::array::from_fn(|channel| {
+                        let at = base + channel * 2;
+                        u16::from_ne_bytes([bytes[at], bytes[at + 1]])
+                    })
+                })
+                .collect();
+            let read_half = |slot: usize, sample: usize, channel: usize| {
+                let at = (slot * SAMPLE_COUNT + sample) * ROW_PITCH as usize + channel * 2;
+                u16::from_ne_bytes([bytes[at], bytes[at + 1]])
+            };
+            let guide_summary: Vec<String> = (0..SAMPLE_COUNT).map(|sample| {
+                let normals = std::array::from_fn::<_, 4, _>(|c| read_half(2, sample, c));
+                let diffuse = std::array::from_fn::<_, 4, _>(|c| read_half(3, sample, c));
+                let specular = std::array::from_fn::<_, 4, _>(|c| read_half(4, sample, c));
+                let depth_at = (5 * SAMPLE_COUNT + sample) * ROW_PITCH as usize;
+                let depth = f32::from_ne_bytes(bytes[depth_at..depth_at + 4].try_into().unwrap());
+                let motion = [read_half(6, sample, 0), read_half(6, sample, 1)];
+                format!("n={normals:04x?} da={diffuse:04x?} sa={specular:04x?} d={depth:.4} mv={motion:04x?}")
+            }).collect();
+            let guide_valid = (0..SAMPLE_COUNT)
+                .filter(|&sample| {
+                    let depth_at = (5 * SAMPLE_COUNT + sample) * ROW_PITCH as usize;
+                    let depth =
+                        f32::from_ne_bytes(bytes[depth_at..depth_at + 4].try_into().unwrap());
+                    let normals_alpha = read_half(2, sample, 3);
+                    let diffuse_alpha = read_half(3, sample, 3);
+                    let specular_alpha = read_half(4, sample, 3);
+                    let guide_alpha_valid = diffuse_alpha != 0
+                        && specular_alpha != 0
+                        && (depth >= 65504.0 || normals_alpha != 0);
+                    depth.is_finite() && depth > 0.0 && depth <= 65504.0 && guide_alpha_valid
+                })
+                .count();
+            let output_written = output_samples
+                .iter()
+                .enumerate()
+                .filter(|(sample, actual)| {
+                    !(0..3)
+                        .all(|channel| actual[channel] == RR_VALIDATION_SENTINELS[*sample][channel])
+                })
+                .count();
+            // A changed sentinel only proves that the UAV was touched. NGX
+            // can still return a successful HRESULT and write black everywhere,
+            // which used to make the viewer accept an unusable image and replace
+            // the whole world with a black frame. Require at least one sampled
+            // pixel to contain normal-range FP16 radiance as well.
+            let output_active = output_samples
+                .iter()
+                .filter(|sample| sample.iter().any(|value| (*value & 0x7fff) >= 0x0400))
+                .count();
+            let output_zero = output_samples
+                .iter()
+                .filter(|sample| sample.iter().all(|value| (*value & 0x7fff) == 0))
+                .count();
+            let output_untouched = SAMPLE_COUNT - output_written;
+            drop(bytes);
+            readback.unmap();
+
+            crate::dlss::diag(&format!(
+                "[DLSS-RR] first-frame output validation: {output_written}/{SAMPLE_COUNT} sentinel pixels overwritten; input radiance {input_active}/{SAMPLE_COUNT}; output radiance {output_active}/{SAMPLE_COUNT}"
+            ));
+            crate::dlss::diag(&format!(
+                "[DLSS-RR] first-frame RGB16F sample bits: input={input_samples:?}, output={output_samples:?}"
+            ));
+            crate::dlss::diag(&format!(
+                "[DLSS-RR] guide readback: {guide_valid}/{SAMPLE_COUNT} samples have finite positive depth and non-zero guide alpha; samples={guide_summary:?}"
+            ));
+            if input_active == 0 {
+                crate::dlss::diag(
+                    "[DLSS-RR] validator diagnosis: prepared Color input is already black at all nine samples; investigate the prep pass/source guides",
+                );
+            }
+            if output_untouched == SAMPLE_COUNT {
+                crate::dlss::diag(
+                    "[DLSS-RR] validator diagnosis: output still equals all sentinels; NGX did not write the output UAV",
+                );
+            } else if output_zero == SAMPLE_COUNT {
+                crate::dlss::diag(
+                    "[DLSS-RR] validator diagnosis: NGX overwrote the output but all nine samples are zero; inspect RR guides and input radiance",
+                );
+            } else if output_active == 0 {
+                crate::dlss::diag(&format!(
+                    "[DLSS-RR] validator diagnosis: output changed at {} samples but contains no normal-range FP16 radiance (zero samples: {output_zero}/{SAMPLE_COUNT})",
+                    output_written
+                ));
+            }
+            let first_frame = self.frame_index == 0;
+            let unusable = if first_frame {
+                output_written != SAMPLE_COUNT || output_active == 0
+            } else {
+                // Later frames no longer contain startup sentinels. Any all-black
+                // sampled output during the first five frames is a temporal RR
+                // failure, even if the prepared colour was also black; the caller
+                // must use its in-house denoiser for this exact frame.
+                output_active == 0
+            };
+            if unusable {
+                crate::dlss::diag(&format!(
+                    "[DLSS-RR] frame {} output validation failed (input radiance {input_active}/{SAMPLE_COUNT}, output radiance {output_active}/{SAMPLE_COUNT}, sentinel changes {output_written}/{SAMPLE_COUNT}); disabling RR and requesting same-frame in-house denoising",
+                    self.frame_index
+                ));
+                return Ok(false);
+            }
+            Ok(true)
         }
 
         pub fn evaluate(
@@ -787,16 +1410,25 @@ mod dlss_rr {
             inputs: &DlssRrInputs<'_>,
             dst_output: &wgpu::Texture,
         ) -> Result<(), String> {
-            let (w, h) = self.extent;
-            // 1. Resample ray grid + hardware depth into our NativeTexture2D inputs.
+            let (w, h) = self.input_extent;
+            let (out_w, out_h) = self.output_extent;
+            if self.frame_index == 0 {
+                self.initialize_first_frame_validation_pixels(queue);
+            }
+            // 1. Prepare noisy color, material guides, depth and motion at the
+            //    ray-grid input extent; output remains full render size.
             let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("raywatcher dlss-rr prep"),
             });
             #[repr(C)]
             #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
             struct PrepUniformData {
+                // x: layered mode, y: scene gain, z: history-valid, w: camera far in world units.
                 flags: [f32; 4],
+                // x: water reflections are actually traced this frame.
+                guide_flags: [f32; 4],
                 prev_vp_inv_vp: [[f32; 4]; 4],
+                inv_view_to_clip: [[f32; 4]; 4],
             }
             let uniform_data = PrepUniformData {
                 flags: [
@@ -807,9 +1439,18 @@ mod dlss_rr {
                     } else {
                         0.0
                     },
+                    inputs.far.max(1e-3),
+                ],
+                guide_flags: [
+                    if inputs.reflections_enabled { 1.0 } else { 0.0 },
+                    0.0,
+                    0.0,
                     0.0,
                 ],
                 prev_vp_inv_vp: inputs.prev_vp_inv_vp,
+                inv_view_to_clip: glam::Mat4::from_cols_array_2d(&inputs.view_to_clip)
+                    .inverse()
+                    .to_cols_array_2d(),
             };
             queue.write_buffer(&self.prep.flags_buf, 0, bytemuck::bytes_of(&uniform_data));
             let raster_view = inputs.raster.unwrap_or(inputs.grid_colour);
@@ -869,26 +1510,42 @@ mod dlss_rr {
                         load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
                         store: wgpu::StoreOp::Store,
                     },
+                    depth_slice: None,
                 })
             }
             {
                 let mut rp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some("raywatcher dlss-rr prep"),
+                    label: Some("raywatcher dlss-rr prep primary"),
                     color_attachments: &[
                         attach(&self.natives.color_view),
                         attach(&self.natives.depth_view),
                         attach(&self.natives.normals_view),
                         attach(&self.natives.diffuse_view),
+                    ],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+                rp.set_pipeline(&self.prep.pipeline_primary);
+                rp.set_bind_group(0, Some(&*bg), &[]);
+                rp.draw(0..3, 0..1);
+            }
+            {
+                let mut rp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("raywatcher dlss-rr prep secondary"),
+                    color_attachments: &[
                         attach(&self.natives.specular_view),
-                        attach(&self.natives.hit_view),
+                        attach(&self.natives.specular_hit_distance_view),
                         attach(&self.natives.mv_view),
                     ],
                     depth_stencil_attachment: None,
                     timestamp_writes: None,
                     occlusion_query_set: None,
+                    multiview_mask: None,
                 });
-                rp.set_pipeline(&self.prep.pipeline);
-                rp.set_bind_group(0, bg, &[]);
+                rp.set_pipeline(&self.prep.pipeline_secondary);
+                rp.set_bind_group(0, Some(&*bg), &[]);
                 rp.draw(0..3, 0..1);
             }
 
@@ -903,66 +1560,104 @@ mod dlss_rr {
                 .clamp(0.1, 1000.0);
             self.last_instant = now;
 
-            let slot_idx = self.ring.acquire("DLSS-RR-Eval")?;
-            let list = self.ring.slot_mut(slot_idx).list.as_mut_ptr();
-
             let rt_inputs = [
                 self.natives.color.resource.as_mut_ptr(),
                 self.natives.depth.resource.as_mut_ptr(),
                 self.natives.normals.resource.as_mut_ptr(),
                 self.natives.diffuse_albedo.resource.as_mut_ptr(),
                 self.natives.specular_albedo.resource.as_mut_ptr(),
-                self.natives.hit_distance.resource.as_mut_ptr(),
+                self.natives.specular_hit_distance.resource.as_mut_ptr(),
             ];
             let mv_res = self.natives.mv.resource.as_mut_ptr();
             let out_res = self.natives.output.resource.as_mut_ptr();
 
-            unsafe {
-                let mut before: [d12::D3D12_RESOURCE_BARRIER; 8] = zeroed();
-                for (i, res) in rt_inputs.into_iter().enumerate() {
-                    before[i].Type = d12::D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-                    *before[i].u.Transition_mut() = d12::D3D12_RESOURCE_TRANSITION_BARRIER {
-                        pResource: res,
-                        Subresource: d12::D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
-                        StateBefore: d12::D3D12_RESOURCE_STATE_RENDER_TARGET,
-                        StateAfter: d12::D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-                    };
+            // Match the working DLSS Super Resolution path: measure a real
+            // resource pointer against the map's D3D12 Get overload before the
+            // first RR evaluation. Use a private key, not "Color", so probing
+            // all Set overloads cannot leave a wrongly tagged feature input.
+            if self.frame_index == 0 {
+                const RESOURCE_PROBE_KEY: &str = "NGX.Viewer.DLSSRR.ResourceProbe";
+                let (measured, lines) = self
+                    .params
+                    .resource_slot_matrix(RESOURCE_PROBE_KEY, rt_inputs[0] as *mut c_void);
+                for line in lines {
+                    crate::dlss::diag(&format!("[DLSS-RR]   {line}"));
                 }
-                before[6].Type = d12::D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-                *before[6].u.Transition_mut() = d12::D3D12_RESOURCE_TRANSITION_BARRIER {
-                    pResource: mv_res,
-                    Subresource: d12::D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
-                    StateBefore: d12::D3D12_RESOURCE_STATE_RENDER_TARGET,
-                    StateAfter: d12::D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                let Some(slot) = measured else {
+                    return Err(
+                        "DLSS Ray Reconstruction disabled: NGX parameter map could not round-trip an ID3D12Resource through its D3D12 getter".to_string(),
+                    );
                 };
-                let out_wgpu_state = if self.frame_index == 0 {
-                    d12::D3D12_RESOURCE_STATE_COMMON
-                } else {
-                    d12::D3D12_RESOURCE_STATE_COPY_SOURCE
-                };
-                before[7].Type = d12::D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-                *before[7].u.Transition_mut() = d12::D3D12_RESOURCE_TRANSITION_BARRIER {
-                    pResource: out_res,
-                    Subresource: d12::D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
-                    StateBefore: out_wgpu_state,
-                    StateAfter: d12::D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                };
-                (*list).ResourceBarrier(before.len() as u32, before.as_ptr());
+                self.param_slot = slot;
+                self.params.set_resource_set_slot(slot);
+                crate::dlss::diag(&format!(
+                    "[DLSS-RR] verified resource parameter slot {slot} before first evaluate"
+                ));
             }
 
             let ladder: Vec<usize> = if self.frame_index == 0 {
-                resource_slot_ladder(self.param_slot)
+                self.params.resource_slot_ladder(self.param_slot)
             } else {
                 vec![self.param_slot]
             };
+            if ladder.is_empty() {
+                return Err(
+                    "DLSS Ray Reconstruction disabled: NGX map exposes no verified resource setter"
+                        .to_string(),
+                );
+            }
+
+            let attempt_count = ladder.len();
             let mut result = NGX_FAIL;
             let mut winning_slot = self.param_slot;
             let mut replacement: Option<Box<NgxParams>> = None;
-            let mut w2v = inputs.world_to_view;
-            let mut v2c = inputs.view_to_clip;
+            let mut feature_completed = false;
+            let mut successful_but_unusable = 0usize;
+            // The validator copies color, depth, normals, diffuse/specular albedo
+            // and motion vectors to a readback buffer (leaving only
+            // specular_hit_distance, rt_inputs[5], in RENDER_TARGET). Track that
+            // so retry barriers match wgpu's actual COPY_SOURCE state.
+            let mut readback_copy_source = false;
+            // glam stores matrices column-major; NGX's void-pointer matrix
+            // parameters consume row-major arrays. Transpose at the ABI edge.
+            let mut w2v = glam::Mat4::from_cols_array_2d(&inputs.world_to_view)
+                .transpose()
+                .to_cols_array_2d();
+            let mut projection = glam::Mat4::from_cols_array_2d(&inputs.view_to_clip);
+            // Diagnostic A/B switch: convert a reversed-Z [0, 1] projection
+            // into the conventional near=0/far=1 clip-depth convention for NGX.
+            // The prep shader still uses the renderer's original reversed-Z
+            // matrix to linearize the hardware depth texture.
+            if std::env::var_os("PWE_DLSS_RR_STANDARD_PROJECTION").is_some() {
+                let mut columns = projection.to_cols_array_2d();
+                for column in &mut columns {
+                    column[2] = column[3] - column[2];
+                }
+                projection = glam::Mat4::from_cols_array_2d(&columns);
+                if self.frame_index == 0 {
+                    crate::dlss::diag(
+                        "[DLSS-RR] experimental standard-Z projection enabled via PWE_DLSS_RR_STANDARD_PROJECTION",
+                    );
+                }
+            }
+            let mut v2c = projection.transpose().to_cols_array_2d();
+
             for (attempt, slot) in ladder.into_iter().enumerate() {
                 if attempt > 0 {
+                    // A successful HRESULT is not sufficient evidence for RR:
+                    // on some cores the feature can return success without
+                    // consuming the parameter's resource overload. Retry each
+                    // candidate on a fresh map and use an actual output write
+                    // as the first-frame acceptance test.
                     replacement = Some(self.api.new_parameters(false));
+                    if self.frame_index == 0 {
+                        self.initialize_first_frame_validation_pixels(queue);
+                        let flush =
+                            device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                                label: Some("dlss-rr retry validation sentinel upload"),
+                            });
+                        queue.submit(Some(flush.finish()));
+                    }
                 }
                 let params = match attempt {
                     0 => &mut self.params,
@@ -972,6 +1667,20 @@ mod dlss_rr {
                 // resource pointers once on frame 0 (or on a retry map).
                 if self.frame_index == 0 || attempt > 0 {
                     params.set_resource_set_slot(slot);
+                    // A replacement map is a fresh Create/Evaluate parameter
+                    // block, not merely a per-frame resource container. Repeat
+                    // every key used to initialize the RR feature.
+                    params.set_u32(P_CREATION_NODE_MASK, 1);
+                    params.set_u32(P_VISIBILITY_NODE_MASK, 1);
+                    params.set_i32(
+                        P_PERF_QUALITY,
+                        ngx_perf_quality_for_extents(self.input_extent, self.output_extent),
+                    );
+                    params.set_i32(P_CREATE_FLAGS, NGX_DLSSD_CREATE_FLAGS);
+                    params.set_i32(P_DENOISE_MODE, NGX_DENOISE_MODE_DL_UNIFIED);
+                    params.set_u32(P_ROUGHNESS_MODE, NGX_ROUGHNESS_MODE_PACKED);
+                    params.set_u32(P_USE_HW_DEPTH, NGX_DEPTH_TYPE_LINEAR);
+                    params.set_i32(P_OUTPUT_SUBRECTS, 0);
                     params.set_f32(P_MV_SCALE_X, 1.0);
                     params.set_f32(P_MV_SCALE_Y, 1.0);
                     params.set_f32(P_PRE_EXPOSURE, 1.0);
@@ -987,30 +1696,102 @@ mod dlss_rr {
                     for (name, val) in [
                         (P_WIDTH, w),
                         (P_HEIGHT, h),
-                        (P_OUT_WIDTH, w),
-                        (P_OUT_HEIGHT, h),
+                        (P_OUT_WIDTH, out_w),
+                        (P_OUT_HEIGHT, out_h),
                         (P_RESOURCE_WIDTH, w),
                         (P_RESOURCE_HEIGHT, h),
-                        (P_RESOURCE_OUT_WIDTH, w),
-                        (P_RESOURCE_OUT_HEIGHT, h),
+                        (P_RESOURCE_OUT_WIDTH, out_w),
+                        (P_RESOURCE_OUT_HEIGHT, out_h),
                     ] {
                         params.set_u32(name, val);
+                    }
+                    for name in P_NULL_RESOURCES {
+                        params.set_d3d12_resource(name, std::ptr::null_mut());
                     }
                     params.set_d3d12_resource(P_COLOR, rt_inputs[0] as *mut c_void);
                     params.set_d3d12_resource(P_DEPTH, rt_inputs[1] as *mut c_void);
                     params.set_d3d12_resource(P_MOTION_VECTORS, mv_res as *mut c_void);
                     params.set_d3d12_resource(P_OUTPUT, out_res as *mut c_void);
                     params.set_d3d12_resource(P_GBUFFER_NORMALS, rt_inputs[2] as *mut c_void);
+                    // The NVIDIA helper binds the packed normal/roughness plane
+                    // to both guide slots, even when Packed roughness mode is set.
+                    params.set_d3d12_resource(P_GBUFFER_ROUGHNESS, rt_inputs[2] as *mut c_void);
                     params.set_d3d12_resource(P_DIFFUSE_ALBEDO, rt_inputs[3] as *mut c_void);
                     params.set_d3d12_resource(P_SPECULAR_ALBEDO, rt_inputs[4] as *mut c_void);
-                    params.set_d3d12_resource(P_HIT_DISTANCE, rt_inputs[5] as *mut c_void);
+                    params.set_d3d12_resource(P_SPECULAR_HIT_DISTANCE, rt_inputs[5] as *mut c_void);
                 }
-                params.set_f32(P_JITTER_X, inputs.jitter.0);
-                params.set_f32(P_JITTER_Y, inputs.jitter.1);
+                // NGX expects the inverse of the renderer's projection jitter.
+                params.set_f32(P_JITTER_X, -inputs.jitter.0);
+                params.set_f32(P_JITTER_Y, -inputs.jitter.1);
                 params.set_i32(P_RESET, i32::from(inputs.reset || self.frame_index == 0));
                 params.set_f32(P_FRAME_TIME_MS, frame_time_ms);
                 params.set_void_pointer(P_WORLD_TO_VIEW, w2v.as_mut_ptr() as *mut c_void);
                 params.set_void_pointer(P_VIEW_TO_CLIP, v2c.as_mut_ptr() as *mut c_void);
+
+                if self.frame_index == 0 {
+                    for (name, key) in [
+                        ("Color", P_COLOR),
+                        ("Depth", P_DEPTH),
+                        ("MotionVectors", P_MOTION_VECTORS),
+                        ("Output", P_OUTPUT),
+                        ("GBuffer.Normals", P_GBUFFER_NORMALS),
+                        ("GBuffer.Roughness", P_GBUFFER_ROUGHNESS),
+                        ("DiffuseAlbedo", P_DIFFUSE_ALBEDO),
+                        ("SpecularAlbedo", P_SPECULAR_ALBEDO),
+                        ("SpecularHitDistance", P_SPECULAR_HIT_DISTANCE),
+                    ] {
+                        crate::dlss::diag(&format!(
+                            "[DLSS-RR] parameter {name}: {}",
+                            params.describe_pointer_gets(key)
+                        ));
+                    }
+                }
+
+                let slot_idx = self.ring.acquire("DLSS-RR-Eval")?;
+                let list = self.ring.slot_mut(slot_idx).list.as_mut_ptr();
+
+                unsafe {
+                    let mut before: [d12::D3D12_RESOURCE_BARRIER; 8] = zeroed();
+                    for (i, res) in rt_inputs.iter().enumerate() {
+                        before[i].Type = d12::D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                        *before[i].u.Transition_mut() = d12::D3D12_RESOURCE_TRANSITION_BARRIER {
+                            pResource: *res,
+                            Subresource: d12::D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                            StateBefore: if readback_copy_source && i != 5 {
+                                d12::D3D12_RESOURCE_STATE_COPY_SOURCE
+                            } else {
+                                d12::D3D12_RESOURCE_STATE_RENDER_TARGET
+                            },
+                            StateAfter: d12::D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                        };
+                    }
+                    before[6].Type = d12::D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                    *before[6].u.Transition_mut() = d12::D3D12_RESOURCE_TRANSITION_BARRIER {
+                        pResource: mv_res,
+                        Subresource: d12::D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                        StateBefore: if readback_copy_source {
+                            d12::D3D12_RESOURCE_STATE_COPY_SOURCE
+                        } else {
+                            d12::D3D12_RESOURCE_STATE_RENDER_TARGET
+                        },
+                        StateAfter: d12::D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                    };
+                    // Frame zero starts in COPY_DEST and each retry reinitializes
+                    // the sentinels there. Later frames park output in COPY_SOURCE.
+                    let out_wgpu_state = if self.frame_index == 0 {
+                        d12::D3D12_RESOURCE_STATE_COPY_DEST
+                    } else {
+                        d12::D3D12_RESOURCE_STATE_COPY_SOURCE
+                    };
+                    before[7].Type = d12::D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                    *before[7].u.Transition_mut() = d12::D3D12_RESOURCE_TRANSITION_BARRIER {
+                        pResource: out_res,
+                        Subresource: d12::D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                        StateBefore: out_wgpu_state,
+                        StateAfter: d12::D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                    };
+                    (*list).ResourceBarrier(before.len() as u32, before.as_ptr());
+                }
 
                 result = unsafe {
                     (self.api.evaluate_feature)(
@@ -1020,50 +1801,91 @@ mod dlss_rr {
                         std::ptr::null(),
                     )
                 };
-                if crate::dlss::succeeded(result) {
-                    winning_slot = slot;
-                    break;
-                }
-            }
+                crate::dlss::diag(&format!(
+                    "[DLSS-RR] EvaluateFeature attempt {} via resource Set slot {slot}: {} (0x{result:08x})",
+                    attempt + 1,
+                    crate::dlss::result_name(result)
+                ));
 
-            unsafe {
-                let mut after: [d12::D3D12_RESOURCE_BARRIER; 8] = zeroed();
-                for (i, res) in rt_inputs.into_iter().enumerate() {
-                    after[i].Type = d12::D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-                    *after[i].u.Transition_mut() = d12::D3D12_RESOURCE_TRANSITION_BARRIER {
-                        pResource: res,
+                unsafe {
+                    let mut after: [d12::D3D12_RESOURCE_BARRIER; 8] = zeroed();
+                    for (i, res) in rt_inputs.iter().enumerate() {
+                        after[i].Type = d12::D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                        *after[i].u.Transition_mut() = d12::D3D12_RESOURCE_TRANSITION_BARRIER {
+                            pResource: *res,
+                            Subresource: d12::D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                            StateBefore: d12::D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                            // Keep every read-back input in the COPY_SOURCE state
+                            // wgpu last observed; specular_hit_distance (i == 5)
+                            // was not read back and returns to RENDER_TARGET.
+                            StateAfter: if readback_copy_source && i != 5 {
+                                d12::D3D12_RESOURCE_STATE_COPY_SOURCE
+                            } else {
+                                d12::D3D12_RESOURCE_STATE_RENDER_TARGET
+                            },
+                        };
+                    }
+                    after[6].Type = d12::D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                    *after[6].u.Transition_mut() = d12::D3D12_RESOURCE_TRANSITION_BARRIER {
+                        pResource: mv_res,
                         Subresource: d12::D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
                         StateBefore: d12::D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-                        StateAfter: d12::D3D12_RESOURCE_STATE_RENDER_TARGET,
+                        StateAfter: if readback_copy_source {
+                            d12::D3D12_RESOURCE_STATE_COPY_SOURCE
+                        } else {
+                            d12::D3D12_RESOURCE_STATE_RENDER_TARGET
+                        },
                     };
+                    let out_wgpu_state = if self.frame_index == 0 {
+                        d12::D3D12_RESOURCE_STATE_COPY_DEST
+                    } else {
+                        d12::D3D12_RESOURCE_STATE_COPY_SOURCE
+                    };
+                    after[7].Type = d12::D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                    *after[7].u.Transition_mut() = d12::D3D12_RESOURCE_TRANSITION_BARRIER {
+                        pResource: out_res,
+                        Subresource: d12::D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                        StateBefore: d12::D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                        StateAfter: out_wgpu_state,
+                    };
+                    (*list).ResourceBarrier(after.len() as u32, after.as_ptr());
                 }
-                after[6].Type = d12::D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-                *after[6].u.Transition_mut() = d12::D3D12_RESOURCE_TRANSITION_BARRIER {
-                    pResource: mv_res,
-                    Subresource: d12::D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
-                    StateBefore: d12::D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-                    StateAfter: d12::D3D12_RESOURCE_STATE_RENDER_TARGET,
-                };
-                let out_wgpu_state = if self.frame_index == 0 {
-                    d12::D3D12_RESOURCE_STATE_COMMON
-                } else {
-                    d12::D3D12_RESOURCE_STATE_COPY_SOURCE
-                };
-                after[7].Type = d12::D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-                *after[7].u.Transition_mut() = d12::D3D12_RESOURCE_TRANSITION_BARRIER {
-                    pResource: out_res,
-                    Subresource: d12::D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
-                    StateBefore: d12::D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                    StateAfter: out_wgpu_state,
-                };
-                (*list).ResourceBarrier(after.len() as u32, after.as_ptr());
+
+                self.ring.retire(slot_idx, &self.queue, "DLSS-RR-Eval")?;
+
+                if !crate::dlss::succeeded(result) {
+                    continue;
+                }
+                if self.frame_index < 5 || inputs.reset {
+                    let output_written = self.verify_first_frame_output(device, queue)?;
+                    readback_copy_source = true;
+                    if !output_written {
+                        successful_but_unusable += 1;
+                        crate::dlss::diag(&format!(
+                            "[DLSS-RR] EvaluateFeature succeeded with Set slot {slot}, but frame {} validation failed; rejecting RR so the caller uses the in-house denoiser on this same frame",
+                            self.frame_index
+                        ));
+                        continue;
+                    }
+                }
+
+                winning_slot = slot;
+                feature_completed = true;
+                break;
             }
 
-            self.ring.retire(slot_idx, &self.queue, "DLSS-RR-Eval")?;
-
-            if !crate::dlss::succeeded(result) {
+            if !feature_completed {
+                if !super::DUMPED_RR_NGX_LOGS.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                    crate::dlss::loader::dump_ngx_log_files();
+                }
+                if successful_but_unusable > 0 {
+                    return Err(format!(
+                        "DLSS Ray Reconstruction returned success but produced no usable first-frame image with any of the {attempt_count} resource setter variants ({successful_but_unusable} success/unusable attempts; last result {}); RR disabled and the in-house denoiser will be used",
+                        crate::dlss::result_name(result)
+                    ));
+                }
                 return Err(format!(
-                    "DLSS Ray Reconstruction EvaluateFeature failed ({})",
+                    "DLSS Ray Reconstruction EvaluateFeature failed for all {attempt_count} resource setter variants ({})",
                     crate::dlss::result_name(result)
                 ));
             }
@@ -1076,25 +1898,548 @@ mod dlss_rr {
             // 3. Record the output copy into the caller's post-RR encoder so it
             // batches with the final blit in a single queue submission.
             post_encoder.copy_texture_to_texture(
-                wgpu::ImageCopyTexture {
+                wgpu::TexelCopyTextureInfo {
                     texture: &self.natives.output.texture,
                     mip_level: 0,
                     origin: wgpu::Origin3d::ZERO,
                     aspect: wgpu::TextureAspect::All,
                 },
-                wgpu::ImageCopyTexture {
+                wgpu::TexelCopyTextureInfo {
                     texture: dst_output,
                     mip_level: 0,
                     origin: wgpu::Origin3d::ZERO,
                     aspect: wgpu::TextureAspect::All,
                 },
                 wgpu::Extent3d {
-                    width: w.min(dst_output.width()),
-                    height: h.min(dst_output.height()),
+                    width: out_w.min(dst_output.width()),
+                    height: out_h.min(dst_output.height()),
                     depth_or_array_layers: 1,
                 },
             );
             Ok(())
+        }
+    }
+    #[cfg(test)]
+    mod prep_gpu_tests {
+        use super::PrepPipeline;
+
+        const EXTENT: u32 = 4;
+        const PITCH: u32 = 256;
+
+        fn texture(
+            device: &wgpu::Device,
+            label: &str,
+            format: wgpu::TextureFormat,
+            usage: wgpu::TextureUsages,
+        ) -> wgpu::Texture {
+            device.create_texture(&wgpu::TextureDescriptor {
+                label: Some(label),
+                size: wgpu::Extent3d {
+                    width: EXTENT,
+                    height: EXTENT,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage,
+                view_formats: &[],
+            })
+        }
+
+        fn rows(pixel: &[u8]) -> Vec<u8> {
+            let row = pixel.len() as u32 * EXTENT;
+            let mut data = Vec::with_capacity((row * EXTENT) as usize);
+            for _ in 0..EXTENT {
+                data.extend_from_slice(pixel);
+            }
+            data
+        }
+
+        fn upload(queue: &wgpu::Queue, texture: &wgpu::Texture, data: &[u8], bytes_per_row: u32) {
+            queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                data,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(bytes_per_row),
+                    rows_per_image: Some(EXTENT),
+                },
+                wgpu::Extent3d {
+                    width: EXTENT,
+                    height: EXTENT,
+                    depth_or_array_layers: 1,
+                },
+            );
+        }
+
+        fn rgba16(values: [[u16; 4]; EXTENT as usize]) -> Vec<u8> {
+            let mut out = Vec::with_capacity(EXTENT as usize * 8);
+            for pixel in values {
+                for value in pixel {
+                    out.extend_from_slice(&value.to_le_bytes());
+                }
+            }
+            rows(&out)
+        }
+
+        fn half_to_f32(bits: u16) -> f32 {
+            let sign = if bits & 0x8000 != 0 { -1.0f32 } else { 1.0 };
+            let exponent = (bits >> 10) & 0x1f;
+            let mantissa = (bits & 0x03ff) as f32 / 1024.0;
+            if exponent == 0 {
+                sign * mantissa * 2f32.powi(-14)
+            } else if exponent == 0x1f {
+                if mantissa == 0.0 {
+                    sign * f32::INFINITY
+                } else {
+                    f32::NAN
+                }
+            } else {
+                sign * (1.0 + mantissa) * 2f32.powi(exponent as i32 - 15)
+            }
+        }
+
+        fn rgba16_at(data: &[u8], channel: usize) -> f32 {
+            half_to_f32(u16::from_le_bytes([
+                data[channel * 2],
+                data[channel * 2 + 1],
+            ]))
+        }
+
+        fn read(device: &wgpu::Device, buffer: &wgpu::Buffer) -> Vec<u8> {
+            let slice = buffer.slice(..);
+            let (sender, receiver) = std::sync::mpsc::channel();
+            slice.map_async(wgpu::MapMode::Read, move |result| {
+                let _ = sender.send(result);
+            });
+            device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+            receiver.recv().unwrap().unwrap();
+            let data = slice.get_mapped_range().unwrap().to_vec();
+            buffer.unmap();
+            data
+        }
+
+        #[test]
+        fn the_split_prep_pass_writes_non_black_dlss_rr_guides() {
+            let instance = wgpu::Instance::default();
+            let Ok(adapter) = pollster::block_on(instance.request_adapter(&Default::default()))
+            else {
+                eprintln!("dlss-rr prep GPU test skipped: no WGPU adapter");
+                return;
+            };
+            let adapter_limits = adapter.limits();
+            let mut required_limits =
+                wgpu::Limits::downlevel_defaults().using_resolution(adapter_limits.clone());
+            required_limits.max_color_attachments = adapter_limits
+                .max_color_attachments
+                .max(required_limits.max_color_attachments);
+            required_limits.max_color_attachment_bytes_per_sample = adapter_limits
+                .max_color_attachment_bytes_per_sample
+                .max(required_limits.max_color_attachment_bytes_per_sample);
+            let (device, queue) =
+                pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+                    label: None,
+                    required_features: wgpu::Features::empty(),
+                    required_limits,
+                    experimental_features: wgpu::ExperimentalFeatures::disabled(),
+                    memory_hints: wgpu::MemoryHints::Performance,
+                    trace: wgpu::Trace::Off,
+                }))
+                .expect("dlss-rr prep test device");
+
+            let prep = PrepPipeline::new(&device);
+            let sampled = wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST;
+            let grid_colour = texture(
+                &device,
+                "prep grid colour",
+                wgpu::TextureFormat::Rgba16Float,
+                sampled,
+            );
+            let grid_reflection = texture(
+                &device,
+                "prep grid reflection",
+                wgpu::TextureFormat::Rgba16Float,
+                sampled,
+            );
+            let grid_normals = texture(
+                &device,
+                "prep grid normals",
+                wgpu::TextureFormat::Rgba16Float,
+                sampled,
+            );
+            let grid_albedo = texture(
+                &device,
+                "prep grid albedo",
+                wgpu::TextureFormat::Rgba16Float,
+                sampled,
+            );
+            let depth = texture(
+                &device,
+                "prep depth",
+                wgpu::TextureFormat::Depth32Float,
+                wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::RENDER_ATTACHMENT,
+            );
+            let input_depth_view = depth.create_view(&Default::default());
+            let raster = texture(
+                &device,
+                "prep raster",
+                wgpu::TextureFormat::Rgba16Float,
+                sampled,
+            );
+            let object_mv = texture(
+                &device,
+                "prep object mv",
+                wgpu::TextureFormat::Rg16Float,
+                sampled,
+            );
+            let object_coverage = texture(
+                &device,
+                "prep object coverage",
+                wgpu::TextureFormat::R8Unorm,
+                sampled,
+            );
+
+            // Exact binary values: 0.25=0x3400, 0.5=0x3800, 0.75=0x3a00, 1=0x3c00.
+            let colour_pixel = [0x3400u16, 0x3800, 0x3a00, 0x3c00];
+            let normal_pixel = [0u16, 0, 0x3c00, 0x3800];
+            let albedo_pixel = [0x3a00u16, 0x3800, 0x3400, 0x3400];
+            let raster_pixel = [0x3800u16, 0x3400, 0x3a00, 0x3c00];
+            upload(
+                &queue,
+                &grid_colour,
+                &rgba16([colour_pixel; EXTENT as usize]),
+                32,
+            );
+            upload(
+                &queue,
+                &grid_reflection,
+                &rgba16([[0; 4]; EXTENT as usize]),
+                32,
+            );
+            upload(
+                &queue,
+                &grid_normals,
+                &rgba16([normal_pixel; EXTENT as usize]),
+                32,
+            );
+            upload(
+                &queue,
+                &grid_albedo,
+                &rgba16([albedo_pixel; EXTENT as usize]),
+                32,
+            );
+            upload(
+                &queue,
+                &raster,
+                &rgba16([raster_pixel; EXTENT as usize]),
+                32,
+            );
+            upload(
+                &queue,
+                &object_mv,
+                &vec![0u8; (EXTENT * EXTENT * 4) as usize],
+                16,
+            );
+            upload(
+                &queue,
+                &object_coverage,
+                &vec![0u8; (EXTENT * EXTENT) as usize],
+                4,
+            );
+
+            // layered=0, gain=1, history invalid, far=100, reflections enabled;
+            // identity inverse view-projection keeps linear depth at 0.5.
+            let mut uniform = [0f32; 40];
+            uniform[0..4].copy_from_slice(&[0.0, 1.0, 0.0, 100.0]);
+            uniform[4] = 1.0;
+            for matrix in [8usize, 24usize] {
+                for diagonal in 0..4 {
+                    uniform[matrix + diagonal * 5] = 1.0;
+                }
+            }
+            queue.write_buffer(&prep.flags_buf, 0, bytemuck::cast_slice(&uniform));
+
+            let target_usage =
+                wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC;
+            let out_colour = texture(
+                &device,
+                "prep out colour",
+                wgpu::TextureFormat::Rgba16Float,
+                target_usage,
+            );
+            let out_depth = texture(
+                &device,
+                "prep out depth",
+                wgpu::TextureFormat::R32Float,
+                target_usage,
+            );
+            let out_normals = texture(
+                &device,
+                "prep out normals",
+                wgpu::TextureFormat::Rgba16Float,
+                target_usage,
+            );
+            let out_diffuse = texture(
+                &device,
+                "prep out diffuse",
+                wgpu::TextureFormat::Rgba16Float,
+                target_usage,
+            );
+            let out_specular = texture(
+                &device,
+                "prep out specular",
+                wgpu::TextureFormat::Rgba16Float,
+                target_usage,
+            );
+            let out_hit = texture(
+                &device,
+                "prep out hit distance",
+                wgpu::TextureFormat::R32Float,
+                target_usage,
+            );
+            let out_mv = texture(
+                &device,
+                "prep out motion",
+                wgpu::TextureFormat::Rg16Float,
+                target_usage,
+            );
+
+            let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("dlss-rr prep test"),
+                layout: &prep.layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::TextureView(
+                            &grid_colour.create_view(&Default::default()),
+                        ),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::TextureView(
+                            &grid_reflection.create_view(&Default::default()),
+                        ),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: wgpu::BindingResource::TextureView(
+                            &grid_normals.create_view(&Default::default()),
+                        ),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: wgpu::BindingResource::TextureView(
+                            &grid_albedo.create_view(&Default::default()),
+                        ),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 4,
+                        resource: wgpu::BindingResource::TextureView(&input_depth_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 5,
+                        resource: wgpu::BindingResource::Sampler(&prep.sampler),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 6,
+                        resource: wgpu::BindingResource::TextureView(
+                            &raster.create_view(&Default::default()),
+                        ),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 7,
+                        resource: prep.flags_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 8,
+                        resource: wgpu::BindingResource::TextureView(
+                            &object_mv.create_view(&Default::default()),
+                        ),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 9,
+                        resource: wgpu::BindingResource::TextureView(
+                            &object_coverage.create_view(&Default::default()),
+                        ),
+                    },
+                ],
+            });
+            fn attach(view: &wgpu::TextureView) -> Option<wgpu::RenderPassColorAttachment<'_>> {
+                Some(wgpu::RenderPassColorAttachment {
+                    view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                    depth_slice: None,
+                })
+            }
+            let colour_view = out_colour.create_view(&Default::default());
+            let depth_view = out_depth.create_view(&Default::default());
+            let normals_view = out_normals.create_view(&Default::default());
+            let diffuse_view = out_diffuse.create_view(&Default::default());
+            let specular_view = out_specular.create_view(&Default::default());
+            let hit_view = out_hit.create_view(&Default::default());
+            let mv_view = out_mv.create_view(&Default::default());
+            let mut encoder = device.create_command_encoder(&Default::default());
+            {
+                let _depth_clear = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("dlss-rr prep test depth fill"),
+                    color_attachments: &[],
+                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                        view: &input_depth_view,
+                        depth_ops: Some(wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(0.5),
+                            store: wgpu::StoreOp::Store,
+                        }),
+                        stencil_ops: None,
+                    }),
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+            }
+            {
+                let mut rp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("dlss-rr prep test primary"),
+                    color_attachments: &[
+                        attach(&colour_view),
+                        attach(&depth_view),
+                        attach(&normals_view),
+                        attach(&diffuse_view),
+                    ],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+                rp.set_pipeline(&prep.pipeline_primary);
+                rp.set_bind_group(0, &bind, &[]);
+                rp.draw(0..3, 0..1);
+            }
+            {
+                let mut rp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("dlss-rr prep test secondary"),
+                    color_attachments: &[
+                        attach(&specular_view),
+                        attach(&hit_view),
+                        attach(&mv_view),
+                    ],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+                rp.set_pipeline(&prep.pipeline_secondary);
+                rp.set_bind_group(0, &bind, &[]);
+                rp.draw(0..3, 0..1);
+            }
+            let readback = |device: &wgpu::Device| {
+                device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("dlss-rr prep test readback"),
+                    size: PITCH as u64 * EXTENT as u64,
+                    usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                    mapped_at_creation: false,
+                })
+            };
+            let buffers: Vec<wgpu::Buffer> = (0..7).map(|_| readback(&device)).collect();
+            for (texture, buffer) in [
+                &out_colour,
+                &out_depth,
+                &out_normals,
+                &out_diffuse,
+                &out_specular,
+                &out_hit,
+                &out_mv,
+            ]
+            .into_iter()
+            .zip(&buffers)
+            {
+                encoder.copy_texture_to_buffer(
+                    wgpu::TexelCopyTextureInfo {
+                        texture,
+                        mip_level: 0,
+                        origin: wgpu::Origin3d::ZERO,
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    wgpu::TexelCopyBufferInfo {
+                        buffer,
+                        layout: wgpu::TexelCopyBufferLayout {
+                            offset: 0,
+                            bytes_per_row: Some(PITCH),
+                            rows_per_image: Some(EXTENT),
+                        },
+                    },
+                    wgpu::Extent3d {
+                        width: EXTENT,
+                        height: EXTENT,
+                        depth_or_array_layers: 1,
+                    },
+                );
+            }
+            queue.submit(Some(encoder.finish()));
+
+            let colour = read(&device, &buffers[0]);
+            let depth_out = read(&device, &buffers[1]);
+            let normals = read(&device, &buffers[2]);
+            let diffuse = read(&device, &buffers[3]);
+            let specular = read(&device, &buffers[4]);
+            let hit = read(&device, &buffers[5]);
+            let motion = read(&device, &buffers[6]);
+
+            for (channel, expected) in [0.25f32, 0.5, 0.75, 1.0].into_iter().enumerate() {
+                let actual = rgba16_at(&colour, channel);
+                assert!(
+                    (actual - expected).abs() < 0.01,
+                    "prepared colour guide is wrong/black at channel {channel}: {actual} (expected {expected})"
+                );
+            }
+            for (channel, expected) in [0.0f32, 0.0, 1.0, 0.5].into_iter().enumerate() {
+                let actual = rgba16_at(&normals, channel);
+                assert!(
+                    (actual - expected).abs() < 0.01,
+                    "prepared normal/roughness guide is wrong at channel {channel}: {actual} (expected {expected})"
+                );
+            }
+            for (channel, expected) in [0.75f32, 0.5, 0.25, 1.0].into_iter().enumerate() {
+                let actual = rgba16_at(&diffuse, channel);
+                assert!(
+                    (actual - expected).abs() < 0.01,
+                    "prepared diffuse guide is wrong at channel {channel}: {actual} (expected {expected})"
+                );
+            }
+            for (channel, expected) in [0.25f32, 0.25, 0.25, 1.0].into_iter().enumerate() {
+                let actual = rgba16_at(&specular, channel);
+                assert!(
+                    (actual - expected).abs() < 0.01,
+                    "prepared specular guide is wrong at channel {channel}: {actual} (expected {expected})"
+                );
+            }
+            let linear_depth = f32::from_le_bytes(depth_out[0..4].try_into().unwrap());
+            assert!(
+                linear_depth.is_finite() && (linear_depth - 0.5).abs() < 0.01,
+                "prepared linear depth is wrong: {linear_depth}"
+            );
+            let hit_distance = f32::from_le_bytes(hit[0..4].try_into().unwrap());
+            assert!(
+                hit_distance == 0.0,
+                "non-water hit distance must be zero: {hit_distance}"
+            );
+            let motion_x = u16::from_le_bytes([motion[0], motion[1]]) & 0x7fff;
+            let motion_y = u16::from_le_bytes([motion[2], motion[3]]) & 0x7fff;
+            assert!(
+                motion_x == 0 && motion_y == 0,
+                "still camera motion must be zero: {:?}",
+                &motion[0..4]
+            );
         }
     }
 }
@@ -1110,13 +2455,14 @@ impl DlssRayReconstructor {
     pub fn new(
         _device: &wgpu::Device,
         _sdk_dir: &Path,
-        _extent: (u32, u32),
+        _input_extent: (u32, u32),
+        _output_extent: (u32, u32),
     ) -> Result<Self, String> {
         Err("DLSS Ray Reconstruction is Windows + DX12 only".into())
     }
 
-    pub fn extent(&self) -> (u32, u32) {
-        (0, 0)
+    pub fn extents(&self) -> ((u32, u32), (u32, u32)) {
+        ((0, 0), (0, 0))
     }
 
     pub fn invalidate_prep(&mut self) {}
@@ -1141,8 +2487,8 @@ mod ffi {
     //! point is one of the five `ffx*` functions, and which effect runs is
     //! decided by the header `type` of the descriptor passed in. The denoiser is
     //! effect id `0x00050000`, so a descriptor type is
-    //! `0x00050000 << ... | sub_id` — the same `FFX_API_MAKE_EFFECT_SUB_ID`
-    //! macro the header expands.
+    //! `(effect & 0x00ff0000) | (sub & !0x00ff0000)` — the same
+    //! `FFX_API_MAKE_EFFECT_SUB_ID` macro the header expands.
     #![allow(dead_code)]
 
     use super::Probe;
@@ -1152,9 +2498,11 @@ mod ffi {
 
     pub const FFX_DENOISER_VERSION: u32 = (1 << 22) | (2 << 12) | 1;
     pub const FFX_API_EFFECT_ID_DENOISER: u64 = 0x0005_0000;
-    /// `FFX_API_MAKE_EFFECT_SUB_ID(effect, sub)` = `effect | sub << 16`.
+    pub const FFX_API_EFFECT_MASK: u64 = 0x00ff_0000;
+    /// `FFX_API_MAKE_EFFECT_SUB_ID(effect, sub)` as defined in
+    /// `sdk/include/api/ffx_api.h`.
     pub const fn sub_id(effect: u64, sub: u64) -> u64 {
-        effect | (sub << 16)
+        (effect & FFX_API_EFFECT_MASK) | (sub & !FFX_API_EFFECT_MASK)
     }
     pub const CREATE_DESC_TYPE_DENOISER: u64 = sub_id(FFX_API_EFFECT_ID_DENOISER, 0x01);
     pub const CONFIGURE_DESC_TYPE_DENOISER_KEYVALUE: u64 = sub_id(FFX_API_EFFECT_ID_DENOISER, 0x21);
@@ -1485,16 +2833,16 @@ mod ffi_tests {
 
     #[test]
     fn the_descriptor_types_match_the_sdk_header() {
-        assert_eq!(CREATE_DESC_TYPE_DENOISER, 0x0005_0100);
-        assert_eq!(CONFIGURE_DESC_TYPE_DENOISER_KEYVALUE, 0x0005_2100);
-        assert_eq!(DISPATCH_DESC_TYPE_DENOISER, 0x0005_4100);
-        assert_eq!(DISPATCH_DESC_TYPE_DENOISER_AMBIENT_OCCLUSION, 0x0005_4300);
-        assert_eq!(DISPATCH_DESC_TYPE_DENOISER_DIRECT_DIFFUSE, 0x0005_4400);
-        assert_eq!(DISPATCH_DESC_TYPE_DENOISER_DIRECT_SPECULAR, 0x0005_4500);
-        assert_eq!(DISPATCH_DESC_TYPE_DENOISER_DOMINANT_LIGHT, 0x0005_4600);
-        assert_eq!(DISPATCH_DESC_TYPE_DENOISER_INDIRECT_DIFFUSE, 0x0005_4700);
-        assert_eq!(DISPATCH_DESC_TYPE_DENOISER_INDIRECT_SPECULAR, 0x0005_4800);
-        assert_eq!(DISPATCH_DESC_TYPE_DENOISER_SPECULAR_OCCLUSION, 0x0005_4900);
+        assert_eq!(CREATE_DESC_TYPE_DENOISER, 0x0005_0001);
+        assert_eq!(CONFIGURE_DESC_TYPE_DENOISER_KEYVALUE, 0x0005_0021);
+        assert_eq!(DISPATCH_DESC_TYPE_DENOISER, 0x0005_0041);
+        assert_eq!(DISPATCH_DESC_TYPE_DENOISER_AMBIENT_OCCLUSION, 0x0005_0043);
+        assert_eq!(DISPATCH_DESC_TYPE_DENOISER_DIRECT_DIFFUSE, 0x0005_0044);
+        assert_eq!(DISPATCH_DESC_TYPE_DENOISER_DIRECT_SPECULAR, 0x0005_0045);
+        assert_eq!(DISPATCH_DESC_TYPE_DENOISER_DOMINANT_LIGHT, 0x0005_0046);
+        assert_eq!(DISPATCH_DESC_TYPE_DENOISER_INDIRECT_DIFFUSE, 0x0005_0047);
+        assert_eq!(DISPATCH_DESC_TYPE_DENOISER_INDIRECT_SPECULAR, 0x0005_0048);
+        assert_eq!(DISPATCH_DESC_TYPE_DENOISER_SPECULAR_OCCLUSION, 0x0005_0049);
         assert_eq!(FFX_DENOISER_VERSION, (1 << 22) | (2 << 12) | 1);
     }
 
@@ -1518,24 +2866,120 @@ mod ffi_tests {
 #[cfg(test)]
 mod persistent_shader_cache_tests {
     #[test]
-    fn dlss_ray_reconstruction_prep_uses_wgsl_when_spirv_round_trip_is_invalid() {
-        let error = super::super::shader_cache::compile_validated_wgsl_to_spirv(super::PREP_SHADER)
-            .expect_err("Naga 0.19 must reject the known-invalid SPIR-V access chain");
+    fn dlss_ray_reconstruction_prep_uses_validated_spirv_or_wgsl_fallback() {
+        match super::super::shader_cache::compile_validated_wgsl_to_spirv(super::PREP_SHADER) {
+            Ok(words) => {
+                // Naga 30 may validate the round trip that older Naga releases
+                // rejected. The cache only returns SPIR-V after that validation.
+                assert_eq!(
+                    words.first().copied(),
+                    Some(0x0723_0203),
+                    "validated SPIR-V must carry the SPIR-V magic"
+                );
+            }
+            Err(error) => {
+                assert!(!error.is_empty(), "SPIR-V rejection must be diagnosable");
 
-        assert!(
-            error.contains("InvalidAccess"),
-            "unexpected SPIR-V failure: {error}"
+                // The cache deliberately falls back to the original WGSL source
+                // when SPIR-V parsing or validation rejects a shader.
+                let module = naga::front::wgsl::parse_str(super::PREP_SHADER)
+                    .expect("DLSS RR prep WGSL fallback must parse");
+                naga::valid::Validator::new(
+                    naga::valid::ValidationFlags::all(),
+                    naga::valid::Capabilities::all(),
+                )
+                .validate(&module)
+                .expect("DLSS RR prep WGSL fallback must validate");
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod dlss_rr_guide_tests {
+    use super::PREP_SHADER;
+
+    #[test]
+    fn diffuse_and_specular_guides_come_from_primary_material() {
+        assert!(PREP_SHADER.contains("let material = textureLoad(src_albedo, gcoord, 0);"));
+        assert!(PREP_SHADER.contains("clamp(material.rgb, vec3<f32>(0.0), vec3<f32>(1.0))"));
+        assert!(PREP_SHADER.contains("let spec_f0 = clamp(material.a, 0.0, 1.0);"));
+        assert!(!PREP_SHADER.contains("out.diffuse_albedo = vec4<f32>(full_albedo, 1.0);"));
+    }
+
+    #[test]
+    fn specular_hit_distance_is_converted_back_to_world_units() {
+        assert!(PREP_SHADER.contains("r.a * max(prep_u.flags.w, 1e-3)"));
+        assert!(include_str!("reconstruct.rs").contains("inputs.far.max(1e-3)"));
+    }
+}
+
+#[cfg(test)]
+mod dlss_rr_guide_contract_tests {
+    use super::PREP_SHADER;
+
+    #[test]
+    fn rr_uses_real_material_guides_and_the_dedicated_specular_hit_distance() {
+        assert!(PREP_SHADER.contains("let material = textureLoad(src_albedo, gcoord, 0);"));
+        assert!(PREP_SHADER.contains("clamp(material.rgb, vec3<f32>(0.0), vec3<f32>(1.0))"));
+        assert!(PREP_SHADER.contains("is_water && prep_u.guide_flags.x > 0.5"));
+        assert!(include_str!("reconstruct.rs").contains("const P_SPECULAR_HIT_DISTANCE"));
+    }
+
+    #[test]
+    fn rr_motion_vectors_are_scaled_into_input_resolution_pixels() {
+        assert!(PREP_SHADER.contains("let input_dim = vec2<f32>(textureDimensions(src_colour));"));
+        assert!(PREP_SHADER.contains("mv_px = obj_mv.xy * mv_scale;"));
+        assert!(PREP_SHADER.contains("mv_px = (prev_uv - uv_c) * input_dim;"));
+    }
+
+    #[test]
+    fn rr_tracks_input_and_output_extents_separately() {
+        assert!(include_str!("reconstruct.rs").contains("input_extent: (u32, u32)"));
+        assert!(include_str!("reconstruct.rs").contains("output_extent: (u32, u32)"));
+    }
+
+    #[test]
+    fn rr_output_import_state_matches_the_native_first_frame_state() {
+        let source = include_str!("reconstruct.rs");
+        assert!(source.contains("d12::D3D12_RESOURCE_STATE_COPY_DEST,\n                    wgpu::TextureUses::COPY_DST,"));
+        assert!(source.contains("self.initialize_first_frame_validation_pixels(queue);"));
+        let output_state_assignment =
+            ["let out_wgpu_state = ", "if self.frame_index == 0"].concat();
+        assert_eq!(source.matches(&output_state_assignment).count(), 2);
+        assert!(source.contains("if output_active == 0"));
+    }
+    #[test]
+    fn rr_uses_linear_view_depth_and_two_channel_motion() {
+        let source = include_str!("reconstruct.rs");
+        assert!(PREP_SHADER.contains("prep_u.inv_view_to_clip * vec4<f32>(depth_ndc, d, 1.0)"));
+        assert!(PREP_SHADER.contains("out.depth = 65504.0;"));
+        assert!(PREP_SHADER.contains("out.normals = vec4<f32>(0.0);"));
+        assert!(PREP_SHADER.contains("let sky_diffuse = raster_rgb / (sky_peak + 1.0);"));
+        assert!(source.contains("const NGX_DEPTH_TYPE_LINEAR: u32 = 0;"));
+        assert!(source.contains("params.set_u32(P_USE_HW_DEPTH, NGX_DEPTH_TYPE_LINEAR);"));
+        assert!(source.contains("const P_GBUFFER_ROUGHNESS: &str = \"GBuffer.Roughness\";"));
+        assert!(source.contains(
+            "params.set_d3d12_resource(P_GBUFFER_ROUGHNESS, rt_inputs[2] as *mut c_void);"
+        ));
+        assert!(source.contains("params.set_f32(P_JITTER_X, -inputs.jitter.0);"));
+        assert!(source.contains("params.set_f32(P_JITTER_Y, -inputs.jitter.1);"));
+        assert!(source.contains("TextureFormat::Rg16Float"));
+        assert!(source.contains("DXGI_FORMAT_R16G16_FLOAT"));
+        assert!(source.contains("size: 160,"));
+        assert!(source.contains("const NGX_DLSSD_CREATE_FLAGS: i32 = (1 << 0) | (1 << 1);"));
+    }
+
+    #[test]
+    fn rr_prep_shader_validates() {
+        let module = wgpu::naga::front::wgsl::parse_str(PREP_SHADER)
+            .unwrap_or_else(|err| panic!("DLSS RR prep WGSL parse failed: {err}"));
+        let mut validator = wgpu::naga::valid::Validator::new(
+            wgpu::naga::valid::ValidationFlags::all(),
+            wgpu::naga::valid::Capabilities::all(),
         );
-
-        // The original wgpu WGSL path remains valid and is what
-        // create_shader_module selects when the SPIR-V check fails.
-        let module = naga::front::wgsl::parse_str(super::PREP_SHADER)
-            .expect("DLSS RR prep WGSL fallback must parse");
-        naga::valid::Validator::new(
-            naga::valid::ValidationFlags::all(),
-            naga::valid::Capabilities::all(),
-        )
-        .validate(&module)
-        .expect("DLSS RR prep WGSL fallback must validate");
+        validator
+            .validate(&module)
+            .unwrap_or_else(|err| panic!("DLSS RR prep WGSL validation failed: {err}"));
     }
 }

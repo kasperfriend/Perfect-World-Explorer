@@ -270,13 +270,13 @@ fn worker(
     archive: PathBuf,
     assets: Vec<Option<Asset>>,
 ) {
-    use rodio::{Decoder, OutputStream, SpatialSink};
+    use rodio::{Decoder, DeviceSinkBuilder, SpatialPlayer};
     use std::{
         io::{BufReader, Cursor},
         sync::Arc,
     };
     struct Playing {
-        sink: SpatialSink,
+        sink: SpatialPlayer,
         replay_at: Option<Instant>,
     }
     let mut output = None;
@@ -316,7 +316,7 @@ fn worker(
             continue;
         }
         if output.is_none() && Instant::now() >= retry_output {
-            match OutputStream::try_default() {
+            match DeviceSinkBuilder::open_default_sink() {
                 Ok(stream) => output = Some(stream),
                 Err(e) => {
                     if !send_status(
@@ -329,10 +329,10 @@ fn worker(
                 }
             }
         }
-        let Some((_, handle)) = output.as_ref() else {
+        let Some(stream) = output.as_ref() else {
             continue;
         };
-        let mut sink_error = false;
+
         for voice in &req.voices {
             if failed.contains_key(&voice.index) {
                 continue;
@@ -342,18 +342,17 @@ fn worker(
             } else {
                 // SpatialSink's distance law is bypassed with a unit-distance emitter;
                 // authored distances are applied separately as an approximate gain.
-                match SpatialSink::try_new(handle, [0., 0., -1.], [0.2, 0., 0.], [-0.2, 0., 0.]) {
-                    Ok(sink) => active.entry(voice.index).or_insert(Playing {
+                {
+                    let sink = SpatialPlayer::connect_new(
+                        stream.mixer(),
+                        [0., 0., -1.],
+                        [0.2, 0., 0.],
+                        [-0.2, 0., 0.],
+                    );
+                    active.entry(voice.index).or_insert(Playing {
                         sink,
                         replay_at: None,
-                    }),
-                    Err(e) => {
-                        sink_error = true;
-                        if !send_status(&status, Some(format!("World sound output error: {e}"))) {
-                            return;
-                        }
-                        continue;
-                    }
+                    })
                 }
             };
             let pan = voice.pan;
@@ -418,7 +417,7 @@ fn worker(
                 }
             }
         }
-        if failed.is_empty() && !sink_error {
+        if failed.is_empty() {
             if !send_status(&status, None) {
                 return;
             }

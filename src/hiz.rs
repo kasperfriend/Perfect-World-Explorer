@@ -5,7 +5,10 @@
 //! so holes propagate and remain visible to the conservative occlusion test.
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Vec3};
+use std::sync::atomic::{AtomicU64, Ordering};
 use wgpu::util::DeviceExt;
+
+static NEXT_HIZ_VIEW_ID: AtomicU64 = AtomicU64::new(1);
 
 const MAX_LEVELS: usize = 16;
 const WORKGROUP: u32 = 8;
@@ -126,6 +129,8 @@ pub struct LevelInfo {
 }
 
 pub struct Pyramid {
+    /// Monotonic identity changes whenever a replacement pyramid owns a new view.
+    view_id: u64,
     /// Base mip extent. Production uses half the source depth resolution.
     extent: (u32, u32),
     source_extent: (u32, u32),
@@ -246,6 +251,7 @@ impl Pyramid {
             mip_level_count: Some(levels.len() as u32),
             base_array_layer: 0,
             array_layer_count: Some(1),
+            usage: None,
         });
         let level_views: Vec<_> = (0..levels.len())
             .map(|index| {
@@ -258,6 +264,7 @@ impl Pyramid {
                     mip_level_count: Some(1),
                     base_array_layer: 0,
                     array_layer_count: Some(1),
+                    usage: None,
                 })
             })
             .collect();
@@ -333,14 +340,16 @@ impl Pyramid {
         });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("Hi-Z reduction pipeline layout"),
-            bind_group_layouts: &[&bind_layout],
-            push_constant_ranges: &[],
+            bind_group_layouts: &[Some(&bind_layout)],
+            immediate_size: 0,
         });
         let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
             label: Some("Hi-Z minimum reduction"),
             layout: Some(&pipeline_layout),
             module: &module,
-            entry_point: "main",
+            entry_point: Some("main"),
+            compilation_options: Default::default(),
+            cache: None,
         });
 
         let mut params = Vec::with_capacity(levels.len());
@@ -386,6 +395,7 @@ impl Pyramid {
             params.push(uniform);
         }
         Ok(Self {
+            view_id: NEXT_HIZ_VIEW_ID.fetch_add(1, Ordering::Relaxed).max(1),
             extent: (width, height),
             source_extent: (source_width, source_height),
             downsample_depth,
@@ -413,6 +423,9 @@ impl Pyramid {
     }
     pub fn view(&self) -> &wgpu::TextureView {
         &self.view
+    }
+    pub fn view_id(&self) -> u64 {
+        self.view_id
     }
     pub fn texture(&self) -> &wgpu::Texture {
         &self.texture
@@ -838,16 +851,18 @@ mod tests {
 
     #[test]
     fn projection_keeps_near_plane_intersections_visible() {
-        let projection = Mat4::perspective_rh(70f32.to_radians(), 1.0, 1000.0, 1.0);
-        let vp = projection * Mat4::look_to_rh(Vec3::ZERO, -Vec3::Z, Vec3::Y);
+        let projection =
+            ::glam::camera::rh::proj::directx::perspective(70f32.to_radians(), 1.0, 1000.0, 1.0);
+        let vp = projection * ::glam::camera::rh::view::look_to_mat4(Vec3::ZERO, -Vec3::Z, Vec3::Y);
         assert!(project_aabb(vp, [0.0, 0.0, -10.0], 1.0, (320, 240), 1.0).is_some());
         assert!(project_aabb(vp, [0.0, 0.0, -1.5], 1.0, (320, 240), 1.0).is_none());
     }
 
     #[test]
     fn degenerate_or_offscreen_projection_is_not_occlusion_evidence() {
-        let projection = Mat4::perspective_rh(70f32.to_radians(), 1.0, 1000.0, 1.0);
-        let vp = projection * Mat4::look_to_rh(Vec3::ZERO, -Vec3::Z, Vec3::Y);
+        let projection =
+            ::glam::camera::rh::proj::directx::perspective(70f32.to_radians(), 1.0, 1000.0, 1.0);
+        let vp = projection * ::glam::camera::rh::view::look_to_mat4(Vec3::ZERO, -Vec3::Z, Vec3::Y);
         assert!(project_aabb(vp, [0.0, 0.0, -10.0], 0.0, (0, 240), 1.0).is_none());
         assert!(project_aabb(vp, [10000.0, 0.0, -10.0], 1.0, (320, 240), 1.0).is_none());
     }

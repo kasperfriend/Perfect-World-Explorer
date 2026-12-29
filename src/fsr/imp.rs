@@ -11,6 +11,7 @@ use winapi::shared::dxgiformat::{
 };
 use winapi::um::d3d12 as d3d12_ty;
 use winapi::um::winbase::{WAIT_FAILED, WAIT_OBJECT_0};
+use windows::core::Interface as _;
 
 pub(crate) const FFX_UPSCALER_VERSION: u32 = (4 << 22) | (1 << 12) | 2;
 pub(crate) const FFX_API_CREATE_CONTEXT_DESC_TYPE_UPSCALE: u64 = 0x00010000;
@@ -57,14 +58,14 @@ pub(crate) const D3D12_STATE_UNORDERED_ACCESS: u32 =
 pub(crate) const D3D12_STATE_PIXEL_COMPUTE_READ: u32 =
     d3d12_ty::D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE
         | d3d12_ty::D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
-/// State to which FFX must restore its output before wgpu composites it.
-/// wgpu registers an imported HAL texture as UNINITIALIZED, which maps to COMMON
-/// on D3D12. Its generic TEXTURE_BINDING use maps to both pixel and non-pixel
-/// shader-resource states, so only the first dispatch must restore COMMON;
-/// every later dispatch must preserve that combined state.
-fn fsr_output_composite_state(frame_index: u64) -> u32 {
+/// State to which a native upscaler must restore its output before wgpu
+/// composites it. The initial WGPU render-pass clear moves the imported
+/// resource from COMMON to RENDER_TARGET and marks it initialized. Wgpu's
+/// TEXTURE_BINDING use then maps to both pixel and non-pixel shader-resource
+/// states, which later dispatches must preserve.
+pub(crate) fn native_output_composite_state(frame_index: u64) -> u32 {
     if frame_index == 0 {
-        D3D12_STATE_COMMON
+        D3D12_STATE_RENDER_TARGET
     } else {
         D3D12_STATE_PIXEL_COMPUTE_READ
     }
@@ -601,6 +602,42 @@ impl NativeTexture2D {
         initial_state: u32,
         allow_format_twins: bool,
     ) -> Result<NativeTexture2D, String> {
+        // Existing callers write the resource through wgpu before reading it.
+        unsafe {
+            Self::create_with_initial_use(
+                device,
+                raw_device,
+                label,
+                format,
+                dxgi_format,
+                size,
+                resource_flags,
+                wgpu_usage,
+                initial_state,
+                wgpu::TextureUses::UNINITIALIZED,
+                allow_format_twins,
+            )
+        }
+    }
+
+    /// Create/import a native texture while declaring its real initial usage to wgpu.
+    /// The native D3D12 state and this tracker state must describe the same state.
+    ///
+    /// # Safety
+    /// The caller guarantees the wgpu device was created by raw_device.
+    pub(crate) unsafe fn create_with_initial_use(
+        device: &wgpu::Device,
+        raw_device: &d3d12::Device,
+        label: &str,
+        format: wgpu::TextureFormat,
+        dxgi_format: DXGI_FORMAT,
+        size: (u32, u32),
+        resource_flags: d3d12_ty::D3D12_RESOURCE_FLAGS,
+        wgpu_usage: wgpu::TextureUsages,
+        initial_state: u32,
+        initial_texture_use: wgpu::TextureUses,
+        allow_format_twins: bool,
+    ) -> Result<NativeTexture2D, String> {
         let primary = Self::create_in_heap(
             device,
             raw_device,
@@ -611,6 +648,7 @@ impl NativeTexture2D {
             resource_flags,
             wgpu_usage,
             initial_state,
+            initial_texture_use,
             d3d12_ty::D3D12_HEAP_TYPE_DEFAULT,
             d3d12_ty::D3D12_MEMORY_POOL_UNKNOWN,
             false,
@@ -645,6 +683,7 @@ impl NativeTexture2D {
                         resource_flags,
                         wgpu_usage,
                         initial_state,
+                        initial_texture_use,
                         fallback.heap_type,
                         fallback.memory_pool,
                         true,
@@ -669,6 +708,41 @@ impl NativeTexture2D {
         }
     }
 
+    /// Clears the imported output through wgpu before a vendor SDK writes it.
+    ///
+    /// Wgpu 30 marks HAL-imported textures as uninitialized and cannot clear an
+    /// imported texture with no clear view. A real render-pass clear both gives
+    /// the output a defined initial value and drains wgpu's lazy-init tracker.
+    /// The native dispatch must therefore start from RENDER_TARGET on frame 0.
+    pub(crate) fn clear_for_upscaler(&self, device: &wgpu::Device, queue: &wgpu::Queue) {
+        let view = self.texture.create_view(&wgpu::TextureViewDescriptor {
+            usage: Some(wgpu::TextureUsages::RENDER_ATTACHMENT),
+            ..Default::default()
+        });
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("initialize native upscaler output"),
+        });
+        {
+            let _pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("clear native upscaler output"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                    depth_slice: None,
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+        }
+        queue.submit(Some(encoder.finish()));
+    }
+
     /// # Safety
     /// The caller guarantees the wgpu device was created by `raw_device`.
     unsafe fn create_in_heap(
@@ -681,6 +755,7 @@ impl NativeTexture2D {
         resource_flags: d3d12_ty::D3D12_RESOURCE_FLAGS,
         wgpu_usage: wgpu::TextureUsages,
         initial_state: u32,
+        initial_texture_use: wgpu::TextureUses,
         heap_type: d3d12_ty::D3D12_HEAP_TYPE,
         memory_pool: d3d12_ty::D3D12_MEMORY_POOL,
         log_failure: bool,
@@ -764,30 +839,36 @@ impl NativeTexture2D {
         // ComPtr is transparent over the raw pointer; adopt the reference
         // CreateCommittedResource handed us instead of AddRef-ing a second.
         let resource: d3d12::Resource = std::mem::transmute(resource_ptr);
-        let hal_texture = device
-            .as_hal::<wgpu_hal::dx12::Api, _, _>(|maybe| {
-                maybe.map(|_hal_device| {
-                    let size3 = wgpu::Extent3d {
-                        width: size.0,
-                        height: size.1,
-                        depth_or_array_layers: 1,
-                    };
-                    // Associated function (not a method): creates the hal
-                    // Texture wrapper around the committed resource.
-                    unsafe {
-                        wgpu_hal::dx12::Device::texture_from_raw(
-                            resource.clone(),
-                            format,
-                            wgpu::TextureDimension::D2,
-                            size3,
-                            1,
-                            1,
-                        )
-                    }
-                })
-            })
-            .ok_or_else(|| format!("the wgpu device is not a DX12 device ({label})"))?
+        let hal_device = unsafe { device.as_hal::<wgpu_hal::dx12::Api>() }
             .ok_or_else(|| format!("the wgpu device is not a DX12 device ({label})"))?;
+        let size3 = wgpu::Extent3d {
+            width: size.0,
+            height: size.1,
+            depth_or_array_layers: 1,
+        };
+        // SAFETY: this resource was created on this exact DX12 device with
+        // the descriptor dimensions and format supplied below.
+        // Build an independently-owned Windows COM interface for wgpu-hal.
+        // `from_raw_borrowed` keeps the original d3d12::Resource owner
+        // intact, and Clone performs the AddRef that the HAL texture will
+        // release when it is destroyed. Do not use `from_raw` on a
+        // borrowed pointer: it takes ownership without AddRef.
+        let raw_resource = resource.as_mut_ptr() as *mut c_void;
+        let hal_resource = unsafe {
+            windows::Win32::Graphics::Direct3D12::ID3D12Resource::from_raw_borrowed(&raw_resource)
+        }
+        .ok_or_else(|| format!("the native D3D12 resource is null ({label})"))?
+        .clone();
+        let hal_texture = unsafe {
+            wgpu_hal::dx12::Device::texture_from_raw(
+                hal_resource,
+                format,
+                wgpu::TextureDimension::D2,
+                size3,
+                1,
+                1,
+            )
+        };
         let import_desc = wgpu::TextureDescriptor {
             label: Some(label),
             size: wgpu::Extent3d {
@@ -803,7 +884,11 @@ impl NativeTexture2D {
             view_formats: &[],
         };
         let texture = unsafe {
-            device.create_texture_from_hal::<wgpu_hal::dx12::Api>(hal_texture, &import_desc)
+            device.create_texture_from_hal::<wgpu_hal::dx12::Api>(
+                hal_texture,
+                &import_desc,
+                initial_texture_use,
+            )
         };
         let allocation_bytes =
             crate::mem_stats::texture_allocation_bytes(format, size.0, size.1, 1, 1, 1);
@@ -885,52 +970,58 @@ impl FsrComposite {
         });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("fsr composite pipeline layout"),
-            bind_group_layouts: &[&layout],
-            push_constant_ranges: &[],
+            bind_group_layouts: &[Some(&layout)],
+            immediate_size: 0,
         });
         let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("fsr composite"),
             layout: Some(&pipeline_layout),
             vertex: wgpu::VertexState {
                 module: &shader,
-                entry_point: "vs",
+                entry_point: Some("vs"),
                 buffers: &[],
+                compilation_options: Default::default(),
             },
             fragment: Some(wgpu::FragmentState {
                 module: &shader,
-                entry_point: "fs",
+                entry_point: Some("fs"),
                 targets: &[Some(wgpu::ColorTargetState {
                     format,
                     blend: None,
                     write_mask: wgpu::ColorWrites::ALL,
                 })],
+                compilation_options: Default::default(),
             }),
             primitive: Default::default(),
             depth_stencil: None,
             multisample: Default::default(),
-            multiview: None,
+            multiview_mask: None,
+            cache: None,
         });
         let pipeline_decode = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("fsr composite (sRGB decode)"),
             layout: Some(&pipeline_layout),
             vertex: wgpu::VertexState {
                 module: &shader,
-                entry_point: "vs",
+                entry_point: Some("vs"),
                 buffers: &[],
+                compilation_options: Default::default(),
             },
             fragment: Some(wgpu::FragmentState {
                 module: &shader,
-                entry_point: "fs_decode",
+                entry_point: Some("fs_decode"),
                 targets: &[Some(wgpu::ColorTargetState {
                     format,
                     blend: None,
                     write_mask: wgpu::ColorWrites::ALL,
                 })],
+                compilation_options: Default::default(),
             }),
             primitive: Default::default(),
             depth_stencil: None,
             multisample: Default::default(),
-            multiview: None,
+            multiview_mask: None,
+            cache: None,
         });
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("fsr composite sampler"),
@@ -992,7 +1083,10 @@ impl FsrComposite {
                 0.0f32,
             ]),
         );
-        let view = source.create_view(&wgpu::TextureViewDescriptor::default());
+        let view = source.create_view(&wgpu::TextureViewDescriptor {
+            usage: Some(wgpu::TextureUsages::TEXTURE_BINDING),
+            ..Default::default()
+        });
         let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("fsr composite source"),
             layout: &self.layout,
@@ -1022,10 +1116,12 @@ impl FsrComposite {
                         load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
                         store: wgpu::StoreOp::Store,
                     },
+                    depth_slice: None,
                 })],
                 depth_stencil_attachment: None,
                 timestamp_writes: None,
                 occlusion_query_set: None,
+                multiview_mask: None,
             });
             if self.decode_source {
                 pass.set_pipeline(&self.pipeline_decode);
@@ -1105,11 +1201,10 @@ impl FsrNatives {
             false,
         )?;
         // The UAV flag forbids _UNORM_SRGB formats (E_INVALIDARG), so the
-        // output resource is created with the plain UNORM twins, imported
-        // with the matching non-sRGB wgpu format, and starts life in
-        // COMMON (the one initial state D3D12 accepts for UAV resources
-        // besides UNORDERED_ACCESS itself). The first dispatch barrier
-        // promotes it to UNORDERED_ACCESS; steady state is unchanged.
+        // output resource uses the matching plain-UNORM WGPU/DXGI format.
+        // It starts in COMMON, is cleared once through WGPU as a render target
+        // (which also marks the imported texture initialized), and the first
+        // native dispatch transitions it from RENDER_TARGET to UNORDERED_ACCESS.
         let output = NativeTexture2D::create(
             device,
             raw_device,
@@ -1117,8 +1212,9 @@ impl FsrNatives {
             format.remove_srgb_suffix(),
             dxgi_output_format(format),
             display_extent,
-            d3d12_ty::D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
-            wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING,
+            d3d12_ty::D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS
+                | d3d12_ty::D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+            wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::RENDER_ATTACHMENT,
             D3D12_STATE_COMMON,
             true,
         )?;
@@ -1517,7 +1613,7 @@ impl Drop for FsrUpscaler {
 impl FsrUpscaler {
     pub fn new(
         device: &wgpu::Device,
-        _queue: &wgpu::Queue,
+        queue: &wgpu::Queue,
         sdk_dir: &str,
         render_extent: (u32, u32),
         display_extent: (u32, u32),
@@ -1711,6 +1807,7 @@ impl FsrUpscaler {
                 return Err(error);
             }
         };
+        natives.output.clear_for_upscaler(device, queue);
         let ring = match NativeCommandRing::new(&raw_device, "FSR") {
             Ok(ring) => ring,
             Err(error) => {
@@ -1835,13 +1932,13 @@ impl FsrUpscaler {
         // depth in one fullscreen pass.
         let mut encoder = device.create_command_encoder(&Default::default());
         encoder.copy_texture_to_texture(
-            wgpu::ImageCopyTexture {
+            wgpu::TexelCopyTextureInfo {
                 texture: color,
                 mip_level: 0,
                 origin: wgpu::Origin3d::ZERO,
                 aspect: wgpu::TextureAspect::All,
             },
-            wgpu::ImageCopyTexture {
+            wgpu::TexelCopyTextureInfo {
                 texture: &self.natives.color.texture,
                 mip_level: 0,
                 origin: wgpu::Origin3d::ZERO,
@@ -1866,6 +1963,7 @@ impl FsrUpscaler {
         queue.write_buffer(self.mv_pass.params_buffer(), 0, bytemuck::bytes_of(&params));
         let depth_view = depth.create_view(&wgpu::TextureViewDescriptor {
             aspect: wgpu::TextureAspect::All,
+            usage: None,
             ..Default::default()
         });
         let mv_view = self
@@ -1911,6 +2009,7 @@ impl FsrUpscaler {
                             load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
                             store: wgpu::StoreOp::Store,
                         },
+                        depth_slice: None,
                     }),
                     Some(wgpu::RenderPassColorAttachment {
                         view: &depth_out_view,
@@ -1919,11 +2018,13 @@ impl FsrUpscaler {
                             load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
                             store: wgpu::StoreOp::Store,
                         },
+                        depth_slice: None,
                     }),
                 ],
                 depth_stencil_attachment: None,
                 timestamp_writes: None,
                 occlusion_query_set: None,
+                multiview_mask: None,
             });
             pass.set_pipeline(self.mv_pass.pipeline());
             pass.set_bind_group(0, &bind_group, &[]);
@@ -1943,10 +2044,10 @@ impl FsrUpscaler {
             d3d12::ResourceBarrier::transition(resource.clone(), subresource, before, after, none)
         };
         // Keep the native D3D12 state in lockstep with wgpu's texture tracker.
-        // The imported texture begins UNINITIALIZED/COMMON, so the first
-        // composite needs FFX to restore COMMON before wgpu performs its initial
-        // transition. After that, wgpu tracks TEXTURE_BINDING as PIXEL_COMPUTE_READ.
-        let output_composite_state = fsr_output_composite_state(self.frame_index);
+        // The constructor clears the imported output through WGPU, leaving it in
+        // RENDER_TARGET for the first native dispatch and marking it initialized.
+        // After the first composite, WGPU tracks TEXTURE_BINDING as PIXEL_COMPUTE_READ.
+        let output_composite_state = native_output_composite_state(self.frame_index);
         let output_before = output_composite_state;
         let barriers = [
             barrier(
@@ -2117,21 +2218,21 @@ impl FsrUpscaler {
 pub(crate) fn raw_dx12(
     device: &wgpu::Device,
 ) -> Result<(d3d12::Device, d3d12::CommandQueue), String> {
+    let hal_device = unsafe { device.as_hal::<wgpu_hal::dx12::Api>() }
+        .ok_or_else(|| "the wgpu device is not a DX12 device".to_string())?;
+    // `raw_device()` / `raw_queue()` return borrowed COM pointers owned by wgpu.
+    // Clone first to AddRef, then transfer that owned reference into `d3d12`'s
+    // `ComPtr` via `into_raw()` so dropping the clone never releases wgpu's
+    // live device or queue.
     let raw_device = unsafe {
-        device
-            .as_hal::<wgpu_hal::dx12::Api, _, _>(|maybe| {
-                maybe.map(|hal_device| hal_device.raw_device().clone())
-            })
-            .ok_or_else(|| "the wgpu device is not a DX12 device".to_string())?
-            .ok_or_else(|| "the wgpu device is not a DX12 device".to_string())?
+        d3d12::Device::from_raw(
+            hal_device.raw_device().clone().into_raw() as *mut winapi::um::d3d12::ID3D12Device
+        )
     };
     let raw_queue = unsafe {
-        device
-            .as_hal::<wgpu_hal::dx12::Api, _, _>(|maybe| {
-                maybe.map(|hal_device| hal_device.raw_queue().clone())
-            })
-            .ok_or_else(|| "the wgpu device is not a DX12 device".to_string())?
-            .ok_or_else(|| "the wgpu device is not a DX12 device".to_string())?
+        d3d12::CommandQueue::from_raw(
+            hal_device.raw_queue().clone().into_raw() as *mut winapi::um::d3d12::ID3D12CommandQueue
+        )
     };
     Ok((raw_device, raw_queue))
 }
@@ -2158,22 +2259,24 @@ impl FsrUpscaler {
 }
 
 #[cfg(test)]
-mod fsr_output_state_tests {
-    use super::{fsr_output_composite_state, D3D12_STATE_COMMON, D3D12_STATE_PIXEL_COMPUTE_READ};
+mod native_output_state_tests {
+    use super::{
+        native_output_composite_state, D3D12_STATE_PIXEL_COMPUTE_READ, D3D12_STATE_RENDER_TARGET,
+    };
 
     #[test]
-    fn first_dispatch_restores_the_imported_common_state() {
-        assert_eq!(fsr_output_composite_state(0), D3D12_STATE_COMMON);
+    fn first_dispatch_restores_the_initialized_render_target_state() {
+        assert_eq!(native_output_composite_state(0), D3D12_STATE_RENDER_TARGET);
     }
 
     #[test]
     fn later_dispatches_preserve_wgpu_texture_binding_state() {
         assert_eq!(
-            fsr_output_composite_state(1),
+            native_output_composite_state(1),
             D3D12_STATE_PIXEL_COMPUTE_READ
         );
         assert_eq!(
-            fsr_output_composite_state(u64::MAX),
+            native_output_composite_state(u64::MAX),
             D3D12_STATE_PIXEL_COMPUTE_READ
         );
     }

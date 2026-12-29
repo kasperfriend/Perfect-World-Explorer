@@ -91,7 +91,8 @@ def main() -> int:
     }
     missing = sorted(references & shipped - declared)
     if missing:
-        print(", ".join(missing))
+        target_label = os.path.relpath(target, SRC)
+        print(f"{target_label}: {', '.join(missing)}")
     return 0
 
 

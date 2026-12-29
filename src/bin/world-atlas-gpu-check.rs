@@ -6,6 +6,8 @@ mod app_paths;
 mod bmd;
 #[path = "../mem_stats.rs"]
 mod mem_stats;
+#[path = "../perf_timing.rs"]
+mod perf_timing;
 // The baked draw-state table is shared with the production scenery path.
 #[path = "../angelica_pck.rs"]
 #[allow(dead_code)]
@@ -14,6 +16,15 @@ mod angelica_pck;
 mod bmd_baked;
 #[path = "support/diag_stub.rs"]
 mod diag_stub;
+mod diagnostics {
+    pub use crate::diag_stub::diagnostics::*;
+}
+#[path = "../hiz.rs"]
+mod hiz;
+#[path = "../indirect_args.rs"]
+mod indirect_args;
+#[path = "../lod_policy.rs"]
+mod lod_policy;
 #[path = "../objects.rs"]
 mod objects;
 #[path = "../pck.rs"]
@@ -28,7 +39,6 @@ mod scenery_visibility;
 mod texture_atlas;
 #[path = "../texture_resolution.rs"]
 mod texture_resolution;
-pub use diag_stub::diagnostics;
 #[path = "../world_objects.rs"]
 mod world_objects;
 #[path = "../world_page_cache.rs"]
@@ -48,7 +58,7 @@ mod gpu {
 }
 
 use wgpu::util::DeviceExt;
-use world_objects::{GpuPage, Page, PendingWorldPageUpload};
+use world_objects::{GpuPage, Page};
 const SIDE: usize = 4096;
 fn page(right: bool, shared: bool) -> Page {
     // Coincident triangles deliberately make submission order observable.
@@ -84,8 +94,6 @@ fn page(right: bool, shared: bool) -> Page {
         page_max: [f32::NEG_INFINITY; 3],
         page_has_sdr: false,
         rt_triangles: None,
-        rt_diag: world_objects::RtPageDiag::default(),
-        rt_atlas_thumb: None,
         placements: vec![world_objects::PlacementRange {
             start: 0,
             end: 3,
@@ -99,7 +107,7 @@ fn page(right: bool, shared: bool) -> Page {
     }
     .finish()
 }
-fn upload_incrementally(
+fn upload_page(
     d: &wgpu::Device,
     q: &wgpu::Queue,
     layout: &wgpu::BindGroupLayout,
@@ -108,19 +116,14 @@ fn upload_incrementally(
     reflected: &wgpu::Buffer,
     existing: &[GpuPage],
     page: Page,
-) -> (GpuPage, usize) {
-    const BUDGET: usize = 64 * 1024;
-    let mut pending =
-        PendingWorldPageUpload::begin(d, layout, sampler, normal, reflected, existing, page);
-    let mut steps = 0usize;
-    while !pending.is_complete() {
-        let written = pending.upload_step(q, BUDGET);
-        assert!(written <= BUDGET, "an upload step exceeded its byte budget");
-        assert!(written > 0, "an incomplete page must make upload progress");
-        steps += 1;
-        assert!(steps < 10_000, "page upload failed to converge");
-    }
-    (pending.finish(), steps)
+) -> GpuPage
+where
+    GpuPage: Sized,
+{
+    // Use the current production API: fresh atlas pages upload once, while
+    // pages with a shared_atlas reference reuse the existing GPU texture and
+    // upload geometry only.
+    GpuPage::upload_world(d, q, layout, sampler, normal, reflected, existing, page)
 }
 
 fn fractional_alpha_page() -> Page {
@@ -174,10 +177,12 @@ fn render(
                     load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
                     store: wgpu::StoreOp::Store,
                 },
+                depth_slice: None,
             })],
             depth_stencil_attachment: None,
             timestamp_writes: None,
             occlusion_query_set: None,
+            multiview_mask: None,
         });
         pass.set_pipeline(pipeline);
         let order = GpuPage::draw_order(pages);
@@ -191,9 +196,9 @@ fn render(
     }
     e.copy_texture_to_buffer(
         target.as_image_copy(),
-        wgpu::ImageCopyBuffer {
+        wgpu::TexelCopyBufferInfo {
             buffer: &read,
-            layout: wgpu::ImageDataLayout {
+            layout: wgpu::TexelCopyBufferLayout {
                 offset: 0,
                 bytes_per_row: Some(256),
                 rows_per_image: Some(16),
@@ -209,9 +214,13 @@ fn render(
     let slice = read.slice(..);
     let (tx, rx) = std::sync::mpsc::channel();
     slice.map_async(wgpu::MapMode::Read, move |r| tx.send(r).unwrap());
-    d.poll(wgpu::Maintain::Wait);
+    d.poll(wgpu::PollType::Wait {
+        submission_index: None,
+        timeout: None,
+    })
+    .unwrap();
     rx.recv().unwrap().unwrap();
-    let map = slice.get_mapped_range();
+    let map = slice.get_mapped_range().expect("mapped buffer range");
     let pixels = map
         .chunks(256)
         .flat_map(|row| row[..64].iter().copied())
@@ -225,14 +234,14 @@ fn main() {
     let adapter =
         pollster::block_on(instance.request_adapter(&Default::default())).expect("adapter");
     let bc_features = adapter.features() & wgpu::Features::TEXTURE_COMPRESSION_BC;
-    let (d, q) = pollster::block_on(adapter.request_device(
-        &wgpu::DeviceDescriptor {
-            label: None,
-            required_features: bc_features,
-            required_limits: wgpu::Limits::default(),
-        },
-        None,
-    ))
+    let (d, q) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+        label: None,
+        required_features: bc_features,
+        required_limits: wgpu::Limits::default(),
+        experimental_features: wgpu::ExperimentalFeatures::disabled(),
+        memory_hints: wgpu::MemoryHints::Performance,
+        trace: wgpu::Trace::Off,
+    }))
     .unwrap();
     let layout = d.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
         label: None,
@@ -277,12 +286,12 @@ fn main() {
     let sampler = d.create_sampler(&wgpu::SamplerDescriptor {
         mag_filter: wgpu::FilterMode::Linear,
         min_filter: wgpu::FilterMode::Linear,
-        mipmap_filter: wgpu::FilterMode::Linear,
+        mipmap_filter: wgpu::MipmapFilterMode::Linear,
         ..Default::default()
     });
     let mut shared_source = page(false, false);
     shared_source.prepare_compressed_atlas().unwrap();
-    let (source_gpu, source_steps) = upload_incrementally(
+    let source_gpu = upload_page(
         &d,
         &q,
         &layout,
@@ -292,12 +301,8 @@ fn main() {
         &[],
         shared_source,
     );
-    assert!(
-        source_steps > 1,
-        "the base atlas must span multiple upload steps"
-    );
     let mut shared = vec![source_gpu];
-    let (second, second_steps) = upload_incrementally(
+    let second = upload_page(
         &d,
         &q,
         &layout,
@@ -307,7 +312,6 @@ fn main() {
         &shared,
         page(true, true),
     );
-    assert_eq!(second_steps, 1, "shared atlas pages upload geometry only");
     assert!(second.shares_atlas_with(&shared[0]));
     assert_eq!(
         shared[0].atlas_format(),
@@ -321,7 +325,7 @@ fn main() {
     shared.push(second);
     let mut fractional_page = fractional_alpha_page();
     fractional_page.prepare_compressed_atlas().unwrap();
-    let (fractional_gpu, fractional_steps) = upload_incrementally(
+    let fractional_gpu = upload_page(
         &d,
         &q,
         &layout,
@@ -331,7 +335,6 @@ fn main() {
         &[],
         fractional_page,
     );
-    assert!(fractional_steps > 1);
     assert_eq!(
         fractional_gpu.atlas_format(),
         if bc_features.is_empty() {
@@ -346,7 +349,7 @@ fn main() {
     reference_first.prepare_compressed_atlas().unwrap();
     let mut reference_second = page(false, false);
     reference_second.prepare_compressed_atlas().unwrap();
-    let (first_reference, _) = upload_incrementally(
+    let first_reference = upload_page(
         &d,
         &q,
         &layout,
@@ -356,7 +359,7 @@ fn main() {
         &[],
         reference_first,
     );
-    let (second_reference, _) = upload_incrementally(
+    let second_reference = upload_page(
         &d,
         &q,
         &layout,
@@ -391,16 +394,16 @@ struct Out { @builtin(position) pos:vec4<f32>, @location(0) uv:vec2<f32>, @locat
     });
     let pl = d.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
         label: None,
-        bind_group_layouts: &[&layout],
-        push_constant_ranges: &[],
+        bind_group_layouts: &[Some(&layout)],
+        immediate_size: 0,
     });
     let pipeline = d.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
         label: None,
         layout: Some(&pl),
         vertex: wgpu::VertexState {
             module: &shader,
-            entry_point: "vs",
-            buffers: &[wgpu::VertexBufferLayout {
+            entry_point: Some("vs"),
+            buffers: &[Some(wgpu::VertexBufferLayout {
                 array_stride: std::mem::size_of::<gpu::Vertex>() as u64,
                 step_mode: wgpu::VertexStepMode::Vertex,
                 attributes: &[
@@ -420,21 +423,24 @@ struct Out { @builtin(position) pos:vec4<f32>, @location(0) uv:vec2<f32>, @locat
                         shader_location: 1,
                     },
                 ],
-            }],
+            })],
+            compilation_options: Default::default(),
         },
         fragment: Some(wgpu::FragmentState {
             module: &shader,
-            entry_point: "fs",
+            entry_point: Some("fs"),
             targets: &[Some(wgpu::ColorTargetState {
                 format: wgpu::TextureFormat::Rgba8Unorm,
                 blend: None,
                 write_mask: wgpu::ColorWrites::ALL,
             })],
+            compilation_options: Default::default(),
         }),
         primitive: Default::default(),
         depth_stencil: None,
         multisample: Default::default(),
-        multiview: None,
+        multiview_mask: None,
+        cache: None,
     });
     for level in [0f32, 3., 7.] {
         q.write_buffer(&normal, 0, bytemuck::cast_slice(&[level, 1f32, 0., 0.]));

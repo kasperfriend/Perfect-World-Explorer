@@ -67,13 +67,28 @@ fn clear_color() -> wgpu::Color {
 fn preview_device() -> Option<(wgpu::Device, wgpu::Queue)> {
     let options = wgpu::RequestAdapterOptions::default();
     let instance = wgpu::Instance::default();
-    let adapter = pollster::block_on(instance.request_adapter(&options))?;
+    let adapter = match pollster::block_on(instance.request_adapter(&options)) {
+        Ok(adapter) => adapter,
+        Err(error) => {
+            eprintln!("effect-preview adapter request failed: {error:?}");
+            return None;
+        }
+    };
     let descriptor = wgpu::DeviceDescriptor {
         label: Some("effect preview"),
         required_features: wgpu::Features::empty(),
         required_limits: adapter.limits(),
+        experimental_features: wgpu::ExperimentalFeatures::disabled(),
+        memory_hints: wgpu::MemoryHints::Performance,
+        trace: wgpu::Trace::Off,
     };
-    pollster::block_on(adapter.request_device(&descriptor, None)).ok()
+    match pollster::block_on(adapter.request_device(&descriptor)) {
+        Ok(device_queue) => Some(device_queue),
+        Err(error) => {
+            eprintln!("effect-preview device request failed: {error:?}");
+            None
+        }
+    }
 }
 
 fn empty_scene() -> Scene {
@@ -141,10 +156,15 @@ struct Shot {
 impl Shot {
     fn matrix(self) -> [[f32; 4]; 4] {
         let aspect = self.width as f32 / self.height.max(1) as f32;
-        let projection = glam::Mat4::perspective_rh(45f32.to_radians(), aspect, 0.05, 20_000.);
+        let projection = ::glam::camera::rh::proj::directx::perspective(
+            45f32.to_radians(),
+            aspect,
+            0.05,
+            20_000.,
+        );
         let eye = glam::Vec3::from_array(self.eye);
         let target = glam::Vec3::from_array(self.target);
-        let view = glam::Mat4::look_at_rh(eye, target, glam::Vec3::Y);
+        let view = ::glam::camera::rh::view::look_at_mat4(eye, target, glam::Vec3::Y);
         (projection * view).to_cols_array_2d()
     }
 }
@@ -293,7 +313,10 @@ impl Stats {
     }
 }
 
-fn quad_bounds(quads: &[crate::gfx_player::EffectQuad]) -> Option<([f32; 3], [f32; 3])> {
+fn quad_bounds(
+    quads: &[crate::gfx_player::EffectQuad],
+    meshes: &[crate::gfx_player::EffectMesh],
+) -> Option<([f32; 3], [f32; 3])> {
     let mut min = [f32::INFINITY; 3];
     let mut max = [f32::NEG_INFINITY; 3];
     let mut any = false;
@@ -314,16 +337,16 @@ fn quad_bounds(quads: &[crate::gfx_player::EffectQuad]) -> Option<([f32; 3], [f3
         // the placement: `蓝蘑菇2`, a two-unit mushroom, reported
         // `size=2594.18x216.54x3399.64` and was shot at 12.8 m per pixel, so the
         // published frame showed a speck.
-        match &quad.mesh {
-            Some(mesh) => {
-                for vertex in &mesh.vertices {
-                    add(&vertex.position);
-                }
+        if let Some(mesh_index) = quad.mesh_index {
+            let Some(mesh) = meshes.get(mesh_index as usize) else {
+                continue;
+            };
+            for vertex in mesh.vertices.iter() {
+                add(&vertex.position);
             }
-            None => {
-                for corner in &quad.positions {
-                    add(corner);
-                }
+        } else {
+            for corner in &quad.positions {
+                add(corner);
             }
         }
     }
@@ -564,8 +587,8 @@ fn ruler(device: &wgpu::Device, queue: &wgpu::Queue, shot: Shot, stats: &Stats) 
     });
     let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
         label: Some("effect preview ruler pipeline layout"),
-        bind_group_layouts: &[&layout],
-        push_constant_ranges: &[],
+        bind_group_layouts: &[Some(&layout)],
+        immediate_size: 0,
     });
     let attributes = [
         wgpu::VertexAttribute {
@@ -584,21 +607,23 @@ fn ruler(device: &wgpu::Device, queue: &wgpu::Queue, shot: Shot, stats: &Stats) 
         layout: Some(&pipeline_layout),
         vertex: wgpu::VertexState {
             module: &module,
-            entry_point: "vs",
-            buffers: &[wgpu::VertexBufferLayout {
+            entry_point: Some("vs"),
+            buffers: &[Some(wgpu::VertexBufferLayout {
                 array_stride: std::mem::size_of::<LineVertex>() as u64,
                 step_mode: wgpu::VertexStepMode::Vertex,
                 attributes: &attributes,
-            }],
+            })],
+            compilation_options: Default::default(),
         },
         fragment: Some(wgpu::FragmentState {
             module: &module,
-            entry_point: "fs",
+            entry_point: Some("fs"),
             targets: &[Some(wgpu::ColorTargetState {
                 format: PREVIEW_FORMAT,
                 blend: Some(wgpu::BlendState::REPLACE),
                 write_mask: wgpu::ColorWrites::ALL,
             })],
+            compilation_options: Default::default(),
         }),
         primitive: wgpu::PrimitiveState {
             topology: wgpu::PrimitiveTopology::LineList,
@@ -610,13 +635,14 @@ fn ruler(device: &wgpu::Device, queue: &wgpu::Queue, shot: Shot, stats: &Stats) 
         // punching one-pixel holes in a sheet.
         depth_stencil: Some(wgpu::DepthStencilState {
             format: wgpu::TextureFormat::Depth32Float,
-            depth_write_enabled: false,
-            depth_compare: wgpu::CompareFunction::Always,
+            depth_write_enabled: Some(false),
+            depth_compare: Some(wgpu::CompareFunction::Always),
             stencil: Default::default(),
             bias: Default::default(),
         }),
         multisample: Default::default(),
-        multiview: None,
+        multiview_mask: None,
+        cache: None,
     };
     let pipeline = device.create_render_pipeline(&pipeline_descriptor);
     let buffer = crate::mem_stats::TrackedGpuBuffer::new(
@@ -649,7 +675,7 @@ fn capture(
     path: &Path,
 ) -> Result<Stats, String> {
     let mut stats = Stats::default();
-    if let Some((min, max)) = quad_bounds(world.effect_quads()) {
+    if let Some((min, max)) = quad_bounds(world.effect_quads(), world.effect_meshes()) {
         stats.min = min;
         stats.max = max;
     }
@@ -701,6 +727,7 @@ fn capture(
             load: wgpu::LoadOp::Clear(clear_color()),
             store: wgpu::StoreOp::Store,
         },
+        depth_slice: None,
     };
     let depth_attachment = wgpu::RenderPassDepthStencilAttachment {
         view: &depth_view,
@@ -716,6 +743,7 @@ fn capture(
         depth_stencil_attachment: Some(depth_attachment),
         occlusion_query_set: None,
         timestamp_writes: None,
+        multiview_mask: None,
     };
     // The yardstick is built from the measured box, so it frames exactly what
     // was submitted rather than a guess at the root's size.
@@ -742,15 +770,15 @@ fn capture(
         device.create_buffer(&readback_descriptor),
         crate::mem_stats::Category::Other,
     );
-    let source = wgpu::ImageCopyTexture {
+    let source = wgpu::TexelCopyTextureInfo {
         texture: &color,
         mip_level: 0,
         origin: wgpu::Origin3d::ZERO,
         aspect: wgpu::TextureAspect::All,
     };
-    let destination = wgpu::ImageCopyBuffer {
+    let destination = wgpu::TexelCopyBufferInfo {
         buffer: &readback,
-        layout: wgpu::ImageDataLayout {
+        layout: wgpu::TexelCopyBufferLayout {
             offset: 0,
             bytes_per_row: Some(padded),
             rows_per_image: Some(shot.height),
@@ -765,10 +793,17 @@ fn capture(
             eprintln!("[EffectPreview] readback receiver disconnected before mapping completed");
         }
     });
-    device.poll(wgpu::Maintain::Wait);
+    device
+        .poll(wgpu::PollType::Wait {
+            submission_index: None,
+            timeout: None,
+        })
+        .unwrap();
     let mapped = receiver.recv().map_err(|error| error.to_string())?;
     mapped.map_err(|error| format!("preview readback failed: {error}"))?;
-    let bytes = slice.get_mapped_range();
+    let bytes = slice
+        .get_mapped_range()
+        .expect("effect preview mapped readback");
     let row_bytes = (shot.width * 4) as usize;
     let mut pixels = Vec::with_capacity(row_bytes * shot.height as usize);
     for row in 0..shot.height as usize {
@@ -803,7 +838,7 @@ fn quad_edges(quads: &[crate::gfx_player::EffectQuad]) -> (f32, f32) {
     // folded together, and the shaft is the thing a size report is about.
     let mut best = (0f32, 0f32);
     for quad in quads {
-        if quad.mesh.is_some() {
+        if quad.mesh_index.is_some() {
             // A model element is a triangle soup; it has no four corners.
             continue;
         }
@@ -852,7 +887,7 @@ struct Card {
 
 impl Card {
     fn of(quad: &crate::gfx_player::EffectQuad) -> Option<Self> {
-        if quad.mesh.is_some() {
+        if quad.mesh_index.is_some() {
             return None;
         }
         let corners = quad.positions;
@@ -885,7 +920,8 @@ impl Card {
             long: width.max(height),
             centre,
             axis,
-            texture: quad.texture.clone(),
+            texture: crate::gfx_player::effect_texture_path(quad.texture_id)
+                .unwrap_or_else(|| format!("<invalid texture id {}>", quad.texture_id)),
             source: quad.source_blend,
             destination: quad.destination_blend,
             depth: quad.depth_test,
@@ -898,7 +934,11 @@ impl Card {
 /// Per-quad lines, largest card first. The biggest card is what a size report is
 /// about: a shaft next to a hundred sparks is line 90 of the raw order and line
 /// 1 of this one.
-fn dump_quads(quads: &[crate::gfx_player::EffectQuad], limit: usize) -> Vec<String> {
+fn dump_quads(
+    quads: &[crate::gfx_player::EffectQuad],
+    meshes: &[crate::gfx_player::EffectMesh],
+    limit: usize,
+) -> Vec<String> {
     // A mesh element comes first: `Card::of` skips it because a triangle soup
     // has no four corners, and its *world* extent is the number a size report
     // about a model element is actually about. Two meshes in one root are
@@ -906,11 +946,16 @@ fn dump_quads(quads: &[crate::gfx_player::EffectQuad], limit: usize) -> Vec<Stri
     // five times too big cannot hide inside a union box.
     let mut lines: Vec<String> = Vec::new();
     for quad in quads {
-        let Some(mesh) = &quad.mesh else { continue };
+        let Some(mesh_index) = quad.mesh_index else {
+            continue;
+        };
+        let Some(mesh) = meshes.get(mesh_index as usize) else {
+            continue;
+        };
         let mut min = [f32::INFINITY; 3];
         let mut max = [f32::NEG_INFINITY; 3];
         let mut any = false;
-        for vertex in &mesh.vertices {
+        for vertex in mesh.vertices.iter() {
             if !vertex.position.iter().all(|value| value.is_finite()) {
                 continue;
             }
@@ -926,7 +971,8 @@ fn dump_quads(quads: &[crate::gfx_player::EffectQuad], limit: usize) -> Vec<Stri
         lines.push(format!(
             "- mesh {} verts={} extent {:.2} x {:.2} x {:.2} at ({:.1}, {:.1}, {:.1}) \
              blend {}/{} depth {}",
-            mesh.texture,
+            crate::gfx_player::effect_texture_path(mesh.texture_id)
+                .unwrap_or_else(|| format!("<invalid texture id {}>", mesh.texture_id)),
             mesh.vertices.len(),
             max[0] - min[0],
             max[1] - min[1],
@@ -1133,8 +1179,19 @@ mod tests {
             uv,
             normal: [0., 1., 0.],
         };
+        let mesh = crate::gfx_player::EffectMesh {
+            texture_id: crate::gfx_player::intern_effect_texture("a.png"),
+            vertices: vec![
+                vertex([100., 0., -50.], [0., 0.]),
+                vertex([102., 4., -50.], [1., 0.]),
+                vertex([100., 4., -48.], [0., 1.]),
+            ]
+            .into(),
+            write_depth: false,
+            material: None,
+        };
         let quad = crate::gfx_player::EffectQuad {
-            texture: "a.png".into(),
+            texture_id: crate::gfx_player::intern_effect_texture("a.png"),
             source_blend: 5,
             destination_blend: 2,
             depth_test: false,
@@ -1145,18 +1202,10 @@ mod tests {
             uv: [[0.; 2]; 4],
             color: [1.; 4],
             vertex_colors: None,
-            mesh: Some(crate::gfx_player::EffectMesh {
-                texture: "a.png".into(),
-                vertices: vec![
-                    vertex([100., 0., -50.], [0., 0.]),
-                    vertex([102., 4., -50.], [1., 0.]),
-                    vertex([100., 4., -48.], [0., 1.]),
-                ],
-                write_depth: false,
-                material: None,
-            }),
+            mesh_index: Some(0),
         };
-        let (min, max) = quad_bounds(&[quad]).expect("a mesh has bounds");
+        let (min, max) =
+            quad_bounds(&[quad], std::slice::from_ref(&mesh)).expect("a mesh has bounds");
         assert_eq!(
             (min, max),
             ([100., 0., -50.], [102., 4., -48.]),
@@ -1471,7 +1520,11 @@ mod tests {
                                     // quads from every zoom would be a wall of
                                     // identical lines.
                                     if env_u32("PWE_PREVIEW_QUADS", 0) != 0 && *zoom == zooms[0] {
-                                        for quad in dump_quads(world.effect_quads(), 24) {
+                                        for quad in dump_quads(
+                                            world.effect_quads(),
+                                            world.effect_meshes(),
+                                            24,
+                                        ) {
                                             report.push_str(&quad);
                                             report.push('\n');
                                             eprintln!("preview: {quad}");

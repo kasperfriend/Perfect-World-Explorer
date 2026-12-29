@@ -24,7 +24,7 @@ struct Params {
     float4 point_light_meta;            // x: active light count (<= 128), y: pl_shadows, z: write_albedo, w: write_guide
     float4 point_lights_pos_rad[128];   // xyz: world pos, w: radius
     float4 point_lights_col_int[128];   // rgb: colour, w: intensity
-    float4 point_light_bvh_meta;        // x: active node count
+    float4 point_light_bvh_meta;        // x: active node count, w: underwater fog end for native water Fresnel
     float4 point_light_bvh_min[63];
     float4 point_light_bvh_max[63];
     uint4 point_light_order[32];        // four original light indices per vector
@@ -1005,6 +1005,39 @@ void restir_reuse_history(
     }
 }
 
+float4 dlss_material_guide(
+    float3 world_pos,
+    float3 view_dir,
+    float dist,
+    bool is_water,
+    uint opaque_offset,
+    uint tri_count
+) {
+    if (is_water) {
+        return float4(0.0, 0.0, 0.0, 0.0204);
+    }
+    Hit primary = closest_hit(params.eye.xyz, view_dir, 0.1, params.lens.y, opaque_offset, tri_count);
+    if (primary.index < tri_count
+        && abs(primary.t - dist) <= max(0.75, dist * 0.02)) {
+        Material material = material_of(primary.index);
+        float3 base_albedo = material.albedo.rgb;
+        float kind = tris[primary.index].a.w;
+        if (kind > 1.5 && kind < 2.5) {
+            base_albedo = sample_terrain_albedo(world_pos, base_albedo);
+        }
+        base_albedo = saturate(base_albedo);
+        float metallic = saturate(material.surface.y);
+        float3 diffuse = base_albedo * (1.0 - metallic);
+        float3 f0 = lerp(float3(0.04, 0.04, 0.04), base_albedo, metallic);
+        return float4(diffuse, saturate(luma(f0)));
+    }
+    if (primary.index == 0xfffffffeu) {
+        float3 terrain = sample_terrain_albedo(world_pos, float3(0.32, 0.36, 0.28));
+        return float4(terrain, 0.04);
+    }
+    return float4(0.5, 0.5, 0.5, 0.04);
+}
+
 [numthreads(8, 8, 1)] // Opt #13: square 8x8 tile for L1/wave64 coherence
 void trace_pass(uint3 id : SV_DispatchThreadID) {
     uint2 extent = uint2(uint(params.extents.x), uint(params.extents.y));
@@ -1029,7 +1062,7 @@ void trace_pass(uint3 id : SV_DispatchThreadID) {
         out_reflection[id.xy] = float4(0.0, 0.0, 0.0, 1.0);
         out_normals[id.xy] = float4(0.0, 1.0, 0.0, 1.0);
         if (params.point_light_meta.z > 0.5) {
-            out_albedo[id.xy] = float4(0.0, 0.0, 0.0, 0.04);
+            out_albedo[id.xy] = float4(0.0, 0.0, 0.0, 0.0);
         }
         restir_clear(reservoir_index);
         return;
@@ -1074,7 +1107,7 @@ void trace_pass(uint3 id : SV_DispatchThreadID) {
         out_reflection[id.xy] = float4(0.0, 0.0, 0.0, 1.0);
         out_normals[id.xy] = float4(normal, roughness);
         if (params.point_light_meta.z > 0.5) {
-            out_albedo[id.xy] = float4(raster_rgb, 0.0);
+            out_albedo[id.xy] = float4(0.0, 0.0, 0.0, 0.0204);
         }
         restir_clear(reservoir_index);
         return;
@@ -1142,7 +1175,7 @@ void trace_pass(uint3 id : SV_DispatchThreadID) {
         out_reflection[id.xy] = float4(0.0, 0.0, 0.0, 1.0);
         out_normals[id.xy] = float4(normal, roughness);
         if (params.point_light_meta.z > 0.5) {
-            out_albedo[id.xy] = float4(raster_rgb, roughness);
+            out_albedo[id.xy] = float4(0.5, 0.5, 0.5, 0.04);
         }
         restir_clear(reservoir_index);
         return;
@@ -1296,7 +1329,14 @@ void trace_pass(uint3 id : SV_DispatchThreadID) {
             float f0 = is_water ? 0.0204 : (metalness > 0.1 ? 0.55 : 0.04);
             float m = 1.0 - saturate(dot(-view_dir, h));
             float m2 = m * m;
-            float fresnel = f0 + (1.0 - f0) * (m2 * m2 * m);
+            float native_min_reflect = clamp(
+                0.23 * max(params.eye.y - world_pos.y, 0.0) / max(params.point_light_bvh_meta.w, 1e-6),
+                0.11,
+                0.23);
+            // Match the native water shader's 11..23% camera-height-dependent
+            // mirror floor; physical F0=0.0204 alone leaves the surface clear.
+            float fresnel = max(f0 + (1.0 - f0) * (m2 * m2 * m),
+                                is_water ? native_min_reflect : 0.0);
             float3 fresnel_rgb = (metalness > 0.1) ? lerp(float3(fresnel, fresnel, fresnel), metal_tint * fresnel, metalness) : float3(fresnel, fresnel, fresnel);
             float trim_scale = 1.0;
             // Always use opacity-aware traversal, including distant water rays.
@@ -1340,7 +1380,8 @@ void trace_pass(uint3 id : SV_DispatchThreadID) {
                 refl_dist = rhit.t;
             } else {
                 float3 sky_col = apply_twilight_scattering(sample_sky_reflection(reflect_dir), reflect_dir, params.sun_dir.xyz, sun_strength, bits_twilight_sky);
-                refl_col = sky_col * (fresnel_rgb * trim_scale * 0.65 * (1.0 - fog_t));
+                float sky_reflection_scale = is_water ? 1.0 : 0.65;
+                refl_col = sky_col * (fresnel_rgb * trim_scale * sky_reflection_scale * (1.0 - fog_t));
             }
 
             // Feature #8: Analytical reflections of animated world effects & point lights (skip negligible matte trims).
@@ -2178,7 +2219,8 @@ void trace_pass(uint3 id : SV_DispatchThreadID) {
     out_reflection[id.xy] = float4(store_refl, avg_refl_dist / params.lens.y);
     out_normals[id.xy] = float4(normal, roughness);
     if (params.point_light_meta.z > 0.5) {
-        float spec_f0 = is_water ? 0.18 : (is_glossy_trim ? 0.06 : 0.02);
-        out_albedo[id.xy] = float4(raster_rgb, spec_f0);
+        out_albedo[id.xy] = dlss_material_guide(
+            world_pos, view_dir, dist, is_water, opaque_offset, tri_count
+        );
     }
 }

@@ -1,0 +1,24 @@
+error[E0308]: mismatched types
+   --> src\dlss\params.rs:696:67
+    |
+696 |         let Some(set) = (unsafe { vtable_setter::<SetPtr>(object, set_slot) }) else {
+    |                                   -----------------------         ^^^^^^^^ expected `usize`, found `&usize`
+    |                                   |
+    |                                   arguments to this function are incorrect
+    |
+note: function defined here
+--
+error[E0308]: mismatched types
+   --> src\dlss\params.rs:718:34
+    |
+718 |                     matches.push(set_slot);
+    |                             ---- ^^^^^^^^ expected `usize`, found `&usize`
+    |                             |
+    |                             arguments to this method are incorrect
+    |
+note: method defined here
+--
+For more information about this error, try `rustc --explain E0308`.
+warning: `perfect-world-explorer` (bin "perfect-world-explorer") generated 78 warnings
+warning: perfect-world-explorer@0.1.0: DirectStorage SDK not found at C:/Program Files/Git/nonexistent-sdk; run tools/fetch-directstorage.ps1 or set DIRECTSTORAGE_SDK_DIR. Using standard file I/O.
+error: could not compile `perfect-world-explorer` (bin "perfect-world-explorer") due to 2 previous errors; 78 warnings emitted

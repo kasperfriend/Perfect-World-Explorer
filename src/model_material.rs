@@ -7,7 +7,7 @@ pub struct Material {
     pub diffuse: [f32; 4],
     pub emissive: [f32; 4],
 }
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Lighting {
     pub environment_ambient: [f32; 4],
     pub additional_ambient: [f32; 4],

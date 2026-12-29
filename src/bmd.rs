@@ -62,6 +62,7 @@ pub fn colour_log_enabled() -> bool {
     *ENABLED.get_or_init(|| std::env::var_os("PWE_BMD_COLOUR_LOG").is_some_and(|v| v == "1"))
 }
 
+#[derive(Clone)]
 pub struct Mesh {
     pub name: String,
     pub version: u32,
@@ -105,6 +106,7 @@ impl Mesh {
     }
 }
 
+#[derive(Clone)]
 pub struct Model {
     pub scale: [f32; 3],
     pub direction: [f32; 3],

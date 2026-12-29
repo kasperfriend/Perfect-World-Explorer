@@ -612,7 +612,7 @@ fn worker(
     status: std::sync::mpsc::Sender<Option<String>>,
     archive: PathBuf,
 ) {
-    use rodio::{Decoder, OutputStream, Sink, Source};
+    use rodio::{Decoder, DeviceSinkBuilder, Player as Sink, Source};
     use std::{
         io::{BufReader, Cursor},
         sync::Arc,
@@ -656,7 +656,7 @@ fn worker(
             continue;
         }
         if output.is_none() && Instant::now() >= retry_output {
-            match OutputStream::try_default() {
+            match DeviceSinkBuilder::open_default_sink() {
                 Ok(stream) => output = Some(stream),
                 Err(error) => {
                     let _ =
@@ -695,7 +695,7 @@ fn worker(
                     if active.contains_key(&(play.channel, play.event)) {
                         continue;
                     }
-                    let Some((_, handle)) = output.as_ref() else {
+                    let Some(stream) = output.as_ref() else {
                         continue;
                     };
                     let bytes = if let Some(bytes) = cache.get(&play.label) {
@@ -723,36 +723,23 @@ fn worker(
                     match bytes.and_then(|bytes| {
                         Decoder::new(BufReader::new(Cursor::new(bytes))).map_err(|e| e.to_string())
                     }) {
-                        Ok(source) => match Sink::try_new(handle) {
-                            Ok(sink) => {
-                                sink.set_volume((request.volume * play.gain).clamp(0., 1.));
-                                sink.set_speed(play.speed.max(0.01));
-                                if play.looping {
-                                    sink.append(source.repeat_infinite());
-                                } else {
-                                    sink.append(source);
-                                }
-                                active.insert(
-                                    (play.channel, play.event),
-                                    Playing {
-                                        sink,
-                                        gain: play.gain,
-                                    },
-                                );
+                        Ok(source) => {
+                            let sink = Sink::connect_new(stream.mixer());
+                            sink.set_volume((request.volume * play.gain).clamp(0., 1.));
+                            sink.set_speed(play.speed.max(0.01));
+                            if play.looping {
+                                sink.append(source.repeat_infinite());
+                            } else {
+                                sink.append(source);
                             }
-                            Err(error) => {
-                                had_error = true;
-                                if status
-                                    .send(Some(format!("Character sound output error: {error}")))
-                                    .is_err()
-                                {
-                                    eprintln!(
-                                        "[Walker] audio status receiver disconnected after output failure; stopping worker"
-                                    );
-                                    return;
-                                }
-                            }
-                        },
+                            active.insert(
+                                (play.channel, play.event),
+                                Playing {
+                                    sink,
+                                    gain: play.gain,
+                                },
+                            );
+                        }
                         Err(error) => {
                             had_error = true;
                             failed.insert(play.label.clone());

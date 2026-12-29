@@ -25,6 +25,20 @@
 //!   was recovered. The opt-in experiment retains the viewer's existing 16x
 //!   clamp; that is not asserted to be the native value.
 
+use std::sync::atomic::{AtomicU32, Ordering};
+static ANISOTROPY: AtomicU32 = AtomicU32::new(16);
+pub fn set_anisotropy(level: u8) {
+    let value = if [1, 2, 4, 8, 16].contains(&level) {
+        level
+    } else {
+        16
+    };
+    ANISOTROPY.store(u32::from(value), Ordering::Relaxed);
+}
+pub fn anisotropy() -> u16 {
+    ANISOTROPY.load(Ordering::Relaxed).clamp(1, 16) as u16
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Material {
     TreeBark,

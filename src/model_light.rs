@@ -163,7 +163,7 @@ fn model_water_transmittance(world:vec3<f32>,eye:vec3<f32>,water_height:f32,dens
  if depth<=0. || density<=0. {return 1.;}
  let delta=eye-world;
  let distance=length(delta);
- if delta.y<=0.000001 || distance<=0.000001 {return 0.;}
+ if delta.y<=0.000001 || distance<=0.000001 {return 0.;} // Guard against division by very small values
  return exp2(-density*depth*distance/delta.y);
 }
 

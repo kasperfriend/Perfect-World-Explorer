@@ -43,17 +43,18 @@ fn main() {
         power_preference: wgpu::PowerPreference::LowPower,
         force_fallback_adapter: true,
         compatible_surface: None,
+        apply_limit_buckets: false,
     }))
     .expect("no fallback GPU adapter");
     println!("Hi-Z GPU check adapter: {:?}", adapter.get_info());
-    let (device, queue) = pollster::block_on(adapter.request_device(
-        &wgpu::DeviceDescriptor {
-            label: Some("Hi-Z regression device"),
-            required_features: wgpu::Features::empty(),
-            required_limits: wgpu::Limits::downlevel_defaults(),
-        },
-        None,
-    ))
+    let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+        label: Some("Hi-Z regression device"),
+        required_features: wgpu::Features::empty(),
+        required_limits: wgpu::Limits::downlevel_defaults(),
+        experimental_features: wgpu::ExperimentalFeatures::disabled(),
+        memory_hints: wgpu::MemoryHints::Performance,
+        trace: wgpu::Trace::Off,
+    }))
     .expect("failed to create Hi-Z regression device");
 
     let depth = device.create_texture(&wgpu::TextureDescriptor {
@@ -80,24 +81,27 @@ fn main() {
         layout: None,
         vertex: wgpu::VertexState {
             module: &module,
-            entry_point: "vs",
+            entry_point: Some("vs"),
             buffers: &[],
+            compilation_options: Default::default(),
         },
         fragment: Some(wgpu::FragmentState {
             module: &module,
-            entry_point: "fs",
+            entry_point: Some("fs"),
             targets: &[],
+            compilation_options: Default::default(),
         }),
         primitive: wgpu::PrimitiveState::default(),
         depth_stencil: Some(wgpu::DepthStencilState {
             format: wgpu::TextureFormat::Depth32Float,
-            depth_write_enabled: true,
-            depth_compare: wgpu::CompareFunction::Greater,
+            depth_write_enabled: Some(true),
+            depth_compare: Some(wgpu::CompareFunction::Greater),
             stencil: Default::default(),
             bias: Default::default(),
         }),
         multisample: Default::default(),
-        multiview: None,
+        multiview_mask: None,
+        cache: None,
     });
 
     let pyramid = hiz::Pyramid::new(&device, WIDTH, HEIGHT).expect("Hi-Z allocation failed");
@@ -126,6 +130,7 @@ fn main() {
             }),
             timestamp_writes: None,
             occlusion_query_set: None,
+            multiview_mask: None,
         });
         pass.set_pipeline(&pipeline);
         pass.draw(0..3, 0..1);
@@ -149,15 +154,15 @@ fn main() {
         pyramid.levels().iter().zip(copy_layouts.iter()).enumerate()
     {
         encoder.copy_texture_to_buffer(
-            wgpu::ImageCopyTexture {
+            wgpu::TexelCopyTextureInfo {
                 texture: pyramid.texture(),
                 mip_level: index as u32,
                 origin: wgpu::Origin3d::ZERO,
                 aspect: wgpu::TextureAspect::All,
             },
-            wgpu::ImageCopyBuffer {
+            wgpu::TexelCopyBufferInfo {
                 buffer: &readback,
-                layout: wgpu::ImageDataLayout {
+                layout: wgpu::TexelCopyBufferLayout {
                     offset: *offset,
                     bytes_per_row: Some(*row_pitch as u32),
                     rows_per_image: Some(level.height),
@@ -177,11 +182,19 @@ fn main() {
     slice.map_async(wgpu::MapMode::Read, move |result| {
         let _ = tx.send(result);
     });
-    device.poll(wgpu::Maintain::Wait);
+    device
+        .poll(wgpu::PollType::Wait {
+            submission_index: None,
+            timeout: None,
+        })
+        .unwrap();
     rx.recv()
         .expect("readback callback dropped")
         .expect("Hi-Z readback mapping failed");
-    let bytes = slice.get_mapped_range().to_vec();
+    let bytes = slice
+        .get_mapped_range()
+        .expect("mapped buffer range")
+        .to_vec();
     let expected = [(13u32, 7u32), (6, 3), (3, 1), (1, 1)];
     assert_eq!(pyramid.levels().len(), expected.len());
     for (index, (level, (width, height))) in pyramid.levels().iter().zip(expected).enumerate() {
@@ -242,15 +255,15 @@ fn main() {
         half.levels().iter().zip(half_layouts.iter()).enumerate()
     {
         half_encoder.copy_texture_to_buffer(
-            wgpu::ImageCopyTexture {
+            wgpu::TexelCopyTextureInfo {
                 texture: half.texture(),
                 mip_level: index as u32,
                 origin: wgpu::Origin3d::ZERO,
                 aspect: wgpu::TextureAspect::All,
             },
-            wgpu::ImageCopyBuffer {
+            wgpu::TexelCopyBufferInfo {
                 buffer: &half_readback,
-                layout: wgpu::ImageDataLayout {
+                layout: wgpu::TexelCopyBufferLayout {
                     offset: *offset,
                     bytes_per_row: Some(*row_pitch as u32),
                     rows_per_image: Some(level.height),
@@ -269,12 +282,20 @@ fn main() {
     half_slice.map_async(wgpu::MapMode::Read, move |result| {
         let _ = half_tx.send(result);
     });
-    device.poll(wgpu::Maintain::Wait);
+    device
+        .poll(wgpu::PollType::Wait {
+            submission_index: None,
+            timeout: None,
+        })
+        .unwrap();
     half_rx
         .recv()
         .expect("half-resolution readback callback dropped")
         .expect("half-resolution Hi-Z mapping failed");
-    let half_bytes = half_slice.get_mapped_range().to_vec();
+    let half_bytes = half_slice
+        .get_mapped_range()
+        .expect("mapped buffer range")
+        .to_vec();
     for (index, (level, (width, height))) in half.levels().iter().zip(half_expected).enumerate() {
         assert_eq!(
             (level.width, level.height),

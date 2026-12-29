@@ -64,8 +64,10 @@ use crate::fsr::{
 };
 use glam::Mat4;
 use std::ffi::c_void;
+use std::sync::atomic::{AtomicBool, Ordering};
 use winapi::shared::dxgi::{
-    IDXGIFactory, IDXGISwapChain, DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT,
+    IDXGIFactory, IDXGISwapChain, DXGI_PRESENT_ALLOW_TEARING, DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING,
+    DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT,
 };
 use winapi::shared::dxgi1_2::{DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FULLSCREEN_DESC};
 use winapi::shared::dxgi1_4::IDXGISwapChain3;
@@ -212,12 +214,25 @@ pub(crate) fn xefg_result_name(rc: i32) -> &'static str {
 extern "C" fn xefg_log_callback(
     message: *const std::os::raw::c_char,
     level: i32,
-    _user_data: *mut c_void,
+    user_data: *mut c_void,
 ) {
     if message.is_null() {
         return;
     }
     let text = unsafe { std::ffi::CStr::from_ptr(message) }.to_string_lossy();
+    let lower = text.to_ascii_lowercase();
+    let expected_first_present_warmup =
+        (lower.contains("too few") || lower.contains("not enough")) && lower.contains("frame");
+    if expected_first_present_warmup && !user_data.is_null() {
+        // The XeSS-FG runtime can report that it has not accumulated enough
+        // temporal history on its first Present. That first-frame diagnostic
+        // is expected warm-up, not a session fault; later occurrences remain
+        // visible.
+        let suppress = unsafe { &*(user_data as *const AtomicBool) };
+        if suppress.load(Ordering::Relaxed) {
+            return;
+        }
+    }
     let level = match level {
         0 => "debug",
         1 => "info",
@@ -444,6 +459,9 @@ pub struct XessFrameGeneration {
     /// Proxy `IDXGISwapChain*` handed out by the XeSS-FG swap chain.
     proxy: *mut c_void,
     proxy_alive: bool,
+    /// The accepted proxy description includes DXGI's VRR/tearing flag.
+    allow_tearing: bool,
+    requested_tearing: bool,
     size: (u32, u32),
     render_extent: (u32, u32),
     compose: NativeTexture2D,
@@ -458,6 +476,15 @@ pub struct XessFrameGeneration {
     frame_id: u64,
     /// Number of frames presented through the proxy.
     frames: u64,
+    /// Tracks whether `begin_frame` opened XeLL markers for `frame_id`.
+    frame_open: bool,
+    /// Tracks whether `XELL_RENDERSUBMIT_START` was emitted for `frame_id`.
+    render_submit_open: bool,
+    /// Suppress the SDK's expected "too few frames" warm-up warning until the
+    /// first proxy Present has completed successfully.
+    suppress_initial_frame_warning: Box<AtomicBool>,
+    /// Last one-second TimingFrame status sample.
+    last_timing_status: std::time::Instant,
     /// `true` when the proxy composites the UI from the tagged UI texture and
     /// the HUD-less colour; `false` (the default) when the caller draws the UI
     /// into [`Self::compose_view`] and XeSS-FG interpolates it with the scene.
@@ -496,6 +523,14 @@ impl Drop for XessFrameGeneration {
 }
 
 impl XessFrameGeneration {
+    pub(crate) fn requested_vrr(&self) -> bool {
+        self.requested_tearing
+    }
+
+    pub(crate) fn uses_vrr(&self) -> bool {
+        self.allow_tearing
+    }
+
     /// Create the frame generation pipeline for `hwnd` at `display_extent`.
     ///
     /// The caller must have destroyed the wgpu surface already: DX12 allows
@@ -516,6 +551,7 @@ impl XessFrameGeneration {
         surface_format: wgpu::TextureFormat,
         ui_format: wgpu::TextureFormat,
         interpolated_frames: u32,
+        prefer_tearing: bool,
     ) -> Result<XessFrameGeneration, String> {
         let interpolated_frames = interpolated_frames.max(1);
         let (raw_device, raw_queue) = raw_dx12(device)?;
@@ -547,11 +583,13 @@ impl XessFrameGeneration {
             display_extent.1,
             backbuffer_format,
             3,
+            prefer_tearing,
         )?;
         let mut desc1 = prepared.desc;
+        let allow_tearing = desc1.Flags & DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING != 0;
         let mut fullscreen = prepared.fullscreen;
         let handover = prepared.report;
-        crate::xess::diag(&format!("[XeSS FG] window hand-over: {handover}"));
+        crate::xess::diag(&format!("[XeSS FG] window hand-over: {handover}; VRR requested={prefer_tearing}, active={allow_tearing}"));
 
         // The shared hand-over prefers `FRAME_LATENCY_WAITABLE_OBJECT` (FSR's
         // frame generator manages that object itself). XeSS-FG presents two
@@ -578,12 +616,14 @@ impl XessFrameGeneration {
             ));
         }
         loader.context = context;
+        let suppress_initial_frame_warning = Box::new(AtomicBool::new(true));
+        let log_user_data = (&*suppress_initial_frame_warning as *const AtomicBool) as *mut c_void;
         let logging_rc = unsafe {
             (loader.set_logging)(
                 context,
                 XEFG_LOGGING_LEVEL_INFO,
                 xefg_log_callback,
-                std::ptr::null_mut(),
+                log_user_data,
             )
         };
         if logging_rc != 0 {
@@ -903,6 +943,8 @@ impl XessFrameGeneration {
             ring,
             proxy,
             proxy_alive: true,
+            allow_tearing,
+            requested_tearing: prefer_tearing,
             size: display_extent,
             render_extent,
             compose,
@@ -914,6 +956,10 @@ impl XessFrameGeneration {
             prev_view_proj: None,
             frame_id: 1,
             frames: 0,
+            frame_open: false,
+            render_submit_open: false,
+            suppress_initial_frame_warning,
+            last_timing_status: std::time::Instant::now(),
             ui_composed_by_proxy: ui_in_composition,
             ui_mode,
         })
@@ -1013,11 +1059,19 @@ impl XessFrameGeneration {
     /// Sleep until this frame may start and deliver the simulation
     /// markers. Call once per frame before any other XeSS-FG / XeLL work.
     pub fn begin_frame(&mut self) {
+        if self.frame_open {
+            return;
+        }
+        self.frame_open = true;
+        self.render_submit_open = true;
         let id = self.current_frame_id();
         if let Some(xell) = self.xell.as_mut() {
             xell.sleep(id);
             xell.marker(id, XELL_SIMULATION_START);
             xell.marker(id, XELL_SIMULATION_END);
+            // The render-submit interval begins before the first scene command
+            // list, not later during the FG input-tagging pass.
+            xell.marker(id, XELL_RENDERSUBMIT_START);
         }
     }
 
@@ -1043,9 +1097,6 @@ impl XessFrameGeneration {
         jitter: (f32, f32),
     ) -> Result<(), String> {
         let id = self.current_frame_id();
-        if let Some(xell) = self.xell.as_mut() {
-            xell.marker(id, XELL_RENDERSUBMIT_START);
-        }
         let (rw, rh) = self.render_extent;
 
         // This barrier helper is needed before the motion-vector pass.
@@ -1085,6 +1136,7 @@ impl XessFrameGeneration {
         if self.mv_bind_group.is_none() {
             let depth_view = depth.create_view(&wgpu::TextureViewDescriptor {
                 aspect: wgpu::TextureAspect::All,
+                usage: None,
                 ..Default::default()
             });
             self.mv_bind_group = Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -1126,6 +1178,7 @@ impl XessFrameGeneration {
                             load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
                             store: wgpu::StoreOp::Store,
                         },
+                        depth_slice: None,
                     }),
                     Some(wgpu::RenderPassColorAttachment {
                         view: &depth_out_view,
@@ -1134,11 +1187,13 @@ impl XessFrameGeneration {
                             load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
                             store: wgpu::StoreOp::Store,
                         },
+                        depth_slice: None,
                     }),
                 ],
                 depth_stencil_attachment: None,
                 timestamp_writes: None,
                 occlusion_query_set: None,
+                multiview_mask: None,
             });
             pass.set_pipeline(self.mv_pass.pipeline());
             pass.set_bind_group(0, bind_group, &[]);
@@ -1246,6 +1301,10 @@ impl XessFrameGeneration {
 
     /// Deliver the render-submit-end marker (call after the UI pass submits).
     pub fn render_submit_end(&mut self) {
+        if !self.render_submit_open {
+            return;
+        }
+        self.render_submit_open = false;
         let id = self.current_frame_id();
         if let Some(xell) = self.xell.as_mut() {
             xell.marker(id, XELL_RENDERSUBMIT_END);
@@ -1410,26 +1469,65 @@ impl XessFrameGeneration {
         }
 
         // --- Present id and markers.
+        // Intel's XeSS-FG integration sequence opens the present marker before
+        // setting the present id, then performs Present and closes the marker.
+        let marker_frame = self.frame_open;
+        if marker_frame {
+            if let Some(xell) = self.xell.as_mut() {
+                xell.marker(id, XELL_PRESENT_START);
+            }
+        }
         let rc = unsafe { (self.loader.set_present_id)(self.loader.context, id) };
-        if rc != 0 {
+        if rc < 0 {
+            if marker_frame {
+                if let Some(xell) = self.xell.as_mut() {
+                    xell.marker(id, XELL_PRESENT_END);
+                }
+                self.frame_open = false;
+            }
             return Err(format!(
                 "xefgSwapChainSetPresentId failed ({})",
                 xefg_result_name(rc)
             ));
         }
-        if let Some(xell) = self.xell.as_mut() {
-            xell.marker(id, XELL_PRESENT_START);
-        }
-        let hr = unsafe { (*sc).Present(1, 0) };
-        if hr < 0 {
+        // XeSS-FG uses positive values for warnings, not failures. The
+        // initial TOO_FEW_FRAMES warning is expected while history warms up;
+        // keep the first one out of the session log, but surface later (or
+        // different) warnings so genuine regressions stay diagnosable.
+        if rc > 0 && !(self.frames == 0 && rc == 3) {
             super::diag(&format!(
-                "[XeSS FG] present through the frame generation swapchain failed (HRESULT 0x{hr:08x})"
+                "[XeSS FG] xefgSwapChainSetPresentId warning for frame {id}: {}",
+                xefg_result_name(rc)
             ));
         }
-        if let Some(xell) = self.xell.as_mut() {
-            xell.marker(id, XELL_PRESENT_END);
+        let (sync_interval, present_flags) = if self.allow_tearing {
+            (0, DXGI_PRESENT_ALLOW_TEARING)
+        } else {
+            (1, 0)
+        };
+        let mut hr = unsafe { (*sc).Present(sync_interval, present_flags) };
+        if hr < 0 && self.allow_tearing {
+            super::diag(&format!(
+                "[XeSS FG] VRR Present failed (HRESULT 0x{hr:08x}); retrying this proxy in FIFO mode"
+            ));
+            self.allow_tearing = false;
+            hr = unsafe { (*sc).Present(1, 0) };
+        }
+        if marker_frame {
+            if let Some(xell) = self.xell.as_mut() {
+                xell.marker(id, XELL_PRESENT_END);
+            }
+            self.frame_open = false;
+        }
+        if hr < 0 {
+            drop(backbuffer);
+            return Err(format!(
+                "XeSS FG Present failed after FIFO fallback (HRESULT 0x{hr:08x})"
+            ));
         }
         drop(backbuffer);
+        self.suppress_initial_frame_warning
+            .store(false, Ordering::Relaxed);
 
         // --- Present status (frame pacing feedback; log anomalies only).
         let mut status = XefgPresentStatus {
@@ -1438,7 +1536,24 @@ impl XessFrameGeneration {
             is_frame_gen_enabled: 0,
         };
         let rc = unsafe { (self.loader.get_last_present_status)(self.loader.context, &mut status) };
-        if rc == 0 && status.frame_gen_result != 0 {
+        // Intel defines frames_presented as the number of frames queued to
+        // presentation, not a display-side measurement. Sample it at 1 Hz
+        // through TimingFrame so queueing / bypass is visible without flooding
+        // session.log or pretending it is the monitor's displayed cadence.
+        if rc == 0
+            && crate::diagnostics::enabled(crate::diagnostics::Channel::TimingFrame)
+            && self.last_timing_status.elapsed() >= std::time::Duration::from_secs(1)
+        {
+            crate::diag!(
+                TimingFrame,
+                "[XeSS FG] SDK present status: {} frame(s) queued; frame generation {}; last result {}",
+                status.frames_presented,
+                if status.is_frame_gen_enabled != 0 { "enabled" } else { "disabled" },
+                xefg_result_name(status.frame_gen_result),
+            );
+            self.last_timing_status = std::time::Instant::now();
+        }
+        if rc == 0 && status.frame_gen_result != 0 && self.frames > 0 {
             super::diag(&format!(
                 "[XeSS FG] interpolation reported {} on the last present",
                 xefg_result_name(status.frame_gen_result)
@@ -1448,11 +1563,16 @@ impl XessFrameGeneration {
         // really interpolating, 1 means it is passing our frame straight
         // through. A black-frame report is impossible to triage without this.
         if rc == 0 && self.frames < 3 {
+            let generation_result = if self.frames == 0 && status.frame_gen_result == 3 {
+                "warm-up (initial frame history)"
+            } else {
+                xefg_result_name(status.frame_gen_result)
+            };
             super::diag(&format!(
                 "[XeSS FG] present id {}: {} frame(s) presented, generation {}, frame generation {}",
                 id,
                 status.frames_presented,
-                xefg_result_name(status.frame_gen_result),
+                generation_result,
                 if status.is_frame_gen_enabled != 0 {
                     "enabled"
                 } else {

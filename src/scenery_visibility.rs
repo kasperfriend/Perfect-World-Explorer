@@ -39,6 +39,16 @@
 
 use std::collections::{HashMap, HashSet};
 
+// Standalone visibility tests compile this file as their crate root;
+// production builds share the crate-wide policy with terrain.
+#[cfg(test)]
+#[path = "lod_policy.rs"]
+mod lod_policy;
+#[cfg(test)]
+use self::lod_policy::UnifiedLodPolicy;
+#[cfg(not(test))]
+use crate::lod_policy::UnifiedLodPolicy;
+
 /// Native write sites and constants, kept for traceability.
 #[allow(dead_code)]
 pub mod native {
@@ -504,17 +514,20 @@ impl RegionResidency {
                 let dz = eye[1] - center[1];
                 let d_sq = dx * dx + dz * dz;
                 let was = self.resident.contains(&index);
-                let mut is_resident = was;
-                if !was && d_sq <= threshold * threshold {
+                let policy = UnifiedLodPolicy {
+                    near_distance: threshold,
+                    far_distance: threshold,
+                    hysteresis: margin,
+                };
+                let is_resident = policy.level(d_sq.sqrt(), if was { 3 } else { 0 }) == 3;
+                if !was && is_resident {
                     self.resident.insert(index);
                     block.resident_count += 1;
                     self.loads += 1;
-                    is_resident = true;
-                } else if was && d_sq > (threshold + margin) * (threshold + margin) {
+                } else if was && !is_resident {
                     self.resident.remove(&index);
                     block.resident_count = block.resident_count.saturating_sub(1);
                     self.evictions += 1;
-                    is_resident = false;
                 } else if !was {
                     self.distance_culls += 1;
                 }
