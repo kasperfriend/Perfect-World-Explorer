@@ -449,8 +449,10 @@ impl SceneGeometry {
             let mut bounds_chunks = tri_bounds.chunks_mut(chunk_size);
             let mut centroid_chunks = centroids.chunks_mut(chunk_size);
             let mut triangle_chunks = geometry.triangles.chunks(chunk_size);
-            let mut handles = Vec::with_capacity(WORKERS);
             std::thread::scope(|scope| {
+                // ScopedJoinHandle borrows this scope, so its collection must
+                // live inside the scope closure rather than outside it.
+                let mut handles = Vec::with_capacity(WORKERS);
                 while let (Some(bounds_out), Some(centroids_out), Some(triangles_in)) = (
                     bounds_chunks.next(),
                     centroid_chunks.next(),
