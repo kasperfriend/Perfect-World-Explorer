@@ -371,11 +371,22 @@ struct CachedPageGeometry {
     bounds_xz: [f32; 4],
 }
 
+struct CachedPageBounds {
+    // Retain the source allocation so this pointer key cannot be recycled.
+    _source: std::sync::Arc<[crate::world_objects::RtMeshTriangle]>,
+    bounds_xz: [f32; 4],
+}
+
 struct PageGeometryCache {
     entries: std::collections::HashMap<usize, CachedPageGeometry>,
     lru: std::collections::VecDeque<usize>,
     cached_triangles: usize,
     max_triangles: usize,
+    // Oversized pages bypass converted geometry, but their whole-page bounds
+    // are still worth caching. This metadata cache is capped independently.
+    bounds_only: std::collections::HashMap<usize, CachedPageBounds>,
+    bounds_lru: std::collections::VecDeque<usize>,
+    max_bounds_pages: usize,
 }
 
 impl Default for PageGeometryCache {
@@ -385,6 +396,9 @@ impl Default for PageGeometryCache {
             lru: std::collections::VecDeque::new(),
             cached_triangles: 0,
             max_triangles: MAX_CACHED_PAGE_GEOMETRY_TRIANGLES,
+            bounds_only: std::collections::HashMap::new(),
+            bounds_lru: std::collections::VecDeque::new(),
+            max_bounds_pages: 2048,
         }
     }
 }
@@ -406,7 +420,48 @@ impl PageGeometryCache {
         // Do not refresh LRU here: a broad-phase-only lookup is not a
         // geometry-cache use. An in-range page refreshes its entry when
         // get_or_convert() is called below.
-        self.entries.get(&key).map(|entry| entry.bounds_xz)
+        self.entries
+            .get(&key)
+            .map(|entry| entry.bounds_xz)
+            .or_else(|| self.bounds_only.get(&key).map(|entry| entry.bounds_xz))
+    }
+
+    /// Retain only the broad-phase bounds for an oversized immutable page.
+    /// The separate page-count cap prevents metadata growth from bypassing the
+    /// converted-geometry triangle budget.
+    fn remember_bounds_only(
+        &mut self,
+        source: std::sync::Arc<[crate::world_objects::RtMeshTriangle]>,
+    ) -> [f32; 4] {
+        let key = std::sync::Arc::as_ptr(&source)
+            as *const crate::world_objects::RtMeshTriangle as usize;
+        if let Some(entry) = self.bounds_only.get(&key) {
+            return entry.bounds_xz;
+        }
+        let mut bounds = [
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+        ];
+        for triangle in source.iter() {
+            bounds[0] = bounds[0].min(triangle.a[0].min(triangle.b[0]).min(triangle.c[0]));
+            bounds[1] = bounds[1].max(triangle.a[0].max(triangle.b[0]).max(triangle.c[0]));
+            bounds[2] = bounds[2].min(triangle.a[2].min(triangle.b[2]).min(triangle.c[2]));
+            bounds[3] = bounds[3].max(triangle.a[2].max(triangle.b[2]).max(triangle.c[2]));
+        }
+        while self.bounds_only.len() >= self.max_bounds_pages && self.max_bounds_pages > 0 {
+            let Some(oldest) = self.bounds_lru.pop_front() else { break; };
+            self.bounds_only.remove(&oldest);
+        }
+        if self.max_bounds_pages > 0 {
+            self.bounds_only.insert(
+                key,
+                CachedPageBounds { _source: source, bounds_xz: bounds },
+            );
+            self.bounds_lru.push_back(key);
+        }
+        bounds
     }
 
     /// Return cached converted geometry for a page, or populate it on first use.
@@ -415,7 +470,11 @@ impl PageGeometryCache {
         &mut self,
         source: std::sync::Arc<[crate::world_objects::RtMeshTriangle]>,
     ) -> (Option<CachedPageData>, bool) {
-        if source.is_empty() || source.len() > self.max_triangles || self.max_triangles == 0 {
+        if source.is_empty() {
+            return (None, false);
+        }
+        if source.len() > self.max_triangles || self.max_triangles == 0 {
+            self.remember_bounds_only(source);
             return (None, false);
         }
         let key = std::sync::Arc::as_ptr(&source)
@@ -3434,6 +3493,33 @@ mod tests {
         assert!(!hit);
         assert_eq!(cache.cached_triangles, 0);
         assert!(cache.entries.is_empty());
+    }
+
+    #[test]
+    fn oversized_page_bounds_are_cached_without_converted_geometry() {
+        let source: std::sync::Arc<[crate::world_objects::RtMeshTriangle]> =
+            vec![
+                test_page_triangle(0.0),
+                test_page_triangle(1.0),
+                test_page_triangle(2.0),
+            ].into();
+        let mut cache = PageGeometryCache::with_capacity(2);
+
+        assert_eq!(cache.cached_bounds_xz(&source), None);
+        let (converted, hit) = cache.get_or_convert(std::sync::Arc::clone(&source));
+        assert!(converted.is_none());
+        assert!(!hit);
+
+        let bounds = cache.cached_bounds_xz(&source).expect("oversized page bounds cached");
+        assert!(bounds[0] <= 0.0);
+        assert!(bounds[1] >= 3.0);
+        assert_eq!(cache.cached_triangles, 0);
+        assert!(cache.entries.is_empty());
+
+        // A second lookup does not rescan the source and remains within the
+        // independent metadata page budget.
+        assert_eq!(cache.cached_bounds_xz(&source), Some(bounds));
+        assert_eq!(cache.bounds_only.len(), 1);
     }
 
     #[test]
