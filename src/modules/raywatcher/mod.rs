@@ -34,6 +34,7 @@
 
 pub mod bvh;
 pub mod canopy;
+pub mod clouds;
 pub mod denoise;
 pub mod dxr;
 pub mod frame;
@@ -42,6 +43,7 @@ pub mod harvest;
 pub mod light_visibility;
 pub mod plan;
 pub mod shade;
+pub mod volumetric_water;
 
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) mod shader_cache;
@@ -193,6 +195,17 @@ impl Raywatcher {
             || settings.godrays_max_distance != self.settings.godrays_max_distance
             || settings.godrays_quality != self.settings.godrays_quality
             || settings.godrays_moon_enabled != self.settings.godrays_moon_enabled
+            || settings.volumetric_clouds_enabled != self.settings.volumetric_clouds_enabled
+            || settings.volumetric_clouds_quality != self.settings.volumetric_clouds_quality
+            || settings.volumetric_clouds_coverage != self.settings.volumetric_clouds_coverage
+            || settings.volumetric_clouds_density != self.settings.volumetric_clouds_density
+            || settings.volumetric_clouds_altitude != self.settings.volumetric_clouds_altitude
+            || settings.volumetric_clouds_thickness != self.settings.volumetric_clouds_thickness
+            || settings.volumetric_clouds_wind_speed != self.settings.volumetric_clouds_wind_speed
+            || settings.volumetric_clouds_silver_lining
+                != self.settings.volumetric_clouds_silver_lining
+            || settings.volumetric_water_enabled != self.settings.volumetric_water_enabled
+            || settings.volumetric_water_quality != self.settings.volumetric_water_quality
         {
             self.pending_reset = true;
         }
@@ -390,6 +403,18 @@ impl Raywatcher {
                     godrays::resolution_extent(plan.render, self.settings.godrays_quality);
                 layers.push(format!("god rays {width}x{height}"));
             }
+            if self.settings.volumetric_clouds_active() {
+                let (width, height) =
+                    clouds::resolution_extent(plan.render, self.settings.volumetric_clouds_quality);
+                layers.push(format!("clouds {width}x{height}"));
+            }
+            if self.settings.volumetric_water_active() {
+                let (width, height) = volumetric_water::resolution_extent(
+                    plan.render,
+                    self.settings.volumetric_water_quality,
+                );
+                layers.push(format!("water {width}x{height}"));
+            }
             format!("{} | {}", self.effective_mode().label(), layers.join(" + "))
         } else if plan.trace {
             let mut volumetric = Vec::new();
@@ -398,6 +423,12 @@ impl Raywatcher {
             }
             if self.settings.godrays_active() {
                 volumetric.push("god rays");
+            }
+            if self.settings.volumetric_clouds_active() {
+                volumetric.push("clouds");
+            }
+            if self.settings.volumetric_water_active() {
+                volumetric.push("water");
             }
             let suffix = if volumetric.is_empty() {
                 String::new()
@@ -580,6 +611,152 @@ impl Raywatcher {
                 });
         });
         ui.checkbox(&mut settings.godrays_moon_enabled, "Moon god rays at night");
+        ui.separator();
+        ui.heading("Volumetric clouds (RDR2-style)");
+        ui.checkbox(
+            &mut settings.volumetric_clouds_enabled,
+            "Enable volumetric clouds",
+        )
+        .on_hover_text(
+            "Procedural Perlin-Worley cumulus/stratus/cumulonimbus cloudscape with dual-lobe Henyey-Greenstein silver lining, Beer-Powder multi-scattering, and temporal sky reprojection. Requires Raywatcher mode Software or Hardware.",
+        );
+        ui.horizontal(|ui| {
+            ui.label("Cloud quality");
+            egui::ComboBox::from_id_salt("raywatcher_clouds_quality")
+                .selected_text(settings.volumetric_clouds_quality.label())
+                .show_ui(ui, |ui| {
+                    for quality in clouds::CloudQuality::ALL {
+                        ui.selectable_value(
+                            &mut settings.volumetric_clouds_quality,
+                            quality,
+                            quality.label(),
+                        );
+                    }
+                });
+        });
+        ui.add(
+            egui::Slider::new(
+                &mut settings.volumetric_clouds_coverage,
+                clouds::COVERAGE_RANGE.0..=clouds::COVERAGE_RANGE.1,
+            )
+            .text("Cloud coverage")
+            .step_by(0.01),
+        );
+        ui.add(
+            egui::Slider::new(
+                &mut settings.volumetric_clouds_density,
+                clouds::DENSITY_RANGE.0..=clouds::DENSITY_RANGE.1,
+            )
+            .text("Cloud density")
+            .step_by(0.02),
+        );
+        ui.collapsing("Cloud atmosphere & wind", |ui| {
+            ui.add(
+                egui::Slider::new(
+                    &mut settings.volumetric_clouds_altitude,
+                    clouds::ALTITUDE_RANGE.0..=clouds::ALTITUDE_RANGE.1,
+                )
+                .text("Base altitude (world units)")
+                .step_by(10.0),
+            );
+            ui.add(
+                egui::Slider::new(
+                    &mut settings.volumetric_clouds_thickness,
+                    clouds::THICKNESS_RANGE.0..=clouds::THICKNESS_RANGE.1,
+                )
+                .text("Layer thickness (world units)")
+                .step_by(10.0),
+            );
+            ui.add(
+                egui::Slider::new(
+                    &mut settings.volumetric_clouds_wind_speed,
+                    clouds::WIND_SPEED_RANGE.0..=clouds::WIND_SPEED_RANGE.1,
+                )
+                .text("Wind speed")
+                .step_by(0.05),
+            );
+            ui.add(
+                egui::Slider::new(
+                    &mut settings.volumetric_clouds_silver_lining,
+                    clouds::SILVER_LINING_RANGE.0..=clouds::SILVER_LINING_RANGE.1,
+                )
+                .text("Silver lining")
+                .step_by(0.05),
+            );
+        });
+        ui.separator();
+        ui.heading("Volumetric interactable physical water");
+        ui.checkbox(
+            &mut settings.volumetric_water_enabled,
+            "Enable volumetric physical water",
+        )
+        .on_hover_text(
+            "Adds a 256x256 GPU damped-wave ripple simulation driven by Walker movement, 4-wave Gerstner swells, Beer-Lambert depth absorption, projected caustics, subsurface crest glow, GGX sun glitter, shoreline/wake foam, and underwater scattering. Requires Raywatcher mode Software or Hardware.",
+        );
+        ui.horizontal(|ui| {
+            ui.label("Water quality");
+            egui::ComboBox::from_id_salt("raywatcher_water_quality")
+                .selected_text(settings.volumetric_water_quality.label())
+                .show_ui(ui, |ui| {
+                    for quality in volumetric_water::WaterQuality::ALL {
+                        ui.selectable_value(
+                            &mut settings.volumetric_water_quality,
+                            quality,
+                            quality.label(),
+                        );
+                    }
+                });
+        });
+        ui.add(
+            egui::Slider::new(
+                &mut settings.volumetric_water_wave_height,
+                volumetric_water::WAVE_HEIGHT_RANGE.0..=volumetric_water::WAVE_HEIGHT_RANGE.1,
+            )
+            .text("Wave height")
+            .step_by(0.05),
+        );
+        ui.add(
+            egui::Slider::new(
+                &mut settings.volumetric_water_clarity,
+                volumetric_water::CLARITY_RANGE.0..=volumetric_water::CLARITY_RANGE.1,
+            )
+            .text("Water clarity")
+            .step_by(0.05),
+        );
+        ui.collapsing("Water optics & interaction", |ui| {
+            ui.add(
+                egui::Slider::new(
+                    &mut settings.volumetric_water_caustics,
+                    volumetric_water::CAUSTICS_RANGE.0..=volumetric_water::CAUSTICS_RANGE.1,
+                )
+                .text("Solar caustics")
+                .step_by(0.05),
+            );
+            ui.add(
+                egui::Slider::new(
+                    &mut settings.volumetric_water_foam,
+                    volumetric_water::FOAM_RANGE.0..=volumetric_water::FOAM_RANGE.1,
+                )
+                .text("Shore & wake foam")
+                .step_by(0.05),
+            );
+            ui.add(
+                egui::Slider::new(
+                    &mut settings.volumetric_water_interaction,
+                    volumetric_water::INTERACTION_RANGE.0..=volumetric_water::INTERACTION_RANGE.1,
+                )
+                .text("Wake interaction strength")
+                .step_by(0.05),
+            );
+            ui.add(
+                egui::Slider::new(
+                    &mut settings.volumetric_water_sss,
+                    volumetric_water::SSS_RANGE.0..=volumetric_water::SSS_RANGE.1,
+                )
+                .text("Subsurface crest scattering")
+                .step_by(0.05),
+            );
+        });
         ui.heading("Canopy-transmittance volumetric fog");
         ui.checkbox(
             &mut settings.canopy_fog_enabled,
@@ -922,6 +1099,102 @@ impl Raywatcher {
         .expect("writing Raywatcher settings into String is infallible");
         writeln!(
             out,
+            "volumetric_clouds_enabled={}",
+            u8::from(self.settings.volumetric_clouds_enabled)
+        )
+        .expect("writing Raywatcher settings into String is infallible");
+        writeln!(
+            out,
+            "volumetric_clouds_quality={}",
+            self.settings.volumetric_clouds_quality.token()
+        )
+        .expect("writing Raywatcher settings into String is infallible");
+        writeln!(
+            out,
+            "volumetric_clouds_coverage={}",
+            self.settings.volumetric_clouds_coverage
+        )
+        .expect("writing Raywatcher settings into String is infallible");
+        writeln!(
+            out,
+            "volumetric_clouds_density={}",
+            self.settings.volumetric_clouds_density
+        )
+        .expect("writing Raywatcher settings into String is infallible");
+        writeln!(
+            out,
+            "volumetric_clouds_altitude={}",
+            self.settings.volumetric_clouds_altitude
+        )
+        .expect("writing Raywatcher settings into String is infallible");
+        writeln!(
+            out,
+            "volumetric_clouds_thickness={}",
+            self.settings.volumetric_clouds_thickness
+        )
+        .expect("writing Raywatcher settings into String is infallible");
+        writeln!(
+            out,
+            "volumetric_clouds_wind_speed={}",
+            self.settings.volumetric_clouds_wind_speed
+        )
+        .expect("writing Raywatcher settings into String is infallible");
+        writeln!(
+            out,
+            "volumetric_clouds_silver_lining={}",
+            self.settings.volumetric_clouds_silver_lining
+        )
+        .expect("writing Raywatcher settings into String is infallible");
+        writeln!(
+            out,
+            "volumetric_water_enabled={}",
+            u8::from(self.settings.volumetric_water_enabled)
+        )
+        .expect("writing Raywatcher settings into String is infallible");
+        writeln!(
+            out,
+            "volumetric_water_quality={}",
+            self.settings.volumetric_water_quality.token()
+        )
+        .expect("writing Raywatcher settings into String is infallible");
+        writeln!(
+            out,
+            "volumetric_water_wave_height={}",
+            self.settings.volumetric_water_wave_height
+        )
+        .expect("writing Raywatcher settings into String is infallible");
+        writeln!(
+            out,
+            "volumetric_water_clarity={}",
+            self.settings.volumetric_water_clarity
+        )
+        .expect("writing Raywatcher settings into String is infallible");
+        writeln!(
+            out,
+            "volumetric_water_caustics={}",
+            self.settings.volumetric_water_caustics
+        )
+        .expect("writing Raywatcher settings into String is infallible");
+        writeln!(
+            out,
+            "volumetric_water_foam={}",
+            self.settings.volumetric_water_foam
+        )
+        .expect("writing Raywatcher settings into String is infallible");
+        writeln!(
+            out,
+            "volumetric_water_interaction={}",
+            self.settings.volumetric_water_interaction
+        )
+        .expect("writing Raywatcher settings into String is infallible");
+        writeln!(
+            out,
+            "volumetric_water_sss={}",
+            self.settings.volumetric_water_sss
+        )
+        .expect("writing Raywatcher settings into String is infallible");
+        writeln!(
+            out,
             "canopy_fog_enabled={}",
             u8::from(self.settings.canopy_fog_enabled)
         )
@@ -1103,6 +1376,58 @@ impl Raywatcher {
         if let Some(v) = get("godrays_moon_enabled").and_then(parse_flag) {
             s.godrays_moon_enabled = v;
         }
+        if let Some(v) = get("volumetric_clouds_enabled").and_then(parse_flag) {
+            s.volumetric_clouds_enabled = v;
+        }
+        if let Some(v) = get("volumetric_clouds_quality")
+            .and_then(|v| clouds::CloudQuality::parse(&v))
+        {
+            s.volumetric_clouds_quality = v;
+        }
+        if let Some(v) = get("volumetric_clouds_coverage").and_then(|v| v.parse().ok()) {
+            s.volumetric_clouds_coverage = v;
+        }
+        if let Some(v) = get("volumetric_clouds_density").and_then(|v| v.parse().ok()) {
+            s.volumetric_clouds_density = v;
+        }
+        if let Some(v) = get("volumetric_clouds_altitude").and_then(|v| v.parse().ok()) {
+            s.volumetric_clouds_altitude = v;
+        }
+        if let Some(v) = get("volumetric_clouds_thickness").and_then(|v| v.parse().ok()) {
+            s.volumetric_clouds_thickness = v;
+        }
+        if let Some(v) = get("volumetric_clouds_wind_speed").and_then(|v| v.parse().ok()) {
+            s.volumetric_clouds_wind_speed = v;
+        }
+        if let Some(v) = get("volumetric_clouds_silver_lining").and_then(|v| v.parse().ok()) {
+            s.volumetric_clouds_silver_lining = v;
+        }
+        if let Some(v) = get("volumetric_water_enabled").and_then(parse_flag) {
+            s.volumetric_water_enabled = v;
+        }
+        if let Some(v) = get("volumetric_water_quality")
+            .and_then(|v| volumetric_water::WaterQuality::parse(&v))
+        {
+            s.volumetric_water_quality = v;
+        }
+        if let Some(v) = get("volumetric_water_wave_height").and_then(|v| v.parse().ok()) {
+            s.volumetric_water_wave_height = v;
+        }
+        if let Some(v) = get("volumetric_water_clarity").and_then(|v| v.parse().ok()) {
+            s.volumetric_water_clarity = v;
+        }
+        if let Some(v) = get("volumetric_water_caustics").and_then(|v| v.parse().ok()) {
+            s.volumetric_water_caustics = v;
+        }
+        if let Some(v) = get("volumetric_water_foam").and_then(|v| v.parse().ok()) {
+            s.volumetric_water_foam = v;
+        }
+        if let Some(v) = get("volumetric_water_interaction").and_then(|v| v.parse().ok()) {
+            s.volumetric_water_interaction = v;
+        }
+        if let Some(v) = get("volumetric_water_sss").and_then(|v| v.parse().ok()) {
+            s.volumetric_water_sss = v;
+        }
         if let Some(v) = get("canopy_fog_enabled").and_then(parse_flag) {
             s.canopy_fog_enabled = v;
         }
@@ -1211,7 +1536,11 @@ impl Raywatcher {
             || s.godrays_medium_height != self.settings.godrays_medium_height
             || s.godrays_max_distance != self.settings.godrays_max_distance
             || s.godrays_quality != self.settings.godrays_quality
-            || s.godrays_moon_enabled != self.settings.godrays_moon_enabled;
+            || s.godrays_moon_enabled != self.settings.godrays_moon_enabled
+            || s.volumetric_clouds_enabled != self.settings.volumetric_clouds_enabled
+            || s.volumetric_clouds_quality != self.settings.volumetric_clouds_quality
+            || s.volumetric_water_enabled != self.settings.volumetric_water_enabled
+            || s.volumetric_water_quality != self.settings.volumetric_water_quality;
         self.settings = s;
         if reset {
             self.pending_reset = true;
@@ -1773,6 +2102,67 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn volumetric_clouds_and_water_settings_round_trip_and_sanitise() {
+        let mut m = module();
+        m.configure(true, (true, true));
+        let mut s = m.settings().clone();
+        s.mode = RayTracingMode::Software;
+        s.effects = plan::Effects::NONE;
+        s.canopy_fog_enabled = false;
+        s.godrays_enabled = false;
+        s.volumetric_clouds_enabled = true;
+        s.volumetric_clouds_quality = clouds::CloudQuality::High;
+        s.volumetric_clouds_coverage = 0.68;
+        s.volumetric_clouds_density = 1.25;
+        s.volumetric_clouds_altitude = 820.0;
+        s.volumetric_clouds_thickness = 540.0;
+        s.volumetric_clouds_wind_speed = 2.1;
+        s.volumetric_clouds_silver_lining = 1.4;
+        s.volumetric_water_enabled = true;
+        s.volumetric_water_quality = volumetric_water::WaterQuality::High;
+        s.volumetric_water_wave_height = 1.2;
+        s.volumetric_water_clarity = 1.6;
+        s.volumetric_water_caustics = 1.3;
+        s.volumetric_water_foam = 1.1;
+        s.volumetric_water_interaction = 1.75;
+        s.volumetric_water_sss = 1.25;
+        m.set_settings(s.clone());
+        let status = m.status((1920, 1080), false);
+        assert!(status.active);
+        assert!(status.summary.contains("clouds 960x540"));
+        assert!(status.summary.contains("water 1920x1080"));
+
+        let mut text = String::new();
+        m.encode(&mut text);
+        let mut restored = module();
+        restored.configure(true, (true, true));
+        restored.decode(|key| {
+            text.lines()
+                .find_map(|line| line.strip_prefix(&format!("{key}=")))
+                .map(str::to_string)
+        });
+        assert_eq!(restored.settings(), &s);
+
+        let mut corrupt = module();
+        corrupt.decode(|key| match key {
+            "volumetric_clouds_coverage" => Some("99.0".into()),
+            "volumetric_clouds_density" => Some("NaN".into()),
+            "volumetric_clouds_quality" => Some("bogus".into()),
+            "volumetric_water_clarity" => Some("-5.0".into()),
+            "volumetric_water_wave_height" => Some("NaN".into()),
+            _ => None,
+        });
+        assert_eq!(corrupt.settings().volumetric_clouds_coverage, 1.0);
+        assert_eq!(corrupt.settings().volumetric_clouds_density, 0.85);
+        assert_eq!(
+            corrupt.settings().volumetric_clouds_quality,
+            clouds::CloudQuality::Medium
+        );
+        assert_eq!(corrupt.settings().volumetric_water_clarity, 0.1);
+        assert_eq!(corrupt.settings().volumetric_water_wave_height, 0.75);
     }
 
     #[test]

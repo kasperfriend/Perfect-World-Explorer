@@ -421,6 +421,38 @@ pub struct Settings {
     pub godrays_quality: super::godrays::GodRayQuality,
     /// Permit moonlight scattering when the moon is above the horizon.
     pub godrays_moon_enabled: bool,
+    /// RDR2-style procedural volumetric clouds with dual-lobe HG + Beer-Powder lighting.
+    pub volumetric_clouds_enabled: bool,
+    /// Resolution and ray-march budget tier for volumetric clouds.
+    pub volumetric_clouds_quality: super::clouds::CloudQuality,
+    /// Global cloud coverage (0.0 clear .. 1.0 overcast).
+    pub volumetric_clouds_coverage: f32,
+    /// Cloud optical density multiplier (0.0..=2.0).
+    pub volumetric_clouds_density: f32,
+    /// Cloud layer base altitude in world units.
+    pub volumetric_clouds_altitude: f32,
+    /// Cloud layer thickness in world units.
+    pub volumetric_clouds_thickness: f32,
+    /// Cloud drift wind speed multiplier (0.0..=5.0).
+    pub volumetric_clouds_wind_speed: f32,
+    /// Forward silver-lining scattering intensity (0.0..=2.0).
+    pub volumetric_clouds_silver_lining: f32,
+    /// Volumetric interactable physical water over active water planes.
+    pub volumetric_water_enabled: bool,
+    /// Resolution and optical detail tier for volumetric physical water.
+    pub volumetric_water_quality: super::volumetric_water::WaterQuality,
+    /// Gerstner swell amplitude multiplier (0.0..=3.0).
+    pub volumetric_water_wave_height: f32,
+    /// Water clarity multiplier (higher = deeper light penetration).
+    pub volumetric_water_clarity: f32,
+    /// Projected solar caustics strength (0.0..=2.0).
+    pub volumetric_water_caustics: f32,
+    /// Shoreline and interactive wake foam strength (0.0..=2.0).
+    pub volumetric_water_foam: f32,
+    /// Player/Walker wave interaction impulse strength (0.0..=2.0).
+    pub volumetric_water_interaction: f32,
+    /// Wave-crest subsurface scattering glow strength (0.0..=2.0).
+    pub volumetric_water_sss: f32,
 }
 
 /// Convert a camera-light warmness slider value (`-1.0` hot red .. `0.0` white .. `+1.0` cold blue)
@@ -485,6 +517,22 @@ impl Default for Settings {
             godrays_max_distance: 2048.0,
             godrays_quality: super::godrays::GodRayQuality::Medium,
             godrays_moon_enabled: true,
+            volumetric_clouds_enabled: false,
+            volumetric_clouds_quality: super::clouds::CloudQuality::Medium,
+            volumetric_clouds_coverage: 0.52,
+            volumetric_clouds_density: 0.85,
+            volumetric_clouds_altitude: 650.0,
+            volumetric_clouds_thickness: 420.0,
+            volumetric_clouds_wind_speed: 1.0,
+            volumetric_clouds_silver_lining: 1.0,
+            volumetric_water_enabled: false,
+            volumetric_water_quality: super::volumetric_water::WaterQuality::Medium,
+            volumetric_water_wave_height: 0.75,
+            volumetric_water_clarity: 1.0,
+            volumetric_water_caustics: 0.9,
+            volumetric_water_foam: 0.85,
+            volumetric_water_interaction: 1.0,
+            volumetric_water_sss: 0.9,
         }
     }
 }
@@ -549,6 +597,47 @@ impl Settings {
             finite_or(self.godrays_medium_height, 768.0).clamp(128.0, 2048.0);
         self.godrays_max_distance =
             finite_or(self.godrays_max_distance, 2048.0).clamp(256.0, 4096.0);
+        self.volumetric_clouds_coverage = finite_or(self.volumetric_clouds_coverage, 0.52)
+            .clamp(super::clouds::COVERAGE_RANGE.0, super::clouds::COVERAGE_RANGE.1);
+        self.volumetric_clouds_density = finite_or(self.volumetric_clouds_density, 0.85)
+            .clamp(super::clouds::DENSITY_RANGE.0, super::clouds::DENSITY_RANGE.1);
+        self.volumetric_clouds_altitude = finite_or(self.volumetric_clouds_altitude, 650.0)
+            .clamp(super::clouds::ALTITUDE_RANGE.0, super::clouds::ALTITUDE_RANGE.1);
+        self.volumetric_clouds_thickness = finite_or(self.volumetric_clouds_thickness, 420.0)
+            .clamp(super::clouds::THICKNESS_RANGE.0, super::clouds::THICKNESS_RANGE.1);
+        self.volumetric_clouds_wind_speed = finite_or(self.volumetric_clouds_wind_speed, 1.0)
+            .clamp(super::clouds::WIND_SPEED_RANGE.0, super::clouds::WIND_SPEED_RANGE.1);
+        self.volumetric_clouds_silver_lining = finite_or(self.volumetric_clouds_silver_lining, 1.0)
+            .clamp(
+                super::clouds::SILVER_LINING_RANGE.0,
+                super::clouds::SILVER_LINING_RANGE.1,
+            );
+        self.volumetric_water_wave_height = finite_or(self.volumetric_water_wave_height, 0.75)
+            .clamp(
+                super::volumetric_water::WAVE_HEIGHT_RANGE.0,
+                super::volumetric_water::WAVE_HEIGHT_RANGE.1,
+            );
+        self.volumetric_water_clarity = finite_or(self.volumetric_water_clarity, 1.0).clamp(
+            super::volumetric_water::CLARITY_RANGE.0,
+            super::volumetric_water::CLARITY_RANGE.1,
+        );
+        self.volumetric_water_caustics = finite_or(self.volumetric_water_caustics, 0.9).clamp(
+            super::volumetric_water::CAUSTICS_RANGE.0,
+            super::volumetric_water::CAUSTICS_RANGE.1,
+        );
+        self.volumetric_water_foam = finite_or(self.volumetric_water_foam, 0.85).clamp(
+            super::volumetric_water::FOAM_RANGE.0,
+            super::volumetric_water::FOAM_RANGE.1,
+        );
+        self.volumetric_water_interaction = finite_or(self.volumetric_water_interaction, 1.0)
+            .clamp(
+                super::volumetric_water::INTERACTION_RANGE.0,
+                super::volumetric_water::INTERACTION_RANGE.1,
+            );
+        self.volumetric_water_sss = finite_or(self.volumetric_water_sss, 0.9).clamp(
+            super::volumetric_water::SSS_RANGE.0,
+            super::volumetric_water::SSS_RANGE.1,
+        );
     }
 
     /// Canopy fog needs non-zero extinction and a positive integration distance.
@@ -564,8 +653,23 @@ impl Settings {
         self.godrays_enabled && self.godrays_intensity > 0.0 && self.godrays_medium_density > 0.0
     }
 
+    /// Volumetric clouds need non-zero coverage and density.
+    pub fn volumetric_clouds_active(&self) -> bool {
+        self.volumetric_clouds_enabled
+            && self.volumetric_clouds_coverage > 0.01
+            && self.volumetric_clouds_density > 0.01
+    }
+
+    /// Volumetric interactable water is active whenever enabled in settings.
+    pub fn volumetric_water_active(&self) -> bool {
+        self.volumetric_water_enabled
+    }
+
     pub fn volumetrics_active(&self) -> bool {
-        self.canopy_fog_active() || self.godrays_active()
+        self.canopy_fog_active()
+            || self.godrays_active()
+            || self.volumetric_clouds_active()
+            || self.volumetric_water_active()
     }
 
     /// True when this configuration enables core ray effects or an effective

@@ -3424,6 +3424,8 @@ impl Pipelines {
             ];
             all_shaders.extend_from_slice(&super::canopy::shader_sources());
             all_shaders.extend_from_slice(&super::godrays::shader_sources());
+            all_shaders.extend_from_slice(&super::clouds::shader_sources());
+            all_shaders.extend_from_slice(&super::volumetric_water::shader_sources());
             super::shader_cache::prewarm_shaders(&all_shaders);
         }
         let create_shader_module = |label, source| {
@@ -4194,6 +4196,10 @@ pub struct RaywatcherGpu {
     canopy: Option<super::canopy::CanopyFogGpu>,
     /// Independent volumetric god rays; uses shared maps when available and an unoccluded fallback otherwise.
     godrays: Option<super::godrays::GodRaysGpu>,
+    /// RDR2-style procedural volumetric clouds, compiled lazily when enabled.
+    clouds: Option<super::clouds::VolumetricCloudsGpu>,
+    /// Volumetric interactable physical water, compiled lazily when enabled.
+    volumetric_water: Option<super::volumetric_water::VolumetricWaterGpu>,
     /// True when this frame only recorded volumetrics over the native raster scene.
     volumetrics_only_last_frame: bool,
 }
@@ -4726,6 +4732,8 @@ impl RaywatcherGpu {
             last_traced_hardware: None,
             canopy: Some(prewarmed_canopy),
             godrays: Some(prewarmed_godrays),
+            clouds: None,
+            volumetric_water: None,
             volumetrics_only_last_frame: false,
         }
     }
@@ -5457,6 +5465,12 @@ impl RaywatcherGpu {
         if let Some(godrays) = self.godrays.as_mut() {
             godrays.invalidate_history();
         }
+        if let Some(clouds) = self.clouds.as_mut() {
+            clouds.invalidate_history();
+        }
+        if let Some(vw) = self.volumetric_water.as_mut() {
+            vw.invalidate_history();
+        }
     }
 
     pub fn discard_completed_background_work(&mut self) -> bool {
@@ -5573,6 +5587,12 @@ impl RaywatcherGpu {
             }
             if let Some(godrays) = self.godrays.as_mut() {
                 godrays.invalidate_history();
+            }
+            if let Some(clouds) = self.clouds.as_mut() {
+                clouds.invalidate_history();
+            }
+            if let Some(vw) = self.volumetric_water.as_mut() {
+                vw.invalidate_history();
             }
             return;
         }
@@ -5754,6 +5774,47 @@ impl RaywatcherGpu {
                 if let Some(godrays) = self.godrays.as_mut() {
                     godrays.invalidate_history();
                 }
+            }
+            if settings.volumetric_clouds_active() {
+                let render_extent = self.render_extent;
+                let quality = settings.volumetric_clouds_quality;
+                let clouds = self.clouds.get_or_insert_with(|| {
+                    super::clouds::VolumetricCloudsGpu::new(device, render_extent, quality)
+                });
+                clouds.record(
+                    device,
+                    queue,
+                    encoder,
+                    render_extent,
+                    params,
+                    settings,
+                    &self.depth,
+                    unjittered_vp,
+                );
+            } else if let Some(clouds) = self.clouds.as_mut() {
+                clouds.invalidate_history();
+            }
+            if settings.volumetric_water_active() {
+                let render_extent = self.render_extent;
+                let quality = settings.volumetric_water_quality;
+                let vw = self.volumetric_water.get_or_insert_with(|| {
+                    super::volumetric_water::VolumetricWaterGpu::new(device, render_extent, quality)
+                });
+                let bg_view = self.raster_copy.as_ref().map(|r| &r.3);
+                vw.record(
+                    device,
+                    queue,
+                    encoder,
+                    render_extent,
+                    params,
+                    settings,
+                    &self.depth,
+                    bg_view,
+                    water,
+                    walker_pos,
+                );
+            } else if let Some(vw) = self.volumetric_water.as_mut() {
+                vw.invalidate_history();
             }
             self.frames = 0;
             self.prev_view_projection = None;
@@ -6125,6 +6186,47 @@ impl RaywatcherGpu {
             if let Some(godrays) = self.godrays.as_mut() {
                 godrays.invalidate_history();
             }
+        }
+        if settings.volumetric_clouds_active() {
+            let render_extent = self.render_extent;
+            let quality = settings.volumetric_clouds_quality;
+            let clouds = self.clouds.get_or_insert_with(|| {
+                super::clouds::VolumetricCloudsGpu::new(device, render_extent, quality)
+            });
+            clouds.record(
+                device,
+                queue,
+                encoder,
+                render_extent,
+                params,
+                settings,
+                &self.depth,
+                unjittered_vp,
+            );
+        } else if let Some(clouds) = self.clouds.as_mut() {
+            clouds.invalidate_history();
+        }
+        if settings.volumetric_water_active() {
+            let render_extent = self.render_extent;
+            let quality = settings.volumetric_water_quality;
+            let vw = self.volumetric_water.get_or_insert_with(|| {
+                super::volumetric_water::VolumetricWaterGpu::new(device, render_extent, quality)
+            });
+            let bg_view = self.raster_copy.as_ref().map(|r| &r.3);
+            vw.record(
+                device,
+                queue,
+                encoder,
+                render_extent,
+                params,
+                settings,
+                &self.depth,
+                bg_view,
+                water,
+                walker_pos,
+            );
+        } else if let Some(vw) = self.volumetric_water.as_mut() {
+            vw.invalidate_history();
         }
 
         self.frames = self.frames.saturating_add(1);
@@ -7025,6 +7127,12 @@ impl RaywatcherGpu {
             if let Some(canopy) = self.canopy.as_mut() {
                 canopy.composite(device, encoder, destination, &self.depth);
             }
+            if let Some(clouds) = self.clouds.as_mut() {
+                clouds.composite(device, encoder, destination, &self.depth);
+            }
+            if let Some(vw) = self.volumetric_water.as_mut() {
+                vw.composite(device, encoder, destination);
+            }
             if let Some(godrays) = self.godrays.as_mut() {
                 godrays.composite(device, encoder, destination, &self.depth);
             }
@@ -7034,6 +7142,12 @@ impl RaywatcherGpu {
             self.blit_to(device, encoder, destination);
             if let Some(canopy) = self.canopy.as_mut() {
                 canopy.composite(device, encoder, destination, &self.depth);
+            }
+            if let Some(clouds) = self.clouds.as_mut() {
+                clouds.composite(device, encoder, destination, &self.depth);
+            }
+            if let Some(vw) = self.volumetric_water.as_mut() {
+                vw.composite(device, encoder, destination);
             }
             if let Some(godrays) = self.godrays.as_mut() {
                 godrays.composite(device, encoder, destination, &self.depth);
@@ -7126,6 +7240,12 @@ impl RaywatcherGpu {
         drop(rp);
         if let Some(canopy) = self.canopy.as_mut() {
             canopy.composite(device, encoder, destination, &self.depth);
+        }
+        if let Some(clouds) = self.clouds.as_mut() {
+            clouds.composite(device, encoder, destination, &self.depth);
+        }
+        if let Some(vw) = self.volumetric_water.as_mut() {
+            vw.composite(device, encoder, destination);
         }
         if let Some(godrays) = self.godrays.as_mut() {
             godrays.composite(device, encoder, destination, &self.depth);
