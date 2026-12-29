@@ -92,6 +92,21 @@ fn restir_history_valid_for_frame(
     frame_history_valid > 0 && frames > 0 && has_previous_view_projection
 }
 
+/// ReSTIR reservoirs live in the jittered ray-grid pixel lattice. Reproject
+/// current jittered clip coordinates into the previous frame's *jittered*
+/// clip space; mixing the previous unjittered camera VP with the current
+/// jittered VP shifts the lookup by the previous frame's Halton jitter.
+fn restir_clip_to_previous_jittered(
+    current_jittered_vp: glam::Mat4,
+    previous_jittered_vp: Option<glam::Mat4>,
+) -> [[f32; 4]; 4] {
+    crate::reprojection::clip_to_prev_clip(
+        current_jittered_vp,
+        previous_jittered_vp.unwrap_or(current_jittered_vp),
+    )
+    .to_cols_array_2d()
+}
+
 /// The lighting baseline is held until a meaningful change is observed. This
 /// catches gradual day/night movement (which would otherwise never exceed a
 /// per-frame threshold) without throwing away temporal history for floating
@@ -157,6 +172,41 @@ fn lighting_history_signature(params: &FrameParams) -> [f32; 19] {
         diffuse[0], diffuse[1], diffuse[2],
         fog[0], fog[1], fog[2],
     ]
+}
+
+#[cfg(test)]
+mod restir_jitter_reprojection_tests {
+    use super::*;
+
+    #[test]
+    fn previous_reservoir_lookup_tracks_both_frames_jitter() {
+        let world = glam::Vec4::new(0.21, -0.17, 0.42, 1.0);
+        let current_jitter = glam::Mat4::from_translation(glam::Vec3::new(0.013, -0.009, 0.0));
+        let previous_jitter = glam::Mat4::from_translation(glam::Vec3::new(-0.021, 0.015, 0.0));
+        let current_clip = current_jitter * world;
+        let reprojection =
+            glam::Mat4::from_cols_array_2d(&restir_clip_to_previous_jittered(
+                current_jitter,
+                Some(previous_jitter),
+            ));
+        let reprojected = reprojection * current_clip;
+        let expected_previous_clip = previous_jitter * world;
+        assert!(
+            reprojected.abs_diff_eq(expected_previous_clip, 1e-6),
+            "ReSTIR must land on the previous jittered grid: {reprojected:?} != {expected_previous_clip:?}"
+        );
+    }
+
+    #[test]
+    fn first_frame_uses_current_jitter_as_a_safe_identity_baseline() {
+        let current_jitter = glam::Mat4::from_translation(glam::Vec3::new(0.013, -0.009, 0.0));
+        let reprojection =
+            glam::Mat4::from_cols_array_2d(&restir_clip_to_previous_jittered(
+                current_jitter,
+                None,
+            ));
+        assert!(reprojection.abs_diff_eq(glam::Mat4::IDENTITY, 1e-6));
+    }
 }
 
 #[cfg(test)]
@@ -4650,8 +4700,10 @@ pub struct RaywatcherGpu {
     /// Interpolated result, at the render extent, for the upscaler to consume.
     pub output: crate::mem_stats::TrackedGpuTexture,
     pub output_view: wgpu::TextureView,
-    /// Previous frame's view-projection matrix for static camera reprojection.
+    /// Previous frame's unjittered VP for SVGF and DLSS RR camera reprojection.
     prev_view_projection: Option<glam::Mat4>,
+    /// Previous frame's jittered VP for ReSTIR reservoir reprojection.
+    prev_restir_view_projection: Option<glam::Mat4>,
     /// Lighting baseline used to invalidate temporal histories on time-of-day changes.
     last_lighting_signature: Option<[f32; 19]>,
     /// Set by record() when lighting changed; resets only the in-house SVGF
@@ -5138,6 +5190,7 @@ impl RaywatcherGpu {
             output,
             output_view,
             prev_view_projection: None,
+            prev_restir_view_projection: None,
             last_lighting_signature: None,
             temporal_reset_this_frame: false,
             frames: 0,
@@ -5457,6 +5510,7 @@ impl RaywatcherGpu {
             self.restir_reservoirs = reservoirs;
             self.restir_reservoirs_enabled = enabled;
             self.prev_view_projection = None;
+            self.prev_restir_view_projection = None;
             self.frames = 0;
         }
         if let Some(dxr) = self.dxr.as_mut() {
@@ -5523,6 +5577,7 @@ impl RaywatcherGpu {
             self.rr_output_bind_group = None;
             self.screen_raster_copy_bind_group = None;
             self.prev_view_projection = None;
+            self.prev_restir_view_projection = None;
             self.frames = 0;
             return true;
         }
@@ -5678,6 +5733,7 @@ impl RaywatcherGpu {
         self.output_view = output_view;
         // A resize invalidates every reprojection.
         self.prev_view_projection = None;
+        self.prev_restir_view_projection = None;
         self.frames = 0;
         true
     }
@@ -6043,6 +6099,7 @@ impl RaywatcherGpu {
             // popping instead of gradual adaptation.
             self.temporal_reset_this_frame = true;
             self.frames = 0;
+            self.prev_restir_view_projection = None;
             if plan.reconstruction
                 != super::plan::RayReconstruction::DlssRayReconstruction
             {
@@ -6233,6 +6290,7 @@ impl RaywatcherGpu {
             }
             self.frames = 0;
             self.prev_view_projection = None;
+            self.prev_restir_view_projection = None;
             self.last_traced_hardware = None;
             self.volumetrics_only_last_frame = true;
             // The host compositor is gated by traced_last_frame(). Volumetrics
@@ -6327,14 +6385,14 @@ impl RaywatcherGpu {
             packed.eye[3] = radius;
             packed.fog_colour[3] = 1.0;
         }
-        let previous_vp = self.prev_view_projection.unwrap_or(unjittered_vp);
-        packed.restir_prev_clip_from_current =
-            crate::reprojection::clip_to_prev_clip(params.view_projection, previous_vp)
-                .to_cols_array_2d();
+        packed.restir_prev_clip_from_current = restir_clip_to_previous_jittered(
+            params.view_projection,
+            self.prev_restir_view_projection,
+        );
         packed.frame[3] = if restir_history_valid_for_frame(
             params.history_valid,
             self.frames,
-            self.prev_view_projection.is_some(),
+            self.prev_restir_view_projection.is_some(),
         ) {
             1.0
         } else {
@@ -6401,6 +6459,7 @@ impl RaywatcherGpu {
         {
             self.frames = 0;
             self.prev_view_projection = None;
+            self.prev_restir_view_projection = None;
             if let Some(dxr) = self.dxr.as_mut() {
                 dxr.invalidate_restir_history();
             }
@@ -6659,6 +6718,10 @@ impl RaywatcherGpu {
             }
         }
 
+        // The next frame's ReSTIR reservoirs index the ray grid as it was
+        // jittered for this frame. Keep this separate from the unjittered
+        // matrix consumed by SVGF and DLSS RR.
+        self.prev_restir_view_projection = Some(params.view_projection);
         self.frames = self.frames.saturating_add(1);
         self.last_traced_hardware = Some(traced_hw);
         self.traced_last_frame = true;
@@ -7984,6 +8047,7 @@ impl RaywatcherGpu {
     /// switched off and on again.
     pub fn reset(&mut self) {
         self.prev_view_projection = None;
+        self.prev_restir_view_projection = None;
         self.frames = 0;
     }
 
