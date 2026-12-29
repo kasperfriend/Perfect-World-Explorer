@@ -1095,7 +1095,6 @@ mod gpu {
 
         fn draw_dynamic_occluder_map(
             &self,
-            device: &wgpu::Device,
             encoder: &mut wgpu::CommandEncoder,
             bind_group: &wgpu::BindGroup,
             depth_view: &wgpu::TextureView,
@@ -1119,7 +1118,7 @@ mod gpu {
             });
             if vertex_count > 0 {
                 pass.set_pipeline(&self.dynamic_pipeline);
-                pass.set_bind_group(0, &bind_group, &[]);
+                pass.set_bind_group(0, bind_group, &[]);
                 pass.set_vertex_buffer(0, self.dynamic_vertex_buffer.slice(..));
                 pass.draw(0..vertex_count, 0..1);
             }
@@ -1500,7 +1499,6 @@ mod gpu {
             if self.has_dynamic_occluders {
                 if sun_active {
                     self.draw_dynamic_occluder_map(
-                        device,
                         encoder,
                         &self.dynamic_sun_bind_group,
                         &self.targets.dynamic_sun_depth_view,
@@ -1510,7 +1508,6 @@ mod gpu {
                 }
                 if moon_active {
                     self.draw_dynamic_occluder_map(
-                        device,
                         encoder,
                         &self.dynamic_moon_bind_group,
                         &self.targets.dynamic_moon_depth_view,
