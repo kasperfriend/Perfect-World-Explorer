@@ -172,10 +172,7 @@ impl PointLightBvh {
 /// There can be at most 128 lights and the four-light leaf size therefore
 /// needs at most 63 nodes. Keeping this tiny structure inline avoids creating
 /// and freeing three heap allocations every frame.
-fn build_point_light_bvh(
-    positions: &[[f32; 4]; MAX_RAY_LIGHTS],
-    count: usize,
-) -> PointLightBvh {
+fn build_point_light_bvh(positions: &[[f32; 4]; MAX_RAY_LIGHTS], count: usize) -> PointLightBvh {
     fn build(
         indices: &mut [u32],
         positions: &[[f32; 4]; MAX_RAY_LIGHTS],
@@ -191,8 +188,7 @@ fn build_point_light_bvh(
             let light = positions[index as usize];
             let center = Vec3::new(light[0], light[1], light[2]);
             let direct_radius = light[3].max(0.0);
-            let reflection_radius =
-                (direct_radius * 0.11).clamp(0.5, 3.2) * 6.0f32.sqrt();
+            let reflection_radius = (direct_radius * 0.11).clamp(0.5, 3.2) * 6.0f32.sqrt();
             let padding = (direct_radius.abs() * 1e-5).max(1e-4);
             let radius = Vec3::splat(direct_radius.max(reflection_radius) + padding);
             minimum = minimum.min(center - radius);
@@ -3413,9 +3409,7 @@ pub(crate) struct Pipelines {
     trace_pipeline_layout: wgpu::PipelineLayout,
     /// The in-house denoiser is bypassed when DLSS RR succeeds; build it only
     /// if that fallback or the non-RR reconstruction mode is actually selected.
-    denoise: std::sync::Mutex<
-        Option<(wgpu::ComputePipeline, wgpu::ComputePipeline)>,
-    >,
+    denoise: std::sync::Mutex<Option<(wgpu::ComputePipeline, wgpu::ComputePipeline)>>,
     denoise_pipeline_layout: wgpu::PipelineLayout,
     trace_layout: wgpu::BindGroupLayout,
     screen_raster_layout: wgpu::BindGroupLayout,
@@ -3915,11 +3909,8 @@ impl Pipelines {
         // Keep this camera-space shader on the original WGSL route. A validated
         // SPIR-V round trip is not a pixel-equivalence guarantee for this path.
         let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
-        let module = super::shader_cache::create_wgsl_shader_module(
-            device,
-            "raywatcher trace",
-            RAY_SHADER,
-        );
+        let module =
+            super::shader_cache::create_wgsl_shader_module(device, "raywatcher trace", RAY_SHADER);
         let pipeline_cache = super::shader_cache::pipeline_cache(device);
         let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
             label: Some("raywatcher trace"),
@@ -3953,7 +3944,8 @@ impl Pipelines {
         device: &wgpu::Device,
         target_format: wgpu::TextureFormat,
     ) -> wgpu::RenderPipeline {
-        let mut cached = self.blit_render_pipelines
+        let mut cached = self
+            .blit_render_pipelines
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if let Some((_, pipeline)) = cached.iter().find(|(format, _)| *format == target_format) {
@@ -3999,7 +3991,8 @@ impl Pipelines {
         device: &wgpu::Device,
         target_format: wgpu::TextureFormat,
     ) -> wgpu::RenderPipeline {
-        let mut cached = self.composite_render_pipelines
+        let mut cached = self
+            .composite_render_pipelines
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if let Some((_, pipeline)) = cached.iter().find(|(format, _)| *format == target_format) {
@@ -4132,7 +4125,13 @@ impl SceneBuffers {
             tri_slice,
         );
         Self::write_or_grow(device, queue, &mut self.nodes, "raywatcher bvh", node_slice);
-        Self::write_or_grow(device, queue, &mut self.order, "raywatcher order", ord_slice);
+        Self::write_or_grow(
+            device,
+            queue,
+            &mut self.order,
+            "raywatcher order",
+            ord_slice,
+        );
         Self::write_or_grow(
             device,
             queue,
@@ -4179,10 +4178,8 @@ impl SceneBuffers {
             mapped_at_creation: false,
         });
         queue.write_buffer(&replacement, 0, bytes);
-        *buffer = crate::mem_stats::TrackedGpuBuffer::new(
-            replacement,
-            crate::mem_stats::Category::Other,
-        );
+        *buffer =
+            crate::mem_stats::TrackedGpuBuffer::new(replacement, crate::mem_stats::Category::Other);
     }
 
     fn upload(device: &wgpu::Device, scene: Arc<super::bvh::SceneGeometry>) -> Self {
@@ -4650,7 +4647,9 @@ impl RaywatcherGpu {
         let composite_pipeline = pipelines.composite_render_pipeline(device, COLOUR_FORMAT);
         let composite_output_pipeline = (output_format != COLOUR_FORMAT)
             .then(|| pipelines.composite_render_pipeline(device, output_format));
-        super::shader_cache::save_pipeline_cache(super::shader_cache::pipeline_cache(device).as_ref());
+        super::shader_cache::save_pipeline_cache(
+            super::shader_cache::pipeline_cache(device).as_ref(),
+        );
         let gbuf_prep_uniforms = crate::mem_stats::TrackedGpuBuffer::new(
             device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("raywatcher gbuf prep params"),
@@ -4881,8 +4880,7 @@ impl RaywatcherGpu {
         // extent. This keeps the PSOs warm without reserving two full-screen
         // volumetric target sets for effects the user may never enable.
         let (prewarmed_canopy, prewarmed_godrays) = std::thread::scope(|scope| {
-            let canopy_h =
-                scope.spawn(|| super::canopy::CanopyFogGpu::new(device, (1, 1), 2));
+            let canopy_h = scope.spawn(|| super::canopy::CanopyFogGpu::new(device, (1, 1), 2));
             let godrays = super::godrays::GodRaysGpu::new(
                 device,
                 (1, 1),
@@ -6252,8 +6250,7 @@ impl RaywatcherGpu {
                         }),
                     );
                     queue.submit(Some(pending.finish()));
-                    dxr_gbuf_submit_cpu_ms =
-                        gbuf_submit_started.elapsed().as_secs_f64() * 1000.0;
+                    dxr_gbuf_submit_cpu_ms = gbuf_submit_started.elapsed().as_secs_f64() * 1000.0;
                     // Opt #16: Nothing consumes grid.guide after compose_pass elimination; skip UAV write & copy.
                     let dst_guide: Option<&wgpu::Texture> = None;
                     let dst_albedo: Option<&wgpu::Texture> =
@@ -6291,8 +6288,7 @@ impl RaywatcherGpu {
                             }
                         }
                     }
-                    dxr_trace_encode_cpu_ms =
-                        dxr_trace_started.elapsed().as_secs_f64() * 1000.0;
+                    dxr_trace_encode_cpu_ms = dxr_trace_started.elapsed().as_secs_f64() * 1000.0;
                 }
             }
         }
@@ -6322,7 +6318,9 @@ impl RaywatcherGpu {
             let trace_pipeline = match self.pipelines.software_trace_pipeline(device) {
                 Ok(pipeline) => pipeline,
                 Err(error) => {
-                    eprintln!("[Raywatcher] software trace fallback could not be prepared: {error}");
+                    eprintln!(
+                        "[Raywatcher] software trace fallback could not be prepared: {error}"
+                    );
                     self.last_traced_hardware = None;
                     self.traced_last_frame = false;
                     return;
@@ -6489,14 +6487,13 @@ impl RaywatcherGpu {
         has_object_mv: bool,
         timestamp_queries: Option<&wgpu::QuerySet>,
     ) {
-        let (temporal_pipeline, atrous_pipeline) =
-            match self.pipelines.denoise_pipelines(device) {
-                Ok(pipelines) => pipelines,
-                Err(error) => {
-                    eprintln!("[Raywatcher] in-house denoiser could not be prepared: {error}");
-                    return;
-                }
-            };
+        let (temporal_pipeline, atrous_pipeline) = match self.pipelines.denoise_pipelines(device) {
+            Ok(pipelines) => pipelines,
+            Err(error) => {
+                eprintln!("[Raywatcher] in-house denoiser could not be prepared: {error}");
+                return;
+            }
+        };
         let (rw, rh) = self.render_extent;
         if !depth_already_copied {
             encoder.copy_texture_to_texture(
@@ -7459,7 +7456,9 @@ impl RaywatcherGpu {
         {
             return;
         }
-        let pipe = self.pipelines.composite_render_pipeline(device, target_format);
+        let pipe = self
+            .pipelines
+            .composite_render_pipeline(device, target_format);
         self.composite_pipeline.push((target_format, pipe));
     }
 
@@ -8370,16 +8369,12 @@ mod shader_optimization_regression_tests {
         let source = include_str!("gpu.rs");
         assert!(RAY_SHADER.contains("fn is_walker_surface(point: vec3<f32>) -> bool"));
         assert!(dxr.contains("bool is_walker_surface(float3 receiver_world_position)"));
-        assert!(
-            RAY_SHADER.contains(
-                "let center = vec3<f32>(params.sun_dir.w, params.sun_colour.w, params.ambient.w);"
-            )
-        );
-        assert!(
-            dxr.contains(
-                "float3 center = float3(params.sun_dir.w, params.sun_colour.w, params.ambient.w);"
-            )
-        );
+        assert!(RAY_SHADER.contains(
+            "let center = vec3<f32>(params.sun_dir.w, params.sun_colour.w, params.ambient.w);"
+        ));
+        assert!(dxr.contains(
+            "float3 center = float3(params.sun_dir.w, params.sun_colour.w, params.ambient.w);"
+        ));
         assert!(RAY_SHADER.contains("let radius = max(params.eye.w, 0.0);"));
         assert!(dxr.contains("float radius = max(params.eye.w, 0.0);"));
         assert!(RAY_SHADER.contains("dot(delta, delta) <= radius * radius"));
