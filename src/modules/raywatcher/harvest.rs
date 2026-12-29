@@ -2253,7 +2253,7 @@ mod tests {
         );
         assert_eq!(
             scene_triangle_capacity_hint(20, 100, 80, false, true),
-            240
+            20 + 80 + MAX_INSTANCE_PROXY_TRIANGLES
         );
     }
 
