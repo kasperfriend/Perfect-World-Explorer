@@ -7457,7 +7457,16 @@ impl Renderer {
                                 .unwrap_or_else(|poisoned| poisoned.into_inner()) =
                                 Some(std::sync::Arc::clone(&active_pipelines));
                             if worker_hardware {
+                                let dxr_started = std::time::Instant::now();
+                                eprintln!(
+                                    "[Raywatcher] Starting DXR pipeline and static scene BLAS/TLAS initialization"
+                                );
                                 gpu.initialize_hardware();
+                                eprintln!(
+                                    "[Raywatcher] DXR initialization returned after {:.1}s (hardware_ready={})",
+                                    dxr_started.elapsed().as_secs_f32(),
+                                    gpu.can_trace_this_frame(true)
+                                );
                             }
                             (gpu, active_pipelines)
                         }))
@@ -17750,5 +17759,37 @@ mod gpu_profiler_and_error_tests {
             .as_deref()
             .unwrap_or("")
             .contains("suppressed 1 repeated occurrence(s)"));
+    }
+}
+
+
+#[cfg(test)]
+mod raywatcher_first_use_initialization_tests {
+    #[test]
+    fn first_use_target_and_dx12_wait_stages_are_bounded_and_logged() {
+        let source = include_str!("gpu.rs");
+        let worker = source
+            .split(".name(\"pwe-raywatcher-gpu-init\")")
+            .nth(1)
+            .expect("Raywatcher first-use worker")
+            .split("match spawn")
+            .next()
+            .expect("Raywatcher first-use worker body");
+
+        assert!(worker.contains("Creating GPU targets for render {}x{} / grid {}x{}"));
+        assert!(worker.contains("GPU target and bind-group creation completed in {:.1}s"));
+        assert!(worker.contains("GPU target setup did not become idle within 30s"));
+        assert!(worker.contains("WGSL fallback GPU setup did not become idle within 30s"));
+        assert_eq!(
+            worker
+                .matches("timeout: Some(std::time::Duration::from_secs(30))")
+                .count(),
+            2,
+            "both first-use GPU idle waits must have finite timeouts"
+        );
+        assert!(!worker.contains("timeout: None"));
+
+        assert!(worker.contains("Starting DXR pipeline and static scene BLAS/TLAS initialization"));
+        assert!(worker.contains("DXR initialization returned after {:.1}s (hardware_ready={})"));
     }
 }
