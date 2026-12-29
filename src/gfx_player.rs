@@ -787,7 +787,7 @@ struct TrailRing {
     /// element+0x318: how many vertices have been laid down in total.
     laid: usize,
     /// element+0x328 worth of live records, oldest first.
-    records: Vec<TrailVertex>,
+    records: std::collections::VecDeque<TrailVertex>,
 }
 
 /// The ring's capacity, element+0x31c: `movl $0x100,0x31c(%esi)` at `0x71382d`.
@@ -832,9 +832,12 @@ impl TrailRing {
     /// record is the one that gives way.
     fn push(&mut self, vertex: TrailVertex) {
         if self.records.len() >= TRAIL_RING_CAPACITY {
-            self.records.remove(0);
+            // The oldest record is always at the front. VecDeque keeps this
+            // bounded ring's eviction O(1) instead of shifting up to 255
+            // remaining vertices on every append after it fills.
+            self.records.pop_front();
         }
-        self.records.push(vertex);
+        self.records.push_back(vertex);
     }
 
     /// `0x713f60`: age every record by the frame delta. A record already at its
