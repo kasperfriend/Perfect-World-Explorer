@@ -842,7 +842,7 @@ impl Harvester {
                 // Convert/cache only pages the existing solid-first selection
                 // actually reaches. Keep the lock local to this single worker;
                 // page data is immutable and the render thread never waits on it.
-                let mut page_meshes: Vec<Option<std::sync::Arc<[MeshTriangle]>>> =
+                let mut page_meshes: Vec<Option<CachedPageData>> =
                     vec![None; page_tris.len()];
                 let mut page_cache = page_geometry_cache.lock().unwrap_or_else(|p| p.into_inner());
                 let mut page_cache_hits = 0usize;
@@ -856,10 +856,9 @@ impl Harvester {
                     if page_added >= eff_page_budget {
                         break;
                     }
-                    // Page allocations are immutable and retained by the LRU,
-                    // so cached bounds are safe to use as a conservative broad
-                    // phase. Pages outside the harvest square cannot contribute
-                    // a selected triangle and need no per-triangle scan.
+                    // Cached page bounds and per-triangle culling metadata are
+                    // immutable. A whole-page miss still falls back to the
+                    // original triangle scan on first use.
                     if page_cache.cached_bounds_xz(tris).is_some_and(
                         |bounds| bounds[1] < min_x
                             || bounds[0] > max_x
@@ -887,14 +886,14 @@ impl Harvester {
                         page_cache_misses += 1;
                     }
                     page_meshes[page_index] = converted;
-                    let converted_page = page_meshes[page_index].as_deref();
+                    let cached_page = page_meshes[page_index].as_ref();
                     if worker_cancel.load(Ordering::Relaxed) {
                         return;
                     }
                     if tris.is_empty() {
                         break;
                     }
-                    for (triangle_index, t) in tris.iter().enumerate() {
+                    for triangle_index in 0..tris.len() {
                         if triangle_index & 0x3ff == 0
                             && worker_cancel.load(Ordering::Relaxed)
                         {
@@ -903,20 +902,36 @@ impl Harvester {
                         if page_added >= eff_page_budget {
                             break 'pages;
                         }
-                        let t_max_x = t.a[0].max(t.b[0]).max(t.c[0]);
-                        let t_min_x = t.a[0].min(t.b[0]).min(t.c[0]);
-                        if t_max_x < min_x || t_min_x > max_x {
+                        let (t_min_x, t_max_x, t_min_z, t_max_z) =
+                            if let Some(page) = cached_page {
+                                let bounds = page.triangle_bounds_xz[triangle_index];
+                                (bounds[0], bounds[1], bounds[2], bounds[3])
+                            } else {
+                                let triangle = &tris[triangle_index];
+                                (
+                                    triangle.a[0].min(triangle.b[0]).min(triangle.c[0]),
+                                    triangle.a[0].max(triangle.b[0]).max(triangle.c[0]),
+                                    triangle.a[2].min(triangle.b[2]).min(triangle.c[2]),
+                                    triangle.a[2].max(triangle.b[2]).max(triangle.c[2]),
+                                )
+                            };
+                        if t_max_x < min_x || t_min_x > max_x
+                            || t_max_z < min_z || t_min_z > max_z
+                        {
                             continue;
                         }
-                        let t_max_z = t.a[2].max(t.b[2]).max(t.c[2]);
-                        let t_min_z = t.a[2].min(t.b[2]).min(t.c[2]);
-                        if t_max_z < min_z || t_min_z > max_z {
-                            continue;
-                        }
-                        if page_triangle_is_solid_occluder(t) {
+                        let is_solid = cached_page
+                            .map(|page| page.solid_occluders[triangle_index])
+                            .unwrap_or_else(|| {
+                                page_triangle_is_solid_occluder(&tris[triangle_index])
+                            });
+                        if is_solid {
                             if page_added < eff_page_budget {
-                                let mesh = converted_page.map(|page| page[triangle_index])
-                                    .unwrap_or_else(|| page_triangle_to_mesh(t));
+                                let mesh = cached_page
+                                    .map(|page| page.converted[triangle_index])
+                                    .unwrap_or_else(|| {
+                                        page_triangle_to_mesh(&tris[triangle_index])
+                                    });
                                 real_meshes.push(mesh);
                                 page_added += 1;
                                 page_added_solid += 1;
@@ -931,7 +946,9 @@ impl Harvester {
                 for (page_index, triangle_index) in secondary_page_tris.into_iter().take(secondary_budget) {
                     if worker_cancel.load(Ordering::Relaxed) { return; }
                     let source = &page_tris[page_index][triangle_index];
-                    let mesh = page_meshes[page_index].as_ref().map(|page| page[triangle_index])
+                    let mesh = page_meshes[page_index]
+                        .as_ref()
+                        .map(|page| page.converted[triangle_index])
                         .unwrap_or_else(|| page_triangle_to_mesh(source));
                     real_meshes.push(mesh);
                     page_added += 1;
