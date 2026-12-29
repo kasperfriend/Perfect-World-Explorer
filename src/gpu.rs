@@ -17607,8 +17607,8 @@ mod raywatcher_canopy_lifecycle_tests {
             .find("gpu.invalidate_canopy();")
             .expect("retained GPU Canopy state must be invalidated while Raywatcher is off");
         let retention_check = disabled
-            .find("discard_completed_background_work()")
-            .expect("the GPU may be retained while its worker completes");
+            .find("self.raywatcher_gpu = Some(gpu);")
+            .expect("a completed initializer may be adopted while the GPU is retained");
         assert!(
             invalidation < retention_check,
             "Canopy must be invalidated before deciding whether GPU state can be dropped"
