@@ -6168,15 +6168,21 @@ impl RaywatcherGpu {
         }
 
         let mut dynamic_update_error = None;
+        let mut dynamic_update_cpu_ms = 0.0f64;
+        let mut dxr_gbuf_submit_cpu_ms = 0.0f64;
+        let mut dxr_trace_encode_cpu_ms = 0.0f64;
         if requested_hardware {
             if let Some(dxr) = self.dxr.as_mut() {
+                let dynamic_started = std::time::Instant::now();
                 if let Err(error) = dxr.update_dynamic_character(walker_rt_verts) {
                     dynamic_update_error = Some(error);
                 }
+                dynamic_update_cpu_ms = dynamic_started.elapsed().as_secs_f64() * 1000.0;
                 if dynamic_update_error.is_none() {
                     // Copy the freshly built G-buffer planes into the shared DX12
                     // inputs and submit the wgpu encoder so the world pass +
                     // G-buffer prep complete on the GPU before DXR dispatches.
+                    let gbuf_submit_started = std::time::Instant::now();
                     dxr.copy_gbuf_inputs(
                         encoder,
                         &self.grid.gbuf_pos,
@@ -6198,12 +6204,15 @@ impl RaywatcherGpu {
                         }),
                     );
                     queue.submit(Some(pending.finish()));
+                    dxr_gbuf_submit_cpu_ms =
+                        gbuf_submit_started.elapsed().as_secs_f64() * 1000.0;
                     // Opt #16: Nothing consumes grid.guide after compose_pass elimination; skip UAV write & copy.
                     let dst_guide: Option<&wgpu::Texture> = None;
                     let dst_albedo: Option<&wgpu::Texture> =
                         skip_inhouse.then_some(&*self.grid.albedo);
                     packed.point_light_meta[2] = if dst_albedo.is_some() { 1.0 } else { 0.0 };
                     packed.point_light_meta[3] = if dst_guide.is_some() { 1.0 } else { 0.0 };
+                    let dxr_trace_started = std::time::Instant::now();
                     match dxr.trace(
                         encoder,
                         &packed,
@@ -6234,8 +6243,18 @@ impl RaywatcherGpu {
                             }
                         }
                     }
+                    dxr_trace_encode_cpu_ms =
+                        dxr_trace_started.elapsed().as_secs_f64() * 1000.0;
                 }
             }
+        }
+        if requested_hardware && self.frames % 120 == 0 {
+            eprintln!(
+                "[Timing][Raywatcher DXR CPU] dynamic BLAS/TLAS update={:.3} ms; G-buffer copy+submit={:.3} ms; DXR trace encode={:.3} ms",
+                dynamic_update_cpu_ms,
+                dxr_gbuf_submit_cpu_ms,
+                dxr_trace_encode_cpu_ms,
+            );
         }
         if let Some(error) = dynamic_update_error {
             eprintln!(
