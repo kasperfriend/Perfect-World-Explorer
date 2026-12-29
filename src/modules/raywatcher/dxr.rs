@@ -1259,6 +1259,9 @@ mod imp {
         /// acquire() indices and CBV storage in lockstep.
         cbvs: Vec<RawBuffer>,
         scene: DxrScene,
+        /// Weak identity of the CPU scene snapshot backing the static world BLAS.
+        /// Avoids rebuilding an identical BLAS/TLAS when the same Arc is submitted again.
+        scene_source: std::sync::Weak<SceneGeometry>,
         /// Deferred retirement lists freed once `ring.completed_fence() >= fence`.
         retired_scenes: Vec<(u64, DxrScene)>,
         retired_buffers: Vec<(u64, Vec<RawBuffer>)>,
@@ -1430,6 +1433,7 @@ mod imp {
                 desc_stride,
                 cbvs,
                 scene: dxr_scene,
+                scene_source: Arc::downgrade(scene),
                 retired_scenes: Vec::new(),
                 retired_buffers,
                 radiance_cache,
@@ -2689,6 +2693,16 @@ mod imp {
 
         pub fn set_scene(&mut self, scene: &Arc<SceneGeometry>) -> Result<(), String> {
             self.gc_retired();
+            // Harvest reuses Arc<SceneGeometry> for an unchanged resident snapshot.
+            // Pointer identity is exact here (not a lossy content hash), and the
+            // weak reference does not keep an obsolete CPU scene alive.
+            if self
+                .scene_source
+                .upgrade()
+                .is_some_and(|current| Arc::ptr_eq(&current, scene))
+            {
+                return Ok(());
+            }
             let prev_fence = self.ring.current_fence();
             let (new_scene, staging, build_fence, compacted_source) = Self::build_scene(
                 self.raw_device.as_mut_ptr() as *mut d12::ID3D12Device,
@@ -2700,6 +2714,7 @@ mod imp {
                 &mut self.reusable_instance_desc,
             )?;
             let old_scene = std::mem::replace(&mut self.scene, new_scene);
+            self.scene_source = Arc::downgrade(scene);
             self.retired_scenes.push((prev_fence, old_scene));
             self.retired_buffers.push((build_fence, staging));
             if let Some((copy_fence, source)) = compacted_source {
