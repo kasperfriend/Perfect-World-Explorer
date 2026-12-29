@@ -461,6 +461,12 @@ mod gpu {
         temporal_pipeline: ComputePipeline,
         march_params: wgpu::Buffer,
         temporal_params: wgpu::Buffer,
+        // Raywatcher's depth and motion views are persistent until its render
+        // extent changes. Keep one temporal group per ping-pong direction.
+        temporal_bindings: [Option<wgpu::BindGroup>; 2],
+        // The composite reads the selected history target and the same stable
+        // depth view, so its two history directions can also be retained.
+        composite_bindings: [Option<wgpu::BindGroup>; 2],
         targets: Targets,
         extent: (u32, u32),
         march_extent: (u32, u32),
@@ -658,6 +664,8 @@ mod gpu {
                     device,
                     "raywatcher god-ray temporal params",
                 ),
+                temporal_bindings: [None, None],
+                composite_bindings: [None, None],
                 composite_extent: uniform_buffer::<[f32; 4]>(
                     device,
                     "raywatcher god-ray composite extent",
@@ -685,6 +693,8 @@ mod gpu {
             }
             let (targets, march_extent) = make_targets(device, extent, quality);
             self.targets = targets;
+            self.temporal_bindings = [None, None];
+            self.composite_bindings = [None, None];
             self.extent = extent;
             self.march_extent = march_extent;
             self.resolution_quality = quality;
@@ -953,56 +963,61 @@ mod gpu {
             queue.write_buffer(&self.temporal_params, 0, bytemuck::bytes_of(&temporal));
             let read = self.history_index;
             let write = 1 - read;
-            let temporal_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("raywatcher god-ray temporal bind group"),
-                layout: &self.temporal_layout,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: self.temporal_params.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: wgpu::BindingResource::TextureView(depth),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: wgpu::BindingResource::TextureView(motion),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 3,
-                        resource: wgpu::BindingResource::TextureView(motion_coverage),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 4,
-                        resource: wgpu::BindingResource::TextureView(&self.targets.raw_view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 5,
-                        resource: wgpu::BindingResource::TextureView(
-                            &self.targets.history_views[read],
-                        ),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 6,
-                        resource: wgpu::BindingResource::TextureView(
-                            &self.targets.history_depth_views[read],
-                        ),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 7,
-                        resource: wgpu::BindingResource::TextureView(
-                            &self.targets.history_views[write],
-                        ),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 8,
-                        resource: wgpu::BindingResource::TextureView(
-                            &self.targets.history_depth_views[write],
-                        ),
-                    },
-                ],
-            });
+            if self.temporal_bindings[read].is_none() {
+                self.temporal_bindings[read] = Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("raywatcher god-ray temporal bind group"),
+                    layout: &self.temporal_layout,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: self.temporal_params.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: wgpu::BindingResource::TextureView(depth),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 2,
+                            resource: wgpu::BindingResource::TextureView(motion),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 3,
+                            resource: wgpu::BindingResource::TextureView(motion_coverage),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 4,
+                            resource: wgpu::BindingResource::TextureView(&self.targets.raw_view),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 5,
+                            resource: wgpu::BindingResource::TextureView(
+                                &self.targets.history_views[read],
+                            ),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 6,
+                            resource: wgpu::BindingResource::TextureView(
+                                &self.targets.history_depth_views[read],
+                            ),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 7,
+                            resource: wgpu::BindingResource::TextureView(
+                                &self.targets.history_views[write],
+                            ),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 8,
+                            resource: wgpu::BindingResource::TextureView(
+                                &self.targets.history_depth_views[write],
+                            ),
+                        },
+                    ],
+                }));
+            }
+            let temporal_bg = self.temporal_bindings[read]
+                .as_ref()
+                .expect("god-ray temporal binding initialized");
             if let Some(queries) = timestamp_queries {
                 encoder.write_timestamp(queries, crate::gpu::GPU_QUERY_GODRAYS_START);
             }
@@ -1138,32 +1153,38 @@ mod gpu {
             else {
                 return;
             };
-            let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("raywatcher god-ray bilateral upsample bindings"),
-                layout: &self.composite_layout,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: wgpu::BindingResource::TextureView(
-                            &self.targets.history_views[self.history_index],
-                        ),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: wgpu::BindingResource::TextureView(
-                            &self.targets.history_depth_views[self.history_index],
-                        ),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: wgpu::BindingResource::TextureView(depth),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 3,
-                        resource: self.composite_extent.as_entire_binding(),
-                    },
-                ],
-            });
+            let history_index = self.history_index;
+            if self.composite_bindings[history_index].is_none() {
+                self.composite_bindings[history_index] = Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("raywatcher god-ray bilateral upsample bindings"),
+                    layout: &self.composite_layout,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: wgpu::BindingResource::TextureView(
+                                &self.targets.history_views[history_index],
+                            ),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: wgpu::BindingResource::TextureView(
+                                &self.targets.history_depth_views[history_index],
+                            ),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 2,
+                            resource: wgpu::BindingResource::TextureView(depth),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 3,
+                            resource: self.composite_extent.as_entire_binding(),
+                        },
+                    ],
+                }));
+            }
+            let bg = self.composite_bindings[history_index]
+                .as_ref()
+                .expect("god-ray composite binding initialized");
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("raywatcher additive god-ray composite"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -1181,7 +1202,7 @@ mod gpu {
                 multiview_mask: None,
             });
             pass.set_pipeline(pipeline);
-            pass.set_bind_group(0, &bg, &[]);
+            pass.set_bind_group(0, bg, &[]);
             pass.draw(0..3, 0..1);
         }
     }
@@ -1640,7 +1661,7 @@ mod tests {
             "if(p.flags.x!=0u&&p.flags.y!=0u&&static_data.x>0.0){dynamic_data=dynamic_visibility(dynamic_sun"
         ));
         assert!(gpu::MARCH_SHADER.contains(
-            "if(p.flags.x!=0u&&p.flags.z!=0u){dynamic_data=dynamic_visibility(dynamic_moon"
+            "if(p.flags.x!=0u&&p.flags.z!=0u&&static_data.x>0.0){dynamic_data=dynamic_visibility(dynamic_moon"
         ));
         let rust_source = include_str!("godrays.rs");
         let production_source = rust_source
