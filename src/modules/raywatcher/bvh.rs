@@ -483,7 +483,8 @@ impl SceneGeometry {
                     }));
                 }
                 for handle in handles {
-                    let Some(worker_bounds) = handle.join().expect("BVH bounds worker panicked") else {
+                    let joined = handle.join().expect("BVH bounds worker panicked");
+                    let Some(worker_bounds) = joined else {
                         return None;
                     };
                     geometry.bounds.union(&worker_bounds);
@@ -548,9 +549,15 @@ impl SceneGeometry {
             let (a_state, b_state, c_state, d_state) = std::thread::scope(|scope| {
                 let tb = &tri_bounds;
                 let ct = &centroids;
-                let a_handle = scope.spawn(move || build_parallel_partition(tb, ct, cancel, a_idx, a_bounds));
-                let b_handle = scope.spawn(move || build_parallel_partition(tb, ct, cancel, b_idx, b_bounds));
-                let c_handle = scope.spawn(move || build_parallel_partition(tb, ct, cancel, c_idx, c_bounds));
+                let a_handle = scope.spawn(move || {
+                    build_parallel_partition(tb, ct, cancel, a_idx, a_bounds)
+                });
+                let b_handle = scope.spawn(move || {
+                    build_parallel_partition(tb, ct, cancel, b_idx, b_bounds)
+                });
+                let c_handle = scope.spawn(move || {
+                    build_parallel_partition(tb, ct, cancel, c_idx, c_bounds)
+                });
                 let d_state = build_parallel_partition(tb, ct, cancel, d_idx, d_bounds);
                 (
                     a_handle.join().expect("BVH worker A panicked"),
