@@ -8331,7 +8331,7 @@ mod shader_optimization_regression_tests {
     fn moon_bounce_excludes_the_walker_without_changing_world_lighting() {
         let dxr = include_str!("dxr_trace.hlsl");
         assert!(RAY_SHADER.contains("fn is_walker_surface(point: vec3<f32>) -> bool"));
-        assert!(dxr.contains("bool is_walker_surface(float3 point)"));
+        assert!(dxr.contains("bool is_walker_surface(float3 receiver_world_position)"));
         for source in [RAY_SHADER, dxr] {
             assert!(source.contains("params.fog_colour.w <= 0.5"));
             assert!(source.contains("dot(delta.xz, delta.xz) <= 2.25"));

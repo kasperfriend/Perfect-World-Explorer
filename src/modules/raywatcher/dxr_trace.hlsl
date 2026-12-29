@@ -60,15 +60,15 @@ cbuffer ParamsBuffer : register(b0) {
 
 // The Walker is a dynamic receiver, not static world geometry. The packed
 // unused W lanes carry its feet position and presence bit in both backends.
-bool is_walker_surface(float3 point) {
+bool is_walker_surface(float3 receiver_world_position) {
     if (params.fog_colour.w <= 0.5) {
         return false;
     }
     float3 feet = float3(params.sun_dir.w, params.sun_colour.w, params.ambient.w);
-    float3 delta = point - feet;
-    return dot(delta.xz, delta.xz) <= 2.25
-        && delta.y >= -0.35
-        && delta.y <= 3.25;
+    float3 offset_from_walker = receiver_world_position - feet;
+    return dot(offset_from_walker.xz, offset_from_walker.xz) <= 2.25
+        && offset_from_walker.y >= -0.35
+        && offset_from_walker.y <= 3.25;
 }
 
 RaytracingAccelerationStructure scene_tlas : register(t0);
