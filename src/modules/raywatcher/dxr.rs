@@ -1888,6 +1888,8 @@ mod imp {
                 // Keep chunks large enough to amortize thread startup.
                 let worker_count = max_workers.min(raw_tris.len().div_ceil(16_384));
                 let chunk_size = raw_tris.len().div_ceil(worker_count);
+                // Every worker reads the same immutable material table.
+                let mat_opaque = &mat_opaque;
                 std::thread::scope(|scope| -> Result<u32, String> {
                     let mut workers = Vec::with_capacity(worker_count);
                     for (tri_chunk, flag_chunk) in raw_tris
