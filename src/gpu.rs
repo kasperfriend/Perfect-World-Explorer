@@ -9217,14 +9217,7 @@ impl Camera {
         Vec3::new(s * cp, sp, -c * cp)
     }
     fn camera_basis(&self) -> (Vec3, Vec3) {
-        let direction = self.direction().normalize_or_zero();
-        let base_right = direction.cross(Vec3::Y).normalize_or_zero();
-        let base_up = base_right.cross(direction).normalize_or_zero();
-        let (sin_roll, cos_roll) = self.photo_roll_radians.sin_cos();
-        (
-            (base_right * cos_roll - base_up * sin_roll).normalize_or_zero(),
-            (base_up * cos_roll + base_right * sin_roll).normalize_or_zero(),
-        )
+        rolled_camera_basis(self.direction(), self.photo_roll_radians)
     }
     fn right(&self) -> Vec3 {
         self.camera_basis().0
