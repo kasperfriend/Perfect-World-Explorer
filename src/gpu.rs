@@ -832,58 +832,11 @@ struct FrameBudget {
 /// Parse the optional whole-world upload slice. The default is deliberately
 /// small because page uploads run on the redraw thread; users can raise it when
 /// faster preload matters more than frame pacing.
-/// Load a persistent `wgpu::PipelineCache` from disk when the adapter supports
-/// `Features::PIPELINE_CACHE`, cutting shader/PSO compile cost across launches.
-fn load_pipeline_cache(
-    device: &wgpu::Device,
-    path: &std::path::Path,
-) -> Option<wgpu::PipelineCache> {
-    if !device.features().contains(wgpu::Features::PIPELINE_CACHE) {
-        return None;
-    }
-    let data = std::fs::read(path).ok();
-    let cache = unsafe {
-        device.create_pipeline_cache(&wgpu::PipelineCacheDescriptor {
-            label: Some("pwe-persistent-pipeline-cache"),
-            data: data.as_deref(),
-            fallback: true,
-        })
-    };
-    Some(cache)
-}
-
-struct PipelineCacheGuard {
-    cache: wgpu::PipelineCache,
-    path: std::path::PathBuf,
-}
-
-impl Drop for PipelineCacheGuard {
-    fn drop(&mut self) {
-        save_pipeline_cache(&self.cache, &self.path);
-    }
-}
-
-/// Persist an active `wgpu::PipelineCache` back to disk atomically.
-fn save_pipeline_cache(cache: &wgpu::PipelineCache, path: &std::path::Path) {
-    let Some(data) = cache.get_data() else {
-        return;
-    };
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
-    if std::fs::write(&tmp, &data).is_ok() {
-        if std::fs::rename(&tmp, path).is_err() {
-            let _ = std::fs::remove_file(&tmp);
-        }
-    }
-}
-
 fn parse_world_upload_budget_ms(value: Option<&str>) -> u64 {
     value
         .and_then(|value| value.parse::<u64>().ok())
         .map(|value| value.clamp(1, 250))
-        .unwrap_or(8)
+        .unwrap_or(4)
 }
 
 /// End-to-end CPU-side frame ledger. Unlike `FrameBudget`, this spans the
@@ -10588,12 +10541,6 @@ pub fn run(
             .features()
             .contains(wgpu::Features::TEXTURE_COMPRESSION_BC),
     );
-    let pipeline_cache_path = crate::app_paths::cache_root().join("wgpu-pipeline-cache-v1.bin");
-    let _pipeline_cache_guard =
-        load_pipeline_cache(&device, &pipeline_cache_path).map(|cache| PipelineCacheGuard {
-            cache,
-            path: pipeline_cache_path,
-        });
     let mut renderer = Renderer::new(
         std::sync::Arc::clone(&device),
         std::sync::Arc::clone(&queue),
@@ -10870,37 +10817,14 @@ pub fn run(
             }
             Err(error) => Err(error),
         };
-    // Kick off whole-world object building before entering the render loop so
-    // the first frame presents terrain progressively while pages stream in.
-    let (mut world_rx, mut world_cancel, mut world_enabled, mut world_started_at, mut world_status) =
-        if settings.whole_world
-            && !settings.detail.terrain_cutoff
-            && !renderer.detail.terrain_cutoff
-        {
-            crate::mem_stats::report("world-load-start");
-            let (tx, rx) = std::sync::mpsc::sync_channel(if crate::objects::unbounded_textures() {
-                16
-            } else {
-                4
-            });
-            let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
-            let c = cancel.clone();
-            let root = whole_element.clone();
-            let ornaments = whole_ornaments.clone();
-            std::thread::Builder::new()
-                .name("whole-world-objects".into())
-                .spawn(move || crate::world_objects::build(root, ornaments, tx, c))
-                .expect("world preload thread");
-            (
-                Some(rx),
-                Some(cancel),
-                true,
-                Some(std::time::Instant::now()),
-                String::from("Loading world objects..."),
-            )
-        } else {
-            (None, None, false, None, String::from("Off"))
-        };
+    // Start whole-world object building lazily inside the render loop once the
+    // window is already presenting frames so startup does not hitch after
+    // title change.
+    let mut world_rx: Option<std::sync::mpsc::Receiver<crate::world_objects::Message>> = None;
+    let mut world_cancel: Option<Arc<std::sync::atomic::AtomicBool>> = None;
+    let mut world_enabled = false;
+    let mut world_started_at: Option<std::time::Instant> = None;
+    let mut world_status = String::from("Off");
     let mut world_last_log_at = std::time::Instant::now();
     let mut world_last_logged_pages = 0usize;
     let world_upload_budget_setting = std::env::var("PW_WORLD_UPLOAD_BUDGET_MS").ok();
@@ -12237,20 +12161,15 @@ pub fn run(
                     // streaming cannot consume multiple display intervals.
                     // The first page is always allowed to make progress; raise
                     // PW_WORLD_UPLOAD_BUDGET_MS on machines prioritizing preload speed.
-                    // Burst uploads while the initial whole-world preload is
-                    // still finishing (unless the user explicitly pinned
-                    // PW_WORLD_UPLOAD_BUDGET_MS); fall back to the smooth 8 ms
-                    // slice once interactive streaming takes over.
-                    let effective_upload_budget_ms =
-                        if world_upload_budget_setting.is_none() && !renderer.world_done {
-                            100
-                        } else {
-                            world_upload_budget_ms
-                        };
+                    let effective_upload_budget_ms = if world_upload_budget_setting.is_none() {
+                        2
+                    } else {
+                        world_upload_budget_ms
+                    };
                     let upload_deadline = std::time::Instant::now()
                         + std::time::Duration::from_millis(effective_upload_budget_ms);
                     let mut uploaded_this_frame = 0usize;
-                    while uploaded_this_frame < 256
+                    while uploaded_this_frame < 64
                         && (uploaded_this_frame == 0 || std::time::Instant::now() < upload_deadline)
                     {
                         match rx.try_recv() {
@@ -16590,11 +16509,11 @@ mod frame_pacing_budget_tests {
 
     #[test]
     fn whole_world_upload_budget_defaults_to_a_small_frame_slice() {
-        assert_eq!(parse_world_upload_budget_ms(None), 8);
-        assert_eq!(parse_world_upload_budget_ms(Some("4")), 4);
+        assert_eq!(parse_world_upload_budget_ms(None), 4);
+        assert_eq!(parse_world_upload_budget_ms(Some("8")), 8);
         assert_eq!(parse_world_upload_budget_ms(Some("0")), 1);
         assert_eq!(parse_world_upload_budget_ms(Some("999")), 250);
-        assert_eq!(parse_world_upload_budget_ms(Some("invalid")), 8);
+        assert_eq!(parse_world_upload_budget_ms(Some("invalid")), 4);
     }
 
     #[test]

@@ -52,7 +52,7 @@ pub struct CachedTexture {
 }
 
 pub fn enabled() -> bool {
-    !std::env::var_os("PWE_DISABLE_ASSET_CACHE").is_some_and(|v| v == "1" || v == "true")
+    std::env::var_os("PWE_ASSET_CACHE").is_some_and(|v| v == "1" || v == "true")
 }
 
 pub fn cache_root() -> PathBuf {
