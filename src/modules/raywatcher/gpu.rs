@@ -9159,7 +9159,13 @@ mod reflection_sampling_regression_tests {
         let reconstruction_source = include_str!("reconstruct.rs");
         let reprojection_source = include_str!("../../reprojection.rs");
         assert!(production_source.contains("crate::reprojection::clip_to_prev_clip("));
-        assert!(reconstruction_source.contains("crate::reprojection::clip_to_prev_clip("));
+        // reconstruct.rs receives the precomputed delta from RaywatcherGpu and
+        // writes it into the RR prep uniform; the WGSL uses that matrix for
+        // finite-depth camera motion rather than recomputing f32 products.
+        assert!(reconstruction_source.contains("prev_vp_inv_vp: inputs.prev_vp_inv_vp"));
+        assert!(reconstruction_source.contains(
+            "prep_u.prev_vp_inv_vp * vec4<f32>(ndc, d, 1.0)"
+        ));
         assert!(reprojection_source.contains("use glam::{DMat4, Mat4};"));
         assert!(reprojection_source.contains(
             "narrow(widen(previous_vp) * widen(current_vp).inverse())"
