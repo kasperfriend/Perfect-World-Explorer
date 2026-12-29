@@ -12930,10 +12930,8 @@ pub fn run(
                                     Ok(path) => eprintln!("[Photographer] 360 panorama saved: {}", path.display()),
                                     Err(error) => eprintln!("[Photographer] Panorama failed: {error}"),
                                 }
-                            if photographer_panorama_requested {
                                 // Six temporary camera cuts invalidate temporal/upscaler history.
                                 camera_cut_tracker.pending = true;
-                            }
                             }
                             fsr_framegen_stage_diag(framegen.as_ref(), "raywatcher phase completed");
                             let upscaler_cpu_started = timing_enabled.then(Instant::now);
