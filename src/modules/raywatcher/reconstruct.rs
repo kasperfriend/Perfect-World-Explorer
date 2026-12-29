@@ -3388,7 +3388,7 @@ mod dlss_rr_motion_and_exposure_regression_tests {
             "vec2<f32>(dcoord) + vec2<f32>(0.5) - prep_u.guide_flags.yz) / depth_dim"
         ));
         assert!(
-            PREP_SHADER.contains("depth_aware_grid_guides(i.uv, ray_distance)"),
+            PREP_SHADER.contains("depth_aware_grid_guides(i.uv, target_position, ray_distance)"),
             "grid sample selection must stay in the rasterized pixel's screen footprint"
         );
     }
