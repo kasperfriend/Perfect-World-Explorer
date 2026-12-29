@@ -479,15 +479,24 @@ impl PageGeometryCache {
             bounds[3] = bounds[3].max(triangle.a[2].max(triangle.b[2]).max(triangle.c[2]));
         }
         while self.bounds_only.len() >= self.max_bounds_pages && self.max_bounds_pages > 0 {
-            let oldest = self.bounds_only.iter().min_by_key(|(_, entry)| entry.last_used).map(|(&key, _)| key);
+            let oldest = self
+                .bounds_only
+                .iter()
+                .min_by_key(|(_, entry)| entry.last_used)
+                .map(|(&key, _)| key);
             let Some(oldest) = oldest else { break; };
             self.bounds_only.remove(&oldest);
         }
         if self.max_bounds_pages > 0 {
             let last_used = self.next_access();
-            self.bounds_only.insert(key, CachedPageBounds {
-                source: std::sync::Arc::downgrade(&source), bounds_xz: bounds, last_used,
-            });
+            self.bounds_only.insert(
+                key,
+                CachedPageBounds {
+                    source: std::sync::Arc::downgrade(&source),
+                    bounds_xz: bounds,
+                    last_used,
+                },
+            );
         }
         bounds
     }
@@ -549,7 +558,11 @@ impl PageGeometryCache {
             triangle_bounds_xz.into();
         let solid_occluders: std::sync::Arc<[bool]> = solid_occluders.into();
         while self.cached_triangles.saturating_add(converted.len()) > self.max_triangles {
-            let oldest = self.entries.iter().min_by_key(|(_, entry)| entry.last_used).map(|(&key, _)| key);
+            let oldest = self
+                .entries
+                .iter()
+                .min_by_key(|(_, entry)| entry.last_used)
+                .map(|(&key, _)| key);
             let Some(oldest) = oldest else { break; };
             if let Some(removed) = self.entries.remove(&oldest) {
                 self.cached_triangles = self.cached_triangles.saturating_sub(removed.converted.len());
