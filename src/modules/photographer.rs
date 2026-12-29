@@ -405,7 +405,7 @@ impl Photographer {
                 });
                 ui.checkbox(&mut self.freeze_world, "Freeze world simulation");
                 ui.separator();
-                ui.checkbox(&mut self.upscale_enabled, "Upsampled screenshot");
+                ui.checkbox(&mut self.upscale_enabled, "Supersampled screenshot");
                 ui.add_enabled(
                     self.upscale_enabled,
                     egui::Slider::new(&mut self.upscale_percent, 100..=400)
