@@ -6292,6 +6292,7 @@ impl RaywatcherGpu {
                 depth_copied,
                 unjittered_vp,
                 has_object_mv,
+                timestamp_queries,
             );
             if let Some(queries) = timestamp_queries {
                 encoder.write_timestamp(queries, crate::gpu::GPU_QUERY_RAY_DENOISE_END);
@@ -6419,6 +6420,7 @@ impl RaywatcherGpu {
         depth_already_copied: bool,
         unjittered_vp: glam::Mat4,
         has_object_mv: bool,
+        timestamp_queries: Option<&wgpu::QuerySet>,
     ) {
         let (temporal_pipeline, atrous_pipeline) =
             match self.pipelines.denoise_pipelines(device) {
@@ -6505,6 +6507,9 @@ impl RaywatcherGpu {
                 has_object_mv,
             )),
         );
+        if let Some(queries) = timestamp_queries {
+            encoder.write_timestamp(queries, crate::gpu::GPU_QUERY_RAY_TEMPORAL_START);
+        }
         {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("raywatcher temporal"),
@@ -6513,6 +6518,10 @@ impl RaywatcherGpu {
             pass.set_pipeline(&temporal_pipeline);
             pass.set_bind_group(0, &self.temporal_bind_group, &[]);
             pass.dispatch_workgroups(rw.div_ceil(8), rh.div_ceil(8), 1);
+        }
+        if let Some(queries) = timestamp_queries {
+            encoder.write_timestamp(queries, crate::gpu::GPU_QUERY_RAY_TEMPORAL_END);
+            encoder.write_timestamp(queries, crate::gpu::GPU_QUERY_RAY_ATROUS_START);
         }
         let iterations = config.iterations.clamp(1, MAX_PASSES as u32);
         for iteration in 0..iterations {
@@ -6537,6 +6546,9 @@ impl RaywatcherGpu {
             pass.set_bind_group(0, &self.atrous_bind_groups[iteration as usize], &[]);
             pass.dispatch_workgroups(rw.div_ceil(8), rh.div_ceil(8), 1);
             drop(pass);
+        }
+        if let Some(queries) = timestamp_queries {
+            encoder.write_timestamp(queries, crate::gpu::GPU_QUERY_RAY_ATROUS_END);
         }
         let final_colour = if iterations == 1 {
             // With one iteration the first pass writes directly to history.

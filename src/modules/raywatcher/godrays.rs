@@ -1389,7 +1389,10 @@ fn godray_march(@builtin(global_invocation_id) id:vec3<u32>){
   let density=p.medium.x*altitude_density*receiver_density;
   let attenuation=exp(-density*ds);
   var source=vec3<f32>(0.0);
-  if(p.quality.z!=0u){
+  // Visibility lookups have no contribution when the local medium has zero
+  // extinction or the source is below the horizon. Skip the five-tap filtered
+  // map path in those pixels; the integrated radiance is exactly unchanged.
+  if (density > 0.0 && sun_horizon > 0.0 && p.quality.z != 0u) {
    let suv=sun_uv_origin+sun_uv_step*t;
    let d=sun_depth_origin+sun_depth_step*t;
    var static_data=vec3<f32>(0.0,0.0,0.0);
@@ -1408,7 +1411,7 @@ fn godray_march(@builtin(global_invocation_id) id:vec3<u32>){
        +sun_phase_broad*broad_weight);
    source+=p.sun_colour.rgb*sun_horizon*sun_scattering*0.48;
   }
-  if(p.quality.w!=0u){
+  if (density > 0.0 && moon_horizon > 0.0 && p.quality.w != 0u) {
    let muv=moon_uv_origin+moon_uv_step*t;
    let d=moon_depth_origin+moon_depth_step*t;
    var static_data=vec3<f32>(0.0,0.0,0.0);

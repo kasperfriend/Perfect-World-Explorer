@@ -1281,7 +1281,7 @@ fn gpu_timestamp_delta_ms(start: u64, end: u64, period_ns: f64) -> Option<f64> {
 /// Raywatcher, temporal upscaler, frame-generation preparation, UI/minimap,
 /// and the finishing/present path. Samples are deliberately sparse and never
 /// wait for the GPU on the render thread.
-const GPU_FRAME_QUERY_COUNT: u32 = 23;
+const GPU_FRAME_QUERY_COUNT: u32 = 27;
 const GPU_FRAME_READBACK_SIZE: u64 = GPU_FRAME_QUERY_COUNT as u64 * 8;
 const GPU_QUERY_QUEUE_START: u32 = 0;
 const GPU_QUERY_SCENE_START: u32 = 1;
@@ -1306,6 +1306,10 @@ pub(crate) const GPU_QUERY_RAY_TRACE_START: u32 = 19;
 pub(crate) const GPU_QUERY_RAY_TRACE_END: u32 = 20;
 pub(crate) const GPU_QUERY_RAY_DENOISE_START: u32 = 21;
 pub(crate) const GPU_QUERY_RAY_DENOISE_END: u32 = 22;
+pub(crate) const GPU_QUERY_RAY_TEMPORAL_START: u32 = 23;
+pub(crate) const GPU_QUERY_RAY_TEMPORAL_END: u32 = 24;
+pub(crate) const GPU_QUERY_RAY_ATROUS_START: u32 = 25;
+pub(crate) const GPU_QUERY_RAY_ATROUS_END: u32 = 26;
 
 #[derive(Clone, Copy, Debug)]
 struct GpuFrameDurations {
@@ -1322,6 +1326,8 @@ struct GpuFrameDurations {
     ray_gbuf_ms: Option<f64>,
     ray_trace_ms: Option<f64>,
     ray_denoise_ms: Option<f64>,
+    ray_temporal_ms: Option<f64>,
+    ray_atrous_ms: Option<f64>,
 }
 
 fn gpu_frame_durations(
@@ -1359,6 +1365,12 @@ fn gpu_frame_durations(
         } else { None },
         ray_denoise_ms: if timestamps[21] > timestamps[0] && timestamps[22] > timestamps[0] {
             gpu_timestamp_delta_ms(timestamps[21], timestamps[22], period_ns)
+        } else { None },
+        ray_temporal_ms: if timestamps[23] > timestamps[0] && timestamps[24] > timestamps[0] {
+            gpu_timestamp_delta_ms(timestamps[23], timestamps[24], period_ns)
+        } else { None },
+        ray_atrous_ms: if timestamps[25] > timestamps[0] && timestamps[26] > timestamps[0] {
+            gpu_timestamp_delta_ms(timestamps[25], timestamps[26], period_ns)
         } else { None },
     })
 }
@@ -1556,10 +1568,12 @@ impl GpuFrameProfiler {
                     }
                     if sample.ray_gbuf_ms.is_some() || sample.ray_trace_ms.is_some() || sample.ray_denoise_ms.is_some() {
                         let line = format!(
-                            "[Timing][Raywatcher GPU] G-buffer prep={:.3} ms; core trace={:.3} ms; in-house denoiser={:.3} ms (one-in-four-frame sample)",
+                            "[Timing][Raywatcher GPU] G-buffer prep={:.3} ms; core trace={:.3} ms; denoise={:.3} ms (temporal={:.3} ms, a-trous={:.3} ms; one-in-four-frame sample)",
                             sample.ray_gbuf_ms.unwrap_or(0.0),
                             sample.ray_trace_ms.unwrap_or(0.0),
-                            sample.ray_denoise_ms.unwrap_or(0.0)
+                            sample.ray_denoise_ms.unwrap_or(0.0),
+                            sample.ray_temporal_ms.unwrap_or(0.0),
+                            sample.ray_atrous_ms.unwrap_or(0.0)
                         );
                         eprintln!("{line}");
                         crate::diagnostics::emit(crate::diagnostics::Channel::TimingFrame, &line);
@@ -17564,7 +17578,7 @@ mod gpu_timestamp_tests {
     fn stage_timestamps_decode_in_queue_order() {
         let timestamps = [
             10, 30, 50, 60, 90, 100, 130, 140, 180, 210, 250, 260, 280, 300, 330, 340, 360,
-            370, 390, 400, 430, 440, 470,
+            370, 390, 400, 430, 440, 470, 480, 500, 510, 550,
         ];
         let sample = gpu_frame_durations(&timestamps, 1.0).expect("valid timestamp set");
         assert_eq!(sample.queue_span_ms, 0.00024);
@@ -17580,6 +17594,8 @@ mod gpu_timestamp_tests {
         assert_eq!(sample.ray_gbuf_ms, Some(0.00002));
         assert_eq!(sample.ray_trace_ms, Some(0.00003));
         assert_eq!(sample.ray_denoise_ms, Some(0.00003));
+        assert_eq!(sample.ray_temporal_ms, Some(0.00002));
+        assert_eq!(sample.ray_atrous_ms, Some(0.00004));
     }
 
     #[test]
