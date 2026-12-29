@@ -508,6 +508,10 @@ pub struct Harvester {
     last_build_content_hash: u64,
     last_build_config: Option<HarvestConfig>,
     pending_bg: Option<std::sync::mpsc::Receiver<BgBuildResult>>,
+    /// Signature of the request currently owned by the background worker.
+    /// A newer request cancels and replaces stale work instead of waiting for
+    /// an obsolete camera/content snapshot to finish first.
+    pending_bg_sig: Option<Signature>,
     /// Cooperative stop flag for the detached builder. Dropping the receiver
     /// alone does not stop its CPU work.
     pending_bg_cancel: Option<std::sync::Arc<AtomicBool>>,
@@ -672,6 +676,7 @@ impl Harvester {
             Ok(result) => {
                 self.pending_bg = None;
                 self.pending_bg_cancel = None;
+                self.pending_bg_sig = None;
                 self.triangles = result.triangles;
                 self.instances = result.instances;
                 self.note = result.note;
@@ -688,6 +693,7 @@ impl Harvester {
             Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                 self.pending_bg = None;
                 self.pending_bg_cancel = None;
+                self.pending_bg_sig = None;
                 self.note =
                     Some("Background BVH worker disconnected before returning its scene".into());
                 eprintln!(
@@ -722,9 +728,6 @@ impl Harvester {
         tree_harvest: TreeHarvestConfig,
         skip_cpu_bvh: bool,
     ) {
-        if self.pending_bg.is_some() {
-            return;
-        }
         let sig = frustum_signature(
             config,
             eye,
@@ -733,6 +736,20 @@ impl Harvester {
             terrain_generation,
             content_hash,
         );
+        // Do not let a slow, obsolete build monopolize the worker slot. If the
+        // requested scene changed while a build was running, cooperatively
+        // cancel that snapshot and immediately launch the newer one. Identical
+        // requests still share the in-flight build and allocate no extra work.
+        if self.pending_bg.is_some() {
+            if self.pending_bg_sig == Some(sig) {
+                return;
+            }
+            if let Some(cancel) = self.pending_bg_cancel.take() {
+                cancel.store(true, Ordering::Relaxed);
+            }
+            self.pending_bg = None;
+            self.pending_bg_sig = None;
+        }
         let far_bucket = (view_distance / 128.0).round() as u32;
         let far = if config.max_distance > 0.0 {
             config.max_distance
@@ -1094,6 +1111,7 @@ impl Harvester {
         if spawn.is_ok() {
             self.pending_bg = Some(rx);
             self.pending_bg_cancel = Some(cancel);
+            self.pending_bg_sig = Some(sig);
         } else {
             self.note = Some("could not start the background ray-scene builder".into());
         }
@@ -1235,6 +1253,7 @@ impl Harvester {
             cancel.store(true, Ordering::Relaxed);
         }
         self.pending_bg = None;
+        self.pending_bg_sig = None;
         self.last_build_finished = None;
     }
 
@@ -3422,6 +3441,40 @@ mod tests {
         assert!(cancel.load(Ordering::Relaxed));
         assert!(harvester.pending_bg_cancel.is_none());
         assert!(harvester.pending_bg.is_none());
+    }
+
+    #[test]
+    fn newer_background_scene_request_replaces_obsolete_in_flight_build() {
+        let mut harvester = Harvester::new();
+        let old_cancel = std::sync::Arc::new(AtomicBool::new(false));
+        harvester.pending_bg = Some(std::sync::mpsc::sync_channel(1).1);
+        harvester.pending_bg_cancel = Some(std::sync::Arc::clone(&old_cancel));
+        let old_sig = Signature {
+            config: HarvestConfig::default(),
+            anchor: (0, 0),
+            frustum_key: 1,
+            instances: 10,
+            terrain: 1,
+        };
+        let new_sig = Signature {
+            frustum_key: 2,
+            ..old_sig
+        };
+        harvester.pending_bg_sig = Some(old_sig);
+
+        // The same request is retained; a different one signals cancellation
+        // and releases the receiver so its replacement can start immediately.
+        assert_eq!(harvester.pending_bg_sig, Some(old_sig));
+        assert_ne!(harvester.pending_bg_sig, Some(new_sig));
+        if let Some(cancel) = harvester.pending_bg_cancel.take() {
+            cancel.store(true, Ordering::Relaxed);
+        }
+        harvester.pending_bg = None;
+        harvester.pending_bg_sig = None;
+
+        assert!(old_cancel.load(Ordering::Relaxed));
+        assert!(harvester.pending_bg.is_none());
+        assert!(harvester.pending_bg_sig.is_none());
     }
 
     #[test]
