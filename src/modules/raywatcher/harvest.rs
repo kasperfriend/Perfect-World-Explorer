@@ -3587,12 +3587,18 @@ mod tests {
         let mut previous = None;
         let mut visited = 0usize;
         while let Some(key) = current {
-            let entry = cache.entries.get(&key).expect("LRU key must exist in geometry map");
+            let entry = cache
+                .entries
+                .get(&key)
+                .expect("LRU key must exist in geometry map");
             assert_eq!(entry.lru_prev, previous.unwrap_or(0));
             previous = Some(key);
             current = (entry.lru_next != 0).then_some(entry.lru_next);
             visited += 1;
-            assert!(visited <= cache.entries.len(), "geometry LRU contains a cycle");
+            assert!(
+                visited <= cache.entries.len(),
+                "geometry LRU contains a cycle"
+            );
         }
         assert_eq!(visited, cache.entries.len());
         assert_eq!(previous, cache.geometry_lru_tail);
@@ -3605,12 +3611,18 @@ mod tests {
         let mut previous = None;
         let mut visited = 0usize;
         while let Some(key) = current {
-            let entry = cache.bounds_only.get(&key).expect("LRU key must exist in bounds map");
-            assert_eq!(entry.lru_prev, previous);
+            let entry = cache
+                .bounds_only
+                .get(&key)
+                .expect("LRU key must exist in bounds map");
+            assert_eq!(entry.lru_prev, previous.unwrap_or(0));
             previous = Some(key);
-            current = entry.lru_next;
+            current = (entry.lru_next != 0).then_some(entry.lru_next);
             visited += 1;
-            assert!(visited <= cache.bounds_only.len(), "bounds LRU contains a cycle");
+            assert!(
+                visited <= cache.bounds_only.len(),
+                "bounds LRU contains a cycle"
+            );
         }
         assert_eq!(visited, cache.bounds_only.len());
         assert_eq!(previous, cache.bounds_lru_tail);
