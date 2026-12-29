@@ -1194,19 +1194,16 @@ fn partition_sah(
                 actual_left.extend(hi);
                 l += 1;
             } else {
+                // This triangle is definitively on the right. Accumulate its
+                // bounds now rather than rescanning the completed right slice.
+                // The item swapped in from the tail is classified on a later
+                // iteration, so every triangle contributes exactly once.
+                let (lo, hi) = tri_bounds[tri_index as usize];
+                actual_right.extend(lo);
+                actual_right.extend(hi);
                 r -= 1;
                 partition.swap(l, r);
             }
-        }
-        // Bounds are accumulated from the exact final classification rather
-        // than inferred from bin boundaries, avoiding float-boundary omissions.
-        for (i, &tri_index) in partition[l..].iter().enumerate() {
-            if i & 0x3ff == 0 && is_cancelled(cancel) {
-                return None;
-            }
-            let (lo, hi) = tri_bounds[tri_index as usize];
-            actual_right.extend(lo);
-            actual_right.extend(hi);
         }
         if l > 0 && l < partition.len() {
             return Some(PartitionResult {
