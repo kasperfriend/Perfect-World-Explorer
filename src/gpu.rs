@@ -17297,6 +17297,20 @@ mod raywatcher_camera_cut_tests {
     }
 
     #[test]
+    fn stale_view_dependent_harvest_is_not_traced_while_rebuilding() {
+        let source = include_str!("gpu.rs")
+            .split("#[cfg(test)]\\nmod raywatcher_camera_cut_tests")
+            .next()
+            .expect("renderer implementation before regression tests");
+        assert!(source.contains(
+            "cached_if_unchanged_frustum(\\n            config,\\n            camera.pos,\\n            camera.direction(),"
+        ));
+        assert!(source.contains(
+            "if !scene_ready && self.raywatcher_gpu.is_some()"
+        ));
+    }
+
+    #[test]
     fn temporal_history_reset_does_not_toggle_raster_replacement() {
         let source = include_str!("gpu.rs")
             .split("#[cfg(test)]\nmod raywatcher_camera_cut_tests")
