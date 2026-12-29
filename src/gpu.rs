@@ -2806,6 +2806,7 @@ fn build(
                         page_max: [f32::NEG_INFINITY; 3],
                         page_has_sdr: false,
                         rt_triangles: None,
+                        narrow_indices: None,
                     },
                 ));
                 (i, slot)
@@ -2987,6 +2988,7 @@ fn build(
                     page_max: [f32::NEG_INFINITY; 3],
                     page_has_sdr: false,
                     rt_triangles: None,
+                    narrow_indices: None,
                 });
                 continue;
             }
@@ -10408,7 +10410,13 @@ pub fn run(
     let adapter_luid = crate::fsr::raw_dx12(&device)
         .ok()
         .map(|(raw_device, _)| unsafe {
-            let luid = (*raw_device.as_mut_ptr()).GetAdapterLuid();
+            let ptr = raw_device.as_mut_ptr();
+            let ds_disabled = std::env::var_os("PW_DISABLE_DIRECTSTORAGE")
+                .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+            if !ds_disabled {
+                crate::pck::direct_storage::set_d3d12_device(ptr as *mut core::ffi::c_void);
+            }
+            let luid = (*ptr).GetAdapterLuid();
             (luid.LowPart, luid.HighPart)
         });
     #[cfg(not(windows))]
@@ -10534,6 +10542,21 @@ pub fn run(
     gpu_load_mark!("initial terrain mesh build");
     let device = std::sync::Arc::new(device);
     let queue = std::sync::Arc::new(queue);
+    let gpu_bc_supported = device
+        .features()
+        .contains(wgpu::Features::TEXTURE_COMPRESSION_BC);
+    crate::world_page_cache::set_gpu_bc_supported(gpu_bc_supported);
+    if gpu_bc_supported {
+        crate::scenery_bc_gpu::init_global(&device);
+        crate::world_objects::set_gpu_bc_uploader(|dev, q, levels, has_alpha, tex| {
+            let fmt = if has_alpha {
+                crate::scenery_bc_gpu::GpuBcFormat::Bc3
+            } else {
+                crate::scenery_bc_gpu::GpuBcFormat::Bc1
+            };
+            crate::scenery_bc_gpu::try_encode_global_mips(dev, q, levels, fmt, tex)
+        });
+    }
     let mut renderer = Renderer::new(
         std::sync::Arc::clone(&device),
         std::sync::Arc::clone(&queue),
@@ -10810,6 +10833,9 @@ pub fn run(
             }
             Err(error) => Err(error),
         };
+    // Start whole-world object building lazily inside the render loop once the
+    // window is already presenting frames so startup does not hitch after
+    // title change.
     let mut world_rx: Option<std::sync::mpsc::Receiver<crate::world_objects::Message>> = None;
     let mut world_cancel: Option<Arc<std::sync::atomic::AtomicBool>> = None;
     let mut world_enabled = false;
@@ -12151,15 +12177,23 @@ pub fn run(
                     // streaming cannot consume multiple display intervals.
                     // The first page is always allowed to make progress; raise
                     // PW_WORLD_UPLOAD_BUDGET_MS on machines prioritizing preload speed.
-                    let effective_upload_budget_ms = if world_upload_budget_setting.is_none() {
-                        2
-                    } else {
-                        world_upload_budget_ms
-                    };
+                    // Adaptive preload upload drain: when no explicit override is set,
+                    // push 8 ms / 256 pages while idle during initial world streaming,
+                    // stepping right back to 4 ms / 128 pages once the user interacts.
+                    let (effective_upload_budget_ms, max_pages_this_frame) =
+                        if world_upload_budget_setting.is_none() {
+                            if keys.is_empty() && !captured {
+                                (8, 256usize)
+                            } else {
+                                (4, 128usize)
+                            }
+                        } else {
+                            (world_upload_budget_ms, 128usize)
+                        };
                     let upload_deadline = std::time::Instant::now()
                         + std::time::Duration::from_millis(effective_upload_budget_ms);
                     let mut uploaded_this_frame = 0usize;
-                    while uploaded_this_frame < 64
+                    while uploaded_this_frame < max_pages_this_frame
                         && (uploaded_this_frame == 0 || std::time::Instant::now() < upload_deadline)
                     {
                         match rx.try_recv() {
@@ -15521,6 +15555,7 @@ mod world_stream_tests {
             page_max: [1.; 3],
             page_has_sdr: false,
             rt_triangles: None,
+            narrow_indices: None,
         }
     }
 

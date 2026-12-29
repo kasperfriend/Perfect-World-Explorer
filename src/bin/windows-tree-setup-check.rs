@@ -24,6 +24,14 @@ mod loading_screen;
 #[path = "../model_dds.rs"]
 mod model_dds;
 #[cfg(windows)]
+mod objects {
+    pub fn cook_client_direct_storage(
+        _element_dir: &std::path::Path,
+    ) -> Result<(usize, std::path::PathBuf), String> {
+        Ok((0, std::path::PathBuf::new()))
+    }
+}
+#[cfg(windows)]
 #[path = "../pck.rs"]
 mod pck;
 #[cfg(windows)]

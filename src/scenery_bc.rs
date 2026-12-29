@@ -34,6 +34,38 @@ fn unpack565(v: u16) -> [u8; 3] {
     ]
 }
 fn color_block(pixels: &[[u8; 4]; 16], punch: bool) -> [u8; 8] {
+    // Exact fast path for uniform/solid 4x4 blocks: skips the scalar covariance
+    // matrix and 4-iteration power method with identical BC1 endpoints.
+    let first = pixels[0];
+    if pixels[1..].iter().all(|&p| {
+        p[0] == first[0]
+            && p[1] == first[1]
+            && p[2] == first[2]
+            && (!punch || (p[3] < 128) == (first[3] < 128))
+            && (punch || (p[3] == 0) == (first[3] == 0))
+    }) {
+        let mut c0 = pack565(first);
+        let mut c1 = c0;
+        let has_transparent = punch && first[3] < 128;
+        if has_transparent {
+            if c0 == c1 {
+                if c1 < u16::MAX {
+                    c1 += 1;
+                } else {
+                    c0 -= 1;
+                }
+            }
+            let mut out = [0u8; 8];
+            out[0..2].copy_from_slice(&c0.to_le_bytes());
+            out[2..4].copy_from_slice(&c1.to_le_bytes());
+            out[4..8].copy_from_slice(&0xffff_ffffu32.to_le_bytes());
+            return out;
+        }
+        let mut out = [0u8; 8];
+        out[0..2].copy_from_slice(&c0.to_le_bytes());
+        out[2..4].copy_from_slice(&c1.to_le_bytes());
+        return out;
+    }
     // Principal-component endpoints follow the RGB variation of this 4x4
     // block, avoiding the severe hue collapse of a luminance-only range.
     let mut mean = [0.0f32; 3];
@@ -265,14 +297,14 @@ fn encode_level_pair(width: u32, height: u32, rgba: &[u8]) -> Result<(Vec<u8>, V
     let row_bytes_bc3 = blocks_x * AtlasFormat::Bc3.bytes_per_block();
     let mut bc1 = vec![0u8; row_bytes_bc1 * blocks_y];
     let mut bc3 = vec![0u8; row_bytes_bc3 * blocks_y];
-    let workers = if blocks_y < 16 {
+    let workers = if serial_encode_active() || blocks_y < 16 {
         1
     } else {
         std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(1)
             .saturating_sub(1)
-            .clamp(1, 16)
+            .clamp(1, 8)
             .min(blocks_y)
     };
     let rows_per_worker = blocks_y.div_ceil(workers);
@@ -342,14 +374,16 @@ fn encode_level(
     let block_bytes = format.bytes_per_block();
     let row_bytes = blocks_x * block_bytes;
     let mut output = vec![0u8; row_bytes * blocks_y];
-    let workers = if blocks_y < 16 {
+    let workers = if serial_encode_active() || blocks_y < 16 {
         1
     } else {
+        // Bounded per-level team avoids oversubscription under the ordered
+        // parallel page finalizer pool while keeping single-page encodes fast.
         std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(1)
             .saturating_sub(1)
-            .clamp(1, 16)
+            .clamp(1, 4)
             .min(blocks_y)
     };
     let rows_per_worker = blocks_y.div_ceil(workers);
@@ -399,6 +433,28 @@ pub fn choose_format(levels: &[(u32, u32, &[u8])]) -> Result<AtlasFormat, String
     }
     Ok(AtlasFormat::Bc1)
 }
+std::thread_local! {
+    static SERIAL_ENCODE_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn serial_encode_active() -> bool {
+    SERIAL_ENCODE_DEPTH.with(|d| d.get() > 0)
+}
+
+/// Run `f` with nested BC row-team spawning suppressed so outer parallel page
+/// finalizer pools saturate cores cleanly without L3 thrashing.
+pub fn with_serial_encode<T>(f: impl FnOnce() -> T) -> T {
+    SERIAL_ENCODE_DEPTH.with(|d| d.set(d.get() + 1));
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            SERIAL_ENCODE_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
+        }
+    }
+    let _reset = Reset;
+    f()
+}
+
 pub fn encode_levels(levels: &[(u32, u32, &[u8])]) -> Result<CompressedAtlas, String> {
     let format = choose_format(levels)?;
     let mut encoded = Vec::with_capacity(levels.len());
@@ -416,6 +472,38 @@ pub fn encode_levels(levels: &[(u32, u32, &[u8])]) -> Result<CompressedAtlas, St
         total_bytes,
     })
 }
+/// Fast content hash of a large power-of-two atlas tile's source RGBA pixels.
+///
+/// Because `encode_level_pair` and the 2x2 rounded box reduction are pure
+/// deterministic functions of the RGBA source, identical source hashes guarantee
+/// identical BC1/BC3 encodings and mip chains without paying for a discarded
+/// dual-format full-mip-chain encode during atlas packing.
+pub fn source_tile_hash(rgba: &[u8], width: u32, height: u32) -> Result<[u8; 32], String> {
+    use sha2::{Digest, Sha256};
+
+    if width < 512 || height < 512 || !width.is_power_of_two() || !height.is_power_of_two() {
+        return Err(format!(
+            "BC tile dimensions must be powers of two >= 512, got {width}x{height}"
+        ));
+    }
+    let expected = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|n| n.checked_mul(4))
+        .ok_or("BC tile byte length overflow")?;
+    if rgba.len() != expected {
+        return Err(format!(
+            "BC tile has {} bytes, expected {expected}",
+            rgba.len()
+        ));
+    }
+    let mut source_hash = Sha256::new();
+    source_hash.update(b"PWE-source-atlas-tile-v1");
+    source_hash.update(width.to_le_bytes());
+    source_hash.update(height.to_le_bytes());
+    source_hash.update(rgba);
+    Ok(source_hash.finalize().into())
+}
+
 /// Hash a large atlas tile after encoding its full mip chain in both BC formats.
 ///
 /// Keep only the previous mip while producing the next one. A 4096² RGBA tile

@@ -65,7 +65,7 @@ pub(crate) fn state_line(stats: ReadStats) -> String {
     if stats.active > 0 {
         return format!("DirectStorage read in progress ({} active)", stats.active);
     }
-    "DirectStorage ready; waiting for eligible archive reads (64 KiB+)".into()
+    "DirectStorage ready; waiting for eligible archive reads (16 KiB+)".into()
 }
 
 #[cfg(all(windows, pwe_directstorage))]
@@ -96,11 +96,96 @@ mod enabled {
 
     extern "C" {
         fn pwe_dstorage_set_runtime_dir(directory: *const u16);
+        fn pwe_dstorage_clear_file_cache();
         fn pwe_dstorage_read_batch(
             path: *const u16,
             ranges: *const DirectStorageRange,
             count: u32,
         ) -> i32;
+        fn pwe_dstorage_set_d3d12_device(d3d12_device: *mut core::ffi::c_void);
+        fn pwe_dstorage_gpu_queue_ready() -> i32;
+        fn pwe_dstorage_read_to_d3d12_buffer(
+            path: *const u16,
+            offset: u64,
+            compressed_size: u32,
+            uncompressed_size: u32,
+            compression_format: u32,
+            dst_resource: *mut core::ffi::c_void,
+            dst_offset: u64,
+        ) -> i32;
+        fn pwe_dstorage_read_batch_to_d3d12(
+            path: *const u16,
+            ranges: *const DirectStorageGpuRange,
+            count: u32,
+        ) -> i32;
+    }
+
+    #[repr(C)]
+    pub struct DirectStorageGpuRange {
+        pub src_offset: u64,
+        pub compressed_size: u32,
+        pub uncompressed_size: u32,
+        pub compression_format: u32,
+        pub reserved: u32,
+        pub dst_resource: *mut core::ffi::c_void,
+        pub dst_offset: u64,
+    }
+
+    pub fn clear_file_cache() {
+        unsafe { pwe_dstorage_clear_file_cache() };
+    }
+
+    pub fn read_batch_to_d3d12(
+        path: *const u16,
+        ranges: *const DirectStorageGpuRange,
+        count: u32,
+    ) -> bool {
+        unsafe { pwe_dstorage_read_batch_to_d3d12(path, ranges, count) != 0 }
+    }
+
+    pub fn set_d3d12_device(device: *mut core::ffi::c_void) {
+        configure_runtime_directory();
+        unsafe { pwe_dstorage_set_d3d12_device(device) };
+    }
+
+    pub fn gpu_queue_ready() -> bool {
+        configure_runtime_directory();
+        unsafe { pwe_dstorage_gpu_queue_ready() != 0 }
+    }
+
+    pub fn read_to_d3d12_buffer(
+        file: &File,
+        offset: u64,
+        compressed_size: u32,
+        uncompressed_size: u32,
+        compression_format: u32,
+        dst_resource: *mut core::ffi::c_void,
+        dst_offset: u64,
+    ) -> bool {
+        if compressed_size == 0 || uncompressed_size == 0 || dst_resource.is_null() {
+            return false;
+        }
+        configure_runtime_directory();
+        let handle = file.as_raw_handle();
+        let mut stack_path = [0u16; 512];
+        let written = unsafe {
+            GetFinalPathNameByHandleW(handle, stack_path.as_mut_ptr(), stack_path.len() as u32, 0)
+        };
+        if written > 0 && (written as usize) < stack_path.len() {
+            stack_path[written as usize] = 0;
+            return unsafe {
+                pwe_dstorage_read_to_d3d12_buffer(
+                    stack_path.as_ptr(),
+                    offset,
+                    compressed_size,
+                    uncompressed_size,
+                    compression_format,
+                    dst_resource,
+                    dst_offset,
+                ) != 0
+            };
+        }
+        false
     }
 
     fn configure_runtime_directory() {
@@ -120,7 +205,7 @@ mod enabled {
     }
 
     pub fn read_ranges(file: &File, ranges: &mut [(u64, &mut [u8])]) -> bool {
-        if ranges.is_empty() || ranges.len() > 64 {
+        if ranges.is_empty() || ranges.len() > 1024 {
             return false;
         }
         configure_runtime_directory();
@@ -139,14 +224,26 @@ mod enabled {
             });
         }
         let handle = file.as_raw_handle();
-        // First query the required capacity, then obtain the canonical path
-        // from the already-open handle. Never reconstruct a path from archive
-        // metadata or trust an entry name for filesystem access.
-        let needed = unsafe { GetFinalPathNameByHandleW(handle, core::ptr::null_mut(), 0, 0) };
-        if needed == 0 || needed > 32767 {
+        // Fast path: resolve the canonical handle path into a stack buffer in a
+        // single syscall, falling back to a heap query only for long paths.
+        let mut stack_path = [0u16; 512];
+        let written = unsafe {
+            GetFinalPathNameByHandleW(handle, stack_path.as_mut_ptr(), stack_path.len() as u32, 0)
+        };
+        if written > 0 && (written as usize) < stack_path.len() {
+            stack_path[written as usize] = 0;
+            return unsafe {
+                pwe_dstorage_read_batch(
+                    stack_path.as_ptr(),
+                    descriptors.as_ptr(),
+                    descriptors.len() as u32,
+                ) != 0
+            };
+        }
+        if written == 0 || written > 32767 {
             return false;
         }
-        let mut path = vec![0u16; needed as usize + 1];
+        let mut path = vec![0u16; written as usize + 1];
         let written =
             unsafe { GetFinalPathNameByHandleW(handle, path.as_mut_ptr(), path.len() as u32, 0) };
         if written == 0 || written as usize >= path.len() {
@@ -170,10 +267,18 @@ mod enabled {
 pub fn read_ranges(file: &std::fs::File, ranges: &mut [(u64, &mut [u8])]) -> bool {
     #[cfg(pwe_directstorage)]
     {
+        static DISABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *DISABLED.get_or_init(|| {
+            std::env::var("PW_DISABLE_DIRECTSTORAGE")
+                .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+                .unwrap_or(false)
+        }) {
+            return false;
+        }
         if ranges.is_empty() {
             return false;
         }
-        if ranges.len() > 64 {
+        if ranges.len() > 1024 {
             return false;
         }
         let bytes = ranges.iter().map(|(_, output)| output.len() as u64).sum();
@@ -197,11 +302,154 @@ pub fn read_ranges(file: &std::fs::File, ranges: &mut [(u64, &mut [u8])]) -> boo
     }
 }
 
+/// Release cached `IDStorageFile*` handles (e.g., when switching clients).
+#[cfg(windows)]
+#[allow(dead_code)]
+pub fn clear_file_cache() {
+    #[cfg(pwe_directstorage)]
+    enabled::clear_file_cache();
+}
+
 /// Convenience wrapper for callers with one large range.
 #[cfg(windows)]
 pub fn read_range(file: &std::fs::File, offset: u64, output: &mut [u8]) -> bool {
     let mut ranges = [(offset, output)];
     read_ranges(file, &mut ranges)
+}
+
+/// Bind an `ID3D12Device*` so DirectStorage can create its GPU decompression queue.
+#[cfg(windows)]
+#[allow(dead_code)]
+pub fn set_d3d12_device(device: *mut core::ffi::c_void) {
+    #[cfg(pwe_directstorage)]
+    enabled::set_d3d12_device(device);
+    #[cfg(not(pwe_directstorage))]
+    let _ = device;
+}
+
+/// Returns true when the DX12 DirectStorage GPU decompression queue is active.
+#[cfg(windows)]
+#[allow(dead_code)]
+pub fn gpu_queue_ready() -> bool {
+    #[cfg(pwe_directstorage)]
+    {
+        enabled::gpu_queue_ready()
+    }
+    #[cfg(not(pwe_directstorage))]
+    {
+        false
+    }
+}
+
+/// Batched GPU decompression descriptor for `read_batch_to_d3d12`.
+#[cfg(windows)]
+#[allow(dead_code)]
+pub struct GpuReadRequest {
+    pub src_offset: u64,
+    pub compressed_size: u32,
+    pub uncompressed_size: u32,
+    /// Matches `cooked_archive::CompressionKind as u32` (0=None, 1=GDeflate, 2=Zstd).
+    pub compression_format: u32,
+    pub dst_resource: *mut core::ffi::c_void,
+    pub dst_offset: u64,
+}
+
+/// Submit a batch of cooked payloads straight into `ID3D12Resource*` buffers
+/// in a single DirectStorage GPU queue `Submit()` + wait.
+#[cfg(windows)]
+#[allow(dead_code)]
+pub fn read_batch_to_d3d12(file: &std::fs::File, requests: &[GpuReadRequest]) -> bool {
+    #[cfg(pwe_directstorage)]
+    {
+        if requests.is_empty() || requests.len() > 1024 {
+            return false;
+        }
+        let descriptors: Vec<enabled::DirectStorageGpuRange> = requests
+            .iter()
+            .map(|r| enabled::DirectStorageGpuRange {
+                src_offset: r.src_offset,
+                compressed_size: r.compressed_size,
+                uncompressed_size: r.uncompressed_size,
+                compression_format: r.compression_format,
+                reserved: 0,
+                dst_resource: r.dst_resource,
+                dst_offset: r.dst_offset,
+            })
+            .collect();
+        use std::os::windows::io::AsRawHandle;
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetFinalPathNameByHandleW(
+                file: *mut core::ffi::c_void,
+                path: *mut u16,
+                size: u32,
+                flags: u32,
+            ) -> u32;
+        }
+        let mut stack_path = [0u16; 512];
+        let written = unsafe {
+            GetFinalPathNameByHandleW(
+                file.as_raw_handle(),
+                stack_path.as_mut_ptr(),
+                stack_path.len() as u32,
+                0,
+            )
+        };
+        if written > 0 && (written as usize) < stack_path.len() {
+            stack_path[written as usize] = 0;
+            return enabled::read_batch_to_d3d12(
+                stack_path.as_ptr(),
+                descriptors.as_ptr(),
+                descriptors.len() as u32,
+            );
+        }
+        false
+    }
+    #[cfg(not(pwe_directstorage))]
+    {
+        let _ = (file, requests);
+        false
+    }
+}
+
+/// Stream a cooked payload straight into an `ID3D12Resource*` buffer using
+/// DirectStorage GPU decompression.
+#[cfg(windows)]
+#[allow(dead_code)]
+pub fn read_to_d3d12_buffer(
+    file: &std::fs::File,
+    offset: u64,
+    compressed_size: u32,
+    uncompressed_size: u32,
+    compression_format: u32,
+    dst_resource: *mut core::ffi::c_void,
+    dst_offset: u64,
+) -> bool {
+    #[cfg(pwe_directstorage)]
+    {
+        enabled::read_to_d3d12_buffer(
+            file,
+            offset,
+            compressed_size,
+            uncompressed_size,
+            compression_format,
+            dst_resource,
+            dst_offset,
+        )
+    }
+    #[cfg(not(pwe_directstorage))]
+    {
+        let _ = (
+            file,
+            offset,
+            compressed_size,
+            uncompressed_size,
+            compression_format,
+            dst_resource,
+            dst_offset,
+        );
+        false
+    }
 }
 
 #[cfg(test)]

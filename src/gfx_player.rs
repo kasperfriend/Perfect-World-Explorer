@@ -13071,7 +13071,9 @@ mod tests {
         let source =
             trail(4, true, false, 100_000., 100.).replace("ResetLoopEnd: 0", "ResetLoopEnd: 1");
         let mut player = build(&source);
-        for _ in 0..4 {
+        // Three 30 ms ticks (90 ms) fill the strip inside play 0 before the
+        // 100 ms cycle wraps into play 1.
+        for _ in 0..3 {
             trail_quads(&mut player, 30.);
         }
         assert_eq!(player.quads().len(), 3, "the whole strip is down");
@@ -13116,11 +13118,13 @@ mod tests {
             trail_quads(&mut player, 30.);
         }
         assert_eq!(player.quads().len(), 3, "the strip fills during play 0");
-        // Cross the 100 ms cycle boundary into play 1.
+        // Cross the 100 ms cycle boundary into play 1. After reset the ring is
+        // empty and `accumulator == 20.0` is not strictly past the 20 ms step
+        // (`0x714067`), so 0 quads are drawn.
         assert_eq!(
             trail_quads(&mut player, 20.),
-            1,
-            "wrapping into play 1 resets the ring before laying the new frame's vertex"
+            0,
+            "wrapping into play 1 resets the ring before the next frame's step"
         );
     }
 

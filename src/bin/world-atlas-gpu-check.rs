@@ -19,6 +19,12 @@ mod diag_stub;
 mod diagnostics {
     pub use crate::diag_stub::diagnostics::*;
 }
+#[path = "../asset_disk_cache.rs"]
+mod asset_disk_cache;
+#[path = "../cooked_archive.rs"]
+mod cooked_archive;
+#[path = "../direct_storage.rs"]
+mod direct_storage;
 #[path = "../hiz.rs"]
 mod hiz;
 #[path = "../indirect_args.rs"]
@@ -94,6 +100,7 @@ fn page(right: bool, shared: bool) -> Page {
         page_max: [f32::NEG_INFINITY; 3],
         page_has_sdr: false,
         rt_triangles: None,
+        narrow_indices: None,
         placements: vec![world_objects::PlacementRange {
             start: 0,
             end: 3,

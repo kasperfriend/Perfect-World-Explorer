@@ -1024,12 +1024,25 @@ pub struct Page {
     pub page_has_sdr: bool,
     /// Optional Raywatcher triangles pre-extracted off the render thread.
     pub rt_triangles: Option<(Arc<[RtMeshTriangle]>, RtPageDiag)>,
+    /// Optional pre-narrowed u16 index buffer built off the render thread.
+    pub narrow_indices: Option<Vec<u16>>,
 }
 impl Page {
     /// Encode all atlas levels off the render thread. RGBA remains owned until
     /// CPU ray-tracing albedo extraction has consumed the original pixels.
     /// Extract Raywatcher triangles off the render thread when this page owns
     /// its RGBA atlas (shared-atlas pages still extract lazily from the owner).
+    /// Pre-narrow u32 indices to u16 off the render thread when every vertex
+    /// fits in 16 bits, turning GPU upload into a straight buffer copy.
+    pub fn prepare_narrow_indices(&mut self) {
+        if self.narrow_indices.is_some()
+            || page_index_format(self.vertices.len()) != wgpu::IndexFormat::Uint16
+        {
+            return;
+        }
+        self.narrow_indices = Some(self.indices.iter().map(|&index| index as u16).collect());
+    }
+
     pub fn prepare_rt_triangles(&mut self) {
         if self.rt_triangles.is_some() || self.shared_atlas.is_some() || self.atlas.is_empty() {
             return;
@@ -1144,11 +1157,13 @@ impl Page {
             let mut out = vec![0u8; nw * nh * 4];
             // Small reductions stay on this worker rather than starting a new
             // scoped team at every mip level and every page.
-            let threads = if nw * nh * 4 >= 2 * 1024 * 1024 {
+            let threads = if !serial_mip_gen_active() && nw * nh * 4 >= 2 * 1024 * 1024 {
+                // Keep per-page row teams bounded when running on a single thread;
+                // suppressed automatically inside the parallel page finalizer pool.
                 std::thread::available_parallelism()
                     .map(|n| n.get())
                     .unwrap_or(1)
-                    .min(16)
+                    .min(4)
             } else {
                 1
             };
@@ -1167,15 +1182,36 @@ impl Page {
                                 for x in 0..nw {
                                     let x0 = x * 8;
                                     let dst = dst_row + x * 4;
-                                    for c in 0..4 {
-                                        out_chunk[dst + c] = ((source[row0 + x0 + c] as u32
-                                            + source[row0 + x0 + 4 + c] as u32
-                                            + source[row1 + x0 + c] as u32
-                                            + source[row1 + x0 + 4 + c] as u32
-                                            + 2)
-                                            >> 2)
-                                            as u8;
-                                    }
+                                    let r0 = row0 + x0;
+                                    let r1 = row1 + x0;
+                                    out_chunk[dst] = ((source[r0] as u32
+                                        + source[r0 + 4] as u32
+                                        + source[r1] as u32
+                                        + source[r1 + 4] as u32
+                                        + 2)
+                                        >> 2)
+                                        as u8;
+                                    out_chunk[dst + 1] = ((source[r0 + 1] as u32
+                                        + source[r0 + 5] as u32
+                                        + source[r1 + 1] as u32
+                                        + source[r1 + 5] as u32
+                                        + 2)
+                                        >> 2)
+                                        as u8;
+                                    out_chunk[dst + 2] = ((source[r0 + 2] as u32
+                                        + source[r0 + 6] as u32
+                                        + source[r1 + 2] as u32
+                                        + source[r1 + 6] as u32
+                                        + 2)
+                                        >> 2)
+                                        as u8;
+                                    out_chunk[dst + 3] = ((source[r0 + 3] as u32
+                                        + source[r0 + 7] as u32
+                                        + source[r1 + 3] as u32
+                                        + source[r1 + 7] as u32
+                                        + 2)
+                                        >> 2)
+                                        as u8;
                                 }
                             }
                         });
@@ -1187,14 +1223,30 @@ impl Page {
                         let a = (2 * y * w + 2 * x) * 4;
                         let b = a + w * 4;
                         let dst = (y * nw + x) * 4;
-                        for c in 0..4 {
-                            out[dst + c] = ((source[a + c] as u32
-                                + source[a + 4 + c] as u32
-                                + source[b + c] as u32
-                                + source[b + 4 + c] as u32
-                                + 2)
-                                >> 2) as u8;
-                        }
+                        out[dst] = ((source[a] as u32
+                            + source[a + 4] as u32
+                            + source[b] as u32
+                            + source[b + 4] as u32
+                            + 2)
+                            >> 2) as u8;
+                        out[dst + 1] = ((source[a + 1] as u32
+                            + source[a + 5] as u32
+                            + source[b + 1] as u32
+                            + source[b + 5] as u32
+                            + 2)
+                            >> 2) as u8;
+                        out[dst + 2] = ((source[a + 2] as u32
+                            + source[a + 6] as u32
+                            + source[b + 2] as u32
+                            + source[b + 6] as u32
+                            + 2)
+                            >> 2) as u8;
+                        out[dst + 3] = ((source[a + 3] as u32
+                            + source[a + 7] as u32
+                            + source[b + 3] as u32
+                            + source[b + 7] as u32
+                            + 2)
+                            >> 2) as u8;
                     }
                 }
             }
@@ -1353,8 +1405,7 @@ struct Builder {
     atlas: Vec<u8>,
     shared_atlas: Option<usize>,
     slots: HashMap<TextureKey, crate::texture_atlas::Slot>,
-    encoded_tiles:
-        HashMap<(usize, usize, [u8; 32], [u8; 32], [u8; 32]), crate::texture_atlas::Slot>,
+    encoded_tiles: HashMap<(usize, usize, [u8; 32]), crate::texture_atlas::Slot>,
     deduplicated_tiles: usize,
     deduplicated_tile_bytes: usize,
     packing: crate::texture_atlas::Atlas,
@@ -1409,6 +1460,7 @@ impl Builder {
             page_max: [f32::NEG_INFINITY; 3],
             page_has_sdr: false,
             rt_triangles: None,
+            narrow_indices: None,
         }
         .finish()
     }
@@ -1446,6 +1498,33 @@ fn log_atlas_tile_dedup(stats: &AtlasTileDedupStats, cache_hit: bool) {
         "[MEM] scenery atlas tile dedup: duplicate_tiles={} rgba_mip_bytes_saved={} cache_hit={}",
         stats.duplicate_tiles, stats.rgba_mip_bytes_saved, cache_hit
     );
+}
+
+fn cached_source_tile_hash(
+    key: TextureKey,
+    rgba: &[u8],
+    width: u32,
+    height: u32,
+) -> Result<[u8; 32], String> {
+    if !matches!(key, TextureKey::Content(_)) {
+        return crate::scenery_bc::source_tile_hash(rgba, width, height);
+    }
+    thread_local! {
+        static CACHE: std::cell::RefCell<HashMap<(TextureKey, u32, u32), [u8; 32]>> =
+            std::cell::RefCell::new(HashMap::new());
+    }
+    if let Some(hit) = CACHE.with(|c| c.borrow().get(&(key, width, height)).copied()) {
+        return Ok(hit);
+    }
+    let digest = crate::scenery_bc::source_tile_hash(rgba, width, height)?;
+    CACHE.with(|c| {
+        let mut map = c.borrow_mut();
+        if map.len() >= 16_384 {
+            map.clear();
+        }
+        map.insert((key, width, height), digest);
+    });
+    Ok(digest)
 }
 
 fn atlas_tile_mip_bytes(width: usize, height: usize) -> usize {
@@ -1491,7 +1570,7 @@ fn allocate_slot_impl(
     }
     // Below 512px a later mip's BC block could straddle the slot edge. Large
     // tiles use an aligned grid so the whole compressed mip chain can be shared.
-    let hashes = if tex.width >= 512
+    let source_hash = if tex.width >= 512
         && tex.height >= 512
         && tex.width <= SIDE
         && tex.height <= SIDE
@@ -1499,7 +1578,8 @@ fn allocate_slot_impl(
         && tex.height.is_power_of_two()
         && tex.rgba.len() == tex.width * tex.height * 4
     {
-        Some(crate::scenery_bc::encoded_tile_hashes(
+        Some(cached_source_tile_hash(
+            key,
             &tex.rgba,
             tex.width as u32,
             tex.height as u32,
@@ -1507,8 +1587,8 @@ fn allocate_slot_impl(
     } else {
         None
     };
-    if let Some((source, bc1, bc3)) = hashes {
-        let encoded_key = (tex.width, tex.height, source, bc1, bc3);
+    if let Some(source) = source_hash {
+        let encoded_key = (tex.width, tex.height, source);
         if let Some(&slot) = page.encoded_tiles.get(&encoded_key) {
             page.slots.insert(key, slot);
             page.deduplicated_tiles += 1;
@@ -1525,7 +1605,7 @@ fn allocate_slot_impl(
         }
     }
     let mut allocate = |target: &mut Builder| {
-        if hashes.is_some() {
+        if source_hash.is_some() {
             target
                 .packing
                 .allocate_aligned(tex.width, tex.height, 0, false, 512)
@@ -1541,10 +1621,10 @@ fn allocate_slot_impl(
         slot = allocate(page);
     }
     let slot = slot.ok_or("scenery texture exceeds atlas capacity")?;
-    if let Some((source, bc1, bc3)) = hashes {
+    if let Some(source) = source_hash {
         if slot.x % 512 == 0 && slot.y % 512 == 0 && slot.w % 512 == 0 && slot.h % 512 == 0 {
             page.encoded_tiles
-                .insert((tex.width, tex.height, source, bc1, bc3), slot);
+                .insert((tex.width, tex.height, source), slot);
         }
     }
     let required = (slot.y + slot.h) * SIDE * 4;
@@ -1582,11 +1662,16 @@ fn emit_page(
     atlas_bc1_pages: &mut usize,
     atlas_bc3_pages: &mut usize,
     mut page: Page,
+    encoded_record: Option<Vec<u8>>,
 ) -> bool {
-    if let Err(error) = page.prepare_compressed_atlas() {
-        eprintln!("Whole-world atlas BC compression unavailable; using RGBA8: {error}");
+    if page.compressed_atlas.is_none() {
+        if let Err(error) = page.prepare_compressed_atlas() {
+            eprintln!("Whole-world atlas BC compression unavailable; using RGBA8: {error}");
+        }
     }
-    page.prepare_rt_triangles();
+    if page.rt_triangles.is_none() {
+        page.prepare_rt_triangles();
+    }
     if let Some(compressed) = &page.compressed_atlas {
         *atlas_compressed_bytes += compressed.total_bytes;
         match compressed.format {
@@ -1596,19 +1681,17 @@ fn emit_page(
     } else if !page.atlas.is_empty() {
         *atlas_fallback_bytes += atlas_mip_bytes(page.used_height);
     }
-    let write_error = cache
-        .as_mut()
-        .and_then(|writer| writer.write_page(&page).err());
+    let write_error = cache.as_mut().and_then(|writer| match encoded_record {
+        Some(bytes) => writer.write_encoded_record(&bytes).err(),
+        None => writer.write_page(&page).err(),
+    });
     if let Some(error) = write_error {
         eprintln!("Whole-world cache write disabled: {error}");
         *cache = None;
     }
-    metadata.push(WorldPageMeta::from_page(&page));
-    // The worker has frozen all world draw/cull commands from this metadata.
-    // Whole-world GPU pages need only the buffers afterward; avoid retaining a
-    // second copy of every placement and bound until the Done message arrives.
-    page.placements = Vec::new();
-    page.bounds = Vec::new();
+    // Move placements/bounds out without cloning; whole-world GPU pages only
+    // need their buffers once draw/cull commands are frozen from this metadata.
+    metadata.push(WorldPageMeta::take_from_page(&mut page));
     if tx.send(Message::Page(page)).is_err() {
         eprintln!("[WorldObjects] page receiver disconnected; cancelling world build");
         false
@@ -1624,6 +1707,26 @@ fn send_message(tx: &SyncSender<Message>, message: Message, context: &str) -> bo
     } else {
         true
     }
+}
+
+std::thread_local! {
+    static SERIAL_MIP_GEN_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn serial_mip_gen_active() -> bool {
+    SERIAL_MIP_GEN_DEPTH.with(|d| d.get() > 0)
+}
+
+fn with_serial_mip_gen<T>(f: impl FnOnce() -> T) -> T {
+    SERIAL_MIP_GEN_DEPTH.with(|d| d.set(d.get() + 1));
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            SERIAL_MIP_GEN_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
+        }
+    }
+    let _reset = Reset;
+    f()
 }
 
 pub fn build<O: Into<Arc<[Ornament]>>>(
@@ -1673,17 +1776,96 @@ fn run(
             }
             let total_pages = reader.page_count();
             let prep_workers = std::thread::available_parallelism()
-                .map(|n| n.get().clamp(1, 8))
+                .map(|n| n.get().clamp(1, 16))
                 .unwrap_or(1);
-            let mut next_index = 0usize;
-            while next_index < total_pages && valid {
-                let batch_end = (next_index + prep_workers).min(total_pages);
-                let mut batch = Vec::with_capacity(batch_end - next_index);
-                for index in next_index..batch_end {
-                    match reader.read_page(index) {
-                        Ok(page) => {
-                            if page.shared_atlas.is_some_and(|source| source >= index) {
-                                eprintln!("Whole-world cache rejected: forward/shared atlas reference at page {index}");
+            let mut receiver_closed = false;
+            let mut invalid_reason: Option<String> = None;
+            let stream_outcome = reader.for_each_page_streaming(prep_workers, |index, mut page| {
+                if page.shared_atlas.is_some_and(|source| source >= index) {
+                    invalid_reason =
+                        Some(format!("forward/shared atlas reference at page {index}"));
+                    return false;
+                }
+                metadata.push(WorldPageMeta::take_from_page(&mut page));
+                if let Some(compressed) = &page.compressed_atlas {
+                    atlas_compressed_bytes += compressed.total_bytes;
+                    match compressed.format {
+                        crate::scenery_bc::AtlasFormat::Bc1 => atlas_bc1_pages += 1,
+                        crate::scenery_bc::AtlasFormat::Bc3 => atlas_bc3_pages += 1,
+                    }
+                } else if !page.atlas.is_empty() {
+                    atlas_fallback_bytes += atlas_mip_bytes(page.used_height);
+                }
+                if !send_message(tx, Message::Page(page), "cached page upload") {
+                    receiver_closed = true;
+                    return false;
+                }
+                true
+            });
+            match stream_outcome {
+                Some(Ok(())) => {
+                    if receiver_closed {
+                        return Ok(());
+                    }
+                    if let Some(reason) = invalid_reason {
+                        eprintln!("Whole-world cache rejected: {reason}");
+                        reader.invalidate();
+                        if !send_message(tx, Message::CacheInvalid, "cache invalidation") {
+                            return Ok(());
+                        }
+                        valid = false;
+                    }
+                }
+                Some(Err(error)) => {
+                    eprintln!("Whole-world cache rejected during streaming read: {error}");
+                    reader.invalidate();
+                    if !send_message(tx, Message::CacheInvalid, "cache invalidation") {
+                        return Ok(());
+                    }
+                    valid = false;
+                }
+                None => {
+                    for index in 0..total_pages {
+                        match reader.read_page(index) {
+                            Ok(mut page) => {
+                                if page.shared_atlas.is_some_and(|source| source >= index) {
+                                    eprintln!("Whole-world cache rejected: forward/shared atlas reference at page {index}");
+                                    reader.invalidate();
+                                    if !send_message(
+                                        tx,
+                                        Message::CacheInvalid,
+                                        "cache invalidation",
+                                    ) {
+                                        return Ok(());
+                                    }
+                                    valid = false;
+                                    break;
+                                }
+                                if page.compressed_atlas.is_none() && !page.atlas.is_empty() {
+                                    if let Err(error) = page.prepare_compressed_atlas() {
+                                        eprintln!("Cached whole-world atlas BC compression unavailable; using RGBA8: {error}");
+                                    }
+                                }
+                                if page.rt_triangles.is_none() && !page.atlas.is_empty() {
+                                    page.prepare_rt_triangles();
+                                }
+                                page.prepare_narrow_indices();
+                                metadata.push(WorldPageMeta::take_from_page(&mut page));
+                                if let Some(compressed) = &page.compressed_atlas {
+                                    atlas_compressed_bytes += compressed.total_bytes;
+                                    match compressed.format {
+                                        crate::scenery_bc::AtlasFormat::Bc1 => atlas_bc1_pages += 1,
+                                        crate::scenery_bc::AtlasFormat::Bc3 => atlas_bc3_pages += 1,
+                                    }
+                                } else if !page.atlas.is_empty() {
+                                    atlas_fallback_bytes += atlas_mip_bytes(page.used_height);
+                                }
+                                if !send_message(tx, Message::Page(page), "cached page upload") {
+                                    return Ok(());
+                                }
+                            }
+                            Err(error) => {
+                                eprintln!("Whole-world cache rejected at page {index}: {error}");
                                 reader.invalidate();
                                 if !send_message(tx, Message::CacheInvalid, "cache invalidation") {
                                     return Ok(());
@@ -1691,57 +1873,7 @@ fn run(
                                 valid = false;
                                 break;
                             }
-                            batch.push(page);
                         }
-                        Err(error) => {
-                            eprintln!("Whole-world cache rejected at page {index}: {error}");
-                            reader.invalidate();
-                            if !send_message(tx, Message::CacheInvalid, "cache invalidation") {
-                                return Ok(());
-                            }
-                            valid = false;
-                            break;
-                        }
-                    }
-                }
-                if !valid {
-                    break;
-                }
-                next_index = batch_end;
-                // Prepare BC atlas fallback and Raywatcher RT triangles in
-                // parallel across CPU cores so the render thread only uploads.
-                if batch.len() > 1 {
-                    std::thread::scope(|scope| {
-                        for page in &mut batch {
-                            scope.spawn(move || {
-                                if let Err(error) = page.prepare_compressed_atlas() {
-                                    eprintln!("Cached whole-world atlas BC compression unavailable; using RGBA8: {error}");
-                                }
-                                page.prepare_rt_triangles();
-                            });
-                        }
-                    });
-                } else if let Some(page) = batch.first_mut() {
-                    if let Err(error) = page.prepare_compressed_atlas() {
-                        eprintln!("Cached whole-world atlas BC compression unavailable; using RGBA8: {error}");
-                    }
-                    page.prepare_rt_triangles();
-                }
-                for mut page in batch {
-                    metadata.push(WorldPageMeta::from_page(&page));
-                    if let Some(compressed) = &page.compressed_atlas {
-                        atlas_compressed_bytes += compressed.total_bytes;
-                        match compressed.format {
-                            crate::scenery_bc::AtlasFormat::Bc1 => atlas_bc1_pages += 1,
-                            crate::scenery_bc::AtlasFormat::Bc3 => atlas_bc3_pages += 1,
-                        }
-                    } else if !page.atlas.is_empty() {
-                        atlas_fallback_bytes += atlas_mip_bytes(page.used_height);
-                    }
-                    page.placements = Vec::new();
-                    page.bounds = Vec::new();
-                    if !send_message(tx, Message::Page(page), "cached page upload") {
-                        return Ok(());
                     }
                 }
             }
@@ -1840,99 +1972,84 @@ fn run(
         rgba: vec![160, 160, 160, 255],
     };
     let batch_size = if crate::objects::unbounded_textures() {
-        64
+        256
     } else {
-        24
+        128
     };
-    for start in (first..limit).step_by(batch_size) {
-        if cancel.load(Ordering::Relaxed) {
-            return Ok(());
-        }
-        let end = (start + batch_size).min(limit);
-        let ids = &order[start..end];
-        objects.load_ids(ids)?;
-        for &id in ids {
-            if cancel.load(Ordering::Relaxed) {
-                return Ok(());
-            }
-            let Some(model) = objects.get(id) else {
-                names_not_resolved += 1;
-                continue;
-            };
-            let mut model_emitted_mesh = false;
-            // EC-BSD record +36 low bytes, recovered at 0x489f0b/0x489f12.
-            // Keep the flags with every index range so a hidden placement is
-            // never submitted just because its page is resident.
-            let visibility = Visibility::from_extra(objects.ornaments[id].extra);
-            let mut model_mesh_signatures = Vec::new();
-            let z = basis(model.direction);
-            let y = basis(model.up);
-            let x = y.cross(z).normalize_or_zero();
-            for (mesh_index, mesh) in model.meshes.iter().enumerate() {
-                if mesh.texture_lossy_gbk || mesh.name_lossy_gbk {
-                    lossy_gbk_names += 1;
+    // Ordered parallel finalizer pool: moves mip generation (Builder::page),
+    // BC1/BC3 compression, and RT triangle extraction completely off the main
+    // PCK-read/atlas-pack thread while strictly preserving page emission order
+    // for shared_atlas indices.
+    let finalizer_workers = std::thread::available_parallelism()
+        .map(|n| n.get().saturating_sub(1).clamp(1, 16))
+        .unwrap_or(1);
+    let (job_tx, job_rx) = std::sync::mpsc::sync_channel::<(usize, Builder, usize)>(
+        finalizer_workers.saturating_mul(2),
+    );
+    let job_rx = std::sync::Arc::new(std::sync::Mutex::new(job_rx));
+    let cache_enabled = cache.is_some();
+    // Bound output channel to `finalizer_workers` to cap peak memory held in
+    // the emitter's reorder BTreeMap when a slow page stalls `next_seq`.
+    let (done_tx, done_rx) =
+        std::sync::mpsc::sync_channel::<(usize, Page, Option<Vec<u8>>)>(finalizer_workers);
+    let pipeline_result: Result<_, String> = std::thread::scope(|scope| {
+        let mut worker_handles = Vec::with_capacity(finalizer_workers);
+        for _ in 0..finalizer_workers {
+            let rx = std::sync::Arc::clone(&job_rx);
+            let out_tx = done_tx.clone();
+            worker_handles.push(scope.spawn(move || loop {
+                let job = match rx.lock() {
+                    Ok(guard) => guard.recv(),
+                    Err(_) => break,
+                };
+                let Ok((seq, builder, processed)) = job else {
+                    break;
+                };
+                let (mut page, bc_result) = with_serial_mip_gen(|| {
+                    let mut page = builder.page(processed);
+                    let bc_result =
+                        crate::scenery_bc::with_serial_encode(|| page.prepare_compressed_atlas());
+                    (page, bc_result)
+                });
+                if let Err(error) = bc_result {
+                    eprintln!("Whole-world atlas BC compression unavailable; using RGBA8: {error}");
                 }
-                if crate::bmd::colour_log_enabled() {
-                    crate::diag!(
-                        SceneOrnaments,
-                        "{}",
-                        mesh.colour_log_line(&objects.ornaments[id].path, mesh_index)
-                    );
-                }
-                // Stage, culling and alpha state come from the single recovered
-                // table, not from per-asset guesses.
-                let mut kind = match crate::bmd_baked::classify(
-                    mesh.version,
-                    !mesh.texture.trim().is_empty(),
-                    mesh.material.as_ref().is_some_and(|m| m.two_sided),
-                ) {
-                    Ok(state) => state.kind,
-                    Err(e) => {
-                        // Refuse this mesh by version and keep loading the rest
-                        // of the world's buildings instead of aborting the
-                        // entire preload on a single v2/v3 mesh.
-                        refused_mesh_messages
-                            .push(format!("unsupported baked mesh {}: {e}", mesh.name));
-                        continue;
+                page.prepare_rt_triangles();
+                page.prepare_narrow_indices();
+                // Move Zstd compression + SHA-256 record framing onto the parallel
+                // worker pool so the ordered emitter thread only writes bytes.
+                let encoded = if cache_enabled {
+                    match crate::world_page_cache::encode_page_record(&page) {
+                        Ok(bytes) => Some(bytes),
+                        Err(error) => {
+                            eprintln!("Whole-world cache pre-encode failed: {error}");
+                            None
+                        }
                     }
-                };
-                model_emitted_mesh = true;
-                if geometry_survey {
-                    let signature = mesh_geometry_signature(mesh);
-                    let entry = mesh_reuse.entry(signature).or_insert((
-                        0,
-                        mesh.vertices.len(),
-                        mesh.indices.len(),
-                    ));
-                    entry.0 += 1;
-                    model_mesh_signatures.push(signature);
-                }
-                if crate::objects::SdrUvAnim::from_texture_path(&mesh.texture)
-                    .is_some_and(|a| a.tc_scroll[1] < 0.0)
-                {
-                    kind += 0.02;
-                }
-                // Content-keyed slot sharing (P3.08 cross-name dedup):
-                // references with identical pixels collapse onto one atlas
-                // slot regardless of how many names point at them.
-                let key = objects
-                    .texture_key(&mesh.texture)
-                    .map(TextureKey::Content)
-                    .unwrap_or(TextureKey::Missing);
-                let tex = if let Some(t) = objects.texture(&mesh.texture) {
-                    t
                 } else {
-                    skipped += 1;
-                    &fallback
+                    None
                 };
-                if page.vertices.len() + mesh.vertices.len() > max_vertices
-                    && !page.indices.is_empty()
-                {
-                    let finished = std::mem::replace(&mut page, Builder::new());
-                    atlas_pages += 1;
-                    atlas_bytes += atlas_mip_bytes(finished.used_height);
-                    remember_atlas(&finished, pages, &mut shared_slots);
-                    pages += 1;
+                if out_tx.send((seq, page, encoded)).is_err() {
+                    break;
+                }
+            }));
+        }
+        drop(done_tx);
+        let emitter = scope.spawn(move || {
+            let mut cache = cache;
+            let mut world_metadata = world_metadata;
+            let mut atlas_compressed_bytes = atlas_compressed_bytes;
+            let mut atlas_fallback_bytes = atlas_fallback_bytes;
+            let mut atlas_bc1_pages = atlas_bc1_pages;
+            let mut atlas_bc3_pages = atlas_bc3_pages;
+            let mut pending: std::collections::BTreeMap<usize, (Page, Option<Vec<u8>>)> =
+                std::collections::BTreeMap::new();
+            let mut next_seq = 0usize;
+            let mut ok = true;
+            for (seq, page, encoded) in done_rx {
+                pending.insert(seq, (page, encoded));
+                while let Some((ready_page, ready_encoded)) = pending.remove(&next_seq) {
+                    next_seq += 1;
                     if !emit_page(
                         tx,
                         &mut cache,
@@ -1941,149 +2058,299 @@ fn run(
                         &mut atlas_fallback_bytes,
                         &mut atlas_bc1_pages,
                         &mut atlas_bc3_pages,
-                        finished.page(id),
+                        ready_page,
+                        ready_encoded,
                     ) {
-                        return Ok(());
+                        ok = false;
+                        break;
                     }
                 }
-                let (page, slot) = if let Some(shared) = shared_slots.get(&key).copied() {
-                    // The atlas pixels already live on the earlier source page;
-                    // this placement adds geometry but no second atlas tile.
-                    tile_dedup_stats.duplicate_tiles += 1;
-                    tile_dedup_stats.rgba_mip_bytes_saved = tile_dedup_stats
-                        .rgba_mip_bytes_saved
-                        .saturating_add(atlas_tile_mip_bytes(shared.slot.w, shared.slot.h));
-                    let target = shared_geometry
-                        .entry(shared.source)
-                        .or_insert_with(|| Builder::shared(shared.source, shared.height));
-                    if target.vertices.len() + mesh.vertices.len() > max_vertices
-                        && !target.indices.is_empty()
-                    {
-                        let ready = std::mem::replace(
-                            target,
-                            Builder::shared(shared.source, shared.height),
-                        );
-                        pages += 1;
-                        if !emit_page(
-                            tx,
-                            &mut cache,
-                            &mut world_metadata,
-                            &mut atlas_compressed_bytes,
-                            &mut atlas_fallback_bytes,
-                            &mut atlas_bc1_pages,
-                            &mut atlas_bc3_pages,
-                            ready.page(id),
-                        ) {
-                            return Ok(());
-                        }
+                if !ok {
+                    break;
+                }
+            }
+            (
+                cache,
+                world_metadata,
+                atlas_compressed_bytes,
+                atlas_fallback_bytes,
+                atlas_bc1_pages,
+                atlas_bc3_pages,
+                ok,
+            )
+        });
+        let mut next_job_seq = 0usize;
+        let mut enqueue = |builder: Builder, processed: usize| -> bool {
+            let seq = next_job_seq;
+            next_job_seq += 1;
+            job_tx.send((seq, builder, processed)).is_ok()
+        };
+        let mut build_cancelled = false;
+        let mut build_err: Option<String> = None;
+        for start in (first..limit).step_by(batch_size) {
+            if cancel.load(Ordering::Relaxed) {
+                build_cancelled = true;
+                break;
+            }
+            let end = (start + batch_size).min(limit);
+            let ids = &order[start..end];
+            if end < limit {
+                let next_end = (end + batch_size).min(limit);
+                objects.queue_prefetch_bmd_batch(&order[end..next_end]);
+            }
+            if let Err(err) = objects.load_ids(ids) {
+                build_err = Some(err);
+                break;
+            }
+            for &id in ids {
+                if cancel.load(Ordering::Relaxed) {
+                    build_cancelled = true;
+                    break;
+                }
+                let Some(model) = objects.get(id) else {
+                    names_not_resolved += 1;
+                    continue;
+                };
+                let mut model_emitted_mesh = false;
+                // EC-BSD record +36 low bytes, recovered at 0x489f0b/0x489f12.
+                // Keep the flags with every index range so a hidden placement is
+                // never submitted just because its page is resident.
+                let visibility = Visibility::from_extra(objects.ornaments[id].extra);
+                let mut model_mesh_signatures = Vec::new();
+                let z = basis(model.direction);
+                let y = basis(model.up);
+                let x = y.cross(z).normalize_or_zero();
+                for (mesh_index, mesh) in model.meshes.iter().enumerate() {
+                    if mesh.texture_lossy_gbk || mesh.name_lossy_gbk {
+                        lossy_gbk_names += 1;
                     }
-                    (target, shared.slot)
-                } else {
-                    let (slot, turned) =
-                        allocate_slot_impl(&mut page, key, tex, Some(&mut tile_dedup_stats))?;
-                    if let Some(finished) = turned {
+                    if crate::bmd::colour_log_enabled() {
+                        crate::diag!(
+                            SceneOrnaments,
+                            "{}",
+                            mesh.colour_log_line(&objects.ornaments[id].path, mesh_index)
+                        );
+                    }
+                    // Stage, culling and alpha state come from the single recovered
+                    // table, not from per-asset guesses.
+                    let mut kind = match crate::bmd_baked::classify(
+                        mesh.version,
+                        !mesh.texture.trim().is_empty(),
+                        mesh.material.as_ref().is_some_and(|m| m.two_sided),
+                    ) {
+                        Ok(state) => state.kind,
+                        Err(e) => {
+                            // Refuse this mesh by version and keep loading the rest
+                            // of the world's buildings instead of aborting the
+                            // entire preload on a single v2/v3 mesh.
+                            refused_mesh_messages
+                                .push(format!("unsupported baked mesh {}: {e}", mesh.name));
+                            continue;
+                        }
+                    };
+                    model_emitted_mesh = true;
+                    if geometry_survey {
+                        let signature = mesh_geometry_signature(mesh);
+                        let entry = mesh_reuse.entry(signature).or_insert((
+                            0,
+                            mesh.vertices.len(),
+                            mesh.indices.len(),
+                        ));
+                        entry.0 += 1;
+                        model_mesh_signatures.push(signature);
+                    }
+                    if crate::objects::SdrUvAnim::from_texture_path(&mesh.texture)
+                        .is_some_and(|a| a.tc_scroll[1] < 0.0)
+                    {
+                        kind += 0.02;
+                    }
+                    // Content-keyed slot sharing (P3.08 cross-name dedup):
+                    // references with identical pixels collapse onto one atlas
+                    // slot regardless of how many names point at them.
+                    let key = objects
+                        .texture_key(&mesh.texture)
+                        .map(TextureKey::Content)
+                        .unwrap_or(TextureKey::Missing);
+                    let tex = if let Some(t) = objects.texture(&mesh.texture) {
+                        t
+                    } else {
+                        skipped += 1;
+                        &fallback
+                    };
+                    if page.vertices.len() + mesh.vertices.len() > max_vertices
+                        && !page.indices.is_empty()
+                    {
+                        let finished = std::mem::replace(&mut page, Builder::new());
                         atlas_pages += 1;
                         atlas_bytes += atlas_mip_bytes(finished.used_height);
                         remember_atlas(&finished, pages, &mut shared_slots);
                         pages += 1;
-                        if !emit_page(
-                            tx,
-                            &mut cache,
-                            &mut world_metadata,
-                            &mut atlas_compressed_bytes,
-                            &mut atlas_fallback_bytes,
-                            &mut atlas_bc1_pages,
-                            &mut atlas_bc3_pages,
-                            finished.page(id),
-                        ) {
-                            return Ok(());
+                        if !enqueue(finished, id) {
+                            build_cancelled = true;
+                            break;
                         }
                     }
-                    (&mut page, slot)
-                };
-                let base = page.vertices.len() as u32;
-                let range_start = page.indices.len() as u32;
-                let ox = slot.x as f32 / SIDE as f32;
-                let oy = slot.y as f32 / SIDE as f32;
-                let sx = slot.w as f32 / SIDE as f32;
-                let sy = slot.h as f32 / SIDE as f32;
-                for v in &mesh.vertices {
-                    let pos = Vec3::from_array(model.position)
-                        + x * (v.position[0] * model.scale[0])
-                        + y * (v.position[1] * model.scale[1])
-                        + z * (v.position[2] * model.scale[2]);
-                    let normal =
-                        (x * v.normal[0] + y * v.normal[1] + z * v.normal[2]).normalize_or_zero();
-                    page.vertices.push(Vertex {
-                        pos: pos.to_array(),
-                        normal: normal.to_array(),
-                        uv: [ox + v.uv[0] * sx, oy + v.uv[1] * sy],
-                        color: [ox, oy, sx, sy],
-                        kind,
-                        diffuse: v.day_diffuse,
-                        night_diffuse: v.night_diffuse,
-                    });
+                    let (page, slot) = if let Some(shared) = shared_slots.get(&key).copied() {
+                        // The atlas pixels already live on the earlier source page;
+                        // this placement adds geometry but no second atlas tile.
+                        tile_dedup_stats.duplicate_tiles += 1;
+                        tile_dedup_stats.rgba_mip_bytes_saved = tile_dedup_stats
+                            .rgba_mip_bytes_saved
+                            .saturating_add(atlas_tile_mip_bytes(shared.slot.w, shared.slot.h));
+                        let target = shared_geometry
+                            .entry(shared.source)
+                            .or_insert_with(|| Builder::shared(shared.source, shared.height));
+                        if target.vertices.len() + mesh.vertices.len() > max_vertices
+                            && !target.indices.is_empty()
+                        {
+                            let ready = std::mem::replace(
+                                target,
+                                Builder::shared(shared.source, shared.height),
+                            );
+                            pages += 1;
+                            if !enqueue(ready, id) {
+                                build_cancelled = true;
+                                break;
+                            }
+                        }
+                        (target, shared.slot)
+                    } else {
+                        let (slot, turned) = match allocate_slot_impl(
+                            &mut page,
+                            key,
+                            tex,
+                            Some(&mut tile_dedup_stats),
+                        ) {
+                            Ok(value) => value,
+                            Err(err) => {
+                                build_err = Some(err);
+                                break;
+                            }
+                        };
+                        if let Some(finished) = turned {
+                            atlas_pages += 1;
+                            atlas_bytes += atlas_mip_bytes(finished.used_height);
+                            remember_atlas(&finished, pages, &mut shared_slots);
+                            pages += 1;
+                            if !enqueue(finished, id) {
+                                build_cancelled = true;
+                                break;
+                            }
+                        }
+                        (&mut page, slot)
+                    };
+                    let base = page.vertices.len() as u32;
+                    let range_start = page.indices.len() as u32;
+                    let ox = slot.x as f32 / SIDE as f32;
+                    let oy = slot.y as f32 / SIDE as f32;
+                    let sx = slot.w as f32 / SIDE as f32;
+                    let sy = slot.h as f32 / SIDE as f32;
+                    for v in &mesh.vertices {
+                        let pos = Vec3::from_array(model.position)
+                            + x * (v.position[0] * model.scale[0])
+                            + y * (v.position[1] * model.scale[1])
+                            + z * (v.position[2] * model.scale[2]);
+                        let normal = (x * v.normal[0] + y * v.normal[1] + z * v.normal[2])
+                            .normalize_or_zero();
+                        page.vertices.push(Vertex {
+                            pos: pos.to_array(),
+                            normal: normal.to_array(),
+                            uv: [ox + v.uv[0] * sx, oy + v.uv[1] * sy],
+                            color: [ox, oy, sx, sy],
+                            kind,
+                            diffuse: v.day_diffuse,
+                            night_diffuse: v.night_diffuse,
+                        });
+                    }
+                    page.indices
+                        .extend(mesh.indices.iter().map(|&n| base + n as u32));
+                    let range_end = page.indices.len() as u32;
+                    if range_end > range_start {
+                        page.placements.push(PlacementRange {
+                            start: range_start,
+                            end: range_end,
+                            export_id: objects.ornaments[id].export_id,
+                            order: ((id as u64) << 32) | mesh_index as u64,
+                            visibility,
+                        });
+                    }
                 }
-                page.indices
-                    .extend(mesh.indices.iter().map(|&n| base + n as u32));
-                let range_end = page.indices.len() as u32;
-                if range_end > range_start {
-                    page.placements.push(PlacementRange {
-                        start: range_start,
-                        end: range_end,
-                        export_id: objects.ornaments[id].export_id,
-                        order: ((id as u64) << 32) | mesh_index as u64,
-                        visibility,
-                    });
+                if model_emitted_mesh {
+                    drawn_placements += 1;
+                    if geometry_survey {
+                        *model_reuse
+                            .entry(model_geometry_signature(&model_mesh_signatures))
+                            .or_insert(0) += 1;
+                    }
                 }
             }
-            if model_emitted_mesh {
-                drawn_placements += 1;
-                if geometry_survey {
-                    *model_reuse
-                        .entry(model_geometry_signature(&model_mesh_signatures))
-                        .or_insert(0) += 1;
+            if build_cancelled || build_err.is_some() {
+                break;
+            }
+            // A batch holds at most 32 placements' reused-atlas geometry; unlike
+            // keeping every atlas builder alive this never retains world pixels.
+            let mut ready: Vec<_> = shared_geometry.drain().collect();
+            ready.sort_by_key(|(source, _)| *source);
+            for (_, builder) in ready {
+                if !builder.indices.is_empty() {
+                    pages += 1;
+                    if !enqueue(builder, end) {
+                        build_cancelled = true;
+                        break;
+                    }
                 }
             }
-        }
-        // A batch holds at most 32 placements' reused-atlas geometry; unlike
-        // keeping every atlas builder alive this never retains world pixels.
-        let mut ready: Vec<_> = shared_geometry.drain().collect();
-        ready.sort_by_key(|(source, _)| *source);
-        for (_, builder) in ready {
-            if !builder.indices.is_empty() {
-                pages += 1;
-                if !emit_page(
-                    tx,
-                    &mut cache,
-                    &mut world_metadata,
-                    &mut atlas_compressed_bytes,
-                    &mut atlas_fallback_bytes,
-                    &mut atlas_bc1_pages,
-                    &mut atlas_bc3_pages,
-                    builder.page(end),
-                ) {
-                    return Ok(());
-                }
+            if build_cancelled {
+                break;
             }
         }
-    }
-    if !page.indices.is_empty() {
-        atlas_pages += 1;
-        atlas_bytes += atlas_mip_bytes(page.used_height);
-        pages += 1;
-        if !emit_page(
-            tx,
-            &mut cache,
-            &mut world_metadata,
-            &mut atlas_compressed_bytes,
-            &mut atlas_fallback_bytes,
-            &mut atlas_bc1_pages,
-            &mut atlas_bc3_pages,
-            page.page(limit),
-        ) {
-            return Ok(());
+        if !build_cancelled && build_err.is_none() && !page.indices.is_empty() {
+            atlas_pages += 1;
+            atlas_bytes += atlas_mip_bytes(page.used_height);
+            pages += 1;
+            if !enqueue(page, limit) {
+                build_cancelled = true;
+            }
         }
+        drop(job_tx);
+        for handle in worker_handles {
+            if handle.join().is_err() {
+                build_err.get_or_insert_with(|| "world page finalizer worker panicked".into());
+            }
+        }
+        let (
+            cache,
+            world_metadata,
+            atlas_compressed_bytes,
+            atlas_fallback_bytes,
+            atlas_bc1_pages,
+            atlas_bc3_pages,
+            ok,
+        ) = emitter.join().expect("world page emitter thread");
+        if let Some(err) = build_err {
+            return Err(err);
+        }
+        Ok((
+            cache,
+            world_metadata,
+            atlas_compressed_bytes,
+            atlas_fallback_bytes,
+            atlas_bc1_pages,
+            atlas_bc3_pages,
+            !build_cancelled && ok,
+        ))
+    });
+    let (
+        mut cache,
+        world_metadata,
+        atlas_compressed_bytes,
+        atlas_fallback_bytes,
+        atlas_bc1_pages,
+        atlas_bc3_pages,
+        pipeline_ok,
+    ) = pipeline_result?;
+    if !pipeline_ok {
+        return Ok(());
     }
     log_atlas_tile_dedup(&tile_dedup_stats, false);
     log_page_bc_summary(atlas_bc1_pages, atlas_bc3_pages);
@@ -2666,11 +2933,11 @@ struct WorldPageMeta {
     page_has_sdr: bool,
 }
 impl WorldPageMeta {
-    fn from_page(page: &Page) -> Self {
+    fn take_from_page(page: &mut Page) -> Self {
         Self {
             count: page.indices.len() as u32,
-            placements: page.placements.clone(),
-            bounds: page.bounds.clone(),
+            placements: std::mem::take(&mut page.placements),
+            bounds: std::mem::take(&mut page.bounds),
             page_min: page.page_min,
             page_max: page.page_max,
             page_has_sdr: page.page_has_sdr,
@@ -2687,6 +2954,22 @@ impl WorldPageMeta {
         }
     }
 }
+
+/// Optional host-registered GPU compute BC1/BC3 uploader backed by
+/// `src/scenery_bc_gpu.rs`. Registered by `src/gpu.rs` so standalone check
+/// binaries compiling `world_objects.rs` need no extra shader modules.
+pub type GpuBcUploadFn = fn(
+    &wgpu::Device,
+    &wgpu::Queue,
+    &[(u32, u32, &[u8])],
+    bool,
+    &wgpu::Texture,
+) -> Result<(), String>;
+static GPU_BC_UPLOADER: std::sync::OnceLock<GpuBcUploadFn> = std::sync::OnceLock::new();
+pub fn set_gpu_bc_uploader(f: GpuBcUploadFn) {
+    let _ = GPU_BC_UPLOADER.set(f);
+}
+
 impl GpuPage {
     fn into_reusable_atlas(self) -> Option<ReusableAtlas> {
         let Self {
@@ -2785,7 +3068,7 @@ impl GpuPage {
         sampler: &wgpu::Sampler,
         normal: &wgpu::Buffer,
         reflected: &wgpu::Buffer,
-        page: Page,
+        mut page: Page,
         mut pool: Option<&mut AtlasPagePool>,
     ) -> Self {
         assert!(
@@ -2797,9 +3080,27 @@ impl GpuPage {
                 .features()
                 .contains(wgpu::Features::TEXTURE_COMPRESSION_BC)
         });
+        let can_gpu_bc = compressed.is_none()
+            && GPU_BC_UPLOADER.get().is_some()
+            && device
+                .features()
+                .contains(wgpu::Features::TEXTURE_COMPRESSION_BC)
+            && page.used_height >= 4
+            && page.mips.len() == 7
+            && page.atlas.len() >= SIDE * page.used_height * 4;
+        let gpu_bc_has_alpha = if can_gpu_bc {
+            page.atlas[3..SIDE * page.used_height * 4]
+                .iter()
+                .step_by(4)
+                .any(|&a| a < 250)
+        } else {
+            false
+        };
         let atlas_format = match compressed.map(|atlas| atlas.format) {
             Some(crate::scenery_bc::AtlasFormat::Bc1) => wgpu::TextureFormat::Bc1RgbaUnorm,
             Some(crate::scenery_bc::AtlasFormat::Bc3) => wgpu::TextureFormat::Bc3RgbaUnorm,
+            None if can_gpu_bc && gpu_bc_has_alpha => wgpu::TextureFormat::Bc3RgbaUnorm,
+            None if can_gpu_bc => wgpu::TextureFormat::Bc1RgbaUnorm,
             None => wgpu::TextureFormat::Rgba8Unorm,
         };
         let reused = pool
@@ -2855,6 +3156,21 @@ impl GpuPage {
                         depth_or_array_layers: 1,
                     },
                 );
+            }
+        } else if can_gpu_bc {
+            let mut levels: Vec<(u32, u32, &[u8])> = Vec::with_capacity(8);
+            let mut w = SIDE as u32;
+            let mut h = page.used_height as u32;
+            levels.push((w, h, &page.atlas[..SIDE * page.used_height * 4]));
+            for mip in &page.mips {
+                w = (w / 2).max(1);
+                h = (h / 2).max(1);
+                levels.push((w, h, mip.as_slice()));
+            }
+            if let Some(uploader) = GPU_BC_UPLOADER.get() {
+                if let Err(err) = uploader(device, queue, &levels, gpu_bc_has_alpha, &image) {
+                    eprintln!("[world_objects] GPU BC encode failed ({err})");
+                }
             }
         } else {
             let mut width = SIDE;
@@ -2924,7 +3240,7 @@ impl GpuPage {
         // shared-atlas RT texture & 7x7 alpha cutout extraction. Only ~22 base atlases
         // exist across the whole world, so mip 2 keeps foliage cutouts razor-sharp
         // instead of smearing transparent leaf margins into solid quads at mip 4.
-        let atlas_thumb: AtlasThumb = if let Some(mip2) = page.mips.get(1) {
+        let atlas_thumb: AtlasThumb = if let Some(mip2) = page.mips.get_mut(1) {
             let saved = page.atlas.len().saturating_sub(mip2.len());
             eprintln!(
                 "[MEM] thumb saved {:.1} MiB (mip-2 atlas thumbnail)",
@@ -2933,7 +3249,7 @@ impl GpuPage {
             Arc::new((
                 (SIDE / 4).max(1),
                 (page.used_height / 4).max(1),
-                mip2.clone(),
+                std::mem::take(mip2),
             ))
         } else {
             // The RT cutout extractor still needs the authored atlas. Move it only
@@ -3053,9 +3369,12 @@ impl GpuPage {
         let index_format = page_index_format(page.vertices.len());
         let (index, index_bytes_saved) = match index_format {
             wgpu::IndexFormat::Uint16 => {
-                // The page vertex count proves every source index fits u16.
-                // Keep CPU indices u32 for RT extraction and world metadata.
-                let narrow: Vec<u16> = page.indices.iter().map(|&index| index as u16).collect();
+                // Prefer indices pre-narrowed by the background worker so the
+                // render thread uploads directly without a conversion loop.
+                let narrow: Vec<u16> = page
+                    .narrow_indices
+                    .take()
+                    .unwrap_or_else(|| page.indices.iter().map(|&index| index as u16).collect());
                 (
                     device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                         label: Some("whole-world object indices (u16)"),
@@ -4582,6 +4901,7 @@ mod page_tests {
             page_max: [f32::NEG_INFINITY; 3],
             page_has_sdr: false,
             rt_triangles: None,
+            narrow_indices: None,
         }
         .finish();
         assert_eq!(page.mips.len(), 7);
@@ -4612,6 +4932,7 @@ mod page_tests {
             page_max: [f32::NEG_INFINITY; 3],
             page_has_sdr: false,
             rt_triangles: None,
+            narrow_indices: None,
         }
         .finish();
         assert_eq!(page.atlas.len(), SIDE * rows * 4);
@@ -4645,6 +4966,7 @@ mod page_tests {
             page_max: [f32::NEG_INFINITY; 3],
             page_has_sdr: false,
             rt_triangles: None,
+            narrow_indices: None,
         }
         .finish();
         assert_eq!(page.atlas.len(), SIDE * rows * 4);
