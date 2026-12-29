@@ -550,12 +550,31 @@ mod imp {
                 && desc.AdapterLuid.HighPart == target.HighPart
             {
                 let mut version = 0i64;
-                let version_hr = (*adapter).CheckInterfaceSupport(
+                let mut version_hr = (*adapter).CheckInterfaceSupport(
                     &IID_ID3D12_DEVICE_FOR_DRIVER_VERSION,
                     &mut version as *mut i64 as *mut _,
                 );
+                if version_hr < 0 || version <= 0 {
+                    // IDXGIAdapter::CheckInterfaceSupport is documented for
+                    // IDXGIDevice; many drivers reject ID3D12Device here.
+                    const IID_IDXGI_DEVICE: GUID = GUID {
+                        Data1: 0x54ec_77fa,
+                        Data2: 0x1377,
+                        Data3: 0x44e6,
+                        Data4: [0x8c, 0x32, 0x88, 0xfd, 0x5f, 0x44, 0xc8, 0x4c],
+                    };
+                    version = 0;
+                    version_hr = (*adapter).CheckInterfaceSupport(
+                        &IID_IDXGI_DEVICE,
+                        &mut version as *mut i64 as *mut _,
+                    );
+                }
                 if version_hr >= 0 && version > 0 {
                     found = Some(version as u64);
+                } else {
+                    pipeline_cache_diag!(
+                        "[Raywatcher] IDXGIAdapter::CheckInterfaceSupport returned 0x{version_hr:08x} (version={version})"
+                    );
                 }
                 com_release(adapter as *mut c_void);
                 break;
@@ -1382,6 +1401,10 @@ mod imp {
             let mut reusable_scratch: Option<(u64, RawBuffer)> = None;
             let mut reusable_instance_desc: Option<RawBuffer> = None;
             let scene_build_started = std::time::Instant::now();
+            pipeline_cache_diag!(
+                "[Raywatcher] DXR build_scene starting ({} triangles)",
+                scene.triangles.len()
+            );
             let (dxr_scene, staging, build_fence, compacted_source) = Self::build_scene(
                 dev_ptr,
                 device5_guard.0,
@@ -1392,6 +1415,9 @@ mod imp {
                 &mut reusable_instance_desc,
             )?;
             let scene_build_ms = scene_build_started.elapsed().as_millis();
+            pipeline_cache_diag!(
+                "[Raywatcher] DXR build_scene completed in {scene_build_ms}ms (fence={build_fence})"
+            );
             let mut retired_buffers = vec![(build_fence, staging)];
             if let Some((copy_fence, source)) = compacted_source {
                 retired_buffers.push((copy_fence, vec![source]));
@@ -1463,7 +1489,7 @@ mod imp {
             };
             tracer.write_scene_descriptors();
             tracer.write_target_descriptors();
-            eprintln!(
+            pipeline_cache_diag!(
                 "[Raywatcher] DXR init profile: pipeline={}ms, scene+AS={}ms ({} triangles), targets/cache={}ms, total={}ms",
                 pipeline_ms,
                 scene_build_ms,
@@ -1720,10 +1746,20 @@ mod imp {
 
             let mut hr = 0;
             if pso.is_null() {
+                let pso_compile_started = std::time::Instant::now();
+                pipeline_cache_diag!(
+                    "[Raywatcher] DXR CreateComputePipelineState starting (dxil={} bytes, cached_blob={})",
+                    DXR_TRACE_DXIL.len(),
+                    pso_desc.CachedPSO.CachedBlobSizeInBytes
+                );
                 hr = (*dev_ptr).CreateComputePipelineState(
                     &pso_desc,
                     &IID_ID3D12_PIPELINE_STATE,
                     &mut pso as *mut *mut d12::ID3D12PipelineState as *mut *mut c_void,
+                );
+                pipeline_cache_diag!(
+                    "[Raywatcher] DXR CreateComputePipelineState returned 0x{hr:08x} in {}ms",
+                    pso_compile_started.elapsed().as_millis()
                 );
                 if (hr < 0 || pso.is_null()) && cached_pso.is_some() {
                     // Cached blobs can become stale after a driver update. Discard
@@ -2349,7 +2385,16 @@ mod imp {
                 com_release(size_list4);
                 ring.retire(size_slot, raw_queue, "DXR-BLAS-size")?;
                 let size_fence = ring.current_fence();
+                pipeline_cache_diag!(
+                    "[Raywatcher] DXR BLAS size query submitted (fence={size_fence}); waiting for GPU idle"
+                );
+                let wait_started = std::time::Instant::now();
                 ring.wait_idle();
+                pipeline_cache_diag!(
+                    "[Raywatcher] DXR BLAS size query wait returned in {}ms (completed={})",
+                    wait_started.elapsed().as_millis(),
+                    ring.completed_fence()
+                );
                 if ring.completed_fence() < size_fence {
                     return Err(
                         "DXR compacted-size query did not complete within the fence wait window"
