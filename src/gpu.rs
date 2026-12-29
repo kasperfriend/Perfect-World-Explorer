@@ -8412,6 +8412,12 @@ impl Renderer {
                     present_extent,
                 );
                 if !dlss_rr_ran {
+                    if let Some(queries) = timestamp_queries {
+                        encoder.write_timestamp(
+                            queries,
+                            crate::gpu::GPU_QUERY_RAY_DENOISE_START,
+                        );
+                    }
                     gpu.record_denoise(
                         &self.device,
                         &self.queue,
@@ -8424,7 +8430,14 @@ impl Renderer {
                         settings.volumetrics_active(),
                         unjittered_vp,
                         has_object_motion,
+                        timestamp_queries,
                     );
+                    if let Some(queries) = timestamp_queries {
+                        encoder.write_timestamp(
+                            queries,
+                            crate::gpu::GPU_QUERY_RAY_DENOISE_END,
+                        );
+                    }
                 }
                 let rr_err = gpu.dlss_rr_error().map(str::to_string);
                 self.modules.raywatcher_mut().set_dlss_rr_error(rr_err);
