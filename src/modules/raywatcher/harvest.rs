@@ -877,11 +877,17 @@ impl Harvester {
         &self,
         config: HarvestConfig,
         eye: Vec3,
+        view_forward: Vec3,
         view_distance: f32,
         terrain_generation: u64,
         content_hash: u64,
     ) -> bool {
-        if self.cached.is_none() {
+        let Some((cached_signature, _)) = self.cached.as_ref() else {
+            return true;
+        };
+        // A changed view-facing leaf orientation is a correctness invalidation,
+        // not camera-movement churn. It must bypass the post-build cooldown.
+        if cached_signature.frustum_key != frustum_view_key(view_forward, view_distance) {
             return true;
         }
         let far_bucket = (view_distance / 128.0).round() as u32;
@@ -915,12 +921,19 @@ impl Harvester {
         &self,
         config: HarvestConfig,
         eye: Vec3,
-        _view_forward: Vec3,
+        view_forward: Vec3,
         view_distance: f32,
         terrain_generation: u64,
         content_hash: u64,
     ) -> Option<std::sync::Arc<SceneGeometry>> {
-        if self.needs_frustum_rebuild(config, eye, view_distance, terrain_generation, content_hash)
+        if self.needs_frustum_rebuild(
+            config,
+            eye,
+            view_forward,
+            view_distance,
+            terrain_generation,
+            content_hash,
+        )
         {
             None
         } else {
@@ -1432,7 +1445,14 @@ impl Harvester {
             terrain_generation,
             content_hash,
         );
-        if !self.needs_frustum_rebuild(config, eye, view_distance, terrain_generation, content_hash)
+        if !self.needs_frustum_rebuild(
+            config,
+            eye,
+            view_forward,
+            view_distance,
+            terrain_generation,
+            content_hash,
+        )
         {
             if let Some((_, scene)) = &self.cached {
                 return scene.clone();
@@ -1819,22 +1839,41 @@ pub fn proxy_from_box(centre: Vec3, half: Vec3, matrix: &Mat4, albedo: [f32; 3])
     }
 }
 
+/// Quantise the view that drives SpeedTree billboard-leaf orientation. The
+/// ray scene uses those view-facing leaves as shadow casters, so its cache must
+/// distinguish direction changes even though terrain and placed proxies cover
+/// a full 360-degree area. Two-degree bins bound the stale orientation error
+/// while avoiding rebuilds for sub-pixel mouse noise.
+fn frustum_view_key(view_forward: Vec3, view_distance: f32) -> u64 {
+    let direction = view_forward.normalize_or_zero();
+    let horizontal = direction.x.hypot(direction.z);
+    let yaw_degrees = if horizontal > 1e-5 {
+        direction.z.atan2(direction.x).to_degrees().rem_euclid(360.0)
+    } else {
+        0.0
+    };
+    let pitch_degrees = direction.y.clamp(-1.0, 1.0).asin().to_degrees();
+    let yaw_bin = ((yaw_degrees / 2.0).round() as u64) % 180;
+    let pitch_bin = (((pitch_degrees + 90.0) / 2.0).round() as u64).min(90);
+    let far_bucket = ((view_distance / 128.0).round() as u64) & 0xffff;
+    (1u64 << 63) | far_bucket | (yaw_bin << 16) | (pitch_bin << 25)
+}
+
 fn frustum_signature(
     config: HarvestConfig,
     eye: Vec3,
-    _view_forward: Vec3,
+    view_forward: Vec3,
     view_distance: f32,
     terrain_generation: u64,
     content_hash: u64,
 ) -> Signature {
-    // Snap to 64-unit steps and omit camera yaw/pitch: the harvested BVH/BLAS
-    // covers 360 degrees around the camera out to `view_distance`, so rotating
-    // the camera never triggers a CPU BVH or DXR BLAS rebuild stall, and
-    // buildings behind the camera still cast shadows into the view.
+    // The world BVH covers 360 degrees, but SpeedTree's camera-facing leaf
+    // cards are baked into the RT triangles at harvest time. Preserve the
+    // broad 360-degree world coverage while keying the view-dependent leaf
+    // orientation separately.
     let snap = config.chunk_size.max(256.0);
     let anchor = ((eye.x / snap).round() as i32, (eye.z / snap).round() as i32);
-    let far_bucket = ((view_distance / 128.0).round() as u32) as u64;
-    let frustum_key = (far_bucket & 0xffff) | (1u64 << 63);
+    let frustum_key = frustum_view_key(view_forward, view_distance);
     Signature {
         config,
         anchor,
@@ -3017,12 +3056,13 @@ mod tests {
             &[],
             &[],
         );
-        // Rotating 180 degrees at the same position must be a cache hit so
-        // looking around never triggers a CPU BVH or DXR BLAS rebuild stall.
-        let cached = harvester
+        // Rotating changes the harvested SpeedTree leaf-card orientation even
+        // though the terrain/proxy BVH covers 360 degrees. The old cache must
+        // not be reused for shadows under the new camera-facing geometry.
+        assert!(harvester
             .cached_if_unchanged_frustum(config, eye, Vec3::Z, 1000.0, 1, 42)
-            .expect("rotating the camera must hit the 360-degree BVH cache");
-        assert!(std::sync::Arc::ptr_eq(&first, &cached));
+            .is_none());
+        assert!(harvester.needs_frustum_rebuild(config, eye, Vec3::Z, 1000.0, 1, 42));
     }
 
     #[test]
@@ -3292,6 +3332,7 @@ mod tests {
             !harvester.needs_frustum_rebuild(
                 HarvestConfig::default(),
                 eye_small,
+                forward,
                 view_distance,
                 1,
                 42
@@ -3316,6 +3357,7 @@ mod tests {
             harvester.needs_frustum_rebuild(
                 HarvestConfig::default(),
                 eye_far,
+                forward,
                 view_distance,
                 1,
                 42
@@ -3353,14 +3395,14 @@ mod tests {
         // Simulate a just-completed background build. Camera-only movement is
         // throttled, but streamed content/terrain changes must rebuild now.
         harvester.last_build_finished = Some(std::time::Instant::now());
-        assert!(!harvester.needs_frustum_rebuild(config, eye, 1200.0, 1, 42));
-        assert!(harvester.needs_frustum_rebuild(config, eye, 1200.0, 2, 42));
-        assert!(harvester.needs_frustum_rebuild(config, eye, 1200.0, 1, 43));
+        assert!(!harvester.needs_frustum_rebuild(config, eye, forward, 1200.0, 1, 42));
+        assert!(harvester.needs_frustum_rebuild(config, eye, forward, 1200.0, 2, 42));
+        assert!(harvester.needs_frustum_rebuild(config, eye, forward, 1200.0, 1, 43));
         let changed_config = HarvestConfig {
             radius: config.radius + 1.0,
             ..config
         };
-        assert!(harvester.needs_frustum_rebuild(changed_config, eye, 1200.0, 1, 42));
+        assert!(harvester.needs_frustum_rebuild(changed_config, eye, forward, 1200.0, 1, 42));
     }
 
     #[test]
