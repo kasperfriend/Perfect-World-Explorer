@@ -224,7 +224,7 @@ impl Reader {
         let mut raw_payload = vec![0u8; entry.compressed_size as usize];
         #[cfg(windows)]
         let used_ds = entry.compressed_size as usize >= 16 * 1024
-            && crate::direct_storage::read_range(&self.file, entry.offset, &mut raw_payload);
+            && crate::pck::direct_storage::read_range(&self.file, entry.offset, &mut raw_payload);
         #[cfg(not(windows))]
         let used_ds = false;
         if !used_ds {
@@ -255,6 +255,75 @@ impl Reader {
         Ok(decoded)
     }
 
+    /// Lock-free positioned read for concurrent workers sharing an `Arc<Reader>`.
+    pub fn read_entry_positional(&self, entry: &CookedEntry) -> io::Result<Vec<u8>> {
+        let mut raw_payload = vec![0u8; entry.compressed_size as usize];
+        #[cfg(windows)]
+        let used_ds = entry.compressed_size as usize >= 16 * 1024
+            && crate::pck::direct_storage::read_range(&self.file, entry.offset, &mut raw_payload);
+        #[cfg(not(windows))]
+        let used_ds = false;
+        if !used_ds {
+            read_exact_at_file(&self.file, entry.offset, &mut raw_payload)?;
+        }
+        let decoded = match entry.compression {
+            CompressionKind::None => raw_payload,
+            CompressionKind::Zstd => {
+                zstd::bulk::decompress(&raw_payload, entry.uncompressed_size as usize).map_err(
+                    |e| io::Error::new(io::ErrorKind::InvalidData, format!("zstd decompress: {e}")),
+                )?
+            }
+            CompressionKind::GDeflate => {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "GDeflate entries require the Windows DirectStorage GPU queue",
+                ));
+            }
+        };
+        let actual: [u8; 32] = Sha256::digest(&decoded).into();
+        if actual != entry.sha256 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "cooked entry SHA-256 mismatch",
+            ));
+        }
+        Ok(decoded)
+    }
+
+    /// Submit a batch of cooked entries directly into DX12 buffers via
+    /// DirectStorage 1.4 GPU decompression when the GPU queue is ready.
+    #[cfg(windows)]
+    pub fn read_batch_to_d3d12(
+        &self,
+        entries: &[(CookedEntry, *mut core::ffi::c_void, u64)],
+    ) -> bool {
+        if entries.is_empty() || !crate::pck::direct_storage::gpu_queue_ready() {
+            return false;
+        }
+        let requests: Vec<crate::pck::direct_storage::GpuReadRequest> = entries
+            .iter()
+            .map(
+                |(entry, resource, dst_offset)| crate::pck::direct_storage::GpuReadRequest {
+                    offset: entry.offset,
+                    compressed_size: entry.compressed_size,
+                    uncompressed_size: entry.uncompressed_size,
+                    compression: entry.compression as u32,
+                    d3d12_resource: *resource,
+                    dst_offset: *dst_offset,
+                },
+            )
+            .collect();
+        crate::pck::direct_storage::read_batch_to_d3d12(&self.file, &requests)
+    }
+
+    #[cfg(not(windows))]
+    pub fn read_batch_to_d3d12(
+        &self,
+        _entries: &[(CookedEntry, *mut core::ffi::c_void, u64)],
+    ) -> bool {
+        false
+    }
+
     /// Submit a cooked entry straight into a DX12 `ID3D12Resource*` buffer via
     /// DirectStorage 1.4 GPU decompression when available on Windows.
     #[cfg(windows)]
@@ -265,7 +334,7 @@ impl Reader {
         d3d12_resource: *mut core::ffi::c_void,
         dst_offset: u64,
     ) -> bool {
-        crate::direct_storage::read_to_d3d12_buffer(
+        crate::pck::direct_storage::read_to_d3d12_buffer(
             &self.file,
             entry.offset,
             entry.compressed_size,
@@ -274,6 +343,51 @@ impl Reader {
             d3d12_resource,
             dst_offset,
         )
+    }
+}
+
+fn read_exact_at_file(file: &File, mut offset: u64, mut buf: &mut [u8]) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileExt;
+        while !buf.is_empty() {
+            let n = file.read_at(buf, offset)?;
+            if n == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "unexpected EOF reading cooked archive",
+                ));
+            }
+            offset = offset.saturating_add(n as u64);
+            let (_, rest) = std::mem::take(&mut buf).split_at_mut(n);
+            buf = rest;
+        }
+        Ok(())
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::FileExt;
+        while !buf.is_empty() {
+            let n = file.seek_read(buf, offset)?;
+            if n == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "unexpected EOF reading cooked archive",
+                ));
+            }
+            offset = offset.saturating_add(n as u64);
+            let (_, rest) = std::mem::take(&mut buf).split_at_mut(n);
+            buf = rest;
+        }
+        Ok(())
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (file, offset, buf);
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "positional reads unsupported on this platform",
+        ))
     }
 }
 

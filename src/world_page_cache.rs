@@ -20,7 +20,31 @@ use std::{
 const CACHE_MAGIC: &[u8; 8] = b"PWWPAGE1";
 const PAGE_MAGIC: &[u8; 8] = b"PWWPG001";
 const INDEX_MAGIC: &[u8; 8] = b"PWWIDX01";
-const FORMAT: u64 = 13;
+const FORMAT: u64 = 14;
+
+/// Fast non-cryptographic 256-bit checksum (4 interleaved FNV-1a lanes) for
+/// warm page-cache manifest and index verification on load.
+fn fast_cache_checksum(bytes: &[u8]) -> [u8; 32] {
+    let mut s = [
+        0xcbf2_9ce4_8422_2325u64,
+        0x8422_2325_cbf2_9ce4u64,
+        0x517c_c1b7_2722_0a95u64,
+        0x9e37_79b9_7f4a_7c15u64,
+    ];
+    for (i, chunk) in bytes.chunks(8).enumerate() {
+        let mut word = [0u8; 8];
+        word[..chunk.len()].copy_from_slice(chunk);
+        let v = u64::from_le_bytes(word);
+        let lane = i & 3;
+        s[lane] ^= v;
+        s[lane] = s[lane].wrapping_mul(0x0100_0000_01b3);
+    }
+    let mut out = [0u8; 32];
+    for (i, v) in s.iter().enumerate() {
+        out[i * 8..(i + 1) * 8].copy_from_slice(&v.to_le_bytes());
+    }
+    out
+}
 const MAX_CACHED_PAGES: usize = 100_000;
 const MAX_CACHED_RT_TRIS: usize = 512_000;
 const RT_TRI_BYTES: usize = 72;
@@ -415,14 +439,16 @@ impl Writer {
         // compatible with legacy sequential readers.
         let index_tmp = self.temp.join("pages.idx.tmp");
         let mut index_file = BufWriter::new(File::create(&index_tmp)?);
-        let mut index_hash = Sha256::new();
-        write_hashed(&mut index_file, &mut index_hash, INDEX_MAGIC)?;
-        write_u64(&mut index_file, &mut index_hash, self.offsets.len() as u64)?;
+        let mut index_bytes = Vec::with_capacity(16 + self.offsets.len() * 16 + 32);
+        index_bytes.extend_from_slice(INDEX_MAGIC);
+        index_bytes.extend_from_slice(&(self.offsets.len() as u64).to_le_bytes());
         for &(offset, len) in &self.offsets {
-            write_u64(&mut index_file, &mut index_hash, offset)?;
-            write_u64(&mut index_file, &mut index_hash, len)?;
+            index_bytes.extend_from_slice(&offset.to_le_bytes());
+            index_bytes.extend_from_slice(&len.to_le_bytes());
         }
-        index_file.write_all(&index_hash.finalize())?;
+        let index_digest = fast_cache_checksum(&index_bytes);
+        index_bytes.extend_from_slice(&index_digest);
+        index_file.write_all(&index_bytes)?;
         index_file.flush()?;
         index_file.get_ref().sync_all()?;
         drop(index_file);
@@ -438,7 +464,7 @@ impl Writer {
         bytes.extend_from_slice(&(skipped as u64).to_le_bytes());
         bytes.extend_from_slice(&(atlas_pages as u64).to_le_bytes());
         bytes.extend_from_slice(&(atlas_bytes as u64).to_le_bytes());
-        let digest = Sha256::digest(&bytes);
+        let digest = fast_cache_checksum(&bytes);
         file.write_all(&bytes)?;
         file.write_all(&digest)?;
         file.sync_all()?;
@@ -490,7 +516,7 @@ fn read_page_index(dir: &Path, expected_pages: usize, file_len: u64) -> Option<V
         return None;
     }
     let split = bytes.len() - 32;
-    if Sha256::digest(&bytes[..split]).as_slice() != &bytes[split..] {
+    if fast_cache_checksum(&bytes[..split]).as_slice() != &bytes[split..] {
         return None;
     }
     let count = usize::try_from(u64::from_le_bytes(bytes[8..16].try_into().ok()?)).ok()?;
@@ -577,7 +603,7 @@ impl Reader {
             return reject("manifest magic does not match");
         }
         let split = bytes.len() - 32;
-        if Sha256::digest(&bytes[..split]).as_slice() != &bytes[split..] {
+        if fast_cache_checksum(&bytes[..split]).as_slice() != &bytes[split..] {
             return reject("manifest checksum does not match");
         }
         if &bytes[8..40] != key {

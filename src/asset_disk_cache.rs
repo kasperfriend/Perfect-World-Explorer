@@ -58,7 +58,10 @@ pub struct CachedTexture {
 }
 
 pub fn enabled() -> bool {
-    std::env::var_os("PWE_ASSET_CACHE").is_some_and(|v| v == "1" || v == "true")
+    match std::env::var("PWE_ASSET_CACHE") {
+        Ok(v) => !matches!(v.as_str(), "0" | "false" | "FALSE" | "no" | "NO"),
+        Err(_) => true,
+    }
 }
 
 pub fn cache_root() -> PathBuf {
@@ -215,12 +218,16 @@ impl PackState {
         Ok(())
     }
 
-    fn read_entry(&self, key_hash: [u8; 32], expected_magic: &[u8; 8]) -> Option<Vec<u8>> {
+    fn read_entry(&mut self, key_hash: [u8; 32], expected_magic: &[u8; 8]) -> Option<Vec<u8>> {
         let entry = *self.entries.get(&key_hash)?;
         if (entry.total_len as usize) < HEADER_LEN {
             return None;
         }
-        let mut file = File::open(&self.pack_path).ok()?;
+        if self.pack_file.is_none() {
+            let file = OpenOptions::new().read(true).open(&self.pack_path).ok()?;
+            self.pack_file = Some(file);
+        }
+        let file = self.pack_file.as_mut()?;
         file.seek(SeekFrom::Start(entry.offset)).ok()?;
         let mut header = [0u8; HEADER_LEN];
         file.read_exact(&mut header).ok()?;

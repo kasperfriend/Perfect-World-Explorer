@@ -239,13 +239,34 @@ impl TextureCache {
 }
 
 /// Decoded scenery textures shared between map-specific Objects instances.
+const CACHE_SHARDS: usize = 16;
 const GLOBAL_TEXTURE_CACHE_BUDGET: usize = 384 * 1024 * 1024;
-static GLOBAL_TEXTURE_CACHE: std::sync::OnceLock<std::sync::Mutex<TextureCache>> =
+const GLOBAL_TEXTURE_SHARD_BUDGET: usize = GLOBAL_TEXTURE_CACHE_BUDGET / CACHE_SHARDS;
+
+#[inline]
+fn cache_shard(key: &str) -> usize {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in key.as_bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    (h as usize) & (CACHE_SHARDS - 1)
+}
+
+static GLOBAL_TEXTURE_CACHE: std::sync::OnceLock<[std::sync::Mutex<TextureCache>; CACHE_SHARDS]> =
     std::sync::OnceLock::new();
 
+fn global_texture_shards() -> &'static [std::sync::Mutex<TextureCache>; CACHE_SHARDS] {
+    GLOBAL_TEXTURE_CACHE.get_or_init(|| {
+        std::array::from_fn(|_| {
+            std::sync::Mutex::new(TextureCache::new(GLOBAL_TEXTURE_SHARD_BUDGET))
+        })
+    })
+}
+
 fn global_texture_get(key: &str) -> Option<Arc<Texture>> {
-    let cache = GLOBAL_TEXTURE_CACHE.get()?;
-    let mut cache = cache
+    let shards = GLOBAL_TEXTURE_CACHE.get()?;
+    let mut cache = shards[cache_shard(key)]
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     cache.begin_batch();
@@ -254,9 +275,8 @@ fn global_texture_get(key: &str) -> Option<Arc<Texture>> {
 }
 
 fn global_texture_insert(key: String, texture: Arc<Texture>) {
-    let cache = GLOBAL_TEXTURE_CACHE
-        .get_or_init(|| std::sync::Mutex::new(TextureCache::new(GLOBAL_TEXTURE_CACHE_BUDGET)));
-    let mut cache = cache
+    let shards = global_texture_shards();
+    let mut cache = shards[cache_shard(&key)]
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     cache.begin_batch();
@@ -286,8 +306,22 @@ struct ParsedModelCache {
     bytes: usize,
     clock: u64,
 }
-static PARSED_MODEL_CACHE: std::sync::OnceLock<std::sync::Mutex<ParsedModelCache>> =
+const PARSED_MODEL_SHARD_BUDGET: usize = PARSED_MODEL_CACHE_BUDGET / CACHE_SHARDS;
+static PARSED_MODEL_CACHE: std::sync::OnceLock<[std::sync::Mutex<ParsedModelCache>; CACHE_SHARDS]> =
     std::sync::OnceLock::new();
+
+fn parsed_model_shards() -> &'static [std::sync::Mutex<ParsedModelCache>; CACHE_SHARDS] {
+    PARSED_MODEL_CACHE.get_or_init(|| {
+        std::array::from_fn(|_| {
+            std::sync::Mutex::new(ParsedModelCache {
+                entries: HashMap::new(),
+                lru: BTreeSet::new(),
+                bytes: 0,
+                clock: 0,
+            })
+        })
+    })
+}
 
 fn model_cache_namespace(path: &Path) -> Option<String> {
     let canonical = path.canonicalize().ok()?;
@@ -376,8 +410,8 @@ fn parsed_model_size(model: &bmd::Model) -> usize {
 }
 
 fn parsed_model_cache_get(key: &str) -> Option<Arc<bmd::Model>> {
-    let cache = PARSED_MODEL_CACHE.get()?;
-    let mut cache = cache
+    let shards = PARSED_MODEL_CACHE.get()?;
+    let mut cache = shards[cache_shard(key)]
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     cache.clock = cache.clock.wrapping_add(1);
@@ -399,21 +433,14 @@ fn parsed_model_cache_insert(key: String, model: Arc<bmd::Model>) {
     if bytes == 0 || bytes > PARSED_MODEL_CACHE_BUDGET {
         return;
     }
-    let cache = PARSED_MODEL_CACHE.get_or_init(|| {
-        std::sync::Mutex::new(ParsedModelCache {
-            entries: HashMap::new(),
-            lru: BTreeSet::new(),
-            bytes: 0,
-            clock: 0,
-        })
-    });
-    let mut cache = cache
+    let shards = parsed_model_shards();
+    let mut cache = shards[cache_shard(&key)]
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     if cache.entries.contains_key(&key) {
         return;
     }
-    while cache.bytes.saturating_add(bytes) > PARSED_MODEL_CACHE_BUDGET {
+    while cache.bytes.saturating_add(bytes) > PARSED_MODEL_SHARD_BUDGET {
         let Some((last_used, oldest)) = cache.lru.iter().next().cloned() else {
             break;
         };
@@ -451,8 +478,10 @@ pub struct Objects {
     /// Scenery archives are optional: an instance map can still show terrain,
     /// water, trees and the models it does have when one package is absent.
     litfile: Option<Arc<SceneryArchive>>,
-    /// Optional `PWECOOK1` sidecar opened beside `litmodels.pck` for fast reads.
-    litcook: Option<Arc<std::sync::Mutex<crate::cooked_archive::Reader>>>,
+    /// Optional `PWECOOK1` sidecar opened beside `litmodels.pck` for lock-free reads.
+    litcook: Option<Arc<crate::cooked_archive::Reader>>,
+    /// Optional `PWECOOK1` sidecar opened beside `building.pck` for lock-free reads.
+    texcook: Option<Arc<crate::cooked_archive::Reader>>,
     texfile: Option<Arc<SceneryArchive>>,
     lit_archive_error: Option<String>,
     tex_archive_error: Option<String>,
@@ -769,9 +798,10 @@ impl Objects {
         let texture_cache_namespace = (lit_stamp.is_some() || building_stamp.is_some())
             .then(|| format!("lit={lit_stamp:?}|building={building_stamp:?}"));
         let (litfile, litentries, lit_archive_error) = open_optional_archive(&lit_path);
-        let litcook = open_cook_sidecar(&lit_path).map(|r| Arc::new(std::sync::Mutex::new(r)));
-        let (texfile, texentries, tex_archive_error) =
-            open_optional_archive(&element.join("building.pck"));
+        let litcook = open_cook_sidecar(&lit_path).map(Arc::new);
+        let building_path = element.join("building.pck");
+        let (texfile, texentries, tex_archive_error) = open_optional_archive(&building_path);
+        let texcook = open_cook_sidecar(&building_path).map(Arc::new);
         let lit_archive_entries = litentries.len();
         let litentry_names = litentries.keys().cloned().collect::<Vec<_>>();
         let litbasenames = litmodel_basename_index(&litentry_names);
@@ -807,6 +837,7 @@ impl Objects {
             resolver,
             litfile,
             litcook,
+            texcook,
             texfile,
             lit_archive_error,
             tex_archive_error,
@@ -839,6 +870,45 @@ impl Objects {
     }
     /// Fire-and-forget prefetch of the next batch's BMDs on a persistent
     /// background worker thread so batch transitions never block waiting for I/O.
+    /// Submit a batch of cooked scenery entries directly into DX12 buffers via
+    /// DirectStorage GPU decompression when the DX12 GPU queue is active.
+    #[cfg(windows)]
+    #[allow(dead_code)]
+    pub fn try_read_cooked_batch_to_d3d12(
+        &self,
+        use_building_archive: bool,
+        requests: &[(String, *mut core::ffi::c_void, u64)],
+    ) -> bool {
+        if requests.is_empty() || !crate::pck::direct_storage::gpu_queue_ready() {
+            return false;
+        }
+        let Some(reader) = (if use_building_archive {
+            self.texcook.as_deref()
+        } else {
+            self.litcook.as_deref()
+        }) else {
+            return false;
+        };
+        let mut entries = Vec::with_capacity(requests.len());
+        for (key, resource, dst_offset) in requests {
+            let Some(entry) = reader.find(key) else {
+                return false;
+            };
+            entries.push((entry.clone(), *resource, *dst_offset));
+        }
+        reader.read_batch_to_d3d12(&entries)
+    }
+
+    #[cfg(not(windows))]
+    #[allow(dead_code)]
+    pub fn try_read_cooked_batch_to_d3d12(
+        &self,
+        _use_building_archive: bool,
+        _requests: &[(String, *mut core::ffi::c_void, u64)],
+    ) -> bool {
+        false
+    }
+
     pub fn queue_prefetch_bmd_batch(&self, ids: &[usize]) {
         if ids.is_empty() || self.lit_archive_error.is_some() {
             return;
@@ -1227,37 +1297,25 @@ impl Objects {
                                     for batch in chunk.chunks(64) {
                                         let mut pck_needed: Vec<(usize, String, pck::Entry)> =
                                             Vec::new();
-                                        if let Some(cook) = litcook.as_ref() {
-                                            if let Ok(mut reader) = cook.lock() {
-                                                for (index, name, entry) in batch {
-                                                    if let Some(ce) = reader.find(name).cloned() {
-                                                        match reader.read_entry(&ce) {
-                                                            Ok(data) => {
-                                                                let result =
-                                                                    bmd::Model::parse(&data)
-                                                                        .map_err(|error| {
-                                                                            format!(
-                                                                                "{name}: {error}"
-                                                                            )
-                                                                        });
-                                                                out.push((
-                                                                    *index,
-                                                                    name.clone(),
-                                                                    result,
-                                                                ));
-                                                                continue;
-                                                            }
-                                                            Err(_) => {}
-                                                        }
+                                        if let Some(reader) = litcook.as_ref() {
+                                            for (index, name, entry) in batch {
+                                                if let Some(ce) = reader.find(name) {
+                                                    if let Ok(data) =
+                                                        reader.read_entry_positional(ce)
+                                                    {
+                                                        let result = bmd::Model::parse(&data)
+                                                            .map_err(|error| {
+                                                                format!("{name}: {error}")
+                                                            });
+                                                        out.push((*index, name.clone(), result));
+                                                        continue;
                                                     }
-                                                    pck_needed.push((
-                                                        *index,
-                                                        name.clone(),
-                                                        entry.clone(),
-                                                    ));
                                                 }
-                                            } else {
-                                                pck_needed.extend(batch.iter().cloned());
+                                                pck_needed.push((
+                                                    *index,
+                                                    name.clone(),
+                                                    entry.clone(),
+                                                ));
                                             }
                                         } else {
                                             pck_needed.extend(batch.iter().cloned());
@@ -1418,6 +1476,8 @@ impl Objects {
                 let tex_layout = self.texfile.as_ref().map(|file| file.package().layout());
                 let lit_available = lit_parts.is_some();
                 let tex_available = tex_parts.is_some();
+                let litcook = self.litcook.as_deref();
+                let texcook = self.texcook.as_deref();
                 std::thread::scope(|s| {
                     let handles: Vec<_> = jobs
                         .chunks(chunk_size)
@@ -1484,6 +1544,30 @@ impl Objects {
                                                 }
                                                 return mount_out;
                                             };
+                                            let cook = if mount == 0 { litcook } else { texcook };
+                                            let archive_jobs = if let Some(reader) = cook {
+                                                let mut remaining = Vec::new();
+                                                for (key, entry) in archive_jobs {
+                                                    if let Some(ce) = reader.find(&key) {
+                                                        if let Ok(data) =
+                                                            reader.read_entry_positional(ce)
+                                                        {
+                                                            mount_out.push((
+                                                                key.clone(),
+                                                                decode_texture_bytes(&key, &data),
+                                                            ));
+                                                            continue;
+                                                        }
+                                                    }
+                                                    remaining.push((key, entry));
+                                                }
+                                                remaining
+                                            } else {
+                                                archive_jobs
+                                            };
+                                            if archive_jobs.is_empty() {
+                                                return mount_out;
+                                            }
                                             let read = {
                                                 let entries: Vec<&pck::Entry> = archive_jobs
                                                     .iter()
@@ -1516,19 +1600,9 @@ impl Objects {
                                             }
                                             mount_out
                                         };
-                                        if !lit_jobs.is_empty() && !tex_jobs.is_empty() {
-                                            let (lit_out, tex_out) = std::thread::scope(|ms| {
-                                                let tex_handle = ms.spawn(|| decode_mount(1, tex_jobs));
-                                                let lit_out = decode_mount(0, lit_jobs);
-                                                let tex_out = tex_handle.join().unwrap_or_default();
-                                                (lit_out, tex_out)
-                                            });
-                                            out.extend(lit_out);
-                                            out.extend(tex_out);
-                                        } else {
-                                            out.extend(decode_mount(0, lit_jobs));
-                                            out.extend(decode_mount(1, tex_jobs));
-                                        }
+                                        // Avoid nested thread spawning inside outer scenery workers.
+                                        out.extend(decode_mount(0, lit_jobs));
+                                        out.extend(decode_mount(1, tex_jobs));
                                         for job in jobs_batch {
                                             if let ResolvedJob::Disk { key, path } = job {
                                                 let result = std::fs::read(path)
