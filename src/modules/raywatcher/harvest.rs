@@ -380,8 +380,9 @@ struct CachedPageBounds {
     // broad-phase metadata; pointer reuse is checked before every hit.
     source: std::sync::Weak<[crate::world_objects::RtMeshTriangle]>,
     bounds_xz: [f32; 4],
-    lru_prev: Option<usize>,
-    lru_next: Option<usize>,
+    // Zero is the null link; non-empty Arc allocations have non-null addresses.
+    lru_prev: usize,
+    lru_next: usize,
 }
 
 struct PageGeometryCache {
