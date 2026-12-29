@@ -2063,11 +2063,14 @@ mod dlss_rr {
                         std::ptr::null(),
                     )
                 };
-                crate::dlss::diag(&format!(
-                    "[DLSS-RR] EvaluateFeature attempt {} via resource Set slot {slot}: {} (0x{result:08x})",
-                    attempt + 1,
-                    crate::dlss::result_name(result)
-                ));
+                // Log only during startup validation or on failure to avoid spamming session.log every frame.
+                if self.frame_index < 5 || !crate::dlss::succeeded(result) {
+                    crate::dlss::diag(&format!(
+                        "[DLSS-RR] EvaluateFeature attempt {} via resource Set slot {slot}: {} (0x{result:08x})",
+                        attempt + 1,
+                        crate::dlss::result_name(result)
+                    ));
+                }
 
                 unsafe {
                     let mut after: [d12::D3D12_RESOURCE_BARRIER; 8] = zeroed();
