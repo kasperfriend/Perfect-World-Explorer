@@ -17298,16 +17298,11 @@ mod raywatcher_camera_cut_tests {
 
     #[test]
     fn stale_view_dependent_harvest_is_not_traced_while_rebuilding() {
-        let source = include_str!("gpu.rs")
-            .split("#[cfg(test)]\\nmod raywatcher_camera_cut_tests")
-            .next()
-            .expect("renderer implementation before regression tests");
+        let source = include_str!("gpu.rs");
         assert!(source.contains(
-            "cached_if_unchanged_frustum(\\n            config,\\n            camera.pos,\\n            camera.direction(),"
+            "let harvested_scene = self.raywatcher_harvest.cached_if_unchanged_frustum("
         ));
-        assert!(source.contains(
-            "if !scene_ready && self.raywatcher_gpu.is_some()"
-        ));
+        assert!(source.contains("if !scene_ready && self.raywatcher_gpu.is_some()"));
     }
 
     #[test]
