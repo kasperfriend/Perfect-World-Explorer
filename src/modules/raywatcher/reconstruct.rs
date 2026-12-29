@@ -3268,7 +3268,10 @@ mod dlss_rr_surface_plane_tests {
     fn points_on_the_same_sloped_terrain_plane_match_even_with_radial_depth_delta() {
         let normal = Vec3::new(0.35, 0.91, -0.22).normalize();
         let tangent = normal.cross(Vec3::Y).normalize();
-        let origin = Vec3::new(120.0, 8.0, -75.0);
+        // Choose a point whose radial direction has a tangent component:
+        // two points on this same slope then differ radially despite sharing
+        // exactly the same tangent plane.
+        let origin = Vec3::new(120.0, 8.0, 75.0);
         let grid_sample = origin + tangent * 3.0;
         let raster_pixel = origin - tangent * 2.0;
 
