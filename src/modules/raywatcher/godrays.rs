@@ -1637,7 +1637,7 @@ mod tests {
         assert!(!gpu::MARCH_SHADER.contains("let visibility_mean=sum_visibility/9.0"));
         assert!(!gpu::MARCH_SHADER.contains("base+vec2<i32>(-2,0)"));
         assert!(gpu::MARCH_SHADER.contains(
-            "if(p.flags.x!=0u&&p.flags.y!=0u){dynamic_data=dynamic_visibility(dynamic_sun"
+            "if(p.flags.x!=0u&&p.flags.y!=0u&&static_data.x>0.0){dynamic_data=dynamic_visibility(dynamic_sun"
         ));
         assert!(gpu::MARCH_SHADER.contains(
             "if(p.flags.x!=0u&&p.flags.z!=0u){dynamic_data=dynamic_visibility(dynamic_moon"
