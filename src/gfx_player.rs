@@ -13036,6 +13036,21 @@ mod tests {
         );
     }
 
+    #[test]
+    fn trail_ring_eviction_keeps_the_newest_vertices_in_order() {
+        let mut ring = TrailRing::default();
+        for index in 0..300 {
+            ring.push(TrailVertex {
+                index,
+                life: 100.,
+                age: 0.,
+            });
+        }
+        assert_eq!(ring.records.len(), TRAIL_RING_CAPACITY);
+        assert_eq!(ring.records.front().map(|vertex| vertex.index), Some(44));
+        assert_eq!(ring.records.back().map(|vertex| vertex.index), Some(299));
+    }
+
     /// The two ring passes the append path calls, on the ring itself: aging
     /// clamps at the authored life instead of running past it, a record already
     /// at its life is left alone, and the drop keeps the newer records because
