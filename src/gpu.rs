@@ -17769,10 +17769,13 @@ mod raywatcher_first_use_initialization_tests {
     fn first_use_target_and_dx12_wait_stages_are_bounded_and_logged() {
         let source = include_str!("gpu.rs");
         let worker = source
-            .split(".name(\"pwe-raywatcher-gpu-init\")")
+            .split("let spawn = std::thread::Builder::new()")
             .nth(1)
-            .expect("Raywatcher first-use worker")
-            .split("match spawn")
+            .expect("Raywatcher first-use thread builder")
+            .split(".spawn(move || {")
+            .nth(1)
+            .expect("Raywatcher first-use worker closure")
+            .split("match spawn {")
             .next()
             .expect("Raywatcher first-use worker body");
 
