@@ -1389,6 +1389,17 @@ mod tests {
     }
 
     #[test]
+    fn completed_raywatcher_initialization_hides_the_progress_bar() {
+        let mut m = module();
+        m.set_init_progress(Some((0.99, "Finishing GPU setup".into())));
+        assert!(m.init_progress.is_some());
+        m.set_init_progress(Some((1.0, "Hardware ray tracing is ready".into())));
+        assert!(m.init_progress.is_none());
+        m.set_init_progress(None);
+        assert!(m.init_progress.is_none());
+    }
+
+    #[test]
     fn a_fresh_module_is_off_and_changes_nothing() {
         let mut m = module();
         m.configure(true, (true, true));

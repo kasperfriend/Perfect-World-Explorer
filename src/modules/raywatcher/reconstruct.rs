@@ -231,7 +231,7 @@ const PREP_SHADER: &str = r#"
 struct PrepUniform {
     // x: layered mode, y: scene gain, z: history-valid, w: camera far in world units.
     flags: vec4<f32>,
-    // x: water reflections are actually traced this frame.
+    // x: water reflections are traced, yz: current raster jitter in render pixels.
     guide_flags: vec4<f32>,
     prev_vp_inv_vp: mat4x4<f32>,
     // Sky reprojection uses a rotation-only world-space direction (w = 0),
@@ -291,7 +291,15 @@ fn pixel_motion(uv_c: vec2<f32>, d: f32, dcoord: vec2<i32>, input_dim: vec2<f32>
     if (obj_coverage > 0.5) {
         mv_px = obj_mv.xy * mv_scale;
     } else if (prep_u.flags.z > 0.5) {
-        let ndc = vec2<f32>(uv_c.x * 2.0 - 1.0, 1.0 - uv_c.y * 2.0);
+        // Depth belongs to the jittered raster sample. Remove the projection
+        // jitter before using the unjittered camera matrices and emitting the
+        // unjittered motion vectors required when NGX MVJittered is not set.
+        let jitter_uv = prep_u.guide_flags.yz / input_dim;
+        let uv_unjittered = uv_c - jitter_uv;
+        let ndc = vec2<f32>(
+            uv_unjittered.x * 2.0 - 1.0,
+            1.0 - uv_unjittered.y * 2.0
+        );
         if (d <= 1e-6) {
             // Sky/cloud pixels are infinitely distant: unproject two points on
             // the current view ray, divide by w, subtract to remove camera
@@ -305,7 +313,7 @@ fn pixel_motion(uv_c: vec2<f32>, d: f32, dcoord: vec2<i32>, input_dim: vec2<f32>
             if (abs(prev_clip.w) > 1e-5) {
                 let prev_ndc = prev_clip.xy / prev_clip.w;
                 let prev_uv = vec2<f32>(prev_ndc.x * 0.5 + 0.5, 0.5 - prev_ndc.y * 0.5);
-                mv_px = (prev_uv - uv_c) * input_dim;
+                mv_px = (prev_uv - uv_unjittered) * input_dim;
             }
         } else {
             // Finite geometry uses the f64-precomputed unjittered clip delta.
@@ -313,7 +321,7 @@ fn pixel_motion(uv_c: vec2<f32>, d: f32, dcoord: vec2<i32>, input_dim: vec2<f32>
             if (abs(prev_clip.w) > 1e-5) {
                 let prev_ndc = prev_clip.xyz / prev_clip.w;
                 let prev_uv = vec2<f32>(prev_ndc.x * 0.5 + 0.5, 0.5 - prev_ndc.y * 0.5);
-                mv_px = (prev_uv - uv_c) * input_dim;
+                mv_px = (prev_uv - uv_unjittered) * input_dim;
             }
         }
     }
@@ -1556,8 +1564,8 @@ mod dlss_rr {
                 ],
                 guide_flags: [
                     if inputs.reflections_enabled { 1.0 } else { 0.0 },
-                    0.0,
-                    0.0,
+                    inputs.jitter.0,
+                    inputs.jitter.1,
                     0.0,
                 ],
                 prev_vp_inv_vp: inputs.prev_vp_inv_vp,
@@ -3122,7 +3130,9 @@ mod dlss_rr_guide_contract_tests {
     fn rr_motion_vectors_are_scaled_into_input_resolution_pixels() {
         assert!(PREP_SHADER.contains("let input_dim = depth_dim;"));
         assert!(PREP_SHADER.contains("mv_px = obj_mv.xy * mv_scale;"));
-        assert!(PREP_SHADER.contains("mv_px = (prev_uv - uv_c) * input_dim;"));
+        assert!(PREP_SHADER.contains("mv_px = (prev_uv - uv_unjittered) * input_dim;"));
+        assert!(PREP_SHADER.contains("let jitter_uv = prep_u.guide_flags.yz / input_dim;"));
+        assert!(PREP_SHADER.contains("let uv_unjittered = uv_c - jitter_uv;"));
     }
 
     #[test]
@@ -3179,6 +3189,29 @@ mod dlss_rr_guide_contract_tests {
 #[cfg(test)]
 mod dlss_rr_motion_and_exposure_regression_tests {
     use super::PREP_SHADER;
+
+    #[test]
+    fn rr_camera_motion_vectors_remove_the_current_raster_jitter() {
+        let source = include_str!("reconstruct.rs");
+        assert!(PREP_SHADER.contains("let uv_unjittered = uv_c - jitter_uv;"));
+        assert!(PREP_SHADER.contains("(prev_uv - uv_unjittered) * input_dim;"));
+        assert!(source.contains("inputs.jitter.0,\n                    inputs.jitter.1,"));
+        // A static world point is sampled at its jittered raster coordinate.
+        // Removing that exact pixel offset restores the unjittered coordinate.
+        let extent = glam::Vec2::new(3440.0, 1440.0);
+        let current_unjittered = glam::Vec2::new(0.413, 0.627);
+        for jitter in [
+            glam::Vec2::new(0.375, -0.25),
+            glam::Vec2::new(-0.3125, 0.4375),
+            glam::Vec2::ZERO,
+        ] {
+            let raster_sample = current_unjittered + jitter / extent;
+            let recovered = raster_sample - jitter / extent;
+            assert!((recovered - current_unjittered).length() < 1e-7);
+            let motion = (current_unjittered - recovered) * extent;
+            assert!(motion.length() < 1e-4, "static geometry must not drift: {motion:?}");
+        }
+    }
 
     #[test]
     fn sky_motion_vectors_remove_camera_translation() {

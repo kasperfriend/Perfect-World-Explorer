@@ -1096,6 +1096,17 @@ fn occluded(origin: vec3<f32>, dir: vec3<f32>, t_min: f32, t_max: f32, seed: u32
     return false;
 }
 
+fn is_walker_surface(point: vec3<f32>) -> bool {
+    if (params.fog_colour.w <= 0.5) {
+        return false;
+    }
+    let feet = vec3<f32>(params.sun_dir.w, params.sun_colour.w, params.ambient.w);
+    let delta = point - feet;
+    return dot(delta.xz, delta.xz) <= 2.25
+        && delta.y >= -0.35
+        && delta.y <= 3.25;
+}
+
 fn luminance(c: vec3<f32>) -> f32 {
     return dot(c, vec3<f32>(0.2126, 0.7152, 0.0722));
 }
@@ -2478,7 +2489,7 @@ fn trace_pass(@builtin(global_invocation_id) id: vec3<u32>) {
     var avg_gi = accum_gi * inv + sss_light;
 
     // Enhancement #8: Ray-Traced Moonlit Night Sky & Starlight Hemispherical Bounce.
-    if (bits_moonlit_night && !is_water && sun_strength < 0.35 && fog_t < 0.94) {
+    if (bits_moonlit_night && !is_water && sun_strength < 0.35 && fog_t < 0.94 && !is_walker_surface(world_pos)) {
         let night_w = 1.0 - smoothstep(0.05, 0.35, sun_strength);
         let sky_up = clamp(bent_normal.y * 0.65 + 0.35, 0.0, 1.0);
         let moon_align = clamp(dot(bent_normal, params.sun_dir.xyz), 0.0, 1.0) * 0.55 + 0.45;
@@ -8315,6 +8326,22 @@ mod phase_r1_tests {
 #[cfg(test)]
 mod shader_optimization_regression_tests {
     use super::{COMPOSITE_SHADER, RAY_SHADER};
+
+    #[test]
+    fn moon_bounce_excludes_the_walker_without_changing_world_lighting() {
+        let dxr = include_str!("dxr_trace.hlsl");
+        assert!(RAY_SHADER.contains("fn is_walker_surface(point: vec3<f32>) -> bool"));
+        assert!(dxr.contains("bool is_walker_surface(float3 point)"));
+        for source in [RAY_SHADER, dxr] {
+            assert!(source.contains("params.fog_colour.w <= 0.5"));
+            assert!(source.contains("dot(delta.xz, delta.xz) <= 2.25"));
+            assert!(source.contains("delta.y >= -0.35"));
+            assert!(source.contains("delta.y <= 3.25"));
+            assert!(source.contains("!is_walker_surface(world_pos)"));
+        }
+        assert!(RAY_SHADER.contains("params.sun_dir.w, params.sun_colour.w, params.ambient.w"));
+        assert!(dxr.contains("params.sun_dir.w, params.sun_colour.w, params.ambient.w"));
+    }
 
     #[test]
     fn gi_adaptive_sampling_increases_near_field_rays_on_both_backends() {

@@ -2521,9 +2521,9 @@ pub fn harvest_rt_tree_species_cancellable(
     let max_d2 = max_dist * max_dist;
     let scale = lod_scale.clamp(0.25, 4.0);
     // Boost #20: Fast XZ bounding reject before 3D distance + squared LOD thresholds (zero sqrt).
-    let total_positions = species_list
-        .iter()
-        .fold(0usize, |total, species| total.saturating_add(species.positions.len()));
+    let total_positions = species_list.iter().fold(0usize, |total, species| {
+        total.saturating_add(species.positions.len())
+    });
     let scan_range = |range_start: usize, range_end: usize| {
         let mut local_candidates: Vec<(f32, usize, [f32; 3], usize)> = Vec::new();
         let mut local_desired = 0usize;
@@ -2558,8 +2558,8 @@ pub fn harvest_rt_tree_species_cancellable(
                                 if let Some(preferred_lod) =
                                     select_harvest_lod(sp, lod_idx, lod_count, usize::MAX)
                                 {
-                                    local_desired = local_desired
-                                        .saturating_add(sp.lods[preferred_lod].len());
+                                    local_desired =
+                                        local_desired.saturating_add(sp.lods[preferred_lod].len());
                                 }
                                 local_candidates.push((d2, si, pos, lod_idx));
                             }
@@ -2582,42 +2582,41 @@ pub fn harvest_rt_tree_species_cancellable(
         .unwrap_or(1)
         .min(4)
         .min(total_positions.max(1));
-    let (mut candidates, desired_triangles) =
-        if total_positions >= 32_768 && workers > 1 {
-            let chunk_size = total_positions.div_ceil(workers);
-            std::thread::scope(|scope| -> Option<_> {
-                let mut handles = Vec::with_capacity(workers);
-                for worker in 0..workers {
-                    let start = worker * chunk_size;
-                    let end = (start + chunk_size).min(total_positions);
-                    if start >= end {
-                        continue;
-                    }
-                    let scan = &scan_range;
-                    handles.push(scope.spawn(move || scan(start, end)));
+    let (mut candidates, desired_triangles) = if total_positions >= 32_768 && workers > 1 {
+        let chunk_size = total_positions.div_ceil(workers);
+        std::thread::scope(|scope| -> Option<_> {
+            let mut handles = Vec::with_capacity(workers);
+            for worker in 0..workers {
+                let start = worker * chunk_size;
+                let end = (start + chunk_size).min(total_positions);
+                if start >= end {
+                    continue;
                 }
-                let mut merged = Vec::with_capacity(512);
-                let mut desired = 0usize;
-                for handle in handles {
-                    let (mut local, local_desired) = handle.join().ok()??;
-                    merged.append(&mut local);
-                    desired = desired.saturating_add(local_desired);
-                }
-                Some((merged, desired))
-            })
-            .unwrap_or_else(|| {
-                out.truncate(start_len);
-                (Vec::new(), 0)
-            })
-        } else {
-            match scan_range(0, total_positions) {
-                Some(result) => result,
-                None => {
-                    out.truncate(start_len);
-                    return (0, 0, 0);
-                }
+                let scan = &scan_range;
+                handles.push(scope.spawn(move || scan(start, end)));
             }
-        };
+            let mut merged = Vec::with_capacity(512);
+            let mut desired = 0usize;
+            for handle in handles {
+                let (mut local, local_desired) = handle.join().ok()??;
+                merged.append(&mut local);
+                desired = desired.saturating_add(local_desired);
+            }
+            Some((merged, desired))
+        })
+        .unwrap_or_else(|| {
+            out.truncate(start_len);
+            (Vec::new(), 0)
+        })
+    } else {
+        match scan_range(0, total_positions) {
+            Some(result) => result,
+            None => {
+                out.truncate(start_len);
+                return (0, 0, 0);
+            }
+        }
+    };
     if cancelled(cancel) || (total_positions >= 32_768 && candidates.is_empty() && desired_triangles == 0 && species_list.iter().any(|sp| !sp.positions.is_empty())) {
         out.truncate(start_len);
         return (0, 0, 0);

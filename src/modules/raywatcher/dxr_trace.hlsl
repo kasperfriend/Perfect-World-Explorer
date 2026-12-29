@@ -58,6 +58,19 @@ cbuffer ParamsBuffer : register(b0) {
     Params params;
 };
 
+// The Walker is a dynamic receiver, not static world geometry. The packed
+// unused W lanes carry its feet position and presence bit in both backends.
+bool is_walker_surface(float3 point) {
+    if (params.fog_colour.w <= 0.5) {
+        return false;
+    }
+    float3 feet = float3(params.sun_dir.w, params.sun_colour.w, params.ambient.w);
+    float3 delta = point - feet;
+    return dot(delta.xz, delta.xz) <= 2.25
+        && delta.y >= -0.35
+        && delta.y <= 3.25;
+}
+
 RaytracingAccelerationStructure scene_tlas : register(t0);
 StructuredBuffer<Tri> tris : register(t1);
 StructuredBuffer<Material> materials : register(t2);
@@ -1991,7 +2004,7 @@ void trace_pass(uint3 id : SV_DispatchThreadID) {
 
     // Enhancement #8: Ray-Traced Moonlit Night Sky & Starlight Hemispherical Bounce
     // (open hilltops catch cool silver-blue moonlight; deep shade/alleys stay pitch black).
-    if (bits_moonlit_night && !is_water && sun_strength < 0.35 && fog_t < 0.94) {
+    if (bits_moonlit_night && !is_water && sun_strength < 0.35 && fog_t < 0.94 && !is_walker_surface(world_pos)) {
         float night_w = 1.0 - smoothstep(0.05, 0.35, sun_strength);
         float sky_up = saturate(bent_normal.y * 0.65 + 0.35);
         float moon_align = saturate(dot(bent_normal, params.sun_dir.xyz)) * 0.55 + 0.45;
