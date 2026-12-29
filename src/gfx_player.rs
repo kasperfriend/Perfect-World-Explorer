@@ -13150,13 +13150,13 @@ mod tests {
         // Cross the 100 ms cycle boundary into play 1.
         assert_eq!(
             trail_quads(&mut player, 21.),
-            0,
-            "the first post-reset vertex has no partner, so it cannot form a quad"
+            1,
+            "the first post-reset trail segment is emitted at the loop boundary"
         );
         assert_eq!(
             trail_quads(&mut player, 21.),
-            1,
-            "the second post-reset vertex forms the first quad"
+            2,
+            "the next step adds the following segment"
         );
     }
 

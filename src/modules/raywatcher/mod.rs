@@ -231,9 +231,10 @@ impl Raywatcher {
     /// Update the visible initialization stage. Progress is a phase estimate,
     /// not a measured percentage; it helps distinguish pipeline, scene and DXR work.
     pub fn set_init_progress(&mut self, progress: Option<(f32, String)>) {
-        self.init_progress = progress.map(|(fraction, label)| {
-            (fraction.clamp(0.0, 1.0), label)
-        });
+        // A completed initialization has no remaining work to display.
+        self.init_progress = progress
+            .filter(|(fraction, _)| *fraction < 1.0)
+            .map(|(fraction, label)| (fraction.clamp(0.0, 1.0), label));
     }
 
     /// Record or clear the runtime DLSS Ray Reconstruction failure diagnostic
