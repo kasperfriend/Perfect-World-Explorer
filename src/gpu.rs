@@ -12844,6 +12844,8 @@ pub fn run(
                                 || xess_framegen.is_some()
                                 || renderer.raywatcher_frame_plan.trace;
                             let photographer_capture_requested = renderer.modules.take_photographer_screenshot_request();
+                            let photographer_panorama_requested = renderer.modules.take_photographer_panorama_request();
+                            let photographer_upscale_percent = renderer.modules.photographer_screenshot_upscale_percent();
                             let scene_cpu_started = timing_enabled.then(Instant::now);
                             renderer.render(
                                 &world_view,
@@ -12914,9 +12916,16 @@ pub fn run(
                                     render_scale.texture(),
                                     capture_width,
                                     capture_height,
+                                    photographer_upscale_percent,
                                 ) {
                                     Ok(path) => eprintln!("[Photographer] Screenshot saved: {}", path.display()),
                                     Err(error) => eprintln!("[Photographer] Screenshot failed: {error}"),
+                                }
+                            }
+                            if photographer_panorama_requested {
+                                match capture_photographer_panorama(&mut renderer, &mut camera, 1024) {
+                                    Ok(path) => eprintln!("[Photographer] 360 panorama saved: {}", path.display()),
+                                    Err(error) => eprintln!("[Photographer] Panorama failed: {error}"),
                                 }
                             }
                             fsr_framegen_stage_diag(framegen.as_ref(), "raywatcher phase completed");
@@ -14683,6 +14692,122 @@ if settings.upscaling!=crate::UpscaleMethod::Off || settings.frame_generation!=c
         })
         .map_err(|e| e.to_string())
 }
+
+/// Render six square 90-degree views from the frozen camera and stitch them
+/// into a 2:1 equirectangular PNG. Intermediate camera poses are never presented.
+fn capture_photographer_panorama(
+    renderer: &mut Renderer,
+    camera: &mut Camera,
+    face_size: u32,
+) -> Result<std::path::PathBuf, String> {
+    let face_size = face_size.clamp(256, renderer.device.limits().max_texture_dimension_2d);
+    let saved = (camera.yaw, camera.pitch, camera.fov_y_radians,
+        camera.photo_roll_radians, camera.logic_delta_ms);
+    camera.fov_y_radians = std::f32::consts::FRAC_PI_2;
+    camera.photo_roll_radians = 0.0;
+    camera.logic_delta_ms = 0;
+    let poses = [
+        (0.0, 0.0),
+        (std::f32::consts::FRAC_PI_2, 0.0),
+        (std::f32::consts::PI, 0.0),
+        (-std::f32::consts::FRAC_PI_2, 0.0),
+        (0.0, 89.9_f32.to_radians()),
+        (0.0, -89.9_f32.to_radians()),
+    ];
+    let alternate = [renderer.module_format.remove_srgb_suffix()];
+    let capture_result = (|| {
+        let mut faces: Vec<Vec<u8>> = Vec::with_capacity(6);
+        for (index, (yaw, pitch)) in poses.into_iter().enumerate() {
+            camera.yaw = saved.0 + yaw;
+            camera.pitch = pitch;
+            let texture = renderer.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("Photographer panorama cube face"),
+                size: wgpu::Extent3d { width: face_size, height: face_size, depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: renderer.module_format,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::TEXTURE_BINDING
+                    | wgpu::TextureUsages::COPY_SRC,
+                view_formats: &alternate,
+            });
+            let view = texture.create_view(&Default::default());
+            let raw_view = texture.create_view(&wgpu::TextureViewDescriptor {
+                format: Some(renderer.module_format.remove_srgb_suffix()),
+                ..Default::default()
+            });
+            let matrix = camera.matrix(face_size, face_size, camera.far);
+            renderer.render(&view, &raw_view, matrix, matrix.inverse(), camera,
+                face_size, face_size, None, true);
+            let mut pixels = read_target_pixels(renderer, &texture, face_size, face_size)?;
+            if matches!(renderer.module_format,
+                wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Bgra8UnormSrgb) {
+                for pixel in pixels.chunks_exact_mut(4) { pixel.swap(0, 2); }
+            }
+            faces.push(pixels);
+            eprintln!("[Photographer] Panorama face {}/6 rendered", index + 1);
+        }
+
+        let face_images: Vec<image::RgbaImage> = faces.into_iter()
+            .map(|bytes| image::RgbaImage::from_raw(face_size, face_size, bytes)
+                .ok_or_else(|| "invalid panorama face buffer".to_string()))
+            .collect::<Result<_, _>>()?;
+        let width = face_size.saturating_mul(4);
+        let height = face_size.saturating_mul(2);
+        let mut output = vec![0u8; width as usize * height as usize * 4];
+        let forwards = [glam::Vec3::NEG_Z, glam::Vec3::X, glam::Vec3::Z,
+            glam::Vec3::NEG_X, glam::Vec3::Y, glam::Vec3::NEG_Y];
+        let up_refs = [glam::Vec3::Y, glam::Vec3::Y, glam::Vec3::Y,
+            glam::Vec3::Y, glam::Vec3::Z, glam::Vec3::NEG_Z];
+        let bases: Vec<(glam::Vec3, glam::Vec3)> = forwards.iter().zip(up_refs.iter())
+            .map(|(forward, up_ref)| {
+                let right = forward.cross(*up_ref).normalize();
+                let up = right.cross(*forward).normalize();
+                (right, up)
+            }).collect();
+        for y in 0..height {
+            let latitude = (0.5 - (y as f32 + 0.5) / height as f32) * std::f32::consts::PI;
+            let cos_lat = latitude.cos();
+            for x in 0..width {
+                let longitude = ((x as f32 + 0.5) / width as f32 - 0.5) * std::f32::consts::TAU;
+                let direction = glam::Vec3::new(cos_lat * longitude.sin(),
+                    latitude.sin(), -cos_lat * longitude.cos());
+                let face = forwards.iter().enumerate()
+                    .max_by(|(_, a), (_, b)| direction.dot(**a).total_cmp(&direction.dot(**b)))
+                    .map(|(i, _)| i).unwrap_or(0);
+                let forward = forwards[face];
+                let depth = direction.dot(forward).max(0.0001);
+                let (right, up) = bases[face];
+                let u = (0.5 + direction.dot(right) / (2.0 * depth)).clamp(0.0, 1.0);
+                let v = (0.5 - direction.dot(up) / (2.0 * depth)).clamp(0.0, 1.0);
+                let sx = (u * (face_size - 1) as f32).round() as u32;
+                let sy = (v * (face_size - 1) as f32).round() as u32;
+                let source = face_images[face].get_pixel(sx, sy).0;
+                let offset = ((y * width + x) * 4) as usize;
+                output[offset..offset + 4].copy_from_slice(&source);
+            }
+        }
+        let root = crate::app_paths::root_dir().join("screenshots");
+        std::fs::create_dir_all(&root)
+            .map_err(|error| format!("could not create {}: {error}", root.display()))?;
+        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+            .map_err(|error| format!("system clock error: {error}"))?.as_millis();
+        let path = root.join(format!("Photographer-360-{stamp}.png"));
+        image::save_buffer_with_format(&path, &output, width, height,
+            image::ColorType::Rgba8, image::ImageFormat::Png)
+            .map_err(|error| format!("could not write {}: {error}", path.display()))?;
+        Ok(path)
+    })();
+    camera.yaw = saved.0;
+    camera.pitch = saved.1;
+    camera.fov_y_radians = saved.2;
+    camera.photo_roll_radians = saved.3;
+    camera.logic_delta_ms = saved.4;
+    capture_result
+}
+
+
 /// Render one frame without a window. Useful for validation on headless systems.
 /// Read a rendered target back to CPU bytes, one `RGBA` word per pixel.
 ///
@@ -14764,6 +14889,7 @@ fn save_photographer_screenshot(
     target: &wgpu::Texture,
     width: u32,
     height: u32,
+    upscale_percent: u32,
 ) -> Result<std::path::PathBuf, String> {
     if width == 0 || height == 0 {
         return Err("render target has an empty extent".into());
@@ -14777,6 +14903,22 @@ fn save_photographer_screenshot(
             pixel.swap(0, 2);
         }
     }
+    let upscale_percent = upscale_percent.clamp(100, 400);
+    let (output_width, output_height, output_pixels) = if upscale_percent > 100 {
+        let source = image::RgbaImage::from_raw(width, height, pixels)
+            .ok_or("could not create screenshot image buffer")?;
+        let output_width = width.saturating_mul(upscale_percent) / 100;
+        let output_height = height.saturating_mul(upscale_percent) / 100;
+        let resized = image::imageops::resize(
+            &source,
+            output_width.max(1),
+            output_height.max(1),
+            image::imageops::FilterType::Lanczos3,
+        );
+        (output_width.max(1), output_height.max(1), resized.into_raw())
+    } else {
+        (width, height, pixels)
+    };
     let root = crate::app_paths::root_dir().join("screenshots");
     std::fs::create_dir_all(&root)
         .map_err(|error| format!("could not create {}: {error}", root.display()))?;
@@ -14787,9 +14929,9 @@ fn save_photographer_screenshot(
     let path = root.join(format!("Photographer-{stamp}.png"));
     image::save_buffer_with_format(
         &path,
-        &pixels,
-        width,
-        height,
+        &output_pixels,
+        output_width,
+        output_height,
         image::ColorType::Rgba8,
         image::ImageFormat::Png,
     )

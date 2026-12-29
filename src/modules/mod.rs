@@ -249,6 +249,12 @@ impl Modules {
     pub fn take_photographer_screenshot_request(&mut self) -> bool {
         self.photographer.take_screenshot_request()
     }
+    pub fn take_photographer_panorama_request(&mut self) -> bool {
+        self.photographer.take_panorama_request()
+    }
+    pub fn photographer_screenshot_upscale_percent(&self) -> u32 {
+        self.photographer.screenshot_upscale_percent()
+    }
 
     pub fn photographer_ui(
         &mut self,

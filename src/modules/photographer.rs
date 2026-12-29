@@ -135,6 +135,9 @@ pub struct Photographer {
     gizmo_axis_last_drag: [[egui::Vec2; 3]; 3],
     lights_positioned: bool,
     screenshot_requested: bool,
+    panorama_requested: bool,
+    upscale_enabled: bool,
+    upscale_percent: u32,
 }
 
 impl Default for Photographer {
@@ -167,6 +170,9 @@ impl Default for Photographer {
             gizmo_axis_last_drag: [[egui::Vec2::ZERO; 3]; 3],
             lights_positioned: false,
             screenshot_requested: false,
+            panorama_requested: false,
+            upscale_enabled: false,
+            upscale_percent: 200,
         }
     }
 }
@@ -175,6 +181,12 @@ impl Photographer {
     pub fn is_active(&self) -> bool { self.active }
     pub fn take_screenshot_request(&mut self) -> bool {
         std::mem::take(&mut self.screenshot_requested)
+    }
+    pub fn take_panorama_request(&mut self) -> bool {
+        std::mem::take(&mut self.panorama_requested)
+    }
+    pub fn screenshot_upscale_percent(&self) -> u32 {
+        if self.upscale_enabled { self.upscale_percent.clamp(100, 400) } else { 100 }
     }
     pub fn freezes_world(&self) -> bool { self.active && self.freeze_world }
     pub fn roll_radians(&self) -> Option<f32> {
@@ -389,8 +401,20 @@ impl Photographer {
                     ui.separator();
                     if ui.button("Exit").clicked() { close = true; }
                     if ui.button("Save screenshot").clicked() { self.screenshot_requested = true; }
+                    if ui.button("Save 360° panorama").clicked() { self.panorama_requested = true; }
                 });
                 ui.checkbox(&mut self.freeze_world, "Freeze world simulation");
+                ui.separator();
+                ui.checkbox(&mut self.upscale_enabled, "Upsampled screenshot");
+                ui.add_enabled(
+                    self.upscale_enabled,
+                    egui::Slider::new(&mut self.upscale_percent, 100..=400)
+                        .suffix("%")
+                        .text("Output scale"),
+                );
+                ui.label(egui::RichText::new(
+                    "Capture temporarily pauses rendering, enlarges the image to the selected output resolution, then saves the PNG. 400% means 4× width and 4× height (16× the pixels); it does not add new scene detail."
+                ).small().weak());
                 ui.label(egui::RichText::new(if self.freeze_world {
                     "World clock, weather and animated actors are paused."
                 } else { "World simulation is running." }).small().weak());
