@@ -4654,7 +4654,8 @@ pub struct RaywatcherGpu {
     prev_view_projection: Option<glam::Mat4>,
     /// Lighting baseline used to invalidate temporal histories on time-of-day changes.
     last_lighting_signature: Option<[f32; 19]>,
-    /// Set by record() when lighting changed; consumed by the same frame's DLSS RR call.
+    /// Set by record() when lighting changed; resets only the in-house SVGF
+    /// history (or its same-frame fallback), never DLSS RR's persistent history.
     temporal_reset_this_frame: bool,
     /// Frames rendered since the last reset, saturating, for the history bit.
     frames: u32,
@@ -6034,9 +6035,19 @@ impl RaywatcherGpu {
         let lighting_signature = lighting_history_signature(params);
         if lighting_history_changed(self.last_lighting_signature, lighting_signature) {
             self.last_lighting_signature = Some(lighting_signature);
+            // ReSTIR reservoirs and SVGF's local temporal accumulation are
+            // tied to the current lighting. Reset those histories, but retain
+            // the camera's previous VP when RR is active: NGX's temporal model
+            // is designed to persist across ordinary lighting changes, and a
+            // hard Reset on every small day/night step produces blur/no-blur
+            // popping instead of gradual adaptation.
             self.temporal_reset_this_frame = true;
             self.frames = 0;
-            self.prev_view_projection = None;
+            if plan.reconstruction
+                != super::plan::RayReconstruction::DlssRayReconstruction
+            {
+                self.prev_view_projection = None;
+            }
             if let Some(dxr) = self.dxr.as_mut() {
                 dxr.invalidate_restir_history();
             }
@@ -6739,7 +6750,11 @@ impl RaywatcherGpu {
                 },
             );
         }
-        let prev_vp = self.prev_view_projection;
+        let prev_vp = if self.temporal_reset_this_frame {
+            None
+        } else {
+            self.prev_view_projection
+        };
         queue.write_buffer(
             &self.temporal_uniforms,
             0,
@@ -6857,9 +6872,9 @@ impl RaywatcherGpu {
         if self.dlss_rr_failed {
             return false;
         }
-        // A lighting change invalidates RR's internal temporal accumulation as
-        // well as the in-house denoiser and ReSTIR reservoirs.
-        let reset = reset || self.temporal_reset_this_frame;
+        // `reset` is reserved for actual camera/scene discontinuities from the
+        // renderer. Lighting changes invalidate ReSTIR and the in-house SVGF
+        // fallback, but must not repeatedly discard NGX's own temporal history.
         let display_extent = (display_extent.0.max(1), display_extent.1.max(1));
         // RR replaces the regular upscaler: it takes the render-resolution
         // guides and reconstructs directly to display resolution. Running RR at
