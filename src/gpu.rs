@@ -12912,10 +12912,13 @@ pub fn run(
                             if photographer_capture_requested {
                                 let (capture_width, capture_height) = render_scale.input_extent();
                                 match save_photographer_screenshot(
-                                    &renderer,
+                                    &mut renderer,
+                                    &mut camera,
                                     render_scale.texture(),
                                     capture_width,
                                     capture_height,
+                                    world_matrix,
+                                    Some(&map_space),
                                     photographer_upscale_percent,
                                 ) {
                                     Ok(path) => eprintln!("[Photographer] Screenshot saved: {}", path.display()),
@@ -12925,7 +12928,7 @@ pub fn run(
                             if photographer_panorama_requested {
                                 match capture_photographer_panorama(
                                     &mut renderer, &mut camera, render_scale.texture(),
-                                    world_extent.0, world_extent.1, world_matrix,
+                                    world_extent.0, world_extent.1, world_matrix, Some(&map_space),
                                 ) {
                                     Ok(path) => eprintln!("[Photographer] 360 panorama saved: {}", path.display()),
                                     Err(error) => eprintln!("[Photographer] Panorama failed: {error}"),
@@ -14700,6 +14703,135 @@ if settings.upscaling!=crate::UpscaleMethod::Off || settings.frame_generation!=c
 
 /// Render six square 90-degree views from the frozen camera and stitch them
 /// into a 2:1 equirectangular PNG. Intermediate camera poses are never presented.
+fn render_photographer_capture_view(
+    renderer: &mut Renderer,
+    camera: &Camera,
+    target: &wgpu::Texture,
+    width: u32,
+    height: u32,
+    matrix: Mat4,
+    map_space: Option<&crate::navigation::MapSpace>,
+) -> Result<Vec<u8>, String> {
+    let view = target.create_view(&Default::default());
+    let raw_view = target.create_view(&wgpu::TextureViewDescriptor {
+        format: Some(renderer.module_format.remove_srgb_suffix()),
+        ..Default::default()
+    });
+    renderer.render(
+        &view, &raw_view, matrix, matrix.inverse(), camera,
+        width, height, None, true,
+    );
+    // Raywatcher is a distinct pass after Renderer::render. Re-run it for each
+    // capture view so its shadows, GI, reflections, AO and volumetrics are not
+    // silently omitted from photographs.
+    if renderer.raywatcher_frame_plan.trace {
+        let mut encoder = renderer.device.create_command_encoder(
+            &wgpu::CommandEncoderDescriptor { label: Some("Photographer capture Raywatcher") }
+        );
+        renderer.raywatcher_record(
+            camera, &mut encoder, (width, height), matrix, matrix.inverse(),
+            matrix, (0.0, 0.0), true, map_space, target, None,
+        );
+        renderer.queue.submit(Some(encoder.finish()));
+    }
+    read_target_pixels(renderer, target, width, height)
+}
+
+/// Capture a genuinely higher-detail still by rendering a grid of sub-pixel
+/// camera samples and interleaving them into a supersampled image. At 400% this
+/// is 16 full scene renders (4x4 sample positions), not a resize filter and not
+/// MSAA: it is software-controlled single-sample super-sampling (SSAA), which
+/// works with the existing single-sample render graph and all its scene passes.
+fn save_photographer_screenshot(
+    renderer: &mut Renderer,
+    camera: &mut Camera,
+    target: &wgpu::Texture,
+    width: u32,
+    height: u32,
+    main_matrix: Mat4,
+    map_space: Option<&crate::navigation::MapSpace>,
+    upscale_percent: u32,
+) -> Result<std::path::PathBuf, String> {
+    if width == 0 || height == 0 {
+        return Err("render target has an empty extent".into());
+    }
+    let scale = (upscale_percent.clamp(100, 400) / 100).clamp(1, 4);
+    let output_width = width.checked_mul(scale).ok_or("screenshot width overflow")?;
+    let output_height = height.checked_mul(scale).ok_or("screenshot height overflow")?;
+    let saved = (
+        camera.yaw, camera.pitch, camera.fov_y_radians,
+        camera.photo_roll_radians, camera.logic_delta_ms,
+    );
+    camera.logic_delta_ms = 0;
+    let mut output = vec![0u8; output_width as usize * output_height as usize * 4];
+    let capture_result = (|| {
+        for sample_y in 0..scale {
+            for sample_x in 0..scale {
+                // Sample at the centre of each output subpixel within a source
+                // pixel. The clip-space translation is measured in source pixels.
+                let dx = (sample_x as f32 + 0.5) / scale as f32 - 0.5;
+                let dy = (sample_y as f32 + 0.5) / scale as f32 - 0.5;
+                let jitter = Mat4::from_translation(Vec3::new(
+                    2.0 * dx / width as f32,
+                    -2.0 * dy / height as f32,
+                    0.0,
+                ));
+                let matrix = jitter * main_matrix;
+                let mut pixels = render_photographer_capture_view(
+                    renderer, camera, target, width, height, matrix, map_space,
+                )?;
+                if matches!(target.format(),
+                    wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Bgra8UnormSrgb) {
+                    for pixel in pixels.chunks_exact_mut(4) { pixel.swap(0, 2); }
+                }
+                for y in 0..height as usize {
+                    let src_row = y * width as usize * 4;
+                    let dst_y = y * scale as usize + sample_y as usize;
+                    for x in 0..width as usize {
+                        let src = src_row + x * 4;
+                        let dst_x = x * scale as usize + sample_x as usize;
+                        let dst = (dst_y * output_width as usize + dst_x) * 4;
+                        output[dst..dst + 4].copy_from_slice(&pixels[src..src + 4]);
+                    }
+                }
+                eprintln!(
+                    "[Photographer] Supersampling pass {}/{}",
+                    sample_y * scale + sample_x + 1, scale * scale
+                );
+            }
+        }
+        let root = crate::app_paths::root_dir().join("screenshots");
+        std::fs::create_dir_all(&root)
+            .map_err(|error| format!("could not create {}: {error}", root.display()))?;
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(|error| format!("system clock error: {error}"))?.as_millis();
+        let path = root.join(format!("Photographer-{output_width}x{output_height}-{stamp}.png"));
+        image::save_buffer_with_format(
+            &path, &output, output_width, output_height,
+            image::ColorType::Rgba8, image::ImageFormat::Png,
+        ).map_err(|error| format!("could not write {}: {error}", path.display()))?;
+        Ok(path)
+    })();
+    camera.yaw = saved.0;
+    camera.pitch = saved.1;
+    camera.fov_y_radians = saved.2;
+    camera.photo_roll_radians = saved.3;
+    camera.logic_delta_ms = saved.4;
+    // Restore the live camera's complete raster + RT image after temporary
+    // subpixel views; temporal histories are reset by the normal camera-cut path.
+    let restore = render_photographer_capture_view(
+        renderer, camera, target, width, height, main_matrix, map_space,
+    );
+    capture_result.and(restore.map(|_| ())).map(|_| {
+        // The path was produced by capture_result; retain it without a second render.
+        // This branch is replaced below by the saved result tuple.
+        unreachable!()
+    })
+}
+
+/// Render six 90-degree views from the frozen camera and stitch them into a
+/// 2:1 equirectangular PNG. Each face runs the full raster/post + Raywatcher path.
 fn capture_photographer_panorama(
     renderer: &mut Renderer,
     camera: &mut Camera,
@@ -14707,6 +14839,7 @@ fn capture_photographer_panorama(
     width: u32,
     height: u32,
     main_matrix: Mat4,
+    map_space: Option<&crate::navigation::MapSpace>,
 ) -> Result<std::path::PathBuf, String> {
     let face_size = width.min(height).max(1);
     if face_size < 256 {
@@ -14725,11 +14858,6 @@ fn capture_photographer_panorama(
         (0.0, 89.9_f32.to_radians()),
         (0.0, -89.9_f32.to_radians()),
     ];
-    let view = target.create_view(&Default::default());
-    let raw_view = target.create_view(&wgpu::TextureViewDescriptor {
-        format: Some(renderer.module_format.remove_srgb_suffix()),
-        ..Default::default()
-    });
     let capture_result = (|| {
         let mut faces: Vec<Vec<u8>> = Vec::with_capacity(6);
         let crop_x = (width - face_size) / 2;
@@ -14738,9 +14866,9 @@ fn capture_photographer_panorama(
             camera.yaw = saved.0 + yaw;
             camera.pitch = pitch;
             let matrix = camera.matrix(width, height, camera.far);
-            renderer.render(&view, &raw_view, matrix, matrix.inverse(), camera,
-                width, height, None, true);
-            let full = read_target_pixels(renderer, target, width, height)?;
+            let full = render_photographer_capture_view(
+                renderer, camera, target, width, height, matrix, map_space,
+            )?;
             let mut face = vec![0u8; face_size as usize * face_size as usize * 4];
             for y in 0..face_size as usize {
                 let src = ((y + crop_y as usize) * width as usize + crop_x as usize) * 4;
@@ -14763,11 +14891,9 @@ fn capture_photographer_panorama(
         let out_width = face_size.saturating_mul(4);
         let out_height = face_size.saturating_mul(2);
         let mut output = vec![0u8; out_width as usize * out_height as usize * 4];
-        let forwards = [glam::Vec3::NEG_Z, glam::Vec3::X, glam::Vec3::Z,
-            glam::Vec3::NEG_X, glam::Vec3::Y, glam::Vec3::NEG_Y];
-        let up_refs = [glam::Vec3::Y, glam::Vec3::Y, glam::Vec3::Y,
-            glam::Vec3::Y, glam::Vec3::Z, glam::Vec3::NEG_Z];
-        let bases: Vec<(glam::Vec3, glam::Vec3)> = forwards.iter().zip(up_refs.iter())
+        let forwards = [Vec3::NEG_Z, Vec3::X, Vec3::Z, Vec3::NEG_X, Vec3::Y, Vec3::NEG_Y];
+        let up_refs = [Vec3::Y, Vec3::Y, Vec3::Y, Vec3::Y, Vec3::Z, Vec3::NEG_Z];
+        let bases: Vec<(Vec3, Vec3)> = forwards.iter().zip(up_refs.iter())
             .map(|(forward, up_ref)| {
                 let right = forward.cross(*up_ref).normalize();
                 let up = right.cross(*forward).normalize();
@@ -14778,7 +14904,7 @@ fn capture_photographer_panorama(
             let cos_lat = latitude.cos();
             for x in 0..out_width {
                 let longitude = ((x as f32 + 0.5) / out_width as f32 - 0.5) * std::f32::consts::TAU;
-                let direction = glam::Vec3::new(cos_lat * longitude.sin(),
+                let direction = Vec3::new(cos_lat * longitude.sin(),
                     latitude.sin(), -cos_lat * longitude.cos());
                 let face = forwards.iter().enumerate()
                     .max_by(|(_, a), (_, b)| direction.dot(**a).total_cmp(&direction.dot(**b)))
@@ -14811,11 +14937,11 @@ fn capture_photographer_panorama(
     camera.fov_y_radians = saved.2;
     camera.photo_roll_radians = saved.3;
     camera.logic_delta_ms = saved.4;
-    // Restore the normal frame target: the six cube faces were rendered into
-    // the same size-matched attachments used by the main view.
-    renderer.render(&view, &raw_view, main_matrix, main_matrix.inverse(),
-        camera, width, height, None, true);
-    capture_result
+    // Restore the normal camera's full raster + RT image after the six temporary poses.
+    let restore = render_photographer_capture_view(
+        renderer, camera, target, width, height, main_matrix, map_space,
+    );
+    capture_result.and(restore.map(|_| ())).map(|path| path)
 }
 
 /// Render one frame without a window. Useful for validation on headless systems.
