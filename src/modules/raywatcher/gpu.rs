@@ -5521,14 +5521,7 @@ impl RaywatcherGpu {
             .as_mut()
             .and_then(|dxr| dxr.resize(device, self.grid_extent, (w, h)).err());
         if let Some(err) = dxr_resize_error {
-            if !self.rollback_unvalidated_dxr("DXR resize", &err) {
-                eprintln!("[Raywatcher] DXR resize failed ({err}); falling back to Software");
-                if let Some(old) = self.dxr.take() {
-                    retire_dxr_async(old);
-                }
-                self.dxr_failed = true;
-                self.last_traced_hardware = None;
-            }
+            self.recover_dxr_after_failure("DXR resize", &err);
         }
         if !render_changed {
             let pipelines = &self.pipelines;
@@ -5885,6 +5878,12 @@ impl RaywatcherGpu {
     fn handle_dxr_build_failure(&mut self, stage: &str, error: impl std::fmt::Display) {
         self.dxr_init = None;
         self.dxr_init_scene = None;
+        if self.dxr_previous.is_some() {
+            let previous = self.dxr_previous.take().expect("checked previous DXR tracer");
+            if let Some(candidate) = self.dxr.replace(previous) {
+                retire_dxr_async(candidate);
+            }
+        }
         if self.dxr.is_none() {
             self.dxr = self.dxr_previous.take();
         }
@@ -5915,6 +5914,30 @@ impl RaywatcherGpu {
             "[Raywatcher] {stage} failed on the replacement tracer ({error}); restored the last-known-good DXR tracer"
         );
         true
+    }
+
+    /// Recover from a DXR operation failure. Prefer the retained pre-rebuild
+    /// tracer; if this is already a validated tracer, leave it installed and
+    /// retry next frame. Only a never-successful first-use tracer is disabled.
+    fn recover_dxr_after_failure(&mut self, stage: &str, error: &str) -> bool {
+        if self.rollback_unvalidated_dxr(stage, error) {
+            return true;
+        }
+        if self.dxr.is_some() && self.last_traced_hardware == Some(true) {
+            eprintln!(
+                "[Raywatcher] {stage} failed ({error}); keeping the previously working DXR tracer and retrying next frame"
+            );
+            return true;
+        }
+        if let Some(failed) = self.dxr.take() {
+            retire_dxr_async(failed);
+        }
+        self.dxr_failed = true;
+        self.last_traced_hardware = None;
+        eprintln!(
+            "[Raywatcher] {stage} failed ({error}); no validated DXR tracer is available, falling back to Software"
+        );
+        false
     }
 
     /// false means the sole in-flight worker is still running, or a stale
@@ -5951,10 +5974,12 @@ impl RaywatcherGpu {
                     // resource/state problem). Keep the previous working tracer
                     // until this candidate has produced one complete trace.
                     if let Some(old) = self.dxr.replace(tracer) {
-                        if let Some(older_candidate) = self.dxr_previous.replace(old) {
-                            // A newer candidate supersedes the previous unvalidated
-                            // candidate; keep the original known-good fallback.
-                            retire_dxr_async(older_candidate);
+                        if self.dxr_previous.is_none() {
+                            self.dxr_previous = Some(old);
+                        } else {
+                            // The retained backup is the original known-good tracer.
+                            // This current tracer is only an unvalidated candidate.
+                            retire_dxr_async(old);
                         }
                     }
                 }
@@ -6581,17 +6606,7 @@ impl RaywatcherGpu {
             }
         }
         if let Some(error) = dxr_trace_error {
-            let restored = self.rollback_unvalidated_dxr("DXR trace", &error);
-            if !restored {
-                eprintln!(
-                    "[Raywatcher] DXR 1.1 trace failed ({error}); no validated replacement fallback exists, falling back to Software"
-                );
-                if let Some(old) = self.dxr.take() {
-                    retire_dxr_async(old);
-                }
-                self.dxr_failed = true;
-                self.last_traced_hardware = None;
-            }
+            let recovered = self.recover_dxr_after_failure("DXR trace", &error);
             if !software_fallback_ready(
                 self.scene.counts.triangles,
                 self.scene.counts.nodes,
@@ -6599,8 +6614,8 @@ impl RaywatcherGpu {
                 // The hardware scene deliberately skipped its CPU BVH. Keep a
                 // known-good tracer for the next frame or leave native raster
                 // effects enabled; never permanently disable the RT stack on a
-                // single failed candidate dispatch.
-                if restored {
+                // single failed dispatch from a previously working tracer.
+                if recovered {
                     self.last_traced_hardware = Some(true);
                 }
                 return;
@@ -6615,19 +6630,10 @@ impl RaywatcherGpu {
             );
         }
         if let Some(error) = dynamic_update_error {
-            let restored = self.rollback_unvalidated_dxr("dynamic character BLAS/TLAS update", &error);
-            if !restored {
-                eprintln!(
-                    "[Raywatcher] dynamic character BLAS/TLAS update failed ({error}); no validated replacement fallback exists, falling back to Software"
-                );
-                if let Some(old) = self.dxr.take() {
-                    retire_dxr_async(old);
-                }
-                self.dxr_failed = true;
-                self.last_traced_hardware = None;
-            }
+            let recovered =
+                self.recover_dxr_after_failure("dynamic character BLAS/TLAS update", &error);
             if !software_fallback_ready(self.scene.counts.triangles, self.scene.counts.nodes) {
-                if restored {
+                if recovered {
                     self.last_traced_hardware = Some(true);
                 }
                 return;
@@ -9369,8 +9375,11 @@ mod dxr_scene_rebuild_failure_tests {
             .expect("DXR build completion body");
         assert!(poll.contains("self.handle_dxr_build_failure"));
         assert!(!poll.contains("self.dxr.take()"));
-        assert!(poll.contains("self.dxr_previous.replace(old)"));
+        assert!(poll.contains("if self.dxr_previous.is_none()"));
+        assert!(poll.contains("self.dxr_previous = Some(old)"));
         assert!(source.contains("if traced_hw {"));
         assert!(source.contains("self.rollback_unvalidated_dxr(\"DXR trace\""));
+        assert!(source.contains("self.last_traced_hardware == Some(true)"));
+        assert!(source.contains("retrying next frame"));
     }
 }
