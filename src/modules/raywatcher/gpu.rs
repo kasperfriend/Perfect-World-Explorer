@@ -4077,6 +4077,9 @@ impl Pipelines {
 
         // Keep this camera-space shader on the original WGSL route. A validated
         // SPIR-V round trip is not a pixel-equivalence guarantee for this path.
+        let sw_start_msg = "[Raywatcher] Compiling software BVH trace pipeline on demand";
+        eprintln!("{sw_start_msg}");
+        crate::diagnostics::session(sw_start_msg);
         let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
         let module =
             super::shader_cache::create_wgsl_shader_module(device, "raywatcher trace", RAY_SHADER);
@@ -4103,7 +4106,9 @@ impl Pipelines {
             return Err(format!("GPU poll failed: {error}"));
         }
         super::shader_cache::save_pipeline_cache(pipeline_cache.as_ref());
-        eprintln!("[Raywatcher] software BVH trace pipeline compiled on demand");
+        let sw_done_msg = "[Raywatcher] software BVH trace pipeline compiled on demand";
+        eprintln!("{sw_done_msg}");
+        crate::diagnostics::session(sw_done_msg);
         *cached = Some(pipeline.clone());
         Ok(pipeline)
     }
@@ -6232,8 +6237,9 @@ impl RaywatcherGpu {
             || (self.dxr_failed
                 && !software_fallback_ready(self.scene.counts.triangles, self.scene.counts.nodes)))
             && settings.volumetrics_active();
-        if self.dxr_failed
-            && !software_fallback_ready(self.scene.counts.triangles, self.scene.counts.nodes)
+        if (hardware_trace_pending
+            || (self.dxr_failed
+                && !software_fallback_ready(self.scene.counts.triangles, self.scene.counts.nodes)))
             && !volumetric_fallback
         {
             return;
@@ -9118,6 +9124,18 @@ mod reflection_sampling_regression_tests {
         assert!(branch.contains("walker_rt_verts,"));
         assert!(branch.contains("self.volumetrics_only_last_frame = true;"));
         assert!(branch.contains("self.traced_last_frame = true;"));
+        let pending_guard = GPU_SOURCE
+            .split("let volumetric_fallback = (hardware_trace_pending")
+            .nth(1)
+            .expect("volumetric fallback")
+            .split("let (rw, rh) = self.render_extent;")
+            .next()
+            .expect("pending DXR early return guard");
+        assert!(
+            pending_guard.contains("if (hardware_trace_pending")
+                && pending_guard.contains("&& !volumetric_fallback"),
+            "a pending DXR build without volumetrics must return instead of compiling RAY_SHADER"
+        );
         assert!(branch.contains("return;"));
     }
 
