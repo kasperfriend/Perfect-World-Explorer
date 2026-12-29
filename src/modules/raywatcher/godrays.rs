@@ -1398,7 +1398,9 @@ fn godray_march(@builtin(global_invocation_id) id:vec3<u32>){
    var static_data=vec3<f32>(0.0,0.0,0.0);
    if(p.flags.y!=0u){static_data=static_visibility(sun_map,suv,d,p.scattering.z);}
    var dynamic_data=vec3<f32>(1.0,0.0,0.0);
-   if(p.flags.x!=0u&&p.flags.y!=0u){dynamic_data=dynamic_visibility(dynamic_sun,suv,d,p.scattering.z);}
+   // A fully blocked static path makes the combined visibility exactly zero;
+   // avoid the additional five-tap dynamic map filter in that case.
+   if(p.flags.x!=0u&&p.flags.y!=0u&&static_data.x>0.0){dynamic_data=dynamic_visibility(dynamic_sun,suv,d,p.scattering.z);}
    let vis=static_data.x*dynamic_data.x;
    let penumbra=max(static_data.z,dynamic_data.z);
    let softening=clamp(max(distance_softening,penumbra),0.0,1.0);
@@ -1417,7 +1419,7 @@ fn godray_march(@builtin(global_invocation_id) id:vec3<u32>){
    var static_data=vec3<f32>(0.0,0.0,0.0);
    if(p.flags.z!=0u){static_data=static_visibility(moon_map,muv,d,p.scattering.w);}
    var dynamic_data=vec3<f32>(1.0,0.0,0.0);
-   if(p.flags.x!=0u&&p.flags.z!=0u){dynamic_data=dynamic_visibility(dynamic_moon,muv,d,p.scattering.w);}
+   if(p.flags.x!=0u&&p.flags.z!=0u&&static_data.x>0.0){dynamic_data=dynamic_visibility(dynamic_moon,muv,d,p.scattering.w);}
    let vis=static_data.x*dynamic_data.x;
    let penumbra=max(static_data.z,dynamic_data.z);
    let moon_softening=clamp(max(distance_softening,penumbra),0.0,1.0);
@@ -1775,6 +1777,14 @@ mod tests {
         assert!(
             gpu::TEMPORAL_SHADER.contains("let reactive_weight=base_weight*(1.0-0.85*reactive)")
         );
+    }
+
+    #[test]
+    fn march_skips_zero_contribution_visibility_queries() {
+        assert!(gpu::MARCH_SHADER.contains("density > 0.0 && sun_horizon > 0.0"));
+        assert!(gpu::MARCH_SHADER.contains("density > 0.0 && moon_horizon > 0.0"));
+        assert!(gpu::MARCH_SHADER.contains("static_data.x>0.0"));
+        assert!(gpu::MARCH_SHADER.contains("static_data.x*dynamic_data.x"));
     }
 
     #[test]
