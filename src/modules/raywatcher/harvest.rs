@@ -342,6 +342,12 @@ fn harvest_cancelled(cancel: Option<&AtomicBool>) -> bool {
     cancel.is_some_and(|flag| flag.load(Ordering::Relaxed))
 }
 
+/// Keep an in-flight scene build only when it targets the exact requested snapshot.
+#[inline]
+fn pending_build_matches(pending: Option<Signature>, requested: Signature) -> bool {
+    pending == Some(requested)
+}
+
 /// Bounded cache of page-local world-space mesh records. Page triangle Arcs are
 /// immutable and retained by each entry, making their allocation address a safe
 /// identity key even if the world streams other pages in and out.
@@ -741,7 +747,7 @@ impl Harvester {
         // cancel that snapshot and immediately launch the newer one. Identical
         // requests still share the in-flight build and allocate no extra work.
         if self.pending_bg.is_some() {
-            if self.pending_bg_sig == Some(sig) {
+            if pending_build_matches(self.pending_bg_sig, sig) {
                 return;
             }
             if let Some(cancel) = self.pending_bg_cancel.take() {
@@ -3464,8 +3470,8 @@ mod tests {
 
         // The same request is retained; a different one signals cancellation
         // and releases the receiver so its replacement can start immediately.
-        assert_eq!(harvester.pending_bg_sig, Some(old_sig));
-        assert_ne!(harvester.pending_bg_sig, Some(new_sig));
+        assert!(pending_build_matches(harvester.pending_bg_sig, old_sig));
+        assert!(!pending_build_matches(harvester.pending_bg_sig, new_sig));
         if let Some(cancel) = harvester.pending_bg_cancel.take() {
             cancel.store(true, Ordering::Relaxed);
         }
