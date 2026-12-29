@@ -5774,8 +5774,12 @@ impl RaywatcherGpu {
     ) {
         debug_assert!(self.dxr_init.is_none());
         if self.dxr_init.is_some() {
-            self.dxr_failed = true;
-            eprintln!("[Raywatcher] Refusing overlapping DXR scene rebuild; using Software");
+            // The in-flight worker already owns the serialized rebuild slot.
+            // Its completion path detects stale scene snapshots and queues the
+            // newest one; an overlapping request must not disable a live tracer.
+            eprintln!(
+                "[Raywatcher] Ignoring overlapping DXR scene rebuild request; the in-flight worker will reconcile the newest scene"
+            );
             return;
         }
         let worker_device = std::sync::Arc::clone(&self.device);
@@ -5814,11 +5818,7 @@ impl RaywatcherGpu {
                 self.dxr_init_scene = Some(scene);
             }
             Err(err) => {
-                self.dxr_init_scene = None;
-                self.dxr_failed = true;
-                eprintln!(
-                    "[Raywatcher] Could not start DXR scene rebuild worker ({err}); using Software"
-                );
+                self.handle_dxr_build_failure("DXR scene rebuild worker spawn", err);
             }
         }
     }
@@ -5869,6 +5869,26 @@ impl RaywatcherGpu {
         }
     }
 
+    /// End a failed background DXR build without discarding a tracer that
+    /// already produced valid frames. Replacement scenes are speculative: a
+    /// failed replacement must leave the last complete acceleration structure
+    /// available. Only a failed first-use build (no previous tracer) disables
+    /// Hardware and permits the Software fallback policy to take over.
+    fn handle_dxr_build_failure(&mut self, stage: &str, error: impl std::fmt::Display) {
+        self.dxr_init = None;
+        self.dxr_init_scene = None;
+        if self.dxr.is_some() {
+            eprintln!(
+                "[Raywatcher] {stage} failed ({error}); retaining the previous working DXR tracer and its last complete acceleration structure"
+            );
+        } else {
+            self.dxr_failed = true;
+            eprintln!(
+                "[Raywatcher] {stage} failed ({error}); no previous DXR tracer is available, falling back to Software"
+            );
+        }
+    }
+
     /// false means the sole in-flight worker is still running, or a stale
     /// result was immediately queued against the latest scene.
     fn poll_dxr_initialization(&mut self, device: &wgpu::Device) -> bool {
@@ -5892,12 +5912,11 @@ impl RaywatcherGpu {
                     return false;
                 }
                 if let Err(err) = tracer.resize(device, self.grid_extent, self.render_extent) {
-                    self.dxr_failed = true;
-                    eprintln!("[Raywatcher] DXR target resize after background init failed ({err}); using Software");
+                    // The candidate was not usable, but the old tracer may still
+                    // be rendering the previous complete scene. Retire only the
+                    // candidate; handle_dxr_build_failure keeps the old one alive.
                     retire_dxr_async(tracer);
-                    if let Some(old) = self.dxr.take() {
-                        retire_dxr_async(old);
-                    }
+                    self.handle_dxr_build_failure("DXR replacement target resize", err);
                 } else {
                     // Swap only after the replacement tracer is fully ready.
                     // DxrTracer::drop waits for its native queue, so retire the
@@ -5909,24 +5928,15 @@ impl RaywatcherGpu {
                 true
             }
             Ok(Err(err)) => {
-                self.dxr_init = None;
-                if let Some(old) = self.dxr.take() {
-                    retire_dxr_async(old);
-                }
-                self.dxr_init_scene = None;
-                self.dxr_failed = true;
-                eprintln!("[Raywatcher] DXR 1.1 init failed ({err}); falling back to Software");
+                self.handle_dxr_build_failure("DXR background initialization / scene rebuild", err);
                 true
             }
             Err(std::sync::mpsc::TryRecvError::Empty) => false,
             Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                self.dxr_init = None;
-                if let Some(old) = self.dxr.take() {
-                    retire_dxr_async(old);
-                }
-                self.dxr_init_scene = None;
-                self.dxr_failed = true;
-                eprintln!("[Raywatcher] DXR initialization worker exited without a result; falling back to Software");
+                self.handle_dxr_build_failure(
+                    "DXR background worker",
+                    "worker exited without returning a result",
+                );
                 true
             }
         }
@@ -9264,5 +9274,32 @@ mod terrain_albedo_guide_resolution_tests {
         assert!(dxr.contains("TERRAIN_MAP_SIZE_F = 2048.0;"));
         assert!(!dxr.contains("min(x0 + 1, 511)"));
         assert!(!dxr.contains("clamp(int(u * (TERRAIN_MAP_SIZE_F - 1.0) + 0.5), 0, 511)"));
+    }
+}
+#[cfg(test)]
+mod dxr_scene_rebuild_failure_tests {
+    #[test]
+    fn failed_replacement_does_not_retire_the_previous_working_tracer() {
+        let source = include_str!("gpu.rs");
+        let handler = source
+            .split("fn handle_dxr_build_failure")
+            .nth(1)
+            .expect("background DXR build failure handler")
+            .split("/// false means the sole in-flight worker")
+            .next()
+            .expect("failure handler body");
+        assert!(handler.contains("if self.dxr.is_some()"));
+        assert!(handler.contains("retaining the previous working DXR tracer"));
+        assert!(!handler.contains("self.dxr.take()"));
+
+        let poll = source
+            .split("fn poll_dxr_initialization")
+            .nth(1)
+            .expect("DXR build completion handler")
+            .split("pub fn hardware_initializing")
+            .next()
+            .expect("DXR build completion body");
+        assert!(poll.contains("self.handle_dxr_build_failure"));
+        assert!(!poll.contains("self.dxr.take()"));
     }
 }
