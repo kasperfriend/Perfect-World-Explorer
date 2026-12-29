@@ -426,25 +426,24 @@ impl Reader {
             .map_err(|error| format!("terrain cache {}: {error}", path.display()))?;
         let cells = side * side;
         let expected = cells * 7;
-        let mut bytes = Vec::with_capacity(expected + 1);
         thread_local! {
-            static PAGE_DECOMP: std::cell::RefCell<Decompress> =
-                std::cell::RefCell::new(Decompress::new(true));
+            static PAGE_DECOMP: std::cell::RefCell<Option<zstd::bulk::Decompressor<'static>>> =
+                const { std::cell::RefCell::new(None) };
         }
-        let status = PAGE_DECOMP
+        let bytes = PAGE_DECOMP
             .with(|cell| {
-                let mut decomp = cell.borrow_mut();
-                decomp.reset(true);
-                decomp.decompress_vec(&packed, &mut bytes, FlushDecompress::Finish)
+                let mut guard = cell.borrow_mut();
+                if guard.is_none() {
+                    *guard = zstd::bulk::Decompressor::new().ok();
+                }
+                match guard.as_mut() {
+                    Some(dc) => dc.decompress(&packed, expected),
+                    None => zstd::bulk::decompress(&packed, expected),
+                }
             })
             .map_err(|error| {
                 format!("terrain cache block {id}: {error}; restart to rebuild cache")
             })?;
-        if status != Status::StreamEnd {
-            return Err(format!(
-                "corrupt terrain cache block {id}: truncated zlib stream; restart to rebuild cache"
-            ));
-        }
         if bytes.len() != cells * 7 || page_crc32(&bytes) != record.crc32 {
             return Err(format!(
                 "corrupt terrain cache block {id}; restart to rebuild cache"
@@ -613,9 +612,22 @@ pub fn encode_block(
     }
     let raw = encode(heights, normals, side);
     let crc32 = page_crc32(&raw);
-    let mut encoder = ZlibEncoder::new(Vec::with_capacity(raw.len() / 2), Compression::fast());
-    encoder.write_all(&raw).map_err(|e| e.to_string())?;
-    let packed = encoder.finish().map_err(|e| e.to_string())?;
+    thread_local! {
+        static BLOCK_COMP: std::cell::RefCell<Option<zstd::bulk::Compressor<'static>>> =
+            const { std::cell::RefCell::new(None) };
+    }
+    let packed = BLOCK_COMP
+        .with(|cell| {
+            let mut guard = cell.borrow_mut();
+            if guard.is_none() {
+                *guard = zstd::bulk::Compressor::new(1).ok();
+            }
+            match guard.as_mut() {
+                Some(comp) => comp.compress(&raw),
+                None => zstd::bulk::compress(&raw, 1),
+            }
+        })
+        .map_err(|e| e.to_string())?;
     Ok(EncodedBlock { packed, crc32 })
 }
 
@@ -989,7 +1001,7 @@ impl Drop for Builder {
 /// Magic of the warm-start index that sits beside a pages object.
 const MANIFEST_MAGIC: &[u8; 8] = b"PWTIDX01";
 /// Index layout version. A bump invalidates old indexes (pages are rebuilt).
-const MANIFEST_VERSION: u64 = 2;
+const MANIFEST_VERSION: u64 = 3;
 
 fn hex(bytes: &[u8]) -> String {
     use std::fmt::Write as _;

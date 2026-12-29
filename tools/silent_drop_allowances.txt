@@ -21,8 +21,7 @@ src/direct_storage.rs unreachable non-DirectStorage cfg stub parameter silence c
 src/direct_storage.rs unreachable non-DirectStorage cfg stub parameter silence code: let _ = (file, requests);
 src/direct_storage.rs unreachable non-DirectStorage cfg stub parameter silence code: let _ = (
 src/objects.rs unreachable best-effort prefetch worker thread join during drop/teardown code: let _ = h.join();
-src/terrain_store.rs:1416 unreachable double-buffered terrain hash ring priming before reader thread starts
-src/terrain_store.rs:1417 unreachable double-buffered terrain hash ring priming before reader thread starts
+src/terrain_store.rs unreachable double-buffered terrain hash ring priming before reader thread starts code: let _ = free_tx.send(vec![0u8; 4 * 1024 * 1024]);
 src/terrain_store.rs unreachable consumer dropped before receiving terrain hash read error code: let _ = filled_tx.send(Err(error));
 src/terrain_store.rs unreachable reader thread already exited so recycled terrain hash buffer is unused code: let _ = free_tx.send(buf);
 src/terrain_store.rs unreachable reader thread join after terrain hash verification loop completes code: let _ = reader.join();
@@ -41,3 +40,5 @@ src/asset_disk_cache.rs probe best-effort bounded async cache queue enqueue; ful
 src/asset_disk_cache.rs probe best-effort synchronous model cache write fallback; failure only disables reuse on next launch code: let _ = store_model_at(&cache_root(), key, model);
 src/world_objects.rs named OnceLock GPU BC uploader registration is idempotent if already set code: let _ = GPU_BC_UPLOADER.set(f);
 src/cooked_archive.rs unreachable cfg fallback parameter silence for non-unix/windows positional read helper code: let _ = (file, offset, buf);
+src/asset_disk_cache.rs probe optional per-thread disk cache pack open failure falls back to archive loading code: let file = OpenOptions::new().read(true).open(&pack_path).ok()?;
+src/asset_disk_cache.rs unreachable cfg fallback parameter silence for non-unix/windows positional pack read helper code: let _ = (file, offset, buf);

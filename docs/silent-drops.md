@@ -5,8 +5,8 @@ Every place a loader can lose a value without saying so, classified. Generated b
 | category | sites |
 |---|---|
 | named | 10 |
-| unreachable | 11 |
-| probe | 73 |
+| unreachable | 25 |
+| probe | 67 |
 | fix | 0 |
 | ? | 0 |
 
@@ -14,24 +14,32 @@ Every place a loader can lose a value without saying so, classified. Generated b
 
 | file | line | pattern | category | code |
 |---|---|---|---|---|
-| `src/asset_disk_cache.rs` | 154 | `let-underscore` | **probe** | `let _ = fs::remove_file(&tmp);` |
-| `src/asset_disk_cache.rs` | 227 | `ok-question` | **probe** | `let file = OpenOptions::new().read(true).open(&self.pack_path).ok()?;` |
-| `src/asset_disk_cache.rs` | 231 | `ok-question` | **probe** | `file.seek(SeekFrom::Start(entry.offset)).ok()?;` |
-| `src/asset_disk_cache.rs` | 233 | `ok-question` | **probe** | `file.read_exact(&mut header).ok()?;` |
-| `src/asset_disk_cache.rs` | 237 | `ok-question` | **probe** | `let version = u32::from_le_bytes(header[8..12].try_into().ok()?);` |
-| `src/asset_disk_cache.rs` | 241 | `ok-question` | **probe** | `let raw_len = u32::from_le_bytes(header[12..16].try_into().ok()?) as usize;` |
-| `src/asset_disk_cache.rs` | 242 | `ok-question` | **probe** | `let comp_len = u32::from_le_bytes(header[16..20].try_into().ok()?) as usize;` |
-| `src/asset_disk_cache.rs` | 251 | `ok-question` | **probe** | `file.read_exact(&mut compressed).ok()?;` |
-| `src/asset_disk_cache.rs` | 252 | `ok-question` | **probe** | `let raw = zstd::bulk::decompress(&compressed, raw_len).ok()?;` |
-| `src/asset_disk_cache.rs` | 358 | `ok-question` | **probe** | `Some(u32::from_le_bytes(self.take(4)?.try_into().ok()?))` |
-| `src/asset_disk_cache.rs` | 361 | `ok-question` | **probe** | `Some(f32::from_le_bytes(self.take(4)?.try_into().ok()?))` |
-| `src/asset_disk_cache.rs` | 623 | `let-underscore` | **probe** | `let _ = write_framed_packed(&root, "tex", &key, TEX_MAGIC, &raw, false);` |
-| `src/asset_disk_cache.rs` | 628 | `let-underscore` | **probe** | `let _ = state.flush_index();` |
-| `src/asset_disk_cache.rs` | 631 | `ok-map` | **probe** | `spawned.ok().map(\|_\| tx)` |
-| `src/asset_disk_cache.rs` | 641 | `let-underscore` | **probe** | `let _ = tx.try_send(CacheWriteJob::Model { key, model });` |
-| `src/asset_disk_cache.rs` | 649 | `let-underscore` | **probe** | `let _ = tx.try_send(CacheWriteJob::Texture { key, texture });` |
-| `src/asset_disk_cache.rs` | 658 | `let-underscore` | **probe** | `let _ = store_model_at(&cache_root(), key, model);` |
-| `src/asset_disk_cache.rs` | 684 | `let-underscore` | **probe** | `let _ = store_texture_at(&cache_root(), key, texture);` |
+| `src/asset_disk_cache.rs` | 82 | `let-underscore` | **unreachable** | `let _ = (file, offset, buf);` |
+| `src/asset_disk_cache.rs` | 214 | `let-underscore` | **unreachable** | `let _ = fs::remove_file(&tmp);` |
+| `src/asset_disk_cache.rs` | 287 | `ok-question` | **unreachable** | `let file = OpenOptions::new().read(true).open(&self.pack_path).ok()?;` |
+| `src/asset_disk_cache.rs` | 291 | `ok-question` | **unreachable** | `file.seek(SeekFrom::Start(entry.offset)).ok()?;` |
+| `src/asset_disk_cache.rs` | 293 | `ok-question` | **probe** | `file.read_exact(&mut header).ok()?;` |
+| `src/asset_disk_cache.rs` | 297 | `ok-question` | **probe** | `let version = u32::from_le_bytes(header[8..12].try_into().ok()?);` |
+| `src/asset_disk_cache.rs` | 301 | `ok-question` | **probe** | `let raw_len = u32::from_le_bytes(header[12..16].try_into().ok()?) as usize;` |
+| `src/asset_disk_cache.rs` | 302 | `ok-question` | **probe** | `let comp_len = u32::from_le_bytes(header[16..20].try_into().ok()?) as usize;` |
+| `src/asset_disk_cache.rs` | 311 | `ok-question` | **unreachable** | `file.read_exact(&mut compressed).ok()?;` |
+| `src/asset_disk_cache.rs` | 312 | `ok-question` | **unreachable** | `let raw = zstd::bulk::decompress(&compressed, raw_len).ok()?;` |
+| `src/asset_disk_cache.rs` | 386 | `ok-question` | **unreachable** | `let file = OpenOptions::new().read(true).open(&pack_path).ok()?;` |
+| `src/asset_disk_cache.rs` | 391 | `ok-question` | **probe** | `read_exact_at_pack(file, entry.offset, &mut header).ok()?;` |
+| `src/asset_disk_cache.rs` | 395 | `ok-question` | **probe** | `let version = u32::from_le_bytes(header[8..12].try_into().ok()?);` |
+| `src/asset_disk_cache.rs` | 399 | `ok-question` | **probe** | `let raw_len = u32::from_le_bytes(header[12..16].try_into().ok()?) as usize;` |
+| `src/asset_disk_cache.rs` | 400 | `ok-question` | **probe** | `let comp_len = u32::from_le_bytes(header[16..20].try_into().ok()?) as usize;` |
+| `src/asset_disk_cache.rs` | 408 | `ok-question` | **probe** | `read_exact_at_pack(file, entry.offset + HEADER_LEN as u64, &mut compressed).ok()?;` |
+| `src/asset_disk_cache.rs` | 411 | `ok-question` | **probe** | `let raw_len = u32::from_le_bytes(header[12..16].try_into().ok()?) as usize;` |
+| `src/asset_disk_cache.rs` | 478 | `ok-question` | **probe** | `Some(u32::from_le_bytes(self.take(4)?.try_into().ok()?))` |
+| `src/asset_disk_cache.rs` | 481 | `ok-question` | **probe** | `Some(f32::from_le_bytes(self.take(4)?.try_into().ok()?))` |
+| `src/asset_disk_cache.rs` | 743 | `let-underscore` | **unreachable** | `let _ = write_framed_packed(&root, "tex", &key, TEX_MAGIC, &raw, false);` |
+| `src/asset_disk_cache.rs` | 748 | `let-underscore` | **unreachable** | `let _ = state.flush_index();` |
+| `src/asset_disk_cache.rs` | 751 | `ok-map` | **unreachable** | `spawned.ok().map(\|_\| tx)` |
+| `src/asset_disk_cache.rs` | 761 | `let-underscore` | **unreachable** | `let _ = tx.try_send(CacheWriteJob::Model { key, model });` |
+| `src/asset_disk_cache.rs` | 769 | `let-underscore` | **unreachable** | `let _ = tx.try_send(CacheWriteJob::Texture { key, texture });` |
+| `src/asset_disk_cache.rs` | 778 | `let-underscore` | **unreachable** | `let _ = store_model_at(&cache_root(), key, model);` |
+| `src/asset_disk_cache.rs` | 804 | `let-underscore` | **unreachable** | `let _ = store_texture_at(&cache_root(), key, texture);` |
 | `src/bmd.rs` | 277 | `ok-question` | **probe** | `let name_len = u(b, q + 2).ok()? as usize;` |
 | `src/bmd.rs` | 285 | `ok-question` | **probe** | `let tex_len = u(b, name_end).ok()? as usize;` |
 | `src/bmd.rs` | 293 | `ok-question` | **probe** | `let n = u(b, tex_end).ok()? as usize;` |
@@ -83,17 +91,17 @@ Every place a loader can lose a value without saying so, classified. Generated b
 | `src/terrain_store.rs` | 75 | `ok-question` | **probe** | `let secs = u64::from_le_bytes(raw[8..16].try_into().ok()?);` |
 | `src/terrain_store.rs` | 76 | `ok-question` | **probe** | `let nanos = u32::from_le_bytes(raw[16..20].try_into().ok()?);` |
 | `src/terrain_store.rs` | 77 | `ok-question` | **probe** | `let digest: [u8; 32] = raw[20..52].try_into().ok()?;` |
-| `src/terrain_store.rs` | 1169 | `let-underscore` | **named** | `let _ = fs::remove_file(&temp);` |
-| `src/terrain_store.rs` | 1189 | `ok-question` | **probe** | `let value = u64::from_le_bytes(bytes.get(*pos..end)?.try_into().ok()?);` |
-| `src/terrain_store.rs` | 1196 | `ok-question` | **probe** | `let value = u32::from_le_bytes(bytes.get(*pos..end)?.try_into().ok()?);` |
-| `src/terrain_store.rs` | 1231 | `ok-question` | **probe** | `.ok()?` |
-| `src/terrain_store.rs` | 1253 | `ok-question` | **probe** | `let crc32 = u32::from_le_bytes(body.get(pos..crc_end)?.try_into().ok()?);` |
-| `src/terrain_store.rs` | 1416 | `let-underscore` | **unreachable** | `let _ = free_tx.send(vec![0u8; 4 * 1024 * 1024]);` |
-| `src/terrain_store.rs` | 1417 | `let-underscore` | **unreachable** | `let _ = free_tx.send(vec![0u8; 4 * 1024 * 1024]);` |
-| `src/terrain_store.rs` | 1434 | `let-underscore` | **unreachable** | `let _ = filled_tx.send(Err(error));` |
-| `src/terrain_store.rs` | 1444 | `let-underscore` | **unreachable** | `let _ = free_tx.send(buf);` |
-| `src/terrain_store.rs` | 1448 | `let-underscore` | **unreachable** | `let _ = reader.join();` |
-| `src/terrain_store.rs` | 1457 | `let-underscore` | **unreachable** | `let _ = reader.join();` |
+| `src/terrain_store.rs` | 1181 | `let-underscore` | **named** | `let _ = fs::remove_file(&temp);` |
+| `src/terrain_store.rs` | 1201 | `ok-question` | **probe** | `let value = u64::from_le_bytes(bytes.get(*pos..end)?.try_into().ok()?);` |
+| `src/terrain_store.rs` | 1208 | `ok-question` | **probe** | `let value = u32::from_le_bytes(bytes.get(*pos..end)?.try_into().ok()?);` |
+| `src/terrain_store.rs` | 1243 | `ok-question` | **probe** | `.ok()?` |
+| `src/terrain_store.rs` | 1265 | `ok-question` | **probe** | `let crc32 = u32::from_le_bytes(body.get(pos..crc_end)?.try_into().ok()?);` |
+| `src/terrain_store.rs` | 1428 | `let-underscore` | **unreachable** | `let _ = free_tx.send(vec![0u8; 4 * 1024 * 1024]);` |
+| `src/terrain_store.rs` | 1429 | `let-underscore` | **unreachable** | `let _ = free_tx.send(vec![0u8; 4 * 1024 * 1024]);` |
+| `src/terrain_store.rs` | 1446 | `let-underscore` | **unreachable** | `let _ = filled_tx.send(Err(error));` |
+| `src/terrain_store.rs` | 1456 | `let-underscore` | **unreachable** | `let _ = free_tx.send(buf);` |
+| `src/terrain_store.rs` | 1460 | `let-underscore` | **unreachable** | `let _ = reader.join();` |
+| `src/terrain_store.rs` | 1469 | `let-underscore` | **unreachable** | `let _ = reader.join();` |
 | `src/texture_resolution.rs` | 340 | `else-continue` | **probe** | `} else {` |
 | `src/water.rs` | 496 | `ok-question` | **probe** | `let word = u32::from_le_bytes(b[p..p + 4].try_into().ok()?);` |
 | `src/water.rs` | 837 | `else-continue` | **named** | `else {` |

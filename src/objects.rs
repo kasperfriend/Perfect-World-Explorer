@@ -793,7 +793,7 @@ impl Objects {
         }
         let lit_path = element.join("litmodels.pck");
         let lit_model_cache_namespace = model_cache_namespace(&lit_path);
-        let lit_stamp = model_cache_namespace(&lit_path);
+        let lit_stamp = lit_model_cache_namespace.clone();
         let building_stamp = model_cache_namespace(&element.join("building.pck"));
         let texture_cache_namespace = (lit_stamp.is_some() || building_stamp.is_some())
             .then(|| format!("lit={lit_stamp:?}|building={building_stamp:?}"));

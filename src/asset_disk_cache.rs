@@ -22,7 +22,67 @@ use std::{
 const BMD_MAGIC: &[u8; 8] = b"PWEBMD01";
 const TEX_MAGIC: &[u8; 8] = b"PWETEX01";
 const INDEX_MAGIC: &[u8; 8] = b"PWEAIDX1";
-const FORMAT_VERSION: u32 = 1;
+const FORMAT_VERSION: u32 = 2;
+
+/// Fast non-cryptographic 256-bit checksum (4 interleaved FNV-1a lanes) for
+/// warm asset-cache payload verification.
+fn fast_checksum_256(bytes: &[u8]) -> [u8; 32] {
+    let mut s = [
+        0xcbf2_9ce4_8422_2325u64,
+        0x8422_2325_cbf2_9ce4u64,
+        0x517c_c1b7_2722_0a95u64,
+        0x9e37_79b9_7f4a_7c15u64,
+    ];
+    for (i, chunk) in bytes.chunks(8).enumerate() {
+        let mut word = [0u8; 8];
+        word[..chunk.len()].copy_from_slice(chunk);
+        let v = u64::from_le_bytes(word);
+        let lane = i & 3;
+        s[lane] ^= v;
+        s[lane] = s[lane].wrapping_mul(0x0100_0000_01b3);
+    }
+    let mut out = [0u8; 32];
+    for (i, v) in s.iter().enumerate() {
+        out[i * 8..(i + 1) * 8].copy_from_slice(&v.to_le_bytes());
+    }
+    out
+}
+
+fn read_exact_at_pack(file: &File, mut offset: u64, mut buf: &mut [u8]) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileExt;
+        while !buf.is_empty() {
+            let n = file.read_at(buf, offset)?;
+            if n == 0 {
+                return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "eof"));
+            }
+            offset = offset.saturating_add(n as u64);
+            let (_, rest) = std::mem::take(&mut buf).split_at_mut(n);
+            buf = rest;
+        }
+        Ok(())
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::FileExt;
+        while !buf.is_empty() {
+            let n = file.seek_read(buf, offset)?;
+            if n == 0 {
+                return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "eof"));
+            }
+            offset = offset.saturating_add(n as u64);
+            let (_, rest) = std::mem::take(&mut buf).split_at_mut(n);
+            buf = rest;
+        }
+        Ok(())
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (file, offset, buf);
+        Err(io::Error::new(io::ErrorKind::Unsupported, "unsupported"))
+    }
+}
 const ZSTD_LEVEL: i32 = 1;
 const MAX_PAYLOAD_BYTES: usize = 128 * 1024 * 1024;
 const HEADER_LEN: usize = 8 + 4 + 4 + 4 + 32;
@@ -175,7 +235,7 @@ impl PackState {
         }
         let compressed = zstd::bulk::compress(raw_payload, ZSTD_LEVEL)
             .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("zstd compress: {e}")))?;
-        let digest = Sha256::digest(raw_payload);
+        let digest = fast_checksum_256(raw_payload);
         let total_len = HEADER_LEN + compressed.len();
         if total_len > u32::MAX as usize {
             return Err(io::Error::new(
@@ -253,7 +313,7 @@ impl PackState {
         if raw.len() != raw_len {
             return None;
         }
-        let actual_hash = Sha256::digest(&raw);
+        let actual_hash = fast_checksum_256(&raw);
         if actual_hash.as_slice() != expected_hash {
             return None;
         }
@@ -306,7 +366,67 @@ fn read_framed_packed(
     expected_magic: &[u8; 8],
 ) -> Option<Vec<u8>> {
     let key_hash = hash_bucket_key(bucket, key);
-    with_pack(root, |state| state.read_entry(key_hash, expected_magic))
+    let (pack_path, entry) = with_pack(root, |state| {
+        let entry = *state.entries.get(&key_hash)?;
+        Some((state.pack_path.clone(), entry))
+    })?;
+    if (entry.total_len as usize) < HEADER_LEN {
+        return None;
+    }
+    thread_local! {
+        static READ_HANDLE: std::cell::RefCell<Option<(PathBuf, File)>> =
+            const { std::cell::RefCell::new(None) };
+        static ZSTD_DC: std::cell::RefCell<Option<zstd::bulk::Decompressor<'static>>> =
+            const { std::cell::RefCell::new(None) };
+    }
+    let (header, compressed) = READ_HANDLE.with(|cell| {
+        let mut guard = cell.borrow_mut();
+        let needs_open = guard.as_ref().is_none_or(|(p, _)| p != &pack_path);
+        if needs_open {
+            let file = OpenOptions::new().read(true).open(&pack_path).ok()?;
+            *guard = Some((pack_path.clone(), file));
+        }
+        let (_, file) = guard.as_ref()?;
+        let mut header = [0u8; HEADER_LEN];
+        read_exact_at_pack(file, entry.offset, &mut header).ok()?;
+        if &header[0..8] != expected_magic {
+            return None;
+        }
+        let version = u32::from_le_bytes(header[8..12].try_into().ok()?);
+        if version != FORMAT_VERSION {
+            return None;
+        }
+        let raw_len = u32::from_le_bytes(header[12..16].try_into().ok()?) as usize;
+        let comp_len = u32::from_le_bytes(header[16..20].try_into().ok()?) as usize;
+        if raw_len > MAX_PAYLOAD_BYTES
+            || comp_len > MAX_PAYLOAD_BYTES
+            || HEADER_LEN + comp_len != entry.total_len as usize
+        {
+            return None;
+        }
+        let mut compressed = vec![0u8; comp_len];
+        read_exact_at_pack(file, entry.offset + HEADER_LEN as u64, &mut compressed).ok()?;
+        Some((header, compressed))
+    })?;
+    let raw_len = u32::from_le_bytes(header[12..16].try_into().ok()?) as usize;
+    let expected_hash = &header[20..52];
+    let raw = ZSTD_DC.with(|cell| {
+        let mut guard = cell.borrow_mut();
+        if guard.is_none() {
+            *guard = zstd::bulk::Decompressor::new().ok();
+        }
+        match guard.as_mut() {
+            Some(dc) => dc.decompress(&compressed, raw_len).ok(),
+            None => zstd::bulk::decompress(&compressed, raw_len).ok(),
+        }
+    })?;
+    if raw.len() != raw_len {
+        return None;
+    }
+    if fast_checksum_256(&raw).as_slice() != expected_hash {
+        return None;
+    }
+    Some(raw)
 }
 
 fn push_u32(out: &mut Vec<u8>, v: u32) {
