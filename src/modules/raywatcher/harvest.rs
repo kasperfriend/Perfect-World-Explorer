@@ -3581,6 +3581,42 @@ mod tests {
             }
         }
     }
+    fn assert_geometry_lru_is_well_formed(cache: &PageGeometryCache) {
+        let mut current = cache.geometry_lru_head;
+        let mut previous = None;
+        let mut visited = 0usize;
+        while let Some(key) = current {
+            let entry = cache.entries.get(&key).expect("LRU key must exist in geometry map");
+            assert_eq!(entry.lru_prev, previous);
+            previous = Some(key);
+            current = entry.lru_next;
+            visited += 1;
+            assert!(visited <= cache.entries.len(), "geometry LRU contains a cycle");
+        }
+        assert_eq!(visited, cache.entries.len());
+        assert_eq!(previous, cache.geometry_lru_tail);
+        assert_eq!(cache.geometry_lru_head.is_none(), cache.entries.is_empty());
+        assert_eq!(cache.geometry_lru_tail.is_none(), cache.entries.is_empty());
+    }
+
+    fn assert_bounds_lru_is_well_formed(cache: &PageGeometryCache) {
+        let mut current = cache.bounds_lru_head;
+        let mut previous = None;
+        let mut visited = 0usize;
+        while let Some(key) = current {
+            let entry = cache.bounds_only.get(&key).expect("LRU key must exist in bounds map");
+            assert_eq!(entry.lru_prev, previous);
+            previous = Some(key);
+            current = entry.lru_next;
+            visited += 1;
+            assert!(visited <= cache.bounds_only.len(), "bounds LRU contains a cycle");
+        }
+        assert_eq!(visited, cache.bounds_only.len());
+        assert_eq!(previous, cache.bounds_lru_tail);
+        assert_eq!(cache.bounds_lru_head.is_none(), cache.bounds_only.is_empty());
+        assert_eq!(cache.bounds_lru_tail.is_none(), cache.bounds_only.is_empty());
+    }
+
     fn test_page_triangle(x: f32) -> crate::world_objects::RtMeshTriangle {
         crate::world_objects::RtMeshTriangle {
             a: [x, 0.0, 0.0],
@@ -3659,11 +3695,14 @@ mod tests {
         assert!(!cache.get_or_convert(std::sync::Arc::clone(&page_c)).1);
 
         assert_eq!(cache.cached_triangles, 2);
+        assert_geometry_lru_is_well_formed(&cache);
         assert!(cache.get_or_convert(page_a).1, "recently used page A stays cached");
+        assert_geometry_lru_is_well_formed(&cache);
         assert!(
             !cache.get_or_convert(page_b).1,
             "least-recently-used page B should have been evicted"
         );
+        assert_geometry_lru_is_well_formed(&cache);
     }
 
     #[test]
@@ -3733,6 +3772,7 @@ mod tests {
         assert!(cache.cached_bounds_xz(&page_b).is_none());
         assert!(cache.cached_bounds_xz(&page_c).is_some());
         assert_eq!(cache.bounds_only.len(), 2);
+        assert_bounds_lru_is_well_formed(&cache);
     }
 
     #[test]
