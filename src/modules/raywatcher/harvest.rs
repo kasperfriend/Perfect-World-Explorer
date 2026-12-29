@@ -388,9 +388,9 @@ impl PageGeometryCache {
         Self { max_triangles, ..Self::default() }
     }
 
-    /// Return the cached horizontal bounds for an immutable page and refresh
-    /// its LRU position. This makes page-level frustum rejection O(1) on
-    /// subsequent scene builds instead of rescanning every triangle.
+    /// Return cached horizontal bounds for an immutable page without
+    /// changing its LRU position. This makes page-level frustum rejection O(1)
+    /// on subsequent scene builds instead of rescanning every triangle.
     fn cached_bounds_xz(
         &mut self,
         source: &std::sync::Arc<[crate::world_objects::RtMeshTriangle]>,
@@ -3341,8 +3341,10 @@ mod tests {
 
     #[test]
     fn page_geometry_cache_reuses_horizontal_bounds_for_whole_page_culling() {
+        let mut alpha_triangle = test_page_triangle(8.0);
+        alpha_triangle.opacity = 0.5;
         let source: std::sync::Arc<[crate::world_objects::RtMeshTriangle]> =
-            vec![test_page_triangle(3.0), test_page_triangle(8.0)].into();
+            vec![test_page_triangle(3.0), alpha_triangle].into();
         let mut cache = PageGeometryCache::with_capacity(8);
 
         assert!(cache.cached_bounds_xz(&source).is_none());
@@ -3363,6 +3365,7 @@ mod tests {
             &again.converted
         ));
         assert_eq!(again.triangle_bounds_xz[1], [8.0, 9.0, 0.0, 0.0]);
+        assert_eq!(again.solid_occluders.as_ref(), &[true, false]);
     }
 
     #[test]
