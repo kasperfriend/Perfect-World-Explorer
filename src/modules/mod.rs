@@ -246,6 +246,10 @@ impl Modules {
         self.photographer.light_count()
     }
 
+    pub fn take_photographer_screenshot_request(&mut self) -> bool {
+        self.photographer.take_screenshot_request()
+    }
+
     pub fn photographer_ui(
         &mut self,
         ctx: &egui::Context,

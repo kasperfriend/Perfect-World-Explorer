@@ -12843,6 +12843,7 @@ pub fn run(
                                 || dlss_framegen.is_some()
                                 || xess_framegen.is_some()
                                 || renderer.raywatcher_frame_plan.trace;
+                            let photographer_capture_requested = renderer.modules.take_photographer_screenshot_request();
                             let scene_cpu_started = timing_enabled.then(Instant::now);
                             renderer.render(
                                 &world_view,
@@ -12906,6 +12907,18 @@ pub fn run(
                             }
                             let raywatcher_cpu_ms =
                                 raywatcher_plan_cpu_ms + elapsed_ms(raywatcher_cpu_started);
+                            if photographer_capture_requested {
+                                let (capture_width, capture_height) = render_scale.input_extent();
+                                match save_photographer_screenshot(
+                                    &renderer,
+                                    render_scale.texture(),
+                                    capture_width,
+                                    capture_height,
+                                ) {
+                                    Ok(path) => eprintln!("[Photographer] Screenshot saved: {}", path.display()),
+                                    Err(error) => eprintln!("[Photographer] Screenshot failed: {error}"),
+                                }
+                            }
                             fsr_framegen_stage_diag(framegen.as_ref(), "raywatcher phase completed");
                             let upscaler_cpu_started = timing_enabled.then(Instant::now);
                             if let Some(fsr) = fsr_upscaler.as_mut() {
@@ -14681,11 +14694,13 @@ fn read_target_pixels(
     width: u32,
     height: u32,
 ) -> Result<Vec<u8>, String> {
-    let row = width * 4;
+    let row = width.checked_mul(4).ok_or("screenshot row size overflow")?;
+    let padded_row = row.div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT)
+        * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
     let buffer = crate::mem_stats::TrackedGpuBuffer::new(
         renderer.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("readback"),
-            size: (row as u64) * (height as u64),
+            size: (padded_row as u64) * (height as u64),
             usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
             mapped_at_creation: false,
         }),
@@ -14703,7 +14718,7 @@ fn read_target_pixels(
             buffer: &buffer,
             layout: wgpu::TexelCopyBufferLayout {
                 offset: 0,
-                bytes_per_row: Some(row),
+                bytes_per_row: Some(padded_row),
                 rows_per_image: Some(height),
             },
         },
@@ -14732,12 +14747,54 @@ fn read_target_pixels(
     rx.recv()
         .map_err(|e| e.to_string())?
         .map_err(|e| e.to_string())?;
-    let bytes = buffer
+    let mapped = buffer
         .slice(..)
         .get_mapped_range()
-        .expect("mapped buffer range")
-        .to_vec();
+        .expect("mapped buffer range");
+    let mut bytes = Vec::with_capacity((row as usize) * (height as usize));
+    for y in 0..height as usize {
+        let start = y * padded_row as usize;
+        bytes.extend_from_slice(&mapped[start..start + row as usize]);
+    }
     Ok(bytes)
+}
+
+fn save_photographer_screenshot(
+    renderer: &Renderer,
+    target: &wgpu::Texture,
+    width: u32,
+    height: u32,
+) -> Result<std::path::PathBuf, String> {
+    if width == 0 || height == 0 {
+        return Err("render target has an empty extent".into());
+    }
+    let mut pixels = read_target_pixels(renderer, target, width, height)?;
+    if matches!(
+        target.format(),
+        wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Bgra8UnormSrgb
+    ) {
+        for pixel in pixels.chunks_exact_mut(4) {
+            pixel.swap(0, 2);
+        }
+    }
+    let root = crate::app_paths::root_dir().join("screenshots");
+    std::fs::create_dir_all(&root)
+        .map_err(|error| format!("could not create {}: {error}", root.display()))?;
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|error| format!("system clock error: {error}"))?
+        .as_millis();
+    let path = root.join(format!("Photographer-{stamp}.png"));
+    image::save_buffer_with_format(
+        &path,
+        &pixels,
+        width,
+        height,
+        image::ColorType::Rgba8,
+        image::ImageFormat::Png,
+    )
+    .map_err(|error| format!("could not write {}: {error}", path.display()))?;
+    Ok(path)
 }
 
 pub fn preview(

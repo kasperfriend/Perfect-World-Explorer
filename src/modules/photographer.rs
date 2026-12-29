@@ -134,6 +134,7 @@ pub struct Photographer {
     gizmo_last_drag: [egui::Vec2; 3],
     gizmo_axis_last_drag: [[egui::Vec2; 3]; 3],
     lights_positioned: bool,
+    screenshot_requested: bool,
 }
 
 impl Default for Photographer {
@@ -165,12 +166,16 @@ impl Default for Photographer {
             gizmo_last_drag: [egui::Vec2::ZERO; 3],
             gizmo_axis_last_drag: [[egui::Vec2::ZERO; 3]; 3],
             lights_positioned: false,
+            screenshot_requested: false,
         }
     }
 }
 
 impl Photographer {
     pub fn is_active(&self) -> bool { self.active }
+    pub fn take_screenshot_request(&mut self) -> bool {
+        std::mem::take(&mut self.screenshot_requested)
+    }
     pub fn freezes_world(&self) -> bool { self.active && self.freeze_world }
     pub fn roll_radians(&self) -> Option<f32> {
         self.active.then(|| self.roll_degrees.to_radians())
@@ -383,6 +388,7 @@ impl Photographer {
                     ui.label(egui::RichText::new("PHOTO MODE").strong());
                     ui.separator();
                     if ui.button("Exit").clicked() { close = true; }
+                    if ui.button("Save screenshot").clicked() { self.screenshot_requested = true; }
                 });
                 ui.checkbox(&mut self.freeze_world, "Freeze world simulation");
                 ui.label(egui::RichText::new(if self.freeze_world {
