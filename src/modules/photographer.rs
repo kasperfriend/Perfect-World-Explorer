@@ -409,8 +409,9 @@ impl Photographer {
                 ui.add_enabled(
                     self.upscale_enabled,
                     egui::Slider::new(&mut self.upscale_percent, 100..=400)
+                        .step_by(100.0)
                         .suffix("%")
-                        .text("Output scale"),
+                        .text("SSAA scale"),
                 );
                 ui.label(egui::RichText::new(
                     "The app pauses while the screenshot is captured and enlarged to the selected output resolution, then saves the PNG. 400% means 4× width and 4× height (16× the pixels); it does not add new scene detail."
