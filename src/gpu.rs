@@ -7276,7 +7276,19 @@ impl Renderer {
                     .into(),
             )));
         }
-        let harvested_scene = self.raywatcher_harvest.cached().cloned();
+        // A cached scene is usable only for the view direction it was
+        // harvested with. SpeedTree leaf cards are camera-facing in the raster
+        // pass, and the RT harvester bakes their orientation into triangles.
+        // Never keep tracing the previous orientation while a replacement is
+        // built: that makes shadows detach from the visible foliage on a pan.
+        let harvested_scene = self.raywatcher_harvest.cached_if_unchanged_frustum(
+            config,
+            camera.pos,
+            camera.direction(),
+            view_distance,
+            0,
+            content_hash,
+        );
         let scene_ready = harvested_scene.is_some();
         if !scene_ready && self.raywatcher_gpu.is_some() {
             // The backend is already prepared; keep raster visible until the
