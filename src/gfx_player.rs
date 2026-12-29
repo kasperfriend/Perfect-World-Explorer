@@ -13065,7 +13065,9 @@ mod tests {
         let source =
             trail(4, true, false, 100_000., 100.).replace("ResetLoopEnd: 0", "ResetLoopEnd: 1");
         let mut player = build(&source);
-        for _ in 0..4 {
+        // Keep the fixture below its 100 ms element duration; the fourth 30 ms
+        // frame would already wrap the root and legitimately reset the ring.
+        for _ in 0..3 {
             trail_quads(&mut player, 30.);
         }
         assert_eq!(player.quads().len(), 3, "the whole strip is down");
@@ -13089,7 +13091,9 @@ mod tests {
     #[test]
     fn a_trail_without_reset_loop_end_keeps_its_ring_across_a_restart() {
         let mut player = build(&trail(4, true, false, 100_000., 100.));
-        for _ in 0..4 {
+        // Keep the fixture below its 100 ms element duration so this assertion
+        // observes a populated ring before the explicit root restart.
+        for _ in 0..3 {
             trail_quads(&mut player, 30.);
         }
         assert_eq!(player.quads().len(), 3, "the whole strip is down");
