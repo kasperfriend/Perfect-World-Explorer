@@ -7514,7 +7514,7 @@ fn emit_fractal(
     // carrying its place in the authored strip; element 150 has no ring and draws
     // the whole strip, which is what a full ring amounts to anyway.
     let (first, drawn) = if trail.is_some() {
-        match fractal.trail.records.first() {
+        match fractal.trail.records.front() {
             Some(oldest) => (oldest.index as usize, fractal.trail.records.len()),
             None => return,
         }
