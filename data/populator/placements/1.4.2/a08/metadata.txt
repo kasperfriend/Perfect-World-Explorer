@@ -1,0 +1,9 @@
+release=1.4.2
+elements_format=27
+npcgen_format=10
+areas=45
+generators=45
+spawns=43
+routes=1
+inactive_areas=2
+missing_paths=0
