@@ -1872,12 +1872,19 @@ mod imp {
             // Boost #12: Precompute opaque-material table once + integer cast per tri.
             let mat_max = mats_data.len().saturating_sub(1);
             let mat_opaque: Vec<bool> = mats_data.iter().map(|m| m.surface[3] >= 0.99).collect();
+            // Keep the first pass's classification for the upload pass. This
+            // avoids repeating the float-to-index conversion and material-table
+            // lookup for every triangle. A byte per triangle is temporary and
+            // is released immediately after the mapped upload is populated.
+            let mut tri_is_opaque = Vec::with_capacity(raw_tris.len());
             let mut opaque_tri_count = 0u32;
             for t in raw_tris {
                 let mat_idx = ((t.b[3] + 0.5).max(0.0) as usize).min(mat_max);
-                if mat_opaque[mat_idx] && t.c[3].to_bits() == 0 && t.normal[3].to_bits() == 0 {
-                    opaque_tri_count += 1;
-                }
+                let is_opaque = mat_opaque[mat_idx]
+                    && t.c[3].to_bits() == 0
+                    && t.normal[3].to_bits() == 0;
+                tri_is_opaque.push(u8::from(is_opaque));
+                opaque_tri_count += u32::from(is_opaque);
             }
             let tri_count = raw_tris.len() as u32;
             let alpha_tri_count = tri_count - opaque_tri_count;
@@ -1919,11 +1926,8 @@ mod imp {
                     let t_out = t_mapped as *mut RayTriangle;
                     let mut o_idx = 0usize;
                     let mut a_idx = opaque_tri_count as usize;
-                    for &t in raw_tris {
-                        let mat_idx = ((t.b[3] + 0.5).max(0.0) as usize).min(mat_max);
-                        let is_op = mat_opaque[mat_idx]
-                            && t.c[3].to_bits() == 0
-                            && t.normal[3].to_bits() == 0;
+                    for (tri_index, &t) in raw_tris.iter().enumerate() {
+                        let is_op = tri_is_opaque[tri_index] != 0;
                         let dst = if is_op {
                             let i = o_idx;
                             o_idx += 1;
@@ -1942,6 +1946,7 @@ mod imp {
                     (*tris_upload.resource).Unmap(0, null());
                     (*vertices.resource).Unmap(0, null());
                 }
+                drop(tri_is_opaque);
                 let tris = RawBuffer::create_with_category(
                     dev_ptr,
                     tris_bytes,
