@@ -1036,7 +1036,7 @@ mod gpu {
                     timestamp_writes: None,
                 });
                 pass.set_pipeline(&self.temporal_pipeline);
-                pass.set_bind_group(0, &temporal_bg, &[]);
+                pass.set_bind_group(0, temporal_bg, &[]);
                 pass.dispatch_workgroups(hw.div_ceil(8), hh.div_ceil(8), 1);
             }
             if let Some(queries) = timestamp_queries {
