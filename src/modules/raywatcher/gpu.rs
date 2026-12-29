@@ -8377,16 +8377,30 @@ mod shader_optimization_regression_tests {
         let source = include_str!("gpu.rs");
         assert!(RAY_SHADER.contains("fn is_walker_surface(point: vec3<f32>) -> bool"));
         assert!(dxr.contains("bool is_walker_surface(float3 receiver_world_position)"));
-        assert!(RAY_SHADER.contains("let center = vec3<f32>(params.sun_dir.w, params.sun_colour.w, params.ambient.w);"));
-        assert!(dxr.contains("float3 center = float3(params.sun_dir.w, params.sun_colour.w, params.ambient.w);"));
+        assert!(
+            RAY_SHADER.contains(
+                "let center = vec3<f32>(params.sun_dir.w, params.sun_colour.w, params.ambient.w);"
+            )
+        );
+        assert!(
+            dxr.contains(
+                "float3 center = float3(params.sun_dir.w, params.sun_colour.w, params.ambient.w);"
+            )
+        );
         assert!(RAY_SHADER.contains("let radius = max(params.eye.w, 0.0);"));
         assert!(dxr.contains("float radius = max(params.eye.w, 0.0);"));
         assert!(RAY_SHADER.contains("dot(delta, delta) <= radius * radius"));
-        assert!(dxr.contains("dot(offset_from_walker, offset_from_walker) <= radius * radius"));
+        assert!(
+            dxr.contains("dot(offset_from_walker, offset_from_walker) <= radius * radius")
+        );
         assert!(RAY_SHADER.contains("!is_walker_surface(point)"));
         assert!(dxr.contains("!is_walker_surface(world_pos)"));
+        assert!(source.contains("walker_geometry_sphere(walker_character_rt_verts)"));
         assert!(source.contains("packed.eye[3] = radius;"));
         assert!(source.contains("packed.fog_colour[3] = 1.0;"));
+        let host = include_str!("../../gpu.rs");
+        assert!(host.contains("let walker_rt_vertex_count = self.raywatcher_dyn_rt_verts.len();"));
+        assert!(host.contains("&self.raywatcher_dyn_rt_verts[..walker_rt_vertex_count]"));
     }
 
     #[test]
