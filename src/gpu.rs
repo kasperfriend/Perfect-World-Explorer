@@ -6385,7 +6385,15 @@ impl Renderer {
                 && gpu.can_replace_raster_effects()
                 && gpu.can_trace_this_frame(hardware_mode)
         });
-        RasterOverrides::for_plan_when_ready(&plan, rt_output_ready)
+        let mut overrides = RasterOverrides::for_plan_when_ready(&plan, rt_output_ready);
+        if self.raywatcher_gpu.is_some()
+            && plan.debug_view != crate::modules::raywatcher::plan::DebugView::RasterOnly
+        {
+            let rw_settings = self.modules.raywatcher().settings();
+            overrides.suppress_native_clouds = rw_settings.volumetric_clouds_active();
+            overrides.suppress_native_water = rw_settings.volumetric_water_active();
+        }
+        overrides
     }
 
     /// Trace and filter this frame's rays, then write the result into the world
@@ -8107,7 +8115,7 @@ impl Renderer {
             Pass::Main,
         );
         lap(STAGE_ADDONS, &mut stage_ms, &mut lap_at);
-        if let Some(cloud) = &self.cloud {
+        if let Some(cloud) = self.cloud.as_ref().filter(|_| !self.raywatcher_overrides.suppress_native_clouds) {
             cloud.draw(
                 &self.queue,
                 &mut e,
@@ -8251,8 +8259,9 @@ impl Renderer {
                 );
             });
         }
-        if !camera.water_reflections {
-            let mut e = self.device.create_command_encoder(&Default::default());
+        if !camera.water_reflections || self.raywatcher_overrides.suppress_native_water {
+            if !self.raywatcher_overrides.suppress_native_water {
+                let mut e = self.device.create_command_encoder(&Default::default());
             for batch in &visible {
                 if batch.simple {
                     self.simple_water.draw(
@@ -8298,6 +8307,7 @@ impl Renderer {
                 } else {
                     frame_commands.push(FinishedCommand::Ready(shore_enc.finish()));
                 }
+            }
             }
             {
                 let mut fx_enc = self.device.create_command_encoder(&Default::default());
@@ -8628,7 +8638,7 @@ impl Renderer {
                     (above_fog.enabled && above_fog.end > 0.0)
                         .then(|| (camera.pos.to_array(), above_fog.end * 1.15)),
                 );
-                if let Some(cloud) = &self.cloud {
+                if let Some(cloud) = self.cloud.as_ref().filter(|_| !self.raywatcher_overrides.suppress_native_clouds) {
                     cloud.draw(
                         &self.queue,
                         &mut re,
@@ -8868,7 +8878,7 @@ impl Renderer {
                 reflection_scissor,
                 reflection_dist_cull,
             );
-            if let Some(cloud) = &self.cloud {
+            if let Some(cloud) = self.cloud.as_ref().filter(|_| !self.raywatcher_overrides.suppress_native_clouds) {
                 cloud.draw(
                     &self.queue,
                     &mut e,

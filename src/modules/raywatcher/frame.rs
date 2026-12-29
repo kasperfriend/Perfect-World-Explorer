@@ -39,6 +39,11 @@ pub struct RasterOverrides {
     /// shadows when RT sun visibility is active so each building/tree shadow
     /// darkens the surface once instead of stacking baked + RT shadows.
     pub suppress_baked_shadows: bool,
+    /// Skip native sky-dome cloud cards when Raywatcher volumetric clouds own the sky.
+    pub suppress_native_clouds: bool,
+    /// Skip native flat water and shore passes when Raywatcher volumetric water owns the surface,
+    /// keeping the true riverbed in `scene_depth`.
+    pub suppress_native_water: bool,
 }
 
 impl RasterOverrides {
@@ -50,6 +55,8 @@ impl RasterOverrides {
         reflection_pass: false,
         occlusion: false,
         suppress_baked_shadows: false,
+        suppress_native_clouds: false,
+        suppress_native_water: false,
     };
 
     /// Apply plan overrides only after a complete RT frame is available.
@@ -118,6 +125,8 @@ impl RasterOverrides {
             reflection_pass: effects.reflections,
             occlusion: effects.ambient_occlusion,
             suppress_baked_shadows: effects.shadows,
+            suppress_native_clouds: false,
+            suppress_native_water: false,
         }
     }
 
@@ -127,6 +136,8 @@ impl RasterOverrides {
             || self.reflection_pass
             || self.occlusion
             || self.suppress_baked_shadows
+            || self.suppress_native_clouds
+            || self.suppress_native_water
     }
 
     /// One-line summary for the module's status line: the effects the raster
@@ -147,6 +158,12 @@ impl RasterOverrides {
         }
         if self.suppress_baked_shadows {
             parts.push("baked shadows");
+        }
+        if self.suppress_native_clouds {
+            parts.push("clouds");
+        }
+        if self.suppress_native_water {
+            parts.push("water");
         }
         if parts.is_empty() {
             "raster effects untouched".to_string()
