@@ -24,13 +24,13 @@ const PIPELINE_LIBRARY_VERSION: u32 = 1;
 const PIPELINE_LIBRARY_HEADER_BYTES: usize = 36;
 const PIPELINE_LIBRARY_MAX_BYTES: usize = 256 * 1024 * 1024;
 
-/// D3D12 PSO persistence is enabled by default. Set PWE_PIPELINE_LIBRARY=0
-/// to opt out on a driver with a broken or excessively slow pipeline library.
+/// Persistent D3D12 PSO caching is opt-in. Some driver pipeline-library
+/// implementations can stall or misbehave during first-use startup.
 fn pipeline_library_enabled_for_setting(value: Option<&str>) -> bool {
-    !value.is_some_and(|value| {
-        value.eq_ignore_ascii_case("0")
-            || value.eq_ignore_ascii_case("false")
-            || value.eq_ignore_ascii_case("off")
+    value.is_some_and(|value| {
+        value.eq_ignore_ascii_case("1")
+            || value.eq_ignore_ascii_case("true")
+            || value.eq_ignore_ascii_case("on")
     })
 }
 
@@ -1589,7 +1589,7 @@ mod imp {
 
             if !pipeline_library_enabled {
                 pipeline_cache_diag!(
-                    "[Raywatcher] D3D12 pipeline library disabled by PWE_PIPELINE_LIBRARY=0; using cold PSO creation"
+                    "[Raywatcher] D3D12 pipeline library disabled (default); set PWE_PIPELINE_LIBRARY=1 to opt in. Using cold PSO creation."
                 );
             }
             let cached_pso = if pipeline_library_enabled && driver_version.is_some() {
@@ -3539,16 +3539,18 @@ mod pipeline_library_policy_tests {
     use super::pipeline_library_enabled_for_setting;
 
     #[test]
-    fn persistent_d3d12_pipeline_library_is_on_by_default() {
-        assert!(pipeline_library_enabled_for_setting(None));
+    fn persistent_d3d12_pipeline_library_is_disabled_by_default() {
+        assert!(!pipeline_library_enabled_for_setting(None));
         assert!(pipeline_library_enabled_for_setting(Some("1")));
         assert!(pipeline_library_enabled_for_setting(Some("true")));
+        assert!(pipeline_library_enabled_for_setting(Some("ON")));
     }
 
     #[test]
-    fn pipeline_library_can_be_disabled_for_driver_workarounds() {
+    fn pipeline_library_is_disabled_unless_explicitly_opted_in() {
         assert!(!pipeline_library_enabled_for_setting(Some("0")));
         assert!(!pipeline_library_enabled_for_setting(Some("false")));
         assert!(!pipeline_library_enabled_for_setting(Some("OFF")));
+        assert!(!pipeline_library_enabled_for_setting(Some("yes")));
     }
 }

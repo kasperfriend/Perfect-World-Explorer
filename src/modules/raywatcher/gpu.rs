@@ -8378,9 +8378,7 @@ mod shader_optimization_regression_tests {
         assert!(RAY_SHADER.contains("let radius = max(params.eye.w, 0.0);"));
         assert!(dxr.contains("float radius = max(params.eye.w, 0.0);"));
         assert!(RAY_SHADER.contains("dot(delta, delta) <= radius * radius"));
-        assert!(
-            dxr.contains("dot(offset_from_walker, offset_from_walker) <= radius * radius")
-        );
+        assert!(dxr.contains("dot(offset_from_walker, offset_from_walker) <= radius * radius"));
         assert!(RAY_SHADER.contains("!is_walker_surface(point)"));
         assert!(dxr.contains("!is_walker_surface(world_pos)"));
         assert!(source.contains("walker_geometry_sphere(walker_character_rt_verts)"));
@@ -8542,18 +8540,16 @@ mod shader_optimization_regression_tests {
     #[test]
     fn restir_history_uses_precision_safe_clip_delta_in_both_backends() {
         let dxr = include_str!("dxr_trace.hlsl");
-        assert!(RAY_SHADER.contains(
-            "let current_clip = params.vp * vec4<f32>(point, 1.0);"
-        ));
-        assert!(RAY_SHADER.contains(
-            "let clip = params.restir_prev_clip_from_current * current_clip;"
-        ));
-        assert!(dxr.contains(
-            "float4 current_clip = mul(params.vp, float4(receiver_position, 1.0));"
-        ));
-        assert!(dxr.contains(
-            "float4 clip = mul(params.restir_prev_clip_from_current, current_clip);"
-        ));
+        assert!(RAY_SHADER.contains("let current_clip = params.vp * vec4<f32>(point, 1.0);"));
+        assert!(
+            RAY_SHADER.contains("let clip = params.restir_prev_clip_from_current * current_clip;")
+        );
+        assert!(
+            dxr.contains("float4 current_clip = mul(params.vp, float4(receiver_position, 1.0));")
+        );
+        assert!(
+            dxr.contains("float4 clip = mul(params.restir_prev_clip_from_current, current_clip);")
+        );
     }
 
     #[test]
@@ -8987,12 +8983,8 @@ mod retained_render_pipeline_tests {
         assert!(source.contains("pipelines.composite_render_pipeline(device, COLOUR_FORMAT)"));
         assert!(source.contains("self.pipelines.blit_render_pipeline(device, target_format)"));
         assert!(source.contains("self.pipelines.composite_render_pipeline(device, target_format)"));
-        assert!(source.contains(
-            "dlss_rr_prep: Arc<super::reconstruct::DlssRrPrepPipelines>"
-        ));
-        assert!(source.contains(
-            "DlssRrPrepPipelines::new(device)"
-        ));
+        assert!(source.contains("dlss_rr_prep: Arc<super::reconstruct::DlssRrPrepPipelines>"));
+        assert!(source.contains("DlssRrPrepPipelines::new(device)"));
         assert!(source.contains("Arc::clone(&self.pipelines.dlss_rr_prep)"));
     }
 }

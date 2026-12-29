@@ -420,9 +420,7 @@ impl PageGeometryCache {
     /// All operations touch only the entry and its two neighbours.
     fn touch_geometry(&mut self, key: usize) {
         let (prev, next) = match self.entries.get(&key) {
-            Some(entry) if self.geometry_lru_tail != Some(key) => {
-                (entry.lru_prev, entry.lru_next)
-            }
+            Some(entry) if self.geometry_lru_tail != Some(key) => (entry.lru_prev, entry.lru_next),
             _ => return,
         };
         if prev != 0 {
@@ -494,9 +492,7 @@ impl PageGeometryCache {
 
     fn touch_bounds(&mut self, key: usize) {
         let (prev, next) = match self.bounds_only.get(&key) {
-            Some(entry) if self.bounds_lru_tail != Some(key) => {
-                (entry.lru_prev, entry.lru_next)
-            }
+            Some(entry) if self.bounds_lru_tail != Some(key) => (entry.lru_prev, entry.lru_next),
             _ => return,
         };
         if prev != 0 {
@@ -580,8 +576,8 @@ impl PageGeometryCache {
         &mut self,
         source: &std::sync::Arc<[crate::world_objects::RtMeshTriangle]>,
     ) -> Option<[f32; 4]> {
-        let key = std::sync::Arc::as_ptr(source)
-            as *const crate::world_objects::RtMeshTriangle as usize;
+        let key =
+            std::sync::Arc::as_ptr(source) as *const crate::world_objects::RtMeshTriangle as usize;
         // Broad-phase lookups refresh recency too: repeatedly visible pages
         // should remain hot even when their triangles are currently culled.
         if self.entries.contains_key(&key) {
@@ -589,7 +585,10 @@ impl PageGeometryCache {
             return self.entries.get(&key).map(|entry| entry.bounds_xz);
         }
         let cached = self.bounds_only.get(&key).and_then(|entry| {
-            entry.source.upgrade().filter(|cached| std::sync::Arc::ptr_eq(cached, source))
+            entry
+                .source
+                .upgrade()
+                .filter(|cached| std::sync::Arc::ptr_eq(cached, source))
                 .map(|_| entry.bounds_xz)
         });
         if cached.is_some() {
@@ -608,10 +607,13 @@ impl PageGeometryCache {
         &mut self,
         source: std::sync::Arc<[crate::world_objects::RtMeshTriangle]>,
     ) -> [f32; 4] {
-        let key = std::sync::Arc::as_ptr(&source)
-            as *const crate::world_objects::RtMeshTriangle as usize;
+        let key =
+            std::sync::Arc::as_ptr(&source) as *const crate::world_objects::RtMeshTriangle as usize;
         if let Some(bounds) = self.bounds_only.get(&key).and_then(|entry| {
-            entry.source.upgrade().filter(|cached| std::sync::Arc::ptr_eq(cached, &source))
+            entry
+                .source
+                .upgrade()
+                .filter(|cached| std::sync::Arc::ptr_eq(cached, &source))
                 .map(|_| entry.bounds_xz)
         }) {
             self.touch_bounds(key);
@@ -634,7 +636,9 @@ impl PageGeometryCache {
             bounds[3] = bounds[3].max(triangle.a[2].max(triangle.b[2]).max(triangle.c[2]));
         }
         while self.bounds_only.len() >= self.max_bounds_pages && self.max_bounds_pages > 0 {
-            let Some(oldest) = self.bounds_lru_head else { break; };
+            let Some(oldest) = self.bounds_lru_head else {
+                break;
+            };
             self.unlink_bounds(oldest);
             self.bounds_only.remove(&oldest);
         }
@@ -666,8 +670,8 @@ impl PageGeometryCache {
             self.remember_bounds_only(source);
             return (None, false);
         }
-        let key = std::sync::Arc::as_ptr(&source)
-            as *const crate::world_objects::RtMeshTriangle as usize;
+        let key =
+            std::sync::Arc::as_ptr(&source) as *const crate::world_objects::RtMeshTriangle as usize;
         if self.entries.contains_key(&key) {
             self.touch_geometry(key);
             let entry = self.entries.get(&key).expect("page cache entry exists");
@@ -705,14 +709,17 @@ impl PageGeometryCache {
             })
             .collect::<Vec<_>>()
             .into();
-        let triangle_bounds_xz: std::sync::Arc<[[f32; 4]]> =
-            triangle_bounds_xz.into();
+        let triangle_bounds_xz: std::sync::Arc<[[f32; 4]]> = triangle_bounds_xz.into();
         let solid_occluders: std::sync::Arc<[bool]> = solid_occluders.into();
         while self.cached_triangles.saturating_add(converted.len()) > self.max_triangles {
-            let Some(oldest) = self.geometry_lru_head else { break; };
+            let Some(oldest) = self.geometry_lru_head else {
+                break;
+            };
             self.unlink_geometry(oldest);
             if let Some(removed) = self.entries.remove(&oldest) {
-                self.cached_triangles = self.cached_triangles.saturating_sub(removed.converted.len());
+                self.cached_triangles = self
+                    .cached_triangles
+                    .saturating_sub(removed.converted.len());
             }
         }
         self.cached_triangles = self.cached_triangles.saturating_add(converted.len());
@@ -743,9 +750,14 @@ impl PageGeometryCache {
 #[inline]
 fn page_triangle_to_mesh(t: &crate::world_objects::RtMeshTriangle) -> MeshTriangle {
     MeshTriangle {
-        a: Vec3::from_array(t.a), b: Vec3::from_array(t.b), c: Vec3::from_array(t.c),
-        normal: Vec3::from_array(t.normal), albedo: t.albedo, roughness: 0.72,
-        opacity: t.opacity, alpha_mask: t.alpha_mask,
+        a: Vec3::from_array(t.a),
+        b: Vec3::from_array(t.b),
+        c: Vec3::from_array(t.c),
+        normal: Vec3::from_array(t.normal),
+        albedo: t.albedo,
+        roughness: 0.72,
+        opacity: t.opacity,
+        alpha_mask: t.alpha_mask,
     }
 }
 
@@ -2580,7 +2592,10 @@ mod tests {
 
     #[test]
     fn scene_triangle_capacity_tracks_resident_inputs_without_changing_quotas() {
-        assert_eq!(scene_triangle_capacity_hint(2_000, 5_000, 4_000, false, false), 6_000);
+        assert_eq!(
+            scene_triangle_capacity_hint(2_000, 5_000, 4_000, false, false),
+            6_000
+        );
         assert_eq!(
             scene_triangle_capacity_hint(10_000, 900_000, 820_000, true, true),
             1_190_000
@@ -3638,8 +3653,14 @@ mod tests {
         }
         assert_eq!(visited, cache.bounds_only.len());
         assert_eq!(previous, cache.bounds_lru_tail);
-        assert_eq!(cache.bounds_lru_head.is_none(), cache.bounds_only.is_empty());
-        assert_eq!(cache.bounds_lru_tail.is_none(), cache.bounds_only.is_empty());
+        assert_eq!(
+            cache.bounds_lru_head.is_none(),
+            cache.bounds_only.is_empty()
+        );
+        assert_eq!(
+            cache.bounds_lru_tail.is_none(),
+            cache.bounds_only.is_empty()
+        );
     }
 
     fn test_page_triangle(x: f32) -> crate::world_objects::RtMeshTriangle {
