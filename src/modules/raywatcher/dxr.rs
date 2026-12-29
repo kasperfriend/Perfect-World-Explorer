@@ -3084,9 +3084,8 @@ mod imp {
                 if tlas_result_bytes == 0 {
                     return Ok(());
                 }
-                scratch_needed = scratch_needed.max(align256(
-                    tlas_scratch_bytes.max(tlas_update_scratch_bytes),
-                ));
+                scratch_needed =
+                    scratch_needed.max(align256(tlas_scratch_bytes.max(tlas_update_scratch_bytes)));
                 let scratch_before_bytes = self
                     .reusable_scratch
                     .as_ref()

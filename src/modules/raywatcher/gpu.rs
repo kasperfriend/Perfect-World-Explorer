@@ -92,7 +92,6 @@ fn restir_history_valid_for_frame(
     frame_history_valid > 0 && frames > 0 && has_previous_view_projection
 }
 
-
 /// Conservative sphere enclosing the active Walker's posed world-space triangles.
 /// Invalid or empty geometry publishes no mask rather than an undersized one.
 fn walker_geometry_sphere(vertices: &[[f32; 3]]) -> Option<(Vec3, f32)> {
@@ -121,10 +120,8 @@ fn walker_geometry_sphere(vertices: &[[f32; 3]]) -> Option<(Vec3, f32)> {
 /// Maximum active point lights + luminous world effects packed for ReSTIR DI.
 pub const MAX_RAY_LIGHTS: usize = 128;
 const POINT_LIGHT_BVH_LEAF_SIZE: usize = 4;
-const MAX_POINT_LIGHT_BVH_NODES: usize = ((MAX_RAY_LIGHTS + POINT_LIGHT_BVH_LEAF_SIZE - 1)
-    / POINT_LIGHT_BVH_LEAF_SIZE)
-    * 2
-    - 1;
+const MAX_POINT_LIGHT_BVH_NODES: usize =
+    ((MAX_RAY_LIGHTS + POINT_LIGHT_BVH_LEAF_SIZE - 1) / POINT_LIGHT_BVH_LEAF_SIZE) * 2 - 1;
 
 /// One-cell dummy retained for descriptor compatibility; the collision-prone cache is disabled.
 pub const RADIANCE_CACHE_CELLS: usize = 1;
