@@ -1281,12 +1281,7 @@ pub fn import_config(
     }
 
     let destination = output_root.join(slug(&label));
-    if destination.exists() {
-        return Err(format!(
-            "placement release {} already exists at {}; choose a different label or remove that dataset deliberately before importing again",
-            label, destination.display()
-        ));
-    }
+    let backup = output_root.join(format!(".{}-previous", slug(&label)));
     let staging = output_root.join(format!(".{}-importing", slug(&label)));
     if staging.exists() {
         fs::remove_dir_all(&staging).map_err(|e| e.to_string())?;
@@ -1323,7 +1318,47 @@ pub fn import_config(
         }
         return Err(error);
     }
-    fs::rename(&staging, &destination).map_err(|e| format!("publishing imported data: {e}"))?;
+    let publish_result = (|| -> Result<(), String> {
+        if destination.exists() {
+            if backup.exists() {
+                fs::remove_dir_all(&backup).map_err(|e| {
+                    format!("removing previous import backup {}: {e}", backup.display())
+                })?;
+            }
+            fs::rename(&destination, &backup).map_err(|e| {
+                format!(
+                    "replacing existing placement release {}: {e}",
+                    destination.display()
+                )
+            })?;
+            if let Err(error) = fs::rename(&staging, &destination) {
+                return Err(match fs::rename(&backup, &destination) {
+                    Ok(()) => format!("publishing imported data: {error}"),
+                    Err(restore) => format!(
+                        "publishing imported data: {error}; restoring the previous release also failed: {restore}"
+                    ),
+                });
+            }
+            if let Err(error) = fs::remove_dir_all(&backup) {
+                eprintln!(
+                    "[Populator] cannot remove previous release backup {}: {error}",
+                    backup.display()
+                );
+            }
+            Ok(())
+        } else {
+            fs::rename(&staging, &destination).map_err(|e| format!("publishing imported data: {e}"))
+        }
+    })();
+    if let Err(error) = publish_result {
+        if let Err(cleanup_error) = fs::remove_dir_all(&staging) {
+            eprintln!(
+                "[Populator] cannot clean failed import staging directory {}: {cleanup_error}",
+                staging.display()
+            );
+        }
+        return Err(error);
+    }
     Ok(ImportReport {
         release_label: label,
         config_root: root.to_path_buf(),
@@ -1886,6 +1921,34 @@ mod tests {
         assert_eq!(spawns[0].direction, [0.0, 0.0, 1.0]);
         assert_eq!(spawns[0].path_id, 77);
         assert_eq!(routes.get(&77).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn importing_an_existing_release_label_replaces_it_after_staging() {
+        let root = std::env::temp_dir().join(format!(
+            "pwe-populator-replace-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let config = root.join("config");
+        let output = root.join("placements");
+        fs::create_dir_all(config.join("world")).unwrap();
+        fs::write(config.join("elements.data"), server_elements_fixture(156)).unwrap();
+        fs::write(config.join("world/npcgen.data"), empty_npcgen(7)).unwrap();
+        let first = import_config(&config, "9.9.9", &output).unwrap();
+        assert!(first.output_dir.join("world/placements.pwp").is_file());
+        fs::write(config.join("world/npcgen.data"), one_spawn_npcgen(7, true)).unwrap();
+        let second = import_config(&config, "9.9.9", &output).unwrap();
+        let (_, spawns, _) = read_map(&second.output_dir.join("world/placements.pwp")).unwrap();
+        assert_eq!(spawns.len(), 2);
+        assert!(!output.join(".9.9.9-previous").exists());
+        assert!(!output.join(".9.9.9-importing").exists());
+        if let Err(error) = fs::remove_dir_all(&root) {
+            eprintln!("test cleanup could not remove {}: {error}", root.display());
+        }
     }
 
     #[test]

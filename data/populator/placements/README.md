@@ -61,5 +61,7 @@ is not accidentally committed with distributable datasets. The active
 writable import store takes precedence, followed by any older per-user imports
 and then these bundled datasets with the same release label.
 
-Users can also import their own server config folder; redistribution rights
-for converted game data remain the user's responsibility.
+Users can also import their own server config folder. Importing a release label
+that already exists replaces that converted release only after the new files
+validate and stage successfully. Redistribution rights for converted game data
+remain the user's responsibility.

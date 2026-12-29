@@ -3915,7 +3915,7 @@ impl Populator {
         } else {
             self.placement_version.as_str()
         };
-        egui::ComboBox::from_id_source("populator-placement-release")
+        egui::ComboBox::from_id_salt("populator-placement-release")
             .selected_text(selected_label)
             .show_ui(ui, |ui| {
                 if ui
