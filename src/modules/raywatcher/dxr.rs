@@ -1876,18 +1876,61 @@ mod imp {
             // avoids repeating the float-to-index conversion and material-table
             // lookup for every triangle. A byte per triangle is temporary and
             // is released immediately after the mapped upload is populated.
-            let mut tri_is_opaque = Vec::with_capacity(raw_tris.len());
-            let mut opaque_tri_count = 0u32;
-            for t in raw_tris {
-                let mat_idx = ((t.b[3] + 0.5).max(0.0) as usize).min(mat_max);
-                let is_opaque = mat_opaque[mat_idx]
-                    && t.c[3].to_bits() == 0
-                    && t.normal[3].to_bits() == 0;
-                tri_is_opaque.push(u8::from(is_opaque));
-                if is_opaque {
-                    opaque_tri_count += 1;
+            let mut tri_is_opaque = vec![0u8; raw_tris.len()];
+            let max_workers = std::thread::available_parallelism()
+                .map(|count| count.get())
+                .unwrap_or(1)
+                .min(4);
+            let opaque_tri_count = if raw_tris.len() >= 65_536 && max_workers > 1 {
+                // Classification is independent per triangle. For large scenes,
+                // split the flag array into disjoint mutable chunks so workers
+                // can fill it without locks or per-worker temporary allocations.
+                // Keep chunks large enough to amortize thread startup.
+                let worker_count = max_workers.min(raw_tris.len().div_ceil(16_384));
+                let chunk_size = raw_tris.len().div_ceil(worker_count);
+                std::thread::scope(|scope| -> Result<u32, String> {
+                    let mut workers = Vec::with_capacity(worker_count);
+                    for (tri_chunk, flag_chunk) in raw_tris
+                        .chunks(chunk_size)
+                        .zip(tri_is_opaque.chunks_mut(chunk_size))
+                    {
+                        workers.push(scope.spawn(move || {
+                            let mut opaque_count = 0u32;
+                            for (&tri, flag) in tri_chunk.iter().zip(flag_chunk.iter_mut()) {
+                                let mat_idx =
+                                    ((tri.b[3] + 0.5).max(0.0) as usize).min(mat_max);
+                                let is_opaque = mat_opaque[mat_idx]
+                                    && tri.c[3].to_bits() == 0
+                                    && tri.normal[3].to_bits() == 0;
+                                *flag = u8::from(is_opaque);
+                                if is_opaque {
+                                    opaque_count += 1;
+                                }
+                            }
+                            opaque_count
+                        }));
+                    }
+                    workers.into_iter().try_fold(0u32, |total, worker| {
+                        let count = worker.join().map_err(|_| {
+                            "DXR triangle-opacity classification worker panicked".to_string()
+                        })?;
+                        Ok(total + count)
+                    })
+                })?
+            } else {
+                let mut opaque_count = 0u32;
+                for (tri, flag) in raw_tris.iter().zip(tri_is_opaque.iter_mut()) {
+                    let mat_idx = ((tri.b[3] + 0.5).max(0.0) as usize).min(mat_max);
+                    let is_opaque = mat_opaque[mat_idx]
+                        && tri.c[3].to_bits() == 0
+                        && tri.normal[3].to_bits() == 0;
+                    *flag = u8::from(is_opaque);
+                    if is_opaque {
+                        opaque_count += 1;
+                    }
                 }
-            }
+                opaque_count
+            };
             let tri_count = raw_tris.len() as u32;
             let alpha_tri_count = tri_count - opaque_tri_count;
             let mat_count = mats_data.len() as u32;
