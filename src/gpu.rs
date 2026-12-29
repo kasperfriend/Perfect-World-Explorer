@@ -12917,7 +12917,7 @@ pub fn run(
                                     render_scale.texture(),
                                     capture_width,
                                     capture_height,
-                                    world_matrix,
+                                    unjittered_vp,
                                     Some(&map_space),
                                     photographer_upscale_percent,
                                 ) {
@@ -12928,7 +12928,7 @@ pub fn run(
                             if photographer_panorama_requested {
                                 match capture_photographer_panorama(
                                     &mut renderer, &mut camera, render_scale.texture(),
-                                    world_extent.0, world_extent.1, world_matrix, Some(&map_space),
+                                    world_extent.0, world_extent.1, unjittered_vp, Some(&map_space),
                                 ) {
                                     Ok(path) => eprintln!("[Photographer] 360 panorama saved: {}", path.display()),
                                     Err(error) => eprintln!("[Photographer] Panorama failed: {error}"),
