@@ -5756,13 +5756,17 @@ impl RaywatcherGpu {
         ) {
             Ok(tracer) => {
                 self.dxr = Some(tracer);
-                eprintln!(
+                let msg = format!(
                     "[Raywatcher] Hardware backend prepared in {:.1}s on initialization worker",
                     started.elapsed().as_secs_f32()
                 );
+                eprintln!("{msg}");
+                crate::diagnostics::session(&msg);
             }
             Err(err) => {
-                eprintln!("[Raywatcher] DXR 1.1 init failed ({err}); falling back to Software");
+                let msg = format!("[Raywatcher] DXR 1.1 init failed ({err}); falling back to Software");
+                eprintln!("{msg}");
+                crate::diagnostics::session(&msg);
                 self.dxr_failed = true;
             }
         }
@@ -5804,12 +5808,14 @@ impl RaywatcherGpu {
                         render_extent,
                     ),
                 };
-                eprintln!(
+                let msg = format!(
                     "[Raywatcher] Background DXR scene/AS rebuild took {:.1}s ({} triangles, success={})",
                     started.elapsed().as_secs_f32(),
                     worker_scene.triangles.len(),
                     result.is_ok()
                 );
+                eprintln!("{msg}");
+                crate::diagnostics::session(&msg);
                 if tx.send(result).is_err() {
                     eprintln!(
                         "[Raywatcher] DXR scene rebuild result receiver was retired; dropping the completed result"
@@ -5848,12 +5854,14 @@ impl RaywatcherGpu {
                     grid_extent,
                     render_extent,
                 );
-                eprintln!(
+                let msg = format!(
                     "[Raywatcher] Background DXR build finished in {:.1}s ({} triangles, success={})",
                     started.elapsed().as_secs_f32(),
                     triangle_count,
                     result.is_ok()
                 );
+                eprintln!("{msg}");
+                crate::diagnostics::session(&msg);
                 if tx.send(result).is_err() {
                     eprintln!(
                         "[Raywatcher] DXR initialization result receiver was retired; dropping the completed result"
