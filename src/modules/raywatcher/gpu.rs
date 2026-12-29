@@ -4612,6 +4612,8 @@ pub struct RaywatcherGpu {
     dxr: Option<super::dxr::DxrTracer>,
     /// Last-known-good tracer retained while a replacement proves its first dispatch.
     dxr_previous: Option<super::dxr::DxrTracer>,
+    /// True once this GPU instance has completed at least one DXR trace.
+    dxr_has_successful_trace: bool,
     dxr_failed: bool,
     dxr_init: Option<std::sync::mpsc::Receiver<Result<super::dxr::DxrTracer, String>>>,
     /// Scene snapshot owned by the single in-flight DXR build. Newer scenes
@@ -5122,6 +5124,7 @@ impl RaywatcherGpu {
             scene_geom,
             dxr: None,
             dxr_previous: None,
+            dxr_has_successful_trace: false,
             dxr_failed: false,
             dxr_init: None,
             dxr_init_scene: None,
@@ -5889,6 +5892,7 @@ impl RaywatcherGpu {
             );
         } else {
             self.dxr_failed = true;
+            self.dxr_has_successful_trace = false;
             eprintln!(
                 "[Raywatcher] {stage} failed ({error}); no previous DXR tracer is available, falling back to Software"
             );
@@ -5919,7 +5923,7 @@ impl RaywatcherGpu {
         if self.rollback_unvalidated_dxr(stage, error) {
             return true;
         }
-        if self.dxr.is_some() && self.last_traced_hardware == Some(true) {
+        if self.dxr.is_some() && self.dxr_has_successful_trace {
             eprintln!(
                 "[Raywatcher] {stage} failed ({error}); keeping the previously working DXR tracer and retrying next frame"
             );
@@ -5929,6 +5933,7 @@ impl RaywatcherGpu {
             retire_dxr_async(failed);
         }
         self.dxr_failed = true;
+        self.dxr_has_successful_trace = false;
         self.last_traced_hardware = None;
         eprintln!(
             "[Raywatcher] {stage} failed ({error}); no validated DXR tracer is available, falling back to Software"
@@ -6074,7 +6079,7 @@ impl RaywatcherGpu {
         // and grow-only scratch/instance buffers instead of creating a second
         // complete DxrTracer.
         if self.dxr_init.is_none() {
-            let reusable = if self.last_traced_hardware == Some(true) {
+            let reusable = if self.dxr_has_successful_trace {
                 None
             } else {
                 self.dxr.take()
@@ -6597,6 +6602,7 @@ impl RaywatcherGpu {
         if traced_hw {
             // A new acceleration structure is trusted only after it has completed
             // an actual trace, not merely because its BLAS/TLAS build succeeded.
+            self.dxr_has_successful_trace = true;
             if let Some(previous) = self.dxr_previous.take() {
                 retire_dxr_async(previous);
             }
@@ -9375,7 +9381,7 @@ mod dxr_scene_rebuild_failure_tests {
         assert!(poll.contains("self.dxr_previous = Some(old)"));
         assert!(source.contains("if traced_hw {"));
         assert!(source.contains("self.recover_dxr_after_failure(\"DXR trace\""));
-        assert!(source.contains("self.last_traced_hardware == Some(true)"));
+        assert!(source.contains("self.dxr_has_successful_trace"));
         assert!(source.contains("retrying next frame"));
     }
 }
