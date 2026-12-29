@@ -477,8 +477,8 @@ fn fs_secondary(i: VOut) -> FOutSecondary {
     let raw_r = textureLoad(src_reflection, grid_coord, 0);
     let raw_n = textureLoad(src_normals, grid_coord, 0);
     let raw_material = textureLoad(src_albedo, grid_coord, 0);
-    let is_water = n.w <= 0.12;
-    let spec_f0 = clamp(material.a, 0.0, 1.0);
+    let is_water = raw_n.w <= 0.12;
+    let spec_f0 = clamp(raw_material.a, 0.0, 1.0);
     out.specular_albedo = vec4<f32>(spec_f0, spec_f0, spec_f0, 1.0);
     out.hit_distance = select(
         0.0,
