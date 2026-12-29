@@ -304,11 +304,11 @@ impl Reader {
             .iter()
             .map(
                 |(entry, resource, dst_offset)| crate::pck::direct_storage::GpuReadRequest {
-                    offset: entry.offset,
+                    src_offset: entry.offset,
                     compressed_size: entry.compressed_size,
                     uncompressed_size: entry.uncompressed_size,
-                    compression: entry.compression as u32,
-                    d3d12_resource: *resource,
+                    compression_format: entry.compression as u32,
+                    dst_resource: *resource,
                     dst_offset: *dst_offset,
                 },
             )

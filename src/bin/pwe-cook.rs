@@ -9,6 +9,11 @@
 mod cooked_archive;
 #[path = "../direct_storage.rs"]
 mod direct_storage;
+#[allow(dead_code)]
+mod pck {
+    #[allow(unused_imports)]
+    pub(crate) use crate::direct_storage;
+}
 
 use std::{
     env, fs,
