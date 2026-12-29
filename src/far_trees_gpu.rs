@@ -2617,7 +2617,12 @@ pub fn harvest_rt_tree_species_cancellable(
             }
         }
     };
-    if cancelled(cancel) || (total_positions >= 32_768 && candidates.is_empty() && desired_triangles == 0 && species_list.iter().any(|sp| !sp.positions.is_empty())) {
+    if cancelled(cancel)
+        || (total_positions >= 32_768
+            && candidates.is_empty()
+            && desired_triangles == 0
+            && species_list.iter().any(|sp| !sp.positions.is_empty()))
+    {
         out.truncate(start_len);
         return (0, 0, 0);
     }

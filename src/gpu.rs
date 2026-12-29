@@ -1359,19 +1359,29 @@ fn gpu_frame_durations(
         },
         ray_gbuf_ms: if timestamps[17] > timestamps[0] && timestamps[18] > timestamps[0] {
             gpu_timestamp_delta_ms(timestamps[17], timestamps[18], period_ns)
-        } else { None },
+        } else {
+            None
+        },
         ray_trace_ms: if timestamps[19] > timestamps[0] && timestamps[20] > timestamps[0] {
             gpu_timestamp_delta_ms(timestamps[19], timestamps[20], period_ns)
-        } else { None },
+        } else {
+            None
+        },
         ray_denoise_ms: if timestamps[21] > timestamps[0] && timestamps[22] > timestamps[0] {
             gpu_timestamp_delta_ms(timestamps[21], timestamps[22], period_ns)
-        } else { None },
+        } else {
+            None
+        },
         ray_temporal_ms: if timestamps[23] > timestamps[0] && timestamps[24] > timestamps[0] {
             gpu_timestamp_delta_ms(timestamps[23], timestamps[24], period_ns)
-        } else { None },
+        } else {
+            None
+        },
         ray_atrous_ms: if timestamps[25] > timestamps[0] && timestamps[26] > timestamps[0] {
             gpu_timestamp_delta_ms(timestamps[25], timestamps[26], period_ns)
-        } else { None },
+        } else {
+            None
+        },
     })
 }
 
@@ -1566,7 +1576,10 @@ impl GpuFrameProfiler {
                     if let Some(ms) = sample.godrays_ms {
                         self.godrays_samples_ms.push(ms);
                     }
-                    if sample.ray_gbuf_ms.is_some() || sample.ray_trace_ms.is_some() || sample.ray_denoise_ms.is_some() {
+                    if sample.ray_gbuf_ms.is_some()
+                        || sample.ray_trace_ms.is_some()
+                        || sample.ray_denoise_ms.is_some()
+                    {
                         let line = format!(
                             "[Timing][Raywatcher GPU] G-buffer prep={:.3} ms; core trace={:.3} ms; denoise={:.3} ms (temporal={:.3} ms, a-trous={:.3} ms; one-in-four-frame sample)",
                             sample.ray_gbuf_ms.unwrap_or(0.0),
@@ -6598,10 +6611,9 @@ impl Renderer {
         }
         if self.raywatcher_pipelines.is_some() {
             if self.modules.raywatcher().settings().mode.enabled() {
-                self.modules.raywatcher_mut().set_init_progress(Some((
-                    0.35,
-                    "Raywatcher GPU pipelines are ready".into(),
-                )));
+                self.modules
+                    .raywatcher_mut()
+                    .set_init_progress(Some((0.35, "Raywatcher GPU pipelines are ready".into())));
             }
             return;
         }
@@ -6734,9 +6746,10 @@ impl Renderer {
                 // so the settings tab catches up regardless of enable timing.
                 if self.modules.raywatcher().settings().mode.enabled()
                     && self.raywatcher_pipelines.is_none()
-                    && self.shared.raywatcher_pipelines_initializing.load(
-                        std::sync::atomic::Ordering::Acquire,
-                    )
+                    && self
+                        .shared
+                        .raywatcher_pipelines_initializing
+                        .load(std::sync::atomic::Ordering::Acquire)
                 {
                     self.modules.raywatcher_mut().set_init_progress(Some((
                         0.15,
@@ -7255,10 +7268,7 @@ impl Renderer {
         self.modules
             .raywatcher_mut()
             .set_scene_building(scene_building);
-        if scene_building
-            && hardware_mode
-            && self.raywatcher_pipelines.is_some()
-        {
+        if scene_building && hardware_mode && self.raywatcher_pipelines.is_some() {
             self.modules.raywatcher_mut().set_init_progress(Some((
                 0.45,
                 "Building the ray-tracing scene from loaded terrain, models and foliage; the original raster world remains visible…"
@@ -7278,16 +7288,12 @@ impl Renderer {
         // or presented; once harvesting completes, set_scene() uploads the
         // real geometry and reuses the prepared DXR pipeline/resources.
         let scene = harvested_scene.unwrap_or_else(|| {
-            self.raywatcher_gpu_init_scene
-                .clone()
-                .unwrap_or_else(|| {
-                    std::sync::Arc::new(
-                        crate::modules::raywatcher::bvh::SceneGeometry::build(
-                            Vec::new(),
-                            Vec::new(),
-                        ),
-                    )
-                })
+            self.raywatcher_gpu_init_scene.clone().unwrap_or_else(|| {
+                std::sync::Arc::new(crate::modules::raywatcher::bvh::SceneGeometry::build(
+                    Vec::new(),
+                    Vec::new(),
+                ))
+            })
         });
         if raywatcher_gpu_retry_suppressed(
             self.raywatcher_gpu_init_failed,
@@ -7465,7 +7471,8 @@ impl Renderer {
                         self.modules.raywatcher_mut().set_init_progress(Some((
                             0.65,
                             if worker_hardware {
-                                "Creating GPU targets and building the DXR acceleration structure".into()
+                                "Creating GPU targets and building the DXR acceleration structure"
+                                    .into()
                             } else {
                                 "Creating GPU targets and preparing software tracing".into()
                             },
@@ -7533,10 +7540,9 @@ impl Renderer {
                             "Building DXR acceleration structures on the GPU".into(),
                         )));
                     } else if hardware_ready {
-                        self.modules.raywatcher_mut().set_init_progress(Some((
-                            1.0,
-                            "Hardware ray tracing is ready".into(),
-                        )));
+                        self.modules
+                            .raywatcher_mut()
+                            .set_init_progress(Some((1.0, "Hardware ray tracing is ready".into())));
                     } else {
                         self.modules.raywatcher_mut().set_init_progress(None);
                     }
@@ -7563,7 +7569,8 @@ impl Renderer {
                     if hardware_mode {
                         self.modules.raywatcher_mut().set_init_progress(Some((
                             0.65,
-                            "Creating GPU targets and building the DXR acceleration structure".into(),
+                            "Creating GPU targets and building the DXR acceleration structure"
+                                .into(),
                         )));
                     }
                     return false;
