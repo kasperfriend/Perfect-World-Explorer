@@ -3249,6 +3249,60 @@ mod dlss_rr_guide_tests {
 }
 
 #[cfg(test)]
+mod dlss_rr_surface_plane_tests {
+    use glam::Vec3;
+
+    fn plane_distance(target: Vec3, point: Vec3, normal: Vec3) -> f32 {
+        let normal = normal.normalize_or_zero();
+        if normal.length_squared() < 0.5 {
+            return f32::INFINITY;
+        }
+        (target - point).dot(normal).abs()
+    }
+
+    #[test]
+    fn points_on_the_same_sloped_terrain_plane_match_even_with_radial_depth_delta() {
+        let normal = Vec3::new(0.35, 0.91, -0.22).normalize();
+        let tangent = normal.cross(Vec3::Y).normalize();
+        let origin = Vec3::new(120.0, 8.0, -75.0);
+        let grid_sample = origin + tangent * 3.0;
+        let raster_pixel = origin - tangent * 2.0;
+
+        let radial_delta = (grid_sample.length() - raster_pixel.length()).abs();
+        assert!(radial_delta > 0.04, "the old radial test would reject this sample");
+        assert!(
+            plane_distance(raster_pixel, grid_sample, normal) < 1e-4,
+            "same-plane samples must remain compatible"
+        );
+    }
+
+    #[test]
+    fn a_separate_parallel_surface_is_rejected_by_plane_distance() {
+        let normal = Vec3::new(0.35, 0.91, -0.22).normalize();
+        let origin = Vec3::new(120.0, 8.0, -75.0);
+        let grid_sample = origin;
+        let raster_pixel = origin + normal * 0.5;
+        assert!(
+            plane_distance(raster_pixel, grid_sample, normal) > 0.04,
+            "a distinct depth layer must not borrow the other surface's ray guide"
+        );
+    }
+
+    #[test]
+    fn rr_shader_uses_plane_distance_for_both_reference_and_filter_taps() {
+        assert!(super::PREP_SHADER.contains(
+            "abs(dot(target_position - candidate.xyz, candidate_normal))"
+        ));
+        assert!(super::PREP_SHADER.contains(
+            "abs(dot(target_position - candidate.xyz, tap_normal))"
+        ));
+        assert!(!super::PREP_SHADER.contains(
+            "abs(candidate_distance - target_distance)"
+        ));
+    }
+}
+
+#[cfg(test)]
 mod dlss_rr_guide_contract_tests {
     use super::PREP_SHADER;
 
