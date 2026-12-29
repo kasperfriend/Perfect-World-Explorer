@@ -347,10 +347,19 @@ fn harvest_cancelled(cancel: Option<&AtomicBool>) -> bool {
 /// identity key even if the world streams other pages in and out.
 const MAX_CACHED_PAGE_GEOMETRY_TRIANGLES: usize = 196_608;
 
+#[derive(Clone)]
+struct CachedPageData {
+    converted: std::sync::Arc<[MeshTriangle]>,
+    triangle_bounds_xz: std::sync::Arc<[[f32; 4]]>,
+    solid_occluders: std::sync::Arc<[bool]>,
+}
+
 struct CachedPageGeometry {
     // Keep the source allocation alive so its pointer identity cannot be reused.
     _source: std::sync::Arc<[crate::world_objects::RtMeshTriangle]>,
     converted: std::sync::Arc<[MeshTriangle]>,
+    triangle_bounds_xz: std::sync::Arc<[[f32; 4]]>,
+    solid_occluders: std::sync::Arc<[bool]>,
     /// Horizontal bounds let later builds reject an entire immutable page
     /// without walking its triangle records one by one.
     bounds_xz: [f32; 4],
@@ -399,7 +408,7 @@ impl PageGeometryCache {
     fn get_or_convert(
         &mut self,
         source: std::sync::Arc<[crate::world_objects::RtMeshTriangle]>,
-    ) -> (Option<std::sync::Arc<[MeshTriangle]>>, bool) {
+    ) -> (Option<CachedPageData>, bool) {
         if source.is_empty() || source.len() > self.max_triangles || self.max_triangles == 0 {
             return (None, false);
         }
@@ -409,7 +418,14 @@ impl PageGeometryCache {
                 self.lru.remove(position);
             }
             self.lru.push_back(key);
-            return (Some(std::sync::Arc::clone(&entry.converted)), true);
+            return (
+                Some(CachedPageData {
+                    converted: std::sync::Arc::clone(&entry.converted),
+                    triangle_bounds_xz: std::sync::Arc::clone(&entry.triangle_bounds_xz),
+                    solid_occluders: std::sync::Arc::clone(&entry.solid_occluders),
+                }),
+                true,
+            );
         }
         let mut bounds_xz = [
             f32::INFINITY,
@@ -417,19 +433,28 @@ impl PageGeometryCache {
             f32::INFINITY,
             f32::NEG_INFINITY,
         ];
+        let mut triangle_bounds_xz = Vec::with_capacity(source.len());
+        let mut solid_occluders = Vec::with_capacity(source.len());
         let converted: std::sync::Arc<[MeshTriangle]> = source
             .iter()
             .map(|triangle| {
-                for point in [triangle.a, triangle.b, triangle.c] {
-                    bounds_xz[0] = bounds_xz[0].min(point[0]);
-                    bounds_xz[1] = bounds_xz[1].max(point[0]);
-                    bounds_xz[2] = bounds_xz[2].min(point[2]);
-                    bounds_xz[3] = bounds_xz[3].max(point[2]);
-                }
+                let min_x = triangle.a[0].min(triangle.b[0]).min(triangle.c[0]);
+                let max_x = triangle.a[0].max(triangle.b[0]).max(triangle.c[0]);
+                let min_z = triangle.a[2].min(triangle.b[2]).min(triangle.c[2]);
+                let max_z = triangle.a[2].max(triangle.b[2]).max(triangle.c[2]);
+                bounds_xz[0] = bounds_xz[0].min(min_x);
+                bounds_xz[1] = bounds_xz[1].max(max_x);
+                bounds_xz[2] = bounds_xz[2].min(min_z);
+                bounds_xz[3] = bounds_xz[3].max(max_z);
+                triangle_bounds_xz.push([min_x, max_x, min_z, max_z]);
+                solid_occluders.push(page_triangle_is_solid_occluder(triangle));
                 page_triangle_to_mesh(triangle)
             })
             .collect::<Vec<_>>()
             .into();
+        let triangle_bounds_xz: std::sync::Arc<[[f32; 4]]> =
+            triangle_bounds_xz.into();
+        let solid_occluders: std::sync::Arc<[bool]> = solid_occluders.into();
         while self.cached_triangles.saturating_add(converted.len()) > self.max_triangles {
             let Some(oldest) = self.lru.pop_front() else { break; };
             if let Some(removed) = self.entries.remove(&oldest) {
@@ -442,11 +467,20 @@ impl PageGeometryCache {
             CachedPageGeometry {
                 _source: source,
                 converted: std::sync::Arc::clone(&converted),
+                triangle_bounds_xz: std::sync::Arc::clone(&triangle_bounds_xz),
+                solid_occluders: std::sync::Arc::clone(&solid_occluders),
                 bounds_xz,
             },
         );
         self.lru.push_back(key);
-        (Some(converted), false)
+        (
+            Some(CachedPageData {
+                converted,
+                triangle_bounds_xz,
+                solid_occluders,
+            }),
+            false,
+        )
     }
 }
 
