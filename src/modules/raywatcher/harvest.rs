@@ -418,20 +418,28 @@ impl PageGeometryCache {
     /// All operations touch only the entry and its two neighbours.
     fn touch_geometry(&mut self, key: usize) {
         let (prev, next) = match self.entries.get(&key) {
-            Some(entry) if self.geometry_lru_tail != Some(key) => (entry.lru_prev, entry.lru_next),
+            Some(entry) if self.geometry_lru_tail != Some(key) => {
+                (entry.lru_prev, entry.lru_next)
+            }
             _ => return,
         };
         if let Some(prev) = prev {
-            if let Some(entry) = self.entries.get_mut(&prev) { entry.lru_next = next; }
+            if let Some(entry) = self.entries.get_mut(&prev) {
+                entry.lru_next = next;
+            }
         } else {
             self.geometry_lru_head = next;
         }
         if let Some(next) = next {
-            if let Some(entry) = self.entries.get_mut(&next) { entry.lru_prev = prev; }
+            if let Some(entry) = self.entries.get_mut(&next) {
+                entry.lru_prev = prev;
+            }
         }
         let old_tail = self.geometry_lru_tail;
         if let Some(tail) = old_tail {
-            if let Some(entry) = self.entries.get_mut(&tail) { entry.lru_next = Some(key); }
+            if let Some(entry) = self.entries.get_mut(&tail) {
+                entry.lru_next = Some(key);
+            }
         } else {
             self.geometry_lru_head = Some(key);
         }
@@ -443,16 +451,24 @@ impl PageGeometryCache {
     }
 
     fn unlink_geometry(&mut self, key: usize) {
-        let Some((prev, next)) = self.entries.get(&key).map(|entry| (entry.lru_prev, entry.lru_next)) else {
+        let Some((prev, next)) = self
+            .entries
+            .get(&key)
+            .map(|entry| (entry.lru_prev, entry.lru_next))
+        else {
             return;
         };
         if let Some(prev) = prev {
-            if let Some(entry) = self.entries.get_mut(&prev) { entry.lru_next = next; }
+            if let Some(entry) = self.entries.get_mut(&prev) {
+                entry.lru_next = next;
+            }
         } else {
             self.geometry_lru_head = next;
         }
         if let Some(next) = next {
-            if let Some(entry) = self.entries.get_mut(&next) { entry.lru_prev = prev; }
+            if let Some(entry) = self.entries.get_mut(&next) {
+                entry.lru_prev = prev;
+            }
         } else {
             self.geometry_lru_tail = prev;
         }
@@ -461,7 +477,9 @@ impl PageGeometryCache {
     fn link_geometry_newest(&mut self, key: usize) {
         let old_tail = self.geometry_lru_tail;
         if let Some(tail) = old_tail {
-            if let Some(entry) = self.entries.get_mut(&tail) { entry.lru_next = Some(key); }
+            if let Some(entry) = self.entries.get_mut(&tail) {
+                entry.lru_next = Some(key);
+            }
         } else {
             self.geometry_lru_head = Some(key);
         }
@@ -474,20 +492,28 @@ impl PageGeometryCache {
 
     fn touch_bounds(&mut self, key: usize) {
         let (prev, next) = match self.bounds_only.get(&key) {
-            Some(entry) if self.bounds_lru_tail != Some(key) => (entry.lru_prev, entry.lru_next),
+            Some(entry) if self.bounds_lru_tail != Some(key) => {
+                (entry.lru_prev, entry.lru_next)
+            }
             _ => return,
         };
         if let Some(prev) = prev {
-            if let Some(entry) = self.bounds_only.get_mut(&prev) { entry.lru_next = next; }
+            if let Some(entry) = self.bounds_only.get_mut(&prev) {
+                entry.lru_next = next;
+            }
         } else {
             self.bounds_lru_head = next;
         }
         if let Some(next) = next {
-            if let Some(entry) = self.bounds_only.get_mut(&next) { entry.lru_prev = prev; }
+            if let Some(entry) = self.bounds_only.get_mut(&next) {
+                entry.lru_prev = prev;
+            }
         }
         let old_tail = self.bounds_lru_tail;
         if let Some(tail) = old_tail {
-            if let Some(entry) = self.bounds_only.get_mut(&tail) { entry.lru_next = Some(key); }
+            if let Some(entry) = self.bounds_only.get_mut(&tail) {
+                entry.lru_next = Some(key);
+            }
         } else {
             self.bounds_lru_head = Some(key);
         }
@@ -499,16 +525,24 @@ impl PageGeometryCache {
     }
 
     fn unlink_bounds(&mut self, key: usize) {
-        let Some((prev, next)) = self.bounds_only.get(&key).map(|entry| (entry.lru_prev, entry.lru_next)) else {
+        let Some((prev, next)) = self
+            .bounds_only
+            .get(&key)
+            .map(|entry| (entry.lru_prev, entry.lru_next))
+        else {
             return;
         };
         if let Some(prev) = prev {
-            if let Some(entry) = self.bounds_only.get_mut(&prev) { entry.lru_next = next; }
+            if let Some(entry) = self.bounds_only.get_mut(&prev) {
+                entry.lru_next = next;
+            }
         } else {
             self.bounds_lru_head = next;
         }
         if let Some(next) = next {
-            if let Some(entry) = self.bounds_only.get_mut(&next) { entry.lru_prev = prev; }
+            if let Some(entry) = self.bounds_only.get_mut(&next) {
+                entry.lru_prev = prev;
+            }
         } else {
             self.bounds_lru_tail = prev;
         }
@@ -517,7 +551,9 @@ impl PageGeometryCache {
     fn link_bounds_newest(&mut self, key: usize) {
         let old_tail = self.bounds_lru_tail;
         if let Some(tail) = old_tail {
-            if let Some(entry) = self.bounds_only.get_mut(&tail) { entry.lru_next = Some(key); }
+            if let Some(entry) = self.bounds_only.get_mut(&tail) {
+                entry.lru_next = Some(key);
+            }
         } else {
             self.bounds_lru_head = Some(key);
         }
@@ -527,8 +563,12 @@ impl PageGeometryCache {
         }
         self.bounds_lru_tail = Some(key);
     }
+
     fn with_capacity(max_triangles: usize) -> Self {
-        Self { max_triangles, ..Self::default() }
+        Self {
+            max_triangles,
+            ..Self::default()
+        }
     }
 
     /// Return cached horizontal bounds for an immutable page and refresh its
@@ -540,9 +580,8 @@ impl PageGeometryCache {
     ) -> Option<[f32; 4]> {
         let key = std::sync::Arc::as_ptr(source)
             as *const crate::world_objects::RtMeshTriangle as usize;
-        // Do not refresh LRU here: a broad-phase-only lookup is not a
-        // geometry-cache use. An in-range page refreshes its entry when
-        // get_or_convert() is called below.
+        // Broad-phase lookups refresh recency too: repeatedly visible pages
+        // should remain hot even when their triangles are currently culled.
         if self.entries.contains_key(&key) {
             self.touch_geometry(key);
             return self.entries.get(&key).map(|entry| entry.bounds_xz);
