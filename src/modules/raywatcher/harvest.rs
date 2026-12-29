@@ -3044,13 +3044,14 @@ mod tests {
             &[],
             &[],
         );
-        // Rotating changes the harvested SpeedTree leaf-card orientation even
-        // though the terrain/proxy BVH covers 360 degrees. The old cache must
-        // not be reused for shadows under the new camera-facing geometry.
-        assert!(harvester
+        // Camera rotation must not rebuild the whole world scene: RT foliage
+        // must use view-independent geometry rather than hiding the compositor
+        // behind a full BVH/BLAS rebuild on every look turn.
+        let cached = harvester
             .cached_if_unchanged_frustum(config, eye, Vec3::Z, 1000.0, 1, 42)
-            .is_none());
-        assert!(harvester.needs_frustum_rebuild(config, eye, Vec3::Z, 1000.0, 1, 42));
+            .expect("a camera turn reuses the resident world scene");
+        assert!(std::sync::Arc::ptr_eq(&first, &cached));
+        assert!(!harvester.needs_frustum_rebuild(config, eye, Vec3::Z, 1000.0, 1, 42));
     }
 
     #[test]
