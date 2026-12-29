@@ -6508,6 +6508,7 @@ impl RaywatcherGpu {
             pass.set_bind_group(0, &self.atrous_bind_groups[iteration as usize], &[]);
             pass.dispatch_workgroups(rw.div_ceil(8), rh.div_ceil(8), 1);
             drop(pass);
+        }
         let final_colour = if iterations == 1 {
             // With one iteration the first pass writes directly to history.
             &self._history_colour_tex
