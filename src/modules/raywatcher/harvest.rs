@@ -3563,6 +3563,33 @@ mod tests {
     }
 
     #[test]
+    fn oversized_page_bounds_cache_evicts_the_least_recently_used_page() {
+        let make_page = |x| -> std::sync::Arc<[crate::world_objects::RtMeshTriangle]> {
+            vec![
+                test_page_triangle(x),
+                test_page_triangle(x + 1.0),
+                test_page_triangle(x + 2.0),
+            ]
+            .into()
+        };
+        let page_a = make_page(0.0);
+        let page_b = make_page(10.0);
+        let page_c = make_page(20.0);
+        let mut cache = PageGeometryCache::with_capacity(2);
+        cache.max_bounds_pages = 2;
+
+        cache.get_or_convert(std::sync::Arc::clone(&page_a));
+        cache.get_or_convert(std::sync::Arc::clone(&page_b));
+        assert!(cache.cached_bounds_xz(&page_a).is_some());
+        cache.get_or_convert(std::sync::Arc::clone(&page_c));
+
+        assert!(cache.cached_bounds_xz(&page_a).is_some());
+        assert!(cache.cached_bounds_xz(&page_b).is_none());
+        assert!(cache.cached_bounds_xz(&page_c).is_some());
+        assert_eq!(cache.bounds_only.len(), 2);
+    }
+
+    #[test]
     fn oversized_page_bounds_cache_does_not_keep_source_allocation_alive() {
         let source: std::sync::Arc<[crate::world_objects::RtMeshTriangle]> =
             vec![test_page_triangle(0.0), test_page_triangle(1.0), test_page_triangle(2.0)]
