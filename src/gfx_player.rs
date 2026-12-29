@@ -5677,14 +5677,13 @@ fn emit_particles(
         MAX_PARTICLES
     };
     if dt > 0. {
-        // Sub-step large frame deltas (e.g. 250 ms / speed-scaled 500 ms ticks)
-        // or ticks that meet/exceed a particle's TTL so short-TTL emitters do
-        // not spawn in blinking clumps or die on their birth frame, while
-        // keeping single 100 ms steps intact for long-TTL clock-walk parity.
+        // Sub-step ticks that meet/exceed a particle's TTL (e.g. 0.25 s flames
+        // under a 250 ms or speed-scaled 500 ms tick) so short-TTL emitters do
+        // not spawn and kill all particles on the same frame, while keeping
+        // single-step emission/aging parity when dt < ttl.
         const MAX_PARTICLE_STEP_S: f32 = 1. / 30.;
         const MAX_PARTICLE_SUBSTEPS: usize = 16;
-        const LARGE_TICK_SUBSTEP_S: f32 = 0.15;
-        let needs_substep = particle.ttl > 0. && (dt >= particle.ttl || dt > LARGE_TICK_SUBSTEP_S);
+        let needs_substep = particle.ttl > 0. && dt >= particle.ttl;
         let steps = if needs_substep {
             ((dt / MAX_PARTICLE_STEP_S).ceil() as usize).clamp(1, MAX_PARTICLE_SUBSTEPS)
         } else {
