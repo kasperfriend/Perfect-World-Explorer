@@ -17778,6 +17778,21 @@ mod raywatcher_first_use_initialization_tests {
 
         assert!(init.contains("Creating GPU targets for render {}x{} / grid {}x{}"));
         assert!(init.contains("GPU target and bind-group creation completed in {:.1}s"));
+        let target_source = include_str!("modules/raywatcher/gpu.rs");
+        for marker in [
+            "Target stage: creating low-resolution grid targets",
+            "Target stage: allocating full-resolution targets",
+            "Target stage: allocating motion vectors, coverage and depth planes",
+            "Target stage: creating radiance cache and ReSTIR buffers",
+            "Target stage: GPU buffers created; creating shader bind groups",
+            "Target stage: all core bind groups created; prewarming volumetric pipelines",
+            "Target stage: volumetric prewarm completed; all targets ready",
+        ] {
+            assert!(
+                target_source.contains(marker),
+                "missing target stage marker: {marker}"
+            );
+        }
         assert!(init.contains("GPU target setup did not become idle within 30s"));
         assert!(init.contains("WGSL fallback GPU setup did not become idle within 30s"));
         assert_eq!(

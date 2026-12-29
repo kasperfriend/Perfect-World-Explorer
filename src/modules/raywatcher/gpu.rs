@@ -4638,18 +4638,33 @@ impl RaywatcherGpu {
         pipelines: Arc<Pipelines>,
     ) -> Self {
         let device = device_handle.as_ref();
+        eprintln!(
+            "[Raywatcher] Target constructor entered: render={}x{}, grid={}x{}, output={:?}",
+            render_extent.0.max(1),
+            render_extent.1.max(1),
+            grid_extent.0.max(1),
+            grid_extent.1.max(1),
+            output_format
+        );
+        let constructor_started = std::time::Instant::now();
         // Resolve render-pipeline variants through the shared device bundle.
         // The first instance compiles each format; later scene/GPU instances
         // receive cloned handles to the same native PSOs.
+        eprintln!("[Raywatcher] Target stage: resolving format-specific blit/composite PSOs");
         let blit_pipeline = pipelines.blit_render_pipeline(device, COLOUR_FORMAT);
         let blit_output_pipeline = (output_format != COLOUR_FORMAT)
             .then(|| pipelines.blit_render_pipeline(device, output_format));
         let composite_pipeline = pipelines.composite_render_pipeline(device, COLOUR_FORMAT);
         let composite_output_pipeline = (output_format != COLOUR_FORMAT)
             .then(|| pipelines.composite_render_pipeline(device, output_format));
+        eprintln!(
+            "[Raywatcher] Target stage: format-specific PSOs ready in {:.2}s; persisting shader cache",
+            constructor_started.elapsed().as_secs_f32()
+        );
         super::shader_cache::save_pipeline_cache(
             super::shader_cache::pipeline_cache(device).as_ref(),
         );
+        eprintln!("[Raywatcher] Target stage: shader cache persistence completed");
         let gbuf_prep_uniforms = crate::mem_stats::TrackedGpuBuffer::new(
             device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("raywatcher gbuf prep params"),
@@ -4684,8 +4699,16 @@ impl RaywatcherGpu {
             .map(|_| mk_denoise_buf("raywatcher atrous params"))
             .collect();
         let scene_geom = scene.clone();
+        eprintln!("[Raywatcher] Target stage: uploading scene buffers");
         let scene_buffers = SceneBuffers::upload(device, scene);
+        eprintln!("[Raywatcher] Target stage: scene buffers uploaded");
+        eprintln!(
+            "[Raywatcher] Target stage: creating low-resolution grid targets {}x{}",
+            grid_extent.0, grid_extent.1
+        );
         let grid = GridTargets::new(device, grid_extent.0, grid_extent.1);
+        eprintln!("[Raywatcher] Target stage: low-resolution grid targets created");
+        eprintln!("[Raywatcher] Target stage: creating sky environment atlas");
         let sky_env_tex = crate::mem_stats::TrackedGpuTexture::estimated(
             device.create_texture(&wgpu::TextureDescriptor {
                 label: Some("raywatcher sky env atlas"),
@@ -4706,6 +4729,7 @@ impl RaywatcherGpu {
             crate::mem_stats::Category::RenderTarget,
         );
         let sky_env_view = sky_env_tex.create_view(&Default::default());
+        eprintln!("[Raywatcher] Target stage: sky environment atlas created; creating terrain albedo map");
         let terrain_map_tex = crate::mem_stats::TrackedGpuTexture::estimated(
             device.create_texture(&wgpu::TextureDescriptor {
                 label: Some("raywatcher terrain albedo map"),
@@ -4726,7 +4750,9 @@ impl RaywatcherGpu {
             crate::mem_stats::Category::RenderTarget,
         );
         let terrain_map_view = terrain_map_tex.create_view(&Default::default());
+        eprintln!("[Raywatcher] Target stage: static maps created; allocating full-resolution targets");
         let (w, h) = (render_extent.0.max(1), render_extent.1.max(1));
+        eprintln!("[Raywatcher] Target stage: allocating history/temporal/filter colour and moment planes");
         let (history_colour_tex, history_colour) = plane(
             device,
             "raywatcher temporal history colour",
@@ -4768,6 +4794,7 @@ impl RaywatcherGpu {
         let filter_moments_b = temporal_moments_tex.create_view(&Default::default());
         let filter_moments_tex = [filter_moments_a_tex, temporal_moments_tex];
         let filter_moments = [filter_moments_a, filter_moments_b];
+        eprintln!("[Raywatcher] Target stage: allocating motion vectors, coverage and depth planes");
         let (motion_tex, motion) = copy_texture_plane(
             device,
             "raywatcher motion vectors",
@@ -4794,6 +4821,7 @@ impl RaywatcherGpu {
             h,
             COLOUR_FORMAT,
         );
+        eprintln!("[Raywatcher] Target stage: full-resolution textures allocated; creating raster bind group");
         let screen_raster_view = output.create_view(&Default::default());
         let screen_raster_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("raywatcher full-resolution screen raster"),
@@ -4821,6 +4849,7 @@ impl RaywatcherGpu {
         );
         // Explicitly initialise cache confidence to zero. Hardware DXR mirrors
         // this packed layout and performs its own upload-heap clear on creation.
+        eprintln!("[Raywatcher] Target stage: creating radiance cache and ReSTIR buffers");
         let radiance_cache_zeroes = vec![0u8; RADIANCE_CACHE_CELLS * 16];
         let radiance_cache = crate::mem_stats::TrackedGpuBuffer::new(
             device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -4833,6 +4862,7 @@ impl RaywatcherGpu {
         let (restir_reservoirs, restir_reservoirs_enabled) =
             create_restir_reservoir_buffer(device, grid_extent);
 
+        eprintln!("[Raywatcher] Target stage: GPU buffers created; creating shader bind groups");
         let trace_bind_group = Self::trace_bindings(
             device,
             &pipelines,
@@ -4873,6 +4903,7 @@ impl RaywatcherGpu {
             &temporal_moments,
         );
         let blit_bind_group = Self::blit_binding(device, &pipelines, &output_view);
+        eprintln!("[Raywatcher] Target stage: all core bind groups created; prewarming volumetric pipelines");
         // Pre-compile volumetric pipelines alongside the core renderer bundle so
         // enabling either effect never stalls on shader/PSO creation. Their
         // full-resolution targets are not needed until the first active frame:
@@ -4891,6 +4922,10 @@ impl RaywatcherGpu {
                 godrays,
             )
         });
+        eprintln!(
+            "[Raywatcher] Target stage: volumetric prewarm completed; all targets ready in {:.2}s",
+            constructor_started.elapsed().as_secs_f32()
+        );
         Self {
             device: device_handle,
             pipelines,
