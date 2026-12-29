@@ -5899,15 +5899,20 @@ impl RaywatcherGpu {
         }
     }
 
-    /// Recover from a DXR operation failure. A replacement candidate is
-    /// retained and retried on subsequent frames while the last-known-good
-    /// tracer remains available as a safety net. A previously validated active
-    /// tracer is also retried rather than permanently retired after one error.
-    /// Only a never-successful first-use tracer is disabled.
+    /// Recover from a DXR operation failure. If a candidate scene failed its
+    /// first dispatch, immediately restore the tracer that was producing valid
+    /// frames before the scene swap. Keeping the failed candidate active would
+    /// leave Hardware with no CPU-BVH fallback and make the missing effects
+    /// persist indefinitely.
     fn recover_dxr_after_failure(&mut self, stage: &str, error: &str) -> bool {
-        if self.dxr_previous.is_some() {
+        if let Some(previous) = self.dxr_previous.take() {
+            if let Some(candidate) = self.dxr.replace(previous) {
+                retire_dxr_async(candidate);
+            }
+            self.dxr_has_successful_trace = true;
+            self.last_traced_hardware = Some(true);
             eprintln!(
-                "[Raywatcher] {stage} failed ({error}); retaining the replacement candidate and last-known-good tracer, retrying next frame"
+                "[Raywatcher] {stage} failed on the replacement scene ({error}); restored the previous working DXR tracer"
             );
             return true;
         }
@@ -6049,6 +6054,25 @@ impl RaywatcherGpu {
         if Arc::ptr_eq(&self.scene_geom, &scene) {
             return;
         }
+        let previous_triangle_count = self.scene_geom.triangles.len();
+        let incoming_triangle_count = scene.triangles.len();
+        // A transient harvest can publish an empty snapshot while nearby world
+        // pages are changing. Swapping that into DXR would produce a valid but
+        // completely unoccluded trace, permanently replacing the last useful
+        // scene. Treat an empty replacement as incomplete while a real scene is
+        // already resident; the next non-empty harvest can still be adopted.
+        if previous_triangle_count > 0 && incoming_triangle_count == 0 {
+            eprintln!(
+                "[Raywatcher] Rejecting empty scene replacement; keeping the previous {}-triangle DXR scene",
+                previous_triangle_count
+            );
+            return;
+        }
+        eprintln!(
+            "[Raywatcher] Scene replacement requested: {} -> {} triangles",
+            previous_triangle_count,
+            incoming_triangle_count
+        );
         // Do not drop dxr_init: dropping the receiver does not stop its detached
         // worker, and the next frame would start another full acceleration-
         // structure build. Keep the sole worker and let poll_dxr_initialization
@@ -9359,9 +9383,9 @@ mod dxr_scene_rebuild_failure_tests {
         assert!(poll.contains("self.dxr_previous = Some(old)"));
         assert!(source.contains("if traced_hw {"));
         assert!(source.contains("self.recover_dxr_after_failure(\"DXR trace\""));
-        assert!(source.contains("if self.dxr_previous.is_some()"));
+        assert!(source.contains("if let Some(previous) = self.dxr_previous.take()"));
+        assert!(source.contains("self.dxr.replace(previous)"));
+        assert!(source.contains("restored the previous working DXR tracer"));
         assert!(source.contains("self.dxr_has_successful_trace"));
-        assert!(source.contains("retaining the replacement candidate and last-known-good tracer"));
-        assert!(source.contains("retrying next frame"));
     }
 }
