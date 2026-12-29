@@ -3583,6 +3583,7 @@ mod tests {
             }
         }
     }
+
     fn assert_geometry_lru_is_well_formed(cache: &PageGeometryCache) {
         let mut current = cache.geometry_lru_head;
         let mut previous = None;
