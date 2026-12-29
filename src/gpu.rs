@@ -12161,15 +12161,17 @@ pub fn run(
                     // streaming cannot consume multiple display intervals.
                     // The first page is always allowed to make progress; raise
                     // PW_WORLD_UPLOAD_BUDGET_MS on machines prioritizing preload speed.
+                    // Drain world pages at 4 ms / 128 pages per frame by default:
+                    // 2x faster preload than 2 ms while staying well inside a 60 Hz frame.
                     let effective_upload_budget_ms = if world_upload_budget_setting.is_none() {
-                        2
+                        4
                     } else {
                         world_upload_budget_ms
                     };
                     let upload_deadline = std::time::Instant::now()
                         + std::time::Duration::from_millis(effective_upload_budget_ms);
                     let mut uploaded_this_frame = 0usize;
-                    while uploaded_this_frame < 64
+                    while uploaded_this_frame < 128
                         && (uploaded_this_frame == 0 || std::time::Instant::now() < upload_deadline)
                     {
                         match rx.try_recv() {

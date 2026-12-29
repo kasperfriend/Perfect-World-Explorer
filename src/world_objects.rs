@@ -1972,16 +1972,16 @@ fn run(
         rgba: vec![160, 160, 160, 255],
     };
     let batch_size = if crate::objects::unbounded_textures() {
-        128
+        256
     } else {
-        64
+        128
     };
     // Ordered parallel finalizer pool: moves mip generation (Builder::page),
     // BC1/BC3 compression, and RT triangle extraction completely off the main
     // PCK-read/atlas-pack thread while strictly preserving page emission order
     // for shared_atlas indices.
     let finalizer_workers = std::thread::available_parallelism()
-        .map(|n| n.get().saturating_sub(1).clamp(1, 8))
+        .map(|n| n.get().saturating_sub(1).clamp(1, 16))
         .unwrap_or(1);
     let (job_tx, job_rx) = std::sync::mpsc::sync_channel::<(usize, Builder, usize)>(
         finalizer_workers.saturating_mul(2),

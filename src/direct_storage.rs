@@ -278,7 +278,7 @@ pub fn read_ranges(file: &std::fs::File, ranges: &mut [(u64, &mut [u8])]) -> boo
         if ranges.is_empty() {
             return false;
         }
-        if ranges.len() > 256 {
+        if ranges.len() > 1024 {
             return false;
         }
         let bytes = ranges.iter().map(|(_, output)| output.len() as u64).sum();
