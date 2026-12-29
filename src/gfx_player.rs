@@ -2892,14 +2892,18 @@ fn apply_controls(state: &mut CtrlState, key: &KeyPoint, sampled: &Sampled, dt: 
                 let current = sampled.position + state.offset;
                 let delta = target - current;
                 let length = delta.length();
-                if length > 1e-6 {
+                // Ignore zero / sub-millimetre float-noise offsets from the
+                // target: shipped flames (e.g. `好火焰`, `火焰1/2`, `绿鬼火2..5`,
+                // `蓝火`, `七杀谷祭坛光球`) author `CtrlType: 104` with
+                // `Pos: 0,0,0`, `Vel: -10`, `Acc: -10` at distances 0..3.88e-4.
+                // Synthesising a `-Y` step or normalising that noise launches
+                // the emitter thousands of units away quadratically in `t`.
+                if length > 1e-3 {
                     if dspl >= length {
                         state.offset = target - sampled.position;
                     } else {
                         state.offset += delta / length * dspl;
                     }
-                } else if dspl < 0. {
-                    state.offset += Vec3::Y * dspl;
                 }
             }
             ControlData::ColorDelta { delta } => {
@@ -6791,7 +6795,10 @@ fn integrate(
                 let target = *pos + state.displacement;
                 let delta = target - state.position;
                 let length = delta.length();
-                if length > 1e-6 {
+                // Same zero / float-noise deadzone as the keypoint path: do not
+                // fabricate a `-Y` displacement when a particle sits on the
+                // attractor centre.
+                if length > 1e-3 {
                     if dspl >= length {
                         state.position = target;
                     } else {
@@ -6799,8 +6806,6 @@ fn integrate(
                         state.position += step;
                         state.displacement += step;
                     }
-                } else if dspl < 0. {
-                    state.position += Vec3::Y * dspl;
                 }
             }
             ControlData::ColorDelta { delta } => {
