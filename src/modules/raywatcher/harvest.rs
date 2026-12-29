@@ -3367,6 +3367,43 @@ mod tests {
     }
 
     #[test]
+    fn billboard_view_direction_changes_bypass_camera_rebuild_cooldown() {
+        let mut harvester = Harvester::new();
+        let eye = Vec3::new(0.0, 10.0, 0.0);
+        let forward = Vec3::NEG_Z;
+        let vp = ::glam::camera::rh::proj::directx::perspective_infinite_reverse(
+            60.0f32.to_radians(),
+            16.0 / 9.0,
+            0.5,
+        ) * ::glam::camera::rh::view::look_to_mat4(eye, forward, Vec3::Y);
+        let ground = |_x: f32, _z: f32| 0.0;
+        let config = HarvestConfig::default();
+        let _ = harvester.scene_frustum(
+            config,
+            eye,
+            forward,
+            vp,
+            1200.0,
+            2.0,
+            1,
+            42,
+            Some(&ground),
+            &[],
+            &[],
+            &[],
+        );
+        harvester.last_build_finished = Some(std::time::Instant::now());
+        assert!(
+            harvester.needs_frustum_rebuild(config, eye, Vec3::Z, 1200.0, 1, 42),
+            "a changed SpeedTree billboard direction must bypass the camera rebuild cooldown"
+        );
+        assert!(
+            !harvester.needs_frustum_rebuild(config, eye, Vec3::new(0.0, 0.0, -1.001), 1200.0, 1, 42),
+            "sub-bin direction noise must not rebuild the ray scene"
+        );
+    }
+
+    #[test]
     fn content_changes_bypass_camera_rebuild_cooldown() {
         let mut harvester = Harvester::new();
         let eye = Vec3::new(0.0, 10.0, 0.0);
