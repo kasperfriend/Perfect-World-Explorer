@@ -92,6 +92,124 @@ fn restir_history_valid_for_frame(
     frame_history_valid > 0 && frames > 0 && has_previous_view_projection
 }
 
+/// The lighting baseline is held until a meaningful change is observed. This
+/// catches gradual day/night movement (which would otherwise never exceed a
+/// per-frame threshold) without throwing away temporal history for floating
+/// point noise in the renderer's per-frame lighting values.
+fn lighting_history_changed(previous: Option<[f32; 19]>, current: [f32; 19]) -> bool {
+    let Some(previous) = previous else {
+        return false;
+    };
+    let direction_changed = |offset: usize| {
+        let a = glam::Vec3::from_array([
+            previous[offset],
+            previous[offset + 1],
+            previous[offset + 2],
+        ]);
+        let b = glam::Vec3::from_array([
+            current[offset],
+            current[offset + 1],
+            current[offset + 2],
+        ]);
+        !a.is_finite()
+            || !b.is_finite()
+            || (a.length_squared() > 1e-8
+                && b.length_squared() > 1e-8
+                && a.normalize().dot(b.normalize()) < 0.9999905)
+    };
+    let colour_changed = |offset: usize| {
+        let a = glam::Vec3::from_array([
+            previous[offset],
+            previous[offset + 1],
+            previous[offset + 2],
+        ]);
+        let b = glam::Vec3::from_array([
+            current[offset],
+            current[offset + 1],
+            current[offset + 2],
+        ]);
+        !a.is_finite()
+            || !b.is_finite()
+            || (a - b).length() > 0.01 * a.length().max(b.length()).max(0.1)
+    };
+    direction_changed(0)
+        || direction_changed(7)
+        || colour_changed(3)
+        || (previous[6] - current[6]).abs()
+            > 0.01 * previous[6].abs().max(current[6].abs()).max(0.1)
+        || colour_changed(10)
+        || colour_changed(13)
+        || colour_changed(16)
+}
+
+fn lighting_history_signature(params: &FrameParams) -> [f32; 19] {
+    let sun_direction = params.sun.direction.to_array();
+    let sun_colour = params.sun.colour.to_array();
+    let light_direction = params.lighting.direction.to_array();
+    let ambient = params.lighting.ambient.to_array();
+    let diffuse = params.lighting.diffuse.to_array();
+    let fog = params.lighting.fog_colour.to_array();
+    [
+        sun_direction[0], sun_direction[1], sun_direction[2],
+        sun_colour[0], sun_colour[1], sun_colour[2], params.sun.intensity,
+        light_direction[0], light_direction[1], light_direction[2],
+        ambient[0], ambient[1], ambient[2],
+        diffuse[0], diffuse[1], diffuse[2],
+        fog[0], fog[1], fog[2],
+    ]
+}
+
+#[cfg(test)]
+mod lighting_history_tests {
+    use super::*;
+
+    fn baseline() -> [f32; 19] {
+        [
+            0.0, 1.0, 0.0, 1.0, 0.9, 0.8, 1.0,
+            0.0, 1.0, 0.0, 0.3, 0.4, 0.5, 1.0, 0.9, 0.8,
+            0.5, 0.6, 0.7,
+        ]
+    }
+
+    #[test]
+    fn unchanged_lighting_keeps_temporal_history() {
+        let signature = baseline();
+        assert!(!lighting_history_changed(Some(signature), signature));
+    }
+
+    #[test]
+    fn gradual_sun_direction_change_eventually_invalidates_history() {
+        let previous = baseline();
+        let mut current = previous;
+        let angle = 0.5f32.to_radians();
+        current[0] = angle.sin();
+        current[1] = angle.cos();
+        current[7] = angle.sin();
+        current[8] = angle.cos();
+        assert!(lighting_history_changed(Some(previous), current));
+    }
+
+    #[test]
+    fn material_lighting_change_invalidates_history() {
+        let previous = baseline();
+        let mut current = previous;
+        current[3] *= 1.02;
+        assert!(lighting_history_changed(Some(previous), current));
+    }
+
+    #[test]
+    fn sub_threshold_lighting_noise_does_not_reset_history() {
+        let previous = baseline();
+        let mut current = previous;
+        current[3] *= 1.002;
+        current[0] = 0.0005;
+        current[1] = (1.0f32 - current[0] * current[0]).sqrt();
+        current[7] = current[0];
+        current[8] = current[1];
+        assert!(!lighting_history_changed(Some(previous), current));
+    }
+}
+
 /// Conservative sphere enclosing the active Walker's posed world-space triangles.
 /// Invalid or empty geometry publishes no mask rather than an undersized one.
 fn walker_geometry_sphere(vertices: &[[f32; 3]]) -> Option<(Vec3, f32)> {
@@ -4534,6 +4652,10 @@ pub struct RaywatcherGpu {
     pub output_view: wgpu::TextureView,
     /// Previous frame's view-projection matrix for static camera reprojection.
     prev_view_projection: Option<glam::Mat4>,
+    /// Lighting baseline used to invalidate temporal histories on time-of-day changes.
+    last_lighting_signature: Option<[f32; 19]>,
+    /// Set by record() when lighting changed; consumed by the same frame's DLSS RR call.
+    temporal_reset_this_frame: bool,
     /// Frames rendered since the last reset, saturating, for the history bit.
     frames: u32,
     /// Whether the last frame dispatched the trace pass.
@@ -5015,6 +5137,8 @@ impl RaywatcherGpu {
             output,
             output_view,
             prev_view_projection: None,
+            last_lighting_signature: None,
+            temporal_reset_this_frame: false,
             frames: 0,
             traced_last_frame: false,
             last_traced_hardware: None,
@@ -5882,6 +6006,7 @@ impl RaywatcherGpu {
     ) {
         self.traced_last_frame = false;
         self.volumetrics_only_last_frame = false;
+        self.temporal_reset_this_frame = false;
         if !plan.trace {
             // A disabled Raywatcher plan must not leave last frame's retained
             // volumetric layers marked active for composite_to().
@@ -5902,6 +6027,21 @@ impl RaywatcherGpu {
         let resized = depth_ext != self.render_extent;
         if resized {
             self.resize(device, depth_ext, plan.grid);
+        }
+        // Camera continuity alone is not enough for temporal reuse: the same
+        // pixel can receive entirely different direct light and shadow values
+        // while the camera remains still as the world clock advances.
+        let lighting_signature = lighting_history_signature(params);
+        if lighting_history_changed(self.last_lighting_signature, lighting_signature) {
+            self.last_lighting_signature = Some(lighting_signature);
+            self.temporal_reset_this_frame = true;
+            self.frames = 0;
+            self.prev_view_projection = None;
+            if let Some(dxr) = self.dxr.as_mut() {
+                dxr.invalidate_restir_history();
+            }
+        } else if self.last_lighting_signature.is_none() {
+            self.last_lighting_signature = Some(lighting_signature);
         }
         // Build/poll DXR before recording the G-buffer or trace dispatch. While
         // Hardware is preparing a new AS, retain the previous complete RT image
@@ -6717,6 +6857,9 @@ impl RaywatcherGpu {
         if self.dlss_rr_failed {
             return false;
         }
+        // A lighting change invalidates RR's internal temporal accumulation as
+        // well as the in-house denoiser and ReSTIR reservoirs.
+        let reset = reset || self.temporal_reset_this_frame;
         let display_extent = (display_extent.0.max(1), display_extent.1.max(1));
         // RR replaces the regular upscaler: it takes the render-resolution
         // guides and reconstructs directly to display resolution. Running RR at
