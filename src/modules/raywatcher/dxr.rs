@@ -1282,6 +1282,12 @@ mod imp {
         dyn_verts: [Option<(u64, RawBuffer)>; 3],
         dyn_blas: [Option<(u64, RawBuffer)>; 3],
         dyn_blas_vertex_counts: [u32; 3],
+        /// D3D12 prebuild sizes depend only on the dynamic triangle count and
+        /// fixed geometry flags. Cache them instead of querying the driver twice
+        /// on every animated frame.
+        dyn_blas_prebuild: Option<(u32, u64, u64, u64)>,
+        /// The dynamic TLAS always contains the static + actor instances.
+        dyn_tlas_prebuild: Option<(u64, u64, u64)>,
         dyn_tlas: [Option<(u64, RawBuffer)>; 3],
         dyn_inst_desc: [Option<RawBuffer>; 3],
         dyn_slot: usize,
@@ -1446,6 +1452,8 @@ mod imp {
                 dyn_verts: [None, None, None],
                 dyn_blas: [None, None, None],
                 dyn_blas_vertex_counts: [0; 3],
+                dyn_blas_prebuild: None,
+                dyn_tlas_prebuild: None,
                 dyn_tlas: [None, None, None],
                 dyn_inst_desc: [None, None, None],
                 dyn_slot: 0,
@@ -2952,11 +2960,36 @@ mod imp {
                         p_geometry_descs: &geom as *const GeometryDesc,
                     },
                 };
-                let info = device5_get_prebuild_info(self.device5, &blas_inputs);
-                if info.result_data_max_size_in_bytes == 0 {
+                let (blas_result_bytes, blas_scratch_bytes, blas_update_scratch_bytes) =
+                    if let Some((cached_count, result, scratch, update_scratch)) =
+                        self.dyn_blas_prebuild
+                    {
+                        if cached_count == tri_count {
+                            (result, scratch, update_scratch)
+                        } else {
+                            let info = device5_get_prebuild_info(self.device5, &blas_inputs);
+                            let values = (
+                                info.result_data_max_size_in_bytes,
+                                info.scratch_data_size_in_bytes,
+                                info.update_scratch_data_size_in_bytes,
+                            );
+                            self.dyn_blas_prebuild = Some((tri_count, values.0, values.1, values.2));
+                            values
+                        }
+                    } else {
+                        let info = device5_get_prebuild_info(self.device5, &blas_inputs);
+                        let values = (
+                            info.result_data_max_size_in_bytes,
+                            info.scratch_data_size_in_bytes,
+                            info.update_scratch_data_size_in_bytes,
+                        );
+                        self.dyn_blas_prebuild = Some((tri_count, values.0, values.1, values.2));
+                        values
+                    };
+                if blas_result_bytes == 0 {
                     return Ok(());
                 }
-                let bsize = align256(info.result_data_max_size_in_bytes);
+                let bsize = align256(blas_result_bytes);
                 let update_blas = self.dyn_blas_vertex_counts[s] == tri_count
                     && self.dyn_blas[s]
                         .as_ref()
@@ -2987,10 +3020,8 @@ mod imp {
                     blas_inputs.flags |=
                         D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE;
                 }
-                let mut scratch_needed = align256(
-                    info.scratch_data_size_in_bytes
-                        .max(info.update_scratch_data_size_in_bytes),
-                );
+                let mut scratch_needed =
+                    align256(blas_scratch_bytes.max(blas_update_scratch_bytes));
 
                 let inst0 = InstanceDesc {
                     transform: [
@@ -3031,14 +3062,24 @@ mod imp {
                         instance_descs: inst_ref.gpu_va,
                     },
                 };
-                let tlas_info = device5_get_prebuild_info(self.device5, &tlas_inputs);
-                if tlas_info.result_data_max_size_in_bytes == 0 {
+                let (tlas_result_bytes, tlas_scratch_bytes, tlas_update_scratch_bytes) =
+                    if let Some(cached) = self.dyn_tlas_prebuild {
+                        cached
+                    } else {
+                        let info = device5_get_prebuild_info(self.device5, &tlas_inputs);
+                        let values = (
+                            info.result_data_max_size_in_bytes,
+                            info.scratch_data_size_in_bytes,
+                            info.update_scratch_data_size_in_bytes,
+                        );
+                        self.dyn_tlas_prebuild = Some(values);
+                        values
+                    };
+                if tlas_result_bytes == 0 {
                     return Ok(());
                 }
                 scratch_needed = scratch_needed.max(align256(
-                    tlas_info
-                        .scratch_data_size_in_bytes
-                        .max(tlas_info.update_scratch_data_size_in_bytes),
+                    tlas_scratch_bytes.max(tlas_update_scratch_bytes),
                 ));
                 let scratch_before_bytes = self
                     .reusable_scratch
@@ -3073,7 +3114,7 @@ mod imp {
                     scratch_after_bytes as f64 / (1024.0 * 1024.0),
                     scratch_needed as f64 / (1024.0 * 1024.0),
                 );
-                let tsize = align256(tlas_info.result_data_max_size_in_bytes);
+                let tsize = align256(tlas_result_bytes);
                 let update_tlas = update_blas
                     && self.dyn_tlas[s]
                         .as_ref()
