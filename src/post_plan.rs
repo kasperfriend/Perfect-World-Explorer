@@ -67,8 +67,8 @@ pub const ORDER: [Stage; 10] = [
     Stage::Downsample,
     Stage::BlurHorizontal,
     Stage::Composite,
-    Stage::PhotographerFilter,
     Stage::Sharpen,
+    Stage::PhotographerFilter,
     Stage::DisplayRamp,
     Stage::OutputEncode,
 ];

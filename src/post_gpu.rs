@@ -24,10 +24,11 @@ struct Params {
     mono: [f32; 4],
     modulation: [f32; 4],
     photo: [f32; 4],
+    photo_tone: [f32; 4],
     ramp: [[f32; 4]; 64],
 }
 const SHADER: &str = r#"
-struct Params {screen:vec4<f32>,effect:vec4<f32>,fog:vec4<f32>,fog_color:vec4<f32>,gamma:vec4<f32>,mono:vec4<f32>,modulation:vec4<f32>,photo:vec4<f32>,ramp:array<vec4<f32>,64>};
+struct Params {screen:vec4<f32>,effect:vec4<f32>,fog:vec4<f32>,fog_color:vec4<f32>,gamma:vec4<f32>,mono:vec4<f32>,modulation:vec4<f32>,photo:vec4<f32>,photo_tone:vec4<f32>,ramp:array<vec4<f32>,64>};
 @group(0) @binding(0) var scene:texture_2d<f32>;
 @group(0) @binding(1) var blur:texture_2d<f32>;
 @group(0) @binding(2) var smp:sampler;
@@ -129,40 +130,54 @@ fn composite(uv:vec2<f32>)->vec3<f32> {
  }
  return out;
 }
-fn photo_grade(source:vec3<f32>)->vec3<f32> {
+fn photo_grade(source:vec3<f32>, uv:vec2<f32>)->vec3<f32> {
  let id=u32(p.photo.x+0.5);
  let strength=clamp(p.photo.y,0.0,1.0);
- if (id==0u || strength<=0.0) { return source; }
- let l=dot(source,vec3<f32>(0.2126,0.7152,0.0722));
  var c=source;
- switch (id) {
-  case 1u: { c=mix(vec3<f32>(l),source,1.38); c=(c-vec3<f32>(0.5))*1.08+vec3<f32>(0.5); }
-  case 2u: { c=source*vec3<f32>(1.12,1.02,0.88)+vec3<f32>(0.025,0.005,-0.015); }
-  case 3u: { c=source*vec3<f32>(0.88,1.02,1.14)+vec3<f32>(-0.01,0.005,0.025); }
-  case 4u: { c=vec3<f32>(l*1.08+0.12,l*0.98+0.055,l*0.78+0.015); }
-  case 5u: { c=vec3<f32>(l); }
-  case 6u: { c=vec3<f32>(clamp((l-0.42)*1.8+0.5,0.0,1.0)); }
-  case 7u: { c=source*vec3<f32>(1.10,1.00,0.82)+vec3<f32>(0.035,0.018,0.0); c=mix(vec3<f32>(dot(c,vec3<f32>(0.25,0.65,0.10))),c,0.72); }
-  case 8u: { c=source*0.78+vec3<f32>(0.12,0.11,0.10); }
-  case 9u: { c=source*vec3<f32>(0.90,1.04,1.08)+vec3<f32>(0.015,0.025,0.035); c=mix(c,vec3<f32>(l*1.08,l*0.72,l*0.56),clamp((l-0.48)*0.65,0.0,0.45)); }
-  case 10u: { c=source*vec3<f32>(1.18,1.03,0.82)+vec3<f32>(0.025,0.012,-0.015); }
-  case 11u: { c=source*vec3<f32>(0.82,1.04,1.18)+vec3<f32>(0.015,0.025,0.045); }
-  case 12u: { c=source*vec3<f32>(0.86,1.12,0.82)+vec3<f32>(0.005,0.025,0.0); }
-  case 13u: { c=source*vec3<f32>(1.12,0.88,0.96)+vec3<f32>(0.025,0.0,0.018); }
-  case 14u: { c=source*vec3<f32>(0.96,0.88,1.14)+vec3<f32>(0.012,0.0,0.03); }
-  case 15u: { c=vec3<f32>(l*0.25,l*1.18,l*0.18); }
-  case 16u: { c=mix(vec3<f32>(l),source,0.50); c=(c-vec3<f32>(0.42))*1.38+vec3<f32>(0.42); }
-  case 17u: { c=vec3<f32>(l*0.14,l*1.35,l*0.20)+vec3<f32>(0.0,0.045,0.005); }
-  case 18u: { c=source*vec3<f32>(1.08,0.98,0.90)+vec3<f32>(0.015,0.005,0.0); c=pow(max(c,vec3<f32>(0.0)),vec3<f32>(0.94,1.0,1.07)); }
-  case 19u: { c=source*vec3<f32>(1.06,1.02,0.94); c=mix(c,vec3<f32>(l*0.78,l*0.94,l*1.08),clamp((0.5-l)*0.42,0.0,0.22)); c=(c-vec3<f32>(0.5))*1.06+vec3<f32>(0.5); }
-  case 20u: { c=(source-vec3<f32>(0.5))*0.88+vec3<f32>(0.5); c=mix(c,vec3<f32>(l),0.12); }
-  default: {}
+ if (id>0u && strength>0.0) {
+  let l=dot(source,vec3<f32>(0.2126,0.7152,0.0722));
+  var look=source;
+  switch (id) {
+   case 1u: { look=mix(vec3<f32>(l),source,1.38); look=(look-vec3<f32>(0.5))*1.08+vec3<f32>(0.5); }
+   case 2u: { look=source*vec3<f32>(1.12,1.02,0.88)+vec3<f32>(0.025,0.005,-0.015); }
+   case 3u: { look=source*vec3<f32>(0.88,1.02,1.14)+vec3<f32>(-0.01,0.005,0.025); }
+   case 4u: { look=vec3<f32>(l*1.08+0.12,l*0.98+0.055,l*0.78+0.015); }
+   case 5u: { look=vec3<f32>(l); }
+   case 6u: { look=vec3<f32>(clamp((l-0.42)*1.8+0.5,0.0,1.0)); }
+   case 7u: { look=source*vec3<f32>(1.10,1.00,0.82)+vec3<f32>(0.035,0.018,0.0); look=mix(vec3<f32>(dot(look,vec3<f32>(0.25,0.65,0.10))),look,0.72); }
+   case 8u: { look=source*0.78+vec3<f32>(0.12,0.11,0.10); }
+   case 9u: { look=source*vec3<f32>(0.90,1.04,1.08)+vec3<f32>(0.015,0.025,0.035); look=mix(look,vec3<f32>(l*1.08,l*0.72,l*0.56),clamp((l-0.48)*0.65,0.0,0.45)); }
+   case 10u: { look=source*vec3<f32>(1.18,1.03,0.82)+vec3<f32>(0.025,0.012,-0.015); }
+   case 11u: { look=source*vec3<f32>(0.82,1.04,1.18)+vec3<f32>(0.015,0.025,0.045); }
+   case 12u: { look=source*vec3<f32>(0.86,1.12,0.82)+vec3<f32>(0.005,0.025,0.0); }
+   case 13u: { look=source*vec3<f32>(1.12,0.88,0.96)+vec3<f32>(0.025,0.0,0.018); }
+   case 14u: { look=source*vec3<f32>(0.96,0.88,1.14)+vec3<f32>(0.012,0.0,0.03); }
+   case 15u: { look=vec3<f32>(l*0.25,l*1.18,l*0.18); }
+   case 16u: { look=mix(vec3<f32>(l),source,0.50); look=(look-vec3<f32>(0.42))*1.38+vec3<f32>(0.42); }
+   case 17u: { look=vec3<f32>(l*0.14,l*1.35,l*0.20)+vec3<f32>(0.0,0.045,0.005); }
+   case 18u: { look=source*vec3<f32>(1.08,0.98,0.90)+vec3<f32>(0.015,0.005,0.0); look=pow(max(look,vec3<f32>(0.0)),vec3<f32>(0.94,1.0,1.07)); }
+   case 19u: { look=source*vec3<f32>(1.06,1.02,0.94); look=mix(look,vec3<f32>(l*0.78,l*0.94,l*1.08),clamp((0.5-l)*0.42,0.0,0.22)); look=(look-vec3<f32>(0.5))*1.06+vec3<f32>(0.5); }
+   case 20u: { look=(source-vec3<f32>(0.5))*0.88+vec3<f32>(0.5); look=mix(look,vec3<f32>(l),0.12); }
+   default: {}
+  }
+  c=mix(source,look,strength);
  }
- return clamp(mix(source,c,strength),vec3<f32>(0.0),vec3<f32>(1.0));
+ c=c*exp2(clamp(p.photo.z,-4.0,4.0));
+ c=(c-vec3<f32>(0.5))*clamp(p.photo.w,0.25,2.0)+vec3<f32>(0.5);
+ let luma=dot(c,vec3<f32>(0.2126,0.7152,0.0722));
+ c=mix(vec3<f32>(luma),c,clamp(p.photo_tone.x,0.0,2.0));
+ let aspect=p.screen.x/max(p.screen.y,1.0);
+ let vignette_radius=length((uv-vec2<f32>(0.5))*vec2<f32>(aspect,1.0));
+ let vignette_mask=smoothstep(0.25,0.82,vignette_radius);
+ c=c*(1.0-vignette_mask*clamp(p.photo_tone.y,0.0,1.0));
+ // Deterministic per-pixel grain keeps a still frame stable instead of shimmering.
+ let pixel=vec2<f32>(floor(uv*p.screen.xy));
+ let noise=fract(sin(dot(pixel,vec2<f32>(12.9898,78.233)))*43758.5453)-0.5;
+ c=c+noise*clamp(p.photo_tone.z,0.0,0.35)*0.10;
+ return clamp(c,vec3<f32>(0.0),vec3<f32>(1.0));
 }
-
-fn display_color(encoded:vec3<f32>)->vec4<f32> {
- var out=photo_grade(encoded);
+fn display_color(encoded:vec3<f32>, uv:vec2<f32>)->vec4<f32> {
+ var out=photo_grade(encoded,uv);
  // Emulate the client's 256-entry 16-bit D3D8 display ramp without
  // changing the desktop display. Linear interpolation models LUT lookup.
  if p.gamma.x>0.5 {
@@ -172,7 +187,7 @@ fn display_color(encoded:vec3<f32>)->vec4<f32> {
  if p.fog.w>0.5 {out=select(out/12.92,pow((max(out,vec3<f32>(0.))+0.055)/1.055,vec3<f32>(2.4)),out>vec3<f32>(0.04045));}
  return vec4<f32>(out,1.);
 }
-@fragment fn finish(i:Out)->@location(0) vec4<f32> {return display_color(composite(i.uv));}
+@fragment fn finish(i:Out)->@location(0) vec4<f32> {return display_color(composite(i.uv),i.uv);}
 @fragment fn finish_encoded(i:Out)->@location(0) vec4<f32> {return vec4<f32>(composite(i.uv),1.);}
 @fragment fn sharpen_finish(i:Out)->@location(0) vec4<f32> {
  let size=vec2<i32>(textureDimensions(scene));
@@ -182,7 +197,7 @@ fn display_color(encoded:vec3<f32>)->vec4<f32> {
  // Actual fullsharpen_14 overwrites r0 in EACH mad using the original r5.
  // Earlier left/right/up results do NOT accumulate. Preserve that authored
  // behavior, not an invented symmetric five-tap unsharp mask.
- return display_color(clamp(2.*center-below,vec3<f32>(0.),vec3<f32>(1.)));
+ return display_color(clamp(2.*center-below,vec3<f32>(0.),vec3<f32>(1.)),i.uv);
 }
 "#;
 fn texture(
@@ -244,8 +259,7 @@ impl CachedScene {
 }
 pub struct PostGpu {
     modulation: [f32; 4],
-    photographer_filter: u32,
-    photographer_filter_strength: f32,
+    photographer_grade: [f32; 7],
     sharpen: bool,
     /// Lazily allocated only when sharpen is enabled; dropped when disabled
     /// (saves 8.3 MiB at 1080p / 33 MiB at 4K VRAM).
@@ -298,6 +312,7 @@ impl PostGpu {
                     mono: [0.; 4],
                     modulation: [1.; 4],
                     photo: [0.; 4],
+                    photo_tone: [1.0, 0.0, 0.0, 0.0],
                     ramp: gamma_curve::table(41.),
                 }),
                 usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
@@ -390,8 +405,7 @@ impl PostGpu {
         };
         Self {
             modulation: [1.; 4],
-            photographer_filter: 0,
-            photographer_filter_strength: 0.0,
+            photographer_grade: [0.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0],
             sharpen: false,
             composite_target: std::sync::Mutex::new(None),
             encoded_finish: make("finish_encoded", format.remove_srgb_suffix()),
@@ -417,10 +431,40 @@ impl PostGpu {
     pub fn set_glow_color(&mut self, argb: u32, brightness_fade: f32, opacity_fade: f32) {
         self.modulation = glow_modulation::constant(argb, brightness_fade, opacity_fade);
     }
-    /// Select one of the Photographer's 20 colour grades (0 disables the stage).
-    pub fn set_photographer_filter(&mut self, filter: u32, strength: f32) {
-        self.photographer_filter = filter.min(20);
-        self.photographer_filter_strength = strength.clamp(0.0, 1.0);
+    /// Cache the module's grade; equality prevents unnecessary state churn.
+    pub fn set_photographer_grade(
+        &mut self,
+        filter: u32,
+        strength: f32,
+        exposure_ev: f32,
+        contrast: f32,
+        saturation: f32,
+        vignette: f32,
+        grain: f32,
+    ) {
+        let grade = [
+            filter.min(20) as f32,
+            strength.clamp(0.0, 1.0),
+            exposure_ev.clamp(-4.0, 4.0),
+            contrast.clamp(0.25, 2.0),
+            saturation.clamp(0.0, 2.0),
+            vignette.clamp(0.0, 1.0),
+            grain.clamp(0.0, 0.35),
+        ];
+        if self.photographer_grade != grade {
+            self.photographer_grade = grade;
+        }
+    }
+
+    /// True when any photo adjustment needs the post chain, even with preset Off.
+    pub fn photographer_grade_active(&self) -> bool {
+        let grade = self.photographer_grade;
+        (grade[0] > 0.0 && grade[1] > 0.0)
+            || grade[2].abs() > f32::EPSILON
+            || (grade[3] - 1.0).abs() > f32::EPSILON
+            || (grade[4] - 1.0).abs() > f32::EPSILON
+            || grade[5] > 0.0
+            || grade[6] > 0.0
     }
     /// Native renderer flag +6, 0x40fd69 -> 0x410970. Independent of bloom.
     pub fn set_sharpen(&mut self, enabled: bool) {
@@ -607,7 +651,7 @@ impl PostGpu {
             screen_fog,
             fog_enabled: atmospheric_fog || underwater > 0.,
             display_gamma: client_gamma,
-            photographer_filter: self.photographer_filter > 0 && self.photographer_filter_strength > 0.0,
+            photographer_filter: self.photographer_grade_active(),
             srgb_target: self.format.is_srgb(),
         });
         if !plan.active() {
@@ -657,7 +701,18 @@ impl PostGpu {
                     glow_parameters[5],
                 ],
                 modulation: self.modulation,
-                photo: [self.photographer_filter as f32, self.photographer_filter_strength, 0.0, 0.0],
+                photo: [
+                    self.photographer_grade[0],
+                    self.photographer_grade[1],
+                    self.photographer_grade[2],
+                    self.photographer_grade[3],
+                ],
+                photo_tone: [
+                    self.photographer_grade[4],
+                    self.photographer_grade[5],
+                    self.photographer_grade[6],
+                    0.0,
+                ],
                 ramp: gamma_curve::table(gamma_setting),
             }),
         );

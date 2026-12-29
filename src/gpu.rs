@@ -4745,7 +4745,16 @@ impl Renderer {
         }
         self.simulation_last = now;
         self.post.set_sharpen(camera.sharpen);
-        self.post.set_photographer_filter(camera.photo_filter, camera.photo_filter_strength);
+        let photo_grade = self.modules.photographer_grade();
+        self.post.set_photographer_grade(
+            photo_grade.filter,
+            photo_grade.strength,
+            photo_grade.exposure_ev,
+            photo_grade.contrast,
+            photo_grade.saturation,
+            photo_grade.vignette,
+            photo_grade.grain,
+        );
         self.world_glow.select(
             camera.bloom,
             crate::environment::daylight(camera.time_of_day),
@@ -7794,7 +7803,7 @@ impl Renderer {
             camera.sharpen,
             camera.underwater_depth > 0.,
             camera.client_gamma,
-            camera.photo_filter > 0 && camera.photo_filter_strength > 0.0,
+            self.post.photographer_grade_active(),
         );
         let post_view = if use_post {
             Some(self.post.scene_view())
@@ -9025,8 +9034,7 @@ struct Camera {
     pitch: f32,
     far: f32,
     fov_y_radians: f32,
-    photo_filter: u32,
-    photo_filter_strength: f32,
+    photo_roll_radians: f32,
     time_of_day: f32,
     water_reflections: bool,
     /// World-tab switch for the map's own animated effects. The light producers
@@ -9090,8 +9098,7 @@ impl Camera {
             pitch: -0.15,
             far: 16000.,
             fov_y_radians: CAMERA_FOV_Y_RADIANS,
-            photo_filter: 0,
-            photo_filter_strength: 0.0,
+            photo_roll_radians: 0.0,
             time_of_day: 12.,
             water_reflections: true,
             world_effects: true,
@@ -9209,8 +9216,18 @@ impl Camera {
         let (sp, cp) = self.pitch.sin_cos();
         Vec3::new(s * cp, sp, -c * cp)
     }
+    fn right(&self) -> Vec3 {
+        self.direction().cross(Vec3::Y).normalize_or_zero()
+    }
+    fn up(&self) -> Vec3 {
+        let direction = self.direction();
+        let right = self.right();
+        let base_up = right.cross(direction).normalize_or_zero();
+        let (sin_roll, cos_roll) = self.photo_roll_radians.sin_cos();
+        (base_up * cos_roll + right * sin_roll).normalize_or_zero()
+    }
     fn view_matrix(&self) -> Mat4 {
-        ::glam::camera::rh::view::look_to_mat4(self.pos, self.direction(), Vec3::Y)
+        ::glam::camera::rh::view::look_to_mat4(self.pos, self.direction(), self.up())
     }
     fn projection_matrix(&self, w: u32, h: u32, far: f32) -> Mat4 {
         // Client world is left-handed; a right-handed view must reverse screen X.
@@ -12509,9 +12526,7 @@ pub fn run(
                 let world_upload_cpu_ms = elapsed_ms(world_upload_started);
                     camera.far = if world_enabled {settings.far.max(32000.)} else {settings.far};
                     camera.fov_y_radians = renderer.modules.photographer_fov_y_radians().unwrap_or(CAMERA_FOV_Y_RADIANS);
-                    let (photo_filter, photo_filter_strength) = renderer.modules.photographer_filter();
-                    camera.photo_filter = photo_filter;
-                    camera.photo_filter_strength = photo_filter_strength;
+                    camera.photo_roll_radians = renderer.modules.photographer_roll_radians().unwrap_or(0.0);
                     // Time pass: the client's own clock, replayed on wall-clock
                     // time. `sky_time::advance` is 1/600 authored hour per real
                     // second at 1x, which is `CECSunMoon::Tick`'s
@@ -13852,9 +13867,8 @@ if settings.upscaling!=crate::UpscaleMethod::Off || settings.frame_generation!=c
                                             egui::Pos2::ZERO,
                                             egui::vec2(config.width as f32 / scale, config.height as f32 / scale),
                                         );
-                                        let direction = camera.direction();
-                                        let right = direction.cross(Vec3::Y).normalize_or_zero();
-                                        let up = right.cross(direction).normalize_or_zero();
+                                        let right = camera.right();
+                                        let up = camera.up();
                                         renderer.modules.photographer_ui(
                                             ctx,
                                             camera.matrix(config.width, config.height, camera.far),

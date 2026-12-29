@@ -14,7 +14,7 @@ use crate::{model_draw_gpu, navigation::MapSpace, water::WaterArea};
 use glam::Vec3;
 use package::{Package, Registry};
 use photographer::Photographer;
-pub use photographer::PhotoLight;
+pub use photographer::{PhotoGrade, PhotoLight};
 use populator::Populator;
 use raywatcher::Raywatcher;
 use std::{collections::HashSet, path::PathBuf};
@@ -230,8 +230,12 @@ impl Modules {
         self.photographer.fov_y_radians()
     }
 
-    pub fn photographer_filter(&self) -> (u32, f32) {
-        self.photographer.filter()
+    pub fn photographer_grade(&self) -> PhotoGrade {
+        self.photographer.grade()
+    }
+
+    pub fn photographer_roll_radians(&self) -> Option<f32> {
+        self.photographer.roll_radians()
     }
 
     pub fn photographer_lights(&self) -> &[PhotoLight; 3] {

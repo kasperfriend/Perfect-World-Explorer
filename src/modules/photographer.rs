@@ -10,6 +10,31 @@ pub const FILTER_NAMES: [&str; 21] = [
     "Night Vision", "Retro Film", "Cinematic", "Soft Contrast",
 ];
 
+/// Compact, copyable look state passed from the module to the post-process chain.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PhotoGrade {
+    pub filter: u32,
+    pub strength: f32,
+    pub exposure_ev: f32,
+    pub contrast: f32,
+    pub saturation: f32,
+    pub vignette: f32,
+    pub grain: f32,
+}
+impl Default for PhotoGrade {
+    fn default() -> Self {
+        Self {
+            filter: 0,
+            strength: 0.0,
+            exposure_ev: 0.0,
+            contrast: 1.0,
+            saturation: 1.0,
+            vignette: 0.0,
+            grain: 0.0,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct PhotoLight {
     pub enabled: bool,
@@ -64,11 +89,18 @@ pub struct Photographer {
     awaiting_hotkey: bool,
     fov_degrees: f32,
     zoom: f32,
+    roll_degrees: f32,
     filter: usize,
     filter_strength: f32,
+    exposure_ev: f32,
+    contrast: f32,
+    saturation: f32,
+    vignette: f32,
+    grain: f32,
     selected_light: usize,
     lights: [PhotoLight; 3],
     gizmo_last_drag: [egui::Vec2; 3],
+    gizmo_axis_last_drag: [[egui::Vec2; 3]; 3],
     lights_positioned: bool,
 }
 
@@ -81,8 +113,14 @@ impl Default for Photographer {
             awaiting_hotkey: false,
             fov_degrees: 70.0,
             zoom: 1.0,
+            roll_degrees: 0.0,
             filter: 0,
             filter_strength: 1.0,
+            exposure_ev: 0.0,
+            contrast: 1.0,
+            saturation: 1.0,
+            vignette: 0.0,
+            grain: 0.0,
             selected_light: 0,
             lights: [
                 PhotoLight { enabled: true, ..PhotoLight::default() },
@@ -90,6 +128,7 @@ impl Default for Photographer {
                 PhotoLight::default(),
             ],
             gizmo_last_drag: [egui::Vec2::ZERO; 3],
+            gizmo_axis_last_drag: [[egui::Vec2::ZERO; 3]; 3],
             lights_positioned: false,
         }
     }
@@ -98,18 +137,26 @@ impl Default for Photographer {
 impl Photographer {
     pub fn is_active(&self) -> bool { self.active }
     pub fn freezes_world(&self) -> bool { self.active && self.freeze_world }
+    pub fn roll_radians(&self) -> Option<f32> {
+        self.active.then(|| self.roll_degrees.to_radians())
+    }
+    pub fn grade(&self) -> PhotoGrade {
+        if !self.active { return PhotoGrade::default(); }
+        PhotoGrade {
+            filter: if self.filter > 0 { self.filter as u32 } else { 0 },
+            strength: if self.filter > 0 { self.filter_strength.clamp(0.0, 1.0) } else { 0.0 },
+            exposure_ev: self.exposure_ev.clamp(-4.0, 4.0),
+            contrast: self.contrast.clamp(0.25, 2.0),
+            saturation: self.saturation.clamp(0.0, 2.0),
+            vignette: self.vignette.clamp(0.0, 1.0),
+            grain: self.grain.clamp(0.0, 0.35),
+        }
+    }
     pub fn fov_y_radians(&self) -> Option<f32> {
         self.active.then(|| {
             (self.fov_degrees.to_radians() / self.zoom.max(0.25))
                 .clamp(8.0_f32.to_radians(), 120.0_f32.to_radians())
         })
-    }
-    pub fn filter(&self) -> (u32, f32) {
-        if self.active && self.filter > 0 {
-            (self.filter as u32, self.filter_strength.clamp(0.0, 1.0))
-        } else {
-            (0, 0.0)
-        }
     }
     pub fn lights(&self) -> &[PhotoLight; 3] { &self.lights }
     pub fn light_count(&self) -> usize {
@@ -183,7 +230,24 @@ impl Photographer {
     fn camera_controls_ui(&mut self, ui: &mut egui::Ui) {
         ui.heading("Camera");
         ui.add(egui::Slider::new(&mut self.fov_degrees, 25.0..=110.0).text("FOV").suffix("°"));
-        ui.add(egui::Slider::new(&mut self.zoom, 0.5..=4.0).text("Zoom").logarithmic(true));
+        ui.add(egui::Slider::new(&mut self.zoom, 0.5..=4.0).text("Optical zoom").logarithmic(true));
+        ui.add(egui::Slider::new(&mut self.roll_degrees, -180.0..=180.0).text("Camera roll").suffix("°"));
+        ui.horizontal(|ui| {
+            if ui.button("Reset camera").clicked() {
+                self.fov_degrees = 70.0;
+                self.zoom = 1.0;
+                self.roll_degrees = 0.0;
+            }
+            if ui.button("Reset look").clicked() {
+                self.filter = 0;
+                self.filter_strength = 1.0;
+                self.exposure_ev = 0.0;
+                self.contrast = 1.0;
+                self.saturation = 1.0;
+                self.vignette = 0.0;
+                self.grain = 0.0;
+            }
+        });
         egui::ComboBox::from_id_salt("photographer-filter")
             .selected_text(FILTER_NAMES[self.filter.min(FILTER_NAMES.len() - 1)])
             .show_ui(ui, |ui| {
@@ -194,9 +258,16 @@ impl Photographer {
         if self.filter > 0 {
             ui.add(egui::Slider::new(&mut self.filter_strength, 0.0..=1.0).text("Filter strength"));
         }
+        ui.collapsing("Manual colour controls", |ui| {
+            ui.add(egui::Slider::new(&mut self.exposure_ev, -4.0..=4.0).text("Exposure").suffix(" EV"));
+            ui.add(egui::Slider::new(&mut self.contrast, 0.25..=2.0).text("Contrast"));
+            ui.add(egui::Slider::new(&mut self.saturation, 0.0..=2.0).text("Saturation"));
+            ui.add(egui::Slider::new(&mut self.vignette, 0.0..=1.0).text("Vignette"));
+            ui.add(egui::Slider::new(&mut self.grain, 0.0..=0.35).text("Film grain"));
+        });
     }
 
-    fn light_controls_ui(&mut self, ui: &mut egui::Ui) {
+    fn light_controls_ui(&mut self, ui: &mut egui::Ui, camera_pos: Vec3) {
         ui.heading("Movable light rig");
         ui.horizontal_wrapped(|ui| {
             for index in 0..3 {
@@ -204,7 +275,21 @@ impl Photographer {
             }
         });
         ui.separator();
-        let light = &mut self.lights[self.selected_light.min(2)];
+        let index = self.selected_light.min(2);
+        ui.horizontal(|ui| {
+            if ui.button("Reset selected").clicked() {
+                let position = self.lights[index].position;
+                let enabled = self.lights[index].enabled;
+                self.lights[index] = PhotoLight { position, enabled, ..PhotoLight::default() };
+            }
+            if ui.button("Aim at camera").clicked() {
+                let direction = (camera_pos - self.lights[index].position).normalize_or_zero();
+                if direction.length_squared() > 0.5 {
+                    self.lights[index].direction = direction;
+                }
+            }
+        });
+        let light = &mut self.lights[index];
         ui.checkbox(&mut light.enabled, "Enable this light");
         ui.color_edit_button_rgb(&mut light.colour);
         ui.add(egui::Slider::new(&mut light.intensity, 0.0..=40.0).text("Intensity"));
@@ -222,10 +307,12 @@ impl Photographer {
             light.direction = Vec3::new(y.sin() * p.cos(), p.sin(), -y.cos() * p.cos()).normalize_or_zero();
         }
         ui.checkbox(&mut light.casts_shadow, "Cast ray-traced shadows");
-        ui.label(egui::RichText::new(format!(
-            "Position: {:.1}, {:.1}, {:.1} — drag its viewport handle to move it.",
-            light.position.x, light.position.y, light.position.z
-        )).small().weak());
+        ui.horizontal(|ui| {
+            ui.label("Position");
+            ui.add(egui::DragValue::new(&mut light.position.x).speed(0.1).prefix("X "));
+            ui.add(egui::DragValue::new(&mut light.position.y).speed(0.1).prefix("Y "));
+            ui.add(egui::DragValue::new(&mut light.position.z).speed(0.1).prefix("Z "));
+        });
     }
 
     pub fn floating_ui(
@@ -253,7 +340,7 @@ impl Photographer {
                 ui.separator();
                 self.camera_controls_ui(ui);
                 ui.separator();
-                self.light_controls_ui(ui);
+                self.light_controls_ui(ui, camera_pos);
                 if !raywatcher_enabled {
                     ui.colored_label(egui::Color32::YELLOW,
                         "Enable Raywatcher to render these lights and their dynamic shadows.");
@@ -267,54 +354,172 @@ impl Photographer {
     }
 
     fn draw_light_gizmos(
-        &mut self, ctx: &egui::Context, view_projection: glam::Mat4, screen: egui::Rect,
-        camera_pos: Vec3, camera_right: Vec3, camera_up: Vec3,
+        &mut self,
+        ctx: &egui::Context,
+        view_projection: glam::Mat4,
+        screen: egui::Rect,
+        camera_pos: Vec3,
+        camera_right: Vec3,
+        camera_up: Vec3,
     ) {
         let fov = self.fov_y_radians().unwrap_or(70.0_f32.to_radians());
+        let camera_forward = camera_up.cross(camera_right).normalize_or_zero();
         for index in 0..3 {
-            if !self.lights[index].enabled { continue; }
-            let Some(anchor) = project_to_screen(self.lights[index].position, view_projection, screen) else { continue; };
-            let c = self.lights[index].colour;
-            let color = egui::Color32::from_rgb(
-                (c[0].clamp(0.0, 1.0) * 255.0) as u8,
-                (c[1].clamp(0.0, 1.0) * 255.0) as u8,
-                (c[2].clamp(0.0, 1.0) * 255.0) as u8,
+            if !self.lights[index].enabled {
+                continue;
+            }
+            let position = self.lights[index].position;
+            let Some(anchor) = project_to_screen(position, view_projection, screen) else {
+                continue;
+            };
+            let colour = self.lights[index].colour;
+            let light_colour = egui::Color32::from_rgb(
+                (colour[0].clamp(0.0, 1.0) * 255.0) as u8,
+                (colour[1].clamp(0.0, 1.0) * 255.0) as u8,
+                (colour[2].clamp(0.0, 1.0) * 255.0) as u8,
             );
-            let mut started = false;
-            let mut dragging = false;
-            let mut drag = egui::Vec2::ZERO;
+            let distance = position.distance(camera_pos).max(2.0);
+            let world_per_pixel =
+                2.0 * distance * (fov * 0.5).tan() / screen.height().max(1.0);
+            let axis_length = (distance * 0.15).clamp(1.5, 12.0);
+            let axes = [
+                (Vec3::X, egui::Color32::from_rgb(245, 90, 90)),
+                (Vec3::Y, egui::Color32::from_rgb(105, 220, 125)),
+                (Vec3::Z, egui::Color32::from_rgb(100, 155, 255)),
+            ];
+            let mut plane_started = false;
+            let mut plane_dragged = false;
+            let mut plane_delta = egui::Vec2::ZERO;
+            let mut axis_started = [false; 3];
+            let mut axis_dragged = [false; 3];
+            let mut axis_deltas = [egui::Vec2::ZERO; 3];
+
             egui::Area::new(egui::Id::new(("photographer-light-gizmo", index)))
-                .fixed_pos(anchor - egui::Vec2::splat(14.0))
+                .fixed_pos(anchor - egui::Vec2::splat(52.0))
                 .order(egui::Order::Foreground)
                 .show(ctx, |ui| {
-                    let (rect, response) = ui.allocate_exact_size(egui::vec2(28.0, 28.0), egui::Sense::drag());
-                    ui.painter().circle_filled(rect.center(), 8.0, color);
-                    ui.painter().circle_stroke(rect.center(), 11.0, egui::Stroke::new(2.0, egui::Color32::WHITE));
-                    ui.painter().line_segment(
-                        [rect.center() - egui::Vec2::new(13.0, 0.0), rect.center() + egui::Vec2::new(13.0, 0.0)],
-                        egui::Stroke::new(1.0, color));
-                    ui.painter().line_segment(
-                        [rect.center() - egui::Vec2::new(0.0, 13.0), rect.center() + egui::Vec2::new(0.0, 13.0)],
-                        egui::Stroke::new(1.0, color));
-                    started = response.drag_started();
-                    dragging = response.dragged();
-                    drag = response.drag_delta();
-                    response.on_hover_text(format!("Light {} — drag to move", index + 1));
+                    let (canvas, _) =
+                        ui.allocate_exact_size(egui::vec2(104.0, 104.0), egui::Sense::hover());
+                    let center = canvas.center();
+                    let painter = ui.painter().with_clip_rect(canvas);
+                    for (axis_index, (axis, axis_colour)) in axes.iter().copied().enumerate() {
+                        let Some(tip_screen) =
+                            project_to_screen(position + axis * axis_length, view_projection, screen)
+                        else {
+                            continue;
+                        };
+                        let tip = center + (tip_screen - anchor);
+                        let axis_screen = tip - center;
+                        let pixel_length = axis_screen.length();
+                        if pixel_length < 10.0 {
+                            continue;
+                        }
+                        let direction = axis_screen / pixel_length;
+                        let handle_center = center + direction * (pixel_length - 2.0);
+                        painter.line_segment(
+                            [center, tip],
+                            egui::Stroke::new(2.5, axis_colour),
+                        );
+                        let handle_rect = egui::Rect::from_center_size(
+                            handle_center,
+                            egui::vec2(18.0, 18.0),
+                        );
+                        let response = ui.interact(
+                            handle_rect,
+                            ui.id().with(("axis", axis_index)),
+                            egui::Sense::drag(),
+                        );
+                        painter.circle_filled(handle_center, 6.0, axis_colour);
+                        painter.circle_stroke(
+                            handle_center,
+                            7.5,
+                            egui::Stroke::new(1.0, egui::Color32::WHITE),
+                        );
+                        axis_started[axis_index] = response.drag_started();
+                        axis_dragged[axis_index] = response.dragged();
+                        axis_deltas[axis_index] = response.drag_delta();
+                        response.on_hover_text(match axis_index {
+                            0 => "Move along world X",
+                            1 => "Move along world Y",
+                            _ => "Move along world Z",
+                        });
+                    }
+                    let plane_rect = egui::Rect::from_center_size(center, egui::vec2(20.0, 20.0));
+                    let plane_response = ui.interact(
+                        plane_rect,
+                        ui.id().with("camera-plane"),
+                        egui::Sense::drag(),
+                    );
+                    painter.circle_filled(center, 6.0, light_colour);
+                    painter.circle_stroke(
+                        center,
+                        9.0,
+                        egui::Stroke::new(1.5, egui::Color32::WHITE),
+                    );
+                    plane_started = plane_response.drag_started();
+                    plane_dragged = plane_response.dragged();
+                    plane_delta = plane_response.drag_delta();
+                    plane_response.on_hover_text(
+                        "Move in the camera plane; use the coloured axis handles for world X/Y/Z.",
+                    );
                 });
-            if started {
+
+            if plane_started {
                 self.gizmo_last_drag[index] = egui::Vec2::ZERO;
                 self.selected_light = index;
             }
-            if dragging {
-                let delta = drag - self.gizmo_last_drag[index];
-                self.gizmo_last_drag[index] = drag;
-                let distance = self.lights[index].position.distance(camera_pos).max(2.0);
-                let world_per_pixel = 2.0 * distance * (fov * 0.5).tan() / screen.height().max(1.0);
-                self.lights[index].position += camera_right * (delta.x * world_per_pixel)
-                    - camera_up * (delta.y * world_per_pixel);
+            if plane_dragged {
+                let delta = plane_delta - self.gizmo_last_drag[index];
+                self.gizmo_last_drag[index] = plane_delta;
+                self.lights[index].position +=
+                    camera_right * (delta.x * world_per_pixel)
+                        - camera_up * (delta.y * world_per_pixel);
+            }
+            for axis_index in 0..3 {
+                if axis_started[axis_index] {
+                    self.gizmo_axis_last_drag[index][axis_index] = egui::Vec2::ZERO;
+                    self.selected_light = index;
+                }
+                if axis_dragged[axis_index] {
+                    let Some(tip_screen) = project_to_screen(
+                        position + axes[axis_index].0 * axis_length,
+                        view_projection,
+                        screen,
+                    ) else {
+                        continue;
+                    };
+                    let projected = tip_screen - anchor;
+                    let pixel_length = projected.length();
+                    if pixel_length < 10.0 {
+                        continue;
+                    }
+                    let axis_screen = projected / pixel_length;
+                    let delta = axis_deltas[axis_index]
+                        - self.gizmo_axis_last_drag[index][axis_index];
+                    self.gizmo_axis_last_drag[index][axis_index] = axis_deltas[axis_index];
+                    let world_distance = delta.dot(axis_screen) * axis_length / pixel_length;
+                    self.lights[index].position += axes[axis_index].0 * world_distance;
+                }
+            }
+
+            // The mouse wheel moves the selected light along camera depth while
+            // hovering its centre handle, completing three-dimensional placement.
+            if camera_forward.length_squared() > 0.5 {
+                let hovered = ctx.input(|input| input.pointer.hover_pos())
+                    .is_some_and(|pointer| pointer.distance(anchor) <= 14.0);
+                if hovered {
+                    let scroll = ctx.input(|input| input.smooth_scroll_delta.y);
+                    if scroll.abs() > 0.0 {
+                        let depth_step =
+                            (-scroll * world_per_pixel * 2.0).clamp(-axis_length, axis_length);
+                        self.lights[index].position += camera_forward * depth_step;
+                        self.selected_light = index;
+                    }
+                }
             }
         }
     }
+
 }
 
 fn hotkey_label(key: KeyCode) -> String {
@@ -327,4 +532,70 @@ fn project_to_screen(position: Vec3, view_projection: glam::Mat4, screen: egui::
     let ndc = clip.truncate() / clip.w;
     if !ndc.is_finite() || ndc.x.abs() > 1.35 || ndc.y.abs() > 1.35 { return None; }
     Some(screen.center() + egui::Vec2::new(ndc.x * screen.width() * 0.5, -ndc.y * screen.height() * 0.5))
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn photo_grade_is_neutral_when_inactive_and_clamps_user_values() {
+        let mut photographer = Photographer::default();
+        assert_eq!(photographer.grade(), PhotoGrade::default());
+        photographer.set_active(true, Vec3::ZERO, Vec3::NEG_Z);
+        photographer.exposure_ev = 12.0;
+        photographer.contrast = -1.0;
+        photographer.saturation = 9.0;
+        photographer.vignette = -2.0;
+        photographer.grain = 2.0;
+        let grade = photographer.grade();
+        assert_eq!(grade.exposure_ev, 4.0);
+        assert_eq!(grade.contrast, 0.25);
+        assert_eq!(grade.saturation, 2.0);
+        assert_eq!(grade.vignette, 0.0);
+        assert_eq!(grade.grain, 0.35);
+    }
+
+    #[test]
+    fn roll_is_only_published_while_photo_mode_is_active() {
+        let mut photographer = Photographer::default();
+        photographer.roll_degrees = 45.0;
+        assert_eq!(photographer.roll_radians(), None);
+        photographer.set_active(true, Vec3::ZERO, Vec3::NEG_Z);
+        assert!((photographer.roll_radians().unwrap() - 45.0_f32.to_radians()).abs() < 1e-6);
+    }
+
+    #[test]
+    fn hotkey_rebinding_consumes_one_key_and_escape_cancels() {
+        let mut photographer = Photographer::default();
+        photographer.awaiting_hotkey = true;
+        assert!(photographer.key_pressed(KeyCode::Escape, Vec3::ZERO, Vec3::NEG_Z, true));
+        assert_eq!(photographer.hotkey, KeyCode::KeyP);
+        photographer.awaiting_hotkey = true;
+        assert!(photographer.key_pressed(KeyCode::KeyK, Vec3::ZERO, Vec3::NEG_Z, true));
+        assert_eq!(photographer.hotkey, KeyCode::KeyK);
+        assert!(!photographer.key_pressed(KeyCode::KeyP, Vec3::ZERO, Vec3::NEG_Z, false));
+    }
+
+    #[test]
+    fn light_conversion_bounds_all_shader_parameters() {
+        let light = PhotoLight {
+            radius: -4.0,
+            intensity: -2.0,
+            cone_angle_degrees: 300.0,
+            smoothness: 4.0,
+            source_size: 9.0,
+            direction: Vec3::ZERO,
+            colour: [-1.0, 0.5, 2.0],
+            ..PhotoLight::default()
+        }.raytracer_light();
+        assert_eq!(light.radius, 1.0);
+        assert_eq!(light.intensity, 0.0);
+        assert_eq!(light.cone_angle_degrees, 175.0);
+        assert_eq!(light.smoothness, 1.0);
+        assert_eq!(light.source_size, 1.35);
+        assert_eq!(light.direction, Vec3::ZERO);
+        assert_eq!(light.colour, Vec3::new(0.0, 0.5, 2.0));
+    }
 }
