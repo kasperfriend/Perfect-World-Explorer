@@ -14772,8 +14772,8 @@ fn save_photographer_screenshot(
                 let dx = (sample_x as f32 + 0.5) / scale as f32 - 0.5;
                 let dy = (sample_y as f32 + 0.5) / scale as f32 - 0.5;
                 let jitter = Mat4::from_translation(Vec3::new(
-                    2.0 * dx / width as f32,
-                    -2.0 * dy / height as f32,
+                    -2.0 * dx / width as f32,
+                    2.0 * dy / height as f32,
                     0.0,
                 ));
                 let matrix = jitter * main_matrix;
