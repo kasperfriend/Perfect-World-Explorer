@@ -398,7 +398,10 @@ fn fs_primary(i: VOut) -> FOutPrimary {
     // Compare the grid G-buffer's radial camera distance with this exact
     // full-resolution pixel. This prevents low-resolution RT samples from
     // crossing terrain/leaf silhouettes during the RR guide upsample.
-    let depth_uv = (vec2<f32>(dcoord) + vec2<f32>(0.5)) / depth_dim;
+    // The depth texture was rasterised with the current projection jitter.
+    // Unproject the corresponding unjittered pixel so its radial distance
+    // agrees with the jittered-camera ray-grid positions before guide matching.
+    let depth_uv = (vec2<f32>(dcoord) + vec2<f32>(0.5) - prep_u.guide_flags.yz) / depth_dim;
     let depth_ndc = vec2<f32>(depth_uv.x * 2.0 - 1.0, 1.0 - depth_uv.y * 2.0);
     let view_position = prep_u.inv_view_to_clip * vec4<f32>(depth_ndc, d, 1.0);
     let view_w = select(max(abs(view_position.w), 1e-6), -max(abs(view_position.w), 1e-6), view_position.w < 0.0);
@@ -3192,6 +3195,18 @@ mod dlss_rr_guide_contract_tests {
 #[cfg(test)]
 mod dlss_rr_motion_and_exposure_regression_tests {
     use super::PREP_SHADER;
+
+    #[test]
+    fn rr_depth_guide_lookup_unprojects_the_unjittered_raster_pixel() {
+        assert!(PREP_SHADER.contains(
+            "vec2<f32>(dcoord) + vec2<f32>(0.5) - prep_u.guide_flags.yz"
+        ));
+        assert!(PREP_SHADER.contains("let uv_unjittered = uv_c - jitter_uv;"));
+        assert!(
+            PREP_SHADER.contains("depth_aware_grid_coord(i.uv, ray_distance)"),
+            "grid sample selection must stay in the rasterized pixel's screen footprint"
+        );
+    }
 
     #[test]
     fn rr_camera_motion_vectors_remove_the_current_raster_jitter() {

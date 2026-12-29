@@ -4729,7 +4729,9 @@ impl RaywatcherGpu {
             crate::mem_stats::Category::RenderTarget,
         );
         let sky_env_view = sky_env_tex.create_view(&Default::default());
-        eprintln!("[Raywatcher] Target stage: sky environment atlas created; creating terrain albedo map");
+        eprintln!(
+            "[Raywatcher] Target stage: sky environment atlas created; creating terrain albedo map"
+        );
         let terrain_map_tex = crate::mem_stats::TrackedGpuTexture::estimated(
             device.create_texture(&wgpu::TextureDescriptor {
                 label: Some("raywatcher terrain albedo map"),
@@ -4750,7 +4752,9 @@ impl RaywatcherGpu {
             crate::mem_stats::Category::RenderTarget,
         );
         let terrain_map_view = terrain_map_tex.create_view(&Default::default());
-        eprintln!("[Raywatcher] Target stage: static maps created; allocating full-resolution targets");
+        eprintln!(
+            "[Raywatcher] Target stage: static maps created; allocating full-resolution targets"
+        );
         let (w, h) = (render_extent.0.max(1), render_extent.1.max(1));
         eprintln!("[Raywatcher] Target stage: allocating history/temporal/filter colour and moment planes");
         let (history_colour_tex, history_colour) = plane(
@@ -4794,7 +4798,9 @@ impl RaywatcherGpu {
         let filter_moments_b = temporal_moments_tex.create_view(&Default::default());
         let filter_moments_tex = [filter_moments_a_tex, temporal_moments_tex];
         let filter_moments = [filter_moments_a, filter_moments_b];
-        eprintln!("[Raywatcher] Target stage: allocating motion vectors, coverage and depth planes");
+        eprintln!(
+            "[Raywatcher] Target stage: allocating motion vectors, coverage and depth planes"
+        );
         let (motion_tex, motion) = copy_texture_plane(
             device,
             "raywatcher motion vectors",

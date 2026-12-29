@@ -297,6 +297,15 @@ impl Raywatcher {
         }
     }
 
+    /// Whether a temporal Raywatcher reconstruction provider is actually
+    /// planned for this module's current mode/effect selection. This does not
+    /// change the world render extent; it only informs mip selection.
+    pub fn temporal_reconstruction_active(&self) -> bool {
+        self.effective_mode().enabled()
+            && self.settings.effects.count() > 0
+            && self.settings.reconstruction != RayReconstruction::Off
+    }
+
     /// Forget the history (the host calls this on a camera jump).
     pub fn reset_history(&mut self) {
         self.pending_reset = true;
@@ -1397,6 +1406,39 @@ mod tests {
         assert!(m.init_progress.is_none());
         m.set_init_progress(None);
         assert!(m.init_progress.is_none());
+    }
+
+    #[test]
+    fn temporal_reconstruction_only_requests_upscaler_mip_bias_when_core_rays_are_active() {
+        let mut m = module();
+        let mut s = m.settings().clone();
+        s.mode = RayTracingMode::Software;
+        s.effects = plan::Effects {
+            shadows: true,
+            ..plan::Effects::NONE
+        };
+        for provider in [
+            RayReconstruction::DlssRayReconstruction,
+            RayReconstruction::FsrRayRegeneration,
+        ] {
+            s.reconstruction = provider;
+            m.set_settings(s.clone());
+            assert!(m.temporal_reconstruction_active());
+        }
+
+        s.reconstruction = RayReconstruction::Off;
+        m.set_settings(s.clone());
+        assert!(!m.temporal_reconstruction_active());
+
+        s.reconstruction = RayReconstruction::DlssRayReconstruction;
+        s.mode = RayTracingMode::Off;
+        m.set_settings(s.clone());
+        assert!(!m.temporal_reconstruction_active());
+
+        s.mode = RayTracingMode::Software;
+        s.effects = plan::Effects::NONE;
+        m.set_settings(s);
+        assert!(!m.temporal_reconstruction_active());
     }
 
     #[test]

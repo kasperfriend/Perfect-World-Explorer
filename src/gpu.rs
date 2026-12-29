@@ -12438,7 +12438,8 @@ pub fn run(
                     crate::render_scale::set_mip_bias(
                         world_extent,
                         (config.width, config.height),
-                        upscaler_running,
+                        upscaler_running
+                            || renderer.modules.raywatcher().temporal_reconstruction_active(),
                     );
                     // A changed Frame generation or Latency setting clears
                     // the sticky failure of that feature, so the new choice
