@@ -7159,6 +7159,7 @@ impl Renderer {
         if self.raywatcher_harvest.needs_frustum_rebuild(
             config,
             camera.pos,
+            camera.direction(),
             view_distance,
             0,
             content_hash,
