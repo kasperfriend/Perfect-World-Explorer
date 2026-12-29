@@ -906,7 +906,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             let t = dist / rad;
             let falloff = cos(t * 1.5707963);
             let ring = falloff * falloff;
-            vel += clamp(imp.w, -1.2, 1.2) * ring * 0.42;
+            vel += clamp(imp.w, -1.0, 1.0) * ring * 0.24;
             // Foam forms only around the thin crest edge, never a solid filled disk.
             let edge_ring = smoothstep(0.35, 0.78, t) * (1.0 - smoothstep(0.78, 1.0, t));
             foam = clamp(foam + abs(imp.w) * edge_ring * 0.55, 0.0, 1.0);
@@ -924,7 +924,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     // Natural curvature foam from steep wave intersections.
     let lap = abs(avg - height);
-    foam = clamp(foam + max(lap - 0.06, 0.0) * 1.4, 0.0, 1.0);
+    foam = clamp(foam + max(lap - 0.09, 0.0) * 0.95, 0.0, 1.0);
 
     // Smooth border fade prevents seam reflections along the moving sim window.
     let edge = min(min(uv.x, 1.0 - uv.x), min(uv.y, 1.0 - uv.y));
@@ -959,62 +959,122 @@ struct WaterUniforms {
 const PI: f32 = 3.14159265;
 const SIM_WORLD: f32 = 96.0;
 
-fn gerstner_wave(
+// Smooth C2 quintic 2D gradient noise (Perlin) — zero square-grid derivative seams.
+fn hash22(p: vec2<f32>) -> vec2<f32> {
+    var q = vec2<f32>(
+        dot(p, vec2<f32>(127.1, 311.7)),
+        dot(p, vec2<f32>(269.5, 183.3)),
+    );
+    return -1.0 + 2.0 * fract(sin(q) * 43758.5453123);
+}
+
+fn grad_noise(p: vec2<f32>) -> f32 {
+    let i = floor(p);
+    let f = fract(p);
+    // Quintic fade curve keeps both 1st and 2nd derivatives continuous across cells.
+    let w = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
+
+    let a = dot(hash22(i + vec2<f32>(0.0, 0.0)), f - vec2<f32>(0.0, 0.0));
+    let b = dot(hash22(i + vec2<f32>(1.0, 0.0)), f - vec2<f32>(1.0, 0.0));
+    let c = dot(hash22(i + vec2<f32>(0.0, 1.0)), f - vec2<f32>(0.0, 1.0));
+    let d = dot(hash22(i + vec2<f32>(1.0, 1.0)), f - vec2<f32>(1.0, 1.0));
+    return 0.5 + 0.5 * mix(mix(a, b, w.x), mix(c, d, w.x), w.y);
+}
+
+// Rotated multi-octave FBM prevents any axis-aligned lattice alignment in foam or caustics.
+fn fbm2(p: vec2<f32>) -> f32 {
+    let rot = mat2x2<f32>(vec2<f32>(0.80, -0.60), vec2<f32>(0.60, 0.80));
+    var q = p;
+    var sum = 0.0;
+    var amp = 0.54;
+    for (var i = 0; i < 3; i = i + 1) {
+        sum += grad_noise(q) * amp;
+        q = rot * q * 2.07 + vec2<f32>(5.2, 1.3);
+        amp *= 0.48;
+    }
+    return sum;
+}
+
+// Trochoidal-sharpened directional wave with analytic slope (C-infinity smooth, zero tiling).
+fn trochoid_wave(
     xz: vec2<f32>,
     dir: vec2<f32>,
     freq: f32,
     speed: f32,
     amp: f32,
+    sharp: f32,
     time: f32,
     slope: ptr<function, vec2<f32>>,
 ) -> f32 {
     let phase = dot(xz, dir) * freq + time * speed;
     let s = sin(phase);
     let c = cos(phase);
-    (*slope) += dir * (amp * freq * c);
-    return amp * s;
+    // Sharpen crests gently while keeping troughs wide and rolling.
+    let shape = 0.5 + 0.5 * s;
+    let h = amp * (pow(max(shape, 0.0001), sharp) * 2.0 - 1.0);
+    let dh_dp = amp * sharp * pow(max(shape, 0.0001), sharp - 1.0) * c;
+    (*slope) += dir * (dh_dp * freq);
+    return h;
 }
 
-fn hash21(p: vec2<f32>) -> f32 {
-    var q = fract(p * vec2<f32>(127.1, 311.7));
-    q += dot(q, q + 19.19);
-    return fract(q.x * q.y);
+// Cheap height-only swell evaluation for 2-iteration geometric ray-wave parallax refinement.
+fn swell_height(xz: vec2<f32>, w_amp: f32, time: f32) -> f32 {
+    var h = 0.0;
+    h += (pow(max(0.5 + 0.5 * sin(dot(xz, vec2<f32>(0.88, 0.47)) * 0.165 + time * 1.15), 0.0001), 1.45) * 2.0 - 1.0) * 0.42 * w_amp;
+    h += (pow(max(0.5 + 0.5 * sin(dot(xz, vec2<f32>(-0.42, 0.91)) * 0.255 + time * 1.42), 0.0001), 1.40) * 2.0 - 1.0) * 0.27 * w_amp;
+    h += (pow(max(0.5 + 0.5 * sin(dot(xz, vec2<f32>(0.34, -0.94)) * 0.395 + time * 1.80), 0.0001), 1.35) * 2.0 - 1.0) * 0.15 * w_amp;
+    return h;
 }
 
-fn value_noise(p: vec2<f32>) -> f32 {
-    let i = floor(p);
-    let f = fract(p);
-    let w = f * f * (3.0 - 2.0 * f);
-    let a = hash21(i);
-    let b = hash21(i + vec2<f32>(1.0, 0.0));
-    let c = hash21(i + vec2<f32>(0.0, 1.0));
-    let d = hash21(i + vec2<f32>(1.0, 1.0));
-    return mix(mix(a, b, w.x), mix(c, d, w.x), w.y);
-}
+// Full 8-wave ocean/lake spectrum: 3 rolling swells + 3 mid chop + 2 gentle wind wavelets.
+fn eval_waves(
+    xz: vec2<f32>,
+    w_amp: f32,
+    time: f32,
+    dist: f32,
+    slope: ptr<function, vec2<f32>>,
+) -> f32 {
+    // Domain-warp mid waves subtly using low-freq wave motion so crests never look ruler-straight.
+    let warp = vec2<f32>(
+        sin(xz.y * 0.055 + time * 0.28) * 1.6 + cos(xz.x * 0.042 - time * 0.22) * 1.1,
+        cos(xz.x * 0.052 + time * 0.24) * 1.5 - sin(xz.y * 0.047 - time * 0.19) * 1.0,
+    );
+    let p_mid = xz + warp;
 
-fn fbm2(p: vec2<f32>) -> f32 {
-    return value_noise(p) * 0.55
-        + value_noise(p * 2.13 + vec2<f32>(3.7, 1.9)) * 0.30
-        + value_noise(p * 4.31 - vec2<f32>(2.1, 5.3)) * 0.15;
-}
+    var h = 0.0;
+    // Band 1: Long rolling swells (dominant shape & silhouette).
+    h += trochoid_wave(xz, normalize(vec2<f32>(0.88, 0.47)), 0.165, 1.15, 0.42 * w_amp, 1.45, time, slope);
+    h += trochoid_wave(xz, normalize(vec2<f32>(-0.42, 0.91)), 0.255, 1.42, 0.27 * w_amp, 1.40, time, slope);
+    h += trochoid_wave(xz, normalize(vec2<f32>(0.34, -0.94)), 0.395, 1.80, 0.15 * w_amp, 1.35, time, slope);
 
-// Fine animated capillary ripple normal in continuous world space (never tiles per plane).
-fn capillary_slope(xz: vec2<f32>, time: f32) -> vec2<f32> {
-    let p1 = xz * 0.75 + vec2<f32>(time * 0.42, time * 0.19);
-    let p2 = xz * 1.45 + vec2<f32>(-time * 0.31, time * 0.53);
-    let e = 0.08;
-    let dx1 = value_noise(p1 + vec2<f32>(e, 0.0)) - value_noise(p1 - vec2<f32>(e, 0.0));
-    let dz1 = value_noise(p1 + vec2<f32>(0.0, e)) - value_noise(p1 - vec2<f32>(0.0, e));
-    let dx2 = value_noise(p2 + vec2<f32>(e, 0.0)) - value_noise(p2 - vec2<f32>(e, 0.0));
-    let dz2 = value_noise(p2 + vec2<f32>(0.0, e)) - value_noise(p2 - vec2<f32>(0.0, e));
-    return (vec2<f32>(dx1, dz1) * 0.85 + vec2<f32>(dx2, dz2) * 0.45) * 1.35;
+    // Band 2: Organic mid chop (fades gently in far field to prevent shimmer).
+    let mid_fade = 1.0 - smoothstep(260.0, 950.0, dist);
+    let m_amp = w_amp * mid_fade;
+    h += trochoid_wave(p_mid, normalize(vec2<f32>(-0.82, -0.57)), 0.66, 2.25, 0.085 * m_amp, 1.30, time, slope);
+    h += trochoid_wave(p_mid, normalize(vec2<f32>(0.64, -0.77)), 1.08, 2.75, 0.048 * m_amp, 1.25, time, slope);
+    h += trochoid_wave(p_mid, normalize(vec2<f32>(-0.56, 0.83)), 1.72, 3.25, 0.026 * m_amp, 1.20, time, slope);
+
+    // Band 3: Subtle analytic capillary wavelets (smooth sine waves, NEVER square value_noise!).
+    let cap_fade = (1.0 - smoothstep(45.0, 260.0, dist)) * (0.28 + 0.55 * min(w_amp, 1.4));
+    if (cap_fade > 0.01) {
+        let c1 = vec2<f32>(0.93, 0.37);
+        let c2 = vec2<f32>(-0.31, 0.95);
+        let c3 = vec2<f32>(0.59, -0.81);
+        let ph1 = dot(p_mid, c1) * 3.1 + time * 3.6;
+        let ph2 = dot(p_mid, c2) * 4.7 - time * 4.2;
+        let ph3 = dot(p_mid, c3) * 6.8 + time * 4.9;
+        (*slope) += (c1 * cos(ph1) * 0.014 + c2 * cos(ph2) * 0.010 + c3 * cos(ph3) * 0.007) * cap_fade;
+    }
+    return h;
 }
 
 fn caustic_pattern(xz: vec2<f32>, time: f32) -> f32 {
-    let p1 = xz * 0.28 + vec2<f32>(time * 0.24, -time * 0.15);
-    let p2 = xz * 0.41 + vec2<f32>(-time * 0.19, time * 0.27);
-    let n1 = abs(sin(p1.x + value_noise(p1) * 3.2) * cos(p1.y - value_noise(p1.yx) * 2.5));
-    let n2 = abs(sin(p2.x - value_noise(p2) * 2.9) * cos(p2.y + value_noise(p2.yx) * 2.7));
+    let p1 = xz * 0.26 + vec2<f32>(time * 0.22, -time * 0.14);
+    let p2 = xz * 0.39 + vec2<f32>(-time * 0.18, time * 0.25);
+    let w1 = grad_noise(p1 * 0.85) * 3.2;
+    let w2 = grad_noise(p2 * 0.85) * 3.0;
+    let n1 = abs(sin(p1.x + w1) * cos(p1.y - w1 * 0.78));
+    let n2 = abs(sin(p2.x - w2) * cos(p2.y + w2 * 0.82));
     return pow(max(1.0 - min(n1, n2), 0.0), 4.2);
 }
 
@@ -1033,11 +1093,11 @@ fn ggx_spec(n: vec3<f32>, v: vec3<f32>, l: vec3<f32>, rough: f32) -> f32 {
 }
 
 fn sky_reflection(dir: vec3<f32>, sun_dir: vec3<f32>, sun_col: vec3<f32>, amb: vec3<f32>, fog: vec3<f32>) -> vec3<f32> {
-    let up_t = pow(clamp(dir.y, 0.0, 1.0), 0.52);
-    let zenith = max(amb * 1.1, vec3<f32>(fog.r * 0.58, fog.g * 0.80, fog.b * 1.18));
+    let up_t = pow(clamp(dir.y, 0.0, 1.0), 0.48);
+    let zenith = max(amb * 1.05, vec3<f32>(fog.r * 0.52, fog.g * 0.76, fog.b * 1.22));
     var col = mix(fog, zenith, up_t);
     let sd = max(dot(normalize(dir), sun_dir), 0.0);
-    col += sun_col * pow(sd, 128.0) * 1.1;
+    col += sun_col * pow(sd, 160.0) * 1.15;
     return col;
 }
 
@@ -1068,13 +1128,12 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let water_count = min(u.flags.x, 16u);
     let time = u.params.y;
     let clarity = max(u.optics.y, 0.1);
-    let sigma = vec3<f32>(0.42, 0.13, 0.06) / clarity;
+    let sigma = vec3<f32>(0.44, 0.135, 0.058) / clarity;
     let daylight = max(u.sun_dir.w, 0.18);
-    // Clamp raw HDR sun radiance so foam and specular sparkle naturally without blinding white blobs.
     let sun_dir = normalize(u.sun_dir.xyz);
     let sun_col = min(u.sun_color.rgb * u.sun_color.w, vec3<f32>(1.8)) * daylight;
-    let deep_scatter = vec3<f32>(0.018, 0.105, 0.165) * daylight;
-    let shallow_tint = vec3<f32>(0.04, 0.24, 0.26) * daylight;
+    let deep_scatter = vec3<f32>(0.015, 0.095, 0.165) * daylight;
+    let shallow_tint = vec3<f32>(0.035, 0.23, 0.255) * daylight;
 
     // Submerged camera volumetric underwater mode.
     for (var wi = 0u; wi < water_count; wi = wi + 1u) {
@@ -1087,14 +1146,14 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             var under_col = bg * trans + deep_scatter * (1.0 - trans) * 1.4;
             if (depth > 0.00001 && u.optics.z > 0.01) {
                 let c = caustic_pattern(scene_world.xz, time) * exp(-max(h - scene_world.y, 0.0) * 0.055 / clarity);
-                under_col += sun_col * c * u.optics.z * 0.30 * trans;
+                under_col += sun_col * c * u.optics.z * 0.28 * trans;
             }
             textureStore(out_water, vec2<i32>(gid.xy), vec4<f32>(under_col, 1.0));
             return;
         }
     }
 
-    // Intersect closest active water plane; expand bounds slightly so adjacent tiles union seamlessly.
+    // Union active water planes with generous overlap margin to hide tile boundaries cleanly.
     var best_t = 1e20;
     var best_y = 0.0;
     var hit = false;
@@ -1105,7 +1164,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         let t = (h - eye.y) / ray_dir.y;
         if (t <= 0.05 || t >= best_t || t > scene_dist) { continue; }
         let p = eye + ray_dir * t;
-        if (p.x >= b.x - 1.5 && p.x <= b.y + 1.5 && p.z >= b.z - 1.5 && p.z <= b.w + 1.5) {
+        if (p.x >= b.x - 2.0 && p.x <= b.y + 2.0 && p.z >= b.z - 2.0 && p.z <= b.w + 2.0) {
             best_t = t;
             best_y = h;
             hit = true;
@@ -1117,45 +1176,56 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         return;
     }
 
-    let hit_pos = eye + ray_dir * best_t;
+    let wave_h = max(u.optics.x, 0.0);
+    // 2-iteration ray-wave parallax refinement gives real 3D rolling wave crest relief.
+    var hit_pos = eye + ray_dir * best_t;
+    let init_depth = max(scene_dist - best_t, 0.0);
+    let init_amp = wave_h * mix(0.28, 1.0, smoothstep(0.0, 4.0, init_depth));
+    if (abs(ray_dir.y) > 0.03 && best_t < 280.0 && init_amp > 0.01) {
+        for (var it = 0; it < 2; it = it + 1) {
+            let wh = swell_height(hit_pos.xz, init_amp, time);
+            let t_ref = (best_y + wh - eye.y) / ray_dir.y;
+            if (t_ref > 0.05 && t_ref <= scene_dist) {
+                best_t = t_ref;
+                hit_pos = eye + ray_dir * best_t;
+            }
+        }
+    }
+
     let water_depth = max(scene_dist - best_t, 0.0);
-    // Soft shoreline fade on true riverbed depth — never inflated by wake foam.
-    let edge_alpha = smoothstep(0.0, 0.45, water_depth);
+    let edge_alpha = smoothstep(0.0, 0.42, water_depth);
     if (edge_alpha <= 0.002) {
         textureStore(out_water, vec2<i32>(gid.xy), vec4<f32>(0.0));
         return;
     }
 
-    // 6-wave continuous world-space Gerstner spectrum (zero seams across water blocks).
-    let wave_h = max(u.optics.x, 0.0);
-    let depth_atten = smoothstep(0.0, 3.2, water_depth);
-    let w_amp = wave_h * mix(0.32, 1.0, depth_atten);
+    // Evaluate full 8-wave Gerstner/trochoidal spectrum in continuous world space.
+    let depth_atten = smoothstep(0.0, 4.0, water_depth);
+    let w_amp = wave_h * mix(0.28, 1.0, depth_atten);
     var slope = vec2<f32>(0.0);
-    var disp_y = 0.0;
-    disp_y += gerstner_wave(hit_pos.xz, normalize(vec2<f32>(0.86, 0.51)), 0.13, 1.25, 0.24 * w_amp, time, &slope);
-    disp_y += gerstner_wave(hit_pos.xz, normalize(vec2<f32>(-0.39, 0.92)), 0.23, 1.72, 0.14 * w_amp, time, &slope);
-    disp_y += gerstner_wave(hit_pos.xz, normalize(vec2<f32>(0.24, -0.97)), 0.43, 2.18, 0.075 * w_amp, time, &slope);
-    disp_y += gerstner_wave(hit_pos.xz, normalize(vec2<f32>(-0.84, -0.54)), 0.78, 2.75, 0.042 * w_amp, time, &slope);
-    disp_y += gerstner_wave(hit_pos.xz, normalize(vec2<f32>(0.61, -0.79)), 1.31, 3.40, 0.022 * w_amp, time, &slope);
-    disp_y += gerstner_wave(hit_pos.xz, normalize(vec2<f32>(-0.67, 0.74)), 2.05, 4.10, 0.012 * w_amp, time, &slope);
+    let disp_y = eval_waves(hit_pos.xz, w_amp, time, best_t, &slope);
 
-    // Distance-faded capillary micro-ripples keep close and mid water visibly shimmering.
-    let cap_fade = 1.0 - smoothstep(80.0, 620.0, best_t);
-    slope += capillary_slope(hit_pos.xz, time) * cap_fade * (0.4 + 0.6 * min(wave_h, 1.5));
-
-    // Blend interactive 256x256 wave simulation ripples + foam with smooth border fade.
+    // Smooth 3x3 Sobel normal extraction from the 256x256 interactive wave simulation.
     let sim_uv = (hit_pos.xz - u.params.zw) / SIM_WORLD + vec2<f32>(0.5);
     var wake_foam = 0.0;
-    if (all(sim_uv > vec2<f32>(0.02)) && all(sim_uv < vec2<f32>(0.98))) {
-        let texel = 1.0 / 256.0;
+    if (all(sim_uv > vec2<f32>(0.03)) && all(sim_uv < vec2<f32>(0.97))) {
+        let tx = 1.0 / 256.0;
         let sim_c = textureSampleLevel(sim_tex, linear_samp, sim_uv, 0.0);
-        let h_l = textureSampleLevel(sim_tex, linear_samp, sim_uv - vec2<f32>(texel, 0.0), 0.0).r;
-        let h_r = textureSampleLevel(sim_tex, linear_samp, sim_uv + vec2<f32>(texel, 0.0), 0.0).r;
-        let h_d = textureSampleLevel(sim_tex, linear_samp, sim_uv - vec2<f32>(0.0, texel), 0.0).r;
-        let h_u = textureSampleLevel(sim_tex, linear_samp, sim_uv + vec2<f32>(0.0, texel), 0.0).r;
+        let h_tl = textureSampleLevel(sim_tex, linear_samp, sim_uv + vec2<f32>(-tx, -tx), 0.0).r;
+        let h_tc = textureSampleLevel(sim_tex, linear_samp, sim_uv + vec2<f32>(0.0, -tx), 0.0).r;
+        let h_tr = textureSampleLevel(sim_tex, linear_samp, sim_uv + vec2<f32>( tx, -tx), 0.0).r;
+        let h_ml = textureSampleLevel(sim_tex, linear_samp, sim_uv + vec2<f32>(-tx,  0.0), 0.0).r;
+        let h_mr = textureSampleLevel(sim_tex, linear_samp, sim_uv + vec2<f32>( tx,  0.0), 0.0).r;
+        let h_bl = textureSampleLevel(sim_tex, linear_samp, sim_uv + vec2<f32>(-tx,  tx), 0.0).r;
+        let h_bc = textureSampleLevel(sim_tex, linear_samp, sim_uv + vec2<f32>(0.0,  tx), 0.0).r;
+        let h_br = textureSampleLevel(sim_tex, linear_samp, sim_uv + vec2<f32>( tx,  tx), 0.0).r;
+
+        let gx = (h_tr + 2.0 * h_mr + h_br) - (h_tl + 2.0 * h_ml + h_bl);
+        let gz = (h_bl + 2.0 * h_bc + h_br) - (h_tl + 2.0 * h_tc + h_tr);
         let sim_edge = min(min(sim_uv.x, 1.0 - sim_uv.x), min(sim_uv.y, 1.0 - sim_uv.y));
-        let sim_fade = smoothstep(0.02, 0.12, sim_edge);
-        slope += vec2<f32>(h_r - h_l, h_u - h_d) * 3.8 * sim_fade;
+        let sim_fade = smoothstep(0.03, 0.14, sim_edge);
+        // Gentle, silky multiplier (0.24 * Sobel ~= 0.95 equivalent) — zero harsh blocky ripples.
+        slope += vec2<f32>(gx, gz) * 0.24 * sim_fade;
         wake_foam = sim_c.b * sim_fade;
     }
 
@@ -1164,17 +1234,17 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let ndotv = max(dot(normal, v), 0.001);
     let fresnel = fresnel_water(ndotv);
 
-    // Screen-space refraction over the true submerged riverbed (never self-warping).
-    let refract_scale = clamp(water_depth * 0.008, 0.0, 0.022);
+    // Screen-space refraction over the true submerged riverbed.
+    let refract_scale = clamp(water_depth * 0.007, 0.0, 0.020);
     let refract_uv = clamp(uv + normal.xz * refract_scale, vec2<f32>(0.001), vec2<f32>(0.999));
     let bed_col = select(shallow_tint, textureSampleLevel(raster_bg, linear_samp, refract_uv, 0.0).rgb, u.flags.z != 0u);
 
-    // Beer-Lambert absorption + emerald-shallow to sapphire-deep in-scattering.
+    // Beer-Lambert depth absorption + emerald-shallow to sapphire-deep in-scattering.
     let trans = exp(-sigma * water_depth);
-    let scatter_col = mix(shallow_tint, deep_scatter, smoothstep(0.5, 14.0, water_depth));
+    let scatter_col = mix(shallow_tint, deep_scatter, smoothstep(0.6, 15.0, water_depth));
     var water_col = bed_col * trans + scatter_col * (1.0 - trans);
 
-    // Dual-layer projected solar caustics on submerged geometry.
+    // Dual-layer projected solar caustics on submerged riverbed.
     if (depth > 0.00001 && u.optics.z > 0.01 && water_depth < 42.0) {
         let c1 = caustic_pattern(scene_world.xz, time);
         let c_val = select(
@@ -1183,37 +1253,37 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             u.flags.y >= 1u,
         );
         let c_fade = exp(-water_depth * 0.11 / clarity) * smoothstep(0.0, 0.55, water_depth);
-        water_col += sun_col * c_val * c_fade * u.optics.z * 0.42 * trans;
+        water_col += sun_col * c_val * c_fade * u.optics.z * 0.38 * trans;
     }
 
-    // Subsurface scattering emerald glow through thin wave crests.
-    let crest = clamp(disp_y * 2.1 + 0.25, 0.0, 1.0);
-    let sss_dir = normalize(-sun_dir + normal * 0.35);
-    let sss = pow(max(dot(v, sss_dir), 0.0), 4.0) * crest * (1.0 - exp(-water_depth * 0.3)) * u.params.x;
-    water_col += vec3<f32>(0.06, 0.48, 0.44) * sun_col * sss * 0.48;
+    // Subsurface scattering emerald glow through rolling wave crests.
+    let crest = clamp(disp_y * 1.35 + 0.18, 0.0, 1.0);
+    let sss_dir = normalize(-sun_dir + normal * 0.40);
+    let sss = pow(max(dot(v, sss_dir), 0.0), 3.6) * crest * (1.0 - exp(-water_depth * 0.35)) * u.params.x;
+    water_col += vec3<f32>(0.05, 0.46, 0.44) * sun_col * sss * 0.52;
 
-    // Sky reflection + dual-lobe GGX sun glitter track.
+    // Sky reflection + dual-lobe GGX sun glitter track across wave faces.
     let refl_dir = reflect(ray_dir, normal);
     let refl_col = sky_reflection(refl_dir, sun_dir, sun_col, u.ambient_color.rgb, u.fog_color.rgb);
-    let spec_sharp = ggx_spec(normal, v, sun_dir, 0.038) * 0.24;
-    let spec_broad = ggx_spec(normal, v, sun_dir, 0.18) * 0.08;
+    let spec_sharp = ggx_spec(normal, v, sun_dir, 0.032) * 0.28;
+    let spec_broad = ggx_spec(normal, v, sun_dir, 0.17) * 0.08;
     var final_col = mix(water_col, refl_col, fresnel) + sun_col * (spec_sharp + spec_broad);
 
-    // Lacy shoreline foam + bubble-broken interactive wake foam (clamped albedo — never HDR white blob!).
-    let bubble = fbm2(hit_pos.xz * 1.25 + vec2<f32>(time * 0.28, -time * 0.19));
-    let shore_band = (1.0 - smoothstep(0.0, 1.65, water_depth))
-        * smoothstep(0.04, 0.25, water_depth);
-    let shore_foam = shore_band * smoothstep(0.36, 0.74, bubble + 0.12 * sin(time * 2.1 + hit_pos.x * 0.9));
-    let wake_lacy = wake_foam * smoothstep(0.28, 0.72, bubble);
-    let total_foam = clamp((shore_foam * 0.68 + wake_lacy * 0.78) * u.optics.w, 0.0, 0.88);
-    let foam_albedo = clamp(u.ambient_color.rgb * 0.48 + sun_col * 0.36, vec3<f32>(0.18), vec3<f32>(0.92));
+    // Smooth Perlin-FBM lacy shoreline foam + subtle steep wave-crest whitecaps + interactive wake foam.
+    let bubble = fbm2(hit_pos.xz * 0.82 + vec2<f32>(time * 0.22, -time * 0.16));
+    let shore_band = (1.0 - smoothstep(0.0, 1.45, water_depth))
+        * smoothstep(0.04, 0.24, water_depth);
+    let shore_foam = shore_band * smoothstep(0.38, 0.72, bubble + 0.10 * sin(time * 1.8 + hit_pos.x * 0.45));
+    let crest_cap = smoothstep(0.42, 0.85, disp_y / max(w_amp, 0.25)) * smoothstep(0.46, 0.78, bubble) * 0.38 * depth_atten;
+    let wake_lacy = wake_foam * smoothstep(0.30, 0.72, bubble);
+    let total_foam = clamp((shore_foam * 0.65 + crest_cap + wake_lacy * 0.68) * u.optics.w, 0.0, 0.86);
+    let foam_albedo = clamp(u.ambient_color.rgb * 0.46 + sun_col * 0.38, vec3<f32>(0.18), vec3<f32>(0.90));
     final_col = mix(final_col, foam_albedo, total_foam);
 
     // Aerial perspective fog matching world atmosphere.
     let fog_f = smoothstep(420.0, 3000.0, best_t);
     final_col = mix(final_col, u.fog_color.rgb, fog_f * 0.78);
 
-    let _unused_y = best_y;
     textureStore(out_water, vec2<i32>(gid.xy), vec4<f32>(final_col * edge_alpha, edge_alpha));
 }
 "#;

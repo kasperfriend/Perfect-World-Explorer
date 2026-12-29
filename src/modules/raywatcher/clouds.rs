@@ -65,9 +65,9 @@ impl CloudQuality {
 
     pub fn primary_steps(self) -> u32 {
         match self {
-            Self::Low => 20,
-            Self::Medium => 28,
-            Self::High => 42,
+            Self::Low => 24,
+            Self::Medium => 34,
+            Self::High => 48,
         }
     }
 
@@ -1119,7 +1119,7 @@ struct CloudUniforms {
 @group(0) @binding(6) var out_raw: texture_storage_2d<rgba16float, write>;
 
 const PI: f32 = 3.14159265;
-const EARTH_RADIUS: f32 = 18000.0;
+const EARTH_RADIUS: f32 = 22000.0;
 
 fn ign(pixel: vec2<f32>, frame: f32) -> f32 {
     let p = pixel + vec2<f32>(frame * 5.588238, frame * 5.588238);
@@ -1133,29 +1133,33 @@ fn hg(cos_t: f32, g: f32) -> f32 {
 }
 
 fn dual_lobe_hg(cos_t: f32, silver: f32) -> f32 {
-    let g_fwd = clamp(0.76 * min(silver, 1.25), 0.1, 0.88);
-    return hg(cos_t, g_fwd) * 0.72 + hg(cos_t, -0.28) * 0.28;
+    let g_fwd = clamp(0.72 * min(silver, 1.3), 0.12, 0.86);
+    return hg(cos_t, g_fwd) * 0.70 + hg(cos_t, -0.32) * 0.30;
 }
 
-// Curved shell height fraction creates the iconic RDR2 dome curvature toward the horizon.
+// Curved atmospheric cloud shell gives natural RDR2 horizon dome perspective.
 fn shell_height(pos: vec3<f32>, eye_xz: vec2<f32>) -> f32 {
     let dx = pos.x - eye_xz.x;
     let dz = pos.z - eye_xz.y;
-    let horiz_r2 = dx * dx + dz * dz;
-    let drop = horiz_r2 / (2.0 * EARTH_RADIUS);
+    let drop = (dx * dx + dz * dz) / (2.0 * EARTH_RADIUS);
     let bottom_y = u.layer.x;
     let top_y = u.layer.y;
     return clamp((pos.y + drop - bottom_y) / max(top_y - bottom_y, 1.0), 0.0, 1.0);
 }
 
+// Nubis/RDR2 vertical cloud profiles: flat dense bases, billowy towering crowns.
 fn height_gradient(h: f32, ctype: f32) -> f32 {
-    let stratus = smoothstep(0.0, 0.10, h) * (1.0 - smoothstep(0.24, 0.42, h));
-    let cumulus = smoothstep(0.0, 0.12, h) * (1.0 - smoothstep(0.50, 0.82, h));
-    let cb = smoothstep(0.0, 0.09, h) * (1.0 - smoothstep(0.78, 1.0, h));
+    let stratus = smoothstep(0.0, 0.08, h) * (1.0 - smoothstep(0.28, 0.48, h));
+    let cumulus = smoothstep(0.0, 0.10, h) * (1.0 - smoothstep(0.58, 0.90, h));
+    let cb = smoothstep(0.0, 0.07, h) * (1.0 - smoothstep(0.80, 1.0, h));
     if (ctype < 0.5) {
         return mix(stratus, cumulus, ctype * 2.0);
     }
     return mix(cumulus, cb, (ctype - 0.5) * 2.0);
+}
+
+fn remap(v: f32, l0: f32, h0: f32, l1: f32, h1: f32) -> f32 {
+    return l1 + (v - l0) * (h1 - l1) / max(h0 - l0, 1e-4);
 }
 
 fn sample_cloud_density(pos: vec3<f32>, eye_xz: vec2<f32>, use_detail: bool) -> f32 {
@@ -1164,43 +1168,52 @@ fn sample_cloud_density(pos: vec3<f32>, eye_xz: vec2<f32>, use_detail: bool) -> 
 
     let time = u.anim.x;
     let wind = u.anim.y;
-    let drift = vec2<f32>(time * wind * 8.5, time * wind * 3.8);
-    let weather_uv = (pos.xz + drift) * 0.00016;
+    let drift = vec2<f32>(time * wind * 8.0, time * wind * 3.5);
+    let weather_uv = (pos.xz + drift) * 0.00014;
     let weather = textureSampleLevel(weather_tex, linear_samp, weather_uv, 0.0);
 
-    let global_cov = u.layer.z;
-    let local_cov = clamp(mix(weather.r, 1.0, max(global_cov - 0.5, 0.0) * 1.45) * global_cov * 1.9, 0.0, 1.0);
-    let h_grad = height_gradient(h, weather.g);
-    if (h_grad <= 0.002 || local_cov <= 0.08) { return 0.0; }
+    let global_cov = clamp(u.layer.z, 0.0, 1.0);
+    // Boost weather contrast so skies show clear blue gaps alongside thick solid clouds.
+    let w_cov = smoothstep(0.24, 0.78, weather.r);
+    let local_cov = clamp(mix(w_cov, 1.0, max(global_cov - 0.52, 0.0) * 1.6) * (0.45 + global_cov * 1.15), 0.0, 1.0);
+    let h_grad = height_gradient(h, mix(weather.g, 0.65, 0.35));
+    if (h_grad <= 0.005 || local_cov <= 0.04) { return 0.0; }
 
-    let shape_uv = (pos + vec3<f32>(drift.x, 0.0, drift.y)) * 0.00058;
+    let shape_uv = (pos + vec3<f32>(drift.x, 0.0, drift.y)) * 0.00052;
     let s = textureSampleLevel(shape_tex, linear_samp, shape_uv, 0.0);
     let shape_fbm = s.g * 0.625 + s.b * 0.25 + s.a * 0.125;
-    var base = mix(s.r, shape_fbm, 0.34) * h_grad;
-    let threshold = (1.0 - local_cov) * 0.74;
-    base = clamp((base - threshold) / max(1.0 - threshold, 0.06), 0.0, 1.0);
+
+    // Remap base shape by Worley lobes first, apply coverage & height cleanly (no washed-out haze!).
+    var base = remap(s.r, -(1.0 - shape_fbm) * 0.25, 1.0, 0.0, 1.0);
+    base = clamp(base, 0.0, 1.0);
+    let cov_cut = 1.0 - local_cov * 0.88;
+    base = clamp(remap(base, cov_cut, 1.0, 0.0, 1.0), 0.0, 1.0) * h_grad;
+    // Slight anvil broadening near the top of dense cumulus cores.
+    base = smoothstep(0.02, 0.42, base) * mix(0.68, 1.0, base);
     if (base <= 0.004) { return 0.0; }
 
-    // Skip expensive 3D detail fetch on faint outer fringes to cut bandwidth ~45%.
-    if (use_detail && base > 0.04) {
-        let detail_uv = (pos + vec3<f32>(drift.x * 1.4, time * wind * 1.3, drift.y * 1.4)) * 0.0029;
+    // 3D Worley erosion carves puffy cauliflower edges only inside visible cloud bodies.
+    if (use_detail && base > 0.03) {
+        let detail_uv = (pos + vec3<f32>(drift.x * 1.35, time * wind * 1.2, drift.y * 1.35)) * 0.0028;
         let d = textureSampleLevel(detail_tex, linear_samp, detail_uv, 0.0);
         let detail_fbm = d.r * 0.625 + d.g * 0.25 + d.b * 0.125;
-        let erode_mod = mix(detail_fbm, 1.0 - detail_fbm, clamp(h * 1.85, 0.0, 1.0));
-        base = clamp((base - erode_mod * 0.36 * (1.0 - base)) / max(1.0 - erode_mod * 0.22, 0.12), 0.0, 1.0);
+        let erode_mod = mix(detail_fbm, 1.0 - detail_fbm, clamp(h * 1.6, 0.0, 1.0));
+        let erode_strength = 0.28 * (1.0 - base * 0.55);
+        base = clamp(remap(base, erode_mod * erode_strength, 1.0, 0.0, 1.0), 0.0, 1.0);
     }
 
-    return base * u.layer.w * 0.021;
+    // Thick, crisp optical extinction so clouds look solid and volumetric instead of transparent mist.
+    return base * u.layer.w * 0.052;
 }
 
 fn light_march(pos: vec3<f32>, sun_dir: vec3<f32>, eye_xz: vec2<f32>, light_steps: u32) -> f32 {
     let thickness = max(u.layer.y - u.layer.x, 1.0);
     var od = 0.0;
-    var step_len = thickness * 0.075;
+    var step_len = thickness * 0.058;
     for (var i = 0u; i < light_steps; i = i + 1u) {
-        let sp = pos + sun_dir * (step_len * (f32(i) + 0.5) * 1.45);
+        let sp = pos + sun_dir * (step_len * (f32(i) + 0.65) * 1.25);
         od += sample_cloud_density(sp, eye_xz, false) * step_len;
-        step_len *= 1.5;
+        step_len *= 1.42;
     }
     return od;
 }
@@ -1230,7 +1243,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let bottom_y = u.layer.x;
     let top_y = u.layer.y;
     let max_dist = u.anim.w;
-    if (eye.y < bottom_y && ray_dir.y <= 0.015) {
+    if (eye.y < bottom_y && ray_dir.y <= 0.01) {
         textureStore(out_raw, vec2<i32>(gid.xy), vec4<f32>(0.0, 0.0, 0.0, 0.0));
         return;
     }
@@ -1248,60 +1261,70 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         return;
     }
 
-    let steps = max(u.config.x, 8u);
+    let steps = max(u.config.x, 12u);
     let light_steps = max(u.config.y, 2u);
     let base_step = (exit_t - enter) / f32(steps);
     let jitter = ign(vec2<f32>(gid.xy), f32(u.config.z & 63u));
 
     let sun_dir = normalize(u.sun_dir.xyz);
-    let daylight = u.sun_dir.w;
+    let daylight = clamp(u.sun_dir.w, 0.0, 1.0);
     let cos_t = dot(ray_dir, sun_dir);
     let phase = dual_lobe_hg(cos_t, u.anim.z);
 
-    // RDR2 daylight / sunset / twilight palette.
+    // Rich sunlit white-cream tops vs crisp atmospheric blue-slate undersides (never muddy grey).
     let sun_elev = clamp(sun_dir.y, 0.0, 1.0);
-    let sunset_tint = mix(vec3<f32>(1.0, 0.52, 0.26), vec3<f32>(1.0, 0.98, 0.93), smoothstep(0.05, 0.36, sun_elev));
-    let sun_rad = min(u.sun_color.rgb * u.sun_color.w, vec3<f32>(3.0)) * sunset_tint * max(daylight, 0.14) * 2.2;
-    let zenith_fill = mix(u.ambient_color.rgb * 0.42, vec3<f32>(0.42, 0.54, 0.72), 0.38) * max(daylight, 0.16);
-    let bottom_bounce = mix(u.fog_color.rgb * 0.52, sunset_tint * 0.32, 1.0 - smoothstep(0.05, 0.35, sun_elev)) * max(daylight, 0.12);
+    let day_sun = vec3<f32>(1.0, 0.96, 0.89);
+    let sunset_sun = vec3<f32>(1.0, 0.50, 0.24);
+    let sun_tint = mix(sunset_sun, day_sun, smoothstep(0.06, 0.34, sun_elev));
+    let raw_sun = clamp(u.sun_color.rgb * u.sun_color.w, vec3<f32>(0.35), vec3<f32>(2.4));
+    let sun_rad = mix(raw_sun, sun_tint * 1.65, 0.65) * max(daylight, 0.14) * 2.15;
+
+    // Cool sky-blue shadow fill at cloud bellies + brighter cool zenith fill above.
+    let shadow_blue = mix(vec3<f32>(0.18, 0.23, 0.34), vec3<f32>(0.30, 0.44, 0.66), smoothstep(0.04, 0.42, sun_elev));
+    let warm_bounce = mix(sunset_sun * 0.26, vec3<f32>(0.42, 0.46, 0.52), smoothstep(0.06, 0.35, sun_elev));
+    let bottom_fill = mix(warm_bounce, shadow_blue, 0.55) * max(daylight, 0.14);
+    let top_fill = mix(vec3<f32>(0.56, 0.68, 0.86), sun_tint * 0.72, 0.32) * max(daylight, 0.16);
 
     var transmittance = 1.0;
     var light_accum = vec3<f32>(0.0);
     var weighted_dist = 0.0;
     var weight_sum = 0.0;
     var t = enter + jitter * base_step;
-    var step_mult = 2.0; // Empty-space skipping starts coarse.
+    var step_mult = 1.65;
     var empty_streak = 0u;
-    let detail_cutoff = max_dist * 0.72;
+    let detail_cutoff = max_dist * 0.75;
 
     for (var i = 0u; i < steps; i = i + 1u) {
-        if (t >= exit_t || transmittance < 0.03) { break; }
+        if (t >= exit_t || transmittance < 0.025) { break; }
         let step_len = base_step * step_mult;
         let pos = eye + ray_dir * t;
-        let density = sample_cloud_density(pos, eye.xz, t < detail_cutoff && step_mult < 1.5);
+        let density = sample_cloud_density(pos, eye.xz, t < detail_cutoff && step_mult < 1.3);
         if (density <= 0.0002) {
             empty_streak += 1u;
-            if (empty_streak >= 2u) { step_mult = 2.0; }
+            if (empty_streak >= 2u) { step_mult = 1.65; }
             t += step_len;
             continue;
         }
 
-        // Hit cloud: drop immediately to fine step size for crisp silhouettes.
         empty_streak = 0u;
         step_mult = 1.0;
 
         let h = shell_height(pos, eye.xz);
         let od_sun = light_march(pos, sun_dir, eye.xz, light_steps);
 
-        // 2-octave multi-scattering approximation (fast + luminous sunlit cores).
-        let beer0 = exp(-od_sun);
-        let powder0 = 1.0 - exp(-2.0 * od_sun);
-        let bp0 = beer0 * (1.0 + powder0 * (0.5 - 0.5 * cos_t) * 0.85);
-        let beer1 = exp(-od_sun * 0.45);
-        let scatter_e = bp0 * phase + beer1 * mix(0.28, phase, 0.45) * 0.52;
+        // Multi-scattering energy (bright sunlit ridges + crisp internal self-shadowing).
+        let beer0 = exp(-od_sun * 0.92);
+        let powder = 1.0 - exp(-2.2 * od_sun);
+        let rim = mix(0.65, 1.35, powder) * mix(0.85, 1.25, h);
+        let beer1 = exp(-od_sun * 0.32);
+        let beer2 = exp(-od_sun * 0.11);
+        let scatter = (beer0 * phase * rim * 1.15)
+            + (beer1 * mix(0.32, phase, 0.42) * 0.48)
+            + (beer2 * 0.14 * h);
 
-        let amb = mix(bottom_bounce, zenith_fill, smoothstep(0.08, 0.82, h));
-        let sample_lit = sun_rad * scatter_e + amb;
+        // Vertical ambient gradient separates bright cloud crowns from cool shadowed bases.
+        let amb = mix(bottom_fill, top_fill, smoothstep(0.10, 0.78, h));
+        let sample_lit = sun_rad * scatter + amb * mix(0.62, 1.15, h);
 
         let step_trans = exp(-density * step_len);
         light_accum += transmittance * (sample_lit - sample_lit * step_trans);
@@ -1312,10 +1335,15 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
 
     var alpha = clamp(1.0 - transmittance, 0.0, 1.0);
+    // Boost apparent solidity of mid-opacity cloud rims so cumulus look crisp, not ghostly.
+    alpha = clamp(smoothstep(0.02, 0.85, alpha), 0.0, 1.0);
     let avg_dist = select(enter, weighted_dist / max(weight_sum, 1e-4), weight_sum > 1e-4);
-    let horizon_fade = 1.0 - smoothstep(max_dist * 0.42, max_dist * 0.94, avg_dist);
-    let elev_fade = smoothstep(0.015, 0.16, ray_dir.y);
-    let rgb = mix(u.fog_color.rgb * alpha, light_accum, horizon_fade) * elev_fade;
+    let horizon_fade = 1.0 - smoothstep(max_dist * 0.68, max_dist * 0.98, avg_dist);
+    let elev_fade = smoothstep(0.01, 0.085, ray_dir.y);
+    let premul_scale = select(0.0, alpha / max(1.0 - transmittance, 1e-4), alpha > 1e-4);
+    let base_rgb = light_accum * premul_scale;
+    let fog_blend = clamp((1.0 - horizon_fade) * 0.55, 0.0, 0.55);
+    let rgb = mix(base_rgb, u.fog_color.rgb * alpha, fog_blend) * elev_fade;
     alpha *= elev_fade;
 
     textureStore(out_raw, vec2<i32>(gid.xy), vec4<f32>(rgb, alpha));
@@ -1385,7 +1413,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
     let clamped_hist = clamp(hist, n_min, n_max);
     let motion = length(prev_uv - uv);
-    let hist_weight = mix(0.91, 0.42, clamp(motion * 24.0, 0.0, 1.0));
+    let hist_weight = mix(0.80, 0.30, clamp(motion * 28.0, 0.0, 1.0));
     textureStore(out_history, vec2<i32>(gid.xy), mix(curr, clamped_hist, hist_weight));
 }
 "#;
