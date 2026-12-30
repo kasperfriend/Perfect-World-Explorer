@@ -27,6 +27,24 @@ Most world assets do not ship modern ORM, metallic/roughness or normal maps. A d
 
 The setting is packed into the shared world frame uniform so main, mirror and refraction views always agree.
 
+## Starting material profiles
+
+These are conservative authoring defaults for the sidecar generator, not measured physical constants. Review them against the original game art before shipping a profile:
+
+| Family | Roughness | Metalness |
+|---|---:|---:|
+| Polished metal | 0.15–0.30 | 0.6–1.0 |
+| Ordinary metal | 0.30–0.50 | 0.4–1.0 |
+| Wood | 0.55–0.85 | 0.0 |
+| Stone / masonry | 0.75–0.95 | 0.0 |
+| Soil / sand | 0.90–0.99 | 0.0 |
+| Leather | 0.55–0.80 | 0.0 |
+| Cloth | 0.80–0.95 | 0.0 |
+| Foliage | 0.90–0.99 | 0.0 |
+| Glass / crystal | 0.05–0.20 | 0.0 |
+
+The current shader's automatic classifier intentionally stays more conservative than these ranges: only a narrow gold/brass cue can raise metalness, and diffuse-only foliage remains very rough.
+
 ## Energy handling\n\nThe direct-light path applies a Schlick Fresnel diffuse-energy factor and suppresses diffuse as the conservative metalness cue rises, rather than adding the GGX lobe at full diffuse energy. This is a bounded approximation because the existing world lighting still includes authored baked terms and is not a fully linear HDR/IBL pipeline.\n\n## Performance and fallback
 
 The toggle defaults off. When enabled, the extra work is local to opaque material fragments: a few dot products/powers and GGX terms. It does not generate or store full-world texture maps, duplicate texture atlases, require new assets or allocate a screen-space PBR buffer. Existing resolution, antialiasing and upscaling settings remain independent.
