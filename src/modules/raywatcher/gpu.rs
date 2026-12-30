@@ -36,10 +36,15 @@ use super::frame::FrameParams;
 pub struct RayParams {
     pub inv_view_projection: [[f32; 4]; 4],
     pub view_projection: [[f32; 4]; 4],
+    /// xyz camera position; w holds the active Walker receiver-sphere radius.
     pub eye: [f32; 4],
+    /// xyz sun direction; w holds the Walker sphere centre x.
     pub sun_direction: [f32; 4],
+    /// xyz sun colour; w holds the Walker sphere centre y.
     pub sun_colour: [f32; 4],
+    /// xyz ambient colour; w holds the Walker sphere centre z.
     pub ambient: [f32; 4],
+    /// rgb fog colour; w is 1 when the Walker receiver sphere is valid.
     pub fog_colour: [f32; 4],
     /// `x` near, `y` far, `z` sun angular radius, `w` sun intensity.
     pub lens: [f32; 4],
@@ -70,8 +75,8 @@ pub struct RayParams {
     pub point_light_order: [[u32; 4]; 32],
     /// Top-down real textured terrain albedo map bounds: `[min_x, max_z, inv_diameter, valid]`.
     pub terrain_map_bounds: [f32; 4],
-    /// Previous frame's view-projection matrix, used to reproject GI reservoirs.
-    pub prev_view_projection: [[f32; 4]; 4],
+    /// f64-evaluated transform from current clip space to previous clip space for GI reservoirs.
+    pub restir_prev_clip_from_current: [[f32; 4]; 4],
     /// x=ReSTIR GI enabled, y=max adaptive samples, z=spatial reuse count, w=history ping-pong parity.
     pub restir: [f32; 4],
 }
@@ -87,8 +92,241 @@ fn restir_history_valid_for_frame(
     frame_history_valid > 0 && frames > 0 && has_previous_view_projection
 }
 
+/// ReSTIR reservoirs live in the jittered ray-grid pixel lattice. Reproject
+/// current jittered clip coordinates into the previous frame's *jittered*
+/// clip space; mixing the previous unjittered camera VP with the current
+/// jittered VP shifts the lookup by the previous frame's Halton jitter.
+fn restir_clip_to_previous_jittered(
+    current_jittered_vp: glam::Mat4,
+    previous_jittered_vp: Option<glam::Mat4>,
+) -> [[f32; 4]; 4] {
+    crate::reprojection::clip_to_prev_clip(
+        current_jittered_vp,
+        previous_jittered_vp.unwrap_or(current_jittered_vp),
+    )
+    .to_cols_array_2d()
+}
+
+/// The lighting baseline is held until a meaningful change is observed. This
+/// catches gradual day/night movement (which would otherwise never exceed a
+/// per-frame threshold) without throwing away temporal history for floating
+/// point noise in the renderer's per-frame lighting values.
+fn lighting_history_changed(previous: Option<[f32; 19]>, current: [f32; 19]) -> bool {
+    let Some(previous) = previous else {
+        return false;
+    };
+    let direction_changed = |offset: usize| {
+        let a =
+            glam::Vec3::from_array([previous[offset], previous[offset + 1], previous[offset + 2]]);
+        let b = glam::Vec3::from_array([current[offset], current[offset + 1], current[offset + 2]]);
+        !a.is_finite()
+            || !b.is_finite()
+            || (a.length_squared() > 1e-8
+                && b.length_squared() > 1e-8
+                && a.normalize().dot(b.normalize()) < 0.9999905)
+    };
+    let colour_changed = |offset: usize| {
+        let a =
+            glam::Vec3::from_array([previous[offset], previous[offset + 1], previous[offset + 2]]);
+        let b = glam::Vec3::from_array([current[offset], current[offset + 1], current[offset + 2]]);
+        !a.is_finite()
+            || !b.is_finite()
+            || (a - b).length() > 0.01 * a.length().max(b.length()).max(0.1)
+    };
+    direction_changed(0)
+        || direction_changed(7)
+        || colour_changed(3)
+        || (previous[6] - current[6]).abs()
+            > 0.01 * previous[6].abs().max(current[6].abs()).max(0.1)
+        || colour_changed(10)
+        || colour_changed(13)
+        || colour_changed(16)
+}
+
+/// Coarser threshold for resetting DLSS RR's persistent temporal history.
+/// Small per-frame sun drift must not trigger Reset popping, but a night/day
+/// switch or large accumulated time-of-day shift must drop stale dark history
+/// immediately instead of keeping it until the camera moves.
+fn major_lighting_history_changed(previous: Option<[f32; 19]>, current: [f32; 19]) -> bool {
+    let Some(previous) = previous else {
+        return false;
+    };
+    let direction_changed = |offset: usize| {
+        let a =
+            glam::Vec3::from_array([previous[offset], previous[offset + 1], previous[offset + 2]]);
+        let b = glam::Vec3::from_array([current[offset], current[offset + 1], current[offset + 2]]);
+        !a.is_finite()
+            || !b.is_finite()
+            || (a.length_squared() > 1e-8
+                && b.length_squared() > 1e-8
+                && a.normalize().dot(b.normalize()) < 0.996)
+    };
+    let colour_changed = |offset: usize| {
+        let a =
+            glam::Vec3::from_array([previous[offset], previous[offset + 1], previous[offset + 2]]);
+        let b = glam::Vec3::from_array([current[offset], current[offset + 1], current[offset + 2]]);
+        !a.is_finite()
+            || !b.is_finite()
+            || (a - b).length() > 0.15 * a.length().max(b.length()).max(0.05)
+    };
+    direction_changed(0)
+        || direction_changed(7)
+        || colour_changed(3)
+        || (previous[6] - current[6]).abs()
+            > 0.15 * previous[6].abs().max(current[6].abs()).max(0.05)
+        || colour_changed(10)
+        || colour_changed(13)
+        || colour_changed(16)
+}
+
+fn lighting_history_signature(params: &FrameParams) -> [f32; 19] {
+    let sun_direction = params.sun.direction.to_array();
+    let sun_colour = params.sun.colour.to_array();
+    let light_direction = params.lighting.direction.to_array();
+    let ambient = params.lighting.ambient.to_array();
+    let diffuse = params.lighting.diffuse.to_array();
+    let fog = params.lighting.fog_colour.to_array();
+    [
+        sun_direction[0],
+        sun_direction[1],
+        sun_direction[2],
+        sun_colour[0],
+        sun_colour[1],
+        sun_colour[2],
+        params.sun.intensity,
+        light_direction[0],
+        light_direction[1],
+        light_direction[2],
+        ambient[0],
+        ambient[1],
+        ambient[2],
+        diffuse[0],
+        diffuse[1],
+        diffuse[2],
+        fog[0],
+        fog[1],
+        fog[2],
+    ]
+}
+
+#[cfg(test)]
+mod restir_jitter_reprojection_tests {
+    use super::*;
+
+    #[test]
+    fn previous_reservoir_lookup_tracks_both_frames_jitter() {
+        let world = glam::Vec4::new(0.21, -0.17, 0.42, 1.0);
+        let current_jitter = glam::Mat4::from_translation(glam::Vec3::new(0.013, -0.009, 0.0));
+        let previous_jitter = glam::Mat4::from_translation(glam::Vec3::new(-0.021, 0.015, 0.0));
+        let current_clip = current_jitter * world;
+        let reprojection = glam::Mat4::from_cols_array_2d(&restir_clip_to_previous_jittered(
+            current_jitter,
+            Some(previous_jitter),
+        ));
+        let reprojected = reprojection * current_clip;
+        let expected_previous_clip = previous_jitter * world;
+        assert!(
+            reprojected.abs_diff_eq(expected_previous_clip, 1e-6),
+            "ReSTIR must land on the previous jittered grid: {reprojected:?} != {expected_previous_clip:?}"
+        );
+    }
+
+    #[test]
+    fn first_frame_uses_current_jitter_as_a_safe_identity_baseline() {
+        let current_jitter = glam::Mat4::from_translation(glam::Vec3::new(0.013, -0.009, 0.0));
+        let reprojection =
+            glam::Mat4::from_cols_array_2d(&restir_clip_to_previous_jittered(current_jitter, None));
+        assert!(reprojection.abs_diff_eq(glam::Mat4::IDENTITY, 1e-6));
+    }
+}
+
+#[cfg(test)]
+mod lighting_history_tests {
+    use super::*;
+
+    fn baseline() -> [f32; 19] {
+        [
+            0.0, 1.0, 0.0, 1.0, 0.9, 0.8, 1.0, 0.0, 1.0, 0.0, 0.3, 0.4, 0.5, 1.0, 0.9, 0.8, 0.5,
+            0.6, 0.7,
+        ]
+    }
+
+    #[test]
+    fn unchanged_lighting_keeps_temporal_history() {
+        let signature = baseline();
+        assert!(!lighting_history_changed(Some(signature), signature));
+    }
+
+    #[test]
+    fn gradual_sun_direction_change_eventually_invalidates_history() {
+        let previous = baseline();
+        let mut current = previous;
+        let angle = 0.5f32.to_radians();
+        current[0] = angle.sin();
+        current[1] = angle.cos();
+        current[7] = angle.sin();
+        current[8] = angle.cos();
+        assert!(lighting_history_changed(Some(previous), current));
+    }
+
+    #[test]
+    fn material_lighting_change_invalidates_history() {
+        let previous = baseline();
+        let mut current = previous;
+        current[3] *= 1.02;
+        assert!(lighting_history_changed(Some(previous), current));
+    }
+
+    #[test]
+    fn sub_threshold_lighting_noise_does_not_reset_history() {
+        let previous = baseline();
+        let mut current = previous;
+        current[3] *= 1.002;
+        current[0] = 0.0005;
+        current[1] = (1.0f32 - current[0] * current[0]).sqrt();
+        current[7] = current[0];
+        current[8] = current[1];
+        assert!(!lighting_history_changed(Some(previous), current));
+        assert!(!major_lighting_history_changed(Some(previous), current));
+        let mut night = previous;
+        night[6] = 0.2; // intensity jump between day and night
+        assert!(major_lighting_history_changed(Some(previous), night));
+        let mut small_step = previous;
+        small_step[6] = previous[6] * 1.02; // tiny 2% step must not trigger Reset
+        assert!(!major_lighting_history_changed(Some(previous), small_step));
+    }
+}
+
+/// Conservative sphere enclosing the active Walker's posed world-space triangles.
+/// Invalid or empty geometry publishes no mask rather than an undersized one.
+fn walker_geometry_sphere(vertices: &[[f32; 3]]) -> Option<(Vec3, f32)> {
+    if vertices.is_empty() {
+        return None;
+    }
+    let mut minimum = Vec3::splat(f32::INFINITY);
+    let mut maximum = Vec3::splat(f32::NEG_INFINITY);
+    for vertex in vertices {
+        let position = Vec3::from_array(*vertex);
+        if !position.is_finite() {
+            return None;
+        }
+        minimum = minimum.min(position);
+        maximum = maximum.max(position);
+    }
+    let center = (minimum + maximum) * 0.5;
+    let radius = vertices
+        .iter()
+        .map(|vertex| Vec3::from_array(*vertex).distance(center))
+        .fold(0.0f32, f32::max)
+        .max(0.05);
+    Some((center, radius))
+}
+
 /// Maximum active point lights + luminous world effects packed for ReSTIR DI.
 pub const MAX_RAY_LIGHTS: usize = 128;
+const POINT_LIGHT_BVH_LEAF_SIZE: usize = 4;
+const MAX_POINT_LIGHT_BVH_NODES: usize =
+    ((MAX_RAY_LIGHTS + POINT_LIGHT_BVH_LEAF_SIZE - 1) / POINT_LIGHT_BVH_LEAF_SIZE) * 2 - 1;
 
 /// One-cell dummy retained for descriptor compatibility; the collision-prone cache is disabled.
 pub const RADIANCE_CACHE_CELLS: usize = 1;
@@ -117,24 +355,43 @@ pub fn compute_scene_albedo_gain(
 /// spheres and reflected-glow tubes. Each node bounds the largest required
 /// direct or reflected influence cube of every descendant light, so point and
 /// ray queries can prune subtrees without dropping any contribution.
-fn build_point_light_bvh(
-    positions: &[[f32; 4]; MAX_RAY_LIGHTS],
-    count: usize,
-) -> (Vec<BvhNode>, Vec<u32>) {
+struct PointLightBvh {
+    nodes: [BvhNode; MAX_POINT_LIGHT_BVH_NODES],
+    node_count: usize,
+    order: [u32; MAX_RAY_LIGHTS],
+    order_count: usize,
+}
+
+impl PointLightBvh {
+    fn nodes(&self) -> &[BvhNode] {
+        &self.nodes[..self.node_count]
+    }
+
+    fn order(&self) -> &[u32] {
+        &self.order[..self.order_count]
+    }
+}
+
+/// Build the point-light BVH in fixed-size stack storage.
+///
+/// There can be at most 128 lights and the four-light leaf size therefore
+/// needs at most 63 nodes. Keeping this tiny structure inline avoids creating
+/// and freeing three heap allocations every frame.
+fn build_point_light_bvh(positions: &[[f32; 4]; MAX_RAY_LIGHTS], count: usize) -> PointLightBvh {
     fn build(
         indices: &mut [u32],
         positions: &[[f32; 4]; MAX_RAY_LIGHTS],
-        nodes: &mut Vec<BvhNode>,
-        order: &mut Vec<u32>,
+        nodes: &mut [BvhNode; MAX_POINT_LIGHT_BVH_NODES],
+        node_count: &mut usize,
+        order: &mut [u32; MAX_RAY_LIGHTS],
+        order_count: &mut usize,
     ) -> u32 {
+        debug_assert!(!indices.is_empty());
         let mut minimum = Vec3::splat(f32::INFINITY);
         let mut maximum = Vec3::splat(f32::NEG_INFINITY);
         for &index in indices.iter() {
             let light = positions[index as usize];
             let center = Vec3::new(light[0], light[1], light[2]);
-            // Cover both direct-light spheres and the wider reflected-glow
-            // tube around a reflection ray. The small pad covers CPU/GPU
-            // float-rounding differences at strict influence boundaries.
             let direct_radius = light[3].max(0.0);
             let reflection_radius = (direct_radius * 0.11).clamp(0.5, 3.2) * 6.0f32.sqrt();
             let padding = (direct_radius.abs() * 1e-5).max(1e-4);
@@ -142,19 +399,19 @@ fn build_point_light_bvh(
             minimum = minimum.min(center - radius);
             maximum = maximum.max(center + radius);
         }
-        let node_index = nodes.len() as u32;
-        nodes.push(BvhNode {
-            min: [minimum.x, minimum.y, minimum.z, -1.0],
-            max: [maximum.x, maximum.y, maximum.z, 0.0],
-        });
-        if indices.len() <= 4 {
-            let first = order.len() as u32;
-            order.extend_from_slice(indices);
-            nodes[node_index as usize] = BvhNode {
-                min: [minimum.x, minimum.y, minimum.z, indices.len() as f32],
+
+        let node_index = *node_count;
+        *node_count += 1;
+        if indices.len() <= POINT_LIGHT_BVH_LEAF_SIZE {
+            let first = *order_count;
+            let count = indices.len();
+            order[first..first + count].copy_from_slice(indices);
+            *order_count += count;
+            nodes[node_index] = BvhNode {
+                min: [minimum.x, minimum.y, minimum.z, count as f32],
                 max: [maximum.x, maximum.y, maximum.z, first as f32],
             };
-            return node_index;
+            return node_index as u32;
         }
 
         let extent = maximum - minimum;
@@ -172,23 +429,40 @@ fn build_point_light_bvh(
                 .unwrap_or(std::cmp::Ordering::Equal)
         });
         let (left, right) = indices.split_at_mut(midpoint);
-        build(left, positions, nodes, order);
-        let right_child = build(right, positions, nodes, order);
-        nodes[node_index as usize] = BvhNode {
+        build(left, positions, nodes, node_count, order, order_count);
+        let right_child = build(right, positions, nodes, node_count, order, order_count);
+        nodes[node_index] = BvhNode {
             min: [minimum.x, minimum.y, minimum.z, -1.0],
             max: [maximum.x, maximum.y, maximum.z, right_child as f32],
         };
-        node_index
+        node_index as u32
     }
 
-    if count == 0 {
-        return (Vec::new(), Vec::new());
+    let mut result = PointLightBvh {
+        nodes: [BvhNode {
+            min: [0.0; 4],
+            max: [0.0; 4],
+        }; MAX_POINT_LIGHT_BVH_NODES],
+        node_count: 0,
+        order: [0; MAX_RAY_LIGHTS],
+        order_count: 0,
+    };
+    let count = count.min(MAX_RAY_LIGHTS);
+    if count > 0 {
+        let mut indices = [0u32; MAX_RAY_LIGHTS];
+        for (index, value) in indices.iter_mut().take(count).enumerate() {
+            *value = index as u32;
+        }
+        build(
+            &mut indices[..count],
+            positions,
+            &mut result.nodes,
+            &mut result.node_count,
+            &mut result.order,
+            &mut result.order_count,
+        );
     }
-    let mut indices: Vec<u32> = (0..count.min(MAX_RAY_LIGHTS) as u32).collect();
-    let mut nodes = Vec::with_capacity(63);
-    let mut order = Vec::with_capacity(indices.len());
-    build(&mut indices, positions, &mut nodes, &mut order);
-    (nodes, order)
+    result
 }
 
 impl RayParams {
@@ -255,15 +529,15 @@ impl RayParams {
             pl_col_int[pl_count] = [l.colour.x, l.colour.y, l.colour.z, l.intensity.max(0.0)];
             pl_count += 1;
         }
-        let (light_bvh_nodes, light_bvh_order) = build_point_light_bvh(&pl_pos_rad, pl_count);
+        let light_bvh = build_point_light_bvh(&pl_pos_rad, pl_count);
         let mut light_bvh_min = [[0.0f32; 4]; 63];
         let mut light_bvh_max = [[0.0f32; 4]; 63];
         let mut light_order = [[0u32; 4]; 32];
-        for (i, node) in light_bvh_nodes.iter().enumerate() {
+        for (i, node) in light_bvh.nodes().iter().enumerate() {
             light_bvh_min[i] = node.min;
             light_bvh_max[i] = node.max;
         }
-        for (i, &light_index) in light_bvh_order.iter().enumerate() {
+        for (i, &light_index) in light_bvh.order().iter().enumerate() {
             light_order[i / 4][i % 4] = light_index;
         }
         Self {
@@ -322,7 +596,7 @@ impl RayParams {
             point_lights_pos_rad: pl_pos_rad,
             point_lights_col_int: pl_col_int,
             point_light_bvh_meta: [
-                light_bvh_nodes.len() as f32,
+                light_bvh.nodes().len() as f32,
                 0.0,
                 0.0,
                 params.water_fog_end.max(1e-6),
@@ -331,7 +605,7 @@ impl RayParams {
             point_light_bvh_max: light_bvh_max,
             point_light_order: light_order,
             terrain_map_bounds: [0.0; 4],
-            prev_view_projection: [[0.0; 4]; 4],
+            restir_prev_clip_from_current: [[0.0; 4]; 4],
             restir: [
                 if plan.effects.global_illumination {
                     1.0
@@ -377,9 +651,11 @@ impl DenoiseParams {
     ) -> Self {
         let history_valid = params.history_valid > 0 && prev_view_projection.is_some();
         let prev_vp = prev_view_projection.unwrap_or(unjittered_vp);
-        // The raster depth buffer was rendered with the current upscaler jitter.
-        // Reconstruct it with that exact inverse, then project into the previous
-        // frame's unjittered view-projection to remove jitter from history lookup.
+        // Motion vectors must not carry the frame jitter. Build the
+        // current-to-previous clip delta from the unjittered matrices in f64 so
+        // a still camera gives exact zero motion; an f32 product (or the
+        // jittered inverse) leaves sub-pixel residual motion that blurs static
+        // terrain and foliage as history accumulates.
         let current_inv = params.inv_view_projection;
         Self {
             extent: [
@@ -410,7 +686,8 @@ impl DenoiseParams {
             ],
             frame: [params.jitter.0, params.jitter.1, params.frame as f32, 0.],
             inv_view_projection: current_inv.to_cols_array_2d(),
-            prev_view_projection: (prev_vp * current_inv).to_cols_array_2d(),
+            prev_view_projection: crate::reprojection::clip_to_prev_clip(unjittered_vp, prev_vp)
+                .to_cols_array_2d(),
         }
     }
 }
@@ -722,7 +999,8 @@ struct Params {
     point_light_bvh_max: array<vec4<f32>, 63>,
     point_light_order: array<vec4<u32>, 32>,
     terrain_map_bounds: vec4<f32>,
-    prev_vp: mat4x4<f32>,
+    // Maps current-vp clip coordinates into the previous frame's clip space.
+    restir_prev_clip_from_current: mat4x4<f32>,
     restir: vec4<f32>,
 };
 
@@ -1045,6 +1323,16 @@ fn occluded(origin: vec3<f32>, dir: vec3<f32>, t_min: f32, t_max: f32, seed: u32
         }
     }
     return false;
+}
+
+fn is_walker_surface(point: vec3<f32>) -> bool {
+    if (params.fog_colour.w <= 0.5) {
+        return false;
+    }
+    let center = vec3<f32>(params.sun_dir.w, params.sun_colour.w, params.ambient.w);
+    let radius = max(params.eye.w, 0.0);
+    let delta = point - center;
+    return dot(delta, delta) <= radius * radius;
 }
 
 fn luminance(c: vec3<f32>) -> f32 {
@@ -1564,7 +1852,11 @@ fn restir_reuse_history(
     state: ptr<function, u32>
 ) {
     if (params.frame.w <= 0.5) { return; }
-    let clip = params.prev_vp * vec4<f32>(point, 1.0);
+    // Reproject from current clip space using the f64-built delta. Applying the
+    // previous VP directly to large world coordinates loses precision as the
+    // camera turns or moves far from the world origin.
+    let current_clip = params.vp * vec4<f32>(point, 1.0);
+    let clip = params.restir_prev_clip_from_current * current_clip;
     if (clip.w <= 1e-5) { return; }
     let ndc = clip.xy / clip.w;
     let uv = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
@@ -1939,15 +2231,6 @@ fn trace_pass(@builtin(global_invocation_id) id: vec3<u32>) {
             gi_total_rays = gi_total_rays + 1.0;
 
             for (var bounce = 0u; bounce < max_bounces; bounce = bounce + 1u) {
-                // Confidence-gated radiance-cache tail: at the last secondary
-                // bounce, a converged entry replaces the ray entirely.
-                if (bounce > 0u && bounce + 1u == max_bounces) {
-                    let cached = rc_query(cur_hit_world, cur_normal, path_dist);
-                    if (cached.w >= 2.0) {
-                        gi_sample = gi_sample + throughput * min(cached.rgb, vec3<f32>(2.4));
-                        break;
-                    }
-                }
                 let u1 = next_f32(&state);
                 let phi = rot_angle + 1.0471975 + f32(s) * 2.39996323
                     + f32(bounce) * 1.9132 + next_f32(&state) * 0.65;
@@ -1984,8 +2267,8 @@ fn trace_pass(@builtin(global_invocation_id) id: vec3<u32>) {
                         vec3<f32>(0.05),
                         vec3<f32>(0.94));
                     var gi_pl_direct = vec3<f32>(0.0);
-                    if (bounce < 2u && bits_lighting && pl_count > 0u) {
-                        let pl_cap = min(pl_count, 8u);
+                    if (bits_lighting && pl_count > 0u) {
+                        let pl_cap = min(pl_count, select(4u, 8u, bounce < 2u));
                         for (var pli = 0u; pli < pl_cap; pli = pli + 1u) {
                             let pr = params.point_lights_pos_rad[pli];
                             let to_pl = pr.xyz - bhit_world;
@@ -2003,9 +2286,9 @@ fn trace_pass(@builtin(global_invocation_id) id: vec3<u32>) {
                             let d_l = sqrt(d2);
                             let att = point_light_falloff(d_l, pr.w);
                             let ci = params.point_lights_col_int[pli];
-                            gi_pl_direct = gi_pl_direct + ci.rgb * (ci.w * att * (r_ndl / d_l) * 2.0);
+                            gi_pl_direct = gi_pl_direct + ci.rgb * (ci.w * att * (r_ndl / d_l) * 2.15);
                         }
-                        gi_pl_direct = min(gi_pl_direct, vec3<f32>(2.8));
+                        gi_pl_direct = min(gi_pl_direct, vec3<f32>(3.2));
                     }
                     let off_in = b_chroma * (
                         params.sun_colour.xyz * (b_ndl * b_shadow * 2.40)
@@ -2027,9 +2310,15 @@ fn trace_pass(@builtin(global_invocation_id) id: vec3<u32>) {
                     if (bounce == 0u && luminance(incoming) > 0.02 && ((id.x + id.y + u32(params.frame.x)) & 3u) == 0u) {
                         rc_update(bhit_world, bhit.normal, path_dist, incoming);
                     }
-                    gi_sample = gi_sample + throughput * min(incoming, vec3<f32>(2.8));
-                    throughput = throughput * clamp(b_chroma * 1.18, vec3<f32>(0.12), vec3<f32>(0.92));
-                    if (max(throughput.r, max(throughput.g, throughput.b)) < 0.04) {
+                    gi_sample = gi_sample + throughput * min(incoming, vec3<f32>(3.2));
+                    // Same perceptually lifted bounce reflectance as the DXR
+                    // path, so bounces above 2 keep real indirect energy.
+                    let bounce_albedo = clamp(
+                        pow(max(b_chroma, vec3<f32>(0.02)), vec3<f32>(0.62)) * 0.88,
+                        vec3<f32>(0.28),
+                        vec3<f32>(0.88));
+                    throughput = throughput * bounce_albedo;
+                    if (max(throughput.r, max(throughput.g, throughput.b)) < 0.012) {
                         break;
                     }
                     cur_origin = bhit_world + bhit.normal * b_bias;
@@ -2092,64 +2381,12 @@ fn trace_pass(@builtin(global_invocation_id) id: vec3<u32>) {
         }
     }
 
-    // Sun/moon volumetric shafts are intentionally removed. Local point-light halos remain.
-    var point_light_halos = vec3<f32>(0.0);
+    // Sun/moon volumetric shafts and point-light halo spheres are intentionally
+    // removed. Point-light illumination still comes from ReSTIR DI below and
+    // from the traced point-light reflections, so placed lights stay lit.
+    let point_light_halos = vec3<f32>(0.0);
 
     // Enhancement #18: Water-to-Wall caustic indirect bounce onto bridges, piers & cliffs.
-    // Enhancement #3: Subtle, smooth edge-free Volumetric Light Halos (no camera-light orb, no balloon).
-    if (bits_lighting && pl_count > 0u && dist > 3.0 && fog_t < 0.95) {
-        let dark_fog_w = max(0.45 * (1.0 - sun_strength), fog_t * 0.65);
-        if (dark_fog_w > 0.12) {
-            let max_h_t = min(dist, 85.0);
-            let halo_cap = min(pl_count, 32u);
-            var halo_sum = vec3<f32>(0.0);
-            var best_h_score = 0.0;
-            var best_h_pos = vec3<f32>(0.0);
-            var best_h_col = vec3<f32>(0.0);
-            for (var hi = 0u; hi < halo_cap; hi = hi + 1u) {
-                let pr = params.point_lights_pos_rad[hi];
-                if (pr.w <= 1.5) {
-                    continue;
-                }
-                let to_l = pr.xyz - params.eye.xyz;
-                let l_dist2 = dot(to_l, to_l);
-                if (l_dist2 < 12.25) {
-                    continue;
-                }
-                let t_p = dot(to_l, view_dir);
-                if (t_p <= 2.5 || t_p >= max_h_t) {
-                    continue;
-                }
-                let d2 = max(l_dist2 - t_p * t_p, 0.0);
-                let r_h = clamp(pr.w * 0.10, 0.7, 3.2);
-                let r2_out = r_h * r_h * 4.0;
-                if (d2 >= r2_out) {
-                    continue;
-                }
-                let ci = params.point_lights_col_int[hi];
-                let u = clamp(d2 / max(r2_out, 0.25), 0.0, 1.0);
-                let w_edge = 1.0 - u;
-                let scatter = (w_edge * w_edge * w_edge) * exp(-u * 3.5) / (1.0 + t_p * 0.04);
-                let contrib = ci.rgb * (ci.w * scatter * 0.014);
-                let sc = luminance(contrib);
-                if (sc > best_h_score) {
-                    best_h_score = sc;
-                    best_h_pos = params.eye.xyz + view_dir * t_p;
-                    best_h_col = contrib;
-                } else {
-                    halo_sum = halo_sum + contrib * 0.55;
-                }
-            }
-            if (best_h_score > 1e-4) {
-                var vis_h = 1.0;
-                if (bits_shadows && occluded(params.eye.xyz, view_dir, 0.5, max(length(best_h_pos - params.eye.xyz) - 0.5, 0.6), state ^ 97u)) {
-                    vis_h = 0.0;
-                }
-                halo_sum = halo_sum + best_h_col * vis_h;
-            }
-            point_light_halos = point_light_halos + min(halo_sum * dark_fog_w, vec3<f32>(0.12));
-        }
-    }
 
     // Feature #5: ReSTIR DI (2-Reservoir RIS) across up to 128 point lights & world effects
     let debug_mode = u32(round(params.counts.w));
@@ -2480,7 +2717,9 @@ fn trace_pass(@builtin(global_invocation_id) id: vec3<u32>) {
     var avg_gi = accum_gi * inv + sss_light;
 
     // Enhancement #8: Ray-Traced Moonlit Night Sky & Starlight Hemispherical Bounce.
-    if (bits_moonlit_night && !is_water && sun_strength < 0.35 && fog_t < 0.94) {
+    let walker_center_y = params.sun_colour.w;
+    let walker_ground_receiver = point.y < walker_center_y && normal.y > 0.55;
+    if (bits_moonlit_night && !is_water && sun_strength < 0.35 && fog_t < 0.94 && (!is_walker_surface(point) || walker_ground_receiver)) {
         let night_w = 1.0 - smoothstep(0.05, 0.35, sun_strength);
         let sky_up = clamp(bent_normal.y * 0.65 + 0.35, 0.0, 1.0);
         let moon_align = clamp(dot(bent_normal, params.sun_dir.xyz), 0.0, 1.0) * 0.55 + 0.45;
@@ -3127,6 +3366,7 @@ const COMPOSITE_SHADER: &str = r#"
 @group(0) @binding(4) var src_normals: texture_2d<f32>;
 @group(0) @binding(5) var src_reflection: texture_2d<f32>;
 @group(0) @binding(6) var<uniform> comp_params: vec4<f32>;
+@group(0) @binding(7) var<uniform> comp_extent: vec4<f32>;
 
 struct VOut {
     @builtin(position) pos: vec4<f32>,
@@ -3160,8 +3400,23 @@ fn fs(i: VOut) -> @location(0) vec4<f32> {
     let rt_dim = vec2<i32>(textureDimensions(src_rt));
     let ndim = vec2<i32>(textureDimensions(src_normals));
 
-    let px = clamp(vec2<i32>(i.pos.xy), vec2<i32>(0), rdim - vec2<i32>(1));
-    let raster = textureLoad(src_raster, px, 0);
+    // Destination may be the render-extent target or the display-extent present
+    // target when DLSS RR is the upscaler. Map the destination pixel back to the
+    // render extent for raster and guide loads; RR output is already at display
+    // extent and is read at the destination pixel directly.
+    let out_px = clamp(vec2<i32>(i.pos.xy), vec2<i32>(0), vec2<i32>(comp_extent.xy) - vec2<i32>(1));
+    let out_uv = (vec2<f32>(out_px) + vec2<f32>(0.5)) / max(comp_extent.xy, vec2<f32>(1.0));
+    let raster_px = clamp(
+        vec2<i32>(out_uv * vec2<f32>(rdim)),
+        vec2<i32>(0),
+        rdim - vec2<i32>(1),
+    );
+    let px = select(
+        raster_px,
+        clamp(out_px, vec2<i32>(0), rt_dim - vec2<i32>(1)),
+        comp_extent.z > 0.5,
+    );
+    let raster = textureLoad(src_raster, raster_px, 0);
 
     let dpx = clamp(
         vec2<i32>(i.uv * vec2<f32>(ddim)),
@@ -3300,8 +3555,9 @@ pub const GUIDE_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 pub const SKY_ENV_FACE: u32 = 512;
 pub const SKY_ENV_WIDTH: u32 = SKY_ENV_FACE * 3;
 pub const SKY_ENV_HEIGHT: u32 = SKY_ENV_FACE * 2;
-/// Resolution of the top-down real textured terrain albedo map (512x512).
-pub const TERRAIN_MAP_SIZE: u32 = 512;
+/// Resolution of the top-down terrain albedo guide. At a 1024-unit span,
+/// 2048 texels keep the material guide at 0.5 world units per texel.
+pub const TERRAIN_MAP_SIZE: u32 = 2048;
 /// Half-extent (world units) covered around the camera snap anchor (1024x1024 total).
 pub const TERRAIN_MAP_HALF_EXTENT: f32 = 512.0;
 
@@ -3349,13 +3605,20 @@ fn copy_fullres(@builtin(global_invocation_id) id: vec3<u32>) {
 }
 "#;
 
-/// Shader modules and pipeline layouts, created once.
+/// Device-specific pipeline bundle. Core modules/layouts are created once;
+/// expensive fallback shader modules and PSOs are lazy and cached on first use.
 pub(crate) struct Pipelines {
     gbuf_prep: wgpu::ComputePipeline,
     gbuf_prep_layout: wgpu::BindGroupLayout,
-    trace: wgpu::ComputePipeline,
-    temporal: wgpu::ComputePipeline,
-    atrous: wgpu::ComputePipeline,
+    /// Software BVH tracing is only needed when hardware DXR is unavailable.
+    /// Its very large shader is compiled on first software use, not during the
+    /// normal hardware-DXR startup/prewarm path.
+    trace: std::sync::Mutex<Option<wgpu::ComputePipeline>>,
+    trace_pipeline_layout: wgpu::PipelineLayout,
+    /// The in-house denoiser is bypassed when DLSS RR succeeds; build it only
+    /// if that fallback or the non-RR reconstruction mode is actually selected.
+    denoise: std::sync::Mutex<Option<(wgpu::ComputePipeline, wgpu::ComputePipeline)>>,
+    denoise_pipeline_layout: wgpu::PipelineLayout,
     trace_layout: wgpu::BindGroupLayout,
     screen_raster_layout: wgpu::BindGroupLayout,
     screen_raster_copy_layout: wgpu::BindGroupLayout,
@@ -3366,6 +3629,13 @@ pub(crate) struct Pipelines {
     blit_sampler: wgpu::Sampler,
     composite_module: wgpu::ShaderModule,
     composite_layout: wgpu::BindGroupLayout,
+    #[cfg(windows)]
+    dlss_rr_prep: Arc<super::reconstruct::DlssRrPrepPipelines>,
+    // Device-specific PSOs belong to the long-lived bundle, not each scene
+    // instance. Rebuilding RaywatcherGpu can now reuse the already-compiled
+    // render pipelines instead of compiling the same format variants again.
+    blit_render_pipelines: std::sync::Mutex<Vec<(wgpu::TextureFormat, wgpu::RenderPipeline)>>,
+    composite_render_pipelines: std::sync::Mutex<Vec<(wgpu::TextureFormat, wgpu::RenderPipeline)>>,
 }
 
 impl Pipelines {
@@ -3413,8 +3683,6 @@ impl Pipelines {
         if use_spirv_cache {
             let mut all_shaders = vec![
                 ("raywatcher gbuf prep", GBUF_PREP_SHADER),
-                ("raywatcher trace", RAY_SHADER),
-                ("raywatcher denoise", DENOISE_SHADER),
                 (
                     "raywatcher full-resolution raster copy",
                     SCREEN_RASTER_COPY_SHADER,
@@ -3428,16 +3696,6 @@ impl Pipelines {
             all_shaders.extend_from_slice(&super::volumetric_water::shader_sources());
             super::shader_cache::prewarm_shaders(&all_shaders);
         }
-        let create_shader_module = |label, source| {
-            if use_spirv_cache {
-                super::shader_cache::create_shader_module(device, label, source)
-            } else {
-                device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                    label: Some(label),
-                    source: wgpu::ShaderSource::Wgsl(source.into()),
-                })
-            }
-        };
         // These shaders reconstruct world-space positions from camera depth,
         // cast rays from those positions, and reproject results through camera
         // matrices. Keep them on the original WGSL path across Naga upgrades:
@@ -3483,9 +3741,6 @@ impl Pipelines {
             compilation_options: Default::default(),
             cache: pipeline_cache.as_ref(),
         });
-        let trace_module = create_camera_space_shader_module("raywatcher trace", RAY_SHADER);
-        let denoise_module =
-            create_camera_space_shader_module("raywatcher denoise", DENOISE_SHADER);
         let screen_raster_copy_module = create_camera_space_shader_module(
             "raywatcher full-resolution raster copy",
             SCREEN_RASTER_COPY_SHADER,
@@ -3641,52 +3896,18 @@ impl Pipelines {
             bind_group_layouts: &[Some(&denoise_layout)],
             immediate_size: 0,
         });
-        // Driver-side shader compilation dominates preparation time. Compile
-        // independent pipelines concurrently while retaining the wgpu 30 API.
-        let (trace, temporal, atrous) = std::thread::scope(|scope| {
-            let trace_handle = scope.spawn(|| {
-                device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                    label: Some("raywatcher trace"),
-                    layout: Some(&trace_pipeline),
-                    module: &trace_module,
-                    entry_point: Some("trace_pass"),
-                    compilation_options: Default::default(),
-                    cache: pipeline_cache.as_ref(),
-                })
-            });
-            let temporal_handle = scope.spawn(|| {
-                device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                    label: Some("raywatcher temporal"),
-                    layout: Some(&denoise_pipeline),
-                    module: &denoise_module,
-                    entry_point: Some("temporal_pass"),
-                    compilation_options: Default::default(),
-                    cache: pipeline_cache.as_ref(),
-                })
-            });
-            let atrous = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                label: Some("raywatcher atrous"),
-                layout: Some(&denoise_pipeline),
-                module: &denoise_module,
-                entry_point: Some("atrous_pass"),
-                compilation_options: Default::default(),
-                cache: pipeline_cache.as_ref(),
-            });
-            (
-                trace_handle.join().expect("trace pipeline worker panicked"),
-                temporal_handle
-                    .join()
-                    .expect("temporal pipeline worker panicked"),
-                atrous,
-            )
-        });
+        // Both expensive fallback paths are lazy: the software BVH trace is
+        // unused on a working DXR adapter, and the in-house denoiser is bypassed
+        // on successful DLSS RR frames. Their shader modules and PSOs are built
+        // only if the selected runtime path actually needs them.
         super::shader_cache::save_pipeline_cache(pipeline_cache.as_ref());
         Self {
             gbuf_prep,
             gbuf_prep_layout,
-            trace,
-            temporal,
-            atrous,
+            trace: std::sync::Mutex::new(None),
+            trace_pipeline_layout: trace_pipeline,
+            denoise: std::sync::Mutex::new(None),
+            denoise_pipeline_layout: denoise_pipeline,
             trace_layout,
             screen_raster_layout,
             screen_raster_copy_layout,
@@ -3795,9 +4016,236 @@ impl Pipelines {
                         },
                         count: None,
                     },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 7,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Uniform,
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
+                        count: None,
+                    },
                 ],
             }),
+            blit_render_pipelines: std::sync::Mutex::new(Vec::new()),
+            composite_render_pipelines: std::sync::Mutex::new(Vec::new()),
+            #[cfg(windows)]
+            dlss_rr_prep: Arc::new(super::reconstruct::DlssRrPrepPipelines::new(device)),
         }
+    }
+
+    /// Return the cached in-house temporal/à-trous PSOs, compiling them only
+    /// when the in-house denoiser is actually selected (DLSS RR bypasses it).
+    fn denoise_pipelines(
+        &self,
+        device: &wgpu::Device,
+    ) -> Result<(wgpu::ComputePipeline, wgpu::ComputePipeline), String> {
+        let mut cached = self
+            .denoise
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some((temporal, atrous)) = cached.as_ref() {
+            return Ok((temporal.clone(), atrous.clone()));
+        }
+
+        let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let module = super::shader_cache::create_wgsl_shader_module(
+            device,
+            "raywatcher denoise",
+            DENOISE_SHADER,
+        );
+        let pipeline_cache = super::shader_cache::pipeline_cache(device);
+        let (temporal, atrous) = std::thread::scope(|scope| {
+            let temporal_handle = scope.spawn(|| {
+                device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                    label: Some("raywatcher temporal"),
+                    layout: Some(&self.denoise_pipeline_layout),
+                    module: &module,
+                    entry_point: Some("temporal_pass"),
+                    compilation_options: Default::default(),
+                    cache: pipeline_cache.as_ref(),
+                })
+            });
+            let atrous = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some("raywatcher atrous"),
+                layout: Some(&self.denoise_pipeline_layout),
+                module: &module,
+                entry_point: Some("atrous_pass"),
+                compilation_options: Default::default(),
+                cache: pipeline_cache.as_ref(),
+            });
+            (
+                temporal_handle
+                    .join()
+                    .expect("temporal pipeline worker panicked"),
+                atrous,
+            )
+        });
+        let poll_error = device
+            .poll(wgpu::PollType::Wait {
+                submission_index: None,
+                timeout: None,
+            })
+            .err();
+        let validation_error = pollster::block_on(scope.pop());
+        if let Some(error) = validation_error {
+            return Err(format!("pipeline validation failed: {error}"));
+        }
+        if let Some(error) = poll_error {
+            return Err(format!("GPU poll failed: {error}"));
+        }
+        super::shader_cache::save_pipeline_cache(pipeline_cache.as_ref());
+        eprintln!("[Raywatcher] in-house denoiser pipelines compiled on demand");
+        *cached = Some((temporal.clone(), atrous.clone()));
+        Ok((temporal, atrous))
+    }
+
+    /// Return the cached software-BVH trace PSO, compiling it only if DXR
+    /// is unavailable or has failed. Hardware-DXR users never pay this shader's
+    /// multi-minute driver compilation cost unless the hardware path falls back.
+    fn software_trace_pipeline(
+        &self,
+        device: &wgpu::Device,
+    ) -> Result<wgpu::ComputePipeline, String> {
+        let mut cached = self
+            .trace
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(pipeline) = cached.as_ref() {
+            return Ok(pipeline.clone());
+        }
+
+        // Keep this camera-space shader on the original WGSL route. A validated
+        // SPIR-V round trip is not a pixel-equivalence guarantee for this path.
+        let sw_start_msg = "[Raywatcher] Compiling software BVH trace pipeline on demand";
+        eprintln!("{sw_start_msg}");
+        crate::diagnostics::session(sw_start_msg);
+        let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let module =
+            super::shader_cache::create_wgsl_shader_module(device, "raywatcher trace", RAY_SHADER);
+        let pipeline_cache = super::shader_cache::pipeline_cache(device);
+        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("raywatcher trace"),
+            layout: Some(&self.trace_pipeline_layout),
+            module: &module,
+            entry_point: Some("trace_pass"),
+            compilation_options: Default::default(),
+            cache: pipeline_cache.as_ref(),
+        });
+        let poll_error = device
+            .poll(wgpu::PollType::Wait {
+                submission_index: None,
+                timeout: None,
+            })
+            .err();
+        let validation_error = pollster::block_on(scope.pop());
+        if let Some(error) = validation_error {
+            return Err(format!("pipeline validation failed: {error}"));
+        }
+        if let Some(error) = poll_error {
+            return Err(format!("GPU poll failed: {error}"));
+        }
+        super::shader_cache::save_pipeline_cache(pipeline_cache.as_ref());
+        let sw_done_msg = "[Raywatcher] software BVH trace pipeline compiled on demand";
+        eprintln!("{sw_done_msg}");
+        crate::diagnostics::session(sw_done_msg);
+        *cached = Some(pipeline.clone());
+        Ok(pipeline)
+    }
+
+    fn blit_render_pipeline(
+        &self,
+        device: &wgpu::Device,
+        target_format: wgpu::TextureFormat,
+    ) -> wgpu::RenderPipeline {
+        let mut cached = self
+            .blit_render_pipelines
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some((_, pipeline)) = cached.iter().find(|(format, _)| *format == target_format) {
+            return pipeline.clone();
+        }
+        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("raywatcher blit"),
+            bind_group_layouts: &[Some(&self.blit_layout)],
+            immediate_size: 0,
+        });
+        let pipeline_cache = super::shader_cache::pipeline_cache(device);
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("raywatcher blit"),
+            layout: Some(&layout),
+            vertex: wgpu::VertexState {
+                module: &self.blit_module,
+                entry_point: Some("vs"),
+                buffers: &[],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &self.blit_module,
+                entry_point: Some("fs"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: target_format,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview_mask: None,
+            cache: pipeline_cache.as_ref(),
+        });
+        cached.push((target_format, pipeline.clone()));
+        pipeline
+    }
+
+    fn composite_render_pipeline(
+        &self,
+        device: &wgpu::Device,
+        target_format: wgpu::TextureFormat,
+    ) -> wgpu::RenderPipeline {
+        let mut cached = self
+            .composite_render_pipelines
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some((_, pipeline)) = cached.iter().find(|(format, _)| *format == target_format) {
+            return pipeline.clone();
+        }
+        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("raywatcher composite"),
+            bind_group_layouts: &[Some(&self.composite_layout)],
+            immediate_size: 0,
+        });
+        let pipeline_cache = super::shader_cache::pipeline_cache(device);
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("raywatcher composite"),
+            layout: Some(&layout),
+            vertex: wgpu::VertexState {
+                module: &self.composite_module,
+                entry_point: Some("vs"),
+                buffers: &[],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &self.composite_module,
+                entry_point: Some("fs"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: target_format,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview_mask: None,
+            cache: pipeline_cache.as_ref(),
+        });
+        cached.push((target_format, pipeline.clone()));
+        pipeline
     }
 }
 
@@ -3843,6 +4291,112 @@ pub struct SceneBuffers {
 }
 
 impl SceneBuffers {
+    /// Update a resident scene snapshot without reallocating GPU storage when
+    /// the new payload fits the existing buffer capacities. Queue writes are
+    /// ordered after already-submitted frames, so in-flight readers finish
+    /// before the replacement bytes become visible to subsequent submissions.
+    fn update(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        scene: Arc<super::bvh::SceneGeometry>,
+    ) {
+        // A repeated submission of the exact same immutable snapshot needs no
+        // queue writes or count updates; its GPU buffers already contain it.
+        if Arc::ptr_eq(&self.source, &scene) {
+            return;
+        }
+        let dummy_tri = [<RayTriangle as bytemuck::Zeroable>::zeroed()];
+        let dummy_node = [<BvhNode as bytemuck::Zeroable>::zeroed()];
+        let dummy_ord = [0u32];
+        let dummy_mat = [<RayMaterial as bytemuck::Zeroable>::zeroed()];
+        let dxr_only = !scene.triangles.is_empty() && scene.nodes.is_empty();
+        let tri_slice = if scene.triangles.is_empty() || dxr_only {
+            &dummy_tri[..]
+        } else {
+            &scene.triangles[..]
+        };
+        let node_slice = if scene.nodes.is_empty() {
+            &dummy_node[..]
+        } else {
+            &scene.nodes[..]
+        };
+        let ord_slice = if scene.order.is_empty() {
+            &dummy_ord[..]
+        } else {
+            &scene.order[..]
+        };
+        let mat_slice = if scene.materials.is_empty() || dxr_only {
+            &dummy_mat[..]
+        } else {
+            &scene.materials[..]
+        };
+
+        Self::write_or_grow(
+            device,
+            queue,
+            &mut self.triangles,
+            "raywatcher triangles",
+            tri_slice,
+        );
+        Self::write_or_grow(device, queue, &mut self.nodes, "raywatcher bvh", node_slice);
+        Self::write_or_grow(
+            device,
+            queue,
+            &mut self.order,
+            "raywatcher order",
+            ord_slice,
+        );
+        Self::write_or_grow(
+            device,
+            queue,
+            &mut self.materials,
+            "raywatcher materials",
+            mat_slice,
+        );
+        self.counts = SceneCounts {
+            triangles: scene.triangles.len() as u32,
+            nodes: scene.nodes.len() as u32,
+            materials: scene.materials.len() as u32,
+            _pad: 0,
+        };
+        self.source = scene;
+    }
+
+    fn write_or_grow<T: bytemuck::Pod>(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        buffer: &mut crate::mem_stats::TrackedGpuBuffer,
+        label: &'static str,
+        values: &[T],
+    ) {
+        let bytes = bytemuck::cast_slice(values);
+        let required = bytes.len() as u64;
+        if buffer.size() >= required {
+            queue.write_buffer(buffer, 0, bytes);
+            return;
+        }
+
+        // Grow by 25% to absorb nearby resident-set changes without another
+        // allocation. Keep the requested size if the growth headroom would
+        // exceed the adapter's maximum storage-buffer size.
+        let limits = device.limits();
+        let max_size = limits
+            .max_buffer_size
+            .min(u64::from(limits.max_storage_buffer_binding_size));
+        let grown = required.saturating_add(required / 4).saturating_add(3) & !3;
+        let capacity = if grown <= max_size { grown } else { required };
+        let replacement = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some(label),
+            size: capacity.max(4),
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        queue.write_buffer(&replacement, 0, bytes);
+        *buffer =
+            crate::mem_stats::TrackedGpuBuffer::new(replacement, crate::mem_stats::Category::Other);
+    }
+
     fn upload(device: &wgpu::Device, scene: Arc<super::bvh::SceneGeometry>) -> Self {
         // wgpu 0.19 rejects 0-byte storage buffers; substitute a 1-element dummy
         // buffer when a slice is empty while keeping `counts` at the real length.
@@ -3878,7 +4432,7 @@ impl SceneBuffers {
             device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("raywatcher triangles"),
                 contents: bytemuck::cast_slice(tri_slice),
-                usage: wgpu::BufferUsages::STORAGE,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
             }),
             crate::mem_stats::Category::Other,
         );
@@ -3886,7 +4440,7 @@ impl SceneBuffers {
             device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("raywatcher bvh"),
                 contents: bytemuck::cast_slice(node_slice),
-                usage: wgpu::BufferUsages::STORAGE,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
             }),
             crate::mem_stats::Category::Other,
         );
@@ -3894,7 +4448,7 @@ impl SceneBuffers {
             device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("raywatcher order"),
                 contents: bytemuck::cast_slice(ord_slice),
-                usage: wgpu::BufferUsages::STORAGE,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
             }),
             crate::mem_stats::Category::Other,
         );
@@ -3902,7 +4456,7 @@ impl SceneBuffers {
             device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("raywatcher materials"),
                 contents: bytemuck::cast_slice(mat_slice),
-                usage: wgpu::BufferUsages::STORAGE,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
             }),
             crate::mem_stats::Category::Other,
         );
@@ -4102,6 +4656,10 @@ pub struct RaywatcherGpu {
     scene: SceneBuffers,
     scene_geom: Arc<super::bvh::SceneGeometry>,
     dxr: Option<super::dxr::DxrTracer>,
+    /// Last-known-good tracer retained while a replacement proves its first dispatch.
+    dxr_previous: Option<super::dxr::DxrTracer>,
+    /// True once this GPU instance has completed at least one DXR trace.
+    dxr_has_successful_trace: bool,
     dxr_failed: bool,
     dxr_init: Option<std::sync::mpsc::Receiver<Result<super::dxr::DxrTracer, String>>>,
     /// Scene snapshot owned by the single in-flight DXR build. Newer scenes
@@ -4133,6 +4691,14 @@ pub struct RaywatcherGpu {
     temporal_bind_group: wgpu::BindGroup,
     atrous_bind_groups: Vec<wgpu::BindGroup>,
     composite_uniforms: crate::mem_stats::TrackedGpuBuffer,
+    /// Destination extent (x, y) and RR-display flag (z) for COMPOSITE_SHADER.
+    composite_extent: crate::mem_stats::TrackedGpuBuffer,
+    /// Display-resolution RGBA16F destination for DLSS RR output (RR as upscaler).
+    rr_output: Option<crate::mem_stats::TrackedGpuTexture>,
+    rr_output_view: Option<wgpu::TextureView>,
+    /// Composite bind group reading `rr_output_view` as `src_rt`.
+    rr_output_bind_group: Option<wgpu::BindGroup>,
+    rr_output_extent: (u32, u32),
     radiance_cache: crate::mem_stats::TrackedGpuBuffer,
     restir_reservoirs: crate::mem_stats::TrackedGpuBuffer,
     restir_reservoirs_enabled: bool,
@@ -4184,8 +4750,20 @@ pub struct RaywatcherGpu {
     /// Interpolated result, at the render extent, for the upscaler to consume.
     pub output: crate::mem_stats::TrackedGpuTexture,
     pub output_view: wgpu::TextureView,
-    /// Previous frame's view-projection matrix for static camera reprojection.
+    /// Previous frame's unjittered VP for SVGF and DLSS RR camera reprojection.
     prev_view_projection: Option<glam::Mat4>,
+    /// Previous frame's jittered VP for ReSTIR reservoir reprojection.
+    prev_restir_view_projection: Option<glam::Mat4>,
+    /// Lighting baseline used to invalidate temporal histories on time-of-day changes.
+    last_lighting_signature: Option<[f32; 19]>,
+    /// Coarser lighting baseline for resetting DLSS RR's persistent history on
+    /// major time-of-day shifts (e.g. night to day) without Reset popping.
+    last_dlss_rr_lighting_signature: Option<[f32; 19]>,
+    /// Set by record() when lighting changed; resets only the in-house SVGF
+    /// history (or its same-frame fallback), never DLSS RR's persistent history.
+    temporal_reset_this_frame: bool,
+    /// Set by record() when a major lighting shift requires a DLSS RR Reset.
+    dlss_rr_reset_this_frame: bool,
     /// Frames rendered since the last reset, saturating, for the history bit.
     frames: u32,
     /// Whether the last frame dispatched the trace pass.
@@ -4295,133 +4873,33 @@ impl RaywatcherGpu {
         pipelines: Arc<Pipelines>,
     ) -> Self {
         let device = device_handle.as_ref();
-        // The terrain-map and sky-environment blits both target COLOUR_FORMAT.
-        // Build this shared PSO during renderer construction so neither path
-        // pays pipeline compilation on its first visible frame.
-        let blit_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("raywatcher blit"),
-            bind_group_layouts: &[Some(&pipelines.blit_layout)],
-            immediate_size: 0,
-        });
-        let pipeline_cache = super::shader_cache::pipeline_cache(device);
-        let blit_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("raywatcher blit"),
-            layout: Some(&blit_pipeline_layout),
-            vertex: wgpu::VertexState {
-                module: &pipelines.blit_module,
-                entry_point: Some("vs"),
-                buffers: &[],
-                compilation_options: Default::default(),
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &pipelines.blit_module,
-                entry_point: Some("fs"),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: COLOUR_FORMAT,
-                    blend: None,
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-                compilation_options: Default::default(),
-            }),
-            primitive: wgpu::PrimitiveState::default(),
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            multiview_mask: None,
-            cache: pipeline_cache.as_ref(),
-        });
-        // RenderScale's destination can use the adapter's surface format
-        // (commonly BGRA8 sRGB), not Raywatcher's internal RGBA16F format.
-        // Build that exact variant here on the initialization worker so the
-        // first traced frame never creates a render pipeline synchronously.
-        let blit_output_pipeline = (output_format != COLOUR_FORMAT).then(|| {
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some("raywatcher blit output format"),
-                layout: Some(&blit_pipeline_layout),
-                vertex: wgpu::VertexState {
-                    module: &pipelines.blit_module,
-                    entry_point: Some("vs"),
-                    buffers: &[],
-                    compilation_options: Default::default(),
-                },
-                fragment: Some(wgpu::FragmentState {
-                    module: &pipelines.blit_module,
-                    entry_point: Some("fs"),
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format: output_format,
-                        blend: None,
-                        write_mask: wgpu::ColorWrites::ALL,
-                    })],
-                    compilation_options: Default::default(),
-                }),
-                primitive: wgpu::PrimitiveState::default(),
-                depth_stencil: None,
-                multisample: wgpu::MultisampleState::default(),
-                multiview_mask: None,
-                cache: pipeline_cache.as_ref(),
-            })
-        });
-        // The normal RT composite target uses COLOUR_FORMAT too. Compile its
-        // PSO alongside the other first-use pipelines on the initialization
-        // worker, rather than stalling the render thread on the first frame.
-        let composite_pipeline_layout =
-            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some("raywatcher composite"),
-                bind_group_layouts: &[Some(&pipelines.composite_layout)],
-                immediate_size: 0,
-            });
-        let composite_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("raywatcher composite"),
-            layout: Some(&composite_pipeline_layout),
-            vertex: wgpu::VertexState {
-                module: &pipelines.composite_module,
-                entry_point: Some("vs"),
-                buffers: &[],
-                compilation_options: Default::default(),
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &pipelines.composite_module,
-                entry_point: Some("fs"),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: COLOUR_FORMAT,
-                    blend: None,
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-                compilation_options: Default::default(),
-            }),
-            primitive: wgpu::PrimitiveState::default(),
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            multiview_mask: None,
-            cache: pipeline_cache.as_ref(),
-        });
-        let composite_output_pipeline = (output_format != COLOUR_FORMAT).then(|| {
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some("raywatcher composite output format"),
-                layout: Some(&composite_pipeline_layout),
-                vertex: wgpu::VertexState {
-                    module: &pipelines.composite_module,
-                    entry_point: Some("vs"),
-                    buffers: &[],
-                    compilation_options: Default::default(),
-                },
-                fragment: Some(wgpu::FragmentState {
-                    module: &pipelines.composite_module,
-                    entry_point: Some("fs"),
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format: output_format,
-                        blend: None,
-                        write_mask: wgpu::ColorWrites::ALL,
-                    })],
-                    compilation_options: Default::default(),
-                }),
-                primitive: wgpu::PrimitiveState::default(),
-                depth_stencil: None,
-                multisample: wgpu::MultisampleState::default(),
-                multiview_mask: None,
-                cache: pipeline_cache.as_ref(),
-            })
-        });
-        super::shader_cache::save_pipeline_cache(pipeline_cache.as_ref());
+        eprintln!(
+            "[Raywatcher] Target constructor entered: render={}x{}, grid={}x{}, output={:?}",
+            render_extent.0.max(1),
+            render_extent.1.max(1),
+            grid_extent.0.max(1),
+            grid_extent.1.max(1),
+            output_format
+        );
+        let constructor_started = std::time::Instant::now();
+        // Resolve render-pipeline variants through the shared device bundle.
+        // The first instance compiles each format; later scene/GPU instances
+        // receive cloned handles to the same native PSOs.
+        eprintln!("[Raywatcher] Target stage: resolving format-specific blit/composite PSOs");
+        let blit_pipeline = pipelines.blit_render_pipeline(device, COLOUR_FORMAT);
+        let blit_output_pipeline = (output_format != COLOUR_FORMAT)
+            .then(|| pipelines.blit_render_pipeline(device, output_format));
+        let composite_pipeline = pipelines.composite_render_pipeline(device, COLOUR_FORMAT);
+        let composite_output_pipeline = (output_format != COLOUR_FORMAT)
+            .then(|| pipelines.composite_render_pipeline(device, output_format));
+        eprintln!(
+            "[Raywatcher] Target stage: format-specific PSOs ready in {:.2}s; persisting shader cache",
+            constructor_started.elapsed().as_secs_f32()
+        );
+        super::shader_cache::save_pipeline_cache(
+            super::shader_cache::pipeline_cache(device).as_ref(),
+        );
+        eprintln!("[Raywatcher] Target stage: shader cache persistence completed");
         let gbuf_prep_uniforms = crate::mem_stats::TrackedGpuBuffer::new(
             device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("raywatcher gbuf prep params"),
@@ -4456,8 +4934,16 @@ impl RaywatcherGpu {
             .map(|_| mk_denoise_buf("raywatcher atrous params"))
             .collect();
         let scene_geom = scene.clone();
+        eprintln!("[Raywatcher] Target stage: uploading scene buffers");
         let scene_buffers = SceneBuffers::upload(device, scene);
+        eprintln!("[Raywatcher] Target stage: scene buffers uploaded");
+        eprintln!(
+            "[Raywatcher] Target stage: creating low-resolution grid targets {}x{}",
+            grid_extent.0, grid_extent.1
+        );
         let grid = GridTargets::new(device, grid_extent.0, grid_extent.1);
+        eprintln!("[Raywatcher] Target stage: low-resolution grid targets created");
+        eprintln!("[Raywatcher] Target stage: creating sky environment atlas");
         let sky_env_tex = crate::mem_stats::TrackedGpuTexture::estimated(
             device.create_texture(&wgpu::TextureDescriptor {
                 label: Some("raywatcher sky env atlas"),
@@ -4478,6 +4964,9 @@ impl RaywatcherGpu {
             crate::mem_stats::Category::RenderTarget,
         );
         let sky_env_view = sky_env_tex.create_view(&Default::default());
+        eprintln!(
+            "[Raywatcher] Target stage: sky environment atlas created; creating terrain albedo map"
+        );
         let terrain_map_tex = crate::mem_stats::TrackedGpuTexture::estimated(
             device.create_texture(&wgpu::TextureDescriptor {
                 label: Some("raywatcher terrain albedo map"),
@@ -4498,7 +4987,11 @@ impl RaywatcherGpu {
             crate::mem_stats::Category::RenderTarget,
         );
         let terrain_map_view = terrain_map_tex.create_view(&Default::default());
+        eprintln!(
+            "[Raywatcher] Target stage: static maps created; allocating full-resolution targets"
+        );
         let (w, h) = (render_extent.0.max(1), render_extent.1.max(1));
+        eprintln!("[Raywatcher] Target stage: allocating history/temporal/filter colour and moment planes");
         let (history_colour_tex, history_colour) = plane(
             device,
             "raywatcher temporal history colour",
@@ -4540,6 +5033,9 @@ impl RaywatcherGpu {
         let filter_moments_b = temporal_moments_tex.create_view(&Default::default());
         let filter_moments_tex = [filter_moments_a_tex, temporal_moments_tex];
         let filter_moments = [filter_moments_a, filter_moments_b];
+        eprintln!(
+            "[Raywatcher] Target stage: allocating motion vectors, coverage and depth planes"
+        );
         let (motion_tex, motion) = copy_texture_plane(
             device,
             "raywatcher motion vectors",
@@ -4566,6 +5062,7 @@ impl RaywatcherGpu {
             h,
             COLOUR_FORMAT,
         );
+        eprintln!("[Raywatcher] Target stage: full-resolution textures allocated; creating raster bind group");
         let screen_raster_view = output.create_view(&Default::default());
         let screen_raster_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("raywatcher full-resolution screen raster"),
@@ -4583,8 +5080,17 @@ impl RaywatcherGpu {
             }),
             crate::mem_stats::Category::Other,
         );
+        let composite_extent = crate::mem_stats::TrackedGpuBuffer::new(
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("raywatcher composite extent"),
+                contents: bytemuck::bytes_of(&[1.0f32, 1.0, 0.0, 0.0]),
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            }),
+            crate::mem_stats::Category::Other,
+        );
         // Explicitly initialise cache confidence to zero. Hardware DXR mirrors
         // this packed layout and performs its own upload-heap clear on creation.
+        eprintln!("[Raywatcher] Target stage: creating radiance cache and ReSTIR buffers");
         let radiance_cache_zeroes = vec![0u8; RADIANCE_CACHE_CELLS * 16];
         let radiance_cache = crate::mem_stats::TrackedGpuBuffer::new(
             device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -4597,6 +5103,7 @@ impl RaywatcherGpu {
         let (restir_reservoirs, restir_reservoirs_enabled) =
             create_restir_reservoir_buffer(device, grid_extent);
 
+        eprintln!("[Raywatcher] Target stage: GPU buffers created; creating shader bind groups");
         let trace_bind_group = Self::trace_bindings(
             device,
             &pipelines,
@@ -4631,18 +5138,24 @@ impl RaywatcherGpu {
             &motion_coverage,
             &filter_colour,
             &filter_moments,
+            &history_colour,
+            &history_moments,
             &temporal_colour,
             &temporal_moments,
         );
         let blit_bind_group = Self::blit_binding(device, &pipelines, &output_view);
+        eprintln!("[Raywatcher] Target stage: all core bind groups created; prewarming volumetric pipelines");
         // Pre-compile volumetric pipelines alongside the core renderer bundle so
-        // enabling canopy fog or god rays on any frame never stalls on shader/PSO creation.
+        // enabling either effect never stalls on shader/PSO creation. Their
+        // full-resolution targets are not needed until the first active frame:
+        // start with 1x1 placeholders and let record() grow them to the real
+        // extent. This keeps the PSOs warm without reserving two full-screen
+        // volumetric target sets for effects the user may never enable.
         let (prewarmed_canopy, prewarmed_godrays) = std::thread::scope(|scope| {
-            let canopy_h =
-                scope.spawn(|| super::canopy::CanopyFogGpu::new(device, render_extent, 2));
+            let canopy_h = scope.spawn(|| super::canopy::CanopyFogGpu::new(device, (1, 1), 2));
             let godrays = super::godrays::GodRaysGpu::new(
                 device,
-                render_extent,
+                (1, 1),
                 super::godrays::GodRayQuality::Medium,
             );
             (
@@ -4650,6 +5163,10 @@ impl RaywatcherGpu {
                 godrays,
             )
         });
+        eprintln!(
+            "[Raywatcher] Target stage: volumetric prewarm completed; all targets ready in {:.2}s",
+            constructor_started.elapsed().as_secs_f32()
+        );
         Self {
             device: device_handle,
             pipelines,
@@ -4661,6 +5178,8 @@ impl RaywatcherGpu {
             scene: scene_buffers,
             scene_geom,
             dxr: None,
+            dxr_previous: None,
+            dxr_has_successful_trace: false,
             dxr_failed: false,
             dxr_init: None,
             dxr_init_scene: None,
@@ -4695,6 +5214,11 @@ impl RaywatcherGpu {
             temporal_bind_group,
             atrous_bind_groups,
             composite_uniforms,
+            composite_extent,
+            rr_output: None,
+            rr_output_view: None,
+            rr_output_bind_group: None,
+            rr_output_extent: (0, 0),
             radiance_cache,
             restir_reservoirs,
             restir_reservoirs_enabled,
@@ -4727,6 +5251,11 @@ impl RaywatcherGpu {
             output,
             output_view,
             prev_view_projection: None,
+            prev_restir_view_projection: None,
+            last_lighting_signature: None,
+            last_dlss_rr_lighting_signature: None,
+            temporal_reset_this_frame: false,
+            dlss_rr_reset_this_frame: false,
             frames: 0,
             traced_last_frame: false,
             last_traced_hardware: None,
@@ -4910,21 +5439,32 @@ impl RaywatcherGpu {
         motion_coverage: &wgpu::TextureView,
         colour: &[wgpu::TextureView; 2],
         moments: &[wgpu::TextureView; 2],
+        history_colour: &wgpu::TextureView,
+        history_moments: &wgpu::TextureView,
         temporal_colour: &wgpu::TextureView,
         temporal_moments: &wgpu::TextureView,
     ) -> Vec<wgpu::BindGroup> {
         let mut groups = Vec::new();
         for i in 0..MAX_PASSES {
-            // Post-temporal output lives in the "temporal" pair; pass 0 reads
-            // it and writes plane 0, pass 1 reads plane 0 and writes plane 1,
-            // pass 2 reads plane 1 and writes plane 0, and so on.
+            // Pass 0 reads post-temporal output and writes directly into
+            // the history pair. This is the same first-filter result that used
+            // to be copied into history after the dispatch, but avoids two
+            // full-resolution texture copies every frame. Pass 1 reads that
+            // history pair and writes plane 1; subsequent passes ping-pong.
             let (read_colour, read_moments) = if i == 0 {
                 (temporal_colour, temporal_moments)
+            } else if i == 1 {
+                (history_colour, history_moments)
             } else {
                 let index = (i - 1) % 2;
                 (&colour[index], &moments[index])
             };
-            let write = i % 2;
+            let (write_colour, write_moments) = if i == 0 {
+                (history_colour, history_moments)
+            } else {
+                let write = i % 2;
+                (&colour[write], &moments[write])
+            };
             groups.push(device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("raywatcher atrous"),
                 layout: &pipelines.denoise_layout,
@@ -4967,11 +5507,11 @@ impl RaywatcherGpu {
                     },
                     wgpu::BindGroupEntry {
                         binding: 9,
-                        resource: wgpu::BindingResource::TextureView(&colour[write]),
+                        resource: wgpu::BindingResource::TextureView(write_colour),
                     },
                     wgpu::BindGroupEntry {
                         binding: 10,
-                        resource: wgpu::BindingResource::TextureView(&moments[write]),
+                        resource: wgpu::BindingResource::TextureView(write_moments),
                     },
                     wgpu::BindGroupEntry {
                         binding: 11,
@@ -5035,16 +5575,15 @@ impl RaywatcherGpu {
             self.restir_reservoirs = reservoirs;
             self.restir_reservoirs_enabled = enabled;
             self.prev_view_projection = None;
+            self.prev_restir_view_projection = None;
             self.frames = 0;
         }
-        if let Some(dxr) = self.dxr.as_mut() {
-            if let Err(err) = dxr.resize(device, self.grid_extent, (w, h)) {
-                eprintln!("[Raywatcher] DXR resize failed ({err}); falling back to Software");
-                if let Some(old) = self.dxr.take() {
-                    retire_dxr_async(old);
-                }
-                self.dxr_failed = true;
-            }
+        let dxr_resize_error = self
+            .dxr
+            .as_mut()
+            .and_then(|dxr| dxr.resize(device, self.grid_extent, (w, h)).err());
+        if let Some(err) = dxr_resize_error {
+            self.recover_dxr_after_failure("DXR resize", &err);
         }
         if !render_changed {
             let pipelines = &self.pipelines;
@@ -5082,13 +5621,15 @@ impl RaywatcherGpu {
                 &self.motion_coverage,
                 &self.filter_colour,
                 &self.filter_moments,
+                &self.history_colour,
+                &self.history_moments,
                 &self.temporal_colour,
                 &self.temporal_moments,
             );
             if self
                 .dlss_rr
                 .as_ref()
-                .is_some_and(|rr| rr.extents() != (self.grid_extent, self.render_extent))
+                .is_some_and(|rr| rr.extents() != (self.render_extent, self.rr_output_extent))
             {
                 self.dlss_rr = None;
             } else if let Some(rr) = self.dlss_rr.as_mut() {
@@ -5096,8 +5637,10 @@ impl RaywatcherGpu {
             }
             self.gbuf_prep_bind_group = None;
             self.raster_copy = None;
+            self.rr_output_bind_group = None;
             self.screen_raster_copy_bind_group = None;
             self.prev_view_projection = None;
+            self.prev_restir_view_projection = None;
             self.frames = 0;
             return true;
         }
@@ -5213,11 +5756,13 @@ impl RaywatcherGpu {
             &motion_coverage,
             &filter_colour,
             &filter_moments,
+            &history_colour,
+            &history_moments,
             &temporal_colour,
             &temporal_moments,
         );
         if let Some(rr) = self.dlss_rr.as_mut() {
-            if rr.extents() != (self.grid_extent, (w, h)) {
+            if rr.extents() != ((w, h), (w, h)) {
                 self.dlss_rr = None;
             } else {
                 // Grid or depth views were recreated; rebuild cached prep bindings.
@@ -5245,11 +5790,13 @@ impl RaywatcherGpu {
         self.screen_raster_view = screen_raster_view;
         self.screen_raster_bind_group = screen_raster_bind_group;
         self.screen_raster_copy_bind_group = None;
+        self.rr_output_bind_group = None;
         self.gbuf_prep_bind_group = None;
         self.output = output;
         self.output_view = output_view;
         // A resize invalidates every reprojection.
         self.prev_view_projection = None;
+        self.prev_restir_view_projection = None;
         self.frames = 0;
         true
     }
@@ -5268,13 +5815,18 @@ impl RaywatcherGpu {
         ) {
             Ok(tracer) => {
                 self.dxr = Some(tracer);
-                eprintln!(
+                let msg = format!(
                     "[Raywatcher] Hardware backend prepared in {:.1}s on initialization worker",
                     started.elapsed().as_secs_f32()
                 );
+                eprintln!("{msg}");
+                crate::diagnostics::session(&msg);
             }
             Err(err) => {
-                eprintln!("[Raywatcher] DXR 1.1 init failed ({err}); falling back to Software");
+                let msg =
+                    format!("[Raywatcher] DXR 1.1 init failed ({err}); falling back to Software");
+                eprintln!("{msg}");
+                crate::diagnostics::session(&msg);
                 self.dxr_failed = true;
             }
         }
@@ -5290,8 +5842,12 @@ impl RaywatcherGpu {
     ) {
         debug_assert!(self.dxr_init.is_none());
         if self.dxr_init.is_some() {
-            self.dxr_failed = true;
-            eprintln!("[Raywatcher] Refusing overlapping DXR scene rebuild; using Software");
+            // The in-flight worker already owns the serialized rebuild slot.
+            // Its completion path detects stale scene snapshots and queues the
+            // newest one; an overlapping request must not disable a live tracer.
+            eprintln!(
+                "[Raywatcher] Ignoring overlapping DXR scene rebuild request; the in-flight worker will reconcile the newest scene"
+            );
             return;
         }
         let worker_device = std::sync::Arc::clone(&self.device);
@@ -5312,12 +5868,14 @@ impl RaywatcherGpu {
                         render_extent,
                     ),
                 };
-                eprintln!(
+                let msg = format!(
                     "[Raywatcher] Background DXR scene/AS rebuild took {:.1}s ({} triangles, success={})",
                     started.elapsed().as_secs_f32(),
                     worker_scene.triangles.len(),
                     result.is_ok()
                 );
+                eprintln!("{msg}");
+                crate::diagnostics::session(&msg);
                 if tx.send(result).is_err() {
                     eprintln!(
                         "[Raywatcher] DXR scene rebuild result receiver was retired; dropping the completed result"
@@ -5330,11 +5888,7 @@ impl RaywatcherGpu {
                 self.dxr_init_scene = Some(scene);
             }
             Err(err) => {
-                self.dxr_init_scene = None;
-                self.dxr_failed = true;
-                eprintln!(
-                    "[Raywatcher] Could not start DXR scene rebuild worker ({err}); using Software"
-                );
+                self.handle_dxr_build_failure("DXR scene rebuild worker spawn", err);
             }
         }
     }
@@ -5360,12 +5914,14 @@ impl RaywatcherGpu {
                     grid_extent,
                     render_extent,
                 );
-                eprintln!(
+                let msg = format!(
                     "[Raywatcher] Background DXR build finished in {:.1}s ({} triangles, success={})",
                     started.elapsed().as_secs_f32(),
                     triangle_count,
                     result.is_ok()
                 );
+                eprintln!("{msg}");
+                crate::diagnostics::session(&msg);
                 if tx.send(result).is_err() {
                     eprintln!(
                         "[Raywatcher] DXR initialization result receiver was retired; dropping the completed result"
@@ -5383,6 +5939,67 @@ impl RaywatcherGpu {
                 eprintln!("[Raywatcher] Could not start DXR initialization worker ({err}); using Software");
             }
         }
+    }
+
+    /// End a failed background DXR build without discarding a tracer that
+    /// already produced valid frames. Replacement scenes are speculative: a
+    /// failed replacement must leave the last complete acceleration structure
+    /// available. Only a failed first-use build (no previous tracer) disables
+    /// Hardware and permits the Software fallback policy to take over.
+    fn handle_dxr_build_failure(&mut self, stage: &str, error: impl std::fmt::Display) {
+        self.dxr_init = None;
+        self.dxr_init_scene = None;
+        if let Some(previous) = self.dxr_previous.take() {
+            if let Some(candidate) = self.dxr.replace(previous) {
+                retire_dxr_async(candidate);
+            }
+        }
+        if self.dxr.is_some() {
+            eprintln!(
+                "[Raywatcher] {stage} failed ({error}); retaining the previous working DXR tracer and its last complete acceleration structure"
+            );
+        } else {
+            self.dxr_failed = true;
+            self.dxr_has_successful_trace = false;
+            eprintln!(
+                "[Raywatcher] {stage} failed ({error}); no previous DXR tracer is available, falling back to Software"
+            );
+        }
+    }
+
+    /// Recover from a DXR operation failure. If a candidate scene failed its
+    /// first dispatch, immediately restore the tracer that was producing valid
+    /// frames before the scene swap. Keeping the failed candidate active would
+    /// leave Hardware with no CPU-BVH fallback and make the missing effects
+    /// persist indefinitely.
+    fn recover_dxr_after_failure(&mut self, stage: &str, error: &str) -> bool {
+        if let Some(previous) = self.dxr_previous.take() {
+            if let Some(candidate) = self.dxr.replace(previous) {
+                retire_dxr_async(candidate);
+            }
+            self.dxr_has_successful_trace = true;
+            self.last_traced_hardware = Some(true);
+            eprintln!(
+                "[Raywatcher] {stage} failed on the replacement scene ({error}); restored the previous working DXR tracer"
+            );
+            return true;
+        }
+        if self.dxr.is_some() && self.dxr_has_successful_trace {
+            eprintln!(
+                "[Raywatcher] {stage} failed ({error}); keeping the previously working DXR tracer and retrying next frame"
+            );
+            return true;
+        }
+        if let Some(failed) = self.dxr.take() {
+            retire_dxr_async(failed);
+        }
+        self.dxr_failed = true;
+        self.dxr_has_successful_trace = false;
+        self.last_traced_hardware = None;
+        eprintln!(
+            "[Raywatcher] {stage} failed ({error}); no validated DXR tracer is available, falling back to Software"
+        );
+        false
     }
 
     /// false means the sole in-flight worker is still running, or a stale
@@ -5408,41 +6025,38 @@ impl RaywatcherGpu {
                     return false;
                 }
                 if let Err(err) = tracer.resize(device, self.grid_extent, self.render_extent) {
-                    self.dxr_failed = true;
-                    eprintln!("[Raywatcher] DXR target resize after background init failed ({err}); using Software");
+                    // The candidate was not usable, but the old tracer may still
+                    // be rendering the previous complete scene. Retire only the
+                    // candidate; handle_dxr_build_failure keeps the old one alive.
                     retire_dxr_async(tracer);
-                    if let Some(old) = self.dxr.take() {
-                        retire_dxr_async(old);
-                    }
+                    self.handle_dxr_build_failure("DXR replacement target resize", err);
                 } else {
-                    // Swap only after the replacement tracer is fully ready.
-                    // DxrTracer::drop waits for its native queue, so retire the
-                    // previous instance on a worker rather than stalling render.
+                    // The candidate has finished AS construction, but its first
+                    // DXR dispatch can still fail (for example after a device-side
+                    // resource/state problem). Keep the previous working tracer
+                    // until this candidate has produced one complete trace.
                     if let Some(old) = self.dxr.replace(tracer) {
-                        retire_dxr_async(old);
+                        if self.dxr_previous.is_none() {
+                            self.dxr_previous = Some(old);
+                        } else {
+                            // The retained backup is the original known-good tracer.
+                            // This current tracer is only an unvalidated candidate.
+                            retire_dxr_async(old);
+                        }
                     }
                 }
                 true
             }
             Ok(Err(err)) => {
-                self.dxr_init = None;
-                if let Some(old) = self.dxr.take() {
-                    retire_dxr_async(old);
-                }
-                self.dxr_init_scene = None;
-                self.dxr_failed = true;
-                eprintln!("[Raywatcher] DXR 1.1 init failed ({err}); falling back to Software");
+                self.handle_dxr_build_failure("DXR background initialization / scene rebuild", err);
                 true
             }
             Err(std::sync::mpsc::TryRecvError::Empty) => false,
             Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                self.dxr_init = None;
-                if let Some(old) = self.dxr.take() {
-                    retire_dxr_async(old);
-                }
-                self.dxr_init_scene = None;
-                self.dxr_failed = true;
-                eprintln!("[Raywatcher] DXR initialization worker exited without a result; falling back to Software");
+                self.handle_dxr_build_failure(
+                    "DXR background worker",
+                    "worker exited without returning a result",
+                );
                 true
             }
         }
@@ -5452,12 +6066,9 @@ impl RaywatcherGpu {
         self.dxr_init.is_some()
     }
 
-    /// The host calls this while the module is disabled. Keep the GPU state
-    /// alive until its detached DXR worker has finished, so re-enabling the
-    /// module cannot start a second full initialization in parallel.
-    /// Clear cached canopy shafts and temporal fog when Raywatcher is disabled
-    /// or its harvested scene is replaced. The GPU object can be retained while
-    /// a detached DXR worker finishes, so this must not depend on dropping self.
+    /// Clear view-dependent canopy shafts and temporal fog when the harvested
+    /// scene is replaced or the feature has been idle. The expensive tracer,
+    /// acceleration structures and render resources remain resident.
     pub fn invalidate_canopy(&mut self) {
         if let Some(canopy) = self.canopy.as_mut() {
             canopy.invalidate_history();
@@ -5470,20 +6081,6 @@ impl RaywatcherGpu {
         }
         if let Some(vw) = self.volumetric_water.as_mut() {
             vw.invalidate_history();
-        }
-    }
-
-    pub fn discard_completed_background_work(&mut self) -> bool {
-        let Some(rx) = self.dxr_init.as_ref() else {
-            return true;
-        };
-        match rx.try_recv() {
-            Ok(_) | Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                self.dxr_init = None;
-                self.dxr_init_scene = None;
-                true
-            }
-            Err(std::sync::mpsc::TryRecvError::Empty) => false,
         }
     }
 
@@ -5519,22 +6116,62 @@ impl RaywatcherGpu {
 
     /// Replace the scene. Called when the resident terrain set, tree set or
     /// water areas change.
-    pub fn set_scene(&mut self, device: &wgpu::Device, scene: Arc<super::bvh::SceneGeometry>) {
+    pub fn set_scene(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        scene: Arc<super::bvh::SceneGeometry>,
+    ) {
+        // Duplicate notifications for the same immutable snapshot are common
+        // around asynchronous harvest completion. Skip buffer uploads, canopy
+        // invalidation, bind-group recreation and DXR worker scheduling.
+        if Arc::ptr_eq(&self.scene_geom, &scene) {
+            return;
+        }
+        let previous_triangle_count = self.scene_geom.triangles.len();
+        let incoming_triangle_count = scene.triangles.len();
+        // A transient harvest can publish an empty snapshot while nearby world
+        // pages are changing. Swapping that into DXR would produce a valid but
+        // completely unoccluded trace, permanently replacing the last useful
+        // scene. Treat an empty replacement as incomplete while a real scene is
+        // already resident; the next non-empty harvest can still be adopted.
+        if previous_triangle_count > 0 && incoming_triangle_count == 0 {
+            eprintln!(
+                "[Raywatcher] Rejecting empty scene replacement; keeping the previous {}-triangle DXR scene",
+                previous_triangle_count
+            );
+            return;
+        }
+        eprintln!(
+            "[Raywatcher] Scene replacement requested: {} -> {} triangles",
+            previous_triangle_count, incoming_triangle_count
+        );
         // Do not drop dxr_init: dropping the receiver does not stop its detached
         // worker, and the next frame would start another full acceleration-
         // structure build. Keep the sole worker and let poll_dxr_initialization
         // notice that its scene snapshot is stale, then rebuild the newest one.
         self.invalidate_canopy();
         self.scene_geom = scene.clone();
-        self.scene = SceneBuffers::upload(device, scene.clone());
+        self.scene.update(device, queue, scene.clone());
         // Keep the temporal reprojection state across scene swaps. The depth
         // validation rejects disoccluded pixels; camera cuts still reset history
         // through the explicit camera_jumped path.
-        // Keep the current tracer live while a replacement is built in the
-        // background; it continues tracing the current camera against its last
-        // complete scene snapshot until the new acceleration structure is ready.
-        if self.dxr.is_some() && self.dxr_init.is_none() {
-            self.begin_dxr_scene_rebuild(None, scene);
+        // Keep a previously useful tracer live while a replacement scene is
+        // built in the background. During first-use bootstrap, however, the
+        // tracer has never produced a frame and is backed only by the temporary
+        // empty scene: move that tracer into the worker and rebuild its AS in
+        // place, reusing its already-compiled DXR PSO, command ring, targets,
+        // and grow-only scratch/instance buffers instead of creating a second
+        // complete DxrTracer.
+        if self.dxr_init.is_none() {
+            let reusable = if self.dxr_has_successful_trace {
+                None
+            } else {
+                self.dxr.take()
+            };
+            if reusable.is_some() || self.dxr.is_some() {
+                self.begin_dxr_scene_rebuild(reusable, scene);
+            }
         }
         self.trace_bind_group = Self::trace_bindings(
             device,
@@ -5575,10 +6212,13 @@ impl RaywatcherGpu {
         unjittered_vp: glam::Mat4,
         has_object_mv: bool,
         walker_pos: Option<(glam::Vec3, bool)>,
+        walker_character_rt_verts: &[[f32; 3]],
         walker_rt_verts: &[[f32; 3]],
     ) {
         self.traced_last_frame = false;
         self.volumetrics_only_last_frame = false;
+        self.temporal_reset_this_frame = false;
+        self.dlss_rr_reset_this_frame = false;
         if !plan.trace {
             // A disabled Raywatcher plan must not leave last frame's retained
             // volumetric layers marked active for composite_to().
@@ -5606,6 +6246,37 @@ impl RaywatcherGpu {
         if resized {
             self.resize(device, depth_ext, plan.grid);
         }
+        // Camera continuity alone is not enough for temporal reuse: the same
+        // pixel can receive entirely different direct light and shadow values
+        // while the camera remains still as the world clock advances.
+        let lighting_signature = lighting_history_signature(params);
+        if lighting_history_changed(self.last_lighting_signature, lighting_signature) {
+            self.last_lighting_signature = Some(lighting_signature);
+            // ReSTIR reservoirs and SVGF's local temporal accumulation are
+            // tied to the current lighting. Reset those histories, but retain
+            // the camera's previous VP when RR is active: NGX's temporal model
+            // is designed to persist across ordinary lighting changes, and a
+            // hard Reset on every small day/night step produces blur/no-blur
+            // popping instead of gradual adaptation.
+            self.temporal_reset_this_frame = true;
+            self.frames = 0;
+            self.prev_restir_view_projection = None;
+            if plan.reconstruction != super::plan::RayReconstruction::DlssRayReconstruction {
+                self.prev_view_projection = None;
+            }
+            if let Some(dxr) = self.dxr.as_mut() {
+                dxr.invalidate_restir_history();
+            }
+        } else if self.last_lighting_signature.is_none() {
+            self.last_lighting_signature = Some(lighting_signature);
+        }
+        if major_lighting_history_changed(self.last_dlss_rr_lighting_signature, lighting_signature)
+        {
+            self.last_dlss_rr_lighting_signature = Some(lighting_signature);
+            self.dlss_rr_reset_this_frame = true;
+        } else if self.last_dlss_rr_lighting_signature.is_none() {
+            self.last_dlss_rr_lighting_signature = Some(lighting_signature);
+        }
         // Build/poll DXR before recording the G-buffer or trace dispatch. While
         // Hardware is preparing a new AS, retain the previous complete RT image
         // (or leave the raster untouched on first use) instead of doubling the
@@ -5617,7 +6288,7 @@ impl RaywatcherGpu {
         // Core ray replacements remain disabled until a complete DXR frame is
         // ready; the host's RasterOverrides readiness gate keeps native terms.
         let mut hardware_trace_pending = false;
-        if hardware_mode && !self.dxr_failed && plan.effects.count() > 0 {
+        if hardware_mode && !self.dxr_failed {
             if self.dxr_init.is_some() {
                 if !self.poll_dxr_initialization(device) && self.dxr.is_none() {
                     hardware_trace_pending = true;
@@ -5638,32 +6309,43 @@ impl RaywatcherGpu {
             || (self.dxr_failed
                 && !software_fallback_ready(self.scene.counts.triangles, self.scene.counts.nodes)))
             && settings.volumetrics_active();
-        if self.dxr_failed
-            && !software_fallback_ready(self.scene.counts.triangles, self.scene.counts.nodes)
+        if (hardware_trace_pending
+            || (self.dxr_failed
+                && !software_fallback_ready(self.scene.counts.triangles, self.scene.counts.nodes)))
             && !volumetric_fallback
         {
             return;
         }
         let (rw, rh) = self.render_extent;
-        encoder.copy_texture_to_texture(
-            wgpu::TexelCopyTextureInfo {
-                texture: depth,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::DepthOnly,
-            },
-            wgpu::TexelCopyTextureInfo {
-                texture: &self._depth_tex,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::DepthOnly,
-            },
-            wgpu::Extent3d {
-                width: rw,
-                height: rh,
-                depth_or_array_layers: 1,
-            },
-        );
+        let skip_inhouse =
+            plan.reconstruction == super::plan::RayReconstruction::DlssRayReconstruction;
+        // Both `gbuf_prep` (binding 1) and `composite_rr_to_view` (binding 3)
+        // read `self.depth`, which views `self._depth_tex`. Always refresh the
+        // internal depth copy when DLSS RR is selected so effects never go
+        // blank (zeroed depth) or lock shadows to the camera (stale depth)
+        // when volumetrics are disabled.
+        let depth_copied = true;
+        if depth_copied {
+            encoder.copy_texture_to_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: depth,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::DepthOnly,
+                },
+                wgpu::TexelCopyTextureInfo {
+                    texture: &self._depth_tex,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::DepthOnly,
+                },
+                wgpu::Extent3d {
+                    width: rw,
+                    height: rh,
+                    depth_or_array_layers: 1,
+                },
+            );
+        }
 
         // A god-ray-only plan leaves the native raster scene intact and
         // skips the core path tracer entirely. It still prepares the shared
@@ -5819,6 +6501,7 @@ impl RaywatcherGpu {
             }
             self.frames = 0;
             self.prev_view_projection = None;
+            self.prev_restir_view_projection = None;
             self.last_traced_hardware = None;
             self.volumetrics_only_last_frame = true;
             // The host compositor is gated by traced_last_frame(). Volumetrics
@@ -5876,6 +6559,9 @@ impl RaywatcherGpu {
             0,
             bytemuck::bytes_of(&prep_packed),
         );
+        if let Some(queries) = timestamp_queries {
+            encoder.write_timestamp(queries, crate::gpu::GPU_QUERY_RAY_GBUF_START);
+        }
         if let Some(ref bg) = self.gbuf_prep_bind_group {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("raywatcher gbuf prep"),
@@ -5887,6 +6573,9 @@ impl RaywatcherGpu {
             pass.dispatch_workgroups(gw.div_ceil(8), gh.div_ceil(8), 1);
         }
 
+        if let Some(queries) = timestamp_queries {
+            encoder.write_timestamp(queries, crate::gpu::GPU_QUERY_RAY_GBUF_END);
+        }
         let mut packed = RayParams::pack(
             params,
             plan,
@@ -5898,14 +6587,25 @@ impl RaywatcherGpu {
             ],
             point_lights,
         );
-        packed.prev_view_projection = self
-            .prev_view_projection
-            .unwrap_or(unjittered_vp)
-            .to_cols_array_2d();
+        // This slice contains only Walker vertices; Populator actors are appended
+        // afterwards and must not enlarge the character's receiver mask.
+        let has_walker_bounds = walker_geometry_sphere(walker_character_rt_verts)
+            .map(|(center, radius)| {
+                packed.sun_direction[3] = center.x;
+                packed.sun_colour[3] = center.y;
+                packed.ambient[3] = center.z;
+                packed.eye[3] = radius;
+                packed.fog_colour[3] = 1.0;
+            })
+            .is_some();
+        packed.restir_prev_clip_from_current = restir_clip_to_previous_jittered(
+            params.view_projection,
+            self.prev_restir_view_projection,
+        );
         packed.frame[3] = if restir_history_valid_for_frame(
             params.history_valid,
             self.frames,
-            self.prev_view_projection.is_some(),
+            self.prev_restir_view_projection.is_some(),
         ) {
             1.0
         } else {
@@ -5928,9 +6628,11 @@ impl RaywatcherGpu {
             packed.effects[1] = (packed.effects[1] as u32 | 2048u32) as f32;
         }
         if let Some((wpos, flying)) = walker_pos {
-            packed.sun_direction[3] = wpos.x;
-            packed.sun_colour[3] = wpos.y;
-            packed.ambient[3] = wpos.z;
+            if !has_walker_bounds {
+                packed.sun_direction[3] = wpos.x;
+                packed.sun_colour[3] = wpos.y;
+                packed.ambient[3] = wpos.z;
+            }
             packed.fog_colour[3] = if flying { 2.0 } else { 1.0 };
         }
         packed.terrain_map_bounds = self.terrain_map_bounds();
@@ -5952,9 +6654,9 @@ impl RaywatcherGpu {
         // false. This deliberately skips the local pass only while RR is
         // selected, avoiding a duplicate denoise on successful RR frames while
         // preserving same-frame fallback (including the first RR frame).
-        let skip_inhouse =
-            plan.reconstruction == super::plan::RayReconstruction::DlssRayReconstruction;
-
+        if let Some(queries) = timestamp_queries {
+            encoder.write_timestamp(queries, crate::gpu::GPU_QUERY_RAY_TRACE_START);
+        }
         let mut traced_hw = false;
 
         // Track the backend actually used for this frame, not the requested
@@ -5972,21 +6674,29 @@ impl RaywatcherGpu {
         {
             self.frames = 0;
             self.prev_view_projection = None;
+            self.prev_restir_view_projection = None;
             if let Some(dxr) = self.dxr.as_mut() {
                 dxr.invalidate_restir_history();
             }
         }
 
         let mut dynamic_update_error = None;
+        let mut dxr_trace_error = None;
+        let mut dynamic_update_cpu_ms = 0.0f64;
+        let mut dxr_gbuf_submit_cpu_ms = 0.0f64;
+        let mut dxr_trace_encode_cpu_ms = 0.0f64;
         if requested_hardware {
             if let Some(dxr) = self.dxr.as_mut() {
+                let dynamic_started = std::time::Instant::now();
                 if let Err(error) = dxr.update_dynamic_character(walker_rt_verts) {
                     dynamic_update_error = Some(error);
                 }
+                dynamic_update_cpu_ms = dynamic_started.elapsed().as_secs_f64() * 1000.0;
                 if dynamic_update_error.is_none() {
                     // Copy the freshly built G-buffer planes into the shared DX12
                     // inputs and submit the wgpu encoder so the world pass +
                     // G-buffer prep complete on the GPU before DXR dispatches.
+                    let gbuf_submit_started = std::time::Instant::now();
                     dxr.copy_gbuf_inputs(
                         encoder,
                         &self.grid.gbuf_pos,
@@ -6008,12 +6718,14 @@ impl RaywatcherGpu {
                         }),
                     );
                     queue.submit(Some(pending.finish()));
+                    dxr_gbuf_submit_cpu_ms = gbuf_submit_started.elapsed().as_secs_f64() * 1000.0;
                     // Opt #16: Nothing consumes grid.guide after compose_pass elimination; skip UAV write & copy.
                     let dst_guide: Option<&wgpu::Texture> = None;
                     let dst_albedo: Option<&wgpu::Texture> =
                         skip_inhouse.then_some(&*self.grid.albedo);
                     packed.point_light_meta[2] = if dst_albedo.is_some() { 1.0 } else { 0.0 };
                     packed.point_light_meta[3] = if dst_guide.is_some() { 1.0 } else { 0.0 };
+                    let dxr_trace_started = std::time::Instant::now();
                     match dxr.trace(
                         encoder,
                         &packed,
@@ -6026,65 +6738,101 @@ impl RaywatcherGpu {
                     ) {
                         Ok(()) => traced_hw = true,
                         Err(err) => {
-                            eprintln!(
-                            "[Raywatcher] DXR 1.1 trace failed ({err}); falling back to Software"
-                        );
-                            if let Some(old) = self.dxr.take() {
-                                retire_dxr_async(old);
-                            }
-                            self.dxr_failed = true;
-                            if !software_fallback_ready(
-                                self.scene.counts.triangles,
-                                self.scene.counts.nodes,
-                            ) {
-                                // Do not produce one invalid, unshadowed frame from
-                                // the triangles-only hardware snapshot.
-                                self.last_traced_hardware = None;
-                                return;
-                            }
+                            dxr_trace_error = Some(err);
                         }
                     }
+                    dxr_trace_encode_cpu_ms = dxr_trace_started.elapsed().as_secs_f64() * 1000.0;
                 }
             }
         }
-        if let Some(error) = dynamic_update_error {
-            eprintln!(
-                "[Raywatcher] dynamic character BLAS/TLAS update failed ({error}); retiring DXR and falling back to Software"
-            );
-            if let Some(old) = self.dxr.take() {
-                retire_dxr_async(old);
+        if traced_hw {
+            // A new acceleration structure is trusted only after it has completed
+            // an actual trace, not merely because its BLAS/TLAS build succeeded.
+            self.dxr_has_successful_trace = true;
+            if let Some(previous) = self.dxr_previous.take() {
+                retire_dxr_async(previous);
             }
-            self.dxr_failed = true;
+        }
+        if let Some(error) = dxr_trace_error {
+            let recovered = self.recover_dxr_after_failure("DXR trace", &error);
             if !software_fallback_ready(self.scene.counts.triangles, self.scene.counts.nodes) {
-                self.last_traced_hardware = None;
+                // The hardware scene deliberately skipped its CPU BVH. Keep a
+                // known-good tracer for the next frame or leave native raster
+                // effects enabled; never permanently disable the RT stack on a
+                // single failed dispatch from a previously working tracer.
+                if recovered {
+                    self.last_traced_hardware = Some(true);
+                }
+                return;
+            }
+        }
+        if requested_hardware && self.frames % 120 == 0 {
+            eprintln!(
+                "[Timing][Raywatcher DXR CPU] dynamic BLAS/TLAS update={:.3} ms; G-buffer copy+submit={:.3} ms; DXR trace encode={:.3} ms",
+                dynamic_update_cpu_ms,
+                dxr_gbuf_submit_cpu_ms,
+                dxr_trace_encode_cpu_ms,
+            );
+        }
+        if let Some(error) = dynamic_update_error {
+            let recovered =
+                self.recover_dxr_after_failure("dynamic character BLAS/TLAS update", &error);
+            if !software_fallback_ready(self.scene.counts.triangles, self.scene.counts.nodes) {
+                if recovered {
+                    self.last_traced_hardware = Some(true);
+                }
                 return;
             }
         }
 
         if !traced_hw {
+            let trace_pipeline = match self.pipelines.software_trace_pipeline(device) {
+                Ok(pipeline) => pipeline,
+                Err(error) => {
+                    eprintln!(
+                        "[Raywatcher] software trace fallback could not be prepared: {error}"
+                    );
+                    self.last_traced_hardware = None;
+                    self.traced_last_frame = false;
+                    return;
+                }
+            };
             queue.write_buffer(&self.uniforms, 0, bytemuck::bytes_of(&packed));
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("raywatcher trace"),
                 timestamp_writes: None,
             });
-            pass.set_pipeline(&self.pipelines.trace);
+            pass.set_pipeline(&trace_pipeline);
             pass.set_bind_group(0, &self.trace_bind_group, &[]);
             pass.set_bind_group(1, &self.screen_raster_bind_group, &[]);
             let (w, h) = plan.grid;
             pass.dispatch_workgroups(w.div_ceil(8), h.div_ceil(8), 1);
         }
 
+        if let Some(queries) = timestamp_queries {
+            encoder.write_timestamp(queries, crate::gpu::GPU_QUERY_RAY_TRACE_END);
+        }
         if !skip_inhouse {
+            if let Some(queries) = timestamp_queries {
+                encoder.write_timestamp(queries, crate::gpu::GPU_QUERY_RAY_DENOISE_START);
+            }
             self.record_denoise(
+                device,
                 queue,
                 encoder,
                 params,
                 config,
                 motion,
                 motion_coverage,
+                depth,
+                depth_copied,
                 unjittered_vp,
                 has_object_mv,
+                timestamp_queries,
             );
+            if let Some(queries) = timestamp_queries {
+                encoder.write_timestamp(queries, crate::gpu::GPU_QUERY_RAY_DENOISE_END);
+            }
         } else if settings.volumetrics_active() && has_object_mv {
             // DLSS RR bypasses the in-house denoiser (and its motion-copy step).
             // Both volumetric consumers still need current-frame object vectors.
@@ -6231,6 +6979,10 @@ impl RaywatcherGpu {
             vw.invalidate_history();
         }
 
+        // The next frame's ReSTIR reservoirs index the ray grid as it was
+        // jittered for this frame. Keep this separate from the unjittered
+        // matrix consumed by SVGF and DLSS RR.
+        self.prev_restir_view_projection = Some(params.view_projection);
         self.frames = self.frames.saturating_add(1);
         self.last_traced_hardware = Some(traced_hw);
         self.traced_last_frame = true;
@@ -6239,16 +6991,48 @@ impl RaywatcherGpu {
     /// Record the in-house temporal + à-trous denoiser passes.
     pub fn record_denoise(
         &mut self,
+        device: &wgpu::Device,
         queue: &wgpu::Queue,
         encoder: &mut wgpu::CommandEncoder,
         params: &FrameParams,
         config: &DenoiseConfig,
         motion: &wgpu::Texture,
         motion_coverage: &wgpu::Texture,
+        depth: &wgpu::Texture,
+        depth_already_copied: bool,
         unjittered_vp: glam::Mat4,
         has_object_mv: bool,
+        timestamp_queries: Option<&wgpu::QuerySet>,
     ) {
+        let (temporal_pipeline, atrous_pipeline) = match self.pipelines.denoise_pipelines(device) {
+            Ok(pipelines) => pipelines,
+            Err(error) => {
+                eprintln!("[Raywatcher] in-house denoiser could not be prepared: {error}");
+                return;
+            }
+        };
         let (rw, rh) = self.render_extent;
+        if !depth_already_copied {
+            encoder.copy_texture_to_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: depth,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::DepthOnly,
+                },
+                wgpu::TexelCopyTextureInfo {
+                    texture: &self._depth_tex,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::DepthOnly,
+                },
+                wgpu::Extent3d {
+                    width: rw,
+                    height: rh,
+                    depth_or_array_layers: 1,
+                },
+            );
+        }
         // Opt #15: Skip full-resolution RGBA16F motion-vector texture copy when no weather/object MVs exist.
         if has_object_mv {
             encoder.copy_texture_to_texture(
@@ -6290,7 +7074,11 @@ impl RaywatcherGpu {
                 },
             );
         }
-        let prev_vp = self.prev_view_projection;
+        let prev_vp = if self.temporal_reset_this_frame {
+            None
+        } else {
+            self.prev_view_projection
+        };
         queue.write_buffer(
             &self.temporal_uniforms,
             0,
@@ -6304,14 +7092,21 @@ impl RaywatcherGpu {
                 has_object_mv,
             )),
         );
+        if let Some(queries) = timestamp_queries {
+            encoder.write_timestamp(queries, crate::gpu::GPU_QUERY_RAY_TEMPORAL_START);
+        }
         {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("raywatcher temporal"),
                 timestamp_writes: None,
             });
-            pass.set_pipeline(&self.pipelines.temporal);
+            pass.set_pipeline(&temporal_pipeline);
             pass.set_bind_group(0, &self.temporal_bind_group, &[]);
             pass.dispatch_workgroups(rw.div_ceil(8), rh.div_ceil(8), 1);
+        }
+        if let Some(queries) = timestamp_queries {
+            encoder.write_timestamp(queries, crate::gpu::GPU_QUERY_RAY_TEMPORAL_END);
+            encoder.write_timestamp(queries, crate::gpu::GPU_QUERY_RAY_ATROUS_START);
         }
         let iterations = config.iterations.clamp(1, MAX_PASSES as u32);
         for iteration in 0..iterations {
@@ -6332,59 +7127,25 @@ impl RaywatcherGpu {
                 label: Some("raywatcher atrous"),
                 timestamp_writes: None,
             });
-            pass.set_pipeline(&self.pipelines.atrous);
+            pass.set_pipeline(&atrous_pipeline);
             pass.set_bind_group(0, &self.atrous_bind_groups[iteration as usize], &[]);
             pass.dispatch_workgroups(rw.div_ceil(8), rh.div_ceil(8), 1);
             drop(pass);
-            // Preserve iteration 0 as SVGF history before any later even
-            // iteration can overwrite ping-pong plane A.
-            if iteration == 0 {
-                encoder.copy_texture_to_texture(
-                    wgpu::TexelCopyTextureInfo {
-                        texture: &self.filter_colour_tex[0],
-                        mip_level: 0,
-                        origin: wgpu::Origin3d::ZERO,
-                        aspect: wgpu::TextureAspect::All,
-                    },
-                    wgpu::TexelCopyTextureInfo {
-                        texture: &self._history_colour_tex,
-                        mip_level: 0,
-                        origin: wgpu::Origin3d::ZERO,
-                        aspect: wgpu::TextureAspect::All,
-                    },
-                    wgpu::Extent3d {
-                        width: rw,
-                        height: rh,
-                        depth_or_array_layers: 1,
-                    },
-                );
-                encoder.copy_texture_to_texture(
-                    wgpu::TexelCopyTextureInfo {
-                        texture: &self.filter_moments_tex[0],
-                        mip_level: 0,
-                        origin: wgpu::Origin3d::ZERO,
-                        aspect: wgpu::TextureAspect::All,
-                    },
-                    wgpu::TexelCopyTextureInfo {
-                        texture: &self._history_moments_tex,
-                        mip_level: 0,
-                        origin: wgpu::Origin3d::ZERO,
-                        aspect: wgpu::TextureAspect::All,
-                    },
-                    wgpu::Extent3d {
-                        width: rw,
-                        height: rh,
-                        depth_or_array_layers: 1,
-                    },
-                );
-            }
         }
-        let final_plane = ((iterations - 1) % 2) as usize;
+        if let Some(queries) = timestamp_queries {
+            encoder.write_timestamp(queries, crate::gpu::GPU_QUERY_RAY_ATROUS_END);
+        }
+        let final_colour = if iterations == 1 {
+            // With one iteration the first pass writes directly to history.
+            &self._history_colour_tex
+        } else {
+            &self.filter_colour_tex[((iterations - 1) % 2) as usize]
+        };
         // Opt #16: Replace full-screen compose_pass compute shader (4 loads + 2 stores + barrier)
         // with a direct hardware DMA copy from the final à-trous plane to `self.output`.
         encoder.copy_texture_to_texture(
             wgpu::TexelCopyTextureInfo {
-                texture: &self.filter_colour_tex[final_plane],
+                texture: final_colour,
                 mip_level: 0,
                 origin: wgpu::Origin3d::ZERO,
                 aspect: wgpu::TextureAspect::All,
@@ -6423,23 +7184,54 @@ impl RaywatcherGpu {
         params: &FrameParams,
         motion: &wgpu::TextureView,
         motion_coverage: &wgpu::TextureView,
+        depth: &wgpu::TextureView,
         reset: bool,
         layered: bool,
         reflections_enabled: bool,
         unjittered_vp: glam::Mat4,
         world_to_view: [[f32; 4]; 4],
         view_to_clip: [[f32; 4]; 4],
+        display_extent: (u32, u32),
     ) -> bool {
         if self.dlss_rr_failed {
             return false;
         }
+        // Combine explicit camera/scene discontinuities with major lighting shifts
+        // (e.g. night <-> day) so DLSS RR does not retain stale dark history on
+        // a still camera until the user moves.
+        let reset = reset || self.dlss_rr_reset_this_frame;
+        self.dlss_rr_reset_this_frame = false;
+        let display_extent = (display_extent.0.max(1), display_extent.1.max(1));
+        // RR replaces the regular upscaler: it takes the render-resolution
+        // guides and reconstructs directly to display resolution. Running RR at
+        // input == output and then a second upscaler over its result accumulated
+        // temporal history twice (softness/blur while standing still) and paid
+        // for two neural passes.
+        if self
+            .dlss_rr
+            .as_ref()
+            .is_some_and(|rr| rr.extents() != (self.render_extent, display_extent))
+        {
+            self.dlss_rr = None;
+        }
+        self.ensure_rr_output(device, display_extent);
         if self.dlss_rr.is_none() {
-            match super::reconstruct::DlssRayReconstructor::new(
+            #[cfg(windows)]
+            let rr_result = super::reconstruct::DlssRayReconstructor::new(
                 device,
                 sdk_dir,
-                self.grid_extent,
                 self.render_extent,
-            ) {
+                display_extent,
+                Arc::clone(&self.pipelines.dlss_rr_prep),
+            );
+            #[cfg(not(windows))]
+            let rr_result = super::reconstruct::DlssRayReconstructor::new(
+                device,
+                sdk_dir,
+                self.render_extent,
+                display_extent,
+            );
+            match rr_result {
                 Ok(rr) => self.dlss_rr = Some(rr),
                 Err(err) => {
                     let nvngx = if super::reconstruct::driver_store_has_nvngx() {
@@ -6455,19 +7247,31 @@ impl RaywatcherGpu {
                 }
             }
         }
+        let Some(output) = self.rr_output.as_ref() else {
+            return false;
+        };
         let Some(rr) = self.dlss_rr.as_mut() else {
             return false;
         };
         let history_valid = !reset && self.prev_view_projection.is_some();
         let prev_vp = self.prev_view_projection.unwrap_or(unjittered_vp);
-        let prev_vp_inv_vp = (prev_vp * unjittered_vp.inverse()).to_cols_array_2d();
+        // Exact f64 clip-space delta: with a still camera this is the exact
+        // identity, so DLSS RR receives zero motion vectors and its history
+        // does not smear while the view stands still.
+        let prev_vp_inv_vp = if reset || !history_valid {
+            glam::Mat4::IDENTITY
+        } else {
+            crate::reprojection::clip_to_prev_clip(unjittered_vp, prev_vp)
+        }
+        .to_cols_array_2d();
         let inputs = super::reconstruct::DlssRrInputs {
             reflections_enabled,
             grid_colour: &self.grid.colour_view,
+            grid_position: &self.grid.gbuf_pos_view,
             grid_reflection: &self.grid.reflection_view,
             grid_normals: &self.grid.normals_view,
             grid_albedo: &self.grid.albedo_view,
-            depth: &self.depth,
+            depth,
             raster: self.raster_copy.as_ref().map(|r| &r.3),
             layered,
             scene_albedo_gain: self.last_scene_albedo_gain,
@@ -6475,13 +7279,15 @@ impl RaywatcherGpu {
             motion,
             motion_coverage,
             prev_vp_inv_vp,
+            prev_unjittered_vp: prev_vp.to_cols_array_2d(),
+            inv_unjittered_vp: unjittered_vp.inverse().to_cols_array_2d(),
             history_valid,
             jitter: params.jitter,
             reset,
             world_to_view,
             view_to_clip,
         };
-        match rr.evaluate(device, queue, post_encoder, &inputs, &self.output) {
+        match rr.evaluate(device, queue, post_encoder, &inputs, output) {
             Ok(()) => {
                 self.prev_view_projection = Some(unjittered_vp);
                 self.dlss_rr_error = None;
@@ -6849,6 +7655,7 @@ impl RaywatcherGpu {
                     fog,
                     [0.0; 4],
                     false,
+                    None,
                 );
             }
             let col = face % 3;
@@ -6893,6 +7700,7 @@ impl RaywatcherGpu {
         device: &wgpu::Device,
         encoder: &mut wgpu::CommandEncoder,
         source: &wgpu::Texture,
+        need_screen_raster: bool,
     ) {
         let fmt = source.format();
         let ext = (source.width().max(1), source.height().max(1));
@@ -6954,10 +7762,15 @@ impl RaywatcherGpu {
                         binding: 6,
                         resource: self.composite_uniforms.as_entire_binding(),
                     },
+                    wgpu::BindGroupEntry {
+                        binding: 7,
+                        resource: self.composite_extent.as_entire_binding(),
+                    },
                 ],
             });
             self.raster_copy = Some((fmt, ext, tex, view, bg));
             self.screen_raster_copy_bind_group = None;
+            self.rr_output_bind_group = None;
             self.gbuf_prep_bind_group = None;
             if let Some(rr) = self.dlss_rr.as_mut() {
                 rr.invalidate_prep();
@@ -6983,6 +7796,11 @@ impl RaywatcherGpu {
                     depth_or_array_layers: 1,
                 },
             );
+        }
+        // Only the reflection and GI paths sample the linear 1:1 screen raster;
+        // when both are off the full-resolution conversion pass is dead work.
+        if !need_screen_raster {
+            return;
         }
         if self.screen_raster_copy_bind_group.is_none() {
             let Some((_, _, _, raster_view, _)) = self.raster_copy.as_ref() else {
@@ -7037,37 +7855,7 @@ impl RaywatcherGpu {
             .iter()
             .any(|(format, _)| *format == target_format)
         {
-            let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some("raywatcher raster-copy blit"),
-                bind_group_layouts: &[Some(&self.pipelines.blit_layout)],
-                immediate_size: 0,
-            });
-            let pipeline_cache = super::shader_cache::pipeline_cache(device);
-            let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some("raywatcher raster-copy blit"),
-                layout: Some(&layout),
-                vertex: wgpu::VertexState {
-                    module: &self.pipelines.blit_module,
-                    entry_point: Some("vs"),
-                    buffers: &[],
-                    compilation_options: Default::default(),
-                },
-                fragment: Some(wgpu::FragmentState {
-                    module: &self.pipelines.blit_module,
-                    entry_point: Some("fs"),
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format: target_format,
-                        blend: None,
-                        write_mask: wgpu::ColorWrites::ALL,
-                    })],
-                    compilation_options: Default::default(),
-                }),
-                primitive: wgpu::PrimitiveState::default(),
-                depth_stencil: None,
-                multisample: wgpu::MultisampleState::default(),
-                multiview_mask: None,
-                cache: pipeline_cache.as_ref(),
-            });
+            let pipeline = self.pipelines.blit_render_pipeline(device, target_format);
             self.blit_pipeline.push((target_format, pipeline));
         }
         let Some((_, pipeline)) = self
@@ -7113,6 +7901,184 @@ impl RaywatcherGpu {
         pass.draw(0..3, 0..1);
     }
 
+    fn ensure_rr_output(&mut self, device: &wgpu::Device, display_extent: (u32, u32)) {
+        let ext = (display_extent.0.max(1), display_extent.1.max(1));
+        if self.rr_output.is_some() && self.rr_output_extent == ext {
+            return;
+        }
+        let (texture, view) = copy_texture_plane(
+            device,
+            "raywatcher dlss-rr display output",
+            ext.0,
+            ext.1,
+            COLOUR_FORMAT,
+        );
+        self.rr_output = Some(texture);
+        self.rr_output_view = Some(view);
+        self.rr_output_extent = ext;
+        self.rr_output_bind_group = None;
+    }
+
+    fn ensure_rr_output_bind_group(&mut self, device: &wgpu::Device) {
+        if self.rr_output_bind_group.is_some() {
+            return;
+        }
+        let Some((_, _, _, raster_view, _)) = self.raster_copy.as_ref() else {
+            return;
+        };
+        let Some(rr_view) = self.rr_output_view.as_ref() else {
+            return;
+        };
+        let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("raywatcher composite with dlss-rr display output"),
+            layout: &self.pipelines.composite_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(raster_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(rr_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::Sampler(&self.pipelines.blit_sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::TextureView(&self.depth),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: wgpu::BindingResource::TextureView(&self.grid.gbuf_norm_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: wgpu::BindingResource::TextureView(&self.grid.reflection_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 6,
+                    resource: self.composite_uniforms.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 7,
+                    resource: self.composite_extent.as_entire_binding(),
+                },
+            ],
+        });
+        self.rr_output_bind_group = Some(bg);
+    }
+
+    fn ensure_composite_pipeline(
+        &mut self,
+        device: &wgpu::Device,
+        target_format: wgpu::TextureFormat,
+    ) {
+        if self
+            .composite_pipeline
+            .iter()
+            .any(|(fmt, _)| *fmt == target_format)
+        {
+            return;
+        }
+        let pipe = self
+            .pipelines
+            .composite_render_pipeline(device, target_format);
+        self.composite_pipeline.push((target_format, pipe));
+    }
+
+    /// Present a display-resolution DLSS RR output plus the volumetric layers
+    /// straight into the display-resolution scene target. The regular upscaler
+    /// is skipped on this frame because RR already upscaled and reconstructed.
+    #[allow(clippy::too_many_arguments)]
+    pub fn composite_rr_to_view(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        destination: &wgpu::TextureView,
+        destination_format: wgpu::TextureFormat,
+        destination_extent: (u32, u32),
+        layered: bool,
+        rt_water_reflections: bool,
+    ) {
+        if self.raster_copy.is_none() || self.rr_output_view.is_none() {
+            return;
+        }
+        let extent = (destination_extent.0.max(1), destination_extent.1.max(1));
+        queue.write_buffer(
+            &self.composite_uniforms,
+            0,
+            bytemuck::bytes_of(&[
+                self.last_scene_albedo_gain,
+                1.0,
+                if rt_water_reflections { 1.0 } else { 0.0 },
+                if layered { 1.0 } else { 0.0 },
+            ]),
+        );
+        queue.write_buffer(
+            &self.composite_extent,
+            0,
+            bytemuck::bytes_of(&[extent.0 as f32, extent.1 as f32, 1.0, 0.0]),
+        );
+        self.ensure_composite_pipeline(device, destination_format);
+        self.ensure_rr_output_bind_group(device);
+        let bg = match self.rr_output_bind_group.as_ref() {
+            Some(bg) => bg,
+            None => return,
+        };
+        if let Some((_, pipe)) = self
+            .composite_pipeline
+            .iter()
+            .find(|(fmt, _)| *fmt == destination_format)
+        {
+            let mut rp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("raywatcher composite (DLSS RR display output)"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: destination,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        // The fullscreen triangle writes every pixel, so the old
+                        // target contents need no clear pass.
+                        load: wgpu::LoadOp::Load,
+                        store: wgpu::StoreOp::Store,
+                    },
+                    depth_slice: None,
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            rp.set_pipeline(pipe);
+            rp.set_bind_group(0, bg, &[]);
+            rp.draw(0..3, 0..1);
+        }
+        if let Some(canopy) = self.canopy.as_mut() {
+            canopy.composite(
+                device,
+                queue,
+                encoder,
+                destination,
+                destination_format,
+                extent,
+                &self.depth,
+            );
+        }
+        if let Some(godrays) = self.godrays.as_mut() {
+            godrays.composite(
+                device,
+                queue,
+                encoder,
+                destination,
+                destination_format,
+                extent,
+                &self.depth,
+            );
+        }
+    }
+
     pub fn composite_to(
         &mut self,
         device: &wgpu::Device,
@@ -7123,11 +8089,22 @@ impl RaywatcherGpu {
         dlss_rr_ran: bool,
         rt_water_reflections: bool,
     ) {
+        let dst_format = destination.format();
+        let dst_extent = (destination.width().max(1), destination.height().max(1));
         if self.volumetrics_only_last_frame {
             self.volumetrics_only_last_frame = false;
             self.blit_raster_copy_to(device, encoder, destination);
+            let dst_view = destination.create_view(&Default::default());
             if let Some(canopy) = self.canopy.as_mut() {
-                canopy.composite(device, encoder, destination, &self.depth);
+                canopy.composite(
+                    device,
+                    queue,
+                    encoder,
+                    &dst_view,
+                    dst_format,
+                    dst_extent,
+                    &self.depth,
+                );
             }
             if let Some(clouds) = self.clouds.as_mut() {
                 clouds.composite(device, encoder, destination, &self.depth);
@@ -7136,14 +8113,31 @@ impl RaywatcherGpu {
                 vw.composite(device, encoder, destination);
             }
             if let Some(godrays) = self.godrays.as_mut() {
-                godrays.composite(device, encoder, destination, &self.depth);
+                godrays.composite(
+                    device,
+                    queue,
+                    encoder,
+                    &dst_view,
+                    dst_format,
+                    dst_extent,
+                    &self.depth,
+                );
             }
             return;
         }
         if self.raster_copy.is_none() {
             self.blit_to(device, encoder, destination);
+            let dst_view = destination.create_view(&Default::default());
             if let Some(canopy) = self.canopy.as_mut() {
-                canopy.composite(device, encoder, destination, &self.depth);
+                canopy.composite(
+                    device,
+                    queue,
+                    encoder,
+                    &dst_view,
+                    dst_format,
+                    dst_extent,
+                    &self.depth,
+                );
             }
             if let Some(clouds) = self.clouds.as_mut() {
                 clouds.composite(device, encoder, destination, &self.depth);
@@ -7152,7 +8146,15 @@ impl RaywatcherGpu {
                 vw.composite(device, encoder, destination);
             }
             if let Some(godrays) = self.godrays.as_mut() {
-                godrays.composite(device, encoder, destination, &self.depth);
+                godrays.composite(
+                    device,
+                    queue,
+                    encoder,
+                    &dst_view,
+                    dst_format,
+                    dst_extent,
+                    &self.depth,
+                );
             }
             return;
         }
@@ -7170,78 +8172,52 @@ impl RaywatcherGpu {
                 if dlss_rr_ran && layered { 1.0 } else { 0.0 },
             ]),
         );
-        let target_format = destination.format();
-        if !self
-            .composite_pipeline
-            .iter()
-            .any(|(fmt, _)| *fmt == target_format)
-        {
-            let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some("raywatcher composite"),
-                bind_group_layouts: &[Some(&self.pipelines.composite_layout)],
-                immediate_size: 0,
-            });
-            let pipeline_cache = super::shader_cache::pipeline_cache(device);
-            let pipe = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some("raywatcher composite"),
-                layout: Some(&pl),
-                vertex: wgpu::VertexState {
-                    module: &self.pipelines.composite_module,
-                    entry_point: Some("vs"),
-                    buffers: &[],
-                    compilation_options: Default::default(),
-                },
-                fragment: Some(wgpu::FragmentState {
-                    module: &self.pipelines.composite_module,
-                    entry_point: Some("fs"),
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format: target_format,
-                        blend: None,
-                        write_mask: wgpu::ColorWrites::ALL,
-                    })],
-                    compilation_options: Default::default(),
-                }),
-                primitive: wgpu::PrimitiveState::default(),
-                depth_stencil: None,
-                multisample: wgpu::MultisampleState::default(),
-                multiview_mask: None,
-                cache: pipeline_cache.as_ref(),
-            });
-            self.composite_pipeline.push((target_format, pipe));
-        }
-        let Some((_, pipe)) = self
-            .composite_pipeline
-            .iter()
-            .find(|(fmt, _)| *fmt == target_format)
-        else {
-            return;
-        };
+        queue.write_buffer(
+            &self.composite_extent,
+            0,
+            bytemuck::bytes_of(&[dst_extent.0 as f32, dst_extent.1 as f32, 0.0, 0.0]),
+        );
+        self.ensure_composite_pipeline(device, dst_format);
         let Some((_, _, _, _, bg)) = self.raster_copy.as_ref() else {
             return;
         };
         let dst_view = destination.create_view(&Default::default());
-        let mut rp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("raywatcher composite"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: &dst_view,
-                resolve_target: None,
-                ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                    store: wgpu::StoreOp::Store,
-                },
-                depth_slice: None,
-            })],
-            depth_stencil_attachment: None,
-            timestamp_writes: None,
-            occlusion_query_set: None,
-            multiview_mask: None,
-        });
-        rp.set_pipeline(pipe);
-        rp.set_bind_group(0, bg, &[]);
-        rp.draw(0..3, 0..1);
-        drop(rp);
+        if let Some((_, pipe)) = self
+            .composite_pipeline
+            .iter()
+            .find(|(fmt, _)| *fmt == dst_format)
+        {
+            let mut rp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("raywatcher composite"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &dst_view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        // Fullscreen triangle: no clear needed before the draw.
+                        load: wgpu::LoadOp::Load,
+                        store: wgpu::StoreOp::Store,
+                    },
+                    depth_slice: None,
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            rp.set_pipeline(pipe);
+            rp.set_bind_group(0, bg, &[]);
+            rp.draw(0..3, 0..1);
+        }
         if let Some(canopy) = self.canopy.as_mut() {
-            canopy.composite(device, encoder, destination, &self.depth);
+            canopy.composite(
+                device,
+                queue,
+                encoder,
+                &dst_view,
+                dst_format,
+                dst_extent,
+                &self.depth,
+            );
         }
         if let Some(clouds) = self.clouds.as_mut() {
             clouds.composite(device, encoder, destination, &self.depth);
@@ -7250,7 +8226,15 @@ impl RaywatcherGpu {
             vw.composite(device, encoder, destination);
         }
         if let Some(godrays) = self.godrays.as_mut() {
-            godrays.composite(device, encoder, destination, &self.depth);
+            godrays.composite(
+                device,
+                queue,
+                encoder,
+                &dst_view,
+                dst_format,
+                dst_extent,
+                &self.depth,
+            );
         }
     }
 
@@ -7298,37 +8282,7 @@ impl RaywatcherGpu {
             .iter()
             .any(|(fmt, _)| *fmt == target_format)
         {
-            let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some("raywatcher blit"),
-                bind_group_layouts: &[Some(&self.pipelines.blit_layout)],
-                immediate_size: 0,
-            });
-            let pipeline_cache = super::shader_cache::pipeline_cache(device);
-            let pipe = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some("raywatcher blit"),
-                layout: Some(&pl),
-                vertex: wgpu::VertexState {
-                    module: &self.pipelines.blit_module,
-                    entry_point: Some("vs"),
-                    buffers: &[],
-                    compilation_options: Default::default(),
-                },
-                fragment: Some(wgpu::FragmentState {
-                    module: &self.pipelines.blit_module,
-                    entry_point: Some("fs"),
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format: target_format,
-                        blend: None,
-                        write_mask: wgpu::ColorWrites::ALL,
-                    })],
-                    compilation_options: Default::default(),
-                }),
-                primitive: wgpu::PrimitiveState::default(),
-                depth_stencil: None,
-                multisample: wgpu::MultisampleState::default(),
-                multiview_mask: None,
-                cache: pipeline_cache.as_ref(),
-            });
+            let pipe = self.pipelines.blit_render_pipeline(device, target_format);
             self.blit_pipeline.push((target_format, pipe));
         }
         let Some((_, pipe)) = self
@@ -7374,6 +8328,7 @@ impl RaywatcherGpu {
     /// switched off and on again.
     pub fn reset(&mut self) {
         self.prev_view_projection = None;
+        self.prev_restir_view_projection = None;
         self.frames = 0;
     }
 
@@ -7402,6 +8357,28 @@ mod canopy_lifecycle_tests {
             .expect("set_scene body");
         assert!(set_scene.contains("self.invalidate_canopy();"));
         assert!(source.contains("pub fn invalidate_canopy(&mut self)"));
+    }
+}
+
+#[cfg(test)]
+mod software_trace_startup_policy_tests {
+    #[test]
+    fn unused_software_and_in_house_fallback_psos_are_deferred_from_rr_prewarm() {
+        let source = include_str!("gpu.rs");
+        let build = source
+            .split("pub(crate) fn build(device: &wgpu::Device, use_spirv_cache: bool)")
+            .nth(1)
+            .expect("pipeline bundle builder")
+            .split("/// Return the cached in-house temporal/à-trous PSOs")
+            .next()
+            .expect("lazy denoiser pipeline method");
+        assert!(!build.contains("RAY_SHADER"));
+        assert!(!build.contains("DENOISE_SHADER"));
+        assert!(!build.contains("label: Some(\"raywatcher temporal\")"));
+        assert!(source.contains("trace: std::sync::Mutex::new(None)"));
+        assert!(source.contains("denoise: std::sync::Mutex::new(None)"));
+        assert!(source.contains("fn software_trace_pipeline("));
+        assert!(source.contains("fn denoise_pipelines("));
     }
 }
 
@@ -7616,6 +8593,38 @@ mod phase_r1_tests {
     }
 
     #[test]
+    fn point_light_bvh_handles_empty_and_partial_light_sets_without_heap_storage() {
+        let positions = [[0.0f32; 4]; MAX_RAY_LIGHTS];
+        let empty = build_point_light_bvh(&positions, 0);
+        assert!(empty.nodes().is_empty());
+        assert!(empty.order().is_empty());
+
+        for count in [1usize, 4, 5, 17, MAX_RAY_LIGHTS] {
+            let mut positions = positions;
+            for (index, light) in positions.iter_mut().take(count).enumerate() {
+                *light = [index as f32 * 3.0, index as f32, -(index as f32), 2.0];
+            }
+            let bvh = build_point_light_bvh(&positions, count);
+            assert_eq!(bvh.order().len(), count);
+            assert!(bvh.nodes().len() <= 63);
+            let mut sorted = bvh.order().to_vec();
+            sorted.sort_unstable();
+            assert_eq!(sorted, (0..count as u32).collect::<Vec<_>>());
+        }
+    }
+
+    #[test]
+    fn point_light_bvh_clamps_oversized_counts_to_the_fixed_light_capacity() {
+        let mut positions = [[0.0f32; 4]; MAX_RAY_LIGHTS];
+        for (index, light) in positions.iter_mut().enumerate() {
+            *light = [index as f32, 0.0, 0.0, 1.0];
+        }
+        let bvh = build_point_light_bvh(&positions, MAX_RAY_LIGHTS + 1);
+        assert_eq!(bvh.order().len(), MAX_RAY_LIGHTS);
+        assert!(bvh.nodes().len() <= MAX_POINT_LIGHT_BVH_NODES);
+    }
+
+    #[test]
     fn point_light_bvh_is_conservative_and_covers_each_packed_light_once() {
         let mut positions = [[0.0f32; 4]; MAX_RAY_LIGHTS];
         for (i, light) in positions.iter_mut().enumerate() {
@@ -7625,11 +8634,13 @@ mod phase_r1_tests {
             let radius = 2.0 + (i % 11) as f32 * 1.75;
             *light = [x, y, z, radius];
         }
-        let (nodes, order) = build_point_light_bvh(&positions, MAX_RAY_LIGHTS);
+        let bvh = build_point_light_bvh(&positions, MAX_RAY_LIGHTS);
+        let nodes = bvh.nodes();
+        let order = bvh.order();
         assert_eq!(order.len(), MAX_RAY_LIGHTS);
         assert!(nodes.len() <= 63);
         let mut seen = [false; MAX_RAY_LIGHTS];
-        for node in &nodes {
+        for node in nodes {
             if node.min[3] < 0.0 {
                 continue;
             }
@@ -7720,7 +8731,9 @@ mod phase_r1_tests {
                 0.2 + (i % 17) as f32 * 1.2,
             ];
         }
-        let (nodes, order) = build_point_light_bvh(&positions, MAX_RAY_LIGHTS);
+        let bvh = build_point_light_bvh(&positions, MAX_RAY_LIGHTS);
+        let nodes = bvh.nodes();
+        let order = bvh.order();
         let mut seed = 0x91e1_0da5u32;
         let mut next = || {
             seed ^= seed << 13;
@@ -7896,6 +8909,45 @@ mod shader_optimization_regression_tests {
     use super::{COMPOSITE_SHADER, RAY_SHADER};
 
     #[test]
+    fn moon_bounce_excludes_the_walker_using_its_dynamic_geometry_bounds() {
+        let dxr = include_str!("dxr_trace.hlsl");
+        let source = include_str!("gpu.rs");
+        assert!(RAY_SHADER.contains("fn is_walker_surface(point: vec3<f32>) -> bool"));
+        assert!(dxr.contains("bool is_walker_surface(float3 receiver_world_position)"));
+        assert!(RAY_SHADER.contains(
+            "let center = vec3<f32>(params.sun_dir.w, params.sun_colour.w, params.ambient.w);"
+        ));
+        assert!(dxr.contains(
+            "float3 center = float3(params.sun_dir.w, params.sun_colour.w, params.ambient.w);"
+        ));
+        assert!(RAY_SHADER.contains("let radius = max(params.eye.w, 0.0);"));
+        assert!(dxr.contains("float radius = max(params.eye.w, 0.0);"));
+        assert!(RAY_SHADER.contains("dot(delta, delta) <= radius * radius"));
+        assert!(dxr.contains("dot(offset_from_walker, offset_from_walker) <= radius * radius"));
+        assert!(RAY_SHADER.contains("!is_walker_surface(point) || walker_ground_receiver"));
+        assert!(dxr.contains("!is_walker_surface(world_pos) || walker_ground_receiver"));
+        assert!(source.contains("walker_geometry_sphere(walker_character_rt_verts)"));
+        assert!(source.contains("packed.eye[3] = radius;"));
+        assert!(source.contains("packed.fog_colour[3] = 1.0;"));
+        let host = include_str!("../../gpu.rs");
+        assert!(host.contains("let walker_rt_vertex_count = self.raywatcher_dyn_rt_verts.len();"));
+        assert!(host.contains("&self.raywatcher_dyn_rt_verts[..walker_rt_vertex_count]"));
+    }
+
+    #[test]
+    fn walker_geometry_sphere_encloses_finite_vertices_and_ignores_invalid_data() {
+        let vertices = [[-2.0, 0.0, 1.0], [2.0, 2.0, -1.0]];
+        let (center, radius) = super::walker_geometry_sphere(&vertices).unwrap();
+        assert_eq!(center, super::Vec3::new(0.0, 1.0, 0.0));
+        assert!((radius - 2.4494898).abs() < 1e-5);
+        for vertex in &vertices {
+            assert!(super::Vec3::from_array(*vertex).distance(center) <= radius);
+        }
+        assert!(super::walker_geometry_sphere(&[]).is_none());
+        assert!(super::walker_geometry_sphere(&[[f32::NAN, 0.0, 0.0]]).is_none());
+    }
+
+    #[test]
     fn gi_adaptive_sampling_increases_near_field_rays_on_both_backends() {
         let dxr = include_str!("dxr_trace.hlsl");
         assert!(RAY_SHADER.contains("(1.0 - smoothstep(40.0, 220.0, dist)) * 0.50"));
@@ -8028,6 +9080,21 @@ mod shader_optimization_regression_tests {
         ));
         assert!(dxr.contains("dot(reprojection_delta, reprojection_delta) >"));
         assert!(dxr.contains("MAX_HISTORY_REPROJECTION_PIXELS * MAX_HISTORY_REPROJECTION_PIXELS"));
+    }
+
+    #[test]
+    fn restir_history_uses_precision_safe_clip_delta_in_both_backends() {
+        let dxr = include_str!("dxr_trace.hlsl");
+        assert!(RAY_SHADER.contains("let current_clip = params.vp * vec4<f32>(point, 1.0);"));
+        assert!(
+            RAY_SHADER.contains("let clip = params.restir_prev_clip_from_current * current_clip;")
+        );
+        assert!(
+            dxr.contains("float4 current_clip = mul(params.vp, float4(receiver_position, 1.0));")
+        );
+        assert!(
+            dxr.contains("float4 clip = mul(params.restir_prev_clip_from_current, current_clip);")
+        );
     }
 
     #[test]
@@ -8234,6 +9301,18 @@ mod reflection_sampling_regression_tests {
         assert!(branch.contains("walker_rt_verts,"));
         assert!(branch.contains("self.volumetrics_only_last_frame = true;"));
         assert!(branch.contains("self.traced_last_frame = true;"));
+        let pending_guard = GPU_SOURCE
+            .split("let volumetric_fallback = (hardware_trace_pending")
+            .nth(1)
+            .expect("volumetric fallback")
+            .split("let (rw, rh) = self.render_extent;")
+            .next()
+            .expect("pending DXR early return guard");
+        assert!(
+            pending_guard.contains("if (hardware_trace_pending")
+                && pending_guard.contains("&& !volumetric_fallback"),
+            "a pending DXR build without volumetrics must return instead of compiling RAY_SHADER"
+        );
         assert!(branch.contains("return;"));
     }
 
@@ -8275,9 +9354,24 @@ mod reflection_sampling_regression_tests {
     }
 
     #[test]
-    fn temporal_reprojection_reconstructs_from_the_jittered_depth_matrix() {
-        assert!(GPU_SOURCE.contains("let current_inv = params.inv_view_projection;"));
-        assert!(GPU_SOURCE.contains("(prev_vp * current_inv).to_cols_array_2d()"));
+    fn temporal_reprojection_uses_an_f64_clip_delta() {
+        // Exclude the test modules: this assertion's own search strings would
+        // otherwise match inside the test source.
+        let production_source = GPU_SOURCE
+            .split("#[cfg(test)]\nmod reflection_sampling_regression_tests")
+            .next()
+            .unwrap_or(GPU_SOURCE);
+        let reconstruction_source = include_str!("reconstruct.rs");
+        let reprojection_source = include_str!("../../reprojection.rs");
+        assert!(production_source.contains("crate::reprojection::clip_to_prev_clip("));
+        // reconstruct.rs receives the precomputed delta from RaywatcherGpu and
+        // writes it into the RR prep uniform; the WGSL uses that matrix for
+        // finite-depth camera motion rather than recomputing f32 products.
+        assert!(reconstruction_source.contains("prev_vp_inv_vp: inputs.prev_vp_inv_vp"));
+        assert!(reconstruction_source.contains("prep_u.prev_vp_inv_vp * vec4<f32>(ndc, d, 1.0)"));
+        assert!(reprojection_source.contains("use glam::{DMat4, Mat4};"));
+        assert!(reprojection_source
+            .contains("narrow(widen(previous_vp) * widen(current_vp).inverse())"));
     }
 
     #[test]
@@ -8295,7 +9389,7 @@ mod reflection_sampling_regression_tests {
         // Exclude the test modules themselves: the assertion's own search
         // string otherwise counts as a third production allocation/view.
         let production_source = GPU_SOURCE
-            .split("#[cfg(test)]")
+            .split("#[cfg(test)]\nmod reflection_sampling_regression_tests")
             .next()
             .unwrap_or(GPU_SOURCE);
         assert_eq!(
@@ -8430,5 +9524,114 @@ mod persistent_shader_cache_tests {
                 });
             assert_eq!(words.first().copied(), Some(0x0723_0203), "{label}");
         }
+    }
+}
+
+#[cfg(test)]
+mod retained_render_pipeline_tests {
+    #[test]
+    fn blit_and_composite_format_variants_live_in_the_shared_device_bundle() {
+        let source = include_str!("gpu.rs");
+        assert!(source.contains(
+            "blit_render_pipelines: std::sync::Mutex<Vec<(wgpu::TextureFormat, wgpu::RenderPipeline)>>"
+        ));
+        assert!(source.contains(
+            "composite_render_pipelines: std::sync::Mutex<Vec<(wgpu::TextureFormat, wgpu::RenderPipeline)>>"
+        ));
+        assert!(source.contains("pipelines.blit_render_pipeline(device, COLOUR_FORMAT)"));
+        assert!(source.contains("pipelines.composite_render_pipeline(device, COLOUR_FORMAT)"));
+        assert!(source.contains("self.pipelines.blit_render_pipeline(device, target_format)"));
+        assert!(source.contains("self.pipelines.composite_render_pipeline(device, target_format)"));
+        assert!(source.contains("dlss_rr_prep: Arc<super::reconstruct::DlssRrPrepPipelines>"));
+        assert!(source.contains("DlssRrPrepPipelines::new(device)"));
+        assert!(source.contains("Arc::clone(&self.pipelines.dlss_rr_prep)"));
+    }
+}
+
+#[cfg(test)]
+mod terrain_albedo_guide_resolution_tests {
+    #[test]
+    fn high_resolution_terrain_material_guide_matches_the_dxr_shader() {
+        assert_eq!(super::TERRAIN_MAP_SIZE, 2048);
+        assert_eq!(super::TERRAIN_MAP_HALF_EXTENT, 512.0);
+        let dxr = include_str!("dxr_trace.hlsl");
+        assert!(dxr.contains("TERRAIN_MAP_SIZE_F = 2048.0;"));
+        assert!(!dxr.contains("min(x0 + 1, 511)"));
+        assert!(!dxr.contains("clamp(int(u * (TERRAIN_MAP_SIZE_F - 1.0) + 0.5), 0, 511)"));
+    }
+}
+#[cfg(test)]
+mod dlss_rr_depth_copy_regression_tests {
+    #[test]
+    fn record_always_copies_depth_before_gbuf_prep_and_rr_composite() {
+        let source = include_str!("gpu.rs");
+        let start = source
+            .find("pub fn record(")
+            .expect("RaywatcherGpu::record must exist");
+        let record_src = &source[start..];
+        let gbuf_pos = record_src
+            .find("if self.gbuf_prep_bind_group.is_none()")
+            .expect("gbuf_prep bind group setup must exist in record()");
+        let prefix = &record_src[..gbuf_pos];
+        assert!(
+            !prefix.contains("let depth_copied = settings.volumetrics_active() || !skip_inhouse;"),
+            "DLSS RR must not skip copying self._depth_tex because gbuf_prep and composite_rr_to_view read self.depth"
+        );
+        assert!(
+            prefix.contains("let depth_copied = true;"),
+            "record() must refresh self._depth_tex unconditionally before gbuf_prep"
+        );
+    }
+}
+
+#[cfg(test)]
+mod dxr_scene_rebuild_failure_tests {
+    #[test]
+    fn failed_replacement_does_not_retire_the_previous_working_tracer() {
+        let source = include_str!("gpu.rs");
+        let handler = source
+            .split("fn handle_dxr_build_failure")
+            .nth(1)
+            .expect("background DXR build failure handler")
+            .split("/// Recover from a DXR operation failure")
+            .next()
+            .expect("failure handler body");
+        assert!(handler.contains("self.dxr_previous.take()"));
+        assert!(handler.contains("self.dxr.replace(previous)"));
+        assert!(handler.contains("retaining the previous working DXR tracer"));
+
+        let recovery = source
+            .split("fn recover_dxr_after_failure")
+            .nth(1)
+            .expect("DXR operation failure recovery")
+            .split("/// false means the sole in-flight worker")
+            .next()
+            .expect("recovery body");
+        assert!(recovery.contains("self.dxr_previous.take()"));
+        assert!(recovery.contains("self.dxr.replace(previous)"));
+        assert!(recovery.contains("restored the previous working DXR tracer"));
+
+        let poll = source
+            .split("fn poll_dxr_initialization")
+            .nth(1)
+            .expect("DXR build completion handler")
+            .split("pub fn hardware_initializing")
+            .next()
+            .expect("DXR build completion body");
+        assert!(poll.contains("self.handle_dxr_build_failure"));
+        assert!(poll.contains("if self.dxr_previous.is_none()"));
+        assert!(poll.contains("self.dxr_previous = Some(old)"));
+        assert!(source.contains("if traced_hw {"));
+        assert!(source.contains("self.recover_dxr_after_failure(\"DXR trace\""));
+        assert!(source.contains("self.dxr_has_successful_trace"));
+        let scene = source
+            .split("pub fn set_scene(")
+            .nth(1)
+            .expect("scene replacement path")
+            .split("/// Record one frame")
+            .next()
+            .expect("scene replacement body");
+        assert!(scene.contains("incoming_triangle_count == 0"));
+        assert!(scene.contains("Rejecting empty scene replacement"));
     }
 }

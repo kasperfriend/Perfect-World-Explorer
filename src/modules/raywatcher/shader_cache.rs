@@ -378,6 +378,15 @@ fn shared_pipeline_cache() -> &'static Mutex<Option<wgpu::PipelineCache>> {
 /// WGSL parse/validation reuse.
 pub(crate) fn pipeline_cache(device: &wgpu::Device) -> Option<wgpu::PipelineCache> {
     if !device.features().contains(wgpu::Features::PIPELINE_CACHE) {
+        static REPORTED_UNSUPPORTED: std::sync::atomic::AtomicBool =
+            std::sync::atomic::AtomicBool::new(false);
+        if !REPORTED_UNSUPPORTED.swap(true, Ordering::Relaxed) {
+            eprintln!(concat!(
+                "[Raywatcher] this backend has no persistent wgpu pipeline-cache feature; ",
+                "wgpu PSOs are retained for the device lifetime, while the native DXR PSO ",
+                "uses its separate D3D12 pipeline library"
+            ));
+        }
         return None;
     }
     if let Ok(guard) = shared_pipeline_cache().lock() {

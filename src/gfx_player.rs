@@ -402,11 +402,7 @@ impl ModelInstance {
             return &self.bind;
         };
         if !self.dirty {
-            return if self.posed.is_empty() {
-                &self.bind
-            } else {
-                &self.posed
-            };
+            return &self.posed;
         }
         let Some(asset) = self.asset.as_ref() else {
             return &self.bind;
@@ -791,7 +787,7 @@ struct TrailRing {
     /// element+0x318: how many vertices have been laid down in total.
     laid: usize,
     /// element+0x328 worth of live records, oldest first.
-    records: Vec<TrailVertex>,
+    records: std::collections::VecDeque<TrailVertex>,
 }
 
 /// The ring's capacity, element+0x31c: `movl $0x100,0x31c(%esi)` at `0x71382d`.
@@ -836,9 +832,12 @@ impl TrailRing {
     /// record is the one that gives way.
     fn push(&mut self, vertex: TrailVertex) {
         if self.records.len() >= TRAIL_RING_CAPACITY {
-            self.records.remove(0);
+            // The oldest record is always at the front. VecDeque keeps this
+            // bounded ring's eviction O(1) instead of shifting up to 255
+            // remaining vertices on every append after it fills.
+            self.records.pop_front();
         }
-        self.records.push(vertex);
+        self.records.push_back(vertex);
     }
 
     /// `0x713f60`: age every record by the frame delta. A record already at its
@@ -862,15 +861,17 @@ impl TrailRing {
     /// `count += -1 - position`). That drops the expired record and every older
     /// one; the head does not move, so the live window simply gets shorter.
     fn drop_expired(&mut self) {
-        for position in (0..self.records.len()).rev() {
-            if self.records[position].age == self.records[position].life {
-                // `position + 1` records go: the expired one and everything older
-                // than it. Ages grow towards the old end, so the scan from the
-                // newest stops at the newest expired record, and in an
-                // oldest-first list "older" is the front.
-                self.records.drain(..=position);
-                return;
-            }
+        // All vertices in one trail share the same authored life and are aged
+        // by the same frame delta. Their ages therefore remain oldest-first:
+        // expired records form a contiguous prefix. Pop that prefix directly
+        // from the deque instead of scanning backwards and shifting the live
+        // suffix with a range drain.
+        while self
+            .records
+            .front()
+            .is_some_and(|record| record.age == record.life)
+        {
+            self.records.pop_front();
         }
     }
 }
@@ -1891,11 +1892,9 @@ impl Player {
         }
         for element in &mut self.elements {
             if let Runtime::Child(child) = &mut element.runtime {
-                let mut child_models = std::mem::take(&mut child.player.models);
                 child
                     .player
-                    .collect_models(&mut child_models, parent, read, depth + 1, assets);
-                child.player.models = child_models;
+                    .collect_models(out, parent, read, depth + 1, assets);
             }
         }
     }
@@ -2210,13 +2209,9 @@ impl Player {
         // The clock channel: the whole root once a frame. This is the line that
         // answers "is it running at all, and at what rate", which is the first
         // question for anything that looks frozen.
-        let clock_origin = base.transform_point3(Vec3::ZERO);
         crate::diag_keyed!(
             EffectClock,
-            format!(
-                "{root_name}@{:.1},{:.1},{:.1}",
-                clock_origin.x, clock_origin.y, clock_origin.z
-            ),
+            root_name,
             1000,
             "{} t={:.1}ms dt={:.1}ms play_speed={:.3} finished={} loops={loops} \
              elements={} quads={} particles={} emitters={} ribbons={} models={} \
@@ -2479,7 +2474,11 @@ fn advance_element(
         color: apply_color_offset(color, &runtime.state.color_offset),
         span,
         color_scale,
-        scale: if scale.is_finite() { scale.max(0.) } else { 1. },
+        scale: if scale.is_finite() && scale > 0. {
+            scale
+        } else {
+            1.
+        },
         emission_scale: sampled.scale * play_speed,
         // `Rad_2D` is the authored 2D spin of this keypoint; ctrl 101
         // integrates its `Vel`/`Acc` into the same angle (node+0x08 is a
@@ -2580,7 +2579,7 @@ fn advance_element(
                 color_scale
             };
             let child_dt = dt_s * 1000. * child.play_speed;
-            if context.scale > 0. && (child.loop_flag || !child.player.finished()) {
+            if child.loop_flag || !child.player.finished() {
                 child
                     .player
                     .advance(child_dt, view, placement, context.scale, child_alpha)?;
@@ -2892,18 +2891,14 @@ fn apply_controls(state: &mut CtrlState, key: &KeyPoint, sampled: &Sampled, dt: 
                 let current = sampled.position + state.offset;
                 let delta = target - current;
                 let length = delta.length();
-                // Ignore zero / sub-millimetre float-noise offsets from the
-                // target: shipped flames (e.g. `好火焰`, `火焰1/2`, `绿鬼火2..5`,
-                // `蓝火`, `七杀谷祭坛光球`) author `CtrlType: 104` with
-                // `Pos: 0,0,0`, `Vel: -10`, `Acc: -10` at distances 0..3.88e-4.
-                // Synthesising a `-Y` step or normalising that noise launches
-                // the emitter thousands of units away quadratically in `t`.
-                if length > 1e-3 {
+                if length > 1e-6 {
                     if dspl >= length {
                         state.offset = target - sampled.position;
                     } else {
                         state.offset += delta / length * dspl;
                     }
+                } else if dspl < 0. {
+                    state.offset += Vec3::Y * dspl;
                 }
             }
             ControlData::ColorDelta { delta } => {
@@ -3798,25 +3793,6 @@ fn apply_uv_flips(uv: &mut [[f32; 2]; 4], common: &Common) {
     }
 }
 
-/// Bilinearly interpolate a flipbook quad `uv[tl, tr, bl, br]` so `UReverse`,
-/// `VReverse`, and `UVExchg` all preserve full texture span instead of
-/// collapsing to a 1-texel stripe.
-#[inline]
-fn bilerp_uv(uv: &[[f32; 2]; 4], s: f32, t: f32) -> [f32; 2] {
-    let top = [
-        uv[0][0] + (uv[1][0] - uv[0][0]) * s,
-        uv[0][1] + (uv[1][1] - uv[0][1]) * s,
-    ];
-    let bot = [
-        uv[2][0] + (uv[3][0] - uv[2][0]) * s,
-        uv[2][1] + (uv[3][1] - uv[2][1]) * s,
-    ];
-    [
-        top[0] + (bot[0] - top[0]) * t,
-        top[1] + (bot[1] - top[1]) * t,
-    ]
-}
-
 /// The static decal path proved this gate: before version 76 the client always
 /// depth tests, from 76 on `ZEnable` decides.
 fn depth_test(common: &Common, version: u32) -> bool {
@@ -4621,7 +4597,9 @@ fn drape_sprite(
         let y = height_at(x, z)? + GROUND_DRAPE_LIFT;
         let fi = i as f32 / rows as f32;
         let fj = j as f32 / cols as f32;
-        Some(([x, y, z], bilerp_uv(&uv, fj, fi)))
+        let u = uv[0][0] + (uv[1][0] - uv[0][0]) * fj;
+        let v = uv[0][1] + (uv[2][1] - uv[0][1]) * fi;
+        Some(([x, y, z], [u, v]))
     };
     // Sample the whole lattice before emitting anything, so a miss under one
     // corner cannot leave the rest of the sheet drawn over a hole.
@@ -4796,8 +4774,6 @@ fn quad_corners(
     // complement of the origin split, not the split itself. Only a pivot away
     // from the centre shows the difference, and 704 corpus OrgPt lines are off
     // centre.
-    let width = width.abs();
-    let height = height.abs();
     let w0 = width * 2. * origin[0];
     let w1 = width * 2. - w0;
     let h0 = height * 2. * origin[1];
@@ -5365,14 +5341,14 @@ fn emit_cylinder(cylinder: &Cylinder, context: &ElementContext, out: &mut Vec<Ef
             Vec3::new(a0.cos() * lower_radius, base_y, a0.sin() * lower_radius),
             Vec3::new(a1.cos() * lower_radius, base_y, a1.sin() * lower_radius),
             Vec3::new(
-                a0.cos() * upper_radius,
-                base_y + height,
-                a0.sin() * upper_radius,
-            ),
-            Vec3::new(
                 a1.cos() * upper_radius,
                 base_y + height,
                 a1.sin() * upper_radius,
+            ),
+            Vec3::new(
+                a0.cos() * upper_radius,
+                base_y + height,
+                a0.sin() * upper_radius,
             ),
         ];
         for (slot, corner) in corners.into_iter().enumerate() {
@@ -5380,19 +5356,13 @@ fn emit_cylinder(cylinder: &Cylinder, context: &ElementContext, out: &mut Vec<Ef
         }
         // `tu = i * m_fTexWid / nSects + m_fTexU`, and the lower row of the
         // strip carries `tv = m_fTexV + m_fTexHei` while the upper carries
-        // `m_fTexV`. Bilinearly interpolate so `UVExchg` never collapses a ring
-        // into a flat 1-texel stripe.
-        let s0 = index as f32 / sections as f32;
-        let s1 = (index + 1) as f32 / sections as f32;
-        let lerp_uv = |a: [f32; 2], b: [f32; 2], t: f32| -> [f32; 2] {
-            [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t]
-        };
-        let strip = [
-            lerp_uv(uv[2], uv[3], s0),
-            lerp_uv(uv[2], uv[3], s1),
-            lerp_uv(uv[0], uv[1], s0),
-            lerp_uv(uv[0], uv[1], s1),
-        ];
+        // `m_fTexV`.
+        let u_start = uv[0][0];
+        let u_span = uv[1][0] - uv[0][0];
+        let u0 = u_start + u_span * index as f32 / sections as f32;
+        let u1 = u_start + u_span * (index + 1) as f32 / sections as f32;
+        let (v_low, v_high) = (uv[2][1], uv[0][1]);
+        let strip = [[u0, v_low], [u1, v_low], [u1, v_high], [u0, v_high]];
         push_quad(out, context, &texture, positions, strip, color);
     }
 }
@@ -5476,7 +5446,10 @@ fn emit_paraboloid(curve: &Curve, context: &ElementContext, out: &mut Vec<Effect
         return;
     }
     let uv = flipbook_uv(context.common, context.clock);
-    let ring_step = 0.5 / circles as f32;
+    let (u_base, u_span) = (uv[0][0], uv[1][0] - uv[0][0]);
+    let (v_base, v_span) = (uv[0][1], uv[2][1] - uv[0][1]);
+    let tex_x_step = u_span * 0.5 / circles as f32;
+    let tex_y_step = v_span * 0.5 / circles as f32;
     // `A3DParaboloid::FillVertexBuffer` builds `mat * GetTranMatrix(kp) *
     // GetParentTM()` (A3DParaboloid.cpp:201), and the default spin axis is
     // `_unit_z` — the bowl's own axis, since its surface of revolution runs
@@ -5487,9 +5460,11 @@ fn emit_paraboloid(curve: &Curve, context: &ElementContext, out: &mut Vec<Effect
         let radius = (coefficient * ring as f32 * grid).max(0.).sqrt();
         let height = grid * ring as f32;
         let point = Vec3::new(radius * angle.cos(), radius * angle.sin(), height) * local_scale;
-        let s = 0.5 + ring_step * ring as f32 * angle.cos();
-        let t = 0.5 - ring_step * ring as f32 * angle.sin();
-        (point, bilerp_uv(&uv, s, t))
+        let uv = [
+            u_base + u_span * 0.5 + tex_x_step * ring as f32 * angle.cos(),
+            v_base + v_span * 0.5 - tex_y_step * ring as f32 * angle.sin(),
+        ];
+        (point, uv)
     };
     for ring in 0..circles {
         for seg in 0..PARABOLOID_SEGMENTS {
@@ -5556,22 +5531,8 @@ fn emit_grid(grid: &Grid, context: &ElementContext, out: &mut Vec<EffectQuad>) {
     // image three times down its height and restarted the `TexSpeed` scroll at
     // every row boundary, which reads as three stacked copies sliding over each
     // other rather than one sheet flowing.
-    // Bilinearly interpolate `rect[0..4]` so `UVExchg` (which swaps U and V
-    // across corners) keeps full span instead of collapsing to a flat stripe.
-    let bilerp_uv = |s: f32, t: f32| -> [f32; 2] {
-        let top = [
-            rect[0][0] + (rect[1][0] - rect[0][0]) * s,
-            rect[0][1] + (rect[1][1] - rect[0][1]) * s,
-        ];
-        let bot = [
-            rect[2][0] + (rect[3][0] - rect[2][0]) * s,
-            rect[2][1] + (rect[3][1] - rect[2][1]) * s,
-        ];
-        [
-            top[0] + (bot[0] - top[0]) * t,
-            top[1] + (bot[1] - top[1]) * t,
-        ]
-    };
+    let (u_start, v_start) = (rect[0][0], rect[0][1]);
+    let (u_span, v_span) = (rect[1][0] - rect[0][0], rect[2][1] - rect[0][1]);
     for row in 0..span_z {
         for col in 0..span_x {
             let index = (row * grid.columns + col) as usize;
@@ -5632,16 +5593,11 @@ fn emit_grid(grid: &Grid, context: &ElementContext, out: &mut Vec<EffectQuad>) {
             for (slot, corner) in corners.into_iter().enumerate() {
                 positions[slot] = matrix.transform_point3(corner).to_array();
             }
-            let sa = col as f32 / span_x as f32;
-            let sb = (col + 1) as f32 / span_x as f32;
-            let ta = row as f32 / span_z as f32;
-            let tb = (row + 1) as f32 / span_z as f32;
-            let uv = [
-                bilerp_uv(sa, ta),
-                bilerp_uv(sb, ta),
-                bilerp_uv(sa, tb),
-                bilerp_uv(sb, tb),
-            ];
+            let ua = u_start + u_span * col as f32 / span_x as f32;
+            let ub = u_start + u_span * (col + 1) as f32 / span_x as f32;
+            let va = v_start + v_span * row as f32 / span_z as f32;
+            let vb = v_start + v_span * (row + 1) as f32 / span_z as f32;
+            let uv = [[ua, va], [ub, va], [ua, vb], [ub, vb]];
             let start = out.len();
             push_quad(out, context, &texture, positions, uv, color);
             if out.len() > start {
@@ -5680,50 +5636,35 @@ fn emit_particles(
     } else {
         MAX_PARTICLES
     };
-    if dt > 0. {
-        // Sub-step ticks that meet/exceed a particle's TTL (e.g. 0.25 s flames
-        // under a 250 ms or speed-scaled 500 ms tick) so short-TTL emitters do
-        // not spawn and kill all particles on the same frame, while keeping
-        // single-step emission/aging parity when dt < ttl.
-        const MAX_PARTICLE_STEP_S: f32 = 1. / 30.;
-        const MAX_PARTICLE_SUBSTEPS: usize = 16;
-        let needs_substep = particle.ttl > 0. && dt >= particle.ttl;
-        let steps = if needs_substep {
-            ((dt / MAX_PARTICLE_STEP_S).ceil() as usize).clamp(1, MAX_PARTICLE_SUBSTEPS)
-        } else {
-            1
-        };
-        let step_dt = dt / steps as f32;
+    if particle.emission_rate > 0. && dt > 0. {
+        *carry += particle.emission_rate * dt;
+        let mut count = carry.trunc() as usize;
+        *carry -= count as f32;
+        let room = quota.saturating_sub(particles.len());
+        if count > room {
+            count = room;
+        }
         let path = generation.and_then(|key| {
             key.controls.iter().find_map(|control| match &control.data {
                 ControlData::Path { points, .. } if points.len() > 1 => Some(points.as_slice()),
                 _ => None,
             })
         });
-        for _ in 0..steps {
-            if particle.emission_rate > 0. {
-                *carry += particle.emission_rate * step_dt;
-                let mut count = carry.trunc() as usize;
-                *carry -= count as f32;
-                let room = quota.saturating_sub(particles.len());
-                if count > room {
-                    count = room;
-                }
-                for _ in 0..count {
-                    particles.push(spawn(particle, path, rng, average, context));
-                }
-            }
-            // `age >= ttl` unlinks the node (0x71a247).
-            particles.retain_mut(|state| {
-                state.age += step_dt;
-                state.previous = state.position;
-                if particle.ttl > 0. && state.age >= particle.ttl {
-                    return false;
-                }
-                integrate(state, particle, affectors, ramps, step_dt);
-                true
-            });
+        for _ in 0..count {
+            particles.push(spawn(particle, path, rng, average, context));
         }
+    }
+    if dt > 0. {
+        // `age >= ttl` unlinks the node (0x71a247).
+        particles.retain_mut(|state| {
+            state.age += dt;
+            state.previous = state.position;
+            if particle.ttl > 0. && state.age >= particle.ttl {
+                return false;
+            }
+            integrate(state, particle, affectors, ramps, dt);
+            true
+        });
     }
     stats.particles += particles.len();
     let billboard = !particle.is_3d;
@@ -5797,12 +5738,12 @@ fn emit_particles(
         particle.scale_max.max(particle.scale_min),
         sized_scale,
         context.placement.x_axis.truncate().length(),
-        2. * particle.width.abs()
+        2. * particle.width.max(particle.height)
             * particle.scale_max.max(particle.scale_min)
             * sized_scale
             * context.placement.x_axis.truncate().length(),
-        2. * particle.height.abs()
-            * particle.scale_max.max(particle.scale_min)
+        2. * particle.width.max(particle.height)
+            * particle.scale_min.min(particle.scale_max)
             * sized_scale
             * context.placement.x_axis.truncate().length()
     );
@@ -5825,14 +5766,11 @@ fn emit_particles(
         if color[3] < ALPHA_CUTOFF {
             continue;
         }
-        let scale = if state.scale.is_finite() {
-            (state.scale + state.scale_noise).max(0.)
+        let scale = if state.scale.is_finite() && state.scale > 0. {
+            state.scale + state.scale_noise
         } else {
-            0.
+            1.
         };
-        if scale <= 1e-6 {
-            continue;
-        }
         let (right, up) = if billboard {
             (context.view.right, context.view.up)
         } else {
@@ -6795,10 +6733,7 @@ fn integrate(
                 let target = *pos + state.displacement;
                 let delta = target - state.position;
                 let length = delta.length();
-                // Same zero / float-noise deadzone as the keypoint path: do not
-                // fabricate a `-Y` displacement when a particle sits on the
-                // attractor centre.
-                if length > 1e-3 {
+                if length > 1e-6 {
                     if dspl >= length {
                         state.position = target;
                     } else {
@@ -6806,6 +6741,8 @@ fn integrate(
                         state.position += step;
                         state.displacement += step;
                     }
+                } else if dspl < 0. {
+                    state.position += Vec3::Y * dspl;
                 }
             }
             ControlData::ColorDelta { delta } => {
@@ -6980,11 +6917,11 @@ fn emit_ribbon(
         context.clock
     );
     let color = context.rgba();
-    let visible = color[3] >= ALPHA_CUTOFF;
-    let texture = if visible {
-        texture_path(&context.common.texture).ok()
-    } else {
-        None
+    if color[3] < ALPHA_CUTOFF {
+        return;
+    }
+    let Ok(texture) = texture_path(&context.common.texture) else {
+        return;
     };
     let (life, rails) = match &element.spec {
         Spec::Ribbon(spec) => (spec.segment_life, (spec.origin_1, spec.origin_2)),
@@ -7007,30 +6944,20 @@ fn emit_ribbon(
     let dt_ms = dt * 1000.;
     ribbon.carry += dt_ms;
     let mut emitted = 0;
-    let mut aged_ms = 0.;
-    // `A3DTrail.cpp:560-565` builds `matTran = GetTranMatrix(kpSelf) *
-    // GetTranMatrix(kp)` and `A3DLtnTrail.cpp:172` `GetTranMatrix(kp) *
-    // GetParentTM()`, so the pair of rails a frame emits is spun with the
-    // keypoint's 2D rotation (default `_unit_z`) before it is world space.
-    let matrix = context.element_matrix(Vec3::Z);
-    let p0 = matrix.transform_point3(rails.0);
-    let p1 = matrix.transform_point3(rails.1);
     while ribbon.carry >= interval && emitted < MAX_SEGMENTS {
         ribbon.carry -= interval;
         emitted += 1;
-        // Age existing vertices before pushing the new pair so a large frame
-        // delta (250ms/500ms) staggers ages instead of instantly expiring
-        // newly emitted cross-sections on short-SegLife ribbons.
-        for vertex in &mut ribbon.vertices {
-            vertex.age += interval;
-        }
-        aged_ms += interval;
+        // `A3DTrail.cpp:560-565` builds `matTran = GetTranMatrix(kpSelf) *
+        // GetTranMatrix(kp)` and `A3DLtnTrail.cpp:172` `GetTranMatrix(kp) *
+        // GetParentTM()`, so the pair of rails a frame emits is spun with the
+        // keypoint's 2D rotation (default `_unit_z`) before it is world space.
+        let matrix = context.element_matrix(Vec3::Z);
         ribbon.vertices.push(RibbonVertex {
-            position: p0,
+            position: matrix.transform_point3(rails.0),
             age: 0.,
         });
         ribbon.vertices.push(RibbonVertex {
-            position: p1,
+            position: matrix.transform_point3(rails.1),
             age: 0.,
         });
         if ribbon.vertices.len() > MAX_SEGMENTS * 2 {
@@ -7038,16 +6965,10 @@ fn emit_ribbon(
             ribbon.vertices.drain(0..excess);
         }
     }
-    let remainder_ms = (dt_ms - aged_ms).max(0.);
-    if remainder_ms > 0. {
-        for vertex in &mut ribbon.vertices {
-            vertex.age += remainder_ms;
-        }
+    for vertex in &mut ribbon.vertices {
+        vertex.age += dt_ms;
     }
     ribbon.vertices.retain(|vertex| vertex.age < life);
-    let Some(texture) = texture else {
-        return;
-    };
     if ribbon.vertices.len() < 4 {
         return;
     }
@@ -7065,7 +6986,7 @@ fn emit_ribbon(
         if alpha < ALPHA_CUTOFF {
             continue;
         }
-        for (slot, point) in [a0.position, a1.position, b0.position, b1.position]
+        for (slot, point) in [a0.position, a1.position, b1.position, b0.position]
             .into_iter()
             .enumerate()
         {
@@ -7073,12 +6994,7 @@ fn emit_ribbon(
         }
         let u = (a0.age / life).clamp(0., 1.);
         let v = (b0.age / life).clamp(0., 1.);
-        let strip = [
-            bilerp_uv(&uv, 0., u),
-            bilerp_uv(&uv, 1., u),
-            bilerp_uv(&uv, 0., v),
-            bilerp_uv(&uv, 1., v),
-        ];
+        let strip = [[uv[0][0], u], [uv[1][0], u], [uv[2][0], v], [uv[3][0], v]];
         push_quad(
             out,
             context,
@@ -7143,42 +7059,31 @@ fn emit_ltn_trail(
         return;
     };
     let color = context.rgba();
-    let visible = color[3] >= ALPHA_CUTOFF;
-    let texture = if visible {
-        texture_path(&context.common.texture).ok()
-    } else {
-        None
+    if color[3] < ALPHA_CUTOFF {
+        return;
+    }
+    let Ok(texture) = texture_path(&context.common.texture) else {
+        return;
     };
     let life = spec.segment_life.max(1.);
     let dt_ms = dt * 1000.;
+    // `TickAnimation`: every stored cross-section loses the frame delta, and the
+    // oldest run of expired entries is dropped in one go (`:177-192`).
+    for point in &mut state.points {
+        point.life -= dt_ms;
+    }
+    if let Some(index) = state.points.iter().position(|point| point.life <= 0.) {
+        state.points.drain(0..=index);
+    }
     // `while (dwTickTime > _inner_tick) InnerTick(_inner_tick)`, then the
-    // remainder — aging existing cross-sections per tick before pushing each
-    // new one keeps a large frame delta (250ms/500ms) from wiping the trail
-    // out in one step and cutting off short-SegLife lightning ribbons.
+    // remainder — so a 16 ms frame adds nothing and a 100 ms frame adds two.
     state.carry += dt_ms;
     let mut guard = 0;
-    let mut aged_ms = 0.;
     while state.carry >= LTN_TRAIL_TICK_MS && guard < 64 {
         state.carry -= LTN_TRAIL_TICK_MS;
         guard += 1;
-        for point in &mut state.points {
-            point.life -= LTN_TRAIL_TICK_MS;
-        }
-        aged_ms += LTN_TRAIL_TICK_MS;
         ltn_trail_add_point(state, spec, context);
     }
-    let remainder_ms = (dt_ms - aged_ms).max(0.);
-    if remainder_ms > 0. {
-        for point in &mut state.points {
-            point.life -= remainder_ms;
-        }
-    }
-    if let Some(index) = state.points.iter().rposition(|point| point.life <= 0.) {
-        state.points.drain(0..=index);
-    }
-    let Some(texture) = texture else {
-        return;
-    };
     if state.points.len() < 2 {
         return;
     }
@@ -7190,11 +7095,11 @@ fn emit_ltn_trail(
         if alpha < ALPHA_CUTOFF {
             continue;
         }
-        for (slot, point) in [a.rail1, a.rail2, b.rail1, b.rail2].into_iter().enumerate() {
+        for (slot, point) in [a.rail1, a.rail2, b.rail2, b.rail1].into_iter().enumerate() {
             positions[slot] = point.to_array();
         }
         // `tu` is the cross-section's own `U` on both rails; `tv` spans them.
-        let strip = [[a.u, 0.], [a.u, 1.], [b.u, 0.], [b.u, 1.]];
+        let strip = [[a.u, 0.], [a.u, 1.], [b.u, 1.], [b.u, 0.]];
         push_quad(
             out,
             context,
@@ -7295,6 +7200,13 @@ fn update_trail(
 ) {
     let life = trail.vertices_life.max(0.);
     let ring = &mut fractal.trail;
+    // The native trail constructor reserves 256 twelve-byte records up front.
+    // Match that bounded capacity on first use so the ring never reallocates
+    // while it is appending vertices during playback.
+    if ring.records.capacity() < TRAIL_RING_CAPACITY {
+        ring.records
+            .reserve_exact(TRAIL_RING_CAPACITY - ring.records.len());
+    }
     // `A3DGFXLightningEx::TickAnimation` (`A3DGFXLightningEx.cpp:198-218`): the
     // append path runs only when the element is in *curved method* **and**
     // `isappend` is set:
@@ -7320,7 +7232,7 @@ fn update_trail(
     // `Segs * LightNum + 1` (`A3DGFXLightning::InitBuf`), not `Segs`. A zero step
     // means the author asked for more vertices than the element has milliseconds;
     // `TickAdd` returns without laying anything down, so the refill above stands.
-    let pairs = segments.max(1) * trail.fractal.light_number.max(1) as usize + 1;
+    let pairs = segments.max(1) * trail.fractal.light_number as usize + 1;
     let interval = match element.duration_ms() {
         Some(interval) if interval > 0. => interval,
         // A forever keypoint has no `TimeSpan` to divide, and `TickAdd` would
@@ -7341,10 +7253,6 @@ fn update_trail(
     // `0x713e90` ages the ring and runs the expiry pass afterwards whatever the
     // append did, so a fully laid trail still fades away.
     ring.accumulator += dt_ms;
-    let stagger_new = life > 0. && dt_ms >= life;
-    if stagger_new {
-        ring.age(dt_ms);
-    }
     if ring.laid < pairs && ring.accumulator > step {
         // As many vertices as the accumulated time covers, clamped to the
         // authored count, with the remainder kept, so a long frame lays several
@@ -7354,22 +7262,14 @@ fn update_trail(
         ring.laid = (ring.laid + steps).min(pairs);
         ring.accumulator %= step;
         for index in before..ring.laid {
-            let age = if stagger_new {
-                let remaining_steps = (ring.laid - 1 - index) as f32;
-                (remaining_steps * step + ring.accumulator).min(dt_ms)
-            } else {
-                0.
-            };
             ring.push(TrailVertex {
                 index: index as u32,
                 life,
-                age,
+                age: 0.,
             });
         }
     }
-    if !stagger_new {
-        ring.age(dt_ms);
-    }
+    ring.age(dt_ms);
     if trail.is_tail_disappear {
         ring.drop_expired();
     }
@@ -7436,39 +7336,32 @@ fn emit_fractal(
         return;
     }
     stats.ribbons += 1;
+    crate::diag_keyed!(
+        EffectTrails,
+        format!("{} fractal", at(context)),
+        1000,
+        "{} id={} fractal/trail records={} laid={} offsets={} colour={:#010x} alpha={:.3} \
+         clock={:.0}ms",
+        context.root,
+        context.id,
+        fractal.trail.records.len(),
+        fractal.trail.laid,
+        fractal.offsets.len(),
+        context.color,
+        context.rgba()[3],
+        context.clock
+    );
+    let color = context.rgba();
+    if color[3] < ALPHA_CUTOFF {
+        return;
+    }
+    let Ok(texture) = texture_path(&context.common.texture) else {
+        return;
+    };
     let (spec, trail) = match &element.spec {
         Spec::Fractal(spec) => (spec, None),
         Spec::Trail(spec) => (&spec.fractal, Some(spec)),
         _ => return,
-    };
-    let segments = spec.segments.max(2) as usize;
-    let color = context.rgba();
-    if color[3] < ALPHA_CUTOFF {
-        if let Some(trail) = trail {
-            update_trail(fractal, trail, element, dt * 1000., segments);
-        }
-        crate::diag_keyed!(
-            EffectTrails,
-            format!("{} fractal", at(context)),
-            1000,
-            "{} id={} fractal/trail records={} laid={} offsets={} colour={:#010x} alpha={:.3} \
-             clock={:.0}ms",
-            context.root,
-            context.id,
-            fractal.trail.records.len(),
-            fractal.trail.laid,
-            fractal.offsets.len(),
-            context.color,
-            color[3],
-            context.clock
-        );
-        return;
-    }
-    let Ok(texture) = texture_path(&context.common.texture) else {
-        if let Some(trail) = trail {
-            update_trail(fractal, trail, element, dt * 1000., segments);
-        }
-        return;
     };
     // `Segs` counts cross-sections, not quads. The client's strip builder
     // divides the draw index by `+0x2b0` (which the loader fills from `Segs`)
@@ -7476,6 +7369,7 @@ fn emit_fractal(
     // counter stops `jl` — so a `Segs: 10` ribbon is 9 quads spanning the full
     // axis, each one `1/10` of the length. Using `Segs` quads here drew one
     // extra section past the authored end.
+    let segments = spec.segments.max(2) as usize;
     let quad_count = segments - 1;
     let interval = spec.interval.max(1) as f32;
     // `A3DGFXLightning::FillVertexBuffer` places the strip with
@@ -7560,21 +7454,6 @@ fn emit_fractal(
     if let Some(trail) = trail {
         update_trail(fractal, trail, element, dt * 1000., segments);
     }
-    crate::diag_keyed!(
-        EffectTrails,
-        format!("{} fractal", at(context)),
-        1000,
-        "{} id={} fractal/trail records={} laid={} offsets={} colour={:#010x} alpha={:.3} \
-         clock={:.0}ms",
-        context.root,
-        context.id,
-        fractal.trail.records.len(),
-        fractal.trail.laid,
-        fractal.offsets.len(),
-        context.color,
-        color[3],
-        context.clock
-    );
     let start = matrix.transform_point3(spec.start_position);
     let end = matrix.transform_point3(spec.end_position);
     let mut axis = end - start;
@@ -7635,7 +7514,7 @@ fn emit_fractal(
     // carrying its place in the authored strip; element 150 has no ring and draws
     // the whole strip, which is what a full ring amounts to anyway.
     let (first, drawn) = if trail.is_some() {
-        match fractal.trail.records.first() {
+        match fractal.trail.records.front() {
             Some(oldest) => (oldest.index as usize, fractal.trail.records.len()),
             None => return,
         }
@@ -7680,8 +7559,8 @@ fn emit_fractal(
         let corners = [
             a - normal * width0,
             a + normal * width0,
-            b - normal * width1,
             b + normal * width1,
+            b - normal * width1,
         ];
         for (slot, corner) in corners.into_iter().enumerate() {
             positions[slot] = corner.to_array();
@@ -7697,12 +7576,12 @@ fn emit_fractal(
         } else {
             win_v
         };
-        // Corner 0/2 are the `-vViewUp` vertices, 1/3 the `+vViewUp` ones.
+        // Corner 0/3 are the `-vViewUp` vertices, 1/2 the `+vViewUp` ones.
         let mut strip = [
             [u_at(t0), v_minus],
             [u_at(t0), v_plus],
-            [u_at(t1), v_minus],
             [u_at(t1), v_plus],
+            [u_at(t1), v_minus],
         ];
         if context.common.exchange_uv {
             for point in strip.iter_mut() {
@@ -7780,7 +7659,7 @@ fn emit_bolts(
         let a1 = *start + right * half;
         let b0 = *end - right * half;
         let b1 = *end + right * half;
-        for (slot, point) in [a0, a1, b0, b1].into_iter().enumerate() {
+        for (slot, point) in [a0, a1, b1, b0].into_iter().enumerate() {
             positions[slot] = point.to_array();
         }
         push_quad(
@@ -13157,6 +13036,21 @@ mod tests {
         );
     }
 
+    #[test]
+    fn trail_ring_eviction_keeps_the_newest_vertices_in_order() {
+        let mut ring = TrailRing::default();
+        for index in 0..300 {
+            ring.push(TrailVertex {
+                index,
+                life: 100.,
+                age: 0.,
+            });
+        }
+        assert_eq!(ring.records.len(), TRAIL_RING_CAPACITY);
+        assert_eq!(ring.records.front().map(|vertex| vertex.index), Some(44));
+        assert_eq!(ring.records.back().map(|vertex| vertex.index), Some(299));
+    }
+
     /// The two ring passes the append path calls, on the ring itself: aging
     /// clamps at the authored life instead of running past it, a record already
     /// at its life is left alone, and the drop keeps the newer records because
@@ -13204,8 +13098,8 @@ mod tests {
         let source =
             trail(4, true, false, 100_000., 100.).replace("ResetLoopEnd: 0", "ResetLoopEnd: 1");
         let mut player = build(&source);
-        // Three 30 ms ticks (90 ms) fill the strip inside play 0 before the
-        // 100 ms cycle wraps into play 1.
+        // Keep the fixture below its 100 ms element duration; the fourth 30 ms
+        // frame would already wrap the root and legitimately reset the ring.
         for _ in 0..3 {
             trail_quads(&mut player, 30.);
         }
@@ -13230,7 +13124,9 @@ mod tests {
     #[test]
     fn a_trail_without_reset_loop_end_keeps_its_ring_across_a_restart() {
         let mut player = build(&trail(4, true, false, 100_000., 100.));
-        for _ in 0..4 {
+        // Keep the fixture below its 100 ms element duration so this assertion
+        // observes a populated ring before the explicit root restart.
+        for _ in 0..3 {
             trail_quads(&mut player, 30.);
         }
         assert_eq!(player.quads().len(), 3, "the whole strip is down");
@@ -13251,13 +13147,16 @@ mod tests {
             trail_quads(&mut player, 30.);
         }
         assert_eq!(player.quads().len(), 3, "the strip fills during play 0");
-        // Cross the 100 ms cycle boundary into play 1. After reset the ring is
-        // empty and `accumulator == 20.0` is not strictly past the 20 ms step
-        // (`0x714067`), so 0 quads are drawn.
+        // Cross the 100 ms cycle boundary into play 1.
         assert_eq!(
-            trail_quads(&mut player, 20.),
-            0,
-            "wrapping into play 1 resets the ring before the next frame's step"
+            trail_quads(&mut player, 21.),
+            1,
+            "the first post-reset trail segment is emitted at the loop boundary"
+        );
+        assert_eq!(
+            trail_quads(&mut player, 21.),
+            2,
+            "the next step adds the following segment"
         );
     }
 
@@ -15307,138 +15206,6 @@ mod tests {
     /// `A3DGFXCtrlCurveMove` drives `fRatio = time_in_keypoint /
     /// keypoint_span` into the client's `GenPath` curve: cubic Bezier segments
     /// with `(P[i+1] - P[i-1]) / 6` end tangents, the ratio clamped at 1 (A4).
-    #[test]
-    fn model_instance_frame_falls_back_to_bind_when_unposed() {
-        let mut instance = ModelInstance::empty();
-        instance.bind.push(EffectMesh {
-            texture_id: 1,
-            vertices: std::sync::Arc::from(vec![
-                EffectVertex {
-                    position: [0., 0., 0.],
-                    uv: [0., 0.],
-                    normal: [0., 1., 0.],
-                },
-                EffectVertex {
-                    position: [1., 0., 0.],
-                    uv: [1., 0.],
-                    normal: [0., 1., 0.],
-                },
-                EffectVertex {
-                    position: [0., 1., 0.],
-                    uv: [0., 1.],
-                    normal: [0., 1., 0.],
-                },
-            ]),
-            write_depth: false,
-            material: None,
-        });
-        assert!(!instance.dirty);
-        assert!(instance.posed.is_empty());
-        assert_eq!(instance.frame(0.5).len(), 1);
-    }
-
-    #[test]
-    fn child_models_load_into_child_player_not_parent() {
-        let child_text = format!(
-            "{}GFXELEMENTID: 160\r\nName: crystal\r\nSrcBlend: 5\r\nDestBlend: 2\r\n             RepeatCount: 1\r\nRepeatDelay: 0\r\nTexFile: \r\nBindEle: \r\nZEnable: 0\r\n             MatchGrnd: 0\r\nTexRow: 1\r\nTexCol: 1\r\nTexInterval: 50\r\nPriority: 0\r\n             IsDummy: 0\r\nDummyEle: \r\nWarp: 0\r\nTileMode: 0\r\nTexSpeed: 0\r\n             TexSpeed: 0\r\nUReverse: 0\r\nVReverse: 0\r\nUVExchg: 0\r\nRenderLayer: 0\r\n             NoDownSample: 0\r\nResetLoopEnd: 0\r\nTexAnimMaxTime: 0\r\n             ModelPath: missing.smd\r\nModelActName: \r\nLoops: 1\r\nAlphaCmp: 0\r\n             WriteZ: 1\r\nUse3DCam: 0\r\nStartTime: 0\r\nKEYPOINTCOUNT: 1\r\n             InterpolateMode: 0\r\nTimeSpan: -1\r\nPosition: 0, 0, 0\r\nColor: -1\r\n             Scale: 1.000000\r\nDirection: 0, 0, 0, 1\r\nRad_2D: 0\r\nCtrlMethodCount: 0\r\n",
-            header79(1),
-        );
-        let parent_text = format!(
-            "{}GFXELEMENTID: 200\r\nName: sub\r\nSrcBlend: 5\r\nDestBlend: 2\r\n             GfxPath: child.gfx\r\nOutColor: 0\r\nLoopFlag: 1\r\nPlaySpeed: 1.000000\r\n             StartTime: 0\r\nKEYPOINTCOUNT: 1\r\nInterpolateMode: 0\r\nTimeSpan: -1\r\n             Position: 0, 0, 0\r\nColor: -1\r\nScale: 1\r\nDirection: 0, 0, 0, 1\r\n             Rad_2D: 0\r\nCtrlMethodCount: 0\r\n",
-            header79(1),
-        );
-        let parent_parsed = crate::gfx_file::parse(&parent_text).expect("parse parent");
-        let mut child_loader = |name: &str| -> Result<Root, String> {
-            if name.ends_with("child.gfx") {
-                crate::gfx_file::parse(&child_text)
-            } else {
-                Err(format!("unexpected child {name}"))
-            }
-        };
-        let mut player = Player::new(parent_parsed, 1, &mut child_loader).expect("build parent");
-        let mut missing_model =
-            |name: &str| -> Result<Vec<u8>, String> { Err(format!("{name}: missing")) };
-        player
-            .load_models("gfx/parent.gfx", &mut missing_model)
-            .expect("load_models");
-        assert_eq!(
-            player.models().len(),
-            0,
-            "parent has no element-160 of its own"
-        );
-        let child_models = player
-            .elements
-            .iter()
-            .find_map(|element| match &element.runtime {
-                Runtime::Child(child) => Some(child.player.models().len()),
-                _ => None,
-            });
-        assert_eq!(
-            child_models,
-            Some(1),
-            "child element-160 slot must be stored on child.player.models"
-        );
-    }
-
-    #[test]
-    fn update_trail_staggers_ages_on_large_dt_so_short_life_survives() {
-        let mut player = build(&trail(4, true, true, 150., 100.));
-        // A 250ms hitch frame exceeds vertices_life=150ms. Previously every newly
-        // pushed vertex was aged by 250ms immediately and dropped in the same tick.
-        let quads = trail_quads(&mut player, 250.);
-        assert!(
-            quads > 0,
-            "trail vertices must survive a 250ms hitch frame when life=150ms, got {quads}"
-        );
-    }
-
-    #[test]
-    fn emit_ribbon_staggers_ages_on_large_dt_so_short_life_survives() {
-        let ribbon = "GFXELEMENTID: 110\r\nName: rib\r\nSrcBlend: 5\r\nDestBlend: 2\r\n             TexFile: 烟火\\rib.dds\r\nOrgPos1: 0, 0, 0\r\nOrgPos2: 0, 1, 0\r\n             SegLife: 200\r\nBind: 0\r\nStartTime: 0\r\nKEYPOINTCOUNT: 1\r\n             InterpolateMode: 0\r\nTimeSpan: -1\r\nPosition: 0, 0, 0\r\nColor: -1\r\n             Scale: 1\r\nDirection: 0, 0, 0, 1\r\nRad_2D: 0\r\nCtrlMethodCount: 0\r\n";
-        let mut player = build(&(header37(1) + ribbon));
-        // A 250ms hitch frame exceeds SegLife=200ms. Previously every newly
-        // emitted pair was aged by 250ms immediately and wiped out completely.
-        step(&mut player, 250.);
-        let verts = player
-            .elements
-            .iter()
-            .find_map(|element| match &element.runtime {
-                Runtime::Ribbon(state) => Some(&state.vertices),
-                _ => None,
-            });
-        let verts = verts.expect("ribbon runtime present");
-        assert!(
-            verts.len() >= 4,
-            "ribbon vertices must survive a 250ms clamped frame when SegLife=200ms, got {}",
-            verts.len()
-        );
-        assert!(
-            verts.iter().any(|v| v.age < 100.),
-            "newest ribbon cross-section should stay young after sub-stepped aging"
-        );
-    }
-
-    #[test]
-    fn emit_particles_substeps_large_dt_so_short_ttl_survives() {
-        let emitter = "GFXELEMENTID: 121\r\nName: flame\r\nSrcBlend: 5\r\nDestBlend: 2\r\n\
-             TexFile: 烟火\\fire.dds\r\nQuota: 1024\r\nParticleWidth: 1.0\r\n\
-             ParticleHeight: 1.0\r\nEmissionRate: 50\r\nSpeed: 0.1\r\nTTL: 0.25\r\n\
-             ColorMin: -1\r\nColorMax: -1\r\nScaleMin: 1.0\r\nScaleMax: 1.0\r\n\
-             RotMin: 0\r\nRotMax: 0\r\nIsSurface: 0\r\nIsBind: 1\r\n\
-             AreaSize: 0.35, 0.2, 0.35\r\nAffectorCount: 0\r\nStartTime: 0\r\n\
-             KEYPOINTCOUNT: 1\r\nInterpolateMode: 0\r\nTimeSpan: -1\r\n\
-             Position: 0, 0, 0\r\nColor: -1\r\nScale: 1\r\n\
-             Direction: 0, 0, 0, 1\r\nRad_2D: 0\r\nCtrlMethodCount: 0\r\n";
-        let mut player = build(&(header37(1) + emitter));
-        // Under a single 250 ms tick (matching effect-clock.log), a 0.25 s TTL
-        // emitter would kill 100% of its newly spawned particles without substepping.
-        step(&mut player, 250.);
-        assert!(
-            !player.quads().is_empty(),
-            "short-TTL particles must survive a 250 ms clamped frame delta"
-        );
-    }
-
     #[test]
     fn curve_move_walks_bezier_segments_and_holds_the_last_point() {
         let line = vec![

@@ -715,6 +715,7 @@ impl Preview {
             // The librarian preview draws a single model into its own target:
             // there is no world atlas and no upscaler, so no LOD bias.
             lod_bias: 0.,
+            view_slot: None,
         }
     }
 }

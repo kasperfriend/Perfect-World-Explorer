@@ -297,6 +297,7 @@ const TAA_SHADER: &str = r#"
 struct TaaParams {
     inv_vp: mat4x4<f32>,
     prev_vp: mat4x4<f32>,
+    clip_to_prev: mat4x4<f32>,
     render_size: vec2<f32>,
     output_size: vec2<f32>,
     history_valid: u32,
@@ -443,8 +444,9 @@ fn catmull_rom_weights(t: f32) -> vec4<f32> {
             previous_clip = params.prev_vp * vec4<f32>(dir, 0.0);
             expected_previous_depth = 0.0;
         } else {
-            let world = params.inv_vp * vec4<f32>(ndc_xy, depth, 1.0);
-            previous_clip = params.prev_vp * world;
+            // f64-precomputed clip-to-previous delta: a still camera gives exact
+            // zero reprojection instead of f32 cancellation noise.
+            previous_clip = params.clip_to_prev * vec4<f32>(ndc_xy, depth, 1.0);
         }
         if abs(previous_clip.w) > 1e-8 {
             let previous_ndc = previous_clip.xy / previous_clip.w;
@@ -713,6 +715,7 @@ fn taa_camera_discontinuity(previous: glam::Mat4, current: glam::Mat4) -> bool {
 struct TaaParams {
     inv_vp: [[f32; 4]; 4],
     prev_vp: [[f32; 4]; 4],
+    clip_to_prev: [[f32; 4]; 4],
     render_size: [f32; 2],
     output_size: [f32; 2],
     history_valid: u32,
@@ -1277,6 +1280,8 @@ impl RenderScale {
         let params = TaaParams {
             inv_vp: current_vp.inverse().to_cols_array_2d(),
             prev_vp: previous_vp.to_cols_array_2d(),
+            clip_to_prev: crate::reprojection::clip_to_prev_clip(current_vp, previous_vp)
+                .to_cols_array_2d(),
             render_size: [self.input_extent.0 as f32, self.input_extent.1 as f32],
             output_size: [self.output_extent.0 as f32, self.output_extent.1 as f32],
             history_valid: u32::from(self.taa_history_valid),
@@ -2065,14 +2070,15 @@ mod tests {
 
     #[test]
     fn taa_uniform_layout_has_no_projection_jitter_path() {
-        assert_eq!(std::mem::size_of::<TaaParams>(), 176);
-        assert_eq!(std::mem::offset_of!(TaaParams, render_size), 128);
-        assert_eq!(std::mem::offset_of!(TaaParams, output_size), 136);
-        assert_eq!(std::mem::offset_of!(TaaParams, history_valid), 144);
-        assert_eq!(std::mem::offset_of!(TaaParams, clipping_mode), 148);
-        assert_eq!(std::mem::offset_of!(TaaParams, history_weight), 152);
-        assert_eq!(std::mem::offset_of!(TaaParams, history_filter), 156);
-        assert_eq!(std::mem::offset_of!(TaaParams, tail_pad), 160);
+        assert_eq!(std::mem::size_of::<TaaParams>(), 240);
+        assert_eq!(std::mem::offset_of!(TaaParams, clip_to_prev), 128);
+        assert_eq!(std::mem::offset_of!(TaaParams, render_size), 192);
+        assert_eq!(std::mem::offset_of!(TaaParams, output_size), 200);
+        assert_eq!(std::mem::offset_of!(TaaParams, history_valid), 208);
+        assert_eq!(std::mem::offset_of!(TaaParams, clipping_mode), 212);
+        assert_eq!(std::mem::offset_of!(TaaParams, history_weight), 216);
+        assert_eq!(std::mem::offset_of!(TaaParams, history_filter), 220);
+        assert_eq!(std::mem::offset_of!(TaaParams, tail_pad), 224);
         assert!(!TAA_SHADER.contains("jitter_delta"));
         assert!(!TAA_SHADER.contains("taa_jitter"));
     }

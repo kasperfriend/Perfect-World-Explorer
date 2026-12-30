@@ -190,6 +190,8 @@ pub fn driver_store_has_nvngx() -> bool {
 
 pub struct DlssRrInputs<'a> {
     pub grid_colour: &'a wgpu::TextureView,
+    /// Grid-resolution raster G-buffer position; `.w` is camera distance.
+    pub grid_position: &'a wgpu::TextureView,
     pub grid_reflection: &'a wgpu::TextureView,
     pub grid_normals: &'a wgpu::TextureView,
     pub grid_albedo: &'a wgpu::TextureView,
@@ -204,9 +206,12 @@ pub struct DlssRrInputs<'a> {
     pub far: f32,
     pub motion: &'a wgpu::TextureView,
     pub motion_coverage: &'a wgpu::TextureView,
-    /// Pre-multiplied `prev_unjittered_vp * current_unjittered_vp.inverse()` for
-    /// exact full-screen camera motion vectors in DLSS RR.
+    /// f64-precomputed `prev_unjittered_vp * current_unjittered_vp.inverse()`
+    /// for exact full-screen camera motion vectors in DLSS RR. A still camera
+    /// gives the exact identity matrix (zero motion).
     pub prev_vp_inv_vp: [[f32; 4]; 4],
+    pub prev_unjittered_vp: [[f32; 4]; 4],
+    pub inv_unjittered_vp: [[f32; 4]; 4],
     pub history_valid: bool,
     pub jitter: (f32, f32),
     pub reset: bool,
@@ -226,9 +231,13 @@ const PREP_SHADER: &str = r#"
 struct PrepUniform {
     // x: layered mode, y: scene gain, z: history-valid, w: camera far in world units.
     flags: vec4<f32>,
-    // x: water reflections are actually traced this frame.
+    // x: water reflections are traced, yz: current raster jitter in render pixels.
     guide_flags: vec4<f32>,
     prev_vp_inv_vp: mat4x4<f32>,
+    // Sky reprojection uses a rotation-only world-space direction (w = 0),
+    // not a finite far-plane point that inherits camera translation.
+    prev_unjittered_vp: mat4x4<f32>,
+    inv_unjittered_vp: mat4x4<f32>,
     // Inverse projection converts reversed hardware depth to positive
     // view-space distance, the linear-depth convention used by the RR sample.
     inv_view_to_clip: mat4x4<f32>,
@@ -236,6 +245,7 @@ struct PrepUniform {
 @group(0) @binding(7) var<uniform> prep_u: PrepUniform;
 @group(0) @binding(8) var src_object_mv: texture_2d<f32>;
 @group(0) @binding(9) var src_object_coverage: texture_2d<f32>;
+@group(0) @binding(10) var src_grid_position: texture_2d<f32>;
 
 struct VOut {
     @builtin(position) pos: vec4<f32>,
@@ -257,16 +267,6 @@ fn vs(@builtin(vertex_index) idx: u32) -> VOut {
     return out;
 }
 
-struct FOut {
-    color: vec4<f32>,
-    depth: f32,
-    normals: vec4<f32>,
-    diffuse_albedo: vec4<f32>,
-    specular_albedo: vec4<f32>,
-    hit_distance: f32,
-    motion: vec4<f32>,
-};
-
 struct FOutPrimary {
     @location(0) color: vec4<f32>,
     @location(1) depth: f32,
@@ -280,10 +280,211 @@ struct FOutSecondary {
     @location(2) motion: vec4<f32>,
 };
 
-fn eval_prep(i: VOut) -> FOut {
+// Compute exact full-screen camera + object motion vectors for BOTH sky/clouds
+// (`d <= 1e-6`) and world geometry so DLSS RR never ghosts rotating clouds or
+// smears buildings during camera motion / upscaler jitter.
+fn pixel_motion(uv_c: vec2<f32>, d: f32, dcoord: vec2<i32>, input_dim: vec2<f32>) -> vec2<f32> {
+    let mv_scale = vec2<f32>(1.0, 1.0);
+    var mv_px = vec2<f32>(0.0);
+    let obj_mv = textureLoad(src_object_mv, dcoord, 0);
+    let obj_coverage = textureLoad(src_object_coverage, dcoord, 0).x;
+    if (obj_coverage > 0.5) {
+        mv_px = obj_mv.xy * mv_scale;
+    } else if (prep_u.flags.z > 0.5) {
+        // Depth belongs to the jittered raster sample. Remove the projection
+        // jitter before using the unjittered camera matrices and emitting the
+        // unjittered motion vectors required when NGX MVJittered is not set.
+        let jitter_uv = prep_u.guide_flags.yz / input_dim;
+        let uv_unjittered = uv_c - jitter_uv;
+        let ndc = vec2<f32>(
+            uv_unjittered.x * 2.0 - 1.0,
+            1.0 - uv_unjittered.y * 2.0
+        );
+        if (d <= 1e-6) {
+            // Sky/cloud pixels are infinitely distant: unproject two points on
+            // the current view ray, divide by w, subtract to remove camera
+            // translation, then project that direction through the previous VP.
+            let p_far = prep_u.inv_unjittered_vp * vec4<f32>(ndc, 0.0, 1.0);
+            let p_near = prep_u.inv_unjittered_vp * vec4<f32>(ndc, 1.0, 1.0);
+            let far_w = max(abs(p_far.w), 1e-8) * sign(p_far.w);
+            let near_w = max(abs(p_near.w), 1e-8) * sign(p_near.w);
+            let direction = p_far.xyz / far_w - p_near.xyz / near_w;
+            let prev_clip = prep_u.prev_unjittered_vp * vec4<f32>(direction, 0.0);
+            if (abs(prev_clip.w) > 1e-5) {
+                let prev_ndc = prev_clip.xy / prev_clip.w;
+                let prev_uv = vec2<f32>(prev_ndc.x * 0.5 + 0.5, 0.5 - prev_ndc.y * 0.5);
+                mv_px = (prev_uv - uv_unjittered) * input_dim;
+            }
+        } else {
+            // Finite geometry uses the f64-precomputed unjittered clip delta.
+            let prev_clip = prep_u.prev_vp_inv_vp * vec4<f32>(ndc, d, 1.0);
+            if (abs(prev_clip.w) > 1e-5) {
+                let prev_ndc = prev_clip.xyz / prev_clip.w;
+                let prev_uv = vec2<f32>(prev_ndc.x * 0.5 + 0.5, 0.5 - prev_ndc.y * 0.5);
+                mv_px = (prev_uv - uv_unjittered) * input_dim;
+            }
+        }
+    }
+    return mv_px;
+}
+
+
+// Choose a ray-grid sample whose raster G-buffer depth agrees with the
+// full-resolution raster pixel. A fixed UV-to-grid lookup can pair a leaf
+// pixel with the terrain/sky behind it (or a terrain edge with its neighbour),
+// which gives DLSS RR contradictory colour, normal and albedo guides.
+// Search the immediate 3x3 footprint and reject the ray sample when none has
+// a sufficiently close camera-space distance. The caller then keeps the
+// untouched raster colour and supplies neutral material guides for that pixel.
+struct RrGridGuides {
+    colour: vec4<f32>,
+    reflection: vec4<f32>,
+    normal: vec4<f32>,
+    albedo: vec4<f32>,
+    valid: u32,
+};
+
+// Reconstruct the lower-resolution ray grid at the RR input pixel using the
+// same depth/normal-aware approach as the native compositor. Compare target
+// and grid positions against the candidate surface plane, not radial camera
+// distance: points on a sloped surface can have different radial distances.
+fn depth_aware_grid_guides(
+    uv: vec2<f32>,
+    target_position: vec3<f32>,
+    target_distance: f32,
+) -> RrGridGuides {
+    var result: RrGridGuides;
+    result.colour = vec4<f32>(0.0, 0.0, 0.0, 1.0);
+    result.reflection = vec4<f32>(0.0);
+    result.normal = vec4<f32>(0.0, 0.0, 1.0, 0.9);
+    result.albedo = vec4<f32>(0.5, 0.5, 0.5, 0.04);
+    result.valid = 0u;
+
+    let grid_dim_u = textureDimensions(src_grid_position);
+    let render_dim_u = textureDimensions(src_depth);
+    let grid_dim = vec2<i32>(grid_dim_u);
+    let grid_max = grid_dim - vec2<i32>(1);
+
+    // At native ray-grid resolution there is no upsample to perform. Keep
+    // exact texel correspondence instead of filtering neighbouring pixels.
+    if (grid_dim_u.x == render_dim_u.x && grid_dim_u.y == render_dim_u.y) {
+        let coord = clamp(vec2<i32>(uv * vec2<f32>(grid_dim_u)), vec2<i32>(0), grid_max);
+        if (textureLoad(src_grid_position, coord, 0).w > 0.0) {
+            result.colour = textureLoad(src_colour, coord, 0);
+            result.reflection = textureLoad(src_reflection, coord, 0);
+            result.normal = textureLoad(src_normals, coord, 0);
+            result.albedo = textureLoad(src_albedo, coord, 0);
+            result.valid = 1u;
+        }
+        return result;
+    }
+
+    // Match the compositor's pixel-centre convention before choosing the
+    // four ray-grid texels surrounding this full-resolution input pixel.
+    let grid_f = uv * vec2<f32>(grid_dim_u) - vec2<f32>(0.5);
+    let base_coord = clamp(vec2<i32>(floor(grid_f)), vec2<i32>(0), grid_max);
+    let tolerance = max(0.04, target_distance * 0.0015);
+
+    // Select the reference sample whose surface plane best contains the
+    // full-resolution raster position. Radial depth can differ along one plane.
+    var reference_coord = base_coord;
+    var best_plane_delta = 1e30;
+    for (var oy = 0; oy <= 1; oy = oy + 1) {
+        for (var ox = 0; ox <= 1; ox = ox + 1) {
+            let tap = clamp(base_coord + vec2<i32>(ox, oy), vec2<i32>(0), grid_max);
+            let candidate = textureLoad(src_grid_position, tap, 0);
+            let candidate_normal_raw = textureLoad(src_normals, tap, 0).xyz;
+            if (candidate.w > 0.0 && length(candidate_normal_raw) > 1e-4) {
+                let candidate_normal = normalize(candidate_normal_raw);
+                let plane_delta = abs(dot(target_position - candidate.xyz, candidate_normal));
+                if (plane_delta < best_plane_delta) {
+                    best_plane_delta = plane_delta;
+                    reference_coord = tap;
+                }
+            }
+        }
+    }
+    if (best_plane_delta > tolerance) {
+        return result;
+    }
+
+    let reference_raw_normal = textureLoad(src_normals, reference_coord, 0).xyz;
+    let reference_normal = select(
+        vec3<f32>(0.0, 1.0, 0.0),
+        normalize(reference_raw_normal),
+        length(reference_raw_normal) > 1e-4,
+    );
+    let inv_surface_scale = 1.0 / max(tolerance * 0.5, 0.02);
+    var colour_sum = vec4<f32>(0.0);
+    var reflection_sum = vec4<f32>(0.0);
+    var normal_sum = vec4<f32>(0.0);
+    var albedo_sum = vec4<f32>(0.0);
+    var weight_sum = 0.0;
+
+    for (var oy = 0; oy <= 1; oy = oy + 1) {
+        for (var ox = 0; ox <= 1; ox = ox + 1) {
+            let tap = clamp(base_coord + vec2<i32>(ox, oy), vec2<i32>(0), grid_max);
+            let candidate = textureLoad(src_grid_position, tap, 0);
+            if (candidate.w <= 0.0) {
+                continue;
+            }
+            let tap_normal_raw = textureLoad(src_normals, tap, 0);
+            if (length(tap_normal_raw.xyz) <= 1e-4) {
+                continue;
+            }
+            let tap_normal = normalize(tap_normal_raw.xyz);
+            let surface_delta = abs(dot(target_position - candidate.xyz, tap_normal));
+            if (surface_delta > tolerance) {
+                continue;
+            }
+            let ndot = max(dot(reference_normal, tap_normal), 0.0);
+            let spatial_delta = vec2<f32>(tap) - grid_f;
+            let w_spatial = exp(-0.5 * dot(spatial_delta, spatial_delta));
+            let w_surface = exp(-surface_delta * inv_surface_scale);
+            let w_normal = pow(ndot, 16.0);
+            let weight = w_spatial * w_surface * w_normal;
+            if (weight <= 1e-6) {
+                continue;
+            }
+            colour_sum = colour_sum + textureLoad(src_colour, tap, 0) * weight;
+            reflection_sum = reflection_sum + textureLoad(src_reflection, tap, 0) * weight;
+            normal_sum = normal_sum + tap_normal_raw * weight;
+            albedo_sum = albedo_sum + textureLoad(src_albedo, tap, 0) * weight;
+            weight_sum = weight_sum + weight;
+        }
+    }
+
+    if (weight_sum > 1e-5) {
+        result.colour = colour_sum / weight_sum;
+        result.reflection = reflection_sum / weight_sum;
+        let averaged_normal = normal_sum.xyz / weight_sum;
+        result.normal = vec4<f32>(
+            select(reference_normal, normalize(averaged_normal), length(averaged_normal) > 1e-4),
+            normal_sum.w / weight_sum,
+        );
+        result.albedo = albedo_sum / weight_sum;
+        result.valid = 1u;
+    } else {
+        // If all neighbours were rejected by the bilateral weights, retain the
+        // closest depth-compatible guide rather than inventing a cross-surface blend.
+        result.colour = textureLoad(src_colour, reference_coord, 0);
+        result.reflection = textureLoad(src_reflection, reference_coord, 0);
+        result.normal = textureLoad(src_normals, reference_coord, 0);
+        result.albedo = textureLoad(src_albedo, reference_coord, 0);
+        result.valid = 1u;
+    }
+    return result;
+}
+
+// Primary MRT pass: color, linear depth, normal/roughness and diffuse albedo.
+// Each pass evaluates only the inputs and outputs it actually writes instead of
+// computing the whole shared evaluation twice per pixel.
+@fragment
+fn fs_primary(i: VOut) -> FOutPrimary {
+    // DLSS RR runs at the render extent (input == output), not at the lower
+    // ray-grid extent: the color input carries the full-resolution raster plus
+    // a depth-matched ray-grid sample, and depth is in render pixels.
     let depth_dim = vec2<f32>(textureDimensions(src_depth));
-    let input_dim = vec2<f32>(textureDimensions(src_colour));
-    let mv_scale = input_dim / depth_dim;
     let dcoord = vec2<i32>(clamp(i.uv * depth_dim, vec2<f32>(0.0), depth_dim - vec2<f32>(1.0)));
     let d = textureLoad(src_depth, dcoord, 0);
 
@@ -291,29 +492,9 @@ fn eval_prep(i: VOut) -> FOut {
     let rcoord = vec2<i32>(clamp(i.uv * rdim, vec2<f32>(0.0), rdim - vec2<f32>(1.0)));
     let raster_rgb = textureLoad(src_raster, rcoord, 0).rgb;
 
-    // Compute exact full-screen camera + object motion vectors for BOTH sky/clouds
-    // (`d <= 1e-6`) and world geometry so DLSS RR never ghosts rotating clouds or
-    // smears buildings during camera motion / upscaler jitter.
-    var mv_px = vec2<f32>(0.0);
-    let obj_mv = textureLoad(src_object_mv, dcoord, 0);
-    let obj_coverage = textureLoad(src_object_coverage, dcoord, 0).x;
-    if (obj_coverage > 0.5) {
-        mv_px = obj_mv.xy * mv_scale;
-    } else if (prep_u.flags.z > 0.5) {
-        let uv_c = (vec2<f32>(dcoord) + vec2<f32>(0.5)) / depth_dim;
-        let ndc = vec2<f32>(uv_c.x * 2.0 - 1.0, 1.0 - uv_c.y * 2.0);
-        let z_reproj = select(d, 0.0, d <= 1e-6);
-        let prev_clip = prep_u.prev_vp_inv_vp * vec4<f32>(ndc, z_reproj, 1.0);
-        if (abs(prev_clip.w) > 1e-5) {
-            let prev_ndc = prev_clip.xyz / prev_clip.w;
-            let prev_uv = vec2<f32>(prev_ndc.x * 0.5 + 0.5, 0.5 - prev_ndc.y * 0.5);
-            mv_px = (prev_uv - uv_c) * input_dim;
-        }
-    }
-
-    // Sky pixels pass through 100% untouched (with exact sky-dome motion vectors)
-    // so clouds never ghost and rooftop GI never bleeds onto sky in DLSS RR.
-    var out: FOut;
+    // Sky pixels pass through 100% untouched so clouds never ghost and rooftop
+    // GI never bleeds onto sky in DLSS RR.
+    var out: FOutPrimary;
     if (d <= 1e-6) {
         out.color = vec4<f32>(raster_rgb, 1.0);
         // Match NVIDIA's RR sample: sky is represented by FP16 max linear
@@ -325,88 +506,281 @@ fn eval_prep(i: VOut) -> FOut {
         let sky_peak = max(max(raster_rgb.r, raster_rgb.g), max(raster_rgb.b, 1e-7));
         let sky_diffuse = raster_rgb / (sky_peak + 1.0);
         out.diffuse_albedo = vec4<f32>(clamp(sky_diffuse, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
-        out.specular_albedo = vec4<f32>(0.0, 0.0, 0.0, 1.0);
-        out.hit_distance = 0.0;
-        out.motion = vec4<f32>(mv_px, 0.0, 0.0);
         return out;
     }
 
-    // Nearest texel fetch on ray-grid buffers prevents GI irradiance, shadow
-    // light-factor, and surface normals from smearing across building silhouettes.
-    // Opt #19: Removed redundant unused `src_albedo` load and dummy bilinear sample
-    // (saves 2 full-screen RGBA16F texture fetches per pixel in DLSS RR prep).
-    let gdim = vec2<f32>(textureDimensions(src_colour));
-    let gcoord = vec2<i32>(clamp(i.uv * gdim, vec2<f32>(0.0), gdim - vec2<f32>(1.0)));
-    let c = textureLoad(src_colour, gcoord, 0);
-    let r = textureLoad(src_reflection, gcoord, 0);
-    let n = textureLoad(src_normals, gcoord, 0);
-    let material = textureLoad(src_albedo, gcoord, 0);
-
-    let layered = prep_u.flags.x > 0.5;
-    let scene_gain = clamp(prep_u.flags.y, 1.0, 9.0);
-    let full_albedo = clamp(raster_rgb * scene_gain, vec3<f32>(0.002), vec3<f32>(0.92));
-    let is_water = n.w <= 0.12;
-    let modulated_gi = select(full_albedo * c.rgb, c.rgb, is_water);
-    let base_rgb = select(c.rgb, max(raster_rgb * clamp(c.a, 0.0, 1.0) + modulated_gi, vec3<f32>(0.0)), layered);
-    out.color = vec4<f32>(max(base_rgb + r.rgb, vec3<f32>(0.0)), 1.0);
-    let rough = clamp(n.w, 0.02, 1.0);
-    // DLSS RR consumes view-space linear depth. Reconstruct the view position
-    // at this pixel center using the same reversed-Z depth used for reprojection.
-    let depth_uv = (vec2<f32>(dcoord) + vec2<f32>(0.5)) / depth_dim;
+    // Reconstruct the exact world-space raster surface position. The depth
+    // texture was rasterised with projection jitter, so remove it before
+    // unprojecting through the unjittered inverse view-projection.
+    let depth_uv = (vec2<f32>(dcoord) + vec2<f32>(0.5) - prep_u.guide_flags.yz) / depth_dim;
     let depth_ndc = vec2<f32>(depth_uv.x * 2.0 - 1.0, 1.0 - depth_uv.y * 2.0);
     let view_position = prep_u.inv_view_to_clip * vec4<f32>(depth_ndc, d, 1.0);
+    let view_w = select(max(abs(view_position.w), 1e-6), -max(abs(view_position.w), 1e-6), view_position.w < 0.0);
     let linear_depth = clamp(
         abs(view_position.z) / max(abs(view_position.w), 1e-6),
         1e-3,
         max(prep_u.flags.w, 1e-3),
     );
+    let ray_distance = length(view_position.xyz / view_w);
+    let world_position = prep_u.inv_unjittered_vp * vec4<f32>(depth_ndc, d, 1.0);
+    let world_w = select(
+        max(abs(world_position.w), 1e-8),
+        -max(abs(world_position.w), 1e-8),
+        world_position.w < 0.0,
+    );
+    let target_position = world_position.xyz / world_w;
+    let guides = depth_aware_grid_guides(i.uv, target_position, ray_distance);
+    let ray_guide_valid = guides.valid != 0u;
+    let raw_c = guides.colour;
+    let raw_r = guides.reflection;
+    let raw_n = guides.normal;
+    let raw_material = guides.albedo;
+    // In layered mode, a depth-mismatched ray sample is omitted entirely:
+    // preserve the original raster pixel instead of smearing GI across a leaf
+    // or terrain edge. A neutral normal/albedo keeps the RR guides coherent.
+    let c = select(raw_c, vec4<f32>(0.0, 0.0, 0.0, 1.0), !ray_guide_valid && prep_u.flags.x > 0.5);
+    let r = select(raw_r, vec4<f32>(0.0), !ray_guide_valid);
+    let n = select(raw_n, vec4<f32>(0.0, 0.0, 1.0, 0.9), !ray_guide_valid);
+    let material = select(raw_material, vec4<f32>(0.5, 0.5, 0.5, 0.04), !ray_guide_valid);
+
+    let layered = prep_u.flags.x > 0.5;
+    let scene_gain = clamp(prep_u.flags.y, 1.0, 9.0);
+    // Match the regular compositor: already-lit pixels receive less albedo
+    // recovery, preventing RR's HDR color input from clipping bright surfaces.
+    let raster_luma = dot(raster_rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
+    let effective_scene_gain = mix(scene_gain, 1.0, smoothstep(0.10, 0.36, raster_luma));
+    let full_albedo = clamp(raster_rgb * effective_scene_gain, vec3<f32>(0.002), vec3<f32>(0.92));
+    let is_water = n.w <= 0.12;
+    let modulated_gi = select(full_albedo * c.rgb, c.rgb, is_water);
+    let base_rgb = select(c.rgb, max(raster_rgb * clamp(c.a, 0.0, 1.0) + modulated_gi, vec3<f32>(0.0)), layered);
+    out.color = vec4<f32>(max(base_rgb + r.rgb, vec3<f32>(0.0)), 1.0);
+    let rough = clamp(n.w, 0.02, 1.0);
+    // DLSS RR consumes view-space linear depth.
     out.depth = linear_depth;
     out.normals = vec4<f32>(n.xyz, rough);
     // The raster RGB contains lighting and texture modulation; it is not a
     // material reflectance guide. Feeding it as albedo makes RR demodulate
     // dark terrain as if the material itself had almost zero reflectance.
-    // Use a neutral linear diffuse guide for opaque non-water surfaces until
-    // true per-pixel material reflectance is available. Water is specular-only.
     // Raywatcher stores primary-hit linear material reflectance in grid_albedo.
-    // Lit raster RGB is not a diffuse albedo guide.
-    let diffuse_guide = select(
-        clamp(material.rgb, vec3<f32>(0.0), vec3<f32>(1.0)),
-        vec3<f32>(0.0),
-        is_water,
+    // Lit raster RGB is not a diffuse albedo guide. Water is specular-only.
+    let material_albedo = clamp(material.rgb, vec3<f32>(0.0), vec3<f32>(1.0));
+    // Preserve full-resolution raster texture detail in DiffuseAlbedo so
+    // DLSS RR demodulates grass, dirt, bark, and leaf textures instead of
+    // smoothing them as lighting noise. Keep a floor above zero so dark
+    // shadowed terrain does not amplify irradiance noise, and gently anchor
+    // luminance toward the primary material reflectance.
+    let raster_guide = clamp(raster_rgb * effective_scene_gain, vec3<f32>(0.005), vec3<f32>(0.95));
+    let material_luma = max(dot(material_albedo, vec3<f32>(0.2126, 0.7152, 0.0722)), 1e-4);
+    let raster_luma_clamped = max(dot(raster_guide, vec3<f32>(0.2126, 0.7152, 0.0722)), 1e-4);
+    let detail_albedo = clamp(
+        raster_guide * mix(1.0, material_luma / raster_luma_clamped, 0.35),
+        vec3<f32>(0.005),
+        vec3<f32>(0.95),
     );
+    let diffuse_guide = select(detail_albedo, vec3<f32>(0.0), is_water);
     out.diffuse_albedo = vec4<f32>(diffuse_guide, 1.0);
-    let spec_f0 = clamp(material.a, 0.0, 1.0);
+    return out;
+}
+
+// Secondary MRT pass: specular albedo, hit distance and motion vectors.
+// It skips the raster color load and the layered lighting math, which only
+// feed the primary color output.
+@fragment
+fn fs_secondary(i: VOut) -> FOutSecondary {
+    let depth_dim = vec2<f32>(textureDimensions(src_depth));
+    let input_dim = depth_dim;
+    let dcoord = vec2<i32>(clamp(i.uv * depth_dim, vec2<f32>(0.0), depth_dim - vec2<f32>(1.0)));
+    let d = textureLoad(src_depth, dcoord, 0);
+    let uv_c = (vec2<f32>(dcoord) + vec2<f32>(0.5)) / depth_dim;
+    let mv_px = pixel_motion(uv_c, d, dcoord, input_dim);
+    var out: FOutSecondary;
+    out.motion = vec4<f32>(mv_px, 0.0, 0.0);
+    if (d <= 1e-6) {
+        out.specular_albedo = vec4<f32>(0.0, 0.0, 0.0, 1.0);
+        out.hit_distance = 0.0;
+        return out;
+    }
+    // Match the primary pass: unproject the same unjittered raster pixel.
+    let depth_uv = (vec2<f32>(dcoord) + vec2<f32>(0.5) - prep_u.guide_flags.yz) / depth_dim;
+    let depth_ndc = vec2<f32>(depth_uv.x * 2.0 - 1.0, 1.0 - depth_uv.y * 2.0);
+    let view_position = prep_u.inv_view_to_clip * vec4<f32>(depth_ndc, d, 1.0);
+    let view_w = select(max(abs(view_position.w), 1e-6), -max(abs(view_position.w), 1e-6), view_position.w < 0.0);
+    let ray_distance = length(view_position.xyz / view_w);
+    let world_position = prep_u.inv_unjittered_vp * vec4<f32>(depth_ndc, d, 1.0);
+    let world_w = select(
+        max(abs(world_position.w), 1e-8),
+        -max(abs(world_position.w), 1e-8),
+        world_position.w < 0.0,
+    );
+    let target_position = world_position.xyz / world_w;
+    let guides = depth_aware_grid_guides(i.uv, target_position, ray_distance);
+    if (guides.valid == 0u) {
+        out.specular_albedo = vec4<f32>(0.0, 0.0, 0.0, 1.0);
+        out.hit_distance = 0.0;
+        return out;
+    }
+    let raw_r = guides.reflection;
+    let raw_n = guides.normal;
+    let raw_material = guides.albedo;
+    let is_water = raw_n.w <= 0.12;
+    let spec_f0 = clamp(raw_material.a, 0.0, 1.0);
     out.specular_albedo = vec4<f32>(spec_f0, spec_f0, spec_f0, 1.0);
     out.hit_distance = select(
         0.0,
-        r.a * max(prep_u.flags.w, 1e-3),
+        raw_r.a * max(prep_u.flags.w, 1e-3),
         is_water && prep_u.guide_flags.x > 0.5,
     );
-    out.motion = vec4<f32>(mv_px, 0.0, 0.0);
-    return out;
-}
-
-@fragment
-fn fs_primary(i: VOut) -> FOutPrimary {
-    let full = eval_prep(i);
-    var out: FOutPrimary;
-    out.color = full.color;
-    out.depth = full.depth;
-    out.normals = full.normals;
-    out.diffuse_albedo = full.diffuse_albedo;
-    return out;
-}
-
-@fragment
-fn fs_secondary(i: VOut) -> FOutSecondary {
-    let full = eval_prep(i);
-    var out: FOutSecondary;
-    out.specular_albedo = full.specular_albedo;
-    out.hit_distance = full.hit_distance;
-    out.motion = full.motion;
     return out;
 }
 "#;
+
+#[cfg(windows)]
+pub(crate) struct DlssRrPrepPipelines {
+    layout: wgpu::BindGroupLayout,
+    pipeline_primary: wgpu::RenderPipeline,
+    pipeline_secondary: wgpu::RenderPipeline,
+    sampler: wgpu::Sampler,
+}
+
+#[cfg(windows)]
+impl DlssRrPrepPipelines {
+    /// Construct once inside Raywatcher's background pipeline-prewarm worker.
+    /// DLSS RR sessions reuse these device-specific pipelines and layout.
+    pub(crate) fn new(device: &wgpu::Device) -> Self {
+        let module = super::shader_cache::create_wgsl_shader_module(
+            device,
+            "raywatcher dlss-rr prep",
+            PREP_SHADER,
+        );
+        let tex = |binding: u32| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                view_dimension: wgpu::TextureViewDimension::D2,
+                multisampled: false,
+            },
+            count: None,
+        };
+        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("raywatcher dlss-rr prep"),
+            entries: &[
+                tex(0),
+                tex(1),
+                tex(2),
+                tex(3),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Depth,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 5,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+                tex(6),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 7,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                tex(8),
+                tex(9),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 10,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+            ],
+        });
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("raywatcher dlss-rr prep"),
+            bind_group_layouts: &[Some(&layout)],
+            immediate_size: 0,
+        });
+        let target = |format: wgpu::TextureFormat| {
+            Some(wgpu::ColorTargetState {
+                format,
+                blend: None,
+                write_mask: wgpu::ColorWrites::ALL,
+            })
+        };
+        let pipeline_cache = super::shader_cache::pipeline_cache(device);
+        let make_pipeline =
+            |label: &str, entry_point: &str, targets: &[Option<wgpu::ColorTargetState>]| {
+                device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                    label: Some(label),
+                    layout: Some(&pipeline_layout),
+                    vertex: wgpu::VertexState {
+                        module: &module,
+                        entry_point: Some("vs"),
+                        buffers: &[],
+                        compilation_options: Default::default(),
+                    },
+                    fragment: Some(wgpu::FragmentState {
+                        module: &module,
+                        entry_point: Some(entry_point),
+                        targets,
+                        compilation_options: Default::default(),
+                    }),
+                    primitive: wgpu::PrimitiveState::default(),
+                    depth_stencil: None,
+                    multisample: wgpu::MultisampleState::default(),
+                    multiview_mask: None,
+                    cache: pipeline_cache.as_ref(),
+                })
+            };
+        let pipeline_primary = make_pipeline(
+            "raywatcher dlss-rr prep primary",
+            "fs_primary",
+            &[
+                target(wgpu::TextureFormat::Rgba16Float),
+                target(wgpu::TextureFormat::R32Float),
+                target(wgpu::TextureFormat::Rgba16Float),
+                target(wgpu::TextureFormat::Rgba16Float),
+            ],
+        );
+        let pipeline_secondary = make_pipeline(
+            "raywatcher dlss-rr prep secondary",
+            "fs_secondary",
+            &[
+                target(wgpu::TextureFormat::Rgba16Float),
+                target(wgpu::TextureFormat::R32Float),
+                target(wgpu::TextureFormat::Rg16Float),
+            ],
+        );
+        super::shader_cache::save_pipeline_cache(pipeline_cache.as_ref());
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("raywatcher dlss-rr linear"),
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
+        Self {
+            layout,
+            pipeline_primary,
+            pipeline_secondary,
+            sampler,
+        }
+    }
+}
 
 #[cfg(windows)]
 mod dlss_rr {
@@ -533,16 +907,26 @@ mod dlss_rr {
 
     // Values from sdk/include/nvidia/nvsdk_ngx_defs.h.
     const NGX_PERF_QUALITY_MAX_PERF: i32 = 0;
+    const NGX_PERF_QUALITY_BALANCED: i32 = 1;
+    const NGX_PERF_QUALITY_MAX_QUALITY: i32 = 2;
     const NGX_PERF_QUALITY_ULTRA_PERFORMANCE: i32 = 3;
     const NGX_PERF_QUALITY_DLAA: i32 = 5;
 
     fn ngx_perf_quality_for_extents(input: (u32, u32), output: (u32, u32)) -> i32 {
-        if input == output {
+        if input.0 == 0 || input.1 == 0 || output.0 <= input.0 || output.1 <= input.1 {
+            return NGX_PERF_QUALITY_DLAA;
+        }
+        let ratio = (output.0 as f32 / input.0 as f32).max(output.1 as f32 / input.1 as f32);
+        if ratio < 1.2 {
             NGX_PERF_QUALITY_DLAA
-        } else if input.0.saturating_mul(4) <= output.0 && input.1.saturating_mul(4) <= output.1 {
-            NGX_PERF_QUALITY_ULTRA_PERFORMANCE
-        } else {
+        } else if ratio < 1.6 {
+            NGX_PERF_QUALITY_MAX_QUALITY
+        } else if ratio < 1.85 {
+            NGX_PERF_QUALITY_BALANCED
+        } else if ratio < 2.5 {
             NGX_PERF_QUALITY_MAX_PERF
+        } else {
+            NGX_PERF_QUALITY_ULTRA_PERFORMANCE
         }
     }
     // `IsHDR (1 << 0) | MVLowRes (1 << 1)`. Depth is explicitly linear,
@@ -585,155 +969,29 @@ mod dlss_rr {
         [0x3a00, 0x3000, 0x3800],
     ];
 
-    /// Fullscreen MRT prep pass: resamples the ray grid's noisy radiance,
-    /// packed normals+roughness, diffuse/specular albedo, hit distance, and
-    /// linearizes reversed hardware depth into view-space `R32Float` for DLSS-RR.
-
+    /// Per-session data for the shared DLSS RR prep pipelines. Only the
+    /// uniform buffer and input bind group vary between reconstruction sessions.
     struct PrepPipeline {
-        layout: wgpu::BindGroupLayout,
-        // Split the 7 MRT outputs (44 bytes/sample total) into two passes of
-        // 28 and 16 bytes/sample so both stay under wgpu's 32-byte limit.
-        pipeline_primary: wgpu::RenderPipeline,
-        pipeline_secondary: wgpu::RenderPipeline,
-        sampler: wgpu::Sampler,
+        pipelines: std::sync::Arc<super::DlssRrPrepPipelines>,
         flags_buf: crate::mem_stats::TrackedGpuBuffer,
     }
 
     impl PrepPipeline {
-        fn new(device: &wgpu::Device) -> Self {
-            // The prep shader consumes depth and camera matrices to form
-            // world-space DLSS RR guides. Keep this coordinate-critical pass on
-            // native WGSL so Naga SPIR-V round trips cannot alter its reprojection.
-            let module = super::super::shader_cache::create_wgsl_shader_module(
-                device,
-                "raywatcher dlss-rr prep",
-                super::PREP_SHADER,
-            );
-            let tex = |binding: u32| wgpu::BindGroupLayoutEntry {
-                binding,
-                visibility: wgpu::ShaderStages::FRAGMENT,
-                ty: wgpu::BindingType::Texture {
-                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                    view_dimension: wgpu::TextureViewDimension::D2,
-                    multisampled: false,
-                },
-                count: None,
-            };
-            let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                label: Some("raywatcher dlss-rr prep"),
-                entries: &[
-                    tex(0),
-                    tex(1),
-                    tex(2),
-                    tex(3),
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 4,
-                        visibility: wgpu::ShaderStages::FRAGMENT,
-                        ty: wgpu::BindingType::Texture {
-                            sample_type: wgpu::TextureSampleType::Depth,
-                            view_dimension: wgpu::TextureViewDimension::D2,
-                            multisampled: false,
-                        },
-                        count: None,
-                    },
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 5,
-                        visibility: wgpu::ShaderStages::FRAGMENT,
-                        ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                        count: None,
-                    },
-                    tex(6),
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 7,
-                        visibility: wgpu::ShaderStages::FRAGMENT,
-                        ty: wgpu::BindingType::Buffer {
-                            ty: wgpu::BufferBindingType::Uniform,
-                            has_dynamic_offset: false,
-                            min_binding_size: None,
-                        },
-                        count: None,
-                    },
-                    tex(8),
-                    tex(9),
-                ],
-            });
-            let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some("raywatcher dlss-rr prep"),
-                bind_group_layouts: &[Some(&layout)],
-                immediate_size: 0,
-            });
-            let target = |fmt: wgpu::TextureFormat| {
-                Some(wgpu::ColorTargetState {
-                    format: fmt,
-                    blend: None,
-                    write_mask: wgpu::ColorWrites::ALL,
-                })
-            };
-            let pipeline_cache = super::super::shader_cache::pipeline_cache(device);
-            let make_pipeline =
-                |label: &str, entry_point: &str, targets: &[Option<wgpu::ColorTargetState>]| {
-                    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                        label: Some(label),
-                        layout: Some(&pl),
-                        vertex: wgpu::VertexState {
-                            module: &module,
-                            entry_point: Some("vs"),
-                            buffers: &[],
-                            compilation_options: Default::default(),
-                        },
-                        fragment: Some(wgpu::FragmentState {
-                            module: &module,
-                            entry_point: Some(entry_point),
-                            targets,
-                            compilation_options: Default::default(),
-                        }),
-                        primitive: wgpu::PrimitiveState::default(),
-                        depth_stencil: None,
-                        multisample: wgpu::MultisampleState::default(),
-                        multiview_mask: None,
-                        cache: pipeline_cache.as_ref(),
-                    })
-                };
-            let pipeline_primary = make_pipeline(
-                "raywatcher dlss-rr prep primary",
-                "fs_primary",
-                &[
-                    target(wgpu::TextureFormat::Rgba16Float),
-                    target(wgpu::TextureFormat::R32Float),
-                    target(wgpu::TextureFormat::Rgba16Float),
-                    target(wgpu::TextureFormat::Rgba16Float),
-                ],
-            );
-            let pipeline_secondary = make_pipeline(
-                "raywatcher dlss-rr prep secondary",
-                "fs_secondary",
-                &[
-                    target(wgpu::TextureFormat::Rgba16Float),
-                    target(wgpu::TextureFormat::R32Float),
-                    target(wgpu::TextureFormat::Rg16Float),
-                ],
-            );
-            super::super::shader_cache::save_pipeline_cache(pipeline_cache.as_ref());
-            let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-                label: Some("raywatcher dlss-rr linear"),
-                mag_filter: wgpu::FilterMode::Linear,
-                min_filter: wgpu::FilterMode::Linear,
-                ..Default::default()
-            });
+        fn new(
+            device: &wgpu::Device,
+            pipelines: std::sync::Arc<super::DlssRrPrepPipelines>,
+        ) -> Self {
             let flags_buf = crate::mem_stats::TrackedGpuBuffer::new(
                 device.create_buffer(&wgpu::BufferDescriptor {
                     label: Some("raywatcher dlss-rr prep uniform"),
-                    size: 160,
+                    size: 288,
                     usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
                     mapped_at_creation: false,
                 }),
                 crate::mem_stats::Category::Other,
             );
             Self {
-                layout,
-                pipeline_primary,
-                pipeline_secondary,
-                sampler,
+                pipelines,
                 flags_buf,
             }
         }
@@ -909,6 +1167,7 @@ mod dlss_rr {
             sdk_dir: &Path,
             input_extent: (u32, u32),
             output_extent: (u32, u32),
+            prep_pipelines: std::sync::Arc<super::DlssRrPrepPipelines>,
         ) -> Result<Self, String> {
             let input_extent = (input_extent.0.max(1), input_extent.1.max(1));
             let output_extent = (output_extent.0.max(1), output_extent.1.max(1));
@@ -1054,7 +1313,7 @@ mod dlss_rr {
                     "[DLSS-RR] native {name}: ID3D12Resource=0x{address:x}, heap={heap}, DXGI={desc}"
                 ));
             }
-            let prep = PrepPipeline::new(device);
+            let prep = PrepPipeline::new(device, prep_pipelines);
             let param_slot = params.resource_set_slot();
             crate::dlss::diag(&format!(
                 "[DLSS-RR] initialized nvngx_dlssd.dll ({}x{} input -> {}x{} output, DLUnified + packed roughness)",
@@ -1255,7 +1514,11 @@ mod dlss_rr {
             let slice = readback.slice(..);
             let (sender, receiver) = std::sync::mpsc::channel();
             slice.map_async(wgpu::MapMode::Read, move |result| {
-                let _ = sender.send(result);
+                if sender.send(result).is_err() {
+                    eprintln!(
+                        "[DLSS RR] output validation receiver was dropped before the map completed"
+                    );
+                }
             });
             device
                 .poll(wgpu::PollType::wait_indefinitely())
@@ -1416,7 +1679,7 @@ mod dlss_rr {
                 self.initialize_first_frame_validation_pixels(queue);
             }
             // 1. Prepare noisy color, material guides, depth and motion at the
-            //    ray-grid input extent; output remains full render size.
+            //    render/input extent; RR reconstructs directly to output extent.
             let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("raywatcher dlss-rr prep"),
             });
@@ -1428,6 +1691,8 @@ mod dlss_rr {
                 // x: water reflections are actually traced this frame.
                 guide_flags: [f32; 4],
                 prev_vp_inv_vp: [[f32; 4]; 4],
+                prev_unjittered_vp: [[f32; 4]; 4],
+                inv_unjittered_vp: [[f32; 4]; 4],
                 inv_view_to_clip: [[f32; 4]; 4],
             }
             let uniform_data = PrepUniformData {
@@ -1443,11 +1708,13 @@ mod dlss_rr {
                 ],
                 guide_flags: [
                     if inputs.reflections_enabled { 1.0 } else { 0.0 },
-                    0.0,
-                    0.0,
+                    inputs.jitter.0,
+                    inputs.jitter.1,
                     0.0,
                 ],
                 prev_vp_inv_vp: inputs.prev_vp_inv_vp,
+                prev_unjittered_vp: inputs.prev_unjittered_vp,
+                inv_unjittered_vp: inputs.inv_unjittered_vp,
                 inv_view_to_clip: glam::Mat4::from_cols_array_2d(&inputs.view_to_clip)
                     .inverse()
                     .to_cols_array_2d(),
@@ -1457,7 +1724,7 @@ mod dlss_rr {
             let bg = self.prep_bg.get_or_insert_with(|| {
                 device.create_bind_group(&wgpu::BindGroupDescriptor {
                     label: Some("raywatcher dlss-rr prep"),
-                    layout: &self.prep.layout,
+                    layout: &self.prep.pipelines.layout,
                     entries: &[
                         wgpu::BindGroupEntry {
                             binding: 0,
@@ -1481,7 +1748,7 @@ mod dlss_rr {
                         },
                         wgpu::BindGroupEntry {
                             binding: 5,
-                            resource: wgpu::BindingResource::Sampler(&self.prep.sampler),
+                            resource: wgpu::BindingResource::Sampler(&self.prep.pipelines.sampler),
                         },
                         wgpu::BindGroupEntry {
                             binding: 6,
@@ -1498,6 +1765,10 @@ mod dlss_rr {
                         wgpu::BindGroupEntry {
                             binding: 9,
                             resource: wgpu::BindingResource::TextureView(inputs.motion_coverage),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 10,
+                            resource: wgpu::BindingResource::TextureView(inputs.grid_position),
                         },
                     ],
                 })
@@ -1527,7 +1798,7 @@ mod dlss_rr {
                     occlusion_query_set: None,
                     multiview_mask: None,
                 });
-                rp.set_pipeline(&self.prep.pipeline_primary);
+                rp.set_pipeline(&self.prep.pipelines.pipeline_primary);
                 rp.set_bind_group(0, Some(&*bg), &[]);
                 rp.draw(0..3, 0..1);
             }
@@ -1544,7 +1815,7 @@ mod dlss_rr {
                     occlusion_query_set: None,
                     multiview_mask: None,
                 });
-                rp.set_pipeline(&self.prep.pipeline_secondary);
+                rp.set_pipeline(&self.prep.pipelines.pipeline_secondary);
                 rp.set_bind_group(0, Some(&*bg), &[]);
                 rp.draw(0..3, 0..1);
             }
@@ -1720,9 +1991,10 @@ mod dlss_rr {
                     params.set_d3d12_resource(P_SPECULAR_ALBEDO, rt_inputs[4] as *mut c_void);
                     params.set_d3d12_resource(P_SPECULAR_HIT_DISTANCE, rt_inputs[5] as *mut c_void);
                 }
-                // NGX expects the inverse of the renderer's projection jitter.
-                params.set_f32(P_JITTER_X, -inputs.jitter.0);
-                params.set_f32(P_JITTER_Y, -inputs.jitter.1);
+                // Same convention as the DLSS SR path (`docs/dlss-fidelity.md`):
+                // report the projection jitter the world was rendered with.
+                params.set_f32(P_JITTER_X, inputs.jitter.0);
+                params.set_f32(P_JITTER_Y, inputs.jitter.1);
                 params.set_i32(P_RESET, i32::from(inputs.reset || self.frame_index == 0));
                 params.set_f32(P_FRAME_TIME_MS, frame_time_ms);
                 params.set_void_pointer(P_WORLD_TO_VIEW, w2v.as_mut_ptr() as *mut c_void);
@@ -1801,11 +2073,14 @@ mod dlss_rr {
                         std::ptr::null(),
                     )
                 };
-                crate::dlss::diag(&format!(
-                    "[DLSS-RR] EvaluateFeature attempt {} via resource Set slot {slot}: {} (0x{result:08x})",
-                    attempt + 1,
-                    crate::dlss::result_name(result)
-                ));
+                // Log only during startup validation or on failure to avoid spamming session.log every frame.
+                if self.frame_index < 5 || !crate::dlss::succeeded(result) {
+                    crate::dlss::diag(&format!(
+                        "[DLSS-RR] EvaluateFeature attempt {} via resource Set slot {slot}: {} (0x{result:08x})",
+                        attempt + 1,
+                        crate::dlss::result_name(result)
+                    ));
+                }
 
                 unsafe {
                     let mut after: [d12::D3D12_RESOURCE_BARRIER; 8] = zeroed();
@@ -1856,7 +2131,10 @@ mod dlss_rr {
                 if !crate::dlss::succeeded(result) {
                     continue;
                 }
-                if self.frame_index < 5 || inputs.reset {
+                // Only startup frames are validated. Reset frames (camera cuts) would
+                // otherwise stall the pipeline on a blocking GPU readback even though
+                // the feature is already proven.
+                if self.frame_index < 5 {
                     let output_written = self.verify_first_frame_output(device, queue)?;
                     readback_copy_source = true;
                     if !output_written {
@@ -1922,6 +2200,31 @@ mod dlss_rr {
     #[cfg(test)]
     mod prep_gpu_tests {
         use super::PrepPipeline;
+
+        #[test]
+        fn ngx_perf_quality_maps_upscale_ratios() {
+            use super::ngx_perf_quality_for_extents;
+            assert_eq!(
+                ngx_perf_quality_for_extents((1920, 1080), (1920, 1080)),
+                super::NGX_PERF_QUALITY_DLAA
+            );
+            assert_eq!(
+                ngx_perf_quality_for_extents((1280, 720), (1920, 1080)),
+                super::NGX_PERF_QUALITY_MAX_QUALITY
+            );
+            assert_eq!(
+                ngx_perf_quality_for_extents((1512, 850), (2560, 1440)),
+                super::NGX_PERF_QUALITY_BALANCED
+            );
+            assert_eq!(
+                ngx_perf_quality_for_extents((1280, 720), (2560, 1440)),
+                super::NGX_PERF_QUALITY_MAX_PERF
+            );
+            assert_eq!(
+                ngx_perf_quality_for_extents((1280, 720), (3840, 2160)),
+                super::NGX_PERF_QUALITY_ULTRA_PERFORMANCE
+            );
+        }
 
         const EXTENT: u32 = 4;
         const PITCH: u32 = 256;
@@ -2054,7 +2357,10 @@ mod dlss_rr {
                 }))
                 .expect("dlss-rr prep test device");
 
-            let prep = PrepPipeline::new(&device);
+            let prep = PrepPipeline::new(
+                &device,
+                std::sync::Arc::new(super::super::DlssRrPrepPipelines::new(&device)),
+            );
             let sampled = wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST;
             let grid_colour = texture(
                 &device,
@@ -2078,6 +2384,12 @@ mod dlss_rr {
                 &device,
                 "prep grid albedo",
                 wgpu::TextureFormat::Rgba16Float,
+                sampled,
+            );
+            let grid_position = texture(
+                &device,
+                "prep grid position",
+                wgpu::TextureFormat::Rgba32Float,
                 sampled,
             );
             let depth = texture(
@@ -2134,6 +2446,22 @@ mod dlss_rr {
                 &grid_albedo,
                 &rgba16([albedo_pixel; EXTENT as usize]),
                 32,
+            );
+            let grid_positions: Vec<[f32; 4]> = (0..EXTENT)
+                .flat_map(|y| {
+                    (0..EXTENT).map(move |x| {
+                        let ndc_x = ((x as f32 + 0.5) / EXTENT as f32) * 2.0 - 1.0;
+                        let ndc_y = 1.0 - ((y as f32 + 0.5) / EXTENT as f32) * 2.0;
+                        let distance = (ndc_x * ndc_x + ndc_y * ndc_y + 0.25).sqrt();
+                        [0.0, 0.0, 0.0, distance]
+                    })
+                })
+                .collect();
+            upload(
+                &queue,
+                &grid_position,
+                bytemuck::cast_slice(&grid_positions),
+                EXTENT * 16,
             );
             upload(
                 &queue,
@@ -2213,7 +2541,7 @@ mod dlss_rr {
 
             let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("dlss-rr prep test"),
-                layout: &prep.layout,
+                layout: &prep.pipelines.layout,
                 entries: &[
                     wgpu::BindGroupEntry {
                         binding: 0,
@@ -2245,7 +2573,7 @@ mod dlss_rr {
                     },
                     wgpu::BindGroupEntry {
                         binding: 5,
-                        resource: wgpu::BindingResource::Sampler(&prep.sampler),
+                        resource: wgpu::BindingResource::Sampler(&prep.pipelines.sampler),
                     },
                     wgpu::BindGroupEntry {
                         binding: 6,
@@ -2267,6 +2595,12 @@ mod dlss_rr {
                         binding: 9,
                         resource: wgpu::BindingResource::TextureView(
                             &object_coverage.create_view(&Default::default()),
+                        ),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 10,
+                        resource: wgpu::BindingResource::TextureView(
+                            &grid_position.create_view(&Default::default()),
                         ),
                     },
                 ],
@@ -2321,7 +2655,7 @@ mod dlss_rr {
                     occlusion_query_set: None,
                     multiview_mask: None,
                 });
-                rp.set_pipeline(&prep.pipeline_primary);
+                rp.set_pipeline(&prep.pipelines.pipeline_primary);
                 rp.set_bind_group(0, &bind, &[]);
                 rp.draw(0..3, 0..1);
             }
@@ -2338,7 +2672,7 @@ mod dlss_rr {
                     occlusion_query_set: None,
                     multiview_mask: None,
                 });
-                rp.set_pipeline(&prep.pipeline_secondary);
+                rp.set_pipeline(&prep.pipelines.pipeline_secondary);
                 rp.set_bind_group(0, &bind, &[]);
                 rp.draw(0..3, 0..1);
             }
@@ -2901,10 +3235,31 @@ mod dlss_rr_guide_tests {
 
     #[test]
     fn diffuse_and_specular_guides_come_from_primary_material() {
-        assert!(PREP_SHADER.contains("let material = textureLoad(src_albedo, gcoord, 0);"));
+        assert!(PREP_SHADER.contains("let raw_material = guides.albedo;"));
         assert!(PREP_SHADER.contains("clamp(material.rgb, vec3<f32>(0.0), vec3<f32>(1.0))"));
-        assert!(PREP_SHADER.contains("let spec_f0 = clamp(material.a, 0.0, 1.0);"));
+        assert!(PREP_SHADER.contains("let spec_f0 = clamp(raw_material.a, 0.0, 1.0);"));
         assert!(!PREP_SHADER.contains("out.diffuse_albedo = vec4<f32>(full_albedo, 1.0);"));
+    }
+
+    #[test]
+    fn rr_grid_guides_use_depth_and_normal_aware_bilateral_upsampling() {
+        assert!(
+            PREP_SHADER.contains("depth_aware_grid_guides(i.uv, target_position, ray_distance)")
+        );
+        assert!(PREP_SHADER.contains("target_position - candidate.xyz, candidate_normal"));
+        assert!(PREP_SHADER.contains("target_position - candidate.xyz, tap_normal"));
+        assert!(
+            PREP_SHADER.contains("let w_spatial = exp(-0.5 * dot(spatial_delta, spatial_delta));")
+        );
+        assert!(PREP_SHADER.contains("let w_surface = exp(-surface_delta * inv_surface_scale);"));
+        assert!(!PREP_SHADER.contains("abs(candidate_distance - target_distance)"));
+        assert!(PREP_SHADER.contains("let w_normal = pow(ndot, 16.0);"));
+        assert!(PREP_SHADER.contains("let raw_c = guides.colour;"));
+        assert!(PREP_SHADER.contains("let raw_r = guides.reflection;"));
+        assert!(PREP_SHADER.contains("let raw_n = guides.normal;"));
+        assert!(!PREP_SHADER.contains("textureSampleLevel(src_colour, lin_samp"));
+        assert!(!PREP_SHADER.contains("textureSampleLevel(src_reflection, lin_samp"));
+        assert!(!PREP_SHADER.contains("textureSampleLevel(src_normals, lin_samp"));
     }
 
     #[test]
@@ -2915,12 +3270,69 @@ mod dlss_rr_guide_tests {
 }
 
 #[cfg(test)]
+mod dlss_rr_surface_plane_tests {
+    use glam::Vec3;
+
+    fn plane_distance(target: Vec3, point: Vec3, normal: Vec3) -> f32 {
+        let normal = normal.normalize_or_zero();
+        if normal.length_squared() < 0.5 {
+            return f32::INFINITY;
+        }
+        (target - point).dot(normal).abs()
+    }
+
+    #[test]
+    fn points_on_the_same_sloped_terrain_plane_match_even_with_radial_depth_delta() {
+        let normal = Vec3::new(0.35, 0.91, -0.22).normalize();
+        let tangent = normal.cross(Vec3::Y).normalize();
+        // Choose a point whose radial direction has a tangent component:
+        // two points on this same slope then differ radially despite sharing
+        // exactly the same tangent plane.
+        let origin = Vec3::new(120.0, 8.0, 75.0);
+        let grid_sample = origin + tangent * 3.0;
+        let raster_pixel = origin - tangent * 2.0;
+
+        let radial_delta = (grid_sample.length() - raster_pixel.length()).abs();
+        assert!(
+            radial_delta > 0.04,
+            "the old radial test would reject this sample"
+        );
+        assert!(
+            plane_distance(raster_pixel, grid_sample, normal) < 1e-4,
+            "same-plane samples must remain compatible"
+        );
+    }
+
+    #[test]
+    fn a_separate_parallel_surface_is_rejected_by_plane_distance() {
+        let normal = Vec3::new(0.35, 0.91, -0.22).normalize();
+        let origin = Vec3::new(120.0, 8.0, -75.0);
+        let grid_sample = origin;
+        let raster_pixel = origin + normal * 0.5;
+        assert!(
+            plane_distance(raster_pixel, grid_sample, normal) > 0.04,
+            "a distinct depth layer must not borrow the other surface's ray guide"
+        );
+    }
+
+    #[test]
+    fn rr_shader_uses_plane_distance_for_both_reference_and_filter_taps() {
+        assert!(super::PREP_SHADER
+            .contains("abs(dot(target_position - candidate.xyz, candidate_normal))"));
+        assert!(
+            super::PREP_SHADER.contains("abs(dot(target_position - candidate.xyz, tap_normal))")
+        );
+        assert!(!super::PREP_SHADER.contains("abs(candidate_distance - target_distance)"));
+    }
+}
+
+#[cfg(test)]
 mod dlss_rr_guide_contract_tests {
     use super::PREP_SHADER;
 
     #[test]
     fn rr_uses_real_material_guides_and_the_dedicated_specular_hit_distance() {
-        assert!(PREP_SHADER.contains("let material = textureLoad(src_albedo, gcoord, 0);"));
+        assert!(PREP_SHADER.contains("let raw_material = guides.albedo;"));
         assert!(PREP_SHADER.contains("clamp(material.rgb, vec3<f32>(0.0), vec3<f32>(1.0))"));
         assert!(PREP_SHADER.contains("is_water && prep_u.guide_flags.x > 0.5"));
         assert!(include_str!("reconstruct.rs").contains("const P_SPECULAR_HIT_DISTANCE"));
@@ -2928,9 +3340,11 @@ mod dlss_rr_guide_contract_tests {
 
     #[test]
     fn rr_motion_vectors_are_scaled_into_input_resolution_pixels() {
-        assert!(PREP_SHADER.contains("let input_dim = vec2<f32>(textureDimensions(src_colour));"));
+        assert!(PREP_SHADER.contains("let input_dim = depth_dim;"));
         assert!(PREP_SHADER.contains("mv_px = obj_mv.xy * mv_scale;"));
-        assert!(PREP_SHADER.contains("mv_px = (prev_uv - uv_c) * input_dim;"));
+        assert!(PREP_SHADER.contains("mv_px = (prev_uv - uv_unjittered) * input_dim;"));
+        assert!(PREP_SHADER.contains("let jitter_uv = prep_u.guide_flags.yz / input_dim;"));
+        assert!(PREP_SHADER.contains("let uv_unjittered = uv_c - jitter_uv;"));
     }
 
     #[test]
@@ -2962,11 +3376,11 @@ mod dlss_rr_guide_contract_tests {
         assert!(source.contains(
             "params.set_d3d12_resource(P_GBUFFER_ROUGHNESS, rt_inputs[2] as *mut c_void);"
         ));
-        assert!(source.contains("params.set_f32(P_JITTER_X, -inputs.jitter.0);"));
-        assert!(source.contains("params.set_f32(P_JITTER_Y, -inputs.jitter.1);"));
+        assert!(source.contains("params.set_f32(P_JITTER_X, inputs.jitter.0);"));
+        assert!(source.contains("params.set_f32(P_JITTER_Y, inputs.jitter.1);"));
         assert!(source.contains("TextureFormat::Rg16Float"));
         assert!(source.contains("DXGI_FORMAT_R16G16_FLOAT"));
-        assert!(source.contains("size: 160,"));
+        assert!(source.contains("size: 288,"));
         assert!(source.contains("const NGX_DLSSD_CREATE_FLAGS: i32 = (1 << 0) | (1 << 1);"));
     }
 
@@ -2981,5 +3395,64 @@ mod dlss_rr_guide_contract_tests {
         validator
             .validate(&module)
             .unwrap_or_else(|err| panic!("DLSS RR prep WGSL validation failed: {err}"));
+    }
+}
+
+#[cfg(test)]
+mod dlss_rr_motion_and_exposure_regression_tests {
+    use super::PREP_SHADER;
+
+    #[test]
+    fn rr_depth_guide_lookup_unprojects_the_unjittered_raster_pixel() {
+        assert!(PREP_SHADER.contains("vec2<f32>(dcoord) + vec2<f32>(0.5) - prep_u.guide_flags.yz"));
+        assert!(PREP_SHADER.contains("let uv_unjittered = uv_c - jitter_uv;"));
+        assert!(PREP_SHADER
+            .contains("vec2<f32>(dcoord) + vec2<f32>(0.5) - prep_u.guide_flags.yz) / depth_dim"));
+        assert!(
+            PREP_SHADER.contains("depth_aware_grid_guides(i.uv, target_position, ray_distance)"),
+            "grid sample selection must stay in the rasterized pixel's screen footprint"
+        );
+    }
+
+    #[test]
+    fn rr_camera_motion_vectors_remove_the_current_raster_jitter() {
+        let source = include_str!("reconstruct.rs");
+        assert!(PREP_SHADER.contains("let uv_unjittered = uv_c - jitter_uv;"));
+        assert!(PREP_SHADER.contains("(prev_uv - uv_unjittered) * input_dim;"));
+        assert!(source.contains("inputs.jitter.0,\n                    inputs.jitter.1,"));
+        // A static world point is sampled at its jittered raster coordinate.
+        // Removing that exact pixel offset restores the unjittered coordinate.
+        let extent = glam::Vec2::new(3440.0, 1440.0);
+        let current_unjittered = glam::Vec2::new(0.413, 0.627);
+        for jitter in [
+            glam::Vec2::new(0.375, -0.25),
+            glam::Vec2::new(-0.3125, 0.4375),
+            glam::Vec2::ZERO,
+        ] {
+            let raster_sample = current_unjittered + jitter / extent;
+            let recovered = raster_sample - jitter / extent;
+            assert!((recovered - current_unjittered).length() < 1e-7);
+            let motion = (current_unjittered - recovered) * extent;
+            assert!(
+                motion.length() < 1e-4,
+                "static geometry must not drift: {motion:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn sky_motion_vectors_remove_camera_translation() {
+        assert!(PREP_SHADER.contains("prep_u.inv_unjittered_vp * vec4<f32>(ndc, 0.0, 1.0)"));
+        assert!(PREP_SHADER.contains("prep_u.inv_unjittered_vp * vec4<f32>(ndc, 1.0, 1.0)"));
+        assert!(PREP_SHADER.contains("vec4<f32>(direction, 0.0)"));
+        assert!(PREP_SHADER.contains("prep_u.prev_unjittered_vp * vec4<f32>(direction, 0.0)"));
+        assert!(PREP_SHADER.contains("prep_u.prev_vp_inv_vp * vec4<f32>(ndc, d, 1.0)"));
+    }
+
+    #[test]
+    fn rr_color_input_uses_the_same_luminance_aware_albedo_gain_as_composite() {
+        assert!(PREP_SHADER.contains("smoothstep(0.10, 0.36, raster_luma)"));
+        assert!(PREP_SHADER.contains("mix(scene_gain, 1.0, smoothstep(0.10, 0.36, raster_luma))"));
+        assert!(!PREP_SHADER.contains("clamp(raster_rgb * scene_gain, vec3<f32>(0.002)"));
     }
 }

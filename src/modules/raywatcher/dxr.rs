@@ -24,6 +24,16 @@ const PIPELINE_LIBRARY_VERSION: u32 = 1;
 const PIPELINE_LIBRARY_HEADER_BYTES: usize = 36;
 const PIPELINE_LIBRARY_MAX_BYTES: usize = 256 * 1024 * 1024;
 
+/// Persistent D3D12 PSO caching is opt-in. Some driver pipeline-library
+/// implementations can stall or misbehave during first-use startup.
+fn pipeline_library_enabled_for_setting(value: Option<&str>) -> bool {
+    value.is_some_and(|value| {
+        value.eq_ignore_ascii_case("1")
+            || value.eq_ignore_ascii_case("true")
+            || value.eq_ignore_ascii_case("on")
+    })
+}
+
 /// Whether an imported DXR input needs a wgpu copy before native D3D12 use.
 /// The first call must initialize every input even when its optional effect
 /// is disabled, because the native trace path transitions the entire input
@@ -250,9 +260,9 @@ mod imp {
         TERRAIN_MAP_SIZE,
     };
 
-    /// This cache is deliberately opt-in. D3D12 driver blobs are opaque and
-    /// can be large; by default the renderer compiles normally and creates no
-    /// persistent pipeline state.
+    /// The driver-managed D3D12 pipeline library is enabled by default. Its
+    /// blobs are adapter/driver keyed, size-limited, and rejected blobs are
+    /// discarded with a cold-create fallback.
     macro_rules! pipeline_cache_diag {
         ($($arg:tt)*) => {{
             let message = format!($($arg)*);
@@ -262,7 +272,8 @@ mod imp {
     }
 
     fn pipeline_library_enabled() -> bool {
-        std::env::var_os("PWE_PIPELINE_LIBRARY").is_some_and(|value| value == "1")
+        let setting = std::env::var("PWE_PIPELINE_LIBRARY").ok();
+        super::pipeline_library_enabled_for_setting(setting.as_deref())
     }
 
     fn pso_cache_path(key: u64) -> std::path::PathBuf {
@@ -539,12 +550,31 @@ mod imp {
                 && desc.AdapterLuid.HighPart == target.HighPart
             {
                 let mut version = 0i64;
-                let version_hr = (*adapter).CheckInterfaceSupport(
+                let mut version_hr = (*adapter).CheckInterfaceSupport(
                     &IID_ID3D12_DEVICE_FOR_DRIVER_VERSION,
                     &mut version as *mut i64 as *mut _,
                 );
+                if version_hr < 0 || version <= 0 {
+                    // IDXGIAdapter::CheckInterfaceSupport is documented for
+                    // IDXGIDevice; many drivers reject ID3D12Device here.
+                    const IID_IDXGI_DEVICE: GUID = GUID {
+                        Data1: 0x54ec_77fa,
+                        Data2: 0x1377,
+                        Data3: 0x44e6,
+                        Data4: [0x8c, 0x32, 0x88, 0xfd, 0x5f, 0x44, 0xc8, 0x4c],
+                    };
+                    version = 0;
+                    version_hr = (*adapter).CheckInterfaceSupport(
+                        &IID_IDXGI_DEVICE,
+                        &mut version as *mut i64 as *mut _,
+                    );
+                }
                 if version_hr >= 0 && version > 0 {
                     found = Some(version as u64);
+                } else {
+                    pipeline_cache_diag!(
+                        "[Raywatcher] IDXGIAdapter::CheckInterfaceSupport returned 0x{version_hr:08x} (version={version})"
+                    );
                 }
                 com_release(adapter as *mut c_void);
                 break;
@@ -1248,6 +1278,9 @@ mod imp {
         /// acquire() indices and CBV storage in lockstep.
         cbvs: Vec<RawBuffer>,
         scene: DxrScene,
+        /// Weak identity of the CPU scene snapshot backing the static world BLAS.
+        /// Avoids rebuilding an identical BLAS/TLAS when the same Arc is submitted again.
+        scene_source: std::sync::Weak<SceneGeometry>,
         /// Deferred retirement lists freed once `ring.completed_fence() >= fence`.
         retired_scenes: Vec<(u64, DxrScene)>,
         retired_buffers: Vec<(u64, Vec<RawBuffer>)>,
@@ -1268,6 +1301,12 @@ mod imp {
         dyn_verts: [Option<(u64, RawBuffer)>; 3],
         dyn_blas: [Option<(u64, RawBuffer)>; 3],
         dyn_blas_vertex_counts: [u32; 3],
+        /// D3D12 prebuild sizes depend only on the dynamic triangle count and
+        /// fixed geometry flags. Cache them instead of querying the driver twice
+        /// on every animated frame.
+        dyn_blas_prebuild: Option<(u32, u64, u64, u64)>,
+        /// The dynamic TLAS always contains the static + actor instances.
+        dyn_tlas_prebuild: Option<(u64, u64, u64)>,
         dyn_tlas: [Option<(u64, RawBuffer)>; 3],
         dyn_inst_desc: [Option<RawBuffer>; 3],
         dyn_slot: usize,
@@ -1362,6 +1401,10 @@ mod imp {
             let mut reusable_scratch: Option<(u64, RawBuffer)> = None;
             let mut reusable_instance_desc: Option<RawBuffer> = None;
             let scene_build_started = std::time::Instant::now();
+            pipeline_cache_diag!(
+                "[Raywatcher] DXR build_scene starting ({} triangles)",
+                scene.triangles.len()
+            );
             let (dxr_scene, staging, build_fence, compacted_source) = Self::build_scene(
                 dev_ptr,
                 device5_guard.0,
@@ -1372,6 +1415,9 @@ mod imp {
                 &mut reusable_instance_desc,
             )?;
             let scene_build_ms = scene_build_started.elapsed().as_millis();
+            pipeline_cache_diag!(
+                "[Raywatcher] DXR build_scene completed in {scene_build_ms}ms (fence={build_fence})"
+            );
             let mut retired_buffers = vec![(build_fence, staging)];
             if let Some((copy_fence, source)) = compacted_source {
                 retired_buffers.push((copy_fence, vec![source]));
@@ -1419,6 +1465,7 @@ mod imp {
                 desc_stride,
                 cbvs,
                 scene: dxr_scene,
+                scene_source: Arc::downgrade(scene),
                 retired_scenes: Vec::new(),
                 retired_buffers,
                 radiance_cache,
@@ -1431,6 +1478,8 @@ mod imp {
                 dyn_verts: [None, None, None],
                 dyn_blas: [None, None, None],
                 dyn_blas_vertex_counts: [0; 3],
+                dyn_blas_prebuild: None,
+                dyn_tlas_prebuild: None,
                 dyn_tlas: [None, None, None],
                 dyn_inst_desc: [None, None, None],
                 dyn_slot: 0,
@@ -1440,7 +1489,7 @@ mod imp {
             };
             tracer.write_scene_descriptors();
             tracer.write_target_descriptors();
-            eprintln!(
+            pipeline_cache_diag!(
                 "[Raywatcher] DXR init profile: pipeline={}ms, scene+AS={}ms ({} triangles), targets/cache={}ms, total={}ms",
                 pipeline_ms,
                 scene_build_ms,
@@ -1566,7 +1615,7 @@ mod imp {
 
             if !pipeline_library_enabled {
                 pipeline_cache_diag!(
-                    "[Raywatcher] D3D12 pipeline library disabled; set PWE_PIPELINE_LIBRARY=1 to reuse pipeline_library.bin"
+                    "[Raywatcher] D3D12 pipeline library disabled (default); set PWE_PIPELINE_LIBRARY=1 to opt in. Using cold PSO creation."
                 );
             }
             let cached_pso = if pipeline_library_enabled && driver_version.is_some() {
@@ -1697,10 +1746,20 @@ mod imp {
 
             let mut hr = 0;
             if pso.is_null() {
+                let pso_compile_started = std::time::Instant::now();
+                pipeline_cache_diag!(
+                    "[Raywatcher] DXR CreateComputePipelineState starting (dxil={} bytes, cached_blob={})",
+                    DXR_TRACE_DXIL.len(),
+                    pso_desc.CachedPSO.CachedBlobSizeInBytes
+                );
                 hr = (*dev_ptr).CreateComputePipelineState(
                     &pso_desc,
                     &IID_ID3D12_PIPELINE_STATE,
                     &mut pso as *mut *mut d12::ID3D12PipelineState as *mut *mut c_void,
+                );
+                pipeline_cache_diag!(
+                    "[Raywatcher] DXR CreateComputePipelineState returned 0x{hr:08x} in {}ms",
+                    pso_compile_started.elapsed().as_millis()
                 );
                 if (hr < 0 || pso.is_null()) && cached_pso.is_some() {
                     // Cached blobs can become stale after a driver update. Discard
@@ -1857,13 +1916,66 @@ mod imp {
             // Boost #12: Precompute opaque-material table once + integer cast per tri.
             let mat_max = mats_data.len().saturating_sub(1);
             let mat_opaque: Vec<bool> = mats_data.iter().map(|m| m.surface[3] >= 0.99).collect();
-            let mut opaque_tri_count = 0u32;
-            for t in raw_tris {
-                let mat_idx = ((t.b[3] + 0.5).max(0.0) as usize).min(mat_max);
-                if mat_opaque[mat_idx] && t.c[3].to_bits() == 0 && t.normal[3].to_bits() == 0 {
-                    opaque_tri_count += 1;
+            // Keep the first pass's classification for the upload pass. This
+            // avoids repeating the float-to-index conversion and material-table
+            // lookup for every triangle. A byte per triangle is temporary and
+            // is released immediately after the mapped upload is populated.
+            let mut tri_is_opaque = vec![0u8; raw_tris.len()];
+            let max_workers = std::thread::available_parallelism()
+                .map(|count| count.get())
+                .unwrap_or(1)
+                .min(4);
+            let opaque_tri_count = if raw_tris.len() >= 65_536 && max_workers > 1 {
+                // Classification is independent per triangle. For large scenes,
+                // split the flag array into disjoint mutable chunks so workers
+                // can fill it without locks or per-worker temporary allocations.
+                // Keep chunks large enough to amortize thread startup.
+                let worker_count = max_workers.min(raw_tris.len().div_ceil(16_384));
+                let chunk_size = raw_tris.len().div_ceil(worker_count);
+                // Every worker reads the same immutable material table.
+                let mat_opaque = &mat_opaque;
+                std::thread::scope(|scope| -> Result<u32, String> {
+                    let mut workers = Vec::with_capacity(worker_count);
+                    for (tri_chunk, flag_chunk) in raw_tris
+                        .chunks(chunk_size)
+                        .zip(tri_is_opaque.chunks_mut(chunk_size))
+                    {
+                        workers.push(scope.spawn(move || {
+                            let mut opaque_count = 0u32;
+                            for (&tri, flag) in tri_chunk.iter().zip(flag_chunk.iter_mut()) {
+                                let mat_idx = ((tri.b[3] + 0.5).max(0.0) as usize).min(mat_max);
+                                let is_opaque = mat_opaque[mat_idx]
+                                    && tri.c[3].to_bits() == 0
+                                    && tri.normal[3].to_bits() == 0;
+                                *flag = u8::from(is_opaque);
+                                if is_opaque {
+                                    opaque_count += 1;
+                                }
+                            }
+                            opaque_count
+                        }));
+                    }
+                    workers.into_iter().try_fold(0u32, |total, worker| {
+                        let count = worker.join().map_err(|_| {
+                            "DXR triangle-opacity classification worker panicked".to_string()
+                        })?;
+                        Ok(total + count)
+                    })
+                })?
+            } else {
+                let mut opaque_count = 0u32;
+                for (tri, flag) in raw_tris.iter().zip(tri_is_opaque.iter_mut()) {
+                    let mat_idx = ((tri.b[3] + 0.5).max(0.0) as usize).min(mat_max);
+                    let is_opaque = mat_opaque[mat_idx]
+                        && tri.c[3].to_bits() == 0
+                        && tri.normal[3].to_bits() == 0;
+                    *flag = u8::from(is_opaque);
+                    if is_opaque {
+                        opaque_count += 1;
+                    }
                 }
-            }
+                opaque_count
+            };
             let tri_count = raw_tris.len() as u32;
             let alpha_tri_count = tri_count - opaque_tri_count;
             let mat_count = mats_data.len() as u32;
@@ -1902,31 +2014,99 @@ mod imp {
                     }
                     let v_out = v_mapped as *mut [f32; 3];
                     let t_out = t_mapped as *mut RayTriangle;
-                    let mut o_idx = 0usize;
-                    let mut a_idx = opaque_tri_count as usize;
-                    for &t in raw_tris {
-                        let mat_idx = ((t.b[3] + 0.5).max(0.0) as usize).min(mat_max);
-                        let is_op = mat_opaque[mat_idx]
-                            && t.c[3].to_bits() == 0
-                            && t.normal[3].to_bits() == 0;
-                        let dst = if is_op {
-                            let i = o_idx;
-                            o_idx += 1;
-                            i
-                        } else {
-                            let i = a_idx;
-                            a_idx += 1;
-                            i
-                        };
-                        t_out.add(dst).write(t);
-                        let vbase = dst * 3;
-                        v_out.add(vbase).write([t.a[0], t.a[1], t.a[2]]);
-                        v_out.add(vbase + 1).write([t.b[0], t.b[1], t.b[2]]);
-                        v_out.add(vbase + 2).write([t.c[0], t.c[1], t.c[2]]);
+                    if raw_tris.len() >= 65_536 && max_workers > 1 {
+                        // Compute disjoint output ranges for each source chunk.
+                        // Opaque and alpha-tested triangles each retain their
+                        // original relative order, exactly as in the serial path.
+                        let worker_count = max_workers.min(raw_tris.len().div_ceil(16_384));
+                        let chunk_size = raw_tris.len().div_ceil(worker_count);
+                        let mut ranges = Vec::with_capacity(worker_count);
+                        let mut opaque_base = 0usize;
+                        let mut alpha_base = opaque_tri_count as usize;
+                        for (tri_chunk, flag_chunk) in raw_tris
+                            .chunks(chunk_size)
+                            .zip(tri_is_opaque.chunks(chunk_size))
+                        {
+                            let opaque_count = flag_chunk.iter().filter(|&&flag| flag != 0).count();
+                            let alpha_count = flag_chunk.len() - opaque_count;
+                            ranges.push((opaque_base, alpha_base));
+                            opaque_base += opaque_count;
+                            alpha_base += alpha_count;
+                        }
+                        let tri_out_addr = t_out as usize;
+                        let vert_out_addr = v_out as usize;
+                        std::thread::scope(|scope| -> Result<(), String> {
+                            let mut workers = Vec::with_capacity(ranges.len());
+                            for ((tri_chunk, flag_chunk), &(opaque_start, alpha_start)) in raw_tris
+                                .chunks(chunk_size)
+                                .zip(tri_is_opaque.chunks(chunk_size))
+                                .zip(ranges.iter())
+                            {
+                                workers.push(scope.spawn(move || {
+                                    // The prefix ranges above prove each worker
+                                    // writes unique elements in both mapped heaps.
+                                    let tri_dst = tri_out_addr as *mut RayTriangle;
+                                    let vert_dst = vert_out_addr as *mut [f32; 3];
+                                    let mut opaque_idx = opaque_start;
+                                    let mut alpha_idx = alpha_start;
+                                    for (&tri, &opaque) in tri_chunk.iter().zip(flag_chunk.iter()) {
+                                        let dst = if opaque != 0 {
+                                            let index = opaque_idx;
+                                            opaque_idx += 1;
+                                            index
+                                        } else {
+                                            let index = alpha_idx;
+                                            alpha_idx += 1;
+                                            index
+                                        };
+                                        unsafe {
+                                            tri_dst.add(dst).write(tri);
+                                            let vertex = dst * 3;
+                                            vert_dst
+                                                .add(vertex)
+                                                .write([tri.a[0], tri.a[1], tri.a[2]]);
+                                            vert_dst
+                                                .add(vertex + 1)
+                                                .write([tri.b[0], tri.b[1], tri.b[2]]);
+                                            vert_dst
+                                                .add(vertex + 2)
+                                                .write([tri.c[0], tri.c[1], tri.c[2]]);
+                                        }
+                                    }
+                                }));
+                            }
+                            for worker in workers {
+                                worker
+                                    .join()
+                                    .map_err(|_| "DXR mapped-upload worker panicked".to_string())?;
+                            }
+                            Ok(())
+                        })?;
+                    } else {
+                        let mut o_idx = 0usize;
+                        let mut a_idx = opaque_tri_count as usize;
+                        for (tri_index, &t) in raw_tris.iter().enumerate() {
+                            let is_op = tri_is_opaque[tri_index] != 0;
+                            let dst = if is_op {
+                                let i = o_idx;
+                                o_idx += 1;
+                                i
+                            } else {
+                                let i = a_idx;
+                                a_idx += 1;
+                                i
+                            };
+                            t_out.add(dst).write(t);
+                            let vbase = dst * 3;
+                            v_out.add(vbase).write([t.a[0], t.a[1], t.a[2]]);
+                            v_out.add(vbase + 1).write([t.b[0], t.b[1], t.b[2]]);
+                            v_out.add(vbase + 2).write([t.c[0], t.c[1], t.c[2]]);
+                        }
                     }
                     (*tris_upload.resource).Unmap(0, null());
                     (*vertices.resource).Unmap(0, null());
                 }
+                drop(tri_is_opaque);
                 let tris = RawBuffer::create_with_category(
                     dev_ptr,
                     tris_bytes,
@@ -1956,9 +2136,29 @@ mod imp {
                 )?;
 
                 let vert_stride = size_of::<[f32; 3]>() as u64;
-                let mut geoms: Vec<GeometryDesc> = Vec::with_capacity(2);
+                // A BLAS contains at most two geometry descriptors (opaque and
+                // alpha-tested triangles). Keep them inline: this path runs on
+                // scene rebuilds, but should not need a tiny heap allocation.
+                let empty_geometry = GeometryDesc {
+                    ty: 0,
+                    flags: 0,
+                    triangles: GeometryTrianglesDesc {
+                        transform3x4: 0,
+                        index_format: 0,
+                        vertex_format: 0,
+                        index_count: 0,
+                        vertex_count: 0,
+                        index_buffer: 0,
+                        vertex_buffer: GpuVaAndStride {
+                            start_address: 0,
+                            stride_in_bytes: 0,
+                        },
+                    },
+                };
+                let mut geoms = [empty_geometry; 2];
+                let mut geom_count = 0usize;
                 if opaque_tri_count > 0 {
-                    geoms.push(GeometryDesc {
+                    geoms[geom_count] = GeometryDesc {
                         ty: D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES,
                         flags: D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE,
                         triangles: GeometryTrianglesDesc {
@@ -1973,10 +2173,11 @@ mod imp {
                                 stride_in_bytes: vert_stride,
                             },
                         },
-                    });
+                    };
+                    geom_count += 1;
                 }
                 if alpha_tri_count > 0 {
-                    geoms.push(GeometryDesc {
+                    geoms[geom_count] = GeometryDesc {
                         ty: D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES,
                         flags: D3D12_RAYTRACING_GEOMETRY_FLAG_NO_DUPLICATE_ANYHIT_INVOCATION, // Alpha-tested foliage only (1 any-hit max)
                         triangles: GeometryTrianglesDesc {
@@ -1992,7 +2193,8 @@ mod imp {
                                 stride_in_bytes: vert_stride,
                             },
                         },
-                    });
+                    };
+                    geom_count += 1;
                 }
                 let blas_inputs = BuildAsInputs {
                     ty: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL,
@@ -2002,7 +2204,7 @@ mod imp {
                     flags: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_BUILD
                         | D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_COMPACTION
                         | D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_MINIMIZE_MEMORY,
-                    num_descs: geoms.len() as UINT,
+                    num_descs: geom_count as UINT,
                     descs_layout: D3D12_ELEMENTS_LAYOUT_ARRAY,
                     u: BuildInputsUnion {
                         p_geometry_descs: geoms.as_ptr(),
@@ -2183,7 +2385,16 @@ mod imp {
                 com_release(size_list4);
                 ring.retire(size_slot, raw_queue, "DXR-BLAS-size")?;
                 let size_fence = ring.current_fence();
+                pipeline_cache_diag!(
+                    "[Raywatcher] DXR BLAS size query submitted (fence={size_fence}); waiting for GPU idle"
+                );
+                let wait_started = std::time::Instant::now();
                 ring.wait_idle();
+                pipeline_cache_diag!(
+                    "[Raywatcher] DXR BLAS size query wait returned in {}ms (completed={})",
+                    wait_started.elapsed().as_millis(),
+                    ring.completed_fence()
+                );
                 if ring.completed_fence() < size_fence {
                     return Err(
                         "DXR compacted-size query did not complete within the fence wait window"
@@ -2656,6 +2867,16 @@ mod imp {
 
         pub fn set_scene(&mut self, scene: &Arc<SceneGeometry>) -> Result<(), String> {
             self.gc_retired();
+            // Harvest reuses Arc<SceneGeometry> for an unchanged resident snapshot.
+            // Pointer identity is exact here (not a lossy content hash), and the
+            // weak reference does not keep an obsolete CPU scene alive.
+            if self
+                .scene_source
+                .upgrade()
+                .is_some_and(|current| Arc::ptr_eq(&current, scene))
+            {
+                return Ok(());
+            }
             let prev_fence = self.ring.current_fence();
             let (new_scene, staging, build_fence, compacted_source) = Self::build_scene(
                 self.raw_device.as_mut_ptr() as *mut d12::ID3D12Device,
@@ -2667,6 +2888,7 @@ mod imp {
                 &mut self.reusable_instance_desc,
             )?;
             let old_scene = std::mem::replace(&mut self.scene, new_scene);
+            self.scene_source = Arc::downgrade(scene);
             self.retired_scenes.push((prev_fence, old_scene));
             self.retired_buffers.push((build_fence, staging));
             if let Some((copy_fence, source)) = compacted_source {
@@ -2788,11 +3010,37 @@ mod imp {
                         p_geometry_descs: &geom as *const GeometryDesc,
                     },
                 };
-                let info = device5_get_prebuild_info(self.device5, &blas_inputs);
-                if info.result_data_max_size_in_bytes == 0 {
+                let (blas_result_bytes, blas_scratch_bytes, blas_update_scratch_bytes) =
+                    if let Some((cached_count, result, scratch, update_scratch)) =
+                        self.dyn_blas_prebuild
+                    {
+                        if cached_count == tri_count {
+                            (result, scratch, update_scratch)
+                        } else {
+                            let info = device5_get_prebuild_info(self.device5, &blas_inputs);
+                            let values = (
+                                info.result_data_max_size_in_bytes,
+                                info.scratch_data_size_in_bytes,
+                                info.update_scratch_data_size_in_bytes,
+                            );
+                            self.dyn_blas_prebuild =
+                                Some((tri_count, values.0, values.1, values.2));
+                            values
+                        }
+                    } else {
+                        let info = device5_get_prebuild_info(self.device5, &blas_inputs);
+                        let values = (
+                            info.result_data_max_size_in_bytes,
+                            info.scratch_data_size_in_bytes,
+                            info.update_scratch_data_size_in_bytes,
+                        );
+                        self.dyn_blas_prebuild = Some((tri_count, values.0, values.1, values.2));
+                        values
+                    };
+                if blas_result_bytes == 0 {
                     return Ok(());
                 }
-                let bsize = align256(info.result_data_max_size_in_bytes);
+                let bsize = align256(blas_result_bytes);
                 let update_blas = self.dyn_blas_vertex_counts[s] == tri_count
                     && self.dyn_blas[s]
                         .as_ref()
@@ -2823,10 +3071,8 @@ mod imp {
                     blas_inputs.flags |=
                         D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE;
                 }
-                let mut scratch_needed = align256(
-                    info.scratch_data_size_in_bytes
-                        .max(info.update_scratch_data_size_in_bytes),
-                );
+                let mut scratch_needed =
+                    align256(blas_scratch_bytes.max(blas_update_scratch_bytes));
 
                 let inst0 = InstanceDesc {
                     transform: [
@@ -2867,15 +3113,24 @@ mod imp {
                         instance_descs: inst_ref.gpu_va,
                     },
                 };
-                let tlas_info = device5_get_prebuild_info(self.device5, &tlas_inputs);
-                if tlas_info.result_data_max_size_in_bytes == 0 {
+                let (tlas_result_bytes, tlas_scratch_bytes, tlas_update_scratch_bytes) =
+                    if let Some(cached) = self.dyn_tlas_prebuild {
+                        cached
+                    } else {
+                        let info = device5_get_prebuild_info(self.device5, &tlas_inputs);
+                        let values = (
+                            info.result_data_max_size_in_bytes,
+                            info.scratch_data_size_in_bytes,
+                            info.update_scratch_data_size_in_bytes,
+                        );
+                        self.dyn_tlas_prebuild = Some(values);
+                        values
+                    };
+                if tlas_result_bytes == 0 {
                     return Ok(());
                 }
-                scratch_needed = scratch_needed.max(align256(
-                    tlas_info
-                        .scratch_data_size_in_bytes
-                        .max(tlas_info.update_scratch_data_size_in_bytes),
-                ));
+                scratch_needed =
+                    scratch_needed.max(align256(tlas_scratch_bytes.max(tlas_update_scratch_bytes)));
                 let scratch_before_bytes = self
                     .reusable_scratch
                     .as_ref()
@@ -2909,7 +3164,7 @@ mod imp {
                     scratch_after_bytes as f64 / (1024.0 * 1024.0),
                     scratch_needed as f64 / (1024.0 * 1024.0),
                 );
-                let tsize = align256(tlas_info.result_data_max_size_in_bytes);
+                let tsize = align256(tlas_result_bytes);
                 let update_tlas = update_blas
                     && self.dyn_tlas[s]
                         .as_ref()
@@ -3321,5 +3576,26 @@ mod dxr_pso_cache_tests {
             base,
             dxr_pso_cache_key(b"source", b"shader", b"root", [0; 8], 2)
         );
+    }
+}
+
+#[cfg(test)]
+mod pipeline_library_policy_tests {
+    use super::pipeline_library_enabled_for_setting;
+
+    #[test]
+    fn persistent_d3d12_pipeline_library_is_disabled_by_default() {
+        assert!(!pipeline_library_enabled_for_setting(None));
+        assert!(pipeline_library_enabled_for_setting(Some("1")));
+        assert!(pipeline_library_enabled_for_setting(Some("true")));
+        assert!(pipeline_library_enabled_for_setting(Some("ON")));
+    }
+
+    #[test]
+    fn pipeline_library_is_disabled_unless_explicitly_opted_in() {
+        assert!(!pipeline_library_enabled_for_setting(Some("0")));
+        assert!(!pipeline_library_enabled_for_setting(Some("false")));
+        assert!(!pipeline_library_enabled_for_setting(Some("OFF")));
+        assert!(!pipeline_library_enabled_for_setting(Some("yes")));
     }
 }

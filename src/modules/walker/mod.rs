@@ -236,6 +236,12 @@ struct Gpu {
     /// lightning and nested children, submitted through their own pass so the
     /// per-bucket blend factors stay exact.
     effects: Option<gfx_effect_gpu::Draw>,
+    /// This frame's animated GFX quads, kept for Raywatcher effect-light harvesting.
+    effect_quads: Vec<gfx_player::EffectQuad>,
+    /// Per-vertex `[cur_xyz, prev_xyz]` for the actor motion-vector pass.
+    motion_vertices: Vec<[f32; 6]>,
+    /// Previous frame's posed world-space triangles used to build motion vectors.
+    prev_rt: Vec<[f32; 3]>,
     // Keep the sampler alive alongside bind groups that reference it.
     _sampler: wgpu::Sampler,
 }
@@ -414,6 +420,21 @@ impl crate::modules::populator::FloorSource for PopulationFloors<'_> {
     }
 }
 
+/// Deterministic proportional sampling keeps the entire assembled character represented
+/// when the dynamic RT geometry budget is smaller than its source meshes.
+fn sample_rt_triangle(index: usize, total: usize, samples: usize) -> bool {
+    if samples == 0 || total == 0 || index >= total {
+        return false;
+    }
+    if samples >= total {
+        return true;
+    }
+    let index = index as u128;
+    let total = total as u128;
+    let samples = samples as u128;
+    ((index + 1) * samples / total) > (index * samples / total)
+}
+
 impl Walker {
     pub fn with_host(
         element: PathBuf,
@@ -465,7 +486,7 @@ impl Walker {
 
     /// Collect posed world-space triangle vertices (`[a, b, c]` per triangle) of the active
     /// Walker character (body, weapons, flight wings/sword, mount) for real-time RT shadows
-    /// and water reflections. Capped at `max_tris` via uniform stride to keep dynamic BLAS builds fast.
+    /// and water reflections. Capped at `max_tris` with deterministic proportional sampling.
     pub fn rt_triangles(&self, out: &mut Vec<[f32; 3]>, max_tris: usize) {
         let Some(character) = self.character.as_ref() else {
             return;
@@ -489,11 +510,16 @@ impl Walker {
                 }
             }
         }
-        if total_tris == 0 {
+        let available = max_tris.saturating_sub(out.len() / 3);
+        if total_tris == 0 || available == 0 {
             return;
         }
-        let step = (total_tris / max_tris.max(1)).max(1);
-        out.reserve(total_tris.min(max_tris) * 3);
+        // Select an exact, evenly distributed subset of the complete triangle
+        // stream. A fixed integer stride plus an early cap used to truncate the
+        // tail of large assemblies (often weapons/flight gear/mounts), making
+        // the RT silhouette visibly pop as the character moved.
+        let sample_count = total_tris.min(available);
+        out.reserve(sample_count * 3);
         let mut tri_idx = 0usize;
         for model in &models {
             if matches!(model.part, ModelPart::Face)
@@ -512,7 +538,7 @@ impl Walker {
                 for tri in mesh.indices.chunks_exact(3) {
                     let cur = tri_idx;
                     tri_idx += 1;
-                    if cur % step != 0 {
+                    if !sample_rt_triangle(cur, total_tris, sample_count) {
                         continue;
                     }
                     let (i0, i1, i2) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
@@ -1313,6 +1339,10 @@ impl Walker {
         target: &wgpu::TextureView,
         depth: &wgpu::TextureView,
         frame: model_draw_gpu::Frame,
+        view_slot: u8,
+        // Restrict a water view's walker pass to the rectangle the water reads;
+        // `None` draws over the whole target as before.
+        scissor: Option<[u32; 4]>,
     ) {
         if !self.is_active() || self.gpu_failed {
             return;
@@ -1320,10 +1350,16 @@ impl Walker {
         // Walker equipment must keep its specular-variant diffuse/alpha path,
         // but not the added directional Blinn reflection. Zero only the model
         // coefficient; attached GFX effects retain their independent lighting.
+        // The host records main, refraction and reflection into deferred
+        // encoders submitted together, so each pass writes its own constant
+        // ring slot instead of relying on the matrix hash (a collision let the
+        // reflection/refraction constants overwrite the main walker matrix).
         let model_frame = model_draw_gpu::Frame {
             directional_specular: [0.; 4],
+            view_slot: Some(view_slot),
             ..frame
         };
+        let effect_slot = usize::from(view_slot);
         if self.gpu.is_none() {
             let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
                 label: Some("Walker character sampler"),
@@ -1455,6 +1491,9 @@ impl Walker {
                     quads: decal_quads.clone(),
                     pose_generation: self.pose_generation,
                     effects,
+                    effect_quads: Vec::new(),
+                    motion_vertices: Vec::new(),
+                    prev_rt: Vec::new(),
                     _sampler: sampler,
                 })
             })();
@@ -1551,7 +1590,13 @@ impl Walker {
                         .quads(&character.assembly, &character.posed.pose)
                     {
                         Ok(next) => {
-                            match gfx.update(queue, frame.matrix, frame.clip_plane, &next) {
+                            match gfx.update_in_slot(
+                                queue,
+                                effect_slot,
+                                frame.matrix,
+                                frame.clip_plane,
+                                &next,
+                            ) {
                                 Ok(()) => Some(next),
                                 Err(error) => {
                                     update_warnings.push(format!(
@@ -1583,7 +1628,13 @@ impl Walker {
             }
             if pose_uploaded {
                 let gfx_update = gpu.gfx.as_ref().map(|gfx| {
-                    gfx.update(queue, frame.matrix, frame.clip_plane, gpu.quads.as_slice())
+                    gfx.update_in_slot(
+                        queue,
+                        effect_slot,
+                        frame.matrix,
+                        frame.clip_plane,
+                        gpu.quads.as_slice(),
+                    )
                 });
                 if let Some(Err(error)) = gfx_update {
                     update_warnings.push(format!(
@@ -1595,13 +1646,17 @@ impl Walker {
             Ok(quads)
         })();
         match update {
-            Ok(Some(quads)) => {
+            Ok(quads) => {
                 if let Some(gpu) = self.gpu.as_mut() {
-                    gpu.quads = quads;
+                    if let Some(quads) = quads {
+                        gpu.quads = quads;
+                    }
+                    // Mark the pose uploaded even when there are no static decals
+                    // (`Ok(None)`): otherwise every later pass of this frame re-
+                    // uploads the whole skeleton and advances the effects again.
                     gpu.pose_generation = self.pose_generation;
                 }
             }
-            Ok(None) => {}
             Err(error) => {
                 self.last_error = Some(format!("Walker rendering: {error}"));
                 self.gpu_failed = true;
@@ -1669,9 +1724,10 @@ impl Walker {
                         eye_direction: frame.eye_direction,
                     };
                     if let Some(effects) = gpu.effects.as_mut() {
-                        effects.update(
+                        effects.update_in_slot(
                             device,
                             queue,
+                            effect_slot,
                             &quads,
                             frame.matrix,
                             frame.clip_plane,
@@ -1684,8 +1740,15 @@ impl Walker {
                 Ok(quads)
             })();
             match effects {
-                Ok(_) => {}
+                Ok(quads) => {
+                    if let Some(gpu) = self.gpu.as_mut() {
+                        gpu.effect_quads = quads;
+                    }
+                }
                 Err(error) => {
+                    if let Some(gpu) = self.gpu.as_mut() {
+                        gpu.effect_quads.clear();
+                    }
                     self.last_error = Some(format!("Walker effects: {error}"));
                 }
             }
@@ -1705,8 +1768,9 @@ impl Walker {
             };
             if let Some(gpu) = self.gpu.as_mut() {
                 if let Some(effects) = gpu.effects.as_mut() {
-                    if let Err(error) = effects.update_view_frame(
+                    if let Err(error) = effects.update_view_frame_in_slot(
                         queue,
+                        effect_slot,
                         frame.matrix,
                         frame.clip_plane,
                         [
@@ -1745,6 +1809,9 @@ impl Walker {
             occlusion_query_set: None,
             multiview_mask: None,
         });
+        if let Some([x, y, w, h]) = scissor {
+            pass.set_scissor_rect(x, y, w, h);
+        }
         if let Some(gpu) = &self.gpu {
             let soulsphere_hidden = self
                 .character
@@ -1778,12 +1845,67 @@ impl Walker {
                 effects.draw(&mut pass);
             }
         }
+        drop(pass);
+        // Main view only: build this frame's actor motion vectors from the
+        // posed world-space triangles against last frame's, so temporal
+        // upscalers and Raywatcher stop ghosting the moving character.
+        if view_slot == 0 && self.is_active() && !self.gpu_failed {
+            let mut current = Vec::new();
+            self.rt_triangles(&mut current, 4096);
+            if let Some(gpu) = self.gpu.as_mut() {
+                gpu.motion_vertices.clear();
+                gpu.motion_vertices.reserve(current.len());
+                let paired = gpu.prev_rt.len() == current.len();
+                for (index, cur) in current.iter().enumerate() {
+                    let prev = if paired { &gpu.prev_rt[index] } else { cur };
+                    gpu.motion_vertices
+                        .push([cur[0], cur[1], cur[2], prev[0], prev[1], prev[2]]);
+                }
+                gpu.prev_rt = current;
+            }
+        }
+    }
+
+    /// Per-vertex `[cur, prev]` world positions for the actor motion pass.
+    pub fn actor_motion(&self) -> &[[f32; 6]] {
+        self.gpu.as_ref().map_or(&[], |gpu| &gpu.motion_vertices)
+    }
+
+    /// This frame's animated GFX quads (flight, mount and equipment effects).
+    pub fn effect_quads(&self) -> &[gfx_player::EffectQuad] {
+        self.gpu.as_ref().map_or(&[], |gpu| &gpu.effect_quads)
+    }
+
+    /// This frame's static character GFX decals.
+    pub fn static_effect_quads(&self) -> &[gfx_decal::Quad] {
+        self.gpu.as_ref().map_or(&[], |gpu| &gpu.quads)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rt_triangle_sampling_uses_the_full_source_range_and_exact_budget() {
+        for (total, budget) in [(10usize, 4usize), (8, 4), (20_000, 4096)] {
+            let selected: Vec<_> = (0..total)
+                .filter(|&index| sample_rt_triangle(index, total, budget))
+                .collect();
+            assert_eq!(selected.len(), budget);
+            assert!(selected[0] <= total / budget);
+            assert!(selected.last().unwrap() >= &(total - total / budget - 1));
+        }
+    }
+
+    #[test]
+    fn rt_triangle_sampling_keeps_every_triangle_when_under_budget() {
+        let selected: Vec<_> = (0..5)
+            .filter(|&index| sample_rt_triangle(index, 5, 4096))
+            .collect();
+        assert_eq!(selected, vec![0, 1, 2, 3, 4]);
+        assert!(!sample_rt_triangle(0, 5, 0));
+    }
 
     #[test]
     fn hotkeys_require_their_modifier_and_trigger_only_on_press_edges() {

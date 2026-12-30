@@ -326,6 +326,7 @@ fn main() {
         alpha_compare: 0,
         alpha_reference: 84. / 255.,
         lod_bias: 0.,
+        view_slot: None,
     };
     let sampler = device.create_sampler(&Default::default());
     let mut reads = 0;
@@ -561,6 +562,7 @@ fn main() {
     asset.descriptor.destination_blend = Some(2);
     let alpha_frame = model_draw_gpu::Frame {
         blend_enabled: false,
+        view_slot: None,
         lighting: model_material::Lighting {
             transparency: -1.,
             ..frame.lighting

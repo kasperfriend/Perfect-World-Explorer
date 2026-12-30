@@ -29,7 +29,8 @@ struct Params {
     float4 point_light_bvh_max[63];
     uint4 point_light_order[32];        // four original light indices per vector
     float4 terrain_map_bounds;          // x: min_x, y: max_z, z: inv_diameter, w: valid (>0.5)
-    column_major float4x4 prev_vp;
+    // Maps current-vp clip coordinates into the previous frame's clip space.
+    column_major float4x4 restir_prev_clip_from_current;
     float4 restir; // x=reservoir buffer enabled, y=max adaptive samples, z=spatial reuse count, w=history parity
 };
 
@@ -57,6 +58,17 @@ cbuffer ParamsBuffer : register(b0) {
     Params params;
 };
 
+// Walker receiver sphere derived from its current posed world-space triangles.
+bool is_walker_surface(float3 receiver_world_position) {
+    if (params.fog_colour.w <= 0.5) {
+        return false;
+    }
+    float3 center = float3(params.sun_dir.w, params.sun_colour.w, params.ambient.w);
+    float radius = max(params.eye.w, 0.0);
+    float3 offset_from_walker = receiver_world_position - center;
+    return dot(offset_from_walker, offset_from_walker) <= radius * radius;
+}
+
 RaytracingAccelerationStructure scene_tlas : register(t0);
 StructuredBuffer<Tri> tris : register(t1);
 StructuredBuffer<Material> materials : register(t2);
@@ -69,7 +81,7 @@ Texture2D<float4> src_gbuf_norm : register(t4);
 Texture2D<float4> src_gbuf_raster : register(t5);
 // Real sky (SkyGpu) + cloud billboards (CloudGpu) in a 3x2 cubemap atlas.
 Texture2D<float4> src_sky_env : register(t6);
-// Top-down real textured terrain albedo map (512x512 around camera anchor).
+// Top-down real textured terrain albedo map (2048x2048 around camera anchor).
 Texture2D<float4> src_terrain_map : register(t7);
 // 1:1 converted raster colour used after the ray-grid G-buffer validates a hit.
 Texture2D<float4> src_screen_raster : register(t8);
@@ -86,7 +98,7 @@ RWStructuredBuffer<RestirReservoir> restir_reservoirs : register(u6);
 static const float PI = 3.14159265;
 static const float MAX_HISTORY_REPROJECTION_PIXELS = 64.0;
 static const float SKY_ENV_FACE_F = 512.0;
-static const float TERRAIN_MAP_SIZE_F = 512.0;
+static const float TERRAIN_MAP_SIZE_F = 2048.0;
 static const uint RC_MASK = 65535u;
 
 uint hash_u32(inout uint state) {
@@ -618,8 +630,8 @@ float3 sample_terrain_albedo(float3 world_pos, float3 fallback) {
     float fy = v * (TERRAIN_MAP_SIZE_F - 1.0);
     int x0 = int(floor(fx));
     int y0 = int(floor(fy));
-    int x1 = min(x0 + 1, 511);
-    int y1 = min(y0 + 1, 511);
+    int x1 = min(x0 + 1, int(TERRAIN_MAP_SIZE_F) - 1);
+    int y1 = min(y0 + 1, int(TERRAIN_MAP_SIZE_F) - 1);
     float2 fr = float2(fx - float(x0), fy - float(y0));
     float3 c00 = src_terrain_map.Load(int3(x0, y0, 0)).rgb;
     float3 c10 = src_terrain_map.Load(int3(x1, y0, 0)).rgb;
@@ -641,8 +653,8 @@ float3 sample_terrain_albedo_fast(float3 world_pos, float3 fallback) {
     if (u < 0.005 || u > 0.995 || v < 0.005 || v > 0.995) {
         return fallback;
     }
-    int tx = clamp(int(u * (TERRAIN_MAP_SIZE_F - 1.0) + 0.5), 0, 511);
-    int ty = clamp(int(v * (TERRAIN_MAP_SIZE_F - 1.0) + 0.5), 0, 511);
+    int tx = clamp(int(u * (TERRAIN_MAP_SIZE_F - 1.0) + 0.5), 0, int(TERRAIN_MAP_SIZE_F) - 1);
+    int ty = clamp(int(v * (TERRAIN_MAP_SIZE_F - 1.0) + 0.5), 0, int(TERRAIN_MAP_SIZE_F) - 1);
     float3 col = src_terrain_map.Load(int3(tx, ty, 0)).rgb;
     if (dot(col, float3(1.0, 1.0, 1.0)) < 1e-4) {
         return fallback;
@@ -979,7 +991,10 @@ void restir_reuse_history(
     inout uint state
 ) {
     if (params.frame.w <= 0.5) return;
-    float4 clip = mul(params.prev_vp, float4(receiver_position, 1.0));
+    // Apply the f64-built clip-space delta rather than multiplying the old VP
+    // by large world coordinates, which loses precision during camera motion.
+    float4 current_clip = mul(params.vp, float4(receiver_position, 1.0));
+    float4 clip = mul(params.restir_prev_clip_from_current, current_clip);
     if (clip.w <= 1e-5) return;
     float2 ndc = clip.xy / clip.w;
     float2 uv = float2(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
@@ -1011,7 +1026,8 @@ float4 dlss_material_guide(
     float dist,
     bool is_water,
     uint opaque_offset,
-    uint tri_count
+    uint tri_count,
+    uint2 pixel
 ) {
     if (is_water) {
         return float4(0.0, 0.0, 0.0, 0.0204);
@@ -1032,10 +1048,18 @@ float4 dlss_material_guide(
         return float4(diffuse, saturate(luma(f0)));
     }
     if (primary.index == 0xfffffffeu) {
-        float3 terrain = sample_terrain_albedo(world_pos, float3(0.32, 0.36, 0.28));
-        return float4(terrain, 0.04);
+        // Dynamic actors have no BVH material. Use the raster pixel's neutral
+        // luminance as albedo instead of a green terrain sample.
+        float3 raster = src_gbuf_raster.Load(int3(pixel, 0)).rgb;
+        float grey = clamp(luma(raster) * 0.85, 0.005, 0.95);
+        return float4(grey, grey, grey, 0.04);
     }
-    return float4(0.5, 0.5, 0.5, 0.04);
+    // Primary BVH ray missed or failed the distance check (alpha-tested leaves,
+    // grass cards, distant terrain seams). Preserve raster texture detail above
+    // a safe shadow floor instead of returning flat 0.5 grey which blurs detail.
+    float3 raster = src_gbuf_raster.Load(int3(pixel, 0)).rgb;
+    float3 fallback_albedo = clamp(raster, float3(0.005, 0.005, 0.005), float3(0.95, 0.95, 0.95));
+    return float4(fallback_albedo, 0.04);
 }
 
 [numthreads(8, 8, 1)] // Opt #13: square 8x8 tile for L1/wave64 coherence
@@ -1424,15 +1448,6 @@ void trace_pass(uint3 id : SV_DispatchThreadID) {
             gi_total_rays += 1.0;
 
             for (uint bounce = 0u; bounce < max_bounces; bounce = bounce + 1u) {
-                // Confidence-gated radiance-cache tail: at the last secondary
-                // bounce, a converged entry replaces the ray entirely.
-                if (bounce > 0u && bounce + 1u == max_bounces) {
-                    float4 cached = rc_query(cur_hit_world, cur_normal, path_dist);
-                    if (cached.w >= 2.0) {
-                        gi_sample += throughput * min(cached.rgb, float3(2.4, 2.4, 2.4));
-                        break;
-                    }
-                }
                 float u1 = rand01(state);
                 float phi = rot_angle + 1.0471975 + float(s) * 2.39996323
                     + float(bounce) * 1.9132 + rand01(state) * 0.65;
@@ -1443,7 +1458,7 @@ void trace_pass(uint3 id : SV_DispatchThreadID) {
                 float3 d = cur_t * (r * c_phi) + cur_b * (r * s_phi) + cur_normal * z;
                 if (bounce == 0u) gi_first_direction = d;
                 Hit bhit = closest_hit(cur_origin, d, cur_bias, bounce_max_t, opaque_offset, tri_count);
-                if (bhit.index != 0xffffffffu && bhit.index != 0xfffffffeu) {
+                if (bhit.index != 0xffffffffu) {
                     if (bounce == 0u) {
                         gi_first_position = cur_origin + d * bhit.t;
                         gi_first_is_sky = false;
@@ -1460,11 +1475,22 @@ void trace_pass(uint3 id : SV_DispatchThreadID) {
                             b_shadow = 0.0;
                         }
                     }
-                    Material bmat = material_of(bhit.index);
-                    float bkind = tris[bhit.index].a.w;
-                    float3 b_base_albedo = (bkind > 1.5 && bkind < 2.5)
-                        ? sample_terrain_albedo_fast(bhit_world, bmat.albedo.rgb)
-                        : detail_offscreen_albedo(bhit_world, bhit.normal, bmat.albedo.rgb, bmat.surface.w);
+                    // Dynamic actors (Walker/Populator) bounce as a neutral
+                    // diffuse surface instead of being treated as open sky.
+                    bool b_dynamic = bhit.index == 0xfffffffeu;
+                    Material bmat;
+                    float bkind = 0.0;
+                    float3 b_base_albedo = float3(0.42, 0.42, 0.42);
+                    if (!b_dynamic) {
+                        bmat = material_of(bhit.index);
+                        bkind = tris[bhit.index].a.w;
+                        b_base_albedo = (bkind > 1.5 && bkind < 2.5)
+                            ? sample_terrain_albedo_fast(bhit_world, bmat.albedo.rgb)
+                            : detail_offscreen_albedo(bhit_world, bhit.normal, bmat.albedo.rgb, bmat.surface.w);
+                    } else {
+                        bmat.albedo = float4(0.42, 0.42, 0.42, 1.0);
+                        bmat.surface = float4(1.0, 0.0, 1.0, 0.55);
+                    }
                     float b_avg = dot(b_base_albedo, float3(0.3333, 0.3333, 0.3333));
                     float3 b_chroma = clamp(
                         float3(b_avg, b_avg, b_avg) + (b_base_albedo - b_avg) * 1.35,
@@ -1473,7 +1499,7 @@ void trace_pass(uint3 id : SV_DispatchThreadID) {
                     // Direct bounce from nearest active point lights, lanterns & world effects on EVERY bounce.
                     float3 gi_pl_direct = float3(0.0, 0.0, 0.0);
                     if (bits_lighting && pl_count > 0u) {
-                        uint pl_cap = min(pl_count, (bounce < 2u) ? 8u : 4u);
+                        uint pl_cap = min(pl_count, 8u);
                         for (uint pli = 0u; pli < pl_cap; pli = pli + 1u) {
                             float4 pr = params.point_lights_pos_rad[pli];
                             float3 to_pl = pr.xyz - bhit_world;
@@ -1627,65 +1653,10 @@ void trace_pass(uint3 id : SV_DispatchThreadID) {
         }
     }
 
-    // Sun/moon volumetric shafts are intentionally removed. Local point-light halos remain.
+    // Sun/moon volumetric shafts and point-light halo spheres are intentionally
+    // removed. Point-light illumination still comes from ReSTIR DI below and
+    // from the traced point-light reflections, so placed lights stay lit.
     float3 point_light_halos = float3(0.0, 0.0, 0.0);
-
-    // Enhancement #3: Subtle, smooth edge-free Volumetric Light Halos around world lanterns/portals
-    // (excludes camera light < 3.5u from eye and uses strictly zero-at-boundary cubic falloff).
-    if (bits_lighting && pl_count > 0u && dist > 3.0 && fog_t < 0.95) {
-        float dark_fog_w = max(0.45 * (1.0 - sun_strength), fog_t * 0.65);
-        if (dark_fog_w > 0.12) {
-            float max_h_t = min(dist, 85.0);
-            uint halo_cap = min(pl_count, 32u);
-            float3 halo_sum = float3(0.0, 0.0, 0.0);
-            float best_h_score = 0.0;
-            float3 best_h_pos = float3(0.0, 0.0, 0.0);
-            float3 best_h_col = float3(0.0, 0.0, 0.0);
-            for (uint hi = 0u; hi < halo_cap; hi = hi + 1u) {
-                float4 pr = params.point_lights_pos_rad[hi];
-                if (pr.w <= 1.5) {
-                    continue;
-                }
-                float3 to_l = pr.xyz - params.eye.xyz;
-                float l_dist2 = dot(to_l, to_l);
-                // Exclude camera light attached near the camera eye.
-                if (l_dist2 < 12.25) {
-                    continue;
-                }
-                float t_p = dot(to_l, view_dir);
-                if (t_p <= 2.5 || t_p >= max_h_t) {
-                    continue;
-                }
-                float d2 = max(l_dist2 - t_p * t_p, 0.0);
-                float r_h = clamp(pr.w * 0.10, 0.7, 3.2);
-                float r2_out = r_h * r_h * 4.0;
-                if (d2 >= r2_out) {
-                    continue;
-                }
-                float4 ci = params.point_lights_col_int[hi];
-                float u = saturate(d2 / max(r2_out, 0.25));
-                float w_edge = 1.0 - u;
-                float scatter = (w_edge * w_edge * w_edge) * exp(-u * 3.5) / (1.0 + t_p * 0.04);
-                float3 contrib = ci.rgb * (ci.w * scatter * 0.014);
-                float sc = luma(contrib);
-                if (sc > best_h_score) {
-                    best_h_score = sc;
-                    best_h_pos = params.eye.xyz + view_dir * t_p;
-                    best_h_col = contrib;
-                } else {
-                    halo_sum += contrib * 0.55;
-                }
-            }
-            if (best_h_score > 1e-4) {
-                float vis_h = 1.0;
-                if (bits_shadows && occluded_fast(params.eye.xyz, view_dir, 0.5, max(length(best_h_pos - params.eye.xyz) - 0.5, 0.6), opaque_offset, tri_count)) {
-                    vis_h = 0.0;
-                }
-                halo_sum += best_h_col * vis_h;
-            }
-            point_light_halos += min(halo_sum * dark_fog_w, float3(0.12, 0.12, 0.12));
-        }
-    }
 
     // Feature #5: ReSTIR DI (2-Reservoir Weighted Importance Resampling) across up to 128
     // scene point lights + luminous world effects (Archosaur ring beams, portals, lanterns).
@@ -2036,7 +2007,9 @@ void trace_pass(uint3 id : SV_DispatchThreadID) {
 
     // Enhancement #8: Ray-Traced Moonlit Night Sky & Starlight Hemispherical Bounce
     // (open hilltops catch cool silver-blue moonlight; deep shade/alleys stay pitch black).
-    if (bits_moonlit_night && !is_water && sun_strength < 0.35 && fog_t < 0.94) {
+    float walker_center_y = params.sun_colour.w;
+    bool walker_ground_receiver = world_pos.y < walker_center_y && normal.y > 0.55;
+    if (bits_moonlit_night && !is_water && sun_strength < 0.35 && fog_t < 0.94 && (!is_walker_surface(world_pos) || walker_ground_receiver)) {
         float night_w = 1.0 - smoothstep(0.05, 0.35, sun_strength);
         float sky_up = saturate(bent_normal.y * 0.65 + 0.35);
         float moon_align = saturate(dot(bent_normal, params.sun_dir.xyz)) * 0.55 + 0.45;
@@ -2220,7 +2193,7 @@ void trace_pass(uint3 id : SV_DispatchThreadID) {
     out_normals[id.xy] = float4(normal, roughness);
     if (params.point_light_meta.z > 0.5) {
         out_albedo[id.xy] = dlss_material_guide(
-            world_pos, view_dir, dist, is_water, opaque_offset, tri_count
+            world_pos, view_dir, dist, is_water, opaque_offset, tri_count, id.xy
         );
     }
 }

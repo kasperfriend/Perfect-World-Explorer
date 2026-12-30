@@ -945,6 +945,8 @@ struct Live {
     /// Cached world-space triangle vertices (`[a, b, c]` per triangle) for nearby
     /// real-time RT shadows and water reflections without re-skinning.
     rt_verts: Vec<[f32; 3]>,
+    /// Previous frame's drawn `rt_verts`, paired for actor motion vectors.
+    prev_rt_verts: Vec<[f32; 3]>,
     /// Fatal per-actor error (rig, pose or draw); the actor is not submitted.
     failure: Option<String>,
 }
@@ -2192,6 +2194,8 @@ pub struct Populator {
     live: Vec<Live>,
     /// Reused nearest-actor ordering for dynamic ray-tracing geometry.
     rt_nearby_scratch: Vec<(f32, usize)>,
+    /// Per-vertex `[cur_xyz, prev_xyz]` actor motion vectors for this frame.
+    motion_vertices: Vec<[f32; 6]>,
     /// Persistent spatial hash used by ambient crowd placement and movement.
     occupancy_grid: OccupancyGrid,
     /// Rebuild only when streaming or generation changes actor membership/order.
@@ -2278,6 +2282,7 @@ impl Default for Populator {
             renderer: None,
             live: Vec::new(),
             rt_nearby_scratch: Vec::new(),
+            motion_vertices: Vec::new(),
             occupancy_grid: OccupancyGrid::default(),
             occupancy_dirty: true,
             occupied_scratch: Vec::new(),
@@ -2365,6 +2370,11 @@ impl Populator {
                 break;
             }
         }
+    }
+
+    /// Per-vertex `[cur, prev]` actor motion vectors built by the last main render.
+    pub fn actor_motion(&self) -> &[[f32; 6]] {
+        &self.motion_vertices
     }
 
     pub fn set_active(&mut self, active: bool, eye: Vec3) {
@@ -3076,6 +3086,7 @@ impl Populator {
             route_retry_seconds: 0.,
             draw: None,
             rt_verts: Vec::new(),
+            prev_rt_verts: Vec::new(),
             failure: None,
         })
     }
@@ -3538,6 +3549,7 @@ impl Populator {
             }
         }
         self.batch_visible_draws(device, queue);
+        self.motion_vertices.clear();
         if !self
             .live
             .iter()
@@ -3582,6 +3594,33 @@ impl Populator {
                     draw.draw(&mut pass);
                 }
             }
+        }
+        drop(pass);
+        // Build actor motion vectors for visible nearby actors from this frame's
+        // drawn triangles against last frame's.
+        let motion_r2 = POPULATOR_RT_RADIUS * POPULATOR_RT_RADIUS;
+        for live in &mut self.live {
+            if live.failure.is_some()
+                || live.wedged
+                || !live.visible
+                || (live.render_position - eye).length_squared() > motion_r2
+                || live.rt_verts.is_empty()
+            {
+                live.prev_rt_verts.clear();
+                continue;
+            }
+            let paired = live.prev_rt_verts.len() == live.rt_verts.len();
+            for (index, cur) in live.rt_verts.iter().enumerate() {
+                let prev = if paired {
+                    &live.prev_rt_verts[index]
+                } else {
+                    cur
+                };
+                self.motion_vertices
+                    .push([cur[0], cur[1], cur[2], prev[0], prev[1], prev[2]]);
+            }
+            live.prev_rt_verts.clear();
+            live.prev_rt_verts.extend_from_slice(&live.rt_verts);
         }
     }
 
@@ -4663,6 +4702,7 @@ mod tests {
             route_retry_seconds: 0.,
             draw: None,
             rt_verts: Vec::new(),
+            prev_rt_verts: Vec::new(),
             failure: None,
         };
         let world = live.world();

@@ -33,6 +33,9 @@ struct Params {
     clip_plane: [f32; 4],
 }
 
+/// Per-pass constant slots: main (0), reflection (1), refraction (2), spare (3).
+const VIEW_SLOTS: usize = 4;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct PipelineKey {
     source: u32,
@@ -53,7 +56,11 @@ pub struct Draw {
     source_quad_count: usize,
     bindings: Vec<wgpu::BindGroup>,
     pipelines: HashMap<PipelineKey, wgpu::RenderPipeline>,
+    /// Per-pass frame constants: main, reflection, refraction and one spare.
     uniform: crate::mem_stats::TrackedGpuBuffer,
+    uniform_stride: u32,
+    /// Ring slot of the most recent `update_in_slot`, bound by `draw_quads`.
+    view_slot: std::cell::Cell<usize>,
     // Bind groups retain references to these resources internally.
     _textures: HashMap<String, model_texture_gpu::TrackedTexture>,
     _sampler: wgpu::Sampler,
@@ -126,14 +133,16 @@ impl Draw {
             mipmap_filter: wgpu::MipmapFilterMode::Linear,
             ..Default::default()
         });
+        let uniform_stride = crate::model_receiver_gpu::aligned_uniform_stride(
+            std::mem::size_of::<Params>() as u64,
+            u64::from(device.limits().min_uniform_buffer_offset_alignment),
+        );
         let uniform = crate::mem_stats::TrackedGpuBuffer::new(
-            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("static GFX decal frame constants"),
-                contents: bytemuck::bytes_of(&Params {
-                    matrix: glam::Mat4::IDENTITY.to_cols_array_2d(),
-                    clip_plane: [0.; 4],
-                }),
+                size: uniform_stride * VIEW_SLOTS as u64,
                 usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
             }),
             crate::mem_stats::Category::Other,
         );
@@ -153,8 +162,10 @@ impl Draw {
                     visibility: wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
                     ty: wgpu::BindingType::Buffer {
                         ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
+                        has_dynamic_offset: true,
+                        min_binding_size: wgpu::BufferSize::new(
+                            std::mem::size_of::<Params>() as u64
+                        ),
                     },
                     count: None,
                 },
@@ -249,7 +260,11 @@ impl Draw {
                     entries: &[
                         wgpu::BindGroupEntry {
                             binding: 0,
-                            resource: uniform.as_entire_binding(),
+                            resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                                buffer: &uniform,
+                                offset: 0,
+                                size: wgpu::BufferSize::new(std::mem::size_of::<Params>() as u64),
+                            }),
                         },
                         wgpu::BindGroupEntry {
                             binding: 1,
@@ -292,6 +307,8 @@ impl Draw {
                 bindings,
                 pipelines,
                 uniform,
+                uniform_stride: uniform_stride as u32,
+                view_slot: std::cell::Cell::new(0),
                 _textures: textures,
                 _sampler: sampler,
                 indices,
@@ -307,6 +324,21 @@ impl Draw {
         clip_plane: [f32; 4],
         quads: &[gfx_decal::Quad],
     ) -> Result<(), String> {
+        self.update_in_slot(queue, 0, matrix, clip_plane, quads)
+    }
+
+    /// Update the constants for one view pass into its own ring slot. All
+    /// passes of a deferred frame are recorded before a single submit, so
+    /// `queue.write_buffer` into one shared slot would let the last pass
+    /// overwrite the matrix/clip of the earlier encoded passes.
+    pub fn update_in_slot(
+        &self,
+        queue: &wgpu::Queue,
+        slot: usize,
+        matrix: [[f32; 4]; 4],
+        clip_plane: [f32; 4],
+        quads: &[gfx_decal::Quad],
+    ) -> Result<(), String> {
         if matrix
             .iter()
             .flatten()
@@ -318,14 +350,22 @@ impl Draw {
         if quads.len() != self.source_quad_count {
             return Err("GFX decal topology changed without rebuilding GPU resources".into());
         }
+        let slot = slot % VIEW_SLOTS;
+        self.view_slot.set(slot);
         if self.quads.is_empty() {
             return Ok(());
         }
         queue.write_buffer(
             &self.uniform,
-            0,
+            slot as u64 * u64::from(self.uniform_stride),
             bytemuck::bytes_of(&Params { matrix, clip_plane }),
         );
+        // The posed quad vertices are identical for every pass of the frame and
+        // were uploaded by the main pass (slot 0); secondary passes only need
+        // their own frame constants.
+        if slot != 0 {
+            return Ok(());
+        }
         for (gpu, &source_index) in self.quads.iter().zip(&self.source_indices) {
             let quad = quads
                 .get(source_index)
@@ -356,6 +396,7 @@ impl Draw {
         if self.quads.is_empty() {
             return;
         }
+        let slot_offset = self.view_slot.get() as u32 * self.uniform_stride;
         pass.set_index_buffer(self.indices.slice(..), wgpu::IndexFormat::Uint16);
         let mut last_key = None;
         let mut last_binding = None;
@@ -365,7 +406,11 @@ impl Draw {
                 last_key = Some(quad.key);
             }
             if last_binding != Some(quad.binding_index) {
-                pass.set_bind_group(0, Some(&self.bindings[quad.binding_index]), &[]);
+                pass.set_bind_group(
+                    0,
+                    Some(&self.bindings[quad.binding_index]),
+                    std::slice::from_ref(&slot_offset),
+                );
                 last_binding = Some(quad.binding_index);
             }
             pass.set_vertex_buffer(0, quad.vertices.slice(..));

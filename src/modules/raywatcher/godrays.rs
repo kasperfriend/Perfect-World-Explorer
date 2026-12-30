@@ -435,7 +435,7 @@ mod gpu {
     fn uniform_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
         wgpu::BindGroupLayoutEntry {
             binding,
-            visibility: wgpu::ShaderStages::COMPUTE,
+            visibility: wgpu::ShaderStages::COMPUTE | wgpu::ShaderStages::FRAGMENT,
             ty: wgpu::BindingType::Buffer {
                 ty: wgpu::BufferBindingType::Uniform,
                 has_dynamic_offset: false,
@@ -461,6 +461,12 @@ mod gpu {
         temporal_pipeline: ComputePipeline,
         march_params: wgpu::Buffer,
         temporal_params: wgpu::Buffer,
+        // Raywatcher's depth and motion views are persistent until its render
+        // extent changes. Keep one temporal group per ping-pong direction.
+        temporal_bindings: [Option<wgpu::BindGroup>; 2],
+        // The composite reads the selected history target and the same stable
+        // depth view, so its two history directions can also be retained.
+        composite_bindings: [Option<wgpu::BindGroup>; 2],
         targets: Targets,
         extent: (u32, u32),
         march_extent: (u32, u32),
@@ -474,6 +480,7 @@ mod gpu {
         active: bool,
         composite_module: wgpu::ShaderModule,
         composite_layout: wgpu::BindGroupLayout,
+        composite_extent: wgpu::Buffer,
         composite_pipelines: Vec<(wgpu::TextureFormat, wgpu::RenderPipeline)>,
     }
 
@@ -635,6 +642,7 @@ mod gpu {
                             wgpu::TextureSampleType::Depth,
                             wgpu::ShaderStages::FRAGMENT,
                         ),
+                        uniform_entry(3),
                     ],
                 });
             let composite_module = super::super::shader_cache::create_shader_module(
@@ -655,6 +663,12 @@ mod gpu {
                 temporal_params: uniform_buffer::<TemporalParams>(
                     device,
                     "raywatcher god-ray temporal params",
+                ),
+                temporal_bindings: [None, None],
+                composite_bindings: [None, None],
+                composite_extent: uniform_buffer::<[f32; 4]>(
+                    device,
+                    "raywatcher god-ray composite extent",
                 ),
                 targets,
                 extent,
@@ -679,6 +693,8 @@ mod gpu {
             }
             let (targets, march_extent) = make_targets(device, extent, quality);
             self.targets = targets;
+            self.temporal_bindings = [None, None];
+            self.composite_bindings = [None, None];
             self.extent = extent;
             self.march_extent = march_extent;
             self.resolution_quality = quality;
@@ -931,8 +947,11 @@ mod gpu {
                 .previous_view_projection
                 .unwrap_or(unjittered_view_projection);
             let temporal = TemporalParams {
-                previous_vp_times_current_inverse: (previous_vp * frame.inv_view_projection)
-                    .to_cols_array_2d(),
+                previous_vp_times_current_inverse: crate::reprojection::clip_to_prev_clip(
+                    unjittered_view_projection,
+                    previous_vp,
+                )
+                .to_cols_array_2d(),
                 extents: [frame.extent.0, frame.extent.1, hw, hh],
                 flags: [
                     u32::from(history_valid),
@@ -944,56 +963,64 @@ mod gpu {
             queue.write_buffer(&self.temporal_params, 0, bytemuck::bytes_of(&temporal));
             let read = self.history_index;
             let write = 1 - read;
-            let temporal_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("raywatcher god-ray temporal bind group"),
-                layout: &self.temporal_layout,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: self.temporal_params.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: wgpu::BindingResource::TextureView(depth),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: wgpu::BindingResource::TextureView(motion),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 3,
-                        resource: wgpu::BindingResource::TextureView(motion_coverage),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 4,
-                        resource: wgpu::BindingResource::TextureView(&self.targets.raw_view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 5,
-                        resource: wgpu::BindingResource::TextureView(
-                            &self.targets.history_views[read],
-                        ),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 6,
-                        resource: wgpu::BindingResource::TextureView(
-                            &self.targets.history_depth_views[read],
-                        ),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 7,
-                        resource: wgpu::BindingResource::TextureView(
-                            &self.targets.history_views[write],
-                        ),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 8,
-                        resource: wgpu::BindingResource::TextureView(
-                            &self.targets.history_depth_views[write],
-                        ),
-                    },
-                ],
-            });
+            if self.temporal_bindings[read].is_none() {
+                self.temporal_bindings[read] =
+                    Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: Some("raywatcher god-ray temporal bind group"),
+                        layout: &self.temporal_layout,
+                        entries: &[
+                            wgpu::BindGroupEntry {
+                                binding: 0,
+                                resource: self.temporal_params.as_entire_binding(),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 1,
+                                resource: wgpu::BindingResource::TextureView(depth),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 2,
+                                resource: wgpu::BindingResource::TextureView(motion),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 3,
+                                resource: wgpu::BindingResource::TextureView(motion_coverage),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 4,
+                                resource: wgpu::BindingResource::TextureView(
+                                    &self.targets.raw_view,
+                                ),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 5,
+                                resource: wgpu::BindingResource::TextureView(
+                                    &self.targets.history_views[read],
+                                ),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 6,
+                                resource: wgpu::BindingResource::TextureView(
+                                    &self.targets.history_depth_views[read],
+                                ),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 7,
+                                resource: wgpu::BindingResource::TextureView(
+                                    &self.targets.history_views[write],
+                                ),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 8,
+                                resource: wgpu::BindingResource::TextureView(
+                                    &self.targets.history_depth_views[write],
+                                ),
+                            },
+                        ],
+                    }));
+            }
+            let temporal_bg = self.temporal_bindings[read]
+                .as_ref()
+                .expect("god-ray temporal binding initialized");
             if let Some(queries) = timestamp_queries {
                 encoder.write_timestamp(queries, crate::gpu::GPU_QUERY_GODRAYS_START);
             }
@@ -1012,7 +1039,7 @@ mod gpu {
                     timestamp_writes: None,
                 });
                 pass.set_pipeline(&self.temporal_pipeline);
-                pass.set_bind_group(0, &temporal_bg, &[]);
+                pass.set_bind_group(0, temporal_bg, &[]);
                 pass.dispatch_workgroups(hw.div_ceil(8), hh.div_ceil(8), 1);
             }
             if let Some(queries) = timestamp_queries {
@@ -1055,17 +1082,30 @@ mod gpu {
             }
         }
 
+        #[allow(clippy::too_many_arguments)]
         pub(crate) fn composite(
             &mut self,
             device: &wgpu::Device,
+            queue: &wgpu::Queue,
             encoder: &mut wgpu::CommandEncoder,
-            destination: &wgpu::Texture,
+            destination: &TextureView,
+            format: wgpu::TextureFormat,
+            destination_extent: (u32, u32),
             depth: &TextureView,
         ) {
             if !self.active {
                 return;
             }
-            let format = destination.format();
+            queue.write_buffer(
+                &self.composite_extent,
+                0,
+                bytemuck::bytes_of(&[
+                    destination_extent.0.max(1) as f32,
+                    destination_extent.1.max(1) as f32,
+                    0.0f32,
+                    0.0f32,
+                ]),
+            );
             if !self.composite_pipelines.iter().any(|(f, _)| *f == format) {
                 let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                     label: Some("raywatcher god-ray composite layout"),
@@ -1116,33 +1156,43 @@ mod gpu {
             else {
                 return;
             };
-            let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("raywatcher god-ray bilateral upsample bindings"),
-                layout: &self.composite_layout,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: wgpu::BindingResource::TextureView(
-                            &self.targets.history_views[self.history_index],
-                        ),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: wgpu::BindingResource::TextureView(
-                            &self.targets.history_depth_views[self.history_index],
-                        ),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: wgpu::BindingResource::TextureView(depth),
-                    },
-                ],
-            });
-            let view = destination.create_view(&Default::default());
+            let history_index = self.history_index;
+            if self.composite_bindings[history_index].is_none() {
+                self.composite_bindings[history_index] =
+                    Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: Some("raywatcher god-ray bilateral upsample bindings"),
+                        layout: &self.composite_layout,
+                        entries: &[
+                            wgpu::BindGroupEntry {
+                                binding: 0,
+                                resource: wgpu::BindingResource::TextureView(
+                                    &self.targets.history_views[history_index],
+                                ),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 1,
+                                resource: wgpu::BindingResource::TextureView(
+                                    &self.targets.history_depth_views[history_index],
+                                ),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 2,
+                                resource: wgpu::BindingResource::TextureView(depth),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 3,
+                                resource: self.composite_extent.as_entire_binding(),
+                            },
+                        ],
+                    }));
+            }
+            let bg = self.composite_bindings[history_index]
+                .as_ref()
+                .expect("god-ray composite binding initialized");
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("raywatcher additive god-ray composite"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &view,
+                    view: destination,
                     resolve_target: None,
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Load,
@@ -1156,7 +1206,7 @@ mod gpu {
                 multiview_mask: None,
             });
             pass.set_pipeline(pipeline);
-            pass.set_bind_group(0, &bg, &[]);
+            pass.set_bind_group(0, bg, &[]);
             pass.draw(0..3, 0..1);
         }
     }
@@ -1364,13 +1414,18 @@ fn godray_march(@builtin(global_invocation_id) id:vec3<u32>){
   let density=p.medium.x*altitude_density*receiver_density;
   let attenuation=exp(-density*ds);
   var source=vec3<f32>(0.0);
-  if(p.quality.z!=0u){
+  // Visibility lookups have no contribution when the local medium has zero
+  // extinction or the source is below the horizon. Skip the five-tap filtered
+  // map path in those pixels; the integrated radiance is exactly unchanged.
+  if (density > 0.0 && sun_horizon > 0.0 && p.quality.z != 0u) {
    let suv=sun_uv_origin+sun_uv_step*t;
    let d=sun_depth_origin+sun_depth_step*t;
    var static_data=vec3<f32>(0.0,0.0,0.0);
    if(p.flags.y!=0u){static_data=static_visibility(sun_map,suv,d,p.scattering.z);}
    var dynamic_data=vec3<f32>(1.0,0.0,0.0);
-   if(p.flags.x!=0u&&p.flags.y!=0u){dynamic_data=dynamic_visibility(dynamic_sun,suv,d,p.scattering.z);}
+   // A fully blocked static path makes the combined visibility exactly zero;
+   // avoid the additional five-tap dynamic map filter in that case.
+   if(p.flags.x!=0u&&p.flags.y!=0u&&static_data.x>0.0){dynamic_data=dynamic_visibility(dynamic_sun,suv,d,p.scattering.z);}
    let vis=static_data.x*dynamic_data.x;
    let penumbra=max(static_data.z,dynamic_data.z);
    let softening=clamp(max(distance_softening,penumbra),0.0,1.0);
@@ -1383,13 +1438,13 @@ fn godray_march(@builtin(global_invocation_id) id:vec3<u32>){
        +sun_phase_broad*broad_weight);
    source+=p.sun_colour.rgb*sun_horizon*sun_scattering*0.48;
   }
-  if(p.quality.w!=0u){
+  if (density > 0.0 && moon_horizon > 0.0 && p.quality.w != 0u) {
    let muv=moon_uv_origin+moon_uv_step*t;
    let d=moon_depth_origin+moon_depth_step*t;
    var static_data=vec3<f32>(0.0,0.0,0.0);
    if(p.flags.z!=0u){static_data=static_visibility(moon_map,muv,d,p.scattering.w);}
    var dynamic_data=vec3<f32>(1.0,0.0,0.0);
-   if(p.flags.x!=0u&&p.flags.z!=0u){dynamic_data=dynamic_visibility(dynamic_moon,muv,d,p.scattering.w);}
+   if(p.flags.x!=0u&&p.flags.z!=0u&&static_data.x>0.0){dynamic_data=dynamic_visibility(dynamic_moon,muv,d,p.scattering.w);}
    let vis=static_data.x*dynamic_data.x;
    let penumbra=max(static_data.z,dynamic_data.z);
    let moon_softening=clamp(max(distance_softening,penumbra),0.0,1.0);
@@ -1491,6 +1546,7 @@ fn godray_temporal(@builtin(global_invocation_id) id:vec3<u32>){
 @group(0) @binding(0) var rays:texture_2d<f32>;
 @group(0) @binding(1) var rays_depth:texture_2d<f32>;
 @group(0) @binding(2) var scene_depth:texture_depth_2d;
+@group(0) @binding(3) var<uniform> comp_extent:vec4<f32>;
 struct VOut{@builtin(position) pos:vec4<f32>};
 @vertex fn vs(@builtin(vertex_index) i:u32)->VOut{
  var p=vec2<f32>(-1.0,1.0);switch i{case 0u:{p=vec2<f32>(-1.0,-3.0);}case 1u:{p=vec2<f32>(3.0,1.0);}case 2u:{p=vec2<f32>(-1.0,1.0);}default:{p=vec2<f32>(0.0);}}
@@ -1498,7 +1554,8 @@ struct VOut{@builtin(position) pos:vec4<f32>};
 }
 @fragment fn fs(input:VOut)->@location(0) vec4<f32>{
  let full=vec2<i32>(textureDimensions(scene_depth));let half=vec2<i32>(textureDimensions(rays));
- let pixel=clamp(vec2<i32>(input.pos.xy),vec2<i32>(0),full-vec2<i32>(1));let z=textureLoad(scene_depth,pixel,0);
+ let dst_dim=max(vec2<i32>(vec2<u32>(comp_extent.xy)),vec2<i32>(1));
+ let pixel=clamp(vec2<i32>(vec2<f32>(vec2<i32>(input.pos.xy))*vec2<f32>(full)/vec2<f32>(dst_dim)),vec2<i32>(0),full-vec2<i32>(1));let z=textureLoad(scene_depth,pixel,0);
  // Full-resolution rays are already reconstructed; do not blur them.
  if(all(full==half)){return vec4<f32>(textureLoad(rays,pixel,0).rgb,0.0);}
  let pos=(vec2<f32>(pixel)+vec2<f32>(0.5))/vec2<f32>(full)*vec2<f32>(half)-vec2<f32>(0.5);
@@ -1605,10 +1662,10 @@ mod tests {
         assert!(!gpu::MARCH_SHADER.contains("let visibility_mean=sum_visibility/9.0"));
         assert!(!gpu::MARCH_SHADER.contains("base+vec2<i32>(-2,0)"));
         assert!(gpu::MARCH_SHADER.contains(
-            "if(p.flags.x!=0u&&p.flags.y!=0u){dynamic_data=dynamic_visibility(dynamic_sun"
+            "if(p.flags.x!=0u&&p.flags.y!=0u&&static_data.x>0.0){dynamic_data=dynamic_visibility(dynamic_sun"
         ));
         assert!(gpu::MARCH_SHADER.contains(
-            "if(p.flags.x!=0u&&p.flags.z!=0u){dynamic_data=dynamic_visibility(dynamic_moon"
+            "if(p.flags.x!=0u&&p.flags.z!=0u&&static_data.x>0.0){dynamic_data=dynamic_visibility(dynamic_moon"
         ));
         let rust_source = include_str!("godrays.rs");
         let production_source = rust_source
@@ -1723,8 +1780,8 @@ mod tests {
         assert!(
             gpu::MARCH_SHADER.contains("if(p.flags.z!=0u){static_data=static_visibility(moon_map")
         );
-        assert!(gpu::MARCH_SHADER.contains("if(p.flags.x!=0u&&p.flags.y!=0u)"));
-        assert!(gpu::MARCH_SHADER.contains("if(p.flags.x!=0u&&p.flags.z!=0u)"));
+        assert!(gpu::MARCH_SHADER.contains("if(p.flags.x!=0u&&p.flags.y!=0u&&static_data.x>0.0)"));
+        assert!(gpu::MARCH_SHADER.contains("if(p.flags.x!=0u&&p.flags.z!=0u&&static_data.x>0.0)"));
         assert!(gpu::MARCH_SHADER.contains("sun_scattering*0.48"));
         assert_eq!(gpu::MARCH_SHADER.matches("*0.32").count(), 0);
         assert!(gpu::MARCH_SHADER.contains("let moon_scattering=lunar_illumination*vis*("));
@@ -1745,6 +1802,14 @@ mod tests {
         assert!(
             gpu::TEMPORAL_SHADER.contains("let reactive_weight=base_weight*(1.0-0.85*reactive)")
         );
+    }
+
+    #[test]
+    fn march_skips_zero_contribution_visibility_queries() {
+        assert!(gpu::MARCH_SHADER.contains("density > 0.0 && sun_horizon > 0.0"));
+        assert!(gpu::MARCH_SHADER.contains("density > 0.0 && moon_horizon > 0.0"));
+        assert!(gpu::MARCH_SHADER.contains("static_data.x>0.0"));
+        assert!(gpu::MARCH_SHADER.contains("static_data.x*dynamic_data.x"));
     }
 
     #[test]

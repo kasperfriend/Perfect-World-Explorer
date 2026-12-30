@@ -510,7 +510,7 @@ mod gpu {
     fn uniform_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
         wgpu::BindGroupLayoutEntry {
             binding,
-            visibility: wgpu::ShaderStages::COMPUTE,
+            visibility: wgpu::ShaderStages::COMPUTE | wgpu::ShaderStages::FRAGMENT,
             ty: wgpu::BindingType::Buffer {
                 ty: wgpu::BufferBindingType::Uniform,
                 has_dynamic_offset: false,
@@ -574,15 +574,23 @@ mod gpu {
         dynamic_pipeline: wgpu::RenderPipeline,
         dynamic_vertex_buffer: wgpu::Buffer,
         dynamic_vertex_capacity: u64,
+        dynamic_sun_bind_group: wgpu::BindGroup,
+        dynamic_moon_bind_group: wgpu::BindGroup,
         fog_pipeline: wgpu::ComputePipeline,
         temporal_pipeline: wgpu::ComputePipeline,
         composite_layout: wgpu::BindGroupLayout,
+        composite_extent: wgpu::Buffer,
         composite_module: wgpu::ShaderModule,
         composite_pipelines: Vec<(wgpu::TextureFormat, wgpu::RenderPipeline)>,
         shaft_sun_params: wgpu::Buffer,
         shaft_moon_params: wgpu::Buffer,
         fog_params: wgpu::Buffer,
         temporal_params: wgpu::Buffer,
+        /// These inputs are owned by the same RaywatcherGpu and remain stable
+        /// until its render extent changes. Keep their bind groups between frames.
+        fog_binding: Option<wgpu::BindGroup>,
+        temporal_bindings: [Option<wgpu::BindGroup>; 2],
+        composite_bindings: [Option<wgpu::BindGroup>; 2],
         targets: Targets,
         render_extent: (u32, u32),
         fog_extent: (u32, u32),
@@ -869,6 +877,7 @@ mod gpu {
                             wgpu::ShaderStages::FRAGMENT,
                             wgpu::TextureSampleType::Depth,
                         ),
+                        uniform_entry(3),
                     ],
                 });
             let composite_module = super::super::shader_cache::create_shader_module(
@@ -890,6 +899,23 @@ mod gpu {
             let fog_params = uniform_buffer::<FogParams>(device, "canopy fog params");
             let temporal_params =
                 uniform_buffer::<TemporalParams>(device, "canopy temporal params");
+            let dynamic_sun_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("raywatcher canopy dynamic sun occluder params"),
+                layout: &dynamic_layout,
+                entries: &[wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: shaft_sun_params.as_entire_binding(),
+                }],
+            });
+            let dynamic_moon_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("raywatcher canopy dynamic moon occluder params"),
+                layout: &dynamic_layout,
+                entries: &[wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: shaft_moon_params.as_entire_binding(),
+                }],
+            });
+            let composite_extent = uniform_buffer::<[f32; 4]>(device, "canopy composite extent");
             eprintln!(
                 "[Raywatcher][Canopy] pipeline_compile_ms={pipeline_compile_ms:.3} (lazy first-enable pipeline creation)"
             );
@@ -904,15 +930,21 @@ mod gpu {
                 dynamic_pipeline,
                 dynamic_vertex_buffer,
                 dynamic_vertex_capacity,
+                dynamic_sun_bind_group,
+                dynamic_moon_bind_group,
                 fog_pipeline,
                 temporal_pipeline,
                 composite_layout,
+                composite_extent,
                 composite_module,
                 composite_pipelines: Vec::new(),
                 shaft_sun_params,
                 shaft_moon_params,
                 fog_params,
                 temporal_params,
+                fog_binding: None,
+                temporal_bindings: [None, None],
+                composite_bindings: [None, None],
                 targets,
                 render_extent,
                 fog_extent,
@@ -941,6 +973,12 @@ mod gpu {
             }
             let (targets, fog_extent) = make_targets(device, render_extent, scale);
             self.targets = targets;
+            // The target views and the parent Raywatcher depth/motion views are
+            // recreated together on an extent change; discard every group that
+            // retains one of the old views before recording against new targets.
+            self.fog_binding = None;
+            self.temporal_bindings = [None, None];
+            self.composite_bindings = [None, None];
             self.render_extent = render_extent;
             self.fog_extent = fog_extent;
             self.scale = scale;
@@ -1069,31 +1107,14 @@ mod gpu {
             })
         }
 
-        fn dynamic_occluder_bind_group(
-            &self,
-            device: &wgpu::Device,
-            params: &wgpu::Buffer,
-        ) -> wgpu::BindGroup {
-            device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("raywatcher canopy dynamic occluder params"),
-                layout: &self.dynamic_layout,
-                entries: &[wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: params.as_entire_binding(),
-                }],
-            })
-        }
-
         fn draw_dynamic_occluder_map(
             &self,
-            device: &wgpu::Device,
             encoder: &mut wgpu::CommandEncoder,
-            params: &wgpu::Buffer,
+            bind_group: &wgpu::BindGroup,
             depth_view: &wgpu::TextureView,
             vertex_count: u32,
             label: &'static str,
         ) {
-            let bind_group = self.dynamic_occluder_bind_group(device, params);
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some(label),
                 color_attachments: &[],
@@ -1111,7 +1132,7 @@ mod gpu {
             });
             if vertex_count > 0 {
                 pass.set_pipeline(&self.dynamic_pipeline);
-                pass.set_bind_group(0, &bind_group, &[]);
+                pass.set_bind_group(0, bind_group, &[]);
                 pass.set_vertex_buffer(0, self.dynamic_vertex_buffer.slice(..));
                 pass.draw(0..vertex_count, 0..1);
             }
@@ -1382,7 +1403,8 @@ mod gpu {
             let previous_vp = self
                 .previous_view_projection
                 .unwrap_or(unjittered_view_projection);
-            let previous_vp_times_current_inverse = previous_vp * frame.inv_view_projection;
+            let previous_vp_times_current_inverse =
+                crate::reprojection::clip_to_prev_clip(unjittered_view_projection, previous_vp);
             let temporal_params = TemporalParams {
                 previous_vp_times_current_inverse: previous_vp_times_current_inverse
                     .to_cols_array_2d(),
@@ -1418,17 +1440,23 @@ mod gpu {
                     bytemuck::cast_slice(&dynamic_vertices[..dynamic_vertex_count as usize]),
                 );
             }
-            let bind_fog = run_fog.then(|| self.fog_bind_group(device, depth));
-            let bind_temporal = run_fog.then(|| {
-                self.temporal_bind_group(
-                    device,
-                    depth,
-                    motion,
-                    motion_coverage,
-                    history_read,
-                    history_write,
-                )
-            });
+            if run_fog {
+                if self.fog_binding.is_none() {
+                    self.fog_binding = Some(self.fog_bind_group(device, depth));
+                }
+                if self.temporal_bindings[history_read].is_none() {
+                    self.temporal_bindings[history_read] = Some(self.temporal_bind_group(
+                        device,
+                        depth,
+                        motion,
+                        motion_coverage,
+                        history_read,
+                        history_write,
+                    ));
+                }
+            }
+            let bind_fog = self.fog_binding.as_ref();
+            let bind_temporal = self.temporal_bindings[history_read].as_ref();
 
             let mut shaft_cpu_ms = 0.0;
             if let Some(queries) = timestamp_queries {
@@ -1491,9 +1519,8 @@ mod gpu {
             if self.has_dynamic_occluders {
                 if sun_active {
                     self.draw_dynamic_occluder_map(
-                        device,
                         encoder,
-                        &self.shaft_sun_params,
+                        &self.dynamic_sun_bind_group,
                         &self.targets.dynamic_sun_depth_view,
                         dynamic_vertex_count,
                         "raywatcher canopy dynamic sun occluder depth map",
@@ -1501,9 +1528,8 @@ mod gpu {
                 }
                 if moon_active {
                     self.draw_dynamic_occluder_map(
-                        device,
                         encoder,
-                        &self.shaft_moon_params,
+                        &self.dynamic_moon_bind_group,
                         &self.targets.dynamic_moon_depth_view,
                         dynamic_vertex_count,
                         "raywatcher canopy dynamic moon occluder depth map",
@@ -1525,13 +1551,7 @@ mod gpu {
                     timestamp_writes: None,
                 });
                 pass.set_pipeline(&self.fog_pipeline);
-                pass.set_bind_group(
-                    0,
-                    bind_fog
-                        .as_ref()
-                        .expect("fog bindings created when enabled"),
-                    &[],
-                );
+                pass.set_bind_group(0, bind_fog.expect("fog bindings created when enabled"), &[]);
                 pass.dispatch_workgroups(fw.div_ceil(8), fh.div_ceil(8), 1);
                 drop(pass);
                 if let Some(queries) = timestamp_queries {
@@ -1544,9 +1564,7 @@ mod gpu {
                 pass.set_pipeline(&self.temporal_pipeline);
                 pass.set_bind_group(
                     0,
-                    bind_temporal
-                        .as_ref()
-                        .expect("temporal bindings created when enabled"),
+                    bind_temporal.expect("temporal bindings created when enabled"),
                     &[],
                 );
                 pass.dispatch_workgroups(fw.div_ceil(8), fh.div_ceil(8), 1);
@@ -1569,17 +1587,30 @@ mod gpu {
             }
         }
 
+        #[allow(clippy::too_many_arguments)]
         pub(crate) fn composite(
             &mut self,
             device: &wgpu::Device,
+            queue: &wgpu::Queue,
             encoder: &mut wgpu::CommandEncoder,
-            destination: &wgpu::Texture,
+            destination: &wgpu::TextureView,
+            format: wgpu::TextureFormat,
+            destination_extent: (u32, u32),
             depth: &wgpu::TextureView,
         ) {
             if !self.active {
                 return;
             }
-            let format = destination.format();
+            queue.write_buffer(
+                &self.composite_extent,
+                0,
+                bytemuck::bytes_of(&[
+                    destination_extent.0.max(1) as f32,
+                    destination_extent.1.max(1) as f32,
+                    0.0f32,
+                    0.0f32,
+                ]),
+            );
             if !self
                 .composite_pipelines
                 .iter()
@@ -1644,33 +1675,43 @@ mod gpu {
             else {
                 return;
             };
-            let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("raywatcher canopy bilateral upsample bindings"),
-                layout: &self.composite_layout,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: wgpu::BindingResource::TextureView(
-                            &self.targets.history_views[self.history_index],
-                        ),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: wgpu::BindingResource::TextureView(
-                            &self.targets.history_depth_views[self.history_index],
-                        ),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: wgpu::BindingResource::TextureView(depth),
-                    },
-                ],
-            });
-            let view = destination.create_view(&Default::default());
+            let history_index = self.history_index;
+            if self.composite_bindings[history_index].is_none() {
+                self.composite_bindings[history_index] =
+                    Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: Some("raywatcher canopy bilateral upsample bindings"),
+                        layout: &self.composite_layout,
+                        entries: &[
+                            wgpu::BindGroupEntry {
+                                binding: 0,
+                                resource: wgpu::BindingResource::TextureView(
+                                    &self.targets.history_views[history_index],
+                                ),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 1,
+                                resource: wgpu::BindingResource::TextureView(
+                                    &self.targets.history_depth_views[history_index],
+                                ),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 2,
+                                resource: wgpu::BindingResource::TextureView(depth),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 3,
+                                resource: self.composite_extent.as_entire_binding(),
+                            },
+                        ],
+                    }));
+            }
+            let bind_group = self.composite_bindings[history_index]
+                .as_ref()
+                .expect("canopy composite binding initialized");
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("raywatcher canopy depth-aware fog composite"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &view,
+                    view: destination,
                     resolve_target: None,
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Load,
@@ -1684,7 +1725,7 @@ mod gpu {
                 multiview_mask: None,
             });
             pass.set_pipeline(pipeline);
-            pass.set_bind_group(0, &bind_group, &[]);
+            pass.set_bind_group(0, bind_group, &[]);
             pass.draw(0..3, 0..1);
         }
     }
@@ -2343,6 +2384,7 @@ fn temporal_fog(@builtin(global_invocation_id) id: vec3<u32>) {
 @group(0) @binding(0) var fog_layer: texture_2d<f32>;
 @group(0) @binding(1) var fog_depth: texture_2d<f32>;
 @group(0) @binding(2) var src_depth: texture_depth_2d;
+@group(0) @binding(3) var<uniform> comp_extent: vec4<f32>;
 
 struct VOut { @builtin(position) pos: vec4<f32>, };
 
@@ -2375,7 +2417,13 @@ fn vs(@builtin(vertex_index) index: u32) -> VOut {
 fn fs(input: VOut) -> @location(0) vec4<f32> {
     let full_dim = vec2<i32>(textureDimensions(src_depth));
     let fog_dim = vec2<i32>(textureDimensions(fog_layer));
-    let pixel = clamp(vec2<i32>(input.pos.xy), vec2<i32>(0), full_dim - vec2<i32>(1));
+    // Destination may be display resolution when DLSS RR presents directly.
+    let dst_dim = max(vec2<i32>(vec2<u32>(comp_extent.xy)), vec2<i32>(1));
+    let pixel = clamp(
+        vec2<i32>(vec2<f32>(vec2<i32>(input.pos.xy)) * vec2<f32>(full_dim) / vec2<f32>(dst_dim)),
+        vec2<i32>(0),
+        full_dim - vec2<i32>(1),
+    );
     let center_depth = textureLoad(src_depth, pixel, 0);
     // Full resolution has a one-to-one fog/depth mapping; sample the exact
     // pixel instead of filtering across neighboring foliage silhouettes.

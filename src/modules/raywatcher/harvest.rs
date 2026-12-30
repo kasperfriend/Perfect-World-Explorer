@@ -64,6 +64,35 @@ fn instance_proxy_triangle_budget(already_harvested: usize) -> usize {
         .min(MAX_INSTANCE_PROXY_TRIANGLES)
 }
 
+/// Conservative upper bound for the background builder's triangle allocation.
+/// Unlike a fixed half-million-entry reservation, this scales with the actual
+/// resident page/mesh inputs while still reserving every category's full quota
+/// before conversion starts (so the hot append loops do not repeatedly grow).
+fn scene_triangle_capacity_hint(
+    real_mesh_triangles: usize,
+    page_candidates: usize,
+    page_budget: usize,
+    has_terrain: bool,
+    has_instances: bool,
+) -> usize {
+    let page_triangles = page_candidates.min(page_budget);
+    let terrain_triangles = if has_terrain {
+        MAX_TERRAIN_OCCLUDER_TRIANGLES
+    } else {
+        0
+    };
+    let proxy_triangles = if has_instances {
+        MAX_INSTANCE_PROXY_TRIANGLES
+    } else {
+        0
+    };
+    real_mesh_triangles
+        .saturating_add(page_triangles)
+        .saturating_add(terrain_triangles)
+        .saturating_add(proxy_triangles)
+        .min(MAX_SCENE_TRIANGLES)
+}
+
 /// Alpha-cutout and blended cards are useful secondary occluders, but solid
 /// page faces must claim the finite page budget first so a dense canopy cannot
 /// remove the building behind it from the shared shaft BVH.
@@ -313,16 +342,441 @@ fn harvest_cancelled(cancel: Option<&AtomicBool>) -> bool {
     cancel.is_some_and(|flag| flag.load(Ordering::Relaxed))
 }
 
+/// Keep an in-flight scene build only when it targets the exact requested snapshot.
+#[inline]
+fn pending_build_matches(pending: Option<Signature>, requested: Signature) -> bool {
+    pending == Some(requested)
+}
+
+/// Bounded cache of page-local world-space mesh records. Page triangle Arcs are
+/// immutable and retained by each entry, making their allocation address a safe
+/// identity key even if the world streams other pages in and out.
+const MAX_CACHED_PAGE_GEOMETRY_TRIANGLES: usize = 196_608;
+
+#[derive(Clone)]
+struct CachedPageData {
+    converted: std::sync::Arc<[MeshTriangle]>,
+    triangle_bounds_xz: std::sync::Arc<[[f32; 4]]>,
+    solid_occluders: std::sync::Arc<[bool]>,
+}
+
+struct CachedPageGeometry {
+    // Keep the source allocation alive so its pointer identity cannot be reused.
+    _source: std::sync::Arc<[crate::world_objects::RtMeshTriangle]>,
+    // Zero is the null link; non-empty Arc allocations have non-null addresses.
+    lru_prev: usize,
+    lru_next: usize,
+    converted: std::sync::Arc<[MeshTriangle]>,
+    triangle_bounds_xz: std::sync::Arc<[[f32; 4]]>,
+    solid_occluders: std::sync::Arc<[bool]>,
+    /// Horizontal bounds let later builds reject an entire immutable page
+    /// without walking its triangle records one by one.
+    bounds_xz: [f32; 4],
+}
+
+struct CachedPageBounds {
+    // Retain the source allocation so this pointer key cannot be recycled.
+    // Weak ownership avoids pinning very large page allocations merely for
+    // broad-phase metadata; pointer reuse is checked before every hit.
+    source: std::sync::Weak<[crate::world_objects::RtMeshTriangle]>,
+    bounds_xz: [f32; 4],
+    // Zero is the null link; non-empty Arc allocations have non-null addresses.
+    lru_prev: usize,
+    lru_next: usize,
+}
+
+struct PageGeometryCache {
+    entries: std::collections::HashMap<usize, CachedPageGeometry>,
+    cached_triangles: usize,
+    geometry_lru_head: Option<usize>,
+    geometry_lru_tail: Option<usize>,
+    max_triangles: usize,
+    // Oversized pages bypass converted geometry, but their whole-page bounds
+    // are still worth caching. This metadata cache is capped independently.
+    bounds_only: std::collections::HashMap<usize, CachedPageBounds>,
+    bounds_lru_head: Option<usize>,
+    bounds_lru_tail: Option<usize>,
+    max_bounds_pages: usize,
+}
+
+impl Default for PageGeometryCache {
+    fn default() -> Self {
+        Self {
+            entries: std::collections::HashMap::new(),
+            cached_triangles: 0,
+            geometry_lru_head: None,
+            geometry_lru_tail: None,
+            max_triangles: MAX_CACHED_PAGE_GEOMETRY_TRIANGLES,
+            bounds_only: std::collections::HashMap::new(),
+            bounds_lru_head: None,
+            bounds_lru_tail: None,
+            max_bounds_pages: 2048,
+        }
+    }
+}
+
+impl PageGeometryCache {
+    /// Move an existing converted-page entry to the newest end of its LRU list.
+    /// All operations touch only the entry and its two neighbours.
+    fn touch_geometry(&mut self, key: usize) {
+        let (prev, next) = match self.entries.get(&key) {
+            Some(entry) if self.geometry_lru_tail != Some(key) => (entry.lru_prev, entry.lru_next),
+            _ => return,
+        };
+        if prev != 0 {
+            if let Some(entry) = self.entries.get_mut(&prev) {
+                entry.lru_next = next;
+            }
+        } else {
+            self.geometry_lru_head = (next != 0).then_some(next);
+        }
+        if next != 0 {
+            if let Some(entry) = self.entries.get_mut(&next) {
+                entry.lru_prev = prev;
+            }
+        }
+        let old_tail = self.geometry_lru_tail.unwrap_or(0);
+        if old_tail != 0 {
+            if let Some(entry) = self.entries.get_mut(&old_tail) {
+                entry.lru_next = key;
+            }
+        } else {
+            self.geometry_lru_head = Some(key);
+        }
+        if let Some(entry) = self.entries.get_mut(&key) {
+            entry.lru_prev = old_tail;
+            entry.lru_next = 0;
+        }
+        self.geometry_lru_tail = Some(key);
+    }
+
+    fn unlink_geometry(&mut self, key: usize) {
+        let Some((prev, next)) = self
+            .entries
+            .get(&key)
+            .map(|entry| (entry.lru_prev, entry.lru_next))
+        else {
+            return;
+        };
+        if prev != 0 {
+            if let Some(entry) = self.entries.get_mut(&prev) {
+                entry.lru_next = next;
+            }
+        } else {
+            self.geometry_lru_head = (next != 0).then_some(next);
+        }
+        if next != 0 {
+            if let Some(entry) = self.entries.get_mut(&next) {
+                entry.lru_prev = prev;
+            }
+        } else {
+            self.geometry_lru_tail = (prev != 0).then_some(prev);
+        }
+    }
+
+    fn link_geometry_newest(&mut self, key: usize) {
+        let old_tail = self.geometry_lru_tail.unwrap_or(0);
+        if old_tail != 0 {
+            if let Some(entry) = self.entries.get_mut(&old_tail) {
+                entry.lru_next = key;
+            }
+        } else {
+            self.geometry_lru_head = Some(key);
+        }
+        if let Some(entry) = self.entries.get_mut(&key) {
+            entry.lru_prev = old_tail;
+            entry.lru_next = 0;
+        }
+        self.geometry_lru_tail = Some(key);
+    }
+
+    fn touch_bounds(&mut self, key: usize) {
+        let (prev, next) = match self.bounds_only.get(&key) {
+            Some(entry) if self.bounds_lru_tail != Some(key) => (entry.lru_prev, entry.lru_next),
+            _ => return,
+        };
+        if prev != 0 {
+            if let Some(entry) = self.bounds_only.get_mut(&prev) {
+                entry.lru_next = next;
+            }
+        } else {
+            self.bounds_lru_head = (next != 0).then_some(next);
+        }
+        if next != 0 {
+            if let Some(entry) = self.bounds_only.get_mut(&next) {
+                entry.lru_prev = prev;
+            }
+        }
+        let old_tail = self.bounds_lru_tail.unwrap_or(0);
+        if old_tail != 0 {
+            if let Some(entry) = self.bounds_only.get_mut(&old_tail) {
+                entry.lru_next = key;
+            }
+        } else {
+            self.bounds_lru_head = Some(key);
+        }
+        if let Some(entry) = self.bounds_only.get_mut(&key) {
+            entry.lru_prev = old_tail;
+            entry.lru_next = 0;
+        }
+        self.bounds_lru_tail = Some(key);
+    }
+
+    fn unlink_bounds(&mut self, key: usize) {
+        let Some((prev, next)) = self
+            .bounds_only
+            .get(&key)
+            .map(|entry| (entry.lru_prev, entry.lru_next))
+        else {
+            return;
+        };
+        if prev != 0 {
+            if let Some(entry) = self.bounds_only.get_mut(&prev) {
+                entry.lru_next = next;
+            }
+        } else {
+            self.bounds_lru_head = (next != 0).then_some(next);
+        }
+        if next != 0 {
+            if let Some(entry) = self.bounds_only.get_mut(&next) {
+                entry.lru_prev = prev;
+            }
+        } else {
+            self.bounds_lru_tail = (prev != 0).then_some(prev);
+        }
+    }
+
+    fn link_bounds_newest(&mut self, key: usize) {
+        let old_tail = self.bounds_lru_tail.unwrap_or(0);
+        if old_tail != 0 {
+            if let Some(entry) = self.bounds_only.get_mut(&old_tail) {
+                entry.lru_next = key;
+            }
+        } else {
+            self.bounds_lru_head = Some(key);
+        }
+        if let Some(entry) = self.bounds_only.get_mut(&key) {
+            entry.lru_prev = old_tail;
+            entry.lru_next = 0;
+        }
+        self.bounds_lru_tail = Some(key);
+    }
+
+    fn with_capacity(max_triangles: usize) -> Self {
+        Self {
+            max_triangles,
+            ..Self::default()
+        }
+    }
+
+    /// Return cached horizontal bounds for an immutable page and refresh its
+    /// recency. This makes page-level frustum rejection O(1) on subsequent
+    /// scene builds instead of rescanning every triangle.
+    fn cached_bounds_xz(
+        &mut self,
+        source: &std::sync::Arc<[crate::world_objects::RtMeshTriangle]>,
+    ) -> Option<[f32; 4]> {
+        let key =
+            std::sync::Arc::as_ptr(source) as *const crate::world_objects::RtMeshTriangle as usize;
+        // Broad-phase lookups refresh recency too: repeatedly visible pages
+        // should remain hot even when their triangles are currently culled.
+        if self.entries.contains_key(&key) {
+            self.touch_geometry(key);
+            return self.entries.get(&key).map(|entry| entry.bounds_xz);
+        }
+        let cached = self.bounds_only.get(&key).and_then(|entry| {
+            entry
+                .source
+                .upgrade()
+                .filter(|cached| std::sync::Arc::ptr_eq(cached, source))
+                .map(|_| entry.bounds_xz)
+        });
+        if cached.is_some() {
+            self.touch_bounds(key);
+        } else if self.bounds_only.contains_key(&key) {
+            self.unlink_bounds(key);
+            self.bounds_only.remove(&key);
+        }
+        cached
+    }
+
+    /// Retain only the broad-phase bounds for an oversized immutable page.
+    /// The separate page-count cap prevents metadata growth from bypassing the
+    /// converted-geometry triangle budget.
+    fn remember_bounds_only(
+        &mut self,
+        source: std::sync::Arc<[crate::world_objects::RtMeshTriangle]>,
+    ) -> [f32; 4] {
+        let key =
+            std::sync::Arc::as_ptr(&source) as *const crate::world_objects::RtMeshTriangle as usize;
+        if let Some(bounds) = self.bounds_only.get(&key).and_then(|entry| {
+            entry
+                .source
+                .upgrade()
+                .filter(|cached| std::sync::Arc::ptr_eq(cached, &source))
+                .map(|_| entry.bounds_xz)
+        }) {
+            self.touch_bounds(key);
+            return bounds;
+        }
+        if self.bounds_only.contains_key(&key) {
+            self.unlink_bounds(key);
+            self.bounds_only.remove(&key);
+        }
+        let mut bounds = [
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+        ];
+        for triangle in source.iter() {
+            bounds[0] = bounds[0].min(triangle.a[0].min(triangle.b[0]).min(triangle.c[0]));
+            bounds[1] = bounds[1].max(triangle.a[0].max(triangle.b[0]).max(triangle.c[0]));
+            bounds[2] = bounds[2].min(triangle.a[2].min(triangle.b[2]).min(triangle.c[2]));
+            bounds[3] = bounds[3].max(triangle.a[2].max(triangle.b[2]).max(triangle.c[2]));
+        }
+        while self.bounds_only.len() >= self.max_bounds_pages && self.max_bounds_pages > 0 {
+            let Some(oldest) = self.bounds_lru_head else {
+                break;
+            };
+            self.unlink_bounds(oldest);
+            self.bounds_only.remove(&oldest);
+        }
+        if self.max_bounds_pages > 0 {
+            self.bounds_only.insert(
+                key,
+                CachedPageBounds {
+                    source: std::sync::Arc::downgrade(&source),
+                    bounds_xz: bounds,
+                    lru_prev: 0,
+                    lru_next: 0,
+                },
+            );
+            self.link_bounds_newest(key);
+        }
+        bounds
+    }
+
+    /// Return cached converted geometry for a page, or populate it on first use.
+    /// Oversized pages bypass the cache rather than exceeding its memory budget.
+    fn get_or_convert(
+        &mut self,
+        source: std::sync::Arc<[crate::world_objects::RtMeshTriangle]>,
+    ) -> (Option<CachedPageData>, bool) {
+        if source.is_empty() {
+            return (None, false);
+        }
+        if source.len() > self.max_triangles || self.max_triangles == 0 {
+            self.remember_bounds_only(source);
+            return (None, false);
+        }
+        let key =
+            std::sync::Arc::as_ptr(&source) as *const crate::world_objects::RtMeshTriangle as usize;
+        if self.entries.contains_key(&key) {
+            self.touch_geometry(key);
+            let entry = self.entries.get(&key).expect("page cache entry exists");
+            return (
+                Some(CachedPageData {
+                    converted: std::sync::Arc::clone(&entry.converted),
+                    triangle_bounds_xz: std::sync::Arc::clone(&entry.triangle_bounds_xz),
+                    solid_occluders: std::sync::Arc::clone(&entry.solid_occluders),
+                }),
+                true,
+            );
+        }
+        let mut bounds_xz = [
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+        ];
+        let mut triangle_bounds_xz = Vec::with_capacity(source.len());
+        let mut solid_occluders = Vec::with_capacity(source.len());
+        let converted: std::sync::Arc<[MeshTriangle]> = source
+            .iter()
+            .map(|triangle| {
+                let min_x = triangle.a[0].min(triangle.b[0]).min(triangle.c[0]);
+                let max_x = triangle.a[0].max(triangle.b[0]).max(triangle.c[0]);
+                let min_z = triangle.a[2].min(triangle.b[2]).min(triangle.c[2]);
+                let max_z = triangle.a[2].max(triangle.b[2]).max(triangle.c[2]);
+                bounds_xz[0] = bounds_xz[0].min(min_x);
+                bounds_xz[1] = bounds_xz[1].max(max_x);
+                bounds_xz[2] = bounds_xz[2].min(min_z);
+                bounds_xz[3] = bounds_xz[3].max(max_z);
+                triangle_bounds_xz.push([min_x, max_x, min_z, max_z]);
+                solid_occluders.push(page_triangle_is_solid_occluder(triangle));
+                page_triangle_to_mesh(triangle)
+            })
+            .collect::<Vec<_>>()
+            .into();
+        let triangle_bounds_xz: std::sync::Arc<[[f32; 4]]> = triangle_bounds_xz.into();
+        let solid_occluders: std::sync::Arc<[bool]> = solid_occluders.into();
+        while self.cached_triangles.saturating_add(converted.len()) > self.max_triangles {
+            let Some(oldest) = self.geometry_lru_head else {
+                break;
+            };
+            self.unlink_geometry(oldest);
+            if let Some(removed) = self.entries.remove(&oldest) {
+                self.cached_triangles = self
+                    .cached_triangles
+                    .saturating_sub(removed.converted.len());
+            }
+        }
+        self.cached_triangles = self.cached_triangles.saturating_add(converted.len());
+        self.entries.insert(
+            key,
+            CachedPageGeometry {
+                _source: source,
+                lru_prev: 0,
+                lru_next: 0,
+                converted: std::sync::Arc::clone(&converted),
+                triangle_bounds_xz: std::sync::Arc::clone(&triangle_bounds_xz),
+                solid_occluders: std::sync::Arc::clone(&solid_occluders),
+                bounds_xz,
+            },
+        );
+        self.link_geometry_newest(key);
+        (
+            Some(CachedPageData {
+                converted,
+                triangle_bounds_xz,
+                solid_occluders,
+            }),
+            false,
+        )
+    }
+}
+
+#[inline]
+fn page_triangle_to_mesh(t: &crate::world_objects::RtMeshTriangle) -> MeshTriangle {
+    MeshTriangle {
+        a: Vec3::from_array(t.a),
+        b: Vec3::from_array(t.b),
+        c: Vec3::from_array(t.c),
+        normal: Vec3::from_array(t.normal),
+        albedo: t.albedo,
+        roughness: 0.72,
+        opacity: t.opacity,
+        alpha_mask: t.alpha_mask,
+    }
+}
+
 /// Builds and caches the ray scene.
 #[derive(Default)]
 pub struct Harvester {
     cached: Option<(Signature, std::sync::Arc<SceneGeometry>)>,
+    /// Reuses converted immutable page geometry across camera/content rebuilds.
+    page_geometry_cache: std::sync::Arc<std::sync::Mutex<PageGeometryCache>>,
     last_build_eye: Option<Vec3>,
     last_build_far_bucket: u32,
     last_build_terrain_gen: u64,
     last_build_content_hash: u64,
     last_build_config: Option<HarvestConfig>,
     pending_bg: Option<std::sync::mpsc::Receiver<BgBuildResult>>,
+    /// Signature of the request currently owned by the background worker.
+    /// A newer request cancels and replaces stale work instead of waiting for
+    /// an obsolete camera/content snapshot to finish first.
+    pending_bg_sig: Option<Signature>,
     /// Cooperative stop flag for the detached builder. Dropping the receiver
     /// alone does not stop its CPU work.
     pending_bg_cancel: Option<std::sync::Arc<AtomicBool>>,
@@ -423,13 +877,18 @@ impl Harvester {
         &self,
         config: HarvestConfig,
         eye: Vec3,
+        view_forward: Vec3,
         view_distance: f32,
         terrain_generation: u64,
         content_hash: u64,
     ) -> bool {
-        if self.cached.is_none() {
+        let Some((cached_signature, _)) = self.cached.as_ref() else {
             return true;
-        }
+        };
+        // Camera direction deliberately does not invalidate this full-world
+        // cache: doing so rebuilt the whole RT scene while turning and starved
+        // the Raywatcher compositor during every asynchronous build. The scene
+        // continues to serve while an ordinary camera-position rebuild runs.
         let far_bucket = (view_distance / 128.0).round() as u32;
         // World/config changes are correctness invalidations, not camera-motion
         // churn. Never hide newly streamed pages or terrain behind the movement
@@ -461,13 +920,19 @@ impl Harvester {
         &self,
         config: HarvestConfig,
         eye: Vec3,
-        _view_forward: Vec3,
+        view_forward: Vec3,
         view_distance: f32,
         terrain_generation: u64,
         content_hash: u64,
     ) -> Option<std::sync::Arc<SceneGeometry>> {
-        if self.needs_frustum_rebuild(config, eye, view_distance, terrain_generation, content_hash)
-        {
+        if self.needs_frustum_rebuild(
+            config,
+            eye,
+            view_forward,
+            view_distance,
+            terrain_generation,
+            content_hash,
+        ) {
             None
         } else {
             self.cached.as_ref().map(|(_, scene)| scene.clone())
@@ -487,6 +952,7 @@ impl Harvester {
             Ok(result) => {
                 self.pending_bg = None;
                 self.pending_bg_cancel = None;
+                self.pending_bg_sig = None;
                 self.triangles = result.triangles;
                 self.instances = result.instances;
                 self.note = result.note;
@@ -503,6 +969,7 @@ impl Harvester {
             Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                 self.pending_bg = None;
                 self.pending_bg_cancel = None;
+                self.pending_bg_sig = None;
                 self.note =
                     Some("Background BVH worker disconnected before returning its scene".into());
                 eprintln!(
@@ -537,9 +1004,6 @@ impl Harvester {
         tree_harvest: TreeHarvestConfig,
         skip_cpu_bvh: bool,
     ) {
-        if self.pending_bg.is_some() {
-            return;
-        }
         let sig = frustum_signature(
             config,
             eye,
@@ -548,6 +1012,20 @@ impl Harvester {
             terrain_generation,
             content_hash,
         );
+        // Do not let a slow, obsolete build monopolize the worker slot. If the
+        // requested scene changed while a build was running, cooperatively
+        // cancel that snapshot and immediately launch the newer one. Identical
+        // requests still share the in-flight build and allocate no extra work.
+        if self.pending_bg.is_some() {
+            if pending_build_matches(self.pending_bg_sig, sig) {
+                return;
+            }
+            if let Some(cancel) = self.pending_bg_cancel.take() {
+                cancel.store(true, Ordering::Relaxed);
+            }
+            self.pending_bg = None;
+            self.pending_bg_sig = None;
+        }
         let far_bucket = (view_distance / 128.0).round() as u32;
         let far = if config.max_distance > 0.0 {
             config.max_distance
@@ -563,6 +1041,7 @@ impl Harvester {
         let water_quads = 0usize;
 
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let page_geometry_cache = std::sync::Arc::clone(&self.page_geometry_cache);
         let cancel = std::sync::Arc::new(AtomicBool::new(false));
         let worker_cancel = std::sync::Arc::clone(&cancel);
         let spawn = std::thread::Builder::new()
@@ -571,8 +1050,21 @@ impl Harvester {
                 if worker_cancel.load(Ordering::Relaxed) {
                     return;
                 }
-                // Boost #18: Pre-allocate triangle/material storage to avoid multi-MB Vec reallocations.
-                let mut triangles = Vec::with_capacity(512_000);
+                // Reserve the bounded amount this resident set can actually
+                // contribute. The old fixed 512k reservation allocated ~32 MB
+                // even for small scenes; page/terrain/proxy quotas provide a
+                // conservative upper bound without sacrificing append efficiency.
+                let page_candidate_triangles = page_tris
+                    .iter()
+                    .fold(0usize, |total, page| total.saturating_add(page.len()));
+                let triangle_capacity = scene_triangle_capacity_hint(
+                    real_meshes.len(),
+                    page_candidate_triangles,
+                    page_tri_budget,
+                    ground.is_some(),
+                    !instances.is_empty(),
+                );
+                let mut triangles = Vec::with_capacity(triangle_capacity);
                 let mut materials = Vec::with_capacity(2048);
                 let mut terrain_lod_tris = [0usize; 4];
 
@@ -635,60 +1127,135 @@ impl Harvester {
                 );
                 let mut page_added = 0usize;
                 let mut page_added_solid = 0usize;
-                // Two passes over the same nearby pages: retain opaque building
-                // and prop faces first, then use remaining capacity for foliage,
-                // cutout cards and genuinely blended materials. Page order remains
-                // nearest-first in both passes.
-                for solid_pass in [true, false] {
+                // Classify and frustum-square cull page triangles in one scan.
+                // Solid faces are appended immediately; secondary foliage/cutout
+                // candidates are kept as borrowed references so they can be
+                // appended afterward without copying triangle records or
+                // rescanning every resident page. This preserves the original
+                // solid-first, nearest-page-first selection and the same budget.
+                let mut secondary_page_tris: Vec<(usize, usize)> =
+                    Vec::with_capacity(eff_page_budget.min(page_candidate_triangles).min(65_536));
+                // Convert/cache only pages the existing solid-first selection
+                // actually reaches. Keep the lock local to this single worker;
+                // page data is immutable and the render thread never waits on it.
+                let mut page_meshes: Vec<Option<CachedPageData>> =
+                    vec![None; page_tris.len()];
+                let mut page_cache = page_geometry_cache.lock().unwrap_or_else(|p| p.into_inner());
+                let mut page_cache_hits = 0usize;
+                let mut page_cache_misses = 0usize;
+                let mut page_bounds_culled = 0usize;
+                // Bound the converted pages retained by this build as well as
+                // the persistent LRU. Evicted entries may still be referenced by
+                // this worker until its secondary-triangle pass completes.
+                let mut worker_cached_triangles = 0usize;
+                let page_scan_started = std::time::Instant::now();
+                'pages: for (page_index, tris) in page_tris.iter().enumerate() {
                     if page_added >= eff_page_budget {
                         break;
                     }
-                    for tris in &page_tris {
-                        if worker_cancel.load(Ordering::Relaxed) {
+                    // Cached page bounds and per-triangle culling metadata are
+                    // immutable. A whole-page miss still falls back to the
+                    // original triangle scan on first use.
+                    if page_cache.cached_bounds_xz(tris).is_some_and(
+                        |bounds| bounds[1] < min_x
+                            || bounds[0] > max_x
+                            || bounds[3] < min_z
+                            || bounds[2] > max_z,
+                    ) {
+                        page_bounds_culled += 1;
+                        continue;
+                    }
+                    let (converted, hit) = if worker_cached_triangles
+                        .saturating_add(tris.len())
+                        <= MAX_CACHED_PAGE_GEOMETRY_TRIANGLES
+                    {
+                        let result = page_cache.get_or_convert(std::sync::Arc::clone(tris));
+                        if result.0.is_some() {
+                            worker_cached_triangles += tris.len();
+                        }
+                        result
+                    } else {
+                        (None, false)
+                    };
+                    if hit {
+                        page_cache_hits += 1;
+                    } else if converted.is_some() {
+                        page_cache_misses += 1;
+                    }
+                    page_meshes[page_index] = converted;
+                    let cached_page = page_meshes[page_index].as_ref();
+                    if worker_cancel.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    if tris.is_empty() {
+                        break;
+                    }
+                    for triangle_index in 0..tris.len() {
+                        if triangle_index & 0x3ff == 0
+                            && worker_cancel.load(Ordering::Relaxed)
+                        {
                             return;
                         }
-                        if tris.is_empty() || page_added >= eff_page_budget {
-                            break;
+                        if page_added >= eff_page_budget {
+                            break 'pages;
                         }
-                        for (triangle_index, t) in tris.iter().enumerate() {
-                            if triangle_index & 0x3ff == 0
-                                && worker_cancel.load(Ordering::Relaxed)
-                            {
-                                return;
-                            }
-                            if page_added >= eff_page_budget {
-                                break;
-                            }
-                            if page_triangle_is_solid_occluder(t) != solid_pass {
-                                continue;
-                            }
-                            let t_max_x = t.a[0].max(t.b[0]).max(t.c[0]);
-                            let t_min_x = t.a[0].min(t.b[0]).min(t.c[0]);
-                            if t_max_x < min_x || t_min_x > max_x {
-                                continue;
-                            }
-                            let t_max_z = t.a[2].max(t.b[2]).max(t.c[2]);
-                            let t_min_z = t.a[2].min(t.b[2]).min(t.c[2]);
-                            if t_max_z < min_z || t_min_z > max_z {
-                                continue;
-                            }
-                            real_meshes.push(MeshTriangle {
-                                a: Vec3::from_array(t.a),
-                                b: Vec3::from_array(t.b),
-                                c: Vec3::from_array(t.c),
-                                normal: Vec3::from_array(t.normal),
-                                albedo: t.albedo,
-                                roughness: 0.72,
-                                opacity: t.opacity,
-                                alpha_mask: t.alpha_mask,
+                        let (t_min_x, t_max_x, t_min_z, t_max_z) =
+                            if let Some(page) = cached_page {
+                                let bounds = page.triangle_bounds_xz[triangle_index];
+                                (bounds[0], bounds[1], bounds[2], bounds[3])
+                            } else {
+                                let triangle = &tris[triangle_index];
+                                (
+                                    triangle.a[0].min(triangle.b[0]).min(triangle.c[0]),
+                                    triangle.a[0].max(triangle.b[0]).max(triangle.c[0]),
+                                    triangle.a[2].min(triangle.b[2]).min(triangle.c[2]),
+                                    triangle.a[2].max(triangle.b[2]).max(triangle.c[2]),
+                                )
+                            };
+                        if t_max_x < min_x || t_min_x > max_x
+                            || t_max_z < min_z || t_min_z > max_z
+                        {
+                            continue;
+                        }
+                        let is_solid = cached_page
+                            .map(|page| page.solid_occluders[triangle_index])
+                            .unwrap_or_else(|| {
+                                page_triangle_is_solid_occluder(&tris[triangle_index])
                             });
-                            page_added += 1;
-                            if solid_pass {
+                        if is_solid {
+                            if page_added < eff_page_budget {
+                                let mesh = cached_page
+                                    .map(|page| page.converted[triangle_index])
+                                    .unwrap_or_else(|| {
+                                        page_triangle_to_mesh(&tris[triangle_index])
+                                    });
+                                real_meshes.push(mesh);
+                                page_added += 1;
                                 page_added_solid += 1;
                             }
+                        } else if secondary_page_tris.len() < eff_page_budget {
+                            secondary_page_tris.push((page_index, triangle_index));
                         }
                     }
                 }
+                drop(page_cache);
+                let page_scan_ms = page_scan_started.elapsed().as_secs_f64() * 1000.0;
+                let page_emit_started = std::time::Instant::now();
+                let secondary_budget = eff_page_budget.saturating_sub(page_added);
+                for (page_index, triangle_index) in
+                    secondary_page_tris.into_iter().take(secondary_budget)
+                {
+                    if worker_cancel.load(Ordering::Relaxed) { return; }
+                    let source = &page_tris[page_index][triangle_index];
+                    let mesh = page_meshes[page_index]
+                        .as_ref()
+                        .map(|page| page.converted[triangle_index])
+                        .unwrap_or_else(|| page_triangle_to_mesh(source));
+                    real_meshes.push(mesh);
+                    page_added += 1;
+                }
+                let page_emit_ms = page_emit_started.elapsed().as_secs_f64() * 1000.0;
+                let mesh_started = std::time::Instant::now();
                 let before_mesh = triangles.len();
                 if !push_real_meshes_cancellable(
                     &mut triangles,
@@ -699,10 +1266,12 @@ impl Harvester {
                     return;
                 }
                 let real_mesh_tris = triangles.len() - before_mesh;
+                let mesh_convert_ms = mesh_started.elapsed().as_secs_f64() * 1000.0;
 
                 // Terrain is important, but it must not evict the solid building
                 // triangles just selected above. Limit this coarse occluder layer
                 // to its reserved share of the scene budget.
+                let terrain_started = std::time::Instant::now();
                 if let Some(ground_fn) = ground {
                     let terrain_triangle_limit = triangles
                         .len()
@@ -724,7 +1293,9 @@ impl Harvester {
                     };
                     terrain_lod_tris = lod;
                 }
+                let terrain_ms = terrain_started.elapsed().as_secs_f64() * 1000.0;
 
+                let proxy_started = std::time::Instant::now();
                 let before_proxy = triangles.len();
                 let proxy_triangle_budget = if instances.is_empty() {
                     0
@@ -745,6 +1316,7 @@ impl Harvester {
                     return;
                 };
                 let proxy_tris = triangles.len() - before_proxy;
+                let proxy_ms = proxy_started.elapsed().as_secs_f64() * 1000.0;
                 if worker_cancel.load(Ordering::Relaxed) {
                     return;
                 }
@@ -792,7 +1364,7 @@ impl Harvester {
                         }
                     }
                     eprintln!(
-                        "[Raywatcher] bg_build: kinds(water={k_water}, terrain_lod={k_terrain}, real_mesh={k_mesh}, tree_proxy={k_proxy}) page_tris={page_added}/{eff_page_budget} solid_page_tris={page_added_solid} trees(instances={real_tree_instances}, tris={real_tree_tris}, budget_skips={tree_budget_skips}, harvest_ms={tree_harvest_ms:.1}) lod_terrain_tris=[near:{}, mid:{}, far:{}, vfar:{}] real_mesh_tris={real_mesh_tris} proxy_tris={proxy_tris} total_tris={total_tris} bvh_build_ms={bvh_ms:.2} total_ms={total_ms:.2}",
+                        "[Raywatcher] bg_build: kinds(water={k_water}, terrain_lod={k_terrain}, real_mesh={k_mesh}, tree_proxy={k_proxy}) page_tris={page_added}/{eff_page_budget} solid_page_tris={page_added_solid} page_cache_hits={page_cache_hits} page_cache_misses={page_cache_misses} page_bounds_culled={page_bounds_culled} trees(instances={real_tree_instances}, tris={real_tree_tris}, budget_skips={tree_budget_skips}, harvest_ms={tree_harvest_ms:.1}) pages(scan_ms={page_scan_ms:.1}, emit_ms={page_emit_ms:.1}) mesh(convert_ms={mesh_convert_ms:.1}) terrain_ms={terrain_ms:.1} proxy_ms={proxy_ms:.1} lod_terrain_tris=[near:{}, mid:{}, far:{}, vfar:{}] real_mesh_tris={real_mesh_tris} proxy_tris={proxy_tris} total_tris={total_tris} bvh_build_ms={bvh_ms:.2} total_ms={total_ms:.2}",
                         terrain_lod_tris[0],
                         terrain_lod_tris[1],
                         terrain_lod_tris[2],
@@ -825,6 +1397,7 @@ impl Harvester {
         if spawn.is_ok() {
             self.pending_bg = Some(rx);
             self.pending_bg_cancel = Some(cancel);
+            self.pending_bg_sig = Some(sig);
         } else {
             self.note = Some("could not start the background ray-scene builder".into());
         }
@@ -870,8 +1443,14 @@ impl Harvester {
             terrain_generation,
             content_hash,
         );
-        if !self.needs_frustum_rebuild(config, eye, view_distance, terrain_generation, content_hash)
-        {
+        if !self.needs_frustum_rebuild(
+            config,
+            eye,
+            view_forward,
+            view_distance,
+            terrain_generation,
+            content_hash,
+        ) {
             if let Some((_, scene)) = &self.cached {
                 return scene.clone();
             }
@@ -966,6 +1545,7 @@ impl Harvester {
             cancel.store(true, Ordering::Relaxed);
         }
         self.pending_bg = None;
+        self.pending_bg_sig = None;
         self.last_build_finished = None;
     }
 
@@ -1256,22 +1836,30 @@ pub fn proxy_from_box(centre: Vec3, half: Vec3, matrix: &Mat4, albedo: [f32; 3])
     }
 }
 
+/// This cache represents a 360-degree world scene, not a view frustum.
+/// SpeedTree billboard orientation is currently baked into the harvested leaf
+/// triangles, but rebuilding the full BVH/BLAS on every camera turn is not a
+/// viable temporal-rendering strategy. Keep the signature independent of view
+/// direction; view-dependent leaf shadows must be solved in the geometry path,
+/// not by invalidating the entire Raywatcher scene during camera movement.
+fn frustum_view_key(_view_forward: Vec3, view_distance: f32) -> u64 {
+    let far_bucket = ((view_distance / 128.0).round() as u64) & 0xffff;
+    (1u64 << 63) | far_bucket
+}
+
 fn frustum_signature(
     config: HarvestConfig,
     eye: Vec3,
-    _view_forward: Vec3,
+    view_forward: Vec3,
     view_distance: f32,
     terrain_generation: u64,
     content_hash: u64,
 ) -> Signature {
-    // Snap to 64-unit steps and omit camera yaw/pitch: the harvested BVH/BLAS
-    // covers 360 degrees around the camera out to `view_distance`, so rotating
-    // the camera never triggers a CPU BVH or DXR BLAS rebuild stall, and
-    // buildings behind the camera still cast shadows into the view.
+    // This is a full-world scene cache. Camera rotation is not a reason to
+    // invalidate the whole ray scene or suppress its lighting/composite.
     let snap = config.chunk_size.max(256.0);
     let anchor = ((eye.x / snap).round() as i32, (eye.z / snap).round() as i32);
-    let far_bucket = ((view_distance / 128.0).round() as u32) as u64;
-    let frustum_key = (far_bucket & 0xffff) | (1u64 << 63);
+    let frustum_key = frustum_view_key(view_forward, view_distance);
     Signature {
         config,
         anchor,
@@ -2027,6 +2615,26 @@ pub(crate) fn sample_terrain_tris_height(tris: &[RayTriangle], x: f32, z: f32) -
 mod tests {
     use super::*;
 
+    #[test]
+    fn scene_triangle_capacity_tracks_resident_inputs_without_changing_quotas() {
+        assert_eq!(
+            scene_triangle_capacity_hint(2_000, 5_000, 4_000, false, false),
+            6_000
+        );
+        assert_eq!(
+            scene_triangle_capacity_hint(10_000, 900_000, 820_000, true, true),
+            1_190_000
+        );
+        assert_eq!(
+            scene_triangle_capacity_hint(1_190_000, usize::MAX, usize::MAX, true, true),
+            MAX_SCENE_TRIANGLES
+        );
+        assert_eq!(
+            scene_triangle_capacity_hint(20, 100, 80, false, true),
+            20 + 80 + MAX_INSTANCE_PROXY_TRIANGLES
+        );
+    }
+
     fn flat_field(heights: &[f32], w: u32, h: u32) -> HeightField<'_> {
         HeightField {
             heights,
@@ -2434,12 +3042,14 @@ mod tests {
             &[],
             &[],
         );
-        // Rotating 180 degrees at the same position must be a cache hit so
-        // looking around never triggers a CPU BVH or DXR BLAS rebuild stall.
+        // Camera rotation must not rebuild the whole world scene: RT foliage
+        // must use view-independent geometry rather than hiding the compositor
+        // behind a full BVH/BLAS rebuild on every look turn.
         let cached = harvester
             .cached_if_unchanged_frustum(config, eye, Vec3::Z, 1000.0, 1, 42)
-            .expect("rotating the camera must hit the 360-degree BVH cache");
+            .expect("a camera turn reuses the resident world scene");
         assert!(std::sync::Arc::ptr_eq(&first, &cached));
+        assert!(!harvester.needs_frustum_rebuild(config, eye, Vec3::Z, 1000.0, 1, 42));
     }
 
     #[test]
@@ -2709,6 +3319,7 @@ mod tests {
             !harvester.needs_frustum_rebuild(
                 HarvestConfig::default(),
                 eye_small,
+                forward,
                 view_distance,
                 1,
                 42
@@ -2733,11 +3344,49 @@ mod tests {
             harvester.needs_frustum_rebuild(
                 HarvestConfig::default(),
                 eye_far,
+                forward,
                 view_distance,
                 1,
                 42
             ),
             "camera move beyond hysteresis threshold must request a rebuild"
+        );
+    }
+
+    #[test]
+    fn camera_rotation_keeps_the_full_world_scene_cache() {
+        let mut harvester = Harvester::new();
+        let eye = Vec3::new(0.0, 10.0, 0.0);
+        let forward = Vec3::NEG_Z;
+        let vp = ::glam::camera::rh::proj::directx::perspective_infinite_reverse(
+            60.0f32.to_radians(),
+            16.0 / 9.0,
+            0.5,
+        ) * ::glam::camera::rh::view::look_to_mat4(eye, forward, Vec3::Y);
+        let ground = |_x: f32, _z: f32| 0.0;
+        let config = HarvestConfig::default();
+        let first = harvester.scene_frustum(
+            config,
+            eye,
+            forward,
+            vp,
+            1200.0,
+            2.0,
+            1,
+            42,
+            Some(&ground),
+            &[],
+            &[],
+            &[],
+        );
+        harvester.last_build_finished = Some(std::time::Instant::now());
+        let cached = harvester
+            .cached_if_unchanged_frustum(config, eye, Vec3::Z, 1200.0, 1, 42)
+            .expect("a camera turn must not invalidate the full-world ray scene");
+        assert!(std::sync::Arc::ptr_eq(&first, &cached));
+        assert!(
+            !harvester.needs_frustum_rebuild(config, eye, Vec3::Z, 1200.0, 1, 42),
+            "camera rotation must not trigger a full BVH/BLAS rebuild"
         );
     }
 
@@ -2770,14 +3419,14 @@ mod tests {
         // Simulate a just-completed background build. Camera-only movement is
         // throttled, but streamed content/terrain changes must rebuild now.
         harvester.last_build_finished = Some(std::time::Instant::now());
-        assert!(!harvester.needs_frustum_rebuild(config, eye, 1200.0, 1, 42));
-        assert!(harvester.needs_frustum_rebuild(config, eye, 1200.0, 2, 42));
-        assert!(harvester.needs_frustum_rebuild(config, eye, 1200.0, 1, 43));
+        assert!(!harvester.needs_frustum_rebuild(config, eye, forward, 1200.0, 1, 42));
+        assert!(harvester.needs_frustum_rebuild(config, eye, forward, 1200.0, 2, 42));
+        assert!(harvester.needs_frustum_rebuild(config, eye, forward, 1200.0, 1, 43));
         let changed_config = HarvestConfig {
             radius: config.radius + 1.0,
             ..config
         };
-        assert!(harvester.needs_frustum_rebuild(changed_config, eye, 1200.0, 1, 42));
+        assert!(harvester.needs_frustum_rebuild(changed_config, eye, forward, 1200.0, 1, 42));
     }
 
     #[test]
@@ -3025,6 +3674,245 @@ mod tests {
             }
         }
     }
+
+    fn assert_geometry_lru_is_well_formed(cache: &PageGeometryCache) {
+        let mut current = cache.geometry_lru_head;
+        let mut previous = None;
+        let mut visited = 0usize;
+        while let Some(key) = current {
+            let entry = cache
+                .entries
+                .get(&key)
+                .expect("LRU key must exist in geometry map");
+            assert_eq!(entry.lru_prev, previous.unwrap_or(0));
+            previous = Some(key);
+            current = (entry.lru_next != 0).then_some(entry.lru_next);
+            visited += 1;
+            assert!(
+                visited <= cache.entries.len(),
+                "geometry LRU contains a cycle"
+            );
+        }
+        assert_eq!(visited, cache.entries.len());
+        assert_eq!(previous, cache.geometry_lru_tail);
+        assert_eq!(cache.geometry_lru_head.is_none(), cache.entries.is_empty());
+        assert_eq!(cache.geometry_lru_tail.is_none(), cache.entries.is_empty());
+    }
+
+    fn assert_bounds_lru_is_well_formed(cache: &PageGeometryCache) {
+        let mut current = cache.bounds_lru_head;
+        let mut previous = None;
+        let mut visited = 0usize;
+        while let Some(key) = current {
+            let entry = cache
+                .bounds_only
+                .get(&key)
+                .expect("LRU key must exist in bounds map");
+            assert_eq!(entry.lru_prev, previous.unwrap_or(0));
+            previous = Some(key);
+            current = (entry.lru_next != 0).then_some(entry.lru_next);
+            visited += 1;
+            assert!(
+                visited <= cache.bounds_only.len(),
+                "bounds LRU contains a cycle"
+            );
+        }
+        assert_eq!(visited, cache.bounds_only.len());
+        assert_eq!(previous, cache.bounds_lru_tail);
+        assert_eq!(
+            cache.bounds_lru_head.is_none(),
+            cache.bounds_only.is_empty()
+        );
+        assert_eq!(
+            cache.bounds_lru_tail.is_none(),
+            cache.bounds_only.is_empty()
+        );
+    }
+
+    fn test_page_triangle(x: f32) -> crate::world_objects::RtMeshTriangle {
+        crate::world_objects::RtMeshTriangle {
+            a: [x, 0.0, 0.0],
+            b: [x + 1.0, 0.0, 0.0],
+            c: [x, 1.0, 0.0],
+            normal: [0.0, 0.0, 1.0],
+            albedo: [0.25, 0.5, 0.75],
+            opacity: 1.0,
+            alpha_mask: 0,
+        }
+    }
+
+    #[test]
+    fn page_geometry_cache_reuses_conversion_for_the_same_immutable_page() {
+        let source: std::sync::Arc<[crate::world_objects::RtMeshTriangle]> =
+            vec![test_page_triangle(3.0)].into();
+        let mut cache = PageGeometryCache::with_capacity(8);
+
+        let (first, first_hit) = cache.get_or_convert(std::sync::Arc::clone(&source));
+        let (second, second_hit) = cache.get_or_convert(source);
+
+        assert!(!first_hit);
+        assert!(second_hit);
+        let first = first.expect("page fits cache");
+        let second = second.expect("cached page remains available");
+        assert!(std::sync::Arc::ptr_eq(&first.converted, &second.converted));
+        assert_eq!(first.converted[0].a, Vec3::new(3.0, 0.0, 0.0));
+        assert_eq!(first.converted[0].roughness, 0.72);
+        assert_eq!(first.triangle_bounds_xz[0], [3.0, 4.0, 0.0, 0.0]);
+        assert!(first.solid_occluders[0]);
+        assert_eq!(cache.cached_triangles, 1);
+    }
+
+    #[test]
+    fn page_geometry_cache_reuses_horizontal_bounds_for_whole_page_culling() {
+        let mut alpha_triangle = test_page_triangle(8.0);
+        alpha_triangle.opacity = 0.5;
+        let source: std::sync::Arc<[crate::world_objects::RtMeshTriangle]> =
+            vec![test_page_triangle(3.0), alpha_triangle].into();
+        let mut cache = PageGeometryCache::with_capacity(8);
+
+        assert!(cache.cached_bounds_xz(&source).is_none());
+        let (converted, hit) = cache.get_or_convert(std::sync::Arc::clone(&source));
+        assert!(!hit);
+        assert_eq!(cache.cached_bounds_xz(&source), Some([3.0, 9.0, 0.0, 0.0]));
+
+        // The in-range conversion refreshes the entry and reuses its sidecars.
+        let (again, hit) = cache.get_or_convert(source);
+        assert!(hit);
+        let converted = converted.expect("first conversion");
+        let again = again.expect("cached conversion");
+        assert!(std::sync::Arc::ptr_eq(
+            &converted.converted,
+            &again.converted
+        ));
+        assert_eq!(again.triangle_bounds_xz[1], [8.0, 9.0, 0.0, 0.0]);
+        assert_eq!(again.solid_occluders.as_ref(), &[true, false]);
+    }
+
+    #[test]
+    fn page_geometry_cache_evicts_least_recently_used_pages_within_budget() {
+        let page_a: std::sync::Arc<[crate::world_objects::RtMeshTriangle]> =
+            vec![test_page_triangle(1.0)].into();
+        let page_b: std::sync::Arc<[crate::world_objects::RtMeshTriangle]> =
+            vec![test_page_triangle(2.0)].into();
+        let page_c: std::sync::Arc<[crate::world_objects::RtMeshTriangle]> =
+            vec![test_page_triangle(3.0)].into();
+        let mut cache = PageGeometryCache::with_capacity(2);
+
+        assert!(!cache.get_or_convert(std::sync::Arc::clone(&page_a)).1);
+        assert!(!cache.get_or_convert(std::sync::Arc::clone(&page_b)).1);
+        assert!(cache.get_or_convert(std::sync::Arc::clone(&page_a)).1);
+        assert!(!cache.get_or_convert(std::sync::Arc::clone(&page_c)).1);
+
+        assert_eq!(cache.cached_triangles, 2);
+        assert_geometry_lru_is_well_formed(&cache);
+        assert!(
+            cache.get_or_convert(page_a).1,
+            "recently used page A stays cached"
+        );
+        assert_geometry_lru_is_well_formed(&cache);
+        assert!(
+            !cache.get_or_convert(page_b).1,
+            "least-recently-used page B should have been evicted"
+        );
+        assert_geometry_lru_is_well_formed(&cache);
+    }
+
+    #[test]
+    fn oversized_page_geometry_bypasses_cache_without_exceeding_budget() {
+        let source: std::sync::Arc<[crate::world_objects::RtMeshTriangle]> = vec![
+            test_page_triangle(0.0),
+            test_page_triangle(1.0),
+            test_page_triangle(2.0),
+        ]
+        .into();
+        let mut cache = PageGeometryCache::with_capacity(2);
+
+        let (converted, hit) = cache.get_or_convert(source);
+
+        assert!(converted.is_none());
+        assert!(!hit);
+        assert_eq!(cache.cached_triangles, 0);
+        assert!(cache.entries.is_empty());
+    }
+
+    #[test]
+    fn oversized_page_bounds_are_cached_without_converted_geometry() {
+        let source: std::sync::Arc<[crate::world_objects::RtMeshTriangle]> = vec![
+            test_page_triangle(0.0),
+            test_page_triangle(1.0),
+            test_page_triangle(2.0),
+        ]
+        .into();
+        let mut cache = PageGeometryCache::with_capacity(2);
+
+        assert_eq!(cache.cached_bounds_xz(&source), None);
+        let (converted, hit) = cache.get_or_convert(std::sync::Arc::clone(&source));
+        assert!(converted.is_none());
+        assert!(!hit);
+
+        let bounds = cache
+            .cached_bounds_xz(&source)
+            .expect("oversized page bounds cached");
+        assert!(bounds[0] <= 0.0);
+        assert!(bounds[1] >= 3.0);
+        assert_eq!(cache.cached_triangles, 0);
+        assert!(cache.entries.is_empty());
+
+        // A second lookup does not rescan the source and remains within the
+        // independent metadata page budget.
+        assert_eq!(cache.cached_bounds_xz(&source), Some(bounds));
+        assert_eq!(cache.bounds_only.len(), 1);
+    }
+
+    #[test]
+    fn oversized_page_bounds_cache_evicts_the_least_recently_used_page() {
+        let make_page = |x| -> std::sync::Arc<[crate::world_objects::RtMeshTriangle]> {
+            vec![
+                test_page_triangle(x),
+                test_page_triangle(x + 1.0),
+                test_page_triangle(x + 2.0),
+            ]
+            .into()
+        };
+        let page_a = make_page(0.0);
+        let page_b = make_page(10.0);
+        let page_c = make_page(20.0);
+        let mut cache = PageGeometryCache::with_capacity(2);
+        cache.max_bounds_pages = 2;
+
+        cache.get_or_convert(std::sync::Arc::clone(&page_a));
+        cache.get_or_convert(std::sync::Arc::clone(&page_b));
+        assert!(cache.cached_bounds_xz(&page_a).is_some());
+        cache.get_or_convert(std::sync::Arc::clone(&page_c));
+
+        assert!(cache.cached_bounds_xz(&page_a).is_some());
+        assert!(cache.cached_bounds_xz(&page_b).is_none());
+        assert!(cache.cached_bounds_xz(&page_c).is_some());
+        assert_eq!(cache.bounds_only.len(), 2);
+        assert_bounds_lru_is_well_formed(&cache);
+    }
+
+    #[test]
+    fn oversized_page_bounds_cache_does_not_keep_source_allocation_alive() {
+        let source: std::sync::Arc<[crate::world_objects::RtMeshTriangle]> = vec![
+            test_page_triangle(0.0),
+            test_page_triangle(1.0),
+            test_page_triangle(2.0),
+        ]
+        .into();
+        let weak = std::sync::Arc::downgrade(&source);
+        let mut cache = PageGeometryCache::with_capacity(2);
+
+        cache.get_or_convert(std::sync::Arc::clone(&source));
+        assert!(weak.upgrade().is_some());
+        drop(source);
+
+        // The metadata entry is weak: it cannot keep an unloaded world page
+        // resident just because its broad-phase bounds were cached.
+        assert!(weak.upgrade().is_none());
+        assert!(cache.bounds_only.len() <= cache.max_bounds_pages);
+    }
+
     #[test]
     fn invalidate_signals_a_detached_scene_builder_to_stop() {
         let mut harvester = Harvester::new();
@@ -3036,6 +3924,40 @@ mod tests {
         assert!(cancel.load(Ordering::Relaxed));
         assert!(harvester.pending_bg_cancel.is_none());
         assert!(harvester.pending_bg.is_none());
+    }
+
+    #[test]
+    fn newer_background_scene_request_replaces_obsolete_in_flight_build() {
+        let mut harvester = Harvester::new();
+        let old_cancel = std::sync::Arc::new(AtomicBool::new(false));
+        harvester.pending_bg = Some(std::sync::mpsc::sync_channel(1).1);
+        harvester.pending_bg_cancel = Some(std::sync::Arc::clone(&old_cancel));
+        let old_sig = Signature {
+            config: HarvestConfig::default(),
+            anchor: (0, 0),
+            frustum_key: 1,
+            instances: 10,
+            terrain: 1,
+        };
+        let new_sig = Signature {
+            frustum_key: 2,
+            ..old_sig
+        };
+        harvester.pending_bg_sig = Some(old_sig);
+
+        // The same request is retained; a different one signals cancellation
+        // and releases the receiver so its replacement can start immediately.
+        assert!(pending_build_matches(harvester.pending_bg_sig, old_sig));
+        assert!(!pending_build_matches(harvester.pending_bg_sig, new_sig));
+        if let Some(cancel) = harvester.pending_bg_cancel.take() {
+            cancel.store(true, Ordering::Relaxed);
+        }
+        harvester.pending_bg = None;
+        harvester.pending_bg_sig = None;
+
+        assert!(old_cancel.load(Ordering::Relaxed));
+        assert!(harvester.pending_bg.is_none());
+        assert!(harvester.pending_bg_sig.is_none());
     }
 
     #[test]
