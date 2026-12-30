@@ -1153,9 +1153,9 @@ fn trochoid_wave(
 
 fn swell_height(xz: vec2<f32>, w_amp: f32, time: f32) -> f32 {
     var h = 0.0;
-    h += (pow(max(0.5 + 0.5 * sin(dot(xz, vec2<f32>(0.916, 0.401)) * 0.137 + time * 0.95), 0.0001), 1.45) * 2.0 - 1.0) * 0.42 * w_amp;
-    h += (pow(max(0.5 + 0.5 * sin(dot(xz, vec2<f32>(-0.623, 0.782)) * 0.188 + time * 1.18), 0.0001), 1.40) * 2.0 - 1.0) * 0.27 * w_amp;
-    h += (pow(max(0.5 + 0.5 * sin(dot(xz, vec2<f32>(0.114, -0.993)) * 0.262 + time * 1.48), 0.0001), 1.35) * 2.0 - 1.0) * 0.16 * w_amp;
+    h += (pow(max(0.5 + 0.5 * sin(dot(xz, vec2<f32>(0.916, 0.401)) * 0.137 + time * 0.95), 0.0001), 1.85) * 2.0 - 1.0) * 0.46 * w_amp;
+    h += (pow(max(0.5 + 0.5 * sin(dot(xz, vec2<f32>(-0.623, 0.782)) * 0.188 + time * 1.18), 0.0001), 1.65) * 2.0 - 1.0) * 0.26 * w_amp;
+    h += (pow(max(0.5 + 0.5 * sin(dot(xz, vec2<f32>(0.114, -0.993)) * 0.262 + time * 1.48), 0.0001), 1.45) * 2.0 - 1.0) * 0.15 * w_amp;
     return h;
 }
 
@@ -1172,10 +1172,10 @@ fn eval_waves(
     let p_warp = xz + vec2<f32>(wx, wy) * 6.4;
 
     var h = 0.0;
-    // Band 1: Long non-harmonic rolling swells (dominant physical silhouette).
-    h += trochoid_wave(p_warp, vec2<f32>(0.916, 0.401), 0.137, 0.95, 0.42 * w_amp, 1.48, time, slope);
-    h += trochoid_wave(p_warp, vec2<f32>(-0.623, 0.782), 0.188, 1.18, 0.27 * w_amp, 1.42, time, slope);
-    h += trochoid_wave(p_warp, vec2<f32>(0.114, -0.993), 0.262, 1.48, 0.16 * w_amp, 1.36, time, slope);
+    // Band 1: Distinct rolling coastal wave ridges (sharper crests, wider calm troughs).
+    h += trochoid_wave(p_warp, vec2<f32>(0.916, 0.401), 0.137, 0.95, 0.46 * w_amp, 1.85, time, slope);
+    h += trochoid_wave(p_warp, vec2<f32>(-0.623, 0.782), 0.188, 1.18, 0.26 * w_amp, 1.65, time, slope);
+    h += trochoid_wave(p_warp, vec2<f32>(0.114, -0.993), 0.262, 1.48, 0.15 * w_amp, 1.45, time, slope);
 
     // Band 2: Organic mid chop (gentle irrational ratios, distance-faded).
     let mid_fade = 1.0 - smoothstep(200.0, 760.0, dist);
@@ -1208,6 +1208,14 @@ fn eval_waves(
             + c5 * cos(ph5) * 0.0024
             + c6 * cos(ph6) * 0.0019
         ) * cap_fade;
+        // Fine flow striations combed down steep rolling wave faces.
+        let s_dir = vec2<f32>(0.916, 0.401);
+        let s_perp = vec2<f32>(-0.401, 0.916);
+        let face_mask = smoothstep(0.14, 0.58, length(*slope)) * smoothstep(-0.05, 0.28, h);
+        let stria_u = dot(p_warp, s_perp) * 6.8 + j * 1.4;
+        let stria_v = dot(p_warp, s_dir) * 1.15 + time * 1.1;
+        let stria_g = cos(stria_u) * (0.55 + 0.45 * sin(stria_v)) * 0.042 * face_mask * cap_fade;
+        (*slope) += s_perp * stria_g;
     }
     return h;
 }
@@ -1601,12 +1609,15 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         water_col += lit_sun * c_rgb * c_fade * u.optics.z * 0.28 * trans;
     }
 
-    // Subsurface scattering glow through rolling wave crests (follows water tint & brightness).
-    let crest = clamp(disp_y * 1.35 + 0.16, 0.0, 1.0);
+    // Translucent emerald-cyan subsurface glow through thin rolling wave faces (backlit + soft overcast wrap).
+    let crest = clamp(disp_y * 1.45 + 0.18, 0.0, 1.0);
+    let steep_face = smoothstep(0.10, 0.52, wave_steepness);
     let sss_dir = normalize(-sun_dir + normal * 0.40);
-    let sss = pow(max(dot(v, sss_dir), 0.0), 3.8) * crest * (1.0 - exp(-water_depth * 0.40)) * u.params.x;
-    let sss_tint = mix(vec3<f32>(0.08, 0.24, 0.18), vec3<f32>(0.04, 0.34, 0.38), blue_mix);
-    water_col += sss_tint * lit_sun * sss * 0.46;
+    let sss_back = pow(max(dot(v, sss_dir), 0.0), 3.2);
+    let sss_wrap = 0.28 + 0.72 * sss_back;
+    let sss = sss_wrap * crest * mix(0.65, 1.45, steep_face) * (1.0 - exp(-water_depth * 0.42)) * u.params.x;
+    let sss_tint = mix(vec3<f32>(0.06, 0.30, 0.24), vec3<f32>(0.03, 0.42, 0.44), blue_mix);
+    water_col += sss_tint * mix(u.ambient_color.rgb * daylight, lit_sun, 0.65) * sss * 0.58;
 
     // Gentle sunlight wrap inside the shallowest surf band (water_depth < 0.65 m).
     let surf_wrap = (1.0 - smoothstep(0.08, 0.68, water_depth)) * smoothstep(0.0, 0.06, water_depth);
@@ -1659,20 +1670,33 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let shore_surf = (1.0 - smoothstep(0.10, 0.92, water_depth + wash))
         * smoothstep(0.05, 0.22, water_depth)
         * smoothstep(0.38, 0.72, lace);
-    // Zone 3: physical breaking-wave whitecaps driven by wave steepness AND crest height.
+    // Zone 3: breaking-wave tumbling lip roller + trailing lacy marbled foam wake (analytic, zero sim cost).
+    let wind_dir = vec2<f32>(0.916, 0.401);
+    let wind_perp = vec2<f32>(-0.401, 0.916);
     let crest_height = clamp(disp_y / max(w_amp, 0.26), 0.0, 1.0);
-    let break_energy = clamp(wave_steepness * 1.65 + crest_height * 0.55 - 0.58, 0.0, 1.0);
-    let crest_cap = smoothstep(0.12, 0.75, break_energy) * smoothstep(0.40, 0.78, lace) * 0.42 * depth_atten;
+    let swell_ph = dot(hit_pos.xz, wind_dir) * 0.137 + time * 0.95;
+    // Domain-warp the roller line slightly so breaking lips curl organically instead of forming straight bars.
+    let curl_warp = (bubble_fbm - 0.5) * 1.15;
+    let lip_band = pow(max(0.5 + 0.5 * sin(swell_ph + curl_warp * 0.55), 0.0), 7.5);
+    let break_energy = clamp(wave_steepness * 1.55 + crest_height * 0.62 + lip_band * 0.35 - 0.56, 0.0, 1.0);
+    // Puffy aerated white foam right on the tumbling lip.
+    let lip_foam = smoothstep(0.16, 0.72, break_energy)
+        * smoothstep(0.28, 0.70, bubble_fbm * 0.62 + foam_web * 0.38)
+        * depth_atten
+        * mix(0.55, 1.0, lip_band);
+    // Trailing lacy marbled foam web spreading behind each passing breaking crest.
+    let trail_phase = sin(swell_ph - 1.25 + curl_warp * 0.45);
+    let trail_band = smoothstep(-0.35, 0.78, trail_phase) * (1.0 - smoothstep(0.75, 1.0, trail_phase));
+    let trail_lace = smoothstep(0.32, 0.76, foam_web * 0.62 + bubble_fbm * 0.38);
+    let trail_foam = trail_band * trail_lace * smoothstep(0.3, 2.2, water_depth) * foam_fade * 0.46;
     // Zone 4: lacy interactive wake foam.
     let wake_lacy = smoothstep(0.06, 0.62, wake_foam) * smoothstep(0.34, 0.70, lace);
     // Zone 5: wind-aligned Langmuir foam streaks in open water.
-    let wind_dir = vec2<f32>(0.916, 0.401);
-    let wind_perp = vec2<f32>(-0.401, 0.916);
     let streak_uv = vec2<f32>(dot(hit_pos.xz, wind_dir) * 0.045 - time * 0.06, dot(hit_pos.xz, wind_perp) * 0.38);
     let langmuir = smoothstep(0.62, 0.86, fbm2(streak_uv)) * smoothstep(1.2, 5.0, water_depth) * foam_fade * 0.24 * smoothstep(0.30, 0.68, bubble_fbm);
-    let shoal_cap = crest_cap * mix(1.0, 1.45, shoal - 1.0);
+    let shoal_cap = (lip_foam * 0.72 + trail_foam) * mix(1.0, 1.48, shoal - 1.0);
 
-    let total_foam = clamp((meniscus * 0.52 + shore_surf * 0.58 + shoal_cap + wake_lacy * 0.54 + langmuir) * u.optics.w, 0.0, 0.82);
+    let total_foam = clamp((meniscus * 0.52 + shore_surf * 0.58 + shoal_cap + wake_lacy * 0.54 + langmuir) * u.optics.w, 0.0, 0.90);
     let foam_core = clamp((u.ambient_color.rgb * 0.42 + sun_col * 0.34), vec3<f32>(0.16), vec3<f32>(0.84)) * mix(0.85, 1.0, brightness * 0.5);
     let foam_aqua = mix(foam_core, mix(shallow_glow, vec3<f32>(0.55, 0.78, 0.76) * max(daylight, 0.18), 0.55), 0.45);
     // 3D wave-slope foam shading: slightly warmer/brighter on sunlit crests, cooler/dimmer in troughs.
