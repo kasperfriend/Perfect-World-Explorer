@@ -932,8 +932,7 @@ impl Harvester {
             view_distance,
             terrain_generation,
             content_hash,
-        )
-        {
+        ) {
             None
         } else {
             self.cached.as_ref().map(|(_, scene)| scene.clone())
@@ -1451,8 +1450,7 @@ impl Harvester {
             view_distance,
             terrain_generation,
             content_hash,
-        )
-        {
+        ) {
             if let Some((_, scene)) = &self.cached {
                 return scene.clone();
             }

@@ -3243,10 +3243,14 @@ mod dlss_rr_guide_tests {
 
     #[test]
     fn rr_grid_guides_use_depth_and_normal_aware_bilateral_upsampling() {
-        assert!(PREP_SHADER.contains("depth_aware_grid_guides(i.uv, target_position, ray_distance)"));
+        assert!(
+            PREP_SHADER.contains("depth_aware_grid_guides(i.uv, target_position, ray_distance)")
+        );
         assert!(PREP_SHADER.contains("target_position - candidate.xyz, candidate_normal"));
         assert!(PREP_SHADER.contains("target_position - candidate.xyz, tap_normal"));
-        assert!(PREP_SHADER.contains("let w_spatial = exp(-0.5 * dot(spatial_delta, spatial_delta));"));
+        assert!(
+            PREP_SHADER.contains("let w_spatial = exp(-0.5 * dot(spatial_delta, spatial_delta));")
+        );
         assert!(PREP_SHADER.contains("let w_surface = exp(-surface_delta * inv_surface_scale);"));
         assert!(!PREP_SHADER.contains("abs(candidate_distance - target_distance)"));
         assert!(PREP_SHADER.contains("let w_normal = pow(ndot, 16.0);"));
@@ -3289,7 +3293,10 @@ mod dlss_rr_surface_plane_tests {
         let raster_pixel = origin - tangent * 2.0;
 
         let radial_delta = (grid_sample.length() - raster_pixel.length()).abs();
-        assert!(radial_delta > 0.04, "the old radial test would reject this sample");
+        assert!(
+            radial_delta > 0.04,
+            "the old radial test would reject this sample"
+        );
         assert!(
             plane_distance(raster_pixel, grid_sample, normal) < 1e-4,
             "same-plane samples must remain compatible"
@@ -3310,15 +3317,12 @@ mod dlss_rr_surface_plane_tests {
 
     #[test]
     fn rr_shader_uses_plane_distance_for_both_reference_and_filter_taps() {
-        assert!(super::PREP_SHADER.contains(
-            "abs(dot(target_position - candidate.xyz, candidate_normal))"
-        ));
-        assert!(super::PREP_SHADER.contains(
-            "abs(dot(target_position - candidate.xyz, tap_normal))"
-        ));
-        assert!(!super::PREP_SHADER.contains(
-            "abs(candidate_distance - target_distance)"
-        ));
+        assert!(super::PREP_SHADER
+            .contains("abs(dot(target_position - candidate.xyz, candidate_normal))"));
+        assert!(
+            super::PREP_SHADER.contains("abs(dot(target_position - candidate.xyz, tap_normal))")
+        );
+        assert!(!super::PREP_SHADER.contains("abs(candidate_distance - target_distance)"));
     }
 }
 
@@ -3400,13 +3404,10 @@ mod dlss_rr_motion_and_exposure_regression_tests {
 
     #[test]
     fn rr_depth_guide_lookup_unprojects_the_unjittered_raster_pixel() {
-        assert!(PREP_SHADER.contains(
-            "vec2<f32>(dcoord) + vec2<f32>(0.5) - prep_u.guide_flags.yz"
-        ));
+        assert!(PREP_SHADER.contains("vec2<f32>(dcoord) + vec2<f32>(0.5) - prep_u.guide_flags.yz"));
         assert!(PREP_SHADER.contains("let uv_unjittered = uv_c - jitter_uv;"));
-        assert!(PREP_SHADER.contains(
-            "vec2<f32>(dcoord) + vec2<f32>(0.5) - prep_u.guide_flags.yz) / depth_dim"
-        ));
+        assert!(PREP_SHADER
+            .contains("vec2<f32>(dcoord) + vec2<f32>(0.5) - prep_u.guide_flags.yz) / depth_dim"));
         assert!(
             PREP_SHADER.contains("depth_aware_grid_guides(i.uv, target_position, ray_distance)"),
             "grid sample selection must stay in the rasterized pixel's screen footprint"

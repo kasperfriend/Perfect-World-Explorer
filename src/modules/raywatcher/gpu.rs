@@ -116,16 +116,9 @@ fn lighting_history_changed(previous: Option<[f32; 19]>, current: [f32; 19]) -> 
         return false;
     };
     let direction_changed = |offset: usize| {
-        let a = glam::Vec3::from_array([
-            previous[offset],
-            previous[offset + 1],
-            previous[offset + 2],
-        ]);
-        let b = glam::Vec3::from_array([
-            current[offset],
-            current[offset + 1],
-            current[offset + 2],
-        ]);
+        let a =
+            glam::Vec3::from_array([previous[offset], previous[offset + 1], previous[offset + 2]]);
+        let b = glam::Vec3::from_array([current[offset], current[offset + 1], current[offset + 2]]);
         !a.is_finite()
             || !b.is_finite()
             || (a.length_squared() > 1e-8
@@ -133,16 +126,9 @@ fn lighting_history_changed(previous: Option<[f32; 19]>, current: [f32; 19]) -> 
                 && a.normalize().dot(b.normalize()) < 0.9999905)
     };
     let colour_changed = |offset: usize| {
-        let a = glam::Vec3::from_array([
-            previous[offset],
-            previous[offset + 1],
-            previous[offset + 2],
-        ]);
-        let b = glam::Vec3::from_array([
-            current[offset],
-            current[offset + 1],
-            current[offset + 2],
-        ]);
+        let a =
+            glam::Vec3::from_array([previous[offset], previous[offset + 1], previous[offset + 2]]);
+        let b = glam::Vec3::from_array([current[offset], current[offset + 1], current[offset + 2]]);
         !a.is_finite()
             || !b.is_finite()
             || (a - b).length() > 0.01 * a.length().max(b.length()).max(0.1)
@@ -166,16 +152,9 @@ fn major_lighting_history_changed(previous: Option<[f32; 19]>, current: [f32; 19
         return false;
     };
     let direction_changed = |offset: usize| {
-        let a = glam::Vec3::from_array([
-            previous[offset],
-            previous[offset + 1],
-            previous[offset + 2],
-        ]);
-        let b = glam::Vec3::from_array([
-            current[offset],
-            current[offset + 1],
-            current[offset + 2],
-        ]);
+        let a =
+            glam::Vec3::from_array([previous[offset], previous[offset + 1], previous[offset + 2]]);
+        let b = glam::Vec3::from_array([current[offset], current[offset + 1], current[offset + 2]]);
         !a.is_finite()
             || !b.is_finite()
             || (a.length_squared() > 1e-8
@@ -183,16 +162,9 @@ fn major_lighting_history_changed(previous: Option<[f32; 19]>, current: [f32; 19
                 && a.normalize().dot(b.normalize()) < 0.996)
     };
     let colour_changed = |offset: usize| {
-        let a = glam::Vec3::from_array([
-            previous[offset],
-            previous[offset + 1],
-            previous[offset + 2],
-        ]);
-        let b = glam::Vec3::from_array([
-            current[offset],
-            current[offset + 1],
-            current[offset + 2],
-        ]);
+        let a =
+            glam::Vec3::from_array([previous[offset], previous[offset + 1], previous[offset + 2]]);
+        let b = glam::Vec3::from_array([current[offset], current[offset + 1], current[offset + 2]]);
         !a.is_finite()
             || !b.is_finite()
             || (a - b).length() > 0.15 * a.length().max(b.length()).max(0.05)
@@ -215,12 +187,25 @@ fn lighting_history_signature(params: &FrameParams) -> [f32; 19] {
     let diffuse = params.lighting.diffuse.to_array();
     let fog = params.lighting.fog_colour.to_array();
     [
-        sun_direction[0], sun_direction[1], sun_direction[2],
-        sun_colour[0], sun_colour[1], sun_colour[2], params.sun.intensity,
-        light_direction[0], light_direction[1], light_direction[2],
-        ambient[0], ambient[1], ambient[2],
-        diffuse[0], diffuse[1], diffuse[2],
-        fog[0], fog[1], fog[2],
+        sun_direction[0],
+        sun_direction[1],
+        sun_direction[2],
+        sun_colour[0],
+        sun_colour[1],
+        sun_colour[2],
+        params.sun.intensity,
+        light_direction[0],
+        light_direction[1],
+        light_direction[2],
+        ambient[0],
+        ambient[1],
+        ambient[2],
+        diffuse[0],
+        diffuse[1],
+        diffuse[2],
+        fog[0],
+        fog[1],
+        fog[2],
     ]
 }
 
@@ -234,11 +219,10 @@ mod restir_jitter_reprojection_tests {
         let current_jitter = glam::Mat4::from_translation(glam::Vec3::new(0.013, -0.009, 0.0));
         let previous_jitter = glam::Mat4::from_translation(glam::Vec3::new(-0.021, 0.015, 0.0));
         let current_clip = current_jitter * world;
-        let reprojection =
-            glam::Mat4::from_cols_array_2d(&restir_clip_to_previous_jittered(
-                current_jitter,
-                Some(previous_jitter),
-            ));
+        let reprojection = glam::Mat4::from_cols_array_2d(&restir_clip_to_previous_jittered(
+            current_jitter,
+            Some(previous_jitter),
+        ));
         let reprojected = reprojection * current_clip;
         let expected_previous_clip = previous_jitter * world;
         assert!(
@@ -251,10 +235,7 @@ mod restir_jitter_reprojection_tests {
     fn first_frame_uses_current_jitter_as_a_safe_identity_baseline() {
         let current_jitter = glam::Mat4::from_translation(glam::Vec3::new(0.013, -0.009, 0.0));
         let reprojection =
-            glam::Mat4::from_cols_array_2d(&restir_clip_to_previous_jittered(
-                current_jitter,
-                None,
-            ));
+            glam::Mat4::from_cols_array_2d(&restir_clip_to_previous_jittered(current_jitter, None));
         assert!(reprojection.abs_diff_eq(glam::Mat4::IDENTITY, 1e-6));
     }
 }
@@ -265,9 +246,8 @@ mod lighting_history_tests {
 
     fn baseline() -> [f32; 19] {
         [
-            0.0, 1.0, 0.0, 1.0, 0.9, 0.8, 1.0,
-            0.0, 1.0, 0.0, 0.3, 0.4, 0.5, 1.0, 0.9, 0.8,
-            0.5, 0.6, 0.7,
+            0.0, 1.0, 0.0, 1.0, 0.9, 0.8, 1.0, 0.0, 1.0, 0.0, 0.3, 0.4, 0.5, 1.0, 0.9, 0.8, 0.5,
+            0.6, 0.7,
         ]
     }
 
@@ -5833,7 +5813,8 @@ impl RaywatcherGpu {
                 crate::diagnostics::session(&msg);
             }
             Err(err) => {
-                let msg = format!("[Raywatcher] DXR 1.1 init failed ({err}); falling back to Software");
+                let msg =
+                    format!("[Raywatcher] DXR 1.1 init failed ({err}); falling back to Software");
                 eprintln!("{msg}");
                 crate::diagnostics::session(&msg);
                 self.dxr_failed = true;
@@ -6147,8 +6128,7 @@ impl RaywatcherGpu {
         }
         eprintln!(
             "[Raywatcher] Scene replacement requested: {} -> {} triangles",
-            previous_triangle_count,
-            incoming_triangle_count
+            previous_triangle_count, incoming_triangle_count
         );
         // Do not drop dxr_init: dropping the receiver does not stop its detached
         // worker, and the next frame would start another full acceleration-
@@ -6259,9 +6239,7 @@ impl RaywatcherGpu {
             self.temporal_reset_this_frame = true;
             self.frames = 0;
             self.prev_restir_view_projection = None;
-            if plan.reconstruction
-                != super::plan::RayReconstruction::DlssRayReconstruction
-            {
+            if plan.reconstruction != super::plan::RayReconstruction::DlssRayReconstruction {
                 self.prev_view_projection = None;
             }
             if let Some(dxr) = self.dxr.as_mut() {
@@ -6270,7 +6248,8 @@ impl RaywatcherGpu {
         } else if self.last_lighting_signature.is_none() {
             self.last_lighting_signature = Some(lighting_signature);
         }
-        if major_lighting_history_changed(self.last_dlss_rr_lighting_signature, lighting_signature) {
+        if major_lighting_history_changed(self.last_dlss_rr_lighting_signature, lighting_signature)
+        {
             self.last_dlss_rr_lighting_signature = Some(lighting_signature);
             self.dlss_rr_reset_this_frame = true;
         } else if self.last_dlss_rr_lighting_signature.is_none() {
@@ -6712,10 +6691,7 @@ impl RaywatcherGpu {
         }
         if let Some(error) = dxr_trace_error {
             let recovered = self.recover_dxr_after_failure("DXR trace", &error);
-            if !software_fallback_ready(
-                self.scene.counts.triangles,
-                self.scene.counts.nodes,
-            ) {
+            if !software_fallback_ready(self.scene.counts.triangles, self.scene.counts.nodes) {
                 // The hardware scene deliberately skipped its CPU BVH. Keep a
                 // known-good tracer for the next frame or leave native raster
                 // effects enabled; never permanently disable the RT stack on a
@@ -9268,13 +9244,10 @@ mod reflection_sampling_regression_tests {
         // writes it into the RR prep uniform; the WGSL uses that matrix for
         // finite-depth camera motion rather than recomputing f32 products.
         assert!(reconstruction_source.contains("prev_vp_inv_vp: inputs.prev_vp_inv_vp"));
-        assert!(reconstruction_source.contains(
-            "prep_u.prev_vp_inv_vp * vec4<f32>(ndc, d, 1.0)"
-        ));
+        assert!(reconstruction_source.contains("prep_u.prev_vp_inv_vp * vec4<f32>(ndc, d, 1.0)"));
         assert!(reprojection_source.contains("use glam::{DMat4, Mat4};"));
-        assert!(reprojection_source.contains(
-            "narrow(widen(previous_vp) * widen(current_vp).inverse())"
-        ));
+        assert!(reprojection_source
+            .contains("narrow(widen(previous_vp) * widen(current_vp).inverse())"));
     }
 
     #[test]
@@ -9450,7 +9423,6 @@ mod retained_render_pipeline_tests {
         assert!(source.contains("Arc::clone(&self.pipelines.dlss_rr_prep)"));
     }
 }
-
 
 #[cfg(test)]
 mod terrain_albedo_guide_resolution_tests {
