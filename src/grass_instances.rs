@@ -268,6 +268,17 @@ impl Gpu {
                 1,
             );
             source.push_str(GRASS_LIGHT_WGSL);
+        } else {
+            // Worlds without a grass lightmap binding still receive the same
+            // conservative matte material response; preserve the native unlit
+            // diffuse fallback and its water/refraction fog path.
+            let marker = "return vec4<f32>(fogged(tex.rgb,i.world),1.);";
+            assert!(source.contains(marker));
+            source = source.replacen(
+                marker,
+                "var grass_base=tex.rgb; if camera.pbr.x>0.5 {let n=pbr_micro_normal(i.normal,i.world,i.uv,tex.rgb,0.006); let spec=pbr_specular(n,normalize(camera.grass_eye.xyz-i.world),normalize(camera.sun.xyz),0.975,vec3<f32>(0.04)); grass_base+=spec*camera.light.y*0.025;} return vec4<f32>(grass_pass_fog(grass_base,i.world,i.grass_refraction),1.);",
+                1,
+            );
         }
         // Ordinary grass retains table fog. Only the water-plane-clipped
         // refraction pass interpolates the recovered exponential vertex fog.
@@ -608,6 +619,9 @@ mod tests {
         assert!(source.contains("if camera.pbr.x>0.5"));
         assert!(source.contains("pbr_specular(n,normalize(camera.grass_eye.xyz-i.world)"));
         assert!(source.contains("0.975,vec3<f32>(0.04)"));
+        assert!(source.contains("worlds without a grass lightmap binding"));
+        assert!(source.contains("grass_base=tex.rgb; if camera.pbr.x>0.5"));
+
 
     }
 
