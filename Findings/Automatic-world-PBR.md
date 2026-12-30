@@ -27,10 +27,10 @@ Most world assets do not ship modern ORM, metallic/roughness or normal maps. A d
 
 The setting is packed into the shared world frame uniform so main, mirror and refraction views always agree.
 
-## Performance and fallback
+## Energy handling\n\nThe direct-light path applies a Schlick Fresnel diffuse-energy factor and suppresses diffuse as the conservative metalness cue rises, rather than adding the GGX lobe at full diffuse energy. This is a bounded approximation because the existing world lighting still includes authored baked terms and is not a fully linear HDR/IBL pipeline.\n\n## Performance and fallback
 
 The toggle defaults off. When enabled, the extra work is local to opaque material fragments: a few dot products/powers and GGX terms. It does not generate or store full-world texture maps, duplicate texture atlases, require new assets or allocate a screen-space PBR buffer. Existing resolution, antialiasing and upscaling settings remain independent.
 
 ## Future accuracy work
 
-The next meaningful accuracy step is a persistent material sidecar built during asset census: verified per-texture semantic labels, explicit roughness/metalness/height confidence, and optional offline normal maps. Original model/skin/shader metadata should always outrank colour heuristics. The current path is an adaptive fallback for the existing diffuse-only world corpus, not a substitute for authored PBR maps.
+The next meaningful accuracy step is a persistent material sidecar built during asset census: verified per-texture semantic labels, explicit roughness/metalness/height confidence, and optional offline normal maps. The current branch does not yet load a generated sidecar in the runtime renderer. Original model/skin/shader metadata should always outrank colour heuristics. The current path is an adaptive fallback for the existing diffuse-only world corpus, not a substitute for authored PBR maps.
