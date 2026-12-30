@@ -308,9 +308,9 @@ mod lighting_history_tests {
         current[8] = current[1];
         assert!(!lighting_history_changed(Some(previous), current));
         assert!(!major_lighting_history_changed(Some(previous), current));
-        let mut day = previous;
-        day[6] = 1.0; // intensity jump from night to day
-        assert!(major_lighting_history_changed(Some(previous), day));
+        let mut night = previous;
+        night[6] = 0.2; // intensity jump between day and night
+        assert!(major_lighting_history_changed(Some(previous), night));
         let mut small_step = previous;
         small_step[6] = previous[6] * 1.02; // tiny 2% step must not trigger Reset
         assert!(!major_lighting_history_changed(Some(previous), small_step));
@@ -6546,13 +6546,15 @@ impl RaywatcherGpu {
         );
         // This slice contains only Walker vertices; Populator actors are appended
         // afterwards and must not enlarge the character's receiver mask.
-        if let Some((center, radius)) = walker_geometry_sphere(walker_character_rt_verts) {
-            packed.sun_direction[3] = center.x;
-            packed.sun_colour[3] = center.y;
-            packed.ambient[3] = center.z;
-            packed.eye[3] = radius;
-            packed.fog_colour[3] = 1.0;
-        }
+        let has_walker_bounds = walker_geometry_sphere(walker_character_rt_verts)
+            .map(|(center, radius)| {
+                packed.sun_direction[3] = center.x;
+                packed.sun_colour[3] = center.y;
+                packed.ambient[3] = center.z;
+                packed.eye[3] = radius;
+                packed.fog_colour[3] = 1.0;
+            })
+            .is_some();
         packed.restir_prev_clip_from_current = restir_clip_to_previous_jittered(
             params.view_projection,
             self.prev_restir_view_projection,
@@ -6583,9 +6585,11 @@ impl RaywatcherGpu {
             packed.effects[1] = (packed.effects[1] as u32 | 2048u32) as f32;
         }
         if let Some((wpos, flying)) = walker_pos {
-            packed.sun_direction[3] = wpos.x;
-            packed.sun_colour[3] = wpos.y;
-            packed.ambient[3] = wpos.z;
+            if !has_walker_bounds {
+                packed.sun_direction[3] = wpos.x;
+                packed.sun_colour[3] = wpos.y;
+                packed.ambient[3] = wpos.z;
+            }
             packed.fog_colour[3] = if flying { 2.0 } else { 1.0 };
         }
         packed.terrain_map_bounds = self.terrain_map_bounds();
