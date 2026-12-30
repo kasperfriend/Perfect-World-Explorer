@@ -688,6 +688,9 @@ impl Preview {
         Frame {
             blend_enabled: false,
             pbr_enabled: false,
+            pbr_specular_strength: 1.0,
+            pbr_roughness_scale: 1.0,
+            pbr_metalness_strength: 0.0,
             matrix: matrix.to_cols_array_2d(),
             lighting: Lighting {
                 environment_ambient: [0.6, 0.6, 0.6, 1.],
