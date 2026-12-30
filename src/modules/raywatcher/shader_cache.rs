@@ -58,6 +58,13 @@ fn cache_path(key: &[u8; 32]) -> PathBuf {
         .join(format!("{}.spvbin", hex(key)))
 }
 
+fn wgsl_only_marker_path(key: &[u8; 32]) -> PathBuf {
+    crate::app_paths::cache_root()
+        .join("raywatcher")
+        .join("shaders-v1")
+        .join(format!("{}.wgslonly", hex(key)))
+}
+
 fn hex(bytes: &[u8]) -> String {
     const DIGITS: &[u8; 16] = b"0123456789abcdef";
     let mut output = String::with_capacity(bytes.len() * 2);
@@ -86,12 +93,13 @@ fn encode(key: &[u8; 32], words: &[u32]) -> Option<Vec<u8>> {
     bytes.extend_from_slice(&FORMAT_VERSION.to_le_bytes());
     bytes.extend_from_slice(key);
     bytes.extend_from_slice(&word_count.to_le_bytes());
-    let mut payload = Vec::with_capacity(payload_bytes);
+    let digest_offset = bytes.len();
+    bytes.extend_from_slice(&[0u8; 32]);
     for word in words {
-        payload.extend_from_slice(&word.to_le_bytes());
+        bytes.extend_from_slice(&word.to_le_bytes());
     }
-    bytes.extend_from_slice(&Sha256::digest(&payload));
-    bytes.extend_from_slice(&payload);
+    let digest = Sha256::digest(&bytes[HEADER_BYTES..]);
+    bytes[digest_offset..HEADER_BYTES].copy_from_slice(&digest);
     Some(bytes)
 }
 
@@ -267,6 +275,13 @@ fn resolve_spirv(label: &'static str, source: &'static str) -> Option<(Arc<[u32]
             return None;
         }
     }
+    let marker = wgsl_only_marker_path(&key);
+    if marker.is_file() {
+        if let Ok(mut guard) = memory_cache().lock() {
+            guard.failed_wgsl_only.insert(key);
+        }
+        return None;
+    }
     if let Some(words) = load(&key) {
         let arc: Arc<[u32]> = Arc::from(words);
         if let Ok(mut guard) = memory_cache().lock() {
@@ -287,6 +302,10 @@ fn resolve_spirv(label: &'static str, source: &'static str) -> Option<(Arc<[u32]
             eprintln!(
                 "[Raywatcher] {label}: SPIR-V cache compilation failed; using WGSL path: {error}"
             );
+            if let Some(parent) = marker.parent() {
+                let _ = fs::create_dir_all(parent);
+                let _ = fs::write(&marker, FORMAT_VERSION.to_le_bytes());
+            }
             if let Ok(mut guard) = memory_cache().lock() {
                 guard.failed_wgsl_only.insert(key);
             }
@@ -306,9 +325,20 @@ pub(super) fn prewarm_shaders(shaders: &[(&'static str, &'static str)]) {
         }
         return;
     }
+    let workers = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .clamp(1, 8)
+        .min(shaders.len());
+    let next = std::sync::atomic::AtomicUsize::new(0);
     std::thread::scope(|scope| {
-        for &(label, source) in shaders {
-            scope.spawn(move || {
+        for _ in 0..workers {
+            let next_ref = &next;
+            scope.spawn(move || loop {
+                let idx = next_ref.fetch_add(1, Ordering::Relaxed);
+                let Some(&(label, source)) = shaders.get(idx) else {
+                    break;
+                };
                 // The cache warm-up is a side effect; failures are logged by
                 // resolve_spirv and leave the normal WGSL path available.
                 let _prewarm_result = resolve_spirv(label, source);
@@ -343,7 +373,9 @@ pub(super) fn create_shader_module(
 ) -> wgpu::ShaderModule {
     match resolve_spirv(label, source) {
         Some((words, status)) => {
-            eprintln!("[Raywatcher] shader {status}: {label}");
+            if status != "memory hit" {
+                eprintln!("[Raywatcher] shader {status}: {label}");
+            }
             device.create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some(label),
                 source: wgpu::ShaderSource::SpirV(Cow::Borrowed(&words)),
@@ -370,6 +402,11 @@ fn shared_pipeline_cache() -> &'static Mutex<Option<wgpu::PipelineCache>> {
     CACHE.get_or_init(|| Mutex::new(None))
 }
 
+fn last_saved_pipeline_hash() -> &'static Mutex<Option<[u8; 32]>> {
+    static HASH: OnceLock<Mutex<Option<[u8; 32]>>> = OnceLock::new();
+    HASH.get_or_init(|| Mutex::new(None))
+}
+
 /// Returns a persistent `wgpu::PipelineCache` for Raywatcher pipelines when
 /// the active backend/adapter exposes `wgpu::Features::PIPELINE_CACHE`.
 ///
@@ -389,10 +426,12 @@ pub(crate) fn pipeline_cache(device: &wgpu::Device) -> Option<wgpu::PipelineCach
         }
         return None;
     }
-    if let Ok(guard) = shared_pipeline_cache().lock() {
-        if let Some(existing) = guard.as_ref() {
-            return Some(existing.clone());
-        }
+    let mut guard = match shared_pipeline_cache().lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    if let Some(existing) = guard.as_ref() {
+        return Some(existing.clone());
     }
     let path = pipeline_cache_path();
     let initial = match fs::metadata(&path) {
@@ -401,6 +440,11 @@ pub(crate) fn pipeline_cache(device: &wgpu::Device) -> Option<wgpu::PipelineCach
         }
         _ => None,
     };
+    if let Some(bytes) = initial.as_deref() {
+        if let Ok(mut saved) = last_saved_pipeline_hash().lock() {
+            *saved = Some(Sha256::digest(bytes).into());
+        }
+    }
     let created = unsafe {
         device.create_pipeline_cache(&wgpu::PipelineCacheDescriptor {
             label: Some("raywatcher pipeline cache"),
@@ -408,9 +452,7 @@ pub(crate) fn pipeline_cache(device: &wgpu::Device) -> Option<wgpu::PipelineCach
             fallback: true,
         })
     };
-    if let Ok(mut guard) = shared_pipeline_cache().lock() {
-        *guard = Some(created.clone());
-    }
+    *guard = Some(created.clone());
     Some(created)
 }
 
@@ -425,6 +467,12 @@ pub(crate) fn save_pipeline_cache(cache: Option<&wgpu::PipelineCache>) {
     };
     if bytes.is_empty() || bytes.len() > PIPELINE_CACHE_MAX_BYTES {
         return;
+    }
+    let digest: [u8; 32] = Sha256::digest(&bytes).into();
+    if let Ok(saved) = last_saved_pipeline_hash().lock() {
+        if saved.as_ref() == Some(&digest) {
+            return;
+        }
     }
     let path = pipeline_cache_path();
     let Some(parent) = path.parent() else {
@@ -452,12 +500,19 @@ pub(crate) fn save_pipeline_cache(cache: Option<&wgpu::PipelineCache>) {
         drop(file);
         fs::rename(&temp, &path)
     })();
-    if let Err(error) = result {
-        remove_cache_file(&temp, "removing temporary pipeline cache");
-        eprintln!(
-            "[Raywatcher] could not write pipeline cache {}: {error}",
-            path.display()
-        );
+    match result {
+        Ok(()) => {
+            if let Ok(mut saved) = last_saved_pipeline_hash().lock() {
+                *saved = Some(digest);
+            }
+        }
+        Err(error) => {
+            remove_cache_file(&temp, "removing temporary pipeline cache");
+            eprintln!(
+                "[Raywatcher] could not write pipeline cache {}: {error}",
+                path.display()
+            );
+        }
     }
 }
 

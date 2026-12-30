@@ -363,10 +363,11 @@ mod gpu {
                 count: None,
             };
 
-            let noise_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some("raywatcher cloud noise bake"),
-                source: wgpu::ShaderSource::Wgsl(NOISE_BAKE_SHADER.into()),
-            });
+            let noise_module = super::super::shader_cache::create_shader_module(
+                device,
+                "raywatcher cloud noise bake",
+                NOISE_BAKE_SHADER,
+            );
             let shape_bake_layout =
                 device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
                     label: Some("raywatcher cloud shape bake layout"),
@@ -426,10 +427,11 @@ mod gpu {
                 mapped_at_creation: false,
             });
 
-            let march_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some("raywatcher volumetric cloud march"),
-                source: wgpu::ShaderSource::Wgsl(MARCH_SHADER.into()),
-            });
+            let march_module = super::super::shader_cache::create_shader_module(
+                device,
+                "raywatcher volumetric cloud march",
+                MARCH_SHADER,
+            );
             let march_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
                 label: Some("raywatcher volumetric cloud march layout"),
                 entries: &[
@@ -508,10 +510,11 @@ mod gpu {
                 "main",
             );
 
-            let temporal_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some("raywatcher volumetric cloud temporal"),
-                source: wgpu::ShaderSource::Wgsl(TEMPORAL_SHADER.into()),
-            });
+            let temporal_module = super::super::shader_cache::create_shader_module(
+                device,
+                "raywatcher volumetric cloud temporal",
+                TEMPORAL_SHADER,
+            );
             let temporal_layout =
                 device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
                     label: Some("raywatcher volumetric cloud temporal layout"),
@@ -581,10 +584,11 @@ mod gpu {
                 "main",
             );
 
-            let composite_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some("raywatcher volumetric cloud composite"),
-                source: wgpu::ShaderSource::Wgsl(COMPOSITE_SHADER.into()),
-            });
+            let composite_module = super::super::shader_cache::create_shader_module(
+                device,
+                "raywatcher volumetric cloud composite",
+                COMPOSITE_SHADER,
+            );
             let composite_layout =
                 device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
                     label: Some("raywatcher volumetric cloud composite layout"),
@@ -1371,7 +1375,9 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let ndc = vec2<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
     let far_h = u.inv_view_projection * vec4<f32>(ndc, 0.0001, 1.0);
     let eye = u.eye.xyz;
-    let ray_dir = normalize(far_h.xyz / max(far_h.w, 1e-6) - eye);
+    let far_w = max(abs(far_h.w), 1e-6) * select(-1.0, 1.0, far_h.w >= 0.0);
+    let rd_raw = far_h.xyz / far_w - eye;
+    let ray_dir = rd_raw * inverseSqrt(max(dot(rd_raw, rd_raw), 1e-8));
 
     let bottom_y = u.layer.x;
     let top_y = u.layer.y;
@@ -1403,7 +1409,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let drift_main = vec2<f32>(u.anim.x * u.anim.y * 8.0, u.anim.x * u.anim.y * 3.5);
     let jitter = ign(vec2<f32>(gid.xy), f32(u.config.z & 63u));
 
-    let sun_dir = normalize(u.sun_dir.xyz);
+    let sd_l2 = dot(u.sun_dir.xyz, u.sun_dir.xyz);
+    let sun_dir = select(vec3<f32>(0.0, 1.0, 0.0), u.sun_dir.xyz * inverseSqrt(max(sd_l2, 1e-8)), sd_l2 > 1e-8);
     let daylight = clamp(u.sun_dir.w, 0.0, 1.0);
     let cos_t = dot(ray_dir, sun_dir);
     let phase = dual_lobe_hg(cos_t, u.anim.z);

@@ -515,6 +515,9 @@ impl SceneGeometry {
         // on one thread. Split each half once more before launching workers so
         // four independent, spatially coherent subtrees can be built at once.
         // The resulting node layout is still the same binary BVH used by WGSL.
+        if n <= 4096 {
+            geometry.nodes.reserve((n / 2).max(1));
+        }
         if n > 4096 {
             let root_bounds = geometry.bounds;
             // The SAH partitioner returns exact child bounds while it

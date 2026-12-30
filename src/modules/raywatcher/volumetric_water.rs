@@ -298,10 +298,11 @@ mod gpu {
                 usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             });
-            let sim_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some("raywatcher water wave simulation"),
-                source: wgpu::ShaderSource::Wgsl(SIM_SHADER.into()),
-            });
+            let sim_module = super::super::shader_cache::create_shader_module(
+                device,
+                "raywatcher water wave simulation",
+                SIM_SHADER,
+            );
             let sim_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
                 label: Some("raywatcher water sim layout"),
                 entries: &[
@@ -357,10 +358,11 @@ mod gpu {
                 usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             });
-            let shade_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some("raywatcher volumetric water shade"),
-                source: wgpu::ShaderSource::Wgsl(SHADE_SHADER.into()),
-            });
+            let shade_module = super::super::shader_cache::create_shader_module(
+                device,
+                "raywatcher volumetric water shade",
+                SHADE_SHADER,
+            );
             let shade_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
                 label: Some("raywatcher water shade layout"),
                 entries: &[
@@ -466,10 +468,11 @@ mod gpu {
                 cache: pipeline_cache.as_ref(),
             });
 
-            let composite_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some("raywatcher volumetric water composite"),
-                source: wgpu::ShaderSource::Wgsl(COMPOSITE_SHADER.into()),
-            });
+            let composite_module = super::super::shader_cache::create_shader_module(
+                device,
+                "raywatcher volumetric water composite",
+                COMPOSITE_SHADER,
+            );
             let composite_layout =
                 device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
                     label: Some("raywatcher water composite layout"),
@@ -1237,8 +1240,10 @@ fn eval_waves_gerstner(
     var jzz = 1.0;
 
     // Bend primary swell toward local shallow shore contour when approaching coastlines.
-    let d1 = normalize(mix(vec2<f32>(0.916, 0.401), shore_dir, shore_blend * 0.72));
-    let d2 = normalize(mix(vec2<f32>(-0.623, 0.782), shore_dir, shore_blend * 0.42));
+    let d1_raw = mix(vec2<f32>(0.916, 0.401), shore_dir, shore_blend * 0.72);
+    let d1 = d1_raw * inverseSqrt(max(dot(d1_raw, d1_raw), 1e-8));
+    let d2_raw = mix(vec2<f32>(-0.623, 0.782), shore_dir, shore_blend * 0.42);
+    let d2 = d2_raw * inverseSqrt(max(dot(d2_raw, d2_raw), 1e-8));
     let d3 = vec2<f32>(0.114, -0.993);
 
     var h = 0.0;
@@ -1326,7 +1331,9 @@ fn fresnel_water(cos_t: f32) -> f32 {
 }
 
 fn ggx_spec(n: vec3<f32>, v: vec3<f32>, l: vec3<f32>, rough: f32) -> f32 {
-    let h = normalize(v + l);
+    let h_raw = v + l;
+    let h_l2 = dot(h_raw, h_raw);
+    let h = select(vec3<f32>(0.0, 1.0, 0.0), h_raw * inverseSqrt(max(h_l2, 1e-8)), h_l2 > 1e-8);
     let ndh = max(dot(n, h), 0.0);
     let a = max(rough * rough, 0.0005);
     let a2 = a * a;
@@ -1473,7 +1480,9 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let ndc = vec2<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
     let eye = u.eye.xyz;
     let far_h = u.inv_view_projection * vec4<f32>(ndc, 0.0001, 1.0);
-    let ray_dir = normalize(far_h.xyz / max(far_h.w, 1e-6) - eye);
+    let far_w = max(abs(far_h.w), 1e-6) * select(-1.0, 1.0, far_h.w >= 0.0);
+    let rd_raw = far_h.xyz / far_w - eye;
+    let ray_dir = rd_raw * inverseSqrt(max(dot(rd_raw, rd_raw), 1e-8));
 
     var scene_dist = 12000.0;
     var scene_world = eye + ray_dir * scene_dist;
@@ -1497,7 +1506,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let sigma = mix(river_sigma, blue_sigma, blue_mix) / clarity;
 
     let daylight = max(u.sun_dir.w, 0.16);
-    let sun_dir = normalize(u.sun_dir.xyz);
+    let sd_l2 = dot(u.sun_dir.xyz, u.sun_dir.xyz);
+    let sun_dir = select(vec3<f32>(0.0, 1.0, 0.0), u.sun_dir.xyz * inverseSqrt(max(sd_l2, 1e-8)), sd_l2 > 1e-8);
     let sun_col = min(u.sun_color.rgb * u.sun_color.w, vec3<f32>(1.45)) * daylight * brightness;
 
     let river_deep = vec3<f32>(0.022, 0.042, 0.040);
@@ -1530,11 +1540,13 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 let w_amp_u = max(u.optics.x, 0.0) * 0.85;
                 var uslope = vec2<f32>(0.0);
                 let _udisp = eval_waves(sp.xz, w_amp_u, time, surf_t, &uslope);
-                let n_down = normalize(vec3<f32>(uslope.x, -1.0, uslope.y));
+                let nd_raw = vec3<f32>(uslope.x, -1.0, uslope.y);
+                let n_down = nd_raw * inverseSqrt(max(dot(nd_raw, nd_raw), 1e-8));
                 let cos_i = max(dot(-ray_dir, n_down), 0.001);
                 // Air-water critical angle ~48.6 deg (cos ~= 0.661): Snell's window shows bright sky/sun above; outside reflects deep water (TIR).
                 let snell_window = smoothstep(0.56, 0.72, cos_i);
-                let refr_dir = normalize(vec3<f32>(ray_dir.x * 1.15 - uslope.x * 0.45, max(ray_dir.y, 0.08), ray_dir.z * 1.15 - uslope.y * 0.45));
+                let rr_raw = vec3<f32>(ray_dir.x * 1.15 - uslope.x * 0.45, max(ray_dir.y, 0.08), ray_dir.z * 1.15 - uslope.y * 0.45);
+                let refr_dir = rr_raw * inverseSqrt(max(dot(rr_raw, rr_raw), 1e-8));
                 let sky_raw = sample_sky_env(refr_dir);
                 let sky_valid = sky_raw.r + sky_raw.g + sky_raw.b > 0.001;
                 var above_col = select(
@@ -1679,9 +1691,11 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             let dd = best_y - (wd.y / max(wd.w, 1e-6));
             // Gradient pointing toward shallower water (towards shore).
             let grad = vec2<f32>(water_depth - dr, water_depth - dd);
-            let glen = length(grad);
-            if (glen > 0.04) {
-                shore_dir = grad / glen;
+            let glen2 = dot(grad, grad);
+            if (glen2 > 0.0016) {
+                let inv_g = inverseSqrt(glen2);
+                let glen = glen2 * inv_g;
+                shore_dir = grad * inv_g;
                 shore_blend = (1.0 - smoothstep(1.2, 11.0, water_depth)) * smoothstep(0.04, 0.45, glen);
             }
         }
@@ -1720,7 +1734,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         wake_foam = (sim_c.b * 0.40 + (s_ml.b + s_mr.b + s_tc.b + s_bc.b) * 0.15) * sim_fade * smoothstep(0.04, 0.32, water_depth);
     }
 
-    let normal = normalize(vec3<f32>(-slope.x, 1.0, -slope.y));
+    let n_raw = vec3<f32>(-slope.x, 1.0, -slope.y);
+    let normal = n_raw * inverseSqrt(max(dot(n_raw, n_raw), 1e-8));
     let v = -ray_dir;
     let ndotv = max(dot(normal, v), 0.001);
     let fresnel = fresnel_water(ndotv);
@@ -1808,7 +1823,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     // Translucent emerald-cyan subsurface glow through thin rolling wave faces (backlit + soft overcast wrap).
     let crest = clamp(disp_y * 1.45 + 0.18, 0.0, 1.0);
     let steep_face = smoothstep(0.10, 0.52, wave_steepness);
-    let sss_dir = normalize(-sun_dir + normal * 0.40);
+    let sss_raw = -sun_dir + normal * 0.40;
+    let sss_dir = sss_raw * inverseSqrt(max(dot(sss_raw, sss_raw), 1e-8));
     let sss_back = pow(max(dot(v, sss_dir), 0.0), 3.2);
     let sss_wrap = 0.28 + 0.72 * sss_back;
     let sss = sss_wrap * crest * mix(0.65, 1.55, max(steep_face, clamp(fold * 1.15, 0.0, 1.0))) * (1.0 - exp(-water_depth * 0.42)) * u.params.x;
@@ -1912,7 +1928,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             let foam_slope = clamp(disp_y / max(w_amp, 0.25), -1.0, 1.0);
             let foam_gx = fbm2(hit_pos.xz * 1.45 + vec2<f32>(0.18 + time * 0.16, -time * 0.11)) - bubble_fbm;
             let foam_gz = fbm2(hit_pos.xz * 1.45 + vec2<f32>(time * 0.16, 0.18 - time * 0.11)) - bubble_fbm;
-            let foam_n = normalize(normal + vec3<f32>(-foam_gx, 0.0, -foam_gz) * (1.85 * total_foam));
+            let fn_raw = normal + vec3<f32>(-foam_gx, 0.0, -foam_gz) * (1.85 * total_foam);
+            let foam_n = fn_raw * inverseSqrt(max(dot(fn_raw, fn_raw), 1e-8));
             let foam_ndotl = 0.62 + 0.52 * max(dot(foam_n, sun_dir), 0.0);
             let foam_relief = mix(vec3<f32>(0.88, 0.92, 1.0), vec3<f32>(1.08, 1.05, 0.98), foam_slope * 0.5 + 0.5) * foam_ndotl;
             let foam_albedo = mix(foam_aqua, foam_core, smoothstep(0.14, 0.48, total_foam)) * foam_relief;

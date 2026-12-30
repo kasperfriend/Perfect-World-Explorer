@@ -230,7 +230,8 @@ pub fn step_distribution(step: u32, jitter: f32, steps: u32) -> f32 {
 pub fn phase_hg(cos_theta: f32, g: f32) -> f32 {
     let g = g.clamp(-0.95, 0.95);
     let c = cos_theta.clamp(-1.0, 1.0);
-    let denom = (1.0 + g * g - 2.0 * g * c).max(1e-5).powf(1.5);
+    let base = (1.0 + g * g - 2.0 * g * c).max(1e-5);
+    let denom = base * base.sqrt();
     (1.0 - g * g) / (4.0 * std::f32::consts::PI * denom)
 }
 
@@ -1937,7 +1938,8 @@ fn alpha_mask_coverage(low: u32, high: u32, bary: vec2<f32>) -> f32 {
 }
 
 fn trace_shaft(origin: vec3<f32>) -> vec4<f32> {
-    let direction = normalize(shaft.light_dir.xyz);
+    let dir_l2 = dot(shaft.light_dir.xyz, shaft.light_dir.xyz);
+    let direction = select(vec3<f32>(0.0, 1.0, 0.0), shaft.light_dir.xyz * inverseSqrt(max(dir_l2, 1e-8)), dir_l2 > 1e-8);
     // Every alpha layer is searched along the same light ray. Compute its safe
     // inverse once instead of repeating the reciprocal setup per BVH traversal.
     let inv_dir = safe_inv_dir(direction);
@@ -2109,8 +2111,9 @@ fn fog_march(@builtin(global_invocation_id) id: vec3<u32>) {
     // Reversed-Z has its far plane at zero. A tiny positive depth avoids the
     // w=0 direction-at-infinity singularity on infinite-far projections.
     let far_h = fog.inv_view_projection * vec4<f32>(ndc, 0.0001, 1.0);
-    let far_world = far_h.xyz / max(abs(far_h.w), 1e-5) * sign(far_h.w);
-    let ray_dir = normalize(far_world - fog.eye.xyz);
+    let far_world = far_h.xyz / (max(abs(far_h.w), 1e-5) * select(-1.0, 1.0, far_h.w >= 0.0));
+    let rd_raw = far_world - fog.eye.xyz;
+    let ray_dir = rd_raw * inverseSqrt(max(dot(rd_raw, rd_raw), 1e-8));
     var max_distance = min(fog.fog.w, 4096.0);
     if depth > 0.0 {
         let world_h = fog.inv_view_projection * vec4<f32>(ndc, depth, 1.0);

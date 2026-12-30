@@ -869,8 +869,10 @@ fn gbuf_prep(@builtin(global_invocation_id) id: vec3<u32>) {
     let p = reconstruct_pos(px, z, render);
     // Boost #17: Reuse `dist` to compute `view_dir` (eliminates 1 sqrt per pixel).
     let to_p = p - prep.eye.xyz;
-    let dist = length(to_p);
-    let view_dir = to_p / max(dist, 1e-6);
+    let to_p2 = dot(to_p, to_p);
+    let inv_d = inverseSqrt(max(to_p2, 1e-12));
+    let dist = to_p2 * inv_d;
+    let view_dir = to_p * inv_d;
 
     let px_l = clamp(px + vec2<i32>(-1, 0), vec2<i32>(0), rmax);
     let px_r = clamp(px + vec2<i32>(1, 0), vec2<i32>(0), rmax);
@@ -3712,6 +3714,13 @@ impl Pipelines {
         // valid SPIR-V round-trip validation is not a pixel-equivalence test.
         let create_camera_space_shader_module =
             |label, source| super::shader_cache::create_wgsl_shader_module(device, label, source);
+        let create_cached_shader_module = |label, source| {
+            if use_spirv_cache {
+                super::shader_cache::create_shader_module(device, label, source)
+            } else {
+                super::shader_cache::create_wgsl_shader_module(device, label, source)
+            }
+        };
         let gbuf_prep_module =
             create_camera_space_shader_module("raywatcher gbuf prep", GBUF_PREP_SHADER);
         let gbuf_prep_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -3751,7 +3760,7 @@ impl Pipelines {
             compilation_options: Default::default(),
             cache: pipeline_cache.as_ref(),
         });
-        let screen_raster_copy_module = create_camera_space_shader_module(
+        let screen_raster_copy_module = create_cached_shader_module(
             "raywatcher full-resolution raster copy",
             SCREEN_RASTER_COPY_SHADER,
         );
@@ -3923,7 +3932,7 @@ impl Pipelines {
             screen_raster_copy_layout,
             screen_raster_copy,
             denoise_layout,
-            blit_module: create_camera_space_shader_module("raywatcher blit", BLIT_SHADER),
+            blit_module: create_cached_shader_module("raywatcher blit", BLIT_SHADER),
             blit_layout: device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
                 label: Some("raywatcher blit"),
                 entries: &[

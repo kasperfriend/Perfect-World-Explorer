@@ -681,9 +681,25 @@ pub fn filter_scalar(src: &Field, frame: &Frame, config: &DenoiseConfig) -> Fiel
 
 fn normal_weight(a: Vec3, b: Vec3, config: &DenoiseConfig) -> f32 {
     let d = a.dot(b).clamp(-1., 1.);
+    if d <= 0. {
+        return 0.;
+    }
     // `pow(max(dot, 0), phi)`: phi = 32 makes a 20-degree bend cost ~85% of the
     // tap's weight, which is the right stiffness for tree canopies and stone.
-    d.max(0.).powf(config.phi_normal)
+    if config.phi_normal == 32. {
+        let d2 = d * d;
+        let d4 = d2 * d2;
+        let d8 = d4 * d4;
+        let d16 = d8 * d8;
+        d16 * d16
+    } else if config.phi_normal == 16. {
+        let d2 = d * d;
+        let d4 = d2 * d2;
+        let d8 = d4 * d4;
+        d8 * d8
+    } else {
+        d.powf(config.phi_normal)
+    }
 }
 
 fn depth_weight(a: f32, b: f32, config: &DenoiseConfig) -> f32 {
@@ -692,14 +708,20 @@ fn depth_weight(a: f32, b: f32, config: &DenoiseConfig) -> f32 {
         (false, true) | (true, false) => 0.,
         (true, true) => {
             let difference = (a - b).abs();
+            if difference == 0. {
+                return 1.;
+            }
             (-difference / (config.phi_depth * a.abs().max(1e-3))).exp()
         }
     }
 }
 
 fn colour_weight(a: f32, b: f32, variance: f32, config: &DenoiseConfig) -> f32 {
-    let sigma = config.phi_colour * variance.max(config.variance_floor).sqrt();
     let difference = (a - b).abs();
+    if difference == 0. {
+        return 1.;
+    }
+    let sigma = config.phi_colour * variance.max(config.variance_floor).sqrt();
     (-difference / sigma.max(1e-6)).exp()
 }
 

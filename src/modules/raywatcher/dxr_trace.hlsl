@@ -1183,19 +1183,21 @@ void trace_pass(uint3 id : SV_DispatchThreadID) {
     // (derived from raster luminance gradients; excludes water & close smooth Walker skin < 7.5u).
     float3 shade_normal = normal;
     if (!is_water && dist > 7.5 && dist < 68.0) {
-        int2 bdim = int2(int(params.extents.x), int(params.extents.y));
+        int2 bdim_max = int2(int(params.extents.x) - 1, int(params.extents.y) - 1);
         int2 bpx = int2(id.xy);
-        float l_r = luma(src_gbuf_raster.Load(int3(clamp(bpx + int2(1, 0), int2(0, 0), bdim - int2(1, 1)), 0)).rgb);
-        float l_l = luma(src_gbuf_raster.Load(int3(clamp(bpx + int2(-1, 0), int2(0, 0), bdim - int2(1, 1)), 0)).rgb);
-        float l_d = luma(src_gbuf_raster.Load(int3(clamp(bpx + int2(0, 1), int2(0, 0), bdim - int2(1, 1)), 0)).rgb);
-        float l_u = luma(src_gbuf_raster.Load(int3(clamp(bpx + int2(0, -1), int2(0, 0), bdim - int2(1, 1)), 0)).rgb);
+        float l_r = luma(src_gbuf_raster.Load(int3(clamp(bpx + int2(1, 0), int2(0, 0), bdim_max), 0)).rgb);
+        float l_l = luma(src_gbuf_raster.Load(int3(clamp(bpx + int2(-1, 0), int2(0, 0), bdim_max), 0)).rgb);
+        float l_d = luma(src_gbuf_raster.Load(int3(clamp(bpx + int2(0, 1), int2(0, 0), bdim_max), 0)).rgb);
+        float l_u = luma(src_gbuf_raster.Load(int3(clamp(bpx + int2(0, -1), int2(0, 0), bdim_max), 0)).rgb);
         float gx = clamp(l_r - l_l, -0.35, 0.35);
         float gy = clamp(l_d - l_u, -0.35, 0.35);
         float bump_fade = smoothstep(7.5, 14.0, dist) * (1.0 - smoothstep(38.0, 68.0, dist));
         float3 b_up = abs(normal.y) < 0.999 ? float3(0.0, 1.0, 0.0) : float3(1.0, 0.0, 0.0);
-        float3 b_t = normalize(cross(b_up, normal));
+        float3 bt_raw = cross(b_up, normal);
+        float3 b_t = bt_raw * rsqrt(max(dot(bt_raw, bt_raw), 1e-8));
         float3 b_b = cross(normal, b_t);
-        shade_normal = normalize(normal + (b_t * gx + b_b * gy) * (0.42 * bump_fade));
+        float3 sn_raw = normal + (b_t * gx + b_b * gy) * (0.42 * bump_fade);
+        shade_normal = sn_raw * rsqrt(max(dot(sn_raw, sn_raw), 1e-8));
     }
     float n_dot_l = max(dot(shade_normal, params.sun_dir.xyz), 0.0);
 
@@ -1248,11 +1250,13 @@ void trace_pass(uint3 id : SV_DispatchThreadID) {
     float rot_angle = ign_v * (2.0 * PI);
 
     float3 up = abs(normal.y) < 0.999 ? float3(0.0, 1.0, 0.0) : float3(1.0, 0.0, 0.0);
-    float3 t_axis = normalize(cross(up, normal));
+    float3 ta_raw = cross(up, normal);
+    float3 t_axis = ta_raw * rsqrt(max(dot(ta_raw, ta_raw), 1e-8));
     float3 b_axis = cross(normal, t_axis);
 
     float3 sun_up = abs(params.sun_dir.y) < 0.999 ? float3(0.0, 1.0, 0.0) : float3(1.0, 0.0, 0.0);
-    float3 sun_t = normalize(cross(sun_up, params.sun_dir.xyz));
+    float3 st_raw = cross(sun_up, params.sun_dir.xyz);
+    float3 sun_t = st_raw * rsqrt(max(dot(st_raw, st_raw), 1e-8));
     float3 sun_b = cross(params.sun_dir.xyz, sun_t);
     float spread_tan = (params.lens.z > 1e-4) ? tan(params.lens.z) : 0.0;
     float sun_luma = luma(params.sun_colour.xyz);

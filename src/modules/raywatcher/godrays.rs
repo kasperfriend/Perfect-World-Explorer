@@ -163,7 +163,8 @@ pub fn step_distance(step: u32, jitter: f32, steps: u32, max_distance: f32) -> f
 pub fn phase_hg(cos_theta: f32, anisotropy: f32) -> f32 {
     let g = anisotropy.clamp(-0.95, 0.95);
     let c = cos_theta.clamp(-1.0, 1.0);
-    let denominator = (1.0 + g * g - 2.0 * g * c).max(1.0e-5).powf(1.5);
+    let base = (1.0 + g * g - 2.0 * g * c).max(1.0e-5);
+    let denominator = base * base.sqrt();
     (1.0 - g * g) / (4.0 * std::f32::consts::PI * denominator)
 }
 
@@ -1338,8 +1339,9 @@ fn godray_march(@builtin(global_invocation_id) id:vec3<u32>){
  let uv=(vec2<f32>(pixel)+vec2<f32>(0.5))/vec2<f32>(p.extents.xy);
  let ndc=vec2<f32>(uv.x*2.0-1.0,1.0-uv.y*2.0);
  let far_h=p.inv_view_projection*vec4<f32>(ndc,0.0001,1.0);
- let far_world=far_h.xyz/max(abs(far_h.w),1e-5)*sign(far_h.w);
- let ray=normalize(far_world-p.eye.xyz);
+ let far_world=far_h.xyz/(max(abs(far_h.w),1e-5)*select(-1.0,1.0,far_h.w>=0.0));
+ let ray_raw=far_world-p.eye.xyz;
+ let ray=ray_raw*inverseSqrt(max(dot(ray_raw,ray_raw),1e-8));
  let depth=textureLoad(scene_depth,vec2<i32>(pixel),0);
  var surface_world=vec3<f32>(0.0);
  var max_dist=min(p.config.z,4096.0);
