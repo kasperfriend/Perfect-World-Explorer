@@ -52,6 +52,16 @@ fn pbr_fresnel_schlick(cos_theta: f32, f0: vec3<f32>) -> vec3<f32> {
     return f0 + (vec3<f32>(1.0) - f0) * f;
 }
 
+
+// Approximate energy conservation for the legacy diffuse-plus-direct-specular
+// path. Metallic materials suppress diffuse; dielectric diffuse is reduced by
+// the view-dependent Fresnel term rather than simply adding energy on top.
+fn pbr_diffuse_energy(albedo: vec3<f32>, ndotv: f32, f0: vec3<f32>, metalness: f32) -> vec3<f32> {
+    let fresnel = pbr_fresnel_schlick(ndotv, clamp(f0, vec3<f32>(0.02), vec3<f32>(0.95)));
+    let dielectric_diffuse = vec3<f32>(1.0) - fresnel;
+    return albedo * dielectric_diffuse * (1.0 - clamp(metalness, 0.0, 1.0));
+}
+
 fn pbr_specular(
     normal: vec3<f32>,
     view: vec3<f32>,
