@@ -10,7 +10,7 @@ This feature therefore targets **material depth, not wholesale relighting**. It 
 
 Most world assets do not ship modern ORM, metallic/roughness or normal maps. A diffuse texture alone cannot reveal physically accurate material properties. The fallback is intentionally conservative:
 
-1. Geometry normals remain authoritative. A very low-strength, screen-space relief term is derived from filtered diffuse luminance with UV/world derivatives. It is a soft detail cue, not a claim that every painted pixel is real height.
+1. Authored geometry normals remain authoritative. No synthetic height or normal map is inferred from diffuse brightness: painted brushwork, mip transitions, lightmaps and shadows are not reliable height cues.
 2. Opaque diffuse-only world materials default to dielectric. A narrow yellow/brass hue cue is allowed to raise F0 slightly; neutral grey is never treated as metal because stone, ash and painted surfaces are common.
 3. Roughness is assigned by renderer-owned surface family: terrain is very rough, foliage almost fully rough, and ordinary architecture/scenery receives a broad highlight.
 4. Existing skinned-model material power/specular constants provide stronger smoothness evidence. Their native Blinn highlight is replaced with a GGX lobe only with PBR enabled and only on ordinary opaque materials. Face shaders retain their dedicated native highlight/gloss behavior.
@@ -29,7 +29,7 @@ The setting is packed into the shared world frame uniform so main, mirror and re
 
 ## Performance and fallback
 
-The toggle defaults off. When enabled, the extra work is local to opaque material fragments: a few dot products/powers, GGX terms and derivatives for the subtle relief cue. It does not generate or store full-world texture maps, duplicate texture atlases, require new assets or allocate a screen-space PBR buffer. Existing resolution, antialiasing and upscaling settings remain independent.
+The toggle defaults off. When enabled, the extra work is local to opaque material fragments: a few dot products/powers and GGX terms. It does not generate or store full-world texture maps, duplicate texture atlases, require new assets or allocate a screen-space PBR buffer. Existing resolution, antialiasing and upscaling settings remain independent.
 
 ## Future accuracy work
 
