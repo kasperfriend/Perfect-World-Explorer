@@ -2179,72 +2179,52 @@ fn fog_march(@builtin(global_invocation_id) id: vec3<u32>) {
     }
     let range = max_distance - start_distance;
     let shaft_exp = max(fog.fog.z, 0.001);
+    let inv_steps = 1.0 / f32(steps);
+    let fade_start = start_distance + range * 0.005;
+    let fade_end = start_distance + range * 0.12;
+    let base_source = max(
+        fog.ambient_colour.rgb * 0.72,
+        vec3<f32>(0.18, 0.21, 0.26),
+    );
+    let sun_phase_col = fog.sun_colour.rgb * sun_phase;
+    let moon_phase_col = vec3<f32>(0.30, 0.48, 1.0) * (0.12 * moon_phase);
     var segment_start = start_distance;
     for (var step = 0u; step < steps; step = step + 1u) {
         // Stratify the sample inside the actual world-distance interval. The
         // full near-to-far integral is preserved while only one nonlinear
         // boundary evaluation is needed per step.
-        let u1 = f32(step + 1u) / f32(steps);
+        let u1 = f32(step + 1u) * inv_steps;
         let t0 = segment_start;
         let t1 = start_distance + range * pow(u1, 1.65);
         segment_start = t1;
         let t = 0.5 * (t0 + t1);
         let segment = max(t1 - t0, 0.0);
         let world = fog.eye.xyz + ray_dir * t;
-        let height_below_ceiling = max(fog.fog.y - world.y, 0.0);
-        // Match the original fog envelope: once below the soft ceiling,
-        // density remains present through valleys instead of disappearing at
-        // lower world heights.
-        let general_height = smoothstep(0.0, 180.0, height_below_ceiling);
-        // A distinct lower-altitude band creates valley/lowland mist while the
-        // broad component remains available for ordinary atmospheric fog.
-        let lowland_band = smoothstep(96.0, 260.0, height_below_ceiling)
-            * (1.0 - smoothstep(560.0, 960.0, height_below_ceiling));
-        let height_density = general_height
-            + lowland_band * fog.profiles.x;
-        // Distant haze is a separate distance-only contribution. It does not
-        // inherit the lowland profile, so mountains and far terrain still fade
-        // naturally even when lowland mist is disabled.
-        // Fade over the remaining march range. Using absolute max distance
-        // here collapses the transition to a one-unit step when start_distance
-        // is already beyond 32% of the configured fog distance.
-        // Explicit Fog start distance already protects nearby objects;
-        // only use a short build-in ramp instead of delaying fog through a
-        // third of every visible ray.
-        let fade_start = start_distance + range * 0.005;
-        let fade_end = start_distance + range * 0.12;
         let distance_fade = smoothstep(fade_start, fade_end, t);
-        // Distant haze is the always-available atmospheric baseline. Keep it
-        // independent of the absolute vertical ceiling so high-elevation scenes
-        // do not lose all fog when the camera is above that configurable bank.
         let haze_density = distance_fade * fog.profiles.y;
-        // Smooth, world-anchored density pockets make localized wisps. The
-        // field is spatial, not screen-space, so it does not swim with camera motion.
+        let height_below_ceiling = max(fog.fog.y - world.y, 0.0);
+        var height_density = 0.0;
         var pocket_density = 0.0;
-        if fog.profiles.z > 0.0001 {
-            let pocket_wave = sin(world.x * 0.0031 + world.y * 0.0013)
-                * sin(world.z * 0.0027 - world.x * 0.0011)
-                * sin(world.y * 0.0022 + world.z * 0.0009);
-            let pocket_mask = smoothstep(0.08, 0.72, 0.5 + 0.5 * pocket_wave);
-            pocket_density = pocket_mask * fog.profiles.z * general_height;
+        if height_below_ceiling > 0.0 {
+            let general_height = smoothstep(0.0, 180.0, height_below_ceiling);
+            var lowland_band = 0.0;
+            if fog.profiles.x > 0.0001 {
+                lowland_band = smoothstep(96.0, 260.0, height_below_ceiling)
+                    * (1.0 - smoothstep(560.0, 960.0, height_below_ceiling));
+            }
+            height_density = general_height + lowland_band * fog.profiles.x;
+            if fog.profiles.z > 0.0001 {
+                let pocket_wave = sin(world.x * 0.0031 + world.y * 0.0013)
+                    * sin(world.z * 0.0027 - world.x * 0.0011)
+                    * sin(world.y * 0.0022 + world.z * 0.0009);
+                let pocket_mask = smoothstep(0.08, 0.72, 0.5 + 0.5 * pocket_wave);
+                pocket_density = pocket_mask * fog.profiles.z * general_height;
+            }
         }
-        // Apply the gradual distance build to the base medium and localized
-        // pockets too; otherwise near fog appears at full density immediately
-        // after Fog start distance instead of accumulating naturally.
         let base_density = (height_density + pocket_density) * distance_fade;
         let density = fog.fog.x * (base_density + haze_density);
         if density <= 1e-6 { continue; }
-        // Ambient/environment in-scattering is isotropic and always present.
-        // Directional Sun/Moon terms add shafts but never gate the base fog.
-        // Keep the ambient veil restrained; directional light supplies the
-        // stronger colour and depth cues instead of washing the whole frame.
-        // Keep the neutral medium from lifting the entire raster image. The
-        // denser path still attenuates the scene; a restrained ambient term
-        // supplies just enough in-scattering to keep the fog from going black.
-        var source = max(
-            fog.ambient_colour.rgb * 0.72,
-            vec3<f32>(0.18, 0.21, 0.26),
-        );
+        var source = base_source;
         if sun_on {
             let sun_uv = sun_uv_origin + sun_uv_step * t;
             let sun_sample_depth = sun_depth_origin + sun_depth_step * t;
@@ -2253,8 +2233,10 @@ fn fog_march(@builtin(global_invocation_id) id: vec3<u32>) {
                 visibility *=
                     dynamic_depth_visibility(dynamic_sun_map, sun_uv, sun_sample_depth);
             }
-            visibility = pow(visibility, shaft_exp);
-            source += fog.sun_colour.rgb * sun_phase * visibility;
+            if visibility > 0.0 && visibility < 1.0 {
+                visibility = pow(visibility, shaft_exp);
+            }
+            source += sun_phase_col * visibility;
         }
         if moon_on {
             let moon_uv = moon_uv_origin + moon_uv_step * t;
@@ -2264,8 +2246,10 @@ fn fog_march(@builtin(global_invocation_id) id: vec3<u32>) {
                 visibility *=
                     dynamic_depth_visibility(dynamic_moon_map, moon_uv, moon_sample_depth);
             }
-            visibility = pow(visibility, shaft_exp);
-            source += vec3<f32>(0.30, 0.48, 1.0) * (0.12 * moon_phase * visibility);
+            if visibility > 0.0 && visibility < 1.0 {
+                visibility = pow(visibility, shaft_exp);
+            }
+            source += moon_phase_col * visibility;
         }
         let attenuation = exp(-density * segment);
         scatter += transmittance * (1.0 - attenuation) * source;

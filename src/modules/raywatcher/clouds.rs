@@ -1317,7 +1317,7 @@ fn sample_alto_density(pos: vec3<f32>, eye_xz: vec2<f32>) -> f32 {
     let dx = pos.x - eye_xz.x;
     let dz = pos.z - eye_xz.y;
     let drop = (dx * dx + dz * dz) / (2.0 * EARTH_RADIUS);
-    let h = clamp((pos.y + drop - alto_bottom) / max(alto_top - alto_bottom, 1.0), 0.0, 1.0);
+    let h = clamp((pos.y + drop - alto_bottom) * (1.0 / 360.0), 0.0, 1.0);
     if (h <= 0.002 || h >= 0.998) { return 0.0; }
     let time = u.anim.x;
     let wind = u.anim.y;
@@ -1326,11 +1326,13 @@ fn sample_alto_density(pos: vec3<f32>, eye_xz: vec2<f32>) -> f32 {
     let w_uv = (pos.xz + drift) * 0.00011 + vec2<f32>(0.29, 0.71);
     let w = textureSampleLevel(weather_tex, linear_samp, w_uv, 0.0);
     let h_env = smoothstep(0.0, 0.28, h) * (1.0 - smoothstep(0.55, 1.0, h));
+    let cov = smoothstep(0.30, 0.78, w.r * 0.65 + w.g * 0.35) * (0.45 + 0.55 * clamp(u.layer.z, 0.0, 1.0));
+    let max_d = cov * h_env;
+    if (max_d <= 0.05) { return 0.0; }
     let s_uv = (pos + vec3<f32>(drift.x + h * 95.0, 0.0, drift.y + h * 40.0)) * vec3<f32>(0.00048, 0.0014, 0.00032);
     let s = textureSampleLevel(shape_tex, linear_samp, s_uv, 0.0);
     let puffs = s.r * 0.45 + s.g * 0.35 + s.b * 0.20;
-    let cov = smoothstep(0.30, 0.78, w.r * 0.65 + w.g * 0.35) * (0.45 + 0.55 * clamp(u.layer.z, 0.0, 1.0));
-    let d = clamp(cov * h_env - (1.0 - puffs) * 0.52, 0.0, 1.0);
+    let d = clamp(max_d - (1.0 - puffs) * 0.52, 0.0, 1.0);
     return max(d - 0.05, 0.0) * 0.011;
 }
 
@@ -1338,9 +1340,10 @@ fn light_march(pos: vec3<f32>, sun_dir: vec3<f32>, eye_xz: vec2<f32>, light_step
     let thickness = max(u.layer.y - u.layer.x, 1.0);
     var od = 0.0;
     var step_len = thickness * 0.042;
+    let j_bias = 0.62 + (jitter - 0.5) * 0.36;
     for (var i = 0u; i < light_steps; i = i + 1u) {
-        let j = (jitter - 0.5) * 0.36;
-        let sp = pos + sun_dir * (step_len * (f32(i) + 0.62 + j) * 1.18);
+        if (od > 4.5) { break; }
+        let sp = pos + sun_dir * (step_len * (f32(i) + j_bias) * 1.18);
         od += sample_cloud_density(sp, eye_xz, 0.0) * step_len;
         step_len *= 1.38;
     }
@@ -1442,8 +1445,18 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     var empty_streak = 0u;
     var was_empty = true;
 
+    let alto_mid_y = top_y + 600.0;
+    let inv_sun_y = 1.0 / max(sun_dir.y, 1e-4);
+    let low_sun_w = 1.0 - smoothstep(0.08, 0.42, sun_dir.y);
+    let ct_p = max(cos_t, 0.0);
+    let ct2 = ct_p * ct_p;
+    let ct4 = ct2 * ct2;
+    let golden_rim = (ct4 * ct4 * ct2) * (1.0 - smoothstep(0.08, 0.45, sun_elev)) * 0.55;
+    let dusk_bounce_s = 1.0 - smoothstep(0.04, 0.22, sun_elev);
+    let do_clouds = lower_valid && u.layer.z > 0.001 && u.layer.w > 0.001;
+
     for (var i = 0u; i < steps; i = i + 1u) {
-        if (!lower_valid || t >= exit_t || transmittance < 0.025) { break; }
+        if (!do_clouds || t >= exit_t || transmittance < 0.025) { break; }
         let grow = 1.0 + 0.022 * f32(i);
         let empty_accel = select(1.0, 1.38, empty_streak >= 3u);
         let step_len = base_step * step_mult * grow * empty_accel;
@@ -1475,17 +1488,17 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         let pos = eye + ray_dir * sample_t;
         let h = shell_height(pos, eye.xz);
         var od_sun = light_march(pos, sun_dir, eye.xz, light_steps, jitter);
-        if (sun_dir.y > 0.04) {
-            let alto_mid_y = top_y + 600.0;
-            let ta = (alto_mid_y - pos.y) / sun_dir.y;
+        if (sun_dir.y > 0.04 && od_sun < 4.5) {
+            let ta = (alto_mid_y - pos.y) * inv_sun_y;
             if (ta > 0.0 && ta < 9000.0) {
                 od_sun += sample_alto_density(pos + sun_dir * ta, eye.xz) * 260.0;
             }
             // Long-range cloud-to-cloud shadow across macro weather grid at low sun angles.
-            let far_xz = pos.xz + sun_dir.xz * 1550.0;
-            let far_cov = textureSampleLevel(weather_tex, linear_samp, (far_xz + drift_main) * 0.00014, 0.0).r;
-            let low_sun_w = 1.0 - smoothstep(0.08, 0.42, sun_dir.y);
-            od_sun += smoothstep(0.42, 0.85, far_cov) * low_sun_w * 0.65;
+            if (low_sun_w > 0.001 && od_sun < 4.5) {
+                let far_xz = pos.xz + sun_dir.xz * 1550.0;
+                let far_cov = textureSampleLevel(weather_tex, linear_samp, (far_xz + drift_main) * 0.00014, 0.0).r;
+                od_sun += smoothstep(0.42, 0.85, far_cov) * low_sun_w * 0.65;
+            }
         }
 
         // Short-range sun-offset bump tap only on visible foreground/midground lobes (huge 3D-tap savings).
@@ -1495,32 +1508,26 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             bump_relief = clamp(1.0 + (density - bump_d) * 5.2, 0.72, 1.34);
         }
 
-        // 4-octave Frostbite/Nubis-2 energy-conserving multi-scattering for luminous white cumulus cores.
+        // 4-octave Frostbite/Nubis-2 energy-conserving multi-scattering (unrolled).
         let beer0 = exp(-od_sun * 0.92);
-        let powder = 1.0 - exp(-2.2 * od_sun);
-        let ct_p = max(cos_t, 0.0);
-        let ct2 = ct_p * ct_p;
-        let ct4 = ct2 * ct2;
-        let golden_rim = (ct4 * ct4 * ct2) * (1.0 - smoothstep(0.08, 0.45, sun_elev)) * 0.55;
+        let powder = select(1.0, 1.0 - exp(-2.2 * od_sun), od_sun <= 3.5);
         let rim = mix(0.68, 1.42, powder) * mix(0.86, 1.26, h) + golden_rim;
-        var scatter = 0.0;
-        var oct_a = 1.0;
-        var oct_beer = beer0;
-        var oct_c = 1.0;
-        for (var oct = 0; oct < 4; oct = oct + 1) {
-            let oct_phase = mix(0.30, phase, oct_c);
-            let oct_rim = select(mix(0.82, 1.12, h), rim * bump_relief, oct == 0);
-            scatter += oct_a * oct_beer * oct_phase * oct_rim * 0.95;
-            oct_a *= 0.50;
-            oct_beer = sqrt(oct_beer);
-            oct_c *= 0.50;
-        }
+        let oct_rim_hi = mix(0.82, 1.12, h);
+        let b1 = sqrt(beer0);
+        let b2 = sqrt(b1);
+        let b3 = sqrt(b2);
+        let scatter = (
+            beer0 * phase * (rim * bump_relief)
+            + 0.50 * b1 * mix(0.30, phase, 0.50) * oct_rim_hi
+            + 0.25 * b2 * mix(0.30, phase, 0.25) * oct_rim_hi
+            + 0.125 * b3 * mix(0.30, phase, 0.125) * oct_rim_hi
+        ) * 0.95;
 
         // Vertical warm-top / cool-base tinting + cooler deep-shadow indigo shift + low-sun underside peach bounce.
         let height_tint = mix(vec3<f32>(0.86, 0.93, 1.07), vec3<f32>(1.06, 1.02, 0.94), smoothstep(0.18, 0.85, h));
         let deep_shadow = 1.0 - smoothstep(0.06, 0.28, beer0);
         let shadow_tint = mix(vec3<f32>(1.0), vec3<f32>(0.88, 0.93, 1.10), deep_shadow * 0.55);
-        let dusk_bounce = (1.0 - smoothstep(0.04, 0.22, sun_elev)) * (1.0 - smoothstep(0.08, 0.38, h));
+        let dusk_bounce = dusk_bounce_s * (1.0 - smoothstep(0.08, 0.38, h));
         let base_ao = 1.0 - (1.0 - smoothstep(0.0, 0.36, h)) * clamp(density * 14.0, 0.0, 0.42);
         let amb = (mix(bottom_fill, top_fill, smoothstep(0.10, 0.78, h)) * base_ao)
             + vec3<f32>(0.24, 0.13, 0.07) * max(daylight, 0.12) * dusk_bounce * 0.45;

@@ -752,6 +752,9 @@ float light_bvh_box_hit(float3 minimum, float3 maximum, float3 origin, float3 in
 }
 
 float3 trace_effect_light_reflections(float3 origin, float3 dir, float max_t, uint pl_count) {
+    if (pl_count == 0u || params.point_light_bvh_meta.x <= 0.5) {
+        return float3(0.0, 0.0, 0.0);
+    }
     float3 glow_sum = float3(0.0, 0.0, 0.0);
     // Opt #10: conservative ray/AABB culling keeps every reflected glow tube.
     float max_reach = min(max_t, 360.0);
@@ -761,10 +764,8 @@ float3 trace_effect_light_reflections(float3 origin, float3 dir, float max_t, ui
         abs(dir.z) < 1e-12 ? (dir.z < 0.0 ? -1e-12 : 1e-12) : dir.z);
     float3 inv_dir = 1.0 / safe_dir;
     uint stack[8];
-    uint stack_len = 0u;
-    if (pl_count > 0u && params.point_light_bvh_meta.x > 0.5) {
-        stack[stack_len++] = 0u;
-    }
+    uint stack_len = 1u;
+    stack[0] = 0u;
     [loop] while (stack_len > 0u) {
         uint node_index = stack[--stack_len];
         float4 node_min = params.point_light_bvh_min[node_index];
@@ -800,7 +801,8 @@ float3 trace_effect_light_reflections(float3 origin, float3 dir, float max_t, ui
                 if (ci.w < 0.05) {
                     continue;
                 }
-                float u = saturate(d2 / max(r2_out, 0.1));
+                float inv_r2_out = 1.0 / max(r2_out, 0.1);
+                float u = saturate(d2 * inv_r2_out);
                 float win = 1.0 - u;
                 float orb = (win * win * win) / ((1.0 + u * 3.5 + u * u * 6.0) * (1.0 + t_proj * 0.014));
                 glow_sum += ci.rgb * (ci.w * orb * 0.28);
@@ -821,9 +823,14 @@ float trace_contact_shadow(float3 world_pos, float3 sun_dir, float cam_dist, flo
     }
     float max_reach = lerp(1.35, 0.55, saturate(cam_dist / 42.0));
     float occ = 0.0;
-    uint2 gdim = uint2(uint(params.extents.x), uint(params.extents.y));
+    int2 gdim_max = int2(int(params.extents.x) - 1, int(params.extents.y) - 1);
+    float step_scale = max_reach * 0.25;
+    float step_bias = 0.35 + 0.55 * jitter;
     for (uint ci = 0u; ci < 4u; ci = ci + 1u) {
-        float t_c = ((float(ci) + 0.35 + 0.55 * jitter) / 4.0) * max_reach;
+        if (occ >= 0.999) {
+            break;
+        }
+        float t_c = (float(ci) + step_bias) * step_scale;
         float3 p_c = world_pos + sun_dir * t_c;
         float4 clip = mul(params.vp, float4(p_c, 1.0));
         if (clip.w <= 1e-4) {
@@ -834,14 +841,17 @@ float trace_contact_shadow(float3 world_pos, float3 sun_dir, float cam_dist, flo
         if (uv.x < 0.005 || uv.x > 0.995 || uv.y < 0.005 || uv.y > 0.995) {
             continue;
         }
-        int2 hp = clamp(int2(uv * params.extents.xy), int2(0, 0), int2(gdim) - int2(1, 1));
+        int2 hp = clamp(int2(uv * params.extents.xy), int2(0, 0), gdim_max);
         float4 gpos = src_gbuf_pos.Load(int3(hp, 0));
         if (gpos.w <= 0.0) {
             continue;
         }
-        float ray_cam_d = length(p_c - params.eye.xyz);
-        float dz = ray_cam_d - gpos.w;
-        if (dz > 0.045 && dz < 0.58) {
+        float3 d_cam = p_c - params.eye.xyz;
+        float d_cam2 = dot(d_cam, d_cam);
+        float min_d = gpos.w + 0.045;
+        float max_d = gpos.w + 0.58;
+        if (d_cam2 > min_d * min_d && d_cam2 < max_d * max_d) {
+            float dz = sqrt(d_cam2) - gpos.w;
             occ = max(occ, 1.0 - smoothstep(0.32, 0.58, dz));
         }
     }

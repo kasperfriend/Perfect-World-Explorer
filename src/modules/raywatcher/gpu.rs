@@ -3009,11 +3009,13 @@ fn reproject(pixel: vec2<i32>, size: vec2<i32>, current_depth: f32) -> Reproject
     // far enough that the old pixel belongs to a different part of the image.
     // Discard long reprojections rather than dragging distant history across
     // the screen during fast flight; the current ray sample remains usable.
+    let size_f = vec2<f32>(size);
+    let size_max = size - vec2<i32>(1);
     let source_delta = source - (vec2<f32>(pixel) + vec2<f32>(0.5));
     if dot(source_delta, source_delta) > MAX_HISTORY_REPROJECTION_PIXELS * MAX_HISTORY_REPROJECTION_PIXELS {
         return empty;
     }
-    if (source.x < 0.0 || source.y < 0.0 || source.x >= f32(size.x) || source.y >= f32(size.y)) {
+    if (source.x < 0.0 || source.y < 0.0 || source.x >= size_f.x || source.y >= size_f.y) {
         return empty;
     }
     if (expected_prev_depth <= 0.0) {
@@ -3026,23 +3028,27 @@ fn reproject(pixel: vec2<i32>, size: vec2<i32>, current_depth: f32) -> Reproject
     let sample_pos = source - vec2<f32>(0.5);
     let base = vec2<i32>(floor(sample_pos));
     let fraction = fract(sample_pos);
+    let inv_expected_prev_depth = 1.0 / max(expected_prev_depth, 1e-3);
     var colour_sum = vec3<f32>(0.0);
     var light_factor_sum = 0.0;
     var moments_sum = vec2<f32>(0.0);
     var length_sum = 0.0;
     var weight_sum = 0.0;
     for (var dy = 0; dy <= 1; dy = dy + 1) {
+        let wy = select(1.0 - fraction.y, fraction.y, dy == 1);
         for (var dx = 0; dx <= 1; dx = dx + 1) {
+            let wx = select(1.0 - fraction.x, fraction.x, dx == 1);
+            let weight = wx * wy;
+            if (weight <= 0.0) {
+                continue;
+            }
             let offset = vec2<i32>(dx, dy);
-            let tap = clamp(base + offset, vec2<i32>(0), size - vec2<i32>(1));
+            let tap = clamp(base + offset, vec2<i32>(0), size_max);
             let tap_m = textureLoad(history_moments, tap, 0);
-            let depth_error = abs(tap_m.z - expected_prev_depth) / max(expected_prev_depth, 1e-3);
+            let depth_error = abs(tap_m.z - expected_prev_depth) * inv_expected_prev_depth;
             if (tap_m.z <= 0.0 || depth_error > 0.05) {
                 continue;
             }
-            let wx = select(1.0 - fraction.x, fraction.x, dx == 1);
-            let wy = select(1.0 - fraction.y, fraction.y, dy == 1);
-            let weight = wx * wy;
             let tap_colour = textureLoad(history_colour, tap, 0);
             colour_sum += tap_colour.rgb * weight;
             light_factor_sum += tap_colour.a * weight;
@@ -3303,9 +3309,12 @@ fn atrous_pass(@builtin(global_invocation_id) id: vec3<u32>) {
             if (wn < 1e-4) {
                 continue;
             }
+            let base_w = wy * kernel_weight(dx) * wn * wd;
+            if (base_w <= 1e-6) {
+                continue;
+            }
             let sample_raw = textureLoad(history_colour, p, 0);
             let sample = sample_raw.rgb;
-            let base_w = wy * kernel_weight(dx) * wn * wd;
             let xl = abs(centre_lum - luminance(sample)) * inv_sigma;
             let w_rgb = base_w / (1.0 + xl + 0.5 * xl * xl);
             if (w_rgb > 1e-6) {
@@ -3476,14 +3485,19 @@ fn fs(i: VOut) -> @location(0) vec4<f32> {
         var rt_sum = vec4<f32>(0.0);
         var w_sum = 0.0;
         let inv_rt_dim = vec2<f32>(1.0) / max(vec2<f32>(rt_dim), vec2<f32>(1.0));
+        let rt_dim_max = rt_dim - vec2<i32>(1);
+        let ddim_f = vec2<f32>(ddim);
+        let ddim_max = ddim - vec2<i32>(1);
+        let ndim_f = vec2<f32>(ndim);
+        let ndim_max = ndim - vec2<i32>(1);
         let inv_z_center = 1.0 / max(z_center, 1e-4);
         let inv_depth_scale = 1.0 / max(0.02 * max(z_center, 1e-4), 1e-5);
 
         for (var dy = -1; dy <= 1; dy = dy + 1) {
             for (var dx = -1; dx <= 1; dx = dx + 1) {
-                let tap = clamp(rt_base + vec2<i32>(dx, dy), vec2<i32>(0), rt_dim - vec2<i32>(1));
+                let tap = clamp(rt_base + vec2<i32>(dx, dy), vec2<i32>(0), rt_dim_max);
                 let tap_uv = (vec2<f32>(tap) + vec2<f32>(0.5)) * inv_rt_dim;
-                let tap_dpx = clamp(vec2<i32>(tap_uv * vec2<f32>(ddim)), vec2<i32>(0), ddim - vec2<i32>(1));
+                let tap_dpx = clamp(vec2<i32>(tap_uv * ddim_f), vec2<i32>(0), ddim_max);
                 let z_tap = textureLoad(src_depth, tap_dpx, 0);
                 if (z_tap <= 0.0) {
                     continue;
@@ -3492,7 +3506,11 @@ fn fs(i: VOut) -> @location(0) vec4<f32> {
                 if (dz * inv_z_center > 0.05) {
                     continue;
                 }
-                let tap_ncoord = clamp(vec2<i32>(tap_uv * vec2<f32>(ndim)), vec2<i32>(0), ndim - vec2<i32>(1));
+                let dz_scaled = dz * inv_depth_scale;
+                if (dz_scaled > 8.0) {
+                    continue;
+                }
+                let tap_ncoord = clamp(vec2<i32>(tap_uv * ndim_f), vec2<i32>(0), ndim_max);
                 let tap_norm_raw = textureLoad(src_normals, tap_ncoord, 0);
                 if ((tap_norm_raw.w <= 0.12) != is_water) {
                     continue;
@@ -3516,7 +3534,11 @@ fn fs(i: VOut) -> @location(0) vec4<f32> {
                 }
 
                 let delta = vec2<f32>(tap) - rt_f;
-                let w = exp(-0.5 * dot(delta, delta) - dz * inv_depth_scale) * w_norm;
+                let exp_arg = -0.5 * dot(delta, delta) - dz_scaled;
+                if (exp_arg < -11.5) {
+                    continue;
+                }
+                let w = exp(exp_arg) * w_norm;
                 if (w > 1e-5) {
                     rt_sum = rt_sum + textureLoad(src_rt, tap, 0) * w;
                     w_sum = w_sum + w;

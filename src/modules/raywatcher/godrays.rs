@@ -1392,75 +1392,72 @@ fn godray_march(@builtin(global_invocation_id) id:vec3<u32>){
  // exponential segment boundaries still concentrate samples near the camera.
  let dither=ign_dither(vec2<f32>(id.xy)+vec2<f32>(0.5),p.quality.x);
  var segment_start=0.0;
+ let inv_steps=1.0/f32(steps);
+ let inv_medium_y=1.0/max(p.medium.y,1.0);
+ let soft_start=max_dist*0.15;
+ let soft_end=max_dist*0.90;
+ let scatter_y_clamp=clamp(p.scattering.y,0.0,1.0);
+ let sun_active=sun_horizon>0.0&&p.quality.z!=0u;
+ let moon_active=moon_horizon>0.0&&p.quality.w!=0u;
+ let sun_base_col=p.sun_colour.rgb*(sun_horizon*0.48);
+ let moon_base_col=p.moon_colour.rgb*(moon_horizon*lunar_illumination*0.48);
  for(var i=0u;i<steps;i=i+1u){
-  let u1=f32(i+1u)/f32(steps);
+  let u1=f32(i+1u)*inv_steps;
   let t0=segment_start;
   let t1=pow(u1,1.45)*max_dist;
   segment_start=t1;
-  // Sub-segment interleaved gradient noise breaks up long-ray slicing bands
-  // and resolves smoothly via bilinear temporal reprojection.
   let t=mix(t0,t1,dither);
   let ds=max(t1-t0,0.0);
   if(ds<=0.0){continue;}
-  let distance_softening=smoothstep(max_dist*0.15,max_dist*0.90,t)*clamp(p.scattering.y,0.0,1.0);
   let world=p.eye.xyz+ray*t;
-  let altitude=clamp((world.y-p.medium.z)/max(p.medium.y,1.0),0.0,1.0);
-  // Keep the datum below the visible world, but bring the medium up to
-  // useful density near normal camera height. Receiver clearance is handled
-  // separately below; a second height-above-surface gate would erase nearly
-  // every sample on terrain-facing rays from a ground-level camera.
+  let altitude=clamp((world.y-p.medium.z)*inv_medium_y,0.0,1.0);
   let altitude_density=smoothstep(0.0,0.24,altitude);
-  // Fade the final volume samples before opaque ground/building receivers.
-  // This prevents quality-scaled pixel reconstruction from depositing noisy radiance on
-  // the surface even when the reconstructed depth is slightly imperfect.
   let receiver_clearance=max(max_dist-t,0.0);
   let receiver_density=select(1.0,smoothstep(12.0,64.0,receiver_clearance),depth>0.0);
   let density=p.medium.x*altitude_density*receiver_density;
   if(density<=0.0){continue;}
   let attenuation=exp(-density*ds);
   var source=vec3<f32>(0.0);
-  // Visibility lookups have no contribution when the local medium has zero
-  // extinction or the source is below the horizon. Skip the five-tap filtered
-  // map path in those pixels; the integrated radiance is exactly unchanged.
-  if (density > 0.0 && sun_horizon > 0.0 && p.quality.z != 0u) {
-   let suv=sun_uv_origin+sun_uv_step*t;
-   let d=sun_depth_origin+sun_depth_step*t;
-   var static_data=vec3<f32>(0.0,0.0,0.0);
-   if(p.flags.y!=0u){static_data=static_visibility(sun_map,suv,d,p.scattering.z);}
-   var dynamic_data=vec3<f32>(1.0,0.0,0.0);
-   // A fully blocked static path makes the combined visibility exactly zero;
-   // avoid the additional five-tap dynamic map filter in that case.
-   if(p.flags.x!=0u&&p.flags.y!=0u&&static_data.x>0.0){dynamic_data=dynamic_visibility(dynamic_sun,suv,d,p.scattering.z);}
-   let vis=static_data.x*dynamic_data.x;
-   let penumbra=max(static_data.z,dynamic_data.z);
-   let softening=clamp(max(distance_softening,penumbra),0.0,1.0);
-   let primary_weight=mix(0.76,0.62,softening);
-   let mid_weight=mix(0.22,0.34,softening);
-   let broad_weight=mix(0.02,0.04,softening);
-   let sun_scattering=vis*(
-       sun_phase_primary*primary_weight
-       +sun_phase_mid*mid_weight
-       +sun_phase_broad*broad_weight);
-   source+=p.sun_colour.rgb*sun_horizon*sun_scattering*0.48;
-  }
-  if (density > 0.0 && moon_horizon > 0.0 && p.quality.w != 0u) {
-   let muv=moon_uv_origin+moon_uv_step*t;
-   let d=moon_depth_origin+moon_depth_step*t;
-   var static_data=vec3<f32>(0.0,0.0,0.0);
-   if(p.flags.z!=0u){static_data=static_visibility(moon_map,muv,d,p.scattering.w);}
-   var dynamic_data=vec3<f32>(1.0,0.0,0.0);
-   if(p.flags.x!=0u&&p.flags.z!=0u&&static_data.x>0.0){dynamic_data=dynamic_visibility(dynamic_moon,muv,d,p.scattering.w);}
-   let vis=static_data.x*dynamic_data.x;
-   let penumbra=max(static_data.z,dynamic_data.z);
-   let moon_softening=clamp(max(distance_softening,penumbra),0.0,1.0);
-   let moon_primary_weight=mix(0.78,0.64,moon_softening);
-   let moon_mid_weight=mix(0.20,0.32,moon_softening);
-   let moon_broad_weight=mix(0.02,0.04,moon_softening);
-   let moon_scattering=lunar_illumination*vis*(
-       moon_phase_primary*moon_primary_weight
-       +moon_phase_mid*moon_mid_weight
-       +moon_phase_broad*moon_broad_weight);
-   source+=p.moon_colour.rgb*moon_horizon*moon_scattering*0.48;
+  if(sun_active||moon_active){
+   let distance_softening=smoothstep(soft_start,soft_end,t)*scatter_y_clamp;
+   if(sun_active){
+    let suv=sun_uv_origin+sun_uv_step*t;
+    let d=sun_depth_origin+sun_depth_step*t;
+    var static_data=vec3<f32>(0.0,0.0,0.0);
+    if(p.flags.y!=0u){static_data=static_visibility(sun_map,suv,d,p.scattering.z);}
+    var dynamic_data=vec3<f32>(1.0,0.0,0.0);
+    if(p.flags.x!=0u&&p.flags.y!=0u&&static_data.x>0.0){dynamic_data=dynamic_visibility(dynamic_sun,suv,d,p.scattering.z);}
+    let vis=static_data.x*dynamic_data.x;
+    let penumbra=max(static_data.z,dynamic_data.z);
+    let softening=clamp(max(distance_softening,penumbra),0.0,1.0);
+    let primary_weight=mix(0.76,0.62,softening);
+    let mid_weight=mix(0.22,0.34,softening);
+    let broad_weight=mix(0.02,0.04,softening);
+    let sun_scattering=vis*(
+        sun_phase_primary*primary_weight
+        +sun_phase_mid*mid_weight
+        +sun_phase_broad*broad_weight);
+    source+=sun_base_col*sun_scattering;
+   }
+   if(moon_active){
+    let muv=moon_uv_origin+moon_uv_step*t;
+    let d=moon_depth_origin+moon_depth_step*t;
+    var static_data=vec3<f32>(0.0,0.0,0.0);
+    if(p.flags.z!=0u){static_data=static_visibility(moon_map,muv,d,p.scattering.w);}
+    var dynamic_data=vec3<f32>(1.0,0.0,0.0);
+    if(p.flags.x!=0u&&p.flags.z!=0u&&static_data.x>0.0){dynamic_data=dynamic_visibility(dynamic_moon,muv,d,p.scattering.w);}
+    let vis=static_data.x*dynamic_data.x;
+    let penumbra=max(static_data.z,dynamic_data.z);
+    let moon_softening=clamp(max(distance_softening,penumbra),0.0,1.0);
+    let moon_primary_weight=mix(0.78,0.64,moon_softening);
+    let moon_mid_weight=mix(0.20,0.32,moon_softening);
+    let moon_broad_weight=mix(0.02,0.04,moon_softening);
+    let moon_scattering=vis*(
+        moon_phase_primary*moon_primary_weight
+        +moon_phase_mid*moon_mid_weight
+        +moon_phase_broad*moon_broad_weight);
+    source+=moon_base_col*moon_scattering;
+   }
   }
   radiance+=trans*(1.0-attenuation)*source;
   trans*=attenuation;if(trans<0.01){break;}

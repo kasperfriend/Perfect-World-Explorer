@@ -1287,13 +1287,17 @@ fn eval_waves_gerstner(
             + c6 * cos(ph6) * 0.0019
         ) * cap_fade;
         // Fine flow striations combed down steep rolling wave faces.
-        let s_dir = vec2<f32>(0.916, 0.401);
-        let s_perp = vec2<f32>(-0.401, 0.916);
-        let face_mask = smoothstep(0.14, 0.58, length(*slope)) * smoothstep(-0.05, 0.28, h);
-        let stria_u = dot(p_warp, s_perp) * 6.8 + j * 1.4;
-        let stria_v = dot(p_warp, s_dir) * 1.15 + time * 1.1;
-        let stria_g = cos(stria_u) * (0.55 + 0.45 * sin(stria_v)) * 0.042 * face_mask * cap_fade;
-        (*slope) += s_perp * stria_g;
+        if (h > -0.05) {
+            let face_mask = smoothstep(0.14, 0.58, length(*slope)) * smoothstep(-0.05, 0.28, h);
+            if (face_mask > 0.001) {
+                let s_dir = vec2<f32>(0.916, 0.401);
+                let s_perp = vec2<f32>(-0.401, 0.916);
+                let stria_u = dot(p_warp, s_perp) * 6.8 + j * 1.4;
+                let stria_v = dot(p_warp, s_dir) * 1.15 + time * 1.1;
+                let stria_g = cos(stria_u) * (0.55 + 0.45 * sin(stria_v)) * 0.042 * face_mask * cap_fade;
+                (*slope) += s_perp * stria_g;
+            }
+        }
     }
     return h;
 }
@@ -1389,7 +1393,14 @@ fn sky_fallback(dir: vec3<f32>, sun_dir: vec3<f32>, sun_col: vec3<f32>, amb: vec
     var col = mix(fog, zenith, up_t);
     let dir_l2 = dot(dir, dir);
     let sd = select(0.0, max(dot(dir, sun_dir) * inverseSqrt(max(dir_l2, 1e-8)), 0.0), dir_l2 > 1e-8);
-    col += sun_col * pow(sd, 180.0) * 0.90;
+    let sd2 = sd * sd;
+    let sd4 = sd2 * sd2;
+    let sd8 = sd4 * sd4;
+    let sd16 = sd8 * sd8;
+    let sd32 = sd16 * sd16;
+    let sd64 = sd32 * sd32;
+    let sd128 = sd64 * sd64;
+    col += sun_col * (sd128 * sd32 * sd16 * sd4) * 0.90;
     return col;
 }
 
@@ -1401,10 +1412,13 @@ fn trace_ssr(
     eye: vec3<f32>,
 ) -> vec4<f32> {
     let max_dist = 240.0;
+    let full_dim_f = vec2<f32>(full_dim);
+    let full_dim_max = full_dim - vec2<i32>(1);
     var t = 1.6;
     var prev_t = 0.0;
     var step_len = 1.8;
     for (var i = 0; i < 14; i = i + 1) {
+        if (t > max_dist) { break; }
         let p = origin + refl_dir * t;
         let clip = u.view_projection * vec4<f32>(p, 1.0);
         if (clip.w <= 0.05) { break; }
@@ -1412,25 +1426,29 @@ fn trace_ssr(
         let suv = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
         if (any(suv < vec2<f32>(0.006)) || any(suv > vec2<f32>(0.994))) { break; }
 
-        let px = clamp(vec2<i32>(suv * vec2<f32>(full_dim)), vec2<i32>(0), full_dim - vec2<i32>(1));
+        let px = clamp(vec2<i32>(suv * full_dim_f), vec2<i32>(0), full_dim_max);
         let d = textureLoad(scene_depth, px, 0);
         if (d > 0.00001) {
             let sh = u.inv_view_projection * vec4<f32>(ndc, d, 1.0);
             let scene_p = sh.xyz / max(sh.w, 1e-6);
-            let ray_d = length(p - eye);
-            let geo_d = length(scene_p - eye);
-            let diff = ray_d - geo_d;
-            let thick = step_len * 2.2 + 1.6;
-            if (diff > 0.0 && diff < thick && scene_p.y >= origin.y - 0.5) {
-                let mid_t = (prev_t + t) * 0.5;
-                let mp = origin + refl_dir * mid_t;
-                let mclip = u.view_projection * vec4<f32>(mp, 1.0);
-                var hit_uv = suv;
-                if (mclip.w > 0.05) {
-                    let mndc = mclip.xy / mclip.w;
-                    let muv = vec2<f32>(mndc.x * 0.5 + 0.5, 0.5 - mndc.y * 0.5);
-                    if (all(muv > vec2<f32>(0.006)) && all(muv < vec2<f32>(0.994))) {
-                        let mpx = clamp(vec2<i32>(muv * vec2<f32>(full_dim)), vec2<i32>(0), full_dim - vec2<i32>(1));
+            if (scene_p.y >= origin.y - 0.5) {
+                let p_eye = p - eye;
+                let s_eye = scene_p - eye;
+                let p_d2 = dot(p_eye, p_eye);
+                let s_d2 = dot(s_eye, s_eye);
+                if (p_d2 > s_d2) {
+                    let diff = sqrt(p_d2) - sqrt(s_d2);
+                    let thick = step_len * 2.2 + 1.6;
+                    if (diff < thick) {
+                        let mid_t = (prev_t + t) * 0.5;
+                        let mp = origin + refl_dir * mid_t;
+                        let mclip = u.view_projection * vec4<f32>(mp, 1.0);
+                        var hit_uv = suv;
+                        if (mclip.w > 0.05) {
+                            let mndc = mclip.xy / mclip.w;
+                            let muv = vec2<f32>(mndc.x * 0.5 + 0.5, 0.5 - mndc.y * 0.5);
+                            if (all(muv > vec2<f32>(0.006)) && all(muv < vec2<f32>(0.994))) {
+                                let mpx = clamp(vec2<i32>(muv * full_dim_f), vec2<i32>(0), full_dim_max);
                         let md = textureLoad(scene_depth, mpx, 0);
                         if (md > 0.00001) {
                             let msh = u.inv_view_projection * vec4<f32>(mndc, md, 1.0);
@@ -1456,6 +1474,8 @@ fn trace_ssr(
                 let c4 = textureSampleLevel(raster_bg, linear_samp, clamp(hit_uv - vec2<f32>(blur_r * 0.45, 0.0), vec2<f32>(0.002), vec2<f32>(0.998)), 0.0).rgb;
                 let col = c0 * 0.40 + (c1 + c2) * 0.20 + (c3 + c4) * 0.10;
                 return vec4<f32>(col, screen_fade * dist_fade * thick_fade);
+                    }
+                }
             }
         }
         prev_t = t;
@@ -1573,14 +1593,16 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             let trans = exp(-sigma * under_dist * 0.42);
             let bg = select(deep_scatter, textureSampleLevel(raster_bg, linear_samp, uv, 0.0).rgb, u.flags.z != 0u);
             var under_col = bg * trans + deep_scatter * (1.0 - trans) * 1.25;
+            let inv_clarity = 1.0 / clarity;
             if (depth > 0.00001 && u.optics.z > 0.01) {
-                let c = caustic_pattern(scene_world.xz, time) * exp(-max(h - scene_world.y, 0.0) * 0.06 / clarity);
+                let c = caustic_pattern(scene_world.xz, time) * exp(-max(h - scene_world.y, 0.0) * (0.06 * inv_clarity));
                 under_col += sun_col * c * u.optics.z * 0.22 * trans;
             }
             // Submerged volumetric caustic light shafts (12 dithered steps descending from surface).
             if (u.optics.z > 0.01 && sun_dir.y > 0.06) {
                 let max_ray = min(under_dist, 64.0);
-                let step_len = max_ray / 12.0;
+                let step_len = max_ray * (1.0 / 12.0);
+                let inv_sun_y_u = 1.0 / max(sun_dir.y, 0.14);
                 let jitter_u = fract(52.9829189 * fract(0.06711056 * f32(gid.x) + 0.00583715 * f32(gid.y)));
                 let rs = max(dot(ray_dir, sun_dir), 0.0);
                 let rs2 = rs * rs;
@@ -1591,14 +1613,14 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                     let sp = eye + ray_dir * st;
                     let d_surf = max(h - sp.y, 0.0);
                     if (d_surf < 28.0) {
-                        let surf_xz = sp.xz + sun_dir.xz * (d_surf / max(sun_dir.y, 0.14));
+                        let surf_xz = sp.xz + sun_dir.xz * (d_surf * inv_sun_y_u);
                         let beam = caustic_pattern(surf_xz * 0.55, time * 0.75);
-                        let atten = exp(-(d_surf * 0.085 + st * 0.045) / clarity);
+                        let atten = exp(-(d_surf * 0.085 + st * 0.045) * inv_clarity);
                         shaft_acc += beam * atten;
                     }
                 }
                 let shaft_tint = mix(vec3<f32>(0.08, 0.34, 0.30), vec3<f32>(0.06, 0.42, 0.48), blue_mix);
-                under_col += shaft_tint * sun_col * (shaft_acc / 12.0) * phase_u * u.optics.z * 0.52;
+                under_col += shaft_tint * sun_col * (shaft_acc * (1.0 / 12.0)) * phase_u * u.optics.z * 0.52;
             }
             textureStore(out_water, vec2<i32>(gid.xy), vec4<f32>(under_col, 1.0));
             return;
@@ -1609,17 +1631,19 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     var best_t = 1e20;
     var best_y = 0.0;
     var hit = false;
-    for (var wi = 0u; wi < water_count; wi = wi + 1u) {
-        if (abs(ray_dir.y) < 1e-4) { continue; }
-        let b = u.water_planes[wi];
-        let h = u.water_heights[wi / 4u][wi % 4u];
-        let t = (h - eye.y) / ray_dir.y;
+    if (abs(ray_dir.y) >= 1e-4) {
+        let inv_ray_y = 1.0 / ray_dir.y;
+        for (var wi = 0u; wi < water_count; wi = wi + 1u) {
+            let b = u.water_planes[wi];
+            let h = u.water_heights[wi / 4u][wi % 4u];
+            let t = (h - eye.y) * inv_ray_y;
         if (t <= 0.05 || t >= best_t || t > scene_dist) { continue; }
         let p = eye + ray_dir * t;
         if (p.x >= b.x - 1.5 && p.x <= b.y + 1.5 && p.z >= b.z - 1.5 && p.z <= b.w + 1.5) {
             best_t = t;
             best_y = h;
             hit = true;
+        }
         }
     }
 
@@ -1742,10 +1766,12 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     // Depth-guarded screen-space refraction + chromatic prism split in shallow water (skipped when raster_bg disabled).
     var bed_col = shallow_tint;
+    let full_dim_f = vec2<f32>(full_dim);
+    let full_dim_max = full_dim - vec2<i32>(1);
     if (u.flags.z != 0u) {
         let refract_scale = clamp(water_depth * 0.0055, 0.0, 0.015);
         var refract_uv = clamp(uv + normal.xz * refract_scale, vec2<f32>(0.001), vec2<f32>(0.999));
-        let ref_px = clamp(vec2<i32>(refract_uv * vec2<f32>(full_dim)), vec2<i32>(0), full_dim - vec2<i32>(1));
+        let ref_px = clamp(vec2<i32>(refract_uv * full_dim_f), vec2<i32>(0), full_dim_max);
         let ref_d = textureLoad(scene_depth, ref_px, 0);
         if (ref_d > 0.00001) {
             let ref_ndc = vec2<f32>(refract_uv.x * 2.0 - 1.0, 1.0 - refract_uv.y * 2.0);
@@ -1778,7 +1804,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     // Drifting cloud shadow + analytic wave-crest self-shadowing on steep rolling backs.
     let c_shadow = sample_cloud_shadow(hit_pos, sun_dir);
     var wave_self_shadow = 1.0;
-    if (w_amp > 0.02 && wave_steepness > 0.18) {
+    if (w_amp > 0.02 && wave_steepness > 0.18 && c_shadow > 0.05) {
         let sun_probe_h = swell_height(hit_pos.xz + sun_dir.xz * 4.2, w_amp, time);
         wave_self_shadow = 1.0 - smoothstep(0.08, 0.65, (sun_probe_h - disp_y) * 0.95) * smoothstep(0.18, 0.62, wave_steepness) * 0.36;
     }
@@ -1789,13 +1815,15 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         let c_fade = exp(-water_depth * 0.16 / clarity) * smoothstep(0.0, 0.45, water_depth);
         let disp = 0.055 * (1.0 - smoothstep(1.5, 12.0, water_depth));
         var c_uv = scene_world.xz;
-        let cp_r = clamp(full_px + vec2<i32>(1, 0), vec2<i32>(0), full_dim - vec2<i32>(1));
-        let cp_d = clamp(full_px + vec2<i32>(0, 1), vec2<i32>(0), full_dim - vec2<i32>(1));
+        if (c_fade > 0.005) {
+        let inv_full_dim_f = vec2<f32>(1.0) / max(full_dim_f, vec2<f32>(1.0));
+        let cp_r = clamp(full_px + vec2<i32>(1, 0), vec2<i32>(0), full_dim_max);
+        let cp_d = clamp(full_px + vec2<i32>(0, 1), vec2<i32>(0), full_dim_max);
         let cd_r = textureLoad(scene_depth, cp_r, 0);
         let cd_d = textureLoad(scene_depth, cp_d, 0);
         if (cd_r > 0.00001 && cd_d > 0.00001) {
-            let pr_h = u.inv_view_projection * vec4<f32>((f32(cp_r.x) + 0.5) / f32(full_dim.x) * 2.0 - 1.0, 1.0 - (f32(cp_r.y) + 0.5) / f32(full_dim.y) * 2.0, cd_r, 1.0);
-            let pd_h = u.inv_view_projection * vec4<f32>((f32(cp_d.x) + 0.5) / f32(full_dim.x) * 2.0 - 1.0, 1.0 - (f32(cp_d.y) + 0.5) / f32(full_dim.y) * 2.0, cd_d, 1.0);
+            let pr_h = u.inv_view_projection * vec4<f32>((f32(cp_r.x) + 0.5) * inv_full_dim_f.x * 2.0 - 1.0, 1.0 - (f32(cp_r.y) + 0.5) * inv_full_dim_f.y * 2.0, cd_r, 1.0);
+            let pd_h = u.inv_view_projection * vec4<f32>((f32(cp_d.x) + 0.5) * inv_full_dim_f.x * 2.0 - 1.0, 1.0 - (f32(cp_d.y) + 0.5) * inv_full_dim_f.y * 2.0, cd_d, 1.0);
             let cn = cross(pr_h.xyz / max(pr_h.w, 1e-6) - scene_world, pd_h.xyz / max(pd_h.w, 1e-6) - scene_world);
             let cn2 = dot(cn, cn);
             if (cn2 > 1e-8) {
@@ -1807,6 +1835,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                     w_tri.y >= max(w_tri.x, w_tri.z),
                 );
             }
+        }
         }
         let c_g = caustic_pattern(c_uv, time);
         var c_rgb = vec3<f32>(c_g);
