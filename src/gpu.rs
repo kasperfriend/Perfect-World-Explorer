@@ -64,7 +64,9 @@ pub(crate) struct Uniform {
     /// `exp2(x)`, the factor that folds the bias into a texture gradient (see
     /// `crate::render_scale::mip_bias`). `z`/`w` unused.
     lod: [f32; 4],
-}
+    /// x enables conservative automatic PBR; remaining lanes reserved.
+    pbr: [f32; 4],
+
 
 /// One lighting/playback snapshot per rendered frame. `render()` samples wall
 /// time, ticks wind/glow/celestial/model playback and publishes scene lights
@@ -253,6 +255,7 @@ struct FrameSnapshot {
     /// Raywatcher's raster overrides for this frame. Carried on the snapshot
     /// rather than read from the renderer so the uniform builder stays a pure
     /// function of its inputs and the tests can build one without a device.
+    pbr_enabled: bool,
     overrides: crate::modules::raywatcher::frame::RasterOverrides,
 }
 impl Default for FrameSnapshot {
@@ -285,6 +288,7 @@ impl Default for FrameSnapshot {
             celestial: [0.; 3],
             time_advances: 0,
             light_publications: 0,
+            pbr_enabled: false,
             overrides: crate::modules::raywatcher::frame::RasterOverrides::NONE,
         }
     }
@@ -342,6 +346,7 @@ impl FrameSnapshot {
             fog_range,
             fog_color,
             lod,
+            pbr: [if self.pbr_enabled { 1.0 } else { 0.0 }, 0.0, 0.0, 0.0],
         }
     }
     fn secondary(&self, pass: Pass) -> crate::scenery_visibility::SecondaryView {
@@ -3447,8 +3452,8 @@ fn build(
         local_scenery_skipped: skip_local_scenery,
     })
 }
-const SHADER: &str = r#"
-struct Camera { matrix: mat4x4<f32>, direction: vec4<f32>, clip: vec4<f32>, bounds:vec4<f32>, tree_bounds:vec4<f32>, sun:vec4<f32>, light:vec4<f32>, region_ambient:vec4<f32>, region_diffuse:vec4<f32>, region_direction:vec4<f32>, grass_eye:vec4<f32>, grass_wind:vec4<f32>, grass_history:array<vec4<f32>,80>, fog_range:vec4<f32>, fog_color:vec4<f32>, lod:vec4<f32> }; @group(0) @binding(0) var<uniform> camera:Camera;
+const SHADER: &str = concat!(r#"
+struct Camera { matrix: mat4x4<f32>, direction: vec4<f32>, clip: vec4<f32>, bounds:vec4<f32>, tree_bounds:vec4<f32>, sun:vec4<f32>, light:vec4<f32>, region_ambient:vec4<f32>, region_diffuse:vec4<f32>, region_direction:vec4<f32>, grass_eye:vec4<f32>, grass_wind:vec4<f32>, grass_history:array<vec4<f32>,80>, fog_range:vec4<f32>, fog_color:vec4<f32>, lod:vec4<f32>, pbr:vec4<f32> }; @group(0) @binding(0) var<uniform> camera:Camera;
 @group(0) @binding(1) var atlas:texture_2d<f32>; @group(0) @binding(2) var atlas_sampler:sampler;
 fn fog_view_depth(world:vec3<f32>)->f32 {
  // Re-evaluate clip-space W from the perspective-correct world position.
@@ -3496,10 +3501,20 @@ fn bmd_baked_rgb(day:u32, night:u32, night_factor:f32)->vec3<u32> {
  if i.kind>4.5 { let d=normalize(camera.direction.xyz); let az=atan2(d.z,d.x); let el=asin(clamp(d.y,-1.,1.)); let rho=i.color.w; let q=vec3<f32>(cos(el)*i.normal.x-sin(el)*i.normal.z,i.normal.y,sin(el)*i.normal.x+cos(el)*i.normal.z); let a=az+rho;var v=vec3<f32>(cos(a)*q.x-sin(a)*q.y,sin(a)*q.x+cos(a)*q.y,q.z);if rho>1000. { v=i.normal; }pos+=vec3<f32>(v.x,v.z,v.y);norm=vec3<f32>(0.,1.,0.); }
  o.pos=camera.matrix*vec4<f32>(pos,1.);o.bmd_refraction=1.;if camera.clip.y<0. && i.kind>1.5 && i.kind<2.5 {o.bmd_refraction=bmd_refraction_transmittance(pos);}o.world=pos;o.normal=norm;o.uv=i.uv;o.color=i.color;o.kind=i.kind;let baked_rgb=vec3<f32>(bmd_baked_rgb(i.diffuse,i.night_diffuse,1.-camera.direction.w))/255.;let bmd_ndl=max(dot(normalize(norm),normalize(camera.sun.xyz)),0.);let bmd_rt=vec3<f32>((camera.light.x+camera.light.y*bmd_ndl)*0.5)*camera.light.zww;o.diffuse=select(baked_rgb,bmd_rt,camera.sun.w<0.);o.opacity=f32((i.diffuse>>24u)&255u)/255.;return o; }
 fn sdr_blend_band(kind:f32)->bool { return (kind>2.01 && kind<2.03)||(kind>2.11 && kind<2.13); }
-fn fs_body(i:VOut, front:bool)->vec4<f32> { if ((i.kind>1.05 && i.kind<1.15) || (i.kind>1.5 && i.kind<2.05)) && camera.clip.w == 0. && (front == (camera.clip.z != 0.)) {discard;} if camera.clip.y != 0.0 && (i.world.y-camera.clip.x)*camera.clip.y < 0.0 {discard;} if i.kind>0.5 && i.kind<1.05 {return vec4<f32>(fogged(i.color.rgb,i.world),1.);} if i.kind>1.05 && i.kind<1.25 {return vec4<f32>(bmd_pass_fog(clamp(i.diffuse*2.,vec3<f32>(0.),vec3<f32>(1.)),i.world,i.bmd_refraction),1.);} let uv_dx=dpdx(i.uv);let uv_dy=dpdy(i.uv);var uv=i.uv; if i.kind>1.5 {let scale=vec2<f32>(i.color.z,select(i.color.z,i.color.w,i.kind<2.5));let dims=vec2<f32>(textureDimensions(atlas));let mip=clamp(log2(max(max(length(uv_dx*dims),length(uv_dy*dims)),1.)),0.,7.);let border=0.5*exp2(mip);let half_pixel=min(vec2<f32>(border)/dims,scale*0.499);let sdr_v=select(0.,-0.5*camera.grass_wind.x,sdr_blend_band(i.kind));let local=fract((i.uv-i.color.xy)/scale+vec2<f32>(0.,sdr_v))*scale;uv=i.color.xy+clamp(local,half_pixel,scale-half_pixel);} let raw_tex=textureSampleGrad(atlas,atlas_sampler,uv,uv_dx*camera.lod.y,uv_dy*camera.lod.y);let encoded=raw_tex.rgb;let linear=select(encoded/12.92,pow((encoded+0.055)/1.055,vec3<f32>(2.4)),encoded>vec3<f32>(0.04045));let tex=vec4<f32>(linear,raw_tex.a);if !sdr_blend_band(i.kind) && ((i.kind>1.5 && i.kind<2.5) || i.kind>3.5) && raw_tex.a<select(0.5,i.color.w,i.kind>3.5 && i.kind<3.9) {discard;} if i.kind>1.5 && i.kind<2.5 {let c=clamp(raw_tex.rgb*i.diffuse*2.,vec3<f32>(0.),vec3<f32>(1.));let rgb=select(c/12.92,pow((c+0.055)/1.055,vec3<f32>(2.4)),c>vec3<f32>(0.04045));return vec4<f32>(bmd_pass_fog(rgb,i.world,i.bmd_refraction),select(1.,raw_tex.a*i.opacity,sdr_blend_band(i.kind)));} let light=camera.light.x+camera.light.y*max(dot(normalize(i.normal),normalize(camera.sun.xyz)),0.);return vec4<f32>(fogged(tex.rgb*light*camera.light.zww,i.world),1.); }
+fn fs_body(i:VOut, front:bool)->vec4<f32> { if ((i.kind>1.05 && i.kind<1.15) || (i.kind>1.5 && i.kind<2.05)) && camera.clip.w == 0. && (front == (camera.clip.z != 0.)) {discard;} if camera.clip.y != 0.0 && (i.world.y-camera.clip.x)*camera.clip.y < 0.0 {discard;} if i.kind>0.5 && i.kind<1.05 {return vec4<f32>(fogged(i.color.rgb,i.world),1.);} if i.kind>1.05 && i.kind<1.25 {return vec4<f32>(bmd_pass_fog(clamp(i.diffuse*2.,vec3<f32>(0.),vec3<f32>(1.)),i.world,i.bmd_refraction),1.);} let uv_dx=dpdx(i.uv);let uv_dy=dpdy(i.uv);var uv=i.uv; if i.kind>1.5 {let scale=vec2<f32>(i.color.z,select(i.color.z,i.color.w,i.kind<2.5));let dims=vec2<f32>(textureDimensions(atlas));let mip=clamp(log2(max(max(length(uv_dx*dims),length(uv_dy*dims)),1.)),0.,7.);let border=0.5*exp2(mip);let half_pixel=min(vec2<f32>(border)/dims,scale*0.499);let sdr_v=select(0.,-0.5*camera.grass_wind.x,sdr_blend_band(i.kind));let local=fract((i.uv-i.color.xy)/scale+vec2<f32>(0.,sdr_v))*scale;uv=i.color.xy+clamp(local,half_pixel,scale-half_pixel);} let raw_tex=textureSampleGrad(atlas,atlas_sampler,uv,uv_dx*camera.lod.y,uv_dy*camera.lod.y);let encoded=raw_tex.rgb;let linear=select(encoded/12.92,pow((encoded+0.055)/1.055,vec3<f32>(2.4)),encoded>vec3<f32>(0.04045));let tex=vec4<f32>(linear,raw_tex.a);if !sdr_blend_band(i.kind) && ((i.kind>1.5 && i.kind<2.5) || i.kind>3.5) && raw_tex.a<select(0.5,i.color.w,i.kind>3.5 && i.kind<3.9) {discard;} if i.kind>1.5 && i.kind<2.5 {let c=clamp(raw_tex.rgb*i.diffuse*2.,vec3<f32>(0.),vec3<f32>(1.));let rgb=select(c/12.92,pow((c+0.055)/1.055,vec3<f32>(2.4)),c>vec3<f32>(0.04045));return vec4<f32>(bmd_pass_fog(rgb,i.world,i.bmd_refraction),select(1.,raw_tex.a*i.opacity,sdr_blend_band(i.kind)));} let light=camera.light.x+camera.light.y*max(dot(normalize(i.normal),normalize(camera.sun.xyz)),0.);
+ var base=tex.rgb*light*camera.light.zww;
+ if camera.pbr.x>0.5 {
+  let normal=pbr_micro_normal(i.normal,i.world,i.uv,tex.rgb,0.009);
+  let roughness=pbr_auto_roughness(tex.rgb,2.0);
+  let metalness=pbr_auto_metalness(tex.rgb);
+  let f0=mix(vec3<f32>(0.04),tex.rgb,metalness);
+  let spec=pbr_specular(normal,normalize(camera.grass_eye.xyz-i.world),normalize(camera.sun.xyz),roughness,f0);
+  base+=spec*camera.light.y*0.055;
+ }
+ return vec4<f32>(fogged(base,i.world),1.); }
 @fragment fn fs(i:VOut, @builtin(front_facing) front:bool)->@location(0) vec4<f32> { if sdr_blend_band(i.kind) { discard; } return fs_body(i,front); }
 @fragment fn fs_sdr(i:VOut, @builtin(front_facing) front:bool)->@location(0) vec4<f32> { if !sdr_blend_band(i.kind) { discard; } return fs_body(i,front); }
-"#;
+"#, include_str!("pbr.wgsl"));
 /// Device-lifetime resources shared by map-specific renderer instances. Keeping
 /// these behind an Arc lets an in-process world replacement rebuild its
 /// scene buffers and targets without recompiling the core world pipelines.
@@ -4040,6 +4055,7 @@ impl Renderer {
                     fog_range: [0.; 4],
                     fog_color: [0.; 4],
                     lod: [0., 1., 0., 0.],
+                    pbr: [0.; 4],
                 }),
                 usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             }),
@@ -4065,6 +4081,7 @@ impl Renderer {
                     fog_range: [0.; 4],
                     fog_color: [0.; 4],
                     lod: [0., 1., 0., 0.],
+                    pbr: [0.; 4],
                 }),
                 usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             }),
@@ -4101,6 +4118,7 @@ impl Renderer {
                     fog_range: [0.; 4],
                     fog_color: [0.; 4],
                     lod: [0., 1., 0., 0.],
+                    pbr: [0.; 4],
                 }),
                 usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             }),
@@ -5336,6 +5354,7 @@ impl Renderer {
             elapsed,
             elapsed64,
             logic_delta_ms: camera.logic_delta_ms,
+            pbr_enabled: camera.pbr_enabled,
             direction,
             daylight,
             twilight,
@@ -9639,6 +9658,7 @@ impl Renderer {
                 fog_range: frame.fog_range,
                 fog_color: frame.fog_color,
                 lod: [0., 1., 0., 0.],
+                    pbr: [0.; 4],
             };
             if reflected_stage_slot >= 16 {
                 if !frame_commands.is_empty() {
@@ -9945,6 +9965,7 @@ struct Camera {
     bloom_brightness_fade: f32,
     bloom_opacity_fade: f32,
     client_gamma: bool,
+    pbr_enabled: bool,
     gamma_setting: f32,
     underwater_depth: f32,
     underwater_fog: crate::environment::Fog,
@@ -10001,6 +10022,7 @@ impl Camera {
             bloom_brightness_fade: 0.,
             bloom_opacity_fade: 0.,
             client_gamma: false,
+            pbr_enabled: false,
             gamma_setting: 41.,
             underwater_depth: 0.,
             underwater_fog: Default::default(),
@@ -10950,6 +10972,7 @@ fn receiving_model_frame_with(
     let d = light.material_direction().travel();
     crate::model_draw_gpu::Frame {
         blend_enabled: false,
+        pbr_enabled: camera.pbr_enabled,
         matrix: uniform.matrix,
         lighting: crate::model_material::Lighting {
             environment_ambient: [light.ambient[0], light.ambient[1], light.ambient[2], 1.],
@@ -13436,6 +13459,7 @@ pub fn run(
                     camera.area_grass_lightmaps=settings.area_grass_lightmaps;
                     camera.water_reflections=settings.water_reflections;
                     camera.world_effects=settings.world_effects;
+                    camera.pbr_enabled=settings.pbr_enabled;
                     camera.effect_distance=settings.effect_distance;
                     camera.show_all_effects=settings.show_all_effects;
                     crate::gfx_player::set_shaft_mode(settings.effect_shaft);
@@ -15658,6 +15682,7 @@ pub fn preview(
             bloom_brightness_fade: 0.,
             bloom_opacity_fade: 0.,
             client_gamma: false,
+            pbr_enabled: false,
             gamma_setting: 41.,
             underwater_depth: 0.,
             underwater_fog: Default::default(),
