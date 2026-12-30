@@ -13547,7 +13547,7 @@ pub fn run(
                                             });
                                     }
                                     if menu_page==MenuPage::Modules {
-                                        if renderer.modules.menu_ui(ctx,camera.pos,camera.yaw){menu_page=MenuPage::Main;}
+                                        if renderer.modules.menu_ui(ctx,camera.pos,camera.yaw,camera.direction()){menu_page=MenuPage::Main;}
                                     }
                                     if menu_page==MenuPage::Settings {
                                         egui::Window::new("SETTINGS  |  ◀ ESC / Right-click to go back")
