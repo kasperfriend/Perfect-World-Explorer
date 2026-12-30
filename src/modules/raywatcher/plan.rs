@@ -453,6 +453,10 @@ pub struct Settings {
     pub volumetric_water_interaction: f32,
     /// Wave-crest subsurface scattering glow strength (0.0..=2.0).
     pub volumetric_water_sss: f32,
+    /// Overall brightness multiplier for physical volumetric water.
+    pub volumetric_water_brightness: f32,
+    /// Blueness/tint balance (0 = natural olive-slate river, 1 = balanced, 2 = vivid blue).
+    pub volumetric_water_blue_tint: f32,
 }
 
 /// Convert a camera-light warmness slider value (`-1.0` hot red .. `0.0` white .. `+1.0` cold blue)
@@ -533,6 +537,8 @@ impl Default for Settings {
             volumetric_water_foam: 0.85,
             volumetric_water_interaction: 1.0,
             volumetric_water_sss: 0.9,
+            volumetric_water_brightness: 0.78,
+            volumetric_water_blue_tint: 0.62,
         }
     }
 }
@@ -637,6 +643,14 @@ impl Settings {
         self.volumetric_water_sss = finite_or(self.volumetric_water_sss, 0.9).clamp(
             super::volumetric_water::SSS_RANGE.0,
             super::volumetric_water::SSS_RANGE.1,
+        );
+        self.volumetric_water_brightness = finite_or(self.volumetric_water_brightness, 0.78).clamp(
+            super::volumetric_water::BRIGHTNESS_RANGE.0,
+            super::volumetric_water::BRIGHTNESS_RANGE.1,
+        );
+        self.volumetric_water_blue_tint = finite_or(self.volumetric_water_blue_tint, 0.62).clamp(
+            super::volumetric_water::BLUE_TINT_RANGE.0,
+            super::volumetric_water::BLUE_TINT_RANGE.1,
         );
     }
 

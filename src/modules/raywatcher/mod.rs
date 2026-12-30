@@ -756,6 +756,22 @@ impl Raywatcher {
                 .text("Subsurface crest scattering")
                 .step_by(0.05),
             );
+            ui.add(
+                egui::Slider::new(
+                    &mut settings.volumetric_water_brightness,
+                    volumetric_water::BRIGHTNESS_RANGE.0..=volumetric_water::BRIGHTNESS_RANGE.1,
+                )
+                .text("Water brightness")
+                .step_by(0.02),
+            );
+            ui.add(
+                egui::Slider::new(
+                    &mut settings.volumetric_water_blue_tint,
+                    volumetric_water::BLUE_TINT_RANGE.0..=volumetric_water::BLUE_TINT_RANGE.1,
+                )
+                .text("Water blue tint")
+                .step_by(0.02),
+            );
         });
         ui.heading("Canopy-transmittance volumetric fog");
         ui.checkbox(
@@ -1195,6 +1211,18 @@ impl Raywatcher {
         .expect("writing Raywatcher settings into String is infallible");
         writeln!(
             out,
+            "volumetric_water_brightness={}",
+            self.settings.volumetric_water_brightness
+        )
+        .expect("writing Raywatcher settings into String is infallible");
+        writeln!(
+            out,
+            "volumetric_water_blue_tint={}",
+            self.settings.volumetric_water_blue_tint
+        )
+        .expect("writing Raywatcher settings into String is infallible");
+        writeln!(
+            out,
             "canopy_fog_enabled={}",
             u8::from(self.settings.canopy_fog_enabled)
         )
@@ -1427,6 +1455,12 @@ impl Raywatcher {
         }
         if let Some(v) = get("volumetric_water_sss").and_then(|v| v.parse().ok()) {
             s.volumetric_water_sss = v;
+        }
+        if let Some(v) = get("volumetric_water_brightness").and_then(|v| v.parse().ok()) {
+            s.volumetric_water_brightness = v;
+        }
+        if let Some(v) = get("volumetric_water_blue_tint").and_then(|v| v.parse().ok()) {
+            s.volumetric_water_blue_tint = v;
         }
         if let Some(v) = get("canopy_fog_enabled").and_then(parse_flag) {
             s.canopy_fog_enabled = v;

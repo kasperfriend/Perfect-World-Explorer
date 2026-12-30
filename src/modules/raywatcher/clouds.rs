@@ -1189,24 +1189,25 @@ fn sample_cloud_density(pos: vec3<f32>, eye_xz: vec2<f32>, detail_fade: f32) -> 
     let s = textureSampleLevel(shape_tex, linear_samp, shape_uv, 0.0);
     let shape_fbm = s.g * 0.625 + s.b * 0.25 + s.a * 0.125;
 
-    // Continuous volumetric remap (no hard smoothstep iso-surface cut that causes visible layers!).
-    var base = clamp(remap(s.r, -(1.0 - shape_fbm) * 0.28, 1.0, 0.0, 1.0), 0.0, 1.0);
-    let cov_cut = 1.0 - local_cov * 0.86;
+    // Clean linear density remap with small noise-floor trim (never pow<1, which creates empty outlines/strings!).
+    var base = clamp(remap(s.r, -(1.0 - shape_fbm) * 0.24, 1.0, 0.0, 1.0), 0.0, 1.0);
+    let cov_cut = 1.0 - local_cov * 0.84;
     base = clamp(remap(base, cov_cut, 1.0, 0.0, 1.0), 0.0, 1.0) * h_grad;
-    base = pow(max(base, 0.0), 0.82) * mix(0.76, 1.0, base);
-    if (base <= 0.003) { return 0.0; }
+    base = max(base - 0.032, 0.0) / 0.968;
+    if (base <= 0.004) { return 0.0; }
 
-    // Smoothly distance-faded 3D Worley erosion carves cauliflower edges without a mid-sky seam.
-    if (detail_fade > 0.01 && base > 0.02) {
-        let detail_uv = (pos + shear * 1.2 + vec3<f32>(drift.x * 1.35, time * wind * 1.2, drift.y * 1.35)) * 0.0026;
+    // Carve cauliflower bumps on solid cloud surfaces without hollowing thin outer fringes into strings.
+    if (detail_fade > 0.01 && base > 0.04) {
+        let detail_uv = (pos + shear * 1.2 + vec3<f32>(drift.x * 1.35, time * wind * 1.2, drift.y * 1.35)) * 0.0024;
         let d = textureSampleLevel(detail_tex, linear_samp, detail_uv, 0.0);
         let detail_fbm = d.r * 0.625 + d.g * 0.25 + d.b * 0.125;
         let erode_mod = mix(detail_fbm, 1.0 - detail_fbm, clamp(h * 1.5, 0.0, 1.0));
-        let erode_strength = 0.30 * detail_fade * (1.0 - base * 0.58);
+        let edge_protect = smoothstep(0.06, 0.36, base);
+        let erode_strength = 0.26 * detail_fade * edge_protect * (1.0 - base * 0.45);
         base = clamp(remap(base, erode_mod * erode_strength, 1.0, 0.0, 1.0), 0.0, 1.0);
     }
 
-    return base * u.layer.w * 0.056;
+    return base * u.layer.w * 0.068;
 }
 
 fn light_march(pos: vec3<f32>, sun_dir: vec3<f32>, eye_xz: vec2<f32>, light_steps: u32, jitter: f32) -> f32 {
@@ -1354,13 +1355,13 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         t = sample_t + march_len;
     }
 
-    var alpha = clamp(1.0 - transmittance, 0.0, 1.0);
-    // Smooth volumetric rim lift without stepping thin layers into hard shells.
-    alpha = clamp(pow(alpha, 0.84), 0.0, 1.0);
+    // Physical Beer-Lambert alpha with clean faint-dust trim (eliminates oversized transparent strings).
+    let raw_alpha = clamp(1.0 - transmittance, 0.0, 1.0);
+    var alpha = raw_alpha * smoothstep(0.015, 0.095, raw_alpha);
     let avg_dist = select(enter, weighted_dist / max(weight_sum, 1e-4), weight_sum > 1e-4);
     let horizon_fade = 1.0 - smoothstep(max_dist * 0.68, max_dist * 0.98, avg_dist);
     let elev_fade = smoothstep(0.01, 0.085, ray_dir.y);
-    let premul_scale = select(0.0, alpha / max(1.0 - transmittance, 1e-4), alpha > 1e-4);
+    let premul_scale = select(0.0, alpha / max(raw_alpha, 1e-4), raw_alpha > 1e-4);
     let base_rgb = light_accum * premul_scale;
     let fog_blend = clamp((1.0 - horizon_fade) * 0.55, 0.0, 0.55);
     let rgb = mix(base_rgb, u.fog_color.rgb * alpha, fog_blend) * elev_fade;
