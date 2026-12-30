@@ -687,6 +687,7 @@ impl Preview {
         );
         Frame {
             blend_enabled: false,
+            pbr_enabled: false,
             matrix: matrix.to_cols_array_2d(),
             lighting: Lighting {
                 environment_ambient: [0.6, 0.6, 0.6, 1.],
