@@ -506,7 +506,7 @@ impl Scene {
         {
             return Err("invalid ECWLD block offsets".into());
         }
-        let mut boundaries = std::collections::HashMap::with_capacity(offsets.len());
+        let mut boundaries = ahash::AHashMap::with_capacity(offsets.len());
         for i in 0..count {
             boundaries.insert(
                 order[i],
@@ -704,7 +704,7 @@ impl Scene {
     fn parse_ornaments(&self, bytes: &[u8], source_path: &Path) -> Result<Vec<Ornament>, String> {
         ecbsd_header(bytes)?;
         let map_id = map_id_from_ecbsd_path(source_path);
-        let mut seen = std::collections::HashMap::<u32, u32>::new();
+        let mut seen = ahash::AHashMap::<u32, u32>::new();
         let mut result = Vec::new();
         for block in &self.blocks {
             for reference in &block.ornaments {
@@ -1010,7 +1010,7 @@ mod tests {
             return;
         }
         let scene = Scene::load(path).unwrap();
-        let mut ids = std::collections::HashSet::new();
+        let mut ids = ahash::AHashSet::new();
         let mut modes = [0usize; 3];
         let mut total = 0;
         let mut bad_speed = 0;

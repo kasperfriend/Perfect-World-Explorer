@@ -26,11 +26,8 @@ use crate::{
         Resolution, TextureResolver,
     },
 };
-use std::{
-    collections::{BTreeSet, HashMap, HashSet},
-    path::Path,
-    sync::Arc,
-};
+use ahash::{AHashMap as HashMap, AHashSet as HashSet};
+use std::{collections::BTreeSet, path::Path, sync::Arc};
 pub struct Texture {
     pub width: usize,
     pub height: usize,
@@ -242,13 +239,34 @@ impl TextureCache {
 }
 
 /// Decoded scenery textures shared between map-specific Objects instances.
-const GLOBAL_TEXTURE_CACHE_BUDGET: usize = 192 * 1024 * 1024;
-static GLOBAL_TEXTURE_CACHE: std::sync::OnceLock<std::sync::Mutex<TextureCache>> =
+const CACHE_SHARDS: usize = 16;
+const GLOBAL_TEXTURE_CACHE_BUDGET: usize = 384 * 1024 * 1024;
+const GLOBAL_TEXTURE_SHARD_BUDGET: usize = GLOBAL_TEXTURE_CACHE_BUDGET / CACHE_SHARDS;
+
+#[inline]
+fn cache_shard(key: &str) -> usize {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in key.as_bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    (h as usize) & (CACHE_SHARDS - 1)
+}
+
+static GLOBAL_TEXTURE_CACHE: std::sync::OnceLock<[std::sync::Mutex<TextureCache>; CACHE_SHARDS]> =
     std::sync::OnceLock::new();
 
+fn global_texture_shards() -> &'static [std::sync::Mutex<TextureCache>; CACHE_SHARDS] {
+    GLOBAL_TEXTURE_CACHE.get_or_init(|| {
+        std::array::from_fn(|_| {
+            std::sync::Mutex::new(TextureCache::new(GLOBAL_TEXTURE_SHARD_BUDGET))
+        })
+    })
+}
+
 fn global_texture_get(key: &str) -> Option<Arc<Texture>> {
-    let cache = GLOBAL_TEXTURE_CACHE.get()?;
-    let mut cache = cache
+    let shards = GLOBAL_TEXTURE_CACHE.get()?;
+    let mut cache = shards[cache_shard(key)]
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     cache.begin_batch();
@@ -257,9 +275,8 @@ fn global_texture_get(key: &str) -> Option<Arc<Texture>> {
 }
 
 fn global_texture_insert(key: String, texture: Arc<Texture>) {
-    let cache = GLOBAL_TEXTURE_CACHE
-        .get_or_init(|| std::sync::Mutex::new(TextureCache::new(GLOBAL_TEXTURE_CACHE_BUDGET)));
-    let mut cache = cache
+    let shards = global_texture_shards();
+    let mut cache = shards[cache_shard(&key)]
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     cache.begin_batch();
@@ -277,7 +294,7 @@ pub struct UnresolvedTexture {
 
 /// Process-wide bounded cache of immutable parsed scenery BMDs. A map change
 /// can reuse the same client-wide models without rereading or reparsing them.
-const PARSED_MODEL_CACHE_BUDGET: usize = 256 * 1024 * 1024;
+const PARSED_MODEL_CACHE_BUDGET: usize = 512 * 1024 * 1024;
 struct ParsedModelEntry {
     model: Arc<bmd::Model>,
     bytes: usize,
@@ -289,8 +306,22 @@ struct ParsedModelCache {
     bytes: usize,
     clock: u64,
 }
-static PARSED_MODEL_CACHE: std::sync::OnceLock<std::sync::Mutex<ParsedModelCache>> =
+const PARSED_MODEL_SHARD_BUDGET: usize = PARSED_MODEL_CACHE_BUDGET / CACHE_SHARDS;
+static PARSED_MODEL_CACHE: std::sync::OnceLock<[std::sync::Mutex<ParsedModelCache>; CACHE_SHARDS]> =
     std::sync::OnceLock::new();
+
+fn parsed_model_shards() -> &'static [std::sync::Mutex<ParsedModelCache>; CACHE_SHARDS] {
+    PARSED_MODEL_CACHE.get_or_init(|| {
+        std::array::from_fn(|_| {
+            std::sync::Mutex::new(ParsedModelCache {
+                entries: HashMap::new(),
+                lru: BTreeSet::new(),
+                bytes: 0,
+                clock: 0,
+            })
+        })
+    })
+}
 
 fn model_cache_namespace(path: &Path) -> Option<String> {
     let canonical = path.canonicalize().ok()?;
@@ -379,8 +410,8 @@ fn parsed_model_size(model: &bmd::Model) -> usize {
 }
 
 fn parsed_model_cache_get(key: &str) -> Option<Arc<bmd::Model>> {
-    let cache = PARSED_MODEL_CACHE.get()?;
-    let mut cache = cache
+    let shards = PARSED_MODEL_CACHE.get()?;
+    let mut cache = shards[cache_shard(key)]
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     cache.clock = cache.clock.wrapping_add(1);
@@ -402,21 +433,14 @@ fn parsed_model_cache_insert(key: String, model: Arc<bmd::Model>) {
     if bytes == 0 || bytes > PARSED_MODEL_CACHE_BUDGET {
         return;
     }
-    let cache = PARSED_MODEL_CACHE.get_or_init(|| {
-        std::sync::Mutex::new(ParsedModelCache {
-            entries: HashMap::new(),
-            lru: BTreeSet::new(),
-            bytes: 0,
-            clock: 0,
-        })
-    });
-    let mut cache = cache
+    let shards = parsed_model_shards();
+    let mut cache = shards[cache_shard(&key)]
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     if cache.entries.contains_key(&key) {
         return;
     }
-    while cache.bytes.saturating_add(bytes) > PARSED_MODEL_CACHE_BUDGET {
+    while cache.bytes.saturating_add(bytes) > PARSED_MODEL_SHARD_BUDGET {
         let Some((last_used, oldest)) = cache.lru.iter().next().cloned() else {
             break;
         };
@@ -454,6 +478,10 @@ pub struct Objects {
     /// Scenery archives are optional: an instance map can still show terrain,
     /// water, trees and the models it does have when one package is absent.
     litfile: Option<Arc<SceneryArchive>>,
+    /// Optional `PWECOOK1` sidecar opened beside `litmodels.pck` for lock-free reads.
+    litcook: Option<Arc<crate::cooked_archive::Reader>>,
+    /// Optional `PWECOOK1` sidecar opened beside `building.pck` for lock-free reads.
+    texcook: Option<Arc<crate::cooked_archive::Reader>>,
     texfile: Option<Arc<SceneryArchive>>,
     lit_archive_error: Option<String>,
     tex_archive_error: Option<String>,
@@ -461,7 +489,7 @@ pub struct Objects {
     litmodel_map_id: String,
     litentries: HashMap<String, pck::Entry>,
     litentry_names: Vec<String>,
-    litbasenames: HashMap<String, Vec<String>>,
+    litbasenames: std::collections::HashMap<String, Vec<String>>,
     texentries: HashMap<String, pck::Entry>,
     /// Missing or unparsable BMDs are skipped once and negative-cached, so a
     /// single bad placement cannot abort the whole world or retry every frame.
@@ -493,7 +521,104 @@ pub fn set_model_load_logger(logger: fn(&str, &str)) {
 static UNBOUNDED_TEXTURES: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
-/// Keep every decoded texture resident instead of evicting to the budget.
+/// Path in the app's own cache folder (`<app>/cache/cooked-v1/`) for a cooked
+/// `PWECOOK1` sidecar archive. Never touches or writes inside the game folder.
+pub fn cooked_sidecar_path(pck_path: &Path) -> std::path::PathBuf {
+    let canonical = pck_path
+        .canonicalize()
+        .unwrap_or_else(|_| pck_path.to_path_buf());
+    let text = canonical.to_string_lossy();
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in text.as_bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    let stem = pck_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("archive");
+    crate::app_paths::cache_root()
+        .join("cooked-v1")
+        .join(format!("{stem}-{h:016x}.cook"))
+}
+
+/// Open an optional `PWECOOK1` sidecar archive from the app's own cache folder
+/// (`<app>/cache/cooked-v1/`). Does not write or read derived files from the
+/// game installation directory.
+#[allow(dead_code)]
+pub fn open_cook_sidecar(pck_path: &Path) -> Option<crate::cooked_archive::Reader> {
+    let cook_path = cooked_sidecar_path(pck_path);
+    if !cook_path.is_file() {
+        return None;
+    }
+    crate::cooked_archive::Reader::open(&cook_path).ok()
+}
+
+/// Cook a retail `.pck` archive read-only into `<app>/cache/cooked-v1/`.
+/// Leaves the source game folder completely untouched. Returns immediately if
+/// a valid cooked archive already exists in the cache folder.
+#[allow(dead_code)]
+pub fn cook_pck_to_cache(pck_path: &Path, zstd_level: i32) -> Result<std::path::PathBuf, String> {
+    if !pck_path.is_file() {
+        return Err(format!("archive not found: {}", pck_path.display()));
+    }
+    let out_path = cooked_sidecar_path(pck_path);
+    if out_path.is_file() && crate::cooked_archive::Reader::open(&out_path).is_ok() {
+        return Ok(out_path);
+    }
+    let parent = out_path
+        .parent()
+        .ok_or_else(|| "invalid cooked cache path".to_string())?;
+    std::fs::create_dir_all(parent).map_err(|e| format!("creating {}: {e}", parent.display()))?;
+    let (archive, entries, err) = open_optional_archive(pck_path);
+    let archive = archive
+        .ok_or_else(|| err.unwrap_or_else(|| format!("could not open {}", pck_path.display())))?;
+    let tmp_path = out_path.with_extension("cook.tmp");
+    let mut writer = crate::cooked_archive::Writer::create(&tmp_path, zstd_level)
+        .map_err(|e| format!("creating {}: {e}", tmp_path.display()))?;
+    let parts = archive.parts();
+    let layout = archive.package().layout();
+    for (name, entry) in &entries {
+        if let Ok(data) = pck::read_entries_in(parts, layout, &[entry]) {
+            if let Some(raw) = data.into_iter().next() {
+                if let Err(e) = writer.add_entry(name, &raw) {
+                    let _ = std::fs::remove_file(&tmp_path);
+                    return Err(format!("cooking {name}: {e}"));
+                }
+            }
+        }
+    }
+    writer
+        .finish()
+        .map_err(|e| format!("finalizing {}: {e}", tmp_path.display()))?;
+    std::fs::rename(&tmp_path, &out_path).map_err(|e| {
+        format!(
+            "moving {} -> {}: {e}",
+            tmp_path.display(),
+            out_path.display()
+        )
+    })?;
+    Ok(out_path)
+}
+
+/// Cook `litmodels.pck` and `building.pck` read-only into the app cache folder
+/// (`<app>/cache/cooked-v1/`). Never modifies game files.
+#[allow(dead_code)]
+pub fn cook_client_direct_storage(
+    element_dir: &Path,
+) -> Result<(usize, std::path::PathBuf), String> {
+    let cache_dir = crate::app_paths::cache_root().join("cooked-v1");
+    let mut cooked = 0usize;
+    for name in ["litmodels.pck", "building.pck"] {
+        let path = element_dir.join(name);
+        if path.is_file() {
+            cook_pck_to_cache(&path, 1)?;
+            cooked += 1;
+        }
+    }
+    Ok((cooked, cache_dir))
+}
+
 pub fn set_unbounded_textures(on: bool) {
     UNBOUNDED_TEXTURES.store(on, std::sync::atomic::Ordering::Relaxed);
 }
@@ -710,7 +835,9 @@ fn asset_worker_count(tasks: usize) -> usize {
         .unwrap_or(available.saturating_sub(1).clamp(1, 16));
     #[cfg(windows)]
     let configured = if pck::direct_storage::compiled_in() {
-        configured.min(4)
+        // Persistent cached IDStorageFile* handles and 1024-deep per-thread queues
+        // overlap up to 12 cores without OpenFile/Release contention.
+        configured.min(12)
     } else {
         configured
     };
@@ -752,13 +879,15 @@ impl Objects {
         }
         let lit_path = element.join("litmodels.pck");
         let lit_model_cache_namespace = model_cache_namespace(&lit_path);
-        let lit_stamp = model_cache_namespace(&lit_path);
+        let lit_stamp = lit_model_cache_namespace.clone();
         let building_stamp = model_cache_namespace(&element.join("building.pck"));
         let texture_cache_namespace = (lit_stamp.is_some() || building_stamp.is_some())
             .then(|| format!("lit={lit_stamp:?}|building={building_stamp:?}"));
         let (litfile, litentries, lit_archive_error) = open_optional_archive(&lit_path);
-        let (texfile, texentries, tex_archive_error) =
-            open_optional_archive(&element.join("building.pck"));
+        let litcook = open_cook_sidecar(&lit_path).map(Arc::new);
+        let building_path = element.join("building.pck");
+        let (texfile, texentries, tex_archive_error) = open_optional_archive(&building_path);
+        let texcook = open_cook_sidecar(&building_path).map(Arc::new);
         let lit_archive_entries = litentries.len();
         let litentry_names = litentries.keys().cloned().collect::<Vec<_>>();
         let litbasenames = litmodel_basename_index(&litentry_names);
@@ -793,6 +922,8 @@ impl Objects {
             cache: TextureCache::new(tex_budget_bytes()),
             resolver,
             litfile,
+            litcook,
+            texcook,
             texfile,
             lit_archive_error,
             tex_archive_error,
@@ -823,6 +954,319 @@ impl Objects {
         self.load_ids(&ids)?;
         Ok(ids)
     }
+    /// Fire-and-forget prefetch of the next batch's BMDs on a persistent
+    /// background worker thread so batch transitions never block waiting for I/O.
+    /// Submit a batch of cooked scenery entries directly into DX12 buffers via
+    /// DirectStorage GPU decompression when the DX12 GPU queue is active.
+    #[cfg(windows)]
+    #[allow(dead_code)]
+    pub fn try_read_cooked_batch_to_d3d12(
+        &self,
+        use_building_archive: bool,
+        requests: &[(String, *mut core::ffi::c_void, u64)],
+    ) -> bool {
+        if requests.is_empty() || !crate::pck::direct_storage::gpu_queue_ready() {
+            return false;
+        }
+        let Some(reader) = (if use_building_archive {
+            self.texcook.as_deref()
+        } else {
+            self.litcook.as_deref()
+        }) else {
+            return false;
+        };
+        let mut entries = Vec::with_capacity(requests.len());
+        for (key, resource, dst_offset) in requests {
+            let Some(entry) = reader.find(key) else {
+                return false;
+            };
+            entries.push((entry.clone(), *resource, *dst_offset));
+        }
+        reader.read_batch_to_d3d12(&entries)
+    }
+
+    #[cfg(not(windows))]
+    #[allow(dead_code)]
+    pub fn try_read_cooked_batch_to_d3d12(
+        &self,
+        _use_building_archive: bool,
+        _requests: &[(String, *mut core::ffi::c_void, u64)],
+    ) -> bool {
+        false
+    }
+
+    pub fn queue_prefetch_bmd_batch(&self, ids: &[usize]) {
+        if ids.is_empty() || self.lit_archive_error.is_some() {
+            return;
+        }
+        let (Some(litfile), Some(namespace)) =
+            (self.litfile.as_ref(), self.model_cache_namespace.as_deref())
+        else {
+            return;
+        };
+        let mut to_load: Vec<(String, pck::Entry)> = Vec::new();
+        let mut seen = HashSet::new();
+        let mut key_buf = String::with_capacity(namespace.len() + 96);
+        for &i in ids {
+            let Some(name) = self.model_names.get(i) else {
+                continue;
+            };
+            if self.unavailable_models.contains(name)
+                || self.models.contains_key(name)
+                || !seen.insert(name.clone())
+            {
+                continue;
+            }
+            key_buf.clear();
+            key_buf.push_str(namespace);
+            key_buf.push('|');
+            key_buf.push_str(name);
+            if parsed_model_cache_get(&key_buf).is_some() {
+                continue;
+            }
+            if let Ok(entry_key) = litmodel_entry_key(
+                name,
+                &self.litmodel_map_id,
+                &self.litentry_names,
+                &self.litbasenames,
+            ) {
+                if let Some(entry) = self.litentries.get(&entry_key) {
+                    to_load.push((name.clone(), entry.clone()));
+                }
+            }
+        }
+        if to_load.is_empty() {
+            return;
+        }
+        static TX: std::sync::OnceLock<
+            Option<
+                std::sync::mpsc::SyncSender<(
+                    Arc<SceneryArchive>,
+                    String,
+                    Vec<(String, pck::Entry)>,
+                )>,
+            >,
+        > = std::sync::OnceLock::new();
+        let tx = TX
+            .get_or_init(|| {
+                let (tx, rx) = std::sync::mpsc::sync_channel::<(
+                    Arc<SceneryArchive>,
+                    String,
+                    Vec<(String, pck::Entry)>,
+                )>(8);
+                let spawned = std::thread::Builder::new()
+                    .name("bmd-prefetch-worker".into())
+                    .spawn(move || {
+                        for (archive, ns, items) in rx {
+                            let parts = archive.parts();
+                            let layout = archive.package().layout();
+                            let mut kb = String::with_capacity(ns.len() + 96);
+                            crate::pck::with_serial_inflate(|| {
+                                for chunk in items.chunks(64) {
+                                    let entries: Vec<&pck::Entry> =
+                                        chunk.iter().map(|(_, e)| e).collect();
+                                    if let Ok(data_list) =
+                                        pck::read_entries_in(parts, layout, &entries)
+                                    {
+                                        for ((name, _), data) in chunk.iter().zip(data_list) {
+                                            kb.clear();
+                                            kb.push_str(&ns);
+                                            kb.push('|');
+                                            kb.push_str(name);
+                                            if parsed_model_cache_get(&kb).is_some() {
+                                                continue;
+                                            }
+                                            if let Ok(model) = bmd::Model::parse(&data) {
+                                                let model = Arc::new(model);
+                                                crate::asset_disk_cache::store_model_async(
+                                                    kb.clone(),
+                                                    (*model).clone(),
+                                                );
+                                                parsed_model_cache_insert(kb.clone(), model);
+                                            }
+                                        }
+                                    }
+                                }
+                            });
+                        }
+                    });
+                spawned.ok().map(|_| tx)
+            })
+            .as_ref();
+        if let Some(tx) = tx {
+            let _ = tx.try_send((Arc::clone(litfile), namespace.to_string(), to_load));
+        }
+    }
+    /// Read-only prefetch of the next batch's BMDs into the shared in-memory
+    /// and persistent disk caches so the next `load_ids` call hits warm memory.
+    pub fn prefetch_bmd_batch(&self, ids: &[usize]) {
+        let (Some(litfile), Some(namespace)) =
+            (self.litfile.as_ref(), self.model_cache_namespace.as_deref())
+        else {
+            return;
+        };
+        if self.lit_archive_error.is_some() {
+            return;
+        }
+        let mut to_load: Vec<(String, pck::Entry)> = Vec::new();
+        let mut seen = HashSet::new();
+        let mut key_buf = String::with_capacity(namespace.len() + 96);
+        let mut prefetched_tex_refs: Vec<String> = Vec::new();
+        let mut seen_tex_refs = HashSet::new();
+        for &i in ids {
+            let Some(name) = self.model_names.get(i) else {
+                continue;
+            };
+            if self.unavailable_models.contains(name)
+                || self.models.contains_key(name)
+                || !seen.insert(name.clone())
+            {
+                continue;
+            }
+            key_buf.clear();
+            key_buf.push_str(namespace);
+            key_buf.push('|');
+            key_buf.push_str(name);
+            if let Some(cached) = parsed_model_cache_get(&key_buf) {
+                for mesh in &cached.meshes {
+                    if seen_tex_refs.insert(mesh.texture.clone()) {
+                        prefetched_tex_refs.push(mesh.texture.clone());
+                    }
+                }
+                continue;
+            }
+            if let Some(disk_model) = crate::asset_disk_cache::load_model(&key_buf) {
+                for mesh in &disk_model.meshes {
+                    if seen_tex_refs.insert(mesh.texture.clone()) {
+                        prefetched_tex_refs.push(mesh.texture.clone());
+                    }
+                }
+                parsed_model_cache_insert(key_buf.clone(), Arc::new(disk_model));
+                continue;
+            }
+            let Ok(entry_key) = litmodel_entry_key(
+                name,
+                &self.litmodel_map_id,
+                &self.litentry_names,
+                &self.litbasenames,
+            ) else {
+                continue;
+            };
+            if let Some(entry) = self.litentries.get(&entry_key) {
+                to_load.push((name.clone(), entry.clone()));
+            }
+        }
+        if to_load.is_empty() {
+            return;
+        }
+        let parts = litfile.parts();
+        let layout = litfile.package().layout();
+        crate::pck::with_serial_inflate(|| {
+            for batch in to_load.chunks(64) {
+                let entries: Vec<&pck::Entry> = batch.iter().map(|(_, entry)| entry).collect();
+                if let Ok(data_list) = pck::read_entries_in(parts, layout, &entries) {
+                    for ((name, _), data) in batch.iter().zip(data_list) {
+                        if let Ok(model) = bmd::Model::parse(&data) {
+                            for mesh in &model.meshes {
+                                if seen_tex_refs.insert(mesh.texture.clone()) {
+                                    prefetched_tex_refs.push(mesh.texture.clone());
+                                }
+                            }
+                            key_buf.clear();
+                            key_buf.push_str(namespace);
+                            key_buf.push('|');
+                            key_buf.push_str(name);
+                            let model = Arc::new(model);
+                            crate::asset_disk_cache::store_model_async(
+                                key_buf.clone(),
+                                (*model).clone(),
+                            );
+                            parsed_model_cache_insert(key_buf.clone(), model);
+                        }
+                    }
+                }
+            }
+        });
+        if !prefetched_tex_refs.is_empty() {
+            let mut lit_tex: Vec<(String, pck::Entry)> = Vec::new();
+            let mut bld_tex: Vec<(String, pck::Entry)> = Vec::new();
+            let mut queued = HashSet::new();
+            let mut gk_buf = String::with_capacity(namespace.len() + 96);
+            for raw in prefetched_tex_refs {
+                let norm = normalize(&raw);
+                if norm.is_empty() || !queued.insert(norm.clone()) {
+                    continue;
+                }
+                gk_buf.clear();
+                gk_buf.push_str(namespace);
+                gk_buf.push('|');
+                gk_buf.push_str(&norm);
+                if global_texture_get(&gk_buf).is_some() {
+                    continue;
+                }
+                if let Some(entry) = self.litentries.get(&norm) {
+                    lit_tex.push((norm, entry.clone()));
+                } else if let Some(entry) = self.texentries.get(&norm) {
+                    bld_tex.push((norm, entry.clone()));
+                }
+            }
+            let decode_and_cache = |mount: usize, items: Vec<(String, pck::Entry)>| {
+                if items.is_empty() {
+                    return;
+                }
+                let archive = if mount == 0 {
+                    self.litfile.as_ref()
+                } else {
+                    self.texfile.as_ref()
+                };
+                let Some(archive) = archive else {
+                    return;
+                };
+                let parts = archive.parts();
+                let layout = archive.package().layout();
+                let mut local_gk = String::with_capacity(namespace.len() + 96);
+                crate::pck::with_serial_inflate(|| {
+                    for chunk in items.chunks(64) {
+                        let entries: Vec<&pck::Entry> = chunk.iter().map(|(_, e)| e).collect();
+                        if let Ok(bytes) = pck::read_entries_in(parts, layout, &entries) {
+                            for ((key, _), data) in chunk.iter().zip(bytes) {
+                                if let Ok(tex) = decode_texture_bytes(key, &data) {
+                                    let tex = Arc::new(tex);
+                                    local_gk.clear();
+                                    local_gk.push_str(namespace);
+                                    local_gk.push('|');
+                                    local_gk.push_str(key);
+                                    crate::asset_disk_cache::store_texture_async(
+                                        local_gk.clone(),
+                                        crate::asset_disk_cache::CachedTexture {
+                                            width: tex.width as u32,
+                                            height: tex.height as u32,
+                                            mip_count: 1,
+                                            format:
+                                                crate::asset_disk_cache::TexturePayloadFormat::Rgba8,
+                                            bytes: tex.rgba.clone(),
+                                        },
+                                    );
+                                    global_texture_insert(local_gk.clone(), tex);
+                                }
+                            }
+                        }
+                    }
+                });
+            };
+            if !lit_tex.is_empty() && !bld_tex.is_empty() {
+                std::thread::scope(|ts| {
+                    let h = ts.spawn(|| decode_and_cache(1, bld_tex));
+                    decode_and_cache(0, lit_tex);
+                    let _ = h.join();
+                });
+            } else {
+                decode_and_cache(0, lit_tex);
+                decode_and_cache(1, bld_tex);
+            }
+        }
+    }
+
     /// Loads a small explicit batch for the independent world preload worker.
     pub fn load_ids(&mut self, ids: &[usize]) -> Result<(), String> {
         let mut active = HashSet::with_capacity(ids.len());
@@ -887,14 +1331,23 @@ impl Objects {
         // any archive reads. The cache key includes all split-package part stamps
         // and the exact entry extent, so patched clients cannot receive stale data.
         if let Some(namespace) = self.model_cache_namespace.as_deref() {
+            let mut key_buf = String::with_capacity(namespace.len() + 96);
             missing_models.retain(|(_, name, _entry)| {
-                let key = format!("{namespace}|{name}");
-                if let Some(model) = parsed_model_cache_get(&key) {
+                key_buf.clear();
+                key_buf.push_str(namespace);
+                key_buf.push('|');
+                key_buf.push_str(name);
+                if let Some(model) = parsed_model_cache_get(&key_buf) {
                     self.models.insert(name.clone(), model);
-                    false
-                } else {
-                    true
+                    return false;
                 }
+                if let Some(disk_model) = crate::asset_disk_cache::load_model(&key_buf) {
+                    let model = Arc::new(disk_model);
+                    parsed_model_cache_insert(key_buf.clone(), Arc::clone(&model));
+                    self.models.insert(name.clone(), model);
+                    return false;
+                }
+                true
             });
         }
         if !missing_models.is_empty() {
@@ -914,6 +1367,7 @@ impl Objects {
                 // the reads are positioned, so the threads do not interfere.
                 let parts = litfile.parts();
                 let layout = litfile.package().layout();
+                let litcook = self.litcook.as_deref();
                 std::thread::scope(|s| {
                     let handles: Vec<_> = missing_models
                         .chunks(chunk_size)
@@ -926,7 +1380,36 @@ impl Objects {
                             s.spawn(move || {
                                 crate::pck::with_serial_inflate(|| {
                                     let mut out = Vec::with_capacity(chunk.len());
-                                    for batch in chunk.chunks(16) {
+                                    for batch in chunk.chunks(64) {
+                                        let mut pck_needed: Vec<(usize, String, pck::Entry)> =
+                                            Vec::new();
+                                        if let Some(reader) = litcook.as_ref() {
+                                            for (index, name, entry) in batch {
+                                                if let Some(ce) = reader.find(name) {
+                                                    if let Ok(data) =
+                                                        reader.read_entry_positional(ce)
+                                                    {
+                                                        let result = bmd::Model::parse(&data)
+                                                            .map_err(|error| {
+                                                                format!("{name}: {error}")
+                                                            });
+                                                        out.push((*index, name.clone(), result));
+                                                        continue;
+                                                    }
+                                                }
+                                                pck_needed.push((
+                                                    *index,
+                                                    name.clone(),
+                                                    entry.clone(),
+                                                ));
+                                            }
+                                        } else {
+                                            pck_needed.extend(batch.iter().cloned());
+                                        }
+                                        if pck_needed.is_empty() {
+                                            continue;
+                                        }
+                                        let batch = pck_needed.as_slice();
                                         let entries: Vec<&pck::Entry> =
                                             batch.iter().map(|(_, _, entry)| entry).collect();
                                         match pck::read_entries_in(parts, layout, &entries) {
@@ -970,6 +1453,10 @@ impl Objects {
                             let model = Arc::new(model);
                             if let Some(namespace) = self.model_cache_namespace.as_deref() {
                                 let key = format!("{namespace}|{name}");
+                                crate::asset_disk_cache::store_model_async(
+                                    key.clone(),
+                                    (*model).clone(),
+                                );
                                 parsed_model_cache_insert(key, Arc::clone(&model));
                             }
                             self.models.insert(name, model);
@@ -1075,6 +1562,8 @@ impl Objects {
                 let tex_layout = self.texfile.as_ref().map(|file| file.package().layout());
                 let lit_available = lit_parts.is_some();
                 let tex_available = tex_parts.is_some();
+                let litcook = self.litcook.as_deref();
+                let texcook = self.texcook.as_deref();
                 std::thread::scope(|s| {
                     let handles: Vec<_> = jobs
                         .chunks(chunk_size)
@@ -1082,7 +1571,7 @@ impl Objects {
                             s.spawn(move || {
                                 crate::pck::with_serial_inflate(|| {
                                     let mut out = Vec::with_capacity(chunk.len());
-                                    for jobs_batch in chunk.chunks(16) {
+                                    for jobs_batch in chunk.chunks(64) {
                                         let mut lit_jobs: Vec<(String, pck::Entry)> = Vec::new();
                                         let mut tex_jobs: Vec<(String, pck::Entry)> = Vec::new();
                                         for job in jobs_batch {
@@ -1112,11 +1601,12 @@ impl Objects {
                                                 }
                                             }
                                         }
-                                        for (mount, archive_jobs) in
-                                            [(0usize, lit_jobs), (1usize, tex_jobs)]
-                                        {
+                                        let decode_mount = |mount: usize,
+                                                            archive_jobs: Vec<(String, pck::Entry)>|
+                                         -> Vec<(String, Result<Texture, String>)> {
+                                            let mut mount_out = Vec::with_capacity(archive_jobs.len());
                                             if archive_jobs.is_empty() {
-                                                continue;
+                                                return mount_out;
                                             }
                                             let (parts, layout) = if mount == 0 {
                                                 (lit_parts.as_ref(), lit_layout.as_ref())
@@ -1131,15 +1621,39 @@ impl Objects {
                                                     "building.pck"
                                                 };
                                                 for (key, _) in archive_jobs {
-                                                    out.push((
+                                                    mount_out.push((
                                                         key,
                                                         Err(format!(
                                                             "scenery archive {archive} layout missing"
                                                         )),
                                                     ));
                                                 }
-                                                continue;
+                                                return mount_out;
                                             };
+                                            let cook = if mount == 0 { litcook } else { texcook };
+                                            let archive_jobs = if let Some(reader) = cook {
+                                                let mut remaining = Vec::new();
+                                                for (key, entry) in archive_jobs {
+                                                    if let Some(ce) = reader.find(&key) {
+                                                        if let Ok(data) =
+                                                            reader.read_entry_positional(ce)
+                                                        {
+                                                            mount_out.push((
+                                                                key.clone(),
+                                                                decode_texture_bytes(&key, &data),
+                                                            ));
+                                                            continue;
+                                                        }
+                                                    }
+                                                    remaining.push((key, entry));
+                                                }
+                                                remaining
+                                            } else {
+                                                archive_jobs
+                                            };
+                                            if archive_jobs.is_empty() {
+                                                return mount_out;
+                                            }
                                             let read = {
                                                 let entries: Vec<&pck::Entry> = archive_jobs
                                                     .iter()
@@ -1152,7 +1666,7 @@ impl Objects {
                                                     for ((key, _), data) in
                                                         archive_jobs.into_iter().zip(bytes)
                                                     {
-                                                        out.push((
+                                                        mount_out.push((
                                                             key.clone(),
                                                             decode_texture_bytes(&key, &data),
                                                         ));
@@ -1161,7 +1675,7 @@ impl Objects {
                                                 Err(error) => {
                                                     let error = error.to_string();
                                                     for (key, _) in archive_jobs {
-                                                        out.push((
+                                                        mount_out.push((
                                                             key,
                                                             Err(format!(
                                                                 "archive read failed: {error}"
@@ -1170,7 +1684,11 @@ impl Objects {
                                                     }
                                                 }
                                             }
-                                        }
+                                            mount_out
+                                        };
+                                        // Avoid nested thread spawning inside outer scenery workers.
+                                        out.extend(decode_mount(0, lit_jobs));
+                                        out.extend(decode_mount(1, tex_jobs));
                                         for job in jobs_batch {
                                             if let ResolvedJob::Disk { key, path } = job {
                                                 let result = std::fs::read(path)
@@ -1202,6 +1720,17 @@ impl Objects {
                         Ok(texture) => {
                             let texture = Arc::new(texture);
                             if let Some(global_key) = self.global_texture_key(&key) {
+                                crate::asset_disk_cache::store_texture_async(
+                                    global_key.clone(),
+                                    crate::asset_disk_cache::CachedTexture {
+                                        width: texture.width as u32,
+                                        height: texture.height as u32,
+                                        mip_count: 1,
+                                        format:
+                                            crate::asset_disk_cache::TexturePayloadFormat::Rgba8,
+                                        bytes: texture.rgba.clone(),
+                                    },
+                                );
                                 global_texture_insert(global_key, Arc::clone(&texture));
                             }
                             self.cache.store_shared(key, texture);
@@ -1251,6 +1780,23 @@ impl Objects {
             if let Some(global_key) = self.global_texture_key(&key) {
                 if let Some(texture) = global_texture_get(&global_key) {
                     self.cache.store_shared(key.clone(), texture);
+                } else if let Some(cached) = crate::asset_disk_cache::load_texture(&global_key) {
+                    if matches!(
+                        cached.format,
+                        crate::asset_disk_cache::TexturePayloadFormat::Rgba8
+                    ) && cached.bytes.len()
+                        == (cached.width as usize)
+                            .saturating_mul(cached.height as usize)
+                            .saturating_mul(4)
+                    {
+                        let tex = Arc::new(Texture {
+                            width: cached.width as usize,
+                            height: cached.height as usize,
+                            rgba: cached.bytes,
+                        });
+                        global_texture_insert(global_key, Arc::clone(&tex));
+                        self.cache.store_shared(key.clone(), tex);
+                    }
                 }
             }
         }
@@ -1440,7 +1986,7 @@ impl Objects {
     pub fn model_census(&self) -> (usize, usize, Vec<String>) {
         let mut available = 0usize;
         let mut unavailable = 0usize;
-        let mut seen = std::collections::HashSet::new();
+        let mut seen = HashSet::new();
         for ornament in self.ornaments.iter() {
             let name = litmodel_key(&ornament.path);
             if seen.contains(&name) {
@@ -1596,6 +2142,23 @@ mod container_tests {
 }
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn cooked_sidecar_path_lives_in_app_cache_and_not_game_dir() {
+        let game_dir = std::path::Path::new("game_client_never_write");
+        let pck = game_dir.join("litmodels.pck");
+        let sidecar = cooked_sidecar_path(&pck);
+        assert!(
+            sidecar.starts_with(crate::app_paths::cache_root().join("cooked-v1")),
+            "cooked sidecar must live under app cache/cooked-v1, got {}",
+            sidecar.display()
+        );
+        assert!(
+            !sidecar.starts_with(game_dir),
+            "cooked sidecar must never be written inside the game folder"
+        );
+        assert_eq!(sidecar.extension().and_then(|e| e.to_str()), Some("cook"));
+    }
+
     use super::*;
     const MASK: u32 = 0xa8937462;
     const CHECK: u32 = 0x59374231;

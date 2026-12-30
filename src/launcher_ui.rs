@@ -177,6 +177,7 @@ struct State {
     ready: bool,
     known: bool,
     low_memory: bool,
+    cook_directstorage: bool,
     run_diagnostics: bool,
     hover: u8,
     focus: u8,
@@ -251,6 +252,31 @@ fn toggle_low_memory(state: &mut State) -> Result<(), String> {
     Ok(())
 }
 
+fn cook_ds_settings_file() -> Option<PathBuf> {
+    Some(crate::app_paths::settings_file("cook-directstorage"))
+}
+
+fn load_cook_directstorage() -> Option<bool> {
+    let path = cook_ds_settings_file()?;
+    let raw = fs::read(&path).ok()?;
+    decode(&raw)
+}
+
+fn save_cook_directstorage(value: bool) -> Result<(), String> {
+    let file = cook_ds_settings_file().ok_or("application settings path is unavailable")?;
+    fs::create_dir_all(file.parent().ok_or("Invalid settings path")?)
+        .map_err(|e| format!("Unable to save the DirectStorage cook setting: {e}"))?;
+    fs::write(file, encode(value))
+        .map_err(|e| format!("Unable to save the DirectStorage cook setting: {e}"))
+}
+
+fn toggle_cook_directstorage(state: &mut State) -> Result<(), String> {
+    let next = !state.cook_directstorage;
+    save_cook_directstorage(next)?;
+    state.cook_directstorage = next;
+    Ok(())
+}
+
 static STATE: OnceLock<Mutex<State>> = OnceLock::new();
 fn state() -> &'static Mutex<State> {
     STATE.get_or_init(|| Mutex::new(State::default()))
@@ -293,6 +319,7 @@ fn restore_state() {
             status: "No client selected".into(),
             focus: 1,
             low_memory: load_low_memory().unwrap_or(false),
+            cook_directstorage: load_cook_directstorage().unwrap_or(false),
             ..Default::default()
         };
     }
@@ -433,6 +460,22 @@ mod tests {
 pub fn low_memory() -> bool {
     state().lock().map(|s| s.low_memory).unwrap_or(false)
 }
+pub fn cook_directstorage() -> bool {
+    state()
+        .lock()
+        .map(|s| s.cook_directstorage)
+        .unwrap_or(false)
+}
+/// Clear the one-time DirectStorage cook toggle after a successful cook so
+/// future launches automatically reuse the cooked app cache without re-cooking.
+pub fn clear_cook_directstorage() {
+    if let Ok(mut s) = state().lock() {
+        s.cook_directstorage = false;
+    }
+    if let Err(e) = save_cook_directstorage(false) {
+        eprintln!("[Settings] clearing cook-directstorage toggle failed: {e}");
+    }
+}
 pub fn run_diagnostics() -> bool {
     state().lock().map(|s| s.run_diagnostics).unwrap_or(false)
 }
@@ -441,8 +484,10 @@ fn hit(x: i32, y: i32, ready: bool) -> u8 {
         1
     } else if ready && (298..450).contains(&x) && (362..410).contains(&y) {
         2
-    } else if (54..420).contains(&x) && (444..470).contains(&y) {
+    } else if (54..285).contains(&x) && (444..470).contains(&y) {
         3
+    } else if (298..480).contains(&x) && (444..470).contains(&y) {
+        5
     } else if (54..460).contains(&x) && (472..498).contains(&y) {
         4
     } else {
@@ -483,6 +528,14 @@ pub fn click(hwnd: Handle, x: i32, y: i32) -> usize {
                     InvalidateRect(hwnd, std::ptr::null(), 0);
                 }
             }
+            5 => {
+                if let Err(e) = toggle_cook_directstorage(&mut s) {
+                    s.status = e;
+                }
+                unsafe {
+                    InvalidateRect(hwnd, std::ptr::null(), 0);
+                }
+            }
             _ => {}
         }
     }
@@ -501,7 +554,8 @@ pub fn key(hwnd: Handle, k: usize) -> usize {
                         }
                     }
                     2 => 3,
-                    3 => 4,
+                    3 => 5,
+                    5 => 4,
                     _ => 1,
                 };
                 unsafe {
@@ -521,6 +575,14 @@ pub fn key(hwnd: Handle, k: usize) -> usize {
                 }
                 4 => {
                     s.run_diagnostics = !s.run_diagnostics;
+                    unsafe {
+                        InvalidateRect(hwnd, std::ptr::null(), 0);
+                    }
+                }
+                5 => {
+                    if let Err(e) = toggle_cook_directstorage(&mut s) {
+                        s.status = e;
+                    }
                     unsafe {
                         InvalidateRect(hwnd, std::ptr::null(), 0);
                     }
@@ -806,6 +868,24 @@ pub unsafe fn paint(hwnd: Handle) {
             400,
             rgb(183, 206, 207),
         );
+        rect(dc, 298, 448, 16, 16, rgb(112, 166, 165));
+        rect(dc, 299, 449, 14, 14, rgb(12, 39, 46));
+        if s.cook_directstorage {
+            text(dc, 300, 445, "✓", 14, 700, rgb(140, 224, 201));
+        }
+        text(
+            dc,
+            322,
+            446,
+            "Cook DirectStorage",
+            13,
+            400,
+            if s.hover == 5 || s.focus == 5 {
+                rgb(224, 243, 239)
+            } else {
+                rgb(183, 206, 207)
+            },
+        );
         rect(dc, 54, 476, 16, 16, rgb(112, 166, 165));
         rect(dc, 55, 477, 14, 14, rgb(12, 39, 46));
         if s.run_diagnostics {
@@ -851,6 +931,46 @@ pub unsafe fn paint(hwnd: Handle) {
             600,
             rgb(202, 225, 221),
         );
+        if s.hover == 5 {
+            rect(dc, 298, 366, 462, 76, rgb(92, 151, 148));
+            rect(dc, 299, 367, 460, 74, rgb(10, 26, 32));
+            text(
+                dc,
+                310,
+                374,
+                "Cook DirectStorage (one-time, app cache only)",
+                12,
+                650,
+                rgb(140, 224, 201),
+            );
+            text(
+                dc,
+                310,
+                392,
+                "Pre-packs litmodels.pck & building.pck into cache/cooked-v1/ for",
+                11,
+                400,
+                rgb(198, 220, 220),
+            );
+            text(
+                dc,
+                310,
+                407,
+                "faster DirectStorage reads. Never modifies your game files.",
+                11,
+                400,
+                rgb(198, 220, 220),
+            );
+            text(
+                dc,
+                310,
+                422,
+                "Auto-unticks when done; future launches use the cache automatically.",
+                11,
+                400,
+                rgb(160, 204, 198),
+            );
+        }
     }
     EndPaint(hwnd, &ps);
 }
