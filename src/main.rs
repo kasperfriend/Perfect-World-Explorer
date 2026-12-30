@@ -147,6 +147,8 @@ mod navigation;
 mod objects;
 mod pck;
 mod perf_timing;
+#[allow(dead_code)]
+mod pbr;
 mod post_gpu;
 #[cfg(test)]
 mod post_reference;
