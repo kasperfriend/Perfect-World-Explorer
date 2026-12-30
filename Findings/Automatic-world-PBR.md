@@ -1,0 +1,36 @@
+# Automatic world PBR
+
+## Art-direction target
+
+Perfect World is a stylised, hand-authored MMO world rather than a physically scanned environment. Its look depends on painted diffuse maps, vertex colours, day/night terrain lightmaps, atmosphere, billboard foliage, low-poly silhouettes and emissive/translucent scenery. A blanket metallic/roughness conversion would make grey rock look like chrome, turn painted leaves into plastic, double-light the terrain and damage the original colour palette.
+
+This feature therefore targets **material depth, not wholesale relighting**. It is opt-in and the disabled path preserves the legacy shader response.
+
+## What can be inferred automatically
+
+Most world assets do not ship modern ORM, metallic/roughness or normal maps. A diffuse texture alone cannot reveal physically accurate material properties. The fallback is intentionally conservative:
+
+1. Geometry normals remain authoritative. A very low-strength, screen-space relief term is derived from filtered diffuse luminance with UV/world derivatives. It is a soft detail cue, not a claim that every painted pixel is real height.
+2. Opaque diffuse-only world materials default to dielectric. A narrow yellow/brass hue cue is allowed to raise F0 slightly; neutral grey is never treated as metal because stone, ash and painted surfaces are common.
+3. Roughness is assigned by renderer-owned surface family: terrain is very rough, foliage almost fully rough, and ordinary architecture/scenery receives a broad highlight.
+4. Existing skinned-model material power/specular constants provide stronger smoothness evidence. Their native Blinn highlight is replaced with a GGX lobe only with PBR enabled and only on ordinary opaque materials. Face shaders retain their dedicated native highlight/gloss behavior.
+5. A shared Cook–Torrance/GGX implementation supplies the normal distribution, Schlick-Smith geometry and Schlick Fresnel terms.
+
+## Material-family behaviour
+
+- **Layered terrain:** preserve authored day/night lightmaps, texture masks and baked shadows. Add only a low-energy sun reflection; never apply another diffuse/sun term on top of the lightmap.
+- **Opaque scenery and BMD:** retain native albedo and vertex/baked colour. Add restrained specular after the existing diffuse result; skip alpha-blended material bands.
+- **Trees and foliage:** preserve cutout thresholds, wind, LOD dither and regional lighting. Use extremely rough material response and very low specular; no coating that makes leaves plastic.
+- **Grass:** uses the central world shader and inherits the same setting while retaining alpha, wind and area lightmap logic.
+- **Skinned/rigid models:** reuse authored material power and specular values for GGX. Keep special face/skin/eye shaders on their recovered native path.
+- **Water, particles, ribbons, decals and emissive effects:** remain on purpose-built shaders. They are not generic opaque diffuse materials.
+
+The setting is packed into the shared world frame uniform so main, mirror and refraction views always agree.
+
+## Performance and fallback
+
+The toggle defaults off. When enabled, the extra work is local to opaque material fragments: a few dot products/powers, GGX terms and derivatives for the subtle relief cue. It does not generate or store full-world texture maps, duplicate texture atlases, require new assets or allocate a screen-space PBR buffer. Existing resolution, antialiasing and upscaling settings remain independent.
+
+## Future accuracy work
+
+The next meaningful accuracy step is a persistent material sidecar built during asset census: verified per-texture semantic labels, explicit roughness/metalness/height confidence, and optional offline normal maps. Original model/skin/shader metadata should always outrank colour heuristics. The current path is an adaptive fallback for the existing diffuse-only world corpus, not a substitute for authored PBR maps.
