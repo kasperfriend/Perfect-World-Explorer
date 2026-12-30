@@ -1203,9 +1203,10 @@ const PI: f32 = 3.14159265;
 const EARTH_RADIUS: f32 = 22000.0;
 
 fn ign(pixel: vec2<f32>, frame: f32) -> f32 {
-    // Golden-ratio temporal phase lets reprojection dissolve march slices into smooth volume.
+    // Spatiotemporal blue-noise-like R2 + golden-ratio phase for rapid temporal convergence.
+    let r2 = fract(0.754877666 * pixel.x + 0.569840291 * pixel.y);
     let base = fract(52.9829189 * fract(0.06711056 * pixel.x + 0.00583715 * pixel.y));
-    return fract(base + frame * 0.61803398875);
+    return fract(mix(base, r2, 0.45) + frame * 0.61803398875);
 }
 
 fn hg(cos_t: f32, g: f32) -> f32 {
@@ -1346,6 +1347,14 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let ch = u.extents.w;
     if (gid.x >= cw || gid.y >= ch) { return; }
 
+    // 2x2 checkerboard raymarching: march 1 of 4 quad pixels per frame when history is valid (~75% faster).
+    let quad_idx = (gid.x & 1u) + ((gid.y & 1u) << 1u);
+    let active_idx = u.config.z & 3u;
+    if (u.config.w != 0u && quad_idx != active_idx) {
+        textureStore(out_raw, vec2<i32>(gid.xy), vec4<f32>(0.0, 0.0, 0.0, -1.0));
+        return;
+    }
+
     let uv = (vec2<f32>(gid.xy) + vec2<f32>(0.5)) / vec2<f32>(f32(cw), f32(ch));
     let full_dim = vec2<i32>(textureDimensions(scene_depth));
     let full_px = clamp(vec2<i32>(uv * vec2<f32>(full_dim)), vec2<i32>(0), full_dim - vec2<i32>(1));
@@ -1458,22 +1467,36 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             if (ta > 0.0 && ta < 9000.0) {
                 od_sun += sample_alto_density(pos + sun_dir * ta, eye.xz) * 260.0;
             }
+            // Long-range cloud-to-cloud shadow across macro weather grid at low sun angles.
+            let far_xz = pos.xz + sun_dir.xz * 1550.0;
+            let far_drift = vec2<f32>(u.anim.x * u.anim.y * 8.0, u.anim.x * u.anim.y * 3.5);
+            let far_cov = textureSampleLevel(weather_tex, linear_samp, (far_xz + far_drift) * 0.00014, 0.0).r;
+            let low_sun_w = 1.0 - smoothstep(0.08, 0.42, sun_dir.y);
+            od_sun += smoothstep(0.42, 0.85, far_cov) * low_sun_w * 0.65;
         }
 
         // Short-range sun-offset bump tap sharpens sunlit cauliflower lobe rims vs tucked blue crevices.
         let bump_d = sample_cloud_density(pos + sun_dir * 28.0, eye.xz, detail_fade * 0.5);
         let bump_relief = clamp(1.0 + (density - bump_d) * 5.2, 0.72, 1.34);
 
-        // Multi-scattering energy (bright sunlit ridges + crisp internal self-shadowing + golden-hour silver lining).
+        // 4-octave Frostbite/Nubis-2 energy-conserving multi-scattering for luminous white cumulus cores.
         let beer0 = exp(-od_sun * 0.92);
         let powder = 1.0 - exp(-2.2 * od_sun);
         let golden_rim = pow(max(cos_t, 0.0), 10.0) * (1.0 - smoothstep(0.08, 0.45, sun_elev)) * 0.55;
-        let rim = mix(0.65, 1.38, powder) * mix(0.85, 1.25, h) + golden_rim;
-        let beer1 = exp(-od_sun * 0.32);
-        let beer2 = exp(-od_sun * 0.11);
-        let scatter = (beer0 * phase * rim * bump_relief * 1.18)
-            + (beer1 * mix(0.32, phase, 0.42) * 0.48)
-            + (beer2 * 0.14 * h);
+        let rim = mix(0.68, 1.42, powder) * mix(0.86, 1.26, h) + golden_rim;
+        var scatter = 0.0;
+        var oct_a = 1.0;
+        var oct_b = 1.0;
+        var oct_c = 1.0;
+        for (var oct = 0; oct < 4; oct = oct + 1) {
+            let oct_beer = exp(-od_sun * oct_b * 0.92);
+            let oct_phase = mix(0.30, phase, oct_c);
+            let oct_rim = select(mix(0.82, 1.12, h), rim * bump_relief, oct == 0);
+            scatter += oct_a * oct_beer * oct_phase * oct_rim * 0.95;
+            oct_a *= 0.50;
+            oct_b *= 0.50;
+            oct_c *= 0.50;
+        }
 
         // Vertical warm-top / cool-base tinting + cooler deep-shadow indigo shift + low-sun underside peach bounce.
         let height_tint = mix(vec3<f32>(0.86, 0.93, 1.07), vec3<f32>(1.06, 1.02, 0.94), smoothstep(0.18, 0.85, h));
@@ -1516,10 +1539,15 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     // Horizon aerial perspective: softly haze distant cloud banks toward sky/fog and lift shadows.
     let aerial_haze = smoothstep(max_dist * 0.24, max_dist * 0.94, avg_dist_xz);
     let fog_blend = clamp(max((1.0 - horizon_fade) * 0.55, aerial_haze * 0.48), 0.0, 0.68);
+    // Sky-dome matched Rayleigh/Mie horizon haze (warm rose/amber dusk, cyan noon, silver moonlight).
+    let zenith_col = mix(vec3<f32>(0.06, 0.10, 0.18), vec3<f32>(0.24, 0.44, 0.78), smoothstep(0.06, 0.42, sun_elev)) * max(daylight, 0.14);
+    let dusk_glow = (1.0 - smoothstep(0.04, 0.28, sun_elev)) * pow(max(cos_t, 0.0), 3.0);
+    let sky_match = mix(u.fog_color.rgb, zenith_col, smoothstep(0.08, 0.62, max(ray_dir.y, 0.0)))
+        + sunset_sun * dusk_glow * 0.35 * max(daylight, 0.12);
     let grazing_soft = smoothstep(0.015, 0.14, abs(ray_dir.y));
     let lifted_rgb = mix(base_rgb, max(base_rgb, top_fill * alpha * 0.58), aerial_haze * 0.28);
-    let grazed_rgb = mix(u.fog_color.rgb * alpha, lifted_rgb, mix(0.45, 1.0, grazing_soft));
-    var rgb = mix(grazed_rgb, u.fog_color.rgb * alpha, fog_blend) * elev_fade;
+    let grazed_rgb = mix(sky_match * alpha, lifted_rgb, mix(0.45, 1.0, grazing_soft));
+    var rgb = mix(grazed_rgb, sky_match * alpha, fog_blend) * elev_fade;
     alpha *= elev_fade;
 
     // Secondary volumetric upper altocumulus/cirrocumulus deck (5 jittered steps, independent wind shear & sunset glow).
@@ -1635,14 +1663,38 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     let hist = textureSampleLevel(history_clouds, linear_samp, prev_uv, 0.0);
 
+    // If this pixel was skipped by 2x2 checkerboard marching (curr.a < 0.0), reproject history cleanly
+    // and fall back to valid neighbors in the 3x3 quad if history is missing/disoccluded.
+    let max_px = vec2<i32>(i32(cw) - 1, i32(ch) - 1);
+    if (curr.a < 0.0) {
+        var n_sum = vec4<f32>(0.0);
+        var n_cnt = 0.0;
+        for (var y: i32 = -1; y <= 1; y = y + 1) {
+            for (var x: i32 = -1; x <= 1; x = x + 1) {
+                let p = clamp(vec2<i32>(gid.xy) + vec2<i32>(x, y), vec2<i32>(0), max_px);
+                let s = textureLoad(raw_clouds, p, 0);
+                if (s.a >= 0.0) {
+                    n_sum += s;
+                    n_cnt += 1.0;
+                }
+            }
+        }
+        let neigh = select(hist, n_sum / max(n_cnt, 1.0), n_cnt > 0.5);
+        let motion_s = length(prev_uv - uv);
+        let blend_s = mix(0.82, 0.35, clamp(motion_s * 24.0, 0.0, 1.0));
+        textureStore(out_history, vec2<i32>(gid.xy), mix(neigh, hist, blend_s));
+        return;
+    }
+
     // YCoCg + Alpha variance-guided 3x3 neighborhood clamping (sharper silhouettes, zero ghosting).
     var m1 = vec4<f32>(0.0);
     var m2 = vec4<f32>(0.0);
-    let max_px = vec2<i32>(i32(cw) - 1, i32(ch) - 1);
+    var m_cnt = 0.0;
     for (var y: i32 = -1; y <= 1; y = y + 1) {
         for (var x: i32 = -1; x <= 1; x = x + 1) {
             let p = clamp(vec2<i32>(gid.xy) + vec2<i32>(x, y), vec2<i32>(0), max_px);
             let s = textureLoad(raw_clouds, p, 0);
+            if (s.a < 0.0) { continue; }
             let ycocg = vec4<f32>(
                 0.25 * s.r + 0.5 * s.g + 0.25 * s.b,
                 0.5 * s.r - 0.5 * s.b,
@@ -1651,9 +1703,10 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             );
             m1 += ycocg;
             m2 += ycocg * ycocg;
+            m_cnt += 1.0;
         }
     }
-    let inv_n = 1.0 / 9.0;
+    let inv_n = 1.0 / max(m_cnt, 1.0);
     let mean = m1 * inv_n;
     let variance = max(m2 * inv_n - mean * mean, vec4<f32>(0.0));
     let stddev = sqrt(variance);

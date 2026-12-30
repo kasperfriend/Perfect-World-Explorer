@@ -1427,7 +1427,14 @@ fn trace_ssr(
                 let screen_fade = smoothstep(0.01, 0.14, edge);
                 let dist_fade = 1.0 - smoothstep(max_dist * 0.55, max_dist, t);
                 let thick_fade = 1.0 - smoothstep(thick * 0.55, thick, diff);
-                let col = textureSampleLevel(raster_bg, linear_samp, hit_uv, 0.0).rgb;
+                // Distance-scaled vertical wave blur so near reflections stay crisp while far ones stretch naturally.
+                let blur_r = clamp((t / max_dist) * 0.0055, 0.0004, 0.0055);
+                let c0 = textureSampleLevel(raster_bg, linear_samp, hit_uv, 0.0).rgb;
+                let c1 = textureSampleLevel(raster_bg, linear_samp, clamp(hit_uv + vec2<f32>(0.0, blur_r), vec2<f32>(0.002), vec2<f32>(0.998)), 0.0).rgb;
+                let c2 = textureSampleLevel(raster_bg, linear_samp, clamp(hit_uv - vec2<f32>(0.0, blur_r), vec2<f32>(0.002), vec2<f32>(0.998)), 0.0).rgb;
+                let c3 = textureSampleLevel(raster_bg, linear_samp, clamp(hit_uv + vec2<f32>(blur_r * 0.45, 0.0), vec2<f32>(0.002), vec2<f32>(0.998)), 0.0).rgb;
+                let c4 = textureSampleLevel(raster_bg, linear_samp, clamp(hit_uv - vec2<f32>(blur_r * 0.45, 0.0), vec2<f32>(0.002), vec2<f32>(0.998)), 0.0).rgb;
+                let col = c0 * 0.40 + (c1 + c2) * 0.20 + (c3 + c4) * 0.10;
                 return vec4<f32>(col, screen_fade * dist_fade * thick_fade);
             }
         }
@@ -1733,14 +1740,30 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let c_shadow = sample_cloud_shadow(hit_pos, sun_dir);
     let lit_sun = sun_col * c_shadow;
 
-    // Organic Voronoi cellular caustics with subtle RGB chromatic dispersion in shallow water.
+    // Normal-aware tri-planar chromatic Voronoi caustics wrapping around submerged rocks, walls & Walker legs.
     if (depth > 0.00001 && u.optics.z > 0.01 && water_depth < 28.0) {
         let c_fade = exp(-water_depth * 0.16 / clarity) * smoothstep(0.0, 0.45, water_depth);
         let disp = 0.055 * (1.0 - smoothstep(1.5, 12.0, water_depth));
+        var c_uv = scene_world.xz;
+        let cp_r = clamp(full_px + vec2<i32>(1, 0), vec2<i32>(0), full_dim - vec2<i32>(1));
+        let cp_d = clamp(full_px + vec2<i32>(0, 1), vec2<i32>(0), full_dim - vec2<i32>(1));
+        let cd_r = textureLoad(scene_depth, cp_r, 0);
+        let cd_d = textureLoad(scene_depth, cp_d, 0);
+        if (cd_r > 0.00001 && cd_d > 0.00001) {
+            let pr_h = u.inv_view_projection * vec4<f32>((f32(cp_r.x) + 0.5) / f32(full_dim.x) * 2.0 - 1.0, 1.0 - (f32(cp_r.y) + 0.5) / f32(full_dim.y) * 2.0, cd_r, 1.0);
+            let pd_h = u.inv_view_projection * vec4<f32>((f32(cp_d.x) + 0.5) / f32(full_dim.x) * 2.0 - 1.0, 1.0 - (f32(cp_d.y) + 0.5) / f32(full_dim.y) * 2.0, cd_d, 1.0);
+            let bed_n = normalize(cross(pr_h.xyz / max(pr_h.w, 1e-6) - scene_world, pd_h.xyz / max(pd_h.w, 1e-6) - scene_world));
+            let w_tri = abs(bed_n);
+            c_uv = select(
+                select(scene_world.xy, scene_world.zy, w_tri.x > w_tri.z),
+                scene_world.xz,
+                w_tri.y >= max(w_tri.x, w_tri.z),
+            );
+        }
         let c_rgb = vec3<f32>(
-            caustic_pattern(scene_world.xz + vec2<f32>(disp, 0.0), time),
-            caustic_pattern(scene_world.xz, time),
-            caustic_pattern(scene_world.xz - vec2<f32>(disp, disp * 0.5), time),
+            caustic_pattern(c_uv + vec2<f32>(disp, 0.0), time),
+            caustic_pattern(c_uv, time),
+            caustic_pattern(c_uv - vec2<f32>(disp, disp * 0.5), time),
         );
         water_col += lit_sun * c_rgb * c_fade * u.optics.z * 0.28 * trans;
     }
@@ -1760,6 +1783,9 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     water_col += shallow_glow * lit_sun * surf_wrap * 0.36;
 
     // Ultra-shallow specular & reflection damping keeps thin shoreline edges grounded.
+    // Grounded contact occlusion right at rock, pier & Walker leg menisci.
+    let contact_ao = mix(0.70, 1.0, smoothstep(0.0, 0.34, water_depth));
+    water_col *= contact_ao;
     let shallow_spec_damp = mix(0.32, 1.0, smoothstep(0.0, 0.22, water_depth));
 
     // Triple-lobe GGX sun glitter track: broad swell glow, crisp mid-glint, and tight capillary shimmer pinpoints.
@@ -1836,13 +1862,22 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let foam_core = clamp((u.ambient_color.rgb * 0.42 + sun_col * 0.34), vec3<f32>(0.16), vec3<f32>(0.84)) * mix(0.85, 1.0, brightness * 0.5);
     let foam_aqua = mix(foam_core, mix(shallow_glow, vec3<f32>(0.55, 0.78, 0.76) * max(daylight, 0.18), 0.55), 0.45);
     // 3D wave-slope foam shading: slightly warmer/brighter on sunlit crests, cooler/dimmer in troughs.
+    // 3D foam bump micro-normal & pillow shading make thick froth read raised above the surface.
     let foam_slope = clamp(disp_y / max(w_amp, 0.25), -1.0, 1.0);
-    let foam_relief = mix(vec3<f32>(0.88, 0.92, 1.0), vec3<f32>(1.08, 1.05, 0.98), foam_slope * 0.5 + 0.5);
+    let foam_gx = fbm2(hit_pos.xz * 1.45 + vec2<f32>(0.18 + time * 0.16, -time * 0.11)) - bubble_fbm;
+    let foam_gz = fbm2(hit_pos.xz * 1.45 + vec2<f32>(time * 0.16, 0.18 - time * 0.11)) - bubble_fbm;
+    let foam_n = normalize(normal + vec3<f32>(-foam_gx, 0.0, -foam_gz) * (1.85 * total_foam));
+    let foam_ndotl = 0.62 + 0.52 * max(dot(foam_n, sun_dir), 0.0);
+    let foam_relief = mix(vec3<f32>(0.88, 0.92, 1.0), vec3<f32>(1.08, 1.05, 0.98), foam_slope * 0.5 + 0.5) * foam_ndotl;
     let foam_albedo = mix(foam_aqua, foam_core, smoothstep(0.14, 0.48, total_foam)) * foam_relief;
     final_col = mix(final_col, foam_albedo, total_foam);
-    // Airy backlit spray mist lift over peak tumbling breaking lips.
-    let spray_mist = pow(clamp(lip_foam, 0.0, 1.0), 1.4) * smoothstep(0.24, 0.78, bubble_fbm) * u.optics.w * 0.28 * foam_fade;
-    let spray_col = mix(vec3<f32>(0.68, 0.86, 0.86) * max(daylight, 0.16), lit_sun * 0.92 + u.ambient_color.rgb * 0.35, 0.52);
+    // Airborne dual-parallax spray mist plume rising over folding Gerstner crests & Walker splashes.
+    let plume_n1 = fbm2(hit_pos.xz * 0.85 + ray_dir.xz * 0.65 - vec2<f32>(time * 0.42, time * 0.18));
+    let plume_n2 = fbm2(hit_pos.xz * 1.65 + ray_dir.xz * 1.25 - vec2<f32>(time * 0.65, -time * 0.24));
+    let splash_boost = clamp(lip_foam + wake_foam * 0.55 + max(fold - 0.30, 0.0) * 0.60, 0.0, 1.35);
+    let spray_mist = pow(clamp(splash_boost, 0.0, 1.0), 1.35) * smoothstep(0.28, 0.82, plume_n1 * 0.58 + plume_n2 * 0.42) * u.optics.w * 0.36 * foam_fade;
+    let spray_fwd = 0.65 + 0.55 * pow(max(dot(ray_dir, sun_dir), 0.0), 3.0);
+    let spray_col = mix(vec3<f32>(0.70, 0.88, 0.88) * max(daylight, 0.16), lit_sun * 0.96 + u.ambient_color.rgb * 0.35, 0.55) * spray_fwd;
     final_col += spray_col * spray_mist;
 
     // Aerial perspective fog matching world atmosphere.
