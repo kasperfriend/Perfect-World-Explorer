@@ -264,7 +264,7 @@ impl Gpu {
             assert!(source.contains(marker));
             source = source.replacen(
                 marker,
-                "if camera.sun.w>=0. {var grass_base=grass_lighting(i.world,i.grass_area,raw_tex.rgb); if camera.pbr.x>0.5 {let n=normalize(i.normal); let spec=pbr_specular(n,normalize(camera.grass_eye.xyz-i.world),normalize(camera.sun.xyz),0.975,vec3<f32>(0.04)); grass_base+=spec*camera.light.y*0.025;} return vec4<f32>(grass_pass_fog(grass_base,i.world,i.grass_refraction),1.);} let g_light=select(vec3<f32>(1.),(camera.light.x+camera.light.y*0.5)*camera.light.zww,camera.light.x+camera.light.y>0.001); var grass_base=tex.rgb*g_light; if camera.pbr.x>0.5 {let n=normalize(i.normal); let spec=pbr_specular(n,normalize(camera.grass_eye.xyz-i.world),normalize(camera.sun.xyz),0.975,vec3<f32>(0.04)); grass_base+=spec*camera.light.y*0.025;} return vec4<f32>(grass_pass_fog(grass_base,i.world,i.grass_refraction),1.);",
+                "if camera.sun.w>=0. {var grass_base=grass_lighting(i.world,i.grass_area,raw_tex.rgb); if camera.pbr.x>0.5 {let n=normalize(i.normal); let view=normalize(camera.grass_eye.xyz-i.world); let metalness=pbr_auto_metalness(raw_tex.rgb)*camera.pbr.w; let f0=mix(vec3<f32>(0.04),raw_tex.rgb,metalness); grass_base*=pbr_diffuse_energy(raw_tex.rgb,max(dot(n,view),0.001),f0,metalness); let spec=pbr_specular(n,view,normalize(camera.sun.xyz),clamp(0.975*camera.pbr.z,0.12,0.99),f0); grass_base+=spec*camera.light.y*0.025*camera.pbr.y;} return vec4<f32>(grass_pass_fog(grass_base,i.world,i.grass_refraction),1.);} let g_light=select(vec3<f32>(1.),(camera.light.x+camera.light.y*0.5)*camera.light.zww,camera.light.x+camera.light.y>0.001); var grass_base=tex.rgb*g_light; if camera.pbr.x>0.5 {let n=normalize(i.normal); let view=normalize(camera.grass_eye.xyz-i.world); let metalness=pbr_auto_metalness(raw_tex.rgb)*camera.pbr.w; let f0=mix(vec3<f32>(0.04),raw_tex.rgb,metalness); grass_base*=pbr_diffuse_energy(raw_tex.rgb,max(dot(n,view),0.001),f0,metalness); let spec=pbr_specular(n,view,normalize(camera.sun.xyz),clamp(0.975*camera.pbr.z,0.12,0.99),f0); grass_base+=spec*camera.light.y*0.025*camera.pbr.y;} return vec4<f32>(grass_pass_fog(grass_base,i.world,i.grass_refraction),1.);",
                 1,
             );
             source.push_str(GRASS_LIGHT_WGSL);
@@ -276,7 +276,7 @@ impl Gpu {
             assert!(source.contains(marker));
             source = source.replacen(
                 marker,
-                "var grass_base=tex.rgb; if camera.pbr.x>0.5 {let n=normalize(i.normal); let spec=pbr_specular(n,normalize(camera.grass_eye.xyz-i.world),normalize(camera.sun.xyz),0.975,vec3<f32>(0.04)); grass_base+=spec*camera.light.y*0.025;} return vec4<f32>(grass_pass_fog(grass_base,i.world,i.grass_refraction),1.);",
+                "var grass_base=tex.rgb; if camera.pbr.x>0.5 {let n=normalize(i.normal); let view=normalize(camera.grass_eye.xyz-i.world); let metalness=pbr_auto_metalness(raw_tex.rgb)*camera.pbr.w; let f0=mix(vec3<f32>(0.04),raw_tex.rgb,metalness); grass_base*=pbr_diffuse_energy(raw_tex.rgb,max(dot(n,view),0.001),f0,metalness); let spec=pbr_specular(n,view,normalize(camera.sun.xyz),clamp(0.975*camera.pbr.z,0.12,0.99),f0); grass_base+=spec*camera.light.y*0.025*camera.pbr.y;} return vec4<f32>(grass_pass_fog(grass_base,i.world,i.grass_refraction),1.);",
                 1,
             );
         }

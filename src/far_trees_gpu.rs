@@ -710,10 +710,14 @@ struct Out {@builtin(position) pos:vec4<f32>,@location(0) normal:vec3<f32>,@loca
  }
  if camera.pbr.x>0.5 {
   let material_class=select(2.0,1.0,i.kind>3.5);
-  let roughness=pbr_auto_roughness(tex.rgb,material_class);
-  let spec=pbr_specular(i.normal,normalize(camera.grass_eye.xyz-i.world),pbr_light_direction,roughness,vec3<f32>(0.04));
+  let roughness=clamp(pbr_auto_roughness(tex.rgb,material_class)*camera.pbr.z,0.12,0.99);
+  let metalness=pbr_auto_metalness(tex.rgb)*camera.pbr.w;
+  let f0=mix(vec3<f32>(0.04),tex.rgb,metalness);
+  let view=normalize(camera.grass_eye.xyz-i.world);
+  base*=pbr_diffuse_energy(tex.rgb,max(dot(normalize(i.normal),view),0.001),f0,metalness);
+  let spec=pbr_specular(i.normal,view,pbr_light_direction,roughness,f0);
   // Soft foliage reflections only; alpha and LOD coverage are untouched.
-  base+=spec*camera.light.y*select(0.035,0.018,i.kind>3.5);
+  base+=spec*camera.light.y*select(0.035,0.018,i.kind>3.5)*camera.pbr.y;
  }
  return vec4<f32>(fogged(base,i.world),1.);}
 "#, include_str!("pbr.wgsl"));
