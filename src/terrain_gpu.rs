@@ -842,7 +842,7 @@ fn terrain_pass_fog(linear:vec3<f32>,world:vec3<f32>,transmittance:f32)->vec3<f3
  if lightmapped {
   var base=to_linear(clamp(color*baked*i.refraction.y,vec3<f32>(0.),vec3<f32>(1.)));
   if camera.pbr.x>0.5 {
-   let normal=pbr_micro_normal(i.normal,i.world,coord,color,0.012);
+   let normal=normalize(i.normal);
    let view=normalize(camera.grass_eye.xyz-i.world);
    let spec=pbr_specular(normal,view,normalize(camera.sun.xyz),pbr_auto_roughness(color,0.0),vec3<f32>(0.04));
    // The authored lightmap already contains diffuse and shadows; do not
@@ -856,7 +856,7 @@ fn terrain_pass_fog(linear:vec3<f32>,world:vec3<f32>,transmittance:f32)->vec3<f3
  let light=camera.light.x+camera.light.y*max(dot(normalize(i.normal),normalize(camera.sun.xyz)),0.);
  var base=color*light*camera.light.zww;
  if camera.pbr.x>0.5 {
-  let normal=pbr_micro_normal(i.normal,i.world,coord,color,0.012);
+  let normal=normalize(i.normal);
   let spec=pbr_specular(normal,normalize(camera.grass_eye.xyz-i.world),normalize(camera.sun.xyz),pbr_auto_roughness(color,0.0),vec3<f32>(0.04));
   base+=spec*camera.light.y*0.045;
  }
