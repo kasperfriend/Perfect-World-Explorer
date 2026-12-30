@@ -1387,9 +1387,10 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             + (beer1 * mix(0.32, phase, 0.42) * 0.48)
             + (beer2 * 0.14 * h);
 
-        // Vertical ambient gradient separates bright cloud crowns from cool shadowed bases.
+        // Vertical warm-top / cool-base tinting + ambient gradient separates bright crowns from cool blue bases.
+        let height_tint = mix(vec3<f32>(0.86, 0.93, 1.07), vec3<f32>(1.06, 1.02, 0.94), smoothstep(0.18, 0.85, h));
         let amb = mix(bottom_fill, top_fill, smoothstep(0.10, 0.78, h));
-        let sample_lit = sun_rad * scatter + amb * mix(0.62, 1.15, h);
+        let sample_lit = (sun_rad * scatter + amb * mix(0.62, 1.15, h)) * height_tint;
 
         let march_len = base_step * grow;
         let step_trans = exp(-density * march_len);
@@ -1404,7 +1405,11 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let raw_alpha = clamp(1.0 - transmittance, 0.0, 1.0);
     var alpha = raw_alpha * smoothstep(0.015, 0.095, raw_alpha);
     let avg_dist = select(enter, weighted_dist / max(weight_sum, 1e-4), weight_sum > 1e-4);
+    let avg_dist_xz = avg_dist * length(ray_dir.xz);
     let horizon_fade = 1.0 - smoothstep(max_dist * 0.68, max_dist * 0.98, avg_dist);
+    // Analytic thin-edge Mie sun-halo glow (peaks at translucent cloud fringes near sun_dir).
+    let edge_weight = (1.0 - transmittance) * transmittance * 4.0;
+    let sun_halo = pow(max(cos_t, 0.0), 18.0) * edge_weight * (0.42 + 0.38 * (1.0 - smoothstep(0.05, 0.42, sun_elev)));
     // Symmetric horizon fade so clouds are physically visible from below, inside, AND above!
     var elev_fade = 1.0;
     if (eye.y < bottom_y) {
@@ -1413,9 +1418,12 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         elev_fade = smoothstep(0.008, 0.075, -ray_dir.y);
     }
     let premul_scale = select(0.0, alpha / max(raw_alpha, 1e-4), raw_alpha > 1e-4);
-    let base_rgb = light_accum * premul_scale;
-    let fog_blend = clamp((1.0 - horizon_fade) * 0.55, 0.0, 0.55);
-    var rgb = mix(base_rgb, u.fog_color.rgb * alpha, fog_blend) * elev_fade;
+    let base_rgb = (light_accum + sun_rad * sun_halo * 0.55) * premul_scale;
+    // Horizon aerial perspective: softly haze distant cloud banks toward sky/fog and lift shadows.
+    let aerial_haze = smoothstep(max_dist * 0.24, max_dist * 0.94, avg_dist_xz);
+    let fog_blend = clamp(max((1.0 - horizon_fade) * 0.55, aerial_haze * 0.48), 0.0, 0.68);
+    let lifted_rgb = mix(base_rgb, max(base_rgb, top_fill * alpha * 0.58), aerial_haze * 0.28);
+    var rgb = mix(lifted_rgb, u.fog_color.rgb * alpha, fog_blend) * elev_fade;
     alpha *= elev_fade;
 
     // Zero-march high-altitude cirrus veil behind cumulus (1 plane hit + 2 weather taps).

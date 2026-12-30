@@ -1577,10 +1577,12 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
     let bed_col = select(shallow_tint, textureSampleLevel(raster_bg, linear_samp, refract_uv, 0.0).rgb, u.flags.z != 0u);
 
-    // Beer-Lambert depth absorption using vertical optical column depth.
+    // Beer-Lambert depth absorption with crisp emerald-turquoise shallow-to-deep exponential shift.
     let optical_len = water_depth / max(ndotv, 0.35);
     let trans = exp(-sigma * min(optical_len, 45.0));
-    let scatter_col = mix(shallow_tint, deep_scatter, smoothstep(0.6, 12.0, water_depth));
+    let shallow_band = 1.0 - exp(-water_depth * 0.62);
+    let shallow_glow = mix(vec3<f32>(0.036, 0.118, 0.095), vec3<f32>(0.022, 0.185, 0.215), blue_mix) * daylight * brightness;
+    let scatter_col = mix(mix(shallow_tint, shallow_glow, 0.55), deep_scatter, clamp(shallow_band * 0.85, 0.0, 1.0));
     var water_col = bed_col * trans + scatter_col * (1.0 - trans);
 
     // Drifting cloud shadow dimming across water surface, caustics, and sun glitter.
@@ -1606,10 +1608,14 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let sss_tint = mix(vec3<f32>(0.08, 0.24, 0.18), vec3<f32>(0.04, 0.34, 0.38), blue_mix);
     water_col += sss_tint * lit_sun * sss * 0.46;
 
-    // Dual-lobe GGX sun glitter track across wave faces & shimmering capillaries.
+    // Triple-lobe GGX sun glitter track: broad swell glow, crisp mid-glint, and tight capillary shimmer pinpoints.
+    let shimmer_fade = 1.0 - smoothstep(90.0, 320.0, best_t);
+    let shimmer_p = hit_pos.xz * 3.8 + normal.xz * 2.4 + vec2<f32>(time * 1.15, -time * 0.82);
+    let shimmer_mask = 0.65 + 0.70 * smoothstep(0.35, 0.92, sin(shimmer_p.x) * sin(shimmer_p.y * 1.31 + 1.1));
+    let spec_glint = ggx_spec(normal, v, sun_dir, 0.011) * 0.34 * shimmer_mask * shimmer_fade;
     let spec_sharp = ggx_spec(normal, v, sun_dir, 0.028) * 0.24;
     let spec_broad = ggx_spec(normal, v, sun_dir, 0.16) * 0.06;
-    var final_col = water_col + lit_sun * (spec_sharp + spec_broad);
+    var final_col = water_col + lit_sun * (spec_glint + spec_sharp + spec_broad);
 
     // Respect Raywatcher's Reflections toggle: SSR + SkyGpu/CloudGpu cubemap atlas.
     if (reflections_enabled) {
@@ -1636,10 +1642,12 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let foam_web = 1.0 - smoothstep(0.0, 0.34, voronoi_edge(hit_pos.xz * 2.1 + foam_warp + vec2<f32>(time * 0.10, -time * 0.08)));
     let lace = mix(bubble_fbm, bubble_fbm * 0.50 + foam_web * 0.50, foam_fade);
 
-    // Zone 1: thin swash rim right at the waterline pulsing with incoming wave phase.
+    // Zone 1: lacy swash rim right at the waterline pulsing with incoming wave phase (no hard white stripe).
     let wash = 0.07 * sin(time * 1.75 + bubble_fbm * 4.8);
-    let meniscus = (1.0 - smoothstep(0.0, 0.22, water_depth + wash * 0.5))
-        * smoothstep(0.01, 0.06, water_depth);
+    let meniscus_mask = mix(0.42, 1.0, smoothstep(0.26, 0.68, lace));
+    let meniscus = (1.0 - smoothstep(0.0, 0.24, water_depth + wash * 0.5))
+        * smoothstep(0.01, 0.06, water_depth)
+        * meniscus_mask;
     // Zone 2: retreating lacy surf web along shallow shore.
     let shore_surf = (1.0 - smoothstep(0.10, 0.92, water_depth + wash))
         * smoothstep(0.05, 0.22, water_depth)
@@ -1658,7 +1666,9 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let shoal_cap = crest_cap * mix(1.0, 1.45, shoal - 1.0);
 
     let total_foam = clamp((meniscus * 0.52 + shore_surf * 0.58 + shoal_cap + wake_lacy * 0.54 + langmuir) * u.optics.w, 0.0, 0.82);
-    let foam_albedo = clamp((u.ambient_color.rgb * 0.42 + sun_col * 0.34), vec3<f32>(0.16), vec3<f32>(0.84)) * mix(0.85, 1.0, brightness * 0.5);
+    let foam_core = clamp((u.ambient_color.rgb * 0.42 + sun_col * 0.34), vec3<f32>(0.16), vec3<f32>(0.84)) * mix(0.85, 1.0, brightness * 0.5);
+    let foam_aqua = mix(foam_core, mix(shallow_glow, vec3<f32>(0.55, 0.78, 0.76) * max(daylight, 0.18), 0.55), 0.45);
+    let foam_albedo = mix(foam_aqua, foam_core, smoothstep(0.14, 0.48, total_foam));
     final_col = mix(final_col, foam_albedo, total_foam);
 
     // Aerial perspective fog matching world atmosphere.
