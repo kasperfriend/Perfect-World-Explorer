@@ -27,6 +27,18 @@ Most world assets do not ship modern ORM, metallic/roughness or normal maps. A d
 
 The setting is packed into the shared world frame uniform so main, mirror and refraction views always agree.
 
+## Tool usage
+
+From the repository root, with Pillow installed:
+
+```powershell
+python tools/pbr-material-census.py "E:\\PandaWowee\\WoW\\element\\textures" --output "Findings\\pbr-materials.json"
+python tools/pbr-material-census.py "E:\\PandaWowee\\WoW\\element\\textures" --output "Findings\\pbr-materials.json" --generate-normals --normal-dir "element\\pbr-generated-normals"
+python tools/pbr-visual-regression.py "captures\\pbr-off" "captures\\pbr-on" --performance-csv "captures\\frame-times.csv" --require-scenes
+```
+
+The generated normal maps are intentionally opt-in and low-confidence; do not enable them globally without visual review.
+
 ## Starting material profiles
 
 These are conservative authoring defaults for the sidecar generator, not measured physical constants. Review them against the original game art before shipping a profile:
