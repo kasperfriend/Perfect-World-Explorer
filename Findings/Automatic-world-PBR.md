@@ -45,7 +45,11 @@ These are conservative authoring defaults for the sidecar generator, not measure
 
 The current shader's automatic classifier intentionally stays more conservative than these ranges: only a narrow gold/brass cue can raise metalness, and diffuse-only foliage remains very rough.
 
-## Energy handling\n\nThe direct-light path applies a Schlick Fresnel diffuse-energy factor and suppresses diffuse as the conservative metalness cue rises, rather than adding the GGX lobe at full diffuse energy. This is a bounded approximation because the existing world lighting still includes authored baked terms and is not a fully linear HDR/IBL pipeline.\n\n## Reflections and ambient occlusion
+## Energy handling\n\nThe direct-light path applies a Schlick Fresnel diffuse-energy factor and suppresses diffuse as the conservative metalness cue rises, rather than adding the GGX lobe at full diffuse energy. This is a bounded approximation because the existing world lighting still includes authored baked terms and is not a fully linear HDR/IBL pipeline.\n\n## Visual and performance regression tooling
+
+`tools/pbr-visual-regression.py` compares paired baseline/PBR PNG captures for the required town, forest, mountain, grassland, dungeon, water, day and night scenes. It reports mean and 95th-percentile pixel difference plus changed-pixel fraction. An optional CSV (`scene,mode,frame_ms`) adds median and p95 frame-time summaries. Run it with `--require-scenes` in a capture-validation job so missing scene pairs fail loudly. The script does not capture scenes itself; the viewer still needs repeatable capture automation and reviewed reference images.
+
+## Reflections and ambient occlusion
 
 The project already has a separate Raywatcher renderer with real ray-traced reflections, hemisphere-sampled ambient occlusion, shadows and diffuse bounce lighting. The Graphics → PBR subtab links to that module rather than introducing a second, incomplete screen-space implementation that could double-light the scene. Raywatcher owns replacement of the raster terms when its output is ready.
 
