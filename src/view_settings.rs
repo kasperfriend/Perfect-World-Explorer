@@ -2073,6 +2073,23 @@ effect_shaft=up\neffect_distance=125.5\nlogging_mask=7\nlogging_dir=C:\\pwe-logs
         );
     }
     #[test]
+    fn pbr_tuning_defaults_round_trips_and_clamps_untrusted_values() {
+        let defaults = ViewSettings::default();
+        assert_eq!(defaults.pbr_specular_strength, 1.0);
+        assert_eq!(defaults.pbr_roughness_scale, 1.0);
+        assert_eq!(defaults.pbr_metalness_strength, 1.0);
+        let loaded = ViewSettings::decode("pbr_specular_strength=1.7\\npbr_roughness_scale=0.65\\npbr_metalness_strength=0.4");
+        assert_eq!(loaded.pbr_specular_strength, 1.7);
+        assert_eq!(loaded.pbr_roughness_scale, 0.65);
+        assert_eq!(loaded.pbr_metalness_strength, 0.4);
+        assert_eq!(ViewSettings::decode(&loaded.encode()), loaded);
+        let invalid = ViewSettings::decode("pbr_specular_strength=NaN\\npbr_roughness_scale=99\\npbr_metalness_strength=-1");
+        assert_eq!(invalid.pbr_specular_strength, 1.0);
+        assert_eq!(invalid.pbr_roughness_scale, 1.5);
+        assert_eq!(invalid.pbr_metalness_strength, 0.0);
+    }
+
+    #[test]
     fn automatic_world_pbr_is_opt_in_and_round_trips() {
         assert!(!ViewSettings::default().pbr_enabled);
         assert!(ViewSettings::decode("pbr_enabled=true\n").pbr_enabled);

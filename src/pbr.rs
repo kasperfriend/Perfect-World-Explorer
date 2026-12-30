@@ -18,5 +18,6 @@ mod tests {
         assert!(WGSL.contains("base = 0.975"));
         assert!(WGSL.contains("pbr_distribution_ggx"));
         assert!(WGSL.contains("pbr_fresnel_schlick"));
+        assert!(WGSL.contains("pbr_diffuse_energy"));
     }
 }
