@@ -868,10 +868,12 @@ jobs:
         shell: pwsh
         env:
           CARGO_TERM_COLOR: never
-          # Disable cross-crate LTO for PR/CI builds while keeping opt-level=3;
-          # Cargo.toml keeps fat LTO + codegen-units=1 for manual-release.yml.
+          # Faster PR/CI release settings; Cargo.toml keeps opt-level=3, fat LTO,
+          # codegen-units=1, and strip=debuginfo for manual-release.yml.
+          CARGO_PROFILE_RELEASE_OPT_LEVEL: "2"
           CARGO_PROFILE_RELEASE_LTO: "off"
           CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+          CARGO_PROFILE_RELEASE_STRIP: "none"
         run: |
           $log = Join-Path $env:RUNNER_TEMP 'win-build.log'
           # Build all four Windows release binaries in one invocation so shared
@@ -882,6 +884,14 @@ jobs:
             --bin scene-sound-check `
             --bin bmd-overlap-survey 2>&1 | Tee-Object -FilePath $log
           $status = $LASTEXITCODE
+          if ($status -eq 0) {
+            # Compile both test harnesses in parallel in one Cargo pass so the
+            # audio test step below runs immediately without a second link cycle.
+            cargo test --locked --release --no-run --target x86_64-pc-windows-msvc `
+              --bin perfect-world-explorer `
+              --bin audio-corpus-check 2>&1 | Tee-Object -FilePath $log -Append
+            $status = $LASTEXITCODE
+          }
           if ($status -eq 0) {
             # Run all five perfect-world-explorer test filters in a single cargo
             # test invocation instead of spawning five separate runs.
@@ -913,8 +923,10 @@ jobs:
         shell: pwsh
         env:
           CARGO_TERM_COLOR: never
+          CARGO_PROFILE_RELEASE_OPT_LEVEL: "2"
           CARGO_PROFILE_RELEASE_LTO: "off"
           CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+          CARGO_PROFILE_RELEASE_STRIP: "none"
         run: |
           $log = Join-Path $env:RUNNER_TEMP 'windows-audio-tests.log'
           cargo test --locked --release --target x86_64-pc-windows-msvc --bin audio-corpus-check 2>&1 | Tee-Object -FilePath $log
