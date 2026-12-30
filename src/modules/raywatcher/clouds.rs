@@ -209,6 +209,8 @@ mod gpu {
         extents: [u32; 4],
         /// `x` primary_steps, `y` light_steps, `z` frame, `w` history_valid
         config: [u32; 4],
+        /// `xy` projected sun UV, `z` screen/horizon visibility, `w` godrays coexistence scale
+        sun_screen: [f32; 4],
     }
 
     struct CloudTargets {
@@ -613,6 +615,16 @@ mod gpu {
                             ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                             count: None,
                         },
+                        wgpu::BindGroupLayoutEntry {
+                            binding: 3,
+                            visibility: wgpu::ShaderStages::FRAGMENT,
+                            ty: wgpu::BindingType::Buffer {
+                                ty: wgpu::BufferBindingType::Uniform,
+                                has_dynamic_offset: false,
+                                min_binding_size: None,
+                            },
+                            count: None,
+                        },
                     ],
                 });
 
@@ -749,6 +761,20 @@ mod gpu {
             let max_dist = frame.far.max(6000.0).min(14000.0);
             let sun_dir = frame.sun.direction.normalize_or_zero();
             let valid_hist = self.history_valid && frame.history_valid != 0;
+            let sun_clip = unjittered_vp * (frame.eye + sun_dir * 4000.0).extend(1.0);
+            let sun_screen = if sun_clip.w > 0.01 && sun_dir.y > -0.04 {
+                let suv_x = (sun_clip.x / sun_clip.w) * 0.5 + 0.5;
+                let suv_y = 0.5 - (sun_clip.y / sun_clip.w) * 0.5;
+                let dx = (suv_x - 0.5).abs();
+                let dy = (suv_y - 0.5).abs();
+                let on_screen = (1.0 - ((dx - 0.55) / 0.55).clamp(0.0, 1.0))
+                    * (1.0 - ((dy - 0.55) / 0.55).clamp(0.0, 1.0));
+                let elev_vis = ((sun_dir.y + 0.04) / 0.22).clamp(0.0, 1.0);
+                let coexist = if settings.godrays_active() { 0.42 } else { 1.0 };
+                [suv_x, suv_y, on_screen * elev_vis * frame.lighting.daylight.max(0.15), coexist]
+            } else {
+                [0.5, 0.5, 0.0, 0.0]
+            };
 
             let uniforms = CloudUniforms {
                 inv_view_projection: frame.inv_view_projection.to_cols_array_2d(),
@@ -798,6 +824,7 @@ mod gpu {
                     frame.frame,
                     u32::from(valid_hist),
                 ],
+                sun_screen,
             };
             queue.write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&uniforms));
 
@@ -996,6 +1023,10 @@ mod gpu {
                         binding: 2,
                         resource: wgpu::BindingResource::Sampler(&self.sampler),
                     },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: self.uniform_buf.as_entire_binding(),
+                    },
                 ],
             });
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -1143,6 +1174,7 @@ struct CloudUniforms {
     anim: vec4<f32>,
     extents: vec4<u32>,
     config: vec4<u32>,
+    sun_screen: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> u: CloudUniforms;
@@ -1244,6 +1276,30 @@ fn sample_cloud_density(pos: vec3<f32>, eye_xz: vec2<f32>, detail_fade: f32) -> 
     // Crisp opaque cumulus edge against blue sky (matches reference congestus silhouette).
     let crisp = smoothstep(0.025, 0.19, base) * base;
     return crisp * u.layer.w * 0.118;
+}
+
+// Upper altocumulus / cirrocumulus volumetric deck (independent wind shear & altitude).
+fn sample_alto_density(pos: vec3<f32>, eye_xz: vec2<f32>) -> f32 {
+    let alto_bottom = u.layer.y + 420.0;
+    let alto_top = u.layer.y + 780.0;
+    let dx = pos.x - eye_xz.x;
+    let dz = pos.z - eye_xz.y;
+    let drop = (dx * dx + dz * dz) / (2.0 * EARTH_RADIUS);
+    let h = clamp((pos.y + drop - alto_bottom) / max(alto_top - alto_bottom, 1.0), 0.0, 1.0);
+    if (h <= 0.002 || h >= 0.998) { return 0.0; }
+    let time = u.anim.x;
+    let wind = u.anim.y;
+    // Independent cross-wind drift separates upper layer motion from lower cumulus towers.
+    let drift = vec2<f32>(-time * wind * 4.4, time * wind * 6.8);
+    let w_uv = (pos.xz + drift) * 0.00011 + vec2<f32>(0.29, 0.71);
+    let w = textureSampleLevel(weather_tex, linear_samp, w_uv, 0.0);
+    let h_env = smoothstep(0.0, 0.28, h) * (1.0 - smoothstep(0.55, 1.0, h));
+    let s_uv = (pos + vec3<f32>(drift.x + h * 95.0, 0.0, drift.y + h * 40.0)) * vec3<f32>(0.00048, 0.0014, 0.00032);
+    let s = textureSampleLevel(shape_tex, linear_samp, s_uv, 0.0);
+    let puffs = s.r * 0.45 + s.g * 0.35 + s.b * 0.20;
+    let cov = smoothstep(0.30, 0.78, w.r * 0.65 + w.g * 0.35) * (0.45 + 0.55 * clamp(u.layer.z, 0.0, 1.0));
+    let d = clamp(cov * h_env - (1.0 - puffs) * 0.52, 0.0, 1.0);
+    return max(d - 0.05, 0.0) * 0.011;
 }
 
 fn light_march(pos: vec3<f32>, sun_dir: vec3<f32>, eye_xz: vec2<f32>, light_steps: u32, jitter: f32) -> f32 {
@@ -1370,7 +1426,14 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 
         let pos = eye + ray_dir * sample_t;
         let h = shell_height(pos, eye.xz);
-        let od_sun = light_march(pos, sun_dir, eye.xz, light_steps, jitter);
+        var od_sun = light_march(pos, sun_dir, eye.xz, light_steps, jitter);
+        if (sun_dir.y > 0.04) {
+            let alto_mid_y = top_y + 600.0;
+            let ta = (alto_mid_y - pos.y) / sun_dir.y;
+            if (ta > 0.0 && ta < 9000.0) {
+                od_sun += sample_alto_density(pos + sun_dir * ta, eye.xz) * 260.0;
+            }
+        }
 
         // Short-range sun-offset bump tap sharpens sunlit cauliflower lobe rims vs tucked blue crevices.
         let bump_d = sample_cloud_density(pos + sun_dir * 28.0, eye.xz, detail_fade * 0.5);
@@ -1434,26 +1497,52 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     var rgb = mix(grazed_rgb, u.fog_color.rgb * alpha, fog_blend) * elev_fade;
     alpha *= elev_fade;
 
-    // Zero-march high-altitude cirrus veil behind cumulus (1 plane hit + 2 weather taps).
-    let cirrus_y = top_y + 900.0;
-    if (alpha < 0.96 && eye.y < cirrus_y && ray_dir.y > 0.015) {
-        let tc = (cirrus_y - eye.y) / ray_dir.y;
-        if (tc > 0.0 && tc < max_dist * 3.5) {
-            let cp = eye + ray_dir * tc;
-            let cdrift = vec2<f32>(u.anim.x * u.anim.y * 5.0, u.anim.x * u.anim.y * 1.8);
-            // Stretched wind-sheared cirrus wisps
-            let cuv1 = (cp.xz + cdrift) * vec2<f32>(0.00018, 0.000055);
-            let cuv2 = (cp.xz * 1.85 + cdrift * 1.25) * vec2<f32>(0.00022, 0.000085) + vec2<f32>(0.37, 0.61);
-            let cw1 = textureSampleLevel(weather_tex, linear_samp, cuv1, 0.0).r;
-            let cw2 = textureSampleLevel(weather_tex, linear_samp, cuv2, 0.0).g;
-            let wisp = smoothstep(0.46, 0.84, cw1 * 0.62 + cw2 * 0.38);
-            let cirrus_elev = smoothstep(0.02, 0.16, ray_dir.y);
-            let c_alpha = wisp * 0.24 * cirrus_elev * (0.55 + 0.45 * clamp(u.layer.z, 0.0, 1.0));
-            let c_silver = pow(max(cos_t, 0.0), 8.0) * 0.65 + pow(max(cos_t, 0.0), 28.0) * 0.95;
-            let c_col = (mix(top_fill, sun_tint * 1.35, 0.52) + sun_tint * c_silver) * max(daylight, 0.15);
+    // Secondary volumetric upper altocumulus/cirrocumulus deck (5 jittered steps, independent wind shear & sunset glow).
+    let alto_b = top_y + 420.0;
+    let alto_t = top_y + 780.0;
+    var a_enter = 0.0;
+    var a_exit = max_dist * 3.2;
+    var a_valid = true;
+    if (abs(ray_dir.y) > 1e-4) {
+        let at0 = (alto_b - eye.y) / ray_dir.y;
+        let at1 = (alto_t - eye.y) / ray_dir.y;
+        a_enter = max(min(at0, at1), 0.0);
+        a_exit = min(max(at0, at1), max_dist * 3.2);
+    } else if (eye.y < alto_b || eye.y > alto_t) {
+        a_valid = false;
+    }
+    if (alpha < 0.96 && a_valid && a_exit > a_enter && a_enter < max_dist * 3.0) {
+        let a_len = max(a_exit - a_enter, 0.0);
+        if (a_len > 1.0) {
+            let a_step = a_len / 5.0;
+            var a_trans = 1.0;
+            var a_lit = vec3<f32>(0.0);
+            // Upper deck stays warmly sunlit slightly longer at sunset/sunrise.
+            let alto_sun_elev = clamp(sun_elev + 0.075, 0.0, 1.0);
+            let alto_sun_col = mix(sunset_sun * 1.15, day_sun, smoothstep(0.05, 0.30, alto_sun_elev));
+            let alto_silver = pow(max(cos_t, 0.0), 8.0) * 0.65 + pow(max(cos_t, 0.0), 28.0) * 0.95;
+            for (var ai = 0u; ai < 5u; ai = ai + 1u) {
+                let at = a_enter + (f32(ai) + jitter) * a_step;
+                let ap = eye + ray_dir * at;
+                let ad = sample_alto_density(ap, eye.xz);
+                if (ad > 0.0001) {
+                    let ah = clamp((ap.y - alto_b) / max(alto_t - alto_b, 1.0), 0.0, 1.0);
+                    let a_shade = mix(top_fill * 0.85, alto_sun_col * 1.25, smoothstep(0.15, 0.85, ah))
+                        + alto_sun_col * alto_silver * 0.55;
+                    let a_st = exp(-ad * a_step * 0.72);
+                    a_lit += a_trans * (a_shade * max(daylight, 0.16)) * (1.0 - a_st);
+                    a_trans *= a_st;
+                }
+            }
+            let alto_elev_fade = select(
+                smoothstep(0.015, 0.14, abs(ray_dir.y)),
+                1.0,
+                eye.y >= alto_b && eye.y <= alto_t,
+            );
+            let a_alpha = clamp((1.0 - a_trans) * 0.68 * alto_elev_fade, 0.0, 0.65);
             let behind = 1.0 - alpha;
-            rgb += c_col * c_alpha * behind;
-            alpha = clamp(alpha + c_alpha * behind, 0.0, 1.0);
+            rgb += a_lit * 0.68 * alto_elev_fade * behind;
+            alpha = clamp(alpha + a_alpha * behind, 0.0, 1.0);
         }
     }
 
@@ -1474,6 +1563,7 @@ struct CloudUniforms {
     anim: vec4<f32>,
     extents: vec4<u32>,
     config: vec4<u32>,
+    sun_screen: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> u: CloudUniforms;
@@ -1509,22 +1599,58 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         return;
     }
 
+    // Check scene_depth so panning off foreground terrain/trees does not smear sky history.
+    let full_dim = vec2<i32>(textureDimensions(scene_depth));
+    let depth_px = clamp(vec2<i32>(uv * vec2<f32>(full_dim)), vec2<i32>(0), full_dim - vec2<i32>(1));
+    let curr_z = textureLoad(scene_depth, depth_px, 0);
+    if (curr_z > 0.00001) {
+        textureStore(out_history, vec2<i32>(gid.xy), curr);
+        return;
+    }
+
     let hist = textureSampleLevel(history_clouds, linear_samp, prev_uv, 0.0);
 
-    var n_min = curr;
-    var n_max = curr;
+    // YCoCg + Alpha variance-guided 3x3 neighborhood clamping (sharper silhouettes, zero ghosting).
+    var m1 = vec4<f32>(0.0);
+    var m2 = vec4<f32>(0.0);
     let max_px = vec2<i32>(i32(cw) - 1, i32(ch) - 1);
     for (var y: i32 = -1; y <= 1; y = y + 1) {
         for (var x: i32 = -1; x <= 1; x = x + 1) {
             let p = clamp(vec2<i32>(gid.xy) + vec2<i32>(x, y), vec2<i32>(0), max_px);
             let s = textureLoad(raw_clouds, p, 0);
-            n_min = min(n_min, s);
-            n_max = max(n_max, s);
+            let ycocg = vec4<f32>(
+                0.25 * s.r + 0.5 * s.g + 0.25 * s.b,
+                0.5 * s.r - 0.5 * s.b,
+                -0.25 * s.r + 0.5 * s.g - 0.25 * s.b,
+                s.a,
+            );
+            m1 += ycocg;
+            m2 += ycocg * ycocg;
         }
     }
-    let clamped_hist = clamp(hist, n_min, n_max);
+    let inv_n = 1.0 / 9.0;
+    let mean = m1 * inv_n;
+    let variance = max(m2 * inv_n - mean * mean, vec4<f32>(0.0));
+    let stddev = sqrt(variance);
+
     let motion = length(prev_uv - uv);
-    let hist_weight = mix(0.84, 0.25, clamp(motion * 24.0, 0.0, 1.0));
+    let gamma = mix(1.65, 1.05, clamp(motion * 28.0, 0.0, 1.0));
+    let h_ycocg = vec4<f32>(
+        0.25 * hist.r + 0.5 * hist.g + 0.25 * hist.b,
+        0.5 * hist.r - 0.5 * hist.b,
+        -0.25 * hist.r + 0.5 * hist.g - 0.25 * hist.b,
+        hist.a,
+    );
+    let c_ycocg = clamp(h_ycocg, mean - stddev * gamma, mean + stddev * gamma);
+    let clamped_hist = vec4<f32>(
+        max(c_ycocg.x + c_ycocg.y - c_ycocg.z, 0.0),
+        max(c_ycocg.x + c_ycocg.z, 0.0),
+        max(c_ycocg.x - c_ycocg.y - c_ycocg.z, 0.0),
+        clamp(c_ycocg.w, 0.0, 1.0),
+    );
+    let alpha_jump = abs(hist.a - curr.a);
+    let disocc_reject = smoothstep(0.28, 0.65, alpha_jump) * 0.45;
+    let hist_weight = clamp(mix(0.86, 0.22, clamp(motion * 26.0, 0.0, 1.0)) - disocc_reject, 0.12, 0.88);
     textureStore(out_history, vec2<i32>(gid.xy), mix(curr, clamped_hist, hist_weight));
 }
 "#;
@@ -1549,19 +1675,65 @@ fn vs(@builtin(vertex_index) i: u32) -> VOut {
     return o;
 }
 
+struct CloudUniforms {
+    inv_view_projection: mat4x4<f32>,
+    prev_vp_times_curr_inv: mat4x4<f32>,
+    eye: vec4<f32>,
+    sun_dir: vec4<f32>,
+    sun_color: vec4<f32>,
+    ambient_color: vec4<f32>,
+    fog_color: vec4<f32>,
+    layer: vec4<f32>,
+    anim: vec4<f32>,
+    extents: vec4<u32>,
+    config: vec4<u32>,
+    sun_screen: vec4<f32>,
+};
+
 @group(0) @binding(0) var cloud_tex: texture_2d<f32>;
 @group(0) @binding(1) var scene_depth: texture_depth_2d;
 @group(0) @binding(2) var linear_samp: sampler;
+@group(0) @binding(3) var<uniform> u: CloudUniforms;
 
 @fragment
 fn fs(input: VOut) -> @location(0) vec4<f32> {
     let full = vec2<i32>(textureDimensions(scene_depth));
     let px = clamp(vec2<i32>(input.pos.xy), vec2<i32>(0), full - vec2<i32>(1));
     let z = textureLoad(scene_depth, px, 0);
-    if (z > 0.00001) {
-        return vec4<f32>(0.0, 0.0, 0.0, 0.0);
+    var out_col = vec4<f32>(0.0, 0.0, 0.0, 0.0);
+    if (z <= 0.00001) {
+        out_col = textureSampleLevel(cloud_tex, linear_samp, input.uv, 0.0);
     }
-    return textureSampleLevel(cloud_tex, linear_samp, input.uv, 0.0);
+
+    // Screen-space crepuscular shafts from live cloud gaps (12 dithered taps, softened when Raywatcher GodRaysGpu is active).
+    let sun_vis = u.sun_screen.z * u.sun_screen.w;
+    if (sun_vis > 0.01) {
+        let sun_uv = u.sun_screen.xy;
+        let to_sun = sun_uv - input.uv;
+        let dist = length(to_sun);
+        if (dist < 0.92) {
+            let dither = fract(52.9829189 * fract(0.06711056 * input.pos.x + 0.00583715 * input.pos.y));
+            let step_uv = (to_sun / 12.0) * 0.78;
+            var shaft_sum = 0.0;
+            var decay = 1.0;
+            var cur_uv = input.uv + step_uv * dither;
+            for (var i = 0; i < 12; i = i + 1) {
+                if (all(cur_uv >= vec2<f32>(0.0)) && all(cur_uv <= vec2<f32>(1.0))) {
+                    let ca = textureSampleLevel(cloud_tex, linear_samp, cur_uv, 0.0).a;
+                    // Transmittance open gap through cloud fringes drives crisp shafts.
+                    shaft_sum += (1.0 - ca) * decay;
+                }
+                cur_uv += step_uv;
+                decay *= 0.91;
+            }
+            let radial = (1.0 - smoothstep(0.0, 0.92, dist));
+            let edge_boost = select(0.32, 0.65, z <= 0.00001);
+            let shaft_strength = (shaft_sum / 12.0) * radial * radial * sun_vis * edge_boost * 0.28;
+            let shaft_tint = mix(u.fog_color.rgb, clamp(u.sun_color.rgb * u.sun_color.w, vec3<f32>(0.35), vec3<f32>(1.8)), 0.72);
+            out_col = vec4<f32>(out_col.rgb + shaft_tint * shaft_strength, out_col.a);
+        }
+    }
+    return out_col;
 }
 "#;
 }
