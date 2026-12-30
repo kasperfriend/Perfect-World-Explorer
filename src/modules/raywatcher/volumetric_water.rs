@@ -1450,7 +1450,9 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                     above_col = mix(above_col, bg_up, 0.35);
                 }
                 let tir_col = mix(deep_scatter * 0.85, shallow_tint * 1.15, clamp(0.35 + length(uslope) * 1.4, 0.0, 1.0));
-                let rim_shimmer = (1.0 - abs(snell_window * 2.0 - 1.0)) * sun_col * 0.22;
+                let rim_band = 1.0 - abs(snell_window * 2.0 - 1.0);
+                let rim_disp = mix(vec3<f32>(0.08, 0.42, 0.46), sun_col * 0.85, 0.45);
+                let rim_shimmer = rim_band * rim_disp * 0.34;
                 let surf_col = mix(tir_col, above_col * (0.95 + 0.15 * brightness), snell_window) + rim_shimmer;
                 let under_trans = exp(-sigma * min(surf_t, 120.0) * 0.36);
                 let out_col = surf_col * under_trans + deep_scatter * (1.0 - under_trans) * 1.15;
@@ -1590,7 +1592,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let trans = exp(-sigma * min(optical_len, 45.0));
     let shallow_band = 1.0 - exp(-water_depth * 0.62);
     let shallow_glow = mix(vec3<f32>(0.036, 0.118, 0.095), vec3<f32>(0.022, 0.185, 0.215), blue_mix) * daylight * brightness;
-    let scatter_col = mix(mix(shallow_tint, shallow_glow, 0.55), deep_scatter, clamp(shallow_band * 0.85, 0.0, 1.0));
+    let trough_ao = mix(0.76, 1.06, smoothstep(-0.38, 0.34, disp_y / max(w_amp, 0.26)));
+    let scatter_col = mix(mix(shallow_tint, shallow_glow, 0.55), deep_scatter, clamp(shallow_band * 0.85, 0.0, 1.0)) * trough_ao;
     var water_col = bed_col * trans + scatter_col * (1.0 - trans);
 
     // Drifting cloud shadow dimming across water surface, caustics, and sun glitter.
@@ -1704,6 +1707,10 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let foam_relief = mix(vec3<f32>(0.88, 0.92, 1.0), vec3<f32>(1.08, 1.05, 0.98), foam_slope * 0.5 + 0.5);
     let foam_albedo = mix(foam_aqua, foam_core, smoothstep(0.14, 0.48, total_foam)) * foam_relief;
     final_col = mix(final_col, foam_albedo, total_foam);
+    // Airy backlit spray mist lift over peak tumbling breaking lips.
+    let spray_mist = pow(clamp(lip_foam, 0.0, 1.0), 1.4) * smoothstep(0.24, 0.78, bubble_fbm) * u.optics.w * 0.28 * foam_fade;
+    let spray_col = mix(vec3<f32>(0.68, 0.86, 0.86) * max(daylight, 0.16), lit_sun * 0.92 + u.ambient_color.rgb * 0.35, 0.52);
+    final_col += spray_col * spray_mist;
 
     // Aerial perspective fog matching world atmosphere.
     let fog_f = smoothstep(420.0, 3000.0, best_t);

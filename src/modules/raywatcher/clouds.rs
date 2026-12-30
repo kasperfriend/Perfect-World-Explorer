@@ -1392,7 +1392,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         let deep_shadow = 1.0 - smoothstep(0.06, 0.28, beer0);
         let shadow_tint = mix(vec3<f32>(1.0), vec3<f32>(0.88, 0.93, 1.10), deep_shadow * 0.55);
         let dusk_bounce = (1.0 - smoothstep(0.04, 0.22, sun_elev)) * (1.0 - smoothstep(0.08, 0.38, h));
-        let amb = mix(bottom_fill, top_fill, smoothstep(0.10, 0.78, h))
+        let base_ao = 1.0 - (1.0 - smoothstep(0.0, 0.36, h)) * clamp(density * 14.0, 0.0, 0.42);
+        let amb = (mix(bottom_fill, top_fill, smoothstep(0.10, 0.78, h)) * base_ao)
             + vec3<f32>(0.24, 0.13, 0.07) * max(daylight, 0.12) * dusk_bounce * 0.45;
         let sample_lit = (sun_rad * scatter + amb * mix(0.62, 1.15, h)) * height_tint * shadow_tint;
 
@@ -1427,8 +1428,10 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     // Horizon aerial perspective: softly haze distant cloud banks toward sky/fog and lift shadows.
     let aerial_haze = smoothstep(max_dist * 0.24, max_dist * 0.94, avg_dist_xz);
     let fog_blend = clamp(max((1.0 - horizon_fade) * 0.55, aerial_haze * 0.48), 0.0, 0.68);
+    let grazing_soft = smoothstep(0.015, 0.14, abs(ray_dir.y));
     let lifted_rgb = mix(base_rgb, max(base_rgb, top_fill * alpha * 0.58), aerial_haze * 0.28);
-    var rgb = mix(lifted_rgb, u.fog_color.rgb * alpha, fog_blend) * elev_fade;
+    let grazed_rgb = mix(u.fog_color.rgb * alpha, lifted_rgb, mix(0.45, 1.0, grazing_soft));
+    var rgb = mix(grazed_rgb, u.fog_color.rgb * alpha, fog_blend) * elev_fade;
     alpha *= elev_fade;
 
     // Zero-march high-altitude cirrus veil behind cumulus (1 plane hit + 2 weather taps).
@@ -1446,7 +1449,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             let wisp = smoothstep(0.46, 0.84, cw1 * 0.62 + cw2 * 0.38);
             let cirrus_elev = smoothstep(0.02, 0.16, ray_dir.y);
             let c_alpha = wisp * 0.24 * cirrus_elev * (0.55 + 0.45 * clamp(u.layer.z, 0.0, 1.0));
-            let c_silver = pow(max(cos_t, 0.0), 8.0) * 0.65;
+            let c_silver = pow(max(cos_t, 0.0), 8.0) * 0.65 + pow(max(cos_t, 0.0), 28.0) * 0.95;
             let c_col = (mix(top_fill, sun_tint * 1.35, 0.52) + sun_tint * c_silver) * max(daylight, 0.15);
             let behind = 1.0 - alpha;
             rgb += c_col * c_alpha * behind;
