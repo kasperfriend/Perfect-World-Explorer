@@ -1491,7 +1491,10 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         // 4-octave Frostbite/Nubis-2 energy-conserving multi-scattering for luminous white cumulus cores.
         let beer0 = exp(-od_sun * 0.92);
         let powder = 1.0 - exp(-2.2 * od_sun);
-        let golden_rim = pow(max(cos_t, 0.0), 10.0) * (1.0 - smoothstep(0.08, 0.45, sun_elev)) * 0.55;
+        let ct_p = max(cos_t, 0.0);
+        let ct2 = ct_p * ct_p;
+        let ct4 = ct2 * ct2;
+        let golden_rim = (ct4 * ct4 * ct2) * (1.0 - smoothstep(0.08, 0.45, sun_elev)) * 0.55;
         let rim = mix(0.68, 1.42, powder) * mix(0.86, 1.26, h) + golden_rim;
         var scatter = 0.0;
         var oct_a = 1.0;
@@ -1534,7 +1537,12 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let horizon_fade = 1.0 - smoothstep(max_dist * 0.68, max_dist * 0.98, avg_dist);
     // Analytic thin-edge Mie sun-halo glow (peaks at translucent cloud fringes near sun_dir).
     let edge_weight = (1.0 - transmittance) * transmittance * 4.0;
-    let sun_halo = pow(max(cos_t, 0.0), 18.0) * edge_weight * (0.42 + 0.38 * (1.0 - smoothstep(0.05, 0.42, sun_elev)));
+    let ct_pos = max(cos_t, 0.0);
+    let ct_sq = ct_pos * ct_pos;
+    let ct_q4 = ct_sq * ct_sq;
+    let ct_q8 = ct_q4 * ct_q4;
+    let ct_18 = (ct_q8 * ct_q8) * ct_sq;
+    let sun_halo = ct_18 * edge_weight * (0.42 + 0.38 * (1.0 - smoothstep(0.05, 0.42, sun_elev)));
     // Symmetric horizon fade so clouds are physically visible from below, inside, AND above!
     var elev_fade = 1.0;
     if (eye.y < bottom_y) {
@@ -1549,7 +1557,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let fog_blend = clamp(max((1.0 - horizon_fade) * 0.55, aerial_haze * 0.48), 0.0, 0.68);
     // Sky-dome matched Rayleigh/Mie horizon haze (warm rose/amber dusk, cyan noon, silver moonlight).
     let zenith_col = mix(vec3<f32>(0.06, 0.10, 0.18), vec3<f32>(0.24, 0.44, 0.78), smoothstep(0.06, 0.42, sun_elev)) * max(daylight, 0.14);
-    let dusk_glow = (1.0 - smoothstep(0.04, 0.28, sun_elev)) * pow(max(cos_t, 0.0), 3.0);
+    let dusk_glow = (1.0 - smoothstep(0.04, 0.28, sun_elev)) * (ct_sq * ct_pos);
     let sky_match = mix(u.fog_color.rgb, zenith_col, smoothstep(0.08, 0.62, max(ray_dir.y, 0.0)))
         + sunset_sun * dusk_glow * 0.35 * max(daylight, 0.12);
     let grazing_soft = smoothstep(0.015, 0.14, abs(ray_dir.y));
@@ -1832,7 +1840,8 @@ fn fs(input: VOut) -> @location(0) vec4<f32> {
             let dist_fade = 1.0 - smoothstep(420.0, 2100.0, dist);
             let bottom_y = u.layer.x;
             if (dist_fade > 0.01 && world_pos.y < bottom_y) {
-                let sdir = normalize(u.sun_dir.xyz);
+                let sdir_l2 = dot(u.sun_dir.xyz, u.sun_dir.xyz);
+    let sdir = select(vec3<f32>(0.0, 1.0, 0.0), u.sun_dir.xyz * inverseSqrt(max(sdir_l2, 1e-8)), sdir_l2 > 1e-8);
                 let t_hit = (bottom_y - world_pos.y) / max(sdir.y, 0.08);
                 let cloud_xz = world_pos.xz + sdir.xz * min(t_hit, 7000.0);
                 let drift = vec2<f32>(u.anim.x * u.anim.y * 8.0, u.anim.x * u.anim.y * 3.5);

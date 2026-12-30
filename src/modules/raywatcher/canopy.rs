@@ -2013,7 +2013,8 @@ fn shaft_map_moon(@builtin(global_invocation_id) id: vec3<u32>) {
 
 fn phase_hg(cos_theta: f32, g: f32) -> f32 {
     let c = clamp(cos_theta, -1.0, 1.0);
-    let d = pow(max(1.0 + g * g - 2.0 * g * c, 1e-5), 1.5);
+    let b = max(1.0 + g * g - 2.0 * g * c, 1e-5);
+    let d = b * sqrt(b);
     return (1.0 - g * g) / (4.0 * 3.14159265 * d);
 }
 

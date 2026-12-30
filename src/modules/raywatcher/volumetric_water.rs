@@ -1320,7 +1320,9 @@ fn caustic_pattern(xz: vec2<f32>, time: f32) -> f32 {
 
 fn fresnel_water(cos_t: f32) -> f32 {
     let c = clamp(cos_t, 0.0, 1.0);
-    return 0.02 + 0.98 * pow(1.0 - c, 5.0);
+    let m = 1.0 - c;
+    let m2 = m * m;
+    return 0.02 + 0.98 * (m2 * m2 * m);
 }
 
 fn ggx_spec(n: vec3<f32>, v: vec3<f32>, l: vec3<f32>, rough: f32) -> f32 {
@@ -1378,7 +1380,8 @@ fn sky_fallback(dir: vec3<f32>, sun_dir: vec3<f32>, sun_col: vec3<f32>, amb: vec
     let up_t = pow(clamp(dir.y, 0.0, 1.0), 0.48);
     let zenith = max(amb * 0.95, vec3<f32>(fog.r * 0.50, fog.g * 0.72, fog.b * 1.10));
     var col = mix(fog, zenith, up_t);
-    let sd = max(dot(normalize(dir), sun_dir), 0.0);
+    let dir_l2 = dot(dir, dir);
+    let sd = select(0.0, max(dot(dir, sun_dir) * inverseSqrt(max(dir_l2, 1e-8)), 0.0), dir_l2 > 1e-8);
     col += sun_col * pow(sd, 180.0) * 0.90;
     return col;
 }
@@ -1567,7 +1570,9 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 let max_ray = min(under_dist, 64.0);
                 let step_len = max_ray / 12.0;
                 let jitter_u = fract(52.9829189 * fract(0.06711056 * f32(gid.x) + 0.00583715 * f32(gid.y)));
-                let phase_u = 0.28 + 0.72 * pow(max(dot(ray_dir, sun_dir), 0.0), 4.0);
+                let rs = max(dot(ray_dir, sun_dir), 0.0);
+                let rs2 = rs * rs;
+                let phase_u = 0.28 + 0.72 * (rs2 * rs2);
                 var shaft_acc = 0.0;
                 for (var si = 0; si < 12; si = si + 1) {
                     let st = (f32(si) + jitter_u) * step_len;
@@ -1777,8 +1782,9 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             let pr_h = u.inv_view_projection * vec4<f32>((f32(cp_r.x) + 0.5) / f32(full_dim.x) * 2.0 - 1.0, 1.0 - (f32(cp_r.y) + 0.5) / f32(full_dim.y) * 2.0, cd_r, 1.0);
             let pd_h = u.inv_view_projection * vec4<f32>((f32(cp_d.x) + 0.5) / f32(full_dim.x) * 2.0 - 1.0, 1.0 - (f32(cp_d.y) + 0.5) / f32(full_dim.y) * 2.0, cd_d, 1.0);
             let cn = cross(pr_h.xyz / max(pr_h.w, 1e-6) - scene_world, pd_h.xyz / max(pd_h.w, 1e-6) - scene_world);
-            if (dot(cn, cn) > 1e-8) {
-                let bed_n = normalize(cn);
+            let cn2 = dot(cn, cn);
+            if (cn2 > 1e-8) {
+                let bed_n = cn * inverseSqrt(cn2);
                 let w_tri = abs(bed_n);
                 c_uv = select(
                     select(scene_world.xy, scene_world.zy, w_tri.x > w_tri.z),
@@ -1919,7 +1925,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         let plume_n1 = fbm2(hit_pos.xz * 0.85 + ray_dir.xz * 0.65 - vec2<f32>(time * 0.42, time * 0.18));
         let plume_n2 = fbm2(hit_pos.xz * 1.65 + ray_dir.xz * 1.25 - vec2<f32>(time * 0.65, -time * 0.24));
         let spray_mist = pow(clamp(splash_boost, 0.0, 1.0), 1.35) * smoothstep(0.28, 0.82, plume_n1 * 0.58 + plume_n2 * 0.42) * u.optics.w * 0.36 * foam_fade;
-        let spray_fwd = 0.65 + 0.55 * pow(max(dot(ray_dir, sun_dir), 0.0), 3.0);
+        let sp = max(dot(ray_dir, sun_dir), 0.0);
+        let spray_fwd = 0.65 + 0.55 * (sp * sp * sp);
         let spray_col = mix(vec3<f32>(0.70, 0.88, 0.88) * max(daylight, 0.16), lit_sun * 0.96 + u.ambient_color.rgb * 0.35, 0.55) * spray_fwd;
         final_col += spray_col * spray_mist;
     }

@@ -189,8 +189,8 @@ bool accept_opacity(uint prim, float2 bary, uint seed, uint tri_count) {
     uint raw_lo = asuint(tris[prim].c.w);
     uint raw_hi = asuint(tris[prim].n.w);
     if ((raw_lo | raw_hi) != 0u) {
-        uint lo25 = unpack_alpha_mask25(tris[prim].c.w);
-        uint hi24 = unpack_alpha_mask25(tris[prim].n.w);
+        uint lo25 = (raw_lo & 0x00ffffffu) | ((raw_lo >> 7u) & 0x01000000u);
+        uint hi24 = (raw_hi & 0x00ffffffu) | ((raw_hi >> 7u) & 0x01000000u);
         float s = saturate(bary.x);
         float t = saturate(bary.y / max(1.0 - s, 1e-4));
         uint ix = min(uint(s * 7.0), 6u);
@@ -573,12 +573,16 @@ float3 sample_sky_env(float3 dir) {
     float fh = SKY_ENV_FACE_F;
     uint col = face % 3u;
     uint row = face / 3u;
-    float fx = float(col) * fw + fuv.x * (fw - 1.0);
-    float fy = float(row) * fh + fuv.y * (fh - 1.0);
+    float x_min = float(col) * fw;
+    float y_min = float(row) * fh;
+    float x_max = x_min + (fw - 1.0);
+    float y_max = y_min + (fh - 1.0);
+    float fx = clamp(x_min + fuv.x * (fw - 1.0), x_min, x_max);
+    float fy = clamp(y_min + fuv.y * (fh - 1.0), y_min, y_max);
     int x0 = int(floor(fx));
     int y0 = int(floor(fy));
-    int x1 = min(x0 + 1, int((col + 1u) * 512u) - 1);
-    int y1 = min(y0 + 1, int((row + 1u) * 512u) - 1);
+    int x1 = min(x0 + 1, int(x_max));
+    int y1 = min(y0 + 1, int(y_max));
     float2 frac_xy = float2(fx - float(x0), fy - float(y0));
     float3 c00 = src_sky_env.Load(int3(x0, y0, 0)).rgb;
     float3 c10 = src_sky_env.Load(int3(x1, y0, 0)).rgb;
@@ -602,7 +606,11 @@ float3 apply_twilight_scattering(float3 base_sky, float3 dir, float3 sun_dir, fl
     }
     float horiz = exp(-abs(dir.y) * 4.8);
     float zenith = saturate(dir.y * 1.4);
-    float sun_cos = saturate(dot(normalize(dir), normalize(sun_dir)));
+    float dir_l2 = dot(dir, dir);
+    float sun_l2 = dot(sun_dir, sun_dir);
+    float sun_cos = (dir_l2 > 1e-8 && sun_l2 > 1e-8)
+        ? saturate(dot(dir, sun_dir) * rsqrt(dir_l2 * sun_l2))
+        : 0.0;
     float sun_cos2 = sun_cos * sun_cos;
     float sun_cos4 = sun_cos2 * sun_cos2;
     float mie_glow = sun_cos4 * sun_cos2 * 0.85 + sun_cos2 * 0.35;
@@ -677,9 +685,11 @@ float3 detail_offscreen_albedo(float3 hit_pos, float3 hit_normal, float3 base_al
     if (an.y < 0.55) {
         // Vertical masonry / running-bond stone block & mortar micro-variation.
         float horiz = (an.x > an.z) ? hit_pos.z : hit_pos.x;
-        float row = floor(hit_pos.y * 1.25);
-        float col = floor(horiz * 0.75 + frac(row * 0.5) * 0.5);
-        float2 local_uv = float2(frac(horiz * 0.75 + frac(row * 0.5) * 0.5), frac(hit_pos.y * 1.25));
+        float ry = hit_pos.y * 1.25;
+        float row = floor(ry);
+        float cx = horiz * 0.75 + frac(row * 0.5) * 0.5;
+        float col = floor(cx);
+        float2 local_uv = float2(frac(cx), frac(ry));
         float mortar = (local_uv.x < 0.06 || local_uv.y < 0.08) ? 0.82 : 1.0;
         uint bh = asuint(int(col)) * 73856093u ^ asuint(int(row)) * 19349663u;
         bh ^= bh >> 13u;
@@ -869,7 +879,8 @@ uint adaptive_ray_samples(uint2 pixel, float dist, float3 normal, float roughnes
             continue;
         }
         float3 raw_n = src_gbuf_norm.Load(int3(q, 0)).xyz;
-        float3 neighbour_n = (dot(raw_n, raw_n) > 1e-8) ? normalize(raw_n) : float3(0.0, 1.0, 0.0);
+        float rn2 = dot(raw_n, raw_n);
+        float3 neighbour_n = (rn2 > 1e-8) ? (raw_n * rsqrt(rn2)) : float3(0.0, 1.0, 0.0);
         normal_edge = max(normal_edge, 1.0 - saturate(dot(normal, neighbour_n)));
         depth_edge = max(depth_edge, abs(neighbour_pos.w - dist) / max(dist, 1.0));
         float neighbour_luma = luma(src_gbuf_raster.Load(int3(q, 0)).rgb);
@@ -941,17 +952,20 @@ void restir_reuse_one(
     float3 delta = source.receiver_pos_target.xyz - receiver_pos;
     float signed_plane = dot(delta, receiver_normal);
     float plane_error = abs(signed_plane);
-    float lateral = length(delta - receiver_normal * signed_plane);
+    float3 lateral_vec = delta - receiver_normal * signed_plane;
     float max_lateral = spatial ? max(1.25, camera_distance * 0.012) : max(0.25, camera_distance * 0.003);
     float max_plane = spatial ? max(0.16, camera_distance * 0.003) : max(0.08, camera_distance * 0.001);
-    if (dot(normalize(source.receiver_normal_flags.xyz), receiver_normal) < 0.90 ||
-        plane_error > max_plane || lateral > max_lateral) return;
+    float sn2 = dot(source.receiver_normal_flags.xyz, source.receiver_normal_flags.xyz);
+    if (sn2 <= 1e-8 || dot(source.receiver_normal_flags.xyz * rsqrt(sn2), receiver_normal) < 0.90 ||
+        plane_error > max_plane || dot(lateral_vec, lateral_vec) > max_lateral * max_lateral) return;
 
     bool is_sky = source.receiver_normal_flags.w < 0.0;
     float3 direction = float3(0.0, 1.0, 0.0);
     float sample_distance = 0.0;
     if (is_sky) {
-        direction = normalize(source.sample_pos_weight.xyz);
+        float sd2 = dot(source.sample_pos_weight.xyz, source.sample_pos_weight.xyz);
+        if (sd2 <= 1e-8) return;
+        direction = source.sample_pos_weight.xyz * rsqrt(sd2);
     } else {
         float3 to_sample = source.sample_pos_weight.xyz - receiver_pos;
         sample_distance = length(to_sample);
@@ -1095,12 +1109,14 @@ void trace_pass(uint3 id : SV_DispatchThreadID) {
     float3 world_pos = pos_d.xyz;
     float4 norm_r = src_gbuf_norm.Load(int3(id.xy, 0));
     float3 normal = norm_r.xyz;
-    float nlen = length(normal);
-    normal = nlen > 1e-4 ? (normal / nlen) : float3(0.0, 1.0, 0.0);
+    float nlen2 = dot(normal, normal);
+    normal = nlen2 > 1e-8 ? (normal * rsqrt(nlen2)) : float3(0.0, 1.0, 0.0);
     float roughness = clamp(norm_r.w, 0.04, 1.0);
     float4 raster_rgba = src_gbuf_raster.Load(int3(id.xy, 0));
     float3 raster_rgb = raster_rgba.rgb;
-    float3 view_dir = normalize(world_pos - params.eye.xyz);
+    float3 view_delta = world_pos - params.eye.xyz;
+    float view_l2 = dot(view_delta, view_delta);
+    float3 view_dir = (view_l2 > 1e-8) ? (view_delta * rsqrt(view_l2)) : float3(0.0, 0.0, 1.0);
     bool is_water = roughness <= 0.12;
     // Orient the flat water plane toward the camera on both sides of the
     // interface so the ray origin and dielectric Fresnel use the right side.
@@ -1242,6 +1258,8 @@ void trace_pass(uint3 id : SV_DispatchThreadID) {
     float sun_luma = luma(params.sun_colour.xyz);
     float sun_strength = smoothstep(0.28, 0.48, sun_luma);
     float gi_fade = 1.0 - saturate((dist - 220.0) / 180.0);
+    float3 sun_h_raw = float3(params.sun_dir.x, 0.0, params.sun_dir.z) + float3(1e-5, 0.0, 0.0);
+    float3 sun_horiz_dir = sun_h_raw * rsqrt(dot(sun_h_raw, sun_h_raw));
 
     for (uint s = 0u; s < samples; s = s + 1u) {
         // Feature #7 (Contact-Hardening Soft Shadows / PCSS) + Feature #4 (Foliage Transmission):
@@ -1253,7 +1271,7 @@ void trace_pass(uint3 id : SV_DispatchThreadID) {
             // Opt #6: Clamp primary shadow ray t_max to 480u to prune far BVH nodes.
             float shadow_max_t = min(params.lens.y, 480.0);
             bool fast_shadow = dist > 520.0;
-            float terrain_self_skip = is_water ? 0.0 : (2.5 + steepness * 14.0 + dist * 0.025);
+            float terrain_self_skip = 2.5 + steepness * 14.0 + dist * 0.025;
             float dyn_self_skip = (normal.y > 0.72) ? 0.14 : 0.62;
             ShadowResult sr0 = trace_sun_shadow(
                 ray_origin, params.sun_dir.xyz, shadow_t_min, shadow_max_t,
@@ -1295,7 +1313,7 @@ void trace_pass(uint3 id : SV_DispatchThreadID) {
                 }
             }
             // Enhancement #4: High-precision micro-contact shadows for fine grounding.
-            if (bits_contact_shadows && !is_water && shadow > 0.05 && dist < 42.0) {
+            if (bits_contact_shadows && shadow > 0.05 && dist < 42.0) {
                 shadow *= trace_contact_shadow(world_pos, params.sun_dir.xyz, dist, ign_v);
             }
         }
@@ -1330,7 +1348,8 @@ void trace_pass(uint3 id : SV_DispatchThreadID) {
                 }
             }
             open = lerp(1.0, 1.0 - saturate(occ_sum / float(ao_samples)), ao_fade);
-            accum_bent_n += (dot(bent, bent) > 1e-4) ? normalize(bent) : normal;
+            float bent2 = dot(bent, bent);
+            accum_bent_n += (bent2 > 1e-4) ? (bent * rsqrt(bent2)) : normal;
         } else {
             accum_bent_n += normal;
         }
@@ -1346,11 +1365,8 @@ void trace_pass(uint3 id : SV_DispatchThreadID) {
             // Water is the only reflective receiver and uses its exact planar normal.
             float3 h = refl_base_n;
             float3 reflect_dir = reflect(view_dir, h);
-            if (dot(reflect_dir, refl_base_n) <= 0.0) {
-                reflect_dir = reflect(view_dir, refl_base_n);
-            }
             // Feature #6: Conductor Fresnel for gold/steel armor/weapons/roofs; matte stays matte.
-            float f0 = is_water ? 0.0204 : (metalness > 0.1 ? 0.55 : 0.04);
+            float f0 = 0.0204;
             float m = 1.0 - saturate(dot(-view_dir, h));
             float m2 = m * m;
             float native_min_reflect = clamp(
@@ -1359,9 +1375,8 @@ void trace_pass(uint3 id : SV_DispatchThreadID) {
                 0.23);
             // Match the native water shader's 11..23% camera-height-dependent
             // mirror floor; physical F0=0.0204 alone leaves the surface clear.
-            float fresnel = max(f0 + (1.0 - f0) * (m2 * m2 * m),
-                                is_water ? native_min_reflect : 0.0);
-            float3 fresnel_rgb = (metalness > 0.1) ? lerp(float3(fresnel, fresnel, fresnel), metal_tint * fresnel, metalness) : float3(fresnel, fresnel, fresnel);
+            float fresnel = max(f0 + (1.0 - f0) * (m2 * m2 * m), native_min_reflect);
+            float3 fresnel_rgb = float3(fresnel, fresnel, fresnel);
             float trim_scale = 1.0;
             // Always use opacity-aware traversal, including distant water rays.
             // The forced-opaque shortcut turns leaf cards into solid rectangles
@@ -1539,8 +1554,9 @@ void trace_pass(uint3 id : SV_DispatchThreadID) {
                     float3 incoming = off_in;
                     // Exclude close foreground pixels (< 8.5u from camera, e.g. Walker character)
                     // from screen-space GI bounce so the character never radiates a glow onto surroundings.
-                    float b_cam_d = length(bhit_world - params.eye.xyz);
-                    if (bounce == 0u && bhit.t < 28.0 && b_cam_d > 8.5) {
+                    float3 b_cam_vec = bhit_world - params.eye.xyz;
+                    bool far_from_cam = (bounce == 0u) && (dot(b_cam_vec, b_cam_vec) > 72.25);
+                    if (far_from_cam && bhit.t < 28.0) {
                         float4 b_screen = sample_screen_radiance(bhit_world, bhit.t);
                         float b_w = saturate(b_screen.a);
                         float scr_peak = max(b_screen.r, max(b_screen.g, b_screen.b));
@@ -1560,7 +1576,7 @@ void trace_pass(uint3 id : SV_DispatchThreadID) {
                             incoming += b_chroma * min(cached.rgb, float3(2.4, 2.4, 2.4)) * 0.42;
                         }
                     }
-                    if (bounce == 0u && b_cam_d > 8.5) {
+                    if (far_from_cam) {
                         has_b0 = true;
                         b0_world = bhit_world;
                         b0_normal = bhit.normal;
@@ -1597,8 +1613,8 @@ void trace_pass(uint3 id : SV_DispatchThreadID) {
                     float3 vivid_sky = raw_sky;
                     if (params.sun_dir.y > 0.01 && params.sun_dir.y < 0.42 && sun_strength > 0.05) {
                         float golden_w = 1.0 - smoothstep(0.10, 0.42, params.sun_dir.y);
-                        float sun_align = dot(normalize(float3(d.x, 0.0, d.z) + float3(1e-5, 0.0, 0.0)),
-                                              normalize(float3(params.sun_dir.x, 0.0, params.sun_dir.z) + float3(1e-5, 0.0, 0.0)));
+                        float3 dh_raw = float3(d.x, 0.0, d.z) + float3(1e-5, 0.0, 0.0);
+                        float sun_align = dot(dh_raw * rsqrt(dot(dh_raw, dh_raw)), sun_horiz_dir);
                         float3 warm_cool = lerp(float3(0.76, 0.84, 1.22), float3(1.26, 0.94, 0.68), sun_align * 0.5 + 0.5);
                         vivid_sky *= lerp(float3(1.0, 1.0, 1.0), warm_cool, golden_w * 0.55);
                     }
@@ -1721,18 +1737,18 @@ void trace_pass(uint3 id : SV_DispatchThreadID) {
                     float nd = src_gbuf_pos.Load(int3(npx, 0)).w;
                     if (nd > 0.0 && abs(nd - dist) < d_thresh) {
                         float3 nn = src_gbuf_norm.Load(int3(npx, 0)).xyz;
-                        float nn_l = length(nn);
-                        if (nn_l > 1e-4) {
-                            nn /= nn_l;
+                        float nn2 = dot(nn, nn);
+                        if (nn2 > 1e-8) {
+                            nn *= rsqrt(nn2);
                             if (dot(normal, nn) > 0.36) {
                                 n_acc += nn;
                             }
                         }
                     }
                 }
-                float acc_l = length(n_acc);
-                if (acc_l > 1e-4) {
-                    pl_normal = n_acc / acc_l;
+                float acc2 = dot(n_acc, n_acc);
+                if (acc2 > 1e-8) {
+                    pl_normal = n_acc * rsqrt(acc2);
                 }
             } else {
                 // Wider depth- and angle-aware 9-tap normal smoothing for terrain/rocks.
@@ -1747,18 +1763,18 @@ void trace_pass(uint3 id : SV_DispatchThreadID) {
                     float nd = src_gbuf_pos.Load(int3(npx, 0)).w;
                     if (nd > 0.0 && abs(nd - dist) < d_thresh) {
                         float3 nn = src_gbuf_norm.Load(int3(npx, 0)).xyz;
-                        float nn_l = length(nn);
-                        if (nn_l > 1e-4) {
-                            nn /= nn_l;
+                        float nn2 = dot(nn, nn);
+                        if (nn2 > 1e-8) {
+                            nn *= rsqrt(nn2);
                             if (dot(normal, nn) > 0.56) {
                                 n_acc += nn;
                             }
                         }
                     }
                 }
-                float acc_l = length(n_acc);
-                if (acc_l > 1e-4) {
-                    pl_normal = n_acc / acc_l;
+                float acc2 = dot(n_acc, n_acc);
+                if (acc2 > 1e-8) {
+                    pl_normal = n_acc * rsqrt(acc2);
                 }
             }
         }
@@ -1888,9 +1904,11 @@ void trace_pass(uint3 id : SV_DispatchThreadID) {
                         float y_off = (rand01(state) - 0.5) * 2.0 * y_spread;
                         float3 jitter_pt = pl_pr.xyz + (l_t * ca + l_b * sa) * rad_s + float3(0.0, y_off, 0.0);
                         float3 j_vec = jitter_pt - ray_origin;
-                        float j_dist = length(j_vec);
+                        float j2 = dot(j_vec, j_vec);
+                        float inv_j = rsqrt(max(j2, 1e-8));
+                        float j_dist = j2 * inv_j;
                         float pl_dyn_skip = (normal.y > 0.72) ? 0.14 : 0.62;
-                        if (j_dist <= self_clear + bias || !occluded_point_light(ray_origin, j_vec / max(j_dist, 1e-4), bias * 0.5, j_dist - self_clear, pl_terrain_skip, pl_dyn_skip, opaque_offset, tri_count)) {
+                        if (j_dist <= self_clear + bias || !occluded_point_light(ray_origin, j_vec * inv_j, bias * 0.5, j_dist - self_clear, pl_terrain_skip, pl_dyn_skip, opaque_offset, tri_count)) {
                             vis_acc += 1.0;
                         }
                     }
@@ -1931,10 +1949,12 @@ void trace_pass(uint3 id : SV_DispatchThreadID) {
                     sincos(ang, sa, ca);
                     float3 jitter_pt = pl_pr.xyz + (l_t * ca + l_b * sa) * (r_emit * sqrt(rand01(state)));
                     float3 j_vec = jitter_pt - ray_origin;
-                    float j_dist = length(j_vec);
+                    float j2 = dot(j_vec, j_vec);
+                    float inv_j = rsqrt(max(j2, 1e-8));
+                    float j_dist = j2 * inv_j;
                     float self_clear = clamp(pl_pr.w * 0.08, 1.4, 3.2);
                     float pl_dyn_skip2 = (normal.y > 0.72) ? 0.14 : 0.62;
-                    if (j_dist > self_clear + bias && occluded_point_light(ray_origin, j_vec / max(j_dist, 1e-4), bias * 0.5, j_dist - self_clear, pl_terrain_skip, pl_dyn_skip2, opaque_offset, tri_count)) {
+                    if (j_dist > self_clear + bias && occluded_point_light(ray_origin, j_vec * inv_j, bias * 0.5, j_dist - self_clear, pl_terrain_skip, pl_dyn_skip2, opaque_offset, tri_count)) {
                         pl_vis = 0.0;
                     }
                 }
@@ -1977,9 +1997,11 @@ void trace_pass(uint3 id : SV_DispatchThreadID) {
         restir_reuse_history(restir_current, world_pos, normal, ray_origin, bias, dist,
             id.xy, extent, previous_base, opaque_offset, tri_count, state);
         bool selected_sky = restir_current.receiver_normal_flags.w < 0.0;
-        float3 selected_dir = selected_sky
-            ? normalize(restir_current.sample_pos_weight.xyz)
-            : normalize(restir_current.sample_pos_weight.xyz - world_pos);
+        float3 selected_raw = selected_sky
+            ? restir_current.sample_pos_weight.xyz
+            : (restir_current.sample_pos_weight.xyz - world_pos);
+        float selected_l2 = dot(selected_raw, selected_raw);
+        float3 selected_dir = (selected_l2 > 1e-8) ? (selected_raw * rsqrt(selected_l2)) : float3(0.0, 0.0, 0.0);
         float selected_cosine = max(dot(normal, selected_dir), 0.0);
         float selected_target = luma(restir_current.radiance_m.xyz) * selected_cosine;
         if (restir_current.radiance_m.w > 0.0 && selected_target > 1e-5) {
@@ -2000,7 +2022,8 @@ void trace_pass(uint3 id : SV_DispatchThreadID) {
     float inv = 1.0 / float(samples);
     float avg_shadow = accum_shadow * inv;
     float avg_open = accum_open * inv;
-    float3 bent_normal = (dot(accum_bent_n, accum_bent_n) > 1e-4) ? normalize(accum_bent_n) : normal;
+    float abn2 = dot(accum_bent_n, accum_bent_n);
+    float3 bent_normal = (abn2 > 1e-4) ? (accum_bent_n * rsqrt(abn2)) : normal;
     float3 avg_refl = accum_reflection * inv + point_light_halos;
     float avg_refl_dist = accum_refl_dist * inv;
     float3 avg_gi = accum_gi * inv + sss_light;
@@ -2137,16 +2160,9 @@ void trace_pass(uint3 id : SV_DispatchThreadID) {
             uint raw_hi = asuint(tris[ph.index].n.w);
             if ((raw_lo | raw_hi) != 0u) {
                 // Alpha-masked triangle: compute average coverage of the mask.
-                uint lo25 = unpack_alpha_mask25(tris[ph.index].c.w);
-                uint hi24 = unpack_alpha_mask25(tris[ph.index].n.w);
-                // Count set bits across the 49 mask entries.
-                uint total_bits = 0u;
-                for (uint b = 0u; b < 25u; b = b + 1u) {
-                    total_bits += (lo25 >> b) & 1u;
-                }
-                for (uint b = 0u; b < 24u; b = b + 1u) {
-                    total_bits += (hi24 >> b) & 1u;
-                }
+                uint lo25 = (raw_lo & 0x00ffffffu) | ((raw_lo >> 7u) & 0x01000000u);
+                uint hi24 = (raw_hi & 0x00ffffffu) | ((raw_hi >> 7u) & 0x01000000u);
+                uint total_bits = countbits(lo25) + countbits(hi24 & 0x00ffffffu);
                 primary_leaf = saturate(float(total_bits) / 49.0);
             }
         }

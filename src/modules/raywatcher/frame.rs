@@ -290,7 +290,12 @@ pub fn sky_reflection_colour(
         .normalize_or_zero()
         .dot(sun_dir.normalize_or_zero())
         .clamp(0.0, 1.0);
-    let sun_lobe = sun_colour * (sun_dot.powf(96.0) * 1.5);
+    let d2 = sun_dot * sun_dot;
+    let d4 = d2 * d2;
+    let d8 = d4 * d4;
+    let d16 = d8 * d8;
+    let d32 = d16 * d16;
+    let sun_lobe = sun_colour * ((d32 * d32 * d32) * 1.5);
     (base + sun_lobe).max(Vec3::ZERO)
 }
 
@@ -327,14 +332,17 @@ pub fn bilateral_upsample_weight(
         return 0.0;
     }
     let depth_scale = (0.02 * z_center.max(1e-4)).max(1e-5);
-    let w_depth = (-(z_center - z_sample).abs() / depth_scale).exp();
     let ndot = n_center
         .normalize_or_zero()
-        .dot(n_sample.normalize_or_zero())
-        .max(0.0);
-    let w_norm = ndot.powf(16.0);
-    let w_spatial = (-0.5 * dist_sq).exp();
-    w_spatial * w_depth * w_norm
+        .dot(n_sample.normalize_or_zero());
+    if ndot <= 0.0 {
+        return 0.0;
+    }
+    let n2 = ndot * ndot;
+    let n4 = n2 * n2;
+    let n8 = n4 * n4;
+    let w_norm = n8 * n8;
+    (-(z_center - z_sample).abs() / depth_scale - 0.5 * dist_sq).exp() * w_norm
 }
 
 /// Evaluate a joint bilateral upsample over `(value, depth, normal, dist_sq)`

@@ -1432,7 +1432,8 @@ fn sample_screen_radiance(world_pos: vec3<f32>, ray_t: f32) -> vec4<f32> {
 
 // Phase 3: Sample the real rendered SkyGpu + CloudGpu 3x2 cubemap atlas.
 fn sample_sky_env(dir: vec3<f32>) -> vec3<f32> {
-    let d = normalize(dir);
+    let dir_l2 = dot(dir, dir);
+    let d = select(vec3<f32>(0.0, 1.0, 0.0), dir * inverseSqrt(max(dir_l2, 1e-8)), dir_l2 > 1e-8);
     let ad = abs(d);
     var face = 0u;
     var uc = 0.0;
@@ -1801,25 +1802,29 @@ fn restir_reuse_one(
     let receiver_delta = source.receiver_pos_target.xyz - receiver_pos;
     let receiver_plane = dot(receiver_delta, receiver_normal);
     let plane_error = abs(receiver_plane);
-    let lateral = length(receiver_delta - receiver_normal * receiver_plane);
+    let lateral_vec = receiver_delta - receiver_normal * receiver_plane;
     let max_lateral = select(max(0.25, camera_distance * 0.003), max(1.25, camera_distance * 0.012), spatial);
     let max_plane = select(max(0.08, camera_distance * 0.001), max(0.16, camera_distance * 0.003), spatial);
     let sn = source.receiver_normal_flags.xyz;
     let sn2 = dot(sn, sn);
     if (sn2 <= 1e-8) { return; }
     let normal_match = dot(sn * inverseSqrt(sn2), receiver_normal);
-    if (normal_match < 0.90 || plane_error > max_plane || lateral > max_lateral) { return; }
+    if (normal_match < 0.90 || plane_error > max_plane || dot(lateral_vec, lateral_vec) > max_lateral * max_lateral) { return; }
 
     let is_sky = source.receiver_normal_flags.w < 0.0;
     var direction = vec3<f32>(0.0, 1.0, 0.0);
     var sample_distance = 0.0;
     if (is_sky) {
-        direction = normalize(source.sample_pos_weight.xyz);
+        let sd2 = dot(source.sample_pos_weight.xyz, source.sample_pos_weight.xyz);
+        if (sd2 <= 1e-8) { return; }
+        direction = source.sample_pos_weight.xyz * inverseSqrt(sd2);
     } else {
         let to_sample = source.sample_pos_weight.xyz - receiver_pos;
-        sample_distance = length(to_sample);
-        if (sample_distance <= bias) { return; }
-        direction = to_sample / sample_distance;
+        let td2 = dot(to_sample, to_sample);
+        if (td2 <= bias * bias) { return; }
+        let inv_td = inverseSqrt(td2);
+        sample_distance = td2 * inv_td;
+        direction = to_sample * inv_td;
     }
     let cosine = max(dot(receiver_normal, direction), 0.0);
     if (cosine <= 0.01) { return; }
@@ -1972,7 +1977,9 @@ fn trace_pass(@builtin(global_invocation_id) id: vec3<u32>) {
     let roughness = clamp(norm_r.w, 0.04, 1.0);
     let raster_rgba = textureLoad(src_gbuf_raster, ip, 0);
     let raster_rgb = raster_rgba.rgb;
-    let view_dir = normalize(point - params.eye.xyz);
+    let view_delta = point - params.eye.xyz;
+    let view_l2 = dot(view_delta, view_delta);
+    let view_dir = select(vec3<f32>(0.0, 0.0, 1.0), view_delta * inverseSqrt(max(view_l2, 1e-8)), view_l2 > 1e-8);
     let is_water = roughness <= 0.12;
     // Orient the flat water plane toward the camera; below the surface the
     // legacy G-buffer normal can still point +Y, placing the RT ray origin
@@ -2059,7 +2066,8 @@ fn trace_pass(@builtin(global_invocation_id) id: vec3<u32>) {
     let rot_angle = ign_v * (2.0 * PI);
     let onb = orthonormal_basis(normal);
     let sun_onb = orthonormal_basis(params.sun_dir.xyz);
-    let sun_horiz_dir = normalize(vec3<f32>(params.sun_dir.x, 0.0, params.sun_dir.z) + vec3<f32>(1e-5, 0.0, 0.0));
+    let sun_h_raw = vec3<f32>(params.sun_dir.x, 0.0, params.sun_dir.z) + vec3<f32>(1e-5, 0.0, 0.0);
+    let sun_horiz_dir = sun_h_raw * inverseSqrt(dot(sun_h_raw, sun_h_raw));
     let spread_tan = select(0.0, tan(params.lens.z), params.lens.z > 1e-4);
     let sun_luma = luminance(params.sun_colour.xyz);
     let sun_strength = smoothstep(0.28, 0.48, sun_luma);
@@ -2095,7 +2103,8 @@ fn trace_pass(@builtin(global_invocation_id) id: vec3<u32>) {
                 let pcss_scale = select(0.75, clamp(h0.t / 18.0, 0.14, 1.45), hit0);
                 let r = sqrt(0.75) * spread_tan * pcss_scale;
                 let theta = 2.39996323 + rot_angle + f32(s) * 1.6180339;
-                let shadow_dir1 = normalize(params.sun_dir.xyz + sun_onb * vec3<f32>(cos(theta) * r, sin(theta) * r, 0.0));
+                let sd1_raw = params.sun_dir.xyz + sun_onb * vec3<f32>(cos(theta) * r, sin(theta) * r, 0.0);
+                let shadow_dir1 = sd1_raw * inverseSqrt(max(dot(sd1_raw, sd1_raw), 1e-8));
                 if (!occluded(ray_origin, shadow_dir1, shadow_t_min, params.lens.y, state ^ 1u)) {
                     vis_sum = vis_sum + 1.0;
                 }
@@ -2142,7 +2151,8 @@ fn trace_pass(@builtin(global_invocation_id) id: vec3<u32>) {
                 }
             }
             open = mix(1.0, 1.0 - clamp(occ_sum / f32(ao_samples), 0.0, 1.0), ao_fade);
-            accum_bent_n = accum_bent_n + select(normal, normalize(bent), dot(bent, bent) > 1e-4);
+            let bent2 = dot(bent, bent);
+            accum_bent_n = accum_bent_n + select(normal, bent * inverseSqrt(max(bent2, 1e-4)), bent2 > 1e-4);
         } else {
             accum_bent_n = accum_bent_n + normal;
         }
@@ -2342,10 +2352,8 @@ fn trace_pass(@builtin(global_invocation_id) id: vec3<u32>) {
                     var vivid_sky = raw_sky;
                     if (params.sun_dir.y > 0.01 && params.sun_dir.y < 0.42 && sun_strength > 0.05) {
                         let golden_w = 1.0 - smoothstep(0.10, 0.42, params.sun_dir.y);
-                        let sun_align = dot(
-                            normalize(vec3<f32>(d.x, 0.0, d.z) + vec3<f32>(1e-5, 0.0, 0.0)),
-                            sun_horiz_dir,
-                        );
+                        let dh_raw = vec3<f32>(d.x, 0.0, d.z) + vec3<f32>(1e-5, 0.0, 0.0);
+                        let sun_align = dot(dh_raw * inverseSqrt(dot(dh_raw, dh_raw)), sun_horiz_dir);
                         let warm_cool = mix(vec3<f32>(0.76, 0.84, 1.22), vec3<f32>(1.26, 0.94, 0.68), sun_align * 0.5 + 0.5);
                         vivid_sky = vivid_sky * mix(vec3<f32>(1.0), warm_cool, golden_w * 0.55);
                     }

@@ -1328,7 +1328,7 @@ fn dynamic_visibility(tex:texture_depth_2d,uv:vec2<f32>,depth:f32,angular_radius
  let fade=footprint_fade(uv,dim);
  return vec3<f32>(filtered_visibility*fade,0.0,penumbra_factor*fade);
 }
-fn hg(c:f32,g:f32)->f32{let gg=clamp(g,-0.95,0.95);let den=pow(max(1.0+gg*gg-2.0*gg*clamp(c,-1.0,1.0),1e-5),1.5);return (1.0-gg*gg)/(12.5663706*den);}
+fn hg(c:f32,g:f32)->f32{let gg=clamp(g,-0.95,0.95);let b=max(1.0+gg*gg-2.0*gg*clamp(c,-1.0,1.0),1e-5);let den=b*sqrt(b);return (1.0-gg*gg)/(12.5663706*den);}
 @compute @workgroup_size(8,8,1)
 fn godray_march(@builtin(global_invocation_id) id:vec3<u32>){
  let hw=p.extents.z;let hh=p.extents.w;if(id.x>=hw||id.y>=hh){return;}
