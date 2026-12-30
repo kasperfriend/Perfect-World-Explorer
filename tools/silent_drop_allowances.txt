@@ -16,4 +16,4 @@ src/objects.rs probe modified timestamp unavailable disables only cache-key gene
 src/objects.rs probe pre-epoch timestamp disables only cache-key generation code code: .ok()?;
 # Timestamp lookup failures only disable cross-map cache identity; no asset read is skipped.
 # Cache audit allowances describe expected cache misses, not skipped world assets.
-src/modules/photographer.rs:491 probe gizmo axis whose projected endpoint is outside the viewport is not draggable
+src/modules/photographer.rs probe gizmo projection outside the view cannot provide a draggable axis handle code: else {
