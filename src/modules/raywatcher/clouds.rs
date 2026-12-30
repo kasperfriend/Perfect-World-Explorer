@@ -1387,10 +1387,14 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             + (beer1 * mix(0.32, phase, 0.42) * 0.48)
             + (beer2 * 0.14 * h);
 
-        // Vertical warm-top / cool-base tinting + ambient gradient separates bright crowns from cool blue bases.
+        // Vertical warm-top / cool-base tinting + cooler deep-shadow indigo shift + low-sun underside peach bounce.
         let height_tint = mix(vec3<f32>(0.86, 0.93, 1.07), vec3<f32>(1.06, 1.02, 0.94), smoothstep(0.18, 0.85, h));
-        let amb = mix(bottom_fill, top_fill, smoothstep(0.10, 0.78, h));
-        let sample_lit = (sun_rad * scatter + amb * mix(0.62, 1.15, h)) * height_tint;
+        let deep_shadow = 1.0 - smoothstep(0.06, 0.28, beer0);
+        let shadow_tint = mix(vec3<f32>(1.0), vec3<f32>(0.88, 0.93, 1.10), deep_shadow * 0.55);
+        let dusk_bounce = (1.0 - smoothstep(0.04, 0.22, sun_elev)) * (1.0 - smoothstep(0.08, 0.38, h));
+        let amb = mix(bottom_fill, top_fill, smoothstep(0.10, 0.78, h))
+            + vec3<f32>(0.24, 0.13, 0.07) * max(daylight, 0.12) * dusk_bounce * 0.45;
+        let sample_lit = (sun_rad * scatter + amb * mix(0.62, 1.15, h)) * height_tint * shadow_tint;
 
         let march_len = base_step * grow;
         let step_trans = exp(-density * march_len);
@@ -1401,9 +1405,10 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         t = sample_t + march_len;
     }
 
-    // Physical Beer-Lambert alpha with clean faint-dust trim (eliminates oversized transparent strings).
+    // Physical Beer-Lambert alpha with subtle pixel-stable dither (anti-banding) and faint-dust trim.
+    let alpha_dither = (jitter - 0.5) * 0.014;
     let raw_alpha = clamp(1.0 - transmittance, 0.0, 1.0);
-    var alpha = raw_alpha * smoothstep(0.015, 0.095, raw_alpha);
+    var alpha = raw_alpha * smoothstep(0.015, 0.095, max(raw_alpha + alpha_dither, 0.0));
     let avg_dist = select(enter, weighted_dist / max(weight_sum, 1e-4), weight_sum > 1e-4);
     let avg_dist_xz = avg_dist * length(ray_dir.xz);
     let horizon_fade = 1.0 - smoothstep(max_dist * 0.68, max_dist * 0.98, avg_dist);

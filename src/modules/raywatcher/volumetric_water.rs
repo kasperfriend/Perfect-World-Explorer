@@ -1608,6 +1608,13 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let sss_tint = mix(vec3<f32>(0.08, 0.24, 0.18), vec3<f32>(0.04, 0.34, 0.38), blue_mix);
     water_col += sss_tint * lit_sun * sss * 0.46;
 
+    // Gentle sunlight wrap inside the shallowest surf band (water_depth < 0.65 m).
+    let surf_wrap = (1.0 - smoothstep(0.08, 0.68, water_depth)) * smoothstep(0.0, 0.06, water_depth);
+    water_col += shallow_glow * lit_sun * surf_wrap * 0.36;
+
+    // Ultra-shallow specular & reflection damping keeps thin shoreline edges grounded.
+    let shallow_spec_damp = mix(0.32, 1.0, smoothstep(0.0, 0.22, water_depth));
+
     // Triple-lobe GGX sun glitter track: broad swell glow, crisp mid-glint, and tight capillary shimmer pinpoints.
     let shimmer_fade = 1.0 - smoothstep(90.0, 320.0, best_t);
     let shimmer_p = hit_pos.xz * 3.8 + normal.xz * 2.4 + vec2<f32>(time * 1.15, -time * 0.82);
@@ -1615,7 +1622,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let spec_glint = ggx_spec(normal, v, sun_dir, 0.011) * 0.34 * shimmer_mask * shimmer_fade;
     let spec_sharp = ggx_spec(normal, v, sun_dir, 0.028) * 0.24;
     let spec_broad = ggx_spec(normal, v, sun_dir, 0.16) * 0.06;
-    var final_col = water_col + lit_sun * (spec_glint + spec_sharp + spec_broad);
+    var final_col = water_col + lit_sun * (spec_glint + spec_sharp + spec_broad) * shallow_spec_damp;
 
     // Respect Raywatcher's Reflections toggle: SSR + SkyGpu/CloudGpu cubemap atlas.
     if (reflections_enabled) {
@@ -1632,7 +1639,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             let ssr = trace_ssr(hit_pos + vec3<f32>(0.0, 0.08, 0.0), refl_dir, full_dim, eye);
             refl_col = mix(refl_col, ssr.rgb, ssr.a);
         }
-        final_col = mix(final_col, refl_col, clamp(fresnel * 1.02, 0.0, 0.94));
+        final_col = mix(final_col, refl_col, clamp(fresnel * 1.02 * shallow_spec_damp, 0.0, 0.94));
     }
 
     // Physical multi-zone foam using cellular Voronoi lace + rotated FBM.
@@ -1668,7 +1675,10 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let total_foam = clamp((meniscus * 0.52 + shore_surf * 0.58 + shoal_cap + wake_lacy * 0.54 + langmuir) * u.optics.w, 0.0, 0.82);
     let foam_core = clamp((u.ambient_color.rgb * 0.42 + sun_col * 0.34), vec3<f32>(0.16), vec3<f32>(0.84)) * mix(0.85, 1.0, brightness * 0.5);
     let foam_aqua = mix(foam_core, mix(shallow_glow, vec3<f32>(0.55, 0.78, 0.76) * max(daylight, 0.18), 0.55), 0.45);
-    let foam_albedo = mix(foam_aqua, foam_core, smoothstep(0.14, 0.48, total_foam));
+    // 3D wave-slope foam shading: slightly warmer/brighter on sunlit crests, cooler/dimmer in troughs.
+    let foam_slope = clamp(disp_y / max(w_amp, 0.25), -1.0, 1.0);
+    let foam_relief = mix(vec3<f32>(0.88, 0.92, 1.0), vec3<f32>(1.08, 1.05, 0.98), foam_slope * 0.5 + 0.5);
+    let foam_albedo = mix(foam_aqua, foam_core, smoothstep(0.14, 0.48, total_foam)) * foam_relief;
     final_col = mix(final_col, foam_albedo, total_foam);
 
     // Aerial perspective fog matching world atmosphere.
