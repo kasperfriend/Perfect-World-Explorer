@@ -1273,7 +1273,8 @@ fn sample_cloud_density(pos: vec3<f32>, eye_xz: vec2<f32>, detail_fade: f32) -> 
     let global_cov = clamp(u.layer.z, 0.0, 1.0);
     let w_cov = smoothstep(0.22, 0.78, weather.r * front_boost);
     let local_cov = clamp(mix(w_cov, 1.0, max(global_cov - 0.52, 0.0) * 1.6) * (0.45 + global_cov * 1.15), 0.0, 1.0);
-    let h_grad = height_gradient(h, mix(weather.g, 0.62, 0.30));
+    let anvil = smoothstep(0.58, 0.90, weather.r) * smoothstep(0.55, 0.88, h);
+    let h_grad = clamp(height_gradient(h, mix(weather.g, 0.62, 0.30)) + anvil * 0.24, 0.0, 1.0);
     if (h_grad <= 0.004 || local_cov <= 0.03) { return 0.0; }
 
     // Wind-sheared 3D billow coordinates tilt towering cumulus and break flat horizontal slicing.
@@ -1408,17 +1409,21 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     // Rich sunlit white-cream tops vs crisp atmospheric blue-slate undersides (never muddy grey).
     let sun_elev = clamp(sun_dir.y, 0.0, 1.0);
+    let night_w = 1.0 - smoothstep(0.0, 0.14, max(sun_dir.y + 0.04, 0.0));
     let day_sun = vec3<f32>(1.0, 0.985, 0.95);
     let sunset_sun = vec3<f32>(1.0, 0.50, 0.24);
-    let sun_tint = mix(sunset_sun, day_sun, smoothstep(0.06, 0.34, sun_elev));
+    let moon_col = vec3<f32>(0.46, 0.58, 0.82);
+    let sun_tint = mix(mix(sunset_sun, day_sun, smoothstep(0.06, 0.34, sun_elev)), moon_col, night_w * 0.78);
     let raw_sun = clamp(u.sun_color.rgb * u.sun_color.w, vec3<f32>(0.35), vec3<f32>(2.4));
-    let sun_rad = mix(raw_sun, sun_tint * 1.85, 0.70) * max(daylight, 0.14) * 2.35;
+    let sun_rad = mix(raw_sun, sun_tint * 1.85, 0.70) * max(daylight, 0.14) * mix(2.35, 1.25, night_w);
 
-    // Luminous cool blue-grey crevice fill + crisp sky-white top fill (never flat dark mud).
-    let shadow_blue = mix(vec3<f32>(0.20, 0.26, 0.38), vec3<f32>(0.34, 0.47, 0.66), smoothstep(0.04, 0.42, sun_elev));
+    // Earth-shadow twilight belt dims cloud bottoms slightly as sun sinks below horizon.
+    let earth_shadow = 1.0 - smoothstep(-0.02, 0.10, sun_dir.y) * 0.0;
+    let twilight_dim = mix(0.68, 1.0, smoothstep(0.01, 0.16, sun_dir.y));
+    let shadow_blue = mix(vec3<f32>(0.14, 0.20, 0.34), vec3<f32>(0.34, 0.47, 0.66), smoothstep(0.04, 0.42, sun_elev));
     let warm_bounce = mix(sunset_sun * 0.28, vec3<f32>(0.48, 0.53, 0.60), smoothstep(0.06, 0.35, sun_elev));
-    let bottom_fill = mix(warm_bounce, shadow_blue, 0.62) * max(daylight, 0.14);
-    let top_fill = mix(vec3<f32>(0.68, 0.78, 0.92), sun_tint * 0.85, 0.40) * max(daylight, 0.16);
+    let bottom_fill = mix(warm_bounce, shadow_blue, 0.62) * max(daylight, 0.14) * twilight_dim;
+    let top_fill = mix(vec3<f32>(0.68, 0.78, 0.92), sun_tint * 0.85, 0.40) * max(daylight, 0.16) * (0.95 + 0.05 * earth_shadow);
 
     var transmittance = 1.0;
     var light_accum = vec3<f32>(0.0);
@@ -1431,10 +1436,11 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     for (var i = 0u; i < steps; i = i + 1u) {
         if (t >= exit_t || transmittance < 0.025) { break; }
-        let grow = 1.0 + 0.018 * f32(i);
-        let step_len = base_step * step_mult * grow;
+        let grow = 1.0 + 0.022 * f32(i);
+        let empty_accel = select(1.0, 1.38, empty_streak >= 3u);
+        let step_len = base_step * step_mult * grow * empty_accel;
         let pos_probe = eye + ray_dir * t;
-        let detail_fade = 1.0 - smoothstep(max_dist * 0.42, max_dist * 0.88, t);
+        let detail_fade = 1.0 - smoothstep(max_dist * 0.36, max_dist * 0.78, t);
         var density = sample_cloud_density(pos_probe, eye.xz, detail_fade);
         if (density <= 0.0002) {
             empty_streak += 1u;
@@ -1781,7 +1787,29 @@ fn fs(input: VOut) -> @location(0) vec4<f32> {
     let z = textureLoad(scene_depth, px, 0);
     var out_col = vec4<f32>(0.0, 0.0, 0.0, 0.0);
     if (z <= 0.00001) {
-        out_col = textureSampleLevel(cloud_tex, linear_samp, input.uv, 0.0);
+        // 4-tap edge-aware bilateral upsample keeps clouds sharp behind jagged terrain/tree ridges.
+        let cdim = vec2<f32>(textureDimensions(cloud_tex));
+        let texel = 1.0 / max(cdim, vec2<f32>(1.0));
+        let s0 = textureSampleLevel(cloud_tex, linear_samp, input.uv, 0.0);
+        let s1 = textureSampleLevel(cloud_tex, linear_samp, clamp(input.uv + vec2<f32>(texel.x, 0.0), vec2<f32>(0.0), vec2<f32>(1.0)), 0.0);
+        let s2 = textureSampleLevel(cloud_tex, linear_samp, clamp(input.uv - vec2<f32>(texel.x, 0.0), vec2<f32>(0.0), vec2<f32>(1.0)), 0.0);
+        let s3 = textureSampleLevel(cloud_tex, linear_samp, clamp(input.uv + vec2<f32>(0.0, texel.y), vec2<f32>(0.0), vec2<f32>(1.0)), 0.0);
+        let s4 = textureSampleLevel(cloud_tex, linear_samp, clamp(input.uv - vec2<f32>(0.0, texel.y), vec2<f32>(0.0), vec2<f32>(1.0)), 0.0);
+        // Check adjacent full-res depths to detect nearby mountain/tree silhouettes for soft peak hugging.
+        let d_l = textureLoad(scene_depth, clamp(px + vec2<i32>(-2, 0), vec2<i32>(0), full - vec2<i32>(1)), 0);
+        let d_r = textureLoad(scene_depth, clamp(px + vec2<i32>( 2, 0), vec2<i32>(0), full - vec2<i32>(1)), 0);
+        let d_u = textureLoad(scene_depth, clamp(px + vec2<i32>(0, -2), vec2<i32>(0), full - vec2<i32>(1)), 0);
+        let d_d = textureLoad(scene_depth, clamp(px + vec2<i32>(0,  2), vec2<i32>(0), full - vec2<i32>(1)), 0);
+        let sil_edge = select(0.0, 1.0, (d_l > 0.00001 || d_r > 0.00001 || d_u > 0.00001 || d_d > 0.00001));
+        let w1 = exp(-abs(s1.a - s0.a) * 14.0);
+        let w2 = exp(-abs(s2.a - s0.a) * 14.0);
+        let w3 = exp(-abs(s3.a - s0.a) * 14.0);
+        let w4 = exp(-abs(s4.a - s0.a) * 14.0);
+        let w_sum = 1.0 + w1 + w2 + w3 + w4;
+        let bi_col = (s0 + s1 * w1 + s2 * w2 + s3 * w3 + s4 * w4) / w_sum;
+        // Softly hug tall peak silhouettes to prevent harsh cloud clipping against geometry.
+        let peak_soft = mix(1.0, 0.86, sil_edge * (1.0 - smoothstep(0.18, 0.72, bi_col.a)));
+        out_col = vec4<f32>(bi_col.rgb * peak_soft, bi_col.a * peak_soft);
     } else if (u.sun_dir.y > 0.06 && u.sun_dir.w > 0.14) {
         // Unified drifting cloud shadows projected onto terrain, trees, rocks & buildings (matches water shadows).
         let ndc = vec2<f32>(input.uv.x * 2.0 - 1.0, 1.0 - input.uv.y * 2.0);

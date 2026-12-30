@@ -978,10 +978,11 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     var height = c.r;
     var vel = c.g;
 
-    // Velocity-advected persistent foam & age channels (r=height, g=vel, b=foam, a=age).
+    // Velocity-advected persistent foam & age with cross-gradient vorticity curl eddies.
     let grad_vel = vec2<f32>(l - r, d - up) * 1.85;
+    let curl_vel = vec2<f32>(-grad_vel.y, grad_vel.x) * 0.42;
     let wind_adv = vec2<f32>(0.09, 0.04);
-    let adv_pos = vec2<f32>(sp) - (grad_vel + wind_adv);
+    let adv_pos = vec2<f32>(sp) - (grad_vel + curl_vel + wind_adv);
     let adv = sample_prev_bilinear(adv_pos, dims);
     var foam_age = min(adv.a + 0.012, 1.0);
     let foam_decay = mix(0.986, 0.952, foam_age);
@@ -1635,11 +1636,12 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     var hit_pos = eye + ray_dir * best_t;
     if (abs(ray_dir.y) > 0.04 && best_t < 240.0 && w_amp > 0.01 && water_depth > 0.35) {
-        for (var it = 0; it < 2; it = it + 1) {
+        let iters = select(2, 6, best_t < 65.0);
+        for (var it = 0; it < iters; it = it + 1) {
             let wh = swell_height(hit_pos.xz, w_amp, time);
             let t_ref = (best_y + wh - eye.y) / ray_dir.y;
             if (t_ref > 0.05 && t_ref <= scene_dist) {
-                best_t = t_ref;
+                best_t = mix(best_t, t_ref, select(1.0, 0.72, iters > 2));
                 hit_pos = eye + ray_dir * best_t;
             }
         }
@@ -1725,7 +1727,12 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             refract_uv = uv;
         }
     }
-    let bed_col = select(shallow_tint, textureSampleLevel(raster_bg, linear_samp, refract_uv, 0.0).rgb, u.flags.z != 0u);
+    // Subtle chromatic prism offset on shallow underwater refraction without edge halos.
+    let prism_off = normal.xz * clamp(water_depth * 0.00055, 0.0, 0.0022);
+    let bed_r = textureSampleLevel(raster_bg, linear_samp, clamp(refract_uv + prism_off, vec2<f32>(0.001), vec2<f32>(0.999)), 0.0).r;
+    let bed_g = textureSampleLevel(raster_bg, linear_samp, refract_uv, 0.0).g;
+    let bed_b = textureSampleLevel(raster_bg, linear_samp, clamp(refract_uv - prism_off, vec2<f32>(0.001), vec2<f32>(0.999)), 0.0).b;
+    let bed_col = select(shallow_tint, vec3<f32>(bed_r, bed_g, bed_b), u.flags.z != 0u);
 
     // Beer-Lambert depth absorption with crisp emerald-turquoise shallow-to-deep exponential shift.
     let optical_len = water_depth / max(ndotv, 0.35);
@@ -1736,9 +1743,11 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let scatter_col = mix(mix(shallow_tint, shallow_glow, 0.55), deep_scatter, clamp(shallow_band * 0.85, 0.0, 1.0)) * trough_ao;
     var water_col = bed_col * trans + scatter_col * (1.0 - trans);
 
-    // Drifting cloud shadow dimming across water surface, caustics, and sun glitter.
+    // Drifting cloud shadow + analytic wave-crest self-shadowing on steep rolling backs.
     let c_shadow = sample_cloud_shadow(hit_pos, sun_dir);
-    let lit_sun = sun_col * c_shadow;
+    let sun_probe_h = swell_height(hit_pos.xz + sun_dir.xz * 4.2, w_amp, time);
+    let wave_self_shadow = 1.0 - smoothstep(0.08, 0.65, (sun_probe_h - disp_y) * 0.95) * smoothstep(0.18, 0.62, wave_steepness) * 0.36;
+    let lit_sun = sun_col * c_shadow * wave_self_shadow;
 
     // Normal-aware tri-planar chromatic Voronoi caustics wrapping around submerged rocks, walls & Walker legs.
     if (depth > 0.00001 && u.optics.z > 0.01 && water_depth < 28.0) {
@@ -1880,9 +1889,11 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let spray_col = mix(vec3<f32>(0.70, 0.88, 0.88) * max(daylight, 0.16), lit_sun * 0.96 + u.ambient_color.rgb * 0.35, 0.55) * spray_fwd;
     final_col += spray_col * spray_mist;
 
-    // Aerial perspective fog matching world atmosphere.
-    let fog_f = smoothstep(420.0, 3000.0, best_t);
-    final_col = mix(final_col, u.fog_color.rgb, fog_f * 0.78);
+    // Smooth distance-aware grazing Fresnel & horizon fog blend (eliminates bright horizon shimmer lines).
+    let horizon_damp = 1.0 - smoothstep(320.0, 1800.0, best_t) * 0.55;
+    let fog_f = smoothstep(380.0, 2600.0, best_t);
+    let horizon_col = mix(u.fog_color.rgb, u.ambient_color.rgb * max(daylight, 0.14), 0.12);
+    final_col = mix(final_col * mix(horizon_damp, 1.0, 1.0 - fog_f), horizon_col, fog_f * 0.86);
 
     textureStore(out_water, vec2<i32>(gid.xy), vec4<f32>(final_col * edge_alpha, edge_alpha));
 }
