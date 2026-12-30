@@ -1,4 +1,5 @@
 name: PR checks and Windows build
+# No-op marker commit to trigger validation for the PR head.
 
 on:
   pull_request:
