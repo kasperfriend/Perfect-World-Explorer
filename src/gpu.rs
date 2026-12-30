@@ -3531,7 +3531,7 @@ fn fs_body(i:VOut, front:bool)->vec4<f32> { if ((i.kind>1.05 && i.kind<1.15) || 
   let metalness=(pbr_auto_metalness(tex.rgb)*camera.pbr.w);
   let f0=mix(vec3<f32>(0.04),tex.rgb,metalness);
   let view_dir=normalize(camera.grass_eye.xyz-i.world);
-  base*=pbr_diffuse_energy(tex.rgb,max(dot(normal,view_dir),0.001),f0,metalness)*light*camera.light.zww;
+  base*=pbr_diffuse_energy(tex.rgb,max(dot(normal,view_dir),0.001),f0,metalness);
   let spec=pbr_specular(normal,view_dir,normalize(camera.sun.xyz),roughness,f0);
   base+=spec*camera.light.y*0.055*camera.pbr.y;
  }

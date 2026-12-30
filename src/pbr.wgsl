@@ -59,7 +59,7 @@ fn pbr_fresnel_schlick(cos_theta: f32, f0: vec3<f32>) -> vec3<f32> {
 fn pbr_diffuse_energy(albedo: vec3<f32>, ndotv: f32, f0: vec3<f32>, metalness: f32) -> vec3<f32> {
     let fresnel = pbr_fresnel_schlick(ndotv, clamp(f0, vec3<f32>(0.02), vec3<f32>(0.95)));
     let dielectric_diffuse = vec3<f32>(1.0) - fresnel;
-    return albedo * dielectric_diffuse * (1.0 - clamp(metalness, 0.0, 1.0));
+    return dielectric_diffuse * (1.0 - clamp(metalness, 0.0, 1.0));
 }
 
 fn pbr_specular(
