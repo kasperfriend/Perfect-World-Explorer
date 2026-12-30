@@ -1567,7 +1567,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                     if (d_surf < 28.0) {
                         let surf_xz = sp.xz + sun_dir.xz * (d_surf / max(sun_dir.y, 0.14));
                         let beam = caustic_pattern(surf_xz * 0.55, time * 0.75);
-                        let atten = exp(-d_surf * 0.085 / clarity) * exp(-st * 0.045 / clarity);
+                        let atten = exp(-(d_surf * 0.085 + st * 0.045) / clarity);
                         shaft_acc += beam * atten;
                     }
                 }
@@ -1660,8 +1660,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             let uv_d = (vec2<f32>(px_d) + vec2<f32>(0.5)) / vec2<f32>(full_dim);
             let wr = u.inv_view_projection * vec4<f32>(uv_r.x * 2.0 - 1.0, 1.0 - uv_r.y * 2.0, zr, 1.0);
             let wd = u.inv_view_projection * vec4<f32>(uv_d.x * 2.0 - 1.0, 1.0 - uv_d.y * 2.0, zd, 1.0);
-            let dr = best_y - (wr.y / wr.w);
-            let dd = best_y - (wd.y / wd.w);
+            let dr = best_y - (wr.y / max(wr.w, 1e-6));
+            let dd = best_y - (wd.y / max(wd.w, 1e-6));
             // Gradient pointing toward shallower water (towards shore).
             let grad = vec2<f32>(water_depth - dr, water_depth - dd);
             let glen = length(grad);
@@ -1744,8 +1744,11 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     // Drifting cloud shadow + analytic wave-crest self-shadowing on steep rolling backs.
     let c_shadow = sample_cloud_shadow(hit_pos, sun_dir);
-    let sun_probe_h = swell_height(hit_pos.xz + sun_dir.xz * 4.2, w_amp, time);
-    let wave_self_shadow = 1.0 - smoothstep(0.08, 0.65, (sun_probe_h - disp_y) * 0.95) * smoothstep(0.18, 0.62, wave_steepness) * 0.36;
+    var wave_self_shadow = 1.0;
+    if (w_amp > 0.02 && wave_steepness > 0.18) {
+        let sun_probe_h = swell_height(hit_pos.xz + sun_dir.xz * 4.2, w_amp, time);
+        wave_self_shadow = 1.0 - smoothstep(0.08, 0.65, (sun_probe_h - disp_y) * 0.95) * smoothstep(0.18, 0.62, wave_steepness) * 0.36;
+    }
     let lit_sun = sun_col * c_shadow * wave_self_shadow;
 
     // Normal-aware tri-planar chromatic Voronoi caustics wrapping around submerged rocks, walls & Walker legs.
@@ -1760,13 +1763,16 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         if (cd_r > 0.00001 && cd_d > 0.00001) {
             let pr_h = u.inv_view_projection * vec4<f32>((f32(cp_r.x) + 0.5) / f32(full_dim.x) * 2.0 - 1.0, 1.0 - (f32(cp_r.y) + 0.5) / f32(full_dim.y) * 2.0, cd_r, 1.0);
             let pd_h = u.inv_view_projection * vec4<f32>((f32(cp_d.x) + 0.5) / f32(full_dim.x) * 2.0 - 1.0, 1.0 - (f32(cp_d.y) + 0.5) / f32(full_dim.y) * 2.0, cd_d, 1.0);
-            let bed_n = normalize(cross(pr_h.xyz / max(pr_h.w, 1e-6) - scene_world, pd_h.xyz / max(pd_h.w, 1e-6) - scene_world));
-            let w_tri = abs(bed_n);
-            c_uv = select(
-                select(scene_world.xy, scene_world.zy, w_tri.x > w_tri.z),
-                scene_world.xz,
-                w_tri.y >= max(w_tri.x, w_tri.z),
-            );
+            let cn = cross(pr_h.xyz / max(pr_h.w, 1e-6) - scene_world, pd_h.xyz / max(pd_h.w, 1e-6) - scene_world);
+            if (dot(cn, cn) > 1e-8) {
+                let bed_n = normalize(cn);
+                let w_tri = abs(bed_n);
+                c_uv = select(
+                    select(scene_world.xy, scene_world.zy, w_tri.x > w_tri.z),
+                    scene_world.xz,
+                    w_tri.y >= max(w_tri.x, w_tri.z),
+                );
+            }
         }
         let c_g = caustic_pattern(c_uv, time);
         var c_rgb = vec3<f32>(c_g);
@@ -1829,64 +1835,70 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     // Physical multi-zone foam using cellular Voronoi lace + rotated FBM.
     let foam_fade = 1.0 - smoothstep(140.0, 460.0, best_t);
-    let bubble_fbm = fbm2(hit_pos.xz * 1.45 + vec2<f32>(time * 0.16, -time * 0.11));
-    let foam_warp = vec2<f32>(bubble_fbm - 0.5, fbm2(hit_pos.xz * 1.1 + vec2<f32>(7.3, -4.1)) - 0.5) * 0.85;
-    var foam_web = bubble_fbm;
-    if (foam_fade > 0.01) {
-        foam_web = 1.0 - smoothstep(0.0, 0.34, voronoi_edge(hit_pos.xz * 2.1 + foam_warp + vec2<f32>(time * 0.10, -time * 0.08)));
-    }
-    let lace = mix(bubble_fbm, bubble_fbm * 0.50 + foam_web * 0.50, foam_fade);
+    var lip_foam = 0.0;
+    if (u.optics.w > 0.001) {
+        let bubble_fbm = fbm2(hit_pos.xz * 1.45 + vec2<f32>(time * 0.16, -time * 0.11));
+        var foam_web = bubble_fbm;
+        if (foam_fade > 0.01) {
+            let foam_warp = vec2<f32>(bubble_fbm - 0.5, fbm2(hit_pos.xz * 1.1 + vec2<f32>(7.3, -4.1)) - 0.5) * 0.85;
+            foam_web = 1.0 - smoothstep(0.0, 0.34, voronoi_edge(hit_pos.xz * 2.1 + foam_warp + vec2<f32>(time * 0.10, -time * 0.08)));
+        }
+        let lace = mix(bubble_fbm, bubble_fbm * 0.50 + foam_web * 0.50, foam_fade);
 
-    // Zone 1: lacy swash rim right at the waterline pulsing with incoming wave phase (no hard white stripe).
-    let wash = 0.07 * sin(time * 1.75 + bubble_fbm * 4.8);
-    let meniscus_mask = mix(0.42, 1.0, smoothstep(0.26, 0.68, lace));
-    let meniscus = (1.0 - smoothstep(0.0, 0.24, water_depth + wash * 0.5))
-        * smoothstep(0.01, 0.06, water_depth)
-        * meniscus_mask;
-    // Zone 2: retreating lacy surf web along shallow shore.
-    let shore_surf = (1.0 - smoothstep(0.10, 0.92, water_depth + wash))
-        * smoothstep(0.05, 0.22, water_depth)
-        * smoothstep(0.38, 0.72, lace);
-    // Zone 3: breaking-wave tumbling lip roller + trailing lacy marbled foam wake (analytic, zero sim cost).
-    let wind_dir = vec2<f32>(0.916, 0.401);
-    let wind_perp = vec2<f32>(-0.401, 0.916);
-    let crest_height = clamp(disp_y / max(w_amp, 0.26), 0.0, 1.0);
-    let swell_ph = dot(hit_pos.xz, wind_dir) * 0.137 + time * 0.95;
-    // Domain-warp the roller line slightly so breaking lips curl organically instead of forming straight bars.
-    let curl_warp = (bubble_fbm - 0.5) * 1.15;
-    let lip_band = pow(max(0.5 + 0.5 * sin(swell_ph + curl_warp * 0.55), 0.0), 7.5);
-    let break_energy = clamp(wave_steepness * 1.40 + crest_height * 0.52 + fold * 0.92 + lip_band * 0.30 - 0.54, 0.0, 1.0);
-    // Puffy aerated white foam right on the tumbling lip.
-    let lip_foam = smoothstep(0.16, 0.72, break_energy)
-        * smoothstep(0.28, 0.70, bubble_fbm * 0.62 + foam_web * 0.38)
-        * depth_atten
-        * mix(0.55, 1.0, lip_band);
-    // Trailing lacy marbled foam web spreading behind each passing breaking crest.
-    let trail_phase = sin(swell_ph - 1.25 + curl_warp * 0.45);
-    let trail_band = smoothstep(-0.35, 0.78, trail_phase) * (1.0 - smoothstep(0.75, 1.0, trail_phase));
-    let trail_lace = smoothstep(0.32, 0.76, foam_web * 0.62 + bubble_fbm * 0.38);
-    let trail_foam = trail_band * trail_lace * smoothstep(0.3, 2.2, water_depth) * foam_fade * 0.46;
-    // Zone 4: lacy interactive wake foam.
-    let wake_lacy = smoothstep(0.06, 0.62, wake_foam) * smoothstep(0.34, 0.70, lace);
-    // Zone 5: wind-aligned Langmuir foam streaks in open water.
-    let streak_uv = vec2<f32>(dot(hit_pos.xz, wind_dir) * 0.045 - time * 0.06, dot(hit_pos.xz, wind_perp) * 0.38);
-    let langmuir = smoothstep(0.62, 0.86, fbm2(streak_uv)) * smoothstep(1.2, 5.0, water_depth) * foam_fade * 0.24 * smoothstep(0.30, 0.68, bubble_fbm);
-    let shoal_cap = (lip_foam * 0.72 + trail_foam) * mix(1.0, 1.48, shoal - 1.0);
+        // Zone 1: lacy swash rim right at the waterline pulsing with incoming wave phase (no hard white stripe).
+        let wash = 0.07 * sin(time * 1.75 + bubble_fbm * 4.8);
+        let meniscus_mask = mix(0.42, 1.0, smoothstep(0.26, 0.68, lace));
+        let meniscus = (1.0 - smoothstep(0.0, 0.24, water_depth + wash * 0.5))
+            * smoothstep(0.01, 0.06, water_depth)
+            * meniscus_mask;
+        // Zone 2: retreating lacy surf web along shallow shore.
+        let shore_surf = (1.0 - smoothstep(0.10, 0.92, water_depth + wash))
+            * smoothstep(0.05, 0.22, water_depth)
+            * smoothstep(0.38, 0.72, lace);
+        // Zone 3: breaking-wave tumbling lip roller + trailing lacy marbled foam wake (analytic, zero sim cost).
+        let wind_dir = vec2<f32>(0.916, 0.401);
+        let wind_perp = vec2<f32>(-0.401, 0.916);
+        let crest_height = clamp(disp_y / max(w_amp, 0.26), 0.0, 1.0);
+        let swell_ph = dot(hit_pos.xz, wind_dir) * 0.137 + time * 0.95;
+        // Domain-warp the roller line slightly so breaking lips curl organically instead of forming straight bars.
+        let curl_warp = (bubble_fbm - 0.5) * 1.15;
+        let lip_band = pow(max(0.5 + 0.5 * sin(swell_ph + curl_warp * 0.55), 0.0), 7.5);
+        let break_energy = clamp(wave_steepness * 1.40 + crest_height * 0.52 + fold * 0.92 + lip_band * 0.30 - 0.54, 0.0, 1.0);
+        // Puffy aerated white foam right on the tumbling lip.
+        lip_foam = smoothstep(0.16, 0.72, break_energy)
+            * smoothstep(0.28, 0.70, bubble_fbm * 0.62 + foam_web * 0.38)
+            * depth_atten
+            * mix(0.55, 1.0, lip_band);
+        // Trailing lacy marbled foam web spreading behind each passing breaking crest.
+        let trail_phase = sin(swell_ph - 1.25 + curl_warp * 0.45);
+        let trail_band = smoothstep(-0.35, 0.78, trail_phase) * (1.0 - smoothstep(0.75, 1.0, trail_phase));
+        let trail_lace = smoothstep(0.32, 0.76, foam_web * 0.62 + bubble_fbm * 0.38);
+        let trail_foam = trail_band * trail_lace * smoothstep(0.3, 2.2, water_depth) * foam_fade * 0.46;
+        // Zone 4: lacy interactive wake foam.
+        let wake_lacy = smoothstep(0.06, 0.62, wake_foam) * smoothstep(0.34, 0.70, lace);
+        // Zone 5: wind-aligned Langmuir foam streaks in open water.
+        var langmuir = 0.0;
+        if (water_depth > 1.2 && foam_fade > 0.01) {
+            let streak_uv = vec2<f32>(dot(hit_pos.xz, wind_dir) * 0.045 - time * 0.06, dot(hit_pos.xz, wind_perp) * 0.38);
+            langmuir = smoothstep(0.62, 0.86, fbm2(streak_uv)) * smoothstep(1.2, 5.0, water_depth) * foam_fade * 0.24 * smoothstep(0.30, 0.68, bubble_fbm);
+        }
+        let shoal_cap = (lip_foam * 0.72 + trail_foam) * mix(1.0, 1.48, shoal - 1.0);
 
-    let total_foam = clamp((meniscus * 0.52 + shore_surf * 0.58 + shoal_cap + wake_lacy * 0.54 + langmuir) * u.optics.w, 0.0, 0.90);
-    let foam_core = clamp((u.ambient_color.rgb * 0.42 + sun_col * 0.34), vec3<f32>(0.16), vec3<f32>(0.84)) * mix(0.85, 1.0, brightness * 0.5);
-    let foam_aqua = mix(foam_core, mix(shallow_glow, vec3<f32>(0.55, 0.78, 0.76) * max(daylight, 0.18), 0.55), 0.45);
-    // 3D wave-slope foam shading: slightly warmer/brighter on sunlit crests, cooler/dimmer in troughs.
-    // 3D foam bump micro-normal & pillow shading make thick froth read raised above the surface.
-    let foam_slope = clamp(disp_y / max(w_amp, 0.25), -1.0, 1.0);
-    if (total_foam > 0.01) {
-        let foam_gx = fbm2(hit_pos.xz * 1.45 + vec2<f32>(0.18 + time * 0.16, -time * 0.11)) - bubble_fbm;
-        let foam_gz = fbm2(hit_pos.xz * 1.45 + vec2<f32>(time * 0.16, 0.18 - time * 0.11)) - bubble_fbm;
-        let foam_n = normalize(normal + vec3<f32>(-foam_gx, 0.0, -foam_gz) * (1.85 * total_foam));
-        let foam_ndotl = 0.62 + 0.52 * max(dot(foam_n, sun_dir), 0.0);
-        let foam_relief = mix(vec3<f32>(0.88, 0.92, 1.0), vec3<f32>(1.08, 1.05, 0.98), foam_slope * 0.5 + 0.5) * foam_ndotl;
-        let foam_albedo = mix(foam_aqua, foam_core, smoothstep(0.14, 0.48, total_foam)) * foam_relief;
-        final_col = mix(final_col, foam_albedo, total_foam);
+        let total_foam = clamp((meniscus * 0.52 + shore_surf * 0.58 + shoal_cap + wake_lacy * 0.54 + langmuir) * u.optics.w, 0.0, 0.90);
+        if (total_foam > 0.01) {
+            let foam_core = clamp((u.ambient_color.rgb * 0.42 + sun_col * 0.34), vec3<f32>(0.16), vec3<f32>(0.84)) * mix(0.85, 1.0, brightness * 0.5);
+            let foam_aqua = mix(foam_core, mix(shallow_glow, vec3<f32>(0.55, 0.78, 0.76) * max(daylight, 0.18), 0.55), 0.45);
+            // 3D wave-slope foam shading: slightly warmer/brighter on sunlit crests, cooler/dimmer in troughs.
+            // 3D foam bump micro-normal & pillow shading make thick froth read raised above the surface.
+            let foam_slope = clamp(disp_y / max(w_amp, 0.25), -1.0, 1.0);
+            let foam_gx = fbm2(hit_pos.xz * 1.45 + vec2<f32>(0.18 + time * 0.16, -time * 0.11)) - bubble_fbm;
+            let foam_gz = fbm2(hit_pos.xz * 1.45 + vec2<f32>(time * 0.16, 0.18 - time * 0.11)) - bubble_fbm;
+            let foam_n = normalize(normal + vec3<f32>(-foam_gx, 0.0, -foam_gz) * (1.85 * total_foam));
+            let foam_ndotl = 0.62 + 0.52 * max(dot(foam_n, sun_dir), 0.0);
+            let foam_relief = mix(vec3<f32>(0.88, 0.92, 1.0), vec3<f32>(1.08, 1.05, 0.98), foam_slope * 0.5 + 0.5) * foam_ndotl;
+            let foam_albedo = mix(foam_aqua, foam_core, smoothstep(0.14, 0.48, total_foam)) * foam_relief;
+            final_col = mix(final_col, foam_albedo, total_foam);
+        }
     }
     // Airborne dual-parallax spray mist plume only where waves fold or splashes occur (saves 6+ noise ops on calm water).
     let splash_boost = clamp(lip_foam + wake_foam * 0.55 + max(fold - 0.30, 0.0) * 0.60, 0.0, 1.35);

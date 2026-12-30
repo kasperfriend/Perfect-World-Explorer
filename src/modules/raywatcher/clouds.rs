@@ -1374,12 +1374,14 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     let bottom_y = u.layer.x;
     let top_y = u.layer.y;
+    let alto_b = top_y + 420.0;
+    let alto_t = top_y + 780.0;
     let max_dist = u.anim.w;
     if (eye.y < bottom_y && ray_dir.y <= 0.008) {
         textureStore(out_raw, vec2<i32>(gid.xy), vec4<f32>(0.0, 0.0, 0.0, 0.0));
         return;
     }
-    if (eye.y > top_y && ray_dir.y >= -0.008) {
+    if (eye.y > alto_t && ray_dir.y >= -0.008) {
         textureStore(out_raw, vec2<i32>(gid.xy), vec4<f32>(0.0, 0.0, 0.0, 0.0));
         return;
     }
@@ -1392,14 +1394,12 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         enter = max(min(t0, t1), 0.0);
         exit_t = min(max(t0, t1), max_dist);
     }
-    if (exit_t <= enter) {
-        textureStore(out_raw, vec2<i32>(gid.xy), vec4<f32>(0.0, 0.0, 0.0, 0.0));
-        return;
-    }
+    let lower_valid = exit_t > enter && !(eye.y > top_y && ray_dir.y >= -0.008);
 
     let steps = max(u.config.x, 12u);
     let light_steps = max(u.config.y, 2u);
-    let base_step = (exit_t - enter) / f32(steps);
+    let base_step = max(exit_t - enter, 0.0) / f32(steps);
+    let drift_main = vec2<f32>(u.anim.x * u.anim.y * 8.0, u.anim.x * u.anim.y * 3.5);
     let jitter = ign(vec2<f32>(gid.xy), f32(u.config.z & 63u));
 
     let sun_dir = normalize(u.sun_dir.xyz);
@@ -1435,7 +1435,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     var was_empty = true;
 
     for (var i = 0u; i < steps; i = i + 1u) {
-        if (t >= exit_t || transmittance < 0.025) { break; }
+        if (!lower_valid || t >= exit_t || transmittance < 0.025) { break; }
         let grow = 1.0 + 0.022 * f32(i);
         let empty_accel = select(1.0, 1.38, empty_streak >= 3u);
         let step_len = base_step * step_mult * grow * empty_accel;
@@ -1475,8 +1475,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             }
             // Long-range cloud-to-cloud shadow across macro weather grid at low sun angles.
             let far_xz = pos.xz + sun_dir.xz * 1550.0;
-            let far_drift = vec2<f32>(u.anim.x * u.anim.y * 8.0, u.anim.x * u.anim.y * 3.5);
-            let far_cov = textureSampleLevel(weather_tex, linear_samp, (far_xz + far_drift) * 0.00014, 0.0).r;
+            let far_cov = textureSampleLevel(weather_tex, linear_samp, (far_xz + drift_main) * 0.00014, 0.0).r;
             let low_sun_w = 1.0 - smoothstep(0.08, 0.42, sun_dir.y);
             od_sun += smoothstep(0.42, 0.85, far_cov) * low_sun_w * 0.65;
         }
@@ -1495,15 +1494,14 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         let rim = mix(0.68, 1.42, powder) * mix(0.86, 1.26, h) + golden_rim;
         var scatter = 0.0;
         var oct_a = 1.0;
-        var oct_b = 1.0;
+        var oct_beer = beer0;
         var oct_c = 1.0;
         for (var oct = 0; oct < 4; oct = oct + 1) {
-            let oct_beer = exp(-od_sun * oct_b * 0.92);
             let oct_phase = mix(0.30, phase, oct_c);
             let oct_rim = select(mix(0.82, 1.12, h), rim * bump_relief, oct == 0);
             scatter += oct_a * oct_beer * oct_phase * oct_rim * 0.95;
             oct_a *= 0.50;
-            oct_b *= 0.50;
+            oct_beer = sqrt(oct_beer);
             oct_c *= 0.50;
         }
 
@@ -1560,8 +1558,6 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     alpha *= elev_fade;
 
     // Secondary volumetric upper altocumulus/cirrocumulus deck (5 jittered steps, independent wind shear & sunset glow).
-    let alto_b = top_y + 420.0;
-    let alto_t = top_y + 780.0;
     var a_enter = 0.0;
     var a_exit = max_dist * 3.2;
     var a_valid = true;
@@ -1677,6 +1673,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let max_px = vec2<i32>(i32(cw) - 1, i32(ch) - 1);
     if (curr.a < 0.0) {
         var n_sum = vec4<f32>(0.0);
+        var n_min = vec4<f32>(1e9);
+        var n_max = vec4<f32>(-1e9);
         var n_cnt = 0.0;
         for (var y: i32 = -1; y <= 1; y = y + 1) {
             for (var x: i32 = -1; x <= 1; x = x + 1) {
@@ -1684,14 +1682,17 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 let s = textureLoad(raw_clouds, p, 0);
                 if (s.a >= 0.0) {
                     n_sum += s;
+                    n_min = min(n_min, s);
+                    n_max = max(n_max, s);
                     n_cnt += 1.0;
                 }
             }
         }
         let neigh = select(hist, n_sum / max(n_cnt, 1.0), n_cnt > 0.5);
+        let clamped_hist = select(hist, clamp(hist, n_min, n_max), n_cnt > 0.5);
         let motion_s = length(prev_uv - uv);
         let blend_s = mix(0.82, 0.35, clamp(motion_s * 24.0, 0.0, 1.0));
-        textureStore(out_history, vec2<i32>(gid.xy), mix(neigh, hist, blend_s));
+        textureStore(out_history, vec2<i32>(gid.xy), mix(neigh, clamped_hist, blend_s));
         return;
     }
 
@@ -1843,7 +1844,7 @@ fn fs(input: VOut) -> @location(0) vec4<f32> {
         let sun_uv = u.sun_screen.xy;
         let to_sun = sun_uv - input.uv;
         let dist = length(to_sun);
-        if (dist < 0.92) {
+        if (dist > 0.005 && dist < 0.92 && all(sun_uv >= vec2<f32>(-0.5)) && all(sun_uv <= vec2<f32>(1.5))) {
             let dither = fract(52.9829189 * fract(0.06711056 * input.pos.x + 0.00583715 * input.pos.y));
             let step_uv = (to_sun / 12.0) * 0.78;
             var shaft_sum = 0.0;
