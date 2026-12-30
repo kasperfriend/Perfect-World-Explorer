@@ -2899,8 +2899,9 @@ struct Output {@builtin(position) position:vec4<f32>,@location(0) uv:vec2<f32>,@
   let normal=normalize(v.normal);
   let view=normalize(p.eye_position.xyz-v.world);
   let roughness=clamp(pbr_roughness_from_power(p.lighting.x)*p.pbr.y,0.12,0.99);
-  let metalness=clamp(p.pbr.z,0.0,1.0);
-  let f0=clamp(max(p.specular.rgb,vec3<f32>(0.04)),vec3<f32>(0.04),vec3<f32>(0.28));
+  let metalness=pbr_auto_metalness(rgb)*clamp(p.pbr.z,0.0,1.0);
+  let dielectric_f0=clamp(max(p.specular.rgb,vec3<f32>(0.04)),vec3<f32>(0.04),vec3<f32>(0.28));
+  let f0=mix(dielectric_f0,rgb,metalness);
   lit_base*=pbr_diffuse_energy(rgb,max(dot(normal,view),0.001),f0,metalness);
   material_specular=pbr_specular(normal,view,normalize(p.direction.xyz),roughness,f0)*p.pbr.x;
  }
