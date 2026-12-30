@@ -264,7 +264,7 @@ impl Gpu {
             assert!(source.contains(marker));
             source = source.replacen(
                 marker,
-                "if camera.sun.w>=0. {var grass_base=grass_lighting(i.world,i.grass_area,raw_tex.rgb); if camera.pbr.x>0.5 {let n=pbr_micro_normal(i.normal,i.world,i.uv,raw_tex.rgb,0.006); let spec=pbr_specular(n,normalize(camera.grass_eye.xyz-i.world),normalize(camera.sun.xyz),0.975,vec3<f32>(0.04)); grass_base+=spec*camera.light.y*0.025;} return vec4<f32>(grass_pass_fog(grass_base,i.world,i.grass_refraction),1.);} let g_light=select(vec3<f32>(1.),(camera.light.x+camera.light.y*0.5)*camera.light.zww,camera.light.x+camera.light.y>0.001); var grass_base=tex.rgb*g_light; if camera.pbr.x>0.5 {let n=pbr_micro_normal(i.normal,i.world,i.uv,tex.rgb,0.006); let spec=pbr_specular(n,normalize(camera.grass_eye.xyz-i.world),normalize(camera.sun.xyz),0.975,vec3<f32>(0.04)); grass_base+=spec*camera.light.y*0.025;} return vec4<f32>(grass_pass_fog(grass_base,i.world,i.grass_refraction),1.);",
+                "if camera.sun.w>=0. {var grass_base=grass_lighting(i.world,i.grass_area,raw_tex.rgb); if camera.pbr.x>0.5 {let n=normalize(i.normal); let spec=pbr_specular(n,normalize(camera.grass_eye.xyz-i.world),normalize(camera.sun.xyz),0.975,vec3<f32>(0.04)); grass_base+=spec*camera.light.y*0.025;} return vec4<f32>(grass_pass_fog(grass_base,i.world,i.grass_refraction),1.);} let g_light=select(vec3<f32>(1.),(camera.light.x+camera.light.y*0.5)*camera.light.zww,camera.light.x+camera.light.y>0.001); var grass_base=tex.rgb*g_light; if camera.pbr.x>0.5 {let n=normalize(i.normal); let spec=pbr_specular(n,normalize(camera.grass_eye.xyz-i.world),normalize(camera.sun.xyz),0.975,vec3<f32>(0.04)); grass_base+=spec*camera.light.y*0.025;} return vec4<f32>(grass_pass_fog(grass_base,i.world,i.grass_refraction),1.);",
                 1,
             );
             source.push_str(GRASS_LIGHT_WGSL);
@@ -276,7 +276,7 @@ impl Gpu {
             assert!(source.contains(marker));
             source = source.replacen(
                 marker,
-                "var grass_base=tex.rgb; if camera.pbr.x>0.5 {let n=pbr_micro_normal(i.normal,i.world,i.uv,tex.rgb,0.006); let spec=pbr_specular(n,normalize(camera.grass_eye.xyz-i.world),normalize(camera.sun.xyz),0.975,vec3<f32>(0.04)); grass_base+=spec*camera.light.y*0.025;} return vec4<f32>(grass_pass_fog(grass_base,i.world,i.grass_refraction),1.);",
+                "var grass_base=tex.rgb; if camera.pbr.x>0.5 {let n=normalize(i.normal); let spec=pbr_specular(n,normalize(camera.grass_eye.xyz-i.world),normalize(camera.sun.xyz),0.975,vec3<f32>(0.04)); grass_base+=spec*camera.light.y*0.025;} return vec4<f32>(grass_pass_fog(grass_base,i.world,i.grass_refraction),1.);",
                 1,
             );
         }
