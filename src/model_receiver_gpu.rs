@@ -1527,7 +1527,8 @@ impl Receiver {
             immediate_size: 0,
         });
         let source = format!(
-            "{}\n{}\n{}",
+            "{}\n{}\n{}\n{}",
+            crate::auto_pbr::WGSL,
             crate::model_light::WGSL,
             crate::model_frame_gpu::CLUSTER_LIGHTING_WGSL,
             WGSL
@@ -2896,6 +2897,17 @@ struct Output {@builtin(position) position:vec4<f32>,@location(0) uv:vec2<f32>,@
  var encoded=clamp(lit_base+v.specular,vec3<f32>(0.),vec3<f32>(1.));
  if (p.alpha.y>3.5 && p.alpha.y<4.5) || p.alpha.y>5.5 {
   encoded=clamp(mix(lit_base,g.rgb,g.a),vec3<f32>(0.),vec3<f32>(1.));
+ } else if p.water_fog.w>0.5 {
+  let m_lin=pow(max(encoded,vec3<f32>(0.)),vec3<f32>(2.2));
+  let a_lin=pow(max(rgb,vec3<f32>(0.)),vec3<f32>(2.2));
+  let is_face=p.alpha.y>0.5;
+  let m_mode=select(2.,5.,is_face);
+  let m_bump=select(0.42,0.06,is_face);
+  let m_spec=select(0.60,0.24,is_face);
+  let sun_c=max(p.diffuse.rgb+p.specular.rgb*0.35,vec3<f32>(0.25));
+  let dl=clamp(dot(p.diffuse.rgb,vec3<f32>(0.2126,0.7152,0.0722))*1.15,0.12,1.);
+  let pbr_lin=apbr_shade(m_lin,a_lin,v.normal,v.world,p.eye_position.xyz,-p.direction.xyz,sun_c,dl,m_mode,m_bump,m_spec,0.);
+  encoded=clamp(pow(max(pbr_lin,vec3<f32>(0.)),vec3<f32>(1./2.2)),vec3<f32>(0.),vec3<f32>(1.));
  }
  var fog=v.fog;
  if p.fog_range.z>0.5 {
@@ -3128,7 +3140,8 @@ mod uniform_ring_tests {
         // Match Receiver::new: clustered lighting is a third required
         // source fragment, not an optional runtime-only shader declaration.
         let source = format!(
-            "{}\n{}\n{}",
+            "{}\n{}\n{}\n{}",
+            crate::auto_pbr::WGSL,
             crate::model_light::WGSL,
             crate::model_frame_gpu::CLUSTER_LIGHTING_WGSL,
             WGSL

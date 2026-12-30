@@ -36,6 +36,7 @@ mod angelica_pck;
 mod animation;
 mod app_paths;
 mod asset_disk_cache;
+mod auto_pbr;
 mod bmd;
 mod bmd_baked;
 mod cooked_archive;

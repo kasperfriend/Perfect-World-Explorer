@@ -677,7 +677,7 @@ impl MaterialBindings {
         })
     }
 }
-const SHADER: &str = r#"
+pub(crate) const SHADER: &str = r#"
 struct Camera { matrix:mat4x4<f32>, direction:vec4<f32>, clip:vec4<f32>, bounds:vec4<f32>, tree_bounds:vec4<f32>, sun:vec4<f32>, light:vec4<f32>, region_ambient:vec4<f32>, region_diffuse:vec4<f32>, region_direction:vec4<f32>, grass_eye:vec4<f32>, grass_wind:vec4<f32>, grass_history:array<vec4<f32>,80>, fog_range:vec4<f32>, fog_color:vec4<f32>, lod:vec4<f32> };
 struct Settings { params:vec4<f32>, areas:vec4<u32>, light:vec4<u32> };
 struct Area { start:u32,count:u32,pad:vec2<u32> };
@@ -839,11 +839,12 @@ fn terrain_pass_fog(linear:vec3<f32>,world:vec3<f32>,transmittance:f32)->vec3<f3
  // t2_3layer_batch_14 composite: `mul r0, r0, v0` with v0 = c0.x = 1.0 and
  // `mul_x2 r0, r0, r5`. There is no ambient term, no normal term and no scene
  // light: the lightmap is the only lighting, so terrain is never lit twice.
- if lightmapped {return vec4<f32>(terrain_pass_fog(to_linear(clamp(color*baked*i.refraction.y,vec3<f32>(0.),vec3<f32>(1.))),i.world,i.refraction.x),1.);}
+ if lightmapped {var t_lin=to_linear(clamp(color*baked*i.refraction.y,vec3<f32>(0.),vec3<f32>(1.)));if camera.lod.z>0.5 {t_lin=apbr_shade(t_lin,to_linear(clamp(color,vec3<f32>(0.),vec3<f32>(1.))),i.normal,i.world,camera.grass_eye.xyz,camera.sun.xyz,camera.light.zww,camera.direction.w,1.,0.42,0.34,0.);}return vec4<f32>(terrain_pass_fog(t_lin,i.world,i.refraction.x),1.);}
  // Viewer-only fallback for a session with no authored pair (the client's
  // fixed-function paths, which this lane has not integrated). Registered gap.
  let light=camera.light.x+camera.light.y*max(dot(normalize(i.normal),normalize(camera.sun.xyz)),0.);
- return vec4<f32>(terrain_pass_fog(color*light*camera.light.zww,i.world,i.refraction.x),1.);
+ var tf_lin=color*light*camera.light.zww;if camera.lod.z>0.5 {tf_lin=apbr_shade(tf_lin,color,i.normal,i.world,camera.grass_eye.xyz,camera.sun.xyz,camera.light.zww,camera.direction.w,1.,0.42,0.34,0.);}
+ return vec4<f32>(terrain_pass_fog(tf_lin,i.world,i.refraction.x),1.);
 }
 "#;
 impl TerrainGpu {
@@ -1346,9 +1347,10 @@ impl TerrainGpu {
         let shared = if let Some(shared) = shared_pipelines {
             shared
         } else {
+            let shader_src = crate::auto_pbr::compose(SHADER);
             let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some("layered terrain GPU shader"),
-                source: wgpu::ShaderSource::Wgsl(SHADER.into()),
+                source: wgpu::ShaderSource::Wgsl(shader_src.into()),
             });
             let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some("terrain pipeline"),

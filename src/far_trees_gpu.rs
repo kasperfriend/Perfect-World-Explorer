@@ -640,7 +640,7 @@ pub struct FarTrees {
     bundle: Option<wgpu::RenderBundle>,
     reflected_bundle: Option<wgpu::RenderBundle>,
 }
-const SHADER: &str = r#"
+pub(crate) const SHADER: &str = r#"
 struct Camera {matrix:mat4x4<f32>,direction:vec4<f32>,clip:vec4<f32>,bounds:vec4<f32>,tree_bounds:vec4<f32>,sun:vec4<f32>,light:vec4<f32>,region_ambient:vec4<f32>,region_diffuse:vec4<f32>,region_direction:vec4<f32>,grass_eye:vec4<f32>,grass_wind:vec4<f32>,grass_history:array<vec4<f32>,80>,fog_range:vec4<f32>,fog_color:vec4<f32>,lod:vec4<f32>};
 @group(0) @binding(0) var<uniform> camera:Camera; @group(0) @binding(1) var atlas:texture_2d<f32>; @group(0) @binding(2) var atlas_sampler:sampler;
 @group(0) @binding(3) var<storage,read> rocking:array<vec4<f32>>;
@@ -702,9 +702,17 @@ struct Out {@builtin(position) pos:vec4<f32>,@location(0) normal:vec3<f32>,@loca
   let rgb=clamp(camera.region_ambient.rgb+camera.region_diffuse.rgb*lambert,vec3<f32>(0.),vec3<f32>(1.));
   let luminance=dot(rgb,vec3<f32>(0.2126,0.7152,0.0722));
   let light=mix(vec3<f32>(luminance),rgb,0.25);
-  return vec4<f32>(fogged(tex.rgb*light,i.world),1.);
+  var tree_rgb=tex.rgb*light;
+  if camera.lod.z>0.5 {
+   let t_mode=select(3.,4.,i.kind>3.5);
+   let t_bump=select(0.45,0.10,i.kind>3.5);
+   let t_spec=select(0.28,0.18,i.kind>3.5);
+   let t_sss=select(0.,0.34,i.kind>3.5);
+   tree_rgb=apbr_shade(tree_rgb,tex.rgb,i.normal,i.world,camera.grass_eye.xyz,camera.region_direction.xyz,camera.light.zww,camera.direction.w,t_mode,t_bump,t_spec,t_sss);
+  }
+  return vec4<f32>(fogged(tree_rgb,i.world),1.);
  }
- let ndl_raw=dot(normalize(i.normal),normalize(camera.sun.xyz));let ndl=select(max(ndl_raw,0.),abs(ndl_raw)*0.85+0.15,camera.sun.w<0. && i.kind>3.5);let light=camera.light.x+camera.light.y*ndl;return vec4<f32>(fogged(tex.rgb*light*camera.light.zww,i.world),1.);}
+ let ndl_raw=dot(normalize(i.normal),normalize(camera.sun.xyz));let ndl=select(max(ndl_raw,0.),abs(ndl_raw)*0.85+0.15,camera.sun.w<0. && i.kind>3.5);let light=camera.light.x+camera.light.y*ndl;var tree_fb=tex.rgb*light*camera.light.zww;if camera.lod.z>0.5 {let t_mode=select(3.,4.,i.kind>3.5);tree_fb=apbr_shade(tree_fb,tex.rgb,i.normal,i.world,camera.grass_eye.xyz,camera.sun.xyz,camera.light.zww,camera.direction.w,t_mode,select(0.45,0.10,i.kind>3.5),select(0.28,0.18,i.kind>3.5),select(0.,0.34,i.kind>3.5));}return vec4<f32>(fogged(tree_fb,i.world),1.);}
 "#;
 impl FarTrees {
     pub fn new(
@@ -1402,9 +1410,10 @@ impl FarTrees {
         };
         let bind = make_bind(uniform);
         let reflected_bind = make_bind(reflected);
+        let shader_src = crate::auto_pbr::compose(SHADER);
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("far trees shader"),
-            source: wgpu::ShaderSource::Wgsl(SHADER.into()),
+            source: wgpu::ShaderSource::Wgsl(shader_src.into()),
         });
         let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("far trees"),
