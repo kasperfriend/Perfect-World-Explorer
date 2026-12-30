@@ -3504,7 +3504,7 @@ fn sdr_blend_band(kind:f32)->bool { return (kind>2.01 && kind<2.03)||(kind>2.11 
 fn fs_body(i:VOut, front:bool)->vec4<f32> { if ((i.kind>1.05 && i.kind<1.15) || (i.kind>1.5 && i.kind<2.05)) && camera.clip.w == 0. && (front == (camera.clip.z != 0.)) {discard;} if camera.clip.y != 0.0 && (i.world.y-camera.clip.x)*camera.clip.y < 0.0 {discard;} if i.kind>0.5 && i.kind<1.05 {return vec4<f32>(fogged(i.color.rgb,i.world),1.);} if i.kind>1.05 && i.kind<1.25 {
  var bmd_color=clamp(i.diffuse*2.,vec3<f32>(0.),vec3<f32>(1.));
  if camera.pbr.x>0.5 {
-  let normal=pbr_micro_normal(i.normal,i.world,i.uv,i.diffuse,0.008);
+  let normal=normalize(i.normal);
   let spec=pbr_specular(normal,normalize(camera.grass_eye.xyz-i.world),normalize(camera.sun.xyz),pbr_auto_roughness(i.diffuse,2.0),vec3<f32>(0.04));
   bmd_color+=spec*camera.light.y*0.045;
  }
@@ -3514,7 +3514,7 @@ fn fs_body(i:VOut, front:bool)->vec4<f32> { if ((i.kind>1.05 && i.kind<1.15) || 
  let rgb=select(c/12.92,pow((c+0.055)/1.055,vec3<f32>(2.4)),c>vec3<f32>(0.04045));
  var bmd_color=rgb;
  if camera.pbr.x>0.5 && !sdr_blend_band(i.kind) && raw_tex.a>=0.95 {
-  let normal=pbr_micro_normal(i.normal,i.world,uv,tex.rgb,0.008);
+  let normal=normalize(i.normal);
   let spec=pbr_specular(normal,normalize(camera.grass_eye.xyz-i.world),normalize(camera.sun.xyz),pbr_auto_roughness(tex.rgb,2.0),vec3<f32>(0.04));
   bmd_color+=spec*camera.light.y*0.045;
  }
@@ -3522,7 +3522,7 @@ fn fs_body(i:VOut, front:bool)->vec4<f32> { if ((i.kind>1.05 && i.kind<1.15) || 
 } let light=camera.light.x+camera.light.y*max(dot(normalize(i.normal),normalize(camera.sun.xyz)),0.);
  var base=tex.rgb*light*camera.light.zww;
  if camera.pbr.x>0.5 {
-  let normal=pbr_micro_normal(i.normal,i.world,i.uv,tex.rgb,0.009);
+  let normal=normalize(i.normal);
   let roughness=pbr_auto_roughness(tex.rgb,2.0);
   let metalness=pbr_auto_metalness(tex.rgb);
   let f0=mix(vec3<f32>(0.04),tex.rgb,metalness);
