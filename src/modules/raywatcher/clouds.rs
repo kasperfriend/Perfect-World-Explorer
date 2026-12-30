@@ -1246,6 +1246,7 @@ fn remap(v: f32, l0: f32, h0: f32, l1: f32, h1: f32) -> f32 {
 }
 
 fn sample_cloud_density(pos: vec3<f32>, eye_xz: vec2<f32>, detail_fade: f32) -> f32 {
+    if (u.layer.z <= 0.001 || u.layer.w <= 0.001) { return 0.0; }
     let h_raw = shell_height(pos, eye_xz);
     if (h_raw <= 0.001 || h_raw >= 0.999) { return 0.0; }
 
@@ -1800,18 +1801,21 @@ fn fs(input: VOut) -> @location(0) vec4<f32> {
             let s2 = textureSampleLevel(cloud_tex, linear_samp, clamp(input.uv - vec2<f32>(texel.x, 0.0), vec2<f32>(0.0), vec2<f32>(1.0)), 0.0);
             let s3 = textureSampleLevel(cloud_tex, linear_samp, clamp(input.uv + vec2<f32>(0.0, texel.y), vec2<f32>(0.0), vec2<f32>(1.0)), 0.0);
             let s4 = textureSampleLevel(cloud_tex, linear_samp, clamp(input.uv - vec2<f32>(0.0, texel.y), vec2<f32>(0.0), vec2<f32>(1.0)), 0.0);
-            let d_l = textureLoad(scene_depth, clamp(px + vec2<i32>(-2, 0), vec2<i32>(0), full - vec2<i32>(1)), 0);
-            let d_r = textureLoad(scene_depth, clamp(px + vec2<i32>( 2, 0), vec2<i32>(0), full - vec2<i32>(1)), 0);
-            let d_u = textureLoad(scene_depth, clamp(px + vec2<i32>(0, -2), vec2<i32>(0), full - vec2<i32>(1)), 0);
-            let d_d = textureLoad(scene_depth, clamp(px + vec2<i32>(0,  2), vec2<i32>(0), full - vec2<i32>(1)), 0);
-            let sil_edge = select(0.0, 1.0, (d_l > 0.00001 || d_r > 0.00001 || d_u > 0.00001 || d_d > 0.00001));
             let w1 = exp(-abs(s1.a - s0.a) * 14.0);
             let w2 = exp(-abs(s2.a - s0.a) * 14.0);
             let w3 = exp(-abs(s3.a - s0.a) * 14.0);
             let w4 = exp(-abs(s4.a - s0.a) * 14.0);
             let w_sum = 1.0 + w1 + w2 + w3 + w4;
             let bi_col = (s0 + s1 * w1 + s2 * w2 + s3 * w3 + s4 * w4) / w_sum;
-            let peak_soft = mix(1.0, 0.86, sil_edge * (1.0 - smoothstep(0.18, 0.72, bi_col.a)));
+            var peak_soft = 1.0;
+            if (bi_col.a < 0.72) {
+                let d_l = textureLoad(scene_depth, clamp(px + vec2<i32>(-2, 0), vec2<i32>(0), full - vec2<i32>(1)), 0);
+                let d_r = textureLoad(scene_depth, clamp(px + vec2<i32>( 2, 0), vec2<i32>(0), full - vec2<i32>(1)), 0);
+                let d_u = textureLoad(scene_depth, clamp(px + vec2<i32>(0, -2), vec2<i32>(0), full - vec2<i32>(1)), 0);
+                let d_d = textureLoad(scene_depth, clamp(px + vec2<i32>(0,  2), vec2<i32>(0), full - vec2<i32>(1)), 0);
+                let sil_edge = select(0.0, 1.0, (d_l > 0.00001 || d_r > 0.00001 || d_u > 0.00001 || d_d > 0.00001));
+                peak_soft = mix(1.0, 0.86, sil_edge * (1.0 - smoothstep(0.18, 0.72, bi_col.a)));
+            }
             out_col = vec4<f32>(bi_col.rgb * peak_soft, bi_col.a * peak_soft);
         }
     } else if (u.sun_dir.y > 0.06 && u.sun_dir.w > 0.14) {

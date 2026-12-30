@@ -1172,8 +1172,11 @@ fn trochoid_wave(
     let s = sin(phase);
     let c = cos(phase);
     let shape = 0.5 + 0.5 * s;
-    let h = amp * (pow(max(shape, 0.0001), sharp) * 2.0 - 1.0);
-    let dh_dp = amp * sharp * pow(max(shape, 0.0001), sharp - 1.0) * c;
+    let safe_shape = max(shape, 0.0001);
+    let p_m1 = pow(safe_shape, sharp - 1.0);
+    let p = p_m1 * safe_shape;
+    let h = amp * (p * 2.0 - 1.0);
+    let dh_dp = amp * sharp * p_m1 * c;
     (*slope) += dir * (dh_dp * freq);
     return h;
 }
@@ -1248,9 +1251,11 @@ fn eval_waves_gerstner(
     // Band 2: Organic mid chop (gentle irrational ratios, distance-faded).
     let mid_fade = 1.0 - smoothstep(200.0, 760.0, dist);
     let m_amp = w_amp * mid_fade;
-    h += trochoid_wave(p_warp, vec2<f32>(-0.961, -0.276), 0.461, 1.92, 0.056 * m_amp, 1.30, time, slope);
-    h += trochoid_wave(p_warp, vec2<f32>(0.448, -0.894), 0.739, 2.38, 0.030 * m_amp, 1.25, time, slope);
-    h += trochoid_wave(p_warp, vec2<f32>(-0.292, 0.956), 1.193, 2.86, 0.015 * m_amp, 1.20, time, slope);
+    if (m_amp > 0.001) {
+        h += trochoid_wave(p_warp, vec2<f32>(-0.961, -0.276), 0.461, 1.92, 0.056 * m_amp, 1.30, time, slope);
+        h += trochoid_wave(p_warp, vec2<f32>(0.448, -0.894), 0.739, 2.38, 0.030 * m_amp, 1.25, time, slope);
+        h += trochoid_wave(p_warp, vec2<f32>(-0.292, 0.956), 1.193, 2.86, 0.015 * m_amp, 1.20, time, slope);
+    }
 
     // Band 3: 6 golden-angle non-orthogonal shimmering capillaries with noise phase breakup (no grid hatching).
     let cap_fade = (1.0 - smoothstep(25.0, 175.0, dist)) * (0.26 + 0.40 * min(w_amp, 1.4));
@@ -1357,8 +1362,10 @@ fn sample_sky_env(dir: vec3<f32>) -> vec3<f32> {
     let fy = f32(row) * fh + fuv.y * (fh - 1.0);
     let x0 = i32(floor(fx));
     let y0 = i32(floor(fy));
-    let x1 = min(x0 + 1, i32((col + 1u) * u32(fw)) - 1);
-    let y1 = min(y0 + 1, i32((row + 1u) * u32(fh)) - 1);
+    let x_max = min(i32(f32(col + 1u) * fw) - 1, i32(dim.x) - 1);
+    let y_max = min(i32(f32(row + 1u) * fh) - 1, i32(dim.y) - 1);
+    let x1 = clamp(x0 + 1, 0, max(x_max, 0));
+    let y1 = clamp(y0 + 1, 0, max(y_max, 0));
     let frac_xy = vec2<f32>(fx - f32(x0), fy - f32(y0));
     let c00 = textureLoad(src_sky_env, vec2<i32>(x0, y0), 0).rgb;
     let c10 = textureLoad(src_sky_env, vec2<i32>(x1, y0), 0).rgb;
@@ -1418,7 +1425,9 @@ fn trace_ssr(
                         if (md > 0.00001) {
                             let msh = u.inv_view_projection * vec4<f32>(mndc, md, 1.0);
                             let mscene = msh.xyz / max(msh.w, 1e-6);
-                            if (length(mp - eye) > length(mscene - eye) && mscene.y >= origin.y - 0.5) {
+                            let m_rd = mp - eye;
+                            let m_gd = mscene - eye;
+                            if (dot(m_rd, m_rd) > dot(m_gd, m_gd) && mscene.y >= origin.y - 0.5) {
                                 hit_uv = muv;
                             }
                         }
@@ -1613,8 +1622,9 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         return;
     }
     // Wet-bank darkening & glossy sheen slightly above waterline eliminates hard shore seam.
-    if (signed_depth <= 0.01 + max(tide_wave, 0.0) * 0.35 && u.flags.z != 0u) {
-        let wet = smoothstep(wet_min, 0.01 + max(tide_wave, 0.0) * 0.35, signed_depth);
+    let wet_top = 0.01 + max(tide_wave, 0.0) * 0.35;
+    if (signed_depth <= wet_top && u.flags.z != 0u) {
+        let wet = smoothstep(wet_min, wet_top, signed_depth);
         let dry_col = textureSampleLevel(raster_bg, linear_samp, uv, 0.0).rgb;
         let wet_col = dry_col * mix(1.0, 0.56, wet) + u.ambient_color.rgb * 0.03 * wet;
         let wet_a = wet * 0.72;
@@ -1710,27 +1720,30 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let ndotv = max(dot(normal, v), 0.001);
     let fresnel = fresnel_water(ndotv);
 
-    // Depth-guarded screen-space refraction.
-    let refract_scale = clamp(water_depth * 0.0055, 0.0, 0.015);
-    var refract_uv = clamp(uv + normal.xz * refract_scale, vec2<f32>(0.001), vec2<f32>(0.999));
-    let ref_px = clamp(vec2<i32>(refract_uv * vec2<f32>(full_dim)), vec2<i32>(0), full_dim - vec2<i32>(1));
-    let ref_d = textureLoad(scene_depth, ref_px, 0);
-    if (ref_d > 0.00001) {
-        let ref_ndc = vec2<f32>(refract_uv.x * 2.0 - 1.0, 1.0 - refract_uv.y * 2.0);
-        let ref_h = u.inv_view_projection * vec4<f32>(ref_ndc, ref_d, 1.0);
-        let ref_w = ref_h.xyz / max(ref_h.w, 1e-6);
-        if (ref_w.y > best_y + 0.05) {
-            refract_uv = uv;
-        }
-    }
-    // Subtle chromatic prism offset on shallow underwater refraction (skipped when raster_bg disabled).
+    // Depth-guarded screen-space refraction + chromatic prism split in shallow water (skipped when raster_bg disabled).
     var bed_col = shallow_tint;
     if (u.flags.z != 0u) {
+        let refract_scale = clamp(water_depth * 0.0055, 0.0, 0.015);
+        var refract_uv = clamp(uv + normal.xz * refract_scale, vec2<f32>(0.001), vec2<f32>(0.999));
+        let ref_px = clamp(vec2<i32>(refract_uv * vec2<f32>(full_dim)), vec2<i32>(0), full_dim - vec2<i32>(1));
+        let ref_d = textureLoad(scene_depth, ref_px, 0);
+        if (ref_d > 0.00001) {
+            let ref_ndc = vec2<f32>(refract_uv.x * 2.0 - 1.0, 1.0 - refract_uv.y * 2.0);
+            let ref_h = u.inv_view_projection * vec4<f32>(ref_ndc, ref_d, 1.0);
+            let ref_w = ref_h.xyz / max(ref_h.w, 1e-6);
+            if (ref_w.y > best_y + 0.05) {
+                refract_uv = uv;
+            }
+        }
         let prism_off = normal.xz * clamp(water_depth * 0.00055, 0.0, 0.0022);
-        let bed_r = textureSampleLevel(raster_bg, linear_samp, clamp(refract_uv + prism_off, vec2<f32>(0.001), vec2<f32>(0.999)), 0.0).r;
-        let bed_g = textureSampleLevel(raster_bg, linear_samp, refract_uv, 0.0).g;
-        let bed_b = textureSampleLevel(raster_bg, linear_samp, clamp(refract_uv - prism_off, vec2<f32>(0.001), vec2<f32>(0.999)), 0.0).b;
-        bed_col = vec3<f32>(bed_r, bed_g, bed_b);
+        if (water_depth < 4.5 && max(abs(prism_off.x), abs(prism_off.y)) > 0.0002) {
+            let bed_r = textureSampleLevel(raster_bg, linear_samp, clamp(refract_uv + prism_off, vec2<f32>(0.001), vec2<f32>(0.999)), 0.0).r;
+            let bed_g = textureSampleLevel(raster_bg, linear_samp, refract_uv, 0.0).g;
+            let bed_b = textureSampleLevel(raster_bg, linear_samp, clamp(refract_uv - prism_off, vec2<f32>(0.001), vec2<f32>(0.999)), 0.0).b;
+            bed_col = vec3<f32>(bed_r, bed_g, bed_b);
+        } else {
+            bed_col = textureSampleLevel(raster_bg, linear_samp, refract_uv, 0.0).rgb;
+        }
     }
 
     // Beer-Lambert depth absorption with crisp emerald-turquoise shallow-to-deep exponential shift.
