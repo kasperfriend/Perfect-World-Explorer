@@ -394,8 +394,9 @@ fn depth_aware_grid_guides(
             let tap = clamp(base_coord + vec2<i32>(ox, oy), vec2<i32>(0), grid_max);
             let candidate = textureLoad(src_grid_position, tap, 0);
             let candidate_normal_raw = textureLoad(src_normals, tap, 0).xyz;
-            if (candidate.w > 0.0 && length(candidate_normal_raw) > 1e-4) {
-                let candidate_normal = normalize(candidate_normal_raw);
+            let cn2 = dot(candidate_normal_raw, candidate_normal_raw);
+            if (candidate.w > 0.0 && cn2 > 1e-8) {
+                let candidate_normal = candidate_normal_raw * inverseSqrt(cn2);
                 let plane_delta = abs(dot(target_position - candidate.xyz, candidate_normal));
                 if (plane_delta < best_plane_delta) {
                     best_plane_delta = plane_delta;
@@ -409,10 +410,11 @@ fn depth_aware_grid_guides(
     }
 
     let reference_raw_normal = textureLoad(src_normals, reference_coord, 0).xyz;
+    let ref_n2 = dot(reference_raw_normal, reference_raw_normal);
     let reference_normal = select(
         vec3<f32>(0.0, 1.0, 0.0),
-        normalize(reference_raw_normal),
-        length(reference_raw_normal) > 1e-4,
+        reference_raw_normal * inverseSqrt(max(ref_n2, 1e-8)),
+        ref_n2 > 1e-8,
     );
     let inv_surface_scale = 1.0 / max(tolerance * 0.5, 0.02);
     var colour_sum = vec4<f32>(0.0);
@@ -429,20 +431,25 @@ fn depth_aware_grid_guides(
                 continue;
             }
             let tap_normal_raw = textureLoad(src_normals, tap, 0);
-            if (length(tap_normal_raw.xyz) <= 1e-4) {
+            let tn2 = dot(tap_normal_raw.xyz, tap_normal_raw.xyz);
+            if (tn2 <= 1e-8) {
                 continue;
             }
-            let tap_normal = normalize(tap_normal_raw.xyz);
+            let tap_normal = tap_normal_raw.xyz * inverseSqrt(tn2);
             let surface_delta = abs(dot(target_position - candidate.xyz, tap_normal));
             if (surface_delta > tolerance) {
                 continue;
             }
-            let ndot = max(dot(reference_normal, tap_normal), 0.0);
+            let ndot = dot(reference_normal, tap_normal);
+            if (ndot <= 0.0) {
+                continue;
+            }
+            let n2 = ndot * ndot;
+            let n4 = n2 * n2;
+            let n8 = n4 * n4;
+            let w_normal = n8 * n8;
             let spatial_delta = vec2<f32>(tap) - grid_f;
-            let w_spatial = exp(-0.5 * dot(spatial_delta, spatial_delta));
-            let w_surface = exp(-surface_delta * inv_surface_scale);
-            let w_normal = pow(ndot, 16.0);
-            let weight = w_spatial * w_surface * w_normal;
+            let weight = exp(-0.5 * dot(spatial_delta, spatial_delta) - surface_delta * inv_surface_scale) * w_normal;
             if (weight <= 1e-6) {
                 continue;
             }
@@ -458,8 +465,9 @@ fn depth_aware_grid_guides(
         result.colour = colour_sum / weight_sum;
         result.reflection = reflection_sum / weight_sum;
         let averaged_normal = normal_sum.xyz / weight_sum;
+        let avg_n2 = dot(averaged_normal, averaged_normal);
         result.normal = vec4<f32>(
-            select(reference_normal, normalize(averaged_normal), length(averaged_normal) > 1e-4),
+            select(reference_normal, averaged_normal * inverseSqrt(max(avg_n2, 1e-8)), avg_n2 > 1e-8),
             normal_sum.w / weight_sum,
         );
         result.albedo = albedo_sum / weight_sum;
@@ -515,13 +523,13 @@ fn fs_primary(i: VOut) -> FOutPrimary {
     let depth_uv = (vec2<f32>(dcoord) + vec2<f32>(0.5) - prep_u.guide_flags.yz) / depth_dim;
     let depth_ndc = vec2<f32>(depth_uv.x * 2.0 - 1.0, 1.0 - depth_uv.y * 2.0);
     let view_position = prep_u.inv_view_to_clip * vec4<f32>(depth_ndc, d, 1.0);
-    let view_w = select(max(abs(view_position.w), 1e-6), -max(abs(view_position.w), 1e-6), view_position.w < 0.0);
+    let view_abs_w = max(abs(view_position.w), 1e-6);
     let linear_depth = clamp(
-        abs(view_position.z) / max(abs(view_position.w), 1e-6),
+        abs(view_position.z) / view_abs_w,
         1e-3,
         max(prep_u.flags.w, 1e-3),
     );
-    let ray_distance = length(view_position.xyz / view_w);
+    let ray_distance = length(view_position.xyz) / view_abs_w;
     let world_position = prep_u.inv_unjittered_vp * vec4<f32>(depth_ndc, d, 1.0);
     let world_w = select(
         max(abs(world_position.w), 1e-8),
@@ -604,8 +612,8 @@ fn fs_secondary(i: VOut) -> FOutSecondary {
     let depth_uv = (vec2<f32>(dcoord) + vec2<f32>(0.5) - prep_u.guide_flags.yz) / depth_dim;
     let depth_ndc = vec2<f32>(depth_uv.x * 2.0 - 1.0, 1.0 - depth_uv.y * 2.0);
     let view_position = prep_u.inv_view_to_clip * vec4<f32>(depth_ndc, d, 1.0);
-    let view_w = select(max(abs(view_position.w), 1e-6), -max(abs(view_position.w), 1e-6), view_position.w < 0.0);
-    let ray_distance = length(view_position.xyz / view_w);
+    let view_abs_w = max(abs(view_position.w), 1e-6);
+    let ray_distance = length(view_position.xyz) / view_abs_w;
     let world_position = prep_u.inv_unjittered_vp * vec4<f32>(depth_ndc, d, 1.0);
     let world_w = select(
         max(abs(world_position.w), 1e-8),

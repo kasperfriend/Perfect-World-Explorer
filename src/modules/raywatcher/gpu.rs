@@ -841,7 +841,7 @@ fn reconstruct_pos(px: vec2<i32>, z: f32, render: vec2<f32>) -> vec3<f32> {
     let uv = (vec2<f32>(px) + vec2<f32>(0.5)) / render;
     let ndc = vec2<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
     let clip = prep.inv_vp * vec4<f32>(ndc, z, 1.0);
-    return clip.xyz / clip.w;
+    return clip.xyz / (max(abs(clip.w), 1e-6) * select(-1.0, 1.0, clip.w >= 0.0));
 }
 
 @compute @workgroup_size(8, 8, 1)
@@ -960,8 +960,6 @@ fn gbuf_prep(@builtin(global_invocation_id) id: vec3<u32>) {
     // Reflections are deliberately water-only. Do not infer reflectivity from
     // bright pixels, local contrast, material colour, or surface orientation:
     // those heuristics misclassify sunlit terrain and hill faces as white mirrors.
-    let is_water = roughness <= 0.12;
-
     textureStore(out_pos, vec2<i32>(id.xy), vec4<f32>(p, dist));
     textureStore(out_norm, vec2<i32>(id.xy), vec4<f32>(n, roughness));
     textureStore(out_raster, vec2<i32>(id.xy), vec4<f32>(raster_rgb, 0.0));
@@ -1252,8 +1250,8 @@ fn accept_opacity(tri_index: u32, bary: vec2<f32>, seed: u32) -> bool {
     let raw_lo = bitcast<u32>(tris[tri_index].c.w);
     let raw_hi = bitcast<u32>(tris[tri_index].n.w);
     if ((raw_lo | raw_hi) != 0u) {
-        let lo25 = unpack_alpha_mask25(tris[tri_index].c.w);
-        let hi24 = unpack_alpha_mask25(tris[tri_index].n.w);
+        let lo25 = (raw_lo & 0x00ffffffu) | ((raw_lo >> 7u) & 0x01000000u);
+        let hi24 = (raw_hi & 0x00ffffffu) | ((raw_hi >> 7u) & 0x01000000u);
         let s = clamp(bary.x, 0.0, 1.0);
         let t = clamp(bary.y / max(1.0 - s, 1e-4), 0.0, 1.0);
         let ix = min(u32(s * 7.0), 6u);
@@ -1463,8 +1461,10 @@ fn sample_sky_env(dir: vec3<f32>) -> vec3<f32> {
     let fy = f32(row) * fh + fuv.y * (fh - 1.0);
     let x0 = i32(floor(fx));
     let y0 = i32(floor(fy));
-    let x1 = min(x0 + 1, i32((col + 1u) * u32(fw)) - 1);
-    let y1 = min(y0 + 1, i32((row + 1u) * u32(fh)) - 1);
+    let x_max = min(i32(f32(col + 1u) * fw) - 1, i32(dim.x) - 1);
+    let y_max = min(i32(f32(row + 1u) * fh) - 1, i32(dim.y) - 1);
+    let x1 = clamp(x0 + 1, 0, max(x_max, 0));
+    let y1 = clamp(y0 + 1, 0, max(y_max, 0));
     let frac_xy = vec2<f32>(fx - f32(x0), fy - f32(y0));
     let c00 = textureLoad(src_sky_env, vec2<i32>(x0, y0), 0).rgb;
     let c10 = textureLoad(src_sky_env, vec2<i32>(x1, y0), 0).rgb;
@@ -1569,9 +1569,11 @@ fn detail_offscreen_albedo(hit_pos: vec3<f32>, hit_normal: vec3<f32>, base_albed
     }
     if (an.y < 0.55) {
         let horiz = select(hit_pos.x, hit_pos.z, an.x > an.z);
-        let row = floor(hit_pos.y * 1.25);
-        let col = floor(horiz * 0.75 + fract(row * 0.5) * 0.5);
-        let local_uv = vec2<f32>(fract(horiz * 0.75 + fract(row * 0.5) * 0.5), fract(hit_pos.y * 1.25));
+        let ry = hit_pos.y * 1.25;
+        let row = floor(ry);
+        let cx = horiz * 0.75 + fract(row * 0.5) * 0.5;
+        let col = floor(cx);
+        let local_uv = vec2<f32>(fract(cx), fract(ry));
         let mortar = select(1.0, 0.82, local_uv.x < 0.06 || local_uv.y < 0.08);
         var bh = bitcast<u32>(i32(col)) * 73856093u ^ bitcast<u32>(i32(row)) * 19349663u;
         bh = bh ^ (bh >> 13u);
@@ -1722,7 +1724,8 @@ fn adaptive_ray_samples(pixel: vec2<i32>, dist: f32, normal: vec3<f32>, roughnes
             continue;
         }
         let neighbour_raw_n = textureLoad(src_gbuf_norm, q, 0).xyz;
-        let neighbour_n = select(vec3<f32>(0.0, 1.0, 0.0), normalize(neighbour_raw_n), length(neighbour_raw_n) > 1e-4);
+        let nn2 = dot(neighbour_raw_n, neighbour_raw_n);
+        let neighbour_n = select(vec3<f32>(0.0, 1.0, 0.0), neighbour_raw_n * inverseSqrt(max(nn2, 1e-8)), nn2 > 1e-8);
         normal_edge = max(normal_edge, 1.0 - clamp(dot(normal, neighbour_n), -1.0, 1.0));
         depth_edge = max(depth_edge, abs(neighbour_pos.w - dist) / max(dist, 1.0));
         let neighbour_luma = luminance(textureLoad(src_gbuf_raster, q, 0).rgb);
@@ -1801,7 +1804,10 @@ fn restir_reuse_one(
     let lateral = length(receiver_delta - receiver_normal * receiver_plane);
     let max_lateral = select(max(0.25, camera_distance * 0.003), max(1.25, camera_distance * 0.012), spatial);
     let max_plane = select(max(0.08, camera_distance * 0.001), max(0.16, camera_distance * 0.003), spatial);
-    let normal_match = dot(normalize(source.receiver_normal_flags.xyz), receiver_normal);
+    let sn = source.receiver_normal_flags.xyz;
+    let sn2 = dot(sn, sn);
+    if (sn2 <= 1e-8) { return; }
+    let normal_match = dot(sn * inverseSqrt(sn2), receiver_normal);
     if (normal_match < 0.90 || plane_error > max_plane || lateral > max_lateral) { return; }
 
     let is_sky = source.receiver_normal_flags.w < 0.0;
@@ -1961,7 +1967,8 @@ fn trace_pass(@builtin(global_invocation_id) id: vec3<u32>) {
     let point = pos_d.xyz;
     let norm_r = textureLoad(src_gbuf_norm, ip, 0);
     let raw_n = norm_r.xyz;
-    let base_normal = select(vec3<f32>(0.0, 1.0, 0.0), normalize(raw_n), length(raw_n) > 1e-4);
+    let rn2 = dot(raw_n, raw_n);
+    let base_normal = select(vec3<f32>(0.0, 1.0, 0.0), raw_n * inverseSqrt(max(rn2, 1e-8)), rn2 > 1e-8);
     let roughness = clamp(norm_r.w, 0.04, 1.0);
     let raster_rgba = textureLoad(src_gbuf_raster, ip, 0);
     let raster_rgb = raster_rgba.rgb;
@@ -2010,8 +2017,9 @@ fn trace_pass(@builtin(global_invocation_id) id: vec3<u32>) {
     let fog_end = params.fog.y;
     // Match D3D table fog: distance is view-space Z (clip.w), not the
     // longer Euclidean ray length at the edges of a wide field of view.
-    let fog_view_z = max((params.vp * vec4<f32>(point, 1.0)).w, 0.0);
     if (fog_end > fog_start && fog_start >= 0.0) {
+        let vp_w_row = vec4<f32>(params.vp[0].w, params.vp[1].w, params.vp[2].w, params.vp[3].w);
+        let fog_view_z = max(dot(vp_w_row, vec4<f32>(point, 1.0)), 0.0);
         fog_t = clamp((fog_view_z - fog_start) / (fog_end - fog_start), 0.0, 1.0);
     }
 
@@ -2051,6 +2059,7 @@ fn trace_pass(@builtin(global_invocation_id) id: vec3<u32>) {
     let rot_angle = ign_v * (2.0 * PI);
     let onb = orthonormal_basis(normal);
     let sun_onb = orthonormal_basis(params.sun_dir.xyz);
+    let sun_horiz_dir = normalize(vec3<f32>(params.sun_dir.x, 0.0, params.sun_dir.z) + vec3<f32>(1e-5, 0.0, 0.0));
     let spread_tan = select(0.0, tan(params.lens.z), params.lens.z > 1e-4);
     let sun_luma = luminance(params.sun_colour.xyz);
     let sun_strength = smoothstep(0.28, 0.48, sun_luma);
@@ -2063,7 +2072,7 @@ fn trace_pass(@builtin(global_invocation_id) id: vec3<u32>) {
         if (bits_shadows && !is_water && n_dot_l > 0.02 && fog_t < 0.96) {
             let sun_taps = select(1u, 2u, spread_tan > 0.0 && dist < 140.0);
             var h0 = closest_hit(ray_origin, params.sun_dir.xyz, shadow_t_min, params.lens.y);
-            let terrain_self_skip = select(2.5 + steepness * 14.0 + dist * 0.025, 0.0, is_water);
+            let terrain_self_skip = 2.5 + steepness * 14.0 + dist * 0.025;
             if (h0.index != 0xffffffffu && terrain_self_skip > 0.0 && h0.t < terrain_self_skip) {
                 let hk = tris[h0.index].a.w;
                 if (hk > 1.5 && hk < 2.5 && h0.t + 0.65 < params.lens.y) {
@@ -2075,7 +2084,7 @@ fn trace_pass(@builtin(global_invocation_id) id: vec3<u32>) {
                 hit0 = occluded(ray_origin, params.sun_dir.xyz, shadow_t_min, params.lens.y, state);
             }
             var vis_sum = select(1.0, 0.0, hit0);
-            if (hit0 && h0.index != 0xffffffffu) {
+            if (hit0) {
                 let m0 = material_of(h0.index);
                 if (m0.surface.w < 0.96) {
                     let tr = clamp((1.0 - m0.surface.w) * 0.42 + 0.10, 0.0, 1.0);
@@ -2105,7 +2114,7 @@ fn trace_pass(@builtin(global_invocation_id) id: vec3<u32>) {
                 }
             }
             // Enhancement #4: High-precision micro-contact shadows for fine grounding.
-            if (bits_contact_shadows && !is_water && shadow > 0.05 && dist < 42.0) {
+            if (bits_contact_shadows && shadow > 0.05 && dist < 42.0) {
                 shadow = shadow * trace_contact_shadow(point, params.sun_dir.xyz, dist, ign_v);
             }
         }
@@ -2146,10 +2155,7 @@ fn trace_pass(@builtin(global_invocation_id) id: vec3<u32>) {
             let refl_base_n = normal;
             // Water uses the exact planar normal so the reflected scene is stable.
             let h = refl_base_n;
-            var reflect_dir = reflect(view_dir, h);
-            if (dot(reflect_dir, refl_base_n) <= 0.0) {
-                reflect_dir = reflect(view_dir, refl_base_n);
-            }
+            let reflect_dir = reflect(view_dir, h);
             // Air/water dielectric normal-incidence reflectance (IOR 1.333).
             let f0 = select(0.04, 0.0204, is_water);
             let m = 1.0 - clamp(dot(-view_dir, h), 0.0, 1.0);
@@ -2338,7 +2344,7 @@ fn trace_pass(@builtin(global_invocation_id) id: vec3<u32>) {
                         let golden_w = 1.0 - smoothstep(0.10, 0.42, params.sun_dir.y);
                         let sun_align = dot(
                             normalize(vec3<f32>(d.x, 0.0, d.z) + vec3<f32>(1e-5, 0.0, 0.0)),
-                            normalize(vec3<f32>(params.sun_dir.x, 0.0, params.sun_dir.z) + vec3<f32>(1e-5, 0.0, 0.0)),
+                            sun_horiz_dir,
                         );
                         let warm_cool = mix(vec3<f32>(0.76, 0.84, 1.22), vec3<f32>(1.26, 0.94, 0.68), sun_align * 0.5 + 0.5);
                         vivid_sky = vivid_sky * mix(vec3<f32>(1.0), warm_cool, golden_w * 0.55);
@@ -2453,18 +2459,18 @@ fn trace_pass(@builtin(global_invocation_id) id: vec3<u32>) {
                     let nd = textureLoad(src_gbuf_pos, npx, 0).w;
                     if (nd > 0.0 && abs(nd - dist) < d_thresh) {
                         var nn = textureLoad(src_gbuf_norm, npx, 0).xyz;
-                        let nn_l = length(nn);
-                        if (nn_l > 1e-4) {
-                            nn = nn / nn_l;
+                        let nn_l2 = dot(nn, nn);
+                        if (nn_l2 > 1e-8) {
+                            nn = nn * inverseSqrt(nn_l2);
                             if (dot(normal, nn) > 0.36) {
                                 n_acc = n_acc + nn;
                             }
                         }
                     }
                 }
-                let acc_l = length(n_acc);
-                if (acc_l > 1e-4) {
-                    pl_normal = n_acc / acc_l;
+                let acc_l2 = dot(n_acc, n_acc);
+                if (acc_l2 > 1e-8) {
+                    pl_normal = n_acc * inverseSqrt(acc_l2);
                 }
             } else {
                 let d_thresh = max(0.80, dist * 0.026);
@@ -2478,18 +2484,18 @@ fn trace_pass(@builtin(global_invocation_id) id: vec3<u32>) {
                     let nd = textureLoad(src_gbuf_pos, npx, 0).w;
                     if (nd > 0.0 && abs(nd - dist) < d_thresh) {
                         var nn = textureLoad(src_gbuf_norm, npx, 0).xyz;
-                        let nn_l = length(nn);
-                        if (nn_l > 1e-4) {
-                            nn = nn / nn_l;
+                        let nn_l2 = dot(nn, nn);
+                        if (nn_l2 > 1e-8) {
+                            nn = nn * inverseSqrt(nn_l2);
                             if (dot(normal, nn) > 0.56) {
                                 n_acc = n_acc + nn;
                             }
                         }
                     }
                 }
-                let acc_l = length(n_acc);
-                if (acc_l > 1e-4) {
-                    pl_normal = n_acc / acc_l;
+                let acc_l2 = dot(n_acc, n_acc);
+                if (acc_l2 > 1e-8) {
+                    pl_normal = n_acc * inverseSqrt(acc_l2);
                 }
             }
         }
@@ -2546,8 +2552,9 @@ fn trace_pass(@builtin(global_invocation_id) id: vec3<u32>) {
                     if (pl_d2 <= 1e-6 || pl_d2 >= pl_pr.w * pl_pr.w) {
                         continue;
                     }
-                    let pl_dist = sqrt(pl_d2);
-                    let l_dir = to_l / pl_dist;
+                    let inv_pl_d = inverseSqrt(pl_d2);
+                    let pl_dist = pl_d2 * inv_pl_d;
+                    let l_dir = to_l * inv_pl_d;
                     let raw_cos = dot(pl_normal, l_dir);
                     if (raw_cos <= -0.28) {
                         continue;
@@ -2613,9 +2620,11 @@ fn trace_pass(@builtin(global_invocation_id) id: vec3<u32>) {
                     let ang = rot_angle + f32(ci) * 2.39996323;
                     let jitter_pt = pl_pr.xyz + l_onb * vec3<f32>(cos(ang), sin(ang), 0.0) * (r_emit * sqrt(next_f32(&state)));
                     let j_vec = jitter_pt - ray_origin;
-                    let j_dist = length(j_vec);
+                    let j_d2 = dot(j_vec, j_vec);
+                    let inv_jd = inverseSqrt(max(j_d2, 1e-8));
+                    let j_dist = j_d2 * inv_jd;
                     let self_clear = clamp(pl_pr.w * 0.08, 1.4, 3.2);
-                    if (j_dist > self_clear + bias && occluded_point_light(ray_origin, j_vec / max(j_dist, 1e-4), bias * 0.5, j_dist - self_clear, pl_terrain_skip, state ^ (idx * 131u + 17u))) {
+                    if (j_dist > self_clear + bias && occluded_point_light(ray_origin, j_vec * inv_jd, bias * 0.5, j_dist - self_clear, pl_terrain_skip, state ^ (idx * 131u + 17u))) {
                         pl_vis = 0.0;
                     }
                 }
@@ -2649,9 +2658,11 @@ fn trace_pass(@builtin(global_invocation_id) id: vec3<u32>) {
                     let ang = rot_angle + f32(ri) * 2.39996323 + 1.1;
                     let jitter_pt = pl_pr.xyz + l_onb * vec3<f32>(cos(ang), sin(ang), 0.0) * (r_emit * sqrt(next_f32(&state)));
                     let j_vec = jitter_pt - ray_origin;
-                    let j_dist = length(j_vec);
+                    let j_d2 = dot(j_vec, j_vec);
+                    let inv_jd = inverseSqrt(max(j_d2, 1e-8));
+                    let j_dist = j_d2 * inv_jd;
                     let self_clear = clamp(pl_pr.w * 0.08, 1.4, 3.2);
-                    if (j_dist > self_clear + bias && occluded_point_light(ray_origin, j_vec / max(j_dist, 1e-4), bias * 0.5, j_dist - self_clear, pl_terrain_skip, state ^ (idx * 131u + 29u))) {
+                    if (j_dist > self_clear + bias && occluded_point_light(ray_origin, j_vec * inv_jd, bias * 0.5, j_dist - self_clear, pl_terrain_skip, state ^ (idx * 131u + 29u))) {
                         pl_vis = 0.0;
                     }
                 }
@@ -2683,15 +2694,12 @@ fn trace_pass(@builtin(global_invocation_id) id: vec3<u32>) {
             id.xy, extent, previous_base, &state
         );
         let selected_sky = restir_current.receiver_normal_flags.w < 0.0;
-        var selected_dir = vec3<f32>(0.0, 1.0, 0.0);
-        if (selected_sky) {
-            selected_dir = normalize(restir_current.sample_pos_weight.xyz);
-        } else {
-            selected_dir = normalize(restir_current.sample_pos_weight.xyz - point);
-        }
+        let sd_vec = select(restir_current.sample_pos_weight.xyz - point, restir_current.sample_pos_weight.xyz, selected_sky);
+        let sd_l2 = dot(sd_vec, sd_vec);
+        let selected_dir = select(vec3<f32>(0.0, 1.0, 0.0), sd_vec * inverseSqrt(max(sd_l2, 1e-8)), sd_l2 > 1e-8);
         let selected_cosine = max(dot(normal, selected_dir), 0.0);
         let selected_target = luminance(restir_current.radiance_m.xyz) * selected_cosine;
-        if (restir_current.radiance_m.w > 0.0 && selected_target > 1e-5) {
+        if (restir_current.radiance_m.w > 0.0 && sd_l2 > 1e-8 && selected_target > 1e-5) {
             let normalisation = restir_current.sample_pos_weight.w
                 / max(restir_current.radiance_m.w * selected_target, 1e-5);
             // The path sample stores the cosine-weighted Monte Carlo estimate
@@ -2712,7 +2720,8 @@ fn trace_pass(@builtin(global_invocation_id) id: vec3<u32>) {
     let avg_shadow = accum_shadow * inv;
     let avg_open = accum_open * inv;
     let avg_refl = accum_reflection * inv + point_light_halos;
-    let bent_normal = select(normal, normalize(accum_bent_n), dot(accum_bent_n, accum_bent_n) > 1e-4);
+    let bn2 = dot(accum_bent_n, accum_bent_n);
+    let bent_normal = select(normal, accum_bent_n * inverseSqrt(max(bn2, 1e-8)), bn2 > 1e-4);
     let avg_refl_dist = accum_refl_dist * inv;
     var avg_gi = accum_gi * inv + sss_light;
 
@@ -2844,15 +2853,9 @@ fn trace_pass(@builtin(global_invocation_id) id: vec3<u32>) {
             let raw_lo = bitcast<u32>(tris[ph.index].c.w);
             let raw_hi = bitcast<u32>(tris[ph.index].n.w);
             if ((raw_lo | raw_hi) != 0u) {
-                let lo25 = unpack_alpha_mask25(tris[ph.index].c.w);
-                let hi24 = unpack_alpha_mask25(tris[ph.index].n.w);
-                var total_bits = 0u;
-                for (var b = 0u; b < 25u; b = b + 1u) {
-                    total_bits = total_bits + ((lo25 >> b) & 1u);
-                }
-                for (var b = 0u; b < 24u; b = b + 1u) {
-                    total_bits = total_bits + ((hi24 >> b) & 1u);
-                }
+                let lo25 = (raw_lo & 0x00ffffffu) | ((raw_lo >> 7u) & 0x01000000u);
+                let hi24 = (raw_hi & 0x00ffffffu) | ((raw_hi >> 7u) & 0x01000000u);
+                let total_bits = countOneBits(lo25) + countOneBits(hi24 & 0x00ffffffu);
                 primary_leaf = clamp(f32(total_bits) / 49.0, 0.0, 1.0);
             }
         }
@@ -2971,9 +2974,9 @@ fn reproject(pixel: vec2<i32>, size: vec2<i32>, current_depth: f32) -> Reproject
     var expected_prev_depth = current_depth;
     var used_obj_mv = false;
     if (params.misc.w < 1.5) {
-        let mv = textureLoad(src_motion, pixel, 0);
         let coverage = textureLoad(src_motion_coverage, pixel, 0).x;
         if (coverage >= 0.5) {
+            let mv = textureLoad(src_motion, pixel, 0);
             source = source - mv.xy;
             used_obj_mv = true;
         }
@@ -3134,10 +3137,10 @@ fn temporal_pass(@builtin(global_invocation_id) id: vec3<u32>) {
         // Increase water's current-frame contribution with reprojection
         // distance. This approximates reflected-point motion without tracing
         // an additional reflected world position through the previous VP.
-        let water_motion_alpha = clamp(length(prev.source_delta) * 0.12, 0.0, 1.0);
+        let water_motion_alpha = select(0.0, clamp(length(prev.source_delta) * 0.12, 0.0, 1.0), is_glossy);
         let alpha = max(
             max(1.0 / (n + 1.0), params.extent.w),
-            select(0.0, water_motion_alpha, is_glossy),
+            water_motion_alpha,
         );
         blended = mix(history, current_clamped, alpha);
         blended_lf = clamp(mix(history_lf, current_lf, alpha), 0.0, 1.0);
@@ -3267,11 +3270,12 @@ fn atrous_pass(@builtin(global_invocation_id) id: vec3<u32>) {
                 continue;
             }
             let d1 = textureLoad(src_depth, p, 0);
-            if (d1 <= 0.0 || abs(centre_depth - d1) * inv_centre_depth > 0.05) {
+            let dz = abs(centre_depth - d1);
+            if (d1 <= 0.0 || dz * inv_centre_depth > 0.05) {
                 continue;
             }
             // Opt #18: Fast rational decay 1/(1+x+0.5*x^2) replaces transcendental exp() in 3x3 à-trous loop.
-            let xd = abs(centre_depth - d1) * inv_depth_denom;
+            let xd = dz * inv_depth_denom;
             let wd = 1.0 / (1.0 + xd + 0.5 * xd * xd);
             if (wd < 1e-4) {
                 continue;
@@ -3387,12 +3391,6 @@ fn vs(@builtin(vertex_index) idx: u32) -> VOut {
     return out;
 }
 
-fn load_unit_normal(coord: vec2<i32>) -> vec3<f32> {
-    let n = textureLoad(src_normals, coord, 0).xyz;
-    let len = length(n);
-    return select(vec3<f32>(0.0, 1.0, 0.0), n / len, len > 1e-4);
-}
-
 @fragment
 fn fs(i: VOut) -> @location(0) vec4<f32> {
     let rdim = vec2<i32>(textureDimensions(src_raster));
@@ -3436,8 +3434,8 @@ fn fs(i: VOut) -> @location(0) vec4<f32> {
         ndim - vec2<i32>(1),
     );
     let norm_raw = textureLoad(src_normals, n_center_coord, 0);
-    let n_len = length(norm_raw.xyz);
-    let n_center = select(vec3<f32>(0.0, 1.0, 0.0), norm_raw.xyz / n_len, n_len > 1e-4);
+    let n_len2 = dot(norm_raw.xyz, norm_raw.xyz);
+    let n_center = select(vec3<f32>(0.0, 1.0, 0.0), norm_raw.xyz * inverseSqrt(max(n_len2, 1e-8)), n_len2 > 1e-8);
     let center_roughness = norm_raw.w;
     let is_water = center_roughness <= 0.12;
     // Keep the native water byte-for-byte unless an RT reflection was actually
@@ -3484,27 +3482,31 @@ fn fs(i: VOut) -> @location(0) vec4<f32> {
                 if (dz * inv_z_center > 0.05) {
                     continue;
                 }
-                let w_depth = exp(-dz * inv_depth_scale);
-
                 let tap_ncoord = clamp(vec2<i32>(tap_uv * vec2<f32>(ndim)), vec2<i32>(0), ndim - vec2<i32>(1));
                 let tap_norm_raw = textureLoad(src_normals, tap_ncoord, 0);
                 if ((tap_norm_raw.w <= 0.12) != is_water) {
                     continue;
                 }
+                let tn2 = dot(tap_norm_raw.xyz, tap_norm_raw.xyz);
                 let tap_n = select(
                     vec3<f32>(0.0, 1.0, 0.0),
-                    normalize(tap_norm_raw.xyz),
-                    length(tap_norm_raw.xyz) > 1e-4,
+                    tap_norm_raw.xyz * inverseSqrt(max(tn2, 1e-8)),
+                    tn2 > 1e-8,
                 );
                 let ndot = max(dot(n_center, tap_n), 0.0);
+                if (ndot <= 0.0) {
+                    continue;
+                }
                 let n2 = ndot * ndot;
                 let n4 = n2 * n2;
                 let n8 = n4 * n4;
                 let w_norm = n8 * n8;
+                if (w_norm < 1e-5) {
+                    continue;
+                }
 
                 let delta = vec2<f32>(tap) - rt_f;
-                let w_spatial = exp(-0.5 * dot(delta, delta));
-                let w = w_spatial * w_depth * w_norm;
+                let w = exp(-0.5 * dot(delta, delta) - dz * inv_depth_scale) * w_norm;
                 if (w > 1e-5) {
                     rt_sum = rt_sum + textureLoad(src_rt, tap, 0) * w;
                     w_sum = w_sum + w;

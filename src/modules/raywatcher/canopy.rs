@@ -2461,13 +2461,14 @@ fn fs(input: VOut) -> @location(0) vec4<f32> {
         for (var dx = -1; dx <= 1; dx = dx + 1) {
             let tap = clamp(base + vec2<i32>(dx, dy), vec2<i32>(0), fog_dim - vec2<i32>(1));
             let tap_depth = textureLoad(fog_depth, tap, 0).x;
-            let relative_depth = abs(center_depth - tap_depth) / max(center_depth, 1e-5);
-            if (center_depth > 0.0 && tap_depth > 0.0) {
-                if relative_depth > 0.008 { continue; }
-            } else if (center_depth <= 0.0 && tap_depth > 0.0) {
+            if ((center_depth > 0.0) != (tap_depth > 0.0)) {
                 continue;
-            } else if (center_depth > 0.0 && tap_depth <= 0.0) {
-                continue;
+            }
+            var depth_weight = 1.0;
+            if (center_depth > 0.0) {
+                let relative_depth = abs(center_depth - tap_depth) / max(center_depth, 1e-5);
+                if (relative_depth > 0.008) { continue; }
+                depth_weight = exp(-relative_depth * 48.0);
             }
             let spatial_x = select(
                 select(spatial_x0, spatial_x1, dx == 0),
@@ -2480,7 +2481,6 @@ fn fs(input: VOut) -> @location(0) vec4<f32> {
                 dy == 1,
             );
             let spatial = spatial_x * spatial_y;
-            let depth_weight = select(1.0, exp(-relative_depth * 48.0), center_depth > 0.0);
             let weight = spatial * depth_weight;
             let value = textureLoad(fog_layer, tap, 0);
             scatter += value.rgb * weight;
