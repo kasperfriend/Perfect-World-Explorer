@@ -286,7 +286,7 @@ impl Photographer {
         light.direction = (target - light.position).normalize_or_zero();
     }
 
-    pub fn module_description_ui(&mut self, ui: &mut egui::Ui, camera_pos: Vec3, yaw: f32) {
+    pub fn module_description_ui(&mut self, ui: &mut egui::Ui, camera_pos: Vec3, camera_direction: Vec3) {
         ui.label("Photo mode pauses world simulation and opens a floating camera/light workspace.");
         ui.horizontal(|ui| {
             ui.label(format!("Toggle hotkey: {}", hotkey_label(self.hotkey)));
@@ -298,7 +298,7 @@ impl Photographer {
             ui.label(egui::RichText::new("Press the new key; Escape cancels.").weak());
         }
         if ui.add_sized([190.0, 32.0], egui::Button::new(if self.active { "Exit Photo Mode" } else { "Enter Photo Mode" })).clicked() {
-            self.set_active(!self.active, camera_pos, Vec3::new(yaw.sin(), 0.0, -yaw.cos()));
+            self.set_active(!self.active, camera_pos, camera_direction);
         }
         ui.separator();
         ui.label("Available controls: FOV, optical zoom, 20 colour looks and three independent adjustable spot/area lights.");
