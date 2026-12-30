@@ -66,7 +66,7 @@ pub(crate) struct Uniform {
     lod: [f32; 4],
     /// x enables conservative automatic PBR; remaining lanes reserved.
     pbr: [f32; 4],
-
+}
 
 /// One lighting/playback snapshot per rendered frame. `render()` samples wall
 /// time, ticks wind/glow/celestial/model playback and publishes scene lights
