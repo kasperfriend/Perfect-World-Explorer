@@ -166,6 +166,7 @@ mod gpu {
     #[derive(Clone, Copy, Pod, Zeroable)]
     struct WaterUniforms {
         inv_view_projection: [[f32; 4]; 4],
+        view_projection: [[f32; 4]; 4],
         eye: [f32; 4],
         sun_dir: [f32; 4],
         sun_color: [f32; 4],
@@ -413,6 +414,16 @@ mod gpu {
                         },
                         count: None,
                     },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 6,
+                        visibility: wgpu::ShaderStages::COMPUTE,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                            view_dimension: wgpu::TextureViewDimension::D2,
+                            multisampled: false,
+                        },
+                        count: None,
+                    },
                 ],
             });
             let shade_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -507,6 +518,7 @@ mod gpu {
             settings: &Settings,
             depth_view: &wgpu::TextureView,
             raster_copy_view: Option<&wgpu::TextureView>,
+            sky_env_view: &wgpu::TextureView,
             water: &[WaterSurface],
             walker_pos: Option<(Vec3, bool)>,
         ) {
@@ -567,20 +579,20 @@ mod gpu {
                             impulses[impulse_count] = [
                                 bow.x,
                                 bow.z,
-                                1.25 + speed * 0.04,
-                                (0.28 + speed * 0.045) * interaction,
+                                0.62 + speed * 0.025,
+                                (0.19 + speed * 0.030) * interaction,
                             ];
                             impulse_count += 1;
                             impulses[impulse_count] = [
                                 stern.x,
                                 stern.z,
-                                1.05,
-                                -(0.18 + speed * 0.03) * interaction,
+                                0.50,
+                                -(0.12 + speed * 0.020) * interaction,
                             ];
                             impulse_count += 1;
-                        } else if frame.frame % 14 == 0 {
-                            // Subtle concentric idle breathing ripple.
-                            impulses[impulse_count] = [wp.x, wp.z, 1.0, 0.14 * interaction];
+                        } else if frame.frame % 24 == 0 {
+                            // Delicate concentric idle breathing ripple.
+                            impulses[impulse_count] = [wp.x, wp.z, 0.52, 0.085 * interaction];
                             impulse_count += 1;
                         }
                     }
@@ -639,6 +651,7 @@ mod gpu {
             let sun_dir = frame.sun.direction.normalize_or_zero();
             let shade_u = WaterUniforms {
                 inv_view_projection: frame.inv_view_projection.to_cols_array_2d(),
+                view_projection: frame.view_projection.to_cols_array_2d(),
                 eye: [frame.eye.x, frame.eye.y, frame.eye.z, 1.0],
                 sun_dir: [sun_dir.x, sun_dir.y, sun_dir.z, frame.lighting.daylight],
                 sun_color: [
@@ -681,7 +694,7 @@ mod gpu {
                     count as u32,
                     quality.detail_level(),
                     u32::from(raster_copy_view.is_some()),
-                    frame.frame,
+                    u32::from(settings.effects.reflections),
                 ],
                 water_planes,
                 water_heights,
@@ -715,6 +728,10 @@ mod gpu {
                     wgpu::BindGroupEntry {
                         binding: 5,
                         resource: wgpu::BindingResource::TextureView(&self.target.view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 6,
+                        resource: wgpu::BindingResource::TextureView(sky_env_view),
                     },
                 ],
             });
@@ -913,18 +930,18 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
     }
 
-    // Subtle ambient droplet ripples so still lakes feel alive.
+    // Delicate rare ambient droplet ripples (never oversized square splashes).
     if (u.counts.w != 0u) {
         let f = f32(u.counts.y);
         let rnd = hash21(vec2<f32>(px) * 0.17 + vec2<f32>(f * 0.43, f * 0.79));
-        if (rnd > 0.99978) {
-            vel -= 0.16;
+        if (rnd > 0.99990) {
+            vel -= 0.045;
         }
     }
 
     // Natural curvature foam from steep wave intersections.
     let lap = abs(avg - height);
-    foam = clamp(foam + max(lap - 0.09, 0.0) * 0.95, 0.0, 1.0);
+    foam = clamp(foam + max(lap - 0.10, 0.0) * 0.85, 0.0, 1.0);
 
     // Smooth border fade prevents seam reflections along the moving sim window.
     let edge = min(min(uv.x, 1.0 - uv.x), min(uv.y, 1.0 - uv.y));
@@ -936,6 +953,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     pub(crate) const SHADE_SHADER: &str = r#"
 struct WaterUniforms {
     inv_view_projection: mat4x4<f32>,
+    view_projection: mat4x4<f32>,
     eye: vec4<f32>,
     sun_dir: vec4<f32>,
     sun_color: vec4<f32>,
@@ -955,6 +973,7 @@ struct WaterUniforms {
 @group(0) @binding(3) var raster_bg: texture_2d<f32>;
 @group(0) @binding(4) var linear_samp: sampler;
 @group(0) @binding(5) var out_water: texture_storage_2d<rgba16float, write>;
+@group(0) @binding(6) var src_sky_env: texture_2d<f32>;
 
 const PI: f32 = 3.14159265;
 const SIM_WORLD: f32 = 96.0;
@@ -971,7 +990,6 @@ fn hash22(p: vec2<f32>) -> vec2<f32> {
 fn grad_noise(p: vec2<f32>) -> f32 {
     let i = floor(p);
     let f = fract(p);
-    // Quintic fade curve keeps both 1st and 2nd derivatives continuous across cells.
     let w = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
 
     let a = dot(hash22(i + vec2<f32>(0.0, 0.0)), f - vec2<f32>(0.0, 0.0));
@@ -981,7 +999,6 @@ fn grad_noise(p: vec2<f32>) -> f32 {
     return 0.5 + 0.5 * mix(mix(a, b, w.x), mix(c, d, w.x), w.y);
 }
 
-// Rotated multi-octave FBM prevents any axis-aligned lattice alignment in foam or caustics.
 fn fbm2(p: vec2<f32>) -> f32 {
     let rot = mat2x2<f32>(vec2<f32>(0.80, -0.60), vec2<f32>(0.60, 0.80));
     var q = p;
@@ -995,7 +1012,7 @@ fn fbm2(p: vec2<f32>) -> f32 {
     return sum;
 }
 
-// Trochoidal-sharpened directional wave with analytic slope (C-infinity smooth, zero tiling).
+// Trochoidal-sharpened directional wave with analytic slope (irrational ratios break tiling).
 fn trochoid_wave(
     xz: vec2<f32>,
     dir: vec2<f32>,
@@ -1009,7 +1026,6 @@ fn trochoid_wave(
     let phase = dot(xz, dir) * freq + time * speed;
     let s = sin(phase);
     let c = cos(phase);
-    // Sharpen crests gently while keeping troughs wide and rolling.
     let shape = 0.5 + 0.5 * s;
     let h = amp * (pow(max(shape, 0.0001), sharp) * 2.0 - 1.0);
     let dh_dp = amp * sharp * pow(max(shape, 0.0001), sharp - 1.0) * c;
@@ -1017,16 +1033,16 @@ fn trochoid_wave(
     return h;
 }
 
-// Cheap height-only swell evaluation for 2-iteration geometric ray-wave parallax refinement.
+// Cheap height-only swell evaluation for subtle ray-wave parallax relief.
 fn swell_height(xz: vec2<f32>, w_amp: f32, time: f32) -> f32 {
     var h = 0.0;
-    h += (pow(max(0.5 + 0.5 * sin(dot(xz, vec2<f32>(0.88, 0.47)) * 0.165 + time * 1.15), 0.0001), 1.45) * 2.0 - 1.0) * 0.42 * w_amp;
-    h += (pow(max(0.5 + 0.5 * sin(dot(xz, vec2<f32>(-0.42, 0.91)) * 0.255 + time * 1.42), 0.0001), 1.40) * 2.0 - 1.0) * 0.27 * w_amp;
-    h += (pow(max(0.5 + 0.5 * sin(dot(xz, vec2<f32>(0.34, -0.94)) * 0.395 + time * 1.80), 0.0001), 1.35) * 2.0 - 1.0) * 0.15 * w_amp;
+    h += (pow(max(0.5 + 0.5 * sin(dot(xz, vec2<f32>(0.916, 0.401)) * 0.137 + time * 0.95), 0.0001), 1.45) * 2.0 - 1.0) * 0.42 * w_amp;
+    h += (pow(max(0.5 + 0.5 * sin(dot(xz, vec2<f32>(-0.623, 0.782)) * 0.188 + time * 1.18), 0.0001), 1.40) * 2.0 - 1.0) * 0.27 * w_amp;
+    h += (pow(max(0.5 + 0.5 * sin(dot(xz, vec2<f32>(0.114, -0.993)) * 0.262 + time * 1.48), 0.0001), 1.35) * 2.0 - 1.0) * 0.16 * w_amp;
     return h;
 }
 
-// Full 8-wave ocean/lake spectrum: 3 rolling swells + 3 mid chop + 2 gentle wind wavelets.
+// Non-repeating golden-angle wave spectrum with organic low-frequency domain warp.
 fn eval_waves(
     xz: vec2<f32>,
     w_amp: f32,
@@ -1034,45 +1050,43 @@ fn eval_waves(
     dist: f32,
     slope: ptr<function, vec2<f32>>,
 ) -> f32 {
-    // Domain-warp mid waves subtly using low-freq wave motion so crests never look ruler-straight.
-    let warp = vec2<f32>(
-        sin(xz.y * 0.055 + time * 0.28) * 1.6 + cos(xz.x * 0.042 - time * 0.22) * 1.1,
-        cos(xz.x * 0.052 + time * 0.24) * 1.5 - sin(xz.y * 0.047 - time * 0.19) * 1.0,
-    );
-    let p_mid = xz + warp;
+    // Low-frequency Perlin domain warp prevents straight parallel wave bands.
+    let wx = grad_noise(xz * 0.031 + vec2<f32>(time * 0.04, -time * 0.025)) - 0.5;
+    let wy = grad_noise(xz * 0.029 + vec2<f32>(-time * 0.03, time * 0.035) + vec2<f32>(17.3, 9.1)) - 0.5;
+    let p_warp = xz + vec2<f32>(wx, wy) * 5.8;
 
     var h = 0.0;
-    // Band 1: Long rolling swells (dominant shape & silhouette).
-    h += trochoid_wave(xz, normalize(vec2<f32>(0.88, 0.47)), 0.165, 1.15, 0.42 * w_amp, 1.45, time, slope);
-    h += trochoid_wave(xz, normalize(vec2<f32>(-0.42, 0.91)), 0.255, 1.42, 0.27 * w_amp, 1.40, time, slope);
-    h += trochoid_wave(xz, normalize(vec2<f32>(0.34, -0.94)), 0.395, 1.80, 0.15 * w_amp, 1.35, time, slope);
+    // Band 1: Long non-harmonic rolling swells (dominant shape & silhouette).
+    h += trochoid_wave(p_warp, vec2<f32>(0.916, 0.401), 0.137, 0.95, 0.42 * w_amp, 1.45, time, slope);
+    h += trochoid_wave(p_warp, vec2<f32>(-0.623, 0.782), 0.188, 1.18, 0.27 * w_amp, 1.40, time, slope);
+    h += trochoid_wave(p_warp, vec2<f32>(0.114, -0.993), 0.262, 1.48, 0.16 * w_amp, 1.35, time, slope);
 
-    // Band 2: Organic mid chop (fades gently in far field to prevent shimmer).
-    let mid_fade = 1.0 - smoothstep(260.0, 950.0, dist);
+    // Band 2: Organic mid chop (gentle irrational ratios, distance-faded to avoid shimmer).
+    let mid_fade = 1.0 - smoothstep(220.0, 820.0, dist);
     let m_amp = w_amp * mid_fade;
-    h += trochoid_wave(p_mid, normalize(vec2<f32>(-0.82, -0.57)), 0.66, 2.25, 0.085 * m_amp, 1.30, time, slope);
-    h += trochoid_wave(p_mid, normalize(vec2<f32>(0.64, -0.77)), 1.08, 2.75, 0.048 * m_amp, 1.25, time, slope);
-    h += trochoid_wave(p_mid, normalize(vec2<f32>(-0.56, 0.83)), 1.72, 3.25, 0.026 * m_amp, 1.20, time, slope);
+    h += trochoid_wave(p_warp, vec2<f32>(-0.961, -0.276), 0.461, 1.92, 0.062 * m_amp, 1.30, time, slope);
+    h += trochoid_wave(p_warp, vec2<f32>(0.448, -0.894), 0.739, 2.38, 0.034 * m_amp, 1.25, time, slope);
+    h += trochoid_wave(p_warp, vec2<f32>(-0.292, 0.956), 1.193, 2.86, 0.018 * m_amp, 1.20, time, slope);
 
-    // Band 3: Subtle analytic capillary wavelets (smooth sine waves, NEVER square value_noise!).
-    let cap_fade = (1.0 - smoothstep(45.0, 260.0, dist)) * (0.28 + 0.55 * min(w_amp, 1.4));
+    // Band 3: Fine analytic wind wavelets (silky glint breakup, never oversized or grid-aligned).
+    let cap_fade = (1.0 - smoothstep(35.0, 190.0, dist)) * (0.25 + 0.45 * min(w_amp, 1.4));
     if (cap_fade > 0.01) {
-        let c1 = vec2<f32>(0.93, 0.37);
-        let c2 = vec2<f32>(-0.31, 0.95);
-        let c3 = vec2<f32>(0.59, -0.81);
-        let ph1 = dot(p_mid, c1) * 3.1 + time * 3.6;
-        let ph2 = dot(p_mid, c2) * 4.7 - time * 4.2;
-        let ph3 = dot(p_mid, c3) * 6.8 + time * 4.9;
-        (*slope) += (c1 * cos(ph1) * 0.014 + c2 * cos(ph2) * 0.010 + c3 * cos(ph3) * 0.007) * cap_fade;
+        let c1 = vec2<f32>(0.857, 0.515);
+        let c2 = vec2<f32>(-0.484, 0.875);
+        let c3 = vec2<f32>(0.731, -0.682);
+        let ph1 = dot(p_warp, c1) * 2.91 + time * 3.1;
+        let ph2 = dot(p_warp, c2) * 4.63 - time * 3.8;
+        let ph3 = dot(p_warp, c3) * 6.97 + time * 4.4;
+        (*slope) += (c1 * cos(ph1) * 0.010 + c2 * cos(ph2) * 0.007 + c3 * cos(ph3) * 0.005) * cap_fade;
     }
     return h;
 }
 
 fn caustic_pattern(xz: vec2<f32>, time: f32) -> f32 {
-    let p1 = xz * 0.26 + vec2<f32>(time * 0.22, -time * 0.14);
-    let p2 = xz * 0.39 + vec2<f32>(-time * 0.18, time * 0.25);
-    let w1 = grad_noise(p1 * 0.85) * 3.2;
-    let w2 = grad_noise(p2 * 0.85) * 3.0;
+    let p1 = xz * 0.28 + vec2<f32>(time * 0.20, -time * 0.13);
+    let p2 = xz * 0.41 + vec2<f32>(-time * 0.17, time * 0.22);
+    let w1 = grad_noise(p1 * 0.85) * 3.1;
+    let w2 = grad_noise(p2 * 0.85) * 2.9;
     let n1 = abs(sin(p1.x + w1) * cos(p1.y - w1 * 0.78));
     let n2 = abs(sin(p2.x - w2) * cos(p2.y + w2 * 0.82));
     return pow(max(1.0 - min(n1, n2), 0.0), 4.2);
@@ -1092,13 +1106,96 @@ fn ggx_spec(n: vec3<f32>, v: vec3<f32>, l: vec3<f32>, rough: f32) -> f32 {
     return a2 / max(PI * d * d, 1e-5);
 }
 
-fn sky_reflection(dir: vec3<f32>, sun_dir: vec3<f32>, sun_col: vec3<f32>, amb: vec3<f32>, fog: vec3<f32>) -> vec3<f32> {
+// Sample the real rendered SkyGpu + CloudGpu 3x2 cubemap atlas from Raywatcher.
+fn sample_sky_env(dir: vec3<f32>) -> vec3<f32> {
+    let d = normalize(dir);
+    let ad = abs(d);
+    var face = 0u;
+    var uc = 0.0;
+    var vc = 0.0;
+    var ma = 1.0;
+    if (ad.x >= ad.y && ad.x >= ad.z) {
+        ma = ad.x;
+        if (d.x >= 0.0) { face = 0u; uc = -d.z; vc = -d.y; }
+        else            { face = 1u; uc =  d.z; vc = -d.y; }
+    } else if (ad.y >= ad.x && ad.y >= ad.z) {
+        ma = ad.y;
+        if (d.y >= 0.0) { face = 2u; uc =  d.x; vc =  d.z; }
+        else            { face = 3u; uc =  d.x; vc = -d.z; }
+    } else {
+        ma = ad.z;
+        if (d.z >= 0.0) { face = 4u; uc =  d.x; vc = -d.y; }
+        else            { face = 5u; uc = -d.x; vc = -d.y; }
+    }
+    let fuv = clamp(0.5 * (vec2<f32>(uc, vc) / max(ma, 1e-5) + vec2<f32>(1.0)), vec2<f32>(0.002), vec2<f32>(0.998));
+    let dim = vec2<f32>(textureDimensions(src_sky_env));
+    let fw = dim.x / 3.0;
+    let fh = dim.y / 2.0;
+    let col = face % 3u;
+    let row = face / 3u;
+    let fx = f32(col) * fw + fuv.x * (fw - 1.0);
+    let fy = f32(row) * fh + fuv.y * (fh - 1.0);
+    let x0 = i32(floor(fx));
+    let y0 = i32(floor(fy));
+    let x1 = min(x0 + 1, i32((col + 1u) * u32(fw)) - 1);
+    let y1 = min(y0 + 1, i32((row + 1u) * u32(fh)) - 1);
+    let frac_xy = vec2<f32>(fx - f32(x0), fy - f32(y0));
+    let c00 = textureLoad(src_sky_env, vec2<i32>(x0, y0), 0).rgb;
+    let c10 = textureLoad(src_sky_env, vec2<i32>(x1, y0), 0).rgb;
+    let c01 = textureLoad(src_sky_env, vec2<i32>(x0, y1), 0).rgb;
+    let c11 = textureLoad(src_sky_env, vec2<i32>(x1, y1), 0).rgb;
+    return max(mix(mix(c00, c10, frac_xy.x), mix(c01, c11, frac_xy.x), frac_xy.y), vec3<f32>(0.0));
+}
+
+fn sky_fallback(dir: vec3<f32>, sun_dir: vec3<f32>, sun_col: vec3<f32>, amb: vec3<f32>, fog: vec3<f32>) -> vec3<f32> {
     let up_t = pow(clamp(dir.y, 0.0, 1.0), 0.48);
     let zenith = max(amb * 1.05, vec3<f32>(fog.r * 0.52, fog.g * 0.76, fog.b * 1.22));
     var col = mix(fog, zenith, up_t);
     let sd = max(dot(normalize(dir), sun_dir), 0.0);
     col += sun_col * pow(sd, 160.0) * 1.15;
     return col;
+}
+
+// Fast 14-step world-space Screen-Space Reflection march over raster_bg + scene_depth.
+fn trace_ssr(
+    origin: vec3<f32>,
+    refl_dir: vec3<f32>,
+    full_dim: vec2<i32>,
+    eye: vec3<f32>,
+) -> vec4<f32> {
+    let max_dist = 240.0;
+    var t = 1.6;
+    var step_len = 2.0;
+    for (var i = 0; i < 14; i = i + 1) {
+        let p = origin + refl_dir * t;
+        let clip = u.view_projection * vec4<f32>(p, 1.0);
+        if (clip.w <= 0.05) { break; }
+        let ndc = clip.xy / clip.w;
+        let suv = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
+        if (any(suv < vec2<f32>(0.005)) || any(suv > vec2<f32>(0.995))) { break; }
+
+        let px = clamp(vec2<i32>(suv * vec2<f32>(full_dim)), vec2<i32>(0), full_dim - vec2<i32>(1));
+        let d = textureLoad(scene_depth, px, 0);
+        if (d > 0.00001) {
+            let sh = u.inv_view_projection * vec4<f32>(ndc, d, 1.0);
+            let scene_p = sh.xyz / max(sh.w, 1e-6);
+            let ray_d = length(p - eye);
+            let geo_d = length(scene_p - eye);
+            let diff = ray_d - geo_d;
+            if (diff > 0.0 && diff < step_len * 2.2 + 1.8 && scene_p.y >= origin.y - 0.5) {
+                let edge_x = min(suv.x, 1.0 - suv.x);
+                let edge_y = min(suv.y, 1.0 - suv.y);
+                let screen_fade = smoothstep(0.01, 0.14, min(edge_x, edge_y));
+                let dist_fade = 1.0 - smoothstep(max_dist * 0.55, max_dist, t);
+                let col = textureSampleLevel(raster_bg, linear_samp, suv, 0.0).rgb;
+                return vec4<f32>(col, screen_fade * dist_fade);
+            }
+        }
+        t += step_len;
+        step_len *= 1.32;
+        if (t > max_dist) { break; }
+    }
+    return vec4<f32>(0.0);
 }
 
 @compute @workgroup_size(8, 8, 1)
@@ -1126,6 +1223,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
 
     let water_count = min(u.flags.x, 16u);
+    let reflections_enabled = u.flags.w != 0u;
     let time = u.params.y;
     let clarity = max(u.optics.y, 0.1);
     let sigma = vec3<f32>(0.44, 0.135, 0.058) / clarity;
@@ -1153,7 +1251,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
     }
 
-    // Union active water planes with generous overlap margin to hide tile boundaries cleanly.
+    // Union active water planes cleanly.
     var best_t = 1e20;
     var best_y = 0.0;
     var hit = false;
@@ -1164,7 +1262,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         let t = (h - eye.y) / ray_dir.y;
         if (t <= 0.05 || t >= best_t || t > scene_dist) { continue; }
         let p = eye + ray_dir * t;
-        if (p.x >= b.x - 2.0 && p.x <= b.y + 2.0 && p.z >= b.z - 2.0 && p.z <= b.w + 2.0) {
+        if (p.x >= b.x - 1.5 && p.x <= b.y + 1.5 && p.z >= b.z - 1.5 && p.z <= b.w + 1.5) {
             best_t = t;
             best_y = h;
             hit = true;
@@ -1176,14 +1274,23 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         return;
     }
 
+    // True vertical water depth prevents stretched/vanishing shoreline foam at grazing angles.
+    let water_depth = select(80.0, max(best_y - scene_world.y, 0.0), depth > 0.00001);
+    let edge_alpha = smoothstep(0.0, 0.28, water_depth);
+    if (edge_alpha <= 0.002) {
+        textureStore(out_water, vec2<i32>(gid.xy), vec4<f32>(0.0));
+        return;
+    }
+
     let wave_h = max(u.optics.x, 0.0);
-    // 2-iteration ray-wave parallax refinement gives real 3D rolling wave crest relief.
+    let depth_atten = smoothstep(0.0, 3.8, water_depth);
+    let w_amp = wave_h * mix(0.20, 1.0, depth_atten);
+
+    // Subtle 2-iteration ray-wave parallax refinement for real 3D rolling wave crests.
     var hit_pos = eye + ray_dir * best_t;
-    let init_depth = max(scene_dist - best_t, 0.0);
-    let init_amp = wave_h * mix(0.28, 1.0, smoothstep(0.0, 4.0, init_depth));
-    if (abs(ray_dir.y) > 0.03 && best_t < 280.0 && init_amp > 0.01) {
+    if (abs(ray_dir.y) > 0.04 && best_t < 240.0 && w_amp > 0.01 && water_depth > 0.35) {
         for (var it = 0; it < 2; it = it + 1) {
-            let wh = swell_height(hit_pos.xz, init_amp, time);
+            let wh = swell_height(hit_pos.xz, w_amp, time);
             let t_ref = (best_y + wh - eye.y) / ray_dir.y;
             if (t_ref > 0.05 && t_ref <= scene_dist) {
                 best_t = t_ref;
@@ -1192,20 +1299,11 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
     }
 
-    let water_depth = max(scene_dist - best_t, 0.0);
-    let edge_alpha = smoothstep(0.0, 0.42, water_depth);
-    if (edge_alpha <= 0.002) {
-        textureStore(out_water, vec2<i32>(gid.xy), vec4<f32>(0.0));
-        return;
-    }
-
-    // Evaluate full 8-wave Gerstner/trochoidal spectrum in continuous world space.
-    let depth_atten = smoothstep(0.0, 4.0, water_depth);
-    let w_amp = wave_h * mix(0.28, 1.0, depth_atten);
+    // Evaluate non-repeating golden-angle wave spectrum in continuous world space.
     var slope = vec2<f32>(0.0);
     let disp_y = eval_waves(hit_pos.xz, w_amp, time, best_t, &slope);
 
-    // Smooth 3x3 Sobel normal extraction from the 256x256 interactive wave simulation.
+    // Smooth 3x3 Sobel normal + 5-tap tent-filtered foam from interactive ripple simulation.
     let sim_uv = (hit_pos.xz - u.params.zw) / SIM_WORLD + vec2<f32>(0.5);
     var wake_foam = 0.0;
     if (all(sim_uv > vec2<f32>(0.03)) && all(sim_uv < vec2<f32>(0.97))) {
@@ -1224,9 +1322,14 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         let gz = (h_bl + 2.0 * h_bc + h_br) - (h_tl + 2.0 * h_tc + h_tr);
         let sim_edge = min(min(sim_uv.x, 1.0 - sim_uv.x), min(sim_uv.y, 1.0 - sim_uv.y));
         let sim_fade = smoothstep(0.03, 0.14, sim_edge);
-        // Gentle, silky multiplier (0.24 * Sobel ~= 0.95 equivalent) — zero harsh blocky ripples.
-        slope += vec2<f32>(gx, gz) * 0.24 * sim_fade;
-        wake_foam = sim_c.b * sim_fade;
+        slope += vec2<f32>(gx, gz) * 0.18 * sim_fade;
+
+        // 5-tap smooth foam filter eliminates blocky 0.375m texel squares.
+        let f_l = textureSampleLevel(sim_tex, linear_samp, sim_uv + vec2<f32>(-tx, 0.0), 0.0).b;
+        let f_r = textureSampleLevel(sim_tex, linear_samp, sim_uv + vec2<f32>( tx, 0.0), 0.0).b;
+        let f_d = textureSampleLevel(sim_tex, linear_samp, sim_uv + vec2<f32>(0.0, -tx), 0.0).b;
+        let f_u = textureSampleLevel(sim_tex, linear_samp, sim_uv + vec2<f32>(0.0,  tx), 0.0).b;
+        wake_foam = (sim_c.b * 0.40 + (f_l + f_r + f_d + f_u) * 0.15) * sim_fade;
     }
 
     let normal = normalize(vec3<f32>(-slope.x, 1.0, -slope.y));
@@ -1234,50 +1337,84 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let ndotv = max(dot(normal, v), 0.001);
     let fresnel = fresnel_water(ndotv);
 
-    // Screen-space refraction over the true submerged riverbed.
-    let refract_scale = clamp(water_depth * 0.007, 0.0, 0.020);
-    let refract_uv = clamp(uv + normal.xz * refract_scale, vec2<f32>(0.001), vec2<f32>(0.999));
+    // Depth-guarded screen-space refraction (never bleeds dry grass/rocks above waterline).
+    let refract_scale = clamp(water_depth * 0.0055, 0.0, 0.016);
+    var refract_uv = clamp(uv + normal.xz * refract_scale, vec2<f32>(0.001), vec2<f32>(0.999));
+    let ref_px = clamp(vec2<i32>(refract_uv * vec2<f32>(full_dim)), vec2<i32>(0), full_dim - vec2<i32>(1));
+    let ref_d = textureLoad(scene_depth, ref_px, 0);
+    if (ref_d > 0.00001) {
+        let ref_ndc = vec2<f32>(refract_uv.x * 2.0 - 1.0, 1.0 - refract_uv.y * 2.0);
+        let ref_h = u.inv_view_projection * vec4<f32>(ref_ndc, ref_d, 1.0);
+        let ref_w = ref_h.xyz / max(ref_h.w, 1e-6);
+        if (ref_w.y > best_y + 0.05) {
+            refract_uv = uv;
+        }
+    }
     let bed_col = select(shallow_tint, textureSampleLevel(raster_bg, linear_samp, refract_uv, 0.0).rgb, u.flags.z != 0u);
 
-    // Beer-Lambert depth absorption + emerald-shallow to sapphire-deep in-scattering.
-    let trans = exp(-sigma * water_depth);
-    let scatter_col = mix(shallow_tint, deep_scatter, smoothstep(0.6, 15.0, water_depth));
+    // Beer-Lambert depth absorption using vertical optical column depth.
+    let optical_len = water_depth / max(ndotv, 0.35);
+    let trans = exp(-sigma * min(optical_len, 45.0));
+    let scatter_col = mix(shallow_tint, deep_scatter, smoothstep(0.6, 12.0, water_depth));
     var water_col = bed_col * trans + scatter_col * (1.0 - trans);
 
     // Dual-layer projected solar caustics on submerged riverbed.
-    if (depth > 0.00001 && u.optics.z > 0.01 && water_depth < 42.0) {
+    if (depth > 0.00001 && u.optics.z > 0.01 && water_depth < 32.0) {
         let c1 = caustic_pattern(scene_world.xz, time);
         let c_val = select(
             c1,
             max(c1, caustic_pattern(scene_world.xz * 1.41 + vec2<f32>(3.1, 1.7), time * 0.82)),
             u.flags.y >= 1u,
         );
-        let c_fade = exp(-water_depth * 0.11 / clarity) * smoothstep(0.0, 0.55, water_depth);
-        water_col += sun_col * c_val * c_fade * u.optics.z * 0.38 * trans;
+        let c_fade = exp(-water_depth * 0.14 / clarity) * smoothstep(0.0, 0.45, water_depth);
+        water_col += sun_col * c_val * c_fade * u.optics.z * 0.36 * trans;
     }
 
     // Subsurface scattering emerald glow through rolling wave crests.
     let crest = clamp(disp_y * 1.35 + 0.18, 0.0, 1.0);
     let sss_dir = normalize(-sun_dir + normal * 0.40);
-    let sss = pow(max(dot(v, sss_dir), 0.0), 3.6) * crest * (1.0 - exp(-water_depth * 0.35)) * u.params.x;
-    water_col += vec3<f32>(0.05, 0.46, 0.44) * sun_col * sss * 0.52;
+    let sss = pow(max(dot(v, sss_dir), 0.0), 3.6) * crest * (1.0 - exp(-water_depth * 0.40)) * u.params.x;
+    water_col += vec3<f32>(0.05, 0.46, 0.44) * sun_col * sss * 0.50;
 
-    // Sky reflection + dual-lobe GGX sun glitter track across wave faces.
-    let refl_dir = reflect(ray_dir, normal);
-    let refl_col = sky_reflection(refl_dir, sun_dir, sun_col, u.ambient_color.rgb, u.fog_color.rgb);
+    // Dual-lobe GGX sun glitter track across wave faces.
     let spec_sharp = ggx_spec(normal, v, sun_dir, 0.032) * 0.28;
     let spec_broad = ggx_spec(normal, v, sun_dir, 0.17) * 0.08;
-    var final_col = mix(water_col, refl_col, fresnel) + sun_col * (spec_sharp + spec_broad);
+    var final_col = water_col + sun_col * (spec_sharp + spec_broad);
 
-    // Smooth Perlin-FBM lacy shoreline foam + subtle steep wave-crest whitecaps + interactive wake foam.
-    let bubble = fbm2(hit_pos.xz * 0.82 + vec2<f32>(time * 0.22, -time * 0.16));
-    let shore_band = (1.0 - smoothstep(0.0, 1.45, water_depth))
-        * smoothstep(0.04, 0.24, water_depth);
-    let shore_foam = shore_band * smoothstep(0.38, 0.72, bubble + 0.10 * sin(time * 1.8 + hit_pos.x * 0.45));
-    let crest_cap = smoothstep(0.42, 0.85, disp_y / max(w_amp, 0.25)) * smoothstep(0.46, 0.78, bubble) * 0.38 * depth_atten;
-    let wake_lacy = wake_foam * smoothstep(0.30, 0.72, bubble);
-    let total_foam = clamp((shore_foam * 0.65 + crest_cap + wake_lacy * 0.68) * u.optics.w, 0.0, 0.86);
-    let foam_albedo = clamp(u.ambient_color.rgb * 0.46 + sun_col * 0.38, vec3<f32>(0.18), vec3<f32>(0.90));
+    // Respect Raywatcher's Reflections toggle: real SSR + SkyGpu/CloudGpu cubemap atlas!
+    if (reflections_enabled) {
+        let refl_dir = reflect(ray_dir, normal);
+        let env_raw = sample_sky_env(refl_dir);
+        let env_valid = env_raw.r + env_raw.g + env_raw.b > 0.001;
+        var refl_col = select(
+            sky_fallback(refl_dir, sun_dir, sun_col, u.ambient_color.rgb, u.fog_color.rgb),
+            env_raw,
+            env_valid,
+        );
+        if (u.flags.z != 0u) {
+            let ssr = trace_ssr(hit_pos + vec3<f32>(0.0, 0.08, 0.0), refl_dir, full_dim, eye);
+            refl_col = mix(refl_col, ssr.rgb, ssr.a);
+        }
+        final_col = mix(final_col, refl_col, clamp(fresnel * 1.08, 0.0, 0.96));
+    }
+
+    // Dual-scale rotated Perlin FBM foam lace (zero pixelation, smooth vertical-depth shoreline wash).
+    let foam_fade = 1.0 - smoothstep(140.0, 480.0, best_t);
+    let bubble_mid = fbm2(hit_pos.xz * 1.35 + vec2<f32>(time * 0.18, -time * 0.12));
+    let bubble_fine = grad_noise(hit_pos.xz * 4.4 - vec2<f32>(time * 0.24, time * 0.19));
+    let lace = mix(bubble_mid, bubble_mid * 0.62 + bubble_fine * 0.38, foam_fade);
+
+    // Gentle animated shore wash tied strictly to vertical water depth.
+    let wash = 0.08 * sin(time * 1.65 + bubble_mid * 4.5);
+    let shore_band = (1.0 - smoothstep(0.0, 0.92, water_depth + wash))
+        * smoothstep(0.02, 0.16, water_depth);
+    let shore_foam = shore_band * smoothstep(0.36, 0.68, lace);
+
+    // Subtle steep-crest whitecaps + lacy interactive wake foam.
+    let crest_cap = smoothstep(0.46, 0.88, disp_y / max(w_amp, 0.28)) * smoothstep(0.44, 0.76, lace) * 0.34 * depth_atten;
+    let wake_lacy = smoothstep(0.05, 0.65, wake_foam) * smoothstep(0.32, 0.68, lace);
+    let total_foam = clamp((shore_foam * 0.62 + crest_cap + wake_lacy * 0.58) * u.optics.w, 0.0, 0.84);
+    let foam_albedo = clamp(u.ambient_color.rgb * 0.46 + sun_col * 0.38, vec3<f32>(0.18), vec3<f32>(0.88));
     final_col = mix(final_col, foam_albedo, total_foam);
 
     // Aerial perspective fog matching world atmosphere.

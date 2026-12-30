@@ -691,7 +691,7 @@ impl Raywatcher {
             "Enable volumetric physical water",
         )
         .on_hover_text(
-            "Adds a 256x256 GPU damped-wave ripple simulation driven by Walker movement, 4-wave Gerstner swells, Beer-Lambert depth absorption, projected caustics, subsurface crest glow, GGX sun glitter, shoreline/wake foam, and underwater scattering. Requires Raywatcher mode Software or Hardware.",
+            "Replaces native flat water with physical volumetric water (non-repeating directional swells, 256x256 damped-wave wake sim, Beer-Lambert absorption, vertical-depth shore foam, caustics, SSS glow, GGX glitter, and underwater mode). Respects Raywatcher's Reflections toggle using SSR + sky/cloud cubemap reflections.",
         );
         ui.horizontal(|ui| {
             ui.label("Water quality");

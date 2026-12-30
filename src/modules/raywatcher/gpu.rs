@@ -5810,6 +5810,7 @@ impl RaywatcherGpu {
                     settings,
                     &self.depth,
                     bg_view,
+                    &self.sky_env_view,
                     water,
                     walker_pos,
                 );
@@ -6222,6 +6223,7 @@ impl RaywatcherGpu {
                 settings,
                 &self.depth,
                 bg_view,
+                &self.sky_env_view,
                 water,
                 walker_pos,
             );

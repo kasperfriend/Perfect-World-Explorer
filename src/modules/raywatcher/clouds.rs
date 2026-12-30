@@ -1122,8 +1122,9 @@ const PI: f32 = 3.14159265;
 const EARTH_RADIUS: f32 = 22000.0;
 
 fn ign(pixel: vec2<f32>, frame: f32) -> f32 {
-    let p = pixel + vec2<f32>(frame * 5.588238, frame * 5.588238);
-    return fract(52.9829189 * fract(0.06711056 * p.x + 0.00583715 * p.y));
+    // Golden-ratio temporal phase lets reprojection dissolve march slices into smooth volume.
+    let base = fract(52.9829189 * fract(0.06711056 * pixel.x + 0.00583715 * pixel.y));
+    return fract(base + frame * 0.61803398875);
 }
 
 fn hg(cos_t: f32, g: f32) -> f32 {
@@ -1162,9 +1163,9 @@ fn remap(v: f32, l0: f32, h0: f32, l1: f32, h1: f32) -> f32 {
     return l1 + (v - l0) * (h1 - l1) / max(h0 - l0, 1e-4);
 }
 
-fn sample_cloud_density(pos: vec3<f32>, eye_xz: vec2<f32>, use_detail: bool) -> f32 {
-    let h = shell_height(pos, eye_xz);
-    if (h <= 0.001 || h >= 0.999) { return 0.0; }
+fn sample_cloud_density(pos: vec3<f32>, eye_xz: vec2<f32>, detail_fade: f32) -> f32 {
+    let h_raw = shell_height(pos, eye_xz);
+    if (h_raw <= 0.001 || h_raw >= 0.999) { return 0.0; }
 
     let time = u.anim.x;
     let wind = u.anim.y;
@@ -1172,48 +1173,51 @@ fn sample_cloud_density(pos: vec3<f32>, eye_xz: vec2<f32>, use_detail: bool) -> 
     let weather_uv = (pos.xz + drift) * 0.00014;
     let weather = textureSampleLevel(weather_tex, linear_samp, weather_uv, 0.0);
 
-    let global_cov = clamp(u.layer.z, 0.0, 1.0);
-    // Boost weather contrast so skies show clear blue gaps alongside thick solid clouds.
-    let w_cov = smoothstep(0.24, 0.78, weather.r);
-    let local_cov = clamp(mix(w_cov, 1.0, max(global_cov - 0.52, 0.0) * 1.6) * (0.45 + global_cov * 1.15), 0.0, 1.0);
-    let h_grad = height_gradient(h, mix(weather.g, 0.65, 0.35));
-    if (h_grad <= 0.005 || local_cov <= 0.04) { return 0.0; }
+    // Vary local dome altitude per weather cell so clouds never sit on one flat ceiling plane.
+    let h = clamp(h_raw * mix(0.84, 1.18, weather.b), 0.0, 1.0);
+    if (h <= 0.001 || h >= 0.999) { return 0.0; }
 
-    let shape_uv = (pos + vec3<f32>(drift.x, 0.0, drift.y)) * 0.00052;
+    let global_cov = clamp(u.layer.z, 0.0, 1.0);
+    let w_cov = smoothstep(0.22, 0.78, weather.r);
+    let local_cov = clamp(mix(w_cov, 1.0, max(global_cov - 0.52, 0.0) * 1.6) * (0.45 + global_cov * 1.15), 0.0, 1.0);
+    let h_grad = height_gradient(h, mix(weather.g, 0.62, 0.30));
+    if (h_grad <= 0.004 || local_cov <= 0.03) { return 0.0; }
+
+    // Wind-sheared 3D billow coordinates tilt towering cumulus and break flat horizontal slicing.
+    let shear = vec3<f32>(h * 115.0, 0.0, -h * 72.0);
+    let shape_uv = (pos + shear + vec3<f32>(drift.x, 0.0, drift.y)) * 0.00048;
     let s = textureSampleLevel(shape_tex, linear_samp, shape_uv, 0.0);
     let shape_fbm = s.g * 0.625 + s.b * 0.25 + s.a * 0.125;
 
-    // Remap base shape by Worley lobes first, apply coverage & height cleanly (no washed-out haze!).
-    var base = remap(s.r, -(1.0 - shape_fbm) * 0.25, 1.0, 0.0, 1.0);
-    base = clamp(base, 0.0, 1.0);
-    let cov_cut = 1.0 - local_cov * 0.88;
+    // Continuous volumetric remap (no hard smoothstep iso-surface cut that causes visible layers!).
+    var base = clamp(remap(s.r, -(1.0 - shape_fbm) * 0.28, 1.0, 0.0, 1.0), 0.0, 1.0);
+    let cov_cut = 1.0 - local_cov * 0.86;
     base = clamp(remap(base, cov_cut, 1.0, 0.0, 1.0), 0.0, 1.0) * h_grad;
-    // Slight anvil broadening near the top of dense cumulus cores.
-    base = smoothstep(0.02, 0.42, base) * mix(0.68, 1.0, base);
-    if (base <= 0.004) { return 0.0; }
+    base = pow(max(base, 0.0), 0.82) * mix(0.76, 1.0, base);
+    if (base <= 0.003) { return 0.0; }
 
-    // 3D Worley erosion carves puffy cauliflower edges only inside visible cloud bodies.
-    if (use_detail && base > 0.03) {
-        let detail_uv = (pos + vec3<f32>(drift.x * 1.35, time * wind * 1.2, drift.y * 1.35)) * 0.0028;
+    // Smoothly distance-faded 3D Worley erosion carves cauliflower edges without a mid-sky seam.
+    if (detail_fade > 0.01 && base > 0.02) {
+        let detail_uv = (pos + shear * 1.2 + vec3<f32>(drift.x * 1.35, time * wind * 1.2, drift.y * 1.35)) * 0.0026;
         let d = textureSampleLevel(detail_tex, linear_samp, detail_uv, 0.0);
         let detail_fbm = d.r * 0.625 + d.g * 0.25 + d.b * 0.125;
-        let erode_mod = mix(detail_fbm, 1.0 - detail_fbm, clamp(h * 1.6, 0.0, 1.0));
-        let erode_strength = 0.28 * (1.0 - base * 0.55);
+        let erode_mod = mix(detail_fbm, 1.0 - detail_fbm, clamp(h * 1.5, 0.0, 1.0));
+        let erode_strength = 0.30 * detail_fade * (1.0 - base * 0.58);
         base = clamp(remap(base, erode_mod * erode_strength, 1.0, 0.0, 1.0), 0.0, 1.0);
     }
 
-    // Thick, crisp optical extinction so clouds look solid and volumetric instead of transparent mist.
-    return base * u.layer.w * 0.052;
+    return base * u.layer.w * 0.056;
 }
 
-fn light_march(pos: vec3<f32>, sun_dir: vec3<f32>, eye_xz: vec2<f32>, light_steps: u32) -> f32 {
+fn light_march(pos: vec3<f32>, sun_dir: vec3<f32>, eye_xz: vec2<f32>, light_steps: u32, jitter: f32) -> f32 {
     let thickness = max(u.layer.y - u.layer.x, 1.0);
     var od = 0.0;
-    var step_len = thickness * 0.058;
+    var step_len = thickness * 0.056;
     for (var i = 0u; i < light_steps; i = i + 1u) {
-        let sp = pos + sun_dir * (step_len * (f32(i) + 0.65) * 1.25);
-        od += sample_cloud_density(sp, eye_xz, false) * step_len;
-        step_len *= 1.42;
+        let j = (jitter - 0.5) * 0.40;
+        let sp = pos + sun_dir * (step_len * (f32(i) + 0.65 + j) * 1.22);
+        od += sample_cloud_density(sp, eye_xz, 0.0) * step_len;
+        step_len *= 1.44;
     }
     return od;
 }
@@ -1290,27 +1294,42 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     var weighted_dist = 0.0;
     var weight_sum = 0.0;
     var t = enter + jitter * base_step;
-    var step_mult = 1.65;
+    var step_mult = 1.55;
     var empty_streak = 0u;
-    let detail_cutoff = max_dist * 0.75;
+    var was_empty = true;
 
     for (var i = 0u; i < steps; i = i + 1u) {
         if (t >= exit_t || transmittance < 0.025) { break; }
-        let step_len = base_step * step_mult;
-        let pos = eye + ray_dir * t;
-        let density = sample_cloud_density(pos, eye.xz, t < detail_cutoff && step_mult < 1.3);
+        let grow = 1.0 + 0.018 * f32(i);
+        let step_len = base_step * step_mult * grow;
+        let pos_probe = eye + ray_dir * t;
+        let detail_fade = 1.0 - smoothstep(max_dist * 0.42, max_dist * 0.88, t);
+        var density = sample_cloud_density(pos_probe, eye.xz, detail_fade);
         if (density <= 0.0002) {
             empty_streak += 1u;
-            if (empty_streak >= 2u) { step_mult = 1.65; }
+            was_empty = true;
+            if (empty_streak >= 2u) { step_mult = 1.55; }
             t += step_len;
             continue;
         }
 
+        // Half-step backtrack on first cloud hit eliminates front-silhouette slice rings.
+        var sample_t = t;
+        if (was_empty && t > enter + base_step * 0.5) {
+            let bt = max(enter, t - step_len * 0.45);
+            let bd = sample_cloud_density(eye + ray_dir * bt, eye.xz, detail_fade);
+            if (bd > 0.0002) {
+                sample_t = bt;
+                density = bd;
+            }
+        }
+        was_empty = false;
         empty_streak = 0u;
         step_mult = 1.0;
 
+        let pos = eye + ray_dir * sample_t;
         let h = shell_height(pos, eye.xz);
-        let od_sun = light_march(pos, sun_dir, eye.xz, light_steps);
+        let od_sun = light_march(pos, sun_dir, eye.xz, light_steps, jitter);
 
         // Multi-scattering energy (bright sunlit ridges + crisp internal self-shadowing).
         let beer0 = exp(-od_sun * 0.92);
@@ -1326,17 +1345,18 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         let amb = mix(bottom_fill, top_fill, smoothstep(0.10, 0.78, h));
         let sample_lit = sun_rad * scatter + amb * mix(0.62, 1.15, h);
 
-        let step_trans = exp(-density * step_len);
+        let march_len = base_step * grow;
+        let step_trans = exp(-density * march_len);
         light_accum += transmittance * (sample_lit - sample_lit * step_trans);
-        weighted_dist += transmittance * t;
+        weighted_dist += transmittance * sample_t;
         weight_sum += transmittance;
         transmittance *= step_trans;
-        t += base_step;
+        t = sample_t + march_len;
     }
 
     var alpha = clamp(1.0 - transmittance, 0.0, 1.0);
-    // Boost apparent solidity of mid-opacity cloud rims so cumulus look crisp, not ghostly.
-    alpha = clamp(smoothstep(0.02, 0.85, alpha), 0.0, 1.0);
+    // Smooth volumetric rim lift without stepping thin layers into hard shells.
+    alpha = clamp(pow(alpha, 0.84), 0.0, 1.0);
     let avg_dist = select(enter, weighted_dist / max(weight_sum, 1e-4), weight_sum > 1e-4);
     let horizon_fade = 1.0 - smoothstep(max_dist * 0.68, max_dist * 0.98, avg_dist);
     let elev_fade = smoothstep(0.01, 0.085, ray_dir.y);
@@ -1413,7 +1433,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
     let clamped_hist = clamp(hist, n_min, n_max);
     let motion = length(prev_uv - uv);
-    let hist_weight = mix(0.80, 0.30, clamp(motion * 28.0, 0.0, 1.0));
+    let hist_weight = mix(0.84, 0.25, clamp(motion * 24.0, 0.0, 1.0));
     textureStore(out_history, vec2<i32>(gid.xy), mix(curr, clamped_hist, hist_weight));
 }
 "#;
