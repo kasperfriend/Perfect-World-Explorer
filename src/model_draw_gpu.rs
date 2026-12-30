@@ -29,6 +29,8 @@ pub struct Frame {
     pub eye_position: [f32; 3],
     pub directional_specular: [f32; 4],
     pub specular_variant: bool,
+    /// True when this world frame should use GGX for eligible model materials.
+    pub pbr_enabled: bool,
     pub vertex_fog: f32,
     pub fog_color: [f32; 4],
     pub fog_range: [f32; 4],
@@ -170,7 +172,7 @@ impl Frame {
                 material.power,
                 u32::from(self.lighting.point_enabled) as f32,
                 u32::from(self.specular_variant) as f32,
-                0.,
+                u32::from(self.pbr_enabled) as f32,
             ],
             fog_color: self.fog_color,
             fog_range: self.fog_range,
