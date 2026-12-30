@@ -77,32 +77,3 @@ fn pbr_specular(
     let f = pbr_fresnel_schlick(vdoth, clamp(f0, vec3<f32>(0.02), vec3<f32>(0.95)));
     return (d * g * f / max(4.0 * ndotv * ndotl, 0.001)) * ndotl;
 }
-
-// Very low-strength diffuse-luminance relief in the local UV tangent frame.
-// Derivatives avoid storing or generating a second full-world texture atlas.
-fn pbr_micro_normal(
-    normal: vec3<f32>,
-    world: vec3<f32>,
-    uv: vec2<f32>,
-    albedo: vec3<f32>,
-    strength: f32,
-) -> vec3<f32> {
-    let n = normalize(normal);
-    let uv_dx = dpdx(uv);
-    let uv_dy = dpdy(uv);
-    let determinant = uv_dx.x * uv_dy.y - uv_dx.y * uv_dy.x;
-    if abs(determinant) < 0.000001 {
-        return n;
-    }
-    let world_dx = dpdx(world);
-    let world_dy = dpdy(world);
-    let tangent_raw = (world_dx * uv_dy.y - world_dy * uv_dx.y) / determinant;
-    let bitangent_raw = (world_dy * uv_dx.x - world_dx * uv_dy.x) / determinant;
-    let tangent = normalize(tangent_raw);
-    let bitangent = normalize(bitangent_raw);
-    let h_dx = dpdx(pbr_luminance(albedo));
-    let h_dy = dpdy(pbr_luminance(albedo));
-    let h_u = clamp((h_dx * uv_dy.y - h_dy * uv_dx.y) / determinant, -1.5, 1.5);
-    let h_v = clamp((h_dy * uv_dx.x - h_dx * uv_dy.x) / determinant, -1.5, 1.5);
-    return normalize(n - (tangent * h_u + bitangent * h_v) * clamp(strength, 0.0, 0.06));
-}
