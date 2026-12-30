@@ -300,6 +300,7 @@ fn main() {
     }
     let frame = model_draw_gpu::Frame {
         blend_enabled: true,
+        pbr_enabled: false,
         matrix: glam::Mat4::IDENTITY.to_cols_array_2d(),
         lighting: model_material::Lighting {
             environment_ambient: [1.; 4],
@@ -562,6 +563,7 @@ fn main() {
     asset.descriptor.destination_blend = Some(2);
     let alpha_frame = model_draw_gpu::Frame {
         blend_enabled: false,
+        pbr_enabled: false,
         view_slot: None,
         lighting: model_material::Lighting {
             transparency: -1.,
