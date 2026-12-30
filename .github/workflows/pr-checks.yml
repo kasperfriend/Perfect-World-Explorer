@@ -885,7 +885,7 @@ jobs:
           if ($status -eq 0) {
             # Run all five perfect-world-explorer test filters in a single cargo
             # test invocation instead of spawning five separate runs.
-            cargo test --locked --target x86_64-pc-windows-msvc --bin perfect-world-explorer -- `
+            cargo test --locked --release --target x86_64-pc-windows-msvc --bin perfect-world-explorer -- `
               windows_setup::tests::loading_ `
               loading_art_stays_native_size_through_host_resize `
               initial_loading_restores_the_remembered_render_placement_before_fullscreen `
@@ -913,9 +913,11 @@ jobs:
         shell: pwsh
         env:
           CARGO_TERM_COLOR: never
+          CARGO_PROFILE_RELEASE_LTO: thin
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
         run: |
           $log = Join-Path $env:RUNNER_TEMP 'windows-audio-tests.log'
-          cargo test --locked --target x86_64-pc-windows-msvc --bin audio-corpus-check 2>&1 | Tee-Object -FilePath $log
+          cargo test --locked --release --target x86_64-pc-windows-msvc --bin audio-corpus-check 2>&1 | Tee-Object -FilePath $log
           $status = $LASTEXITCODE
           if ($status -ne 0) {
             Write-Host "::error::Windows audio fixture tests failed (exit $status); diagnostic tail follows"
