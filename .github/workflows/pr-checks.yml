@@ -33,6 +33,13 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           cache-on-failure: true
+      - name: Cache offline harness rlibs
+        uses: actions/cache@v4
+        with:
+          path: target/offline
+          key: offline-harness-${{ runner.os }}-${{ hashFiles('tools/offline_harness.sh', 'Cargo.lock') }}
+          restore-keys: |
+            offline-harness-${{ runner.os }}-
       - name: Install Linux build dependencies
         run: |
           # The runner's package mirror fails intermittently: `apt-get` exits 100
@@ -670,15 +677,33 @@ jobs:
               | head -120 | while IFS= read -r line; do echo "::error::$line"; done
             exit "$build_status"
           fi
+          # Launch checks in parallel (up to nproc) while keeping literal
+          # `run_check <name>` lines for tools/audit-static-model-gpu-programs.py.
+          pids=()
+          names=()
+          max_jobs="$(nproc 2>/dev/null || echo 2)"
           run_check() {
-            "./target/debug/$1" 2>&1 | tee "/tmp/gpu-$1.log"
-            status=${PIPESTATUS[0]}
-            if [ "$status" -ne 0 ]; then
-              echo "::error::gpu check failed: $1"
-              grep -A3 -E "panicked at" "/tmp/gpu-$1.log" \
-                | head -12 | while IFS= read -r line; do echo "::error::$1: $line"; done
-              exit 1
-            fi
+            local name="$1"
+            while [ "${#pids[@]}" -ge "$max_jobs" ]; do
+              for i in "${!pids[@]}"; do
+                if ! kill -0 "${pids[$i]}" 2>/dev/null; then
+                  wait "${pids[$i]}" || {
+                    echo "::error::gpu check failed: ${names[$i]}"
+                    grep -A3 -E "panicked at" "/tmp/gpu-${names[$i]}.log" \
+                      | head -12 | while IFS= read -r line; do echo "::error::${names[$i]}: $line"; done
+                    exit 1
+                  }
+                  cat "/tmp/gpu-${names[$i]}.log"
+                  unset 'pids[i]' 'names[i]'
+                fi
+              done
+              pids=("${pids[@]}")
+              names=("${names[@]}")
+              [ "${#pids[@]}" -ge "$max_jobs" ] && sleep 0.2
+            done
+            "./target/debug/$name" >"/tmp/gpu-$name.log" 2>&1 &
+            pids+=("$!")
+            names+=("$name")
           }
           run_check display-gamma-gpu-check
           run_check post-gpu-check
@@ -706,6 +731,15 @@ jobs:
           run_check grass-gpu-mip-check
           run_check tree-authored-mip-gpu-check
           run_check loading-screen-gpu-check
+          for i in "${!pids[@]}"; do
+            wait "${pids[$i]}" || {
+              echo "::error::gpu check failed: ${names[$i]}"
+              grep -A3 -E "panicked at" "/tmp/gpu-${names[$i]}.log" \
+                | head -12 | while IFS= read -r line; do echo "::error::${names[$i]}: $line"; done
+              exit 1
+            }
+            cat "/tmp/gpu-${names[$i]}.log"
+          done
       # The headless effect preview is the only place the effect pass is
       # rendered without a window. Its smoke case authors one sprite root and
       # asserts the card reaches the pass and covers pixels, so a change that
@@ -871,6 +905,7 @@ jobs:
           # Faster PR/CI release settings; Cargo.toml keeps opt-level=3, fat LTO,
           # codegen-units=1, and strip=debuginfo for manual-release.yml.
           CARGO_PROFILE_RELEASE_OPT_LEVEL: "2"
+          CARGO_PROFILE_RELEASE_BUILD_OVERRIDE_OPT_LEVEL: "0"
           CARGO_PROFILE_RELEASE_LTO: "off"
           CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
           CARGO_PROFILE_RELEASE_STRIP: "none"
@@ -924,6 +959,7 @@ jobs:
         env:
           CARGO_TERM_COLOR: never
           CARGO_PROFILE_RELEASE_OPT_LEVEL: "2"
+          CARGO_PROFILE_RELEASE_BUILD_OVERRIDE_OPT_LEVEL: "0"
           CARGO_PROFILE_RELEASE_LTO: "off"
           CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
           CARGO_PROFILE_RELEASE_STRIP: "none"
