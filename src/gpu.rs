@@ -9676,7 +9676,7 @@ impl Renderer {
                 fog_range: frame.fog_range,
                 fog_color: frame.fog_color,
                 lod: [0., 1., 0., 0.],
-                    pbr: [0.; 4],
+                pbr: [if frame.pbr_enabled { 1.0 } else { 0.0 }, 0.0, 0.0, 0.0],
             };
             if reflected_stage_slot >= 16 {
                 if !frame_commands.is_empty() {
