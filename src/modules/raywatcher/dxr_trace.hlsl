@@ -2007,7 +2007,9 @@ void trace_pass(uint3 id : SV_DispatchThreadID) {
 
     // Enhancement #8: Ray-Traced Moonlit Night Sky & Starlight Hemispherical Bounce
     // (open hilltops catch cool silver-blue moonlight; deep shade/alleys stay pitch black).
-    if (bits_moonlit_night && !is_water && sun_strength < 0.35 && fog_t < 0.94 && !is_walker_surface(world_pos)) {
+    float walker_center_y = params.sun_colour.w;
+    bool walker_ground_receiver = world_pos.y < walker_center_y && normal.y > 0.55;
+    if (bits_moonlit_night && !is_water && sun_strength < 0.35 && fog_t < 0.94 && (!is_walker_surface(world_pos) || walker_ground_receiver)) {
         float night_w = 1.0 - smoothstep(0.05, 0.35, sun_strength);
         float sky_up = saturate(bent_normal.y * 0.65 + 0.35);
         float moon_align = saturate(dot(bent_normal, params.sun_dir.xyz)) * 0.55 + 0.45;

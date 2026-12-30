@@ -2717,7 +2717,9 @@ fn trace_pass(@builtin(global_invocation_id) id: vec3<u32>) {
     var avg_gi = accum_gi * inv + sss_light;
 
     // Enhancement #8: Ray-Traced Moonlit Night Sky & Starlight Hemispherical Bounce.
-    if (bits_moonlit_night && !is_water && sun_strength < 0.35 && fog_t < 0.94 && !is_walker_surface(point)) {
+    let walker_center_y = params.sun_colour.w;
+    let walker_ground_receiver = point.y < walker_center_y && normal.y > 0.55;
+    if (bits_moonlit_night && !is_water && sun_strength < 0.35 && fog_t < 0.94 && (!is_walker_surface(point) || walker_ground_receiver)) {
         let night_w = 1.0 - smoothstep(0.05, 0.35, sun_strength);
         let sky_up = clamp(bent_normal.y * 0.65 + 0.35, 0.0, 1.0);
         let moon_align = clamp(dot(bent_normal, params.sun_dir.xyz), 0.0, 1.0) * 0.55 + 0.45;
@@ -8800,8 +8802,8 @@ mod shader_optimization_regression_tests {
         assert!(dxr.contains("float radius = max(params.eye.w, 0.0);"));
         assert!(RAY_SHADER.contains("dot(delta, delta) <= radius * radius"));
         assert!(dxr.contains("dot(offset_from_walker, offset_from_walker) <= radius * radius"));
-        assert!(RAY_SHADER.contains("!is_walker_surface(point)"));
-        assert!(dxr.contains("!is_walker_surface(world_pos)"));
+        assert!(RAY_SHADER.contains("!is_walker_surface(point) || walker_ground_receiver"));
+        assert!(dxr.contains("!is_walker_surface(world_pos) || walker_ground_receiver"));
         assert!(source.contains("walker_geometry_sphere(walker_character_rt_verts)"));
         assert!(source.contains("packed.eye[3] = radius;"));
         assert!(source.contains("packed.fog_colour[3] = 1.0;"));
