@@ -20,6 +20,14 @@ mod tests {
         assert!(shader.contains("pbr_auto_metalness(rgb)*clamp(p.pbr.z"));
         assert!(shader.contains("material_specular=pbr_specular"));
         assert!(shader.contains("pbr_diffuse_energy"));
+        let terrain = include_str!("terrain_gpu.rs");
+        let trees = include_str!("far_trees_gpu.rs");
+        let grass = include_str!("grass_instances.rs");
+        for source in [terrain, trees, grass] {
+            assert!(source.contains("camera.pbr.y"), "PBR specular intensity must reach every world material path");
+            assert!(source.contains("camera.pbr.z"), "PBR roughness scale must reach every world material path");
+            assert!(source.contains("camera.pbr.w"), "PBR metalness strength must reach every world material path");
+        }
     }
 
     #[test]
