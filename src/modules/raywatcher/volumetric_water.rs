@@ -178,8 +178,10 @@ mod gpu {
         optics: [f32; 4],
         /// `x` sss, `y` time, `z` sim_center_x, `w` sim_center_z
         params: [f32; 4],
-        /// `x` brightness, `y` blue_tint, `z` unused, `w` unused
+        /// `x` brightness, `y` blue_tint, `z` has_live_clouds, `w` has_cloud_weather
         color: [f32; 4],
+        /// `x` cloud_bottom_y, `y` drift_x, `z` drift_z, `w` global_coverage
+        cloud_shadow: [f32; 4],
         /// `x` full_w, `y` full_h, `z` target_w, `w` target_h
         extents: [u32; 4],
         /// `x` water_count, `y` detail_level, `z` has_raster_copy, `w` frame
@@ -428,6 +430,26 @@ mod gpu {
                         },
                         count: None,
                     },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 7,
+                        visibility: wgpu::ShaderStages::COMPUTE,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                            view_dimension: wgpu::TextureViewDimension::D2,
+                            multisampled: false,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 8,
+                        visibility: wgpu::ShaderStages::COMPUTE,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                            view_dimension: wgpu::TextureViewDimension::D2,
+                            multisampled: false,
+                        },
+                        count: None,
+                    },
                 ],
             });
             let shade_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -523,6 +545,9 @@ mod gpu {
             depth_view: &wgpu::TextureView,
             raster_copy_view: Option<&wgpu::TextureView>,
             sky_env_view: &wgpu::TextureView,
+            cloud_view: Option<&wgpu::TextureView>,
+            cloud_weather_view: Option<&wgpu::TextureView>,
+            cloud_shadow_params: [f32; 4],
             water: &[WaterSurface],
             walker_pos: Option<(Vec3, bool)>,
         ) {
@@ -692,9 +717,10 @@ mod gpu {
                 color: [
                     settings.volumetric_water_brightness,
                     settings.volumetric_water_blue_tint,
-                    0.0,
-                    0.0,
+                    if cloud_view.is_some() { 1.0 } else { 0.0 },
+                    if cloud_weather_view.is_some() && cloud_shadow_params[3] > 0.02 { 1.0 } else { 0.0 },
                 ],
+                cloud_shadow: cloud_shadow_params,
                 extents: [
                     render_extent.0.max(1),
                     render_extent.1.max(1),
@@ -743,6 +769,18 @@ mod gpu {
                     wgpu::BindGroupEntry {
                         binding: 6,
                         resource: wgpu::BindingResource::TextureView(sky_env_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 7,
+                        resource: wgpu::BindingResource::TextureView(
+                            cloud_view.unwrap_or(&self.sim_views[write_idx]),
+                        ),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 8,
+                        resource: wgpu::BindingResource::TextureView(
+                            cloud_weather_view.unwrap_or(&self.sim_views[write_idx]),
+                        ),
                     },
                 ],
             });
@@ -989,6 +1027,7 @@ struct WaterUniforms {
     optics: vec4<f32>,
     params: vec4<f32>,
     color: vec4<f32>,
+    cloud_shadow: vec4<f32>,
     extents: vec4<u32>,
     flags: vec4<u32>,
     water_planes: array<vec4<f32>, 16>,
@@ -1002,6 +1041,36 @@ struct WaterUniforms {
 @group(0) @binding(4) var linear_samp: sampler;
 @group(0) @binding(5) var out_water: texture_storage_2d<rgba16float, write>;
 @group(0) @binding(6) var src_sky_env: texture_2d<f32>;
+@group(0) @binding(7) var cloud_tex: texture_2d<f32>;
+@group(0) @binding(8) var cloud_weather_tex: texture_2d<f32>;
+
+// Drifting cloud shadow projected from world XZ along sun direction onto cloud weather map.
+fn sample_cloud_shadow(world_pos: vec3<f32>, sun_dir: vec3<f32>) -> f32 {
+    if (u.color.w < 0.5 || sun_dir.y <= 0.04) { return 1.0; }
+    let alt = max(u.cloud_shadow.x - world_pos.y, 120.0);
+    let proj_xz = world_pos.xz + sun_dir.xz * (alt / max(sun_dir.y, 0.28));
+    let w_uv = (proj_xz + u.cloud_shadow.yz) * 0.00014;
+    let cov = clamp(u.cloud_shadow.w, 0.0, 1.0);
+    let w_cov = smoothstep(0.22, 0.78, textureSampleLevel(cloud_weather_tex, linear_samp, w_uv, 0.0).r);
+    let local_cov = clamp(mix(w_cov, 1.0, max(cov - 0.52, 0.0) * 1.6) * (0.45 + cov * 1.15), 0.0, 1.0);
+    return mix(1.0, 0.42, local_cov * 0.85);
+}
+
+// Blend live volumetric clouds into sky reflection or underwater Snell's window via projected direction.
+fn blend_live_clouds(base_col: vec3<f32>, origin: vec3<f32>, dir: vec3<f32>) -> vec3<f32> {
+    if (u.color.z < 0.5 || dir.y <= 0.01) { return base_col; }
+    let far_p = origin + dir * 700.0;
+    let clip = u.view_projection * vec4<f32>(far_p, 1.0);
+    if (clip.w <= 0.05) { return base_col; }
+    let ndc = clip.xy / clip.w;
+    let cuv = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
+    if (any(cuv < vec2<f32>(0.01)) || any(cuv > vec2<f32>(0.99))) { return base_col; }
+    let edge = min(min(cuv.x, 1.0 - cuv.x), min(cuv.y, 1.0 - cuv.y));
+    let fade = smoothstep(0.01, 0.14, edge);
+    let c = textureSampleLevel(cloud_tex, linear_samp, cuv, 0.0);
+    let ca = clamp(c.a, 0.0, 1.0) * fade;
+    return base_col * (1.0 - ca) + c.rgb * fade;
+}
 
 const PI: f32 = 3.14159265;
 const SIM_WORLD: f32 = 96.0;
@@ -1367,6 +1436,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                     sky_raw,
                     sky_valid,
                 );
+                above_col = blend_live_clouds(above_col, sp, refr_dir);
                 if (u.flags.z != 0u) {
                     let bg_up = textureSampleLevel(raster_bg, linear_samp, clamp(uv + uslope * 0.025, vec2<f32>(0.002), vec2<f32>(0.998)), 0.0).rgb;
                     above_col = mix(above_col, bg_up, 0.35);
@@ -1416,8 +1486,22 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
 
     // True vertical water depth prevents stretched/vanishing shoreline foam at grazing angles.
-    let water_depth = select(80.0, max(best_y - scene_world.y, 0.0), depth > 0.00001);
-    let edge_alpha = smoothstep(0.0, 0.26, water_depth);
+    let signed_depth = select(80.0, best_y - scene_world.y, depth > 0.00001);
+    if (signed_depth < -0.26) {
+        textureStore(out_water, vec2<i32>(gid.xy), vec4<f32>(0.0));
+        return;
+    }
+    // Wet-bank darkening & glossy sheen slightly above waterline eliminates hard shore seam.
+    if (signed_depth <= 0.01 && u.flags.z != 0u) {
+        let wet = smoothstep(-0.26, 0.01, signed_depth);
+        let dry_col = textureSampleLevel(raster_bg, linear_samp, uv, 0.0).rgb;
+        let wet_col = dry_col * mix(1.0, 0.56, wet) + u.ambient_color.rgb * 0.03 * wet;
+        let wet_a = wet * 0.72;
+        textureStore(out_water, vec2<i32>(gid.xy), vec4<f32>(wet_col * wet_a, wet_a));
+        return;
+    }
+    let water_depth = max(signed_depth, 0.0);
+    let edge_alpha = smoothstep(0.0, 0.24, water_depth);
     if (edge_alpha <= 0.002) {
         textureStore(out_water, vec2<i32>(gid.xy), vec4<f32>(0.0));
         return;
@@ -1425,7 +1509,9 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     let wave_h = max(u.optics.x, 0.0);
     let depth_atten = smoothstep(0.0, 3.6, water_depth);
-    let w_amp = wave_h * mix(0.18, 1.0, depth_atten);
+    // Shoaling: waves steepen gently in shallow water (0.6..3.2 m) before tapering off at the shore.
+    let shoal = 1.0 + 0.34 * smoothstep(0.35, 1.35, water_depth) * (1.0 - smoothstep(1.8, 4.2, water_depth));
+    let w_amp = wave_h * mix(0.18, 1.0, depth_atten) * shoal;
 
     var hit_pos = eye + ray_dir * best_t;
     if (abs(ray_dir.y) > 0.04 && best_t < 240.0 && w_amp > 0.01 && water_depth > 0.35) {
@@ -1497,11 +1583,20 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let scatter_col = mix(shallow_tint, deep_scatter, smoothstep(0.6, 12.0, water_depth));
     var water_col = bed_col * trans + scatter_col * (1.0 - trans);
 
-    // Organic Voronoi cellular caustics (no square grid).
+    // Drifting cloud shadow dimming across water surface, caustics, and sun glitter.
+    let c_shadow = sample_cloud_shadow(hit_pos, sun_dir);
+    let lit_sun = sun_col * c_shadow;
+
+    // Organic Voronoi cellular caustics with subtle RGB chromatic dispersion in shallow water.
     if (depth > 0.00001 && u.optics.z > 0.01 && water_depth < 28.0) {
-        let c_val = caustic_pattern(scene_world.xz, time);
         let c_fade = exp(-water_depth * 0.16 / clarity) * smoothstep(0.0, 0.45, water_depth);
-        water_col += sun_col * c_val * c_fade * u.optics.z * 0.26 * trans;
+        let disp = 0.055 * (1.0 - smoothstep(1.5, 12.0, water_depth));
+        let c_rgb = vec3<f32>(
+            caustic_pattern(scene_world.xz + vec2<f32>(disp, 0.0), time),
+            caustic_pattern(scene_world.xz, time),
+            caustic_pattern(scene_world.xz - vec2<f32>(disp, disp * 0.5), time),
+        );
+        water_col += lit_sun * c_rgb * c_fade * u.optics.z * 0.28 * trans;
     }
 
     // Subsurface scattering glow through rolling wave crests (follows water tint & brightness).
@@ -1509,12 +1604,12 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let sss_dir = normalize(-sun_dir + normal * 0.40);
     let sss = pow(max(dot(v, sss_dir), 0.0), 3.8) * crest * (1.0 - exp(-water_depth * 0.40)) * u.params.x;
     let sss_tint = mix(vec3<f32>(0.08, 0.24, 0.18), vec3<f32>(0.04, 0.34, 0.38), blue_mix);
-    water_col += sss_tint * sun_col * sss * 0.46;
+    water_col += sss_tint * lit_sun * sss * 0.46;
 
     // Dual-lobe GGX sun glitter track across wave faces & shimmering capillaries.
     let spec_sharp = ggx_spec(normal, v, sun_dir, 0.028) * 0.24;
     let spec_broad = ggx_spec(normal, v, sun_dir, 0.16) * 0.06;
-    var final_col = water_col + sun_col * (spec_sharp + spec_broad);
+    var final_col = water_col + lit_sun * (spec_sharp + spec_broad);
 
     // Respect Raywatcher's Reflections toggle: SSR + SkyGpu/CloudGpu cubemap atlas.
     if (reflections_enabled) {
@@ -1522,10 +1617,11 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         let env_raw = sample_sky_env(refl_dir);
         let env_valid = env_raw.r + env_raw.g + env_raw.b > 0.001;
         var refl_col = select(
-            sky_fallback(refl_dir, sun_dir, sun_col, u.ambient_color.rgb, u.fog_color.rgb),
+            sky_fallback(refl_dir, sun_dir, lit_sun, u.ambient_color.rgb, u.fog_color.rgb),
             env_raw,
             env_valid,
         );
+        refl_col = blend_live_clouds(refl_col, hit_pos + vec3<f32>(0.0, 0.08, 0.0), refl_dir);
         if (u.flags.z != 0u) {
             let ssr = trace_ssr(hit_pos + vec3<f32>(0.0, 0.08, 0.0), refl_dir, full_dim, eye);
             refl_col = mix(refl_col, ssr.rgb, ssr.a);
@@ -1554,8 +1650,14 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let crest_cap = smoothstep(0.12, 0.75, break_energy) * smoothstep(0.40, 0.78, lace) * 0.42 * depth_atten;
     // Zone 4: lacy interactive wake foam.
     let wake_lacy = smoothstep(0.06, 0.62, wake_foam) * smoothstep(0.34, 0.70, lace);
+    // Zone 5: wind-aligned Langmuir foam streaks in open water.
+    let wind_dir = vec2<f32>(0.916, 0.401);
+    let wind_perp = vec2<f32>(-0.401, 0.916);
+    let streak_uv = vec2<f32>(dot(hit_pos.xz, wind_dir) * 0.045 - time * 0.06, dot(hit_pos.xz, wind_perp) * 0.38);
+    let langmuir = smoothstep(0.62, 0.86, fbm2(streak_uv)) * smoothstep(1.2, 5.0, water_depth) * foam_fade * 0.24 * smoothstep(0.30, 0.68, bubble_fbm);
+    let shoal_cap = crest_cap * mix(1.0, 1.45, shoal - 1.0);
 
-    let total_foam = clamp((meniscus * 0.52 + shore_surf * 0.58 + crest_cap + wake_lacy * 0.54) * u.optics.w, 0.0, 0.82);
+    let total_foam = clamp((meniscus * 0.52 + shore_surf * 0.58 + shoal_cap + wake_lacy * 0.54 + langmuir) * u.optics.w, 0.0, 0.82);
     let foam_albedo = clamp((u.ambient_color.rgb * 0.42 + sun_col * 0.34), vec3<f32>(0.16), vec3<f32>(0.84)) * mix(0.85, 1.0, brightness * 0.5);
     final_col = mix(final_col, foam_albedo, total_foam);
 

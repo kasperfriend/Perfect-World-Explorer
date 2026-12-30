@@ -282,6 +282,7 @@ mod gpu {
         previous_vp: glam::Mat4,
         time_seconds: f32,
         active: bool,
+        last_shadow_params: [f32; 4],
         quality: CloudQuality,
     }
 
@@ -644,8 +645,21 @@ mod gpu {
                 previous_vp: glam::Mat4::IDENTITY,
                 time_seconds: 0.0,
                 active: false,
+                last_shadow_params: [0.0; 4],
                 quality,
             }
+        }
+
+        pub(crate) fn current_cloud_view(&self) -> Option<&wgpu::TextureView> {
+            self.active.then(|| &self.targets.history_views[self.history_index])
+        }
+
+        pub(crate) fn weather_view(&self) -> &wgpu::TextureView {
+            &self.weather_view
+        }
+
+        pub(crate) fn cloud_shadow_params(&self) -> [f32; 4] {
+            if self.active { self.last_shadow_params } else { [0.0; 4] }
         }
 
         pub(crate) fn invalidate_history(&mut self) {
@@ -878,6 +892,13 @@ mod gpu {
 
             self.history_index = write_idx;
             self.history_valid = true;
+            let wind = settings.volumetric_clouds_wind_speed;
+            self.last_shadow_params = [
+                settings.volumetric_clouds_altitude,
+                self.time_seconds * wind * 8.0,
+                self.time_seconds * wind * 3.5,
+                settings.volumetric_clouds_coverage,
+            ];
             self.previous_vp = unjittered_vp;
             self.active = true;
         }
@@ -1351,13 +1372,18 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         let h = shell_height(pos, eye.xz);
         let od_sun = light_march(pos, sun_dir, eye.xz, light_steps, jitter);
 
-        // Multi-scattering energy (bright sunlit ridges + crisp internal self-shadowing).
+        // Short-range sun-offset bump tap sharpens sunlit cauliflower lobe rims vs tucked blue crevices.
+        let bump_d = sample_cloud_density(pos + sun_dir * 28.0, eye.xz, detail_fade * 0.5);
+        let bump_relief = clamp(1.0 + (density - bump_d) * 5.2, 0.72, 1.34);
+
+        // Multi-scattering energy (bright sunlit ridges + crisp internal self-shadowing + golden-hour silver lining).
         let beer0 = exp(-od_sun * 0.92);
         let powder = 1.0 - exp(-2.2 * od_sun);
-        let rim = mix(0.65, 1.35, powder) * mix(0.85, 1.25, h);
+        let golden_rim = pow(max(cos_t, 0.0), 10.0) * (1.0 - smoothstep(0.08, 0.45, sun_elev)) * 0.55;
+        let rim = mix(0.65, 1.38, powder) * mix(0.85, 1.25, h) + golden_rim;
         let beer1 = exp(-od_sun * 0.32);
         let beer2 = exp(-od_sun * 0.11);
-        let scatter = (beer0 * phase * rim * 1.15)
+        let scatter = (beer0 * phase * rim * bump_relief * 1.18)
             + (beer1 * mix(0.32, phase, 0.42) * 0.48)
             + (beer2 * 0.14 * h);
 
@@ -1389,8 +1415,31 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let premul_scale = select(0.0, alpha / max(raw_alpha, 1e-4), raw_alpha > 1e-4);
     let base_rgb = light_accum * premul_scale;
     let fog_blend = clamp((1.0 - horizon_fade) * 0.55, 0.0, 0.55);
-    let rgb = mix(base_rgb, u.fog_color.rgb * alpha, fog_blend) * elev_fade;
+    var rgb = mix(base_rgb, u.fog_color.rgb * alpha, fog_blend) * elev_fade;
     alpha *= elev_fade;
+
+    // Zero-march high-altitude cirrus veil behind cumulus (1 plane hit + 2 weather taps).
+    let cirrus_y = top_y + 900.0;
+    if (alpha < 0.96 && eye.y < cirrus_y && ray_dir.y > 0.015) {
+        let tc = (cirrus_y - eye.y) / ray_dir.y;
+        if (tc > 0.0 && tc < max_dist * 3.5) {
+            let cp = eye + ray_dir * tc;
+            let cdrift = vec2<f32>(u.anim.x * u.anim.y * 5.0, u.anim.x * u.anim.y * 1.8);
+            // Stretched wind-sheared cirrus wisps
+            let cuv1 = (cp.xz + cdrift) * vec2<f32>(0.00018, 0.000055);
+            let cuv2 = (cp.xz * 1.85 + cdrift * 1.25) * vec2<f32>(0.00022, 0.000085) + vec2<f32>(0.37, 0.61);
+            let cw1 = textureSampleLevel(weather_tex, linear_samp, cuv1, 0.0).r;
+            let cw2 = textureSampleLevel(weather_tex, linear_samp, cuv2, 0.0).g;
+            let wisp = smoothstep(0.46, 0.84, cw1 * 0.62 + cw2 * 0.38);
+            let cirrus_elev = smoothstep(0.02, 0.16, ray_dir.y);
+            let c_alpha = wisp * 0.24 * cirrus_elev * (0.55 + 0.45 * clamp(u.layer.z, 0.0, 1.0));
+            let c_silver = pow(max(cos_t, 0.0), 8.0) * 0.65;
+            let c_col = (mix(top_fill, sun_tint * 1.35, 0.52) + sun_tint * c_silver) * max(daylight, 0.15);
+            let behind = 1.0 - alpha;
+            rgb += c_col * c_alpha * behind;
+            alpha = clamp(alpha + c_alpha * behind, 0.0, 1.0);
+        }
+    }
 
     textureStore(out_raw, vec2<i32>(gid.xy), vec4<f32>(rgb, alpha));
 }

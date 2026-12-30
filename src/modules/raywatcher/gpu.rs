@@ -6483,6 +6483,17 @@ impl RaywatcherGpu {
                     super::volumetric_water::VolumetricWaterGpu::new(device, render_extent, quality)
                 });
                 let bg_view = self.raster_copy.as_ref().map(|r| &r.3);
+                let (cloud_view, cloud_weather_view, cloud_shadow_params) = self
+                    .clouds
+                    .as_ref()
+                    .map(|c| {
+                        (
+                            c.current_cloud_view(),
+                            Some(c.weather_view()),
+                            c.cloud_shadow_params(),
+                        )
+                    })
+                    .unwrap_or((None, None, [0.0; 4]));
                 vw.record(
                     device,
                     queue,
@@ -6493,6 +6504,9 @@ impl RaywatcherGpu {
                     &self.depth,
                     bg_view,
                     &self.sky_env_view,
+                    cloud_view,
+                    cloud_weather_view,
+                    cloud_shadow_params,
                     water,
                     walker_pos,
                 );
@@ -6962,6 +6976,17 @@ impl RaywatcherGpu {
                 super::volumetric_water::VolumetricWaterGpu::new(device, render_extent, quality)
             });
             let bg_view = self.raster_copy.as_ref().map(|r| &r.3);
+            let (cloud_view, cloud_weather_view, cloud_shadow_params) = self
+                .clouds
+                .as_ref()
+                .map(|c| {
+                    (
+                        c.current_cloud_view(),
+                        Some(c.weather_view()),
+                        c.cloud_shadow_params(),
+                    )
+                })
+                .unwrap_or((None, None, [0.0; 4]));
             vw.record(
                 device,
                 queue,
@@ -6972,6 +6997,9 @@ impl RaywatcherGpu {
                 &self.depth,
                 bg_view,
                 &self.sky_env_view,
+                cloud_view,
+                cloud_weather_view,
+                cloud_shadow_params,
                 water,
                 walker_pos,
             );
