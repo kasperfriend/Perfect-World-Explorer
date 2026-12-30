@@ -45,7 +45,13 @@ These are conservative authoring defaults for the sidecar generator, not measure
 
 The current shader's automatic classifier intentionally stays more conservative than these ranges: only a narrow gold/brass cue can raise metalness, and diffuse-only foliage remains very rough.
 
-## Energy handling\n\nThe direct-light path applies a Schlick Fresnel diffuse-energy factor and suppresses diffuse as the conservative metalness cue rises, rather than adding the GGX lobe at full diffuse energy. This is a bounded approximation because the existing world lighting still includes authored baked terms and is not a fully linear HDR/IBL pipeline.\n\n## Performance and fallback
+## Energy handling\n\nThe direct-light path applies a Schlick Fresnel diffuse-energy factor and suppresses diffuse as the conservative metalness cue rises, rather than adding the GGX lobe at full diffuse energy. This is a bounded approximation because the existing world lighting still includes authored baked terms and is not a fully linear HDR/IBL pipeline.\n\n## Reflections and ambient occlusion
+
+The project already has a separate Raywatcher renderer with real ray-traced reflections, hemisphere-sampled ambient occlusion, shadows and diffuse bounce lighting. The Graphics → PBR subtab links to that module rather than introducing a second, incomplete screen-space implementation that could double-light the scene. Raywatcher owns replacement of the raster terms when its output is ready.
+
+This means those effects are available through Raywatcher, but they are not yet controlled by the PBR toggle itself and require Raywatcher to be enabled/configured separately.
+
+## Performance and fallback
 
 The toggle defaults off. When enabled, the extra work is local to opaque material fragments: a few dot products/powers and GGX terms. It does not generate or store full-world texture maps, duplicate texture atlases, require new assets or allocate a screen-space PBR buffer. Existing resolution, antialiasing and upscaling settings remain independent.
 
