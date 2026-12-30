@@ -13,6 +13,16 @@ mod tests {
     }
 
     #[test]
+    fn ordinary_model_receiver_uses_the_persisted_pbr_tuning_block() {
+        let shader = crate::model_receiver_gpu::WGSL;
+        assert!(shader.contains("pbr:vec4<f32>"));
+        assert!(shader.contains("pbr_roughness_from_power(p.lighting.x)*p.pbr.y"));
+        assert!(shader.contains("pbr_auto_metalness(rgb)*clamp(p.pbr.z"));
+        assert!(shader.contains("material_specular=pbr_specular"));
+        assert!(shader.contains("pbr_diffuse_energy"));
+    }
+
+    #[test]
     fn auto_material_policy_is_conservative() {
         assert!(WGSL.contains("grey stone and silver paint stay dielectric"));
         assert!(WGSL.contains("base = 0.975"));
