@@ -8066,6 +8066,18 @@ impl RaywatcherGpu {
                 &self.depth,
             );
         }
+        if let Some(clouds) = self.clouds.as_mut() {
+            clouds.composite_to_view(
+                device,
+                encoder,
+                destination,
+                destination_format,
+                &self.depth,
+            );
+        }
+        if let Some(vw) = self.volumetric_water.as_mut() {
+            vw.composite_to_view(device, encoder, destination, destination_format);
+        }
         if let Some(godrays) = self.godrays.as_mut() {
             godrays.composite(
                 device,

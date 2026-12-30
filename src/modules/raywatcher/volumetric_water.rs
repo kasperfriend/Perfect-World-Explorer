@@ -563,11 +563,12 @@ mod gpu {
             if interaction > 0.01 {
                 if let Some((wp, _)) = walker_pos {
                     let in_water = water.iter().take(16).any(|w| {
-                        wp.x >= w.bounds[0]
-                            && wp.x <= w.bounds[1]
-                            && wp.z >= w.bounds[2]
-                            && wp.z <= w.bounds[3]
-                            && (wp.y - w.height).abs() < 2.6
+                        wp.x >= w.bounds[0] - 0.5
+                            && wp.x <= w.bounds[1] + 0.5
+                            && wp.z >= w.bounds[2] - 0.5
+                            && wp.z <= w.bounds[3] + 0.5
+                            && wp.y >= w.height - 3.6
+                            && wp.y <= w.height + 2.4
                     });
                     if in_water {
                         let delta = self
@@ -575,28 +576,28 @@ mod gpu {
                             .map(|prev| Vec3::new(wp.x - prev.x, 0.0, wp.z - prev.z))
                             .unwrap_or(Vec3::ZERO);
                         let speed = (delta.length() * 60.0).min(16.0);
-                        if speed > 0.25 {
+                        if speed > 0.15 {
                             let fwd = delta.normalize_or_zero();
-                            // Bow crest ahead of walker + trough behind produces natural Kelvin V-wake.
-                            let bow = wp + fwd * 0.9;
-                            let stern = wp - fwd * 0.9;
+                            // Resolve bow crest & stern trough across 3-4 sim texels (0.375 u/texel) for physical displacement.
+                            let bow = wp + fwd * 0.85;
+                            let stern = wp - fwd * 0.75;
                             impulses[impulse_count] = [
                                 bow.x,
                                 bow.z,
-                                0.42 + speed * 0.018,
-                                (0.13 + speed * 0.022) * interaction,
+                                1.05 + speed * 0.045,
+                                (0.26 + speed * 0.038) * interaction,
                             ];
                             impulse_count += 1;
                             impulses[impulse_count] = [
                                 stern.x,
                                 stern.z,
-                                0.36,
-                                -(0.085 + speed * 0.015) * interaction,
+                                0.95 + speed * 0.035,
+                                -(0.18 + speed * 0.026) * interaction,
                             ];
                             impulse_count += 1;
-                        } else if frame.frame % 28 == 0 {
-                            // Fine shimmery idle breathing ripple.
-                            impulses[impulse_count] = [wp.x, wp.z, 0.38, 0.055 * interaction];
+                        } else if frame.frame % 20 == 0 {
+                            // Subtle physical wading/breathing ring around stationary Walker.
+                            impulses[impulse_count] = [wp.x, wp.z, 0.92, 0.14 * interaction];
                             impulse_count += 1;
                         }
                     }
@@ -614,7 +615,7 @@ mod gpu {
             }
 
             let sim_u = SimUniforms {
-                sim: [scroll_dx, scroll_dz, 0.972, 1.0 / 60.0],
+                sim: [scroll_dx, scroll_dz, 0.976, 1.0 / 60.0],
                 region: [snapped.0, snapped.1, SIM_WORLD_SIZE, self.time_seconds],
                 counts: [impulse_count as u32, frame.frame, clear_flag, 1],
                 impulses,
@@ -777,7 +778,20 @@ mod gpu {
             if !self.active {
                 return;
             }
-            let format = destination.format();
+            let view = destination.create_view(&Default::default());
+            self.composite_to_view(device, encoder, &view, destination.format());
+        }
+
+        pub(crate) fn composite_to_view(
+            &mut self,
+            device: &wgpu::Device,
+            encoder: &mut wgpu::CommandEncoder,
+            destination_view: &wgpu::TextureView,
+            format: wgpu::TextureFormat,
+        ) {
+            if !self.active {
+                return;
+            }
             if !self.composite_pipelines.iter().any(|(f, _)| *f == format) {
                 let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                     label: Some("raywatcher water composite layout"),
@@ -842,11 +856,10 @@ mod gpu {
                     },
                 ],
             });
-            let view = destination.create_view(&Default::default());
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("raywatcher volumetric water composite pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &view,
+                    view: destination_view,
                     resolve_target: None,
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Load,
@@ -909,16 +922,20 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let r = load_prev(sp + vec2<i32>(1, 0), dims).r;
     let d = load_prev(sp + vec2<i32>(0, -1), dims).r;
     let up = load_prev(sp + vec2<i32>(0, 1), dims).r;
+    let tl = load_prev(sp + vec2<i32>(-1, -1), dims).r;
+    let tr = load_prev(sp + vec2<i32>(1, -1), dims).r;
+    let bl = load_prev(sp + vec2<i32>(-1, 1), dims).r;
+    let br = load_prev(sp + vec2<i32>(1, 1), dims).r;
 
     var height = c.r;
     var vel = c.g;
-    var foam = c.b * 0.945;
+    var foam = c.b * 0.950;
 
-    // 2D damped wave equation (stable Laplacian with crisp ring propagation).
-    let avg = (l + r + d + up) * 0.25;
-    vel += (avg - height) * 0.46;
+    // 9-point isotropic Laplacian propagates circular rings without square/diamond grid bias.
+    let avg = (l + r + d + up) * 0.20 + (tl + tr + bl + br) * 0.05;
+    vel += (avg - height) * 0.44;
     vel *= u.sim.z;
-    height = clamp((height + vel) * 0.994, -1.6, 1.6);
+    height = clamp((height + vel) * 0.995, -1.6, 1.6);
 
     let uv = (vec2<f32>(px) + vec2<f32>(0.5)) / vec2<f32>(dims);
     let world_xz = u.region.xy + (uv - vec2<f32>(0.5)) * u.region.z;
@@ -933,7 +950,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             let t = dist / rad;
             let falloff = cos(t * 1.5707963);
             let ring = falloff * falloff;
-            vel += clamp(imp.w, -1.0, 1.0) * ring * 0.24;
+            vel += clamp(imp.w, -1.0, 1.0) * ring * 0.36;
             // Foam forms only around the thin crest edge, never a solid filled disk.
             let edge_ring = smoothstep(0.35, 0.78, t) * (1.0 - smoothstep(0.78, 1.0, t));
             foam = clamp(foam + abs(imp.w) * edge_ring * 0.55, 0.0, 1.0);
@@ -1098,22 +1115,29 @@ fn eval_waves(
     h += trochoid_wave(p_warp, vec2<f32>(0.448, -0.894), 0.739, 2.38, 0.030 * m_amp, 1.25, time, slope);
     h += trochoid_wave(p_warp, vec2<f32>(-0.292, 0.956), 1.193, 2.86, 0.015 * m_amp, 1.20, time, slope);
 
-    // Band 3: Fine shimmering micro-capillary wavelets (glittering surface realism, never bulky).
-    let cap_fade = (1.0 - smoothstep(25.0, 165.0, dist)) * (0.28 + 0.42 * min(w_amp, 1.4));
+    // Band 3: 6 golden-angle non-orthogonal shimmering capillaries with noise phase breakup (no grid hatching).
+    let cap_fade = (1.0 - smoothstep(25.0, 175.0, dist)) * (0.26 + 0.40 * min(w_amp, 1.4));
     if (cap_fade > 0.01) {
-        let c1 = vec2<f32>(0.857, 0.515);
-        let c2 = vec2<f32>(-0.484, 0.875);
-        let c3 = vec2<f32>(0.731, -0.682);
-        let c4 = vec2<f32>(-0.927, 0.375);
-        let ph1 = dot(p_warp, c1) * 5.3 + time * 3.4;
-        let ph2 = dot(p_warp, c2) * 8.9 - time * 4.1;
-        let ph3 = dot(p_warp, c3) * 13.7 + time * 4.8;
-        let ph4 = dot(p_warp, c4) * 19.3 - time * 5.6;
+        let j = (grad_noise(p_warp * 0.47 + vec2<f32>(time * 0.22, -time * 0.19)) - 0.5) * 1.4;
+        let c1 = vec2<f32>( 0.961,  0.276);
+        let c2 = vec2<f32>(-0.737,  0.676);
+        let c3 = vec2<f32>( 0.087, -0.996);
+        let c4 = vec2<f32>( 0.588,  0.809);
+        let c5 = vec2<f32>(-0.951, -0.309);
+        let c6 = vec2<f32>(-0.309, -0.951);
+        let ph1 = dot(p_warp, c1) * 4.7 + time * 3.1 + j;
+        let ph2 = dot(p_warp, c2) * 7.1 - time * 3.7 - j * 0.8;
+        let ph3 = dot(p_warp, c3) * 10.3 + time * 4.3 + j * 0.6;
+        let ph4 = dot(p_warp, c4) * 14.1 - time * 4.9 - j * 0.5;
+        let ph5 = dot(p_warp, c5) * 18.7 + time * 5.4 + j * 0.4;
+        let ph6 = dot(p_warp, c6) * 23.3 - time * 6.0 - j * 0.3;
         (*slope) += (
-            c1 * cos(ph1) * 0.0070
-            + c2 * cos(ph2) * 0.0055
-            + c3 * cos(ph3) * 0.0042
-            + c4 * cos(ph4) * 0.0032
+            c1 * cos(ph1) * 0.0056
+            + c2 * cos(ph2) * 0.0046
+            + c3 * cos(ph3) * 0.0038
+            + c4 * cos(ph4) * 0.0030
+            + c5 * cos(ph5) * 0.0024
+            + c6 * cos(ph6) * 0.0019
         ) * cap_fade;
     }
     return h;
@@ -1309,11 +1333,52 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let blue_shallow = vec3<f32>(0.028, 0.145, 0.185);
     let shallow_tint = mix(river_shallow, blue_shallow, blue_mix) * daylight * brightness;
 
-    // Submerged camera volumetric underwater mode.
+    // Submerged camera volumetric underwater mode WITH visible rippling water surface overhead (Snell's window + TIR).
     for (var wi = 0u; wi < water_count; wi = wi + 1u) {
         let b = u.water_planes[wi];
         let h = u.water_heights[wi / 4u][wi % 4u];
         if (eye.y < h && eye.x >= b.x && eye.x <= b.y && eye.z >= b.z && eye.z <= b.w) {
+            var surface_hit = false;
+            var surf_t = 1e20;
+            if (ray_dir.y > 0.001) {
+                let ts = (h - eye.y) / ray_dir.y;
+                if (ts > 0.05 && ts < scene_dist) {
+                    let sp = eye + ray_dir * ts;
+                    if (sp.x >= b.x - 1.5 && sp.x <= b.y + 1.5 && sp.z >= b.z - 1.5 && sp.z <= b.w + 1.5) {
+                        surface_hit = true;
+                        surf_t = ts;
+                    }
+                }
+            }
+            if (surface_hit) {
+                let sp = eye + ray_dir * surf_t;
+                let w_amp_u = max(u.optics.x, 0.0) * 0.85;
+                var uslope = vec2<f32>(0.0);
+                let _udisp = eval_waves(sp.xz, w_amp_u, time, surf_t, &uslope);
+                let n_down = normalize(vec3<f32>(uslope.x, -1.0, uslope.y));
+                let cos_i = max(dot(-ray_dir, n_down), 0.001);
+                // Air-water critical angle ~48.6 deg (cos ~= 0.661): Snell's window shows bright sky/sun above; outside reflects deep water (TIR).
+                let snell_window = smoothstep(0.56, 0.72, cos_i);
+                let refr_dir = normalize(vec3<f32>(ray_dir.x * 1.15 - uslope.x * 0.45, max(ray_dir.y, 0.08), ray_dir.z * 1.15 - uslope.y * 0.45));
+                let sky_raw = sample_sky_env(refr_dir);
+                let sky_valid = sky_raw.r + sky_raw.g + sky_raw.b > 0.001;
+                var above_col = select(
+                    sky_fallback(refr_dir, sun_dir, sun_col, u.ambient_color.rgb, u.fog_color.rgb),
+                    sky_raw,
+                    sky_valid,
+                );
+                if (u.flags.z != 0u) {
+                    let bg_up = textureSampleLevel(raster_bg, linear_samp, clamp(uv + uslope * 0.025, vec2<f32>(0.002), vec2<f32>(0.998)), 0.0).rgb;
+                    above_col = mix(above_col, bg_up, 0.35);
+                }
+                let tir_col = mix(deep_scatter * 0.85, shallow_tint * 1.15, clamp(0.35 + length(uslope) * 1.4, 0.0, 1.0));
+                let rim_shimmer = (1.0 - abs(snell_window * 2.0 - 1.0)) * sun_col * 0.22;
+                let surf_col = mix(tir_col, above_col * (0.95 + 0.15 * brightness), snell_window) + rim_shimmer;
+                let under_trans = exp(-sigma * min(surf_t, 120.0) * 0.36);
+                let out_col = surf_col * under_trans + deep_scatter * (1.0 - under_trans) * 1.15;
+                textureStore(out_water, vec2<i32>(gid.xy), vec4<f32>(out_col, 1.0));
+                return;
+            }
             let under_dist = min(scene_dist, 150.0);
             let trans = exp(-sigma * under_dist * 0.42);
             let bg = select(deep_scatter, textureSampleLevel(raster_bg, linear_samp, uv, 0.0).rgb, u.flags.z != 0u);
@@ -1397,7 +1462,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         let gz = (h_bl + 2.0 * h_bc + h_br) - (h_tl + 2.0 * h_tc + h_tr);
         let sim_edge = min(min(sim_uv.x, 1.0 - sim_uv.x), min(sim_uv.y, 1.0 - sim_uv.y));
         let sim_fade = smoothstep(0.03, 0.14, sim_edge);
-        slope += vec2<f32>(gx, gz) * 0.11 * sim_fade;
+        slope += vec2<f32>(gx, gz) * 0.24 * sim_fade;
 
         let f_l = textureSampleLevel(sim_tex, linear_samp, sim_uv + vec2<f32>(-tx, 0.0), 0.0).b;
         let f_r = textureSampleLevel(sim_tex, linear_samp, sim_uv + vec2<f32>( tx, 0.0), 0.0).b;
@@ -1471,7 +1536,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     // Physical multi-zone foam using cellular Voronoi lace + rotated FBM.
     let foam_fade = 1.0 - smoothstep(140.0, 460.0, best_t);
     let bubble_fbm = fbm2(hit_pos.xz * 1.45 + vec2<f32>(time * 0.16, -time * 0.11));
-    let foam_web = 1.0 - smoothstep(0.0, 0.34, voronoi_edge(hit_pos.xz * 2.1 + vec2<f32>(time * 0.10, -time * 0.08)));
+    let foam_warp = vec2<f32>(bubble_fbm - 0.5, fbm2(hit_pos.xz * 1.1 + vec2<f32>(7.3, -4.1)) - 0.5) * 0.85;
+    let foam_web = 1.0 - smoothstep(0.0, 0.34, voronoi_edge(hit_pos.xz * 2.1 + foam_warp + vec2<f32>(time * 0.10, -time * 0.08)));
     let lace = mix(bubble_fbm, bubble_fbm * 0.50 + foam_web * 0.50, foam_fade);
 
     // Zone 1: thin swash rim right at the waterline pulsing with incoming wave phase.
