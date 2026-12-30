@@ -2174,6 +2174,7 @@ fn fog_march(@builtin(global_invocation_id) id: vec3<u32>) {
         moon_phase = phase_hg(dot(ray_dir, fog.moon_dir.xyz), 0.3) * 12.5663706;
     }
     let range = max_distance - start_distance;
+    let shaft_exp = max(fog.fog.z, 0.001);
     var segment_start = start_distance;
     for (var step = 0u; step < steps; step = step + 1u) {
         // Stratify the sample inside the actual world-distance interval. The
@@ -2215,11 +2216,14 @@ fn fog_march(@builtin(global_invocation_id) id: vec3<u32>) {
         let haze_density = distance_fade * fog.profiles.y;
         // Smooth, world-anchored density pockets make localized wisps. The
         // field is spatial, not screen-space, so it does not swim with camera motion.
-        let pocket_wave = sin(world.x * 0.0031 + world.y * 0.0013)
-            * sin(world.z * 0.0027 - world.x * 0.0011)
-            * sin(world.y * 0.0022 + world.z * 0.0009);
-        let pocket_mask = smoothstep(0.08, 0.72, 0.5 + 0.5 * pocket_wave);
-        let pocket_density = pocket_mask * fog.profiles.z * general_height;
+        var pocket_density = 0.0;
+        if fog.profiles.z > 0.0001 {
+            let pocket_wave = sin(world.x * 0.0031 + world.y * 0.0013)
+                * sin(world.z * 0.0027 - world.x * 0.0011)
+                * sin(world.y * 0.0022 + world.z * 0.0009);
+            let pocket_mask = smoothstep(0.08, 0.72, 0.5 + 0.5 * pocket_wave);
+            pocket_density = pocket_mask * fog.profiles.z * general_height;
+        }
         // Apply the gradual distance build to the base medium and localized
         // pockets too; otherwise near fog appears at full density immediately
         // after Fog start distance instead of accumulating naturally.
@@ -2241,22 +2245,22 @@ fn fog_march(@builtin(global_invocation_id) id: vec3<u32>) {
             let sun_uv = sun_uv_origin + sun_uv_step * t;
             let sun_sample_depth = sun_depth_origin + sun_depth_step * t;
             var visibility = map_visibility(sun_map, sun_uv, sun_sample_depth);
-            if fog.celestial.z != 0u {
+            if fog.celestial.z != 0u && visibility > 0.0 {
                 visibility *=
                     dynamic_depth_visibility(dynamic_sun_map, sun_uv, sun_sample_depth);
             }
-            visibility = pow(visibility, max(fog.fog.z, 0.001));
+            visibility = pow(visibility, shaft_exp);
             source += fog.sun_colour.rgb * sun_phase * visibility;
         }
         if moon_on {
             let moon_uv = moon_uv_origin + moon_uv_step * t;
             let moon_sample_depth = moon_depth_origin + moon_depth_step * t;
             var visibility = map_visibility(moon_map, moon_uv, moon_sample_depth);
-            if fog.celestial.z != 0u {
+            if fog.celestial.z != 0u && visibility > 0.0 {
                 visibility *=
                     dynamic_depth_visibility(dynamic_moon_map, moon_uv, moon_sample_depth);
             }
-            visibility = pow(visibility, max(fog.fog.z, 0.001));
+            visibility = pow(visibility, shaft_exp);
             source += vec3<f32>(0.30, 0.48, 1.0) * (0.12 * moon_phase * visibility);
         }
         let attenuation = exp(-density * segment);

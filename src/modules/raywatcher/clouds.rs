@@ -1579,7 +1579,11 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             // Upper deck stays warmly sunlit slightly longer at sunset/sunrise.
             let alto_sun_elev = clamp(sun_elev + 0.075, 0.0, 1.0);
             let alto_sun_col = mix(sunset_sun * 1.15, day_sun, smoothstep(0.05, 0.30, alto_sun_elev));
-            let alto_silver = pow(max(cos_t, 0.0), 8.0) * 0.65 + pow(max(cos_t, 0.0), 28.0) * 0.95;
+            let c_pos = max(cos_t, 0.0);
+            let c2 = c_pos * c_pos;
+            let c4 = c2 * c2;
+            let c8 = c4 * c4;
+            let alto_silver = c8 * 0.65 + (c8 * c8 * c8 * c4) * 0.95;
             for (var ai = 0u; ai < 5u; ai = ai + 1u) {
                 let at = a_enter + (f32(ai) + jitter) * a_step;
                 let ap = eye + ray_dir * at;

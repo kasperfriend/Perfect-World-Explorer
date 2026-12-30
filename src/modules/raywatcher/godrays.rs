@@ -1251,11 +1251,12 @@ fn dynamic_tap_visibility(stored_depth:f32,sample_depth:f32)->f32{
  let blocker_depth=stored_depth*p.config.y;
  return smoothstep(blocker_depth-0.5,blocker_depth+1.0,sample_depth);
 }
-fn static_bilinear(map_tex:texture_2d<f32>,uv:vec2<f32>,depth:f32,angular_radius:f32)->vec2<f32>{
+fn static_bilinear(map_tex:texture_2d<f32>,uv:vec2<f32>,depth:f32,angular_radius:f32,need_penumbra:bool)->vec2<f32>{
  if(any(uv<vec2<f32>(0.0))||any(uv>vec2<f32>(1.0))){return vec2<f32>(0.0,0.0);}
  let dim=vec2<i32>(textureDimensions(map_tex));
  let pos=uv*vec2<f32>(dim)-vec2<f32>(0.5);
  let base=vec2<i32>(floor(pos));let f=fract(pos);
+ let pen_scale=select(0.0,angular_radius*f32(dim.x)/p.config.x,need_penumbra);
  var average=0.0;var weight_sum=0.0;var penumbra=0.0;
  for(var y=0;y<=1;y=y+1){for(var x=0;x<=1;x=x+1){
   let raw_coord=base+vec2<i32>(x,y);
@@ -1264,9 +1265,9 @@ fn static_bilinear(map_tex:texture_2d<f32>,uv:vec2<f32>,depth:f32,angular_radius
   if(all(raw_coord>=vec2<i32>(0))&&all(raw_coord<dim)){
    let d=textureLoad(map_tex,raw_coord,0);
    average+=static_tap_visibility(d,depth)*w;
-   let blocker_gap=select(max(d.y-depth,0.0),0.0,d.y>=p.config.y);
-   let penumbra_texels=blocker_gap*angular_radius*f32(dim.x)/p.config.x;
-   penumbra+=penumbra_texels*w;
+   if(need_penumbra&&d.y<p.config.y){
+    penumbra+=max(d.y-depth,0.0)*pen_scale*w;
+   }
   }
  }}
  let inv_w=select(0.0,1.0/max(weight_sum,1e-5),weight_sum>0.0);
@@ -1276,23 +1277,24 @@ fn static_visibility(map_tex:texture_2d<f32>,uv:vec2<f32>,depth:f32,angular_radi
  if(any(uv<vec2<f32>(0.0))||any(uv>vec2<f32>(1.0))){return vec3<f32>(0.0,0.0,0.0);}
  let dim=vec2<i32>(textureDimensions(map_tex));
  let texel=vec2<f32>(1.0)/vec2<f32>(dim);
- let center=static_bilinear(map_tex,uv,depth,angular_radius);
+ let center=static_bilinear(map_tex,uv,depth,angular_radius,true);
  let radius=clamp(center.y,0.55,2.25);
  let d0=vec2<f32>(0.70710678,0.70710678)*texel*radius;
  let d1=vec2<f32>(-0.70710678,0.70710678)*texel*radius;
- let s0=static_bilinear(map_tex,uv+d0,depth,angular_radius);
- let s1=static_bilinear(map_tex,uv-d0,depth,angular_radius);
- let s2=static_bilinear(map_tex,uv+d1,depth,angular_radius);
- let s3=static_bilinear(map_tex,uv-d1,depth,angular_radius);
+ let s0=static_bilinear(map_tex,uv+d0,depth,angular_radius,false);
+ let s1=static_bilinear(map_tex,uv-d0,depth,angular_radius,false);
+ let s2=static_bilinear(map_tex,uv+d1,depth,angular_radius,false);
+ let s3=static_bilinear(map_tex,uv-d1,depth,angular_radius,false);
  let filtered_visibility=center.x*0.36+(s0.x+s1.x+s2.x+s3.x)*0.16;
  let penumbra_factor=smoothstep(0.5,3.0,center.y);
  let fade=footprint_fade(uv,dim);
  return vec3<f32>(filtered_visibility*fade,0.0,penumbra_factor*fade);
 }
-fn dynamic_bilinear(tex:texture_depth_2d,uv:vec2<f32>,depth:f32,angular_radius:f32)->vec2<f32>{
+fn dynamic_bilinear(tex:texture_depth_2d,uv:vec2<f32>,depth:f32,angular_radius:f32,need_penumbra:bool)->vec2<f32>{
  if(any(uv<vec2<f32>(0.0))||any(uv>vec2<f32>(1.0))){return vec2<f32>(0.0,0.0);}
  let dim=vec2<i32>(textureDimensions(tex));let pos=uv*vec2<f32>(dim)-vec2<f32>(0.5);
  let base=vec2<i32>(floor(pos));let f=fract(pos);
+ let pen_scale=select(0.0,angular_radius*f32(dim.x)/p.config.x,need_penumbra);
  var average=0.0;var weight_sum=0.0;var penumbra=0.0;
  for(var y=0;y<=1;y=y+1){for(var x=0;x<=1;x=x+1){
   let raw_coord=base+vec2<i32>(x,y);
@@ -1301,9 +1303,9 @@ fn dynamic_bilinear(tex:texture_depth_2d,uv:vec2<f32>,depth:f32,angular_radius:f
   if(all(raw_coord>=vec2<i32>(0))&&all(raw_coord<dim)){
    let stored_depth=textureLoad(tex,raw_coord,0);
    average+=dynamic_tap_visibility(stored_depth,depth)*w;
-   let blocker_gap=select(max(stored_depth*p.config.y-depth,0.0),0.0,stored_depth>=1.0);
-   let penumbra_texels=blocker_gap*angular_radius*f32(dim.x)/p.config.x;
-   penumbra+=penumbra_texels*w;
+   if(need_penumbra&&stored_depth<1.0){
+    penumbra+=max(stored_depth*p.config.y-depth,0.0)*pen_scale*w;
+   }
   }
  }}
  let inv_w=select(0.0,1.0/max(weight_sum,1e-5),weight_sum>0.0);
@@ -1313,14 +1315,14 @@ fn dynamic_visibility(tex:texture_depth_2d,uv:vec2<f32>,depth:f32,angular_radius
  if(any(uv<vec2<f32>(0.0))||any(uv>vec2<f32>(1.0))){return vec3<f32>(0.0,0.0,0.0);}
  let dim=vec2<i32>(textureDimensions(tex));
  let texel=vec2<f32>(1.0)/vec2<f32>(dim);
- let center=dynamic_bilinear(tex,uv,depth,angular_radius);
+ let center=dynamic_bilinear(tex,uv,depth,angular_radius,true);
  let radius=clamp(center.y,0.55,2.25);
  let d0=vec2<f32>(0.70710678,0.70710678)*texel*radius;
  let d1=vec2<f32>(-0.70710678,0.70710678)*texel*radius;
- let s0=dynamic_bilinear(tex,uv+d0,depth,angular_radius);
- let s1=dynamic_bilinear(tex,uv-d0,depth,angular_radius);
- let s2=dynamic_bilinear(tex,uv+d1,depth,angular_radius);
- let s3=dynamic_bilinear(tex,uv-d1,depth,angular_radius);
+ let s0=dynamic_bilinear(tex,uv+d0,depth,angular_radius,false);
+ let s1=dynamic_bilinear(tex,uv-d0,depth,angular_radius,false);
+ let s2=dynamic_bilinear(tex,uv+d1,depth,angular_radius,false);
+ let s3=dynamic_bilinear(tex,uv-d1,depth,angular_radius,false);
  let filtered_visibility=center.x*0.36+(s0.x+s1.x+s2.x+s3.x)*0.16;
  let penumbra_factor=smoothstep(0.5,3.0,center.y);
  let fade=footprint_fade(uv,dim);
@@ -1412,6 +1414,7 @@ fn godray_march(@builtin(global_invocation_id) id:vec3<u32>){
   let receiver_clearance=max(max_dist-t,0.0);
   let receiver_density=select(1.0,smoothstep(12.0,64.0,receiver_clearance),depth>0.0);
   let density=p.medium.x*altitude_density*receiver_density;
+  if(density<=0.0){continue;}
   let attenuation=exp(-density*ds);
   var source=vec3<f32>(0.0);
   // Visibility lookups have no contribution when the local medium has zero
@@ -1566,9 +1569,8 @@ struct VOut{@builtin(position) pos:vec4<f32>};
   let relative_depth=abs(z-tap_z)/max(z,1e-5);
   if(z>0.0&&relative_depth>0.008){continue;}
   let offset=vec2<f32>(tap)-pos;
-  let spatial=exp(-0.5*dot(offset,offset));
-  let depth_w=select(1.0,exp(-relative_depth*48.0),z>0.0);
-  let w=spatial*depth_w;sum+=textureLoad(rays,tap,0).rgb*w;weight+=w;
+  let w=exp(-0.5*dot(offset,offset)-select(0.0,relative_depth*48.0,z>0.0));
+  sum+=textureLoad(rays,tap,0).rgb*w;weight+=w;
  }}
  let rgb=select(vec3<f32>(0.0),sum/max(weight,1e-5),weight>1e-5);
  return vec4<f32>(rgb,0.0);
