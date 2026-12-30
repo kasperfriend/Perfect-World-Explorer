@@ -66,6 +66,7 @@ pub struct Params {
     pub specular: [f32; 4],
     /// power, point enabled, specular variant enabled, reserved.
     pub lighting: [f32; 4],
+    pub pbr: [f32; 4],
     pub fog_color: [f32; 4],
     /// Table fog: start, end, enabled, reserved. Disabled uses supplied vertex fog.
     pub fog_range: [f32; 4],
@@ -2807,7 +2808,7 @@ fn skin(@builtin(global_invocation_id) id: vec3<u32>) {
 pub const WGSL: &str = concat!(r#"
 struct Params {
  matrix:mat4x4<f32>,ambient:vec4<f32>,diffuse:vec4<f32>,point_ambient:vec4<f32>,point_diffuse:vec4<f32>,
- direction:vec4<f32>,point_position:vec4<f32>,attenuation:vec4<f32>,eye_direction:vec4<f32>,specular:vec4<f32>,lighting:vec4<f32>,
+ direction:vec4<f32>,point_position:vec4<f32>,attenuation:vec4<f32>,eye_direction:vec4<f32>,specular:vec4<f32>,lighting:vec4<f32>,pbr:vec4<f32>,
  fog_color:vec4<f32>,fog_range:vec4<f32>,clip_plane:vec4<f32>,raster:vec4<f32>,alpha:vec4<f32>,
  face_color:vec4<f32>,face_skin:vec4<f32>,lod:vec4<f32>,eye_position:vec4<f32>,water_fog:vec4<f32>
 };
@@ -2892,14 +2893,16 @@ struct Output {@builtin(position) position:vec4<f32>,@location(0) uv:vec2<f32>,@
  }
  if !alpha_pass {discard;}
  let clustered_diffuse = clustered_point_lighting(0u,v.world,v.normal);
- let lit_base = rgb*(v.diffuse.rgb+clustered_diffuse);
+ var lit_base = rgb*(v.diffuse.rgb+clustered_diffuse);
  var material_specular=v.specular;
  if p.lighting.w>0.5 && p.alpha.y<0.5 && alpha>=0.95 {
   let normal=normalize(v.normal);
   let view=normalize(p.eye_position.xyz-v.world);
-  let roughness=pbr_roughness_from_power(p.lighting.x);
+  let roughness=clamp(pbr_roughness_from_power(p.lighting.x)*p.pbr.y,0.12,0.99);
+  let metalness=clamp(p.pbr.z,0.0,1.0);
   let f0=clamp(max(p.specular.rgb,vec3<f32>(0.04)),vec3<f32>(0.04),vec3<f32>(0.28));
-  material_specular=pbr_specular(normal,view,normalize(p.direction.xyz),roughness,f0);
+  lit_base*=pbr_diffuse_energy(rgb,max(dot(normal,view),0.001),f0,metalness);
+  material_specular=pbr_specular(normal,view,normalize(p.direction.xyz),roughness,f0)*p.pbr.x;
  }
  var encoded=clamp(lit_base+material_specular,vec3<f32>(0.),vec3<f32>(1.));
  if (p.alpha.y>3.5 && p.alpha.y<4.5) || p.alpha.y>5.5 {

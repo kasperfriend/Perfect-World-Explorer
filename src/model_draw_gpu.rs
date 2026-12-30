@@ -31,6 +31,9 @@ pub struct Frame {
     pub specular_variant: bool,
     /// True when this world frame should use GGX for eligible model materials.
     pub pbr_enabled: bool,
+    pub pbr_specular_strength: f32,
+    pub pbr_roughness_scale: f32,
+    pub pbr_metalness_strength: f32,
     pub vertex_fog: f32,
     pub fog_color: [f32; 4],
     pub fog_range: [f32; 4],
@@ -174,6 +177,7 @@ impl Frame {
                 u32::from(self.specular_variant) as f32,
                 u32::from(self.pbr_enabled) as f32,
             ],
+            pbr: [self.pbr_specular_strength,self.pbr_roughness_scale,self.pbr_metalness_strength,0.0],
             fog_color: self.fog_color,
             fog_range: self.fog_range,
             eye_position: vector(self.eye_position),

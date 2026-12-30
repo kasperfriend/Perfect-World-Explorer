@@ -301,6 +301,9 @@ fn main() {
     let frame = model_draw_gpu::Frame {
         blend_enabled: true,
         pbr_enabled: false,
+        pbr_specular_strength: 1.0,
+        pbr_roughness_scale: 1.0,
+        pbr_metalness_strength: 0.0,
         matrix: glam::Mat4::IDENTITY.to_cols_array_2d(),
         lighting: model_material::Lighting {
             environment_ambient: [1.; 4],
