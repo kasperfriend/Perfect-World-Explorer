@@ -621,8 +621,6 @@ mod tests {
         assert!(source.contains("0.975,vec3<f32>(0.04)"));
         assert!(source.contains("worlds without a grass lightmap binding"));
         assert!(source.contains("grass_base=tex.rgb; if camera.pbr.x>0.5"));
-
-
     }
 
     /// `shaders/vs/grass_wave.txt` (client shaders.pck) is
