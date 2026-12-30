@@ -157,6 +157,56 @@ fn lighting_history_changed(previous: Option<[f32; 19]>, current: [f32; 19]) -> 
         || colour_changed(16)
 }
 
+/// Coarser threshold for resetting DLSS RR's persistent temporal history.
+/// Small per-frame sun drift must not trigger Reset popping, but a night/day
+/// switch or large accumulated time-of-day shift must drop stale dark history
+/// immediately instead of keeping it until the camera moves.
+fn major_lighting_history_changed(previous: Option<[f32; 19]>, current: [f32; 19]) -> bool {
+    let Some(previous) = previous else {
+        return false;
+    };
+    let direction_changed = |offset: usize| {
+        let a = glam::Vec3::from_array([
+            previous[offset],
+            previous[offset + 1],
+            previous[offset + 2],
+        ]);
+        let b = glam::Vec3::from_array([
+            current[offset],
+            current[offset + 1],
+            current[offset + 2],
+        ]);
+        !a.is_finite()
+            || !b.is_finite()
+            || (a.length_squared() > 1e-8
+                && b.length_squared() > 1e-8
+                && a.normalize().dot(b.normalize()) < 0.996)
+    };
+    let colour_changed = |offset: usize| {
+        let a = glam::Vec3::from_array([
+            previous[offset],
+            previous[offset + 1],
+            previous[offset + 2],
+        ]);
+        let b = glam::Vec3::from_array([
+            current[offset],
+            current[offset + 1],
+            current[offset + 2],
+        ]);
+        !a.is_finite()
+            || !b.is_finite()
+            || (a - b).length() > 0.15 * a.length().max(b.length()).max(0.05)
+    };
+    direction_changed(0)
+        || direction_changed(7)
+        || colour_changed(3)
+        || (previous[6] - current[6]).abs()
+            > 0.15 * previous[6].abs().max(current[6].abs()).max(0.05)
+        || colour_changed(10)
+        || colour_changed(13)
+        || colour_changed(16)
+}
+
 fn lighting_history_signature(params: &FrameParams) -> [f32; 19] {
     let sun_direction = params.sun.direction.to_array();
     let sun_colour = params.sun.colour.to_array();
@@ -257,6 +307,13 @@ mod lighting_history_tests {
         current[7] = current[0];
         current[8] = current[1];
         assert!(!lighting_history_changed(Some(previous), current));
+        assert!(!major_lighting_history_changed(Some(previous), current));
+        let mut day = previous;
+        day[6] = 1.0; // intensity jump from night to day
+        assert!(major_lighting_history_changed(Some(previous), day));
+        let mut small_step = previous;
+        small_step[6] = previous[6] * 1.02; // tiny 2% step must not trigger Reset
+        assert!(!major_lighting_history_changed(Some(previous), small_step));
     }
 }
 
@@ -4715,9 +4772,14 @@ pub struct RaywatcherGpu {
     prev_restir_view_projection: Option<glam::Mat4>,
     /// Lighting baseline used to invalidate temporal histories on time-of-day changes.
     last_lighting_signature: Option<[f32; 19]>,
+    /// Coarser lighting baseline for resetting DLSS RR's persistent history on
+    /// major time-of-day shifts (e.g. night to day) without Reset popping.
+    last_dlss_rr_lighting_signature: Option<[f32; 19]>,
     /// Set by record() when lighting changed; resets only the in-house SVGF
     /// history (or its same-frame fallback), never DLSS RR's persistent history.
     temporal_reset_this_frame: bool,
+    /// Set by record() when a major lighting shift requires a DLSS RR Reset.
+    dlss_rr_reset_this_frame: bool,
     /// Frames rendered since the last reset, saturating, for the history bit.
     frames: u32,
     /// Whether the last frame dispatched the trace pass.
@@ -5203,7 +5265,9 @@ impl RaywatcherGpu {
             prev_view_projection: None,
             prev_restir_view_projection: None,
             last_lighting_signature: None,
+            last_dlss_rr_lighting_signature: None,
             temporal_reset_this_frame: false,
+            dlss_rr_reset_this_frame: false,
             frames: 0,
             traced_last_frame: false,
             last_traced_hardware: None,
@@ -6158,6 +6222,7 @@ impl RaywatcherGpu {
         self.traced_last_frame = false;
         self.volumetrics_only_last_frame = false;
         self.temporal_reset_this_frame = false;
+        self.dlss_rr_reset_this_frame = false;
         if !plan.trace {
             // A disabled Raywatcher plan must not leave last frame's retained
             // volumetric layers marked active for composite_to().
@@ -6204,6 +6269,12 @@ impl RaywatcherGpu {
             }
         } else if self.last_lighting_signature.is_none() {
             self.last_lighting_signature = Some(lighting_signature);
+        }
+        if major_lighting_history_changed(self.last_dlss_rr_lighting_signature, lighting_signature) {
+            self.last_dlss_rr_lighting_signature = Some(lighting_signature);
+            self.dlss_rr_reset_this_frame = true;
+        } else if self.last_dlss_rr_lighting_signature.is_none() {
+            self.last_dlss_rr_lighting_signature = Some(lighting_signature);
         }
         // Build/poll DXR before recording the G-buffer or trace dispatch. While
         // Hardware is preparing a new AS, retain the previous complete RT image
@@ -7039,9 +7110,11 @@ impl RaywatcherGpu {
         if self.dlss_rr_failed {
             return false;
         }
-        // `reset` is reserved for actual camera/scene discontinuities from the
-        // renderer. Lighting changes invalidate ReSTIR and the in-house SVGF
-        // fallback, but must not repeatedly discard NGX's own temporal history.
+        // Combine explicit camera/scene discontinuities with major lighting shifts
+        // (e.g. night <-> day) so DLSS RR does not retain stale dark history on
+        // a still camera until the user moves.
+        let reset = reset || self.dlss_rr_reset_this_frame;
+        self.dlss_rr_reset_this_frame = false;
         let display_extent = (display_extent.0.max(1), display_extent.1.max(1));
         // RR replaces the regular upscaler: it takes the render-resolution
         // guides and reconstructs directly to display resolution. Running RR at

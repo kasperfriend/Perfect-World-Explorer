@@ -1051,14 +1051,14 @@ float4 dlss_material_guide(
         // Dynamic actors have no BVH material. Use the raster pixel's neutral
         // luminance as albedo instead of a green terrain sample.
         float3 raster = src_gbuf_raster.Load(int3(pixel, 0)).rgb;
-        float grey = clamp(luma(raster) * 0.85, 0.06, 0.95);
+        float grey = clamp(luma(raster) * 0.85, 0.005, 0.95);
         return float4(grey, grey, grey, 0.04);
     }
     // Primary BVH ray missed or failed the distance check (alpha-tested leaves,
     // grass cards, distant terrain seams). Preserve raster texture detail above
     // a safe shadow floor instead of returning flat 0.5 grey which blurs detail.
     float3 raster = src_gbuf_raster.Load(int3(pixel, 0)).rgb;
-    float3 fallback_albedo = clamp(raster, float3(0.06, 0.06, 0.06), float3(0.95, 0.95, 0.95));
+    float3 fallback_albedo = clamp(raster, float3(0.005, 0.005, 0.005), float3(0.95, 0.95, 0.95));
     return float4(fallback_albedo, 0.04);
 }
 
