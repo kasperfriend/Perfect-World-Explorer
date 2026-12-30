@@ -617,8 +617,8 @@ mod tests {
             "if camera.sun.w>=0. {return vec4<f32>(grass_pass_fog(grass_lighting(i.world,i.grass_area,raw_tex.rgb),i.world,i.grass_refraction),1.);}"
         ));
         assert!(source.contains("if camera.pbr.x>0.5"));
-        assert!(source.contains("pbr_specular(normalize(i.normal),normalize(camera.grass_eye.xyz-i.world)"));
-        assert!(source.contains("0.975,vec3<f32>(0.04)"));
+        assert!(source.contains("pbr_auto_metalness(raw_tex.rgb)*camera.pbr.w"));
+        assert!(source.contains("clamp(0.975*camera.pbr.z,0.12,0.99)"));
         assert!(source.contains("worlds without a grass lightmap binding"));
         assert!(source.contains("grass_base=tex.rgb; if camera.pbr.x>0.5"));
     }
