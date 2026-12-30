@@ -868,9 +868,9 @@ jobs:
         shell: pwsh
         env:
           CARGO_TERM_COLOR: never
-          # Use thin LTO and parallel codegen units for PR/CI builds; Cargo.toml
-          # keeps fat LTO + codegen-units=1 for manual-release.yml builds.
-          CARGO_PROFILE_RELEASE_LTO: thin
+          # Disable cross-crate LTO for PR/CI builds while keeping opt-level=3;
+          # Cargo.toml keeps fat LTO + codegen-units=1 for manual-release.yml.
+          CARGO_PROFILE_RELEASE_LTO: "off"
           CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
         run: |
           $log = Join-Path $env:RUNNER_TEMP 'win-build.log'
@@ -913,7 +913,7 @@ jobs:
         shell: pwsh
         env:
           CARGO_TERM_COLOR: never
-          CARGO_PROFILE_RELEASE_LTO: thin
+          CARGO_PROFILE_RELEASE_LTO: "off"
           CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
         run: |
           $log = Join-Path $env:RUNNER_TEMP 'windows-audio-tests.log'
