@@ -2835,6 +2835,7 @@ struct Output {@builtin(position) position:vec4<f32>,@location(0) uv:vec2<f32>,@
  return o;
 }
 @fragment fn fs(v:Output,@builtin(front_facing) front:bool)->@location(0) vec4<f32> {
+ let m_wp_dx=dpdx(v.world);let m_wp_dy=dpdy(v.world);let m_uv_dx=dpdx(v.uv);let m_uv_dy=dpdy(v.uv);
  if p.raster.x<0.5 && front==(p.raster.y>0.5) {discard;}
  if dot(vec4<f32>(v.world,1.),p.clip_plane)<0. {discard;}
  let t=textureSampleBias(image,image_sampler,v.uv,i32(p.lod.y),p.lod.x);
@@ -2898,15 +2899,29 @@ struct Output {@builtin(position) position:vec4<f32>,@location(0) uv:vec2<f32>,@
  if (p.alpha.y>3.5 && p.alpha.y<4.5) || p.alpha.y>5.5 {
   encoded=clamp(mix(lit_base,g.rgb,g.a),vec3<f32>(0.),vec3<f32>(1.));
  } else if p.water_fog.w>0.5 {
+  let mp=apbr_unpack(p.water_fog.w);
   let m_lin=pow(max(encoded,vec3<f32>(0.)),vec3<f32>(2.2));
   let a_lin=pow(max(rgb,vec3<f32>(0.)),vec3<f32>(2.2));
   let is_face=p.alpha.y>0.5;
   let m_mode=select(2.,5.,is_face);
-  let m_bump=select(0.42,0.06,is_face);
-  let m_spec=select(0.60,0.24,is_face);
+  let m_dims=vec2<f32>(textureDimensions(image));
+  let mtx=vec2<f32>(1./max(m_dims.x,1.),0.);let mty=vec2<f32>(0.,1./max(m_dims.y,1.));
+  let m_layer=i32(p.lod.y);
+  let mlp=apbr_luma(t.rgb);
+  let ml_xp=apbr_luma(textureSampleLevel(image,image_sampler,v.uv+mtx,m_layer,0.).rgb);
+  let ml_xn=apbr_luma(textureSampleLevel(image,image_sampler,v.uv-mtx,m_layer,0.).rgb);
+  let ml_yp=apbr_luma(textureSampleLevel(image,image_sampler,v.uv+mty,m_layer,0.).rgb);
+  let ml_yn=apbr_luma(textureSampleLevel(image,image_sampler,v.uv-mty,m_layer,0.).rgb);
+  let m_uvg=vec2<f32>((ml_xp-ml_xn)*0.5,(ml_yp-ml_yn)*0.5);
+  let m_edge=length(m_uvg);
+  let m_var=(abs(ml_xp-mlp)+abs(ml_xn-mlp)+abs(ml_yp-mlp)+abs(ml_yn-mlp))*0.25;
+  let m_bump=select(0.42,0.06,is_face)*mp.y;
+  let m_n=apbr_uv_bump_normal(v.normal,m_wp_dx,m_wp_dy,m_uv_dx,m_uv_dy,m_uvg,m_bump,length(p.eye_position.xyz-v.world));
+  let m_spec=select(0.76,0.28,is_face);
   let sun_c=max(p.diffuse.rgb+p.specular.rgb*0.35,vec3<f32>(0.25));
   let dl=clamp(dot(p.diffuse.rgb,vec3<f32>(0.2126,0.7152,0.0722))*1.15,0.12,1.);
-  let pbr_lin=apbr_shade(m_lin,a_lin,v.normal,v.world,p.eye_position.xyz,-p.direction.xyz,sun_c,dl,m_mode,m_bump,m_spec,0.);
+  let p_irr=pow(max(clustered_diffuse,vec3<f32>(0.)),vec3<f32>(2.2));
+  let pbr_lin=apbr_shade_v2(m_lin,a_lin,v.normal,m_n,v.world,p.eye_position.xyz,-p.direction.xyz,sun_c,dl,p.fog_color.rgb,p.ambient.rgb,p_irr,m_mode,m_var,m_edge,mp,p.water_fog.x,p.water_fog.z,0.,m_spec,0.);
   encoded=clamp(pow(max(pbr_lin,vec3<f32>(0.)),vec3<f32>(1./2.2)),vec3<f32>(0.),vec3<f32>(1.));
  }
  var fog=v.fog;

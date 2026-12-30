@@ -811,6 +811,8 @@ fn terrain_pass_fog(linear:vec3<f32>,world:vec3<f32>,transmittance:f32)->vec3<f3
  let lightmapped=camera.sun.w>=0.;
  var color=vec3<f32>(0.);
  var baked=vec3<f32>(1.);
+ var layer_rough=0.86;
+ var layer_relief=0.35;
  if lightmapped {let id=ay*settings.areas.x+ax;let slot=id%settings.light.z;let page=id/settings.light.z;let side=f32(settings.light.x);let xy=vec2<f32>(f32(slot%settings.light.y),f32(slot/settings.light.y))*side;let loc=clamp(fract(coord)*side,vec2<f32>(0.5),vec2<f32>(side-0.5));let lmuv=(xy+loc)/vec2<f32>(textureDimensions(lightmaps));let day=textureSampleLevel(lightmaps,mask_sampler,lmuv,i32(page),0.).rgb;let night=textureSampleLevel(lightmaps,mask_sampler,lmuv,i32(page+settings.light.w),0.).rgb;
   // t2_3layer_batch_14: `lrp_sat r5, c3.a, r5, r4` with t4 = day (r4), t5 = night
   // (r5): factor 0 selects the day map and 1 the night map, then `mul_x2` doubles
@@ -835,15 +837,26 @@ fn terrain_pass_fog(linear:vec3<f32>,world:vec3<f32>,transmittance:f32)->vec3<f3
  else {tex=textureSampleGrad(terrain_small,terrain_sampler,v*l.uv,index,dx,dy).rgb;}
  var alpha=1.;if k>0u {alpha=sample_mask(l.mask,coord);}
  if !lightmapped {tex=to_linear(tex);}
+ let l_lin=select(to_linear(clamp(tex,vec3<f32>(0.),vec3<f32>(1.))),tex,!lightmapped);
+ let l_green=smoothstep(0.01,0.14,l_lin.g-max(l_lin.r,l_lin.b)*0.92);
+ let l_luma=apbr_luma(l_lin);
+ let l_r=mix(mix(0.90,0.58,smoothstep(0.06,0.42,l_luma)),0.88,l_green);
+ let l_rel=mix(mix(0.50,0.34,l_green),0.26,l_green);
+ layer_rough=mix(layer_rough,l_r,alpha);
+ layer_relief=mix(layer_relief,l_rel,alpha);
  color=mix(color,tex,alpha);}
  // t2_3layer_batch_14 composite: `mul r0, r0, v0` with v0 = c0.x = 1.0 and
  // `mul_x2 r0, r0, r5`. There is no ambient term, no normal term and no scene
  // light: the lightmap is the only lighting, so terrain is never lit twice.
- if lightmapped {var t_lin=to_linear(clamp(color*baked*i.refraction.y,vec3<f32>(0.),vec3<f32>(1.)));if camera.lod.z>0.5 {t_lin=apbr_shade(t_lin,to_linear(clamp(color,vec3<f32>(0.),vec3<f32>(1.))),i.normal,i.world,camera.grass_eye.xyz,camera.sun.xyz,camera.light.zww,camera.direction.w,1.,0.42,0.34,0.);}return vec4<f32>(terrain_pass_fog(t_lin,i.world,i.refraction.x),1.);}
+ let t_albedo_lin=select(color,to_linear(clamp(color,vec3<f32>(0.),vec3<f32>(1.))),lightmapped);
+ let t_luma_dx=dpdx(apbr_luma(t_albedo_lin));
+ let t_luma_dy=dpdy(apbr_luma(t_albedo_lin));
+ let t_water_act=select(0.,1.,abs(camera.clip.y)>0.01 || camera.clip.x!=0.);
+ if lightmapped {var t_lin=to_linear(clamp(color*baked*i.refraction.y,vec3<f32>(0.),vec3<f32>(1.)));if camera.lod.z>0.5 {let tp=apbr_unpack(camera.lod.z);let slope=1.-abs(normalize(i.normal).y);let t_n=apbr_bump_from_derivs(i.normal,wx,wy,t_luma_dx,t_luma_dy,(layer_relief+slope*0.38)*tp.y,length(camera.grass_eye.xyz-i.world));t_lin=apbr_shade_v2(t_lin,t_albedo_lin,i.normal,t_n,i.world,camera.grass_eye.xyz,camera.sun.xyz,camera.light.zww,camera.direction.w,camera.fog_color.rgb,camera.region_ambient.rgb,vec3<f32>(0.),1.,0.03,0.02,tp,camera.clip.x,t_water_act,layer_rough,0.44,0.);}return vec4<f32>(terrain_pass_fog(t_lin,i.world,i.refraction.x),1.);}
  // Viewer-only fallback for a session with no authored pair (the client's
  // fixed-function paths, which this lane has not integrated). Registered gap.
  let light=camera.light.x+camera.light.y*max(dot(normalize(i.normal),normalize(camera.sun.xyz)),0.);
- var tf_lin=color*light*camera.light.zww;if camera.lod.z>0.5 {tf_lin=apbr_shade(tf_lin,color,i.normal,i.world,camera.grass_eye.xyz,camera.sun.xyz,camera.light.zww,camera.direction.w,1.,0.42,0.34,0.);}
+ var tf_lin=color*light*camera.light.zww;if camera.lod.z>0.5 {let tp=apbr_unpack(camera.lod.z);let slope=1.-abs(normalize(i.normal).y);let t_n=apbr_bump_from_derivs(i.normal,wx,wy,t_luma_dx,t_luma_dy,(layer_relief+slope*0.38)*tp.y,length(camera.grass_eye.xyz-i.world));tf_lin=apbr_shade_v2(tf_lin,t_albedo_lin,i.normal,t_n,i.world,camera.grass_eye.xyz,camera.sun.xyz,camera.light.zww,camera.direction.w,camera.fog_color.rgb,camera.region_ambient.rgb,vec3<f32>(0.),1.,0.03,0.02,tp,camera.clip.x,t_water_act,layer_rough,0.44,0.);}
  return vec4<f32>(terrain_pass_fog(tf_lin,i.world,i.refraction.x),1.);
 }
 "#;

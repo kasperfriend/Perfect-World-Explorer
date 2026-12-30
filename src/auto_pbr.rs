@@ -1,11 +1,79 @@
-//! Shared automatic PBR shader helpers.
+//! Shared automatic PBR shader helpers and lossless parameter packing.
 //!
-//! When Graphics -> Auto PBR is disabled (the default), every world pass
-//! executes its exact legacy lighting path. When enabled, `lod.z` (world/terrain/
-//! tree shaders) and `water_fog.w` (dynamic model shaders) carry `1.0` and each
-//! fragment shader augments its authored lighting using `apbr_shade(...)`.
+//! When Graphics -> Auto PBR is disabled (the default), `lod.z` / `water_fog.w`
+//! is `0.0` and every world pass executes its exact legacy lighting path.
+//! When enabled, `lod.z` (world/terrain/tree shaders) and `water_fog.w` (dynamic
+//! model shaders) carry a lossless 4x6-bit exact integer `f32` encoding
+//! `(intensity, relief, specular, wetness)` with zero uniform layout changes.
 
 pub const WGSL: &str = include_str!("shaders/auto_pbr.wgsl");
+
+/// Curated presets for Auto PBR in Graphics settings.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum AutoPbrPreset {
+    Faithful,
+    #[default]
+    Balanced,
+    Cinematic,
+}
+
+impl AutoPbrPreset {
+    pub const ALL: [Self; 3] = [Self::Faithful, Self::Balanced, Self::Cinematic];
+
+    pub fn from_id(id: u8) -> Self {
+        match id {
+            0 => Self::Faithful,
+            2 => Self::Cinematic,
+            _ => Self::Balanced,
+        }
+    }
+
+    pub fn id(self) -> u8 {
+        match self {
+            Self::Faithful => 0,
+            Self::Balanced => 1,
+            Self::Cinematic => 2,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Faithful => "Faithful (subtle)",
+            Self::Balanced => "Balanced",
+            Self::Cinematic => "Cinematic (rich)",
+        }
+    }
+
+    /// Returns `(intensity, relief, specular, wetness)`.
+    pub fn values(self) -> (f32, f32, f32, f32) {
+        match self {
+            Self::Faithful => (0.55, 0.50, 0.45, 0.40),
+            Self::Balanced => (0.80, 0.72, 0.75, 0.65),
+            Self::Cinematic => (1.00, 1.05, 1.15, 0.90),
+        }
+    }
+}
+
+/// Packs `(intensity, relief, specular, wetness)` into a single exact integer
+/// IEEE-754 `f32` (4 x 6-bit lanes, range `1.0 ..= 16_777_215.0`).
+/// Returns `0.0` when `enabled` is false or `intensity <= 0.0`.
+pub fn pack_params(
+    enabled: bool,
+    intensity: f32,
+    relief: f32,
+    specular: f32,
+    wetness: f32,
+) -> f32 {
+    if !enabled || intensity <= 0.0 {
+        return 0.0;
+    }
+    let qi = ((intensity.clamp(0.0, 1.5) / 1.5) * 63.0).round() as u32;
+    let qr = ((relief.clamp(0.0, 1.5) / 1.5) * 63.0).round() as u32;
+    let qs = ((specular.clamp(0.0, 1.5) / 1.5) * 63.0).round() as u32;
+    let qw = (wetness.clamp(0.0, 1.0) * 63.0).round() as u32;
+    let packed = (qi.max(1) << 18) | (qr << 12) | (qs << 6) | qw;
+    packed as f32
+}
 
 /// Prepends the shared Auto PBR helper library to a WGSL module source.
 pub fn compose(shader: &str) -> String {
@@ -19,6 +87,32 @@ pub fn compose(shader: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn unpack_params(packed: f32) -> (f32, f32, f32, f32) {
+        let p = (packed.max(0.0) + 0.5) as u32;
+        let qi = ((p >> 18) & 63) as f32 / 63.0 * 1.5;
+        let qr = ((p >> 12) & 63) as f32 / 63.0 * 1.5;
+        let qs = ((p >> 6) & 63) as f32 / 63.0 * 1.5;
+        let qw = (p & 63) as f32 / 63.0;
+        (qi, qr, qs, qw)
+    }
+
+    #[test]
+    fn pack_params_is_exact_and_zero_when_disabled() {
+        assert_eq!(pack_params(false, 0.8, 0.7, 0.75, 0.65), 0.0);
+        assert_eq!(pack_params(true, 0.0, 0.7, 0.75, 0.65), 0.0);
+        for preset in AutoPbrPreset::ALL {
+            let (i, r, s, w) = preset.values();
+            let packed = pack_params(true, i, r, s, w);
+            assert!(packed >= 1.0 && packed <= 16_777_215.0);
+            assert!(packed.is_finite());
+            let (ui, ur, us, uw) = unpack_params(packed);
+            assert!((ui - i).abs() < 0.03);
+            assert!((ur - r).abs() < 0.03);
+            assert!((us - s).abs() < 0.03);
+            assert!((uw - w).abs() < 0.02);
+        }
+    }
 
     fn assert_valid_wgsl(name: &str, src: &str) {
         let module = naga::front::wgsl::parse_str(src)
