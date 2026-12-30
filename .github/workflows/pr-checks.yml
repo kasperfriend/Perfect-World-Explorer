@@ -20,6 +20,11 @@ jobs:
     name: Rust checks and tests (Linux)
     runs-on: ubuntu-latest
     timeout-minutes: 45
+    env:
+      # Line-tables-only keeps readable panic backtraces and all debug assertions
+      # while shrinking DWARF debug info, link time, and rust-cache size.
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+      CARGO_PROFILE_TEST_DEBUG: line-tables-only
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -747,6 +752,11 @@ jobs:
     name: Windows executable (x64)
     runs-on: windows-latest
     timeout-minutes: 60
+    env:
+      # Line-tables-only keeps readable panic backtraces and all debug assertions
+      # while shrinking MSVC PDB generation, link time, and rust-cache size.
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+      CARGO_PROFILE_TEST_DEBUG: line-tables-only
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -774,12 +784,32 @@ jobs:
             if (-not $entry) { throw "MSVC environment did not define $name" }
             Add-Content -LiteralPath $env:GITHUB_ENV -Value $entry -Encoding utf8
           }
+      - name: Check whether SpeedTree bridge source changed
+        id: speedtree
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          # tools/speedtree/speedtree-bake.exe is committed; skip installing
+          # MSYS2/mingw (~25s) on PRs that do not touch tools/speedtree/.
+          if ($env:PR_NUMBER) {
+            $files = gh api "repos/${{ github.repository }}/pulls/$env:PR_NUMBER/files" --paginate -q '.[].filename'
+            if ($LASTEXITCODE -eq 0 -and -not ($files | Where-Object { $_ -like 'tools/speedtree/*' })) {
+              "changed=false" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+              Write-Host "tools/speedtree/ unchanged; skipping MSYS2 setup and SpeedTree bridge rebuild."
+              exit 0
+            }
+          }
+          "changed=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
       - uses: msys2/setup-msys2@v2
+        if: steps.speedtree.outputs.changed == 'true'
         with:
           msystem: MINGW32
           install: mingw-w64-i686-gcc
           cache: true
       - name: Rebuild the embedded 32-bit SpeedTree bridge
+        if: steps.speedtree.outputs.changed == 'true'
         shell: msys2 {0}
         run: g++ -static -O2 -municode tools/speedtree/bake.cpp -o tools/speedtree/speedtree-bake.exe
       - uses: Swatinem/rust-cache@v2
