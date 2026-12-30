@@ -2804,7 +2804,7 @@ fn skin(@builtin(global_invocation_id) id: vec3<u32>) {
 }
 "#;
 
-pub const WGSL: &str = r#"
+pub const WGSL: &str = concat!(r#"
 struct Params {
  matrix:mat4x4<f32>,ambient:vec4<f32>,diffuse:vec4<f32>,point_ambient:vec4<f32>,point_diffuse:vec4<f32>,
  direction:vec4<f32>,point_position:vec4<f32>,attenuation:vec4<f32>,eye_direction:vec4<f32>,specular:vec4<f32>,lighting:vec4<f32>,
@@ -2893,7 +2893,15 @@ struct Output {@builtin(position) position:vec4<f32>,@location(0) uv:vec2<f32>,@
  if !alpha_pass {discard;}
  let clustered_diffuse = clustered_point_lighting(0u,v.world,v.normal);
  let lit_base = rgb*(v.diffuse.rgb+clustered_diffuse);
- var encoded=clamp(lit_base+v.specular,vec3<f32>(0.),vec3<f32>(1.));
+ var material_specular=v.specular;
+ if p.lighting.w>0.5 && p.alpha.y<0.5 && alpha>=0.95 {
+  let normal=pbr_micro_normal(v.normal,v.world,v.uv,t.rgb,0.01);
+  let view=normalize(p.eye_position.xyz-v.world);
+  let roughness=pbr_roughness_from_power(p.lighting.x);
+  let f0=clamp(max(p.specular.rgb,vec3<f32>(0.04)),vec3<f32>(0.04),vec3<f32>(0.28));
+  material_specular=pbr_specular(normal,view,normalize(p.direction.xyz),roughness,f0);
+ }
+ var encoded=clamp(lit_base+material_specular,vec3<f32>(0.),vec3<f32>(1.));
  if (p.alpha.y>3.5 && p.alpha.y<4.5) || p.alpha.y>5.5 {
   encoded=clamp(mix(lit_base,g.rgb,g.a),vec3<f32>(0.),vec3<f32>(1.));
  }
@@ -2910,7 +2918,7 @@ struct Output {@builtin(position) position:vec4<f32>,@location(0) uv:vec2<f32>,@
  }
  return vec4<f32>(mix(p.fog_color.rgb,encoded,fog),alpha);
 }
-"#;
+"#, include_str!("pbr.wgsl"));
 
 #[cfg(test)]
 mod instance_data_tests {
