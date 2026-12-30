@@ -844,10 +844,15 @@ fn terrain_pass_fog(linear:vec3<f32>,world:vec3<f32>,transmittance:f32)->vec3<f3
   if camera.pbr.x>0.5 {
    let normal=normalize(i.normal);
    let view=normalize(camera.grass_eye.xyz-i.world);
-   let spec=pbr_specular(normal,view,normalize(camera.sun.xyz),pbr_auto_roughness(color,0.0),vec3<f32>(0.04));
+   let roughness=clamp(pbr_auto_roughness(color,0.0)*camera.pbr.z,0.12,0.99);
+   let metalness=pbr_auto_metalness(color)*camera.pbr.w;
+   let f0=mix(vec3<f32>(0.04),color,metalness);
+   let spec=pbr_specular(normal,view,normalize(camera.sun.xyz),roughness,f0);
    // The authored lightmap already contains diffuse and shadows; do not
-   // re-light its diffuse component a second time.
-   base+=spec*camera.light.y*0.045;
+   // re-light its diffuse component a second time. Fresnel only attenuates
+   // the existing baked diffuse response.
+   base*=pbr_diffuse_energy(color,max(dot(normal,view),0.001),f0,metalness);
+   base+=spec*camera.light.y*0.045*camera.pbr.y;
   }
   return vec4<f32>(terrain_pass_fog(base,i.world,i.refraction.x),1.);
  }
@@ -857,8 +862,13 @@ fn terrain_pass_fog(linear:vec3<f32>,world:vec3<f32>,transmittance:f32)->vec3<f3
  var base=color*light*camera.light.zww;
  if camera.pbr.x>0.5 {
   let normal=normalize(i.normal);
-  let spec=pbr_specular(normal,normalize(camera.grass_eye.xyz-i.world),normalize(camera.sun.xyz),pbr_auto_roughness(color,0.0),vec3<f32>(0.04));
-  base+=spec*camera.light.y*0.045;
+  let view=normalize(camera.grass_eye.xyz-i.world);
+  let roughness=clamp(pbr_auto_roughness(color,0.0)*camera.pbr.z,0.12,0.99);
+  let metalness=pbr_auto_metalness(color)*camera.pbr.w;
+  let f0=mix(vec3<f32>(0.04),color,metalness);
+  let spec=pbr_specular(normal,view,normalize(camera.sun.xyz),roughness,f0);
+  base*=pbr_diffuse_energy(color,max(dot(normal,view),0.001),f0,metalness);
+  base+=spec*camera.light.y*0.045*camera.pbr.y;
  }
  return vec4<f32>(terrain_pass_fog(base,i.world,i.refraction.x),1.);
 }
