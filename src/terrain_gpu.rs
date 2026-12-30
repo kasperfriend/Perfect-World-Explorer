@@ -677,8 +677,8 @@ impl MaterialBindings {
         })
     }
 }
-const SHADER: &str = r#"
-struct Camera { matrix:mat4x4<f32>, direction:vec4<f32>, clip:vec4<f32>, bounds:vec4<f32>, tree_bounds:vec4<f32>, sun:vec4<f32>, light:vec4<f32>, region_ambient:vec4<f32>, region_diffuse:vec4<f32>, region_direction:vec4<f32>, grass_eye:vec4<f32>, grass_wind:vec4<f32>, grass_history:array<vec4<f32>,80>, fog_range:vec4<f32>, fog_color:vec4<f32>, lod:vec4<f32> };
+const SHADER: &str = concat!(r#"
+struct Camera { matrix:mat4x4<f32>, direction:vec4<f32>, clip:vec4<f32>, bounds:vec4<f32>, tree_bounds:vec4<f32>, sun:vec4<f32>, light:vec4<f32>, region_ambient:vec4<f32>, region_diffuse:vec4<f32>, region_direction:vec4<f32>, grass_eye:vec4<f32>, grass_wind:vec4<f32>, grass_history:array<vec4<f32>,80>, fog_range:vec4<f32>, fog_color:vec4<f32>, lod:vec4<f32>, pbr:vec4<f32> };
 struct Settings { params:vec4<f32>, areas:vec4<u32>, light:vec4<u32> };
 struct Area { start:u32,count:u32,pad:vec2<u32> };
 struct Layer { tex:u32,axis:u32,mask:u32,pad:u32,uv:vec2<f32>,pad2:vec2<f32> };
@@ -839,13 +839,30 @@ fn terrain_pass_fog(linear:vec3<f32>,world:vec3<f32>,transmittance:f32)->vec3<f3
  // t2_3layer_batch_14 composite: `mul r0, r0, v0` with v0 = c0.x = 1.0 and
  // `mul_x2 r0, r0, r5`. There is no ambient term, no normal term and no scene
  // light: the lightmap is the only lighting, so terrain is never lit twice.
- if lightmapped {return vec4<f32>(terrain_pass_fog(to_linear(clamp(color*baked*i.refraction.y,vec3<f32>(0.),vec3<f32>(1.))),i.world,i.refraction.x),1.);}
+ if lightmapped {
+  var base=to_linear(clamp(color*baked*i.refraction.y,vec3<f32>(0.),vec3<f32>(1.)));
+  if camera.pbr.x>0.5 {
+   let normal=pbr_micro_normal(i.normal,i.world,coord,color,0.012);
+   let view=normalize(camera.grass_eye.xyz-i.world);
+   let spec=pbr_specular(normal,view,normalize(camera.sun.xyz),pbr_auto_roughness(color,0.0),vec3<f32>(0.04));
+   // The authored lightmap already contains diffuse and shadows; do not
+   // re-light its diffuse component a second time.
+   base+=spec*camera.light.y*0.045;
+  }
+  return vec4<f32>(terrain_pass_fog(base,i.world,i.refraction.x),1.);
+ }
  // Viewer-only fallback for a session with no authored pair (the client's
  // fixed-function paths, which this lane has not integrated). Registered gap.
  let light=camera.light.x+camera.light.y*max(dot(normalize(i.normal),normalize(camera.sun.xyz)),0.);
- return vec4<f32>(terrain_pass_fog(color*light*camera.light.zww,i.world,i.refraction.x),1.);
+ var base=color*light*camera.light.zww;
+ if camera.pbr.x>0.5 {
+  let normal=pbr_micro_normal(i.normal,i.world,coord,color,0.012);
+  let spec=pbr_specular(normal,normalize(camera.grass_eye.xyz-i.world),normalize(camera.sun.xyz),pbr_auto_roughness(color,0.0),vec3<f32>(0.04));
+  base+=spec*camera.light.y*0.045;
+ }
+ return vec4<f32>(terrain_pass_fog(base,i.world,i.refraction.x),1.);
 }
-"#;
+"#, include_str!("pbr.wgsl"));
 impl TerrainGpu {
     /// Clone the map-independent layouts/pipelines for the next map renderer.
     pub fn shared_pipelines(&self) -> std::sync::Arc<TerrainGpuShared> {
