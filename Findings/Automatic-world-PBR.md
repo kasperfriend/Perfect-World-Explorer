@@ -18,7 +18,7 @@ Most world assets do not ship modern ORM, metallic/roughness or normal maps. A d
 
 ## Material-family behaviour
 
-- **Layered terrain:** preserve authored day/night lightmaps, texture masks and baked shadows. Add only a low-energy sun reflection; never apply another diffuse/sun term on top of the lightmap.
+- **Layered terrain:** preserve authored day/night lightmaps, texture masks and baked shadows. The PBR path applies a low-energy GGX sun lobe and a Fresnel diffuse-energy factor; it never adds a second direct diffuse/sun term on top of the lightmap.
 - **Opaque scenery and BMD:** retain native albedo and vertex/baked colour. Add restrained specular after the existing diffuse result; skip alpha-blended material bands.
 - **Trees and foliage:** preserve cutout thresholds, wind, LOD dither and regional lighting. Use extremely rough material response and very low specular; no coating that makes leaves plastic.
 - **Grass:** uses the central world shader and inherits the same setting while retaining alpha, wind and area lightmap logic.
@@ -33,4 +33,4 @@ The toggle defaults off. When enabled, the extra work is local to opaque materia
 
 ## Future accuracy work
 
-The next meaningful accuracy step is a persistent material sidecar built during asset census: verified per-texture semantic labels, explicit roughness/metalness/height confidence, and optional offline normal maps. The current branch does not yet load a generated sidecar in the runtime renderer. Original model/skin/shader metadata should always outrank colour heuristics. The current path is an adaptive fallback for the existing diffuse-only world corpus, not a substitute for authored PBR maps.
+The next meaningful accuracy step is a persistent material sidecar built during asset census: verified per-texture semantic labels, explicit roughness/metalness/height confidence, and optional offline normal maps. `tools/pbr-material-census.py` now builds a reviewable JSON sidecar from extracted texture folders, classifies likely material families from paths, records image statistics, and can optionally generate explicitly low-confidence diffuse-luminance normal maps. The current branch does not yet load this generated sidecar or those normal maps in the runtime renderer. Original model/skin/shader metadata should always outrank colour heuristics. The current path is an adaptive fallback for the existing diffuse-only world corpus, not a substitute for authored PBR maps.
