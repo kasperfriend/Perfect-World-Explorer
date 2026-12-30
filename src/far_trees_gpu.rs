@@ -640,8 +640,8 @@ pub struct FarTrees {
     bundle: Option<wgpu::RenderBundle>,
     reflected_bundle: Option<wgpu::RenderBundle>,
 }
-const SHADER: &str = r#"
-struct Camera {matrix:mat4x4<f32>,direction:vec4<f32>,clip:vec4<f32>,bounds:vec4<f32>,tree_bounds:vec4<f32>,sun:vec4<f32>,light:vec4<f32>,region_ambient:vec4<f32>,region_diffuse:vec4<f32>,region_direction:vec4<f32>,grass_eye:vec4<f32>,grass_wind:vec4<f32>,grass_history:array<vec4<f32>,80>,fog_range:vec4<f32>,fog_color:vec4<f32>,lod:vec4<f32>};
+const SHADER: &str = concat!(r#"
+struct Camera {matrix:mat4x4<f32>,direction:vec4<f32>,clip:vec4<f32>,bounds:vec4<f32>,tree_bounds:vec4<f32>,sun:vec4<f32>,light:vec4<f32>,region_ambient:vec4<f32>,region_diffuse:vec4<f32>,region_direction:vec4<f32>,grass_eye:vec4<f32>,grass_wind:vec4<f32>,grass_history:array<vec4<f32>,80>,fog_range:vec4<f32>,fog_color:vec4<f32>,lod:vec4<f32>,pbr:vec4<f32>};
 @group(0) @binding(0) var<uniform> camera:Camera; @group(0) @binding(1) var atlas:texture_2d<f32>; @group(0) @binding(2) var atlas_sampler:sampler;
 @group(0) @binding(3) var<storage,read> rocking:array<vec4<f32>>;
 @group(0) @binding(4) var<storage,read> leaf_normals:array<vec4<f32>>;
@@ -692,20 +692,31 @@ struct Out {@builtin(position) pos:vec4<f32>,@location(0) normal:vec3<f32>,@loca
  // Complementary ordered coverage: old and new snapshots never both draw
  // at the same pixel, while the tree is fully visible at the endpoints.
  if i.fade.y>0.5 {let xy=vec2<u32>(i.pos.xy)%vec2<u32>(4u);let b=(((xy.x&1u)^(xy.y&1u))*8u)+((xy.y&1u)*4u)+((((xy.x>>1u)&1u)^((xy.y>>1u)&1u))*2u)+((xy.y>>1u)&1u);let d=(f32(b)+0.5)/16.;if (i.fade.y<1.5 && d<i.fade.x)||(i.fade.y>1.5 && d>=i.fade.x){discard;}}
+ var base:vec3<f32>;
+ var pbr_light_direction=normalize(camera.sun.xyz);
  if camera.region_ambient.w>0.5 && camera.sun.w>=0. {
   let lambert=max(dot(normalize(i.normal),normalize(camera.region_direction.xyz)),0.);
-  // These are regional light coefficients, not the original SpeedTree
-  // material constants. The branch-only PS 1.4 shader's x2 operation is
-  // not justified for every leaf/frond; applying it clipped bright foliage.
-  // Keep this fallback bounded and mostly neutral until material constants,
-  // normals and the separate client passes are recovered.
+  // Preserve the recovered regional diffuse response.
   let rgb=clamp(camera.region_ambient.rgb+camera.region_diffuse.rgb*lambert,vec3<f32>(0.),vec3<f32>(1.));
   let luminance=dot(rgb,vec3<f32>(0.2126,0.7152,0.0722));
-  let light=mix(vec3<f32>(luminance),rgb,0.25);
-  return vec4<f32>(fogged(tex.rgb*light,i.world),1.);
+  let regional_light=mix(vec3<f32>(luminance),rgb,0.25);
+  base=tex.rgb*regional_light;
+  pbr_light_direction=normalize(camera.region_direction.xyz);
+ } else {
+  let ndl_raw=dot(normalize(i.normal),normalize(camera.sun.xyz));
+  let ndl=select(max(ndl_raw,0.),abs(ndl_raw)*0.85+0.15,camera.sun.w<0. && i.kind>3.5);
+  let light=camera.light.x+camera.light.y*ndl;
+  base=tex.rgb*light*camera.light.zww;
  }
- let ndl_raw=dot(normalize(i.normal),normalize(camera.sun.xyz));let ndl=select(max(ndl_raw,0.),abs(ndl_raw)*0.85+0.15,camera.sun.w<0. && i.kind>3.5);let light=camera.light.x+camera.light.y*ndl;return vec4<f32>(fogged(tex.rgb*light*camera.light.zww,i.world),1.);}
-"#;
+ if camera.pbr.x>0.5 {
+  let material_class=select(2.0,1.0,i.kind>3.5);
+  let roughness=pbr_auto_roughness(tex.rgb,material_class);
+  let spec=pbr_specular(i.normal,normalize(camera.grass_eye.xyz-i.world),pbr_light_direction,roughness,vec3<f32>(0.04));
+  // Soft foliage reflections only; alpha and LOD coverage are untouched.
+  base+=spec*camera.light.y*select(0.035,0.018,i.kind>3.5);
+ }
+ return vec4<f32>(fogged(base,i.world),1.);}
+"#, include_str!("pbr.wgsl"));
 impl FarTrees {
     pub fn new(
         device: &wgpu::Device,
