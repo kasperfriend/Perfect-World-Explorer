@@ -282,7 +282,7 @@ impl Modules {
     }
 
     /// Returns true when the user asks to go back to the main Escape menu.
-    pub fn menu_ui(&mut self, ctx: &egui::Context, spawn: Vec3, yaw: f32) -> bool {
+    pub fn menu_ui(&mut self, ctx: &egui::Context, spawn: Vec3, yaw: f32, camera_direction: Vec3) -> bool {
         let mut back = false;
         egui::Window::new("MODULES  |  ◀ ESC / Right-click to go back")
             .id(egui::Id::new("modules-window"))
@@ -323,7 +323,7 @@ impl Modules {
                 egui::CentralPanel::default()
                     .frame(egui::Frame::default())
                     .show_inside(ui, |ui| {
-                        self.module_browser_ui(ui, &mut selected, spawn, yaw);
+                        self.module_browser_ui(ui, &mut selected, spawn, yaw, camera_direction);
                     });
                 self.selected = selected;
             });
@@ -337,6 +337,7 @@ impl Modules {
         selected: &mut usize,
         spawn: Vec3,
         yaw: f32,
+        camera_direction: Vec3,
     ) {
         egui::Panel::left("installed_module_browser")
             .exact_size(190.)
@@ -400,7 +401,7 @@ impl Modules {
                         // descriptions must wrap, never size the outer Window.
                         ui.set_max_width(width);
                         if let Some(installed) = self.packages.packages.get(*selected).cloned() {
-                            self.selected_module_ui(ui, installed, spawn, yaw);
+                            self.selected_module_ui(ui, installed, spawn, yaw, camera_direction);
                         } else {
                             ui.heading("Module details");
                             ui.label("Select a module on the left.");
@@ -409,7 +410,7 @@ impl Modules {
             });
     }
 
-    fn selected_module_ui(&mut self, ui: &mut egui::Ui, installed: Package, spawn: Vec3, yaw: f32) {
+    fn selected_module_ui(&mut self, ui: &mut egui::Ui, installed: Package, spawn: Vec3, yaw: f32, camera_direction: Vec3) {
         ui.heading(&installed.name);
         ui.label(
             egui::RichText::new(format!("Version {}", installed.version))
@@ -441,7 +442,7 @@ impl Modules {
                 ui.label(self.librarian.status());
             }
             "raywatcher" => self.raywatcher.settings_ui(ui),
-            "photographer" => self.photographer.module_description_ui(ui, spawn, yaw),
+            "photographer" => self.photographer.module_description_ui(ui, spawn, camera_direction),
             _ => {
                 ui.label(
                     egui::RichText::new(format!(
