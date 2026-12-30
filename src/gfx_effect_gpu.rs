@@ -253,6 +253,9 @@ struct DrawOrder {
 /// drops them all. Retail roots reuse a few hundred at most.
 const BUCKET_CACHE_LIMIT: usize = 4096;
 
+/// Per-pass constant slots: main (0), reflection (1), refraction (2), spare (3).
+const VIEW_SLOTS: usize = 4;
+
 pub struct Draw {
     device_format: wgpu::TextureFormat,
     depth: Option<(wgpu::TextureFormat, wgpu::CompareFunction)>,
@@ -285,7 +288,11 @@ pub struct Draw {
     texture_paths: Vec<String>,
     buckets: Vec<(BucketKey, Bucket)>,
     bucket_indices: FastMap<BucketKey, usize>,
+    /// Per-pass frame constants: main, reflection, refraction and one spare.
     uniform: crate::mem_stats::TrackedGpuBuffer,
+    uniform_stride: u32,
+    /// Ring slot of the most recent frame write, bound by `draw`/`draw_motion`.
+    frame_slot: std::cell::Cell<usize>,
     sampler_repeat: wgpu::Sampler,
     sampler_clamp: wgpu::Sampler,
     /// Stand-in used when an element's texture will not load.
@@ -431,23 +438,16 @@ impl Draw {
             mipmap_filter: wgpu::MipmapFilterMode::Linear,
             ..Default::default()
         });
+        let uniform_stride = crate::model_receiver_gpu::aligned_uniform_stride(
+            std::mem::size_of::<Params>() as u64,
+            u64::from(device.limits().min_uniform_buffer_offset_alignment),
+        );
         let uniform = crate::mem_stats::TrackedGpuBuffer::new(
-            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("GFX effect frame constants"),
-                contents: bytemuck::bytes_of(&Params {
-                    matrix: glam::Mat4::IDENTITY.to_cols_array_2d(),
-                    clip_plane: [0.; 4],
-                    camera: [0.; 4],
-                    light: [0.; 4],
-                    fog_range: [0.; 4],
-                    fog_color: [0.; 4],
-                    water_fog: [0.; 4],
-                    eye: [0.; 4],
-                    mv_matrix: glam::Mat4::IDENTITY.to_cols_array_2d(),
-                    prev_matrix: glam::Mat4::IDENTITY.to_cols_array_2d(),
-                    mv_size: [0.; 4],
-                }),
+                size: uniform_stride * VIEW_SLOTS as u64,
                 usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
             }),
             crate::mem_stats::Category::Other,
         );
@@ -459,8 +459,10 @@ impl Draw {
                     visibility: wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
                     ty: wgpu::BindingType::Buffer {
                         ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
+                        has_dynamic_offset: true,
+                        min_binding_size: wgpu::BufferSize::new(
+                            std::mem::size_of::<Params>() as u64
+                        ),
                     },
                     count: None,
                 },
@@ -598,6 +600,8 @@ impl Draw {
             device_format: format,
             depth,
             binding_layout,
+            uniform_stride: uniform_stride as u32,
+            frame_slot: std::cell::Cell::new(0),
             quad_layout,
             quad_buffer,
             quad_binding,
@@ -699,7 +703,20 @@ impl Draw {
         camera: [f32; 4],
         light: Option<EffectLight>,
     ) -> Result<(), String> {
-        self.write_frame(queue, matrix, clip_plane, camera, light, true)
+        self.update_frame_in_slot(queue, 0, matrix, clip_plane, camera, light)
+    }
+
+    /// Main-view update into an explicit per-pass constant slot.
+    pub fn update_frame_in_slot(
+        &mut self,
+        queue: &wgpu::Queue,
+        slot: usize,
+        matrix: [[f32; 4]; 4],
+        clip_plane: [f32; 4],
+        camera: [f32; 4],
+        light: Option<EffectLight>,
+    ) -> Result<(), String> {
+        self.write_frame(queue, slot, matrix, clip_plane, camera, light, true)
     }
 
     /// Restore the saved main-view frame constants after secondary water views
@@ -719,12 +736,28 @@ impl Draw {
         camera: [f32; 4],
         light: Option<EffectLight>,
     ) -> Result<(), String> {
-        self.write_frame(queue, matrix, clip_plane, camera, light, false)
+        self.update_view_frame_in_slot(queue, 0, matrix, clip_plane, camera, light)
+    }
+
+    /// Secondary-view update into its own constant slot. Deferred frames submit
+    /// main, reflection and refraction together, so a single shared slot would
+    /// let the last pass's matrix/clip overwrite the earlier encoded passes.
+    pub fn update_view_frame_in_slot(
+        &mut self,
+        queue: &wgpu::Queue,
+        slot: usize,
+        matrix: [[f32; 4]; 4],
+        clip_plane: [f32; 4],
+        camera: [f32; 4],
+        light: Option<EffectLight>,
+    ) -> Result<(), String> {
+        self.write_frame(queue, slot, matrix, clip_plane, camera, light, false)
     }
 
     fn write_frame(
         &mut self,
         queue: &wgpu::Queue,
+        slot: usize,
         matrix: [[f32; 4]; 4],
         clip_plane: [f32; 4],
         camera: [f32; 4],
@@ -772,7 +805,13 @@ impl Draw {
             prev_matrix: matrix,
             mv_size: [0.; 4],
         };
-        queue.write_buffer(&self.uniform, 0, bytemuck::bytes_of(&params));
+        let slot = slot % VIEW_SLOTS;
+        self.frame_slot.set(slot);
+        queue.write_buffer(
+            &self.uniform,
+            slot as u64 * u64::from(self.uniform_stride),
+            bytemuck::bytes_of(&params),
+        );
         if remember_motion {
             self.last_params = Some(params);
         }
@@ -804,6 +843,33 @@ impl Draw {
         )
     }
 
+    /// Main-view update into an explicit per-pass constant slot.
+    pub fn update_in_slot(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        slot: usize,
+        quads: &[EffectQuad],
+        matrix: [[f32; 4]; 4],
+        clip_plane: [f32; 4],
+        camera: [f32; 4],
+        light: Option<EffectLight>,
+        read: &mut dyn FnMut(&str) -> Result<Vec<u8>, String>,
+    ) -> Result<(), String> {
+        self.update_with_meshes_in_slot(
+            device,
+            queue,
+            slot,
+            quads,
+            &[],
+            matrix,
+            clip_plane,
+            camera,
+            light,
+            read,
+        )
+    }
+
     /// Refill every group from this frame's quads and shared mesh table. Texture
     /// IDs are resolved to paths at most once, when an ID is first observed.
     pub fn update_with_meshes(
@@ -818,7 +884,27 @@ impl Draw {
         light: Option<EffectLight>,
         read: &mut dyn FnMut(&str) -> Result<Vec<u8>, String>,
     ) -> Result<(), String> {
-        self.update_frame(queue, matrix, clip_plane, camera, light)?;
+        self.update_with_meshes_in_slot(
+            device, queue, 0, quads, meshes, matrix, clip_plane, camera, light, read,
+        )
+    }
+
+    /// Main-view update into an explicit per-pass constant slot.
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_with_meshes_in_slot(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        slot: usize,
+        quads: &[EffectQuad],
+        meshes: &[EffectMesh],
+        matrix: [[f32; 4]; 4],
+        clip_plane: [f32; 4],
+        camera: [f32; 4],
+        light: Option<EffectLight>,
+        read: &mut dyn FnMut(&str) -> Result<Vec<u8>, String>,
+    ) -> Result<(), String> {
+        self.update_frame_in_slot(queue, slot, matrix, clip_plane, camera, light)?;
 
         // No sheets this frame — switched off, none admitted yet, nothing
         // visible — means the previous vector has no successor. Dropping it makes
@@ -1236,6 +1322,8 @@ impl Draw {
         let mut mesh_vb_bound = false;
         // The pipeline layout declares both groups for every entry point, and
         // group 1 (compact quad storage buffer) is invariant across the pass.
+        let slot_offset = self.frame_slot.get() as u32 * self.uniform_stride;
+        let offsets = std::slice::from_ref(&slot_offset);
         pass.set_bind_group(1, &self.quad_binding, &[]);
         for draw in &self.order {
             let Some((_, bucket)) = self.buckets.get(draw.bucket_index) else {
@@ -1248,7 +1336,7 @@ impl Draw {
                 pass.set_pipeline(pipeline);
                 last_pipeline = Some(draw.pipeline_key);
             }
-            pass.set_bind_group(0, &bucket.binding, &[]);
+            pass.set_bind_group(0, &bucket.binding, offsets);
             if draw.pull {
                 pass.draw(0..6, draw.first..draw.first + draw.count);
             } else {
@@ -1274,9 +1362,12 @@ impl Draw {
         };
         let previous = self.prev_motion_vp.unwrap_or(current_vp);
         self.prev_motion_vp = Some(current_vp);
+        let slot = self.frame_slot.get() % VIEW_SLOTS;
+        let slot_offset = slot as u32 * self.uniform_stride;
+        let offsets = std::slice::from_ref(&slot_offset);
         queue.write_buffer(
             &self.uniform,
-            0,
+            slot_offset as u64,
             bytemuck::bytes_of(&Params {
                 mv_matrix: current_vp,
                 prev_matrix: previous,
@@ -1299,7 +1390,7 @@ impl Draw {
                 pass.set_pipeline(pipeline);
                 last = Some(draw.pipeline_key);
             }
-            pass.set_bind_group(0, &bucket.binding, &[]);
+            pass.set_bind_group(0, &bucket.binding, offsets);
             pass.set_bind_group(1, &self.quad_binding, &[]);
             if draw.pull {
                 pass.draw(0..6, draw.first..draw.first + draw.count);
@@ -1325,7 +1416,11 @@ impl Draw {
             entries: &[
                 wgpu::BindGroupEntry {
                     binding: 0,
-                    resource: self.uniform.as_entire_binding(),
+                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                        buffer: &self.uniform,
+                        offset: 0,
+                        size: wgpu::BufferSize::new(std::mem::size_of::<Params>() as u64),
+                    }),
                 },
                 wgpu::BindGroupEntry {
                     binding: 1,

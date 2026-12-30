@@ -113,6 +113,8 @@ pub struct Raywatcher {
     hardware_initializing: bool,
     /// Last first-use GPU setup error, shown in the Raywatcher settings tab.
     gpu_init_error: Option<String>,
+    /// Current background initialization stage, with a coarse user-facing progress estimate.
+    init_progress: Option<(f32, String)>,
     /// Optional note when `PW_UPSCALER_SDK_DIR` lacked `nvngx_dlssd.dll` and fell back to `<exe>/sdk`.
     sdk_fallback_note: Option<String>,
     /// Last runtime NGX DLSS Ray Reconstruction error reported by the GPU runner.
@@ -136,6 +138,7 @@ impl Default for Raywatcher {
             scene_building: false,
             hardware_initializing: false,
             gpu_init_error: None,
+            init_progress: None,
             sdk_fallback_note: None,
             dlss_rr_error: None,
             last: Status::inactive(None),
@@ -218,7 +221,20 @@ impl Raywatcher {
     }
 
     pub fn set_gpu_init_error(&mut self, error: Option<String>) {
+        let has_error = error.is_some();
         self.gpu_init_error = error;
+        if has_error {
+            self.init_progress = None;
+        }
+    }
+
+    /// Update the visible initialization stage. Progress is a phase estimate,
+    /// not a measured percentage; it helps distinguish pipeline, scene and DXR work.
+    pub fn set_init_progress(&mut self, progress: Option<(f32, String)>) {
+        // A completed initialization has no remaining work to display.
+        self.init_progress = progress
+            .filter(|(fraction, _)| *fraction < 1.0)
+            .map(|(fraction, label)| (fraction.clamp(0.0, 1.0), label));
     }
 
     /// Record or clear the runtime DLSS Ray Reconstruction failure diagnostic
@@ -279,6 +295,15 @@ impl Raywatcher {
             RayTracingMode::Hardware if !self.hardware_rays => RayTracingMode::Software,
             other => other,
         }
+    }
+
+    /// Whether a temporal Raywatcher reconstruction provider is actually
+    /// planned for this module's current mode/effect selection. This does not
+    /// change the world render extent; it only informs mip selection.
+    pub fn temporal_reconstruction_active(&self) -> bool {
+        self.effective_mode().enabled()
+            && self.settings.effects.count() > 0
+            && self.settings.reconstruction != RayReconstruction::Off
     }
 
     /// Forget the history (the host calls this on a camera jump).
@@ -782,11 +807,27 @@ impl Raywatcher {
                 "Checking DXR 1.1 hardware support in the background…",
             );
         }
-        if self.hardware_initializing {
-            ui.colored_label(
-                egui::Color32::YELLOW,
-                "Preparing Raywatcher GPU pipelines and hardware acceleration structures in the background…",
+        if self.scene_building {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label("Building the ray-tracing scene from loaded terrain, models and foliage…");
+            });
+        }
+        if let Some((fraction, label)) = &self.init_progress {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label(egui::RichText::new(label).strong());
+            });
+            ui.add(
+                egui::ProgressBar::new(*fraction)
+                    .desired_width(ui.available_width())
+                    .show_percentage(),
             );
+        } else if self.hardware_initializing {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label("Preparing Raywatcher hardware acceleration structures…");
+            });
         }
         if let Some(error) = &self.gpu_init_error {
             ui.colored_label(
@@ -1354,6 +1395,50 @@ mod tests {
 
     fn module() -> Raywatcher {
         Raywatcher::default()
+    }
+
+    #[test]
+    fn completed_raywatcher_initialization_hides_the_progress_bar() {
+        let mut m = module();
+        m.set_init_progress(Some((0.99, "Finishing GPU setup".into())));
+        assert!(m.init_progress.is_some());
+        m.set_init_progress(Some((1.0, "Hardware ray tracing is ready".into())));
+        assert!(m.init_progress.is_none());
+        m.set_init_progress(None);
+        assert!(m.init_progress.is_none());
+    }
+
+    #[test]
+    fn temporal_reconstruction_only_requests_upscaler_mip_bias_when_core_rays_are_active() {
+        let mut m = module();
+        let mut s = m.settings().clone();
+        s.mode = RayTracingMode::Software;
+        s.effects = plan::Effects {
+            shadows: true,
+            ..plan::Effects::NONE
+        };
+        for provider in [
+            RayReconstruction::DlssRayReconstruction,
+            RayReconstruction::FsrRayRegeneration,
+        ] {
+            s.reconstruction = provider;
+            m.set_settings(s.clone());
+            assert!(m.temporal_reconstruction_active());
+        }
+
+        s.reconstruction = RayReconstruction::Off;
+        m.set_settings(s.clone());
+        assert!(!m.temporal_reconstruction_active());
+
+        s.reconstruction = RayReconstruction::DlssRayReconstruction;
+        s.mode = RayTracingMode::Off;
+        m.set_settings(s.clone());
+        assert!(!m.temporal_reconstruction_active());
+
+        s.mode = RayTracingMode::Software;
+        s.effects = plan::Effects::NONE;
+        m.set_settings(s);
+        assert!(!m.temporal_reconstruction_active());
     }
 
     #[test]

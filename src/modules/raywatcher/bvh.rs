@@ -435,21 +435,77 @@ impl SceneGeometry {
             return Some(geometry);
         }
         let n = geometry.triangles.len();
-        let mut tri_bounds = Vec::with_capacity(n);
-        let mut centroids = Vec::with_capacity(n);
-        for (i, tri) in geometry.triangles.iter().enumerate() {
-            if i & 0x3ff == 0 && is_cancelled(cancel) {
-                return None;
+        let mut tri_bounds = vec![(Vec3::ZERO, Vec3::ZERO); n];
+        let mut centroids = vec![Vec3::ZERO; n];
+
+        // Bounds/centroid preparation is a purely independent per-triangle
+        // pass. For large resident sets, split the pre-sized output arrays into
+        // disjoint slices and fill them on four workers. This avoids serializing
+        // the first O(n) pass before the already-parallel subtree build, while
+        // avoiding per-worker result vectors and their later concatenation.
+        if n >= 16_384 {
+            const WORKERS: usize = 4;
+            let chunk_size = n.div_ceil(WORKERS);
+            let mut bounds_chunks = tri_bounds.chunks_mut(chunk_size);
+            let mut centroid_chunks = centroids.chunks_mut(chunk_size);
+            let mut triangle_chunks = geometry.triangles.chunks(chunk_size);
+            std::thread::scope(|scope| {
+                // ScopedJoinHandle borrows this scope, so its collection must
+                // live inside the scope closure rather than outside it.
+                let mut handles = Vec::with_capacity(WORKERS);
+                while let (Some(bounds_out), Some(centroids_out), Some(triangles_in)) = (
+                    bounds_chunks.next(),
+                    centroid_chunks.next(),
+                    triangle_chunks.next(),
+                ) {
+                    handles.push(scope.spawn(move || {
+                        let mut local_bounds = Bounds::EMPTY;
+                        for (i, ((tri, bounds_out), centroid_out)) in triangles_in
+                            .iter()
+                            .zip(bounds_out.iter_mut())
+                            .zip(centroids_out.iter_mut())
+                            .enumerate()
+                        {
+                            if i & 0x3ff == 0 && is_cancelled(cancel) {
+                                return None;
+                            }
+                            let a = Vec3::new(tri.a[0], tri.a[1], tri.a[2]);
+                            let b = Vec3::new(tri.b[0], tri.b[1], tri.b[2]);
+                            let c = Vec3::new(tri.c[0], tri.c[1], tri.c[2]);
+                            let min = a.min(b).min(c);
+                            let max = a.max(b).max(c);
+                            local_bounds.extend(min);
+                            local_bounds.extend(max);
+                            *bounds_out = (min, max);
+                            *centroid_out = (a + b + c) * (1.0 / 3.0);
+                        }
+                        Some(local_bounds)
+                    }));
+                }
+                for handle in handles {
+                    let joined = handle.join().expect("BVH bounds worker panicked");
+                    let Some(worker_bounds) = joined else {
+                        return None;
+                    };
+                    geometry.bounds.union(&worker_bounds);
+                }
+                Some(())
+            })?;
+        } else {
+            for (i, tri) in geometry.triangles.iter().enumerate() {
+                if i & 0x3ff == 0 && is_cancelled(cancel) {
+                    return None;
+                }
+                let a = Vec3::new(tri.a[0], tri.a[1], tri.a[2]);
+                let b = Vec3::new(tri.b[0], tri.b[1], tri.b[2]);
+                let c = Vec3::new(tri.c[0], tri.c[1], tri.c[2]);
+                let min = a.min(b).min(c);
+                let max = a.max(b).max(c);
+                geometry.bounds.extend(min);
+                geometry.bounds.extend(max);
+                tri_bounds[i] = (min, max);
+                centroids[i] = (a + b + c) * (1.0 / 3.0);
             }
-            let a = Vec3::new(tri.a[0], tri.a[1], tri.a[2]);
-            let b = Vec3::new(tri.b[0], tri.b[1], tri.b[2]);
-            let c = Vec3::new(tri.c[0], tri.c[1], tri.c[2]);
-            let min = a.min(b).min(c);
-            let max = a.max(b).max(c);
-            geometry.bounds.extend(min);
-            geometry.bounds.extend(max);
-            tri_bounds.push((min, max));
-            centroids.push((a + b + c) * (1.0 / 3.0));
         }
         let mut index: Vec<u32> = (0..n as u32).collect();
         // Opt #26: Parallel four-way top-level BVH build for large scenes.
@@ -461,35 +517,52 @@ impl SceneGeometry {
         // The resulting node layout is still the same binary BVH used by WGSL.
         if n > 4096 {
             let root_bounds = geometry.bounds;
-            let root_mid = partition_sah(&tri_bounds, &centroids, &mut index, root_bounds, cancel)?;
-            let (left_half, right_half) = index.split_at_mut(root_mid);
+            // The SAH partitioner returns exact child bounds while it
+            // classifies/swaps indices. This avoids rescanning the complete
+            // index ranges just to recover bounds for the next top-level split.
+            let root_split =
+                partition_sah(&tri_bounds, &centroids, &mut index, root_bounds, cancel)?;
+            let (left_half, right_half) = index.split_at_mut(root_split.mid);
 
-            let left_half_bounds = bounds_for_partition(&tri_bounds, left_half, cancel)?;
-            let right_half_bounds = bounds_for_partition(&tri_bounds, right_half, cancel)?;
-            let left_mid =
-                partition_sah(&tri_bounds, &centroids, left_half, left_half_bounds, cancel)?;
-            let right_mid = partition_sah(
-                &tri_bounds,
-                &centroids,
-                right_half,
-                right_half_bounds,
-                cancel,
-            )?;
-            let (a_idx, b_idx) = left_half.split_at_mut(left_mid);
-            let (c_idx, d_idx) = right_half.split_at_mut(right_mid);
+            // These partitions mutate disjoint halves of the index array and
+            // only read the shared bounds/centroid tables. Run them concurrently
+            // before launching the four subtree builders below.
+            let (left_split, right_split) = std::thread::scope(|scope| {
+                let tb = &tri_bounds;
+                let ct = &centroids;
+                // Borrow the slice for the worker rather than moving the
+                // mutable slice reference; after join, the parent scope still
+                // needs both halves to split them into the four subtrees.
+                let left_handle = scope.spawn(|| {
+                    partition_sah(tb, ct, &mut *left_half, root_split.left_bounds, cancel)
+                });
+                let right_result =
+                    partition_sah(tb, ct, right_half, root_split.right_bounds, cancel);
+                (
+                    left_handle.join().expect("BVH left SAH partition panicked"),
+                    right_result,
+                )
+            });
+            let left_split = left_split?;
+            let right_split = right_split?;
+            let (a_idx, b_idx) = left_half.split_at_mut(left_split.mid);
+            let (c_idx, d_idx) = right_half.split_at_mut(right_split.mid);
 
-            let a_bounds = bounds_for_partition(&tri_bounds, a_idx, cancel)?;
-            let b_bounds = bounds_for_partition(&tri_bounds, b_idx, cancel)?;
-            let c_bounds = bounds_for_partition(&tri_bounds, c_idx, cancel)?;
-            let d_bounds = bounds_for_partition(&tri_bounds, d_idx, cancel)?;
+            let a_bounds = left_split.left_bounds;
+            let b_bounds = left_split.right_bounds;
+            let c_bounds = right_split.left_bounds;
+            let d_bounds = right_split.right_bounds;
 
             let (a_state, b_state, c_state, d_state) = std::thread::scope(|scope| {
                 let tb = &tri_bounds;
                 let ct = &centroids;
-                let a_handle = scope.spawn(move || build_parallel_partition(tb, ct, cancel, a_idx));
-                let b_handle = scope.spawn(move || build_parallel_partition(tb, ct, cancel, b_idx));
-                let c_handle = scope.spawn(move || build_parallel_partition(tb, ct, cancel, c_idx));
-                let d_state = build_parallel_partition(tb, ct, cancel, d_idx);
+                let a_handle =
+                    scope.spawn(move || build_parallel_partition(tb, ct, cancel, a_idx, a_bounds));
+                let b_handle =
+                    scope.spawn(move || build_parallel_partition(tb, ct, cancel, b_idx, b_bounds));
+                let c_handle =
+                    scope.spawn(move || build_parallel_partition(tb, ct, cancel, c_idx, c_bounds));
+                let d_state = build_parallel_partition(tb, ct, cancel, d_idx, d_bounds);
                 (
                     a_handle.join().expect("BVH worker A panicked"),
                     b_handle.join().expect("BVH worker B panicked"),
@@ -625,7 +698,7 @@ impl SceneGeometry {
             depth: 0,
             widest: 0,
         };
-        state.build_node(&mut index, 0)?;
+        state.build_node(&mut index, 0, geometry.bounds)?;
         geometry.nodes = state.nodes;
         geometry.order = state.order;
         geometry.depth = state.depth;
@@ -842,25 +915,11 @@ impl<'a> BuildState<'a> {
     /// `partition` is `&mut [u32]` of triangle indices this subtree owns; the
     /// node is appended first and then its children are appended in order, so
     /// "left child = node + 1" holds.
-    fn build_node(&mut self, partition: &mut [u32], depth: u32) -> Option<u32> {
+    fn build_node(&mut self, partition: &mut [u32], depth: u32, bounds: Bounds) -> Option<u32> {
         if is_cancelled(self.cancel) {
             return None;
         }
         let node_index = self.nodes.len() as u32;
-        let mut bmin = Vec3::splat(f32::INFINITY);
-        let mut bmax = Vec3::splat(f32::NEG_INFINITY);
-        for (i, &tri_index) in partition.iter().enumerate() {
-            if i & 0x3ff == 0 && is_cancelled(self.cancel) {
-                return None;
-            }
-            let (lo, hi) = self.tri_bounds[tri_index as usize];
-            bmin = bmin.min(lo);
-            bmax = bmax.max(hi);
-        }
-        let bounds = Bounds {
-            min: bmin,
-            max: bmax,
-        };
         self.depth = self.depth.max(depth);
         // Placeholder; the leaf branch fills it in and the interior branch
         // rewrites it once the right child's index is known.
@@ -889,14 +948,15 @@ impl<'a> BuildState<'a> {
             return Some(node_index);
         }
         // Opt #27: Fast 8-bin Surface Area Heuristic (SAH) split for partitions > 64 tris.
-        let mid = if partition.len() > 64 {
-            partition_sah(
+        let (mid, left_bounds, right_bounds) = if partition.len() > 64 {
+            let split = partition_sah(
                 self.tri_bounds,
                 self.centroids,
                 partition,
                 bounds,
                 self.cancel,
-            )?
+            )?;
+            (split.mid, split.left_bounds, split.right_bounds)
         } else {
             let mut axis = 0usize;
             let mut best = f32::NEG_INFINITY;
@@ -907,20 +967,38 @@ impl<'a> BuildState<'a> {
                     axis = a;
                 }
             }
-            let m = partition.len() / 2;
-            partition.select_nth_unstable_by(m, |&l, &r| {
+            let mid = partition.len() / 2;
+            partition.select_nth_unstable_by(mid, |&l, &r| {
                 let lc = self.centroids[l as usize][axis];
                 let rc = self.centroids[r as usize][axis];
                 lc.partial_cmp(&rc).unwrap_or(std::cmp::Ordering::Equal)
             });
-            m
+            // The median split needs exact child bounds too. Accumulate them
+            // once here and pass them down instead of rescanning each child
+            // when its node is entered.
+            let mut left_bounds = Bounds::EMPTY;
+            let mut right_bounds = Bounds::EMPTY;
+            for (i, &tri_index) in partition.iter().enumerate() {
+                if i & 0x3ff == 0 && is_cancelled(self.cancel) {
+                    return None;
+                }
+                let (lo, hi) = self.tri_bounds[tri_index as usize];
+                let child = if i < mid {
+                    &mut left_bounds
+                } else {
+                    &mut right_bounds
+                };
+                child.extend(lo);
+                child.extend(hi);
+            }
+            (mid, left_bounds, right_bounds)
         };
         if is_cancelled(self.cancel) {
             return None;
         }
         let (left, right) = partition.split_at_mut(mid);
-        self.build_node(left, depth + 1)?;
-        let right_child = self.build_node(right, depth + 1)?;
+        self.build_node(left, depth + 1, left_bounds)?;
+        let right_child = self.build_node(right, depth + 1, right_bounds)?;
         self.nodes[node_index as usize] = BvhNode {
             min: [
                 bounds.min.x,
@@ -941,6 +1019,7 @@ fn build_parallel_partition<'a>(
     centroids: &'a [Vec3],
     cancel: Option<&'a AtomicBool>,
     partition: &mut [u32],
+    bounds: Bounds,
 ) -> Option<BuildState<'a>> {
     let mut state = BuildState {
         tri_bounds,
@@ -951,26 +1030,7 @@ fn build_parallel_partition<'a>(
         depth: 0,
         widest: 0,
     };
-    state.build_node(partition, 2).map(|_| state)
-}
-
-/// Compute the exact bounds of an indexed triangle partition while preserving
-/// cancellation responsiveness during large parallel BVH builds.
-fn bounds_for_partition(
-    tri_bounds: &[(Vec3, Vec3)],
-    partition: &[u32],
-    cancel: Option<&AtomicBool>,
-) -> Option<Bounds> {
-    let mut bounds = Bounds::EMPTY;
-    for (i, &triangle) in partition.iter().enumerate() {
-        if i & 0x3ff == 0 && is_cancelled(cancel) {
-            return None;
-        }
-        let (min, max) = tri_bounds[triangle as usize];
-        bounds.extend(min);
-        bounds.extend(max);
-    }
-    Some(bounds)
+    state.build_node(partition, 2, bounds).map(|_| state)
 }
 
 /// Append an independently-built subtree and rebase its node and leaf-order
@@ -978,12 +1038,15 @@ fn bounds_for_partition(
 fn append_parallel_subtree(
     nodes: &mut Vec<BvhNode>,
     order: &mut Vec<u32>,
-    state: BuildState<'_>,
+    mut state: BuildState<'_>,
     node_base: u32,
     order_base: u32,
     cancel: Option<&AtomicBool>,
 ) -> Option<()> {
-    for (i, mut node) in state.nodes.into_iter().enumerate() {
+    // Rebase indices while the subtree still owns its allocation, then move
+    // the complete buffers into the final arrays. Vec::append transfers the
+    // initialized range in bulk instead of pushing every element separately.
+    for (i, node) in state.nodes.iter_mut().enumerate() {
         if i & 0x3ff == 0 && is_cancelled(cancel) {
             return None;
         }
@@ -992,12 +1055,12 @@ fn append_parallel_subtree(
         } else {
             node.max[3] += node_base as f32;
         }
-        nodes.push(node);
     }
     if is_cancelled(cancel) {
         return None;
     }
-    order.extend(state.order);
+    nodes.append(&mut state.nodes);
+    order.append(&mut state.order);
     Some(())
 }
 
@@ -1006,13 +1069,20 @@ fn is_cancelled(cancel: Option<&AtomicBool>) -> bool {
 }
 
 /// Opt #28: 16-bin Surface Area Heuristic (SAH) partitioner for finer split placement.
+#[derive(Clone, Copy, Debug)]
+struct PartitionResult {
+    mid: usize,
+    left_bounds: Bounds,
+    right_bounds: Bounds,
+}
+
 fn partition_sah(
     tri_bounds: &[(Vec3, Vec3)],
     centroids: &[Vec3],
     partition: &mut [u32],
     bounds: Bounds,
     cancel: Option<&AtomicBool>,
-) -> Option<usize> {
+) -> Option<PartitionResult> {
     if is_cancelled(cancel) {
         return None;
     }
@@ -1022,31 +1092,52 @@ fn partition_sah(
     let mut best_split = 0usize;
     let mut best_cost = f32::INFINITY;
 
+    // Accumulate all three axes while each triangle's bounds/centroid are hot.
+    // The previous axis-outer loop walked the same partition three times at
+    // every SAH node. Per-axis bin insertion order is unchanged, so the SAH
+    // costs and split choice remain identical.
+    let mut bin_min = [[Vec3::splat(f32::INFINITY); BINS]; 3];
+    let mut bin_max = [[Vec3::splat(f32::NEG_INFINITY); BINS]; 3];
+    let mut bin_cnt = [[0u32; BINS]; 3];
+    let mut active_axis = [false; 3];
+    let mut inv_len = [0.0f32; 3];
+    let mut min_axis = [0.0f32; 3];
     for axis in 0..3 {
+        let len = ext[axis];
+        if len > 1e-5 {
+            active_axis[axis] = true;
+            inv_len[axis] = BINS as f32 / len;
+            min_axis[axis] = bounds.min[axis];
+        }
+    }
+
+    for (i, &tri_index) in partition.iter().enumerate() {
+        if i & 0x3ff == 0 && is_cancelled(cancel) {
+            return None;
+        }
+        let (lo, hi) = tri_bounds[tri_index as usize];
+        let centroid = centroids[tri_index as usize];
+        for axis in 0..3 {
+            if !active_axis[axis] {
+                continue;
+            }
+            let bin = (((centroid[axis] - min_axis[axis]) * inv_len[axis]) as usize).min(BINS - 1);
+            bin_min[axis][bin] = bin_min[axis][bin].min(lo);
+            bin_max[axis][bin] = bin_max[axis][bin].max(hi);
+            bin_cnt[axis][bin] += 1;
+        }
+    }
+
+    for axis in 0..3 {
+        if !active_axis[axis] {
+            continue;
+        }
         if is_cancelled(cancel) {
             return None;
         }
-        let len = ext[axis];
-        if len <= 1e-5 {
-            continue;
-        }
-        let inv_len = (BINS as f32) / len;
-        let min_a = bounds.min[axis];
-        let mut bin_min = [Vec3::splat(f32::INFINITY); BINS];
-        let mut bin_max = [Vec3::splat(f32::NEG_INFINITY); BINS];
-        let mut bin_cnt = [0u32; BINS];
-
-        for (i, &tri_index) in partition.iter().enumerate() {
-            if i & 0x3ff == 0 && is_cancelled(cancel) {
-                return None;
-            }
-            let c = centroids[tri_index as usize][axis];
-            let b = (((c - min_a) * inv_len) as usize).min(BINS - 1);
-            let (lo, hi) = tri_bounds[tri_index as usize];
-            bin_min[b] = bin_min[b].min(lo);
-            bin_max[b] = bin_max[b].max(hi);
-            bin_cnt[b] += 1;
-        }
+        let axis_min = &bin_min[axis];
+        let axis_max = &bin_max[axis];
+        let axis_count = &bin_cnt[axis];
 
         let mut left_area = [0.0f32; BINS - 1];
         let mut left_cnt = [0u32; BINS - 1];
@@ -1054,10 +1145,10 @@ fn partition_sah(
         let mut cur_max = Vec3::splat(f32::NEG_INFINITY);
         let mut cur_cnt = 0u32;
         for i in 0..(BINS - 1) {
-            if bin_cnt[i] > 0 {
-                cur_min = cur_min.min(bin_min[i]);
-                cur_max = cur_max.max(bin_max[i]);
-                cur_cnt += bin_cnt[i];
+            if axis_count[i] > 0 {
+                cur_min = cur_min.min(axis_min[i]);
+                cur_max = cur_max.max(axis_max[i]);
+                cur_cnt += axis_count[i];
             }
             left_cnt[i] = cur_cnt;
             let d = (cur_max - cur_min).max(Vec3::ZERO);
@@ -1068,10 +1159,10 @@ fn partition_sah(
         cur_max = Vec3::splat(f32::NEG_INFINITY);
         cur_cnt = 0;
         for i in (1..BINS).rev() {
-            if bin_cnt[i] > 0 {
-                cur_min = cur_min.min(bin_min[i]);
-                cur_max = cur_max.max(bin_max[i]);
-                cur_cnt += bin_cnt[i];
+            if axis_count[i] > 0 {
+                cur_min = cur_min.min(axis_min[i]);
+                cur_max = cur_max.max(axis_max[i]);
+                cur_cnt += axis_count[i];
             }
             let lc = left_cnt[i - 1];
             if lc == 0 || cur_cnt == 0 {
@@ -1092,19 +1183,36 @@ fn partition_sah(
         let split_pos = bounds.min[best_axis] + ext[best_axis] * (best_split as f32 / BINS as f32);
         let mut l = 0usize;
         let mut r = partition.len();
+        let mut actual_left = Bounds::EMPTY;
+        let mut actual_right = Bounds::EMPTY;
         while l < r {
             if l & 0x3ff == 0 && is_cancelled(cancel) {
                 return None;
             }
-            if centroids[partition[l] as usize][best_axis] < split_pos {
+            let tri_index = partition[l];
+            if centroids[tri_index as usize][best_axis] < split_pos {
+                let (lo, hi) = tri_bounds[tri_index as usize];
+                actual_left.extend(lo);
+                actual_left.extend(hi);
                 l += 1;
             } else {
+                // This triangle is definitively on the right. Accumulate its
+                // bounds now rather than rescanning the completed right slice.
+                // The item swapped in from the tail is classified on a later
+                // iteration, so every triangle contributes exactly once.
+                let (lo, hi) = tri_bounds[tri_index as usize];
+                actual_right.extend(lo);
+                actual_right.extend(hi);
                 r -= 1;
                 partition.swap(l, r);
             }
         }
         if l > 0 && l < partition.len() {
-            return Some(l);
+            return Some(PartitionResult {
+                mid: l,
+                left_bounds: actual_left,
+                right_bounds: actual_right,
+            });
         }
     }
 
@@ -1125,10 +1233,29 @@ fn partition_sah(
         let rc = centroids[r as usize][axis];
         lc.partial_cmp(&rc).unwrap_or(std::cmp::Ordering::Equal)
     });
+    let mut left_bounds = Bounds::EMPTY;
+    let mut right_bounds = Bounds::EMPTY;
+    for (i, &tri_index) in partition.iter().enumerate() {
+        if i & 0x3ff == 0 && is_cancelled(cancel) {
+            return None;
+        }
+        let (lo, hi) = tri_bounds[tri_index as usize];
+        if i < mid {
+            left_bounds.extend(lo);
+            left_bounds.extend(hi);
+        } else {
+            right_bounds.extend(lo);
+            right_bounds.extend(hi);
+        }
+    }
     if is_cancelled(cancel) {
         None
     } else {
-        Some(mid)
+        Some(PartitionResult {
+            mid,
+            left_bounds,
+            right_bounds,
+        })
     }
 }
 
@@ -1201,6 +1328,46 @@ pub fn triangle_normal(tri: &RayTriangle) -> Vec3 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn sah_partition_returns_conservative_bounds_for_its_exact_sides() {
+        use super::*;
+
+        let mut tri_bounds = Vec::new();
+        let mut centroids = Vec::new();
+        for i in 0..257u32 {
+            let x = ((i * 37) % 257) as f32 * 0.37 - 40.0;
+            let y = ((i * 71) % 113) as f32 * 0.19 - 8.0;
+            let z = ((i * 97) % 191) as f32 * 0.23 - 20.0;
+            let lo = Vec3::new(x - 0.3, y - 0.2, z - 0.1);
+            let hi = Vec3::new(x + 0.4, y + 0.5, z + 0.6);
+            tri_bounds.push((lo, hi));
+            centroids.push((lo + hi) * 0.5);
+        }
+        let mut bounds = Bounds::EMPTY;
+        for &(lo, hi) in &tri_bounds {
+            bounds.extend(lo);
+            bounds.extend(hi);
+        }
+        let mut indices: Vec<u32> = (0..tri_bounds.len() as u32).collect();
+        let split =
+            partition_sah(&tri_bounds, &centroids, &mut indices, bounds, None).expect("partition");
+        assert!(split.mid > 0 && split.mid < indices.len());
+
+        for (side, range, child_bounds) in [
+            (0, &indices[..split.mid], split.left_bounds),
+            (1, &indices[split.mid..], split.right_bounds),
+        ] {
+            assert!(!range.is_empty(), "side {side} must contain triangles");
+            for &index in range {
+                let (lo, hi) = tri_bounds[index as usize];
+                for axis in 0..3 {
+                    assert!(lo[axis] >= child_bounds.min[axis] - 1e-5);
+                    assert!(hi[axis] <= child_bounds.max[axis] + 1e-5);
+                }
+            }
+        }
+    }
+
     use super::*;
 
     /// A deterministic scatter of triangles plus one big quad: an easy way to

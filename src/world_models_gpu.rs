@@ -1896,6 +1896,10 @@ pub struct World {
     /// The animated half of the world's effects. Created on the first update that
     /// needs it, because `with_reader` has no queue to build a draw object with.
     effects: Option<gfx_effect_gpu::Draw>,
+    /// Constant ring slot of the view pass currently being recorded. Updated by
+    /// `update_pass_gpu` before the matching `draw`, so each deferred pass binds
+    /// its own effect frame constants.
+    effect_view_slot: usize,
     /// The one-line effect trace has been printed for this world.
     effect_trace_printed: bool,
     /// Every `.gfx` member of the attached archive, grouped by its authored name
@@ -2193,6 +2197,7 @@ impl World {
             attenuation_key: None,
             attenuation_settled: false,
             effects: None,
+            effect_view_slot: 0,
             effect_trace_printed: false,
             catalog: crate::gfx_catalog::Catalog::default(),
             catalog_spawns: 0,
@@ -2976,7 +2981,7 @@ impl World {
         advance: bool,
     ) {
         self.update_pass_inner(
-            device, queue, frame, center, lights, night, delta_ms, advance, None,
+            device, queue, frame, center, lights, night, delta_ms, advance, None, 0,
         );
     }
 
@@ -2993,6 +2998,7 @@ impl World {
         night: f32,
         delta_ms: u32,
         advance: bool,
+        view_slot: usize,
     ) -> UpdatePassTiming {
         self.update_pass_inner(
             device,
@@ -3004,6 +3010,7 @@ impl World {
             delta_ms,
             advance,
             Some(encoder),
+            view_slot,
         )
     }
 
@@ -3018,8 +3025,10 @@ impl World {
         delta_ms: u32,
         advance: bool,
         encoder: Option<&mut wgpu::CommandEncoder>,
+        view_slot: usize,
     ) -> UpdatePassTiming {
         let mut timing = UpdatePassTiming::default();
+        self.effect_view_slot = view_slot;
         if advance {
             // Determine attachment work once; a hook-free world can skip both
             // the extra pose-culling scan and the attachment-resolution walk.
@@ -3037,7 +3046,8 @@ impl World {
             self.apply_activation(night, delta_ms, center);
             self.owners.update(delta_ms, &mut self.publications);
             let inverse_matrix = glam::Mat4::from_cols_array_2d(&frame.matrix).inverse();
-            let effect_timing = self.update_effects(device, queue, frame, inverse_matrix, delta_ms);
+            let effect_timing =
+                self.update_effects(device, queue, frame, inverse_matrix, delta_ms, view_slot);
             timing.effect_simulation_ms = effect_timing.simulation_ms;
             timing.effect_upload_ms = effect_timing.upload_ms;
             timing.effect_owners_advanced = effect_timing.owners_advanced;
@@ -3048,7 +3058,7 @@ impl World {
         } else {
             // Reflection/refraction reuse the current effect geometry and clocks,
             // but must bind this view's matrix, clip and water-absorption state.
-            self.update_effect_frame(queue, frame);
+            self.update_effect_frame(queue, frame, view_slot);
         }
         let model_draw_started = std::time::Instant::now();
         self.draw_models(device, queue, frame, night, advance, encoder, &mut timing);
@@ -3110,6 +3120,7 @@ impl World {
         frame: Frame,
         inverse_matrix: glam::Mat4,
         delta_ms: u32,
+        view_slot: usize,
     ) -> EffectUpdateTiming {
         if !self.owners.effects_enabled() {
             return EffectUpdateTiming::default();
@@ -3274,9 +3285,10 @@ impl World {
             directional_specular: frame.directional_specular,
             eye_direction: frame.eye_direction,
         };
-        if let Err(error) = draw.update_with_meshes(
+        if let Err(error) = draw.update_with_meshes_in_slot(
             device,
             queue,
+            view_slot,
             quads,
             meshes,
             frame.matrix,
@@ -3301,7 +3313,7 @@ impl World {
 
     /// Update only the current view's constants for already-advanced effects.
     /// Secondary views never tick particles or rebuild their world-space geometry.
-    fn update_effect_frame(&mut self, queue: &wgpu::Queue, frame: Frame) {
+    fn update_effect_frame(&mut self, queue: &wgpu::Queue, frame: Frame, view_slot: usize) {
         let Some(draw) = self.effects.as_mut() else {
             return;
         };
@@ -3314,8 +3326,9 @@ impl World {
             directional_specular: frame.directional_specular,
             eye_direction: frame.eye_direction,
         };
-        if let Err(error) = draw.update_view_frame(
+        if let Err(error) = draw.update_view_frame_in_slot(
             queue,
+            view_slot,
             frame.matrix,
             frame.clip_plane,
             [

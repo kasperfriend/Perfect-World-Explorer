@@ -743,6 +743,9 @@ impl WeatherGpu {
         // would be built against the pre-cut camera, and the motion-vector pass is
         // being told to forget exactly that history this frame.
         reset_history: bool,
+        // Restrict the colour pass to the region a water view reads; `None`
+        // draws the whole target as before.
+        scissor: Option<[u32; 4]>,
     ) {
         if !selection.rain && !selection.snow {
             // Nothing was drawn, so the cached previous frame would be older than
@@ -829,6 +832,9 @@ impl WeatherGpu {
             occlusion_query_set: None,
             multiview_mask: None,
         });
+        if let Some([x, y, w, h]) = scissor {
+            pass.set_scissor_rect(x, y, w, h);
+        }
         pass.set_pipeline(&self.pipeline);
         pass.set_bind_group(0, &self.bind_ring[slot], &[]);
         pass.draw(0..6, 0..480);

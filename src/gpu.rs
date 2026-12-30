@@ -90,6 +90,137 @@ type EffectLightCluster = (
     u32,
 );
 
+/// Add one quad/decal/mesh sample to the clustered effect-light grid.
+#[allow(clippy::too_many_arguments)]
+fn add_effect_light_sample(
+    camera_pos: glam::Vec3,
+    max_eff_d_sq: f32,
+    grid: &mut ahash::AHashMap<(i32, i32, i32), EffectLightCluster>,
+    center: glam::Vec3,
+    extent: f32,
+    vert_rgba: [f32; 4],
+    tex_rgb: glam::Vec3,
+    mat_emissive: glam::Vec3,
+    is_mesh: bool,
+    is_additive: bool,
+) {
+    if !center.is_finite() {
+        return;
+    }
+    if center.distance_squared(camera_pos) > max_eff_d_sq {
+        return;
+    }
+    let a = if is_mesh {
+        vert_rgba[3].clamp(0.45, 1.0)
+    } else {
+        vert_rgba[3].clamp(0.0, 1.0)
+    };
+    if !is_mesh && a < (if is_additive { 0.02 } else { 0.03 }) {
+        return;
+    }
+    let v_rgb = glam::Vec3::new(
+        vert_rgba[0].max(0.0),
+        vert_rgba[1].max(0.0),
+        vert_rgba[2].max(0.0),
+    );
+    let mut col = v_rgb * tex_rgb * a.max(0.35) + mat_emissive * tex_rgb;
+    if is_mesh && col.x.max(col.y).max(col.z) < 0.05 {
+        col += tex_rgb * 0.55;
+    }
+    let peak = col.x.max(col.y).max(col.z);
+    let min_peak = if is_additive || is_mesh { 0.015 } else { 0.025 };
+    if peak < min_peak {
+        return;
+    }
+    if !is_additive {
+        col *= 0.85;
+    }
+    let lum = peak;
+    let radius = (extent * 4.2).clamp(18.0, 60.0);
+    let cell = (
+        (center.x / 8.0).floor() as i32,
+        (center.y / 8.0).floor() as i32,
+        (center.z / 8.0).floor() as i32,
+    );
+    let entry = grid.entry(cell).or_insert((
+        glam::Vec3::ZERO,
+        glam::Vec3::splat(f32::INFINITY),
+        glam::Vec3::splat(f32::NEG_INFINITY),
+        glam::Vec3::ZERO,
+        0.0,
+        0.0,
+        0.0,
+        0,
+    ));
+    let w_col = lum * extent.sqrt();
+    entry.0 += center;
+    entry.1 = entry.1.min(center);
+    entry.2 = entry.2.max(center);
+    entry.3 += col * w_col;
+    entry.4 += w_col;
+    entry.5 = entry.5.max(radius);
+    entry.6 = entry.6.max(lum);
+    entry.7 += 1;
+}
+
+/// Rasterises moving actors' world-space triangles into the shared object-motion
+/// attachments so temporal upscalers and Raywatcher stop ghosting them.
+const ACTOR_MOTION_SHADER: &str = r#"
+struct ActorMotionParams {
+    cur_vp: mat4x4<f32>,
+    prev_vp: mat4x4<f32>,
+    mv_size: vec4<f32>,
+};
+@group(0) @binding(0) var<uniform> p: ActorMotionParams;
+struct In {
+    @location(0) cur: vec3<f32>,
+    @location(1) prev: vec3<f32>,
+};
+struct Out {
+    @builtin(position) pos: vec4<f32>,
+    @location(0) motion: vec2<f32>,
+    @location(1) coverage: f32,
+};
+@vertex fn vs(v: In) -> Out {
+    let cur = p.cur_vp * vec4<f32>(v.cur, 1.0);
+    let prev = p.prev_vp * vec4<f32>(v.prev, 1.0);
+    let cur_ndc = cur.xy / max(cur.w, 1e-5);
+    let prev_ndc = prev.xy / max(prev.w, 1e-5);
+    var o: Out;
+    o.pos = cur;
+    o.motion = (prev_ndc - cur_ndc) * vec2<f32>(0.5 * p.mv_size.x, -0.5 * p.mv_size.y);
+    o.coverage = 1.0;
+    return o;
+}
+struct FOut {
+    @location(0) motion: vec2<f32>,
+    @location(1) coverage: f32,
+};
+@fragment fn fs(i: Out) -> FOut {
+    var o: FOut;
+    o.motion = i.motion;
+    o.coverage = i.coverage;
+    return o;
+}
+"#;
+
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct ActorMotionParams {
+    cur_vp: [[f32; 4]; 4],
+    prev_vp: [[f32; 4]; 4],
+    mv_size: [f32; 4],
+}
+
+struct ActorMotionGpu {
+    pipeline: wgpu::RenderPipeline,
+    bind: wgpu::BindGroup,
+    uniform: wgpu::Buffer,
+    vertex: Option<wgpu::Buffer>,
+    vertex_capacity: usize,
+    prev_vp: Option<[[f32; 4]; 4]>,
+}
+
 #[derive(Clone, Copy)]
 struct FrameSnapshot {
     elapsed: f32,
@@ -396,7 +527,6 @@ fn scissor_frustum(matrix: Mat4, ndc_rect: [f32; 4]) -> [[f32; 4]; 6] {
     )
 }
 
-#[allow(dead_code)]
 fn scale_water_scissor(
     scissor: Option<[u32; 4]>,
     source: (u32, u32),
@@ -419,7 +549,6 @@ fn scale_water_scissor(
     Some([x0 as u32, y0 as u32, (x1 - x0) as u32, (y1 - y0) as u32])
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 fn water_view_scissor(
     matrix: Mat4,
     w: u32,
@@ -465,6 +594,46 @@ fn water_view_scissor(
         return None;
     }
     Some([px0 as u32, py0 as u32, rw.max(1), rh.max(1)])
+}
+
+/// One scissor for every water view pass of the frame: the union of the
+/// rectangles of all visible non-simple water planes. The reflection and
+/// refraction targets are shared by every plane; a per-plane scissor left the
+/// rest of the target holding the last pass's clear colour for the other
+/// plane's surface to sample (the blue-edge overlap that disabled scissoring).
+/// Unioning keeps every pass covering every texel any surface can read, exactly
+/// as the full-target clears did, and is still a large fill-rate saving when
+/// the visible water covers only part of the view.
+fn water_view_scissor_union(
+    matrix: Mat4,
+    w: u32,
+    h: u32,
+    batches: &[WaterBatch],
+    margin: f32,
+) -> Option<[u32; 4]> {
+    const COVER_LIMIT: f32 = 0.75;
+    let mut union: Option<[u32; 4]> = None;
+    for batch in batches.iter().filter(|batch| !batch.simple) {
+        // Any plane that cannot be scissored (runs past the eye, fills most of
+        // the view, is tiny or off screen) keeps the whole-target behaviour.
+        let rect = water_view_scissor(matrix, w, h, batch.bounds, batch.height, margin)?;
+        union = Some(match union {
+            None => rect,
+            Some(u) => {
+                let x0 = u[0].min(rect[0]);
+                let y0 = u[1].min(rect[1]);
+                let x1 = (u[0] + u[2]).max(rect[0] + rect[2]);
+                let y1 = (u[1] + u[3]).max(rect[1] + rect[3]);
+                [x0, y0, x1 - x0, y1 - y0]
+            }
+        });
+    }
+    let rect = union?;
+    let (wf, hf) = (w.max(1) as f32, h.max(1) as f32);
+    if rect[2] as f32 * rect[3] as f32 >= wf * hf * COVER_LIMIT {
+        return None;
+    }
+    Some(rect)
 }
 
 /// A compact prediction of fragment fog factors across the resident terrain window.
@@ -1112,7 +1281,7 @@ fn gpu_timestamp_delta_ms(start: u64, end: u64, period_ns: f64) -> Option<f64> {
 /// Raywatcher, temporal upscaler, frame-generation preparation, UI/minimap,
 /// and the finishing/present path. Samples are deliberately sparse and never
 /// wait for the GPU on the render thread.
-const GPU_FRAME_QUERY_COUNT: u32 = 17;
+const GPU_FRAME_QUERY_COUNT: u32 = 27;
 const GPU_FRAME_READBACK_SIZE: u64 = GPU_FRAME_QUERY_COUNT as u64 * 8;
 const GPU_QUERY_QUEUE_START: u32 = 0;
 const GPU_QUERY_SCENE_START: u32 = 1;
@@ -1131,6 +1300,16 @@ pub(crate) const GPU_QUERY_CANOPY_FOG_START: u32 = 13;
 pub(crate) const GPU_QUERY_CANOPY_FOG_END: u32 = 14;
 pub(crate) const GPU_QUERY_GODRAYS_START: u32 = 15;
 pub(crate) const GPU_QUERY_GODRAYS_END: u32 = 16;
+pub(crate) const GPU_QUERY_RAY_GBUF_START: u32 = 17;
+pub(crate) const GPU_QUERY_RAY_GBUF_END: u32 = 18;
+pub(crate) const GPU_QUERY_RAY_TRACE_START: u32 = 19;
+pub(crate) const GPU_QUERY_RAY_TRACE_END: u32 = 20;
+pub(crate) const GPU_QUERY_RAY_DENOISE_START: u32 = 21;
+pub(crate) const GPU_QUERY_RAY_DENOISE_END: u32 = 22;
+pub(crate) const GPU_QUERY_RAY_TEMPORAL_START: u32 = 23;
+pub(crate) const GPU_QUERY_RAY_TEMPORAL_END: u32 = 24;
+pub(crate) const GPU_QUERY_RAY_ATROUS_START: u32 = 25;
+pub(crate) const GPU_QUERY_RAY_ATROUS_END: u32 = 26;
 
 #[derive(Clone, Copy, Debug)]
 struct GpuFrameDurations {
@@ -1144,6 +1323,11 @@ struct GpuFrameDurations {
     canopy_shaft_ms: Option<f64>,
     canopy_fog_ms: Option<f64>,
     godrays_ms: Option<f64>,
+    ray_gbuf_ms: Option<f64>,
+    ray_trace_ms: Option<f64>,
+    ray_denoise_ms: Option<f64>,
+    ray_temporal_ms: Option<f64>,
+    ray_atrous_ms: Option<f64>,
 }
 
 fn gpu_frame_durations(
@@ -1170,6 +1354,31 @@ fn gpu_frame_durations(
         },
         godrays_ms: if timestamps[15] > timestamps[0] && timestamps[16] > timestamps[0] {
             gpu_timestamp_delta_ms(timestamps[15], timestamps[16], period_ns)
+        } else {
+            None
+        },
+        ray_gbuf_ms: if timestamps[17] > timestamps[0] && timestamps[18] > timestamps[0] {
+            gpu_timestamp_delta_ms(timestamps[17], timestamps[18], period_ns)
+        } else {
+            None
+        },
+        ray_trace_ms: if timestamps[19] > timestamps[0] && timestamps[20] > timestamps[0] {
+            gpu_timestamp_delta_ms(timestamps[19], timestamps[20], period_ns)
+        } else {
+            None
+        },
+        ray_denoise_ms: if timestamps[21] > timestamps[0] && timestamps[22] > timestamps[0] {
+            gpu_timestamp_delta_ms(timestamps[21], timestamps[22], period_ns)
+        } else {
+            None
+        },
+        ray_temporal_ms: if timestamps[23] > timestamps[0] && timestamps[24] > timestamps[0] {
+            gpu_timestamp_delta_ms(timestamps[23], timestamps[24], period_ns)
+        } else {
+            None
+        },
+        ray_atrous_ms: if timestamps[25] > timestamps[0] && timestamps[26] > timestamps[0] {
+            gpu_timestamp_delta_ms(timestamps[25], timestamps[26], period_ns)
         } else {
             None
         },
@@ -1366,6 +1575,21 @@ impl GpuFrameProfiler {
                     }
                     if let Some(ms) = sample.godrays_ms {
                         self.godrays_samples_ms.push(ms);
+                    }
+                    if sample.ray_gbuf_ms.is_some()
+                        || sample.ray_trace_ms.is_some()
+                        || sample.ray_denoise_ms.is_some()
+                    {
+                        let line = format!(
+                            "[Timing][Raywatcher GPU] G-buffer prep={:.3} ms; core trace={:.3} ms; denoise={:.3} ms (temporal={:.3} ms, a-trous={:.3} ms; one-in-four-frame sample)",
+                            sample.ray_gbuf_ms.unwrap_or(0.0),
+                            sample.ray_trace_ms.unwrap_or(0.0),
+                            sample.ray_denoise_ms.unwrap_or(0.0),
+                            sample.ray_temporal_ms.unwrap_or(0.0),
+                            sample.ray_atrous_ms.unwrap_or(0.0)
+                        );
+                        eprintln!("{line}");
+                        crate::diagnostics::emit(crate::diagnostics::Channel::TimingFrame, &line);
                     }
                 } else {
                     self.failed_samples = self.failed_samples.saturating_add(1);
@@ -3299,6 +3523,11 @@ struct RendererShared {
     terrain_pipelines: std::sync::Arc<crate::terrain_gpu::TerrainGpuShared>,
     /// Device-lifetime water layouts and pipelines; screen targets remain map-specific.
     water_pipelines: std::sync::Arc<crate::water_gpu::WaterGpuShared>,
+    /// Raywatcher PSOs survive map-specific Renderer replacement on this device.
+    raywatcher_pipelines:
+        std::sync::Mutex<Option<std::sync::Arc<crate::modules::raywatcher::gpu::Pipelines>>>,
+    /// Prevent overlapping prewarm workers when a world is swapped mid-compile.
+    raywatcher_pipelines_initializing: std::sync::atomic::AtomicBool,
 }
 
 struct Renderer {
@@ -3320,7 +3549,15 @@ struct Renderer {
     raywatcher_pipelines_init_failed: bool,
     /// First-use GPU state is created on a worker; raster remains visible until ready.
     raywatcher_gpu_init: Option<
-        std::sync::mpsc::Receiver<Result<crate::modules::raywatcher::gpu::RaywatcherGpu, String>>,
+        std::sync::mpsc::Receiver<
+            Result<
+                (
+                    crate::modules::raywatcher::gpu::RaywatcherGpu,
+                    std::sync::Arc<crate::modules::raywatcher::gpu::Pipelines>,
+                ),
+                String,
+            >,
+        >,
     >,
     /// Scene snapshot used by the single first-use GPU/DXR initialization worker.
     /// Newer harvested scenes are applied to its result instead of abandoning it.
@@ -3352,6 +3589,12 @@ struct Renderer {
     raywatcher_active_point_lights: Vec<crate::modules::raywatcher::frame::PointLight>,
     /// Reusable dynamic RT vertex buffer (Walker + Populator) avoiding per-frame ~737 KB allocations.
     raywatcher_dyn_rt_verts: Vec<[f32; 3]>,
+    /// Lazily created actor motion-vector pass (Walker + Populator).
+    actor_motion: Option<ActorMotionGpu>,
+    /// Per-vertex `[cur_xyz, prev_xyz]` staged for the actor motion pass.
+    actor_motion_vertices: Vec<[f32; 6]>,
+    /// True when the actor motion pass claimed pixels this frame.
+    actor_motion_active: bool,
     /// Last frame's sky parameters and blend sets, reused by Raywatcher to
     /// render the real `SkyGpu` + `CloudGpu` reflection environment atlas.
     last_sky_frame: Option<(crate::sky_gpu::SkyFrame, (i32, i32, f32))>,
@@ -4321,6 +4564,8 @@ impl Renderer {
                 )),
                 terrain_pipelines: terrain_gpu.shared_pipelines(),
                 water_pipelines: water.shared_pipelines(),
+                raywatcher_pipelines: std::sync::Mutex::new(None),
+                raywatcher_pipelines_initializing: std::sync::atomic::AtomicBool::new(false),
             })
         });
         // Only non-terrain geometry (such as streamed water) lives in these
@@ -4503,10 +4748,17 @@ impl Renderer {
         if !sky_transition.author(day, night) && day != night {
             eprintln!("[Sky] could not install authored day/night pairing {day:?}/{night:?}; retaining the machine defaults");
         }
+        let raywatcher_pipelines = {
+            let cached = shared
+                .raywatcher_pipelines
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            cached.clone()
+        };
         Ok(Self {
             modules: crate::modules::Modules::default(),
             raywatcher_gpu: None,
-            raywatcher_pipelines: None,
+            raywatcher_pipelines,
             raywatcher_pipelines_init: None,
             raywatcher_pipelines_init_failed: false,
             raywatcher_gpu_init: None,
@@ -4525,6 +4777,9 @@ impl Renderer {
             raywatcher_effect_light_candidates: Vec::with_capacity(64),
             raywatcher_active_point_lights: Vec::with_capacity(129),
             raywatcher_dyn_rt_verts: Vec::new(),
+            actor_motion: None,
+            actor_motion_vertices: Vec::new(),
+            actor_motion_active: false,
             last_sky_frame: None,
             motion_consumers_active: true,
             raywatcher_frame_plan: crate::modules::raywatcher::plan::Plan::OFF,
@@ -5398,18 +5653,15 @@ impl Renderer {
             occlusion_query_set: None,
             multiview_mask: None,
         });
-        if clear_color.is_none() && sky_reflected {
-            // The water shader samples the reflected background at displaced
-            // screen UVs. Draw that sky over the whole target so no sampled sky
-            // texel can fall into the clear colour; keep expensive world geometry
-            // restricted to the conservative water scissor below.
-            self.sky.draw(&mut p, true);
-        }
         if let Some([x, y, w, h]) = scissor {
             p.set_scissor_rect(x, y, w, h);
         }
-        if clear_color.is_none() && !sky_reflected {
-            self.sky.draw(&mut p, false);
+        if clear_color.is_none() {
+            // The water shader samples the reflected background at displaced
+            // screen UVs, all inside the water scissor rectangle, so the sky
+            // shares that scissor with the world geometry instead of shading
+            // the whole target for nobody.
+            self.sky.draw(&mut p, sky_reflected);
         }
         // Each pass submits only the blocks its own matrix keeps (`block+0x74`);
         // the caller has queued the matching records for this submit.
@@ -5601,6 +5853,14 @@ impl Renderer {
             // Water passes reuse the sampled pose; never tick again per view.
             let delta = if advance { camera.logic_delta_ms } else { 0 };
             let frame = receiving_model_frame(uniform, camera, light);
+            // Deferred single-submit frames keep each pass's effect constants in
+            // its own ring slot so a later pass cannot overwrite an earlier one.
+            let view_slot = match view {
+                Pass::Main => 0,
+                Pass::Reflection => 1,
+                Pass::Refraction => 2,
+                _ => 3,
+            };
             models.set_frustum(Some(*frustum));
             // The advancing main view has supplied the union of every active
             // mirror/refraction frustum. Hook parents remain exempt in World.
@@ -5616,6 +5876,7 @@ impl Renderer {
                 crate::environment::night_factor(camera.time_of_day),
                 delta,
                 advance,
+                view_slot,
             );
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("world receiving-model pass"),
@@ -5774,6 +6035,9 @@ impl Renderer {
         uniform: &Uniform,
         camera: &Camera,
         view: Pass,
+        // Restrict a water view's add-on pass to the rectangle the water reads;
+        // `None` draws over the whole target as before.
+        scissor: Option<[u32; 4]>,
     ) {
         let walker = match view {
             Pass::Reflection => self
@@ -5794,6 +6058,15 @@ impl Renderer {
         {
             let light = camera.regional_light.or(self.retained_regional_light);
             let frame = receiving_model_frame(uniform, camera, light);
+            // Each view pass owns one constant ring slot; the frame's passes are
+            // recorded into deferred encoders and submitted together, so a shared
+            // slot would let the last pass's matrix/clip overwrite the others.
+            let view_slot = match view {
+                Pass::Main => 0,
+                Pass::Reflection => 1,
+                Pass::Refraction => 2,
+                _ => 3,
+            };
             if walker {
                 self.modules.render_walker(
                     &self.device,
@@ -5803,6 +6076,8 @@ impl Renderer {
                     target,
                     depth,
                     frame,
+                    view_slot,
+                    scissor,
                 );
             }
             if population && matches!(view, Pass::Main) {
@@ -5817,6 +6092,227 @@ impl Renderer {
                 );
             }
         }
+    }
+
+    /// Rasterise moving actor triangles (Walker + Populator) into the shared
+    /// object-motion attachments. Runs after the add-on pass in the main view.
+    fn record_actor_motion(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        camera: &Camera,
+        w: u32,
+        h: u32,
+        unjittered_vp: Mat4,
+    ) {
+        self.actor_motion_active = false;
+        if !self.motion_consumers_active {
+            return;
+        }
+        self.actor_motion_vertices.clear();
+        if self.modules.walker_active() {
+            let motion = self.modules.walker_actor_motion();
+            self.actor_motion_vertices.extend_from_slice(motion);
+        }
+        if self.modules.populator_active() {
+            let motion = self.modules.populator_actor_motion();
+            self.actor_motion_vertices.extend_from_slice(motion);
+        }
+        let cur_vp = unjittered_vp.to_cols_array_2d();
+        if self.actor_motion_vertices.is_empty() {
+            if let Some(gpu) = self.actor_motion.as_mut() {
+                gpu.prev_vp = Some(cur_vp);
+            }
+            return;
+        }
+        if self.actor_motion.is_none() {
+            let device = self.device.clone();
+            let queue = self.queue.clone();
+            let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("actor motion shader"),
+                source: wgpu::ShaderSource::Wgsl(ACTOR_MOTION_SHADER.into()),
+            });
+            let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("actor motion layout"),
+                entries: &[wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::VERTEX,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                }],
+            });
+            let uniform = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("actor motion params"),
+                size: std::mem::size_of::<ActorMotionParams>() as u64,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("actor motion bind"),
+                layout: &layout,
+                entries: &[wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: uniform.as_entire_binding(),
+                }],
+            });
+            let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("actor motion pipeline layout"),
+                bind_group_layouts: &[Some(&layout)],
+                immediate_size: 0,
+            });
+            let attributes = [
+                wgpu::VertexAttribute {
+                    format: wgpu::VertexFormat::Float32x3,
+                    offset: 0,
+                    shader_location: 0,
+                },
+                wgpu::VertexAttribute {
+                    format: wgpu::VertexFormat::Float32x3,
+                    offset: 12,
+                    shader_location: 1,
+                },
+            ];
+            let targets = [
+                Some(wgpu::ColorTargetState {
+                    format: wgpu::TextureFormat::Rg16Float,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                }),
+                Some(wgpu::ColorTargetState {
+                    format: wgpu::TextureFormat::R8Unorm,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                }),
+            ];
+            let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("actor motion pipeline"),
+                layout: Some(&pipeline_layout),
+                vertex: wgpu::VertexState {
+                    module: &shader,
+                    entry_point: Some("vs"),
+                    buffers: &[Some(wgpu::VertexBufferLayout {
+                        array_stride: 24,
+                        step_mode: wgpu::VertexStepMode::Vertex,
+                        attributes: &attributes,
+                    })],
+                    compilation_options: Default::default(),
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &shader,
+                    entry_point: Some("fs"),
+                    targets: &targets,
+                    compilation_options: Default::default(),
+                }),
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::TriangleList,
+                    cull_mode: None,
+                    ..Default::default()
+                },
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: wgpu::TextureFormat::Depth32Float,
+                    depth_write_enabled: Some(false),
+                    depth_compare: Some(wgpu::CompareFunction::GreaterEqual),
+                    stencil: Default::default(),
+                    bias: Default::default(),
+                }),
+                multisample: Default::default(),
+                multiview_mask: None,
+                cache: None,
+            });
+            queue.write_buffer(
+                &uniform,
+                0,
+                bytemuck::bytes_of(&ActorMotionParams {
+                    cur_vp,
+                    prev_vp: cur_vp,
+                    mv_size: [w as f32, h as f32, 0., 0.],
+                }),
+            );
+            self.actor_motion = Some(ActorMotionGpu {
+                pipeline,
+                bind,
+                uniform,
+                vertex: None,
+                vertex_capacity: 0,
+                prev_vp: None,
+            });
+        }
+        let device = self.device.clone();
+        let queue = self.queue.clone();
+        let Some(gpu) = self.actor_motion.as_mut() else {
+            return;
+        };
+        let previous = gpu.prev_vp.unwrap_or(cur_vp);
+        gpu.prev_vp = Some(cur_vp);
+        queue.write_buffer(
+            &gpu.uniform,
+            0,
+            bytemuck::bytes_of(&ActorMotionParams {
+                cur_vp,
+                prev_vp: previous,
+                mv_size: [w as f32, h as f32, 0., 0.],
+            }),
+        );
+        let count = self.actor_motion_vertices.len();
+        if gpu.vertex_capacity < count || gpu.vertex.is_none() {
+            let capacity = count.next_power_of_two().max(1024);
+            gpu.vertex = Some(
+                device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("actor motion vertices"),
+                    contents: bytemuck::cast_slice(&self.actor_motion_vertices),
+                    usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                }),
+            );
+            gpu.vertex_capacity = capacity;
+        } else if let Some(vertex) = gpu.vertex.as_ref() {
+            queue.write_buffer(vertex, 0, bytemuck::cast_slice(&self.actor_motion_vertices));
+        }
+        let _ = camera;
+        let Some(vertex) = gpu.vertex.as_ref() else {
+            return;
+        };
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("actor motion pass"),
+            color_attachments: &[
+                Some(wgpu::RenderPassColorAttachment {
+                    view: &self.object_mv_view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Load,
+                        store: wgpu::StoreOp::Store,
+                    },
+                    depth_slice: None,
+                }),
+                Some(wgpu::RenderPassColorAttachment {
+                    view: &self.object_coverage_view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Load,
+                        store: wgpu::StoreOp::Store,
+                    },
+                    depth_slice: None,
+                }),
+            ],
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: &self.depth_view,
+                depth_ops: Some(wgpu::Operations {
+                    load: wgpu::LoadOp::Load,
+                    store: wgpu::StoreOp::Store,
+                }),
+                stencil_ops: None,
+            }),
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        pass.set_pipeline(&gpu.pipeline);
+        pass.set_bind_group(0, &gpu.bind, &[]);
+        pass.set_vertex_buffer(0, vertex.slice(..));
+        pass.draw(0..count as u32, 0..1);
+        self.actor_motion_active = true;
     }
 
     /// Render the actual loaded terrain and scenery from a north-up orthographic camera.
@@ -6145,15 +6641,58 @@ impl Renderer {
     /// module. The shader SPIR-V cache removes front-end compilation; retaining
     /// this bundle also removes lazy native pipeline creation from the enable path.
     fn prewarm_raywatcher_pipelines(&mut self) {
-        if self.raywatcher_pipelines.is_some() || self.raywatcher_pipelines_init_failed {
+        // The device-lifetime cache outlives each map-specific Renderer. If a
+        // world swap happened while prewarm was running, the replacement
+        // Renderer can immediately adopt the bundle instead of compiling again.
+        if self.raywatcher_pipelines.is_none() && self.raywatcher_pipelines_init.is_none() {
+            self.raywatcher_pipelines = self
+                .shared
+                .raywatcher_pipelines
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone();
+            if self.raywatcher_pipelines.is_some() {
+                eprintln!(
+                    "[Raywatcher] reusing device-lifetime pipeline bundle from the previous world renderer"
+                );
+            }
+        }
+        if self.raywatcher_pipelines.is_some() {
+            if self.modules.raywatcher().settings().mode.enabled() {
+                self.modules
+                    .raywatcher_mut()
+                    .set_init_progress(Some((0.35, "Raywatcher GPU pipelines are ready".into())));
+            }
             return;
         }
-        if self.raywatcher_pipelines_init.is_none() {
+        if self.raywatcher_pipelines_init_failed {
+            return;
+        }
+        if self.raywatcher_pipelines_init.is_none()
+            && self
+                .shared
+                .raywatcher_pipelines_initializing
+                .compare_exchange(
+                    false,
+                    true,
+                    std::sync::atomic::Ordering::AcqRel,
+                    std::sync::atomic::Ordering::Acquire,
+                )
+                .is_ok()
+        {
+            if self.modules.raywatcher().settings().mode.enabled() {
+                self.modules.raywatcher_mut().set_init_progress(Some((
+                    0.15,
+                    "Compiling Raywatcher GPU pipelines in the background".into(),
+                )));
+            }
             let worker_device = std::sync::Arc::clone(&self.device);
+            let worker_shared = std::sync::Arc::clone(&self.shared);
             let (tx, rx) = std::sync::mpsc::channel();
             let spawn = std::thread::Builder::new()
                 .name("pwe-raywatcher-pipeline-prewarm".to_string())
                 .spawn(move || {
+                    eprintln!("[Raywatcher] starting background pipeline prewarm");
                     let started = std::time::Instant::now();
                     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         std::sync::Arc::new(crate::modules::raywatcher::gpu::Pipelines::new(
@@ -6168,18 +6707,33 @@ impl Renderer {
                             .unwrap_or("unknown panic");
                         format!("Raywatcher pipeline prewarm panicked: {detail}")
                     });
+                    if let Ok(pipelines) = &result {
+                        *worker_shared
+                            .raywatcher_pipelines
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+                            Some(std::sync::Arc::clone(pipelines));
+                    }
+                    worker_shared
+                        .raywatcher_pipelines_initializing
+                        .store(false, std::sync::atomic::Ordering::Release);
                     eprintln!(
                         "[Raywatcher] background pipeline prewarm took {:.2}s (success={})",
                         started.elapsed().as_secs_f32(),
                         result.is_ok()
                     );
                     if tx.send(result).is_err() {
-                        eprintln!("[Raywatcher] pipeline prewarm receiver was dropped");
+                        eprintln!(
+                            "[Raywatcher] pipeline prewarm receiver was dropped; shared cache remains available"
+                        );
                     }
                 });
             match spawn {
                 Ok(_) => self.raywatcher_pipelines_init = Some(rx),
                 Err(error) => {
+                    self.shared
+                        .raywatcher_pipelines_initializing
+                        .store(false, std::sync::atomic::Ordering::Release);
                     self.raywatcher_pipelines_init_failed = true;
                     self.modules
                         .raywatcher_mut()
@@ -6196,9 +6750,20 @@ impl Renderer {
             .map(|rx| rx.try_recv())
         {
             Some(Ok(Ok(pipelines))) => {
-                self.raywatcher_pipelines = Some(pipelines);
+                self.raywatcher_pipelines = Some(std::sync::Arc::clone(&pipelines));
+                *self
+                    .shared
+                    .raywatcher_pipelines
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(pipelines);
                 self.raywatcher_pipelines_init = None;
-                eprintln!("[Raywatcher] background pipeline bundle is ready for instant reuse");
+                eprintln!("[Raywatcher] device-lifetime pipeline bundle is ready for reuse");
+                if self.modules.raywatcher().settings().mode.enabled() {
+                    self.modules.raywatcher_mut().set_init_progress(Some((
+                        0.35,
+                        "GPU pipelines ready; waiting for the ray scene".into(),
+                    )));
+                }
             }
             Some(Ok(Err(error))) => {
                 self.raywatcher_pipelines_init = None;
@@ -6221,7 +6786,26 @@ impl Renderer {
                     .raywatcher_mut()
                     .set_hardware_initializing(false);
             }
-            Some(Err(std::sync::mpsc::TryRecvError::Empty)) | None => {}
+            Some(Err(std::sync::mpsc::TryRecvError::Empty)) | None => {
+                // Pipeline prewarming starts before the user enables Raywatcher.
+                // If Hardware is selected while that shared worker is already
+                // running, the start-only progress update above happened while
+                // the module was Off. Re-publish the pending stage every frame
+                // so the settings tab catches up regardless of enable timing.
+                if self.modules.raywatcher().settings().mode.enabled()
+                    && self.raywatcher_pipelines.is_none()
+                    && self
+                        .shared
+                        .raywatcher_pipelines_initializing
+                        .load(std::sync::atomic::Ordering::Acquire)
+                {
+                    self.modules.raywatcher_mut().set_init_progress(Some((
+                        0.15,
+                        "Compiling Raywatcher GPU pipelines in the background (shared device prewarm)…"
+                            .into(),
+                    )));
+                }
+            }
         }
     }
 
@@ -6326,44 +6910,65 @@ impl Renderer {
         // flag to avoid creating/submitting an empty Raywatcher command encoder.
         self.raywatcher_frame_plan = plan;
         if !plan.trace {
-            // The GPU object may have to stay alive while a detached DXR worker
-            // finishes. Invalidate Canopy regardless, so re-enabling Raywatcher
-            // cannot composite stale fog or reuse light maps from the old session.
+            if self.modules.raywatcher().settings().mode.enabled() {
+                self.modules.raywatcher_mut().set_init_progress(Some((
+                    0.0,
+                    "Hardware mode is selected, but no ray-traced effect is enabled. Enable Shadows, Lighting, Reflections, AO or GI to start tracing.".into(),
+                )));
+            } else {
+                self.modules.raywatcher_mut().set_init_progress(None);
+            }
+            // Keep the expensive GPU/DXR state and harvested scene resident while
+            // the feature is switched off. Toggling must not destroy the BVH,
+            // acceleration structures, pipelines or render targets and then
+            // rebuild them on the next frame. Only temporal canopy layers are
+            // invalidated: they must not reuse stale view-dependent fog after
+            // an arbitrary period with tracing disabled.
             if let Some(gpu) = self.raywatcher_gpu.as_mut() {
                 gpu.invalidate_canopy();
             }
-            // Holding the GPU state would keep a BVH and a dozen targets alive
-            // for a module the user turned off. The harvester also signals any
-            // detached CPU worker to cancel before dropping its receiver.
-            // A detached first-use or DXR worker cannot be stopped by
-            // dropping its receiver. Keep ownership until it completes so a
-            // quick re-enable cannot start a second hardware build in parallel.
+            // First-use setup may finish while the feature is off. Adopt the
+            // completed GPU object instead of keeping only its pipelines (or
+            // dropping its DXR initialization state). The regular enabled path
+            // will resize it and reconcile the scene before dispatch.
             if let Some(rx) = self.raywatcher_gpu_init.as_ref() {
                 match rx.try_recv() {
-                    Ok(_) | Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    Ok(Ok((gpu, pipelines))) => {
+                        self.raywatcher_pipelines = Some(std::sync::Arc::clone(&pipelines));
+                        *self
+                            .shared
+                            .raywatcher_pipelines
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(pipelines);
+                        self.raywatcher_gpu = Some(gpu);
                         self.raywatcher_gpu_init = None;
                         self.raywatcher_gpu_init_scene = None;
                     }
+                    Ok(Err(_)) | Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        self.raywatcher_gpu_init = None;
+                        self.raywatcher_gpu_init_scene = None;
+                        self.raywatcher_scene = None;
+                    }
                     Err(std::sync::mpsc::TryRecvError::Empty) => {}
                 }
-            } else {
+            } else if self.raywatcher_gpu.is_none() {
+                // No resident GPU object and no live initializer means there
+                // is nothing warm to resume. Clear the scene identity so the
+                // next enable performs a clean first-use initialization.
+                self.raywatcher_scene = None;
                 self.raywatcher_gpu_init_scene = None;
             }
-            let can_drop_gpu = self
-                .raywatcher_gpu
-                .as_mut()
-                .map_or(true, |gpu| gpu.discard_completed_background_work());
-            if can_drop_gpu {
-                self.raywatcher_gpu = None;
-            }
-            self.raywatcher_scene = None;
+            // Deliberately retain raywatcher_scene, the harvester cache, and
+            // any in-flight DXR worker. Scene signatures are checked again when
+            // tracing resumes, so a world change cannot make stale geometry
+            // authoritative; keeping the cache avoids needless same-world
+            // harvesting and acceleration-structure reconstruction.
             self.raywatcher_gpu_init_failed = false;
             self.raywatcher_gpu_init_failed_hardware = false;
             self.modules.raywatcher_mut().set_gpu_init_error(None);
             self.modules
                 .raywatcher_mut()
                 .set_hardware_initializing(false);
-            self.raywatcher_harvest.invalidate();
             return RasterOverrides::NONE;
         }
         // This plan is decided before the raster pass, but its replacement
@@ -6409,14 +7014,17 @@ impl Renderer {
         reset_history: bool,
         map_space: Option<&crate::navigation::MapSpace>,
         destination: &wgpu::Texture,
+        present_view: &wgpu::TextureView,
+        present_format: wgpu::TextureFormat,
+        present_extent: (u32, u32),
         timestamp_queries: Option<&wgpu::QuerySet>,
-    ) {
+    ) -> bool {
         use crate::modules::raywatcher::frame::{
             CelestialShafts, FrameParams, LightingRecord, Sun,
         };
         let plan = self.raywatcher_frame_plan;
         if !plan.trace {
-            return;
+            return false;
         }
         let reset_history = reset_history || self.modules.raywatcher_mut().take_history_reset();
         let settings = self.modules.raywatcher().settings().clone();
@@ -6599,6 +7207,7 @@ impl Renderer {
         if self.raywatcher_harvest.needs_frustum_rebuild(
             config,
             camera.pos,
+            camera.direction(),
             view_distance,
             0,
             content_hash,
@@ -6704,14 +7313,35 @@ impl Renderer {
                 skip_cpu_bvh,
             );
         }
+        let scene_building = self.raywatcher_harvest.is_building_in_background();
         self.modules
             .raywatcher_mut()
-            .set_scene_building(self.raywatcher_harvest.is_building_in_background());
-        let Some(scene) = self.raywatcher_harvest.cached().cloned() else {
-            // Initial BVH build is still running on the background worker; leave
-            // the untouched 1:1 raster world visible until it finishes.
-            return;
-        };
+            .set_scene_building(scene_building);
+        if scene_building && hardware_mode && self.raywatcher_pipelines.is_some() {
+            self.modules.raywatcher_mut().set_init_progress(Some((
+                0.45,
+                "Building the ray-tracing scene from loaded terrain, models and foliage; the original raster world remains visible…"
+                    .into(),
+            )));
+        }
+        // Keep the last complete world scene active while the asynchronous
+        // harvester prepares an updated snapshot. A camera turn must never
+        // suppress the whole Raywatcher composite (lighting, shadows, fog,
+        // reflections) for the duration of a BVH/BLAS build.
+        let harvested_scene = self.raywatcher_harvest.cached().cloned();
+        let scene_ready = harvested_scene.is_some();
+        // Start GPU/DXR preparation while the CPU scene harvester is still
+        // building the real world. The empty bootstrap scene is never traced
+        // or presented; once harvesting completes, set_scene() uploads the
+        // real geometry and reuses the prepared DXR pipeline/resources.
+        let scene = harvested_scene.unwrap_or_else(|| {
+            self.raywatcher_gpu_init_scene.clone().unwrap_or_else(|| {
+                std::sync::Arc::new(crate::modules::raywatcher::bvh::SceneGeometry::build(
+                    Vec::new(),
+                    Vec::new(),
+                ))
+            })
+        });
         if raywatcher_gpu_retry_suppressed(
             self.raywatcher_gpu_init_failed,
             self.raywatcher_gpu_init_failed_hardware,
@@ -6723,7 +7353,7 @@ impl Renderer {
             self.modules
                 .raywatcher_mut()
                 .set_hardware_initializing(false);
-            return;
+            return false;
         }
         if self.raywatcher_gpu_init_failed {
             self.raywatcher_gpu_init_failed = false;
@@ -6737,7 +7367,7 @@ impl Renderer {
         let depth_extent = (self.depth.width().max(1), self.depth.height().max(1));
         if !same_world {
             if let Some(gpu) = self.raywatcher_gpu.as_mut() {
-                gpu.set_scene(&self.device, scene.clone());
+                gpu.set_scene(&self.device, &self.queue, scene.clone());
                 self.raywatcher_scene = Some(scene.clone());
             } else if self.raywatcher_gpu_init.is_some() {
                 // First-use GPU/DXR initialization is tied to the previous
@@ -6756,9 +7386,16 @@ impl Renderer {
                     self.modules
                         .raywatcher_mut()
                         .set_hardware_initializing(!self.raywatcher_pipelines_init_failed);
-                    return;
+                    if hardware_mode {
+                        self.modules.raywatcher_mut().set_init_progress(Some((
+                            0.2,
+                            "Waiting for Raywatcher GPU pipeline compilation".into(),
+                        )));
+                    }
+                    return false;
                 };
                 let worker_device = std::sync::Arc::clone(&self.device);
+                let worker_shared = std::sync::Arc::clone(&self.shared);
                 let worker_scene = scene.clone();
                 let worker_extent = depth_extent;
                 let worker_grid = plan.grid;
@@ -6779,19 +7416,40 @@ impl Renderer {
                             // the output-format render pipelines created after
                             // Pipelines::new. If any cached SPIR-V module is rejected,
                             // rebuild every Raywatcher resource from the original WGSL.
-                            let worker_scope = worker_device.push_error_scope(wgpu::ErrorFilter::Validation);
-                            let mut gpu = crate::modules::raywatcher::gpu::RaywatcherGpu::new_with_pipelines(
-                                std::sync::Arc::clone(&worker_device),
-                                worker_scene.clone(),
-                                worker_extent,
-                                worker_grid,
-                                worker_output_format,
-                                std::sync::Arc::clone(&worker_pipelines),
+                            let mut active_pipelines = std::sync::Arc::clone(&worker_pipelines);
+                            let worker_scope =
+                                worker_device.push_error_scope(wgpu::ErrorFilter::Validation);
+                            let targets_started = std::time::Instant::now();
+                            eprintln!(
+                                "[Raywatcher] Creating GPU targets for render {}x{} / grid {}x{}",
+                                worker_extent.0,
+                                worker_extent.1,
+                                worker_grid.0,
+                                worker_grid.1
                             );
-                            // Device loss must not panic on top of an already-failing
-                            // frame; log and let the error scope below decide.
-                            if let Err(error) = worker_device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None }) {
-                                eprintln!("[Raywatcher] worker cache setup poll failed: {error}");
+                            let mut gpu =
+                                crate::modules::raywatcher::gpu::RaywatcherGpu::new_with_pipelines(
+                                    std::sync::Arc::clone(&worker_device),
+                                    worker_scene.clone(),
+                                    worker_extent,
+                                    worker_grid,
+                                    worker_output_format,
+                                    std::sync::Arc::clone(&active_pipelines),
+                                );
+                            eprintln!(
+                                "[Raywatcher] GPU target and bind-group creation completed in {:.1}s",
+                                targets_started.elapsed().as_secs_f32()
+                            );
+                            // Do not allow a lost or permanently stalled device to
+                            // keep the first-use worker (and Raywatcher startup) waiting
+                            // forever. ErrorScopeGuard pops itself during unwind.
+                            if let Err(error) = worker_device.poll(wgpu::PollType::Wait {
+                                submission_index: None,
+                                timeout: Some(std::time::Duration::from_secs(30)),
+                            }) {
+                                panic!(
+                                    "[Raywatcher] GPU target setup did not become idle within 30s: {error}"
+                                );
                             }
                             if let Some(error) =
                                 pollster::block_on(worker_scope.pop())
@@ -6800,23 +7458,34 @@ impl Renderer {
                                     "[Raywatcher] complete cached GPU setup rejected ({error}); rebuilding with WGSL"
                                 );
                                 drop(gpu);
-                                let fallback_scope = worker_device.push_error_scope(wgpu::ErrorFilter::Validation);
+                                let fallback_scope =
+                                    worker_device.push_error_scope(wgpu::ErrorFilter::Validation);
                                 let fallback_pipelines = std::sync::Arc::new(
                                     crate::modules::raywatcher::gpu::Pipelines::build(
                                         &worker_device,
                                         false,
                                     ),
                                 );
-                                gpu = crate::modules::raywatcher::gpu::RaywatcherGpu::new_with_pipelines(
-                                    std::sync::Arc::clone(&worker_device),
-                                    worker_scene.clone(),
-                                    worker_extent,
-                                    worker_grid,
-                                    worker_output_format,
-                                    fallback_pipelines,
-                                );
-                                if let Err(error) = worker_device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None }) {
-                                    eprintln!("[Raywatcher] worker WGSL fallback poll failed: {error}");
+                                gpu =
+                                    crate::modules::raywatcher::gpu::RaywatcherGpu::new_with_pipelines(
+                                        std::sync::Arc::clone(&worker_device),
+                                        worker_scene.clone(),
+                                        worker_extent,
+                                        worker_grid,
+                                        worker_output_format,
+                                        std::sync::Arc::clone(&fallback_pipelines),
+                                    );
+                                // Keep the validated fallback bundle in Renderer too.
+                                // Otherwise every later toggle retries the rejected
+                                // SPIR-V bundle and recompiles this WGSL fallback.
+                                active_pipelines = fallback_pipelines;
+                                if let Err(error) = worker_device.poll(wgpu::PollType::Wait {
+                                    submission_index: None,
+                                    timeout: Some(std::time::Duration::from_secs(30)),
+                                }) {
+                                    panic!(
+                                        "[Raywatcher] WGSL fallback GPU setup did not become idle within 30s: {error}"
+                                    );
                                 }
                                 if let Some(fallback_error) =
                                     pollster::block_on(fallback_scope.pop())
@@ -6826,10 +7495,27 @@ impl Renderer {
                                     );
                                 }
                             }
+                            // Publish the validated bundle before building the
+                            // scene acceleration structures; a world swap during a
+                            // long DXR build can already reuse these device PSOs.
+                            *worker_shared
+                                .raywatcher_pipelines
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+                                Some(std::sync::Arc::clone(&active_pipelines));
                             if worker_hardware {
+                                let dxr_started = std::time::Instant::now();
+                                eprintln!(
+                                    "[Raywatcher] Starting DXR pipeline and static scene BLAS/TLAS initialization"
+                                );
                                 gpu.initialize_hardware();
+                                eprintln!(
+                                    "[Raywatcher] DXR initialization returned after {:.1}s (hardware_ready={})",
+                                    dxr_started.elapsed().as_secs_f32(),
+                                    gpu.can_trace_this_frame(true)
+                                );
                             }
-                            gpu
+                            (gpu, active_pipelines)
                         }))
                         .map_err(|payload| {
                             let detail = payload
@@ -6855,6 +7541,15 @@ impl Renderer {
                         self.raywatcher_gpu_init = Some(rx);
                         self.raywatcher_gpu_init_scene = Some(scene.clone());
                         self.raywatcher_scene = Some(scene.clone());
+                        self.modules.raywatcher_mut().set_init_progress(Some((
+                            0.65,
+                            if worker_hardware {
+                                "Creating GPU targets and building the DXR acceleration structure"
+                                    .into()
+                            } else {
+                                "Creating GPU targets and preparing software tracing".into()
+                            },
+                        )));
                         self.modules
                             .raywatcher_mut()
                             .set_hardware_initializing(worker_hardware);
@@ -6875,14 +7570,22 @@ impl Renderer {
                         eprintln!("[Raywatcher] Could not start GPU initialization worker ({err})");
                     }
                 }
-                return;
+                return false;
             }
         }
 
         if self.raywatcher_gpu.is_none() {
             match self.raywatcher_gpu_init.as_ref().map(|rx| rx.try_recv()) {
-                Some(Ok(Ok(mut gpu))) => {
+                Some(Ok(Ok((mut gpu, pipelines)))) => {
                     self.raywatcher_gpu_init = None;
+                    // Persist whichever bundle actually passed full GPU setup
+                    // validation (cached SPIR-V or the original-WGSL fallback).
+                    self.raywatcher_pipelines = Some(std::sync::Arc::clone(&pipelines));
+                    *self
+                        .shared
+                        .raywatcher_pipelines
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(pipelines);
                     let built_scene = self.raywatcher_gpu_init_scene.take();
                     if !built_scene
                         .as_ref()
@@ -6891,10 +7594,11 @@ impl Renderer {
                         // The worker finished an obsolete scene. Reuse its
                         // expensive GPU/DXR state and queue one serialized
                         // scene rebuild for the current world snapshot.
-                        gpu.set_scene(&self.device, scene.clone());
+                        gpu.set_scene(&self.device, &self.queue, scene.clone());
                     }
                     gpu.resize(&self.device, depth_extent, plan.grid);
                     let still_initializing = gpu.hardware_initializing();
+                    let hardware_ready = hardware_mode && gpu.can_trace_this_frame(true);
                     self.raywatcher_gpu = Some(gpu);
                     self.raywatcher_scene = Some(scene.clone());
                     self.raywatcher_gpu_init_failed = false;
@@ -6903,6 +7607,18 @@ impl Renderer {
                     self.modules
                         .raywatcher_mut()
                         .set_hardware_initializing(still_initializing);
+                    if still_initializing {
+                        self.modules.raywatcher_mut().set_init_progress(Some((
+                            0.85,
+                            "Building DXR acceleration structures on the GPU".into(),
+                        )));
+                    } else if hardware_ready {
+                        self.modules
+                            .raywatcher_mut()
+                            .set_init_progress(Some((1.0, "Hardware ray tracing is ready".into())));
+                    } else {
+                        self.modules.raywatcher_mut().set_init_progress(None);
+                    }
                 }
                 Some(Ok(Err(err))) => {
                     self.raywatcher_gpu_init = None;
@@ -6917,13 +7633,20 @@ impl Renderer {
                         .raywatcher_mut()
                         .set_hardware_initializing(false);
                     eprintln!("[Raywatcher] Background GPU initialization failed: {err}");
-                    return;
+                    return false;
                 }
                 Some(Err(std::sync::mpsc::TryRecvError::Empty)) => {
                     self.modules
                         .raywatcher_mut()
                         .set_hardware_initializing(hardware_mode);
-                    return;
+                    if hardware_mode {
+                        self.modules.raywatcher_mut().set_init_progress(Some((
+                            0.65,
+                            "Creating GPU targets and building the DXR acceleration structure"
+                                .into(),
+                        )));
+                    }
+                    return false;
                 }
                 Some(Err(std::sync::mpsc::TryRecvError::Disconnected)) | None => {
                     self.raywatcher_gpu_init = None;
@@ -6938,11 +7661,16 @@ impl Renderer {
                         .raywatcher_mut()
                         .set_hardware_initializing(false);
                     eprintln!("[Raywatcher] Background GPU initialization worker disconnected");
-                    return;
+                    return false;
                 }
             }
         } else if let Some(gpu) = self.raywatcher_gpu.as_mut() {
             gpu.resize(&self.device, depth_extent, plan.grid);
+        }
+        // Never dispatch against the temporary bootstrap scene. The raster
+        // world remains authoritative until the harvester publishes real data.
+        if !scene_ready {
+            return false;
         }
         // Refresh the 512x512 top-down real textured terrain albedo map whenever
         // the camera moves to a new 192u snap anchor (once on load, then ~0 ms/frame).
@@ -7017,7 +7745,7 @@ impl Renderer {
             }
         }
         let Some(gpu) = self.raywatcher_gpu.as_mut() else {
-            return;
+            return false;
         };
         // --- The frame parameters.
         // Use the exact camera-relative fog range/color already published to
@@ -7151,7 +7879,7 @@ impl Renderer {
                     );
                 }
             }
-            return;
+            return false;
         }
         if params.frame == 0 {
             let probe_world = camera.pos + camera.direction() * 25.0;
@@ -7188,7 +7916,12 @@ impl Renderer {
                 camera.active_fog(),
             );
         }
-        gpu.capture_raster(&self.device, encoder, destination);
+        gpu.capture_raster(
+            &self.device,
+            encoder,
+            destination,
+            plan.effects.reflections || plan.effects.global_illumination,
+        );
         // The G-buffer only needs planes that can contribute pixels in this view.
         // Filtering before the 16-plane cap prevents off-screen batches from
         // evicting a visible lake/river plane from the water classifier.
@@ -7322,8 +8055,11 @@ impl Renderer {
                 point_lights.truncate(48);
             }
             let eff_slots = 128usize.saturating_sub(point_lights.len());
-            if eff_slots > 0 {
-                if let Some(models) = &self.models {
+            let walker_light_quads = self.modules.walker_effect_quads();
+            let walker_static_quads = self.modules.walker_static_effect_quads();
+            let walker_lights = self.modules.walker_active();
+            if eff_slots > 0 && (self.models.is_some() || walker_lights) {
+                {
                     // Cluster value: (pos_sum, bmin, bmax, weighted_col_sum, col_w_sum, max_radius, max_lum, count)
                     let grid = &mut self.raywatcher_eff_light_clusters;
                     grid.clear();
@@ -7331,51 +8067,108 @@ impl Renderer {
                     seen_cells.clear();
                     let max_eff_d = params.far + 64.0;
                     let max_eff_d_sq = max_eff_d * max_eff_d;
-                    let effect_meshes = models.effect_meshes();
-                    for q in models.effect_quads() {
-                        // Accept additive (dest=2/4, src=2), alpha-blended glowing orbs/flares (dest=6),
-                        // and opaque/self-lit lamp effects (dest=1/3/7/9, e.g. City of Raging Tides lamps).
-                        let is_additive = q.destination_blend == 2
-                            || q.source_blend == 2
-                            || q.destination_blend == 4;
-                        let is_alpha_emissive = !is_additive;
+                    if let Some(models) = &self.models {
+                        let effect_meshes = models.effect_meshes();
+                        for q in models.effect_quads() {
+                            // Accept additive (dest=2/4, src=2), alpha-blended glowing orbs/flares (dest=6),
+                            // and opaque/self-lit lamp effects (dest=1/3/7/9, e.g. City of Raging Tides lamps).
+                            let is_additive = q.destination_blend == 2
+                                || q.source_blend == 2
+                                || q.destination_blend == 4;
 
-                        let mesh = match q.mesh_index {
-                            Some(index) => match effect_meshes.get(index as usize) {
-                                Some(mesh) => Some(mesh),
-                                None => continue,
-                            },
-                            None => None,
-                        };
-                        let (center, extent, vert_rgba, mat_emissive) = if let Some(mesh) = mesh {
-                            if mesh.vertices.is_empty() {
+                            let mesh = match q.mesh_index {
+                                Some(index) => match effect_meshes.get(index as usize) {
+                                    Some(mesh) => Some(mesh),
+                                    None => continue,
+                                },
+                                None => None,
+                            };
+                            let (center, extent, vert_rgba, mat_emissive) = if let Some(mesh) = mesh
+                            {
+                                if mesh.vertices.is_empty() {
+                                    continue;
+                                }
+                                let mut vmin = glam::Vec3::splat(f32::INFINITY);
+                                let mut vmax = glam::Vec3::splat(f32::NEG_INFINITY);
+                                // Stride large meshes so centroid/bounds stay O(1).
+                                let step = (mesh.vertices.len() / 24).max(1);
+                                let mut idx = 0usize;
+                                while idx < mesh.vertices.len() {
+                                    let p = glam::Vec3::from_array(mesh.vertices[idx].position);
+                                    vmin = vmin.min(p);
+                                    vmax = vmax.max(p);
+                                    idx += step;
+                                }
+                                let c = (vmin + vmax) * 0.5;
+                                let ext = (vmax - vmin).length().clamp(1.0, 28.0);
+                                let em = mesh
+                                    .material
+                                    .map(|m| {
+                                        glam::Vec3::new(
+                                            m.emissive[0].max(0.0),
+                                            m.emissive[1].max(0.0),
+                                            m.emissive[2].max(0.0),
+                                        )
+                                    })
+                                    .unwrap_or(glam::Vec3::ZERO);
+                                (c, ext, q.color, em)
+                            } else {
+                                let p0 = glam::Vec3::from_array(q.positions[0]);
+                                if (p0.x - camera.pos.x).abs() > max_eff_d
+                                    || (p0.z - camera.pos.z).abs() > max_eff_d
+                                {
+                                    continue;
+                                }
+                                let p1 = glam::Vec3::from_array(q.positions[1]);
+                                let p2 = glam::Vec3::from_array(q.positions[2]);
+                                let p3 = glam::Vec3::from_array(q.positions[3]);
+                                let c = (p0 + p1 + p2 + p3) * 0.25;
+                                let ext = p0.distance(p3).max(p1.distance(p2)).clamp(0.6, 24.0);
+                                // Read per-corner vertex_colors when present (A3DGridDecalEx
+                                // beams, rings, curtains, dungeon entry circles).
+                                let rgba = if let Some(vc) = q.vertex_colors {
+                                    [
+                                        (vc[0][0] + vc[1][0] + vc[2][0] + vc[3][0]) * 0.25,
+                                        (vc[0][1] + vc[1][1] + vc[2][1] + vc[3][1]) * 0.25,
+                                        (vc[0][2] + vc[1][2] + vc[2][2] + vc[3][2]) * 0.25,
+                                        (vc[0][3] + vc[1][3] + vc[2][3] + vc[3][3]) * 0.25,
+                                    ]
+                                } else {
+                                    q.color
+                                };
+                                (c, ext, rgba, glam::Vec3::ZERO)
+                            };
+
+                            let is_mesh = q.mesh_index.is_some();
+                            let raw_tex = glam::Vec3::from_array(
+                                models.effect_texture_emissive_id(q.texture_id),
+                            );
+                            let tex_rgb = if raw_tex.x.max(raw_tex.y).max(raw_tex.z) < 0.05 {
+                                glam::Vec3::ONE
+                            } else {
+                                raw_tex
+                            };
+                            add_effect_light_sample(
+                                camera.pos,
+                                max_eff_d_sq,
+                                grid,
+                                center,
+                                extent,
+                                vert_rgba,
+                                tex_rgb,
+                                mat_emissive,
+                                is_mesh,
+                                is_additive,
+                            );
+                        }
+                    }
+                    if walker_lights {
+                        // Walker animated GFX quads (flight wings/sword, mount and
+                        // equipment effects) cast real point lights through Raywatcher.
+                        for q in walker_light_quads {
+                            if q.mesh_index.is_some() {
                                 continue;
                             }
-                            let mut vmin = glam::Vec3::splat(f32::INFINITY);
-                            let mut vmax = glam::Vec3::splat(f32::NEG_INFINITY);
-                            // Stride large meshes so centroid/bounds stay O(1).
-                            let step = (mesh.vertices.len() / 24).max(1);
-                            let mut idx = 0usize;
-                            while idx < mesh.vertices.len() {
-                                let p = glam::Vec3::from_array(mesh.vertices[idx].position);
-                                vmin = vmin.min(p);
-                                vmax = vmax.max(p);
-                                idx += step;
-                            }
-                            let c = (vmin + vmax) * 0.5;
-                            let ext = (vmax - vmin).length().clamp(1.0, 28.0);
-                            let em = mesh
-                                .material
-                                .map(|m| {
-                                    glam::Vec3::new(
-                                        m.emissive[0].max(0.0),
-                                        m.emissive[1].max(0.0),
-                                        m.emissive[2].max(0.0),
-                                    )
-                                })
-                                .unwrap_or(glam::Vec3::ZERO);
-                            (c, ext, q.color, em)
-                        } else {
                             let p0 = glam::Vec3::from_array(q.positions[0]);
                             if (p0.x - camera.pos.x).abs() > max_eff_d
                                 || (p0.z - camera.pos.z).abs() > max_eff_d
@@ -7385,10 +8178,8 @@ impl Renderer {
                             let p1 = glam::Vec3::from_array(q.positions[1]);
                             let p2 = glam::Vec3::from_array(q.positions[2]);
                             let p3 = glam::Vec3::from_array(q.positions[3]);
-                            let c = (p0 + p1 + p2 + p3) * 0.25;
-                            let ext = p0.distance(p3).max(p1.distance(p2)).clamp(0.6, 24.0);
-                            // Read per-corner vertex_colors when present (A3DGridDecalEx
-                            // beams, rings, curtains, dungeon entry circles).
+                            let center = (p0 + p1 + p2 + p3) * 0.25;
+                            let extent = p0.distance(p3).max(p1.distance(p2)).clamp(0.6, 24.0);
                             let rgba = if let Some(vc) = q.vertex_colors {
                                 [
                                     (vc[0][0] + vc[1][0] + vc[2][0] + vc[3][0]) * 0.25,
@@ -7399,76 +8190,83 @@ impl Renderer {
                             } else {
                                 q.color
                             };
-                            (c, ext, rgba, glam::Vec3::ZERO)
-                        };
-
-                        if !center.is_finite() {
-                            continue;
+                            let is_additive = q.destination_blend == 2
+                                || q.source_blend == 2
+                                || q.destination_blend == 4;
+                            let tex_rgb = self.models.as_ref().map_or(glam::Vec3::ONE, |m| {
+                                let raw = glam::Vec3::from_array(
+                                    m.effect_texture_emissive_id(q.texture_id),
+                                );
+                                if raw.x.max(raw.y).max(raw.z) < 0.05 {
+                                    glam::Vec3::ONE
+                                } else {
+                                    raw
+                                }
+                            });
+                            add_effect_light_sample(
+                                camera.pos,
+                                max_eff_d_sq,
+                                grid,
+                                center,
+                                extent,
+                                rgba,
+                                tex_rgb,
+                                glam::Vec3::ZERO,
+                                false,
+                                is_additive,
+                            );
                         }
-                        if center.distance_squared(camera.pos) > max_eff_d_sq {
-                            continue;
+                        for q in walker_static_quads {
+                            let p0 = glam::Vec3::from_array(q.vertices[0].position);
+                            if (p0.x - camera.pos.x).abs() > max_eff_d
+                                || (p0.z - camera.pos.z).abs() > max_eff_d
+                            {
+                                continue;
+                            }
+                            let p1 = glam::Vec3::from_array(q.vertices[1].position);
+                            let p2 = glam::Vec3::from_array(q.vertices[2].position);
+                            let p3 = glam::Vec3::from_array(q.vertices[3].position);
+                            let center = (p0 + p1 + p2 + p3) * 0.25;
+                            let extent = p0.distance(p3).max(p1.distance(p2)).clamp(0.6, 24.0);
+                            let colors = &q.vertices;
+                            let rgba = [
+                                (colors[0].color[0]
+                                    + colors[1].color[0]
+                                    + colors[2].color[0]
+                                    + colors[3].color[0])
+                                    * 0.25,
+                                (colors[0].color[1]
+                                    + colors[1].color[1]
+                                    + colors[2].color[1]
+                                    + colors[3].color[1])
+                                    * 0.25,
+                                (colors[0].color[2]
+                                    + colors[1].color[2]
+                                    + colors[2].color[2]
+                                    + colors[3].color[2])
+                                    * 0.25,
+                                (colors[0].color[3]
+                                    + colors[1].color[3]
+                                    + colors[2].color[3]
+                                    + colors[3].color[3])
+                                    * 0.25,
+                            ];
+                            let is_additive = q.destination_blend == 2
+                                || q.source_blend == 2
+                                || q.destination_blend == 4;
+                            add_effect_light_sample(
+                                camera.pos,
+                                max_eff_d_sq,
+                                grid,
+                                center,
+                                extent,
+                                rgba,
+                                glam::Vec3::ONE,
+                                glam::Vec3::ZERO,
+                                false,
+                                is_additive,
+                            );
                         }
-                        let is_mesh = q.mesh_index.is_some();
-                        let a = if is_mesh {
-                            vert_rgba[3].clamp(0.45, 1.0)
-                        } else {
-                            vert_rgba[3].clamp(0.0, 1.0)
-                        };
-                        if !is_mesh && a < (if is_additive { 0.02 } else { 0.03 }) {
-                            continue;
-                        }
-                        let raw_tex =
-                            glam::Vec3::from_array(models.effect_texture_emissive_id(q.texture_id));
-                        let tex_rgb = if raw_tex.x.max(raw_tex.y).max(raw_tex.z) < 0.05 {
-                            glam::Vec3::ONE
-                        } else {
-                            raw_tex
-                        };
-                        let v_rgb = glam::Vec3::new(
-                            vert_rgba[0].max(0.0),
-                            vert_rgba[1].max(0.0),
-                            vert_rgba[2].max(0.0),
-                        );
-                        let mut col = v_rgb * tex_rgb * a.max(0.35) + mat_emissive * tex_rgb;
-                        if is_mesh && col.x.max(col.y).max(col.z) < 0.05 {
-                            col += tex_rgb * 0.55;
-                        }
-                        // Use peak chromatic channel (not Rec.709 luma) so vivid blue/cyan/violet/red
-                        // lamps and 3D effect models are never filtered out.
-                        let peak = col.x.max(col.y).max(col.z);
-                        let min_peak = if is_additive || is_mesh { 0.015 } else { 0.025 };
-                        if peak < min_peak {
-                            continue;
-                        }
-                        if is_alpha_emissive {
-                            col *= 0.85;
-                        }
-                        let lum = peak;
-                        let radius = (extent * 4.2).clamp(18.0, 60.0);
-                        let cell = (
-                            (center.x / 8.0).floor() as i32,
-                            (center.y / 8.0).floor() as i32,
-                            (center.z / 8.0).floor() as i32,
-                        );
-                        let entry = grid.entry(cell).or_insert((
-                            glam::Vec3::ZERO,
-                            glam::Vec3::splat(f32::INFINITY),
-                            glam::Vec3::splat(f32::NEG_INFINITY),
-                            glam::Vec3::ZERO,
-                            0.0,
-                            0.0,
-                            0.0,
-                            0,
-                        ));
-                        let w_col = lum * extent.sqrt();
-                        entry.0 += center;
-                        entry.1 = entry.1.min(center);
-                        entry.2 = entry.2.max(center);
-                        entry.3 += col * w_col;
-                        entry.4 += w_col;
-                        entry.5 = entry.5.max(radius);
-                        entry.6 = entry.6.max(lum);
-                        entry.7 += 1;
                     }
                     // Temporally smooth & holdover effect lights so particle spawn/despawn
                     // gaps and animated flame pulses never cause strobing or flickering.
@@ -7580,6 +8378,9 @@ impl Renderer {
             self.modules
                 .walker_rt_triangles(&mut self.raywatcher_dyn_rt_verts, 4096);
         }
+        // Walker geometry is inserted first. Capture this prefix so the
+        // Raywatcher receiver mask never includes any later Populator actors.
+        let walker_rt_vertex_count = self.raywatcher_dyn_rt_verts.len();
         if self.modules.populator_active() {
             self.modules.populator_rt_triangles(
                 camera.pos,
@@ -7602,7 +8403,7 @@ impl Renderer {
             ray_weather,
             camera.underwater_depth > 0.0,
             effect_quad_count,
-        );
+        ) || self.actor_motion_active;
         gpu.record(
             &self.device,
             &self.queue,
@@ -7622,13 +8423,33 @@ impl Renderer {
             unjittered_vp,
             has_object_motion,
             walker_pos,
+            &self.raywatcher_dyn_rt_verts[..walker_rt_vertex_count],
             &self.raywatcher_dyn_rt_verts,
         );
+        let dxr_initializing = gpu.hardware_initializing();
+        let dxr_failed = gpu.hardware_failed();
         self.modules
             .raywatcher_mut()
-            .set_hardware_initializing(gpu.hardware_initializing());
+            .set_hardware_initializing(dxr_initializing);
+        if dxr_initializing {
+            self.modules.raywatcher_mut().set_init_progress(Some((
+                0.85,
+                "Building DXR acceleration structures on the GPU".into(),
+            )));
+        } else if hardware_mode && !dxr_failed && gpu.can_trace_this_frame(true) {
+            self.modules
+                .raywatcher_mut()
+                .set_init_progress(Some((1.0, "Hardware ray tracing is ready".into())));
+        } else if !hardware_mode {
+            self.modules.raywatcher_mut().set_init_progress(None);
+        }
+        if dxr_failed {
+            self.modules.raywatcher_mut().set_gpu_init_error(Some(
+                "DXR initialization failed; check the Raywatcher log. Software fallback is being used when a CPU BVH is available.".into(),
+            ));
+        }
         if !gpu.traced_last_frame {
-            return;
+            return false;
         }
         let mut dlss_rr_ran = false;
         if plan.reconstruction
@@ -7664,28 +8485,61 @@ impl Renderer {
                     &params,
                     &self.object_mv_view,
                     &self.object_coverage_view,
+                    &self.depth_view,
                     reset_history,
                     layered,
                     plan.effects.reflections,
                     unjittered_vp,
                     view.to_cols_array_2d(),
                     proj.to_cols_array_2d(),
+                    present_extent,
                 );
                 if !dlss_rr_ran {
+                    if let Some(queries) = timestamp_queries {
+                        encoder.write_timestamp(queries, crate::gpu::GPU_QUERY_RAY_DENOISE_START);
+                    }
                     gpu.record_denoise(
+                        &self.device,
                         &self.queue,
                         encoder,
                         &params,
                         &denoise,
                         &self.object_mv,
                         &self.object_coverage,
+                        &self.depth,
+                        settings.volumetrics_active(),
                         unjittered_vp,
                         has_object_motion,
+                        timestamp_queries,
                     );
+                    if let Some(queries) = timestamp_queries {
+                        encoder.write_timestamp(queries, crate::gpu::GPU_QUERY_RAY_DENOISE_END);
+                    }
                 }
                 let rr_err = gpu.dlss_rr_error().map(str::to_string);
                 self.modules.raywatcher_mut().set_dlss_rr_error(rr_err);
             }
+        }
+        let rt_water_reflections = camera.water_reflections
+            && camera.underwater_depth <= 0.0
+            && self.raywatcher_overrides.reflection_pass;
+        if dlss_rr_ran {
+            // RR already upscaled to display resolution. Present it directly and
+            // skip the regular upscaler for this frame.
+            if let Some(gpu) = self.raywatcher_gpu.as_mut() {
+                gpu.composite_rr_to_view(
+                    &self.device,
+                    &self.queue,
+                    encoder,
+                    present_view,
+                    present_format,
+                    present_extent,
+                    layered,
+                    rt_water_reflections,
+                );
+            }
+            self.modules.raywatcher_mut().next_frame();
+            return true;
         }
         // Composite the denoised RT lighting layer over the untouched raster
         // world target (or blit directly when DLSS RR already composited or
@@ -7698,12 +8552,11 @@ impl Renderer {
                 destination,
                 layered,
                 dlss_rr_ran,
-                camera.water_reflections
-                    && camera.underwater_depth <= 0.0
-                    && self.raywatcher_overrides.reflection_pass,
+                rt_water_reflections,
             );
         }
         self.modules.raywatcher_mut().next_frame();
+        false
     }
 
     fn render(
@@ -8105,7 +8958,9 @@ impl Renderer {
             &normal,
             camera,
             Pass::Main,
+            None,
         );
+        self.record_actor_motion(&mut e, camera, w, h, unjittered_vp);
         lap(STAGE_ADDONS, &mut stage_ms, &mut lap_at);
         if let Some(cloud) = &self.cloud {
             cloud.draw(
@@ -8123,6 +8978,7 @@ impl Renderer {
                 // Write cloud depth coverage only when a motion-vector,
                 // temporal upscaler, frame-gen, or Raywatcher pass reads it.
                 self.motion_consumers_active,
+                None,
             );
         }
         self.weather.draw(
@@ -8146,6 +9002,7 @@ impl Renderer {
             main_weather,
             self.motion_consumers_active,
             reset_history,
+            None,
         );
         // Water renders after pyramid.encode(), so visible water planes do not
         // contaminate the opaque depth pyramid used for static occlusion.
@@ -8338,7 +9195,11 @@ impl Renderer {
         // displaces by the full decoded X/Z normal vector times `edge² * 0.25`.
         // normal_extent measures that vector length (up to sqrt(2)); the extra
         // 0.01 covers the linear-filter footprint at the scissor boundary.
-        let _water_margin = (0.25 * self.water.normal_extent() + 0.01).clamp(0.02, 0.37);
+        let water_margin = (0.25 * self.water.normal_extent() + 0.01).clamp(0.02, 0.37);
+        // One scissor rectangle for all water passes of this frame, so the shared
+        // reflection/refraction targets are written over every texel any visible
+        // water surface can sample. `None` keeps the full target as before.
+        let water_scissor = water_view_scissor_union(matrix, w, h, &visible, water_margin);
         // One main pass, then a mirror and a refraction pass per non-simple plane
         // below. Nothing here is duplicated work to remove — a mirror is a mirror
         // — but the count is what decides how much world the frame rasterises, so
@@ -8406,7 +9267,7 @@ impl Renderer {
             // water surface reads their output by screen UV displaced by at most
             // a quarter. Everything outside this rectangle is shaded today and
             // read by nobody.
-            let refraction_scissor: Option<[u32; 4]> = None;
+            let refraction_scissor: Option<[u32; 4]> = water_scissor;
             let refraction_frustum = water_scissor_ndc_rect((w, h), refraction_scissor)
                 .map(|rect| scissor_frustum(matrix, rect))
                 .unwrap_or(frustum);
@@ -8540,6 +9401,7 @@ impl Renderer {
                     &refracted,
                     camera,
                     Pass::Refraction,
+                    refraction_scissor,
                 );
                 // Append edge-alpha rendering to the refraction command
                 // buffer. It targets the same refraction image and must run
@@ -8644,6 +9506,7 @@ impl Renderer {
                         // The refraction view's depth is not a motion-vector
                         // input; leave it untouched.
                         false,
+                        refraction_scissor,
                     );
                 }
                 self.weather.draw(
@@ -8666,6 +9529,7 @@ impl Renderer {
                     // motion vectors.
                     false,
                     false,
+                    refraction_scissor,
                 );
                 // Ornamental EC models enter refraction only from underwater;
                 // the host player follows its own AABB gate in either view.
@@ -8690,6 +9554,7 @@ impl Renderer {
                     &above,
                     camera,
                     Pass::Refraction,
+                    refraction_scissor,
                 );
                 self.water.draw_water(
                     &mut re,
@@ -8789,7 +9654,7 @@ impl Renderer {
                 bytemuck::bytes_of(&reflected),
             );
             let reflection_extent = self.water.reflection_extent();
-            let reflection_scissor: Option<[u32; 4]> = None;
+            let reflection_scissor = scale_water_scissor(water_scissor, (w, h), reflection_extent);
             let reflection_frustum = water_scissor_ndc_rect(reflection_extent, reflection_scissor)
                 .map(|rect| scissor_frustum(matrix * flip, rect))
                 .unwrap_or(reflected_frustum);
@@ -8883,6 +9748,7 @@ impl Renderer {
                     reflected.clip,
                     // The mirror's depth feeds the water, not the upscalers.
                     false,
+                    reflection_scissor,
                 );
             }
             self.weather.draw(
@@ -8904,6 +9770,7 @@ impl Renderer {
                 // The mirror's depth feeds the water, not the motion vectors.
                 false,
                 false,
+                reflection_scissor,
             );
             let model_view = self.water.reflection_raw();
             self.draw_models(
@@ -8924,6 +9791,7 @@ impl Renderer {
                 &reflected,
                 camera,
                 Pass::Reflection,
+                reflection_scissor,
             );
             self.water.draw_water(
                 &mut e,
@@ -10118,6 +10986,7 @@ fn receiving_model_frame_with(
         alpha_compare: 5,
         alpha_reference: 84. / 255.,
         lod_bias: crate::render_scale::mip_bias(),
+        view_slot: None,
     }
 }
 fn receiving_model_frame(
@@ -11654,7 +12523,8 @@ pub fn run(
                     crate::render_scale::set_mip_bias(
                         world_extent,
                         (config.width, config.height),
-                        upscaler_running,
+                        upscaler_running
+                            || renderer.modules.raywatcher().temporal_reconstruction_active(),
                     );
                     // A changed Frame generation or Latency setting clears
                     // the sticky failure of that feature, so the new choice
@@ -12754,6 +13624,7 @@ pub fn run(
                             // stay sharp regardless of the 3D resolution scale.
                             let composed_view=if whole_frame_gamma {Some(display_gamma.as_ref().unwrap().view())} else if let Some(encode)=present_encode.as_ref() {Some(encode.view())} else {None};
                             let scene_view=composed_view.as_ref().unwrap_or(final_view);
+                            let scene_format=if whole_frame_gamma {format} else if present_encode.is_some() {crate::present_encode::INTERMEDIATE} else {scene_view.texture().format()};
                             fsr_framegen_stage_diag(framegen.as_ref(), "frame render resources selected");
                             // The scaled render target is deliberately lazy. Allocate it
                             // only once a frame is actually being rendered, before either
@@ -12880,13 +13751,13 @@ pub fn run(
                             // into its own encoder and submits it, which keeps
                             // the queue order wgpu already guarantees: world,
                             // rays, upscale, frame generation, present.
-                            if renderer.raywatcher_frame_plan.trace {
+                            let rr_presented = if renderer.raywatcher_frame_plan.trace {
                                 let mut ray_encoder = renderer.device.create_command_encoder(
                                     &wgpu::CommandEncoderDescriptor {
                                         label: Some("raywatcher"),
                                     },
                                 );
-                                renderer.raywatcher_record(
+                                let rr_presented = renderer.raywatcher_record(
                                     &camera,
                                     &mut ray_encoder,
                                     world_extent,
@@ -12897,10 +13768,16 @@ pub fn run(
                                     camera_jumped,
                                     Some(&map_space),
                                     render_scale.texture(),
+                                    scene_view,
+                                    scene_format,
+                                    (config.width, config.height),
                                     gpu_timestamp_queries,
                                 );
                                 renderer.queue.submit(Some(ray_encoder.finish()));
-                            }
+                                rr_presented
+                            } else {
+                                false
+                            };
                             if let Some(profiler) = gpu_frame_profiler.as_ref() {
                                 profiler.mark_many(
                                     &renderer.device,
@@ -12914,7 +13791,10 @@ pub fn run(
                                 raywatcher_plan_cpu_ms + elapsed_ms(raywatcher_cpu_started);
                             fsr_framegen_stage_diag(framegen.as_ref(), "raywatcher phase completed");
                             let upscaler_cpu_started = timing_enabled.then(Instant::now);
-                            if let Some(fsr) = fsr_upscaler.as_mut() {
+                            if rr_presented {
+                                // DLSS RR already reconstructed at display resolution
+                                // into scene_view; the regular upscaler must not run.
+                            } else if let Some(fsr) = fsr_upscaler.as_mut() {
                                 match fsr.record(&renderer.device, &renderer.queue, render_scale.texture(), &renderer.depth, &renderer.object_mv_view, &renderer.object_coverage_view, &unjittered_vp, camera.lens(), settings.fsr3_sharpness) {
                                     Ok(()) => fsr.composite(&renderer.device, &renderer.queue, scene_view),
                                     Err(error) => {
@@ -15919,6 +16799,72 @@ mod water_scissor_tests {
             None
         );
     }
+
+    fn non_simple(bounds: [f32; 4], height: f32) -> WaterBatch {
+        WaterBatch {
+            simple: false,
+            start: 0,
+            end: 0,
+            height,
+            bounds,
+        }
+    }
+
+    /// Two visible water planes share one reflection and one refraction target,
+    /// so the frame's scissor must contain the rectangles of both: a per-plane
+    /// scissor left the other plane's pixels sampling the clear colour.
+    #[test]
+    fn the_union_covers_every_visible_plane() {
+        let matrix = camera(Vec3::new(0., 60., 0.), Vec3::new(0., -0.6, -0.8));
+        let margin = 0.12;
+        let a = [-60., 60., -220., -80.];
+        let b = [-30., 30., -70., -20.];
+        let ra = water_view_scissor(matrix, W, H, a, 0., margin).expect("first pond");
+        let rb = water_view_scissor(matrix, W, H, b, 0., margin).expect("second pond");
+        let union = water_view_scissor_union(
+            matrix,
+            W,
+            H,
+            &[non_simple(a, 0.), non_simple(b, 0.)],
+            margin,
+        )
+        .expect("the union is still a scissor");
+        for rect in [ra, rb] {
+            assert!(union[0] <= rect[0] && union[1] <= rect[1]);
+            assert!(union[0] + union[2] >= rect[0] + rect[2]);
+            assert!(union[1] + union[3] >= rect[1] + rect[3]);
+        }
+    }
+
+    /// One plane that cannot be scissored (it runs past the eye) keeps the whole
+    /// target for the frame, so the shared texture stays valid for all planes.
+    #[test]
+    fn one_unscissorable_plane_keeps_the_whole_target() {
+        let matrix = camera(Vec3::new(0., 30., 0.), Vec3::new(0., -0.5, -0.866));
+        let batches = [
+            non_simple([-40., 40., -160., -60.], 0.),
+            non_simple([-400., 400., -400., 400.], 0.),
+        ];
+        assert_eq!(water_view_scissor_union(matrix, W, H, &batches, 0.12), None);
+    }
+
+    /// Simple water does not read the reflection/refraction targets, so it does
+    /// not force a scissor or widen one.
+    #[test]
+    fn simple_water_does_not_force_a_scissor() {
+        let matrix = camera(Vec3::new(0., 60., 0.), Vec3::new(0., -0.6, -0.8));
+        let simple = WaterBatch {
+            simple: true,
+            start: 0,
+            end: 0,
+            height: 0.,
+            bounds: [-60., 60., -220., -80.],
+        };
+        assert_eq!(
+            water_view_scissor_union(matrix, W, H, &[simple], 0.12),
+            None
+        );
+    }
 }
 
 #[cfg(test)]
@@ -16434,6 +17380,19 @@ mod raywatcher_camera_cut_tests {
     }
 
     #[test]
+    fn last_complete_ray_scene_remains_live_during_background_rebuild() {
+        let source = include_str!("gpu.rs")
+            .split("#[cfg(test)]\nmod raywatcher_camera_cut_tests")
+            .next()
+            .expect("renderer implementation before regression tests");
+        assert!(source.contains("let harvested_scene = self.raywatcher_harvest.cached().cloned();"));
+        assert!(!source.contains(
+            "let harvested_scene = self.raywatcher_harvest.cached_if_unchanged_frustum("
+        ));
+        assert!(source.contains("if !scene_ready"));
+    }
+
+    #[test]
     fn temporal_history_reset_does_not_toggle_raster_replacement() {
         let source = include_str!("gpu.rs")
             .split("#[cfg(test)]\nmod raywatcher_camera_cut_tests")
@@ -16771,7 +17730,8 @@ mod gpu_timestamp_tests {
     #[test]
     fn stage_timestamps_decode_in_queue_order() {
         let timestamps = [
-            10, 30, 50, 60, 90, 100, 130, 140, 180, 210, 250, 260, 280, 300, 330, 340, 360,
+            10, 30, 50, 60, 90, 100, 130, 140, 180, 210, 250, 260, 280, 300, 330, 340, 360, 370,
+            390, 400, 430, 440, 470, 480, 500, 510, 550,
         ];
         let sample = gpu_frame_durations(&timestamps, 1.0).expect("valid timestamp set");
         assert_eq!(sample.queue_span_ms, 0.00024);
@@ -16784,6 +17744,11 @@ mod gpu_timestamp_tests {
         assert_eq!(sample.canopy_shaft_ms, Some(0.00002));
         assert_eq!(sample.canopy_fog_ms, Some(0.00003));
         assert_eq!(sample.godrays_ms, Some(0.00002));
+        assert_eq!(sample.ray_gbuf_ms, Some(0.00002));
+        assert_eq!(sample.ray_trace_ms, Some(0.00003));
+        assert_eq!(sample.ray_denoise_ms, Some(0.00003));
+        assert_eq!(sample.ray_temporal_ms, Some(0.00002));
+        assert_eq!(sample.ray_atrous_ms, Some(0.00004));
     }
 
     #[test]
@@ -16843,8 +17808,8 @@ mod raywatcher_canopy_lifecycle_tests {
             .find("gpu.invalidate_canopy();")
             .expect("retained GPU Canopy state must be invalidated while Raywatcher is off");
         let retention_check = disabled
-            .find("discard_completed_background_work()")
-            .expect("the GPU may be retained while its worker completes");
+            .find("self.raywatcher_gpu = Some(gpu);")
+            .expect("a completed initializer may be adopted while the GPU is retained");
         assert!(
             invalidation < retention_check,
             "Canopy must be invalidated before deciding whether GPU state can be dropped"
@@ -16904,5 +17869,51 @@ mod gpu_profiler_and_error_tests {
             .as_deref()
             .unwrap_or("")
             .contains("suppressed 1 repeated occurrence(s)"));
+    }
+}
+
+#[cfg(test)]
+mod raywatcher_first_use_initialization_tests {
+    #[test]
+    fn first_use_target_and_dx12_wait_stages_are_bounded_and_logged() {
+        let source = include_str!("gpu.rs");
+        let start = source
+            .find("let targets_started = std::time::Instant::now();")
+            .expect("Raywatcher target-creation stage");
+        let after_targets = &source[start..];
+        let end = after_targets
+            .find("[Raywatcher] First-use GPU setup took")
+            .expect("Raywatcher first-use completion diagnostic");
+        let init = &after_targets[..end];
+
+        assert!(init.contains("Creating GPU targets for render {}x{} / grid {}x{}"));
+        assert!(init.contains("GPU target and bind-group creation completed in {:.1}s"));
+        let target_source = include_str!("modules/raywatcher/gpu.rs");
+        for marker in [
+            "Target stage: creating low-resolution grid targets",
+            "Target stage: static maps created; allocating full-resolution targets",
+            "Target stage: allocating motion vectors, coverage and depth planes",
+            "Target stage: creating radiance cache and ReSTIR buffers",
+            "Target stage: GPU buffers created; creating shader bind groups",
+            "Target stage: all core bind groups created; prewarming volumetric pipelines",
+            "Target stage: volumetric prewarm completed; all targets ready",
+        ] {
+            assert!(
+                target_source.contains(marker),
+                "missing target stage marker: {marker}"
+            );
+        }
+        assert!(init.contains("GPU target setup did not become idle within 30s"));
+        assert!(init.contains("WGSL fallback GPU setup did not become idle within 30s"));
+        assert_eq!(
+            init.matches("timeout: Some(std::time::Duration::from_secs(30))")
+                .count(),
+            2,
+            "both first-use GPU idle waits must have finite timeouts"
+        );
+        assert!(!init.contains("timeout: None"));
+
+        assert!(init.contains("Starting DXR pipeline and static scene BLAS/TLAS initialization"));
+        assert!(init.contains("DXR initialization returned after {:.1}s (hardware_ready={})"));
     }
 }

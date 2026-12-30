@@ -687,6 +687,8 @@ impl DlssFrameGeneration {
         let params = FsrMvParams {
             inv_vp: inv_vp.to_cols_array_2d(),
             prev_vp: prev_vp.to_cols_array_2d(),
+            clip_to_prev: crate::reprojection::clip_to_prev_clip(*unjittered_vp, prev_vp)
+                .to_cols_array_2d(),
             render_size: [rw as f32, rh as f32],
             prev_valid: u32::from(self.prev_view_proj.is_some() && !reset),
             pad: 0,
@@ -789,8 +791,10 @@ impl DlssFrameGeneration {
         // the header requires ("All matrices should NOT contain temporal AA
         // jitter offset").
         if let Some(prev) = self.prev_view_proj.filter(|_| !reset) {
-            self.clip_to_prev = (prev * inv_vp).to_cols_array_2d();
-            self.prev_clip_to_clip = (*unjittered_vp * prev.inverse()).to_cols_array_2d();
+            self.clip_to_prev =
+                crate::reprojection::clip_to_prev_clip(*unjittered_vp, prev).to_cols_array_2d();
+            self.prev_clip_to_clip =
+                crate::reprojection::clip_to_prev_clip(prev, *unjittered_vp).to_cols_array_2d();
         } else {
             self.clip_to_prev = Mat4::IDENTITY.to_cols_array_2d();
             self.prev_clip_to_clip = Mat4::IDENTITY.to_cols_array_2d();

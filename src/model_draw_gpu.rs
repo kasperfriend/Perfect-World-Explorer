@@ -42,6 +42,11 @@ pub struct Frame {
     /// LOD bias for the mipmapped object atlas (see
     /// `crate::render_scale::mip_bias`); `0` samples the sharpest mip.
     pub lod_bias: f32,
+    /// Fixed per-pass constant ring slot. Add-on draws that update through
+    /// `queue.write_buffer` (main, reflection, refraction all before one submit)
+    /// must give each pass its own slot: a hash collision would let a later
+    /// pass's write overwrite the constants an earlier encoded pass reads.
+    pub view_slot: Option<u8>,
 }
 fn uniform_slot_for_matrix(matrix: [[f32; 4]; 4]) -> usize {
     let mut hash = 0x811c9dc5u32;
@@ -60,7 +65,10 @@ impl Frame {
     /// record their own dynamic offsets. View updates and submissions remain
     /// ordered in one command encoder, so a modulo collision is safe too.
     fn uniform_slot(self) -> usize {
-        uniform_slot_for_matrix(self.matrix)
+        match self.view_slot {
+            Some(slot) => usize::from(slot) % crate::model_receiver_gpu::VIEW_UNIFORM_SLOTS,
+            None => uniform_slot_for_matrix(self.matrix),
+        }
     }
     fn params(
         self,
