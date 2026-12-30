@@ -226,6 +226,7 @@ fn effect_frame(
     };
     crate::model_draw_gpu::Frame {
         blend_enabled: false,
+        pbr_enabled: false,
         matrix,
         lighting,
         direction: [0., -1., 0.],
