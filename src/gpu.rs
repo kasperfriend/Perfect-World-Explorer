@@ -3515,19 +3515,19 @@ fn fs_body(i:VOut, front:bool)->vec4<f32> { if ((i.kind>1.05 && i.kind<1.15) || 
  var bmd_color=rgb;
  if camera.pbr.x>0.5 && !sdr_blend_band(i.kind) && raw_tex.a>=0.95 {
   let normal=normalize(i.normal);
-  let spec=pbr_specular(normal,normalize(camera.grass_eye.xyz-i.world),normalize(camera.sun.xyz),pbr_auto_roughness(tex.rgb,2.0),vec3<f32>(0.04));
-  bmd_color+=spec*camera.light.y*0.045;
+  let spec=pbr_specular(normal,normalize(camera.grass_eye.xyz-i.world),normalize(camera.sun.xyz),clamp(pbr_auto_roughness(tex.rgb,2.0)*camera.pbr.z,0.12,0.99),vec3<f32>(0.04));
+  bmd_color+=spec*camera.light.y*0.045*camera.pbr.y;
  }
  return vec4<f32>(bmd_pass_fog(bmd_color,i.world,i.bmd_refraction),select(1.,raw_tex.a*i.opacity,sdr_blend_band(i.kind)));
 } let light=camera.light.x+camera.light.y*max(dot(normalize(i.normal),normalize(camera.sun.xyz)),0.);
  var base=tex.rgb*light*camera.light.zww;
  if camera.pbr.x>0.5 {
   let normal=normalize(i.normal);
-  let roughness=pbr_auto_roughness(tex.rgb,2.0);
-  let metalness=pbr_auto_metalness(tex.rgb);
+  let roughness=clamp(pbr_auto_roughness(tex.rgb,2.0)*camera.pbr.z,0.12,0.99);
+  let metalness=(pbr_auto_metalness(tex.rgb)*camera.pbr.w);
   let f0=mix(vec3<f32>(0.04),tex.rgb,metalness);
   let spec=pbr_specular(normal,normalize(camera.grass_eye.xyz-i.world),normalize(camera.sun.xyz),roughness,f0);
-  base+=spec*camera.light.y*0.055;
+  base+=spec*camera.light.y*0.055*camera.pbr.y;
  }
  return vec4<f32>(fogged(base,i.world),1.); }
 @fragment fn fs(i:VOut, @builtin(front_facing) front:bool)->@location(0) vec4<f32> { if sdr_blend_band(i.kind) { discard; } return fs_body(i,front); }
