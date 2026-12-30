@@ -804,7 +804,7 @@ impl ViewSettings {
                     // The whole `[raywatcher]` body on one line, with newlines
                     // escaped: the file is line-oriented and the section has to
                     // survive as a single key. `\n` is the only escape used.
-                    s.raywatcher = v.replace("\\n", "\n");
+                    s.raywatcher = v.replace("\n", "\n");
                 }
                 "background_activity" => {
                     if let Some(activity) = BackgroundActivity::parse(v) {
@@ -941,7 +941,7 @@ impl ViewSettings {
             self.whole_world,self.water_reflections,self.world_effects,self.atmospheric_fog,self.atmospheric_fog_explicit,self.bloom,self.bloom_strength,self.bloom_mode,self.bloom_tint,self.bloom_brightness_fade,self.bloom_opacity_fade,self.client_gamma,self.gamma_setting,
             self.terrain_lightmaps,self.pbr_enabled,self.pbr_specular_strength,self.pbr_roughness_scale,self.pbr_metalness_strength,self.model_backface_culling,self.music_enabled,self.music_volume,self.ambience_enabled,self.sound_volume,self.effects_enabled,self.effects_volume,self.fullscreen,self.show_zone_entry,
             self.show_minimap,self.minimap_range,self.tree_wind_strength,self.client_tree_wind_preview,self.regional_tree_lighting,self.grass_distance_fade,self.grass_wind_enabled,self.grass_wind_amplitude,self.streamed_regions,self.area_grass_lightmaps,self.vegetation_authored_mips,self.celestial_discs,self.celestial_brightness,self.ignore_celestial_flags,self.cloud_detail,self.sharpen,self.resolution_scale,self.antialiasing.token(),self.anisotropy,self.taa_history_scale,self.taa_history_clip.token(),self.taa_history_filter.token(),
-            self.upscaling.token(),self.upscale_quality.token(),self.frame_generation.token(),self.frame_multiplier.token(),self.fsr1_sharpness,self.fsr3_sharpness,self.dlss_sharpness,self.xess_sharpness,self.upscale_sdk_dir,self.raywatcher.replace('\n', "\\n"),self.latency.token(),self.background_activity.token(),
+            self.upscaling.token(),self.upscale_quality.token(),self.frame_generation.token(),self.frame_multiplier.token(),self.fsr1_sharpness,self.fsr3_sharpness,self.dlss_sharpness,self.xess_sharpness,self.upscale_sdk_dir,self.raywatcher.replace('\n', "\n"),self.latency.token(),self.background_activity.token(),
             self.world_map_style.label(),self.minimap_style.label(),
             self.minimap_shape.label(),
             self.weather_override.token(),self.sky_override.token(),self.effect_shaft.token(),self.effect_distance,self.show_all_effects,self.logging_mask,self.logging_dir,self.selected_world)
@@ -2078,12 +2078,12 @@ effect_shaft=up\neffect_distance=125.5\nlogging_mask=7\nlogging_dir=C:\\pwe-logs
         assert_eq!(defaults.pbr_specular_strength, 1.0);
         assert_eq!(defaults.pbr_roughness_scale, 1.0);
         assert_eq!(defaults.pbr_metalness_strength, 1.0);
-        let loaded = ViewSettings::decode("pbr_specular_strength=1.7\\npbr_roughness_scale=0.65\\npbr_metalness_strength=0.4");
+        let loaded = ViewSettings::decode("pbr_specular_strength=1.7\npbr_roughness_scale=0.65\npbr_metalness_strength=0.4");
         assert_eq!(loaded.pbr_specular_strength, 1.7);
         assert_eq!(loaded.pbr_roughness_scale, 0.65);
         assert_eq!(loaded.pbr_metalness_strength, 0.4);
         assert_eq!(ViewSettings::decode(&loaded.encode()), loaded);
-        let invalid = ViewSettings::decode("pbr_specular_strength=NaN\\npbr_roughness_scale=99\\npbr_metalness_strength=-1");
+        let invalid = ViewSettings::decode("pbr_specular_strength=NaN\npbr_roughness_scale=99\npbr_metalness_strength=-1");
         assert_eq!(invalid.pbr_specular_strength, 1.0);
         assert_eq!(invalid.pbr_roughness_scale, 1.5);
         assert_eq!(invalid.pbr_metalness_strength, 0.0);
