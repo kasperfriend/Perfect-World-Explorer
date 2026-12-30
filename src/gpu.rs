@@ -17288,9 +17288,7 @@ mod raywatcher_camera_cut_tests {
             .split("#[cfg(test)]\nmod raywatcher_camera_cut_tests")
             .next()
             .expect("renderer implementation before regression tests");
-        assert!(source.contains(
-            "let harvested_scene = self.raywatcher_harvest.cached().cloned();"
-        ));
+        assert!(source.contains("let harvested_scene = self.raywatcher_harvest.cached().cloned();"));
         assert!(!source.contains(
             "let harvested_scene = self.raywatcher_harvest.cached_if_unchanged_frustum("
         ));
