@@ -2895,7 +2895,7 @@ struct Output {@builtin(position) position:vec4<f32>,@location(0) uv:vec2<f32>,@
  let lit_base = rgb*(v.diffuse.rgb+clustered_diffuse);
  var material_specular=v.specular;
  if p.lighting.w>0.5 && p.alpha.y<0.5 && alpha>=0.95 {
-  let normal=pbr_micro_normal(v.normal,v.world,v.uv,t.rgb,0.01);
+  let normal=normalize(v.normal);
   let view=normalize(p.eye_position.xyz-v.world);
   let roughness=pbr_roughness_from_power(p.lighting.x);
   let f0=clamp(max(p.specular.rgb,vec3<f32>(0.04)),vec3<f32>(0.04),vec3<f32>(0.28));
