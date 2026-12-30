@@ -1545,6 +1545,27 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 let c = caustic_pattern(scene_world.xz, time) * exp(-max(h - scene_world.y, 0.0) * 0.06 / clarity);
                 under_col += sun_col * c * u.optics.z * 0.22 * trans;
             }
+            // Submerged volumetric caustic light shafts (12 dithered steps descending from surface).
+            if (u.optics.z > 0.01 && sun_dir.y > 0.06) {
+                let max_ray = min(under_dist, 64.0);
+                let step_len = max_ray / 12.0;
+                let jitter_u = fract(52.9829189 * fract(0.06711056 * f32(gid.x) + 0.00583715 * f32(gid.y)));
+                let phase_u = 0.28 + 0.72 * pow(max(dot(ray_dir, sun_dir), 0.0), 4.0);
+                var shaft_acc = 0.0;
+                for (var si = 0; si < 12; si = si + 1) {
+                    let st = (f32(si) + jitter_u) * step_len;
+                    let sp = eye + ray_dir * st;
+                    let d_surf = max(h - sp.y, 0.0);
+                    if (d_surf < 28.0) {
+                        let surf_xz = sp.xz + sun_dir.xz * (d_surf / max(sun_dir.y, 0.14));
+                        let beam = caustic_pattern(surf_xz * 0.55, time * 0.75);
+                        let atten = exp(-d_surf * 0.085 / clarity) * exp(-st * 0.045 / clarity);
+                        shaft_acc += beam * atten;
+                    }
+                }
+                let shaft_tint = mix(vec3<f32>(0.08, 0.34, 0.30), vec3<f32>(0.06, 0.42, 0.48), blue_mix);
+                under_col += shaft_tint * sun_col * (shaft_acc / 12.0) * phase_u * u.optics.z * 0.52;
+            }
             textureStore(out_water, vec2<i32>(gid.xy), vec4<f32>(under_col, 1.0));
             return;
         }
@@ -1575,13 +1596,17 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     // True vertical water depth prevents stretched/vanishing shoreline foam at grazing angles.
     let signed_depth = select(80.0, best_y - scene_world.y, depth > 0.00001);
-    if (signed_depth < -0.26) {
+    // Wave-synced rising/falling wet shoreline tide band driven by incoming swell phase.
+    let tide_hit_xz = eye.xz + ray_dir.xz * best_t;
+    let tide_wave = 0.08 * sin(dot(tide_hit_xz, vec2<f32>(0.916, 0.401)) * 0.137 + time * 0.95);
+    let wet_min = -0.28 + tide_wave * 0.65;
+    if (signed_depth < wet_min) {
         textureStore(out_water, vec2<i32>(gid.xy), vec4<f32>(0.0));
         return;
     }
     // Wet-bank darkening & glossy sheen slightly above waterline eliminates hard shore seam.
-    if (signed_depth <= 0.01 && u.flags.z != 0u) {
-        let wet = smoothstep(-0.26, 0.01, signed_depth);
+    if (signed_depth <= 0.01 + max(tide_wave, 0.0) * 0.35 && u.flags.z != 0u) {
+        let wet = smoothstep(wet_min, 0.01 + max(tide_wave, 0.0) * 0.35, signed_depth);
         let dry_col = textureSampleLevel(raster_bg, linear_samp, uv, 0.0).rgb;
         let wet_col = dry_col * mix(1.0, 0.56, wet) + u.ambient_color.rgb * 0.03 * wet;
         let wet_a = wet * 0.72;
@@ -1663,13 +1688,16 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         let gz = (h_bl + 2.0 * h_bc + h_br) - (h_tl + 2.0 * h_tc + h_tr);
         let sim_edge = min(min(sim_uv.x, 1.0 - sim_uv.x), min(sim_uv.y, 1.0 - sim_uv.y));
         let sim_fade = smoothstep(0.03, 0.14, sim_edge);
-        slope += vec2<f32>(gx, gz) * 0.24 * sim_fade;
+        // Reflect/dampen wake slopes softly along shallow solid boundaries (rocks, piers, banks).
+        let bank_damp = smoothstep(0.08, 0.85, water_depth);
+        let bank_rebound = 1.0 + (1.0 - smoothstep(0.18, 0.95, water_depth)) * 0.28 * shore_blend;
+        slope += vec2<f32>(gx, gz) * 0.24 * sim_fade * bank_damp * bank_rebound;
 
         let f_l = textureSampleLevel(sim_tex, linear_samp, sim_uv + vec2<f32>(-tx, 0.0), 0.0).b;
         let f_r = textureSampleLevel(sim_tex, linear_samp, sim_uv + vec2<f32>( tx, 0.0), 0.0).b;
         let f_d = textureSampleLevel(sim_tex, linear_samp, sim_uv + vec2<f32>(0.0, -tx), 0.0).b;
         let f_u = textureSampleLevel(sim_tex, linear_samp, sim_uv + vec2<f32>(0.0,  tx), 0.0).b;
-        wake_foam = (sim_c.b * 0.40 + (f_l + f_r + f_d + f_u) * 0.15) * sim_fade;
+        wake_foam = (sim_c.b * 0.40 + (f_l + f_r + f_d + f_u) * 0.15) * sim_fade * smoothstep(0.04, 0.32, water_depth);
     }
 
     let normal = normalize(vec3<f32>(-slope.x, 1.0, -slope.y));

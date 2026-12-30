@@ -625,6 +625,16 @@ mod gpu {
                             },
                             count: None,
                         },
+                        wgpu::BindGroupLayoutEntry {
+                            binding: 4,
+                            visibility: wgpu::ShaderStages::FRAGMENT,
+                            ty: wgpu::BindingType::Texture {
+                                sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                                view_dimension: wgpu::TextureViewDimension::D2,
+                                multisampled: false,
+                            },
+                            count: None,
+                        },
                     ],
                 });
 
@@ -1027,6 +1037,10 @@ mod gpu {
                         binding: 3,
                         resource: self.uniform_buf.as_entire_binding(),
                     },
+                    wgpu::BindGroupEntry {
+                        binding: 4,
+                        resource: wgpu::BindingResource::TextureView(&self.weather_view),
+                    },
                 ],
             });
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -1237,22 +1251,33 @@ fn sample_cloud_density(pos: vec3<f32>, eye_xz: vec2<f32>, detail_fade: f32) -> 
     let time = u.anim.x;
     let wind = u.anim.y;
     let drift = vec2<f32>(time * wind * 8.0, time * wind * 3.5);
-    let weather_uv = (pos.xz + drift) * 0.00014;
+    // Analytic divergence-free curl swirl gives clouds organic billowing motion instead of rigid translation.
+    let cp = pos.xz * 0.00038 + vec2<f32>(time * wind * 0.018, -time * wind * 0.014);
+    let curl = vec2<f32>(
+        cos(cp.y * 2.1 + sin(cp.x * 1.3)) * 52.0,
+        -sin(cp.x * 2.1 + cos(cp.y * 1.3)) * 52.0,
+    ) * (0.35 + 0.65 * h_raw);
+    let weather_uv = (pos.xz + drift + curl * 0.65) * 0.00014;
     let weather = textureSampleLevel(weather_tex, linear_samp, weather_uv, 0.0);
 
+    // Drifting macro weather front slowly modulates coverage between fair-weather puffs and denser cloud banks.
+    let front_uv = (pos.xz + drift * 0.35) * 0.000042;
+    let front = 0.5 + 0.5 * sin(front_uv.x * 2.3 + cos(front_uv.y * 1.9 + time * wind * 0.006));
+    let front_boost = mix(0.84, 1.24, smoothstep(0.25, 0.78, front));
+
     // Vary local dome altitude per weather cell so clouds never sit on one flat ceiling plane.
-    let h = clamp(h_raw * mix(0.84, 1.18, weather.b), 0.0, 1.0);
+    let h = clamp(h_raw * mix(0.84, 1.18, weather.b) * mix(1.06, 0.92, smoothstep(0.35, 0.85, front)), 0.0, 1.0);
     if (h <= 0.001 || h >= 0.999) { return 0.0; }
 
     let global_cov = clamp(u.layer.z, 0.0, 1.0);
-    let w_cov = smoothstep(0.22, 0.78, weather.r);
+    let w_cov = smoothstep(0.22, 0.78, weather.r * front_boost);
     let local_cov = clamp(mix(w_cov, 1.0, max(global_cov - 0.52, 0.0) * 1.6) * (0.45 + global_cov * 1.15), 0.0, 1.0);
     let h_grad = height_gradient(h, mix(weather.g, 0.62, 0.30));
     if (h_grad <= 0.004 || local_cov <= 0.03) { return 0.0; }
 
     // Wind-sheared 3D billow coordinates tilt towering cumulus and break flat horizontal slicing.
     let shear = vec3<f32>(h * 115.0, 0.0, -h * 72.0);
-    let shape_uv = (pos + shear + vec3<f32>(drift.x, 0.0, drift.y)) * 0.00056;
+    let shape_uv = (pos + shear + vec3<f32>(drift.x + curl.x, 0.0, drift.y + curl.y)) * 0.00056;
     let s = textureSampleLevel(shape_tex, linear_samp, shape_uv, 0.0);
     // Strong multi-scale spherical Worley lobes form stacked cauliflower cumulus "blobs".
     let lobes = s.g * 0.50 + s.b * 0.32 + s.a * 0.18;
@@ -1694,6 +1719,7 @@ struct CloudUniforms {
 @group(0) @binding(1) var scene_depth: texture_depth_2d;
 @group(0) @binding(2) var linear_samp: sampler;
 @group(0) @binding(3) var<uniform> u: CloudUniforms;
+@group(0) @binding(4) var weather_tex: texture_2d<f32>;
 
 @fragment
 fn fs(input: VOut) -> @location(0) vec4<f32> {
@@ -1703,6 +1729,28 @@ fn fs(input: VOut) -> @location(0) vec4<f32> {
     var out_col = vec4<f32>(0.0, 0.0, 0.0, 0.0);
     if (z <= 0.00001) {
         out_col = textureSampleLevel(cloud_tex, linear_samp, input.uv, 0.0);
+    } else if (u.sun_dir.y > 0.06 && u.sun_dir.w > 0.14) {
+        // Unified drifting cloud shadows projected onto terrain, trees, rocks & buildings (matches water shadows).
+        let ndc = vec2<f32>(input.uv.x * 2.0 - 1.0, 1.0 - input.uv.y * 2.0);
+        let wh = u.inv_view_projection * vec4<f32>(ndc, z, 1.0);
+        if (wh.w > 1e-5) {
+            let world_pos = wh.xyz / wh.w;
+            let dist = length(world_pos - u.eye.xyz);
+            let dist_fade = 1.0 - smoothstep(420.0, 2100.0, dist);
+            let bottom_y = u.layer.x;
+            if (dist_fade > 0.01 && world_pos.y < bottom_y) {
+                let sdir = normalize(u.sun_dir.xyz);
+                let t_hit = (bottom_y - world_pos.y) / max(sdir.y, 0.08);
+                let cloud_xz = world_pos.xz + sdir.xz * min(t_hit, 7000.0);
+                let drift = vec2<f32>(u.anim.x * u.anim.y * 8.0, u.anim.x * u.anim.y * 3.5);
+                let w_cov = textureSampleLevel(weather_tex, linear_samp, (cloud_xz + drift) * 0.00014, 0.0).r;
+                let global_cov = clamp(u.layer.z, 0.0, 1.0);
+                let occ = smoothstep(0.32, 0.80, w_cov * (0.55 + 0.90 * global_cov));
+                let shadow_a = occ * dist_fade * smoothstep(0.06, 0.22, sdir.y) * 0.26;
+                let shadow_tint = clamp(u.ambient_color.rgb * 0.24 + vec3<f32>(0.01, 0.02, 0.05), vec3<f32>(0.0), vec3<f32>(0.18));
+                out_col = vec4<f32>(shadow_tint * shadow_a, shadow_a);
+            }
+        }
     }
 
     // Screen-space crepuscular shafts from live cloud gaps (12 dithered taps, softened when Raywatcher GodRaysGpu is active).
