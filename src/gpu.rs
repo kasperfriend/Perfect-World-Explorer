@@ -256,6 +256,9 @@ struct FrameSnapshot {
     /// rather than read from the renderer so the uniform builder stays a pure
     /// function of its inputs and the tests can build one without a device.
     pbr_enabled: bool,
+    pbr_specular_strength: f32,
+    pbr_roughness_scale: f32,
+    pbr_metalness_strength: f32,
     overrides: crate::modules::raywatcher::frame::RasterOverrides,
 }
 impl Default for FrameSnapshot {
@@ -289,6 +292,9 @@ impl Default for FrameSnapshot {
             time_advances: 0,
             light_publications: 0,
             pbr_enabled: false,
+            pbr_specular_strength: 1.0,
+            pbr_roughness_scale: 1.0,
+            pbr_metalness_strength: 1.0,
             overrides: crate::modules::raywatcher::frame::RasterOverrides::NONE,
         }
     }
@@ -5379,9 +5385,9 @@ impl Renderer {
             elapsed64,
             logic_delta_ms: camera.logic_delta_ms,
             pbr_enabled: camera.pbr_enabled,
-        pbr_specular_strength: uniform.pbr[1],
-        pbr_roughness_scale: uniform.pbr[2],
-        pbr_metalness_strength: uniform.pbr[3],
+            pbr_specular_strength: camera.pbr_specular_strength,
+            pbr_roughness_scale: camera.pbr_roughness_scale,
+            pbr_metalness_strength: camera.pbr_metalness_strength,
             direction,
             daylight,
             twilight,
@@ -9993,6 +9999,9 @@ struct Camera {
     bloom_opacity_fade: f32,
     client_gamma: bool,
     pbr_enabled: bool,
+    pbr_specular_strength: f32,
+    pbr_roughness_scale: f32,
+    pbr_metalness_strength: f32,
     gamma_setting: f32,
     underwater_depth: f32,
     underwater_fog: crate::environment::Fog,
@@ -10050,6 +10059,9 @@ impl Camera {
             bloom_opacity_fade: 0.,
             client_gamma: false,
             pbr_enabled: false,
+            pbr_specular_strength: 1.0,
+            pbr_roughness_scale: 1.0,
+            pbr_metalness_strength: 1.0,
             gamma_setting: 41.,
             underwater_depth: 0.,
             underwater_fog: Default::default(),
@@ -13488,6 +13500,9 @@ pub fn run(
                     camera.water_reflections=settings.water_reflections;
                     camera.world_effects=settings.world_effects;
                     camera.pbr_enabled=settings.pbr_enabled;
+                    camera.pbr_specular_strength=settings.pbr_specular_strength;
+                    camera.pbr_roughness_scale=settings.pbr_roughness_scale;
+                    camera.pbr_metalness_strength=settings.pbr_metalness_strength;
                     camera.effect_distance=settings.effect_distance;
                     camera.show_all_effects=settings.show_all_effects;
                     crate::gfx_player::set_shaft_mode(settings.effect_shaft);
