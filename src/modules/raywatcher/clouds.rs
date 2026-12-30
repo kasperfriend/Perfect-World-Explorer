@@ -1418,7 +1418,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let sun_rad = mix(raw_sun, sun_tint * 1.85, 0.70) * max(daylight, 0.14) * mix(2.35, 1.25, night_w);
 
     // Earth-shadow twilight belt dims cloud bottoms slightly as sun sinks below horizon.
-    let earth_shadow = 1.0 - smoothstep(-0.02, 0.10, sun_dir.y) * 0.0;
+    let earth_shadow = 1.0 - smoothstep(-0.02, 0.10, sun_dir.y);
     let twilight_dim = mix(0.68, 1.0, smoothstep(0.01, 0.16, sun_dir.y));
     let shadow_blue = mix(vec3<f32>(0.14, 0.20, 0.34), vec3<f32>(0.34, 0.47, 0.66), smoothstep(0.04, 0.42, sun_elev));
     let warm_bounce = mix(sunset_sun * 0.28, vec3<f32>(0.48, 0.53, 0.60), smoothstep(0.06, 0.35, sun_elev));
@@ -1481,9 +1481,12 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             od_sun += smoothstep(0.42, 0.85, far_cov) * low_sun_w * 0.65;
         }
 
-        // Short-range sun-offset bump tap sharpens sunlit cauliflower lobe rims vs tucked blue crevices.
-        let bump_d = sample_cloud_density(pos + sun_dir * 28.0, eye.xz, detail_fade * 0.5);
-        let bump_relief = clamp(1.0 + (density - bump_d) * 5.2, 0.72, 1.34);
+        // Short-range sun-offset bump tap only on visible foreground/midground lobes (huge 3D-tap savings).
+        var bump_relief = 1.0;
+        if (detail_fade > 0.08 && transmittance > 0.12) {
+            let bump_d = sample_cloud_density(pos + sun_dir * 28.0, eye.xz, detail_fade * 0.5);
+            bump_relief = clamp(1.0 + (density - bump_d) * 5.2, 0.72, 1.34);
+        }
 
         // 4-octave Frostbite/Nubis-2 energy-conserving multi-scattering for luminous white cumulus cores.
         let beer0 = exp(-od_sun * 0.92);
@@ -1787,29 +1790,29 @@ fn fs(input: VOut) -> @location(0) vec4<f32> {
     let z = textureLoad(scene_depth, px, 0);
     var out_col = vec4<f32>(0.0, 0.0, 0.0, 0.0);
     if (z <= 0.00001) {
-        // 4-tap edge-aware bilateral upsample keeps clouds sharp behind jagged terrain/tree ridges.
-        let cdim = vec2<f32>(textureDimensions(cloud_tex));
-        let texel = 1.0 / max(cdim, vec2<f32>(1.0));
         let s0 = textureSampleLevel(cloud_tex, linear_samp, input.uv, 0.0);
-        let s1 = textureSampleLevel(cloud_tex, linear_samp, clamp(input.uv + vec2<f32>(texel.x, 0.0), vec2<f32>(0.0), vec2<f32>(1.0)), 0.0);
-        let s2 = textureSampleLevel(cloud_tex, linear_samp, clamp(input.uv - vec2<f32>(texel.x, 0.0), vec2<f32>(0.0), vec2<f32>(1.0)), 0.0);
-        let s3 = textureSampleLevel(cloud_tex, linear_samp, clamp(input.uv + vec2<f32>(0.0, texel.y), vec2<f32>(0.0), vec2<f32>(1.0)), 0.0);
-        let s4 = textureSampleLevel(cloud_tex, linear_samp, clamp(input.uv - vec2<f32>(0.0, texel.y), vec2<f32>(0.0), vec2<f32>(1.0)), 0.0);
-        // Check adjacent full-res depths to detect nearby mountain/tree silhouettes for soft peak hugging.
-        let d_l = textureLoad(scene_depth, clamp(px + vec2<i32>(-2, 0), vec2<i32>(0), full - vec2<i32>(1)), 0);
-        let d_r = textureLoad(scene_depth, clamp(px + vec2<i32>( 2, 0), vec2<i32>(0), full - vec2<i32>(1)), 0);
-        let d_u = textureLoad(scene_depth, clamp(px + vec2<i32>(0, -2), vec2<i32>(0), full - vec2<i32>(1)), 0);
-        let d_d = textureLoad(scene_depth, clamp(px + vec2<i32>(0,  2), vec2<i32>(0), full - vec2<i32>(1)), 0);
-        let sil_edge = select(0.0, 1.0, (d_l > 0.00001 || d_r > 0.00001 || d_u > 0.00001 || d_d > 0.00001));
-        let w1 = exp(-abs(s1.a - s0.a) * 14.0);
-        let w2 = exp(-abs(s2.a - s0.a) * 14.0);
-        let w3 = exp(-abs(s3.a - s0.a) * 14.0);
-        let w4 = exp(-abs(s4.a - s0.a) * 14.0);
-        let w_sum = 1.0 + w1 + w2 + w3 + w4;
-        let bi_col = (s0 + s1 * w1 + s2 * w2 + s3 * w3 + s4 * w4) / w_sum;
-        // Softly hug tall peak silhouettes to prevent harsh cloud clipping against geometry.
-        let peak_soft = mix(1.0, 0.86, sil_edge * (1.0 - smoothstep(0.18, 0.72, bi_col.a)));
-        out_col = vec4<f32>(bi_col.rgb * peak_soft, bi_col.a * peak_soft);
+        if (s0.a > 0.002) {
+            // 4-tap edge-aware bilateral upsample only on actual cloud pixels (skips 8 taps on clear sky).
+            let cdim = vec2<f32>(textureDimensions(cloud_tex));
+            let texel = 1.0 / max(cdim, vec2<f32>(1.0));
+            let s1 = textureSampleLevel(cloud_tex, linear_samp, clamp(input.uv + vec2<f32>(texel.x, 0.0), vec2<f32>(0.0), vec2<f32>(1.0)), 0.0);
+            let s2 = textureSampleLevel(cloud_tex, linear_samp, clamp(input.uv - vec2<f32>(texel.x, 0.0), vec2<f32>(0.0), vec2<f32>(1.0)), 0.0);
+            let s3 = textureSampleLevel(cloud_tex, linear_samp, clamp(input.uv + vec2<f32>(0.0, texel.y), vec2<f32>(0.0), vec2<f32>(1.0)), 0.0);
+            let s4 = textureSampleLevel(cloud_tex, linear_samp, clamp(input.uv - vec2<f32>(0.0, texel.y), vec2<f32>(0.0), vec2<f32>(1.0)), 0.0);
+            let d_l = textureLoad(scene_depth, clamp(px + vec2<i32>(-2, 0), vec2<i32>(0), full - vec2<i32>(1)), 0);
+            let d_r = textureLoad(scene_depth, clamp(px + vec2<i32>( 2, 0), vec2<i32>(0), full - vec2<i32>(1)), 0);
+            let d_u = textureLoad(scene_depth, clamp(px + vec2<i32>(0, -2), vec2<i32>(0), full - vec2<i32>(1)), 0);
+            let d_d = textureLoad(scene_depth, clamp(px + vec2<i32>(0,  2), vec2<i32>(0), full - vec2<i32>(1)), 0);
+            let sil_edge = select(0.0, 1.0, (d_l > 0.00001 || d_r > 0.00001 || d_u > 0.00001 || d_d > 0.00001));
+            let w1 = exp(-abs(s1.a - s0.a) * 14.0);
+            let w2 = exp(-abs(s2.a - s0.a) * 14.0);
+            let w3 = exp(-abs(s3.a - s0.a) * 14.0);
+            let w4 = exp(-abs(s4.a - s0.a) * 14.0);
+            let w_sum = 1.0 + w1 + w2 + w3 + w4;
+            let bi_col = (s0 + s1 * w1 + s2 * w2 + s3 * w3 + s4 * w4) / w_sum;
+            let peak_soft = mix(1.0, 0.86, sil_edge * (1.0 - smoothstep(0.18, 0.72, bi_col.a)));
+            out_col = vec4<f32>(bi_col.rgb * peak_soft, bi_col.a * peak_soft);
+        }
     } else if (u.sun_dir.y > 0.06 && u.sun_dir.w > 0.14) {
         // Unified drifting cloud shadows projected onto terrain, trees, rocks & buildings (matches water shadows).
         let ndc = vec2<f32>(input.uv.x * 2.0 - 1.0, 1.0 - input.uv.y * 2.0);

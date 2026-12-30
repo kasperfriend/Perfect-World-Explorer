@@ -1683,30 +1683,26 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     var wake_foam = 0.0;
     if (all(sim_uv > vec2<f32>(0.03)) && all(sim_uv < vec2<f32>(0.97))) {
         let tx = 1.0 / 256.0;
+        // Reuse the 4 axial sim_tex fetches for both Sobel height normals and tent-filtered foam (13 -> 9 fetches).
         let sim_c = textureSampleLevel(sim_tex, linear_samp, sim_uv, 0.0);
+        let s_tc = textureSampleLevel(sim_tex, linear_samp, sim_uv + vec2<f32>(0.0, -tx), 0.0);
+        let s_ml = textureSampleLevel(sim_tex, linear_samp, sim_uv + vec2<f32>(-tx,  0.0), 0.0);
+        let s_mr = textureSampleLevel(sim_tex, linear_samp, sim_uv + vec2<f32>( tx,  0.0), 0.0);
+        let s_bc = textureSampleLevel(sim_tex, linear_samp, sim_uv + vec2<f32>(0.0,  tx), 0.0);
         let h_tl = textureSampleLevel(sim_tex, linear_samp, sim_uv + vec2<f32>(-tx, -tx), 0.0).r;
-        let h_tc = textureSampleLevel(sim_tex, linear_samp, sim_uv + vec2<f32>(0.0, -tx), 0.0).r;
         let h_tr = textureSampleLevel(sim_tex, linear_samp, sim_uv + vec2<f32>( tx, -tx), 0.0).r;
-        let h_ml = textureSampleLevel(sim_tex, linear_samp, sim_uv + vec2<f32>(-tx,  0.0), 0.0).r;
-        let h_mr = textureSampleLevel(sim_tex, linear_samp, sim_uv + vec2<f32>( tx,  0.0), 0.0).r;
         let h_bl = textureSampleLevel(sim_tex, linear_samp, sim_uv + vec2<f32>(-tx,  tx), 0.0).r;
-        let h_bc = textureSampleLevel(sim_tex, linear_samp, sim_uv + vec2<f32>(0.0,  tx), 0.0).r;
         let h_br = textureSampleLevel(sim_tex, linear_samp, sim_uv + vec2<f32>( tx,  tx), 0.0).r;
 
-        let gx = (h_tr + 2.0 * h_mr + h_br) - (h_tl + 2.0 * h_ml + h_bl);
-        let gz = (h_bl + 2.0 * h_bc + h_br) - (h_tl + 2.0 * h_tc + h_tr);
+        let gx = (h_tr + 2.0 * s_mr.r + h_br) - (h_tl + 2.0 * s_ml.r + h_bl);
+        let gz = (h_bl + 2.0 * s_bc.r + h_br) - (h_tl + 2.0 * s_tc.r + h_tr);
         let sim_edge = min(min(sim_uv.x, 1.0 - sim_uv.x), min(sim_uv.y, 1.0 - sim_uv.y));
         let sim_fade = smoothstep(0.03, 0.14, sim_edge);
         // Reflect/dampen wake slopes softly along shallow solid boundaries (rocks, piers, banks).
         let bank_damp = smoothstep(0.08, 0.85, water_depth);
         let bank_rebound = 1.0 + (1.0 - smoothstep(0.18, 0.95, water_depth)) * 0.28 * shore_blend;
         slope += vec2<f32>(gx, gz) * 0.24 * sim_fade * bank_damp * bank_rebound;
-
-        let f_l = textureSampleLevel(sim_tex, linear_samp, sim_uv + vec2<f32>(-tx, 0.0), 0.0).b;
-        let f_r = textureSampleLevel(sim_tex, linear_samp, sim_uv + vec2<f32>( tx, 0.0), 0.0).b;
-        let f_d = textureSampleLevel(sim_tex, linear_samp, sim_uv + vec2<f32>(0.0, -tx), 0.0).b;
-        let f_u = textureSampleLevel(sim_tex, linear_samp, sim_uv + vec2<f32>(0.0,  tx), 0.0).b;
-        wake_foam = (sim_c.b * 0.40 + (f_l + f_r + f_d + f_u) * 0.15) * sim_fade * smoothstep(0.04, 0.32, water_depth);
+        wake_foam = (sim_c.b * 0.40 + (s_ml.b + s_mr.b + s_tc.b + s_bc.b) * 0.15) * sim_fade * smoothstep(0.04, 0.32, water_depth);
     }
 
     let normal = normalize(vec3<f32>(-slope.x, 1.0, -slope.y));
@@ -1727,12 +1723,15 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             refract_uv = uv;
         }
     }
-    // Subtle chromatic prism offset on shallow underwater refraction without edge halos.
-    let prism_off = normal.xz * clamp(water_depth * 0.00055, 0.0, 0.0022);
-    let bed_r = textureSampleLevel(raster_bg, linear_samp, clamp(refract_uv + prism_off, vec2<f32>(0.001), vec2<f32>(0.999)), 0.0).r;
-    let bed_g = textureSampleLevel(raster_bg, linear_samp, refract_uv, 0.0).g;
-    let bed_b = textureSampleLevel(raster_bg, linear_samp, clamp(refract_uv - prism_off, vec2<f32>(0.001), vec2<f32>(0.999)), 0.0).b;
-    let bed_col = select(shallow_tint, vec3<f32>(bed_r, bed_g, bed_b), u.flags.z != 0u);
+    // Subtle chromatic prism offset on shallow underwater refraction (skipped when raster_bg disabled).
+    var bed_col = shallow_tint;
+    if (u.flags.z != 0u) {
+        let prism_off = normal.xz * clamp(water_depth * 0.00055, 0.0, 0.0022);
+        let bed_r = textureSampleLevel(raster_bg, linear_samp, clamp(refract_uv + prism_off, vec2<f32>(0.001), vec2<f32>(0.999)), 0.0).r;
+        let bed_g = textureSampleLevel(raster_bg, linear_samp, refract_uv, 0.0).g;
+        let bed_b = textureSampleLevel(raster_bg, linear_samp, clamp(refract_uv - prism_off, vec2<f32>(0.001), vec2<f32>(0.999)), 0.0).b;
+        bed_col = vec3<f32>(bed_r, bed_g, bed_b);
+    }
 
     // Beer-Lambert depth absorption with crisp emerald-turquoise shallow-to-deep exponential shift.
     let optical_len = water_depth / max(ndotv, 0.35);
@@ -1769,11 +1768,15 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 w_tri.y >= max(w_tri.x, w_tri.z),
             );
         }
-        let c_rgb = vec3<f32>(
-            caustic_pattern(c_uv + vec2<f32>(disp, 0.0), time),
-            caustic_pattern(c_uv, time),
-            caustic_pattern(c_uv - vec2<f32>(disp, disp * 0.5), time),
-        );
+        let c_g = caustic_pattern(c_uv, time);
+        var c_rgb = vec3<f32>(c_g);
+        if (disp > 0.002) {
+            c_rgb = vec3<f32>(
+                caustic_pattern(c_uv + vec2<f32>(disp, 0.0), time),
+                c_g,
+                caustic_pattern(c_uv - vec2<f32>(disp, disp * 0.5), time),
+            );
+        }
         water_col += lit_sun * c_rgb * c_fade * u.optics.z * 0.28 * trans;
     }
 
@@ -1828,7 +1831,10 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let foam_fade = 1.0 - smoothstep(140.0, 460.0, best_t);
     let bubble_fbm = fbm2(hit_pos.xz * 1.45 + vec2<f32>(time * 0.16, -time * 0.11));
     let foam_warp = vec2<f32>(bubble_fbm - 0.5, fbm2(hit_pos.xz * 1.1 + vec2<f32>(7.3, -4.1)) - 0.5) * 0.85;
-    let foam_web = 1.0 - smoothstep(0.0, 0.34, voronoi_edge(hit_pos.xz * 2.1 + foam_warp + vec2<f32>(time * 0.10, -time * 0.08)));
+    var foam_web = bubble_fbm;
+    if (foam_fade > 0.01) {
+        foam_web = 1.0 - smoothstep(0.0, 0.34, voronoi_edge(hit_pos.xz * 2.1 + foam_warp + vec2<f32>(time * 0.10, -time * 0.08)));
+    }
     let lace = mix(bubble_fbm, bubble_fbm * 0.50 + foam_web * 0.50, foam_fade);
 
     // Zone 1: lacy swash rim right at the waterline pulsing with incoming wave phase (no hard white stripe).
@@ -1873,21 +1879,25 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     // 3D wave-slope foam shading: slightly warmer/brighter on sunlit crests, cooler/dimmer in troughs.
     // 3D foam bump micro-normal & pillow shading make thick froth read raised above the surface.
     let foam_slope = clamp(disp_y / max(w_amp, 0.25), -1.0, 1.0);
-    let foam_gx = fbm2(hit_pos.xz * 1.45 + vec2<f32>(0.18 + time * 0.16, -time * 0.11)) - bubble_fbm;
-    let foam_gz = fbm2(hit_pos.xz * 1.45 + vec2<f32>(time * 0.16, 0.18 - time * 0.11)) - bubble_fbm;
-    let foam_n = normalize(normal + vec3<f32>(-foam_gx, 0.0, -foam_gz) * (1.85 * total_foam));
-    let foam_ndotl = 0.62 + 0.52 * max(dot(foam_n, sun_dir), 0.0);
-    let foam_relief = mix(vec3<f32>(0.88, 0.92, 1.0), vec3<f32>(1.08, 1.05, 0.98), foam_slope * 0.5 + 0.5) * foam_ndotl;
-    let foam_albedo = mix(foam_aqua, foam_core, smoothstep(0.14, 0.48, total_foam)) * foam_relief;
-    final_col = mix(final_col, foam_albedo, total_foam);
-    // Airborne dual-parallax spray mist plume rising over folding Gerstner crests & Walker splashes.
-    let plume_n1 = fbm2(hit_pos.xz * 0.85 + ray_dir.xz * 0.65 - vec2<f32>(time * 0.42, time * 0.18));
-    let plume_n2 = fbm2(hit_pos.xz * 1.65 + ray_dir.xz * 1.25 - vec2<f32>(time * 0.65, -time * 0.24));
+    if (total_foam > 0.01) {
+        let foam_gx = fbm2(hit_pos.xz * 1.45 + vec2<f32>(0.18 + time * 0.16, -time * 0.11)) - bubble_fbm;
+        let foam_gz = fbm2(hit_pos.xz * 1.45 + vec2<f32>(time * 0.16, 0.18 - time * 0.11)) - bubble_fbm;
+        let foam_n = normalize(normal + vec3<f32>(-foam_gx, 0.0, -foam_gz) * (1.85 * total_foam));
+        let foam_ndotl = 0.62 + 0.52 * max(dot(foam_n, sun_dir), 0.0);
+        let foam_relief = mix(vec3<f32>(0.88, 0.92, 1.0), vec3<f32>(1.08, 1.05, 0.98), foam_slope * 0.5 + 0.5) * foam_ndotl;
+        let foam_albedo = mix(foam_aqua, foam_core, smoothstep(0.14, 0.48, total_foam)) * foam_relief;
+        final_col = mix(final_col, foam_albedo, total_foam);
+    }
+    // Airborne dual-parallax spray mist plume only where waves fold or splashes occur (saves 6+ noise ops on calm water).
     let splash_boost = clamp(lip_foam + wake_foam * 0.55 + max(fold - 0.30, 0.0) * 0.60, 0.0, 1.35);
-    let spray_mist = pow(clamp(splash_boost, 0.0, 1.0), 1.35) * smoothstep(0.28, 0.82, plume_n1 * 0.58 + plume_n2 * 0.42) * u.optics.w * 0.36 * foam_fade;
-    let spray_fwd = 0.65 + 0.55 * pow(max(dot(ray_dir, sun_dir), 0.0), 3.0);
-    let spray_col = mix(vec3<f32>(0.70, 0.88, 0.88) * max(daylight, 0.16), lit_sun * 0.96 + u.ambient_color.rgb * 0.35, 0.55) * spray_fwd;
-    final_col += spray_col * spray_mist;
+    if (splash_boost > 0.02 && foam_fade > 0.01) {
+        let plume_n1 = fbm2(hit_pos.xz * 0.85 + ray_dir.xz * 0.65 - vec2<f32>(time * 0.42, time * 0.18));
+        let plume_n2 = fbm2(hit_pos.xz * 1.65 + ray_dir.xz * 1.25 - vec2<f32>(time * 0.65, -time * 0.24));
+        let spray_mist = pow(clamp(splash_boost, 0.0, 1.0), 1.35) * smoothstep(0.28, 0.82, plume_n1 * 0.58 + plume_n2 * 0.42) * u.optics.w * 0.36 * foam_fade;
+        let spray_fwd = 0.65 + 0.55 * pow(max(dot(ray_dir, sun_dir), 0.0), 3.0);
+        let spray_col = mix(vec3<f32>(0.70, 0.88, 0.88) * max(daylight, 0.16), lit_sun * 0.96 + u.ambient_color.rgb * 0.35, 0.55) * spray_fwd;
+        final_col += spray_col * spray_mist;
+    }
 
     // Smooth distance-aware grazing Fresnel & horizon fog blend (eliminates bright horizon shimmer lines).
     let horizon_damp = 1.0 - smoothstep(320.0, 1800.0, best_t) * 0.55;
