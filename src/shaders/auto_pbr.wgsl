@@ -175,13 +175,86 @@ fn apbr_relief_lod(dist: f32) -> vec3<f32> {
     return vec3<f32>(disp_w, pom_w, bump_w);
 }
 
-// Curved-surface silhouette clamp: attenuates POM ray depth at grazing angles so
+// Quadratic curved-surface silhouette clamp: attenuates POM ray depth at grazing angles so
 // columns, boulders, and arches don't swim or show stepped silhouettes.
 fn apbr_pom_horizon_clamp(n_geo: vec3<f32>, view_dir: vec3<f32>) -> f32 {
     let n = apbr_safe_norm(n_geo, vec3<f32>(0.0, 1.0, 0.0));
     let v = apbr_safe_norm(view_dir, n);
     let ndv = abs(dot(n, v));
-    return smoothstep(0.14, 0.44, ndv);
+    let s = smoothstep(0.14, 0.48, ndv);
+    return s * s;
+}
+
+// Jimenez multi-bounce ambient occlusion: replaces flat black crevice darkening with
+// warm/rich bounce-tinted occlusion derived from the underlying albedo.
+fn apbr_multibounce_ao(ao: f32, albedo: vec3<f32>) -> vec3<f32> {
+    let a = clamp(ao, 0.0, 1.0);
+    let alb = clamp(albedo, vec3<f32>(0.02), vec3<f32>(1.0));
+    let x = vec3<f32>(a);
+    let term_a = 2.0404 * alb - vec3<f32>(0.3324);
+    let term_b = -4.7951 * alb + vec3<f32>(0.6417);
+    let term_c = 2.7552 * alb + vec3<f32>(0.6903);
+    return clamp(max(x, ((x * term_a + term_b) * x + term_c) * x), vec3<f32>(0.0), vec3<f32>(1.0));
+}
+
+// Macro slope & elevation geological stratification for mountains and tall cliffs.
+// Returns vec2(roughness_delta, ao_delta).
+fn apbr_elevation_strata(world_pos: vec3<f32>, n_geo: vec3<f32>) -> vec2<f32> {
+    let steep = smoothstep(0.22, 0.62, 1.0 - abs(n_geo.y));
+    if steep <= 0.001 {
+        return vec2<f32>(0.0);
+    }
+    let band = sin(world_pos.y * 0.42 + sin(world_pos.x * 0.07 + world_pos.z * 0.06) * 1.8) * 0.5
+        + cos(world_pos.y * 1.15 - world_pos.x * 0.04) * 0.35;
+    return vec2<f32>(band * 0.08 * steep, band * 0.065 * steep);
+}
+
+// Subtle plaza/courtyard macro wear & far-distance cliff boldness factor.
+fn apbr_plaza_wear(world_pos: vec3<f32>, n_geo: vec3<f32>) -> f32 {
+    if n_geo.y < 0.85 {
+        return 0.0;
+    }
+    let p = world_pos.xz * 0.045;
+    let w = sin(p.x * 0.91 + cos(p.y * 0.77)) * cos(p.y * 0.83 - sin(p.x * 0.69));
+    return smoothstep(0.15, 0.75, w) * 0.085;
+}
+
+// Eave overhang & building foundation contact gradient (geometry-driven, no weather).
+fn apbr_vertical_patina(n_geo: vec3<f32>, local_var: f32, mode: f32) -> f32 {
+    if mode > 2.5 {
+        return 1.0;
+    }
+    let under_eave = (1.0 - smoothstep(-0.45, 0.15, n_geo.y)) * (0.14 + local_var * 0.25);
+    return clamp(1.0 - under_eave, 0.78, 1.0);
+}
+
+// Kaplanyan-Hill geometric specular AA floor to prevent shimmering metal trims in motion.
+fn apbr_specular_aa_roughness(base_rough: f32, n_perturbed: vec3<f32>, n_geo: vec3<f32>) -> f32 {
+    let diff = n_perturbed - n_geo;
+    let kappa = clamp(dot(diff, diff) * 0.35, 0.0, 0.22);
+    return clamp(sqrt(base_rough * base_rough + kappa), 0.20, 0.97);
+}
+
+// Curved roof-tile ridge self-occlusion & stair-lip emphasis using edge strength + orientation.
+fn apbr_arch_micro_occ(n_geo: vec3<f32>, edge_strength: f32, cavity: f32, mode: f32, relief: f32) -> f32 {
+    if mode > 1.5 {
+        return 1.0;
+    }
+    let roof_slope = smoothstep(0.32, 0.78, abs(n_geo.y)) * (1.0 - smoothstep(0.88, 0.98, abs(n_geo.y)));
+    let rib = clamp(-cavity * 1.4, 0.0, 0.30) * roof_slope;
+    let stair_lip = smoothstep(0.68, 0.95, n_geo.y) * smoothstep(0.12, 0.42, edge_strength) * 0.08;
+    return clamp(1.0 - rib * relief + stair_lip * relief, 0.74, 1.08);
+}
+
+// Distance-stable far cliff relief boost so mountain ridges retain dramatic form past 150m.
+fn apbr_far_cliff_boost(n: vec3<f32>, n_geo: vec3<f32>, dist: f32) -> vec3<f32> {
+    let steep = smoothstep(0.28, 0.65, 1.0 - abs(n_geo.y));
+    let far_w = smoothstep(120.0, 280.0, dist) * (1.0 - smoothstep(420.0, 720.0, dist));
+    let w = steep * far_w;
+    if w <= 0.001 {
+        return n;
+    }
+    return apbr_safe_norm(mix(n, n + (n - n_geo) * 0.45, w * 0.65), n_geo);
 }
 
 // Two-octave rotated world-space macro normal undulation for large cliffs, roads, and walls.
@@ -759,25 +832,31 @@ fn apbr_shade_sculpt(
     let n_geo = apbr_safe_norm(base_n, vec3<f32>(0.0, 1.0, 0.0));
     let n_bevel = apbr_bevel_rolloff(apbr_safe_norm(perturbed_n, n_geo), n_geo, cavity, edge_strength, mode);
     let n_macro = select(n_bevel, apbr_macro_normal(n_bevel, world_pos, dist, params.y * 0.85), mode < 1.5);
-    let n = select(n_macro, apbr_paving_detail_normal(n_macro, n_geo, world_pos, dist, params.y), mode < 1.5);
+    let n_pave = select(n_macro, apbr_paving_detail_normal(n_macro, n_geo, world_pos, dist, params.y), mode < 1.5);
+    let n = select(n_pave, apbr_far_cliff_boost(n_pave, n_geo, dist), mode < 1.5);
 
     let micro_g = apbr_micro_grain(world_pos, dist, mode);
+    let strata = select(vec2<f32>(0.0), apbr_elevation_strata(world_pos, n_geo), mode < 1.5);
+    let plaza_w = select(0.0, apbr_plaza_wear(world_pos, n_geo), mode < 1.5);
     let patina_albedo = apbr_edge_wear(apbr_crevice_patina(albedo, n_geo, cavity, local_var, mode), cavity, mode);
     let mat = apbr_classify_v2(patina_albedo, mode, local_var, edge_strength);
     let macro_v = apbr_macro_variation(world_pos);
     let base_rough_raw = select(mat.x, clamp(roughness_override, 0.22, 0.97), roughness_override > 0.0);
     let macro_mask = select(1.0, 0.25, mode > 1.5);
     var roughness = apbr_toksvig_roughness(
-        clamp(base_rough_raw + macro_v.x * macro_mask + micro_g * 0.45, 0.20, 0.97),
+        clamp(base_rough_raw + macro_v.x * macro_mask + strata.x - plaza_w * 0.35 + micro_g * 0.45, 0.20, 0.97),
         edge_strength,
         dist,
     );
+    roughness = apbr_specular_aa_roughness(roughness, n, n_geo);
     let metallic = mat.y;
     let base_ao = apbr_horizon_ao(n_geo, mat.z, local_var, mode);
     let cav_ao = apbr_cavity_ao(cavity + micro_g, mode, params.y);
     let contact_ao = apbr_contact_ao(n_geo, local_var, mode, dist);
-    let macro_ao = clamp(1.0 + macro_v.y * macro_mask, 0.92, 1.08);
-    let ao = clamp(base_ao * cav_ao * contact_ao * macro_ao, 0.42, 1.12);
+    let v_patina = apbr_vertical_patina(n_geo, local_var, mode);
+    let arch_occ = apbr_arch_micro_occ(n_geo, edge_strength, cavity, mode, params.y);
+    let macro_ao = clamp(1.0 + macro_v.y * macro_mask + strata.y, 0.88, 1.10);
+    let ao = clamp(base_ao * cav_ao * contact_ao * v_patina * arch_occ * macro_ao, 0.40, 1.12);
     let sheen_w = mat.w;
 
     var wet_mask = 0.0;
@@ -800,11 +879,13 @@ fn apbr_shade_sculpt(
     let r_mod = 1.0 + relief_delta * mix(0.72, 1.0, daylight);
     // Warm sunlit bevel lift on raised edges facing the sun.
     let bevel_lift = max(ndl - ndl_geo, 0.0) * 0.16 * params.y * max(daylight, 0.15) * clamp(1.0 - dist / 260.0, 0.0, 1.0);
-    // AO-aware directional sun wrapping: keep crevice AO strong on ambient while letting
-    // direct grazing sunlight skim raised stone edges without smudging flagstones.
-    let direct_ao = mix(ao, 1.0, ndl_geo * 0.45);
-    let diffuse_scale = r_mod * direct_ao * wet_darken * pom_occ * clamp(dir_shadow, 0.58, 1.0);
-    let diffuse_base = base_lit * diffuse_scale * mix(1.0, 0.78, metallic) + sun_color * albedo * bevel_lift;
+    // Multi-bounce AO coloration + AO-aware directional sun wrapping + subtle warm bounce on eaves.
+    let mb_ao = apbr_multibounce_ao(mix(ao, 1.0, ndl_geo * 0.42), patina_albedo);
+    let eave_bounce = (1.0 - smoothstep(-0.35, 0.30, n_geo.y)) * max(daylight, 0.08) * 0.055 * (1.0 - metallic);
+    let diffuse_scale = r_mod * wet_darken * pom_occ * clamp(dir_shadow, 0.58, 1.0);
+    let diffuse_base = base_lit * mb_ao * diffuse_scale * mix(1.0, 0.78, metallic)
+        + sun_color * albedo * bevel_lift
+        + horizon_hint * patina_albedo * eave_bounce;
 
     // Restrained Cook-Torrance GGX specular (matte stone/walls stay calm & natural).
     let f0 = mix(
@@ -866,8 +947,10 @@ fn apbr_shade_sculpt(
         let blade_glint = pow(max(ndh, 0.0), 12.0) * 0.14 * smoothstep(3.5, 4.5, mode + 0.6);
         sss = albedo * sun_color * (back * 0.80 + wrap_back * 0.22 + blade_glint) * translucency_strength * max(daylight, 0.12);
     } else if mode < 1.5 || mode > 4.5 {
-        // Gentle wrap-diffuse fill on carved stone/jade ornaments & skin in shadow.
-        let wrap_fill = clamp((dot(n_geo, l) + 0.35) / 1.35, 0.0, 1.0) * (1.0 - ndl_geo) * 0.06;
+        // Gentle wrap-diffuse fill on carved jade/marble statues, stone ornaments & skin in shadow.
+        let luma_a = apbr_luma(albedo);
+        let jade_cue = smoothstep(0.32, 0.68, luma_a) * (1.0 - metallic) * select(1.0, 0.45, mode > 4.5);
+        let wrap_fill = clamp((dot(n_geo, l) + 0.38) / 1.38, 0.0, 1.0) * (1.0 - ndl_geo) * mix(0.06, 0.13, jade_cue);
         sss = albedo * sun_color * wrap_fill * max(daylight, 0.10);
     }
 

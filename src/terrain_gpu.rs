@@ -871,7 +871,7 @@ fn terrain_pass_fog(linear:vec3<f32>,world:vec3<f32>,transmittance:f32)->vec3<f3
  let l_lin=select(to_linear(clamp(tex,vec3<f32>(0.),vec3<f32>(1.))),tex,!lightmapped);
  let l_green=smoothstep(0.01,0.14,l_lin.g-max(l_lin.r,l_lin.b)*0.92);
  let l_luma=apbr_luma(l_lin);
- let h_alpha=select(alpha,apbr_height_blend(apbr_luma(color),l_luma,alpha),k>0u && camera.lod.z>0.5);if k>0u && camera.lod.z>0.5 {let seam_edge=4.*h_alpha*(1.-h_alpha);let h_diff=clamp(l_luma-apbr_luma(color),0.,0.6);t_seam_occ=min(t_seam_occ,1.-seam_edge*h_diff*0.42);}
+ let h_blend=apbr_height_blend(apbr_luma(color),l_luma,alpha);let h_curb=smoothstep(0.08,0.92,h_blend);let h_alpha=select(alpha,mix(h_blend,h_curb,clamp(abs(l_luma-apbr_luma(color))*2.2,0.,0.65)),k>0u && camera.lod.z>0.5);if k>0u && camera.lod.z>0.5 {let seam_edge=4.*h_alpha*(1.-h_alpha);let h_diff=clamp(l_luma-apbr_luma(color),0.,0.6);t_seam_occ=min(t_seam_occ,1.-seam_edge*h_diff*0.42);}
  let l_r=mix(mix(0.95,0.74,smoothstep(0.06,0.45,l_luma)),0.92,l_green);
  let l_rel=mix(0.95,0.40,l_green);
  layer_rough=mix(layer_rough,l_r,h_alpha);

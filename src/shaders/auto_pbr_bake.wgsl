@@ -58,8 +58,10 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let gy = gy1 * 0.68 + gy2 * 0.32;
     let n = normalize(vec3<f32>(-gx * params.normal_strength, -gy * params.normal_strength, 1.0));
 
-    // Local variance for false-metal suppression (matte plaster vs polished metal)
+    // De-lighted local height residual: suppresses baked directional paint shadows
+    // so dark brush strokes aren't mistaken for deep physical pits.
     let avg = (tl + tc + tr + ml + mr + bl + bc + br) * 0.125;
+    let delight_bias = clamp((c_luma - avg) * 0.35, -0.18, 0.18);
     let var_l = (abs(tl - c_luma) + abs(tr - c_luma) + abs(bl - c_luma) + abs(br - c_luma)) * 0.25;
     let smooth_cue = clamp(1.0 - smoothstep(0.015, 0.11, var_l), 0.25, 1.0);
 
@@ -79,7 +81,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let roughness = clamp(mix(r_toksvig, 0.22, metallic), 0.16, 0.94);
 
     // Multi-scale crevice AO comparing center luminance to local neighborhood
-    let micro_ao = clamp(0.84 + (c_luma - avg) * 0.85 + 0.16 * smoothstep(0.02, 0.35, c_luma), 0.55, 1.0);
+    let micro_ao = clamp(0.84 + (c_luma - avg + delight_bias) * 0.92 + 0.16 * smoothstep(0.02, 0.35, c_luma), 0.52, 1.0);
 
     textureStore(
         dst_material,

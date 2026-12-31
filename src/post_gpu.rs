@@ -98,28 +98,45 @@ fn bump_bilinear(uv:vec2<f32>)->vec2<f32> {
  // approximation of the per-vertex texcoord the client builds (0x94ef44).
  return vec4<f32>(textureSample(scene,smp,uv+normal*vec2<f32>(-0.005,0.005)).rgb,1.);
 }
+fn depth_to_z(px:vec2<i32>, size:vec2<i32>, far:f32)->f32 {
+ let d=textureLoad(depth,clamp(px,vec2<i32>(0),size-vec2<i32>(1)),0);
+ return far/max(1.+d*(far-1.),0.0001);
+}
+// Dual-radius GTAO-style contact AO with depth-reconstructed normal bias & bent-normal sky fill.
 fn depth_contact_ao_raw(px:vec2<i32>, size:vec2<i32>, z0:f32, far:f32, r:i32)->f32 {
- var occ=0.;
+ let zx=depth_to_z(px+vec2<i32>(1,0),size,far)-depth_to_z(px+vec2<i32>(-1,0),size,far);
+ let zy=depth_to_z(px+vec2<i32>(0,1),size,far)-depth_to_z(px+vec2<i32>(0,-1),size,far);
+ let slope_bias=clamp(length(vec2<f32>(zx,zy))*0.35,0.03,0.18);
+ let r2=clamp(r*2,4,13);
+ var occ_near=0.;
+ var occ_wide=0.;
  var bent_dir=vec2<f32>(0.,0.);
  let offs=array<vec2<i32>,8>(
    vec2<i32>( r, 0), vec2<i32>(-r, 0), vec2<i32>(0,  r), vec2<i32>(0, -r),
    vec2<i32>( r, r), vec2<i32>(-r, r), vec2<i32>(r, -r), vec2<i32>(-r,-r)
  );
+ let woffs=array<vec2<i32>,4>(
+   vec2<i32>(r2, 0), vec2<i32>(-r2, 0), vec2<i32>(0, r2), vec2<i32>(0, -r2)
+ );
  for (var k=0u; k<8u; k=k+1u) {
-   let sp=clamp(px+offs[k],vec2<i32>(0),size-vec2<i32>(1));
-   let dk=textureLoad(depth,sp,0);
-   let zk=far/max(1.+dk*(far-1.),0.0001);
+   let zk=depth_to_z(px+offs[k],size,far);
    let dz=z0-zk;
-   if dz>0.03 && dz<1.85 {
-     occ=occ+smoothstep(0.03,0.45,dz)*(1.-smoothstep(0.85,1.85,dz));
+   if dz>slope_bias && dz<1.65 {
+     occ_near=occ_near+smoothstep(slope_bias,0.38,dz)*(1.-smoothstep(0.75,1.65,dz));
    } else {
-     // Accumulate unoccluded neighbor direction as a screen-space bent-normal proxy.
      bent_dir=bent_dir+normalize(vec2<f32>(offs[k]));
    }
  }
- // Favor open skyward directions (negative screen Y) for natural directional fill in alleys.
- let sky_open=clamp((-bent_dir.y)*0.08+0.5,0.35,0.85);
- return (occ*0.125)*mix(1.08,0.78,sky_open);
+ for (var j=0u; j<4u; j=j+1u) {
+   let zj=depth_to_z(px+woffs[j],size,far);
+   let dz=z0-zj;
+   if dz>slope_bias*1.4 && dz<3.4 {
+     occ_wide=occ_wide+smoothstep(slope_bias*1.4,0.85,dz)*(1.-smoothstep(1.6,3.4,dz));
+   }
+ }
+ let occ=(occ_near*0.125)*0.68+(occ_wide*0.25)*0.32;
+ let sky_open=clamp((-bent_dir.y)*0.08+0.5,0.35,0.88);
+ return occ*mix(1.08,0.76,sky_open);
 }
 // Depth-aware bilateral cross-filtered contact occlusion to avoid silhouette bleed.
 fn depth_contact_ao(uv:vec2<f32>, strength:f32)->f32 {

@@ -691,7 +691,7 @@ impl ViewSettings {
                 "auto_pbr" => flag!(s.auto_pbr),
                 "auto_pbr_preset" => {
                     if let Ok(preset) = v.parse::<u8>() {
-                        s.auto_pbr_preset = preset.min(2);
+                        s.auto_pbr_preset = preset.min(3);
                     }
                 }
                 "auto_pbr_intensity" => number!(s.auto_pbr_intensity, 0., 1.5),

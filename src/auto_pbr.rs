@@ -87,6 +87,19 @@ pub fn mip_level_count(width: u32, height: u32) -> u32 {
     (u32::BITS - max_dim.leading_zeros()).max(1)
 }
 
+/// Estimates BC5 (normal XY) + BC4 (roughness) compressed VRAM size in bytes (~4x smaller than RGBA8).
+pub fn compressed_pbr_bytes(width: u32, height: u32) -> u64 {
+    let bx = (width.max(1) as u64).div_ceil(4);
+    let by = (height.max(1) as u64).div_ceil(4);
+    // BC5 = 16 bytes/block, BC4 = 8 bytes/block -> 24 bytes per 4x4 block.
+    bx * by * 24
+}
+
+/// Returns whether a texture hash already has a baked material map persisted on disk.
+pub fn has_baked_on_disk(texture_hash: u64) -> bool {
+    load_baked_from_disk(texture_hash).is_some()
+}
+
 /// Curated presets for Auto PBR in Graphics settings.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum AutoPbrPreset {
@@ -94,15 +107,17 @@ pub enum AutoPbrPreset {
     #[default]
     Balanced,
     Cinematic,
+    HeavyRelief,
 }
 
 impl AutoPbrPreset {
-    pub const ALL: [Self; 3] = [Self::Faithful, Self::Balanced, Self::Cinematic];
+    pub const ALL: [Self; 4] = [Self::Faithful, Self::Balanced, Self::Cinematic, Self::HeavyRelief];
 
     pub fn from_id(id: u8) -> Self {
         match id {
             0 => Self::Faithful,
             2 => Self::Cinematic,
+            3 => Self::HeavyRelief,
             _ => Self::Balanced,
         }
     }
@@ -112,6 +127,7 @@ impl AutoPbrPreset {
             Self::Faithful => 0,
             Self::Balanced => 1,
             Self::Cinematic => 2,
+            Self::HeavyRelief => 3,
         }
     }
 
@@ -120,6 +136,7 @@ impl AutoPbrPreset {
             Self::Faithful => "Faithful (subtle)",
             Self::Balanced => "Balanced",
             Self::Cinematic => "Cinematic (rich)",
+            Self::HeavyRelief => "Heavy Relief (sculptural)",
         }
     }
 
@@ -129,6 +146,7 @@ impl AutoPbrPreset {
             Self::Faithful => (0.65, 0.80, 0.22, 0.25),
             Self::Balanced => (0.90, 1.15, 0.28, 0.35),
             Self::Cinematic => (1.00, 1.45, 0.38, 0.50),
+            Self::HeavyRelief => (1.05, 1.50, 0.24, 0.35),
         }
     }
 }
