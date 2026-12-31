@@ -2975,7 +2975,7 @@ mod tests {
         assert!(shader.contains(
             "let moon_on = fog.quality.z != 0u && fog.celestial.y != 0u && shaft_enabled;"
         ));
-        assert!(shader.contains("if fog.celestial.z != 0u {"));
+        assert!(shader.contains("if fog.celestial.z != 0u && visibility > 0.0 {"));
         assert!(shader.contains("dynamic_depth_visibility(dynamic_sun_map"));
         assert!(shader.contains("dynamic_depth_visibility(dynamic_moon_map"));
         assert!(shader.contains("dynamic_depth_visibility(dynamic_moon_map"));

@@ -1701,7 +1701,7 @@ mod tests {
         assert!(gpu::MARCH_SHADER
             .contains("let pen_scale=select(0.0,angular_radius*f32(dim.x)/max(p.config.x,1e-4),need_penumbra);"));
         assert!(gpu::MARCH_SHADER.contains(
-            "let blocker_gap=select(max(stored_depth*p.config.y-depth,0.0),0.0,stored_depth>=1.0)"
+            "penumbra+=max(stored_depth*p.config.y-depth,0.0)*pen_scale*w;"
         ));
         assert!(gpu::MARCH_SHADER.contains("let penumbra_factor=smoothstep(0.5,3.0,center.y);"));
         assert!(gpu::MARCH_SHADER.contains("angular_radius:f32"));
