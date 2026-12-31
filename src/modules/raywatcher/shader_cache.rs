@@ -571,15 +571,19 @@ mod tests {
         )
         .parse()
         .unwrap();
-        let has_negate = module.entry_points[0].function.expressions.iter().any(|(_, expr)| {
-            matches!(
-                expr,
-                naga::Expression::Unary {
-                    op: naga::UnaryOperator::Negate,
-                    ..
-                }
-            )
-        });
+        let has_negate = module.entry_points[0]
+            .function
+            .expressions
+            .iter()
+            .any(|(_, expr)| {
+                matches!(
+                    expr,
+                    naga::Expression::Unary {
+                        op: naga::UnaryOperator::Negate,
+                        ..
+                    }
+                )
+            });
         assert!(
             !has_negate,
             "cached SPIR-V must not negate vertex Position.y via ADJUST_COORDINATE_SPACE"
