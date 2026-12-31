@@ -834,7 +834,7 @@ fn terrain_pass_fog(linear:vec3<f32>,world:vec3<f32>,transmittance:f32)->vec3<f3
   baked=mix(day,night,factor)*2.;}
  let t_tri=apbr_triplanar_weights(i.normal);let t_steep=smoothstep(0.28,0.58,1.-abs(normalize(i.normal).y));var t_seam_occ=1.0;
  for(var k=0u;k<a.count;k=k+1u){let l=layers[a.start+k];var v=vec2<f32>(i.world.x,-i.world.z);if l.axis==0u {v=vec2<f32>(i.world.z,-i.world.y);}else if l.axis==2u {v=vec2<f32>(i.world.x,-i.world.y);}
- if camera.lod.z>0.5 && t_steep>0.01 {let v_tri=select(vec2<f32>(i.world.x,-i.world.y),vec2<f32>(i.world.z,-i.world.y),t_tri.x>t_tri.z);v=mix(v,v_tri,t_steep);} if camera.lod.z>0.5 {let h_uv=v*l.uv;v+=apbr_hex_cell_offset(h_uv,0.035)/max(l.uv,vec2<f32>(1e-4));}
+ if camera.lod.z>0.5 && t_steep>0.01 {let v_tri=select(vec2<f32>(i.world.x,-i.world.y),vec2<f32>(i.world.z,-i.world.y),t_tri.x>t_tri.z);v=mix(v,v_tri,t_steep);} if camera.lod.z>0.5 {let h_uv=v*l.uv;let safe_uv=select(vec2<f32>(1e-4),l.uv,abs(l.uv)>vec2<f32>(1e-4));v+=apbr_hex_cell_offset(h_uv,0.035)/safe_uv;}
  var dx=vec2<f32>(wx.x,-wx.z);var dy=vec2<f32>(wy.x,-wy.z);
  if l.axis==0u {dx=vec2<f32>(wx.z,-wx.y);dy=vec2<f32>(wy.z,-wy.y);}else if l.axis==2u {dx=vec2<f32>(wx.x,-wx.y);dy=vec2<f32>(wy.x,-wy.y);}
  dx*=l.uv*camera.lod.y;dy*=l.uv*camera.lod.y;let kind=l.tex>>28u;let index=i32(l.tex & 0x0fffffffu);

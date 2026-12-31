@@ -33,7 +33,7 @@ fn apbr_height_profile(l: f32, mode: f32) -> f32 {
         return smoothstep(0.10, 0.94, x);
     }
     if mode > 2.5 {
-        return pow(smoothstep(0.04, 0.86, x), 1.35);
+        return pow(max(smoothstep(0.04, 0.86, x), 1e-5), 1.35);
     }
     if mode > 0.5 && mode < 1.5 {
         return smoothstep(0.08, 0.92, x);
@@ -863,9 +863,9 @@ fn apbr_point_light_relief(
     let p_ndl = max(dot(n_perturbed, pl), 0.0);
     let p_ndl_g = max(dot(n_geo, pl), 0.0);
     let relief_boost = clamp((p_ndl - p_ndl_g) * 1.1, -0.30, 0.35);
-    let ph = normalize(pl + v);
+    let ph = apbr_safe_norm(pl + v, n_perturbed);
     let p_ndh = max(dot(n_perturbed, ph), 0.0);
-    let p_spec = pow(p_ndh, mix(24.0, 4.0, roughness)) * p_ndl * spec_mul * 0.35;
+    let p_spec = pow(max(p_ndh, 1e-4), mix(24.0, 4.0, clamp(roughness, 0.04, 1.0))) * p_ndl * spec_mul * 0.35;
     return light_col_int.rgb * atten * (max(p_ndl + relief_boost, 0.0) * 0.25 + p_spec);
 }
 
@@ -954,7 +954,8 @@ fn apbr_shade_sculpt(
     // Warm sunlit bevel lift on raised edges facing the sun.
     let bevel_lift = max(ndl - ndl_geo, 0.0) * 0.16 * params.y * max(daylight, 0.15) * clamp(1.0 - dist / 260.0, 0.0, 1.0);
     // Multi-bounce AO coloration + AO-aware directional sun wrapping + subtle warm bounce on eaves.
-    let mb_ao = apbr_multibounce_ao(mix(ao, 1.0, ndl_geo * 0.42), patina_albedo);
+    let ao_clamped = clamp(ao, 0.0, 1.0);
+    let mb_ao = apbr_multibounce_ao(mix(ao_clamped, 1.0, ndl_geo * 0.42), patina_albedo);
     let eave_bounce = (1.0 - smoothstep(-0.35, 0.30, n_geo.y)) * max(daylight, 0.08) * 0.055 * (1.0 - metallic);
     let diffuse_scale = r_mod * wet_darken * pom_occ * clamp(dir_shadow, 0.58, 1.0);
     let diffuse_base = base_lit * mb_ao * diffuse_scale * mix(1.0, 0.78, metallic)
@@ -971,7 +972,7 @@ fn apbr_shade_sculpt(
     let d_term = apbr_d_ggx(ndh, roughness);
     let g_term = apbr_g_schlick(ndv, ndl, roughness);
     let f_term = apbr_f_schlick(vdh, f0);
-    let spec_occ = apbr_spec_occlusion(ndv, ao, roughness);
+    let spec_occ = apbr_spec_occlusion(ndv, ao_clamped, roughness);
     let direct_spec = (d_term * g_term * f_term / max(4.0 * ndv * ndl, 0.001))
         * ndl
         * sun_color
