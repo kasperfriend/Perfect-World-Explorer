@@ -1378,7 +1378,7 @@ struct CloudUniforms {
 @group(0) @binding(6) var out_raw: texture_storage_2d<rgba16float, write>;
 
 const PI: f32 = 3.14159265;
-const EARTH_RADIUS: f32 = 22000.0;
+const EARTH_RADIUS: f32 = 85000.0;
 
 fn ign(pixel: vec2<f32>, frame: f32) -> f32 {
     // Spatiotemporal blue-noise-like R2 + golden-ratio phase for rapid temporal convergence.
@@ -1452,8 +1452,10 @@ fn sample_cloud_density(pos: vec3<f32>, eye_xz: vec2<f32>, detail_fade: f32) -> 
     if (h <= 0.001 || h >= 0.999) { return 0.0; }
 
     let global_cov = saturate(u.layer.z);
-    let w_cov = smoothstep(0.22, 0.78, weather.r * front_boost);
-    let local_cov = saturate(mix(w_cov, 1.0, max(global_cov - 0.52, 0.0) * 1.6) * (0.45 + global_cov * 1.15));
+    let w_cov = smoothstep(0.32, 0.86, weather.r * front_boost);
+    let base_cov = smoothstep(0.0, 0.92, global_cov);
+    let overcast_fill = smoothstep(0.68, 1.0, global_cov);
+    let local_cov = saturate(mix(w_cov * base_cov * 1.35, 1.0, overcast_fill * 0.72) * smoothstep(0.0, 0.08, global_cov));
     let anvil = smoothstep(0.58, 0.90, weather.r) * smoothstep(0.55, 0.88, h);
     let h_grad = saturate(height_gradient(h, mix(weather.g, 0.62, 0.30)) + anvil * 0.24);
     if (h_grad <= 0.004 || local_cov <= 0.03) { return 0.0; }
@@ -1503,7 +1505,8 @@ fn sample_alto_density(pos: vec3<f32>, eye_xz: vec2<f32>) -> f32 {
     let w_uv = (pos.xz + drift) * 0.00011 + vec2<f32>(0.29, 0.71);
     let w = textureSampleLevel(weather_tex, linear_samp, w_uv, 0.0);
     let h_env = smoothstep(0.0, 0.28, h) * (1.0 - smoothstep(0.55, 1.0, h));
-    let cov = smoothstep(0.30, 0.78, w.r * 0.65 + w.g * 0.35) * (0.45 + 0.55 * saturate(u.layer.z));
+    let g_cov = saturate(u.layer.z);
+    let cov = smoothstep(0.36, 0.84, w.r * 0.65 + w.g * 0.35) * smoothstep(0.05, 0.65, g_cov) * (0.20 + 0.80 * g_cov);
     let max_d = cov * h_env;
     if (max_d <= 0.05) { return 0.0; }
     let s_uv = (pos + vec3<f32>(drift.x + h * 95.0, 0.0, drift.y + h * 40.0)) * vec3<f32>(0.00048, 0.0014, 0.00032);
@@ -1547,14 +1550,21 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let full_px = clamp(vec2<i32>(uv * vec2<f32>(full_dim)), vec2<i32>(0), max(full_dim - vec2<i32>(1), vec2<i32>(0)));
     let depth = textureLoad(scene_depth, full_px, 0);
 
+    let bottom_y = u.layer.x;
+    let top_y = u.layer.y;
+    let alto_b = top_y + 420.0;
+    let alto_t = top_y + 780.0;
+    let eye = u.eye.xyz;
+
     // Reversed-Z: depth > 0.0 means solid geometry sits in front of the sky.
-    if (depth > 0.00001) {
+    // From below the cloud deck, terrain always occludes clouds; from above, clamp the ray
+    // against scene depth so cloud tops remain visible over lower terrain while peaks poke through.
+    if (depth > 0.00001 && eye.y <= bottom_y) {
         textureStore(out_raw, vec2<i32>(gid.xy), vec4<f32>(0.0, 0.0, 0.0, 0.0));
         return;
     }
 
     let ndc = vec2<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
-    let eye = u.eye.xyz;
     let near_h = u.inv_view_projection * vec4<f32>(ndc, 1.0, 1.0);
     let far_h = u.inv_view_projection * vec4<f32>(ndc, 0.001, 1.0);
     let near_w = max(abs(near_h.w), 1e-6) * select(-1.0, 1.0, near_h.w >= 0.0);
@@ -1562,32 +1572,37 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let rd_raw = (far_h.xyz / far_w) - (near_h.xyz / near_w);
     let ray_dir = rd_raw * inverseSqrt(max(dot(rd_raw, rd_raw), 1e-8));
 
-    let bottom_y = u.layer.x;
-    let top_y = u.layer.y;
-    let alto_b = top_y + 420.0;
-    let alto_t = top_y + 780.0;
     let max_dist = u.anim.w;
-    let max_drop = min(max_dist * max_dist * (1.0 / (2.0 * EARTH_RADIUS)), 2400.0);
+    var scene_dist = max_dist * 4.0;
+    if (depth > 0.00001) {
+        let hit_h = u.inv_view_projection * vec4<f32>(ndc, depth, 1.0);
+        if (abs(hit_h.w) > 1e-5) {
+            let hit_w = hit_h.xyz / hit_h.w;
+            scene_dist = length(hit_w - eye);
+        }
+    }
+
+    let max_drop = min(max_dist * max_dist * (1.0 / (2.0 * EARTH_RADIUS)), 320.0);
     let eff_bottom = bottom_y - max_drop;
     if (eye.y < eff_bottom && ray_dir.y <= 0.002) {
         textureStore(out_raw, vec2<i32>(gid.xy), vec4<f32>(0.0, 0.0, 0.0, 0.0));
         return;
     }
-    if (eye.y > alto_t && ray_dir.y >= -0.006) {
+    if (eye.y > alto_t && ray_dir.y >= -0.0005) {
         textureStore(out_raw, vec2<i32>(gid.xy), vec4<f32>(0.0, 0.0, 0.0, 0.0));
         return;
     }
 
     var enter = 0.0;
-    var exit_t = max_dist;
+    var exit_t = min(max_dist, scene_dist);
     if (abs(ray_dir.y) > 0.0002) {
         let t0 = (bottom_y - eye.y) / (max(abs(ray_dir.y), 1e-4) * select(-1.0, 1.0, ray_dir.y >= 0.0));
         let t1 = (top_y - eye.y) / (max(abs(ray_dir.y), 1e-4) * select(-1.0, 1.0, ray_dir.y >= 0.0));
         let inside_layer = eye.y >= bottom_y && eye.y <= top_y;
         enter = select(max(min(t0, t1), 0.0), 0.0, inside_layer);
-        exit_t = min(max(t0, t1), max_dist);
+        exit_t = min(min(max(t0, t1), max_dist), scene_dist);
     }
-    let lower_valid = exit_t > enter && !(eye.y > top_y && ray_dir.y >= -0.006);
+    let lower_valid = exit_t > enter && !(eye.y > top_y && ray_dir.y >= -0.0005);
 
     let steps = max(u.config.x, 12u);
     let light_steps = max(u.config.y, 2u);
@@ -1780,7 +1795,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         let at0 = (alto_b - eye.y) * inv_ry;
         let at1 = (alto_t - eye.y) * inv_ry;
         a_enter = max(min(at0, at1), 0.0);
-        a_exit = min(max(at0, at1), max_dist * 3.2);
+        a_exit = min(min(max(at0, at1), max_dist * 3.2), scene_dist);
     } else if (eye.y < alto_b || eye.y > alto_t) {
         a_valid = false;
     }
@@ -1869,30 +1884,46 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let inv_c = 1.0 / max(vec2<f32>(f32(cw), f32(ch)), vec2<f32>(1.0));
     let uv = (vec2<f32>(gid.xy) + 0.5) * inv_c;
     let ndc = vec2<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
+    let max_px = max(vec2<i32>(i32(cw) - 1, i32(ch) - 1), vec2<i32>(0));
     let prev_clip = u.prev_vp_times_curr_inv * vec4<f32>(ndc, 0.0001, 1.0);
-    if (prev_clip.w <= 1e-3) {
-        textureStore(out_history, vec2<i32>(gid.xy), curr);
-        return;
-    }
     let prev_ndc3 = prev_clip.xyz / max(prev_clip.w, 1e-3);
-    if (prev_ndc3.z < 0.0 || prev_ndc3.z > 1.0) {
-        textureStore(out_history, vec2<i32>(gid.xy), curr);
-        return;
-    }
-    let prev_ndc = prev_ndc3.xy;
-    let prev_uv = vec2<f32>(prev_ndc.x * 0.5 + 0.5, 0.5 - prev_ndc.y * 0.5);
-    if (any(prev_uv < vec2<f32>(0.0)) || any(prev_uv > vec2<f32>(1.0))) {
-        textureStore(out_history, vec2<i32>(gid.xy), curr);
+    let prev_uv = vec2<f32>(prev_ndc3.x * 0.5 + 0.5, 0.5 - prev_ndc3.y * 0.5);
+    let hist_in_bounds = prev_clip.w > 1e-3
+        && prev_ndc3.z >= 0.0 && prev_ndc3.z <= 1.0
+        && all(prev_uv >= vec2<f32>(0.0)) && all(prev_uv <= vec2<f32>(1.0));
+
+    // When reprojection goes off-screen (newly revealed pan edges), fill checkerboard-skipped pixels
+    // from valid 3x3 raw neighbors instead of writing empty sentinel values (fixes side culling).
+    if (!hist_in_bounds) {
+        if (curr.a < 0.0) {
+            var e_sum = vec4<f32>(0.0);
+            var e_cnt = 0.0;
+            for (var y: i32 = -1; y <= 1; y = y + 1) {
+                for (var x: i32 = -1; x <= 1; x = x + 1) {
+                    let p = clamp(vec2<i32>(gid.xy) + vec2<i32>(x, y), vec2<i32>(0), max_px);
+                    let s = textureLoad(raw_clouds, p, 0);
+                    if (s.a >= 0.0) {
+                        e_sum += s;
+                        e_cnt += 1.0;
+                    }
+                }
+            }
+            let fill = select(vec4<f32>(0.0), e_sum * (1.0 / max(e_cnt, 1e-5)), e_cnt > 0.5);
+            textureStore(out_history, vec2<i32>(gid.xy), vec4<f32>(clamp(fill.rgb, vec3<f32>(0.0), vec3<f32>(64.0)), saturate(fill.a)));
+        } else {
+            textureStore(out_history, vec2<i32>(gid.xy), vec4<f32>(clamp(curr.rgb, vec3<f32>(0.0), vec3<f32>(64.0)), saturate(curr.a)));
+        }
         return;
     }
 
-    // Check scene_depth so panning off foreground terrain/trees does not smear sky history.
+    // Check scene_depth so panning off foreground terrain/trees does not smear sky history,
+    // while still allowing cloud reprojection when the camera is above the cloud base.
     let full_dim = max(vec2<i32>(textureDimensions(scene_depth)), vec2<i32>(1));
     let full_max = max(full_dim - vec2<i32>(1), vec2<i32>(0));
     let depth_px = clamp(vec2<i32>(uv * vec2<f32>(full_dim)), vec2<i32>(0), full_max);
     let curr_z = textureLoad(scene_depth, depth_px, 0);
-    if (curr_z > 0.00001) {
-        textureStore(out_history, vec2<i32>(gid.xy), vec4<f32>(clamp(curr.rgb, vec3<f32>(0.0), vec3<f32>(64.0)), saturate(curr.a)));
+    if (curr_z > 0.00001 && u.eye.y <= u.layer.x) {
+        textureStore(out_history, vec2<i32>(gid.xy), vec4<f32>(0.0));
         return;
     }
 
@@ -1900,7 +1931,6 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     // If this pixel was skipped by 2x2 checkerboard marching (curr.a < 0.0), reproject history cleanly
     // and fall back to valid neighbors in the 3x3 quad if history is missing/disoccluded.
-    let max_px = max(vec2<i32>(i32(cw) - 1, i32(ch) - 1), vec2<i32>(0));
     if (curr.a < 0.0) {
         var n_sum = vec4<f32>(0.0);
         var n_min = vec4<f32>(1e9);
@@ -2025,25 +2055,34 @@ fn fs(input: VOut) -> @location(0) vec4<f32> {
     let px = clamp(vec2<i32>(input.uv * vec2<f32>(full)), vec2<i32>(0), full_max);
     let z = textureLoad(scene_depth, px, 0);
     var out_col = vec4<f32>(0.0, 0.0, 0.0, 0.0);
-    if (z <= 0.00001) {
+    let show_clouds = z <= 0.00001 || u.eye.y > u.layer.x;
+    if (show_clouds) {
         let s0 = clamp(textureSampleLevel(cloud_tex, linear_samp, clamp(input.uv, vec2<f32>(0.0), vec2<f32>(1.0)), 0.0), vec4<f32>(0.0), vec4<f32>(64.0));
         if (s0.a > 0.002) {
-            // 4-tap edge-aware bilateral upsample only on actual cloud pixels (skips 8 taps on clear sky).
+            // Smooth 8-tap bilateral upsample eliminates stair-stepping and pixelation at low/mid cloud res.
             let cdim = max(vec2<f32>(textureDimensions(cloud_tex)), vec2<f32>(1.0));
             let texel = 1.0 / max(cdim, vec2<f32>(1.0));
             let uv_max = vec2<f32>(1.0);
             let s1 = textureSampleLevel(cloud_tex, linear_samp, clamp(input.uv + vec2<f32>(texel.x, 0.0), vec2<f32>(0.0), uv_max), 0.0);
             let s2 = textureSampleLevel(cloud_tex, linear_samp, clamp(input.uv - vec2<f32>(texel.x, 0.0), vec2<f32>(0.0), uv_max), 0.0);
-            let s3 = textureSampleLevel(cloud_tex, linear_samp, min(input.uv + vec2<f32>(0.0, texel.y), uv_max), 0.0);
-            let s4 = textureSampleLevel(cloud_tex, linear_samp, max(input.uv - vec2<f32>(0.0, texel.y), vec2<f32>(0.0)), 0.0);
-            let w1 = exp2(-min(abs(s1.a - s0.a) * 20.197731, 57.707802));
-            let w2 = exp2(-min(abs(s2.a - s0.a) * 20.197731, 57.707802));
-            let w3 = exp2(-min(abs(s3.a - s0.a) * 20.197731, 57.707802));
-            let w4 = exp2(-min(abs(s4.a - s0.a) * 20.197731, 57.707802));
-            let inv_w_sum = 1.0 / max(1.0 + w1 + w2 + w3 + w4, 1e-4);
-            let bi_col = max((s0 + s1 * w1 + s2 * w2 + s3 * w3 + s4 * w4) * inv_w_sum, vec4<f32>(0.0));
+            let s3 = textureSampleLevel(cloud_tex, linear_samp, clamp(input.uv + vec2<f32>(0.0, texel.y), vec2<f32>(0.0), uv_max), 0.0);
+            let s4 = textureSampleLevel(cloud_tex, linear_samp, clamp(input.uv - vec2<f32>(0.0, texel.y), vec2<f32>(0.0), uv_max), 0.0);
+            let s5 = textureSampleLevel(cloud_tex, linear_samp, clamp(input.uv + texel * vec2<f32>(0.75, 0.75), vec2<f32>(0.0), uv_max), 0.0);
+            let s6 = textureSampleLevel(cloud_tex, linear_samp, clamp(input.uv + texel * vec2<f32>(-0.75, 0.75), vec2<f32>(0.0), uv_max), 0.0);
+            let s7 = textureSampleLevel(cloud_tex, linear_samp, clamp(input.uv + texel * vec2<f32>(0.75, -0.75), vec2<f32>(0.0), uv_max), 0.0);
+            let s8 = textureSampleLevel(cloud_tex, linear_samp, clamp(input.uv + texel * vec2<f32>(-0.75, -0.75), vec2<f32>(0.0), uv_max), 0.0);
+            let w1 = exp2(-min(abs(s1.a - s0.a) * 8.0, 24.0));
+            let w2 = exp2(-min(abs(s2.a - s0.a) * 8.0, 24.0));
+            let w3 = exp2(-min(abs(s3.a - s0.a) * 8.0, 24.0));
+            let w4 = exp2(-min(abs(s4.a - s0.a) * 8.0, 24.0));
+            let w5 = exp2(-min(abs(s5.a - s0.a) * 8.0, 24.0)) * 0.7;
+            let w6 = exp2(-min(abs(s6.a - s0.a) * 8.0, 24.0)) * 0.7;
+            let w7 = exp2(-min(abs(s7.a - s0.a) * 8.0, 24.0)) * 0.7;
+            let w8 = exp2(-min(abs(s8.a - s0.a) * 8.0, 24.0)) * 0.7;
+            let inv_w_sum = 1.0 / max(1.25 + w1 + w2 + w3 + w4 + w5 + w6 + w7 + w8, 1e-4);
+            let bi_col = max((s0 * 1.25 + s1 * w1 + s2 * w2 + s3 * w3 + s4 * w4 + s5 * w5 + s6 * w6 + s7 * w7 + s8 * w8) * inv_w_sum, vec4<f32>(0.0));
             var peak_soft = 1.0;
-            if (bi_col.a < 0.72) {
+            if (bi_col.a < 0.72 && z <= 0.00001) {
                 let d_l = textureLoad(scene_depth, clamp(px + vec2<i32>(-2, 0), vec2<i32>(0), full_max), 0);
                 let d_r = textureLoad(scene_depth, clamp(px + vec2<i32>( 2, 0), vec2<i32>(0), full_max), 0);
                 let d_u = textureLoad(scene_depth, clamp(px + vec2<i32>(0, -2), vec2<i32>(0), full_max), 0);
@@ -2053,7 +2092,8 @@ fn fs(input: VOut) -> @location(0) vec4<f32> {
             }
             out_col = vec4<f32>(max(bi_col.rgb * peak_soft, vec3<f32>(0.0)), saturate(bi_col.a * peak_soft));
         }
-    } else if (u.sun_dir.y > 0.06 && u.sun_dir.w > 0.14) {
+    }
+    if (z > 0.00001 && out_col.a < 0.05 && u.sun_dir.y > 0.06 && u.sun_dir.w > 0.14) {
         // Unified drifting cloud shadows projected onto terrain, trees, rocks & buildings (matches water shadows).
         let ndc = vec2<f32>(input.uv.x * 2.0 - 1.0, 1.0 - input.uv.y * 2.0);
         let wh = u.inv_view_projection * vec4<f32>(ndc, z, 1.0);
@@ -2073,7 +2113,7 @@ fn fs(input: VOut) -> @location(0) vec4<f32> {
                 let drift = vec2<f32>(wind_t * 8.0, wind_t * 3.5);
                 let w_cov = textureSampleLevel(weather_tex, linear_samp, fract((cloud_xz + drift) * 0.00014 + vec2<f32>(1.0)), 0.0).r;
                 let global_cov = saturate(u.layer.z);
-                let occ = smoothstep(0.32, 0.80, w_cov * (0.55 + 0.90 * global_cov));
+                let occ = smoothstep(0.36, 0.86, w_cov * smoothstep(0.0, 0.92, global_cov) * 1.35) * smoothstep(0.0, 0.08, global_cov);
                 let shadow_a = occ * dist_fade * smoothstep(0.06, 0.22, sdir.y) * 0.26;
                 let shadow_tint = clamp(u.ambient_color.rgb * 0.24 + vec3<f32>(0.01, 0.02, 0.05), vec3<f32>(0.0), vec3<f32>(0.18));
                 out_col = vec4<f32>(shadow_tint * shadow_a, shadow_a);
@@ -2105,8 +2145,8 @@ fn fs(input: VOut) -> @location(0) vec4<f32> {
                 decay *= 0.91;
             }
             let radial = (1.0 - smoothstep(0.0, 0.92, dist));
-            let edge_boost = select(0.32, 0.65, z <= 0.00001);
-            let shaft_strength = (shaft_sum * (1.0 / 12.0)) * radial * radial * sun_vis * edge_boost * 0.28;
+            let edge_boost = select(0.06, 0.58, z <= 0.00001);
+            let shaft_strength = (shaft_sum * (1.0 / 12.0)) * radial * radial * sun_vis * edge_boost * 0.24;
             let shaft_tint = mix(u.fog_color.rgb, clamp(u.sun_color.rgb * u.sun_color.w, vec3<f32>(0.35), vec3<f32>(1.8)), 0.72);
             out_col = vec4<f32>(out_col.rgb + shaft_tint * shaft_strength, out_col.a);
         }
