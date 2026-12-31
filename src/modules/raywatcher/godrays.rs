@@ -1792,13 +1792,13 @@ mod tests {
         );
         assert!(gpu::MARCH_SHADER.contains("if(p.flags.x!=0u&&p.flags.y!=0u&&static_data.x>0.0)"));
         assert!(gpu::MARCH_SHADER.contains("if(p.flags.x!=0u&&p.flags.z!=0u&&static_data.x>0.0)"));
-        assert!(gpu::MARCH_SHADER.contains("sun_scattering*0.48"));
+        assert!(gpu::MARCH_SHADER.contains("source+=sun_base_col*sun_scattering;"));
         assert_eq!(gpu::MARCH_SHADER.matches("*0.32").count(), 0);
         assert!(gpu::MARCH_SHADER.contains("let moon_scattering=vis*("));
 
         assert!(gpu::TEMPORAL_SHADER.contains("bitcast<f32>(p.flags.y)"));
-        assert!(gpu::TEMPORAL_SHADER.contains("abs(tap_z-expected)/max(expected,1e-5)<=0.008"));
-        assert!(gpu::COMPOSITE_SHADER.contains("relative_depth=abs(z-tap_z)/max(z,1e-5)"));
+        assert!(gpu::TEMPORAL_SHADER.contains("abs(tap_z-expected)*inv_expected<=0.008"));
+        assert!(gpu::COMPOSITE_SHADER.contains("relative_depth=abs(z-tap_z)*inv_z"));
         assert!(gpu::COMPOSITE_SHADER.contains("relative_depth>0.008"));
         assert!(gpu::COMPOSITE_SHADER
             .contains("if(all(full==half)){return vec4<f32>(textureLoad(rays,pixel,0).rgb,0.0);}"));
@@ -1807,7 +1807,7 @@ mod tests {
 
         assert!(gpu::TEMPORAL_SHADER
             .contains("let relative_change=length(current.rgb-old_unclamped.rgb)"));
-        assert!(gpu::TEMPORAL_SHADER.contains("if(clip.w>1e-5)"));
+        assert!(gpu::TEMPORAL_SHADER.contains("if(clip.w>1e-4)"));
         assert!(gpu::TEMPORAL_SHADER.contains("if(n.z>=0.0&&n.z<=1.0)"));
         assert!(
             gpu::TEMPORAL_SHADER.contains("let reactive_weight=base_weight*(1.0-0.85*reactive)")
