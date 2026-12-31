@@ -3262,7 +3262,7 @@ mod dlss_rr_guide_tests {
                 && PREP_SHADER.contains("surface_delta * inv_surface_scale")
         );
         assert!(!PREP_SHADER.contains("abs(candidate_distance - target_distance)"));
-        assert!(PREP_SHADER.contains("let w_normal = pow(ndot, 16.0);"));
+        assert!(PREP_SHADER.contains("let w_normal = n8 * n8;"));
         assert!(PREP_SHADER.contains("let raw_c = guides.colour;"));
         assert!(PREP_SHADER.contains("let raw_r = guides.reflection;"));
         assert!(PREP_SHADER.contains("let raw_n = guides.normal;"));

@@ -1699,7 +1699,7 @@ mod tests {
             gpu::MARCH_SHADER.contains("let density=p.medium.x*altitude_density*receiver_density;")
         );
         assert!(gpu::MARCH_SHADER
-            .contains("let penumbra_texels=blocker_gap*angular_radius*f32(dim.x)/p.config.x"));
+            .contains("let pen_scale=select(0.0,angular_radius*f32(dim.x)/max(p.config.x,1e-4),need_penumbra);"));
         assert!(gpu::MARCH_SHADER.contains(
             "let blocker_gap=select(max(stored_depth*p.config.y-depth,0.0),0.0,stored_depth>=1.0)"
         ));

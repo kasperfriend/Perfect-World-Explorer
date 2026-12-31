@@ -9112,8 +9112,7 @@ mod shader_optimization_regression_tests {
         assert!(dxr.contains("if (is_water && dot(normal, view_dir) > 0.0)"));
         assert!(dxr.contains("float f0 = 0.0204;"));
         assert!(dxr.contains("params.point_light_bvh_meta.w"));
-        assert!(dxr.contains("is_water ? native_min_reflect : 0.0"));
-        assert!(dxr.contains("is_water ? 1.0 : 0.65"));
+        assert!(dxr.contains("max(f0 + (1.0 - f0) * (m2 * m2 * m), native_min_reflect)"));
         assert!(!dxr.contains("complexity = max(complexity, 0.42)"));
     }
 

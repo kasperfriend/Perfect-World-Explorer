@@ -2964,9 +2964,9 @@ mod tests {
         assert!(rust_source.contains("ambient_colour: frame.fog_ambient"));
         let ambient_source = shader.find("fog.ambient_colour.rgb * 0.72").unwrap();
         let sun_scatter = shader
-            .find("source += fog.sun_colour.rgb * sun_phase * visibility;")
+            .find("source += sun_phase_col * visibility;")
             .unwrap();
-        let moon_scatter = shader.find("source += vec3<f32>(0.30, 0.48, 1.0)").unwrap();
+        let moon_scatter = shader.find("source += moon_phase_col * visibility;").unwrap();
         assert!(
             ambient_source < sun_scatter && ambient_source < moon_scatter,
             "isotropic fog radiance must be initialized before either optional celestial contribution"
