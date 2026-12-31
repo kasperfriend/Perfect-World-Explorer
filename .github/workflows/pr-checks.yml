@@ -20,12 +20,26 @@ jobs:
     name: Rust checks and tests (Linux)
     runs-on: ubuntu-latest
     timeout-minutes: 45
+    env:
+      # Line-tables-only keeps readable panic backtraces and all debug assertions
+      # while shrinking DWARF debug info, link time, and rust-cache size.
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+      CARGO_PROFILE_TEST_DEBUG: line-tables-only
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt
       - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+      - name: Cache offline harness rlibs
+        uses: actions/cache@v4
+        with:
+          path: target/offline
+          key: offline-harness-${{ runner.os }}-${{ hashFiles('tools/offline_harness.sh', 'Cargo.lock') }}
+          restore-keys: |
+            offline-harness-${{ runner.os }}-
       - name: Install Linux build dependencies
         run: |
           # The runner's package mirror fails intermittently: `apt-get` exits 100
@@ -614,24 +628,82 @@ jobs:
           # lavapipe ICD rather than silently disabling Vulkan with a stale path.
           export VK_ICD_FILENAMES="$(find /usr/share/vulkan/icd.d -name 'lvp_icd*.json' -print -quit)"
           test -n "$VK_ICD_FILENAMES"
-          # Name the binary that failed: this step runs 25 checks and a bare
-          # exit code does not say which one broke.
+          # Build all 26 shader check binaries once so Cargo only resolves the
+          # lockfile and workspace graph a single time, then run each binary
+          # directly while still naming whichever check fails.
+          checks=(
+            display-gamma-gpu-check
+            post-gpu-check
+            bloom-gpu-check
+            bmd-baked-gpu-check
+            bmd-sided-gpu-check
+            bmd-depth-gpu-check
+            scenery-pass-gpu-check
+            world-atlas-gpu-check
+            grass-instance-gpu-check
+            model-light-gpu-check
+            skin-pose-gpu-check
+            skin-palette-gpu-check
+            model-texture-gpu-check
+            model-receiver-gpu-check
+            model-draw-gpu-check
+            phase1-fog-gpu-check
+            # Phase 5: native sky resource swap (`0x4203f4..0x420807` / `0x79aeb0`)
+            # plus reflection and altitude invariants (P5.07, P5.08).
+            phase5-sky-transition-gpu-check
+            # Validate both newly integrated P5 weather shaders on lavapipe.
+            phase5-weather-cloud-shader-check
+            terrain-refraction-gpu-check
+            water-fog-gpu-check
+            # Near/far LOD continuity on identical geometry.
+            terrain-lod-gpu-check
+            # Phase 4 vegetation diagnostics.
+            tree-lod-gpu-check
+            # Production reversed-Z hierarchy.
+            hiz-gpu-check
+            grass-gpu-mip-check
+            tree-authored-mip-gpu-check
+            # Client loading-screen artwork path.
+            loading-screen-gpu-check
+          )
+          build_args=()
+          for check in "${checks[@]}"; do
+            build_args+=(--bin "$check")
+          done
+          CARGO_TERM_COLOR=never cargo build --locked "${build_args[@]}" 2>&1 | tee /tmp/gpu-build.log
+          build_status=${PIPESTATUS[0]}
+          if [ "$build_status" -ne 0 ]; then
+            awk '/^error(\[|:)/{show=14} show>0 {print; show--}' /tmp/gpu-build.log \
+              | head -120 | while IFS= read -r line; do echo "::error::$line"; done
+            exit "$build_status"
+          fi
+          # Launch checks in parallel (up to nproc) while keeping literal
+          # `run_check <name>` lines for tools/audit-static-model-gpu-programs.py.
+          pids=()
+          names=()
+          max_jobs="$(nproc 2>/dev/null || echo 2)"
           run_check() {
-            # `if ! cmd | tee` tests *tee's* status, which is always 0, so the
-            # failure branch never ran and every check silently passed. Take the
-            # command's own status from PIPESTATUS.
-            cargo run --locked --bin "$1" 2>&1 | tee "/tmp/gpu-$1.log"
-            status=${PIPESTATUS[0]}
-            if [ "$status" -ne 0 ]; then
-              echo "::error::gpu check failed: $1"
-              # The reason, not just the name: a shader mismatch reports the
-              # expected and actual values on these lines.
-              # The assert message itself, which carries the actual and
-              # expected values, plus the panic location.
-              grep -A3 -E "panicked at" "/tmp/gpu-$1.log" \
-                | head -12 | while IFS= read -r line; do echo "::error::$1: $line"; done
-              exit 1
-            fi
+            local name="$1"
+            while [ "${#pids[@]}" -ge "$max_jobs" ]; do
+              for i in "${!pids[@]}"; do
+                if ! kill -0 "${pids[$i]}" 2>/dev/null; then
+                  wait "${pids[$i]}" || {
+                    echo "::error::gpu check failed: ${names[$i]}"
+                    grep -A3 -E "panicked at" "/tmp/gpu-${names[$i]}.log" \
+                      | head -12 | while IFS= read -r line; do echo "::error::${names[$i]}: $line"; done
+                    exit 1
+                  }
+                  cat "/tmp/gpu-${names[$i]}.log"
+                  unset 'pids[i]' 'names[i]'
+                fi
+              done
+              pids=("${pids[@]}")
+              names=("${names[@]}")
+              [ "${#pids[@]}" -ge "$max_jobs" ] && sleep 0.2
+            done
+            "./target/debug/$name" >"/tmp/gpu-$name.log" 2>&1 &
+            pids+=("$!")
+            names+=("$name")
           }
           run_check display-gamma-gpu-check
           run_check post-gpu-check
@@ -649,35 +721,25 @@ jobs:
           run_check model-receiver-gpu-check
           run_check model-draw-gpu-check
           run_check phase1-fog-gpu-check
-          # Phase 5: native sky resource swap (`0x4203f4..0x420807` / `0x79aeb0`)
-          # plus reflection and altitude invariants (P5.07, P5.08). Compiles the
-          # production sky WGSL, proves the two-set crossfade changes pixels,
-          # proves camera altitude cannot move a sky ray, and proves every view
-          # reuses one snapshot without advancing the transition.
           run_check phase5-sky-transition-gpu-check
-          # Validate both newly integrated P5 weather shaders on lavapipe. They
-          # are otherwise only created when a user loads a client world.
           run_check phase5-weather-cloud-shader-check
           run_check terrain-refraction-gpu-check
           run_check water-fog-gpu-check
-          # Near/far LOD continuity: runs both real terrain vertex entry points
-          # (`vs`, `vs_far`) on identical geometry and compares the interpolated
-          # normal in RGB plus the packed LOD flag in alpha.
           run_check terrain-lod-gpu-check
-          # Phase 4 vegetation diagnostics: tree LOD/lighting preservation,
-          # grass mip coverage/upload, and synthetic authored tree mip upload.
           run_check tree-lod-gpu-check
-          # Production reversed-Z hierarchy: actual Depth32Float render output,
-          # odd viewport edges, and clear-depth hole propagation through mips.
           run_check hiz-gpu-check
           run_check grass-gpu-mip-check
           run_check tree-authored-mip-gpu-check
-          # The client's own loading-screen artwork: a synthetic surfaces.pck
-          # (JPEG, BMP, a corrupt JPEG and nested art that must not be chosen)
-          # through the production lookup, decode, cover fit and darkened status
-          # strip, then the BGRA bytes the Windows blit consumes uploaded to a
-          # texture and read back row for row.
           run_check loading-screen-gpu-check
+          for i in "${!pids[@]}"; do
+            wait "${pids[$i]}" || {
+              echo "::error::gpu check failed: ${names[$i]}"
+              grep -A3 -E "panicked at" "/tmp/gpu-${names[$i]}.log" \
+                | head -12 | while IFS= read -r line; do echo "::error::${names[$i]}: $line"; done
+              exit 1
+            }
+            cat "/tmp/gpu-${names[$i]}.log"
+          done
       # The headless effect preview is the only place the effect pass is
       # rendered without a window. Its smoke case authors one sprite root and
       # asserts the card reaches the pass and covers pixels, so a change that
@@ -724,6 +786,11 @@ jobs:
     name: Windows executable (x64)
     runs-on: windows-latest
     timeout-minutes: 60
+    env:
+      # Line-tables-only keeps readable panic backtraces and all debug assertions
+      # while shrinking MSVC PDB generation, link time, and rust-cache size.
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+      CARGO_PROFILE_TEST_DEBUG: line-tables-only
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -751,14 +818,37 @@ jobs:
             if (-not $entry) { throw "MSVC environment did not define $name" }
             Add-Content -LiteralPath $env:GITHUB_ENV -Value $entry -Encoding utf8
           }
+      - name: Check whether SpeedTree bridge source changed
+        id: speedtree
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          # tools/speedtree/speedtree-bake.exe is committed; skip installing
+          # MSYS2/mingw (~25s) on PRs that do not touch tools/speedtree/.
+          if ($env:PR_NUMBER) {
+            $files = gh api "repos/${{ github.repository }}/pulls/$env:PR_NUMBER/files" --paginate -q '.[].filename'
+            if ($LASTEXITCODE -eq 0 -and -not ($files | Where-Object { $_ -like 'tools/speedtree/*' })) {
+              "changed=false" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+              Write-Host "tools/speedtree/ unchanged; skipping MSYS2 setup and SpeedTree bridge rebuild."
+              exit 0
+            }
+          }
+          "changed=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
       - uses: msys2/setup-msys2@v2
+        if: steps.speedtree.outputs.changed == 'true'
         with:
           msystem: MINGW32
           install: mingw-w64-i686-gcc
+          cache: true
       - name: Rebuild the embedded 32-bit SpeedTree bridge
+        if: steps.speedtree.outputs.changed == 'true'
         shell: msys2 {0}
         run: g++ -static -O2 -municode tools/speedtree/bake.cpp -o tools/speedtree/speedtree-bake.exe
       - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
       - name: Capture gamma words with native x86 MSVCRT exports
         shell: pwsh
         run: |
@@ -808,36 +898,46 @@ jobs:
             exit 1
           }
           Write-Host "tools/pgo.ps1 parses successfully"
-      - name: Build standalone viewer
+      - name: Build Windows release binaries and run viewer unit tests
         shell: pwsh
+        env:
+          CARGO_TERM_COLOR: never
+          # Faster PR/CI release settings; Cargo.toml keeps opt-level=3, fat LTO,
+          # codegen-units=1, and strip=debuginfo for manual-release.yml.
+          CARGO_PROFILE_RELEASE_OPT_LEVEL: "2"
+          CARGO_PROFILE_RELEASE_BUILD_OVERRIDE_OPT_LEVEL: "0"
+          CARGO_PROFILE_RELEASE_LTO: "off"
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+          CARGO_PROFILE_RELEASE_STRIP: "none"
         run: |
-          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
-          $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
-          if (-not $vs) { throw "MSVC x64 tools not found" }
-          $vcvars = Join-Path $vs "VC\Auxiliary\Build\vcvars64.bat"
-          if (-not (Test-Path -LiteralPath $vcvars)) { throw "MSVC environment script not found: $vcvars" }
-          $buildScript = Join-Path $env:RUNNER_TEMP 'build-viewer.cmd'
-          @"
-          @echo off
-          call "$vcvars"
-          if errorlevel 1 exit /b %errorlevel%
-          where cl.exe
-          if errorlevel 1 exit /b %errorlevel%
-          set CARGO_TERM_COLOR=never
-          cargo build --locked --release --target x86_64-pc-windows-msvc --bin perfect-world-explorer
-          if errorlevel 1 exit /b %errorlevel%
-          cargo test --locked --target x86_64-pc-windows-msvc --bin perfect-world-explorer windows_setup::tests::loading_
-          if errorlevel 1 exit /b %errorlevel%
-          cargo test --locked --target x86_64-pc-windows-msvc --bin perfect-world-explorer loading_art_stays_native_size_through_host_resize
-          if errorlevel 1 exit /b %errorlevel%
-          cargo test --locked --target x86_64-pc-windows-msvc --bin perfect-world-explorer initial_loading_restores_the_remembered_render_placement_before_fullscreen
-          if errorlevel 1 exit /b %errorlevel%
-          cargo test --locked --target x86_64-pc-windows-msvc --bin perfect-world-explorer initial_loading_keeps_native_screen_until_gpu_preparation_finishes
-          exit /b %errorlevel%
-          "@ | Set-Content -LiteralPath $buildScript -Encoding ascii
           $log = Join-Path $env:RUNNER_TEMP 'win-build.log'
-          & cmd.exe /d /c $buildScript 2>&1 | Tee-Object -FilePath $log
+          # Build all four Windows release binaries in one invocation so shared
+          # dependencies compile once and link in parallel.
+          cargo build --locked --release --target x86_64-pc-windows-msvc `
+            --bin perfect-world-explorer `
+            --bin audio-corpus-check `
+            --bin scene-sound-check `
+            --bin bmd-overlap-survey 2>&1 | Tee-Object -FilePath $log
           $status = $LASTEXITCODE
+          if ($status -eq 0) {
+            # Compile both test harnesses in parallel in one Cargo pass so the
+            # audio test step below runs immediately without a second link cycle.
+            cargo test --locked --release --no-run --target x86_64-pc-windows-msvc `
+              --bin perfect-world-explorer `
+              --bin audio-corpus-check 2>&1 | Tee-Object -FilePath $log -Append
+            $status = $LASTEXITCODE
+          }
+          if ($status -eq 0) {
+            # Run all five perfect-world-explorer test filters in a single cargo
+            # test invocation instead of spawning five separate runs.
+            cargo test --locked --release --target x86_64-pc-windows-msvc --bin perfect-world-explorer -- `
+              windows_setup::tests::loading_ `
+              loading_art_stays_native_size_through_host_resize `
+              initial_loading_restores_the_remembered_render_placement_before_fullscreen `
+              initial_loading_keeps_native_screen_until_gpu_preparation_finishes `
+              world_audio::tests 2>&1 | Tee-Object -FilePath $log -Append
+            $status = $LASTEXITCODE
+          }
           if ($status -ne 0) {
             Write-Host "::error::Windows viewer build failed (exit $status); diagnostic tail follows"
             Get-Content -LiteralPath $log -Tail 100 | ForEach-Object { Write-Host "::error::$_" }
@@ -854,24 +954,24 @@ jobs:
             }
           }
           exit $status
-      - name: Build audio corpus and scene diagnostics
-        run: cargo build --locked --release --target x86_64-pc-windows-msvc --bin audio-corpus-check --bin scene-sound-check
       - name: Test Windows audio decoding with synthetic fixtures
         shell: pwsh
+        env:
+          CARGO_TERM_COLOR: never
+          CARGO_PROFILE_RELEASE_OPT_LEVEL: "2"
+          CARGO_PROFILE_RELEASE_BUILD_OVERRIDE_OPT_LEVEL: "0"
+          CARGO_PROFILE_RELEASE_LTO: "off"
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+          CARGO_PROFILE_RELEASE_STRIP: "none"
         run: |
           $log = Join-Path $env:RUNNER_TEMP 'windows-audio-tests.log'
-          cargo test --locked --target x86_64-pc-windows-msvc --bin audio-corpus-check 2>&1 | Tee-Object -FilePath $log
+          cargo test --locked --release --target x86_64-pc-windows-msvc --bin audio-corpus-check 2>&1 | Tee-Object -FilePath $log
           $status = $LASTEXITCODE
           if ($status -ne 0) {
             Write-Host "::error::Windows audio fixture tests failed (exit $status); diagnostic tail follows"
             Get-Content -LiteralPath $log -Tail 100 | ForEach-Object { Write-Host "::error::$_" }
           }
           exit $status
-      - name: Test world audio selection on Windows
-        run: cargo test --locked --target x86_64-pc-windows-msvc --bin perfect-world-explorer world_audio::tests
-      - name: Build the shipped survey tool
-        shell: bash
-        run: cargo build --locked --release --target x86_64-pc-windows-msvc --bin bmd-overlap-survey
       - name: Stage portable viewer and installed modules
         shell: pwsh
         run: |

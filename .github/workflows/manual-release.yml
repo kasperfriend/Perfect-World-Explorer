@@ -31,6 +31,8 @@ jobs:
         with:
           components: rustfmt
       - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
       - name: Install Linux build dependencies
         run: |
           sudo apt-get update
@@ -69,10 +71,13 @@ jobs:
         with:
           msystem: MINGW32
           install: mingw-w64-i686-gcc
+          cache: true
       - name: Rebuild the embedded 32-bit SpeedTree bridge
         shell: msys2 {0}
         run: g++ -static -O2 -municode tools/speedtree/bake.cpp -o tools/speedtree/speedtree-bake.exe
       - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
       - name: Build standalone viewer
         run: cargo build --locked --release --target x86_64-pc-windows-msvc --bin perfect-world-explorer
       - name: Stage portable release ZIP and checksum
