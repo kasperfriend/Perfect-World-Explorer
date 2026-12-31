@@ -1462,31 +1462,32 @@ fn sample_cloud_density(pos: vec3<f32>, eye_xz: vec2<f32>, detail_fade: f32) -> 
 
     // Wind-sheared 3D billow coordinates tilt towering cumulus and break flat horizontal slicing.
     let shear = vec3<f32>(h * 115.0, 0.0, -h * 72.0);
-    let shape_uv = (pos + shear + vec3<f32>(drift.x + curl.x, 0.0, drift.y + curl.y)) * 0.00056;
+    let shape_uv = (pos + shear + vec3<f32>(drift.x + curl.x, 0.0, drift.y + curl.y)) * 0.00068;
     let s = textureSampleLevel(shape_tex, linear_samp, shape_uv, 0.0);
-    // Strong multi-scale spherical Worley lobes form stacked cauliflower cumulus "blobs".
-    let lobes = s.g * 0.50 + s.b * 0.32 + s.a * 0.18;
-    let env = local_cov * h_grad;
-    var base = saturate(env - (1.0 - lobes) * 0.54);
-    // Subtle macro dome reinforcement keeps cloud cores thick and solid (never hollow strings).
-    base = saturate(mix(base, base * (0.72 + 0.55 * s.r), 0.45));
-    base = max(base - 0.036, 0.0) * (1.0 / 0.964);
+    // Stacked convex spherical Worley domes unioned with max() form unmistakable billowing cauliflower turrets.
+    let dome_1 = pow(max(saturate(s.g * 1.24), 1e-4), 1.18);
+    let dome_2 = pow(max(saturate(s.b * 1.22), 1e-4), 1.32);
+    let dome_3 = pow(max(saturate(s.a * 1.18), 1e-4), 1.42);
+    let cauli = max(dome_1 * 0.94, max(dome_2 * 0.88, dome_1 * 0.56 + dome_2 * 0.44));
+    let env = local_cov * h_grad * 1.18;
+    var base = saturate(env - (1.0 - cauli) * 0.68);
+    base = max(base - 0.030, 0.0) * (1.0 / 0.970);
     if (base <= 0.004) { return 0.0; }
 
-    // Carve crisp cauliflower knuckles on outer solid contours without creating empty outlines.
+    // Sculpt tight cauliflower knuckles strictly along outer contours (keeps turret cores dense & billowing).
     let safe_df = saturate(detail_fade);
-    if (safe_df > 0.01 && base > 0.035) {
-        let detail_uv = (pos + shear * 1.15 + vec3<f32>(drift.x * 1.35, time * wind * 1.1, drift.y * 1.35)) * 0.0026;
+    if (safe_df > 0.01 && base > 0.012) {
+        let detail_uv = (pos + shear * 1.15 + vec3<f32>(drift.x * 1.35, time * wind * 1.1, drift.y * 1.35)) * 0.0028;
         let d = textureSampleLevel(detail_tex, linear_samp, detail_uv, 0.0);
-        let detail_fbm = d.r * 0.52 + d.g * 0.32 + d.b * 0.16;
-        let edge_protect = smoothstep(0.05, 0.38, base);
-        let erode = (1.0 - detail_fbm) * 0.36 * safe_df * edge_protect * (1.0 - base * 0.32);
+        let knuckle = pow(max(saturate((d.r * 0.55 + d.g * 0.30 + d.b * 0.15) * 1.15), 1e-4), 1.35);
+        let edge_only = (1.0 - smoothstep(0.14, 0.62, base)) * smoothstep(0.01, 0.12, base);
+        let erode = (1.0 - knuckle) * 0.38 * safe_df * edge_only * (1.0 - dome_3 * 0.25);
         base = saturate(base - erode);
     }
 
-    // Crisp opaque cumulus edge against blue sky (matches reference congestus silhouette).
-    let crisp = smoothstep(0.025, 0.19, base) * base;
-    return crisp * u.layer.w * 0.118;
+    // Crisp opaque cumulus congestus silhouette against saturated blue sky (zero soft-ring banding).
+    let crisp = smoothstep(0.03, 0.22, base);
+    return crisp * base * u.layer.w * 0.142;
 }
 
 // Upper altocumulus / cirrocumulus volumetric deck (independent wind shear & altitude).
@@ -1536,10 +1537,11 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let ch = u.extents.w;
     if (gid.x >= cw || gid.y >= ch) { return; }
 
-    // 2x2 checkerboard raymarching: march 1 of 4 quad pixels per frame when history is valid (~75% faster).
+    // 2x2 checkerboard raymarching for Low/Medium; High quality marches every pixel for crisp, non-pixelated edges.
+    let is_high_q = u.config.x >= 40u;
     let quad_idx = (gid.x & 1u) + ((gid.y & 1u) << 1u);
     let active_idx = u.config.z & 3u;
-    if (u.config.w != 0u && quad_idx != active_idx) {
+    if (u.config.w != 0u && !is_high_q && quad_idx != active_idx) {
         textureStore(out_raw, vec2<i32>(gid.xy), vec4<f32>(0.0, 0.0, 0.0, -1.0));
         return;
     }
@@ -1710,7 +1712,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         // 4-octave Frostbite/Nubis-2 energy-conserving multi-scattering (unrolled).
         let beer0 = exp2(clamp(od_sun, 0.0, 43.47826) * -1.3272794);
         let powder = select(1.0, 1.0 - exp2(clamp(od_sun, 0.0, 18.181818) * -3.173929), od_sun <= 3.5);
-        let rim = mix(0.68, 1.42, powder) * mix(0.86, 1.26, h) + golden_rim;
+        let rim = mix(0.56, 1.48, powder) * mix(0.76, 1.32, h) + golden_rim;
         let oct_rim_hi = mix(0.82, 1.12, h);
         let b1 = sqrt(max(beer0, 0.0));
         let b2 = sqrt(max(b1, 0.0));
@@ -1725,7 +1727,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         // Vertical warm-top / cool-base tinting + cooler deep-shadow indigo shift + low-sun underside peach bounce.
         let height_tint = mix(vec3<f32>(0.86, 0.93, 1.07), vec3<f32>(1.06, 1.02, 0.94), smoothstep(0.18, 0.85, h));
         let deep_shadow = 1.0 - smoothstep(0.06, 0.28, beer0);
-        let shadow_tint = mix(vec3<f32>(1.0), vec3<f32>(0.88, 0.93, 1.10), deep_shadow * 0.55);
+        let shadow_tint = mix(vec3<f32>(1.0), vec3<f32>(0.76, 0.86, 1.06), deep_shadow * 0.62);
         let dusk_bounce = dusk_bounce_s * (1.0 - smoothstep(0.08, 0.38, h));
         let base_ao = 1.0 - (1.0 - smoothstep(0.0, 0.36, h)) * clamp(density * 14.0, 0.0, 0.42);
         let amb = (mix(bottom_fill, top_fill, smoothstep(0.10, 0.78, h)) * base_ao)
@@ -2071,14 +2073,14 @@ fn fs(input: VOut) -> @location(0) vec4<f32> {
             let s6 = textureSampleLevel(cloud_tex, linear_samp, clamp(input.uv + texel * vec2<f32>(-0.75, 0.75), vec2<f32>(0.0), uv_max), 0.0);
             let s7 = textureSampleLevel(cloud_tex, linear_samp, clamp(input.uv + texel * vec2<f32>(0.75, -0.75), vec2<f32>(0.0), uv_max), 0.0);
             let s8 = textureSampleLevel(cloud_tex, linear_samp, clamp(input.uv + texel * vec2<f32>(-0.75, -0.75), vec2<f32>(0.0), uv_max), 0.0);
-            let w1 = exp2(-min(abs(s1.a - s0.a) * 8.0, 24.0));
-            let w2 = exp2(-min(abs(s2.a - s0.a) * 8.0, 24.0));
-            let w3 = exp2(-min(abs(s3.a - s0.a) * 8.0, 24.0));
-            let w4 = exp2(-min(abs(s4.a - s0.a) * 8.0, 24.0));
-            let w5 = exp2(-min(abs(s5.a - s0.a) * 8.0, 24.0)) * 0.7;
-            let w6 = exp2(-min(abs(s6.a - s0.a) * 8.0, 24.0)) * 0.7;
-            let w7 = exp2(-min(abs(s7.a - s0.a) * 8.0, 24.0)) * 0.7;
-            let w8 = exp2(-min(abs(s8.a - s0.a) * 8.0, 24.0)) * 0.7;
+            let w1 = exp2(-min(abs(s1.a - s0.a) * 3.0, 24.0));
+            let w2 = exp2(-min(abs(s2.a - s0.a) * 3.0, 24.0));
+            let w3 = exp2(-min(abs(s3.a - s0.a) * 3.0, 24.0));
+            let w4 = exp2(-min(abs(s4.a - s0.a) * 3.0, 24.0));
+            let w5 = exp2(-min(abs(s5.a - s0.a) * 3.0, 24.0)) * 0.7;
+            let w6 = exp2(-min(abs(s6.a - s0.a) * 3.0, 24.0)) * 0.7;
+            let w7 = exp2(-min(abs(s7.a - s0.a) * 3.0, 24.0)) * 0.7;
+            let w8 = exp2(-min(abs(s8.a - s0.a) * 3.0, 24.0)) * 0.7;
             let inv_w_sum = 1.0 / max(1.25 + w1 + w2 + w3 + w4 + w5 + w6 + w7 + w8, 1e-4);
             let bi_col = max((s0 * 1.25 + s1 * w1 + s2 * w2 + s3 * w3 + s4 * w4 + s5 * w5 + s6 * w6 + s7 * w7 + s8 * w8) * inv_w_sum, vec4<f32>(0.0));
             var peak_soft = 1.0;

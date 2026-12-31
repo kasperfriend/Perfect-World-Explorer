@@ -1514,10 +1514,10 @@ fn curl_barrel_sdf(
     let mouth_ang = smoothstep(-2.55, -1.75, ang) * smoothstep(-0.35, -1.15, ang);
     let mouth_open = mouth_ang * h * 0.34;
 
-    // Sculpted curved glossy water ribs + Lipschitz-safe crest lobes (no detached floating islands).
-    let ribs = (ridged3(vec2<f32>(across * 0.85, ang * 3.4 + y_rel * 0.30)) - 0.5) * 0.038 * h;
+    // Fast analytic ribbed curvature + single-tap noise lobes (prevents shader compile hitch while keeping 3D detail).
+    let ribs = (grad_noise(vec2<f32>(across * 0.95, ang * 3.2 + y_rel * 0.28)) - 0.5) * 0.042 * h;
     let lobe_w = smoothstep(0.46, 0.94, y_norm) * smoothstep(0.0, 0.8, is_lip + 0.35);
-    let lip_lobe = (fbm4(vec2<f32>(across * 0.72 + 1.4, along * 0.48 + y_rel * 0.65)) - 0.50) * 0.048 * h * lobe_w;
+    let lip_lobe = (grad_noise(vec2<f32>(across * 0.78 + 1.4, along * 0.52 + y_rel * 0.65)) - 0.50) * 0.055 * h * lobe_w;
 
     let shell = abs(rad - r) - (wall_t + ribs + lip_lobe) + mouth_open;
     let floor_d = y_rel + 0.04;
@@ -1553,16 +1553,18 @@ fn eval_waves_gerstner(
     var jzz = 1.0;
     var h = 0.0;
 
-    // Calm open water: organic liquid FBM swells (zero diagonal checkerboard, natural shimmer).
-    let open_swell = w_eff * (1.0 - shore_blend) * 0.22;
-    if (open_swell > 0.001) {
-        let eps_o = 0.38;
-        let uv_o = p_warp * 0.11 + vec2<f32>(time * 0.09, -time * 0.06);
+    // Physically rolling open-ocean swells: domain-warped trochoids + organic FBM (tall & moving, zero grid).
+    let open_w = w_eff * (1.0 - shore_blend);
+    if (open_w > 0.001) {
+        h += trochoid_wave(p_warp, vec2<f32>(0.916, 0.401), 0.16, 1.28, 0.52 * open_w, 2.1, time, slope);
+        h += trochoid_wave(p_warp, vec2<f32>(-0.56, 0.828), 0.23, 1.54, 0.26 * open_w, 1.75, time, slope);
+        let eps_o = 0.34;
+        let uv_o = p_warp * 0.12 + vec2<f32>(time * 0.09, -time * 0.06);
         let oc = fbm2(uv_o);
         let ox = fbm2(uv_o + vec2<f32>(eps_o, 0.0));
         let oz = fbm2(uv_o + vec2<f32>(0.0, eps_o));
-        h += (oc - 0.5) * open_swell * 1.6;
-        (*slope) += vec2<f32>(ox - oc, oz - oc) * (open_swell * 0.42 / max(eps_o, 1e-4));
+        h += (oc - 0.5) * open_w * 0.85;
+        (*slope) += vec2<f32>(ox - oc, oz - oc) * (open_w * 0.48 / max(eps_o, 1e-4));
     }
 
     // Breaking shore surf: sharp asymmetric curling crests + anisotropic flow-stretched glossy ribs.
@@ -1628,19 +1630,15 @@ fn eval_waves(
     return eval_waves_gerstner(xz, w_amp, time, dist, vec2<f32>(0.916, 0.401), 0.0, slope, &unused_j);
 }
 
-// Organic dual-layer Voronoi cellular caustics (curved refracted filaments, zero square grid!).
+// Soft world-locked refracted solar caustics (single fast Voronoi layer cuts compile time ~2x, zero harsh laser lines).
 fn caustic_pattern(xz: vec2<f32>, time: f32) -> f32 {
     let warp = vec2<f32>(
-        grad_noise(xz * 0.19 + vec2<f32>(time * 0.09, -time * 0.07)) - 0.5,
-        grad_noise(xz * 0.17 + vec2<f32>(-time * 0.08, time * 0.10) + vec2<f32>(11.2, 4.7)) - 0.5,
-    ) * 1.15;
-    let p1 = (xz + warp) * 0.42 + vec2<f32>(time * 0.14, -time * 0.09);
-    let rot = mat2x2<f32>(vec2<f32>(0.78, -0.62), vec2<f32>(0.62, 0.78));
-    let p2 = rot * (xz - warp * 0.7) * 0.57 + vec2<f32>(-time * 0.11, time * 0.16);
-    let e1 = 1.0 - smoothstep(0.0, 0.24, voronoi_edge(p1));
-    let e2 = 1.0 - smoothstep(0.0, 0.24, voronoi_edge(p2));
-    let ca = saturate((e1 + e2) * 0.65);
-    return ca * ca;
+        grad_noise(xz * 0.22 + vec2<f32>(time * 0.08, -time * 0.06)) - 0.5,
+        grad_noise(xz * 0.20 + vec2<f32>(-time * 0.07, time * 0.09) + vec2<f32>(11.2, 4.7)) - 0.5,
+    ) * 1.25;
+    let p1 = (xz + warp) * 0.36 + vec2<f32>(time * 0.09, -time * 0.07);
+    let e1 = 1.0 - smoothstep(0.0, 0.48, voronoi_edge(p1));
+    return e1 * e1 * (1.15 - 0.15 * e1);
 }
 
 fn fresnel_water(cos_t: f32) -> f32 {
@@ -1932,14 +1930,14 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             // Submerged volumetric caustic light shafts (12 dithered steps descending from surface).
             if (u.optics.z > 0.01 && sun_dir.y > 0.06) {
                 let max_ray = min(under_dist, 64.0);
-                let step_len = max_ray * (1.0 / 12.0);
+                let step_len = max_ray * (1.0 / 6.0);
                 let inv_sun_y_u = 1.0 / max(sun_dir.y, 0.14);
                 let jitter_u = fract(52.9829189 * fract(0.06711056 * f32(gid.x) + 0.00583715 * f32(gid.y)));
                 let rs = max(dot(ray_dir, sun_dir), 0.0);
                 let rs2 = rs * rs;
                 let phase_u = 0.28 + 0.72 * (rs2 * rs2);
                 var shaft_acc = 0.0;
-                for (var si = 0; si < 12; si = si + 1) {
+                for (var si = 0; si < 6; si = si + 1) {
                     let st = (f32(si) + jitter_u) * step_len;
                     let sp = eye + ray_dir * st;
                     let d_surf = max(h - sp.y, 0.0);
@@ -1951,7 +1949,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                     }
                 }
                 let shaft_tint = mix(vec3<f32>(0.08, 0.34, 0.30), vec3<f32>(0.06, 0.42, 0.48), blue_mix);
-                under_col += shaft_tint * sun_col * (shaft_acc * (1.0 / 12.0)) * phase_u * u.optics.z * 0.52;
+                under_col += shaft_tint * sun_col * (shaft_acc * (1.0 / 6.0)) * phase_u * u.optics.z * 0.52;
             }
             textureStore(out_water, vec2<i32>(gid.xy), vec4<f32>(max(under_col, vec3<f32>(0.0)), 1.0));
             return;
@@ -2015,7 +2013,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     // Calm glassy open water far from shore; waves build and shoal sharply approaching shorelines.
     let shore_prox = 1.0 - smoothstep(1.6, 16.0, water_depth);
     let shoal = 1.0 + 0.72 * smoothstep(0.28, 1.35, water_depth) * (1.0 - smoothstep(2.2, 7.5, water_depth));
-    let w_amp = wave_h * mix(0.16, 1.15, shore_prox) * mix(0.22, 1.0, depth_atten) * shoal;
+    let w_amp = wave_h * mix(0.55, 1.28, shore_prox) * mix(0.25, 1.0, depth_atten) * shoal;
 
     var hit_pos = eye + ray_dir * best_t;
     if (abs(ray_dir.y) > 0.04 && best_t < 240.0 && w_amp > 0.01 && water_depth > 0.35) {
@@ -2145,45 +2143,13 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
     let lit_sun = sun_col * c_shadow * wave_self_shadow;
 
-    // Normal-aware tri-planar chromatic Voronoi caustics wrapping around submerged rocks, walls & Walker legs.
-    if (depth > 0.00001 && u.optics.z > 0.01 && water_depth < 28.0) {
-        let c_fade = exp2(-clamp(water_depth * (0.2308312 / max(clarity, 0.05)), 0.0, 57.707802)) * smoothstep(0.0, 0.45, water_depth);
-        let disp = 0.055 * (1.0 - smoothstep(1.5, 12.0, water_depth));
-        var c_uv = scene_world.xz;
-        if (c_fade > 0.005) {
-        let cp_r = clamp(full_px + vec2<i32>(1, 0), vec2<i32>(0), full_dim_max);
-        let cp_d = clamp(full_px + vec2<i32>(0, 1), vec2<i32>(0), full_dim_max);
-        let cd_r = textureLoad(scene_depth, cp_r, 0);
-        let cd_d = textureLoad(scene_depth, cp_d, 0);
-        if (cd_r > 0.00001 && cd_d > 0.00001) {
-            let pr_h = u.inv_view_projection * vec4<f32>((f32(cp_r.x) + 0.5) * inv_full_dim_f.x * 2.0 - 1.0, 1.0 - (f32(cp_r.y) + 0.5) * inv_full_dim_f.y * 2.0, cd_r, 1.0);
-            let pd_h = u.inv_view_projection * vec4<f32>((f32(cp_d.x) + 0.5) * inv_full_dim_f.x * 2.0 - 1.0, 1.0 - (f32(cp_d.y) + 0.5) * inv_full_dim_f.y * 2.0, cd_d, 1.0);
-            if (pr_h.w > 1e-4 && pd_h.w > 1e-4) {
-            let cn = cross(pr_h.xyz / pr_h.w - scene_world, pd_h.xyz / pd_h.w - scene_world);
-            let cn2 = dot(cn, cn);
-            if (cn2 > 1e-8) {
-                let bed_n = cn * inverseSqrt(max(cn2, 1e-8));
-                let w_tri = abs(bed_n);
-                c_uv = select(
-                    select(scene_world.xy, scene_world.zy, w_tri.x > w_tri.z),
-                    scene_world.xz,
-                    w_tri.y >= max(w_tri.x, w_tri.z),
-                );
-            }
-            }
-        }
-        }
-        if (c_fade > 0.002) {
-            let c_g = caustic_pattern(c_uv, time);
-            var c_rgb = vec3<f32>(c_g);
-            if (disp > 0.002 && c_fade > 0.005) {
-                c_rgb = vec3<f32>(
-                    caustic_pattern(c_uv + vec2<f32>(disp, 0.0), time),
-                    c_g,
-                    caustic_pattern(c_uv - vec2<f32>(disp, disp * 0.5), time),
-                );
-            }
-            water_col += lit_sun * c_rgb * c_fade * u.optics.z * 0.28 * trans;
+    // Smooth world-space sun-projected caustics (zero screen-space normal snapping / camera sliding).
+    if (depth > 0.00001 && u.optics.z > 0.01 && water_depth < 24.0) {
+        let c_fade = exp2(-clamp(water_depth * (0.28 / max(clarity, 0.05)), 0.0, 57.707802)) * smoothstep(0.0, 0.55, water_depth);
+        if (c_fade > 0.004) {
+            let c_uv = scene_world.xz + sun_dir.xz * (water_depth * 0.42);
+            let c_val = caustic_pattern(c_uv, time);
+            water_col += lit_sun * vec3<f32>(0.94, 0.99, 0.96) * c_val * c_fade * u.optics.z * 0.20 * trans;
         }
     }
 
@@ -2271,9 +2237,9 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         let froth_fine = fbm4(hit_pos.xz * 4.20 - f_warp * 1.2 - f_drift * 1.2 + vec2<f32>(11.7, 4.3));
         let froth_cloud = saturate(froth_macro * 0.58 + froth_fine * 0.42);
 
-        // Organic curved lacy ribbons trailing behind breaking waves (smooth warped FBM ridge).
-        let lace_src = abs(fbm2(hit_pos.xz * 2.2 + f_warp * 2.8 + f_drift * 0.5) - 0.5);
-        let lace_ribbons = 1.0 - smoothstep(0.012, 0.11, lace_src);
+        // Soft billowing particle-like seafoam clusters (zero sharp contour lines or geometric patterns).
+        let foam_dots_a = bubble_particles(hit_pos.xz * 4.2 + f_warp * 1.1, time * 0.9, saturate(shore_prox * 0.85 + 0.25));
+        let lace_ribbons = saturate(froth_fine * 0.55 + foam_dots_a * 0.65);
 
         let wash = 0.12 * sin(time * 2.0 + froth_macro * 4.5);
         let meniscus_base = (1.0 - smoothstep(0.0, 0.34, water_depth + wash * 0.55))
@@ -2335,9 +2301,9 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let edge_fringe = smoothstep(0.04, 0.48, lip_foam * 1.25 + shore_surf_out * 0.35 + wake_foam * 0.35)
         * (1.0 - smoothstep(0.68, 0.98, total_foam_out));
     if (edge_fringe > 0.02 && foam_fade > 0.01) {
-        let mist_n = fbm2(hit_pos.xz * 1.3 + ray_dir.xz * 0.90 - vec2<f32>(time * 0.48, time * 0.24));
-        let drops_a = bubble_particles(hit_pos.xz * 7.5 + ray_dir.xz * 2.6 - vec2<f32>(time * 0.95, -time * 0.45), time * 1.4, saturate(edge_fringe * 0.82));
-        let drops_b = bubble_particles(hit_pos.xz * 14.0 - ray_dir.xz * 1.8 + vec2<f32>(15.2, -9.4), time * 1.7, saturate(edge_fringe * 0.72));
+        let mist_n = fbm2(hit_pos.xz * 1.3 - vec2<f32>(time * 0.48, time * 0.24));
+        let drops_a = bubble_particles(hit_pos.xz * 6.5 - vec2<f32>(time * 0.65, -time * 0.35), time * 1.2, saturate(edge_fringe * 0.92));
+        let drops_b = bubble_particles(hit_pos.xz * 12.5 + vec2<f32>(15.2, -9.4), time * 1.5, saturate(edge_fringe * 0.82));
         let spray_a = saturate(edge_fringe * (smoothstep(0.28, 0.76, mist_n) * 0.36 + drops_a * 0.68 + drops_b * 0.48) * u.optics.w * foam_fade);
         let sp = max(dot(ray_dir, sun_dir), 0.0);
         let spray_fwd = 0.74 + 0.58 * (sp * sp * sp);
@@ -2401,8 +2367,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             // Glossy curved ridged flow ribs along the barrel wall + micro normal perturbation.
             let b_s_perp = vec2<f32>(-shore_dir.y, shore_dir.x);
             let b_across = dot(b_pos.xz, b_s_perp);
-            let b_rib_a = ridged3(vec2<f32>(b_across * 1.45, b_h * 4.8 + dot(b_pos.xz, shore_dir) * 0.65));
-            let b_rib_b = fbm4(vec2<f32>(b_across * 3.1 - b_h * 1.2, b_pos.y * 4.2 + dot(b_pos.xz, shore_dir) * 1.1));
+            let b_rib_a = fbm2(vec2<f32>(b_across * 1.45, b_h * 4.8 + dot(b_pos.xz, shore_dir) * 0.65));
+            let b_rib_b = fbm2(vec2<f32>(b_across * 3.1 - b_h * 1.2, b_pos.y * 4.2 + dot(b_pos.xz, shore_dir) * 1.1));
             let b_rib = saturate(b_rib_a * 0.58 + b_rib_b * 0.42);
             let bn_p = normalize(bn + vec3<f32>((b_rib_a - 0.5) * 0.24, (b_rib_b - 0.5) * 0.26, (b_rib_a - 0.5) * 0.24));
             let b_ndotl_p = max(dot(bn_p, sun_dir), 0.0);
@@ -2430,16 +2396,16 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             // Warped billowing 3D froth crest cap + vertical waterfall ribbons + lacy wall tendrils (zero horizontal seam).
             let b_warp = fbm4(vec2<f32>(b_across * 1.15, b_pos.y * 1.35 + time * 0.12));
             let b_froth_m = fbm4(b_pos.xz * 1.85 + vec2<f32>(b_warp * 1.6, -time * 0.14) + b_pos.y * 1.45);
-            let b_froth_f = ridged3(vec2<f32>(b_across * 4.8 - b_warp * 1.1, b_pos.y * 5.2 + dot(b_pos.xz, shore_dir) * 2.4));
+            let b_froth_f = fbm2(vec2<f32>(b_across * 4.8 - b_warp * 1.1, b_pos.y * 5.2 + dot(b_pos.xz, shore_dir) * 2.4));
             let b_froth = saturate(b_froth_m * 0.54 + b_froth_f * 0.46);
             let front_lip = smoothstep(0.15, -0.55, dot(bn.xz, shore_dir));
             let crest_drive = b_h * 1.10 + (b_froth - 0.44) * 0.54 + front_lip * 0.18;
             let lip_mask = smoothstep(0.54, 0.78, crest_drive) * u.optics.w;
-            let fall_rib = ridged3(vec2<f32>(b_across * 3.8 + b_warp * 0.8, b_pos.y * 0.95 - b_froth_m * 0.5));
+            let fall_rib = fbm2(vec2<f32>(b_across * 3.8 + b_warp * 0.8, b_pos.y * 0.95 - b_froth_m * 0.5));
             let cascade_mask = smoothstep(0.46, 0.78, front_lip * smoothstep(0.08, 0.88, b_h) * 0.85 + (fall_rib * 0.58 + b_froth * 0.42 - 0.42) * 0.85) * u.optics.w;
-            let lace_w = ridged3(vec2<f32>(b_across * 2.6 + b_warp * 1.3, b_h * 5.2 + b_froth_m * 1.1));
+            let lace_w = fbm2(vec2<f32>(b_across * 2.6 + b_warp * 1.3, b_h * 5.2 + b_froth_m * 1.1));
             let lace_mask = smoothstep(0.06, 0.78, b_h) * smoothstep(0.68, 0.92, lace_w) * 0.76 * u.optics.w;
-            let base_lace = ridged3(b_pos.xz * 1.9 + vec2<f32>(b_warp * 1.4, -b_froth_m * 1.1));
+            let base_lace = fbm2(b_pos.xz * 1.9 + vec2<f32>(b_warp * 1.4, -b_froth_m * 1.1));
             let base_splash = smoothstep(0.56, 0.84, (1.0 - smoothstep(0.02, 0.16, b_h)) * (0.42 + 0.72 * base_lace)) * u.optics.w;
             let total_b_foam = saturate(max(max(lip_mask, cascade_mask), max(lace_mask, base_splash)));
 
@@ -2464,7 +2430,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         // True airborne crest mist & sparkling droplets radiating off the breaking lip into the sky.
         let spray_halo = exp(-max(min_bd, 0.0) * 2.4) * smoothstep(barrel_h * 0.36, barrel_h * 0.88, min_by - best_y) * smoothstep(0.10, 0.42, shore_prox) * (1.0 - smoothstep(75.0, 110.0, best_t));
         if (spray_halo > 0.015) {
-            let s_uv = ray_dir.xy * 18.0 + vec2<f32>(time * 0.22, -time * 0.14);
+            let s_uv = (eye.xz + ray_dir.xz * best_t) * 1.25 + vec2<f32>(time * 0.18, -time * 0.12);
             let s_mist = fbm4(s_uv * 0.85);
             let s_d1 = bubble_particles(s_uv * 2.2, time * 1.2, saturate(spray_halo * 1.20));
             let s_d2 = bubble_particles(s_uv * 4.4 - vec2<f32>(3.1, 1.7), time * 1.6, saturate(spray_halo * 1.05));
