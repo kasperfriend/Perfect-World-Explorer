@@ -475,7 +475,7 @@ fn linear_to_srgb(v: f32) -> f32 {
     if v <= 0.0031308 {
         12.92 * v
     } else {
-        1.055 * v.powf(1.0 / 2.4) - 0.055
+        1.055 * v.max(0.0).powf(1.0 / 2.4) - 0.055
     }
 }
 
@@ -484,7 +484,7 @@ fn srgb_to_linear(v: f32) -> f32 {
     if v <= 0.04045 {
         v / 12.92
     } else {
-        ((v + 0.055) / 1.055).powf(2.4)
+        ((v.max(0.0) + 0.055) / 1.055).powf(2.4)
     }
 }
 
@@ -623,7 +623,7 @@ mod tests {
         // tracer that reports the whole world as sky.
         let right = forward.cross(Vec3::Y);
         let right = if right.length_squared() > 1e-6 {
-            right.normalize()
+            right.normalize_or_zero()
         } else {
             Vec3::X
         };

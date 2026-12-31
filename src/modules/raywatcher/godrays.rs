@@ -130,7 +130,7 @@ pub fn medium_altitude_density(world_y: f32, floor_y: f32, medium_height: f32) -
     {
         return 0.0;
     }
-    let altitude = ((world_y - floor_y) / medium_height).clamp(0.0, 1.0);
+    let altitude = ((world_y - floor_y) / medium_height.max(1e-4)).clamp(0.0, 1.0);
     smoothstep(0.0, 0.24, altitude)
 }
 
@@ -155,8 +155,8 @@ pub fn step_distance(step: u32, jitter: f32, steps: u32, max_distance: f32) -> f
     let u0 = (step as f32 / count).clamp(0.0, 1.0);
     let u1 = ((step + 1) as f32 / count).clamp(0.0, 1.0);
     let distance = max_distance.max(0.0);
-    let start = u0.powf(1.45) * distance;
-    let end = u1.powf(1.45) * distance;
+    let start = u0.clamp(0.0, 1.0).powf(1.45) * distance;
+    let end = u1.clamp(0.0, 1.0).powf(1.45) * distance;
     let j = if jitter.is_finite() { jitter.clamp(0.0, 1.0) } else { 0.5 };
     start + (end - start) * j
 }
@@ -1295,8 +1295,8 @@ fn static_visibility(map_tex:texture_2d<f32>,uv:vec2<f32>,depth:f32,angular_radi
 fn dynamic_bilinear(tex:texture_depth_2d,uv:vec2<f32>,depth:f32,angular_radius:f32,need_penumbra:bool)->vec2<f32>{
  if(any(uv<vec2<f32>(0.0))||any(uv>vec2<f32>(1.0))){return vec2<f32>(0.0,0.0);}
  let dim=max(vec2<i32>(textureDimensions(tex)),vec2<i32>(1));let pos=uv*vec2<f32>(dim)-vec2<f32>(0.5);
- let base=vec2<i32>(floor(pos));let f=fract(pos);
- let pen_scale=select(0.0,angular_radius*f32(dim.x)/p.config.x,need_penumbra);
+ let base=vec2<i32>(floor(pos));let f=clamp(fract(pos),vec2<f32>(0.0),vec2<f32>(1.0));
+ let pen_scale=select(0.0,angular_radius*f32(dim.x)/max(p.config.x,1e-4),need_penumbra);
  var average=0.0;var weight_sum=0.0;var penumbra=0.0;
  for(var y=0;y<=1;y=y+1){for(var x=0;x<=1;x=x+1){
   let raw_coord=base+vec2<i32>(x,y);
@@ -1393,7 +1393,7 @@ fn godray_march(@builtin(global_invocation_id) id:vec3<u32>){
  // exponential segment boundaries still concentrate samples near the camera.
  let dither=ign_dither(vec2<f32>(id.xy)+vec2<f32>(0.5),p.quality.x);
  var segment_start=0.0;
- let inv_steps=1.0/f32(steps);
+ let inv_steps=1.0/max(f32(steps),1.0);
  let inv_medium_y=1.0/max(p.medium.y,1.0);
  let soft_start=max_dist*0.15;
  let soft_end=max_dist*0.90;
@@ -1417,7 +1417,7 @@ fn godray_march(@builtin(global_invocation_id) id:vec3<u32>){
   let receiver_density=select(1.0,smoothstep(12.0,64.0,receiver_clearance),depth>0.0);
   let density=p.medium.x*altitude_density*receiver_density;
   if(density<=0.0){continue;}
-  let attenuation=exp(-max(density*ds,0.0));
+  let attenuation=exp(-clamp(density*ds,0.0,40.0));
   var source=vec3<f32>(0.0);
   if(sun_active||moon_active){
    let distance_softening=smoothstep(soft_start,soft_end,t)*scatter_y_clamp;
@@ -1501,7 +1501,7 @@ fn godray_temporal(@builtin(global_invocation_id) id:vec3<u32>){
    let reproject_depth=select(0.0001,z,z>0.0);
    let clip=p.previous_vp_times_current_inverse*vec4<f32>(ndc,reproject_depth,1.0);
    if(clip.w>1e-4){
-    let n=clip.xyz/clip.w;
+    let n=clip.xyz/max(clip.w,1e-4);
     if(n.z>=0.0&&n.z<=1.0){
      old_pixel=vec2<f32>((n.x*0.5+0.5)*full_dim_f.x,(0.5-n.y*0.5)*full_dim_f.y);
      expected=n.z;
@@ -1534,7 +1534,7 @@ fn godray_temporal(@builtin(global_invocation_id) id:vec3<u32>){
      let tap=clamp(vec2<i32>(id.xy)+vec2<i32>(x,y),vec2<i32>(0),half_max);
      let v=textureLoad(raw,tap,0);lo=min(lo,v);hi=max(hi,v);
     }}
-    let old_unclamped=hist_sum/hist_w;
+    let old_unclamped=hist_sum/max(hist_w,1e-4);
     let relative_change=length(current.rgb-old_unclamped.rgb)
         / max(max(length(current.rgb),length(old_unclamped.rgb)),0.02);
     let reactive=smoothstep(0.06,0.30,relative_change);
@@ -1581,7 +1581,7 @@ struct VOut{@builtin(position) pos:vec4<f32>};
   let offset=vec2<f32>(tap)-pos;
   let exp_arg=-0.5*dot(offset,offset)-select(0.0,relative_depth*48.0,!is_sky);
   if(exp_arg<-11.5){continue;}
-  let w=exp(exp_arg);
+  let w=exp(clamp(exp_arg,-40.0,0.0));
   sum+=textureLoad(rays,tap,0).rgb*w;weight+=w;
  }}
  let rgb=select(vec3<f32>(0.0),max(sum,vec3<f32>(0.0))/max(weight,1e-5),weight>1e-5);
@@ -2057,7 +2057,7 @@ mod tests {
             "normal ground-level view rays need useful medium density, got {at_ground_height}"
         );
         let default_optical_depth = 0.00042 * at_ground_height * 2048.0;
-        let default_segment_opacity = 1.0 - (-default_optical_depth).exp();
+        let default_segment_opacity = 1.0 - (-default_optical_depth.clamp(0.0, 40.0)).exp();
         assert!(
             default_segment_opacity > 0.20,
             "a 2048-unit ground-level ray must accumulate visible default scattering, got {default_segment_opacity}"

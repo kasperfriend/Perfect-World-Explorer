@@ -342,7 +342,7 @@ pub fn bilateral_upsample_weight(
     let n4 = n2 * n2;
     let n8 = n4 * n4;
     let w_norm = n8 * n8;
-    (-(z_center - z_sample).abs() / depth_scale - 0.5 * dist_sq).exp() * w_norm
+    (-(z_center - z_sample).abs() / depth_scale.max(1e-5) - 0.5 * dist_sq).clamp(-40.0, 0.0).exp() * w_norm
 }
 
 /// Evaluate a joint bilateral upsample over `(value, depth, normal, dist_sq)`
@@ -589,7 +589,7 @@ fn srgb_to_linear(encoded: Vec3) -> Vec3 {
         if v <= 0.04045 {
             v / 12.92
         } else {
-            ((v + 0.055) / 1.055).powf(2.4)
+            ((v.max(0.0) + 0.055) / 1.055).powf(2.4)
         }
     };
     Vec3::new(convert(encoded.x), convert(encoded.y), convert(encoded.z))

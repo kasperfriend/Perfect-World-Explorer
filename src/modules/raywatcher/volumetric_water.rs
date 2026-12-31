@@ -137,7 +137,7 @@ pub fn intersect_water_plane(eye_y: f32, dir_y: f32, plane_y: f32) -> Option<f32
     if dir_y.abs() < 1e-5 {
         return None;
     }
-    let t = (plane_y - eye_y) / dir_y;
+    let t = (plane_y - eye_y) / if dir_y >= 0.0 { dir_y.max(1e-6) } else { dir_y.min(-1e-6) };
     if t > 0.0 && t.is_finite() {
         Some(t)
     } else {
@@ -573,8 +573,8 @@ mod gpu {
             let anchor = if raw_anchor.is_finite() { raw_anchor } else { Vec3::ZERO };
             let snapped = snap_sim_center(anchor.x, anchor.z);
             let (scroll_dx, scroll_dz, clear_flag) = if self.sim_initialized {
-                let dx = (snapped.0 - self.sim_center.0) / SIM_TEXEL_WORLD;
-                let dz = (snapped.1 - self.sim_center.1) / SIM_TEXEL_WORLD;
+                let dx = (snapped.0 - self.sim_center.0) / SIM_TEXEL_WORLD.max(1e-4);
+                let dz = (snapped.1 - self.sim_center.1) / SIM_TEXEL_WORLD.max(1e-4);
                 if !dx.is_finite() || !dz.is_finite()
                     || dx.abs() > SIM_SIZE as f32 * 0.5
                     || dz.abs() > SIM_SIZE as f32 * 0.5
@@ -1017,7 +1017,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         if (abs(imp.w) < 1e-4) { continue; }
         let rad = max(imp.z, 0.35);
         if (d2 < rad * rad) {
-            let inv_rad = 1.0 / rad;
+            let inv_rad = 1.0 / max(rad, 1e-4);
             let t = sqrt(max(d2, 0.0)) * inv_rad;
             let falloff = max(1.0 - t * t, 0.0);
             let ring = falloff * falloff;
@@ -1300,8 +1300,8 @@ fn eval_waves_gerstner(
         let n2c = grad_noise(uv2);
         let n2x = grad_noise(uv2 + vec2<f32>(eps, 0.0));
         let n2z = grad_noise(uv2 + vec2<f32>(0.0, eps));
-        let g1 = vec2<f32>(n1x - n1c, n1z - n1c) * (1.0 / eps);
-        let g2 = vec2<f32>(n2x - n2c, n2z - n2c) * (1.0 / eps);
+        let g1 = vec2<f32>(n1x - n1c, n1z - n1c) * (1.0 / max(eps, 1e-5));
+        let g2 = vec2<f32>(n2x - n2c, n2z - n2c) * (1.0 / max(eps, 1e-5));
         let fine_fade = 1.0 - smoothstep(14.0, 95.0, dist);
         (*slope) += (g1 * 0.055 + g2 * (0.032 * fine_fade)) * cap_fade;
     }
@@ -1431,7 +1431,7 @@ fn trace_ssr(
         let p = origin + refl_dir * t;
         let clip = u.view_projection * vec4<f32>(p, 1.0);
         if (clip.w <= 0.05) { break; }
-        let ndc = clip.xy / clip.w;
+        let ndc = clip.xy / max(clip.w, 1e-5);
         let suv = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
         if (any(suv < vec2<f32>(0.006)) || any(suv > vec2<f32>(0.994))) { break; }
 
@@ -1440,7 +1440,7 @@ fn trace_ssr(
         if (d > 0.00001) {
             let sh = u.inv_view_projection * vec4<f32>(ndc, d, 1.0);
             if (sh.w <= 1e-4) { prev_t = t; t += step_len; step_len *= 1.32; continue; }
-            let scene_p = sh.xyz / sh.w;
+            let scene_p = sh.xyz / max(sh.w, 1e-4);
             if (scene_p.y >= origin.y - 0.5) {
                 let p_eye = p - eye;
                 let s_eye = scene_p - eye;
@@ -1455,7 +1455,7 @@ fn trace_ssr(
                         let mclip = u.view_projection * vec4<f32>(mp, 1.0);
                         var hit_uv = suv;
                         if (mclip.w > 0.05) {
-                            let mndc = mclip.xy / mclip.w;
+                            let mndc = mclip.xy / max(mclip.w, 1e-5);
                             let muv = vec2<f32>(mndc.x * 0.5 + 0.5, 0.5 - mndc.y * 0.5);
                             if (all(muv > vec2<f32>(0.006)) && all(muv < vec2<f32>(0.994))) {
                                 let mpx = clamp(vec2<i32>(muv * full_dim_f), vec2<i32>(0), full_dim_max);
@@ -1463,7 +1463,7 @@ fn trace_ssr(
                         if (md > 0.00001) {
                             let msh = u.inv_view_projection * vec4<f32>(mndc, md, 1.0);
                             if (msh.w > 1e-4) {
-                            let mscene = msh.xyz / msh.w;
+                            let mscene = msh.xyz / max(msh.w, 1e-4);
                             let m_rd = mp - eye;
                             let m_gd = mscene - eye;
                             if (dot(m_rd, m_rd) > dot(m_gd, m_gd) && mscene.y >= origin.y - 0.5) {
@@ -1525,7 +1525,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (depth > 0.00001) {
         let sh = u.inv_view_projection * vec4<f32>(ndc, depth, 1.0);
         if (sh.w > 1e-4) {
-            scene_world = sh.xyz / sh.w;
+            scene_world = sh.xyz / max(sh.w, 1e-4);
             let sw_d = scene_world - eye;
             let sw_l2 = dot(sw_d, sw_d);
             scene_dist = sw_l2 * inverseSqrt(max(sw_l2, 1e-12));
@@ -1543,7 +1543,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     // Rich emerald / teal-turquoise ocean palette calibrated to high-clarity coastal surf.
     let river_sigma = vec3<f32>(0.46, 0.16, 0.15);
     let blue_sigma = vec3<f32>(0.54, 0.13, 0.10);
-    let sigma = mix(river_sigma, blue_sigma, blue_mix) / clarity;
+    let sigma = mix(river_sigma, blue_sigma, blue_mix) / max(clarity, 0.05);
 
     let daylight = max(u.sun_dir.w, 0.16);
     let sd_l2 = dot(u.sun_dir.xyz, u.sun_dir.xyz);
@@ -1567,7 +1567,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             var surface_hit = false;
             var surf_t = 1e20;
             if (ray_dir.y > 0.001) {
-                let ts = (h - eye.y) / ray_dir.y;
+                let ts = (h - eye.y) / max(ray_dir.y, 1e-4);
                 if (ts > 0.05 && ts < scene_dist) {
                     let sp = eye + ray_dir * ts;
                     if (sp.x >= b.x - 1.5 && sp.x <= b.y + 1.5 && sp.z >= b.z - 1.5 && sp.z <= b.w + 1.5) {
@@ -1605,18 +1605,18 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 let rim_disp = mix(vec3<f32>(0.08, 0.42, 0.46), sun_col * 0.85, 0.45);
                 let rim_shimmer = rim_band * rim_disp * 0.34;
                 let surf_col = mix(tir_col, above_col * (0.95 + 0.15 * brightness), snell_window) + rim_shimmer;
-                let under_trans = exp(-max(sigma, vec3<f32>(0.0)) * clamp(surf_t, 0.0, 120.0) * 0.36);
+                let under_trans = exp(-clamp(sigma * clamp(surf_t, 0.0, 120.0) * 0.36, vec3<f32>(0.0), vec3<f32>(40.0)));
                 let out_col = surf_col * under_trans + deep_scatter * (1.0 - under_trans) * 1.15;
                 textureStore(out_water, vec2<i32>(gid.xy), vec4<f32>(max(out_col, vec3<f32>(0.0)), 1.0));
                 return;
             }
             let under_dist = min(scene_dist, 150.0);
-            let trans = exp(-max(sigma, vec3<f32>(0.0)) * max(under_dist, 0.0) * 0.42);
+            let trans = exp(-clamp(sigma * max(under_dist, 0.0) * 0.42, vec3<f32>(0.0), vec3<f32>(40.0)));
             let bg = select(deep_scatter, textureSampleLevel(raster_bg, linear_samp, uv, 0.0).rgb, u.flags.z != 0u);
             var under_col = bg * trans + deep_scatter * (1.0 - trans) * 1.25;
             let inv_clarity = 1.0 / max(clarity, 0.05);
             if (depth > 0.00001 && u.optics.z > 0.01) {
-                let c = caustic_pattern(scene_world.xz, time) * exp(-max(h - scene_world.y, 0.0) * (0.06 * inv_clarity));
+                let c = caustic_pattern(scene_world.xz, time) * exp(-clamp((h - scene_world.y) * (0.06 * inv_clarity), 0.0, 40.0));
                 under_col += sun_col * c * u.optics.z * 0.22 * trans;
             }
             // Submerged volumetric caustic light shafts (12 dithered steps descending from surface).
@@ -1636,7 +1636,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                     if (d_surf < 28.0) {
                         let surf_xz = sp.xz + sun_dir.xz * (d_surf * inv_sun_y_u);
                         let beam = caustic_pattern(surf_xz * 0.55, time * 0.75);
-                        let atten = exp(-max(d_surf * 0.085 + st * 0.045, 0.0) * inv_clarity);
+                        let atten = exp(-clamp((d_surf * 0.085 + st * 0.045) * inv_clarity, 0.0, 40.0));
                         shaft_acc += beam * atten;
                     }
                 }
@@ -1653,7 +1653,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     var best_y = 0.0;
     var hit = false;
     if (abs(ray_dir.y) >= 1e-4) {
-        let inv_ray_y = 1.0 / ray_dir.y;
+        let inv_ray_y = 1.0 / (max(abs(ray_dir.y), 1e-4) * select(-1.0, 1.0, ray_dir.y >= 0.0));
         for (var wi = 0u; wi < water_count; wi = wi + 1u) {
             let b = u.water_planes[wi];
             let h = u.water_heights[wi / 4u][wi % 4u];
@@ -1711,7 +1711,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         let iters = select(2, 6, best_t < 65.0);
         for (var it = 0; it < iters; it = it + 1) {
             let wh = swell_height(hit_pos.xz, w_amp, time);
-            let t_ref = (best_y + wh - eye.y) / ray_dir.y;
+            let t_ref = (best_y + wh - eye.y) / (max(abs(ray_dir.y), 1e-4) * select(-1.0, 1.0, ray_dir.y >= 0.0));
             if (t_ref > 0.05 && t_ref <= scene_dist) {
                 best_t = mix(best_t, t_ref, select(1.0, 0.72, iters > 2));
                 hit_pos = eye + ray_dir * best_t;
@@ -1733,8 +1733,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             let wr = u.inv_view_projection * vec4<f32>(uv_r.x * 2.0 - 1.0, 1.0 - uv_r.y * 2.0, zr, 1.0);
             let wd = u.inv_view_projection * vec4<f32>(uv_d.x * 2.0 - 1.0, 1.0 - uv_d.y * 2.0, zd, 1.0);
             if (wr.w > 1e-4 && wd.w > 1e-4) {
-            let dr = best_y - (wr.y / wr.w);
-            let dd = best_y - (wd.y / wd.w);
+            let dr = best_y - (wr.y / max(wr.w, 1e-4));
+            let dd = best_y - (wd.y / max(wd.w, 1e-4));
             // Gradient pointing toward shallower water (towards shore).
             let grad = vec2<f32>(water_depth - dr, water_depth - dd);
             let glen2 = dot(grad, grad);
@@ -1755,7 +1755,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let wave_steepness = length(slope);
 
     // Subtle 3x3 Sobel ripple normal + 5-tap tent-filtered foam from interactive sim.
-    let sim_uv = (hit_pos.xz - u.params.zw) / SIM_WORLD + vec2<f32>(0.5);
+    let sim_uv = (hit_pos.xz - u.params.zw) / max(SIM_WORLD, 1e-3) + vec2<f32>(0.5);
     var wake_foam = 0.0;
     if (all(sim_uv > vec2<f32>(0.03)) && all(sim_uv < vec2<f32>(0.97))) {
         let tx = 1.0 / 256.0;
@@ -1818,7 +1818,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     // Beer-Lambert depth absorption with crisp emerald-turquoise shallow-to-deep exponential shift.
     let optical_len = max(water_depth, 0.0) / max(ndotv, 0.35);
     let trans = exp(-max(sigma, vec3<f32>(0.0)) * clamp(optical_len, 0.0, 45.0));
-    let shallow_band = 1.0 - exp(-max(water_depth, 0.0) * 0.62);
+    let shallow_band = 1.0 - exp(-clamp(water_depth * 0.62, 0.0, 40.0));
     let shallow_glow = mix(vec3<f32>(0.038, 0.268, 0.240), vec3<f32>(0.032, 0.315, 0.295), blue_mix) * daylight * brightness;
     let trough_ao = mix(0.68, 1.12, smoothstep(-0.38, 0.34, disp_y / max(w_amp, 0.26)));
     let scatter_col = mix(mix(shallow_tint, shallow_glow, 0.55), deep_scatter, clamp(shallow_band * 0.85, 0.0, 1.0)) * trough_ao;
@@ -1835,7 +1835,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     // Normal-aware tri-planar chromatic Voronoi caustics wrapping around submerged rocks, walls & Walker legs.
     if (depth > 0.00001 && u.optics.z > 0.01 && water_depth < 28.0) {
-        let c_fade = exp(-max(water_depth, 0.0) * (0.16 / max(clarity, 0.05))) * smoothstep(0.0, 0.45, water_depth);
+        let c_fade = exp(-clamp(water_depth * (0.16 / max(clarity, 0.05)), 0.0, 40.0)) * smoothstep(0.0, 0.45, water_depth);
         let disp = 0.055 * (1.0 - smoothstep(1.5, 12.0, water_depth));
         var c_uv = scene_world.xz;
         if (c_fade > 0.005) {
@@ -1885,7 +1885,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         let sss_d = max(dot(v, sss_dir), 0.0);
         let sss_back = sss_d * sss_d * sss_d;
         let sss_wrap = 0.28 + 0.72 * sss_back;
-        let sss = sss_wrap * crest * mix(0.65, 1.55, max(steep_face, clamp(fold * 1.15, 0.0, 1.0))) * (1.0 - exp(-max(water_depth, 0.0) * 0.42)) * u.params.x;
+        let sss = sss_wrap * crest * mix(0.65, 1.55, max(steep_face, clamp(fold * 1.15, 0.0, 1.0))) * (1.0 - exp(-clamp(water_depth * 0.42, 0.0, 40.0))) * u.params.x;
         let sss_tint = mix(vec3<f32>(0.035, 0.39, 0.33), vec3<f32>(0.028, 0.44, 0.40), blue_mix);
         water_col += sss_tint * mix(u.ambient_color.rgb * daylight, lit_sun, 0.62) * sss * 0.72;
     }

@@ -221,8 +221,8 @@ pub fn step_distribution(step: u32, jitter: f32, steps: u32) -> f32 {
     let count = steps.max(1) as f32;
     let u0 = (step as f32 / count).clamp(0.0, 1.0);
     let u1 = ((step + 1) as f32 / count).clamp(0.0, 1.0);
-    let start = u0.powf(1.65);
-    let end = u1.powf(1.65);
+    let start = u0.clamp(0.0, 1.0).powf(1.65);
+    let end = u1.clamp(0.0, 1.0).powf(1.65);
     let j = if jitter.is_finite() { jitter.clamp(0.0, 1.0) } else { 0.5 };
     start + (end - start) * j
 }
@@ -1801,10 +1801,10 @@ fn motion_reprojection_rejected(delta_x: f32, delta_y: f32) -> bool {
 @vertex
 fn dynamic_occluder_vs(@location(0) world_position: vec3<f32>) -> @builtin(position) vec4<f32> {
     let relative = world_position - shaft.eye.xyz;
-    let ndc_x = dot(relative, shaft.right.xyz) * (2.0 / shaft.map.x);
+    let ndc_x = dot(relative, shaft.right.xyz) * (2.0 / max(shaft.map.x, 1e-4));
     // Render-target rows increase downward, while the light-map compute grid
     // increases with +up, so invert NDC Y to keep the two projections identical.
-    let ndc_y = -dot(relative, shaft.up.xyz) * (2.0 / shaft.map.x);
+    let ndc_y = -dot(relative, shaft.up.xyz) * (2.0 / max(shaft.map.x, 1e-4));
     let light_distance = dot(relative, shaft.light_dir.xyz);
     let depth = light_distance / max(shaft.map.y, 1.0);
     // Leave off-map coordinates intact so the hardware clipper trims triangles
@@ -1835,7 +1835,7 @@ fn triangle_hit(tri: Tri, origin: vec3<f32>, dir: vec3<f32>, t_min: f32, t_max: 
     let p = cross(dir, e2);
     let det = dot(e1, p);
     if abs(det) < 1e-12 { return vec3<f32>(-1.0, 0.0, 0.0); }
-    let inv = 1.0 / det;
+    let inv = 1.0 / select(min(det, -1e-12), max(det, 1e-12), det >= 0.0);
     let tv = origin - a;
     let u = dot(tv, p) * inv;
     if u < -1e-6 || u > 1.000001 { return vec3<f32>(-1.0, 0.0, 0.0); }
@@ -2108,7 +2108,7 @@ fn fog_march(@builtin(global_invocation_id) id: vec3<u32>) {
         vec2<u32>(rw - 1u, rh - 1u)
     );
     let depth = textureLoad(src_depth, vec2<i32>(full_pixel), 0);
-    let inv_rw_rh = 1.0 / vec2<f32>(f32(rw), f32(rh));
+    let inv_rw_rh = 1.0 / max(vec2<f32>(f32(rw), f32(rh)), vec2<f32>(1.0));
     let uv = (vec2<f32>(full_pixel) + vec2<f32>(0.5)) * inv_rw_rh;
     let ndc = vec2<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
     // Reversed-Z has its far plane at zero. A tiny positive depth avoids the
@@ -2177,7 +2177,7 @@ fn fog_march(@builtin(global_invocation_id) id: vec3<u32>) {
     }
     let range = max_distance - start_distance;
     let shaft_exp = max(fog.fog.z, 0.001);
-    let inv_steps = 1.0 / f32(steps);
+    let inv_steps = 1.0 / max(f32(steps), 1.0);
     let fade_start = start_distance + range * 0.005;
     let fade_end = start_distance + range * 0.12;
     let base_source = max(
@@ -2249,7 +2249,7 @@ fn fog_march(@builtin(global_invocation_id) id: vec3<u32>) {
             }
             source += moon_phase_col * visibility;
         }
-        let attenuation = exp(-max(density * segment, 0.0));
+        let attenuation = exp(-clamp(density * segment, 0.0, 40.0));
         scatter += transmittance * (1.0 - attenuation) * source;
         transmittance *= attenuation;
         if transmittance < 0.01 { break; }
@@ -2296,7 +2296,7 @@ fn temporal_fog(@builtin(global_invocation_id) id: vec3<u32>) {
             // Reject points behind the previous camera and points outside
             // its reversed-Z clip-depth interval before accepting history.
             if previous_clip.w > 1e-4 {
-                let previous_ndc = previous_clip.xyz / previous_clip.w;
+                let previous_ndc = previous_clip.xyz / max(previous_clip.w, 1e-4);
                 if previous_ndc.z >= 0.0 && previous_ndc.z <= 1.0 {
                     source_pixel = vec2<f32>(
                         (previous_ndc.x * 0.5 + 0.5) * f32(rw),
@@ -2348,7 +2348,7 @@ fn temporal_fog(@builtin(global_invocation_id) id: vec3<u32>) {
                         hi = max(hi, sample_value);
                     }
                 }
-                let old_value = hist_sum / hist_w;
+                let old_value = hist_sum / max(hist_w, 1e-4);
                 // React to changing volumetric lighting/occluders independently
                 // of camera motion. Moving Populator characters can alter the
                 // light-space shadow while the receiver remains stationary.
@@ -2454,7 +2454,7 @@ fn fs(input: VOut) -> @location(0) vec4<f32> {
             if (center_depth > 0.0) {
                 let relative_depth = abs(center_depth - tap_depth) / max(center_depth, 1e-5);
                 if (relative_depth > 0.008) { continue; }
-                depth_weight = exp(-max(relative_depth, 0.0) * 48.0);
+                depth_weight = exp(-clamp(relative_depth * 48.0, 0.0, 40.0));
             }
             let spatial_x = select(
                 select(spatial_x0, spatial_x1, dx == 0),

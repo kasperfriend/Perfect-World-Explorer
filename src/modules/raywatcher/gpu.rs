@@ -344,7 +344,7 @@ pub fn compute_scene_albedo_gain(
     let sun_luma = (sun_colour * sun_intensity).dot(luma_w).max(0.0);
     let amb_luma = (ambient * ambient_strength).dot(luma_w).max(0.0);
     let scene_illum = (sun_luma * 0.65 + amb_luma).max(0.08);
-    let raw_gain = (1.0 / scene_illum).clamp(1.0, 9.0);
+    let raw_gain = (1.0 / scene_illum.max(1e-4)).clamp(1.0, 9.0);
     // Keep daytime albedo gain at 1.0 so layered GI never washes daytime surfaces white,
     // while preserving full night texture recovery under point lights.
     let day_t = ((sun_luma - 0.18) / 0.22).clamp(0.0, 1.0);
@@ -838,7 +838,7 @@ struct PrepParams {
 const WATER_HEIGHT_TOLERANCE: f32 = 0.25;
 
 fn reconstruct_pos(px: vec2<i32>, z: f32, render: vec2<f32>) -> vec3<f32> {
-    let uv = (vec2<f32>(px) + vec2<f32>(0.5)) / render;
+    let uv = (vec2<f32>(px) + vec2<f32>(0.5)) / max(render, vec2<f32>(1.0));
     let ndc = vec2<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
     let clip = prep.inv_vp * vec4<f32>(ndc, z, 1.0);
     return clip.xyz / (max(abs(clip.w), 1e-6) * select(-1.0, 1.0, clip.w >= 0.0));
@@ -1140,7 +1140,7 @@ fn triangle_hit(tri: Tri, origin: vec3<f32>, dir: vec3<f32>, t_min: f32, t_max: 
     if (abs(det) < 1e-12) {
         return vec3<f32>(-1.0, 0.0, 0.0);
     }
-    let inv = 1.0 / det;
+    let inv = 1.0 / select(min(det, -1e-12), max(det, 1e-12), det >= 0.0);
     let tv = origin - a;
     let u = dot(tv, p) * inv;
     if (u < -1e-6 || u > 1.000001) {
@@ -1399,7 +1399,7 @@ fn point_light_falloff(dist: f32, radius: f32) -> f32 {
     if (radius <= 1e-4 || dist >= radius) {
         return 0.0;
     }
-    let inv_rad = 1.0 / radius;
+    let inv_rad = 1.0 / max(radius, 1e-4);
     let s = max(1.0 - dist * inv_rad, 0.0);
     let sw = s * s * (3.0 - 2.0 * s);
     let fade = sw * sw;
@@ -1416,7 +1416,7 @@ fn sample_screen_radiance(world_pos: vec3<f32>, ray_t: f32) -> vec4<f32> {
     if (clip.w <= 1e-4) {
         return vec4<f32>(0.0);
     }
-    let ndc = clip.xyz / clip.w;
+    let ndc = clip.xyz / max(clip.w, 1e-5);
     if (ndc.z < 0.0 || ndc.z > 1.0) {
         return vec4<f32>(0.0);
     }
@@ -1542,7 +1542,7 @@ const RC_MASK: u32 = 65535u;
 // normal direction, and near/far cache scale all contribute to the key.
 fn rc_slot(world_pos: vec3<f32>, normal: vec3<f32>, cam_dist: f32) -> u32 {
     let cell_size = select(12.0, 4.0, cam_dist < 64.0);
-    let cell = vec3<i32>(floor(world_pos / cell_size));
+    let cell = vec3<i32>(floor(world_pos / max(cell_size, 1e-4)));
     let an = abs(normal);
     var ndir = 0u;
     if (an.x >= an.y && an.x >= an.z) {
@@ -1662,7 +1662,7 @@ fn trace_effect_light_reflections(origin: vec3<f32>, dir: vec3<f32>, max_t: f32,
                     }
                     let u = clamp(d2 / max(r2_out, 0.1), 0.0, 1.0);
                     let win = 1.0 - u;
-                    let orb = (win * win * win) * exp(-u * 3.5) / (1.0 + max(t_proj, 0.0) * 0.014);
+                    let orb = (win * win * win) * exp(-clamp(u, 0.0, 12.0) * 3.5) / (1.0 + max(t_proj, 0.0) * 0.014);
                     glow_sum = glow_sum + ci.rgb * (ci.w * orb * 0.28);
                 }
             }
@@ -1695,7 +1695,7 @@ fn trace_contact_shadow(world_pos: vec3<f32>, sun_dir: vec3<f32>, cam_dist: f32,
         if (clip.w <= 1e-4) {
             continue;
         }
-        let ndc = clip.xy / clip.w;
+        let ndc = clip.xy / max(clip.w, 1e-5);
         let uv = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
         if (uv.x < 0.005 || uv.x > 0.995 || uv.y < 0.005 || uv.y > 0.995) {
             continue;
@@ -1890,7 +1890,7 @@ fn restir_reuse_history(
     if (current_clip.w <= 1e-5) { return; }
     let clip = params.restir_prev_clip_from_current * current_clip;
     if (clip.w <= 1e-5) { return; }
-    let ndc = clip.xy / clip.w;
+    let ndc = clip.xy / max(clip.w, 1e-5);
     let uv = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
     if (uv.x < 0.0 || uv.x >= 1.0 || uv.y < 0.0 || uv.y >= 1.0) { return; }
     let previous_pixel = clamp(vec2<i32>(uv * vec2<f32>(extent)), vec2<i32>(0), vec2<i32>(extent) - vec2<i32>(1));
@@ -2394,7 +2394,7 @@ fn trace_pass(@builtin(global_invocation_id) id: vec3<u32>) {
             if (params.restir.x > 0.5) {
                 let candidate_cosine = max(dot(normal, gi_first_direction), 0.001);
                 let candidate_target = max(luminance(gi_candidate) * candidate_cosine, 1e-5);
-                let candidate_weight = candidate_target / candidate_cosine;
+                let candidate_weight = candidate_target / max(candidate_cosine, 1e-5);
                 restir_update(
                     &restir_current, gi_first_position, gi_candidate,
                     candidate_weight, candidate_weight, 1.0, gi_first_is_sky,
@@ -2715,7 +2715,7 @@ fn trace_pass(@builtin(global_invocation_id) id: vec3<u32>) {
         let pl_peak = max(point_lighting.r, max(point_lighting.g, point_lighting.b));
         if (pl_peak > 1.35) {
             let comp = 1.35 + (pl_peak - 1.35) / (1.0 + (pl_peak - 1.35) * 0.65);
-            point_lighting = point_lighting * (comp / pl_peak);
+            point_lighting = point_lighting * (comp / max(pl_peak, 1e-5));
         }
         point_lighting = min(point_lighting * (1.0 - fog_t), vec3<f32>(2.8));
         if (bits_gi && dist > 8.5 && luminance(point_lighting) > 0.08 && ((id.x + id.y + u32(params.frame.x)) & 7u) == 0u) {
@@ -2753,7 +2753,7 @@ fn trace_pass(@builtin(global_invocation_id) id: vec3<u32>) {
         restir_clear(reservoir_index);
     }
 
-    let inv = 1.0 / f32(samples);
+    let inv = 1.0 / max(f32(samples), 1.0);
     let avg_shadow = accum_shadow * inv;
     let avg_open = accum_open * inv;
     let avg_refl = accum_reflection * inv + point_light_halos;
@@ -3026,7 +3026,7 @@ fn reproject(pixel: vec2<i32>, size: vec2<i32>, current_depth: f32) -> Reproject
         if (prev_clip.w <= 1e-4) {
             return empty;
         }
-        let prev_ndc = prev_clip.xyz / prev_clip.w;
+        let prev_ndc = prev_clip.xyz / max(prev_clip.w, 1e-5);
         if (prev_ndc.z < 0.0 || prev_ndc.z > 1.0) {
             return empty;
         }
@@ -3090,7 +3090,7 @@ fn reproject(pixel: vec2<i32>, size: vec2<i32>, current_depth: f32) -> Reproject
     if (weight_sum <= 1e-4) {
         return empty;
     }
-    let inv_weight = 1.0 / weight_sum;
+    let inv_weight = 1.0 / max(weight_sum, 1e-6);
     var out: ReprojectResult;
     out.colour = colour_sum * inv_weight;
     out.light_factor = light_factor_sum * inv_weight;
@@ -3360,7 +3360,7 @@ fn atrous_pass(@builtin(global_invocation_id) id: vec3<u32>) {
             }
         }
     }
-    let inv_w = 1.0 / weight_sum;
+    let inv_w = 1.0 / max(weight_sum, 1e-6);
     let out_lf = select(centre_raw.a, sum_lf * (1.0 / max(weight_sum_lf, 1e-6)), filter_lf);
     textureStore(out_colour, pixel, vec4<f32>(sum * inv_w, out_lf));
     let out_m1 = select(centre_moments.x, moment1 * inv_w, step < 2);
@@ -7427,8 +7427,8 @@ impl RaywatcherGpu {
     /// should be refreshed (initial frame or camera moved > 192u from last anchor).
     pub fn terrain_map_refresh_anchor(&self, eye_x: f32, eye_z: f32) -> Option<(f32, f32)> {
         let snap = 192.0f32;
-        let ax = (eye_x / snap).round() * snap;
-        let az = (eye_z / snap).round() * snap;
+        let ax = (eye_x / snap.max(1e-4)).round() * snap;
+        let az = (eye_z / snap.max(1e-4)).round() * snap;
         match self.terrain_map_anchor {
             Some((old_x, old_z)) if (old_x - ax).abs() < 1.0 && (old_z - az).abs() < 1.0 => None,
             _ => Some((ax, az)),
@@ -8864,7 +8864,7 @@ mod phase_r1_tests {
         let mut exercised = 0usize;
         for _ in 0..256 {
             let origin = glam::Vec3::new(next() * 45.0, next() * 24.0, next() * 45.0);
-            let direction = glam::Vec3::new(next(), next(), next()).normalize();
+            let direction = glam::Vec3::new(next(), next(), next()).normalize_or_zero();
             let max_t = 360.0f32;
             let mut candidates = Vec::new();
             let mut stack = vec![0usize];
@@ -8884,7 +8884,7 @@ mod phase_r1_tests {
                             break;
                         }
                     } else {
-                        let inv = 1.0 / ray_direction;
+                        let inv = glam::Vec3::new(if ray_direction.x.abs() > 1e-8 { 1.0 / ray_direction.x } else { 0.0 }, if ray_direction.y.abs() > 1e-8 { 1.0 / ray_direction.y } else { 0.0 }, if ray_direction.z.abs() > 1e-8 { 1.0 / ray_direction.z } else { 0.0 });
                         let t0 = (minimum - ray_origin) * inv;
                         let t1 = (maximum - ray_origin) * inv;
                         entry = entry.max(t0.min(t1));
@@ -9125,7 +9125,7 @@ mod shader_optimization_regression_tests {
         // that cosine before the 1 / target normalisation is applied.
         for cosine in [1.0_f32, 0.5, 0.1, 0.01, 0.001] {
             let target = luminance * cosine;
-            let candidate_weight = target / cosine;
+            let candidate_weight = target / cosine.max(1e-5);
             let normalisation = candidate_weight / target;
             let estimate = radiance * (normalisation * cosine);
             assert!(
@@ -9154,8 +9154,8 @@ mod shader_optimization_regression_tests {
 
     #[test]
     fn planar_water_reflects_into_the_camera_side_above_and_below_the_surface() {
-        let incoming_above = glam::Vec3::new(0.3, -0.8, 0.5).normalize();
-        let incoming_below = glam::Vec3::new(0.3, 0.8, 0.5).normalize();
+        let incoming_above = glam::Vec3::new(0.3, -0.8, 0.5).normalize_or_zero();
+        let incoming_below = glam::Vec3::new(0.3, 0.8, 0.5).normalize_or_zero();
         let normal_above = glam::Vec3::Y;
         let normal_below = glam::Vec3::NEG_Y;
         let reflected_above =

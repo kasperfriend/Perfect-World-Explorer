@@ -311,7 +311,7 @@ fn pixel_motion(uv_c: vec2<f32>, d: f32, dcoord: vec2<i32>, input_dim: vec2<f32>
             let direction = p_far.xyz / far_w - p_near.xyz / near_w;
             let prev_clip = prep_u.prev_unjittered_vp * vec4<f32>(direction, 0.0);
             if (prev_clip.w > 1e-4) {
-                let prev_ndc = prev_clip.xy / prev_clip.w;
+                let prev_ndc = prev_clip.xy / max(prev_clip.w, 1e-4);
                 let prev_uv = vec2<f32>(prev_ndc.x * 0.5 + 0.5, 0.5 - prev_ndc.y * 0.5);
                 mv_px = (prev_uv - uv_unjittered) * input_dim;
             }
@@ -319,7 +319,7 @@ fn pixel_motion(uv_c: vec2<f32>, d: f32, dcoord: vec2<i32>, input_dim: vec2<f32>
             // Finite geometry uses the f64-precomputed unjittered clip delta.
             let prev_clip = prep_u.prev_vp_inv_vp * vec4<f32>(ndc, d, 1.0);
             if (prev_clip.w > 1e-4) {
-                let prev_ndc = prev_clip.xyz / prev_clip.w;
+                let prev_ndc = prev_clip.xyz / max(prev_clip.w, 1e-4);
                 let prev_uv = vec2<f32>(prev_ndc.x * 0.5 + 0.5, 0.5 - prev_ndc.y * 0.5);
                 mv_px = (prev_uv - uv_unjittered) * input_dim;
             }
@@ -449,7 +449,7 @@ fn depth_aware_grid_guides(
             let n8 = n4 * n4;
             let w_normal = n8 * n8;
             let spatial_delta = vec2<f32>(tap) - grid_f;
-            let weight = exp(-0.5 * dot(spatial_delta, spatial_delta) - surface_delta * inv_surface_scale) * w_normal;
+            let weight = exp(clamp(-0.5 * dot(spatial_delta, spatial_delta) - surface_delta * inv_surface_scale, -40.0, 0.0)) * w_normal;
             if (weight <= 1e-6) {
                 continue;
             }
@@ -462,16 +462,16 @@ fn depth_aware_grid_guides(
     }
 
     if (weight_sum > 1e-5) {
-        let inv_ws = 1.0 / weight_sum;
+        let inv_ws = 1.0 / max(weight_sum, 1e-5);
         result.colour = max(colour_sum * inv_ws, vec4<f32>(0.0));
         result.reflection = max(reflection_sum / weight_sum, vec4<f32>(0.0));
-        let averaged_normal = normal_sum.xyz / weight_sum;
+        let averaged_normal = normal_sum.xyz / max(weight_sum, 1e-5);
         let avg_n2 = dot(averaged_normal, averaged_normal);
         result.normal = vec4<f32>(
             select(reference_normal, averaged_normal * inverseSqrt(max(avg_n2, 1e-8)), avg_n2 > 1e-8),
             normal_sum.w / weight_sum,
         );
-        result.albedo = clamp(albedo_sum / weight_sum, vec4<f32>(0.0), vec4<f32>(1.0));
+        result.albedo = clamp(albedo_sum / max(weight_sum, 1e-5), vec4<f32>(0.0), vec4<f32>(1.0));
         result.valid = 1u;
     } else {
         // If all neighbours were rejected by the bilateral weights, retain the
@@ -521,7 +521,7 @@ fn fs_primary(i: VOut) -> FOutPrimary {
     // Reconstruct the exact world-space raster surface position. The depth
     // texture was rasterised with projection jitter, so remove it before
     // unprojecting through the unjittered inverse view-projection.
-    let depth_uv = (vec2<f32>(dcoord) + vec2<f32>(0.5) - prep_u.guide_flags.yz) / depth_dim;
+    let depth_uv = (vec2<f32>(dcoord) + vec2<f32>(0.5) - prep_u.guide_flags.yz) / max(depth_dim, vec2<f32>(1.0));
     let depth_ndc = vec2<f32>(depth_uv.x * 2.0 - 1.0, 1.0 - depth_uv.y * 2.0);
     let view_position = prep_u.inv_view_to_clip * vec4<f32>(depth_ndc, d, 1.0);
     let view_abs_w = max(abs(view_position.w), 1e-6);
@@ -530,7 +530,7 @@ fn fs_primary(i: VOut) -> FOutPrimary {
         1e-3,
         max(prep_u.flags.w, 1e-3),
     );
-    let ray_distance = length(view_position.xyz) / view_abs_w;
+    let ray_distance = length(view_position.xyz) / max(view_abs_w, 1e-6);
     let world_position = prep_u.inv_unjittered_vp * vec4<f32>(depth_ndc, d, 1.0);
     let world_w = select(
         max(abs(world_position.w), 1e-8),
@@ -610,11 +610,11 @@ fn fs_secondary(i: VOut) -> FOutSecondary {
         return out;
     }
     // Match the primary pass: unproject the same unjittered raster pixel.
-    let depth_uv = (vec2<f32>(dcoord) + vec2<f32>(0.5) - prep_u.guide_flags.yz) / depth_dim;
+    let depth_uv = (vec2<f32>(dcoord) + vec2<f32>(0.5) - prep_u.guide_flags.yz) / max(depth_dim, vec2<f32>(1.0));
     let depth_ndc = vec2<f32>(depth_uv.x * 2.0 - 1.0, 1.0 - depth_uv.y * 2.0);
     let view_position = prep_u.inv_view_to_clip * vec4<f32>(depth_ndc, d, 1.0);
     let view_abs_w = max(abs(view_position.w), 1e-6);
-    let ray_distance = length(view_position.xyz) / view_abs_w;
+    let ray_distance = length(view_position.xyz) / max(view_abs_w, 1e-6);
     let world_position = prep_u.inv_unjittered_vp * vec4<f32>(depth_ndc, d, 1.0);
     let world_w = select(
         max(abs(world_position.w), 1e-8),
@@ -3293,7 +3293,7 @@ mod dlss_rr_surface_plane_tests {
     #[test]
     fn points_on_the_same_sloped_terrain_plane_match_even_with_radial_depth_delta() {
         let normal = Vec3::new(0.35, 0.91, -0.22).normalize();
-        let tangent = normal.cross(Vec3::Y).normalize();
+        let tangent = normal.cross(Vec3::Y).normalize_or_zero();
         // Choose a point whose radial direction has a tangent component:
         // two points on this same slope then differ radially despite sharing
         // exactly the same tangent plane.
@@ -3438,7 +3438,7 @@ mod dlss_rr_motion_and_exposure_regression_tests {
             glam::Vec2::new(-0.3125, 0.4375),
             glam::Vec2::ZERO,
         ] {
-            let raster_sample = current_unjittered + jitter / extent;
+            let raster_sample = current_unjittered + jitter / extent.max(1.0);
             let recovered = raster_sample - jitter / extent;
             assert!((recovered - current_unjittered).length() < 1e-7);
             let motion = (current_unjittered - recovered) * extent;

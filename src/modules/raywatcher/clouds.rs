@@ -174,8 +174,8 @@ pub fn slab_intersection(
         }
         return None;
     }
-    let t0 = (lo - eye_y) / dir_y;
-    let t1 = (hi - eye_y) / dir_y;
+    let t0 = (lo - eye_y) / if dir_y >= 0.0 { dir_y.max(1e-6) } else { dir_y.min(-1e-6) };
+    let t1 = (hi - eye_y) / if dir_y >= 0.0 { dir_y.max(1e-6) } else { dir_y.min(-1e-6) };
     let enter = t0.min(t1).max(0.0);
     let exit = t0.max(t1).min(max_dist);
     if exit <= enter {
@@ -781,7 +781,7 @@ mod gpu {
             let valid_hist = self.history_valid && frame.history_valid != 0;
             let sun_clip = unjittered_vp * (frame.eye + sun_dir * 4000.0).extend(1.0);
             let sun_screen = if sun_clip.w > 0.05 && sun_dir.y > -0.04 {
-                let inv_sw = 1.0 / sun_clip.w;
+                let inv_sw = 1.0 / sun_clip.w.max(1e-4);
                 let suv_x = (sun_clip.x * inv_sw) * 0.5 + 0.5;
                 let suv_y = 0.5 - (sun_clip.y * inv_sw) * 0.5;
                 if !suv_x.is_finite() || !suv_y.is_finite() {
@@ -1428,8 +1428,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     var enter = 0.0;
     var exit_t = max_dist;
     if (abs(ray_dir.y) > 0.0002) {
-        let t0 = (bottom_y - eye.y) / ray_dir.y;
-        let t1 = (top_y - eye.y) / ray_dir.y;
+        let t0 = (bottom_y - eye.y) / (max(abs(ray_dir.y), 1e-4) * select(-1.0, 1.0, ray_dir.y >= 0.0));
+        let t1 = (top_y - eye.y) / (max(abs(ray_dir.y), 1e-4) * select(-1.0, 1.0, ray_dir.y >= 0.0));
         let inside_layer = eye.y >= bottom_y && eye.y <= top_y;
         enter = select(max(min(t0, t1), 0.0), 0.0, inside_layer);
         exit_t = min(max(t0, t1), max_dist);
@@ -1438,7 +1438,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     let steps = max(u.config.x, 12u);
     let light_steps = max(u.config.y, 2u);
-    let inv_steps = 1.0 / f32(steps);
+    let inv_steps = 1.0 / max(f32(steps), 1.0);
     let base_step = max(exit_t - enter, 0.0) * inv_steps;
     let drift_main = vec2<f32>(u.anim.x * u.anim.y * 8.0, u.anim.x * u.anim.y * 3.5);
     let jitter = ign(vec2<f32>(gid.xy), f32(u.config.z & 63u));
@@ -1540,8 +1540,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
 
         // 4-octave Frostbite/Nubis-2 energy-conserving multi-scattering (unrolled).
-        let beer0 = exp(-max(od_sun, 0.0) * 0.92);
-        let powder = select(1.0, 1.0 - exp(-2.2 * max(od_sun, 0.0)), od_sun <= 3.5);
+        let beer0 = exp(-clamp(od_sun * 0.92, 0.0, 40.0));
+        let powder = select(1.0, 1.0 - exp(-clamp(2.2 * od_sun, 0.0, 40.0)), od_sun <= 3.5);
         let rim = mix(0.68, 1.42, powder) * mix(0.86, 1.26, h) + golden_rim;
         let oct_rim_hi = mix(0.82, 1.12, h);
         let b1 = sqrt(max(beer0, 0.0));
@@ -1565,7 +1565,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         let sample_lit = (sun_rad * scatter + amb * mix(0.62, 1.15, h)) * height_tint * shadow_tint;
 
         let march_len = base_step * grow;
-        let step_trans = exp(-max(density * march_len, 0.0));
+        let step_trans = exp(-clamp(density * march_len, 0.0, 40.0));
         light_accum += transmittance * (sample_lit - sample_lit * step_trans);
         weighted_dist += transmittance * sample_t;
         weight_sum += transmittance;
@@ -1623,7 +1623,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     var a_exit = max_dist * 3.2;
     var a_valid = true;
     if (abs(ray_dir.y) > 1e-4) {
-        let inv_ry = 1.0 / ray_dir.y;
+        let inv_ry = 1.0 / (max(abs(ray_dir.y), 1e-4) * select(-1.0, 1.0, ray_dir.y >= 0.0));
         let at0 = (alto_b - eye.y) * inv_ry;
         let at1 = (alto_t - eye.y) * inv_ry;
         a_enter = max(min(at0, at1), 0.0);
@@ -1657,7 +1657,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 if (ad > 0.0001) {
                     let ah = clamp((ap.y - alto_b) * (1.0 / 360.0), 0.0, 1.0);
                     let a_shade = mix(a_top_base, a_sun_peak, smoothstep(0.15, 0.85, ah)) + a_silver_add;
-                    let a_st = exp(-max(ad * a_step, 0.0) * 0.72);
+                    let a_st = exp(-clamp(ad * a_step * 0.72, 0.0, 40.0));
                     a_lit += a_trans * max(a_shade * a_daylight, vec3<f32>(0.0)) * (1.0 - a_st);
                     a_trans *= a_st;
                 }
@@ -1768,7 +1768,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         var neigh = hist;
         var clamped_hist = hist;
         if (n_cnt > 0.5) {
-            neigh = n_sum * (1.0 / n_cnt);
+            neigh = n_sum * (1.0 / max(n_cnt, 1e-5));
             clamped_hist = clamp(hist, n_min, n_max);
         }
         let md_s = prev_uv - uv;
@@ -1883,10 +1883,10 @@ fn fs(input: VOut) -> @location(0) vec4<f32> {
             let s2 = textureSampleLevel(cloud_tex, linear_samp, clamp(input.uv - vec2<f32>(texel.x, 0.0), vec2<f32>(0.0), uv_max), 0.0);
             let s3 = textureSampleLevel(cloud_tex, linear_samp, min(input.uv + vec2<f32>(0.0, texel.y), uv_max), 0.0);
             let s4 = textureSampleLevel(cloud_tex, linear_samp, max(input.uv - vec2<f32>(0.0, texel.y), vec2<f32>(0.0)), 0.0);
-            let w1 = exp(-abs(s1.a - s0.a) * 14.0);
-            let w2 = exp(-abs(s2.a - s0.a) * 14.0);
-            let w3 = exp(-abs(s3.a - s0.a) * 14.0);
-            let w4 = exp(-abs(s4.a - s0.a) * 14.0);
+            let w1 = exp(-min(abs(s1.a - s0.a) * 14.0, 40.0));
+            let w2 = exp(-min(abs(s2.a - s0.a) * 14.0, 40.0));
+            let w3 = exp(-min(abs(s3.a - s0.a) * 14.0, 40.0));
+            let w4 = exp(-min(abs(s4.a - s0.a) * 14.0, 40.0));
             let inv_w_sum = 1.0 / max(1.0 + w1 + w2 + w3 + w4, 1e-4);
             let bi_col = max((s0 + s1 * w1 + s2 * w2 + s3 * w3 + s4 * w4) * inv_w_sum, vec4<f32>(0.0));
             var peak_soft = 1.0;
@@ -1905,7 +1905,7 @@ fn fs(input: VOut) -> @location(0) vec4<f32> {
         let ndc = vec2<f32>(input.uv.x * 2.0 - 1.0, 1.0 - input.uv.y * 2.0);
         let wh = u.inv_view_projection * vec4<f32>(ndc, z, 1.0);
         if (wh.w > 1e-4) {
-            let world_pos = wh.xyz / wh.w;
+            let world_pos = wh.xyz / max(wh.w, 1e-4);
             let to_w = world_pos - u.eye.xyz;
             let dist2 = dot(to_w, to_w);
             let dist = dist2 * inverseSqrt(max(dist2, 1e-12));

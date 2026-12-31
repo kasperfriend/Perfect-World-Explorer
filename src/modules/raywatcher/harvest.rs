@@ -1921,9 +1921,9 @@ fn push_real_meshes_cancellable(
         let normal = if m.normal.is_finite() && (n_len2 - 1.0).abs() <= 2e-3 {
             m.normal
         } else if m.normal.is_finite() && n_len2.is_finite() && n_len2 > 1e-6 {
-            m.normal * n_len2.sqrt().recip()
+            m.normal * n_len2.sqrt().max(1e-6).recip()
         } else if area2_sq.is_finite() && area2_sq > 1e-12 {
-            geo * area2_sq.sqrt().recip()
+            geo * area2_sq.sqrt().max(1e-6).recip()
         } else {
             dropped += 1;
             continue;
@@ -2357,7 +2357,7 @@ fn push_terrain_frustum_cancellable(
             } else {
                 0.0
             };
-            let dist = (dx * dx + dz * dz).sqrt();
+            let dist = (dx * dx + dz * dz).max(0.0).sqrt();
             if dist > clamped_far {
                 continue;
             }
@@ -3464,7 +3464,7 @@ mod tests {
             let geo = super::super::bvh::triangle_normal(tri).normalize();
             let stored = Vec3::new(tri.normal[0], tri.normal[1], tri.normal[2]);
             assert!(
-                geo.y > 0.999 && stored.y > 0.999,
+                geo.is_finite() && geo.y > 0.999 && stored.y > 0.999,
                 "flat terrain geometric normal {geo:?} and stored normal {stored:?} must point +Y"
             );
             assert!(
