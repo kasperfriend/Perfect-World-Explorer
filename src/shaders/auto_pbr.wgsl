@@ -132,6 +132,36 @@ fn apbr_cavity_ao(cavity: f32, mode: f32, relief: f32) -> f32 {
     return clamp(1.0 - neg + pos, 0.56, 1.12);
 }
 
+
+// Exact screen-space derivative tangent projection for multi-step Parallax Occlusion Mapping (POM).
+// Returns the full UV parallax ray vector (pointing from raised surface into recessed depth)
+// scaled by `depth_scale` and clamped relative to `max_uv_step` so atlas tiles never tear.
+fn apbr_pom_step_uv(
+    base_n: vec3<f32>,
+    dpos_dx: vec3<f32>,
+    dpos_dy: vec3<f32>,
+    uv_dx: vec2<f32>,
+    uv_dy: vec2<f32>,
+    view_dir: vec3<f32>,
+    depth_scale: f32,
+    max_uv_step: vec2<f32>,
+) -> vec2<f32> {
+    let n = apbr_safe_norm(base_n, vec3<f32>(0.0, 1.0, 0.0));
+    let v = apbr_safe_norm(view_dir, n);
+    let r1 = cross(dpos_dy, n);
+    let r2 = cross(n, dpos_dx);
+    let det = dot(dpos_dx, r1);
+    if abs(det) < 1e-6 || depth_scale <= 0.0001 {
+        return vec2<f32>(0.0);
+    }
+    let sx = dot(r1, v) / det;
+    let sy = dot(r2, v) / det;
+    let ndv = max(abs(dot(n, v)), 0.30);
+    let raw = -(sx * uv_dx + sy * uv_dy) * (depth_scale / ndv);
+    let lim = max(max_uv_step, vec2<f32>(0.0001));
+    return clamp(raw, -lim, lim);
+}
+
 // Lightweight close-range parallax micro-shadow / height relief boost for
 // cobblestones, flagstones, brick walls, and carved temple stone.
 fn apbr_pom_shadow(
