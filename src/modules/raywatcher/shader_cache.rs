@@ -303,8 +303,11 @@ fn resolve_spirv(label: &'static str, source: &'static str) -> Option<(Arc<[u32]
                 "[Raywatcher] {label}: SPIR-V cache compilation failed; using WGSL path: {error}"
             );
             if let Some(parent) = marker.parent() {
-                let _ = fs::create_dir_all(parent);
-                let _ = fs::write(&marker, FORMAT_VERSION.to_le_bytes());
+                if let Err(dir_err) = fs::create_dir_all(parent) {
+                    eprintln!("[Raywatcher] {label}: could not create shader cache dir: {dir_err}");
+                } else if let Err(write_err) = fs::write(&marker, FORMAT_VERSION.to_le_bytes()) {
+                    eprintln!("[Raywatcher] {label}: could not write shader cache marker: {write_err}");
+                }
             }
             if let Ok(mut guard) = memory_cache().lock() {
                 guard.failed_wgsl_only.insert(key);

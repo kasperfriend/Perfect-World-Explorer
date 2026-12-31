@@ -97,13 +97,11 @@ pub fn resolution_extent(full: (u32, u32), quality: CloudQuality) -> (u32, u32) 
 /// Dual-lobe Henyey-Greenstein phase function matching RDR2-style silver lining.
 pub fn dual_lobe_hg(cos_theta: f32, g_forward: f32, g_back: f32, blend: f32) -> f32 {
     let hg = |c: f32, g: f32| {
-        let g2 = g * g;
-        let denom = (1.0 + g2 - 2.0 * g * c).max(1e-4);
         let g_c = g.clamp(-0.95, 0.95);
-    let g2_c = g_c * g_c;
-    let denom_c = (1.0 + g2_c - 2.0 * g_c * if cos_theta.is_finite() { cos_theta.clamp(-1.0, 1.0) } else { 0.0 }).max(1e-4);
-    let _ = (g2, denom);
-    (1.0 - g2_c) / (4.0 * std::f32::consts::PI * denom_c * denom_c.sqrt())
+        let g2_c = g_c * g_c;
+        let c_clamped = if c.is_finite() { c.clamp(-1.0, 1.0) } else { 0.0 };
+        let denom_c = (1.0 + g2_c - 2.0 * g_c * c_clamped).max(1e-4);
+        (1.0 - g2_c) / (4.0 * std::f32::consts::PI * denom_c * denom_c.sqrt())
     };
     let b = blend.clamp(0.0, 1.0);
     hg(cos_theta, g_forward) * b + hg(cos_theta, g_back) * (1.0 - b)
@@ -779,7 +777,7 @@ mod gpu {
             let bottom_y = if settings.volumetric_clouds_altitude.is_finite() { settings.volumetric_clouds_altitude } else { 420.0 };
             let top_y = bottom_y + if settings.volumetric_clouds_thickness.is_finite() { settings.volumetric_clouds_thickness.max(80.0) } else { 400.0 };
             let max_dist = if frame.far.is_finite() { frame.far.clamp(6000.0, 14000.0) } else { 10000.0 };
-            let sun_dir = if frame.sun.direction.is_finite() { frame.sun.direction.normalize_or_zero() } else { Vec3::Y };
+            let sun_dir = if frame.sun.direction.is_finite() { frame.sun.direction.normalize_or_zero() } else { glam::Vec3::Y };
             let valid_hist = self.history_valid && frame.history_valid != 0;
             let sun_clip = if frame.eye.is_finite() && sun_dir.is_finite() { unjittered_vp * (frame.eye + sun_dir * 4000.0).extend(1.0) } else { glam::Vec4::ZERO };
             let sun_screen = if sun_clip.is_finite() && sun_clip.w > 0.05 && sun_dir.y > -0.04 {
@@ -788,15 +786,15 @@ mod gpu {
                 let suv_y = 0.5 - (sun_clip.y * inv_sw) * 0.5;
                 if !suv_x.is_finite() || !suv_y.is_finite() {
                     [0.5, 0.5, 0.0, 0.0]
-                } else
-                let dx = (suv_x - 0.5).abs();
-                let dy = (suv_y - 0.5).abs();
-                let on_screen = (1.0 - ((dx - 0.55) / 0.55).clamp(0.0, 1.0))
-                    * (1.0 - ((dy - 0.55) / 0.55).clamp(0.0, 1.0));
-                let elev_vis = ((sun_dir.y + 0.04) / 0.22).clamp(0.0, 1.0);
-                let coexist = if settings.godrays_active() { 0.42 } else { 1.0 };
-                {
-                    [suv_x.clamp(-1.0, 2.0), suv_y.clamp(-1.0, 2.0), (on_screen * elev_vis * if frame.lighting.daylight.is_finite() { frame.lighting.daylight.max(0.15) } else { 0.5 }).clamp(0.0, 1.0), coexist]
+                } else {
+                    let dx = (suv_x - 0.5).abs();
+                    let dy = (suv_y - 0.5).abs();
+                    let on_screen = (1.0 - ((dx - 0.55) / 0.55).clamp(0.0, 1.0))
+                        * (1.0 - ((dy - 0.55) / 0.55).clamp(0.0, 1.0));
+                    let elev_vis = ((sun_dir.y + 0.04) / 0.22).clamp(0.0, 1.0);
+                    let coexist = if settings.godrays_active() { 0.42 } else { 1.0 };
+                    let day = if frame.lighting.daylight.is_finite() { frame.lighting.daylight.max(0.15) } else { 0.5 };
+                    [suv_x.clamp(-1.0, 2.0), suv_y.clamp(-1.0, 2.0), (on_screen * elev_vis * day).clamp(0.0, 1.0), coexist]
                 }
             } else {
                 [0.5, 0.5, 0.0, 0.0]
