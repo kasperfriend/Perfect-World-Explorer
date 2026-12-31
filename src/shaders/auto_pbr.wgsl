@@ -225,14 +225,55 @@ fn apbr_bevel_rolloff(n: vec3<f32>, n_geo: vec3<f32>, cavity: f32, edge_strength
     return apbr_safe_norm(mix(n, n_geo, soften), n_geo);
 }
 
+// Silhouette-preserving POM step budget scaled by viewing angle, distance, and relief budget.
+fn apbr_pom_step_count(ndv: f32, dist: f32, max_steps: f32, relief_budget: f32) -> u32 {
+    let base = mix(max_steps, 4.0, clamp(ndv, 0.0, 1.0));
+    let d_scale = mix(1.0, 0.55, smoothstep(14.0, 58.0, dist));
+    let b_scale = clamp(relief_budget, 0.5, 1.25);
+    return u32(clamp(round(base * d_scale * b_scale), 4.0, max_steps));
+}
+
+// World-space triplanar macro relief normal for vertical cliffs and city walls so steep faces
+// keep crisp rock stratification without UV stretching.
+fn apbr_triplanar_macro_normal(n_geo: vec3<f32>, world_pos: vec3<f32>, dist: f32, strength: f32) -> vec3<f32> {
+    let n = apbr_safe_norm(n_geo, vec3<f32>(0.0, 1.0, 0.0));
+    let steep = smoothstep(0.25, 0.65, 1.0 - abs(n.y));
+    let fade = 1.0 - smoothstep(70.0, 320.0, dist);
+    let w = steep * fade * strength;
+    if w <= 0.001 {
+        return n;
+    }
+    let tw = apbr_triplanar_weights(n);
+    let gx = sin(world_pos.y * 1.45 + cos(world_pos.z * 0.62)) * 0.22;
+    let gz = sin(world_pos.y * 1.38 + sin(world_pos.x * 0.58)) * 0.22;
+    let shift = vec3<f32>(0.0, gx * tw.x + gz * tw.z, (gz - gx) * 0.35) * w;
+    let t_shift = shift - n * dot(shift, n);
+    return apbr_safe_norm(n + t_shift, n);
+}
+
+// Per-material dry-brush edge wear: subtly brightens and desaturates raised stone lips
+// while keeping mortar recessed and matte.
+fn apbr_edge_wear(albedo: vec3<f32>, cavity: f32, mode: f32) -> vec3<f32> {
+    if mode > 2.5 {
+        return albedo;
+    }
+    let lip = smoothstep(0.08, 0.32, cavity);
+    let l = apbr_luma(albedo);
+    let desaturated = mix(albedo, vec3<f32>(l), 0.38);
+    let worn = clamp(desaturated * 1.14 + vec3<f32>(0.02), vec3<f32>(0.0), vec3<f32>(1.0));
+    return mix(albedo, worn, lip * 0.34);
+}
+
 // Applies the selected Graphics -> Auto PBR debug visualization mode.
 fn apbr_apply_debug_view(
     debug_mode: u32,
+    base_lit: vec3<f32>,
     final_col: vec3<f32>,
     n: vec3<f32>,
     ao: f32,
     roughness: f32,
     dir_shadow: f32,
+    world_pos: vec3<f32>,
 ) -> vec3<f32> {
     if debug_mode == 1u {
         return clamp(n * 0.5 + vec3<f32>(0.5), vec3<f32>(0.0), vec3<f32>(1.0));
@@ -248,6 +289,11 @@ fn apbr_apply_debug_view(
     if debug_mode == 4u {
         let s = clamp(dir_shadow, 0.0, 1.0);
         return vec3<f32>(s);
+    }
+    if debug_mode == 5u {
+        // World-space repeating split-screen comparison band (Original | Auto PBR).
+        let side = fract((world_pos.x + world_pos.z) * 0.04);
+        return select(base_lit, final_col, side > 0.5);
     }
     return final_col;
 }
@@ -696,7 +742,7 @@ fn apbr_shade_sculpt(
     let n = select(n_bevel, apbr_macro_normal(n_bevel, world_pos, dist, params.y * 0.85), mode < 1.5);
 
     let micro_g = apbr_micro_grain(world_pos, dist, mode);
-    let patina_albedo = apbr_crevice_patina(albedo, n_geo, cavity, local_var, mode);
+    let patina_albedo = apbr_edge_wear(apbr_crevice_patina(albedo, n_geo, cavity, local_var, mode), cavity, mode);
     let mat = apbr_classify_v2(patina_albedo, mode, local_var, edge_strength);
     let macro_v = apbr_macro_variation(world_pos);
     let base_rough_raw = select(mat.x, clamp(roughness_override, 0.22, 0.97), roughness_override > 0.0);
@@ -805,7 +851,7 @@ fn apbr_shade_sculpt(
     let patina_tint = mix(vec3<f32>(1.0), patina_albedo / max(albedo, vec3<f32>(0.04)), 0.35);
     let pbr_out = apbr_soft_shoulder((diffuse_base * patina_tint) + direct_spec + coat_spec + dual_lobe + point_spec + ibl_spec + sheen + sss);
     let final_col = clamp(mix(base_lit, pbr_out, clamp(intensity, 0.0, 1.0)), vec3<f32>(0.0), vec3<f32>(1.0));
-    return apbr_apply_debug_view(apbr_debug_view, final_col, n, ao, roughness, dir_shadow);
+    return apbr_apply_debug_view(apbr_debug_view, base_lit, final_col, n, ao, roughness, dir_shadow, world_pos);
 }
 
 // Backwards-compatible wrapper for callers without explicit cavity/self-shadow inputs.

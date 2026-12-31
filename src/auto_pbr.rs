@@ -93,7 +93,7 @@ pub fn pack_params_ex(
     let qr = ((relief.clamp(0.0, 1.5) / 1.5) * 31.0).round() as u32;
     let qs = ((specular.clamp(0.0, 1.5) / 1.5) * 31.0).round() as u32;
     let qw = (wetness.clamp(0.0, 1.0) * 31.0).round() as u32;
-    let qd = (debug_view.min(4)) as u32;
+    let qd = (debug_view.min(5)) as u32;
     let packed = (qd << 20) | (qi.max(1) << 15) | (qr << 10) | (qs << 5) | qw;
     packed as f32
 }
@@ -252,15 +252,17 @@ pub enum AutoPbrDebugView {
     Cavity,
     Roughness,
     SelfShadow,
+    SplitCompare,
 }
 
 impl AutoPbrDebugView {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::Final,
         Self::Normals,
         Self::Cavity,
         Self::Roughness,
         Self::SelfShadow,
+        Self::SplitCompare,
     ];
 
     pub fn from_id(id: u8) -> Self {
@@ -269,6 +271,7 @@ impl AutoPbrDebugView {
             2 => Self::Cavity,
             3 => Self::Roughness,
             4 => Self::SelfShadow,
+            5 => Self::SplitCompare,
             _ => Self::Final,
         }
     }
@@ -280,6 +283,7 @@ impl AutoPbrDebugView {
             Self::Cavity => 2,
             Self::Roughness => 3,
             Self::SelfShadow => 4,
+            Self::SplitCompare => 5,
         }
     }
 
@@ -290,8 +294,34 @@ impl AutoPbrDebugView {
             Self::Cavity => "Height & cavity",
             Self::Roughness => "Roughness",
             Self::SelfShadow => "Self-shadow",
+            Self::SplitCompare => "Split (Orig | PBR)",
         }
     }
+}
+
+/// Persists a baked RGBA8 Auto PBR material map into `asset_disk_cache`.
+pub fn save_baked_to_disk(texture_hash: u64, width: u32, height: u32, rgba8: Vec<u8>) {
+    if !crate::asset_disk_cache::enabled() {
+        return;
+    }
+    let key = derived_cache_key(texture_hash);
+    let tex = crate::asset_disk_cache::CachedTexture {
+        width: width.max(1),
+        height: height.max(1),
+        mip_count: 1,
+        format: crate::asset_disk_cache::TexturePayloadFormat::Rgba8,
+        bytes: rgba8,
+    };
+    crate::asset_disk_cache::store_texture_async(key, tex);
+}
+
+/// Loads a previously persisted RGBA8 Auto PBR material map from `asset_disk_cache`.
+pub fn load_baked_from_disk(texture_hash: u64) -> Option<crate::asset_disk_cache::CachedTexture> {
+    if !crate::asset_disk_cache::enabled() {
+        return None;
+    }
+    let key = derived_cache_key(texture_hash);
+    crate::asset_disk_cache::load_texture(&key)
 }
 
 /// GPU cache holding baked derived PBR material textures keyed by `derived_cache_key`.

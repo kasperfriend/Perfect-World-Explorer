@@ -40,6 +40,8 @@ pub struct Inputs {
     pub display_gamma: bool,
     /// The composite target is an sRGB format, which encodes on write.
     pub srgb_target: bool,
+    /// Standalone screen-space depth contact occlusion for Auto PBR.
+    pub contact_ao: bool,
 }
 
 /// Stages in native execution order.
@@ -115,8 +117,12 @@ impl Plan {
 pub fn plan(input: Inputs) -> Plan {
     // The scene capture exists for any stage that reads the composed scene back
     // (`0x40fce0`). The diagnostic fog needs it too; nothing else does.
-    let capture =
-        input.bloom || input.sharpen || input.underwater || input.screen_fog || input.display_gamma;
+    let capture = input.bloom
+        || input.sharpen
+        || input.underwater
+        || input.screen_fog
+        || input.display_gamma
+        || input.contact_ao;
     Plan {
         capture,
         fog: capture && input.screen_fog && input.fog_enabled,

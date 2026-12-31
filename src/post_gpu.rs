@@ -98,17 +98,8 @@ fn bump_bilinear(uv:vec2<f32>)->vec2<f32> {
  // approximation of the per-vertex texcoord the client builds (0x94ef44).
  return vec4<f32>(textureSample(scene,smp,uv+normal*vec2<f32>(-0.005,0.005)).rgb,1.);
 }
-fn depth_contact_ao(uv:vec2<f32>, strength:f32)->f32 {
- let size=vec2<i32>(textureDimensions(depth));
- let px=clamp(vec2<i32>(uv*vec2<f32>(size)),vec2<i32>(0),size-vec2<i32>(1));
- let d0=textureLoad(depth,px,0);
- if d0<=0.0000001 { return 1.; }
- let far=p.screen.w;
- let z0=far/max(1.+d0*(far-1.),0.0001);
- let fade=1.-smoothstep(28.,140.,z0);
- if fade<=0.001 { return 1.; }
+fn depth_contact_ao_raw(px:vec2<i32>, size:vec2<i32>, z0:f32, far:f32, r:i32)->f32 {
  var occ=0.;
- let r=clamp(i32(round(4.0*clamp(24./max(z0,4.),0.5,1.6))),2,7);
  let offs=array<vec2<i32>,8>(
    vec2<i32>( r, 0), vec2<i32>(-r, 0), vec2<i32>(0,  r), vec2<i32>(0, -r),
    vec2<i32>( r, r), vec2<i32>(-r, r), vec2<i32>(r, -r), vec2<i32>(-r,-r)
@@ -122,7 +113,32 @@ fn depth_contact_ao(uv:vec2<f32>, strength:f32)->f32 {
      occ=occ+smoothstep(0.03,0.45,dz)*(1.-smoothstep(0.85,1.85,dz));
    }
  }
- return clamp(1.-(occ*0.125)*strength*fade,0.68,1.);
+ return occ*0.125;
+}
+// Depth-aware bilateral cross-filtered contact occlusion to avoid silhouette bleed.
+fn depth_contact_ao(uv:vec2<f32>, strength:f32)->f32 {
+ let size=vec2<i32>(textureDimensions(depth));
+ let px=clamp(vec2<i32>(uv*vec2<f32>(size)),vec2<i32>(0),size-vec2<i32>(1));
+ let d0=textureLoad(depth,px,0);
+ if d0<=0.0000001 { return 1.; }
+ let far=p.screen.w;
+ let z0=far/max(1.+d0*(far-1.),0.0001);
+ let fade=1.-smoothstep(28.,140.,z0);
+ if fade<=0.001 { return 1.; }
+ let r=clamp(i32(round(4.0*clamp(24./max(z0,4.),0.5,1.6))),2,7);
+ var sum=depth_contact_ao_raw(px,size,z0,far,r)*2.0;
+ var wsum=2.0;
+ let b_offs=array<vec2<i32>,4>(vec2<i32>(1,0),vec2<i32>(-1,0),vec2<i32>(0,1),vec2<i32>(0,-1));
+ for (var j=0u; j<4u; j=j+1u) {
+   let sp=clamp(px+b_offs[j]*2,vec2<i32>(0),size-vec2<i32>(1));
+   let dj=textureLoad(depth,sp,0);
+   let zj=far/max(1.+dj*(far-1.),0.0001);
+   let w=exp(-abs(z0-zj)*2.8);
+   sum=sum+depth_contact_ao_raw(sp,size,zj,far,r)*w;
+   wsum=wsum+w;
+ }
+ let occ=sum/max(wsum,1e-4);
+ return clamp(1.-occ*strength*fade,0.68,1.);
 }
 fn composite(uv:vec2<f32>)->vec3<f32> {
  let original=textureSample(scene,smp,uv).rgb;
@@ -599,6 +615,7 @@ impl PostGpu {
             fog_enabled: atmospheric_fog || underwater > 0.,
             display_gamma: client_gamma,
             srgb_target: self.format.is_srgb(),
+            contact_ao: self.contact_ao > 0.001,
         });
         if !plan.active() {
             // Nothing writes the frame: release any inactive intermediates.
