@@ -569,12 +569,16 @@ mod gpu {
 
             self.time_seconds += 1.0 / 60.0;
 
-            let anchor = walker_pos.map(|(p, _)| p).unwrap_or(frame.eye);
+            let raw_anchor = walker_pos.map(|(p, _)| p).unwrap_or(frame.eye);
+            let anchor = if raw_anchor.is_finite() { raw_anchor } else { Vec3::ZERO };
             let snapped = snap_sim_center(anchor.x, anchor.z);
             let (scroll_dx, scroll_dz, clear_flag) = if self.sim_initialized {
                 let dx = (snapped.0 - self.sim_center.0) / SIM_TEXEL_WORLD;
                 let dz = (snapped.1 - self.sim_center.1) / SIM_TEXEL_WORLD;
-                if dx.abs() > SIM_SIZE as f32 * 0.5 || dz.abs() > SIM_SIZE as f32 * 0.5 {
+                if !dx.is_finite() || !dz.is_finite()
+                    || dx.abs() > SIM_SIZE as f32 * 0.5
+                    || dz.abs() > SIM_SIZE as f32 * 0.5
+                {
                     (0.0, 0.0, 1u32)
                 } else {
                     (dx.round(), dz.round(), 0u32)
@@ -604,8 +608,8 @@ mod gpu {
                             .prev_walker_pos
                             .map(|prev| Vec3::new(wp.x - prev.x, 0.0, wp.z - prev.z))
                             .unwrap_or(Vec3::ZERO);
-                        let speed = (delta.length() * 60.0).min(16.0);
-                        if speed > 0.15 {
+                        let speed = if delta.is_finite() { (delta.length() * 60.0).min(16.0) } else { 0.0 };
+                        if speed > 0.15 && delta.length_squared() < 400.0 {
                             let fwd = delta.normalize_or_zero();
                             // Resolve bow crest & stern trough across 3-4 sim texels (0.375 u/texel) for physical displacement.
                             let bow = wp + fwd * 0.85;
@@ -985,14 +989,14 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     var vel = c.g;
 
     // Velocity-advected persistent foam & age with cross-gradient vorticity curl eddies.
-    let grad_vel = vec2<f32>(l - r, d - up) * 1.85;
+    let grad_vel = clamp(vec2<f32>(l - r, d - up) * 1.85, vec2<f32>(-2.2), vec2<f32>(2.2));
     let curl_vel = vec2<f32>(-grad_vel.y, grad_vel.x) * 0.42;
     let wind_adv = vec2<f32>(0.09, 0.04);
     let adv_pos = vec2<f32>(sp) - (grad_vel + curl_vel + wind_adv);
     let adv = sample_prev_bilinear(adv_pos, dims);
-    var foam_age = min(adv.a + 0.012, 1.0);
+    var foam_age = clamp(adv.a + 0.012, 0.0, 1.0);
     let foam_decay = mix(0.986, 0.952, foam_age);
-    var foam = adv.b * foam_decay;
+    var foam = clamp(adv.b, 0.0, 1.0) * foam_decay;
 
     // 9-point isotropic Laplacian propagates circular rings without square/diamond grid bias.
     let avg = ((l + r) + (d + up)) * 0.20 + ((tl + tr) + (bl + br)) * 0.05;
@@ -1030,15 +1034,15 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     // Rare delicate micro-droplet shimmer ripples.
     if (u.counts.w != 0u) {
-        let f = f32(u.counts.y);
+        let f = f32(u.counts.y & 65535u);
         let rnd = hash21(vec2<f32>(px) * 0.17 + vec2<f32>(f * 0.43, f * 0.79));
         if (rnd > 0.99992) {
             vel -= 0.028;
         }
     }
 
-    // Natural curvature foam from steep wave intersections refreshes foam age.
-    let lap = abs(avg - height);
+    // Natural curvature foam from steep wave intersections refreshes foam age (use pre-update c.r).
+    let lap = abs(avg - c.r);
     let curv_spawn = max(lap - 0.09, 0.0) * 0.95;
     if (curv_spawn > 0.01) {
         foam = clamp(foam + curv_spawn, 0.0, 1.0);
@@ -1048,7 +1052,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     // Smooth border fade prevents seam reflections along the moving sim window.
     let edge = min(min(uv.x, 1.0 - uv.x), min(uv.y, 1.0 - uv.y));
     let border = select(smoothstep(0.0, 0.09, edge), 1.0, edge >= 0.09);
-    textureStore(next_sim, px, vec4<f32>(height, vel, foam, foam_age) * border);
+    let safe_out = vec4<f32>(clamp(height, -1.6, 1.6), clamp(vel, -1.5, 1.5), clamp(foam, 0.0, 1.0), clamp(foam_age, 0.0, 1.0));
+    textureStore(next_sim, px, safe_out * border);
 }
 "#;
 
@@ -1181,7 +1186,7 @@ fn trochoid_wave(
     let c = cos(phase);
     let shape = 0.5 + 0.5 * s;
     let safe_shape = max(shape, 0.0001);
-    let p_m1 = pow(safe_shape, sharp - 1.0);
+    let p_m1 = pow(safe_shape, max(sharp - 1.0, 0.01));
     let p = p_m1 * safe_shape;
     let h = amp * (p * 2.0 - 1.0);
     let dh_dp = amp * sharp * p_m1 * c;
@@ -1434,14 +1439,15 @@ fn trace_ssr(
         let d = textureLoad(scene_depth, px, 0);
         if (d > 0.00001) {
             let sh = u.inv_view_projection * vec4<f32>(ndc, d, 1.0);
-            let scene_p = sh.xyz / max(sh.w, 1e-6);
+            if (sh.w <= 1e-4) { prev_t = t; t += step_len; step_len *= 1.32; continue; }
+            let scene_p = sh.xyz / sh.w;
             if (scene_p.y >= origin.y - 0.5) {
                 let p_eye = p - eye;
                 let s_eye = scene_p - eye;
                 let p_d2 = dot(p_eye, p_eye);
                 let s_d2 = dot(s_eye, s_eye);
                 if (p_d2 > s_d2) {
-                    let diff = sqrt(p_d2) - sqrt(s_d2);
+                    let diff = sqrt(max(p_d2, 0.0)) - sqrt(max(s_d2, 0.0));
                     let thick = step_len * 2.2 + 1.6;
                     if (diff < thick) {
                         let mid_t = (prev_t + t) * 0.5;
@@ -1456,11 +1462,13 @@ fn trace_ssr(
                         let md = textureLoad(scene_depth, mpx, 0);
                         if (md > 0.00001) {
                             let msh = u.inv_view_projection * vec4<f32>(mndc, md, 1.0);
-                            let mscene = msh.xyz / max(msh.w, 1e-6);
+                            if (msh.w > 1e-4) {
+                            let mscene = msh.xyz / msh.w;
                             let m_rd = mp - eye;
                             let m_gd = mscene - eye;
                             if (dot(m_rd, m_rd) > dot(m_gd, m_gd) && mscene.y >= origin.y - 0.5) {
                                 hit_uv = muv;
+                            }
                             }
                         }
                     }
@@ -1477,7 +1485,7 @@ fn trace_ssr(
                 let c3 = textureSampleLevel(raster_bg, linear_samp, clamp(hit_uv + vec2<f32>(blur_r * 0.45, 0.0), vec2<f32>(0.002), vec2<f32>(0.998)), 0.0).rgb;
                 let c4 = textureSampleLevel(raster_bg, linear_samp, clamp(hit_uv - vec2<f32>(blur_r * 0.45, 0.0), vec2<f32>(0.002), vec2<f32>(0.998)), 0.0).rgb;
                 let col = c0 * 0.40 + (c1 + c2) * 0.20 + (c3 + c4) * 0.10;
-                return vec4<f32>(col, screen_fade * dist_fade * thick_fade);
+                return vec4<f32>(max(col, vec3<f32>(0.0)), clamp(screen_fade * dist_fade * thick_fade, 0.0, 1.0));
                     }
                 }
             }
@@ -1515,10 +1523,12 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     var scene_world = eye + ray_dir * scene_dist;
     if (depth > 0.00001) {
         let sh = u.inv_view_projection * vec4<f32>(ndc, depth, 1.0);
-        scene_world = sh.xyz / max(sh.w, 1e-6);
-        let sw_d = scene_world - eye;
-        let sw_l2 = dot(sw_d, sw_d);
-        scene_dist = sw_l2 * inverseSqrt(max(sw_l2, 1e-12));
+        if (sh.w > 1e-4) {
+            scene_world = sh.xyz / sh.w;
+            let sw_d = scene_world - eye;
+            let sw_l2 = dot(sw_d, sw_d);
+            scene_dist = sw_l2 * inverseSqrt(max(sw_l2, 1e-12));
+        }
     }
 
     let water_count = min(u.flags.x, 16u);
@@ -1721,8 +1731,9 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             let uv_d = (vec2<f32>(px_d) + vec2<f32>(0.5)) / vec2<f32>(full_dim);
             let wr = u.inv_view_projection * vec4<f32>(uv_r.x * 2.0 - 1.0, 1.0 - uv_r.y * 2.0, zr, 1.0);
             let wd = u.inv_view_projection * vec4<f32>(uv_d.x * 2.0 - 1.0, 1.0 - uv_d.y * 2.0, zd, 1.0);
-            let dr = best_y - (wr.y / max(wr.w, 1e-6));
-            let dd = best_y - (wd.y / max(wd.w, 1e-6));
+            if (wr.w > 1e-4 && wd.w > 1e-4) {
+            let dr = best_y - (wr.y / wr.w);
+            let dd = best_y - (wd.y / wd.w);
             // Gradient pointing toward shallower water (towards shore).
             let grad = vec2<f32>(water_depth - dr, water_depth - dd);
             let glen2 = dot(grad, grad);
@@ -1731,6 +1742,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 let glen = glen2 * inv_g;
                 shore_dir = grad * inv_g;
                 shore_blend = (1.0 - smoothstep(1.2, 11.0, water_depth)) * smoothstep(0.04, 0.45, glen);
+            }
             }
         }
     }
@@ -1787,8 +1799,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         if (ref_d > 0.00001) {
             let ref_ndc = vec2<f32>(refract_uv.x * 2.0 - 1.0, 1.0 - refract_uv.y * 2.0);
             let ref_h = u.inv_view_projection * vec4<f32>(ref_ndc, ref_d, 1.0);
-            let ref_w = ref_h.xyz / max(ref_h.w, 1e-6);
-            if (ref_w.y > best_y + 0.05) {
+            if (ref_h.w <= 1e-4 || (ref_h.y / ref_h.w) > best_y + 0.05) {
                 refract_uv = uv;
             }
         }
@@ -1834,7 +1845,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         if (cd_r > 0.00001 && cd_d > 0.00001) {
             let pr_h = u.inv_view_projection * vec4<f32>((f32(cp_r.x) + 0.5) * inv_full_dim_f.x * 2.0 - 1.0, 1.0 - (f32(cp_r.y) + 0.5) * inv_full_dim_f.y * 2.0, cd_r, 1.0);
             let pd_h = u.inv_view_projection * vec4<f32>((f32(cp_d.x) + 0.5) * inv_full_dim_f.x * 2.0 - 1.0, 1.0 - (f32(cp_d.y) + 0.5) * inv_full_dim_f.y * 2.0, cd_d, 1.0);
-            let cn = cross(pr_h.xyz / max(pr_h.w, 1e-6) - scene_world, pd_h.xyz / max(pd_h.w, 1e-6) - scene_world);
+            if (pr_h.w > 1e-4 && pd_h.w > 1e-4) {
+            let cn = cross(pr_h.xyz / pr_h.w - scene_world, pd_h.xyz / pd_h.w - scene_world);
             let cn2 = dot(cn, cn);
             if (cn2 > 1e-8) {
                 let bed_n = cn * inverseSqrt(cn2);
@@ -1844,6 +1856,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                     scene_world.xz,
                     w_tri.y >= max(w_tri.x, w_tri.z),
                 );
+            }
             }
         }
         }
@@ -2039,7 +2052,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let horizon_col = mix(u.fog_color.rgb, u.ambient_color.rgb * max(daylight, 0.14), 0.12);
     final_col = mix(final_col * mix(horizon_damp, 1.0, 1.0 - fog_f), horizon_col, fog_f * 0.86);
 
-    textureStore(out_water, vec2<i32>(gid.xy), vec4<f32>(final_col * edge_alpha, edge_alpha));
+    let safe_a = clamp(edge_alpha, 0.0, 1.0);
+    textureStore(out_water, vec2<i32>(gid.xy), vec4<f32>(max(final_col, vec3<f32>(0.0)) * safe_a, safe_a));
 }
 "#;
 

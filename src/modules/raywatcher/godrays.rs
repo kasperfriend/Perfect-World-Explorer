@@ -1399,8 +1399,8 @@ fn godray_march(@builtin(global_invocation_id) id:vec3<u32>){
  let scatter_y_clamp=clamp(p.scattering.y,0.0,1.0);
  let sun_active=sun_horizon>0.0&&p.quality.z!=0u;
  let moon_active=moon_horizon>0.0&&p.quality.w!=0u;
- let sun_base_col=p.sun_colour.rgb*(sun_horizon*0.48);
- let moon_base_col=p.moon_colour.rgb*(moon_horizon*lunar_illumination*0.48);
+ let sun_base_col=max(p.sun_colour.rgb,vec3<f32>(0.0))*(max(sun_horizon,0.0)*0.48);
+ let moon_base_col=max(p.moon_colour.rgb,vec3<f32>(0.0))*(max(moon_horizon,0.0)*max(lunar_illumination,0.0)*0.48);
  for(var i=0u;i<steps;i=i+1u){
   let u1=f32(i+1u)*inv_steps;
   let t0=segment_start;
@@ -1416,7 +1416,7 @@ fn godray_march(@builtin(global_invocation_id) id:vec3<u32>){
   let receiver_density=select(1.0,smoothstep(12.0,64.0,receiver_clearance),depth>0.0);
   let density=p.medium.x*altitude_density*receiver_density;
   if(density<=0.0){continue;}
-  let attenuation=exp(-density*ds);
+  let attenuation=exp(-max(density*ds,0.0));
   var source=vec3<f32>(0.0);
   if(sun_active||moon_active){
    let distance_softening=smoothstep(soft_start,soft_end,t)*scatter_y_clamp;
@@ -1499,7 +1499,7 @@ fn godray_temporal(@builtin(global_invocation_id) id:vec3<u32>){
    let uv=center*inv_full_dim_f;let ndc=vec2<f32>(uv.x*2.0-1.0,1.0-uv.y*2.0);
    let reproject_depth=select(0.0001,z,z>0.0);
    let clip=p.previous_vp_times_current_inverse*vec4<f32>(ndc,reproject_depth,1.0);
-   if(clip.w>1e-5){
+   if(clip.w>1e-4){
     let n=clip.xyz/clip.w;
     if(n.z>=0.0&&n.z<=1.0){
      old_pixel=vec2<f32>((n.x*0.5+0.5)*full_dim_f.x,(0.5-n.y*0.5)*full_dim_f.y);
@@ -1512,7 +1512,7 @@ fn godray_temporal(@builtin(global_invocation_id) id:vec3<u32>){
   if(valid&&in_bounds&&dot(delta,delta)<=2304.0){
    let old_pos=old_pixel*inv_full_dim_f*half_dim_f-vec2<f32>(0.5);
    let old_base=vec2<i32>(floor(old_pos));let old_frac=fract(old_pos);
-   let inv_expected=1.0/max(expected,1e-5);
+   let inv_expected=1.0/max(expected,1e-4);
    var hist_sum=vec4<f32>(0.0);var hist_w=0.0;
    for(var hy=0;hy<=1;hy=hy+1){
     let wy=select(1.0-old_frac.y,old_frac.y,hy==1);

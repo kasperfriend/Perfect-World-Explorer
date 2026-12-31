@@ -918,7 +918,9 @@ fn gbuf_prep(@builtin(global_invocation_id) id: vec3<u32>) {
         has_y = true;
     }
 
-    let fallback_n = normalize(vec3<f32>(0.0, 0.6, 0.0) - view_dir * 0.8);
+    let fb_raw = vec3<f32>(0.0, 0.6, 0.0) - view_dir * 0.8;
+    let fb_l2 = dot(fb_raw, fb_raw);
+    let fallback_n = select(vec3<f32>(0.0, 1.0, 0.0), fb_raw * inverseSqrt(max(fb_l2, 1e-8)), fb_l2 > 1e-8);
     var n = fallback_n;
     if (has_x && has_y) {
         // Opt #20: Squared length check + inverseSqrt eliminates redundant sqrt in GBUF normal derivation.
@@ -1105,7 +1107,9 @@ fn cone_direction(state: ptr<function, u32>, axis: vec3<f32>, radius: f32) -> ve
     let r = sqrt(next_f32(state));
     let phi = next_f32(state) * 2.0 * PI;
     let spread = r * tan(radius);
-    return normalize(axis + orthonormal_basis(axis) * vec3<f32>(cos(phi) * spread, sin(phi) * spread, 0.0));
+    let cd_raw = axis + orthonormal_basis(axis) * vec3<f32>(cos(phi) * spread, sin(phi) * spread, 0.0);
+    let cd_l2 = dot(cd_raw, cd_raw);
+    return select(axis, cd_raw * inverseSqrt(max(cd_l2, 1e-8)), cd_l2 > 1e-8);
 }
 
 fn safe_inv_dir(dir: vec3<f32>) -> vec3<f32> {
@@ -1227,7 +1231,9 @@ fn closest_hit_impl(
         }
     }
     if (hit.index != 0xffffffffu) {
-        let geo = normalize(tris[hit.index].n.xyz);
+        let geo_raw = tris[hit.index].n.xyz;
+        let geo_l2 = dot(geo_raw, geo_raw);
+        let geo = select(vec3<f32>(0.0, 1.0, 0.0), geo_raw * inverseSqrt(max(geo_l2, 1e-12)), geo_l2 > 1e-12);
         hit.normal = select(-geo, geo, dot(geo, dir) <= 0.0);
     }
     return hit;
@@ -1341,11 +1347,11 @@ fn luminance(c: vec3<f32>) -> f32 {
 
 fn srgb_to_linear(c: vec3<f32>) -> vec3<f32> {
     let v = max(c, vec3<f32>(0.0));
-    return select(v / 12.92, pow((v + 0.055) / 1.055, vec3<f32>(2.4)), v > vec3<f32>(0.04045));
+    return select(v / 12.92, pow(max((v + 0.055) / 1.055, vec3<f32>(0.0)), vec3<f32>(2.4)), v > vec3<f32>(0.04045));
 }
 fn linear_to_srgb(c: vec3<f32>) -> vec3<f32> {
     let v = max(c, vec3<f32>(0.0));
-    return select(v * 12.92, 1.055 * pow(v, vec3<f32>(1.0 / 2.4)) - 0.055, v > vec3<f32>(0.0031308));
+    return select(v * 12.92, 1.055 * pow(max(v, vec3<f32>(1e-7)), vec3<f32>(1.0 / 2.4)) - 0.055, v > vec3<f32>(0.0031308));
 }
 fn environment() -> vec3<f32> {
     if params.fog.y > params.fog.x {
@@ -1411,6 +1417,9 @@ fn sample_screen_radiance(world_pos: vec3<f32>, ray_t: f32) -> vec4<f32> {
         return vec4<f32>(0.0);
     }
     let ndc = clip.xyz / clip.w;
+    if (ndc.z < 0.0 || ndc.z > 1.0) {
+        return vec4<f32>(0.0);
+    }
     let uv = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
     if (uv.x < 0.01 || uv.x > 0.99 || uv.y < 0.01 || uv.y > 0.99) {
         return vec4<f32>(0.0);
@@ -1522,7 +1531,9 @@ fn ggx_sample(normal: vec3<f32>, roughness: f32, u1: f32, u2: f32) -> vec3<f32> 
     let cos_theta = sqrt(max((1.0 - u2) / (1.0 + (a2 - 1.0) * u2), 0.0));
     let sin_theta = sqrt(max(1.0 - cos_theta * cos_theta, 0.0));
     let local_h = vec3<f32>(cos(phi) * sin_theta, sin(phi) * sin_theta, cos_theta);
-    return normalize(orthonormal_basis(normal) * local_h);
+    let ggx_raw = orthonormal_basis(normal) * local_h;
+    let ggx_l2 = dot(ggx_raw, ggx_raw);
+    return select(normal, ggx_raw * inverseSqrt(max(ggx_l2, 1e-12)), ggx_l2 > 1e-12);
 }
 
 const RC_MASK: u32 = 65535u;
@@ -1871,12 +1882,13 @@ fn restir_reuse_history(
     // previous VP directly to large world coordinates loses precision as the
     // camera turns or moves far from the world origin.
     let current_clip = params.vp * vec4<f32>(point, 1.0);
+    if (current_clip.w <= 1e-5) { return; }
     let clip = params.restir_prev_clip_from_current * current_clip;
     if (clip.w <= 1e-5) { return; }
     let ndc = clip.xy / clip.w;
     let uv = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
     if (uv.x < 0.0 || uv.x >= 1.0 || uv.y < 0.0 || uv.y >= 1.0) { return; }
-    let previous_pixel = vec2<i32>(uv * vec2<f32>(extent));
+    let previous_pixel = clamp(vec2<i32>(uv * vec2<f32>(extent)), vec2<i32>(0), vec2<i32>(extent) - vec2<i32>(1));
     let reprojection_delta = vec2<f32>(previous_pixel) - vec2<f32>(pixel);
     if dot(reprojection_delta, reprojection_delta) > MAX_HISTORY_REPROJECTION_PIXELS * MAX_HISTORY_REPROJECTION_PIXELS {
         return;
@@ -3004,6 +3016,9 @@ fn reproject(pixel: vec2<i32>, size: vec2<i32>, current_depth: f32) -> Reproject
             return empty;
         }
         let prev_ndc = prev_clip.xyz / prev_clip.w;
+        if (prev_ndc.z < 0.0 || prev_ndc.z > 1.0) {
+            return empty;
+        }
         let prev_uv = vec2<f32>(prev_ndc.x * 0.5 + 0.5, 0.5 - prev_ndc.y * 0.5);
         source = prev_uv * vec2<f32>(size);
         expected_prev_depth = prev_ndc.z;
@@ -7873,8 +7888,8 @@ impl RaywatcherGpu {
                     aspect: wgpu::TextureAspect::All,
                 },
                 wgpu::Extent3d {
-                    width: ext.0,
-                    height: ext.1,
+                    width: ext.0.min(source.width()),
+                    height: ext.1.min(source.height()),
                     depth_or_array_layers: 1,
                 },
             );

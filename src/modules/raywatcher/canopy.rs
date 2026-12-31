@@ -2230,7 +2230,7 @@ fn fog_march(@builtin(global_invocation_id) id: vec3<u32>) {
                     dynamic_depth_visibility(dynamic_sun_map, sun_uv, sun_sample_depth);
             }
             if visibility > 0.0 && visibility < 1.0 {
-                visibility = pow(visibility, shaft_exp);
+                visibility = pow(clamp(visibility, 1e-6, 1.0), max(shaft_exp, 0.1));
             }
             source += sun_phase_col * visibility;
         }
@@ -2243,7 +2243,7 @@ fn fog_march(@builtin(global_invocation_id) id: vec3<u32>) {
                     dynamic_depth_visibility(dynamic_moon_map, moon_uv, moon_sample_depth);
             }
             if visibility > 0.0 && visibility < 1.0 {
-                visibility = pow(visibility, shaft_exp);
+                visibility = pow(clamp(visibility, 1e-6, 1.0), max(shaft_exp, 0.1));
             }
             source += moon_phase_col * visibility;
         }
@@ -2252,7 +2252,7 @@ fn fog_march(@builtin(global_invocation_id) id: vec3<u32>) {
         transmittance *= attenuation;
         if transmittance < 0.01 { break; }
     }
-    textureStore(out_raw_fog, vec2<i32>(id.xy), vec4<f32>(scatter, transmittance));
+    textureStore(out_raw_fog, vec2<i32>(id.xy), vec4<f32>(max(scatter, vec3<f32>(0.0)), clamp(transmittance, 0.0, 1.0)));
 }
 
 @compute @workgroup_size(8, 8, 1)
@@ -2293,7 +2293,7 @@ fn temporal_fog(@builtin(global_invocation_id) id: vec3<u32>) {
                 * vec4<f32>(ndc, select(0.0001, current_depth, current_depth > 0.0), 1.0);
             // Reject points behind the previous camera and points outside
             // its reversed-Z clip-depth interval before accepting history.
-            if previous_clip.w > 1e-5 {
+            if previous_clip.w > 1e-4 {
                 let previous_ndc = previous_clip.xyz / previous_clip.w;
                 if previous_ndc.z >= 0.0 && previous_ndc.z <= 1.0 {
                     source_pixel = vec2<f32>(

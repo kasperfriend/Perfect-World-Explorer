@@ -306,11 +306,11 @@ fn pixel_motion(uv_c: vec2<f32>, d: f32, dcoord: vec2<i32>, input_dim: vec2<f32>
             // translation, then project that direction through the previous VP.
             let p_far = prep_u.inv_unjittered_vp * vec4<f32>(ndc, 0.0, 1.0);
             let p_near = prep_u.inv_unjittered_vp * vec4<f32>(ndc, 1.0, 1.0);
-            let far_w = max(abs(p_far.w), 1e-8) * sign(p_far.w);
-            let near_w = max(abs(p_near.w), 1e-8) * sign(p_near.w);
+            let far_w = max(abs(p_far.w), 1e-8) * select(-1.0, 1.0, p_far.w >= 0.0);
+            let near_w = max(abs(p_near.w), 1e-8) * select(-1.0, 1.0, p_near.w >= 0.0);
             let direction = p_far.xyz / far_w - p_near.xyz / near_w;
             let prev_clip = prep_u.prev_unjittered_vp * vec4<f32>(direction, 0.0);
-            if (abs(prev_clip.w) > 1e-5) {
+            if (abs(prev_clip.w) > 1e-4) {
                 let prev_ndc = prev_clip.xy / prev_clip.w;
                 let prev_uv = vec2<f32>(prev_ndc.x * 0.5 + 0.5, 0.5 - prev_ndc.y * 0.5);
                 mv_px = (prev_uv - uv_unjittered) * input_dim;

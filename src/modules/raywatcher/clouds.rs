@@ -776,16 +776,22 @@ mod gpu {
             let sun_dir = frame.sun.direction.normalize_or_zero();
             let valid_hist = self.history_valid && frame.history_valid != 0;
             let sun_clip = unjittered_vp * (frame.eye + sun_dir * 4000.0).extend(1.0);
-            let sun_screen = if sun_clip.w > 0.01 && sun_dir.y > -0.04 {
-                let suv_x = (sun_clip.x / sun_clip.w) * 0.5 + 0.5;
-                let suv_y = 0.5 - (sun_clip.y / sun_clip.w) * 0.5;
+            let sun_screen = if sun_clip.w > 0.05 && sun_dir.y > -0.04 {
+                let inv_sw = 1.0 / sun_clip.w;
+                let suv_x = (sun_clip.x * inv_sw) * 0.5 + 0.5;
+                let suv_y = 0.5 - (sun_clip.y * inv_sw) * 0.5;
+                if !suv_x.is_finite() || !suv_y.is_finite() {
+                    [0.5, 0.5, 0.0, 0.0]
+                } else
                 let dx = (suv_x - 0.5).abs();
                 let dy = (suv_y - 0.5).abs();
                 let on_screen = (1.0 - ((dx - 0.55) / 0.55).clamp(0.0, 1.0))
                     * (1.0 - ((dy - 0.55) / 0.55).clamp(0.0, 1.0));
                 let elev_vis = ((sun_dir.y + 0.04) / 0.22).clamp(0.0, 1.0);
                 let coexist = if settings.godrays_active() { 0.42 } else { 1.0 };
-                [suv_x, suv_y, on_screen * elev_vis * frame.lighting.daylight.max(0.15), coexist]
+                {
+                    [suv_x, suv_y, on_screen * elev_vis * frame.lighting.daylight.max(0.15), coexist]
+                }
             } else {
                 [0.5, 0.5, 0.0, 0.0]
             };
@@ -1093,7 +1099,9 @@ fn tileable_worley(uvw: vec3<f32>, freq: f32) -> f32 {
         for (var y: i32 = -1; y <= 1; y = y + 1) {
             for (var x: i32 = -1; x <= 1; x = x + 1) {
                 let off = vec3<f32>(f32(x), f32(y), f32(z));
-                let cell = ((id + off) % vec3<f32>(freq) + vec3<f32>(freq)) % vec3<f32>(freq);
+                let fi = max(i32(round(freq)), 1);
+                let ci = vec3<i32>(floor(id + off + vec3<f32>(0.5)));
+                let cell = vec3<f32>(((ci % vec3<i32>(fi)) + vec3<i32>(fi)) % vec3<i32>(fi));
                 let rnd = hash3(cell);
                 let diff = off + rnd - f;
                 min_d = min(min_d, dot(diff, diff));
@@ -1105,12 +1113,15 @@ fn tileable_worley(uvw: vec3<f32>, freq: f32) -> f32 {
 }
 
 fn tileable_cell_hash(id: vec3<f32>, off: vec3<f32>, freq: f32) -> f32 {
-    let cell = ((id + off) % vec3<f32>(freq) + vec3<f32>(freq)) % vec3<f32>(freq);
+    let fi = max(i32(round(freq)), 1);
+    let ci = vec3<i32>(floor(id + off + vec3<f32>(0.5)));
+    let cell = vec3<f32>(((ci % vec3<i32>(fi)) + vec3<i32>(fi)) % vec3<i32>(fi));
     return hash3(cell).x;
 }
 
 fn tileable_value(uvw: vec3<f32>, freq: f32) -> f32 {
-    let p = uvw * freq;
+    let safe_f = max(freq, 1.0);
+    let p = uvw * safe_f;
     let id = floor(p);
     let f = fract(p);
     let u = f * f * (3.0 - 2.0 * f);
@@ -1168,7 +1179,7 @@ fn bake_weather(@builtin(global_invocation_id) gid: vec3<u32>) {
     let p = vec3<f32>(uv, 0.17);
     let warp_x = tileable_value(p + vec3<f32>(0.31, 0.12, 0.0), 4.0) - 0.5;
     let warp_y = tileable_value(p + vec3<f32>(0.73, 0.49, 0.0), 4.0) - 0.5;
-    let wp = vec3<f32>(fract(uv + vec2<f32>(warp_x, warp_y) * 0.22), 0.17);
+    let wp = vec3<f32>(fract(uv + vec2<f32>(warp_x, warp_y) * 0.22 + vec2<f32>(1.0)), 0.17);
     let coverage = clamp(
         tileable_value(wp, 3.0) * 0.52
         + tileable_value(wp, 6.0) * 0.30
@@ -1234,7 +1245,7 @@ fn dual_lobe_hg(cos_t: f32, silver: f32) -> f32 {
 fn shell_height(pos: vec3<f32>, eye_xz: vec2<f32>) -> f32 {
     let dx = pos.x - eye_xz.x;
     let dz = pos.z - eye_xz.y;
-    let drop = (dx * dx + dz * dz) * (1.0 / (2.0 * EARTH_RADIUS));
+    let drop = min((dx * dx + dz * dz) * (1.0 / (2.0 * EARTH_RADIUS)), 8000.0);
     let bottom_y = u.layer.x;
     let top_y = u.layer.y;
     return clamp((pos.y + drop - bottom_y) / max(top_y - bottom_y, 1.0), 0.0, 1.0);
@@ -1242,17 +1253,18 @@ fn shell_height(pos: vec3<f32>, eye_xz: vec2<f32>) -> f32 {
 
 // Nubis/RDR2 vertical cloud profiles: flat dense bases, billowy towering crowns.
 fn height_gradient(h: f32, ctype: f32) -> f32 {
+    let ct = clamp(ctype, 0.0, 1.0);
     let stratus = smoothstep(0.0, 0.08, h) * (1.0 - smoothstep(0.28, 0.48, h));
     let cumulus = smoothstep(0.0, 0.10, h) * (1.0 - smoothstep(0.58, 0.90, h));
     let cb = smoothstep(0.0, 0.07, h) * (1.0 - smoothstep(0.80, 1.0, h));
-    if (ctype < 0.5) {
-        return mix(stratus, cumulus, ctype * 2.0);
+    if (ct < 0.5) {
+        return mix(stratus, cumulus, ct * 2.0);
     }
-    return mix(cumulus, cb, (ctype - 0.5) * 2.0);
+    return mix(cumulus, cb, (ct - 0.5) * 2.0);
 }
 
 fn remap(v: f32, l0: f32, h0: f32, l1: f32, h1: f32) -> f32 {
-    return l1 + (v - l0) * (h1 - l1) / max(h0 - l0, 1e-4);
+    return clamp(l1 + (v - l0) * (h1 - l1) / max(h0 - l0, 1e-4), min(l1, h1), max(l1, h1));
 }
 
 fn sample_cloud_density(pos: vec3<f32>, eye_xz: vec2<f32>, detail_fade: f32) -> f32 {
@@ -1302,12 +1314,13 @@ fn sample_cloud_density(pos: vec3<f32>, eye_xz: vec2<f32>, detail_fade: f32) -> 
     if (base <= 0.004) { return 0.0; }
 
     // Carve crisp cauliflower knuckles on outer solid contours without creating empty outlines.
-    if (detail_fade > 0.01 && base > 0.035) {
+    let safe_df = clamp(detail_fade, 0.0, 1.0);
+    if (safe_df > 0.01 && base > 0.035) {
         let detail_uv = (pos + shear * 1.15 + vec3<f32>(drift.x * 1.35, time * wind * 1.1, drift.y * 1.35)) * 0.0026;
         let d = textureSampleLevel(detail_tex, linear_samp, detail_uv, 0.0);
         let detail_fbm = d.r * 0.52 + d.g * 0.32 + d.b * 0.16;
         let edge_protect = smoothstep(0.05, 0.38, base);
-        let erode = (1.0 - detail_fbm) * 0.36 * detail_fade * edge_protect * (1.0 - base * 0.32);
+        let erode = (1.0 - detail_fbm) * 0.36 * safe_df * edge_protect * (1.0 - base * 0.32);
         base = clamp(base - erode, 0.0, 1.0);
     }
 
@@ -1322,7 +1335,7 @@ fn sample_alto_density(pos: vec3<f32>, eye_xz: vec2<f32>) -> f32 {
     let alto_top = u.layer.y + 780.0;
     let dx = pos.x - eye_xz.x;
     let dz = pos.z - eye_xz.y;
-    let drop = (dx * dx + dz * dz) / (2.0 * EARTH_RADIUS);
+    let drop = min((dx * dx + dz * dz) * (1.0 / (2.0 * EARTH_RADIUS)), 8000.0);
     let h = clamp((pos.y + drop - alto_bottom) * (1.0 / 360.0), 0.0, 1.0);
     if (h <= 0.002 || h >= 0.998) { return 0.0; }
     let time = u.anim.x;
@@ -1396,11 +1409,13 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let alto_b = top_y + 420.0;
     let alto_t = top_y + 780.0;
     let max_dist = u.anim.w;
-    if (eye.y < bottom_y && ray_dir.y <= 0.004) {
+    let max_drop = min(max_dist * max_dist * (1.0 / (2.0 * EARTH_RADIUS)), 2400.0);
+    let eff_bottom = bottom_y - max_drop;
+    if (eye.y < eff_bottom && ray_dir.y <= 0.002) {
         textureStore(out_raw, vec2<i32>(gid.xy), vec4<f32>(0.0, 0.0, 0.0, 0.0));
         return;
     }
-    if (eye.y > alto_t && ray_dir.y >= -0.008) {
+    if (eye.y > alto_t && ray_dir.y >= -0.006) {
         textureStore(out_raw, vec2<i32>(gid.xy), vec4<f32>(0.0, 0.0, 0.0, 0.0));
         return;
     }
@@ -1410,10 +1425,11 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (abs(ray_dir.y) > 0.0002) {
         let t0 = (bottom_y - eye.y) / ray_dir.y;
         let t1 = (top_y - eye.y) / ray_dir.y;
-        enter = max(min(t0, t1), 0.0);
+        let inside_layer = eye.y >= bottom_y && eye.y <= top_y;
+        enter = select(max(min(t0, t1), 0.0), 0.0, inside_layer);
         exit_t = min(max(t0, t1), max_dist);
     }
-    let lower_valid = exit_t > enter && !(eye.y > top_y && ray_dir.y >= -0.008);
+    let lower_valid = exit_t > enter && !(eye.y > top_y && ray_dir.y >= -0.006);
 
     let steps = max(u.config.x, 12u);
     let light_steps = max(u.config.y, 2u);
@@ -1456,7 +1472,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     var was_empty = true;
 
     let alto_mid_y = top_y + 600.0;
-    let inv_sun_y = 1.0 / max(sun_dir.y, 1e-4);
+    let inv_sun_y = 1.0 / max(sun_dir.y, 1e-3);
     let low_sun_w = 1.0 - smoothstep(0.08, 0.42, sun_dir.y);
     let ct_p = max(cos_t, 0.0);
     let ct2 = ct_p * ct_p;
@@ -1653,7 +1669,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
     }
 
-    textureStore(out_raw, vec2<i32>(gid.xy), vec4<f32>(rgb, alpha));
+    textureStore(out_raw, vec2<i32>(gid.xy), vec4<f32>(max(rgb, vec3<f32>(0.0)), clamp(alpha, 0.0, 1.0)));
 }
 "#;
 
@@ -1696,11 +1712,16 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let uv = (vec2<f32>(gid.xy) + 0.5) * inv_c;
     let ndc = vec2<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
     let prev_clip = u.prev_vp_times_curr_inv * vec4<f32>(ndc, 0.0001, 1.0);
-    if (prev_clip.w <= 1e-4) {
+    if (prev_clip.w <= 1e-3) {
         textureStore(out_history, vec2<i32>(gid.xy), curr);
         return;
     }
-    let prev_ndc = prev_clip.xy / prev_clip.w;
+    let prev_ndc3 = prev_clip.xyz / max(prev_clip.w, 1e-3);
+    if (prev_ndc3.z < 0.0 || prev_ndc3.z > 1.0) {
+        textureStore(out_history, vec2<i32>(gid.xy), curr);
+        return;
+    }
+    let prev_ndc = prev_ndc3.xy;
     let prev_uv = vec2<f32>(prev_ndc.x * 0.5 + 0.5, 0.5 - prev_ndc.y * 0.5);
     if (any(prev_uv < vec2<f32>(0.0)) || any(prev_uv > vec2<f32>(1.0))) {
         textureStore(out_history, vec2<i32>(gid.xy), curr);
@@ -1749,7 +1770,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         let md_s2 = dot(md_s, md_s);
         let motion_s = md_s2 * inverseSqrt(max(md_s2, 1e-12));
         let blend_s = mix(0.82, 0.35, clamp(motion_s * 24.0, 0.0, 1.0));
-        textureStore(out_history, vec2<i32>(gid.xy), mix(neigh, clamped_hist, blend_s));
+        let out_skip = mix(neigh, clamped_hist, blend_s);
+        textureStore(out_history, vec2<i32>(gid.xy), vec4<f32>(max(out_skip.rgb, vec3<f32>(0.0)), clamp(out_skip.a, 0.0, 1.0)));
         return;
     }
 
@@ -1773,7 +1795,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let inv_n = 1.0 / max(m_cnt, 1.0);
     let mean = m1 * inv_n;
     let variance = max(m2 * inv_n - mean * mean, vec4<f32>(0.0));
-    let stddev = sqrt(max(variance, vec4<f32>(0.0)));
+    let stddev = sqrt(variance);
 
     let md = prev_uv - uv;
     let md2 = dot(md, md);
@@ -1861,7 +1883,7 @@ fn fs(input: VOut) -> @location(0) vec4<f32> {
             let w3 = exp(-abs(s3.a - s0.a) * 14.0);
             let w4 = exp(-abs(s4.a - s0.a) * 14.0);
             let inv_w_sum = 1.0 / (1.0 + w1 + w2 + w3 + w4);
-            let bi_col = (s0 + s1 * w1 + s2 * w2 + s3 * w3 + s4 * w4) * inv_w_sum;
+            let bi_col = max((s0 + s1 * w1 + s2 * w2 + s3 * w3 + s4 * w4) * inv_w_sum, vec4<f32>(0.0));
             var peak_soft = 1.0;
             if (bi_col.a < 0.72) {
                 let d_l = textureLoad(scene_depth, clamp(px + vec2<i32>(-2, 0), vec2<i32>(0), full_max), 0);
@@ -1871,13 +1893,13 @@ fn fs(input: VOut) -> @location(0) vec4<f32> {
                 let sil_edge = select(0.0, 1.0, (d_l > 0.00001 || d_r > 0.00001 || d_u > 0.00001 || d_d > 0.00001));
                 peak_soft = mix(1.0, 0.86, sil_edge * (1.0 - smoothstep(0.18, 0.72, bi_col.a)));
             }
-            out_col = vec4<f32>(bi_col.rgb * peak_soft, bi_col.a * peak_soft);
+            out_col = vec4<f32>(max(bi_col.rgb * peak_soft, vec3<f32>(0.0)), clamp(bi_col.a * peak_soft, 0.0, 1.0));
         }
     } else if (u.sun_dir.y > 0.06 && u.sun_dir.w > 0.14) {
         // Unified drifting cloud shadows projected onto terrain, trees, rocks & buildings (matches water shadows).
         let ndc = vec2<f32>(input.uv.x * 2.0 - 1.0, 1.0 - input.uv.y * 2.0);
         let wh = u.inv_view_projection * vec4<f32>(ndc, z, 1.0);
-        if (wh.w > 1e-5) {
+        if (wh.w > 1e-4) {
             let world_pos = wh.xyz / wh.w;
             let to_w = world_pos - u.eye.xyz;
             let dist2 = dot(to_w, to_w);
